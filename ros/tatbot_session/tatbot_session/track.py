@@ -51,6 +51,7 @@ from tatbot_session.constellation import (
     ConstellationReference,
     ConstellationTracker,
     WristObservation,
+    fit_constellation_frame,
 )
 from tatbot_session.page_filter import PageFilter
 from tatbot_session.ports import Event, Phase
@@ -148,40 +149,70 @@ def _attach_hover_skin(job: dict, gauged, out: dict) -> None:
         out["print_gap_m"] = round(float(np.median(job["surface"].heights_over(pts))), 6)
 
 
+DUPLICATE_DIST_PX = 12.0
+
+
+def _aruco_36h11_detector(min_perimeter: float = 0.008):
+    import cv2
+
+    aruco = cv2.aruco
+    dictionary = (aruco.getPredefinedDictionary(aruco.DICT_APRILTAG_36h11)
+                  if hasattr(aruco, "getPredefinedDictionary") else aruco.Dictionary_get(aruco.DICT_APRILTAG_36h11))
+    # OpenCV 4.6 has both spellings, and there a DetectorParameters() built directly crashes when a field is set.
+    params = (aruco.DetectorParameters_create() if hasattr(aruco, "DetectorParameters_create")
+              else aruco.DetectorParameters())
+    params.cornerRefinementMethod = aruco.CORNER_REFINE_SUBPIX
+    params.minMarkerPerimeterRate = float(min_perimeter)
+    if hasattr(aruco, "ArucoDetector"):
+        det = aruco.ArucoDetector(dictionary, params)
+        return det.detectMarkers
+    return lambda img: aruco.detectMarkers(img, dictionary, parameters=params)
+
+
 def _detect_constellation_markers(bgr: np.ndarray, allowed_ids: set[int]) -> dict[int, np.ndarray]:
     """Decode unique AprilTag 36h11 constellation stickers (raw + CLAHE), dropping duplicate IDs."""
     import cv2
 
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
-    params = cv2.aruco.DetectorParameters()
-    params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
-    params.minMarkerPerimeterRate = 0.008
-    det = cv2.aruco.ArucoDetector(cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11), params)
+    detect = _aruco_36h11_detector(min_perimeter=0.008)
     clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
     out: dict[int, np.ndarray] = {}
     dups: set[int] = set()
     for img in (gray, clahe.apply(gray)):
-        corners, ids, _ = det.detectMarkers(img)
+        corners, ids, _ = detect(img)
         if ids is None:
             continue
-        counts: dict[int, int] = {}
-        for mid in ids.ravel():
-            counts[int(mid)] = counts.get(int(mid), 0) + 1
-        for c, mid_raw in zip(corners, ids.ravel(), strict=True):
-            mid = int(mid_raw)
-            if counts[mid] > 1:
-                dups.add(mid)
-            elif mid in allowed_ids and mid not in out and mid not in dups:
-                out[mid] = c[0].copy()
+        _merge_constellation_pass(corners, ids.ravel(), allowed_ids, out, dups)
     for mid in dups:
         out.pop(mid, None)
     return out
 
 
+def _merge_constellation_pass(corners, ids_flat, allowed_ids: set[int], out: dict[int, np.ndarray],
+                              dups: set[int]) -> None:
+    counts: dict[int, int] = {}
+    for mid in ids_flat:
+        counts[int(mid)] = counts.get(int(mid), 0) + 1
+    for c, mid_raw in zip(corners, ids_flat, strict=True):
+        mid = int(mid_raw)
+        if counts[mid] > 1:
+            dups.add(mid)
+            continue
+        if mid not in allowed_ids or mid in dups:
+            continue
+        c_arr = c[0].copy()
+        if mid in out:
+            if float(np.linalg.norm(c_arr.mean(axis=0) - out[mid].mean(axis=0))) > DUPLICATE_DIST_PX:
+                dups.add(mid)
+            continue
+        out[mid] = c_arr
+
+
 def _constellation_camera_pose(job: dict) -> np.ndarray | None:
     """Gauge-calibrated base_from_camera anchored to TCP when calibration is present, else URDF pose."""
     cal = job.get("cal")
-    tcp = job.get("tcp") if job.get("tcp") is not None else job.get("move_tcp")
+    tcp = (job.get("tcp") if job.get("tcp") is not None
+           else (job.get("move_tcp") if job.get("move_tcp") is not None else job.get("fk_tcp")))
     if isinstance(cal, dict) and tcp is not None and all(k in cal for k in ("mount_from_camera", "tip_mount_m", "tip_cam_m")):
         t_tcp = np.asarray(tcp, dtype=float)
         t_mount = t_tcp.copy()
@@ -191,6 +222,23 @@ def _constellation_camera_pose(job: dict) -> np.ndarray | None:
         t_bc[:3, 3] += t_tcp[:3, 3] - (t_bc[:3, :3] @ tip_cam + t_bc[:3, 3])
         return t_bc
     return job.get("base_from_camera")
+
+
+def _attach_constellation(job: dict, shown: dict, out: dict) -> None:
+    if not shown and job.get("constellation_ids") and job.get("bgr") is not None:
+        shown.update(_detect_constellation_markers(job["bgr"], set(job["constellation_ids"])))
+    cam_pose = _constellation_camera_pose(job)
+    if job.get("constellation_ids"):
+        fk_tcp = job.get("tcp") if job.get("tcp") is not None else job.get("move_tcp")
+        if fk_tcp is None:
+            fk_tcp = job.get("fk_tcp")
+        if fk_tcp is not None:
+            out["_constellation_tcp"] = fk_tcp
+        if cam_pose is not None:
+            out["_constellation_cam"] = cam_pose
+    if shown and cam_pose is not None and job.get("meta") is not None:
+        out["_constellation_obs"] = (cam_pose, job["meta"], shown)
+        out["constellation_seen"] = sorted(shown)
 
 
 def _read_stencil(job: dict, gauged: dict, shown: dict) -> dict:
@@ -221,13 +269,8 @@ def _read(job: dict) -> dict:
         out = {"accepted": False, "surface": True, "fit": False, "error": "constellation mode"}
     else:
         out = _read_stencil(job, _gauged(job), shown)
-    if not shown and job.get("constellation_ids") and job.get("bgr") is not None:
-        shown.update(_detect_constellation_markers(job["bgr"], set(job["constellation_ids"])))
+    _attach_constellation(job, shown, out)
     out["fit_s"], out["shown"] = round(time.perf_counter() - t0, 3), shown
-    cam_pose = _constellation_camera_pose(job)
-    if shown and cam_pose is not None and job.get("meta") is not None:
-        out["_constellation_obs"] = (cam_pose, job["meta"], shown)
-        out["constellation_seen"] = sorted(shown)
     if job.get("utc") is not None:   # a frame taken while the stroke drew (Tracker.while_drawing), at its own time,
         out.update(moving=True, utc=job["utc"])   # whatever the clock reads: 0.0 is a time
     return out
@@ -283,7 +326,8 @@ def _moving_skin_fit(job: dict, gauged) -> tuple[float | None, float | None, tup
     pts = _carry_skin(job, ring, np.asarray(job["move_tcp"], float), SKIN_POINTS)
     surface = job["surface"]
     if (curved.skin_tilt is not _ORIG_SKIN_TILT or curved.skin_gap is not _ORIG_SKIN_GAP
-            or getattr(surface, "base", None) is None or getattr(surface, "height", None) is None):
+            or getattr(surface, "base", None) is None
+            or (getattr(surface, "extent", None) is None and getattr(surface, "height", None) is None)):
         return curved.skin_tilt(surface, pts), curved.skin_gap(surface, pts), None
     inside, xy = curved._fitted_skin(surface, pts)
     if len(inside) < 50:
@@ -617,11 +661,14 @@ def _aligned_identity_depth(meta: dict, depth_shape: tuple[int, int], color_shap
 
 
 def _corner_depths(job: dict, rays: np.ndarray, k: np.ndarray) -> list[float]:
+    if job.get("depth") is None or job.get("meta") is None or len(rays) == 0:
+        return [np.nan] * len(rays)
     r = CORNER_PX
     h, w = job["bgr"].shape[:2]
     uv = np.round(rays * k[[0, 1], [0, 1]] + k[:2, 2]).astype(int)
-    if _aligned_identity_depth(job["meta"], job["depth"].shape[:2], (h, w)):
-        raw, units = job["depth"], float(job["meta"]["depth_units_m"])
+    raw = np.asarray(job["depth"])
+    units = 1.0 if np.issubdtype(raw.dtype, np.floating) else float(job["meta"]["depth_units_m"])
+    if _aligned_identity_depth(job["meta"], raw.shape[:2], (h, w)):
         out = []
         for u, v in uv:
             near = raw[max(v - r, 0):min(v + r + 1, h), max(u - r, 0):min(u + r + 1, w)]
@@ -629,11 +676,43 @@ def _corner_depths(job: dict, rays: np.ndarray, k: np.ndarray) -> list[float]:
             vals = vals[(vals > 0.04) & (vals < 0.40)]
             out.append(float(np.median(vals)) if len(vals) else np.nan)
         return out
-    pc, uc, vc = gauge._points(job["depth"], job["meta"], (h, w))
+    meta = {**job["meta"], "depth_units_m": units}
+    pc, uc, vc = gauge._points(raw, meta, (h, w))
     z = np.zeros((h, w))
     z[vc, uc] = pc[:, 2]
     return [float(np.median(near[near > 0])) if (near := z[max(v - r, 0):v + r + 1, max(u - r, 0):u + r + 1])[near > 0].any()
             else np.nan for u, v in uv]
+
+
+def lift_constellation_corners(
+    bgr: np.ndarray,
+    depth,
+    meta: dict | None,
+    corners_px: dict[int, np.ndarray],
+    base_from_cam: np.ndarray,
+) -> dict[int, np.ndarray]:
+    """Lift detected 2D constellation corners `(4, 2)` to 3D arm-base coordinates `(4, 3)` using depth."""
+    if depth is None or meta is None or not corners_px:
+        return {}
+    ci = (meta or {}).get("color_intrinsics") or {}
+    if "k" not in ci:
+        return {}
+    import cv2
+
+    k = np.asarray(ci["k"], float)
+    dist = np.asarray(ci.get("coeffs") or np.zeros(5), float)
+    keys = sorted(corners_px)
+    pts_px = np.concatenate([np.asarray(corners_px[m], float).reshape(4, 2) for m in keys])
+    rays = cv2.undistortPoints(pts_px.reshape(-1, 1, 2), k, dist)[:, 0]
+    depths = _corner_depths({"bgr": bgr, "depth": depth, "meta": meta}, rays, k)
+    cam = np.c_[rays, np.ones(len(rays))] * np.asarray(depths, float)[:, None]
+    t_bc = np.asarray(base_from_cam, float)
+    out: dict[int, np.ndarray] = {}
+    for n, mid in enumerate(keys):
+        d4 = depths[4 * n:4 * n + 4]
+        if np.isfinite(d4).all():
+            out[int(mid)] = cam[4 * n:4 * n + 4] @ t_bc[:3, :3].T + t_bc[:3, 3]
+    return out
 
 
 def print_read(job: dict, tile=None, markers=None) -> dict:
@@ -787,11 +866,44 @@ def print_offset(held, fit, at) -> float:
     return float(np.linalg.norm(seen_at(fit, at) - np.median([seen_at(h, at) for h in held], axis=0)))
 
 
-def views(ex, roles, cal: dict) -> list[dict]:
+def _fitted_tool_name(ex, repo: Path, arm: str) -> str:
+    from tatbot_session import config as session_config
+
+    fitted = getattr(ex, "tool_id", "") or ""
+    if fitted:
+        return str(fitted)
+    try:
+        return str(session_config.fitted_tool(repo, arm))
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _load_role_gauge(ex, path: Path, role: str, fitted: str) -> dict | None:
+    if not path.exists():
+        return None
+    try:
+        loaded = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(loaded, dict):
+        return None
+    measured_with = loaded.get("measured_with")
+    if fitted and measured_with and measured_with != fitted:
+        if hasattr(ex, "event"):
+            ex.event(
+                Event.KIND_PAGE,
+                f"{role} gauge measured with {measured_with}, expected {fitted}; falling back to URDF pose",
+            )
+        return None
+    return loaded
+
+
+def views(ex, roles, cal: dict | None) -> list[dict]:
     """The further wrist cameras read beside the session's (vision.toml roles on ex's arm, read through the session
     camera's wrist_tap preview: the filter's page.track.cameras, the set-up's page.locate.cameras), each with its
-    serial, colour optical frame and gauge calibration: its own once measured (gauge.calibration_path with its role),
-    else the session camera's (`cal`) carried onto it through the URDF, which puts the mount where its CAD does."""
+    serial, colour optical frame and gauge calibration: its own once measured and matching the fitted tool
+    (gauge.calibration_path with its role), else the session camera's (`cal`) carried onto it through the URDF, or
+    an empty URDF fallback when uncalibrated."""
     if not roles:
         return []
     import wrist_cameras  # scripts/lib, on the path with inspect
@@ -799,23 +911,36 @@ def views(ex, roles, cal: dict) -> list[dict]:
     repo, arm = Path(ex.repo), ex.arm
     mounted = {c["role"]: c for c in wrist_cameras.mounted_for_arm(repo, arm)}
     frames, out = wrist_cameras.optical_frames(repo, arm=arm, stream="color"), []
+    fitted = _fitted_tool_name(ex, repo, arm)
+    if isinstance(cal, dict) and fitted and cal.get("measured_with") and cal.get("measured_with") != fitted:
+        cal = None
     for role in (r for r in roles if r in mounted):
-        path = gauge.calibration_path(arm, role)
-        own = json.loads(path.read_text()) if path.exists() else _carried(ex, cal, frames[role], role)
+        own = _load_role_gauge(ex, gauge.calibration_path(arm, role), role, fitted)
+        if own is None:
+            own = _carried(ex, cal, frames[role], role)
+        tip_cam = np.asarray(own["tip_cam_m"], float) if isinstance(own, dict) and "tip_cam_m" in own else None
         out.append({"role": role, "serial": mounted[role]["serial"], "frame": frames[role], "cal": own,
-                    "tip_cam": np.asarray(own["tip_cam_m"], float)})
+                    "tip_cam": tip_cam})
     return out
 
 
-def _carried(ex, cal: dict, frame: str, role: str) -> dict:
+def _carried(ex, cal: dict | None, frame: str, role: str) -> dict:
     """The session camera's gauge calibration in the frame of the camera at `frame`: its points and directions
-    carried through the URDF's two fixed frames on the wrist."""
-    q = ex.io.q.copy()
+    carried through the URDF's two fixed frames on the wrist, or a minimal URDF-pose fallback if `cal` is absent."""
+    if not isinstance(cal, dict) or not all(k in cal for k in ("tip_cam_m", "cone_end_cam_m")):
+        return {"source": f"URDF pose for {role} (no wrist gauge calibration)"}
+    q_raw = getattr(ex.io, "q", None)
+    q = ex.io.measured() if q_raw is None else np.asarray(q_raw, float).copy()
     view_from_cam = np.linalg.inv(ex.kin.frame(q, frame)) @ ex.kin.frame(q, ins.camera_frame(ex.arm))
     rot, at = view_from_cam[:3, :3], view_from_cam[:3, 3]
     points = {k: (rot @ np.asarray(cal[k], float) + at).tolist() for k in ("tip_cam_m", "cone_end_cam_m")}
     turned = {k: (rot @ np.asarray(cal[k], float)).tolist() for k in ("axis_cam", "normal_cam") if k in cal}
-    return {**cal, **points, **turned, "source": f"the session camera's, carried onto {role} by the URDF"}
+    carried = {**cal, **points, **turned, "source": f"the session camera's, carried onto {role} by the URDF"}
+    if "mount_from_camera" in cal:
+        carried["mount_from_camera"] = (
+            np.asarray(cal["mount_from_camera"], float) @ np.linalg.inv(view_from_cam)
+        ).tolist()
+    return carried
 
 
 def view_camera(cam, view: dict):
@@ -860,9 +985,10 @@ class Tracker:
     drawing_tilt_step, _tilt_prev = None, None
     _port = None   # a wrist camera that is not the rig's (ports.WristPort)
     _viewing = False   # at_hover is logging the views it took: the frames whose print is a hover's (_keep_print)
-    tracker_modes = {"wrist_tags": "fused", "overhead_tags": "fused"}
+    tracker_modes = {"wrist_tags": "fused", "overhead_tags": "fused", "constellation": "shadow"}
     constellation: ConstellationTracker | None = None
     _constellation_t0: float = 0.0
+    _last_warp = None
 
     def __init__(self, ex, cam, pool, cal, cfg, centre=(0.0, 0.0)):
         self.ex, self.cam, self.pool, self.cal = ex, cam, pool, cal
@@ -997,12 +1123,29 @@ class Tracker:
         return xy is not None
 
     @staticmethod
+    def _constellation_page_active(ex) -> bool:
+        if bool(getattr(getattr(ex, "node", None), "page_pose_live", False)):
+            return False
+        if hasattr(ex, "_is_constellation_active"):
+            return bool(ex._is_constellation_active())
+        page = (getattr(ex, "stack", None) or {}).get("page") or {}
+        rec = getattr(ex, "page_record", None) or {}
+        return page.get("source") == "constellation" or rec.get("source") == "constellation"
+
+    @staticmethod
+    def _apply_constellation_mode(resolved: dict[str, str], ex, explicit: dict) -> dict[str, str]:
+        if Tracker._constellation_page_active(ex) and "constellation" not in explicit:
+            resolved["constellation"] = "fused"
+        return resolved
+
+    @staticmethod
     def _resolve_modes(ex, cfg: dict) -> tuple[dict | None, str, dict[str, str]]:
         """Resolve tracker modes from config/tracking-profiles.yaml for the run's context, with page.track.trackers overrides."""
         explicit = dict(cfg.get("trackers") or {})
-        base_modes = {"wrist_tags": "fused", "overhead_tags": "fused"}
+        base_modes = {"wrist_tags": "fused", "overhead_tags": "fused", "constellation": "shadow"}
         if not hasattr(ex, "repo"):
-            return None, "default", {name: explicit.get(name, default) for name, default in base_modes.items()}
+            resolved = {name: explicit.get(name, default) for name, default in base_modes.items()}
+            return None, "default", Tracker._apply_constellation_mode(resolved, ex, explicit)
         try:
             from tatbot_bridge import capture
             capture._lib(Path(ex.repo))
@@ -1025,12 +1168,13 @@ class Tracker:
                     tool = None
             context = catalogue.Context(surface=surface, site=site, contact=contact, stencil=stencil, tool=tool)
             modes, rule = catalogue.load_profiles(simulator=getattr(ex.sensing, "wrist", None) == "sim").resolve(context)
-            resolved = {name: explicit.get(name, modes.get(name, "fused")) for name in base_modes}
+            resolved = {name: explicit.get(name, modes.get(name, base_modes[name])) for name in base_modes}
             return ({"surface": surface, "site": site, "contact": contact, "stencil": stencil, "tool": tool},
-                    rule.name, resolved)
+                    rule.name, Tracker._apply_constellation_mode(resolved, ex, explicit))
         except Exception as error:
             ex.event(Event.KIND_PAGE, f"track: context profile fallback to default ({error})")
-            return None, "default", {name: explicit.get(name, default) for name, default in base_modes.items()}
+            resolved = {name: explicit.get(name, default) for name, default in base_modes.items()}
+            return None, "default", Tracker._apply_constellation_mode(resolved, ex, explicit)
 
     @classmethod
     def start(cls, ex, since: float = 0.0, centre=(0.0, 0.0)) -> Tracker | None:
@@ -1088,14 +1232,35 @@ class Tracker:
     def _seed(self, since: float, alone=()) -> None:
         import cv2
 
+        submitted = False
         for npz in sorted((self.ex.run_dir / "touches").glob("gauge-*.npz")):
             if npz.stat().st_mtime < since:
                 continue
+            submitted = True
             z = np.load(npz, allow_pickle=True)
             self._submit(npz.stem, None, cv2.imread(str(npz.with_suffix(".png"))), z["depth_raw"],
                          json.loads(str(z["meta"])), np.asarray(z["q"], float), keep=False)
+        if not submitted and self.constellation is not None and self.tracker_modes.get("constellation") == "fused":
+            self._seed_constellation()
         self.seed_apart = self._seeds_apart() | set(alone)
         self.drain(wait=True)
+
+    def _seed_constellation(self) -> None:
+        """Seed PageFilter ARM covariance from nominal constellation anchors when setup has no gauge holds."""
+        if self.constellation is None or self.field.samples:
+            return
+        t_ref = self._constellation_ref_frame()
+        centers = self.constellation.reference.centers()
+        pts = ((centers - t_ref[:3, 3]) @ t_ref[:3, :3])[:, :2] if len(centers) else np.zeros((0, 2))
+        if len(pts) < 6:
+            c = np.asarray(self.field.c, float).reshape(2)
+            box = np.array([[-0.03, -0.03], [0.03, -0.03], [0.03, 0.03], [-0.03, 0.03]])
+            pts = np.vstack([pts, c + box]) if len(pts) else c + box
+        follow = self.ex._followed() if hasattr(self.ex, "_followed") else None
+        t_seed = self._constellation_t0
+        n_markers = max(len(self.constellation.active_marker_ids()), 1)
+        for u in pts:
+            self.field.add(t_seed, u, np.zeros(2), check=False, rms=0.0005, markers=n_markers, follow=follow)
 
     def _seed_apart(self, name: str, end, row: dict, resid) -> bool:
         """True, its row marked, when a gauge hold's accepted reading is one read apart from the set-up's others
@@ -1202,24 +1367,33 @@ class Tracker:
         used = self.ex.used()
         view = fallback[0] if fallback is not None else (self.views[camera - 1] if camera else None)
         page, moving = self.ex.stack["page"], at is not None
+        fk_q = self.ex.kin.fk(q)
         job = {"bgr": bgr, "depth": depth, "meta": meta, "q": q, "used": used,
                "tip_cam": view["tip_cam"] if view else self.tip_cam, "cal": view["cal"] if view else self.cal,
                "page": {"size_m": page["size_m"], "clear_m": page["clear_m"]},
                "curved": self.ex._curved(), "surface": self.ex.surface(),   # a curved page's skin, read in print mm
                "overhead": self._overhead(used), "seed": end is None, "near_m": near_m(self.ex.stack),
                "base_from_camera": self._camera(q) if view is None else self.ex.kin.frame(q, view["frame"]),
-               "tcp": None if moving else self.ex.kin.fk(q),
-               "move_tcp": self.ex.kin.fk(q) if moving and view is None else None,
+               "tcp": None if moving else fk_q,
+               "move_tcp": fk_q if moving and view is None else None,
+               "fk_tcp": fk_q,
                "tilt": self.ex.skin_tilt(), "utc": at[1] if moving else None,
                "png": str(self.ex.run_dir / "track" / f"{name}.png") if keep else None,
                "npz": str(self.ex.run_dir / "track" / f"{name}.npz")}
         if view is not None:
             job["camera_role"] = view["role"]
         if self.constellation is not None:
-            job["constellation_ids"] = set(self.constellation.reference.marker_ids())
-        if page.get("source") == "constellation" and getattr(self.ex, "_constellation_layout", None) is not None:
+            job["constellation_ids"] = set(self.constellation.active_marker_ids())
+        live_page = bool(getattr(getattr(self.ex, "node", None), "page_pose_live", False))
+        rec = getattr(self.ex, "page_record", None) or {}
+        is_const_page = (page.get("source") == "constellation"
+                         or rec.get("source") == "constellation"
+                         or rec.get("page_source") == "constellation")
+        if (is_const_page
+                and getattr(self.ex, "_constellation_layout", None) is not None
+                and (live_page or self.tracker_modes.get("constellation") != "fused")):
             job["tile"] = self.ex._constellation_layout   # the stickers are the print's markers (_tile)
-        tcp = self.tcp_on_print(used, self.ex.kin.fk(q), job["surface"])   # print mm, as the tip's
+        tcp = self.tcp_on_print(used, fk_q, job["surface"])   # print mm, as the tip's
         follow = self.ex._followed()   # the page the frame was taken on
         job['pose_observed_t_s'] = at[0] if moving else None
         timing.measurement(self, job, capture, camera, name, op_id)
@@ -1261,6 +1435,8 @@ class Tracker:
         followed (ArmExecutor.sheet_slide: by the print's markers when kept), never the overhead pose's tilt or height,
         which over a curved skin are a plane's (13.7 deg on a still forearm, 2026-10-19); None without a reading or
         when it moved under 2 mm and 1 deg (the same prior, near enough)."""
+        if hasattr(self.ex, "_is_constellation_active") and self.ex._is_constellation_active():
+            return None
         slide = self.ex.sheet_slide()
         page = None if slide is None else slide @ np.linalg.inv(self.ex.slid) @ used
         return page if page is not None and geometry.page_moved(used, page, 0.002, 0.0175) else None
@@ -1567,9 +1743,21 @@ class Tracker:
         except Exception as error:   # malformed telemetry cannot erase earlier observations queued for the writer
             logging.getLogger(__name__).warning("track-readings.jsonl skipped a reading: %s", error)
 
-    def set_constellation(self, reference: ConstellationReference, profile="scalp_rigid", *, t0: float | None = None):
+    def set_constellation(self, reference: ConstellationReference, profile="scalp_rigid", *, t0: float | None = None,
+                          excluded=None):
         """Attach a 3D fiducial constellation reference for shadow or fused tracking."""
         self.constellation = ConstellationTracker(reference, profile=profile)
+        ex = getattr(self, "ex", None)
+        to_exclude = {int(m) for m in (excluded or ())}
+        if ex is not None:
+            ctrk = getattr(ex, "_constellation_tracker", None)
+            if ctrk is not None and getattr(ctrk, "_excluded", None):
+                to_exclude.update(int(m) for m in ctrk._excluded)
+            rec = getattr(ex, "page_record", None)
+            if isinstance(rec, dict) and rec.get("excluded_markers"):
+                to_exclude.update(int(m) for m in rec["excluded_markers"])
+        if to_exclude:
+            self.constellation.exclude_markers(to_exclude)
         if t0 is not None:
             self._constellation_t0 = float(t0)
 
@@ -1591,6 +1779,8 @@ class Tracker:
 
     def _maybe_shadow_constellation(self, t: float, row: dict, role: str | None) -> None:
         obs_tuple = row.pop("_constellation_obs", None)
+        row.pop("_constellation_tcp", None)
+        row.pop("_constellation_cam", None)
         if obs_tuple is None or self.constellation is None:
             return
         mode = self.tracker_modes.get("constellation") or "shadow"
@@ -1606,6 +1796,139 @@ class Tracker:
             self.shadow_constellation(t, wrist=[WristObservation(role or "wrist_1", base_from_cam, intr, corners)])
         except Exception as error:
             logging.getLogger(__name__).warning("constellation shadow skipped: %s", error)
+
+    @staticmethod
+    def _constellation_wrist_obs(obs_tuple, role: str | None) -> list[WristObservation]:
+        if obs_tuple is None:
+            return []
+        base_from_cam, meta, shown = obs_tuple
+        ci = (meta or {}).get("color_intrinsics") or {}
+        if "k" not in ci or not shown:
+            return []
+        intr = CameraIntrinsics(np.asarray(ci["k"], float), np.asarray(ci.get("coeffs") or np.zeros(5), float))
+        corners = {int(m): np.asarray(pts, float) for m, pts in shown.items()}
+        return [WristObservation(role or "wrist_1", np.asarray(base_from_cam, float), intr, corners)]
+
+    def _constellation_ref_frame(self) -> np.ndarray:
+        if hasattr(self.ex, "used") and getattr(self.ex, "camera", None) is not None:
+            slid = np.asarray(getattr(self.ex, "slid", np.eye(4, dtype=float)), float)
+            return np.linalg.inv(slid) @ np.asarray(self.ex.used(), float)
+        base_ref = getattr(self.ex, "overhead", None)
+        if base_ref is None:
+            base_ref = getattr(self.ex, "camera", None)
+        if base_ref is None:
+            base_ref = fit_constellation_frame(self.constellation.reference.corners_base)
+        page_cfg = (getattr(self.ex, "stack", None) or {}).get("page") or {}
+        arm = getattr(self.ex, "arm", "xarm")
+        trim = (page_cfg.get("trim") or {}).get(arm, [0.0, 0.0])
+        correction = np.asarray(getattr(self.ex, "correction", np.eye(4, dtype=float)), float)
+        return geometry.page_used(np.asarray(base_ref, float), correction, trim)
+
+    def _constellation_tcp_3d(self, tcp_pose, tcp_2d, t_ref_page: np.ndarray) -> np.ndarray:
+        if tcp_pose is not None:
+            return np.asarray(tcp_pose, float)
+        used = self.ex.used() if hasattr(self.ex, "used") else t_ref_page
+        tcp_xy = np.asarray(tcp_2d, float)
+        out = np.asarray(used, float).copy()
+        out[:3, 3] = out[:3, :3] @ np.array([tcp_xy[0], tcp_xy[1], 0.0]) + out[:3, 3]
+        out[:3, 2] = -out[:3, 2]
+        return out
+
+    def _constellation_seen_ids(self, wrist_obs: list[WristObservation], overhead_obs, warp) -> list[int]:
+        active = set(self.constellation.active_marker_ids())
+        seen = {int(m) for o in wrist_obs for m in o.corners_px if int(m) in active}
+        if overhead_obs is not None:
+            seen.update(
+                int(m) for m in overhead_obs.corners_base
+                if int(m) in active and m in self.constellation.reference.overhead_bias
+            )
+        seen -= set(warp.peel_flags.keys())
+        return sorted(seen)
+
+    def _constellation_project_row(
+        self, t: float, warp, wrist_obs: list[WristObservation], overhead_obs, priors: list,
+        row: dict, base_from_cam, tcp_pose, tcp_2d, peel_stop: bool,
+    ) -> None:
+        t_ref_page = self._constellation_ref_frame()
+        t_print_base = warp.se3 @ t_ref_page
+        used = self.ex.used() if hasattr(self.ex, "used") else t_ref_page
+        tcp_3d = self._constellation_tcp_3d(tcp_pose, tcp_2d, t_ref_page)
+        surf = self.ex.surface() if hasattr(self.ex, "surface") else None
+        live_surface = None if surf is None else surf.moved(t_print_base)
+        tip_2d = self.tcp_on_print(t_print_base, tcp_3d, surface=live_surface)
+        on_page = np.linalg.inv(used) @ t_print_base
+        yaw_rad = float(np.arctan2(on_page[1, 0], on_page[0, 0]))
+        cam_from_print = (np.linalg.inv(np.asarray(base_from_cam, float)) @ t_print_base
+                          if base_from_cam is not None else np.eye(4, dtype=float))
+        seen_ids = self._constellation_seen_ids(wrist_obs, overhead_obs, warp)
+        if wrist_obs and warp.reproj_rms_px is not None and base_from_cam is not None:
+            cam_dist = float(np.linalg.norm(t_print_base[:3, 3] - np.asarray(base_from_cam, float)[:3, 3]))
+            fx = float(wrist_obs[0].intrinsics.k[0, 0])
+            rms_m = float(np.clip(warp.reproj_rms_px * max(cam_dist, 0.05) / max(fx, 1.0), 1e-4, 0.01))
+        else:
+            rms_m = 0.0012
+        max_rms_px = float((((getattr(self.ex, "stack", None) or {}).get("page") or {}).get("constellation") or {})
+                           .get("max_rms_px", 5.0))
+        rms_ok = warp.reproj_rms_px is None or warp.reproj_rms_px <= max_rms_px
+        has_support = len(seen_ids) >= 2 or bool(overhead_obs or priors)
+        overhead_fresh = (
+            overhead_obs is not None
+            and overhead_obs.captured_at is not None
+            and (t - float(overhead_obs.captured_at)) <= 1.5
+        )
+        accepted = bool(
+            warp.locked and not peel_stop and rms_ok
+            and (has_support if wrist_obs else ((len(seen_ids) >= 2 and overhead_fresh) or bool(priors)))
+        )
+        row.pop("surface", None)
+        row.update(
+            fit="constellation",
+            tip_m=[float(tip_2d[0]), float(tip_2d[1]), 0.0],
+            cam_from_print=cam_from_print.tolist(),
+            yaw_rad=yaw_rad,
+            inliers=len(seen_ids),
+            ids=seen_ids,
+            score=1.0,
+            margin=1.0,
+            rms_m=round(rms_m, 6),
+            accepted=accepted,
+        )
+        self._record(ReadingLog.constellation, t, warp, len(seen_ids), t0=self._constellation_t0, mode="fused")
+
+    def _solve_constellation_for_log(self, t: float, row: dict, role: str | None, tcp_2d) -> None:
+        obs_tuple = row.pop("_constellation_obs", None)
+        tcp_pose = row.pop("_constellation_tcp", None)
+        cam_pose = row.pop("_constellation_cam", None)
+        base_from_cam = obs_tuple[0] if obs_tuple is not None else cam_pose
+        wrist_obs = self._constellation_wrist_obs(obs_tuple, role)
+        node = getattr(self.ex, "node", None)
+        max_age = float(((getattr(self.ex, "stack", None) or {}).get("page") or {}).get("max_lost_s", 5.0))
+        ov_age = max_age if wrist_obs else min(max_age, 1.5)
+        overhead_obs = (node.constellation_overhead(self.ex.arm, max_age_s=ov_age)
+                        if node is not None and hasattr(node, "constellation_overhead") else None)
+        priors = self.ex._relock_constellation_priors() if hasattr(self.ex, "_relock_constellation_priors") else []
+        warp = self.constellation.update(wrist=wrist_obs, overhead=overhead_obs, priors=priors)
+        peel_stop = False
+        if warp.locked and warp.peel_flags and hasattr(self.ex, "_evaluate_constellation_peel"):
+            clean_warp, peel_why = self.ex._evaluate_constellation_peel(
+                self.constellation, warp, wrist=wrist_obs, overhead=overhead_obs, priors=priors,
+                op_id=row.get("op_id", ""),
+            )
+            if clean_warp is not None:
+                warp = clean_warp
+            elif peel_why:
+                self.ex._peel_reacquire_why = peel_why
+                peel_stop = True
+        if not warp.locked:
+            return
+        if not peel_stop:
+            self._last_warp = warp
+            if hasattr(self.ex, "_set_constellation_warp"):
+                self.ex._set_constellation_warp(warp)
+            else:
+                self.ex._constellation_warp = warp
+        self._constellation_project_row(t, warp, wrist_obs, overhead_obs, priors, row, base_from_cam,
+                                        tcp_pose, tcp_2d, peel_stop)
 
     VERDICTS = (None, "apart", "held", "added", "moved")   # a stop's views: the best of theirs is its verdict
     seed_apart: frozenset | set = frozenset()   # the gauge holds read apart from the set-up's others (_seeds_apart)
@@ -1691,6 +2014,8 @@ class Tracker:
                **({"fallback": True} if fallback is not None else {})}
         aligned_tip = None
         self._keep_print(row, op_id, end)
+        if self.constellation is not None and self.tracker_modes.get("constellation") == "fused":
+            self._solve_constellation_for_log(t, row, role, tcp)
         if row.get("surface") is False:
             text = f"track {name}: {row['error']}"
         elif not row.get("fit"):
@@ -1716,9 +2041,11 @@ class Tracker:
                 else:
                     row.update(residual_m=resid.tolist(),
                                field=self._sample(t, tcp, resid, row, follow, end is not None, camera))
+                    mode_name = (self.tracker_modes.get("constellation", "shadow")
+                                 if row.get("fit") == "constellation" else self.tracker_modes["wrist_tags"])
                     text += {"added": "", "held": " (held: far from the field, a second must agree)",
                              "moved": " (the wrist's readings agree: the sheet moved, the filter opens to it)",
-                             None: f" ({self.tracker_modes['wrist_tags']})"}[row["field"]]
+                             None: f" ({mode_name})"}[row["field"]]
                 if (end is not None and row["field"] != "held" and not watch_only
                         and row.get("phase", Phase.PHASE_DRAW) == Phase.PHASE_DRAW):
                     self._stroke_end(name, op_id, off)
@@ -1841,7 +2168,9 @@ class Tracker:
 
     def _sample(self, t: float, tcp, resid, row: dict, follow, check: bool, camera: int = 0) -> str | None:
         """An accepted reading into the filter by `camera`, after the overhead's readings up to it."""
-        mode = self.tracker_modes["wrist_tags"]
+        is_constellation = row.get("fit") == "constellation"
+        mode = (self.tracker_modes.get("constellation", "shadow")
+                if is_constellation else self.tracker_modes["wrist_tags"])
         self._feed(t)
         has_turn = row.get("yaw_rad") is not None and row["inliers"] >= TURN_MARKERS
         moving = bool(row.get("moving"))
@@ -1852,7 +2181,7 @@ class Tracker:
                                      camera=camera, moving=moving)
         else:
             verdict = None
-        if mode != "off":
+        if mode != "off" and not is_constellation:
             self._record(ReadingLog.wrist, t, row, check, moving, has_turn, camera, mode)
         return verdict
 

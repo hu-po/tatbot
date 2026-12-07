@@ -104,3 +104,12 @@ def test_derive_refuses_wide_end_cross_tool_and_large_body_jumps():
     far_tip = [TIP_3RL[0], TIP_3RL[1], TIP_3RL[2] + 0.064]
     with pytest.raises(gauge_derive.NotDerivedError, match="derive limit"):
         _derived(now=far_tip)
+
+
+def test_derive_strips_stale_depth_seen_m():
+    """Deriving a gauge to a new tool/tip must strip any prior depth_seen_m so gaugecal does not treat the old
+    camera-depth pin as matching the new derived tip."""
+    pinned = {**BEFORE, "depth_seen_m": 0.15586}
+    derived = _derived(gauge=pinned)
+    assert "depth_seen_m" not in derived
+    assert pinned["depth_seen_m"] == 0.15586

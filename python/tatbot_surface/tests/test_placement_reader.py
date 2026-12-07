@@ -122,6 +122,7 @@ def test_placement_numeric_fields_refuse_oversized_integers_as_contract_error(fi
         validate_placement(doc)
 
 
+@pytest.mark.skipif(not DESIGNS.is_dir(), reason="needs the simulator's acquired artwork")
 def test_embedded_generated_designs_must_be_present_and_valid():
     placement = load_placement(EXAMPLES / "forearm-placement-v7.json")
     placement["placements"][0]["design_id"] = "gen-orbit"

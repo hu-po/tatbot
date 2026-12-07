@@ -315,3 +315,39 @@ def test_a_ros_owners_fitted_cartridge_is_the_tcp_and_the_tool_it_models(tmp_pat
                         for robot in (fitted, ET.fromstring(committed), model))
     assert pen is not None and before is not None and its is not None
     assert pen.attrib == its.attrib != before.attrib
+
+
+def test_a_registration_path_resolves_beside_the_stack_that_names_it(tmp_path, monkeypatch):
+    """A relative path is the source stack.yaml's neighbour (relative or `~` config_path alike); an absolute or `~`
+    path ignores config_path; an arm the stack does not list, or a stack with none, has no registration."""
+    from tatbot_description import registration_path
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    beside = tmp_path / "sim" / "overhead-registration.json"
+    reg = {"xarm": "overhead-registration.json"}
+    assert registration_path({"config_path": "sim/stack.yaml", "registration": reg}, "xarm") == beside
+    assert registration_path({"config_path": str(tmp_path / "sim" / "stack.yaml"), "registration": reg}, "xarm") == beside
+    assert registration_path({"config_path": "~/sim/stack.yaml", "registration": reg},
+                             "xarm") == tmp_path / "home" / "sim" / "overhead-registration.json"
+    absolute = str(tmp_path / "calib" / "r.json")
+    assert registration_path({"config_path": "sim/stack.yaml", "registration": {"xarm": absolute}}, "xarm") == Path(absolute)
+    assert registration_path({"config_path": "sim/stack.yaml", "registration": {"xarm": "~/calib/r.json"}},
+                             "xarm") == tmp_path / "home" / "calib" / "r.json"
+    assert registration_path({"registration": reg}, "xarm") == Path("overhead-registration.json")   # no source: as given
+    for stack in ({}, {"registration": None}, {"registration": {}}, {"registration": {"xarm": ""}},
+                  {"registration": {"other": "r.json"}}):
+        assert registration_path({"config_path": "sim/stack.yaml", **stack}, "xarm") is None
+
+
+def test_registrations_are_the_driven_arms_existing_files(tmp_path):
+    """registrations(stack): each listed arm's file that exists, as a resolved string path; nothing for no arms."""
+    from tatbot_description import registrations
+
+    (tmp_path / "sim").mkdir()
+    (tmp_path / "sim" / "xarm.json").write_text("{}")
+    stack = {"config_path": str(tmp_path / "sim" / "stack.yaml"),
+             "registration": {"xarm": "xarm.json", "gone": "gone.json", "unlisted": "xarm.json"}}
+    assert registrations({**stack, "arms": ["xarm", "gone"]}) == {"xarm": str(tmp_path / "sim" / "xarm.json")}
+    assert registrations(stack) == {} and registrations({**stack, "arms": []}) == {}
+    assert registrations({**stack, "arms": None}) == {}

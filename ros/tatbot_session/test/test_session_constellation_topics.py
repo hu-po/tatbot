@@ -335,3 +335,50 @@ def test_zero_stamp_after_valid_and_out_of_order_lost_are_rejected():
         "corners": valid_corners,
     })))
     assert node.constellation_overhead("xarm") is None
+
+
+def test_constellation_history_cursor_retirement_and_anti_rollback():
+    """constellation_cursor, retire_constellation, first_constellation_after_retirement, and measured_constellations
+    transform into arm base and filter out pre-retirement or backward-clock frames."""
+    clock = _Clock(100.0)
+    ros_ns = [1_000_000_000_000]
+    node = _session_stub(clock, ros_ns)
+    node._retired_constellation_stamp_ns = 0
+
+    def push(stamp_ns: int, x: float):
+        node._on_constellation_overhead(String(data=json.dumps({
+            "schema": "tatbot.overhead-corners/1",
+            "stamp_ns": stamp_ns,
+            "frame": names.WORLD,
+            "source": "measured",
+            "corners": {"104": [[x, 0.1, 0.0], [x + 0.012, 0.1, 0.0], [x + 0.012, 0.112, 0.0], [x, 0.112, 0.0]]},
+        })))
+
+    push(999_900_000_000, 0.40)
+    assert node.constellation_cursor() >= 100.0
+    assert node.constellation_last_seen_at(0.0) == pytest.approx(99.9, abs=1e-6)
+    hist_pre = node.measured_constellations("xarm", 0.0)
+    assert len(hist_pre) == 1
+    np.testing.assert_allclose(hist_pre[0][1].corners_base[104][0], [0.30, 0.1, 0.0])
+
+    # Retire at ROS time 1000.0 s
+    clock.t = 100.5
+    ros_ns[0] = 1_000_000_000_000
+    node.retire_constellation()
+    assert node.first_constellation_after_retirement() == math.inf
+
+    # Delayed pre-retirement packet (or older stamp) cannot pass retirement cutoff
+    push(999_950_000_000, 0.50)
+    assert node.first_constellation_after_retirement() == math.inf
+
+    # Fresh post-retirement frame passes retirement and transforms into base
+    clock.t = 101.0
+    ros_ns[0] = 1_001_000_000_000
+    push(1_000_900_000_000, 0.45)
+    first = node.first_constellation_after_retirement()
+    assert first == pytest.approx(100.9, abs=1e-6)
+    hist_all = node.measured_constellations("xarm", 100.0)
+    assert [round(t, 3) for t, _ in hist_all] == [100.45, 100.9]
+    hist_post = node.measured_constellations("xarm", first - 1e-6)
+    assert len(hist_post) == 1 and hist_post[0][0] == pytest.approx(100.9, abs=1e-6)
+    np.testing.assert_allclose(hist_post[0][1].corners_base[104][0], [0.35, 0.1, 0.0])

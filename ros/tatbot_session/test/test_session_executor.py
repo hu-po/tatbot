@@ -12922,3 +12922,708 @@ def test_a_raised_far_branch_retract_clears_the_view_by_the_base_swing(setup):
     events = [text for _, _, text in setup.node.events]
     assert any("swinging the base" in text for text in events)
     assert not any("above rest" in text for text in events)
+
+
+def test_constellation_reacquire_fast_relock_and_fallback(setup, monkeypatch):
+    """_reacquire attempts fast Kabsch + 1-view wrist-confirmed re-lock before falling back to _new_page,
+    and bypasses fast re-lock when _afresh=True or lock fails (ignoring stale cfg['frame'] on rebuild)."""
+    from scipy.spatial.transform import Rotation
+    from tatbot_session.constellation import (
+        CameraIntrinsics,
+        ConstellationReference,
+        WristObservation,
+        project_points,
+    )
+
+    ex = setup.ex
+    ex.stack["hardware"] = "real"
+    ex.stack["page"]["source"] = "constellation"
+    ex.stack["page"]["surface"] = {"mode": "fitted"}
+
+    corners = {
+        414: np.array([[0.30, 0.00, 0.05], [0.312, 0.00, 0.05], [0.312, 0.012, 0.05], [0.30, 0.012, 0.05]]),
+        415: np.array([[0.34, 0.02, 0.05], [0.352, 0.02, 0.05], [0.352, 0.032, 0.05], [0.34, 0.032, 0.05]]),
+        444: np.array([[0.30, 0.04, 0.05], [0.312, 0.04, 0.05], [0.312, 0.052, 0.05], [0.30, 0.052, 0.05]]),
+    }
+    ov_bias = {m: np.array([[0.002, -0.001, 0.003]] * 4) for m in corners}
+    ref = ConstellationReference(corners, ov_bias)
+    init_frame = np.eye(4, dtype=float)
+    init_frame[:3, 3] = [0.32, 0.02, 0.05]
+
+    program = {"ops": [LINE], "page": {"kind": "constellation", "constellation": {
+        "profile": "scalp_rigid", "frame": init_frame.tolist(), "reference": ref.to_dict(),
+    }}}
+    ex.setup_page(program, False, setup.ledger)
+
+    # Shift the subject by 15 mm + 6 deg yaw
+    r_shift = Rotation.from_euler("z", 6.0, degrees=True).as_matrix()
+    t_shift = np.array([0.015, -0.005, 0.002])
+    ov_shifted = {m: c @ r_shift.T + t_shift + ov_bias[m] for m, c in corners.items()}
+    intr = CameraIntrinsics(np.array([[640.0, 0.0, 640.0], [0.0, 640.0, 360.0], [0.0, 0.0, 1.0]]))
+    t_cam = np.eye(4, dtype=float)
+    t_cam[:3, :3] = np.diag([1.0, -1.0, -1.0])
+    t_cam[:3, 3] = [0.335, 0.015, 0.22]
+    w_px = {m: project_points(c @ r_shift.T + t_shift, t_cam, intr) for m, c in corners.items()}
+
+    new_page_calls = []
+    monkeypatch.setattr(ex, "workspace", lambda: {"tool": "x"})
+    monkeypatch.setattr(ex, "_retract_for_setup", lambda prog, ledg: None)
+    monkeypatch.setattr(ex, "_stop_tracking", lambda: None)
+    monkeypatch.setattr(ex, "_ease_trims", lambda ledg, msg: None)
+    monkeypatch.setattr(ex, "_new_page", lambda prog, touch, ledg: new_page_calls.append(bool(ex._again)))
+    started_trk = StubTracker([0.0, 0.0])
+    started_trk.constellation = None
+    monkeypatch.setattr(ex_mod.track.Tracker, "start", classmethod(lambda cls, _ex, since=0.0, centre=None: (
+        started_trk.set_constellation(ref, profile="scalp_rigid", t0=since) if hasattr(started_trk, "set_constellation") else None,
+        started_trk,
+    )[-1]))
+    monkeypatch.setattr(ex, "_capture_constellation_overhead", lambda *a, **k: ov_shifted)
+    monkeypatch.setattr(ex, "_relock_wrist_confirm", lambda pred, ids, cfg, ledg: [WristObservation("wrist_1", t_cam, intr, w_px)])
+
+    # 1) Fast re-lock succeeds without calling _new_page
+    ex._reacquire(program, setup.ledger, "shifted")
+    assert new_page_calls == []
+    expected_pos = r_shift @ init_frame[:3, 3] + t_shift
+    np.testing.assert_allclose(ex.camera[:3, 3], expected_pos, atol=1e-3)
+
+    # 2) Fast re-lock fails when overhead returns empty -> falls back to _new_page with _again=True
+    monkeypatch.setattr(ex, "_capture_constellation_overhead", lambda *a, **k: {})
+    ex._reacquire(program, setup.ledger, "lost")
+    assert new_page_calls == [True]
+
+    # 3) _afresh=True bypasses fast re-lock even when overhead would succeed
+    new_page_calls.clear()
+    monkeypatch.setattr(ex, "_capture_constellation_overhead", lambda *a, **k: pytest.fail("must not relock when _afresh"))
+    ex._afresh = True
+    ex._reacquire(program, setup.ledger, "afresh move")
+    assert new_page_calls == [True]
+
+
+def test_constellation_fast_relock_active_head_prior_stationary_and_shifted(setup, monkeypatch):
+    """_relock_constellation_priors passes setup-time _constellation_head_ref (never self.overhead)
+    so a stationary head yields identity prior and zero corruption even when /tatbot/head differs from self.overhead."""
+    import dataclasses
+
+    from geometry_msgs.msg import PoseWithCovarianceStamped
+    from scipy.spatial.transform import Rotation
+    from tatbot_description import names
+    from tatbot_session.constellation import ConstellationReference
+    from tatbot_session.node import SessionNode
+
+    ex = setup.ex
+    ex.stack["hardware"] = "real"
+    ex.stack["page"]["source"] = "constellation"
+
+    @dataclasses.dataclass
+    class _PenCfg:
+        mode: str = "hover"
+
+    ex.pen = _PenCfg()
+
+    corners = {
+        414: np.array([[0.30, 0.00, 0.05], [0.312, 0.00, 0.05], [0.312, 0.012, 0.05], [0.30, 0.012, 0.05]]),
+        415: np.array([[0.34, 0.02, 0.05], [0.352, 0.02, 0.05], [0.352, 0.032, 0.05], [0.34, 0.032, 0.05]]),
+        444: np.array([[0.30, 0.04, 0.05], [0.312, 0.04, 0.05], [0.312, 0.052, 0.05], [0.30, 0.052, 0.05]]),
+    }
+    ref = ConstellationReference(corners, {m: np.zeros((4, 3)) for m in corners})
+    init_frame = np.eye(4, dtype=float)
+    init_frame[:3, 3] = [0.32, 0.02, 0.05]
+
+    # Attach real SessionNode head_pose/head_prior methods onto a lightweight node stub
+    snode = SessionNode.__new__(SessionNode)
+    import threading
+    ros_ns = [1_000_000_000]
+    snode.clock = ex.clock
+    snode.get_clock = lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=ros_ns[0]))
+    snode._obs_lock = threading.Lock()
+    snode._head_pose = None
+    snode._head_stamp_ns = 0
+    snode.base_from_world = lambda arm, frame=names.WORLD: np.eye(4)
+
+    def publish_head(pos, rot_z_deg: float, stamp_ns: int):
+        ros_ns[0] = stamp_ns
+        msg = PoseWithCovarianceStamped()
+        msg.header.frame_id = names.base_frame("xarm")
+        msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp_ns, 1_000_000_000)
+        msg.pose.pose.position.x, msg.pose.pose.position.y, msg.pose.pose.position.z = pos
+        quat = Rotation.from_euler("z", rot_z_deg, degrees=True).as_quat()
+        msg.pose.pose.orientation.x, msg.pose.pose.orientation.y, msg.pose.pose.orientation.z, msg.pose.pose.orientation.w = quat
+        msg.pose.covariance[0] = 0.0012 ** 2
+        msg.pose.covariance[21] = 0.009 ** 2
+        snode._on_head(msg)
+
+    ex.node.head_pose = snode.head_pose
+    ex.node.head_prior = snode.head_prior
+
+    # Head sits at (0.35, 0.12, 0.20) rotated 90 deg relative to self.overhead
+    publish_head((0.35, 0.12, 0.20), 90.0, 100_000_000)
+
+    program = {"ops": [LINE], "page": {"kind": "constellation", "constellation": {
+        "profile": "scalp_rigid", "frame": init_frame.tolist(), "reference": ref.to_dict(),
+    }}}
+    ex.setup_page(program, False, setup.ledger)
+    assert ex._constellation_head_ref is not None
+    setup_idx_before = ex._setup_index
+
+    # Stationary head -> prior must be identity (zero bogus 90 deg / 0.47 m delta)
+    priors = ex._relock_constellation_priors()
+    assert len(priors) == 1 and priors[0].valid
+    np.testing.assert_allclose(priors[0].rot, np.eye(3), atol=1e-9)
+    np.testing.assert_allclose(priors[0].trans, np.zeros(3), atol=1e-9)
+
+    # Even with only 1 overhead tag and wrist inactive, fast re-lock has zero corruption
+    monkeypatch.setattr(ex, "workspace", lambda: {"tool": "x"})
+    monkeypatch.setattr(ex, "_constellation_wrist_active", lambda: False)
+    monkeypatch.setattr(ex, "_capture_constellation_overhead", lambda *a, **k: {414: corners[414]})
+    assert ex._try_fast_relock_constellation(program, setup.ledger) is True
+    np.testing.assert_allclose(ex.camera[:3, 3], init_frame[:3, 3], atol=1e-6)
+    assert ex._setup_index == setup_idx_before + 1
+    assert ex.page_record["setup_index"] == ex._setup_index
+    assert ex.page_record["pen"] == {"mode": "hover"}
+
+    # Head shifts by [+0.020, -0.010, 0.005] -> head_prior reports exact relative shift
+    publish_head((0.37, 0.11, 0.205), 90.0, 200_000_000)
+    priors_moved = ex._relock_constellation_priors()
+    assert len(priors_moved) == 1 and priors_moved[0].valid
+    np.testing.assert_allclose(priors_moved[0].rot, np.eye(3), atol=1e-9)
+    np.testing.assert_allclose(priors_moved[0].trans, [0.020, -0.010, 0.005], atol=1e-9)
+
+
+def _setup_constellation_exec(setup, *, profile: str = "scalp_rigid"):
+    from tatbot_session.constellation import ConstellationReference
+
+    ex = setup.ex
+    ex.clock = Ticking(50.0)
+    ex.stack["hardware"] = "real"
+    ex.stack["page"]["source"] = "constellation"
+    ex.stack["page"]["track"] = {"mode": "correct", "stop_m": 0.005, "hover_stop": True}
+    ex.stack["page"]["surface"] = {"mode": "fitted"}
+
+    corners = {
+        414: np.array([[0.30, 0.012, 0.05], [0.312, 0.012, 0.05], [0.312, 0.00, 0.05], [0.30, 0.00, 0.05]]),
+        415: np.array([[0.34, 0.032, 0.05], [0.352, 0.032, 0.05], [0.352, 0.02, 0.05], [0.34, 0.02, 0.05]]),
+        444: np.array([[0.30, 0.052, 0.05], [0.312, 0.052, 0.05], [0.312, 0.04, 0.05], [0.30, 0.04, 0.05]]),
+        445: np.array([[0.34, 0.062, 0.05], [0.352, 0.062, 0.05], [0.352, 0.05, 0.05], [0.34, 0.05, 0.05]]),
+    }
+    ref = ConstellationReference(corners, {m: np.zeros((4, 3)) for m in corners})
+    init_frame = np.eye(4, dtype=float)
+    init_frame[:3, 3] = [0.32, 0.03, 0.05]
+    program = {"ops": [LINE], "page": {"kind": "constellation", "constellation": {
+        "profile": profile, "frame": init_frame.tolist(), "reference": ref.to_dict(),
+        "marker_sizes_m": {str(m): 0.012 for m in corners},
+    }}}
+    ex.setup_page(program, False, setup.ledger)
+    return ex, program, corners
+
+
+def test_constellation_wait_still_overhead_poses_and_single_marker_rejection(setup):
+    """_wait_still in constellation mode uses RETRACK_POSES overhead frames (no 5 s blind sleep)
+    and rejects 1-marker depth noise frames until 5 >=2-marker frames settle."""
+    from tatbot_session.constellation import OverheadObservation
+
+    ex, program, corners = _setup_constellation_exec(setup)
+    history: list[tuple[float, OverheadObservation]] = []
+    retired_at = [0.0]
+    ex.node.constellation_cursor = lambda: ex.clock.now()
+    ex.node.retire_constellation = lambda: retired_at.__setitem__(0, ex.clock.now())
+    ex.node.first_constellation_after_retirement = lambda: retired_at[0] + 0.01
+    ex.node.constellation_last_seen_at = lambda since=-np.inf: max((t for t, _ in history if t > since), default=None)
+    ex.node.measured_constellations = lambda arm, since: [(t, o) for t, o in history if t > since]
+    ex.node.camera_page = lambda arm: pytest.fail("must not call camera_page in constellation mode")
+
+    slept = []
+    orig_sleep = ex.clock.sleep
+
+    def step_sleep(dt: float):
+        slept.append(dt)
+        orig_sleep(dt)
+        now = ex.clock.now()
+        if len(slept) <= 5:
+            # 1-marker frames must be rejected (no yaw constraint)
+            history.append((now, OverheadObservation({414: corners[414] + [0.02, 0.0, 0.0]})))
+        else:
+            # Partial subsets (>= 2 markers) at new settled position (+20 mm X)
+            subset = (414, 415) if len(slept) % 2 == 0 else (444, 445, 414)
+            history.append((now, OverheadObservation({m: corners[m] + [0.02, 0.0, 0.0] for m in subset})))
+
+    ex.clock.sleep = step_sleep
+    ex._wait_still(program, setup.ledger)
+    assert slept == [1.0] * 10
+    assert ex._still_from > 50.0
+
+
+def _render_constellation_bgr(corners: dict[int, np.ndarray], t_bc: np.ndarray, k: np.ndarray) -> np.ndarray:
+    import cv2
+    from tatbot_session.constellation import CameraIntrinsics, project_points
+
+    img = np.full((720, 1280, 3), 230, np.uint8)
+    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
+    draw_marker = getattr(cv2.aruco, "generateImageMarker", None) or cv2.aruco.drawMarker
+    src = np.array([[0, 0], [64, 0], [64, 64], [0, 64]], np.float32)
+    intr = CameraIntrinsics(k)
+    for tag_id, c4 in corners.items():
+        uv = np.asarray(project_points(c4, t_bc, intr), np.float32)
+        marker = draw_marker(dictionary, tag_id, 64)
+        h_mat = cv2.getPerspectiveTransform(src, uv)
+        warped = cv2.warpPerspective(marker, h_mat, (1280, 720), borderValue=230)
+        mask = cv2.warpPerspective(np.full((64, 64), 255, np.uint8), h_mat, (1280, 720), borderValue=0) > 0
+        img[mask] = cv2.cvtColor(warped, cv2.COLOR_GRAY2BGR)[mask]
+    return img
+
+
+def test_constellation_wait_still_wrist_fallback_with_peel_exclusion_and_100mm_shift(setup, tmp_path, monkeypatch):
+    """During overhead blackout, _wait_still falls back to _wrist_still / _wrist_sheet with peeled marker excluded
+    and a 100 mm constellation shift."""
+    from tatbot_session import inspect as ins
+
+    ex, program, corners = _setup_constellation_exec(setup)
+    ex.run_dir = tmp_path
+    ex._sync_constellation_exclude([415])
+    ex.node.constellation_cursor = lambda: ex.clock.now()
+    ex.node.retire_constellation = lambda: None
+    ex.node.first_constellation_after_retirement = lambda: 0.0
+    ex.node.constellation_last_seen_at = lambda since=-np.inf: None
+    ex.node.measured_constellations = lambda arm, since: []
+    ex.node.camera_page = lambda arm: pytest.fail("must not call camera_page")
+
+    k = np.array([[640.0, 0.0, 640.0], [0.0, 640.0, 360.0], [0.0, 0.0, 1.0]])
+    t_bc = np.eye(4, dtype=float)
+    t_bc[:3, :3] = np.diag([1.0, -1.0, -1.0])
+    t_bc[:3, 3] = [0.42, 0.03, 0.22]
+    # Shift by +100 mm in X, and shift peeled marker 415 by 50 mm separately (must be ignored by exclusion)
+    shifted = {m: c + ([0.15, 0.0, 0.0] if m == 415 else [0.10, 0.0, 0.0]) for m, c in corners.items()}
+    bgr = _render_constellation_bgr(shifted, t_bc, k)
+    depth_m = np.full((720, 1280), 0.17, np.float32)
+    meta = {"color_intrinsics": {"k": k.tolist(), "coeffs": [0.0] * 5}, "depth_units_m": 1.0, "aligned_to_color": True}
+
+    fake_cam = SimpleNamespace(
+        depth_metadata=meta, raw_depth=[depth_m],
+        grab_both=lambda n, fresh=True: ([bgr] * n, [depth_m] * n),
+    )
+    monkeypatch.setattr(ins, "session_role", lambda: "wrist_1")
+    monkeypatch.setattr(ins, "camera_frame", lambda arm: "wrist_1_optical")
+    ex.kin = SimpleNamespace(fk=lambda q: np.eye(4), frame=lambda q, f: t_bc)
+    monkeypatch.setattr(ex, "tracks", lambda: True)
+    ex.tracker = SimpleNamespace(cam=fake_cam, cal=None, correcting=True)
+
+    ex._wait_still(program, setup.ledger)
+    assert ex._wrist_role == "wrist_1"
+    rows = [json.loads(line) for line in (ex.run_dir / "wait.jsonl").read_text().splitlines()]
+    assert any(r.get("ended_by") == "wrist_1" for r in rows)
+    assert any(r.get("centre_m") is not None and abs(r["centre_m"][0] - 0.42) < 0.002 for r in rows)
+    assert any("rms_px" in r and "rms_m" not in r for r in rows if r.get("camera") == "wrist_1")
+
+
+def test_constellation_away_retreat_moving_and_body_ends_wait(setup, monkeypatch):
+    """away.retreat_s, away.moving_s, and _body_ends_wait operate in constellation mode without camera_page."""
+    from tatbot_session import body
+
+    ex, program, _ = _setup_constellation_exec(setup)
+    ex.stack["page"]["track"]["away"] = {"retreat_s": 2.0, "moving_s": 5.0, "carry_m": 0.15, "say_s": 10.0}
+    ex.stack["page"]["body"] = {"mode": "shorten"}
+    ex.node.constellation_cursor = lambda: ex.clock.now()
+    ex.node.retire_constellation = lambda: None
+    ex.node.first_constellation_after_retirement = lambda: 0.0
+    ex.node.constellation_last_seen_at = lambda since=-np.inf: None
+    ex.node.measured_constellations = lambda arm, since: []
+    ex.node.camera_page = lambda arm: pytest.fail("must not call camera_page")
+    ex.node.choose_sheet = lambda arm, xy: pytest.fail("must not call choose_sheet")
+    ex.node.base_from_world = lambda arm: np.eye(4)
+    ex.node.body = body.Watch()
+    monkeypatch.setattr(ex.node.body, "back", lambda now, since, near: "hand steady")
+    monkeypatch.setattr(ex, "_wrist_sheet", lambda prog: None)
+
+    ex._wait_still(program, setup.ledger)
+    events = [text for _, _, text in setup.node.events]
+    assert any("no camera reads the sheet" in t for t in events)
+    assert any("hand steady: the wait ends" in t for t in events)
+
+
+def test_constellation_refresh_page_and_moved_off_work_never_call_camera_page(setup, monkeypatch):
+    """refresh_page and moved_off_work detect constellation moves and trigger _reacquire_move without camera_page."""
+    from tatbot_session.constellation import OverheadObservation
+
+    ex, program, corners = _setup_constellation_exec(setup)
+    ex.clock.sleep(2.0)
+    obs = [OverheadObservation({m: c + [0.012, 0.0, 0.0] for m, c in corners.items()})]
+    ex.node.measured_constellations = lambda arm, since: [(51.0, o) for o in obs]
+    ex.node.first_constellation_after_retirement = lambda: 0.0
+    ex.node.camera_page = lambda arm: pytest.fail("must not call camera_page")
+
+    ex._watch_pts = ex._drawing(program)
+    why_off = ex.moved_off_work()
+    assert "constellation overhead reads the sheet" in why_off
+
+    reacq = []
+    monkeypatch.setattr(ex, "_reacquire_move", lambda prog, ledg, why, op_id="": reacq.append(why))
+    ex.refresh_page(program, setup.ledger, "s0000")
+    assert len(reacq) == 1 and "constellation overhead" in reacq[0]
+
+
+def test_constellation_midstroke_peel_gate_triggers_reacquire_move(setup, monkeypatch):
+    """Mid-stroke _read_under stops and sets _afresh=True on peel stop, triggering _reacquire via _leave_stopped."""
+    ex, program, _ = _setup_constellation_exec(setup)
+    ex.machine = SimpleNamespace(on=False, set=lambda on: None, is_off=lambda: True)
+    ex.tracker = SimpleNamespace(while_drawing=lambda op, arc: False, correcting=True,
+                                 drawing_tilt={}, drawing_tilt_step={})
+    ex._peel_reacquire_why = "constellation sticker peel gate ({415: 18.2, 444: 19.1})"
+    reacq = []
+    monkeypatch.setattr(ex, "_reacquire", lambda prog, ledg, why, op_id="": reacq.append((bool(ex._afresh), why)))
+
+    ex._read_under(LINE, SimpleNamespace(t=[1.0], arc_m=[0.005]), 0, {"moved": 0.0})
+    assert ex._stop_why is not None and "peel gate" in ex._stop_why and ex._afresh is True
+    ex._leave_stopped(program, LINE, 0.005, False, setup.ledger)
+    assert len(reacq) == 1 and reacq[0][0] is True and "peel gate" in reacq[0][1]
+
+
+def test_legacy_stencil_wait_still_preserves_blind_sleep(setup):
+    """Legacy stencil mode with marks=None keeps the STILL_WAIT_S blind sleep intact."""
+    ex = setup.ex
+    ex.stack["page"]["source"] = "stencil"
+    ex.page_record = {}
+    ex.marks = None
+    slept = []
+    ex.clock = SimpleNamespace(now=lambda: 10.0, sleep=lambda dt: slept.append(dt))
+    ex._wait_still({"ops": [LINE]}, setup.ledger)
+    assert slept == [ex.STILL_WAIT_S]
+
+
+def test_hover_peel_hard_stop_single_reacquire_no_second_view_and_afresh_when_stop_m_zero(setup, monkeypatch):
+    """Hover peel hard-stop returns immediately from _hover_stop without calling _unread_hover/_second_view,
+    triggering _reacquire_move exactly once with _afresh=True even when stop_m == 0."""
+    ex, program, _ = _setup_constellation_exec(setup)
+    ex.stack["page"]["track"]["stop_m"] = 0.0
+    ex._afresh = False
+    ex._hover_on = lambda: True
+    ex._joins = lambda op, arc: False
+    ex._pre_travel = lambda op: None
+    ex._second_view = lambda *a, **k: pytest.fail("_second_view must not be called on hover peel hard-stop")
+    ex.refresh_page = lambda *a, **k: None
+    ex._off_plan = lambda *a, **k: None
+    ex._off_clear = lambda *a, **k: None
+    ex._watch_sheet = lambda *a, **k: None
+    ex._measured_lately = lambda *a, **k: False
+    ex._look_over = lambda *a, **k: None
+    ex._stroke_hold = lambda *a, **k: None
+    ex._moved_meanwhile = lambda *a, **k: False
+    ex.tracker = SimpleNamespace(
+        field=SimpleNamespace(jump=lambda *a: 0.0, samples=[]),
+        constellation=ex._constellation_tracker,
+        log_ready=lambda: None,
+    )
+
+    def peel_measure(*a, **k):
+        ex._peel_reacquire_why = "constellation sticker peel gate ({414: 22.0, 415: 19.0})"
+        return None
+
+    ex._measure_over = peel_measure
+    reacquires = []
+    ex._reacquire_move = lambda prog, ledg, why, op_id="": reacquires.append((bool(ex._afresh), why))
+
+    ok = ex._over_start(program, LINE, 0, 0.0, setup.ledger, True)
+    assert ok is False
+    assert len(reacquires) == 1
+    assert reacquires[0][0] is True and "peel gate" in reacquires[0][1]
+
+
+def test_fast_relock_clears_excluded_markers_and_away_filters_single_tag_noise(setup, monkeypatch):
+    """_try_fast_relock_constellation clears stale excluded_markers in page_record, and _left_at/_while_away
+    ignore stray single-tag constellation detections."""
+    from tatbot_session.constellation import OverheadObservation
+
+    ex, program, corners = _setup_constellation_exec(setup)
+    ex.page_record["excluded_markers"] = [414]
+    monkeypatch.setattr(ex, "workspace", lambda: {"tool": "x"})
+    monkeypatch.setattr(ex, "_constellation_wrist_active", lambda: False)
+    monkeypatch.setattr(ex, "_capture_constellation_overhead", lambda *a, **k: corners)
+    monkeypatch.setattr(ex, "go_ready", lambda *a, **k: None)
+    assert ex._try_fast_relock_constellation(program, setup.ledger) is True
+    assert "excluded_markers" not in ex.page_record
+
+    # Away timer must ignore stray 1-tag frames in both _left_at and _while_away
+    ex.stack["page"]["track"]["away"] = {"retreat_s": 2.0, "moving_s": 5.0, "carry_m": 0.15, "say_s": 10.0}
+    ex.clock = Ticking(100.0)
+    ex.overhead_at = 50.0
+    ex.node.measured_constellations = lambda arm, since: [(99.5, OverheadObservation({414: corners[414]}))]
+    ex.node.first_constellation_after_retirement = lambda: 0.0
+    # Only 1-tag reading at 99.5 -> ignored by _left_at (falls back to began=97.0 -> gone)
+    assert ex._left_at(97.0) == 97.0
+    # In _while_away, stray 1-tag reading does not flip until away from inf
+    until, _, _ = ex._while_away(program, 97.0, 100.0, 100.0)
+    assert until == float("inf")
+
+
+def test_fast_relock_isolates_peels_preserves_exclusions_and_guards_measured_pages(setup, monkeypatch):
+    """Fast relock isolates 4.0 mm +Z and 5.1 mm lateral peels without clearing excluded_markers, rejects extreme
+    or <2-clean peels, and constellation mode never invokes node.measured_pages via _follow_unread/sheet_slide."""
+    from tatbot_session.constellation import CameraIntrinsics, WristObservation, project_points
+    from tatbot_session.track import Tracker
+
+    ex, program, corners = _setup_constellation_exec(setup)
+    intr = CameraIntrinsics(np.array([[640.0, 0.0, 640.0], [0.0, 640.0, 360.0], [0.0, 0.0, 1.0]]))
+    center = np.mean([c.mean(axis=0) for c in corners.values()], axis=0)
+    t_bc = np.eye(4, dtype=float)
+    t_bc[:3, :3] = np.diag([1.0, -1.0, -1.0])
+    t_bc[:3, 3] = [center[0], center[1], center[2] + 0.17]
+
+    monkeypatch.setattr(ex, "workspace", lambda: {"tool": "x"})
+    monkeypatch.setattr(ex, "go_ready", lambda *a, **k: None)
+    monkeypatch.setattr(ex, "_constellation_wrist_active", lambda: True)
+
+    # 1) 4.0 mm +Z peel on 415 with excluded_markers=[415] -> fast relock isolates 415, preserves excluded_markers, <0.5 mm error
+    peel_4mm = {m: c + (np.array([0.0, 0.0, 0.004]) if m == 415 else np.zeros(3)) for m, c in corners.items()}
+    w_4mm = [WristObservation("wrist_1", t_bc, intr, {m: project_points(c4, t_bc, intr) for m, c4 in peel_4mm.items()})]
+    ex.page_record["excluded_markers"] = [415]
+    monkeypatch.setattr(ex, "_capture_constellation_overhead", lambda *a, **k: peel_4mm)
+    monkeypatch.setattr(ex, "_relock_wrist_confirm", lambda *a, **k: w_4mm)
+    assert ex._try_fast_relock_constellation(program, setup.ledger) is True
+    assert ex.page_record.get("excluded_markers") == [415]
+    assert ex._constellation_tracker.active_marker_ids() == [414, 444, 445]
+    assert np.linalg.norm(ex.slid[:3, 3]) * 1e3 < 0.5
+
+    # 2) 5.1 mm lateral peel (8 < z <= peel_extreme_sigma_gate=24) -> isolates cleanly instead of rejecting at 8.0
+    peel_lat = {m: c + (np.array([0.003, 0.004, 0.001]) if m == 415 else np.zeros(3)) for m, c in corners.items()}
+    w_lat = [WristObservation("wrist_1", t_bc, intr, {m: project_points(c4, t_bc, intr) for m, c4 in peel_lat.items()})]
+    monkeypatch.setattr(ex, "_capture_constellation_overhead", lambda *a, **k: peel_lat)
+    monkeypatch.setattr(ex, "_relock_wrist_confirm", lambda *a, **k: w_lat)
+    assert ex._try_fast_relock_constellation(program, setup.ledger) is True
+    assert ex.page_record.get("excluded_markers") == [415]
+    assert not ex._constellation_warp.peel_flags
+
+    # 3) Extreme peel (> peel_extreme_sigma_gate) or 2-marker peel -> fast relock rejects cleanly without corrupting page_record
+    peel_ext = {m: c + (np.array([0.008, 0.006, 0.0]) if m == 415 else np.zeros(3)) for m, c in corners.items()}
+    w_ext = [WristObservation("wrist_1", t_bc, intr, {m: project_points(c4, t_bc, intr) for m, c4 in peel_ext.items()})]
+    monkeypatch.setattr(ex, "_capture_constellation_overhead", lambda *a, **k: peel_ext)
+    monkeypatch.setattr(ex, "_relock_wrist_confirm", lambda *a, **k: w_ext)
+    assert ex._try_fast_relock_constellation(program, setup.ledger) is False
+    assert ex.page_record.get("excluded_markers") == [415]
+
+    # 4) _follow_unread, sheet_slide, and Tracker._overhead never call node.measured_pages in constellation mode
+    ex.marks = None
+    ex.node.measured_pages = lambda *a, **k: pytest.fail("must not call measured_pages in constellation mode")
+    ex._follow_unread(program, LINE, setup.ledger)
+    assert ex.sheet_slide() is None
+    trk = Tracker.__new__(Tracker)
+    trk.ex = ex
+    assert trk._overhead(ex.used()) is None
+
+
+def test_fast_relock_preserves_excluded_marker_at_borderline_3_5mm_peel(setup, monkeypatch):
+    """Fast relock keeps previously excluded markers excluded when still peeled at +3.5 mm (< 4.0 sigma)."""
+    from tatbot_session.constellation import CameraIntrinsics, WristObservation, project_points
+
+    ex, program, corners = _setup_constellation_exec(setup)
+    intr = CameraIntrinsics(np.array([[640.0, 0.0, 640.0], [0.0, 640.0, 360.0], [0.0, 0.0, 1.0]]))
+    center = np.mean([c.mean(axis=0) for c in corners.values()], axis=0)
+    t_bc = np.eye(4, dtype=float)
+    t_bc[:3, :3] = np.diag([1.0, -1.0, -1.0])
+    t_bc[:3, 3] = [center[0], center[1], center[2] + 0.17]
+
+    monkeypatch.setattr(ex, "workspace", lambda: {"tool": "x"})
+    monkeypatch.setattr(ex, "go_ready", lambda *a, **k: None)
+    monkeypatch.setattr(ex, "_constellation_wrist_active", lambda: True)
+
+    peel_35 = {m: c + (np.array([0.0, 0.0, 0.0035]) if m == 415 else np.zeros(3)) for m, c in corners.items()}
+    w_35 = [WristObservation("wrist_1", t_bc, intr, {m: project_points(c4, t_bc, intr) for m, c4 in peel_35.items()})]
+    ex.page_record["excluded_markers"] = [415]
+    monkeypatch.setattr(ex, "_capture_constellation_overhead", lambda *a, **k: peel_35)
+    monkeypatch.setattr(ex, "_relock_wrist_confirm", lambda *a, **k: w_35)
+    assert ex._try_fast_relock_constellation(program, setup.ledger) is True
+    assert ex.page_record.get("excluded_markers") == [415]
+    assert ex._constellation_tracker.active_marker_ids() == [414, 444, 445]
+
+    # Once 415 returns flat (0.0 mm), fast relock clears excluded_markers cleanly
+    w_clean = [WristObservation("wrist_1", t_bc, intr, {m: project_points(c4, t_bc, intr) for m, c4 in corners.items()})]
+    monkeypatch.setattr(ex, "_capture_constellation_overhead", lambda *a, **k: corners)
+    monkeypatch.setattr(ex, "_relock_wrist_confirm", lambda *a, **k: w_clean)
+    assert ex._try_fast_relock_constellation(program, setup.ledger) is True
+    assert "excluded_markers" not in ex.page_record
+    assert ex._constellation_tracker.active_marker_ids() == [414, 415, 444, 445]
+
+
+def test_fast_relock_rigid_profile_borderline_peel_and_noisy_clean_readmission(setup, monkeypatch):
+    """On 'rigid' profile, fast relock keeps +3.5 mm peel excluded and re-admits clean 0.0 mm markers under nominal noise."""
+    from tatbot_session.constellation import CameraIntrinsics, WristObservation, project_points
+
+    ex, program, corners = _setup_constellation_exec(setup, profile="rigid")
+    intr = CameraIntrinsics(np.array([[640.0, 0.0, 640.0], [0.0, 640.0, 360.0], [0.0, 0.0, 1.0]]))
+    center = np.mean([c.mean(axis=0) for c in corners.values()], axis=0)
+    t_bc = np.eye(4, dtype=float)
+    t_bc[:3, :3] = np.diag([1.0, -1.0, -1.0])
+    t_bc[:3, 3] = [center[0], center[1], center[2] + 0.17]
+
+    monkeypatch.setattr(ex, "workspace", lambda: {"tool": "x"})
+    monkeypatch.setattr(ex, "go_ready", lambda *a, **k: None)
+    monkeypatch.setattr(ex, "_constellation_wrist_active", lambda: True)
+
+    peel_35 = {m: c + (np.array([0.0, 0.0, 0.0035]) if m == 415 else np.zeros(3)) for m, c in corners.items()}
+    w_35 = [WristObservation("wrist_1", t_bc, intr, {m: project_points(c4, t_bc, intr) for m, c4 in peel_35.items()})]
+    ex.page_record["excluded_markers"] = [415]
+    monkeypatch.setattr(ex, "_capture_constellation_overhead", lambda *a, **k: peel_35)
+    monkeypatch.setattr(ex, "_relock_wrist_confirm", lambda *a, **k: w_35)
+    assert ex._try_fast_relock_constellation(program, setup.ledger) is True
+    assert ex.page_record.get("excluded_markers") == [415]
+    assert ex._constellation_tracker.active_marker_ids() == [414, 444, 445]
+
+    readmitted = 0
+    for seed in range(20):
+        rng = np.random.default_rng(seed)
+        ex.page_record["excluded_markers"] = [415]
+        ov_noisy = {m: c + rng.normal(0.0, 0.0012, (4, 3)) for m, c in corners.items()}
+        w_noisy = [WristObservation("wrist_1", t_bc, intr, {
+            m: project_points(c4, t_bc, intr) + rng.normal(0.0, 0.8, (4, 2)) for m, c4 in corners.items()
+        })]
+        monkeypatch.setattr(ex, "_capture_constellation_overhead", lambda *a, ov=ov_noisy, **k: ov)
+        monkeypatch.setattr(ex, "_relock_wrist_confirm", lambda *a, w=w_noisy, **k: w)
+        assert ex._try_fast_relock_constellation(program, setup.ledger) is True
+        if "excluded_markers" not in ex.page_record:
+            assert ex._constellation_tracker.active_marker_ids() == [414, 415, 444, 445]
+            readmitted += 1
+    assert readmitted >= 18, f"expected >= 18/20 noisy clean rigid re-admissions, got {readmitted}/20"
+
+
+def test_moved_by_constellation_ignores_uncalibrated_and_collinear_roll_noise_but_detects_real_move(setup):
+    """_moved_by_constellation ignores uncalibrated markers & 2-marker roll jitter (<2 mm, <1 deg),
+    while detecting +12 mm translation and 10 deg in-plane yaw."""
+    from scipy.spatial.transform import Rotation
+    from tatbot_session.constellation import ConstellationReference, OverheadObservation
+
+    ex, program, _ = _setup_constellation_exec(setup, profile="forearm_medium")
+    # 415/471 collinear along X-Y, 469/473 off-center 47 mm pair 150 mm from origin; only 415 & 471/469/473 calibrated
+    def sq(cx: float, cy: float, cz: float = 0.05, s: float = 0.012) -> np.ndarray:
+        h = 0.5 * s
+        return np.array([[cx - h, cy - h, cz], [cx + h, cy - h, cz], [cx + h, cy + h, cz], [cx - h, cy + h, cz]])
+
+    corners = {415: sq(0.31, 0.06, s=0.020), 471: sq(0.45, 0.08, s=0.020), 469: sq(0.37, 0.21), 473: sq(0.415, 0.20)}
+    ex.clock.sleep(1.0)
+    obs_t = ex.clock.now() - 0.2
+    # 1) Partial bias {415} only -> uncalibrated {469, 473} with 15 mm bias must NOT trigger false move
+    ex._constellation_ref = ConstellationReference(corners, {415: np.zeros((4, 3))})
+    ex.node.first_constellation_after_retirement = lambda: 0.0
+    ex.node.measured_constellations = lambda arm, since: [(
+        obs_t,
+        OverheadObservation({469: corners[469] + [0.005, 0.015, 0.003], 473: corners[473] + [0.004, 0.014, 0.002]}),
+    )]
+    ex.camera = np.eye(4, dtype=float)
+    ex.camera[:3, 3] = [0.38, 0.07, 0.05]
+    ex.slid = np.eye(4, dtype=float)
+    draw_pts = np.array([[-0.02, -0.02], [0.02, 0.02]])
+    assert ex._moved_by_constellation(draw_pts) == ""
+
+    # 2) Full bias, noisy 2-marker off-center pair [469, 473] with out-of-plane slope -> < 2 mm & < 1 deg (no move)
+    ex._constellation_ref = ConstellationReference(corners, {m: np.zeros((4, 3)) for m in corners})
+    ex.node.measured_constellations = lambda arm, since: [(
+        obs_t,
+        OverheadObservation({
+            469: corners[469] + np.array([[0.0, 0.0, 0.0015], [0.0, 0.0, 0.0015], [0.0, 0.0, 0.0025], [0.0, 0.0, 0.0025]]),
+            473: corners[473] + np.array([[0.0, 0.0, -0.0015], [0.0, 0.0, -0.0015], [0.0, 0.0, -0.0005], [0.0, 0.0, -0.0005]]),
+        }),
+    )]
+    assert ex._moved_by_constellation(draw_pts) == ""
+
+    # 3) Real +12 mm translation on 2 markers -> triggers move
+    ex.node.measured_constellations = lambda arm, since: [(
+        obs_t,
+        OverheadObservation({415: corners[415] + [0.012, 0.0, 0.0], 471: corners[471] + [0.012, 0.0, 0.0]}),
+    )]
+    why_t = ex._moved_by_constellation(draw_pts)
+    assert "constellation overhead reads the sheet" in why_t and "12.0 mm" in why_t
+
+    # 4) Real 10 deg in-plane yaw on 2 markers -> triggers move
+    r_yaw = Rotation.from_euler("z", 10.0, degrees=True).as_matrix()
+    ctr = 0.5 * (corners[415].mean(axis=0) + corners[471].mean(axis=0))
+    ex.node.measured_constellations = lambda arm, since: [(
+        obs_t,
+        OverheadObservation({m: (corners[m] - ctr) @ r_yaw.T + ctr for m in (415, 471)}),
+    )]
+    why_r = ex._moved_by_constellation(draw_pts)
+    assert "constellation overhead reads the sheet" in why_r and "10.0 deg" in why_r
+
+
+def test_fast_relock_preserves_touched_correction_and_surface_field_alignment(setup, monkeypatch):
+    """_try_fast_relock_constellation preserves Setup 0's touched correction, keeps surface_field aligned
+    (no false skin_gap_m jump), resets _followed() origin to I, and transforms holds/patches rigidly."""
+    from scipy.spatial.transform import Rotation
+    from tatbot_motion.surface import HeightField, PageSurface
+    from tatbot_session import curved, geometry
+    from tatbot_session.constellation import CameraIntrinsics, WristObservation, project_points
+    from tatbot_session.page_filter import PageFilter
+    from tatbot_session.track import Tracker
+
+    ex, program, corners = _setup_constellation_exec(setup, profile="forearm_medium")
+    monkeypatch.setattr(ex, "workspace", lambda: {"tool": "x"})
+    monkeypatch.setattr(ex, "go_ready", lambda *a, **k: None)
+    monkeypatch.setattr(ex, "_constellation_wrist_active", lambda: True)
+
+    # Simulate Setup 0 gauge holds: +2.2 mm height + 3.4 deg OOP tilt over initial overhead camera frame
+    corr0 = geometry.translation([0.0003, -0.0002, 0.0022])
+    corr0[:3, :3] = Rotation.from_euler("xy", [2.5, -2.3], degrees=True).as_matrix()
+    ex.correction = corr0.copy()
+    ex.prior_correction = corr0.copy()
+    used0 = ex.used().copy()
+    ex.surface_field = HeightField((-0.05, -0.05, 0.05, 0.05))
+    ex._surface_chart = None
+    ex._patches = {0: (used0[:3, :3] @ np.array([[0.0, 0.0, 0.0], [0.01, 0.0, 0.0]]).T).T + used0[:3, 3]}
+    ex._hold_fit = (used0.copy(), [{"xy": [0.0, 0.0], "point": used0[:3, 3].copy(),
+                                    "patch": ex._patches[0].copy(), "tip": used0[:3, 3].copy()}])
+    ex.page_record.update({
+        "touched": (ex.camera @ ex.correction).tolist(),
+        "correction": corr0.tolist(),
+        "used": used0.tolist(),
+        "touches": [{"xy": [0.0, 0.0], "contact": used0[:3, 3].tolist()}],
+        "gauge": [{"touch": 0, "xy": [0.0, 0.0], "point": used0[:3, 3].tolist(),
+                   "tcp": used0.tolist(), "normal": used0[:3, 2].tolist()}],
+        "surface": {"field": ex.surface_field.as_dict(), "base_from_page": used0.tolist()},
+    })
+
+    intr = CameraIntrinsics(np.array([[640.0, 0.0, 640.0], [0.0, 640.0, 360.0], [0.0, 0.0, 1.0]]))
+    center = np.mean([c.mean(axis=0) for c in corners.values()], axis=0)
+    t_bc0 = np.eye(4, dtype=float)
+    t_bc0[:3, :3] = np.diag([1.0, -1.0, -1.0])
+    t_bc0[:3, 3] = [center[0], center[1], center[2] + 0.17]
+
+    # 1) Stationary fast relock (like a4be): skin_gap on Setup 0 skin points must stay ~0 mm (not ~2.2 mm!)
+    w0 = [WristObservation("wrist_1", t_bc0, intr, {m: project_points(c4, t_bc0, intr) for m, c4 in corners.items()})]
+    monkeypatch.setattr(ex, "_capture_constellation_overhead", lambda *a, **k: corners)
+    monkeypatch.setattr(ex, "_relock_wrist_confirm", lambda *a, **k: w0)
+    assert ex._try_fast_relock_constellation(program, setup.ledger) is True
+    np.testing.assert_allclose(ex.correction, corr0, atol=1e-6)
+    np.testing.assert_allclose(ex.used(), used0, atol=2e-4)
+    np.testing.assert_allclose(ex._followed(), np.eye(3), atol=1e-6)
+    grid_uv = np.array([[u, v] for u in np.linspace(-0.02, 0.02, 8) for v in np.linspace(-0.02, 0.02, 8)])
+    skin_pts0 = PageSurface(used0, ex.surface_field).lift(grid_uv)[0]
+    assert abs(float(curved.skin_gap(ex.surface(), skin_pts0))) * 1e3 < 0.2
+
+    # 2) Rigidly shifted forearm (+18 mm X, -12 mm Y, +5 mm Z, +10 deg yaw) -> relock tracks shift,
+    # preserves corr0, resets _followed() to I, keeps surface_field aligned, and _follow_filter does not falsely fire.
+    r_shift = Rotation.from_euler("z", 10.0, degrees=True).as_matrix()
+    t_shift = np.array([0.018, -0.012, 0.005]) - (r_shift - np.eye(3)) @ center
+    m_shift = np.eye(4, dtype=float)
+    m_shift[:3, :3], m_shift[:3, 3] = r_shift, t_shift
+    ov_moved = {m: c @ r_shift.T + t_shift for m, c in corners.items()}
+    t_bc1 = m_shift @ t_bc0
+    w1 = [WristObservation("wrist_1", t_bc1, intr, {m: project_points(c4, t_bc1, intr) for m, c4 in ov_moved.items()})]
+    monkeypatch.setattr(ex, "_capture_constellation_overhead", lambda *a, **k: ov_moved)
+    monkeypatch.setattr(ex, "_relock_wrist_confirm", lambda *a, **k: w1)
+    assert ex._try_fast_relock_constellation(program, setup.ledger) is True
+
+    used1_expected = m_shift @ used0
+    np.testing.assert_allclose(ex.correction, corr0, atol=1e-5)
+    np.testing.assert_allclose(ex.used(), used1_expected, atol=3e-4)
+    np.testing.assert_allclose(ex._followed(), np.eye(3), atol=1e-6)
+    np.testing.assert_allclose(np.asarray(ex.page_record["used"]), ex.used(), atol=1e-9)
+    np.testing.assert_allclose(np.asarray(ex.page_record["surface"]["base_from_page"]), ex.used(), atol=1e-9)
+    np.testing.assert_allclose(ex._patches[0][0], used1_expected[:3, 3], atol=3e-4)
+    np.testing.assert_allclose(np.asarray(ex.page_record["touches"][0]["contact"]), used1_expected[:3, 3], atol=3e-4)
+
+    skin_pts1 = PageSurface(used1_expected, ex.surface_field).lift(grid_uv)[0]
+    assert abs(float(curved.skin_gap(ex.surface(), skin_pts1))) * 1e3 < 0.2
+
+    trk = Tracker.__new__(Tracker)
+    trk.field = PageFilter()
+    ex.tracker = trk
+    assert ex._follow_filter(program, setup.ledger, LINE["id"]) is False
+
+
+
+

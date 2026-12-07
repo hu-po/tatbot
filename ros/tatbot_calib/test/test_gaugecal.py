@@ -410,3 +410,85 @@ def test_report_and_replay_of_an_adopted_ray_fit_with_a_prior_offset(tmp_path, m
     assert json.loads(path.read_text()) == installed
     assert json.loads(backups[0].read_text()) == prior
     assert list(tmp_path.glob("installed.json.replaced-*")) == backups
+
+
+def test_depth_pinned_gauge_refuses_adoption_without_force_and_adopts_with_force(tmp_path):
+    """A gauge carrying depth_seen_m keeps its installed file and returns 0 when force=False, and adopts while
+    stripping depth_seen_m when force=True."""
+    from types import SimpleNamespace
+
+    said = []
+    cal = SimpleNamespace(say=said.append, run=SimpleNamespace(dir=tmp_path), tip0=np.array([0.0, 0.0, 0.07]))
+    rows = [{"known_m": 0.013, "read_m": 0.014, "normal_cam": [0.0, 0.0, -1.0]}] * gaugecal.MIN_HOLDS
+    prior = {"tip_cam_m": [0.0, 0.0, 0.155], "depth_seen_m": 0.15586, "measured_with": "lutin-3rl-bugpin"}
+    path = tmp_path / "wrist-gauge-xarm-wrist_2.json"
+    path.write_text(json.dumps(prior))
+
+    assert gaugecal.finish(cal, rows, prior, path, "lutin-3rl-bugpin", adopt=True, force=False) == 0
+    assert json.loads(path.read_text()) == prior
+    assert "not adopted" in said[-1]
+
+    said.clear()
+    assert gaugecal.finish(cal, rows, prior, path, "lutin-3rl-bugpin", adopt=True, force=True) == 0
+    adopted = json.loads(path.read_text())
+    assert "depth_seen_m" not in adopted
+    assert adopted["tip_cam_m"] != prior["tip_cam_m"]
+    assert "adopted" in said[-1]
+
+
+def test_gaugecal_run_reports_adopted_flag_in_json_output(tmp_path, monkeypatch, capsys):
+    """gaugecal.run() emits `adopted` in its JSON stdout for both depth-pinned (False) and --force (True)."""
+    import sys
+    from types import SimpleNamespace
+
+    import tatbot_description
+    import tatbot_motion
+    from tatbot_calib import halo, program, sweep
+    from tatbot_session import inspect as ins
+
+    fix = station.StationFix("xarm", np.eye(4), np.array([0.3, 0.2, 0.08]), "2026-11-21T18:00:00Z", "overhead_tag")
+    station_file = tmp_path / "station.json"
+    station_file.write_text(json.dumps(fix.as_dict()))
+    prior = {"tip_cam_m": [0.0, 0.0, 0.155], "depth_seen_m": 0.15586, "measured_with": "lutin-3rl-bugpin"}
+    gauge_file = tmp_path / "wrist-gauge-xarm-wrist_2.json"
+    gauge_file.write_text(json.dumps(prior))
+    touch = station.StationTouch("xarm", "lutin-3rl-bugpin", np.array([0.3, 0.2, 0.08]), np.eye(3), np.zeros(3),
+                                 [0.0] * 7, fix, "touch", "2026-11-21T18:05:00Z",
+                                 height_source="the palette camera, run")
+    monkeypatch.setattr(gaugecal, "fitted_tool",
+                        lambda repo, arm, stated: (SimpleNamespace(tool_id="lutin-3rl-bugpin"),
+                                                   halo.Halo(0.001, 0.0003, 0.0006, 0.002)))
+    monkeypatch.setattr(tatbot_description, "robot_description", lambda *a, **k: "")
+    monkeypatch.setattr(tatbot_motion, "Kinematics", lambda *a, **k: SimpleNamespace(n=7))
+    monkeypatch.setattr(tatbot_motion, "load_motion", lambda: {})
+    monkeypatch.setattr(sweep, "equip", lambda cal, fix, motion: None)
+    monkeypatch.setattr(program, "touched_fix",
+                        lambda cal, fix, tid, camera_height=False: fix.posed(np.eye(4), fix.ball))
+    monkeypatch.setattr(program, "wrist_camera", lambda repo, arm, cam: ("123", "frame", gauge_file))
+    monkeypatch.setattr(program, "place_station", lambda cal, touched: None)
+    monkeypatch.setattr(station, "load_touch", lambda arm: touch)
+    monkeypatch.setattr(ins, "open_wrist_camera", lambda serial, depth=True: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(program, "Rig", lambda arm: SimpleNamespace(
+        spin=lambda s: None, close=lambda: None, safety=SimpleNamespace(latched=False, estop_ok=True)))
+    monkeypatch.setattr(program, "retreat", lambda rig, kin, cal: None)
+    monkeypatch.setattr(sweep, "Sweep", lambda *a, **k: SimpleNamespace())
+    monkeypatch.setattr(gaugecal.DiscGauge, "run", lambda self: [
+        {"known_m": 0.013, "read_m": 0.014, "normal_cam": [0.0, 0.0, -1.0]}] * gaugecal.MIN_HOLDS)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    fake_run = SimpleNamespace(dir=run_dir, finalize=lambda code, status="ok": None)
+    monkeypatch.setitem(sys.modules, "tatbot_runlog", SimpleNamespace(init=lambda *a, **k: fake_run))
+
+    args_no_force = SimpleNamespace(arm="xarm", tool=None, station=str(station_file),
+                                    run_started=station.parse_utc(fix.measured_utc), max_age_s=1e12,
+                                    camera="wrist_2", adopt=True, ball_height=False, force=False)
+    assert gaugecal.run(args_no_force) == 0
+    out1 = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert out1["ok"] is True and out1["adopted"] is False
+    assert json.loads(gauge_file.read_text()) == prior
+
+    args_force = SimpleNamespace(**{**vars(args_no_force), "force": True})
+    assert gaugecal.run(args_force) == 0
+    out2 = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert out2["ok"] is True and out2["adopted"] is True
+    assert "depth_seen_m" not in json.loads(gauge_file.read_text())

@@ -37,7 +37,7 @@ from rclpy.node import Node
 from sensor_msgs.msg import JointState
 from std_msgs.msg import String
 from std_srvs.srv import SetBool
-from tatbot_description import names, repo_root
+from tatbot_description import names, registration_path, repo_root
 from tatbot_interfaces.action import Draw, Land, Touch
 from tatbot_interfaces.msg import Event, Page, SafetyState
 from tatbot_interfaces.srv import Decide
@@ -223,6 +223,7 @@ class SessionNode(Node):
         self._constellation_stamp_ns: int = 0
         self._constellation_measured_at: float = -math.inf
         self._constellation_history: collections.deque = collections.deque(maxlen=120)
+        self._retired_constellation_stamp_ns: int = 0
         self.create_subscription(Page, names.PAGE_TOPIC, self._on_page, 10,
                                  callback_group=MutuallyExclusiveCallbackGroup())
         self.create_subscription(PoseWithCovarianceStamped, names.HEAD_TOPIC, self._on_head, 10,
@@ -471,7 +472,8 @@ class SessionNode(Node):
             return None
         rot, trans = tf[:3, :3], tf[:3, 3]
         corners_base = {mid: pts @ rot.T + trans for mid, pts in corners.items()}
-        return OverheadObservation(corners_base=corners_base, sigma_m=sigma_m, source="overhead")
+        return OverheadObservation(corners_base=corners_base, sigma_m=sigma_m, source="overhead",
+                                   captured_at=measured_at)
 
     def wait_constellation_overhead(
         self,
@@ -491,6 +493,62 @@ class SessionNode(Node):
             if obs is not None or self.clock.now() > deadline or (should_stop is not None and should_stop()):
                 return obs
             self.clock.sleep(0.1)
+
+    def constellation_cursor(self) -> float:
+        """Session cutoff for a new constellation watch, including readings accepted before a rewind."""
+        with self._obs_lock:
+            return max(self.clock.now(), self._constellation_measured_at)
+
+    def retire_constellation(self) -> None:
+        """Save the latest raw stamp a pre-move constellation overhead exposure could carry on the observed clocks."""
+        now = self.clock.now()
+        stamp_ns = self.get_clock().now().nanoseconds
+        with self._obs_lock:
+            for at, _, _, _, s_ns in list(self._constellation_history):
+                if s_ns > 0:
+                    stamp_ns = max(stamp_ns, s_ns + math.ceil(max(0.0, now - at) * 1e9))
+            self._retired_constellation_stamp_ns = max(
+                getattr(self, "_retired_constellation_stamp_ns", 0), stamp_ns, self._constellation_stamp_ns
+            )
+
+    def first_constellation_after_retirement(self) -> float:
+        """Session date of the first retained constellation overhead exposure past retirement."""
+        with self._obs_lock:
+            cutoff = getattr(self, "_retired_constellation_stamp_ns", 0)
+            if not cutoff:
+                return -math.inf
+            rows = list(self._constellation_history)
+        return next((t for t, _, corners, _, s_ns in rows if corners and s_ns > cutoff), math.inf)
+
+    def constellation_last_seen_at(self, since: float = -math.inf, *, active_ids=None,
+                                   min_markers: int = 1) -> float | None:
+        """Session time of the latest overhead constellation reading after `since` meeting marker requirements."""
+        ids = None if active_ids is None else {int(m) for m in active_ids}
+        with self._obs_lock:
+            times = [
+                t for t, _, corners, _, _ in self._constellation_history
+                if t > since and sum(1 for m in corners if ids is None or m in ids) >= min_markers
+            ]
+        return max(times) if times else None
+
+    def measured_constellations(self, arm: str, since: float) -> list[tuple[float, OverheadObservation]]:
+        """Oldest-first `(captured_t, OverheadObservation)` in `<arm>/base_link` captured after `since`."""
+        with self._obs_lock:
+            rows = [(t, frame, dict(corners), sigma_m)
+                    for t, frame, corners, sigma_m, _ in self._constellation_history
+                    if corners and t > since]
+        out: list[tuple[float, OverheadObservation]] = []
+        tf_cache: dict[str, np.ndarray | None] = {}
+        for t, frame, corners, sigma_m in rows:
+            if frame not in tf_cache:
+                tf_cache[frame] = self.base_from_world(arm, frame)
+            tf = tf_cache[frame]
+            if tf is None:
+                continue
+            rot, trans = tf[:3, :3], tf[:3, 3]
+            corners_base = {mid: pts @ rot.T + trans for mid, pts in corners.items()}
+            out.append((t, OverheadObservation(corners_base=corners_base, sigma_m=sigma_m, source="overhead")))
+        return out
 
     def camera_page(self, arm: str):
         """(base_from_page 4x4 as the camera sees it, info) or None. page.source fixed: stack.yaml's pose."""
@@ -701,7 +759,7 @@ class SessionNode(Node):
         )
         for arm in arms:
             ws = config.workspace_arm(self.repo, arm)
-            registration = str(self.stack.get("registration", {}).get(arm) or "")
+            registration = str(registration_path(self.stack, arm) or "")
             meta["arms"][arm] = {
                 "tool": ws.get("tool_id"), "tcp": {"frame": ws.get("tip_frame"),
                                                    "xyz": [ws.get(f"pen_tip_offset_{a}") for a in "xyz"]},

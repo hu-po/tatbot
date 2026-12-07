@@ -353,11 +353,14 @@ class _OpsMixin:
         at = {"points_m": [track.point_at(op, arc_m).tolist()]}
         # a fit that failed since this tick asked the workers (Tracker.while_drawing) is said, and ends nothing here
         snap = getattr(self.tracker, "snapshot_drawing", self.tracker.snapshot)() if self.tracker.correcting else None
+        if peel_why := self._take_peel_stop():
+            self._afresh = True
+            return peel_why
         if why := self._take_skin_stop(op["id"]):   # one that asking logged, after the tick's own (_read_under)
             return why
         if (turned := self._moved_turn(snap, op["id"])) is not None:
             return turned
-        if self.marks and (seen := self._seen_off(np.asarray(op["points_m"], float))) is not None:
+        if (self.marks or self._is_constellation_active()) and (seen := self._seen_off(np.asarray(op["points_m"], float))) is not None:
             return f"{seen} while {op['id']} draws"   # the overhead sees a sheet that left the pen
         moved = 0.0 if snap is None else float(
             np.linalg.norm(snap.corrected(at)[1][0] - self._chain_snap.corrected(at)[1][0]))
@@ -442,6 +445,10 @@ class _OpsMixin:
         # below wait for (not for a stroke the program joins on, `continues`), then the hover, and each tick of the
         # stroke (_read_under).
         self._read_and_stop(program, ledger, op, getattr(self.tracker, "log_ready", lambda: None), op["id"])
+        if peel_why := self._take_peel_stop():
+            self._afresh = True
+            self._reacquire_move(program, ledger, peel_why, op["id"])
+            return False
         self.refresh_page(program, ledger, op["id"])   # a big move: set up again before the arm goes over it
         self._off_plan(program, op, index, ledger)
         self._off_clear(program, op, index, ledger)
@@ -456,6 +463,10 @@ class _OpsMixin:
         began = self.clock.now()
         if not lately:
             self._hover_stop(program, op, from_arc, ledger, index)
+        if peel_why := self._take_peel_stop():
+            self._afresh = True
+            self._reacquire_move(program, ledger, peel_why, op["id"])
+            return False
         if why := self._take_skin_stop(ahead=op["id"]):   # the hover also drains outstanding moving frames
             self._reacquire(program, ledger, why, op["id"])
             return False
@@ -468,13 +479,19 @@ class _OpsMixin:
     OVERHEAD_VOUCH_WAIT_S = 1.05     # wait up to one 1 Hz overhead period after stroke end for a fresh vouch
     OVERHEAD_VOUCH_RECENT_S = 2.0    # only wait when the overhead read the print this recently (not blind)
 
+    def _overhead_vouch_ready(self, since: float) -> bool:
+        if self._is_constellation_active():
+            return bool(self._constellation_overhead_poses(since))
+        return bool(self._timed_moves(since))
+
     def _wait_overhead_vouch(self, points) -> bool:
         """Whether the overhead vouches for the gap since the last stroke ended (_overhead_vouches), waiting up to
         OVERHEAD_VOUCH_WAIT_S after inked_at for the next 1 Hz reading when the overhead read the print recently."""
         if self._overhead_vouches(points):
             return True
-        if (not self.marks or self._timed_moves(self.inked_at)
-                or not self._timed_moves(self.clock.now() - self.OVERHEAD_VOUCH_RECENT_S)):
+        if ((not self.marks and not self._is_constellation_active())
+                or self._overhead_vouch_ready(self.inked_at)
+                or not self._overhead_vouch_ready(self.clock.now() - self.OVERHEAD_VOUCH_RECENT_S)):
             return False
         height = self._height()
         if height is None or height < float(self.motion["approach"]["standoff_m"]) - 0.001:
@@ -482,7 +499,7 @@ class _OpsMixin:
         if self.machine is not None and not self.machine.is_off():
             return False
         until = self.inked_at + self.OVERHEAD_VOUCH_WAIT_S
-        while not self._timed_moves(self.inked_at) and not self.stopping():
+        while not self._overhead_vouch_ready(self.inked_at) and not self.stopping():
             remaining = until - self.clock.now()
             if remaining <= 0:
                 break
@@ -920,8 +937,9 @@ class _OpsMixin:
                            "drawing again")
 
     def _leave_stopped(self, program: dict, op: dict, arc: float, finished: bool, ledger) -> None:
-        """Reacquire a curved page after a move stop. Other interrupted goals lift along the local normal."""
-        if self._stop_why is not None and self._curved():
+        """Reacquire a curved or constellation page after a move/peel stop. Other interrupted goals lift along the local normal."""
+        if self._stop_why is not None and (self._curved() or getattr(self, "_afresh", False)
+                                           or self._is_constellation_active(program)):
             return self._reacquire(program, ledger, f"{self._stop_why} at arc {arc * 1e3:.1f} mm", op["id"])
         self.lift_off(f"{op['id']} lift" + ("" if finished else " to measure the skin again"), ledger)
 
@@ -1089,6 +1107,12 @@ class _OpsMixin:
 
     def _new_marks(self, state: dict) -> bool:
         """True when a new overhead marker exposure has arrived since the last check in this stroke."""
+        if self._is_constellation_active():
+            fresh = self._constellation_overhead_poses(state.get("marks_at", self._unseen_since()))
+            if not fresh:
+                return False
+            state["marks_at"] = max(t for t, _ in fresh)
+            return True
         if not self.marks:
             return False
         fresh = self.node.measured_marks(state.get("marks_at", self._unseen_since()))
@@ -1099,7 +1123,7 @@ class _OpsMixin:
 
     def _seen_off_under(self, op: dict) -> str | None:
         """Evaluate overhead _seen_off immediately on a newly arrived exposure, syncing fresh wrist level first."""
-        if not self.marks or not self._track_stop_m() or not self._reads_strokes():
+        if (not self.marks and not self._is_constellation_active()) or not self._track_stop_m() or not self._reads_strokes():
             return None
         self._sync_skin_level(op["id"])
         seen = self._seen_off(np.asarray(op["points_m"], float))
@@ -1112,7 +1136,10 @@ class _OpsMixin:
         move, skin tilt past SKIN_TILT_RAD, or single-step skin tilt jump past SKIN_TILT_STEP_RAD."""
         arc = float(traj.arc_m[i]) if np.isfinite(traj.arc_m[i]) else self._arc_now
         check_move = (read or self.tracker.while_drawing)(op, arc)
-        if why := self._take_skin_stop(op["id"]):
+        if peel_why := self._take_peel_stop():
+            self._stop_why = peel_why
+            self._afresh = True
+        elif why := self._take_skin_stop(op["id"]):
             self._stop_why = why
         elif self._stop_why is not None:
             return

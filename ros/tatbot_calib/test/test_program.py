@@ -1252,3 +1252,19 @@ def test_calibration_closes_the_rig_and_records_its_shutdown(tmp_path, monkeypat
     else:
         program.close_run(cal, log, 1)
         assert events == ["close", "shutdown", (1, "fail")]
+
+
+def test_world_from_base_reads_the_registration_beside_the_stack(tmp_path, monkeypatch):
+    """A relative stack.yaml registration is read beside that stack.yaml; none, or a missing file, places no base."""
+    from tatbot_calib import cli
+
+    pose = np.eye(4)
+    pose[:3, 3] = [0.1, -0.2, 0.3]
+    (tmp_path / "overhead-registration.json").write_text(json.dumps({"world_from_arm_base": pose.tolist()}))
+    stack = {"config_path": str(tmp_path / "stack.yaml"), "registration": {"xarm": "overhead-registration.json"}}
+    monkeypatch.setattr(cli, "_stack", lambda repo: stack)
+    assert np.allclose(program.world_from_base(tmp_path, "xarm"), pose)
+    stack["registration"] = {"xarm": "gone.json"}
+    assert program.world_from_base(tmp_path, "xarm") is None
+    stack.pop("registration")
+    assert program.world_from_base(tmp_path, "xarm") is None

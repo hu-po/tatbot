@@ -32,6 +32,7 @@ from tatbot_session.executor_common import (
     _HoldPlacement,
     _median_move,
     _median_pose,
+    _page_by_constellation,
     _past,
     _SurfaceFit,
     _yaw,
@@ -465,39 +466,583 @@ class _PageMixin:
         stack_cfg = (self.stack.get("page") or {}).get("constellation") or {}
         return {**stack_cfg, **prog_cfg}
 
-    def _setup_constellation_page(self, program: dict | None, touch: bool, ledger=None) -> None:
-        """Set up a sticker-only curved or compliant page from a 3D fiducial constellation. Its stickers are the
-        print's markers (constellation.page_layout over page.constellation's reference and frame), which the wrist
-        tracker and the overhead's marker moves read. With a node that follows the page live (an overhead reading
-        the sheet: ports.NodePort.page_pose_live), the page is set up as a stencil's is, from the overhead's fresh
-        page, after a move too; without one the configured frame places it."""
-        from tatbot_session.constellation import ConstellationReference, ConstellationTracker, page_layout
+    def _constellation_fiducial_cfg(self) -> tuple[set[int], list[float], float]:
+        """Load constellation AprilTag 36h11 ID pool and edge sizes from config/fiducials.json."""
+        from tatbot_description import repo_root
 
-        cfg = self._constellation_cfg(program)
-        if "frame" not in cfg or "reference" not in cfg:
-            raise RuntimeError("page.source constellation requires page.constellation.frame (4x4) and reference")
-        cam = np.asarray(cfg["frame"], dtype=float).reshape(4, 4)
-        ref = ConstellationReference.from_dict(cfg["reference"])
-        profile = str(cfg.get("profile", "scalp_rigid"))
-        self._constellation_ref = ref
-        self._constellation_profile = profile
-        self._constellation_tracker = ConstellationTracker(ref, profile=profile)
-        self._constellation_layout = page_layout(ref, cam, self._constellation_size(program, ref, cam))
-        self._printed = None   # _layout(): the stickers, read again from this set-up's layout
-        live = bool(getattr(getattr(self, "node", None), "page_pose_live", False))
-        if live:   # its own go_ready
-            self._setup_stencil_page(program, touch, ledger)
-            self.page_record.update(page_source="constellation", profile=profile, markers=ref.marker_ids())
-        else:
-            self._setup_constellation_frame(cam, ref, profile)
-        if getattr(self, "tracker", None) is not None:
-            self.tracker.set_constellation(ref, profile=profile, t0=self.overhead_at)
-        self.event(
-            Event.KIND_PAGE,
-            f"constellation page ready ({profile}, markers={ref.marker_ids()})",
+        repo = Path(getattr(self, "repo", None) or repo_root(None))
+        cfg_path = repo / "config" / "fiducials.json"
+        if not cfg_path.is_file():
+            cfg_path = Path(repo_root(None)) / "config" / "fiducials.json"
+        data = json.loads(cfg_path.read_text())
+        cfg = data.get("constellation") or {}
+        allowed: set[int] = set()
+        for lo, hi in cfg.get("id_ranges") or [[100, 586]]:
+            allowed.update(range(max(0, int(lo)), int(hi) + 1))
+        excluded = {int(i) for i in cfg.get("excluded_ids") or (0, 1, 4, 5, 30)}
+        for target in (data.get("targets") or {}).values():
+            excluded.update(int(i) for i in target.get("ids") or ())
+        edge_sizes = [float(v) for v in (cfg.get("edge_sizes_m") or [0.012, 0.020])]
+        default_edge = float(cfg.get("default_edge_m", 0.012))
+        return allowed - excluded, edge_sizes, default_edge
+
+    @staticmethod
+    def _detect_overhead_rgbd(
+        shot: dict,
+        base_from_world: np.ndarray,
+        allowed_ids: set[int],
+        edge_sizes_m: list[float],
+    ) -> dict[int, np.ndarray]:
+        """Fallback 2x-upscaled CLAHE + raw AprilTag 36h11 detection and 3D depth lifting on D555 RGB-D."""
+        import cv2
+        from tatbot_bridge import capture
+
+        bgr, depth_m, meta = shot.get("image"), shot.get("depth_m"), shot.get("metadata")
+        if bgr is None or depth_m is None or meta is None:
+            return {}
+        k, dist = capture.k_dist(capture.intrinsics_of(meta))
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
+        up = cv2.resize(gray, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+        detect = track._aruco_36h11_detector(min_perimeter=0.015)
+        seen: dict[int, np.ndarray] = {}
+        dups: set[int] = set()
+        for img in (clahe.apply(up), up):
+            corners, ids, _ = detect(img)
+            if ids is not None:
+                scaled = [c * 0.5 for c in corners]
+                track._merge_constellation_pass(scaled, ids.ravel(), allowed_ids, seen, dups)
+        for mid in dups:
+            seen.pop(mid, None)
+        return _PageMixin._lift_overhead_markers(seen, depth_m, k, dist, base_from_world, edge_sizes_m)
+
+    @staticmethod
+    def _lift_overhead_markers(
+        seen_px: dict[int, np.ndarray],
+        depth_m: np.ndarray,
+        k: np.ndarray,
+        dist: np.ndarray,
+        base_from_world: np.ndarray,
+        edge_sizes_m: list[float],
+    ) -> dict[int, np.ndarray]:
+        """Lift overhead 2D tag corners to 3D arm-base corners and filter implausible sticker geometry."""
+        import cv2
+
+        h, w = depth_m.shape[:2]
+        lo_m = max(0.004, min(edge_sizes_m) * 0.45) if edge_sizes_m else 0.004
+        hi_m = (max(edge_sizes_m) * 2.0) if edge_sizes_m else 0.045
+        out: dict[int, np.ndarray] = {}
+        t_bw = np.asarray(base_from_world, float)
+        for mid, c_px in seen_px.items():
+            zs = []
+            for u, v in np.round(c_px).astype(int):
+                patch = depth_m[max(v - 2, 0):min(v + 3, h), max(u - 2, 0):min(u + 3, w)]
+                vals = patch[np.isfinite(patch) & (patch > 0.2) & (patch < 2.0)]
+                zs.append(float(np.median(vals)) if len(vals) else np.nan)
+            if not np.isfinite(zs).all():
+                continue
+            rays = cv2.undistortPoints(c_px.reshape(-1, 1, 2).astype(float), k, dist)[:, 0]
+            pts_w = np.c_[rays, np.ones(4)] * np.asarray(zs)[:, None]
+            pts_b = pts_w @ t_bw[:3, :3].T + t_bw[:3, 3]
+            edges = np.linalg.norm(np.roll(pts_b, -1, axis=0) - pts_b, axis=1)
+            min_e, max_e = float(edges.min()), float(edges.max())
+            diag_mid_gap = float(np.linalg.norm(0.5 * (pts_b[0] + pts_b[2]) - 0.5 * (pts_b[1] + pts_b[3])))
+            if (min_e >= lo_m and max_e <= hi_m
+                    and (max_e / max(min_e, 1e-9)) <= 1.8
+                    and diag_mid_gap <= 0.35 * max_e):
+                out[int(mid)] = pts_b
+        return out
+
+    def _pool_constellation_overhead(
+        self,
+        node,
+        allowed_ids: set[int],
+        *,
+        since: float | None,
+        pool_s: float,
+    ) -> dict[int, np.ndarray]:
+        """Pool fresh `/tatbot/constellation_overhead` frames over `pool_s` seconds into per-marker medians."""
+        poll_since = since if since is not None else self.clock.now() - 5.0
+        deadline = self.clock.now() + pool_s
+        while True:
+            rows = node.measured_constellations(self.arm, poll_since)
+            seen_ids = {
+                int(m)
+                for _, row_obs in rows
+                for m in row_obs.corners_base
+                if int(m) in allowed_ids
+            }
+            if self.clock.now() >= deadline or (len(rows) >= 3 and len(seen_ids) >= 6):
+                break
+            self.clock.sleep(0.1)
+        buckets: dict[int, list[np.ndarray]] = {}
+        for _, row_obs in rows:
+            for m, c in row_obs.corners_base.items():
+                mid = int(m)
+                if mid in allowed_ids:
+                    buckets.setdefault(mid, []).append(np.asarray(c, float).reshape(4, 3))
+        return {m: np.median(np.stack(vals, axis=0), axis=0) for m, vals in sorted(buckets.items())}
+
+    def _capture_constellation_overhead(
+        self,
+        allowed_ids: set[int],
+        edge_sizes_m: list[float],
+        *,
+        since: float | None = None,
+        timeout_s: float = 3.0,
+        pool_s: float = 0.0,
+    ) -> dict[int, np.ndarray]:
+        """Acquire 3D base-frame overhead stickers from `/tatbot/constellation_overhead` or RGB-D fallback."""
+        node = getattr(self, "node", None)
+        if node is not None and hasattr(node, "wait_constellation_overhead"):
+            obs = node.wait_constellation_overhead(self.arm, timeout_s, max_age_s=5.0, since=since)
+            if obs is not None:
+                if pool_s > 0.0 and hasattr(node, "measured_constellations") and hasattr(self, "clock"):
+                    pooled = self._pool_constellation_overhead(node, allowed_ids, since=since, pool_s=pool_s)
+                    if pooled:
+                        return pooled
+                filtered = {int(m): np.asarray(c, float) for m, c in obs.corners_base.items() if int(m) in allowed_ids}
+                if filtered:
+                    return filtered
+        if not hasattr(self, "repo") or node is None or not hasattr(node, "base_from_world"):
+            return {}
+        try:
+            from tatbot_bridge import capture
+
+            camera = capture.Camera(self.repo)
+            try:
+                shot = camera.capture(int(self.clock.utc() * 1e9), timeout_s=max(2.0, timeout_s))
+            finally:
+                camera.close()
+        except Exception:  # noqa: BLE001 - overhead RGB-D fallback unavailable
+            return {}
+        base = node.base_from_world(self.arm)
+        return {} if base is None else self._detect_overhead_rgbd(shot, base, allowed_ids, edge_sizes_m)
+
+    def _constellation_wrist_active(self) -> bool:
+        """Whether wrist camera capture is available for constellation setup / re-lock."""
+        if getattr(self, "_cam", None) is not None or getattr(self, "wrist_port", None) is not None:
+            return True
+        return bool(hasattr(self, "wrist_on") and self.wrist_on())
+
+    def _ensure_constellation_camera(self):
+        """Ensure session wrist camera is open and wait briefly for preview cameras (`wrist_2`) to start."""
+        cam = self.setup_camera()
+        preview = getattr(cam, "preview", None)
+        thread = getattr(preview, "thread", None)
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=3.0)
+        return cam
+
+    def _constellation_primary_cal(self) -> dict:
+        """Load session camera gauge calibration if present and matching the fitted tool, else `{}`."""
+        try:
+            path = gauge.calibration_path(self.arm)
+        except Exception:  # noqa: BLE001
+            return {}
+        if not path.exists():
+            return {}
+        try:
+            cal = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return {}
+        fitted = getattr(self, "tool_id", "") or ""
+        if not fitted and hasattr(self, "repo"):
+            try:
+                fitted = config.fitted_tool(self.repo, self.arm)
+            except Exception:  # noqa: BLE001
+                fitted = ""
+        if fitted and cal.get("measured_with") and cal.get("measured_with") != fitted:
+            return {}
+        return cal
+
+    @staticmethod
+    def _constellation_cam_meta(cam_obj, meta):
+        if isinstance(meta, dict) and "k" in (meta.get("color_intrinsics") or {}):
+            return meta
+        if getattr(cam_obj, "k", None) is not None:
+            dist = getattr(cam_obj, "dist", None)
+            coeffs = np.zeros(5, dtype=float) if dist is None else np.asarray(dist, float)
+            return {
+                "color_intrinsics": {
+                    "k": np.asarray(cam_obj.k, float).tolist(),
+                    "coeffs": coeffs.tolist(),
+                }
+            }
+        return meta
+
+    def _capture_constellation_camera_set(self, cam_dev, q: np.ndarray, frames_n: int) -> list[tuple]:
+        """Grab primary (`wrist_1`) and optional further (`wrist_2`) frames at pose `q`."""
+        from tatbot_session import inspect as ins
+
+        entries: list[tuple] = []
+        primary_role = (self.stack["page"].get("locate") or {}).get("camera") or ins.session_role() or "wrist_1"
+        try:
+            colors, depths = cam_dev.grab_both(frames_n, fresh=True)
+            raw_depth = list(getattr(cam_dev, "raw_depth", []) or [])
+            depth = raw_depth[-1] if raw_depth else (depths[-1] if depths else None)
+            meta = self._constellation_cam_meta(cam_dev, getattr(cam_dev, "depth_metadata", None))
+            entries.append((primary_role, self._constellation_primary_cal(),
+                            self.kin.frame(q, ins.camera_frame(self.arm)), colors[-1], depth, meta))
+        except RuntimeError as error:
+            self.event(Event.KIND_PAGE, f"constellation {primary_role} capture failed: {error}")
+        for view, _other, (colors, depths, meta) in self._further_frames(None, q, frames_n, allow_uncalibrated=True):
+            if colors:
+                depth = depths[-1] if depths else None
+                meta = self._constellation_cam_meta(_other, meta)
+                entries.append((view["role"], view["cal"], self.kin.frame(q, view["frame"]),
+                                colors[-1], depth, meta))
+        return entries
+
+    def _capture_constellation_view(
+        self,
+        cam_dev,
+        q: np.ndarray,
+        allowed_ids: set[int],
+        frames_n: int,
+        *,
+        pose_group: int | str | None = None,
+    ) -> tuple[list, list[dict[int, np.ndarray]]]:
+        """Detect constellation stickers and lift 3D seeds across primary + further wrist cameras at pose `q`."""
+        from tatbot_session.constellation import CameraIntrinsics, WristObservation
+
+        tcp = self.kin.fk(q)
+        wrist_obs: list[WristObservation] = []
+        seeds_3d: list[dict[int, np.ndarray]] = []
+        for role, cal, urdf_pose, bgr, depth, meta in self._capture_constellation_camera_set(cam_dev, q, frames_n):
+            shown = track._detect_constellation_markers(bgr, allowed_ids)
+            if not shown:
+                continue
+            cam_pose = track._constellation_camera_pose({"tcp": tcp, "cal": cal, "base_from_camera": urdf_pose})
+            ci = (meta or {}).get("color_intrinsics") or {}
+            if cam_pose is None or "k" not in ci:
+                continue
+            intr = CameraIntrinsics(np.asarray(ci["k"], float), np.asarray(ci.get("coeffs") or np.zeros(5), float))
+            wrist_obs.append(WristObservation(role, cam_pose, intr, shown, pose_group=pose_group))
+            lifted = track.lift_constellation_corners(bgr, depth, meta, shown, cam_pose)
+            if lifted:
+                seeds_3d.append(lifted)
+        return wrist_obs, seeds_3d
+
+    def _constellation_view_ok(self, q_from: np.ndarray, q_t: np.ndarray, cam: np.ndarray, clear: float) -> bool:
+        """Check target clearance and `q_from -> q_t` transit clearance over `cam`."""
+        from tatbot_session import inspect as ins
+
+        body = ins.wrist_bodies(self.kin)
+        if not ins.view_clear(self.kin, q_t, cam, margin_rad=0.0667, clearance_m=clear,
+                              body=body, body_clearance_m=ins.BODY_CLEARANCE_M, side=[], max_y=None):
+            return False
+        prev_camera = getattr(self, "camera", None)
+        prev_surface = getattr(self, "surface_field", None)
+        self.camera, self.surface_field = cam.copy(), None
+        try:
+            traj = self._transit(q_from, q_t, 0.5 * clear)
+        finally:
+            self.camera, self.surface_field = prev_camera, prev_surface
+        if traj is None:
+            return True
+        clearance = getattr(getattr(self, "io", None), "clearance", None)
+        if clearance is not None and clearance(self.arm, traj.q) is not None:
+            return False
+        prev_h = float((self.kin.fk(q_from)[:3, 3] - cam[:3, 3]) @ cam[:3, 2])
+        low = self.lowest_over_page(traj, page=cam)
+        if prev_h >= 0.5 * clear:
+            return low >= 0.5 * clear
+        return low >= prev_h - 1e-3
+
+    def _constellation_reference_seed(self, cam: np.ndarray, solve_ik, q_seed: np.ndarray) -> np.ndarray | None:
+        from tatbot_session import inspect as ins
+
+        ref = ins.pen_down_reference(self.kin, solve_ik, cam, (0.0, 0.0), q_seed)
+        if ref is not None:
+            return ref
+        z = np.asarray(cam, float)[:3, 2]
+        plan = np.array(cam, float)
+        tilt = min(float(np.arccos(np.clip(z[2], -1.0, 1.0))), np.radians(25.0))
+        xy_norm = float(np.hypot(*z[:2]))
+        if xy_norm > 1e-12:
+            axis_z = [*(z[:2] / xy_norm * np.sin(tilt)), np.cos(tilt)]
+            plan[:3, :3] = closeup._turn(z, axis_z) @ cam[:3, :3]
+        ref = ins.pen_down_reference(self.kin, solve_ik, plan, (0.0, 0.0), q_seed)
+        if ref is not None:
+            return ref
+        return ins.pen_down_reference(self.kin, solve_ik, plan, (0.0, 0.0), ready.default_seed(self.kin))
+
+    def _constellation_heading_seed(self, cam: np.ndarray) -> tuple[np.ndarray | None, np.ndarray]:
+        if hasattr(self, "_ready_for") and hasattr(self, "motion") and hasattr(self, "run_dir"):
+            return self._ready_for(cam, None)
+        q_upright = ready.default_seed(self.kin)
+        heading = ready.pen_heading(self.kin, cam, (0.04, 0.04), 0.060, q_upright)
+        return heading, q_upright
+
+    def _constellation_non_roll_joints(self, n_joints: int) -> list[int]:
+        rev = np.arange(n_joints)[self.kin.revolute]
+        wrist = getattr(getattr(self.kin, "arm_model", None), "wrist", ())
+        roll = int(wrist[-1]) if wrist else None
+        return [int(j) for j in rev if int(j) != roll]
+
+    def _constellation_same_branch(self, q: np.ndarray, q_center: np.ndarray) -> bool:
+        joints = self._constellation_non_roll_joints(len(q_center))
+        return float(np.max(np.abs(q[joints] - q_center[joints]))) < np.radians(30.0)
+
+    @staticmethod
+    def _rotated_heading(heading: np.ndarray, cam: np.ndarray, yaw_deg: float) -> np.ndarray:
+        from scipy.spatial.transform import Rotation
+
+        r_yaw = Rotation.from_rotvec(np.radians(yaw_deg) * cam[:3, 2]).as_matrix()
+        out = np.array(heading, float)
+        out[:3, :3] = r_yaw @ out[:3, :3]
+        return out
+
+    def _try_over_centre_heights(
+        self,
+        cam: np.ndarray,
+        heading: np.ndarray | None,
+        q_seed: np.ndarray,
+        q_prev: np.ndarray,
+        solve_ik,
+        *,
+        frame: str,
+        clear: float,
+        self_gap,
+        heights: tuple[float, ...],
+        seed: np.ndarray | None = None,
+    ) -> np.ndarray | None:
+        from tatbot_session import inspect as ins
+
+        if heading is None:
+            return None
+        for h in heights:
+            aimed = ins.over_centre(self.kin, solve_ik, cam, (0.0, 0.0), q_seed, heading,
+                                    frame=frame, clearance_m=clear, height_m=h, self_gap=self_gap, seed=seed)
+            if aimed is not None and self._constellation_view_ok(q_prev, aimed[0], cam, clear):
+                return aimed[0]
+        return None
+
+    def _try_top_down_aim_seed(
+        self,
+        cam: np.ndarray,
+        seed: np.ndarray,
+        q_prev: np.ndarray,
+        solve_ik,
+        *,
+        frame: str,
+        clear: float,
+        self_gap,
+        ref: np.ndarray | None,
+        dists: tuple[float, ...],
+        rolls,
+    ) -> np.ndarray | None:
+        from tatbot_session import inspect as ins
+
+        aim0 = ins.top_down(self.kin, solve_ik, cam, (0.0, 0.0), seed, frame=frame, clearance_m=clear,
+                            self_gap=self_gap, distances_m=(0.19, 0.24), tilts_deg=(0, 10),
+                            azimuths=np.radians(range(0, 360, 45)), rolls_deg=rolls)
+        if aim0 is not None and self._constellation_view_ok(q_prev, aim0[0], cam, clear):
+            return aim0[0]
+        aim0 = ins.aim(self.kin, solve_ik, cam, (0.0, 0.0), seed, frame=frame, clearance_m=clear,
+                       self_gap=self_gap, tilts_deg=(0, 10, 15, 20), distances_m=dists,
+                       azimuths=np.radians(range(0, 360, 45)), rolls_deg=rolls,
+                       reference=ref, max_pen_tilt_deg=60.0, cube_up_m=0.0)
+        if aim0 is not None and self._constellation_view_ok(q_prev, aim0[0], cam, clear):
+            return aim0[0]
+        return None
+
+    def _plan_constellation_center_view(
+        self,
+        cam: np.ndarray,
+        q_seed: np.ndarray,
+        q_prev: np.ndarray,
+        solve_ik,
+        *,
+        frame: str,
+        clear: float,
+        self_gap,
+        ref: np.ndarray | None,
+        dists: tuple[float, ...],
+        rolls,
+        heading: np.ndarray | None = None,
+        q_upright: np.ndarray | None = None,
+    ) -> np.ndarray | None:
+        if q_upright is not None:
+            q_over = self._try_over_centre_heights(
+                cam, heading, q_upright, q_prev, solve_ik,
+                frame=frame, clear=clear, self_gap=self_gap, heights=(0.08, 0.10, 0.06, 0.12), seed=q_upright,
+            )
+            if q_over is not None:
+                return q_over
+        for seed in ((q_seed,) if q_upright is None else (q_upright, q_seed)):
+            q_hit = self._try_top_down_aim_seed(
+                cam, seed, q_prev, solve_ik,
+                frame=frame, clear=clear, self_gap=self_gap, ref=ref, dists=dists, rolls=rolls,
+            )
+            if q_hit is not None:
+                return q_hit
+        return None
+
+    def _plan_constellation_same_branch_views(
+        self,
+        cam: np.ndarray,
+        heading: np.ndarray | None,
+        q_center: np.ndarray | None,
+        q_prev: np.ndarray,
+        solve_ik,
+        *,
+        frame: str,
+        clear: float,
+        self_gap,
+        max_views: int,
+    ) -> list[tuple[str, np.ndarray]]:
+        views: list[tuple[str, np.ndarray]] = []
+        if heading is None or q_center is None:
+            return views
+        for yaw_deg in (25.0, -25.0):
+            if 1 + len(views) >= max_views:
+                return views
+            q_hit = self._try_over_centre_heights(
+                cam, self._rotated_heading(heading, cam, yaw_deg), q_center, q_prev, solve_ik,
+                frame=frame, clear=clear, self_gap=self_gap, heights=(0.08, 0.10, 0.06), seed=q_center,
+            )
+            if q_hit is not None and self._constellation_same_branch(q_hit, q_center):
+                views.append((f"yaw{yaw_deg:+.0f}", q_hit))
+                q_prev = q_hit
+        for az in (0, 180, 90, 270):
+            if 1 + len(views) >= max_views:
+                return views
+            toward = (math.cos(math.radians(az)), math.sin(math.radians(az)))
+            lean_cam = ready._leaned(cam, toward, np.radians(12.0))
+            q_hit = self._try_over_centre_heights(
+                lean_cam, heading, q_center, q_prev, solve_ik,
+                frame=frame, clear=clear, self_gap=self_gap, heights=(0.08, 0.10), seed=q_center,
+            )
+            if q_hit is not None and self._constellation_same_branch(q_hit, q_center):
+                views.append((f"lean12-{az}", q_hit))
+                q_prev = q_hit
+        return views
+
+    def _plan_constellation_view_targets(
+        self,
+        cam: np.ndarray,
+        cfg: dict,
+        *,
+        max_views: int = 3,
+    ) -> list[tuple[str, np.ndarray]]:
+        """Plan narrow same-branch `over_centre` + `yaw±25 deg` views, falling back to `ins.aim`."""
+        from tatbot_session import inspect as ins
+
+        if not hasattr(self.kin, "model") or not hasattr(self.kin, "frame"):
+            return []
+        solve_ik = functools.partial(ready.solve_ik, iterations=100)
+        clear = float(cfg.get("clearance_m", 0.015))
+        guard = getattr(self.node, "guard", None)
+        self_gap = None if guard is None else (lambda q: guard.self_gap(self.arm, q))
+        frame = ins.camera_frame(self.arm)
+        q_seed = self.io.measured()
+        heading, q_upright = self._constellation_heading_seed(cam)
+        ref = self._constellation_reference_seed(cam, solve_ik, q_seed)
+        dists = (0.18, 0.22, 0.26)
+        rolls = range(0, 360, 45)
+        planned: list[tuple[str, np.ndarray]] = []
+        q_prev = self.io.seed()
+        q_center = self._plan_constellation_center_view(
+            cam, q_seed, q_prev, solve_ik, frame=frame, clear=clear, self_gap=self_gap,
+            ref=ref, dists=dists, rolls=rolls, heading=heading, q_upright=q_upright,
         )
-        if ledger is not None and not live:
-            self.go_ready(ledger)
+        if q_center is not None:
+            planned.append(("center", q_center))
+            q_prev = q_center
+        if max_views <= 1:
+            return planned
+        for label, q_side in self._plan_constellation_same_branch_views(
+            cam, heading, q_center, q_prev, solve_ik,
+            frame=frame, clear=clear, self_gap=self_gap, max_views=max_views,
+        ):
+            planned.append((label, q_side))
+            q_prev = q_side
+        for az in (0, 180, 90, 270, 45, 225, 135, 315):
+            if len(planned) >= max_views:
+                break
+            aimed = ins.aim(self.kin, solve_ik, cam, (0.0, 0.0), q_prev, frame=frame, clearance_m=clear,
+                            self_gap=self_gap, tilts_deg=(25, 30, 35, 40, 45, 50), distances_m=dists,
+                            azimuths=np.radians([az]), rolls_deg=rolls,
+                            reference=ref, max_pen_tilt_deg=60.0, cube_up_m=0.0)
+            if aimed is not None and self._constellation_view_ok(q_prev, aimed[0], cam, clear):
+                planned.append((f"tilt-{az}", aimed[0]))
+                q_prev = aimed[0]
+        return planned
+
+    def _scan_constellation_views(
+        self,
+        cam: np.ndarray,
+        ov_corners: dict[int, np.ndarray],
+        allowed_ids: set[int],
+        edge_sizes_m: list[float],
+        default_edge_m: float,
+        cfg: dict,
+        ledger,
+    ):
+        """Run pole-safe 3-view wrist scan (`wrist_1` + optional `wrist_2`) and triangulate reference."""
+        from tatbot_session.constellation import (
+            infer_marker_sizes_m,
+            reference_reproj_rms_px,
+            triangulate_reference,
+            triangulate_reference_aligned,
+        )
+
+        if not self._constellation_wrist_active():
+            self._constellation_setup_rms_px = None
+            sizes = infer_marker_sizes_m(ov_corners, edge_sizes_m, default_edge_m)
+            return triangulate_reference(ov_corners, [], overhead_corners=ov_corners, marker_sizes_m=sizes), sizes
+        cam_dev = self._ensure_constellation_camera()
+        clear = float(cfg.get("clearance_m", 0.015))
+        frames_n = int(cfg.get("frames", 3))
+        settle_s = float(cfg.get("settle_s", 0.5))
+        wrist_obs, seeds_3d = [], []
+        prev_camera = getattr(self, "camera", None)
+        prev_surface = getattr(self, "surface_field", None)
+        self.camera, self.surface_field = cam.copy(), None
+        try:
+            targets = self._plan_constellation_view_targets(cam, cfg, max_views=3)
+            if not targets:
+                self.event(Event.KIND_PAGE,
+                           "constellation setup: no reachable wrist view targets; falling back to overhead corners")
+            for idx, (label, q_t) in enumerate(targets):
+                self.move(lambda q=q_t: self._transit(self.io.seed(), q, 0.5 * clear), P.PHASE_TRAVEL,
+                          f"constellation view {idx} ({label})", ledger)
+                self.clock.sleep(settle_s)
+                obs, s3d = self._capture_constellation_view(cam_dev, self.io.measured(), allowed_ids, frames_n)
+                obs = [dataclasses.replace(o, pose_group=idx) if getattr(o, "pose_group", None) is None else o
+                       for o in obs]
+                wrist_obs.extend(obs)
+                seeds_3d.extend(s3d)
+            if len(targets) > 1:
+                q_ret = targets[0][1]
+                if self._constellation_view_ok(self.io.seed(), q_ret, cam, clear):
+                    self.move(lambda q=q_ret: self._transit(self.io.seed(), q, 0.5 * clear), P.PHASE_TRAVEL,
+                              "constellation view return", ledger)
+                elif ledger is not None and hasattr(self, "clear_view"):
+                    self.clear_view(ledger)
+        finally:
+            self.camera, self.surface_field = prev_camera, prev_surface
+        sizes = infer_marker_sizes_m([*seeds_3d, ov_corners], edge_sizes_m, default_edge_m)
+        wrist_ids = {int(m) for o in wrist_obs for m in o.corners_px}
+        ov_seed = {m: c for m, c in ov_corners.items() if not wrist_ids or int(m) in wrist_ids}
+        ref, self._constellation_setup_rms_px = triangulate_reference_aligned(
+            seeds_3d or ov_seed or ov_corners,
+            wrist_obs,
+            overhead_corners=ov_corners,
+            marker_sizes_m=sizes,
+        )
+        if self._constellation_setup_rms_px is not None and self._constellation_setup_rms_px > 2.0:
+            roles = sorted({o.camera_id for o in wrist_obs})
+            parts = [
+                f"{r}={rms_r:.2f}px"
+                for r in roles
+                if (rms_r := reference_reproj_rms_px(ref, [o for o in wrist_obs if o.camera_id == r])) is not None
+            ]
+            if parts:
+                self.event(Event.KIND_PAGE, f"constellation setup rms breakdown: {', '.join(parts)}")
+        return ref, sizes
 
     def _constellation_size(self, program: dict | None, ref, cam: np.ndarray) -> tuple[float, float]:
         """The page's size: the program's page.size_m, else the stickers' extent about the page's origin."""
@@ -509,25 +1054,74 @@ class _PageMixin:
         xy = np.abs(pts @ page_from_base[:3, :3].T + page_from_base[:3, 3])[:, :2]
         return float(2 * xy[:, 0].max()), float(2 * xy[:, 1].max())
 
-    def _setup_constellation_frame(self, cam: np.ndarray, ref, profile: str) -> None:
-        """The page at the configured frame, without an overhead reading it."""
+    def _apply_constellation_page(
+        self,
+        cam: np.ndarray,
+        ref,
+        profile: str,
+        marker_sizes: dict[int, float],
+        *,
+        again: bool,
+        ledger,
+        overhead: np.ndarray | None = None,
+        align: tuple[np.ndarray, np.ndarray] | None = None,
+        program: dict | None = None,
+    ) -> None:
+        """Persist constellation setup state, page_record, and attach live tracker."""
+        from tatbot_session.constellation import ConstellationTracker, page_layout
+
+        base_frame = cam.copy() if overhead is None else np.asarray(overhead, float).copy()
+        t_align = np.eye(4, dtype=float)
+        if align is not None:
+            t_align[:3, :3], t_align[:3, 3] = np.asarray(align[0], float), np.asarray(align[1], float)
         self.camera = cam.copy()
-        self.overhead = cam.copy()
+        self.overhead = base_frame
         self.overhead_at = self.clock.now()
-        self.slid = np.eye(4, dtype=float)
+        self.slid = t_align
+        self._setup_slid = t_align.copy()
         self.correction = np.eye(4, dtype=float)
         self.prior_correction = np.eye(4, dtype=float)
-        self._setup_index += 1
+        self._constellation_ref = ref
+        self._constellation_profile = profile
+        self._constellation_overhead_bias = dict(ref.overhead_bias)
+        self._constellation_tracker = ConstellationTracker(ref, profile=profile)
+        self._constellation_layout = page_layout(ref, cam, self._constellation_size(program, ref, cam))
+        self._printed = None
+        self._constellation_warp = None
+        self._peel_reacquire_why = ""
+        self._wrist_rots = []
+        if align is not None:
+            self._constellation_tracker.set_seed_pose(align[0], align[1])
+        node = getattr(self, "node", None)
+        head = node.head_pose(self.arm, max_age_s=5.0) if node is not None and hasattr(node, "head_pose") else None
+        self._constellation_head_ref = None if head is None else (np.linalg.inv(t_align) @ np.asarray(head[0], float))
+        self._setup_index = getattr(self, "_setup_index", -1) + 1
         self._hold_fit = None
+        self._approach_high = bool((hasattr(self, "_curved") and self._curved()) or again)
+        reproj_rms_px = getattr(self, "_constellation_setup_rms_px", None)
+        self._constellation_setup_rms_px = None
         self.page_record = {
             "setup_index": self._setup_index,
             "source": "constellation",
             "profile": profile,
             "markers": ref.marker_ids(),
             "camera_at_setup": cam.tolist(),
-            "overhead": cam.tolist(),
+            "overhead": base_frame.tolist(),
+            **({"slid": t_align.tolist()} if align is not None else {}),
             "touches": [],
             "prior_correction": self.prior_correction.tolist(),
+            "constellation": {
+                "profile": profile,
+                "frame": cam.tolist(),
+                "overhead": base_frame.tolist(),
+                **({"slid": t_align.tolist()} if align is not None else {}),
+                "reference": ref.to_dict(),
+                "overhead_bias": {str(k): np.asarray(v, float).tolist() for k, v in sorted(ref.overhead_bias.items())},
+                "marker_ids": ref.marker_ids(),
+                **({"marker_sizes_m": {str(k): float(v) for k, v in sorted(marker_sizes.items())}}
+                   if marker_sizes else {}),
+                **({"reproj_rms_px": round(float(reproj_rms_px), 4)} if reproj_rms_px is not None else {}),
+            },
         }
         self.surface_field, self._surface_chart, self._patches = None, None, {}
         self._hold_low, self._provisional, self._start = 0.0, None, None
@@ -542,30 +1136,558 @@ class _PageMixin:
             "kept": None,
             "found": True,
         }
+        if getattr(self, "tracker", None) is not None and hasattr(self.tracker, "set_constellation"):
+            self.tracker.set_constellation(ref, profile=profile, t0=self.overhead_at)
+            if align is not None and getattr(self.tracker, "constellation", None) is not None:
+                self.tracker.constellation.set_seed_pose(align[0], align[1])
+        rms_note = "" if reproj_rms_px is None else f", rms={reproj_rms_px:.2f}px"
+        self.event(Event.KIND_PAGE, f"constellation page ready ({profile}, markers={ref.marker_ids()}{rms_note})")
+        if ledger is not None:
+            self.go_ready(ledger)
 
-    def update_constellation(self, t: float, *, wrist=None, overhead=None, priors=None):
-        """Update live constellation pose and warn if any sticker exceeds the compliance peel gate."""
+    def _constellation_head_anchor(self) -> np.ndarray | None:
+        node = getattr(self, "node", None)
+        if node is None or not hasattr(node, "head_pose"):
+            return None
+        res = node.head_pose(self.arm, max_age_s=5.0)
+        return None if res is None else np.asarray(res[0], float)[:3, 3]
+
+    def _try_reference_overhead_lock(
+        self,
+        ref,
+        allowed_ids: set[int],
+        edge_sizes_m: list[float],
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        from tatbot_session.constellation import align_reference_to_overhead
+
+        ov_corners = self._capture_constellation_overhead(allowed_ids, edge_sizes_m)
+        if not ov_corners:
+            return None
+        return align_reference_to_overhead(ref, ov_corners)
+
+    def _setup_constellation_page(self, program: dict | None, touch: bool = False, ledger=None) -> None:
+        """Set up a sticker-only curved or compliant page from a 3D fiducial constellation."""
+        from tatbot_session.constellation import (
+            ConstellationReference,
+            ConstellationTracker,
+            cluster_constellation_corners,
+            fit_constellation_frame,
+            infer_marker_sizes_m,
+            page_layout,
+        )
+
+        again = bool(getattr(self, "_again", False))
+        afresh = bool(getattr(self, "_afresh", False))
+        self._again, self._afresh = False, False
+        self._constellation_setup_rms_px = None
+        cfg = self._constellation_cfg(program)
+        profile = str(cfg.get("profile", "scalp_rigid"))
+        live = bool(getattr(getattr(self, "node", None), "page_pose_live", False))
+        if live:
+            if "frame" not in cfg or "reference" not in cfg:
+                raise RuntimeError("page.source constellation requires page.constellation.frame (4x4) and reference")
+            cam = np.asarray(cfg["frame"], dtype=float).reshape(4, 4)
+            ref = ConstellationReference.from_dict(cfg["reference"])
+            self._constellation_ref = ref
+            self._constellation_profile = profile
+            self._constellation_tracker = ConstellationTracker(ref, profile=profile)
+            self._constellation_layout = page_layout(ref, cam, self._constellation_size(program, ref, cam))
+            self._printed = None   # _layout(): the stickers, read again from this set-up's layout
+            self._constellation_live_setup = True
+            try:
+                self._setup_stencil_page(program, touch, ledger)
+            finally:
+                self._constellation_live_setup = False
+            self.page_record.update(page_source="constellation", profile=profile, markers=ref.marker_ids())
+            if getattr(self, "tracker", None) is not None:
+                self.tracker.set_constellation(ref, profile=profile, t0=self.overhead_at)
+            self.event(Event.KIND_PAGE, f"constellation page ready ({profile}, markers={ref.marker_ids()})")
+            return
+
+        if not again and not afresh and "frame" in cfg and "reference" in cfg:
+            cam = np.asarray(cfg["frame"], dtype=float).reshape(4, 4)
+            ref = ConstellationReference.from_dict(cfg["reference"])
+            sizes = {int(k): float(v) for k, v in (cfg.get("marker_sizes_m") or {}).items()}
+            overhead = np.asarray(cfg["overhead"], dtype=float).reshape(4, 4) if "overhead" in cfg else None
+            align = None
+            if overhead is not None:
+                t_align = (np.asarray(cfg["slid"], dtype=float).reshape(4, 4) if "slid" in cfg
+                           else cam @ np.linalg.inv(overhead))
+                align = (t_align[:3, :3], t_align[:3, 3])
+            self._apply_constellation_page(cam, ref, profile, sizes, again=False, ledger=ledger,
+                                           overhead=overhead, align=align, program=program)
+            return
+
+        allowed_ids, edge_sizes_m, default_edge_m = self._constellation_fiducial_cfg()
+        if not again and not afresh and "reference" in cfg:
+            ref = ConstellationReference.from_dict(cfg["reference"])
+            if (aligned := self._try_reference_overhead_lock(ref, allowed_ids, edge_sizes_m)) is not None:
+                rot, trans = aligned
+                base_frame = fit_constellation_frame(ref.corners_base)
+                t_align = np.eye(4, dtype=float)
+                t_align[:3, :3], t_align[:3, 3] = rot, trans
+                cam = t_align @ base_frame
+                sizes = infer_marker_sizes_m(ref.corners_base, edge_sizes_m, default_edge_m)
+                self._apply_constellation_page(
+                    cam, ref, profile, sizes, again=False, ledger=ledger, overhead=base_frame, align=(rot, trans),
+                    program=program,
+                )
+                return
+
+        if ledger is not None and hasattr(self, "io") and hasattr(self, "kin"):
+            self.clear_view(ledger)
+        setup_since = self.clock.now() if hasattr(self, "clock") else None
+        ov_corners = self._capture_constellation_overhead(allowed_ids, edge_sizes_m, since=setup_since, pool_s=1.2)
+        if not ov_corners:
+            raise RuntimeError("constellation setup: no overhead constellation stickers detected")
+        anchor = self._constellation_head_anchor()
+        clustered = cluster_constellation_corners(ov_corners, anchor_point=anchor)
+        cam = fit_constellation_frame(clustered)
+        ref, sizes = self._scan_constellation_views(cam, clustered, allowed_ids, edge_sizes_m,
+                                                    default_edge_m, cfg, ledger)
+        cam = fit_constellation_frame(cluster_constellation_corners(ref.corners_base, anchor_point=anchor))
+        self._apply_constellation_page(cam, ref, profile, sizes, again=again, ledger=ledger, program=program)
+
+    def _relock_constellation_priors(self) -> list:
+        node = getattr(self, "node", None)
+        head_ref = getattr(self, "_constellation_head_ref", None)
+        if node is None or not hasattr(node, "head_prior") or head_ref is None:
+            return []
+        prior = node.head_prior(self.arm, head_ref)
+        return [prior] if prior.valid else []
+
+    def _relock_wrist_confirm(self, pred_cam: np.ndarray, allowed_ids: set[int], cfg: dict, ledger) -> list | None:
+        """Capture 1 quick wrist confirmation frame over `pred_cam`; None if view is unreachable."""
+        if not self._constellation_wrist_active():
+            return []
+        prev_camera = getattr(self, "camera", None)
+        prev_surface = getattr(self, "surface_field", None)
+        self.camera, self.surface_field = pred_cam.copy(), None
+        try:
+            targets = self._plan_constellation_view_targets(pred_cam, cfg, max_views=1)
+            if not targets:
+                self.event(Event.KIND_PAGE, "constellation fast re-lock: no reachable wrist confirmation view")
+                return None
+            cam_dev = self._ensure_constellation_camera()
+            clear = float(cfg.get("clearance_m", 0.015))
+            self.move(lambda q=targets[0][1]: self._transit(self.io.seed(), q, 0.5 * clear),
+                      P.PHASE_TRAVEL, "constellation fast re-lock confirm", ledger)
+            self.clock.sleep(float(cfg.get("settle_s", 0.5)))
+            obs, _ = self._capture_constellation_view(cam_dev, self.io.measured(), allowed_ids,
+                                                      int(cfg.get("frames", 2)))
+            return obs
+        finally:
+            self.camera, self.surface_field = prev_camera, prev_surface
+
+    def _relock_quality_ok(self, warp, wrist_obs: list, ref, tracker, cfg: dict) -> bool:
+        if not warp.locked or warp.peel_flags:
+            return False
+        if wrist_obs:
+            confirmed = {int(m) for o in wrist_obs for m in o.corners_px if int(m) in ref.corners_base}
+            max_rms = float(cfg.get("relock_max_rms_px", 5.0))
+            if not confirmed or warp.reproj_rms_px is None or warp.reproj_rms_px > max_rms:
+                return False
+        return True
+
+    def _recheck_seen_excluded(self, tracker, warp, seen_prev: list[int], wrist_obs: list, ov_obs, priors: list, cfg: dict):
+        """Keep observed previously excluded markers excluded unless re-inclusion fits cleanly (z<=2, |noff|<=1.5mm)."""
+        obs_ids = {int(m) for m in ov_obs.corners_base} | {int(m) for o in wrist_obs for m in o.corners_px}
+        if not seen_prev or len((obs_ids & set(tracker.active_marker_ids())) - set(seen_prev)) < 2:
+            return warp
+        prev_excl = set(tracker._excluded)
+        prev_state = (tracker._last_rot.copy(), tracker._last_trans.copy(), tracker._prev_rot.copy())
+        tracker.exclude_markers(seen_prev)
+        sub_warp = tracker.update(wrist=wrist_obs, overhead=ov_obs, priors=priors)
+        if not self._relock_quality_ok(sub_warp, wrist_obs, tracker.reference, tracker, cfg):
+            tracker._excluded = prev_excl
+            tracker._rebuild_marker_index()
+            tracker._last_rot, tracker._last_trans, tracker._prev_rot = prev_state
+            return warp
+        still_bad = [
+            m for m in seen_prev
+            for z_m, noff_m in (tracker.marker_relock_residual(m, sub_warp, wrist_obs, ov_obs, priors),)
+            if z_m > 2.0 or (noff_m is not None and abs(noff_m) > 0.0015)
+        ]
+        if len(still_bad) == len(seen_prev):
+            return sub_warp
+        tracker._excluded = prev_excl | set(still_bad)
+        tracker._rebuild_marker_index()
+        tracker._last_rot, tracker._last_trans, tracker._prev_rot = prev_state
+        return tracker.update(wrist=wrist_obs, overhead=ov_obs, priors=priors) if still_bad else warp
+
+    def _relock_solve_constellation(self, ref, ov_corners, wrist_obs: list, rot_seed, trans_seed, profile: str, cfg: dict):
+        from tatbot_session.constellation import ConstellationTracker, OverheadObservation
+
+        ov_obs = OverheadObservation(ov_corners)
+        priors = self._relock_constellation_priors()
+        tracker = ConstellationTracker(ref, profile=profile)
+        tracker.set_seed_pose(rot_seed, trans_seed)
+        warp = tracker.update(wrist=wrist_obs, overhead=ov_obs, priors=priors)
+        if warp.locked and warp.peel_flags:
+            clean_warp, peel_why = self._evaluate_constellation_peel(
+                tracker, warp, wrist=wrist_obs, overhead=ov_obs, priors=priors, commit=False,
+            )
+            if clean_warp is None:
+                self.event(Event.KIND_PAGE, f"constellation fast re-lock rejected: {peel_why}")
+                return None, None
+            warp = clean_warp
+        if not self._relock_quality_ok(warp, wrist_obs, ref, tracker, cfg):
+            return None, None
+        obs_ids = {int(m) for m in ov_corners} | {int(m) for o in wrist_obs for m in o.corners_px}
+        prev_excl = [int(m) for m in (self.page_record.get("excluded_markers") or ()) if int(m) in ref.corners_base]
+        unseen_prev = [m for m in prev_excl if m not in obs_ids]
+        if unseen_prev and len(set(tracker.active_marker_ids()) - set(unseen_prev)) >= 2:
+            tracker.exclude_markers(unseen_prev)
+            warp = tracker.update(wrist=wrist_obs, overhead=ov_obs, priors=priors)
+            if not self._relock_quality_ok(warp, wrist_obs, ref, tracker, cfg):
+                return None, None
+        seen_prev = [m for m in prev_excl if m in obs_ids and m not in tracker._excluded]
+        warp = self._recheck_seen_excluded(tracker, warp, seen_prev, wrist_obs, ov_obs, priors, cfg)
+        if not self._relock_quality_ok(warp, wrist_obs, ref, tracker, cfg):
+            return None, None
+        return tracker, warp
+
+    @staticmethod
+    def _shift_hold_fit(hold_fit, step_rel: np.ndarray):
+        if not (isinstance(hold_fit, tuple) and len(hold_fit) == 2):
+            return hold_fit
+        rot, trans = step_rel[:3, :3], step_rel[:3, 3]
+        base_hf, holds_hf = hold_fit
+        shifted = []
+        for h in holds_hf:
+            entry = dict(h)
+            for key in ("point", "tip"):
+                if entry.get(key) is not None:
+                    entry[key] = rot @ np.asarray(entry[key], float) + trans
+            if entry.get("patch") is not None:
+                entry["patch"] = np.asarray(entry["patch"], float) @ rot.T + trans
+            shifted.append(entry)
+        return step_rel @ np.asarray(base_hf, float), shifted
+
+    def _shift_constellation_holds(self, step_rel: np.ndarray) -> None:
+        """Carry Setup 0 hold/touch geometry into a fast re-locked frame and drop stale transient hover skin caches."""
+        self._hop_from = None
+        self._skins, self._ride, self._ridden = [], ("", 0.0), None
+        if np.allclose(step_rel, np.eye(4, dtype=float), atol=1e-9):
+            return
+        rot, trans = step_rel[:3, :3], step_rel[:3, 3]
+        patches = getattr(self, "_patches", None)
+        if isinstance(patches, dict):
+            self._patches = {k: np.asarray(v, float) @ rot.T + trans for k, v in patches.items()}
+        self._hold_fit = self._shift_hold_fit(getattr(self, "_hold_fit", None), step_rel)
+        rec = getattr(self, "page_record", None)
+        if not isinstance(rec, dict):
+            return
+        for touch in rec.get("touches") or ():
+            if touch.get("contact") is not None:
+                touch["contact"] = (rot @ np.asarray(touch["contact"], float) + trans).tolist()
+        for read in rec.get("gauge") or ():
+            if read.get("point") is not None:
+                read["point"] = (rot @ np.asarray(read["point"], float) + trans).tolist()
+            if read.get("tcp") is not None:
+                read["tcp"] = (step_rel @ np.asarray(read["tcp"], float)).tolist()
+            if read.get("normal") is not None:
+                read["normal"] = (rot @ np.asarray(read["normal"], float)).tolist()
+
+    def _relock_used_frame(self) -> np.ndarray:
+        if hasattr(self, "used"):
+            return self.used()
+        trim = (((getattr(self, "stack", None) or {}).get("page") or {}).get("trim") or {}).get(
+            getattr(self, "arm", "xarm"), [0.0, 0.0],
+        )
+        return geometry.page_used(self.camera, self.correction, trim)
+
+    def _commit_fast_relock(self, tracker, warp, base_ref: np.ndarray, t_warp: np.ndarray, ledger) -> None:
+        self._constellation_tracker = tracker
+        self._constellation_warp = warp
+        self._peel_reacquire_why = ""
+        self._wrist_rots = []
+        self._approach_high = bool(hasattr(self, "_curved") and self._curved())
+        self._setup_index = getattr(self, "_setup_index", -1) + 1
+        if warp.excluded_markers:
+            self.page_record["excluded_markers"] = list(warp.excluded_markers)
+        else:
+            self.page_record.pop("excluded_markers", None)
+        used_now = self._relock_used_frame()
+        if getattr(self, "placed", None) is not None and hasattr(self, "_place"):
+            self.placed = self._place(used_now)
+        self.page_record.update({
+            "setup_index": self._setup_index,
+            "camera_at_setup": self.camera.tolist(),
+            "slid": t_warp.tolist(),
+            "correction": self.correction.tolist(),
+            "prior_correction": self.prior_correction.tolist(),
+            "used": used_now.tolist(),
+        })
+        if "touched" in self.page_record:
+            self.page_record["touched"] = (self.camera @ self.correction).tolist()
+        if isinstance(self.page_record.get("surface"), dict):
+            self.page_record["surface"]["base_from_page"] = used_now.tolist()
+        if getattr(self, "pen", None) is not None and dataclasses.is_dataclass(self.pen):
+            self.page_record["pen"] = dataclasses.asdict(self.pen)
+        if isinstance(self.page_record.get("constellation"), dict):
+            self.page_record["constellation"].update({
+                "frame": self.camera.tolist(), "overhead": base_ref.tolist(), "slid": t_warp.tolist(),
+            })
+        if ledger is not None:
+            aborted = getattr(self, "_aborted_pages", ())
+            ledger.append("page", self.arm, page=self.page_record, workspace=self.workspace(), preceding=aborted)
+            if isinstance(aborted, list):
+                aborted.clear()
+            self.go_ready(ledger)
+        self.event(Event.KIND_PAGE, f"constellation fast re-lock succeeded (rms={warp.reproj_rms_px})")
+
+    def _try_fast_relock_constellation(self, program: dict | None, ledger) -> bool:
+        """Attempt fast Kabsch SE(3) + 1-view wrist-confirmed re-lock of `self._constellation_ref`."""
+        from tatbot_session.constellation import align_reference_to_overhead, fit_constellation_frame
+
+        ref = getattr(self, "_constellation_ref", None)
+        if ref is None:
+            return False
+        cfg = self._constellation_cfg(program)
+        allowed_ids, edge_sizes_m, _ = self._constellation_fiducial_cfg()
+        ov_corners = self._capture_constellation_overhead(allowed_ids, edge_sizes_m,
+                                                          since=self.clock.now(), timeout_s=2.0)
+        aligned = align_reference_to_overhead(ref, ov_corners) if ov_corners else None
+        if aligned is None:
+            return False
+        rot_seed, trans_seed = aligned
+        t_seed = np.eye(4, dtype=float)
+        t_seed[:3, :3], t_seed[:3, 3] = rot_seed, trans_seed
+        base_ref = self.overhead if self.overhead is not None else fit_constellation_frame(ref.corners_base)
+        wrist_obs = self._relock_wrist_confirm(t_seed @ base_ref, set(ref.marker_ids()), cfg, ledger)
+        if wrist_obs is None or (self._constellation_wrist_active() and not wrist_obs):
+            return False
+        profile = getattr(self, "_constellation_profile", None) or str(cfg.get("profile", "scalp_rigid"))
+        tracker, warp = self._relock_solve_constellation(ref, ov_corners, wrist_obs, rot_seed, trans_seed, profile, cfg)
+        if tracker is None:
+            return False
+        t_warp = np.eye(4, dtype=float)
+        t_warp[:3, :3], t_warp[:3, 3] = warp.rot, warp.trans
+        old_slid_raw = getattr(self, "slid", None)
+        old_slid = np.eye(4, dtype=float) if old_slid_raw is None else np.asarray(old_slid_raw, float)
+        old_camera = getattr(self, "camera", None)
+        old_corr = np.asarray(getattr(self, "correction", np.eye(4, dtype=float)), float)
+        preserved_corr = (
+            np.linalg.inv(base_ref) @ np.linalg.inv(old_slid) @ np.asarray(old_camera, float) @ old_corr
+            if old_camera is not None else np.eye(4, dtype=float)
+        )
+        self.slid = t_warp
+        self._setup_slid = t_warp.copy()
+        self.camera = t_warp @ base_ref
+        self.overhead_at = self.clock.now()
+        self.correction = preserved_corr
+        self.prior_correction = preserved_corr.copy()
+        self._shift_constellation_holds(t_warp @ np.linalg.inv(old_slid))
+        if isinstance(getattr(self, "_placing", None), dict):
+            self._placing["cam"] = self.camera.copy()
+            self._placing["prior"] = self.camera @ self.correction
+        self._commit_fast_relock(tracker, warp, base_ref, t_warp, ledger)
+        return True
+
+    def _sync_constellation_exclude(self, marker_ids) -> None:
+        for trk in (getattr(self, "_constellation_tracker", None),
+                    getattr(getattr(self, "tracker", None), "constellation", None)):
+            if trk is not None and hasattr(trk, "exclude_markers"):
+                trk.exclude_markers(marker_ids)
+
+    def _take_peel_stop(self) -> str | None:
+        why = getattr(self, "_peel_reacquire_why", "")
+        if not why:
+            return None
+        self._peel_reacquire_why = ""
+        return why
+
+    @staticmethod
+    def _constellation_clean_obs_ids(tracker, wrist, overhead, active: set[int], peel_flags: dict) -> list[int]:
+        obs_ids = {int(m) for o in (wrist or ()) for m in o.corners_px if int(m) in active}
+        if overhead is not None:
+            obs_ids.update(int(m) for m in overhead.corners_base
+                           if int(m) in active and m in tracker.reference.overhead_bias)
+        pool = obs_ids if obs_ids else active
+        return sorted(pool - set(peel_flags))
+
+    @staticmethod
+    def _constellation_clean_obs_count(tracker, wrist, overhead, active: set[int], peel_flags: dict) -> int:
+        return len(_PageMixin._constellation_clean_obs_ids(tracker, wrist, overhead, active, peel_flags))
+
+    @staticmethod
+    def _two_marker_tilt_why(tracker, clean_warp, clean_ref: list[int], pre_rot, full_rot, sigma_w: float) -> str:
+        if pre_rot is None:
+            return ""
+        from tatbot_session.constellation import fit_constellation_frame
+
+        m_a, m_b = clean_ref
+        c_a = tracker.reference.corners_base[m_a].mean(axis=0)
+        c_b = tracker.reference.corners_base[m_b].mean(axis=0)
+        n_ref = fit_constellation_frame(tracker.reference.corners_base)[:3, 2]
+        n_clean = clean_warp.rot @ n_ref
+        oop_rad = math.acos(float(np.clip(np.dot(n_clean, pre_rot @ n_ref), -1.0, 1.0)))
+        baseline = max(float(np.linalg.norm(c_a - c_b)), 1e-3)
+        tilt_tol = max(0.055, 1.25 * sigma_w / baseline)
+        if oop_rad <= tilt_tol:
+            return ""
+        if full_rot is not None:
+            oop_full = math.acos(float(np.clip(np.dot(n_clean, full_rot @ n_ref), -1.0, 1.0)))
+            if oop_full <= max(tilt_tol, 0.105):
+                return ""
+        return (f"remaining 2-marker out-of-plane tilt {math.degrees(oop_rad):.2f}deg > "
+                f"{math.degrees(tilt_tol):.2f}deg (likely multi-marker outward peel)")
+
+    @staticmethod
+    def _excluded_marker_inward_why(tracker, clean_warp, peeled_id: int,
+                                    *, wrist=None, overhead=None) -> str:
+        """Reject single-marker exclusion when the excluded marker sits inward of the remaining subset."""
+        if not hasattr(tracker, "marker_normal_offset_for_warp"):
+            return ""
+        sigma_w = float(getattr(tracker.profile, "sigma_warp_m", 0.0))
+        noff = tracker.marker_normal_offset_for_warp(peeled_id, clean_warp, wrist or [], overhead)
+        inward_tol = max(1.5 * sigma_w, 0.0020)
+        if noff is not None and noff < -inward_tol:
+            return f"excluded marker {peeled_id} sits {noff * 1e3:+.2f}mm inward (likely multi-marker outward peel)"
+        return ""
+
+    @staticmethod
+    def _verify_two_marker_clean_subset(tracker, clean_warp, clean_ref: list[int], peeled_id: int,
+                                        *, wrist=None, overhead=None, pre_rot=None, full_rot=None) -> str:
+        """Verify remaining 2 markers against reference + outward peel normal before allowing n=3 exclusion."""
+        if wrist and clean_warp.reproj_rms_px is not None:
+            max_rms = max(4.0 * max((float(o.sigma_px) for o in wrist), default=0.8), 3.5)
+            if clean_warp.reproj_rms_px > max_rms:
+                return f"remaining 2-marker reprojection RMS {clean_warp.reproj_rms_px:.2f}px > {max_rms:.2f}px"
+        sigma_w = float(getattr(tracker.profile, "sigma_warp_m", 0.0))
+        if sigma_w > 1e-6 and clean_warp.warps_m:
+            max_w = max(float(np.linalg.norm(v)) for v in clean_warp.warps_m.values())
+            w_tol = max(2.5 * sigma_w, 0.0020)
+            if max_w > w_tol:
+                return f"remaining 2-marker warp {max_w * 1e3:.2f}mm > {w_tol * 1e3:.2f}mm"
+        m_a, m_b = clean_ref
+        bias = getattr(tracker.reference, "overhead_bias", {})
+        if overhead is not None and m_a in overhead.corners_base and m_b in overhead.corners_base and m_a in bias and m_b in bias:
+            p_a = np.asarray(overhead.corners_base[m_a], float).mean(axis=0) - np.asarray(bias[m_a], float).mean(axis=0)
+            p_b = np.asarray(overhead.corners_base[m_b], float).mean(axis=0) - np.asarray(bias[m_b], float).mean(axis=0)
+            d_obs = float(np.linalg.norm(p_a - p_b))
+            d_ref = float(np.linalg.norm(
+                tracker.reference.corners_base[m_a].mean(axis=0) - tracker.reference.corners_base[m_b].mean(axis=0)
+            ))
+            dist_tol = max(3.5 * float(getattr(overhead, "sigma_m", 0.0012)), 2.5 * sigma_w, 0.0030)
+            if abs(d_obs - d_ref) > dist_tol:
+                return f"remaining 2-marker spacing mismatch {abs(d_obs - d_ref) * 1e3:.2f}mm > {dist_tol * 1e3:.2f}mm"
+        inward_why = _PageMixin._excluded_marker_inward_why(
+            tracker, clean_warp, peeled_id, wrist=wrist, overhead=overhead,
+        )
+        if inward_why:
+            return inward_why
+        return _PageMixin._two_marker_tilt_why(tracker, clean_warp, clean_ref, pre_rot, full_rot, sigma_w)
+
+    @staticmethod
+    def _verify_peel_clean_subset(tracker, clean_warp, clean_obs_ids: list[int], peeled_id: int,
+                                  *, wrist=None, overhead=None, pre_rot=None, full_rot=None) -> str:
+        if not clean_warp.locked or clean_warp.peel_flags:
+            return f"locked={clean_warp.locked}, peel_flags={clean_warp.peel_flags}"
+        if len(clean_obs_ids) == 2:
+            return _PageMixin._verify_two_marker_clean_subset(
+                tracker, clean_warp, clean_obs_ids, peeled_id, wrist=wrist, overhead=overhead,
+                pre_rot=pre_rot, full_rot=full_rot,
+            )
+        return _PageMixin._excluded_marker_inward_why(
+            tracker, clean_warp, peeled_id, wrist=wrist, overhead=overhead,
+        )
+
+    def _evaluate_constellation_peel(self, tracker, warp, *, wrist=None, overhead=None, priors=None, op_id: str = "",
+                                     commit: bool = True):
+        """Isolate a single peeled sticker when >= 2 clean reference & observed markers remain under extreme gate."""
+        if not warp.peel_flags:
+            return warp, ""
+        max_z = max(float(v) for v in warp.peel_flags.values())
+        extreme_gate = float(getattr(tracker.profile, "peel_extreme_sigma_gate",
+                                     6.0 * tracker.profile.peel_sigma_gate))
+        active = set(tracker.active_marker_ids() if hasattr(tracker, "active_marker_ids")
+                     else tracker.reference.marker_ids())
+        clean_ref = sorted(active - set(warp.peel_flags))
+        clean_obs_ids = self._constellation_clean_obs_ids(tracker, wrist, overhead, active, warp.peel_flags)
+        clean_obs = len(clean_obs_ids)
+        if len(warp.peel_flags) != 1 or len(clean_ref) < 2 or clean_obs < 2 or max_z > extreme_gate:
+            return None, (f"constellation sticker peel gate ({dict(warp.peel_flags)}, "
+                          f"clean_ref={len(clean_ref)}, clean_obs={clean_obs}, max_z={max_z:.2f}/{extreme_gate:.1f})")
+        peeled_id = next(iter(warp.peel_flags))
+        prev_excluded = set(getattr(tracker, "_excluded", ()))
+        prev_rot = tracker._last_rot.copy() if hasattr(tracker, "_last_rot") else None
+        prev_trans = tracker._last_trans.copy() if hasattr(tracker, "_last_trans") else None
+        pre_update_rot = tracker._prev_rot.copy() if hasattr(tracker, "_prev_rot") else None
+        prior_rot = next((p.rot for p in (priors or ())
+                          if getattr(p, "valid", False) and getattr(p, "sigma_rot_rad", 0.0) > 0), None)
+        tracker.exclude_markers([peeled_id])
+        clean_warp = tracker.update(wrist=wrist, overhead=overhead, priors=priors)
+        detail = self._verify_peel_clean_subset(
+            tracker, clean_warp, clean_obs_ids, peeled_id, wrist=wrist, overhead=overhead,
+            pre_rot=(prior_rot if prior_rot is not None else pre_update_rot), full_rot=warp.rot,
+        )
+        if detail:
+            if hasattr(tracker, "_excluded"):
+                tracker._excluded = prev_excluded
+                tracker._rebuild_marker_index()
+            if prev_rot is not None:
+                tracker._last_rot = prev_rot
+            if prev_trans is not None:
+                tracker._last_trans = prev_trans
+            if pre_update_rot is not None:
+                tracker._prev_rot = pre_update_rot
+            return None, f"constellation peel re-solve failed after excluding {peeled_id} ({detail})"
+        if commit:
+            self._sync_constellation_exclude([peeled_id])
+            if isinstance(getattr(self, "page_record", None), dict):
+                self.page_record["excluded_markers"] = sorted(
+                    set(self.page_record.get("excluded_markers") or ()) | {peeled_id}
+                )
+            self.event(Event.KIND_PAGE, f"constellation sticker peel: excluded marker {peeled_id} (z={max_z:.2f}); "
+                       f"{len(clean_ref)} clean markers remain", op_id)
+        return clean_warp, ""
+
+    def update_constellation(self, t: float, *, wrist=None, overhead=None, priors=None,
+                             program=None, ledger=None, op_id: str = ""):
+        """Update live constellation pose and enforce the peel-gate safety policy."""
         tracker = getattr(self, "_constellation_tracker", None)
         if tracker is None:
             return None
         warp = tracker.update(wrist=wrist, overhead=overhead, priors=priors)
         if not warp.locked:
             return warp
-        t_warp = np.eye(4, dtype=float)
-        t_warp[:3, :3] = warp.rot
-        t_warp[:3, 3] = warp.trans
-        self.slid = t_warp
-        self.camera = t_warp @ self.overhead
+        if not hasattr(self, "_evaluate_constellation_peel"):
+            if warp.peel_flags:
+                self.event(Event.KIND_PAGE, f"constellation sticker peel alert: {warp.peel_flags}")
+            t_warp = warp.se3
+            self.slid = t_warp
+            self.camera = t_warp @ self.overhead
+            return warp
         if warp.peel_flags:
-            self.event(Event.KIND_PAGE, f"constellation sticker peel alert: {warp.peel_flags}")
+            clean_warp, peel_why = self._evaluate_constellation_peel(
+                tracker, warp, wrist=wrist, overhead=overhead, priors=priors, op_id=op_id,
+            )
+            if clean_warp is None:
+                self._peel_reacquire_why = peel_why
+                self.event(Event.KIND_PAGE, f"constellation peel stop: {peel_why}", op_id)
+                if program is not None and ledger is not None:
+                    self._afresh = True
+                    self._reacquire_move(program, ledger, peel_why, op_id)
+                return warp
+            warp = clean_warp
+        self._constellation_warp = warp
+        trk = getattr(self, "tracker", None)
+        fused = trk is not None and (getattr(trk, "tracker_modes", None) or {}).get("constellation") == "fused"
+        if not fused:
+            t_warp = warp.se3
+            self.slid = t_warp
+            self.camera = t_warp @ self.overhead
         return warp
 
     def setup_page(self, program: dict | None, touch: bool, ledger=None) -> None:
         self._heading_deg = (program or {}).get("page", {}).get("heading_deg")
         self.snag_guard(False)
-        if self.stack["page"]["source"] == "constellation":
+        if _page_by_constellation(self.stack, program):
             self._setup_constellation_page(program, touch, ledger)
             return
+        self._constellation_layout = None
         self._setup_stencil_page(program, touch, ledger)
 
     def _setup_stencil_page(self, program: dict | None, touch: bool, ledger=None) -> None:
@@ -597,6 +1719,7 @@ class _PageMixin:
             self.clock.now() - float(self.stack["page"].get("max_lost_s", 5.0)))]
         cam = self.camera = self._level_start(cam, found, kept)
         self.overhead_at, self.slid = self.clock.now(), np.eye(4)
+        self._setup_slid = np.eye(4)
         self._watch_from(program)
         if found is None:   # the last page, raised, is the prior: no correction from an overhead pose
             self.correction = self.prior_correction = np.eye(4)
@@ -1128,7 +2251,12 @@ class _PageMixin:
         """The print's tile: the wrist port's when present (ports.WristPort), else the installed reference."""
         if getattr(self.wrist_port, "tile", None) is not None:
             return self.wrist_port.tile
-        if self.stack["page"]["source"] == "constellation" and getattr(self, "_constellation_layout", None) is not None:
+        rec = getattr(self, "page_record", None) or {}
+        is_const = (self.stack["page"]["source"] == "constellation"
+                    or rec.get("source") == "constellation"
+                    or rec.get("page_source") == "constellation"
+                    or bool(getattr(self, "_constellation_live_setup", False)))
+        if is_const and getattr(self, "_constellation_layout", None) is not None:
             return self._constellation_layout   # the stickers (_setup_constellation_page)
         from tatbot_session import inspect as ins
 
@@ -1563,6 +2691,106 @@ class _PageMixin:
         self.event(Event.KIND_PAGE, f"writing reference: buffer {self.pen.height_m * 1000:.2f} mm; "
                    f"at least {evidence['lift_m'] * 1000:.2f} mm over the completed source path")
 
+    def _constellation_active_ids(self) -> set[int]:
+        for trk in (getattr(self, "_constellation_tracker", None),
+                    getattr(getattr(self, "tracker", None), "constellation", None)):
+            if trk is not None and hasattr(trk, "active_marker_ids"):
+                return set(trk.active_marker_ids())
+        ref = getattr(self, "_constellation_ref", None)
+        if ref is None:
+            return set()
+        excluded = set((getattr(self, "page_record", None) or {}).get("excluded_markers") or ())
+        return set(ref.marker_ids()) - excluded
+
+    def _active_constellation_ref(self):
+        from tatbot_session.constellation import ConstellationReference
+
+        ref = getattr(self, "_constellation_ref", None)
+        if ref is None:
+            return None
+        active = self._constellation_active_ids()
+        if not active or len(active) == len(ref.corners_base):
+            return ref
+        return ConstellationReference(
+            corners_base={m: ref.corners_base[m] for m in sorted(active) if m in ref.corners_base},
+            overhead_bias={m: ref.overhead_bias[m] for m in sorted(active) if m in ref.overhead_bias},
+        )
+
+    def _fresh_constellation_obs(self, since: float) -> list:
+        node = getattr(self, "node", None)
+        if node is None or not hasattr(node, "measured_constellations"):
+            return []
+        rows = node.measured_constellations(self.arm, since)
+        if not rows:
+            return []
+        if rows[-1][0] > self.clock.now():
+            return []
+        cutoff_fn = getattr(node, "first_constellation_after_retirement", None)
+        if callable(cutoff_fn):
+            first = cutoff_fn()
+            rows = [(t, obs) for t, obs in rows if t >= first]
+        return rows
+
+    def _constellation_overhead_poses(self, since: float, *, min_markers: int = 2) -> list[tuple[float, np.ndarray]]:
+        from tatbot_session.constellation import align_reference_to_overhead
+
+        ref = self._active_constellation_ref()
+        if ref is None:
+            return []
+        plane_normal = self.used()[:3, 2] if getattr(self, "camera", None) is not None else None
+        poses: list[tuple[float, np.ndarray]] = []
+        for t, obs in self._fresh_constellation_obs(since):
+            shared = {m: obs.corners_base[m] for m in ref.corners_base if m in obs.corners_base}
+            if len(shared) < min_markers:
+                continue
+            aligned = align_reference_to_overhead(ref, shared, plane_normal=plane_normal)
+            if aligned is None:
+                continue
+            t_mat = np.eye(4, dtype=float)
+            t_mat[:3, :3], t_mat[:3, 3] = aligned
+            poses.append((t, t_mat))
+        return poses
+
+    @staticmethod
+    def _median_se3(poses: list[np.ndarray]) -> np.ndarray:
+        from scipy.spatial.transform import Rotation
+
+        base_rot = poses[0][:3, :3]
+        rotvecs = np.array([Rotation.from_matrix(base_rot.T @ p[:3, :3]).as_rotvec() for p in poses])
+        out = np.eye(4, dtype=float)
+        out[:3, :3] = base_rot @ Rotation.from_rotvec(np.median(rotvecs, axis=0)).as_matrix()
+        out[:3, 3] = np.median([p[:3, 3] for p in poses], axis=0)
+        return out
+
+    def _constellation_delta(self, t_now: np.ndarray, points: np.ndarray) -> tuple[float, float, float]:
+        used = self.used()
+        slid = getattr(self, "slid", np.eye(4, dtype=float))
+        step = t_now @ np.linalg.inv(slid)
+        pts = np.atleast_2d(np.asarray(points, float))[:, :2]
+        at = used @ np.c_[pts, np.zeros(len(pts)), np.ones(len(pts))].T
+        diff = (step @ at - at)[:3]
+        shift = float(np.max(np.linalg.norm(diff, axis=0)))
+        rise = float(np.max(np.abs(used[:3, 2] @ diff)))
+        turn = float(geometry.rotation_angle(slid, t_now))
+        return shift, rise, turn
+
+    def _moved_by_constellation(self, points: np.ndarray) -> str:
+        since = max(getattr(self, "overhead_at", 0.0), getattr(self, "_wrist_led", -np.inf),
+                    getattr(self, "_still_from", -np.inf))
+        poses = self._constellation_overhead_poses(since)
+        if not poses:
+            return ""
+        t_now = self._median_se3([p for _, p in poses[-self.WATCH_POSES:]])
+        shift, rise, turn = self._constellation_delta(t_now, points)
+        page = self.stack["page"]
+        stop = self._track_stop_m()
+        shift_lim = stop or float(page.get("replan_translation_m", 0.050))
+        rot_lim = self.MOVED_RAD if stop else float(page.get("replan_rotation_rad", self.MOVED_RAD))
+        if shift <= shift_lim and turn <= rot_lim and rise <= self.WATCH_RISE_M:
+            return ""
+        return (f"constellation overhead reads the sheet {shift * 1e3:.1f} mm, "
+                f"{rise * 1e3:+.1f} mm normal, {np.degrees(turn):.1f} deg from the page")
+
     def refresh_page(self, program: dict, ledger, op_id: str = "") -> None:
         """Set the page up again (_reacquire, then _kept_page) when the sheet moved since this run set it up: first in
         every stroke's loop, before the watch or a hover moves the arm over it. With the print's markers kept, by them
@@ -1571,6 +2799,14 @@ class _PageMixin:
         page.replan_*."""
         page = self.stack["page"]
         if page["source"] == "fixed" or self.camera is None or self._static():
+            return
+        if peel_why := self._take_peel_stop():
+            self._afresh = True
+            self._reacquire_move(program, ledger, peel_why, op_id)
+            return
+        if self._is_constellation_active(program):
+            if why := self._moved_by_constellation(self._drawing(program)):
+                self._reacquire_move(program, ledger, why, op_id)
             return
         if self.marks is not None:
             return self._watch_marks(program, ledger, op_id)
@@ -1622,6 +2858,11 @@ class _PageMixin:
         page = self.stack["page"]
         if page["source"] == "fixed" or self.camera is None or self._static():
             return ""
+        if peel_why := getattr(self, "_peel_reacquire_why", ""):
+            return peel_why
+        if self._is_constellation_active():
+            pts = self._watch_pts if self._watch_pts is not None else np.zeros((1, 2))
+            return self._moved_by_constellation(pts)
         if self.marks is not None:
             return "" if self._watch_pts is None else self._moved_by_marks(self._watch_pts)
         return self._moved_by_pose()
@@ -1696,7 +2937,9 @@ class _PageMixin:
     # The move the page has followed since setup (slid), 3 x 3 in its plane: the markers' moves' frame.
     def _followed(self, page=None) -> np.ndarray:
         page = self.used() if page is None else page
-        return (np.linalg.inv(page) @ self.slid @ page)[np.ix_([0, 1, 3], [0, 1, 3])]
+        setup_slid = np.asarray(getattr(self, "_setup_slid", np.eye(4)), float)
+        slid_rel = self.slid @ np.linalg.inv(setup_slid)
+        return (np.linalg.inv(page) @ slid_rel @ page)[np.ix_([0, 1, 3], [0, 1, 3])]
 
     def _drawing(self, program: dict | None) -> np.ndarray:
         """The drawing's box's corners and centre (page metres), where a move of the sheet is measured."""
@@ -2040,17 +3283,19 @@ class _PageMixin:
         return (self.run_dir is not None and self.sensing.wrist == "real"
                 and bool((self.stack["page"].get("locate") or {}).get("wrist")))
 
-    def _further_frames(self, name: str | None, q, count: int, every: bool = False) -> list:
+    def _further_frames(self, name: str | None, q, count: int, every: bool = False, *,
+                        allow_uncalibrated: bool = False) -> list:
         """(view, its open camera, (colours, raw depths, meta)) of each further wrist camera page.locate.cameras
         names (track.views) that the session camera's preview has open (track.view_camera): `count` frames taken from
         now, with `name` written behind as touches/<role>/<name>.png and .npz (the tracker's seed reads the session
         camera's, touches/gauge-*.npz). A camera that fails a grab is said and left out; the session camera's goes on."""
         roles = (self.stack["page"].get("locate") or {}).get("cameras") or []
         path = gauge.calibration_path(self.arm)
-        if self._cam is None or not roles or not path.exists():
+        if self._cam is None or not roles or (not allow_uncalibrated and not path.exists()):
             return []
+        cal = self._constellation_primary_cal() if allow_uncalibrated else json.loads(path.read_text())
         out = []
-        for view in track.views(self, roles, json.loads(path.read_text())):
+        for view in track.views(self, roles, cal):
             if (other := track.view_camera(self._cam, view)) is None:
                 continue
             try:
@@ -2058,7 +3303,7 @@ class _PageMixin:
             except RuntimeError as error:
                 self.event(Event.KIND_PAGE, f"{view['role']} frames {name or ''}: {error}; the session camera's alone")
                 continue
-            depths, meta = list(other.raw_depth), other.depth_metadata
+            depths, meta = list(getattr(other, "raw_depth", []) or []), getattr(other, "depth_metadata", None)
             if name is not None and self.run_dir is not None:
                 self._later.append((None, [self._writes.submit(
                     self._write_frames, self.run_dir / "touches" / view["role"], name, colors, depths,

@@ -1431,6 +1431,8 @@ def test_a_constellation_job_is_read_by_its_own_sticker_layout(monkeypatch):
     assert out["accepted"] and out["fit"] == "markers" and seen == [layout]
     out = track._read(job)
     assert out["fit"] is False and out["error"] == "constellation mode" and seen == [layout]
+
+
 def test_a_frame_in_flight_as_a_move_stops_the_stroke_is_dropped_before_the_wait_not_logged_after_it(tmp_path, monkeypatch):
     """A stroke's frame (0.2 s apart) still with the workers when the overhead read the print 28.9 mm off was left for
     Tracker.close, which ran after the arm's retract and the ~9.5 s wait for the sheet to be still: its tip on the
@@ -1549,3 +1551,638 @@ def test_drop_unread_handles_futures_without_cancel_and_clears_state_before_canc
     tracker.drain(wait=True)
     assert logged == [] and tracker.pending == [] and tracker._pending_meta == {} and tracker._fallback_req is None
     assert events == [(track.Event.KIND_ERROR, "track: unread frames not dropped: cancel boom")]
+
+
+def test_detect_constellation_markers_suppresses_cross_pass_duplicates():
+    """Cross-pass duplicate detections separated by > 12 px are dropped, while close detections merge cleanly."""
+    import cv2
+    from tatbot_session.track import _detect_constellation_markers, _merge_constellation_pass
+
+    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
+    draw_marker = getattr(cv2.aruco, "generateImageMarker", None) or cv2.aruco.drawMarker
+    marker = draw_marker(dictionary, 101, 40)
+    img = np.full((200, 300, 3), 240, np.uint8)
+    for x0 in (40, 200):
+        img[60:100, x0:x0 + 40] = cv2.cvtColor(marker, cv2.COLOR_GRAY2BGR)
+    assert 101 not in _detect_constellation_markers(img, {101})
+
+    c0 = np.array([[10.0, 10.0], [30.0, 10.0], [30.0, 30.0], [10.0, 30.0]])
+    c_near = c0 + [3.0, 0.0]
+    c_far = c0 + [25.0, 0.0]
+    out, dups = {}, set()
+    _merge_constellation_pass([c0[None, ...]], np.array([102]), {102, 103}, out, dups)
+    _merge_constellation_pass([c_near[None, ...]], np.array([102]), {102, 103}, out, dups)
+    assert 102 in out and 102 not in dups
+
+    _merge_constellation_pass([c0[None, ...]], np.array([103]), {102, 103}, out, dups)
+    _merge_constellation_pass([c_far[None, ...]], np.array([103]), {102, 103}, out, dups)
+    assert 103 in dups
+
+
+def test_corner_depths_and_lift_constellation_corners_handle_depth_none():
+    """Missing depth returns NaNs in _corner_depths and {} in lift_constellation_corners without raising."""
+    from tatbot_session.track import _corner_depths, lift_constellation_corners
+
+    bgr = np.zeros((100, 100, 3), np.uint8)
+    k = np.array([[500.0, 0.0, 50.0], [0.0, 500.0, 50.0], [0.0, 0.0, 1.0]])
+    meta = {"color_intrinsics": {"k": k.tolist(), "coeffs": [0.0] * 5}, "depth_units_m": 1e-4}
+    rays = np.zeros((4, 2))
+    depths = _corner_depths({"bgr": bgr, "depth": None, "meta": meta}, rays, k)
+    assert len(depths) == 4 and all(np.isnan(d) for d in depths)
+    assert lift_constellation_corners(bgr, None, meta, {100: np.zeros((4, 2))}, np.eye(4)) == {}
+
+
+def test_views_warns_and_falls_back_on_mismatched_or_missing_gauge(tmp_path, monkeypatch):
+    """track.views checks measured_with == fitted_tool and falls back cleanly instead of failing setup."""
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from tatbot_session import gauge, track
+
+    monkeypatch.setattr(gauge, "CALIB", tmp_path)
+    (tmp_path / "wrist-gauge-xarm-wrist_2.json").write_text(json.dumps({
+        "measured_with": "old-tool", "tip_cam_m": [0.0, 0.0, 0.15],
+    }))
+    events = []
+    ex = SimpleNamespace(
+        repo=Path(__file__).resolve().parents[3],
+        arm="xarm",
+        tool_id="lutin-3rl-bugpin",
+        io=SimpleNamespace(q=np.zeros(7)),
+        kin=SimpleNamespace(frame=lambda q, f: np.eye(4)),
+        event=lambda kind, text: events.append((kind, text)),
+    )
+    res = track.views(ex, ["wrist_2"], {})
+    assert len(res) == 1 and res[0]["role"] == "wrist_2"
+    assert "no wrist gauge calibration" in res[0]["cal"]["source"]
+    assert res[0]["tip_cam"] is None
+    assert any("measured with old-tool" in text for _, text in events)
+
+
+def test_views_carries_mount_from_camera_without_180_flip_and_blocks_stale_primary_cal(tmp_path, monkeypatch):
+    """Calibrated wrist_1 + uncalibrated/mismatched wrist_2 must transform mount_from_camera through inv(view_from_cam)
+    and fall back cleanly when ex.io.q is None or primary cal measured_with mismatches."""
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from tatbot_session import gauge, track
+
+    monkeypatch.setattr(gauge, "CALIB", tmp_path)
+    t_tcp = np.eye(4, dtype=float)
+    t_tcp[:3, 3] = [0.35, 0.0, 0.10]
+    t_mount = np.eye(4, dtype=float)
+    t_mount[:3, 3] = [0.35, 0.0, 0.17]
+
+    # wrist_1 faces +Z in mount; wrist_2 is rotated 180 deg around Z relative to wrist_1
+    t_w1 = np.eye(4, dtype=float)
+    t_w1[:3, 3] = [0.40, 0.02, 0.15]
+    t_w2 = np.eye(4, dtype=float)
+    t_w2[:3, :3] = np.diag([-1.0, -1.0, 1.0])
+    t_w2[:3, 3] = [0.30, -0.02, 0.15]
+
+    mount_from_w1 = np.linalg.inv(t_mount) @ t_w1
+    tip_mount = (t_tcp[:3, 3] - t_mount[:3, 3]).tolist()
+    tip_w1 = (np.linalg.inv(t_w1)[:3, :3] @ (t_tcp[:3, 3] - t_w1[:3, 3])).tolist()
+    cal_w1 = {
+        "measured_with": "lutin-3rl-bugpin",
+        "mount_from_camera": mount_from_w1.tolist(),
+        "tip_mount_m": tip_mount,
+        "tip_cam_m": tip_w1,
+        "cone_end_cam_m": [0.0, 0.0, 0.02],
+    }
+
+    # io has no .q attribute (falls back to .measured())
+    ex = SimpleNamespace(
+        repo=Path(__file__).resolve().parents[3],
+        arm="xarm",
+        tool_id="lutin-3rl-bugpin",
+        io=SimpleNamespace(measured=lambda: np.zeros(7)),
+        kin=SimpleNamespace(frame=lambda q, f: t_w2 if "realsense2" in f else t_w1),
+        event=lambda kind, text: None,
+    )
+    res = track.views(ex, ["wrist_2"], cal_w1)
+    assert len(res) == 1
+    pose = track._constellation_camera_pose({"tcp": t_tcp, "cal": res[0]["cal"], "base_from_camera": t_w2})
+    assert pose is not None
+    np.testing.assert_allclose(pose[:3, :3], t_w2[:3, :3], atol=1e-9)
+    np.testing.assert_allclose(pose[:3, 3], t_w2[:3, 3], atol=1e-9)
+
+    # Stale primary cal measured_with != fitted_tool must NOT be carried onto wrist_2
+    stale_w1 = {**cal_w1, "measured_with": "stale-tool"}
+    res_stale = track.views(ex, ["wrist_2"], stale_w1)
+    assert "no wrist gauge calibration" in res_stale[0]["cal"]["source"]
+    assert res_stale[0]["tip_cam"] is None
+
+
+def test_resolve_modes_promotes_constellation_fused_without_breaking_stencil(tmp_path):
+    """_resolve_modes resolves constellation_scalp, promotes constellation=='fused' when page.source=='constellation',
+    and keeps legacy stencil mode as 'shadow'."""
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    repo = Path(__file__).resolve().parents[3]
+    (tmp_path / "program.json").write_text(json.dumps({"substrate": "silicon_skin", "placement": {"site": "forearm"}}))
+    ex_const = SimpleNamespace(
+        repo=repo, run_dir=tmp_path, arm="xarm", pen=SimpleNamespace(mode="ink"),
+        tool_id="lutin-3rl-bugpin", sensing=SimpleNamespace(wrist="real"),
+        stack={"page": {"source": "constellation"}}, page_record={}, event=lambda *a, **k: None,
+    )
+    _, _, modes_const = Tracker._resolve_modes(ex_const, {})
+    assert modes_const["constellation"] == "fused"
+
+    _, _, modes_forced_off = Tracker._resolve_modes(ex_const, {"trackers": {"constellation": "off"}})
+    assert modes_forced_off["constellation"] == "off"
+
+    ex_stencil = SimpleNamespace(
+        repo=repo, run_dir=tmp_path, arm="xarm", pen=SimpleNamespace(mode="ink"),
+        tool_id="lutin-3rl-bugpin", sensing=SimpleNamespace(wrist="real"),
+        stack={"page": {"source": "stencil"}}, page_record={}, event=lambda *a, **k: None,
+    )
+    _, _, modes_stencil = Tracker._resolve_modes(ex_stencil, {})
+    assert modes_stencil["constellation"] == "shadow"
+
+
+def _make_constellation_tracker_fixture(tmp_path, profile: str = "rigid"):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from tatbot_session.constellation import (
+        CameraIntrinsics,
+        ConstellationReference,
+        fit_constellation_frame,
+        project_points,
+    )
+    from tatbot_session.reading_log import ReadingLog
+
+    repo = Path(__file__).resolve().parents[3]
+    (tmp_path / "program.json").write_text(json.dumps({"substrate": "silicon_skin", "placement": {"site": "scalp"}}))
+    (tmp_path / "track").mkdir(exist_ok=True)
+    corners = {
+        414: np.array([[0.34, 0.06, 0.05], [0.352, 0.06, 0.05], [0.352, 0.072, 0.05], [0.34, 0.072, 0.05]]),
+        415: np.array([[0.30, 0.13, 0.05], [0.312, 0.13, 0.05], [0.312, 0.142, 0.05], [0.30, 0.142, 0.05]]),
+        444: np.array([[0.34, 0.10, 0.05], [0.352, 0.10, 0.05], [0.352, 0.112, 0.05], [0.34, 0.112, 0.05]]),
+        445: np.array([[0.27, 0.08, 0.05], [0.282, 0.08, 0.05], [0.282, 0.092, 0.05], [0.27, 0.092, 0.05]]),
+    }
+    ref = ConstellationReference(corners, {m: np.zeros((4, 3)) for m in corners})
+    base_frame = fit_constellation_frame(corners)
+    k = np.array([[640.0, 0.0, 640.0], [0.0, 640.0, 360.0], [0.0, 0.0, 1.0]])
+    intr = CameraIntrinsics(k)
+    t_bc = np.eye(4, dtype=float)
+    t_bc[:3, :3] = np.diag([1.0, -1.0, -1.0])
+    t_bc[:3, 3] = [0.315, 0.095, 0.22]
+
+    events = []
+    ex = SimpleNamespace(
+        repo=repo, run_dir=tmp_path, arm="xarm", tool_id=None, pen=SimpleNamespace(mode="hover"),
+        stack={"page": {"source": "constellation", "trim": {"xarm": [0.0, 0.0]},
+                        "track": {"mode": "correct", "stop_m": 0.008}}},
+        camera=base_frame.copy(), overhead=base_frame.copy(), overhead_at=0.0,
+        slid=np.eye(4), correction=np.eye(4), _constellation_warp=None,
+        used=lambda: ex.camera @ ex.correction,
+        _followed=lambda: (np.linalg.inv(ex.used()) @ ex.slid @ ex.used())[np.ix_([0, 1, 3], [0, 1, 3])],
+        _timed_moves=lambda since: [],
+        event=lambda kind, text, op_id="": events.append((kind, op_id, text)),
+    )
+    trk = Tracker.__new__(Tracker)
+    trk.ex = ex
+    trk.field = PageFilter()
+    trk._fed = 0.0
+    trk.pending = []
+    trk.ends, trk.print_held, trk.printed, trk._stroke_print = [], [], [], {}
+    trk.drawing, trk.drawing_tilt, trk.drawing_gap = {}, {}, {}
+    trk.drawing_tilt_step, trk._tilt_prev = {}, {}
+    trk.views, trk._draw_views = (), ()
+    trk._pending_meta, trk._fallback_req, trk._fallback_announced = {}, None, {}
+    trk._drawn_end, trk._viewing, trk.lift_reading, trk.hover_print_gap = {}, False, True, None
+    trk.skin, trk.wide, trk.drawn_far = None, [], None
+    trk.seed_apart = frozenset()
+    trk.tracker_modes = {"wrist_tags": "off", "overhead_tags": "off", "constellation": "fused"}
+    trk.constellation = None
+    trk._constellation_t0 = 0.0
+    trk.set_constellation(ref, profile=profile, t0=0.0)
+    trk.readings = ReadingLog(ex, "wrist-gauge-xarm-wrist_1.json", [])
+
+    def obs_row(live_corners: dict[int, np.ndarray], tcp_xy_page=(0.0, 0.0)):
+        tcp_3d = ex.used().copy()
+        tcp_3d[:3, 3] = tcp_3d[:3, :3] @ np.array([tcp_xy_page[0], tcp_xy_page[1], 0.01]) + tcp_3d[:3, 3]
+        tcp_3d[:3, 2] = -ex.used()[:3, 2]
+        shown = {m: project_points(c4, t_bc, intr) for m, c4 in live_corners.items()}
+        meta = {"color_intrinsics": {"k": k.tolist(), "coeffs": [0.0] * 5}}
+        return {
+            "fit": None, "error": "no fiducial-tile print installed for the page",
+            "_constellation_obs": (t_bc, meta, shown), "_constellation_tcp": tcp_3d,
+        }
+
+    return ex, trk, corners, obs_row
+
+
+def test_active_constellation_tracker_drives_page_filter_with_tile_none(tmp_path, monkeypatch):
+    """With _TILE=None, fused ConstellationTracker drives PageFilter without double-shifting after follow."""
+    from scipy.spatial.transform import Rotation
+    from tatbot_session import track
+
+    monkeypatch.setattr(track, "_TILE", None)
+    ex, trk, corners, obs_row = _make_constellation_tracker_fixture(tmp_path, profile="rigid")
+    try:
+        # 1) Setup pose -> added
+        v0 = trk._log("s0001-hover", "s0001", np.array([0.0, 0.0]), np.array([0.0, 0.0]), 1.0, obs_row(corners))
+        assert v0 == "added" and len(trk.field.samples) == 1
+
+        # 2) Shifted (+5 mm X, +3 deg Z) -> two agreeing readings shift PageFilter cleanly
+        r_s = Rotation.from_euler("z", 3.0, degrees=True).as_matrix()
+        ctr = np.mean([c.mean(axis=0) for c in corners.values()], axis=0)
+        t_s = np.array([0.005, 0.0, 0.0]) - (r_s - np.eye(3)) @ ctr
+        shifted = {m: c @ r_s.T + t_s for m, c in corners.items()}
+        v1 = trk._log("s0002-hover", "s0002", np.array([0.0, 0.0]), np.array([0.0, 0.0]), 2.0, obs_row(shifted))
+        v2 = trk._log("s0002-hover2", "s0002", np.array([0.005, 0.0]), np.array([0.005, 0.0]), 2.5,
+                      obs_row(shifted, tcp_xy_page=(0.005, 0.0)))
+        assert v1 in ("added", "held", "moved") and v2 in ("added", "moved")
+        op = {"id": "s0002", "points_m": [[0.0, 0.0], [0.01, 0.0]]}
+        corr_op, corr = trk.field.snapshot(ex._followed()).corrected(op)
+        np.testing.assert_allclose(corr_op["points_m"][0], [0.005, 0.0], atol=8e-4)
+        np.testing.assert_allclose(corr[0], [-0.005, 0.0], atol=8e-4)
+
+        # 3) Simulate _follow_sheet updating correction & slid (camera invariant): next read has ~0 residual
+        step = np.eye(4, dtype=float)
+        step[:3, :3], step[:3, 3] = r_s, t_s
+        ex.correction = np.linalg.inv(ex.camera) @ step @ ex.camera @ ex.correction
+        ex.slid = step
+        trk.followed()
+        v3 = trk._log("s0003-hover", "s0003", np.array([0.0, 0.0]), np.array([0.0, 0.0]), 3.0,
+                      obs_row(shifted), follow=ex._followed())
+        assert v3 in ("added", "moved")
+        corr_after = trk.field.snapshot(ex._followed()).corrected(op)[1]
+        np.testing.assert_allclose(corr_after[0], [0.0, 0.0], atol=8e-4)
+    finally:
+        trk.readings.close()
+
+    rows = [json.loads(line) for line in (tmp_path / "track-readings.jsonl").read_text().splitlines()]
+    assert rows and all(r["tracker"] == "constellation" and r["mode"] == "fused" for r in rows)
+
+
+def test_active_constellation_compliant_surface_plans_warped_strokes(tmp_path, monkeypatch):
+    """Non-rigid constellation warp updates ex.surface() -> WarpedSurface and ex.plan lifts/tilts strokes."""
+    from pathlib import Path
+
+    from tatbot_motion import Kinematics, PenDown, load_motion, plan_op
+    from tatbot_session import track
+    from tatbot_session.curved import WarpedSurface
+
+    monkeypatch.setattr(track, "_TILE", None)
+    ex, trk, corners, obs_row = _make_constellation_tracker_fixture(tmp_path, profile="forearm_medium")
+    try:
+        warped_corners = {m: c + (np.array([0.0, 0.0, 0.0025]) if m == 414 else np.zeros(3))
+                          for m, c in corners.items()}
+        trk._log("s0001-hover", "s0001", np.array([0.0, 0.0]), np.array([0.0, 0.0]), 1.0, obs_row(warped_corners))
+        assert ex._constellation_warp is not None and ex._constellation_warp.locked
+        from tatbot_motion.surface import PageSurface
+
+        surf = WarpedSurface(PageSurface(ex.used()), ex._constellation_warp)
+        assert not surf.flat
+        kin = Kinematics.from_repo(Path(__file__).resolve().parents[3], "xarm")
+        motion = load_motion()
+        op = {"op": "stroke", "id": "s0001", "closed": False, "points_m": [[-0.01, 0.0], [0.01, 0.0]]}
+        traj = plan_op(op, base_from_page=ex.used(), q_seed=np.asarray(kin.arm_model.rest, float),
+                       kin=kin, motion=motion, speed_m_s=0.005, surface=surf, pen=PenDown("hover", 0.005, 0.0))
+        assert len(traj.t) > 2
+    finally:
+        trk.readings.close()
+
+
+def test_legacy_stencil_mode_regression_with_shadow_constellation(tmp_path):
+    """Legacy stencil mode keeps _fit + shadow_constellation working identically without altering PageFilter."""
+    ex, trk, corners, obs_row = _make_constellation_tracker_fixture(tmp_path, profile="scalp_rigid")
+    trk.tracker_modes = {"wrist_tags": "fused", "overhead_tags": "fused", "constellation": "shadow"}
+    try:
+        row = {
+            **obs_row(corners),
+            "fit": "markers", "tip_m": [0.001, 0.002, 0.0], "cam_from_print": np.eye(4).tolist(),
+            "yaw_rad": 0.0, "inliers": 4, "ids": [1, 2, 3, 4], "rms_m": 0.0007, "accepted": True,
+        }
+        verdict = trk._log("s0001", "s0001", np.array([0.0, 0.0]), np.zeros(2), 1.0, row)
+        assert verdict == "added"
+        assert ex._constellation_warp is None
+        np.testing.assert_allclose(trk.field.samples[0][2], [0.001, 0.002])
+    finally:
+        trk.readings.close()
+    rows = [json.loads(line) for line in (tmp_path / "track-readings.jsonl").read_text().splitlines()]
+    assert any(r["tracker"] == "wrist_tags" and r["mode"] == "fused" for r in rows)
+    assert any(r["tracker"] == "constellation" and r["mode"] == "shadow" for r in rows)
+
+
+def test_submit_includes_fk_tcp_for_moving_fallback_constellation_camera_pose():
+    """_constellation_camera_pose uses fk_tcp when tcp and move_tcp are absent on moving fallback jobs."""
+    from tatbot_session import track
+
+    t_tcp = np.eye(4, dtype=float)
+    t_tcp[:3, 3] = [0.35, 0.05, 0.02]
+    cal = {
+        "mount_from_camera": np.array([[1, 0, 0, 0.04], [0, 1, 0, -0.01], [0, 0, 1, 0.02], [0, 0, 0, 1]], float),
+        "tip_mount_m": [0.0, 0.0, 0.08],
+        "tip_cam_m": [-0.04, 0.01, 0.06],
+    }
+    pose = track._constellation_camera_pose({
+        "tcp": None, "move_tcp": None, "fk_tcp": t_tcp, "cal": cal, "base_from_camera": np.eye(4),
+    })
+    np.testing.assert_allclose(pose[:3, :3] @ np.array(cal["tip_cam_m"]) + pose[:3, 3], t_tcp[:3, 3], atol=1e-9)
+
+
+def test_executor_surface_propagates_oop_se3_and_correction_and_warp_changed(tmp_path, monkeypatch):
+    """End-to-end ex.surface() propagates rigid Z/pitch/roll (rigid & compliant), reconciles ex.correction,
+    and _warp_changed_m catches uniform normal swell without false-firing on None -> rigid WarpField."""
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from scipy.spatial.transform import Rotation
+    from tatbot_session import track
+    from tatbot_session.constellation import (
+        ConstellationReference,
+        OverheadObservation,
+        fit_constellation_frame,
+        project_points,
+    )
+    from tatbot_session.curved import WarpedSurface
+    from tatbot_session.executor import ArmExecutor
+    from tatbot_session.page_filter import PageFilter
+    from tatbot_session.reading_log import ReadingLog
+
+    monkeypatch.setattr(track, "_TILE", None)
+    _, _, corners, _ = _make_constellation_tracker_fixture(tmp_path, profile="forearm_medium")
+    ref = ConstellationReference(corners, {m: np.zeros((4, 3)) for m in corners})
+    base_frame = fit_constellation_frame(corners)
+    k = np.array([[640.0, 0.0, 640.0], [0.0, 640.0, 360.0], [0.0, 0.0, 1.0]])
+    intr = track.CameraIntrinsics(k)
+    t_bc = np.eye(4)
+    t_bc[:3, :3] = np.diag([1.0, -1.0, -1.0])
+    t_bc[:3, 3] = [0.315, 0.095, 0.22]
+
+    ex = ArmExecutor.__new__(ArmExecutor)
+    ex.repo = Path(__file__).resolve().parents[3]
+    ex.run_dir = tmp_path
+    ex.arm = "xarm"
+    ex.tool_id = None
+    ex.pen = SimpleNamespace(mode="hover")
+    ex.stack = {"page": {"source": "constellation", "trim": {"xarm": [0.0, 0.0]},
+                         "surface": {"mode": "fitted", "source_replan_m": 0.0005},
+                         "track": {"mode": "correct", "stop_m": 0.008}}}
+    ex.camera = base_frame.copy()
+    ex.overhead = base_frame.copy()
+    ex.overhead_at = 0.0
+    ex.slid = np.eye(4)
+    # Non-identity gauge hold correction (+2.5 mm Z, +2 mm X)
+    ex.correction = np.eye(4)
+    ex.correction[:3, 3] = [0.002, -0.001, 0.0025]
+    ex.surface_field = None
+    ex._surface_chart = None
+    ex.surface_source = None
+    ex.marks = None
+    ex._constellation_warp = None
+    ex._constellation_ref = ref
+    ex._constellation_profile = "rigid"
+    ex.node = SimpleNamespace(constellation_overhead=lambda *a, **k: None, event=lambda *a, **k: None)
+    ex.event = lambda *a, **k: None
+
+    trk = track.Tracker.__new__(track.Tracker)
+    trk.ex = ex
+    trk.field = PageFilter()
+    trk._fed = 0.0
+    trk.pending = []
+    trk.ends, trk.print_held, trk.printed, trk._stroke_print = [], [], [], {}
+    trk.drawing, trk.drawing_tilt, trk.drawing_gap = {}, {}, {}
+    trk.drawing_tilt_step, trk._tilt_prev = {}, {}
+    trk.views, trk._draw_views = (), ()
+    trk._pending_meta, trk._fallback_req, trk._fallback_announced = {}, None, {}
+    trk._drawn_end, trk._viewing, trk.lift_reading, trk.hover_print_gap = {}, False, True, None
+    trk.skin, trk.wide, trk.drawn_far = None, [], None
+    trk.seed_apart = frozenset()
+    trk.tracker_modes = {"wrist_tags": "off", "overhead_tags": "off", "constellation": "fused"}
+    trk.constellation = None
+    trk._constellation_t0 = 0.0
+    trk.set_constellation(ref, profile="rigid", t0=0.0)
+    trk.readings = ReadingLog(ex, "wrist-gauge-xarm-wrist_1.json", [])
+    try:
+        # 1) Identity constellation + non-identity ex.correction: _constellation_ref_frame reconciles with used()
+        np.testing.assert_allclose(trk._constellation_ref_frame(), ex.used(), atol=1e-12)
+        row0 = {"fit": None, "_constellation_obs": (t_bc, {"color_intrinsics": {"k": k.tolist(), "coeffs": [0.0] * 5}},
+                                                  {m: project_points(c4, t_bc, intr) for m, c4 in corners.items()})}
+        assert trk._log("h0", "s0", None, np.zeros(2), 1.0, row0) == "added"
+        np.testing.assert_allclose(trk.field.samples[-1][2], [0.0, 0.0], atol=2e-4)
+        assert ex.surface() is None  # rigid identity: no out-of-plane delta -> flat None
+        op = {"id": "s0", "points_m": [[-0.01, 0.0], [0.01, 0.0]]}
+        assert ex._warp_changed_m(None, ex._constellation_warp, op) == pytest.approx(0.0, abs=1e-9)
+
+        # 2) Combined rigid +3 mm Z, +2.5 deg pitch, -2 deg roll + in-plane +5 mm X on "rigid" profile
+        w_id = ex._constellation_warp
+        ctr = base_frame[:3, 3]
+        r_oop = Rotation.from_euler("xyz", [-2.0, 2.5, 0.0], degrees=True).as_matrix()
+        t_oop = np.array([0.005, 0.0, 0.003]) - (r_oop - np.eye(3)) @ ctr
+        moved = {m: c @ r_oop.T + t_oop for m, c in corners.items()}
+        ex.node = SimpleNamespace(
+            constellation_overhead=lambda *a, **k: OverheadObservation(moved, captured_at=2.0),
+            event=lambda *a, **k: None,
+        )
+        row1 = {"fit": None, "_constellation_obs": (t_bc, {"color_intrinsics": {"k": k.tolist(), "coeffs": [0.0] * 5}},
+                                                  {m: project_points(c4, t_bc, intr) for m, c4 in moved.items()})}
+        trk._log("h1", "s1", None, np.zeros(2), 2.0, row1)
+        surf_rigid_oop = ex.surface()
+        assert isinstance(surf_rigid_oop, WarpedSurface) and not surf_rigid_oop.flat
+        pts_lifted, nrm_lifted = surf_rigid_oop.lift(np.array([[0.005, 0.0]]))
+        # Out-of-plane Z = +3 mm and tilted normal preserved; in-plane XY shift (+5 mm) NOT double-applied at uv=[0.005, 0]
+        assert pts_lifted[0, 2] - ex.used()[2, 3] == pytest.approx(0.003, abs=4e-4)
+        np.testing.assert_allclose(nrm_lifted[0], r_oop @ ex.used()[:3, 2], atol=0.01)
+        assert ex._warp_changed_m(w_id, ex._constellation_warp, op) >= 0.0025
+
+        # 3) Compliant forearm_medium with +2 mm uniform normal swell + local GP warp through ex.surface()
+        trk.set_constellation(ref, profile="forearm_medium", t0=0.0)
+        swelled = {m: c + np.array([0.0, 0.0, 0.002 + (0.0015 if m == 414 else 0.0)]) for m, c in corners.items()}
+        ex.node = SimpleNamespace(
+            constellation_overhead=lambda *a, **k: OverheadObservation(swelled, captured_at=3.0),
+            event=lambda *a, **k: None,
+        )
+        row2 = {"fit": None, "_constellation_obs": (t_bc, {"color_intrinsics": {"k": k.tolist(), "coeffs": [0.0] * 5}},
+                                                  {m: project_points(c4, t_bc, intr) for m, c4 in swelled.items()})}
+        trk._log("h2", "s2", None, np.zeros(2), 3.0, row2)
+        surf_comp = ex.surface()
+        assert isinstance(surf_comp, WarpedSurface) and not surf_comp.flat
+        pts_c, _ = surf_comp.lift(np.array([[0.0, 0.0]]))
+        assert pts_c[0, 2] - ex.used()[2, 3] > 0.0018
+        assert ex._warp_changed_m(w_id, ex._constellation_warp, op) > 0.0015
+    finally:
+        trk.readings.close()
+
+
+def test_cold_start_constellation_tracker_without_touches_routes_initial_move_to_sheet(tmp_path, monkeypatch):
+    """Cold-start _seed without touches/gauge-*.npz seeds PageFilter ARM covariance so a 14.4 mm initial rigid move
+    resolves into x[SHEET] (held -> moved) instead of being absorbed into x[ARM]."""
+    from types import SimpleNamespace
+
+    from tatbot_session import track
+    from tatbot_session.constellation import OverheadObservation
+
+    monkeypatch.setattr(track, "_TILE", None)
+    ex, trk, corners, obs_row = _make_constellation_tracker_fixture(tmp_path, profile="rigid")
+    ex.clock = SimpleNamespace(now=lambda: 10.0)
+    ex._followed = lambda: np.eye(3)
+    trk.correcting = True
+    try:
+        (tmp_path / "touches").mkdir(exist_ok=True)
+        trk._seed(0.0)  # no gauge-*.npz files on disk -> constellation anchor seeding
+        assert len(trk.field.samples) >= 4
+
+        shifted = {m: c + np.array([0.0144, 0.0, 0.0]) for m, c in corners.items()}
+        ex.node = SimpleNamespace(constellation_overhead=lambda *a, **k: OverheadObservation(shifted, captured_at=1.0))
+        v1 = trk._log("s0001-hover", "s0001", np.array([0.0, 0.0]), np.array([0.0, 0.0]), 1.0, obs_row(shifted))
+        assert v1 == "held"
+        assert np.linalg.norm(trk.field.x[3:5]) < 1e-4
+
+        v2 = trk._log("s0001-hover2", "s0001", np.array([0.0144, 0.0]), np.array([0.0144, 0.0]), 1.5,
+                      obs_row(shifted, tcp_xy_page=(0.0144, 0.0)))
+        assert v2 == "moved"
+        np.testing.assert_allclose(trk.field.x[:2], [0.0144, 0.0], atol=1e-3)
+        assert np.linalg.norm(trk.field.x[3:5]) < 1e-3
+    finally:
+        trk.readings.close()
+
+
+def test_empty_wrist_with_stale_or_unstamped_overhead_is_not_accepted_for_unread_stop(tmp_path, monkeypatch):
+    """Empty wrist frame (0 markers) with stale (>1.5s) or unstamped overhead must yield accepted=False so UNREAD_STOP fires."""
+    from types import SimpleNamespace
+
+    from tatbot_session import track
+    from tatbot_session.constellation import OverheadObservation
+
+    monkeypatch.setattr(track, "_TILE", None)
+    ex, trk, corners, _ = _make_constellation_tracker_fixture(tmp_path, profile="scalp_rigid")
+    k = np.array([[640.0, 0.0, 640.0], [0.0, 640.0, 360.0], [0.0, 0.0, 1.0]])
+    t_bc = np.eye(4)
+    t_bc[:3, :3] = np.diag([1.0, -1.0, -1.0])
+    t_bc[:3, 3] = [0.315, 0.095, 0.22]
+    empty_row = {
+        "fit": None, "moving": True,
+        "_constellation_obs": (t_bc, {"color_intrinsics": {"k": k.tolist(), "coeffs": [0.0] * 5}}, {}),
+    }
+    try:
+        # 1) Unstamped cached overhead_obs -> accepted=False -> UNREAD_STOP sees accepted=False
+        ex.node = SimpleNamespace(constellation_overhead=lambda *a, **k: OverheadObservation(corners))
+        trk._log("s0001-draw-1", "s0001", np.zeros(2), np.zeros(2), 10.0, dict(empty_row))
+        assert trk.drawing["s0001"][-1].accepted is False
+
+        # 2) Stale overhead_obs (4.0 s old) -> accepted=False
+        ex.node = SimpleNamespace(
+            constellation_overhead=lambda *a, max_age_s=5.0: (
+                None if max_age_s < 4.0 else OverheadObservation(corners, captured_at=6.0)
+            )
+        )
+        trk._log("s0001-draw-2", "s0001", np.zeros(2), np.zeros(2), 10.0, dict(empty_row))
+        assert trk.drawing["s0001"][-1].accepted is False
+
+        # 3) Strictly fresh overhead_obs (0.4 s old) -> accepted=True
+        ex.node = SimpleNamespace(
+            constellation_overhead=lambda *a, max_age_s=5.0: OverheadObservation(corners, captured_at=9.6)
+        )
+        trk._log("s0001-draw-3", "s0001", np.zeros(2), np.zeros(2), 10.0, dict(empty_row))
+        assert trk.drawing["s0001"][-1].accepted is True
+    finally:
+        trk.readings.close()
+
+
+def test_tracker_set_constellation_propagates_existing_exclusions(tmp_path):
+    """Tracker.set_constellation inherits excluded markers from ex._constellation_tracker and page_record."""
+    from tatbot_session.constellation import ConstellationTracker
+
+    ex, trk, corners, _ = _make_constellation_tracker_fixture(tmp_path, profile="scalp_rigid")
+    ref = trk.constellation.reference
+    try:
+        ex._constellation_tracker = ConstellationTracker(ref, profile="scalp_rigid")
+        ex._constellation_tracker.exclude_markers([414])
+        ex.page_record = {"excluded_markers": [445]}
+        trk.set_constellation(ref, profile="scalp_rigid", t0=1.0)
+        assert trk.constellation._excluded == {414, 445}
+        assert trk.constellation.active_marker_ids() == [415, 444]
+    finally:
+        trk.readings.close()
+
+
+def test_moving_skin_fit_returns_finite_tilt_gap_slope_on_warped_surface_and_sim_node_signature(tmp_path, monkeypatch):
+    """_moving_skin_fit returns finite (tilt, gap, slope) on WarpedSurface, and SimNode accepts active_ids/min_markers."""
+    from types import SimpleNamespace
+
+    from tatbot_motion.surface import HeightField, PageSurface
+    from tatbot_session import curved, gauge, track
+    from tatbot_session.constellation import WarpField
+    from tatbot_session.sim import SimNode
+
+    page = np.eye(4)
+    base_surf = PageSurface(page, HeightField((-0.05, -0.05, 0.05, 0.05)))
+    centers = np.array([[0.03, 0.03, 0.0], [-0.03, 0.03, 0.0], [0.03, -0.03, 0.0], [-0.03, -0.03, 0.0]])
+    k_gp = (0.008 ** 2) * np.exp(-0.5 * np.sum((centers[:, None, :] - centers[None, :, :]) ** 2, axis=2) / (0.06 ** 2))
+    alpha = np.linalg.solve(k_gp + 1e-16 * np.eye(4), np.zeros((4, 3)))
+    warp = WarpField(
+        rot=np.eye(3), trans=np.zeros(3), warps_m={}, peel_flags={}, modalities_used=("wrist_1",),
+        locked=True, reproj_rms_px=0.2, _centers_ref=centers, _alpha=alpha,
+        _sigma_warp_m=0.008, _ell_warp_m=0.06,
+    )
+    warped = curved.WarpedSurface(base_surf, warp)
+    xs, ys = np.meshgrid(np.linspace(-0.02, 0.02, 10), np.linspace(-0.02, 0.02, 10))
+    tilted_ring = np.column_stack([xs.ravel(), ys.ravel(), np.tan(np.radians(25.0)) * ys.ravel() + 0.001])
+
+    monkeypatch.setattr(gauge, "ring", lambda frame: tilted_ring)
+    job = {
+        "surface": warped,
+        "used": np.eye(4),
+        "cal": {"tip_cam_m": np.zeros(3)},
+        "base_from_camera": np.eye(4),
+        "move_tcp": np.eye(4),
+        "tilt": None,
+    }
+    tilt, gap, slope = track._moving_skin_fit(job, lambda: object())
+    assert tilt is not None and np.degrees(tilt) == pytest.approx(25.0, abs=0.5)
+    assert gap is not None and gap == pytest.approx(0.001, abs=1e-4)
+    assert slope is not None and slope[1] == pytest.approx(np.tan(np.radians(25.0)), abs=0.02)
+
+    sim_node = SimNode({}, tmp_path, SimpleNamespace(now=lambda: 0.0, utc=lambda: 0.0))
+    assert sim_node.constellation_last_seen_at(0.0, active_ids={414, 415}, min_markers=2) is None
+
+
+def test_watch_skin_job_survives_spawn_process_pool_with_warped_surface():
+    """Tracker._watch_skin_job runs cleanly across multiprocessing spawn with rigid and non-rigid WarpedSurface."""
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+
+    from tatbot_motion.surface import HeightField, PageSurface
+    from tatbot_session import curved, track
+    from tatbot_session.constellation import WarpField
+
+    page = np.eye(4, dtype=float)
+    page[:3, 3] = [0.35, 0.02, 0.05]
+    base_surf = PageSurface(page, HeightField((-0.05, -0.05, 0.05, 0.05)))
+    centers = np.array([[0.38, 0.05, 0.05], [0.32, 0.05, 0.05], [0.38, -0.01, 0.05], [0.32, -0.01, 0.05]])
+    k_gp = (0.002 ** 2) * np.exp(-0.5 * np.sum((centers[:, None, :] - centers[None, :, :]) ** 2, axis=2) / (0.05 ** 2))
+    alpha = np.linalg.solve(k_gp + 1e-16 * np.eye(4), np.array([[0.0, 0.0, 0.0015]] * 4))
+
+    rigid = curved.WarpedSurface(
+        base_surf,
+        WarpField(np.eye(3), np.zeros(3), {}, {}, ("wrist_1",), True, 0.3, centers, None, 0.0, 0.05),
+        page_base=page,
+    )
+    forearm = curved.WarpedSurface(
+        base_surf,
+        WarpField(np.eye(3), np.zeros(3), {}, {}, ("wrist_1",), True, 0.3, centers, alpha, 0.002, 0.05),
+        page_base=page,
+    )
+
+    with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as pool:
+        for surf in (rigid, forearm):
+            job = {
+                "depth": None,
+                "bgr": None,
+                "meta": {},
+                "cal": {},
+                "curved": True,
+                "surface": surf,
+                "used": page,
+                "base_from_camera": np.eye(4),
+                "move_tcp": np.eye(4),
+                "tilt": None,
+            }
+            assert pool.submit(track._watch_skin_job, job).result(timeout=30) == (None, None)

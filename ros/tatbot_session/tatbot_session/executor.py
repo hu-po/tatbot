@@ -160,6 +160,7 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
         self.placed = None   # {"page", "marks"}: the last page the gauge holds placed, and its markers then (_place)
         self._resumed = None  # the goal's retained page row (_retained_page): a blind resume starts there (_last_page)
         self.slid = np.eye(4)   # the sheet's slide the page has followed since setup, in the arm base (_follow_sheet)
+        self._setup_slid = np.eye(4)   # slid at the start of the active page/tracker setup (_followed origin)
         self.surface_field = None   # a curved page's height field over the page in use (page.surface.mode fitted)
         self._surface_chart = None  # its chart, unfolded once per field
         self._patches: dict[int, np.ndarray] = {}   # each gauge hold's surface points in the base (curved.hold_patch)
@@ -246,6 +247,14 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
         self.plan_slowdowns = PlanSlowdowns()   # what the planner's slow-downs did to the plans knotted here
         self.ready_postures: list[str] = []     # go_ready joint-branch summaries for this goal's console tail
         self._sensing, self._stack_sensing = sensing, None
+        self._constellation_ref = None
+        self._constellation_head_ref = None
+        self._constellation_profile = None
+        self._constellation_overhead_bias = None
+        self._constellation_tracker = None
+        self._constellation_warp = None
+        self._preplan_warp = None
+        self._peel_reacquire_why = ""
 
     # --- plumbing ------------------------------------------------------------------------------
     def event(self, kind: str, text: str = "", op_id: str = "") -> None:
@@ -282,17 +291,44 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
         curved.config(self.stack)
         return self.sensing.wrist != "none"
 
+    def _set_constellation_warp(self, warp) -> None:
+        self._constellation_warp = warp
+
+    def _constellation_oop_frame(self, warp, used: np.ndarray) -> np.ndarray:
+        """Out-of-plane rigid SE(3) frame (Z, pitch, roll) from `warp.se3` with in-plane SE(2) owned by PageFilter."""
+        if warp is None or not warp.locked:
+            return used
+        slid = np.asarray(getattr(self, "slid", np.eye(4, dtype=float)), float)
+        t_ref_page = np.linalg.inv(slid) @ used
+        t_print_base = warp.se3 @ t_ref_page
+        delta = np.linalg.inv(used) @ t_print_base
+        yaw = float(np.arctan2(delta[1, 0], delta[0, 0]))
+        c, s = np.cos(yaw), np.sin(yaw)
+        m_xy = np.eye(4, dtype=float)
+        m_xy[0, 0], m_xy[0, 1], m_xy[1, 0], m_xy[1, 1] = c, -s, s, c
+        m_xy[:2, 3] = delta[:2, 3]
+        base_oop = t_print_base @ np.linalg.inv(m_xy)
+        return used if np.allclose(base_oop, used, atol=1e-5) else base_oop
+
     def surface(self):
-        """The curved page in use (tatbot_motion.surface.PageSurface over used()), or None: the flat page."""
+        """The curved page in use (PageSurface or WarpedSurface over used()), or None: the flat page."""
         from tatbot_motion.surface import PageSurface, unfold
 
         if getattr(self, "surface_source", None) is not None:
             return self.surface_source.snapshot()
-        if self.surface_field is None or self.camera is None:
+        if self.camera is None:
             return None
-        if self._surface_chart is None:
+        used = self.used()
+        warp = getattr(self, "_constellation_warp", None)
+        has_warp = warp is not None and warp.locked
+        base_oop = self._constellation_oop_frame(warp, used) if has_warp else used
+        has_oop = has_warp and not np.allclose(base_oop, used, atol=1e-5)
+        if self.surface_field is None and not (has_warp and (warp._alpha is not None or has_oop)):
+            return None
+        if self.surface_field is not None and self._surface_chart is None:
             self._surface_chart = unfold(self.surface_field)
-        return PageSurface(self.used(), self.surface_field, self._surface_chart)
+        base_surface = PageSurface(base_oop, self.surface_field, self._surface_chart)
+        return curved.WarpedSurface(base_surface, warp, page_base=used) if has_warp else base_surface
 
     def _on_surface(self, op: dict | None = None) -> dict:
         """The planners' surface keywords on a curved page (page.surface.pen_lean_deg: the pen square to the page as the
@@ -1669,6 +1705,7 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
                 return False
         slid = np.asarray(page.get("slid") or np.eye(4), float) if marks else np.eye(4)   # else the watch follows it again
         self.overhead, self.overhead_at, self.slid = np.linalg.inv(slid) @ setup, self.clock.now(), slid
+        self._setup_slid = slid.copy()
         self.marked_at = self.overhead_at
         self.page_record = copy.deepcopy(page)
         restored_index = self.page_record.setdefault("setup_index", self._setup_index + 1)
@@ -2056,6 +2093,7 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
         if pen is not None and self._fold:
             pen = dataclasses.replace(pen, height_m=pen.height_m - self._fold)
         self._preplan_ridden = self._ridden_for(op)   # a continuation riding its chain's skin is pre-planned on it
+        self._preplan_warp = getattr(self, "_constellation_warp", None)
         self._preplan = (op["id"], self._planner.submit(self._preplanned, program, op, seed, lift, snap, hover, pen), lift,
                          snap, pen)
 
@@ -2163,15 +2201,43 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
         limit, used = float(self.motion["pen"]["trim"]["limit_m"]), self.trim_in_use() + self._fold
         return float(np.clip(used + float(np.mean(risen)), -limit, limit)) - used
 
+    def _constellation_surface_points(self, warp, uv: np.ndarray, used: np.ndarray) -> np.ndarray:
+        base = self._constellation_oop_frame(warp, used) if (warp is not None and warp.locked) else used
+        pts_rigid = (base @ np.c_[uv, np.zeros(len(uv)), np.ones(len(uv))].T)[:3].T
+        if warp is None or not warp.locked or warp._alpha is None:
+            return pts_rigid
+        nrms = np.broadcast_to(base[:3, 2], pts_rigid.shape).copy()
+        pts_live, _ = warp.apply_nonrigid_over_rigid(pts_rigid, nrms)
+        return pts_live
+
+    def _warp_changed_m(self, pre_warp, cur_warp, op: dict) -> float:
+        if pre_warp is cur_warp:
+            return 0.0
+        if pre_warp is not None and cur_warp is None:
+            return float("inf")
+        if pre_warp is None and cur_warp is not None and not cur_warp.locked:
+            return 0.0
+        uv = np.asarray(op["points_m"], float)[:, :2]
+        used = self.used()
+        p_pre = self._constellation_surface_points(pre_warp, uv, used)
+        p_cur = self._constellation_surface_points(cur_warp, uv, used)
+        return float(np.max(np.linalg.norm(p_cur - p_pre, axis=1)))
+
     def _same_surface(self, op: dict, fold: float) -> float | None:
         """The rise a pre-plan is sent by (0.0 without a surface source), or None when its surface changed shape
         past page.surface.source_replan_m since, or the rise with `fold` passes the trim's limit: planned again."""
+        replan_m = float(curved.config(self.stack)["source_replan_m"])
+        warp_moved = self._warp_changed_m(getattr(self, "_preplan_warp", None),
+                                          getattr(self, "_constellation_warp", None), op)
+        if warp_moved > replan_m:
+            self.event(Event.KIND_REPLAN, "the constellation warp changed since the pre-plan", op["id"])
+            return None
         risen = self._risen(op)
         if risen is None:
             return 0.0
         mean, limit = float(risen.mean()), float(self.motion["pen"]["trim"]["limit_m"])
         bent = float(np.abs(risen - mean).max())
-        if bent > float(curved.config(self.stack)["source_replan_m"]) or abs(self.trim_in_use() + fold + mean) > limit:
+        if bent > replan_m or abs(self.trim_in_use() + fold + mean) > limit:
             self.event(Event.KIND_REPLAN, f"the skin rose {mean * 1e3:+.2f} mm and changed shape by {bent * 1e3:.2f} mm "
                        "since the pre-plan", op["id"])
             return None

@@ -2269,10 +2269,14 @@ def calib_gauge(ns, r: Runner, ball_height: bool = False) -> int:
     station_args = _calib_station_args(t, ns, r)
     extra = (f" --tool {shlex.quote(ns.ee_tool)}" if ns.ee_tool else "") + \
         (f" --camera {shlex.quote(ns.camera)}" if ns.camera else "")
+    force = " --force" if not ball_height and getattr(ns, "force", False) else ""
     _, out = r.step("ball height" if ball_height else "gauge", t.shell(t.in_env(
         f"exec ros2 run tatbot_calib gaugecal {station_args}{extra} "
-        + ("--ball-height" if ball_height else "--adopt"))))
-    return 0 if _ok_result(out).get("ok", r.dry) else 1
+        + ("--ball-height" if ball_height else f"--adopt{force}"))))
+    done = _ok_result(out)
+    if not ball_height and not r.dry and done.get("ok") and done.get("adopted") is False:
+        r.say("# gauge: not adopted (the installed gauge is depth-pinned; pass --force to override)")
+    return 0 if done.get("ok", r.dry) else 1
 
 
 def calib_overhead(ns, r: Runner) -> int:
@@ -3275,6 +3279,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--pattern", default="")
     s.add_argument("--camera", default="")
     s.add_argument("--adopt", action="store_true")
+    s.add_argument("--force", action="store_true")
     s = sub.add_parser("cartridge")
     s.add_argument("action", choices=("status", "fit"))
     s.add_argument("tool", nargs="?", default="")

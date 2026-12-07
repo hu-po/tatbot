@@ -375,6 +375,8 @@ def _calib_args(p):
                    "of the palette camera, while it cannot read (the gauge fitted to the fitted cartridge)")
     p.add_argument("--adopt", action="store_true", help="overhead: install the registration and restart its readers; "
                    "wristcam: install the camera's gauge file")
+    p.add_argument("--force", action="store_true",
+                   help="gauge: adopt the probe-top correction even when the installed gauge is depth-pinned (depth_seen_m)")
 
 
 @verb(effects=("network", "remote_exec", "remote_write", "autonomous_motion", "sensor_read", "write_files",
@@ -405,7 +407,7 @@ def ros_calib(ctx, ns, rest):
         [f"{flag}={value}" for flag, value in (("--attitudes", ns.attitudes), ("--heading-deg", ns.heading_deg))
          if value] + (["--station-only"] if ns.station_only else []) + \
         (["--across-only"] if ns.across_only else []) + (["--derive-gauges"] if ns.derive_gauges else []) + \
-        (["--adopt"] if ns.adopt else [])
+        (["--adopt"] if ns.adopt else []) + (["--force"] if ns.force else [])
     return _backend(ctx, "calib", ns.action, *flags, *rest)
 
 

@@ -1,5 +1,15 @@
 # Release notes
 
+## 2026-12-07 — v0.13.1
+
+### Public Checks Pass
+
+This repository's own checks failed on v0.13.0. The workflow now uses Python
+3.12 and Rust 1.98.1, the versions the release is validated with. Three
+body-surface tests skip where the files they compare against are not
+published. `filelock` moves to 4.3.2 and `cross-spawn` to 7.1.2 for their
+security advisories.
+
 ## 2026-12-07 — v0.13.0
 
 ### One Arm: the UFACTORY xArm 7

@@ -22,6 +22,7 @@ from tatbot_session.executor_common import (
     SheetMoved,
     _dense,
     _median_pose,
+    _page_by_constellation,
     _tracked_path,
     _yaw,
 )
@@ -73,23 +74,40 @@ class _TrackMixin:
         looked = self.tracker.field.jump() > 0.0   # a held reading (it stopped the stroke, _jumped)
         if looked and self._look_again(program, op, start, from_arc, ledger):
             return self._rehover(program, op, index, start, from_arc, ledger)
+        if getattr(self, "_peel_reacquire_why", ""):
+            return
         verdict = self._measure_over(op, f"{op['id']}-hover", start, None if looked else self._pre_travel(op), from_arc,
                                      ledger, first=not looked)   # looked: the look from the second view was its first
-        if self._skin_only or (verdict is None and not self.tracker.field.samples):
-            return self._skin_alone(program, op, index, start, from_arc, ledger)
-        if verdict is None:
-            verdict, on = self._unread_hover(program, op, start, from_arc, ledger)
-            if not on:
-                return
-        else:
-            self._unread = 0
-        verdict = self._second_look(op, start, verdict, from_arc, ledger)
+        verdict, done = self._after_hover_measure(program, op, index, start, from_arc, ledger, verdict)
+        if done:
+            return
         if verdict in ("added", "moved") and self._follow_filter(program, ledger, op["id"]):
             return self._rehover(program, op, index, start, from_arc, ledger)
         if self._set_up_over(program, op, verdict, index, ledger):
             return self._rehover(program, op, index, start, from_arc, ledger)
         if verdict not in ("added", "moved"):
             self._follow_unread(program, op, ledger)
+
+    def _after_hover_measure(self, program: dict, op: dict, index: int, start, from_arc: float,
+                             ledger, verdict: str | None) -> tuple[str | None, bool]:
+        """Handle peel hard-stop, skin-only fallback, unread hover, and second look after primary hover measure."""
+        if getattr(self, "_peel_reacquire_why", ""):
+            return None, True
+        keep_constellation = (self._is_constellation_active(program)
+                              and getattr(self.tracker, "constellation", None) is not None)
+        if self._skin_only or (verdict is None and not self.tracker.field.samples and not keep_constellation):
+            self._skin_alone(program, op, index, start, from_arc, ledger)
+            return None, True
+        if verdict is None:
+            verdict, on = self._unread_hover(program, op, start, from_arc, ledger)
+            if not on or getattr(self, "_peel_reacquire_why", ""):
+                return None, True
+        else:
+            self._unread = 0
+        verdict = self._second_look(op, start, verdict, from_arc, ledger)
+        if getattr(self, "_peel_reacquire_why", ""):
+            return None, True
+        return verdict, False
 
     def _set_up_over(self, program: dict, op: dict, verdict: str | None, index: int, ledger) -> bool:
         """True when the hover's reading (`verdict`) set the page up again and the hover is to measure again on it: a
@@ -308,7 +326,7 @@ class _TrackMixin:
         went down 4.5-9.8 mm off the design. A turn alone follows only past track.reach_rad: on still sheets the
         overhead's yaw flickers in 1-2 deg steps, and replayed over 32 flat tracked runs the eight follows it caused
         moved the page 0.2-1.4 mm for nothing and dropped the field."""
-        if self.marks is not None:   # the markers move the page before each stroke (_follow_marks), and the filter
+        if self.marks is not None or self._is_constellation_active(program):
             return                   # takes their moves itself (track.Tracker._feed)
         # a curved page's overhead turns only past its own watch's limit (curved.WATCH): its raised match's yaw scatters
         reach = None if self._curved() else float(self.stack["page"]["track"].get("reach_rad", 0.05))
@@ -656,6 +674,14 @@ class _TrackMixin:
         """Whether a wrist camera can read the print through a draw: the rig's (sensing.wrist real) or a wrist port's."""
         return self.sensing.wrist == "real" or self.wrist_port is not None
 
+    def _constellation_may_have_left(self) -> bool:
+        poses = self._constellation_overhead_poses(self._unseen_since())
+        if not poses:
+            return self._corrects()
+        base = self.overhead if getattr(self, "overhead", None) is not None else self.camera
+        t_cur = self._median_se3([p for _, p in poses[-3:]]) @ base
+        return self._past_reach(self.page_overhead(), t_cur)
+
     def _sheet_may_have_left(self, program: dict | None = None, ledger=None) -> bool:
         """After a hover found no print: the overhead's pose, measured within page.max_lost_s (the arm over the page
         hides it), moved past the wrist fit's reach; else most of its poses measured since the pen last left the
@@ -665,6 +691,8 @@ class _TrackMixin:
         the print's markers kept at setup: no reading of them since the pen left the page, or the watch reads the
         sheet moved once a move not yet held is waited out (_waited); the pose's tilt read 53 of 53 still forearm
         poses past reach (2026-10-19)."""
+        if self._is_constellation_active(program):
+            return self._constellation_may_have_left()
         if self.marks is not None:
             return self._corrects() and (not self._fresh_skin_moves(self._unseen_since())
                                          or self._seen_off(self._drawing(program)) is not None
@@ -687,12 +715,28 @@ class _TrackMixin:
         print had been."""
         return max(self.inked_at, self.overhead_at, self._hover_at, self._skin_since)
 
+    def _seen_off_constellation(self, points) -> str | None:
+        poses = self._constellation_overhead_poses(self._unseen_since())
+        if len(poses) < 3:
+            return None
+        t_now = self._median_se3([p for _, p in poses])
+        shift, rise, turn = self._constellation_delta(t_now, points)
+        if shift > self._watch()["off_m"]:
+            return f"constellation overhead reads the sheet {shift * 1e3:.1f} mm off the page"
+        if rise > self.WATCH_RISE_M:
+            return f"constellation overhead reads the sheet {rise * 1e3:+.1f} mm along its normal"
+        if turn > self.MOVED_RAD and not self._wrist_level(poses[-2][0]):
+            return f"constellation overhead reads the sheet tilted {np.degrees(turn):.1f} deg"
+        return None
+
     def _seen_off(self, points) -> str | None:
         """Where the overhead's readings of the print's markers since the newest hover began (three at least) put the
         sheet, when their median stands past the watch's off_m from where the page follows it at `points`, risen past
         WATCH_RISE_M, or tilted past MOVED_RAD; None otherwise. The watch's own verdict waits for a move to hold gate_s
         and hold_s: a skin pushed 138 mm seconds before a hover (2026-11-14) left its medians on the old place, the
         hover found no marker, and a 46 s stroke was drawn there with the sheet in the overhead's plain view."""
+        if self._is_constellation_active():
+            return self._seen_off_constellation(points)
         return watch.seen_off(
             self._timed_moves(self._unseen_since()),
             self._followed(),
@@ -724,11 +768,17 @@ class _TrackMixin:
 
     def _marker_cursor(self) -> float:
         """The ROS overhead has a separate exposure clock. Single-clock ports date markers directly."""
+        if self._is_constellation_active():
+            return getattr(self.node, "constellation_cursor", self.clock.now)()
         return getattr(self.node, "marker_cursor", self.clock.now)()
 
     def _retire_markers(self) -> float:
         """Close the old marker window on the session clock and the ROS exposure clock."""
         since = self._marker_cursor()
+        if self._is_constellation_active():
+            if retire := getattr(self.node, "retire_constellation", None):
+                retire()
+            return since
         if retire := getattr(self.node, "retire_page", None):
             retire()
         return since
@@ -741,6 +791,13 @@ class _TrackMixin:
             getattr(self.node, "first_marker_after_retirement", None),
         )
 
+    def _constellation_overhead_vouches(self, points, since: float | None = None) -> bool:
+        poses = self._constellation_overhead_poses(self.inked_at if since is None else since)
+        if not poses:
+            return False
+        shift, rise, turn = self._constellation_delta(poses[-1][1], points)
+        return bool(shift <= self._stop_m() and rise <= self.WATCH_RISE_M and turn <= self.MOVED_RAD)
+
     # A stroke that skips its look travels at the standoff over skin nothing has read since the last stroke: a fixture
     # rolled 8 deg in that gap rose under the travel, and the pen stood 9.74 mm from it, not the 10 mm it keeps until
     # the skin is read again (sim2 test_tilt_move, 2026-11-22; with the look, 15 mm higher, it kept them). The
@@ -750,6 +807,8 @@ class _TrackMixin:
         newest reading has the sheet where the page follows it at `points`: within page.track.stop_m, WATCH_RISE_M
         and MOVED_RAD. False with no such reading (the arm in its way, a print it no longer reads): it vouches for
         nothing then."""
+        if self._is_constellation_active():
+            return self._constellation_overhead_vouches(points, since)
         timed = self._fresh_skin_moves(self.inked_at if since is None else since) if self.marks else []
         return watch.overhead_vouches(
             timed,
@@ -803,7 +862,7 @@ class _TrackMixin:
         followed once the unfollowed shift or turn reaches follow_m or follow_rad (flat 1.5 mm or 0.015 rad,
         curved 12 mm or 0.21 rad). On 2026-10-06 needle drag slid a half-skin 15 mm and 6 deg over 20 strokes;
         replayed, following closed the drift between jumps (0.2-0.9 mm against 1.2-2.2)."""
-        if op.get("continues") or from_arc > 0 or not self._corrects():
+        if op.get("continues") or from_arc > 0 or not self._corrects() or self._is_constellation_active(program):
             return
         if self.marks is not None:
             self._follow_marks(program, ledger, op["id"])
@@ -866,8 +925,12 @@ class _TrackMixin:
             return None
         frame = np.linalg.inv(self.slid) @ self.used()   # the page the holds measured
         plan, _ = surface.moved(slide @ frame).lift(uv)
-        local = (np.linalg.inv(frame) @ np.c_[plan, np.ones(len(plan))].T)[:3]
-        over, moved = float(np.max(surface.height(local[:2].T) - local[2])), (np.linalg.inv(frame) @ slide @ frame)[:2, 3]
+        if hasattr(surface, "height"):
+            local = (np.linalg.inv(frame) @ np.c_[plan, np.ones(len(plan))].T)[:3]
+            over = float(np.max(surface.height(local[:2].T) - local[2]))
+        else:
+            over = float(np.max(-surface.heights_over(plan)))
+        moved = (np.linalg.inv(frame) @ slide @ frame)[:2, 3]
         return None if over <= self._watch()["roll_m"] else (
             f"the overhead sees the sheet {moved[0] * 1e3:+.1f} {moved[1] * 1e3:+.1f} mm from its holds: a print turned round "
             f"the arm reads alike and would stand the skin {over * 1e3:.1f} mm over the followed strokes, so the holds measure which")
@@ -956,9 +1019,12 @@ class _TrackMixin:
         when the hover needs to measure the page again."""
         track = self.stack["page"].get("track") or {}
         stop = self._track_stop_m()
-        frame = np.linalg.inv(self.slid) @ self.used()   # the page set up, its follows out
-        slide = frame @ curved.in_plane(self.tracker.field.sheet()) @ np.linalg.inv(frame)
-        step, points = slide @ np.linalg.inv(self.slid), self._drawing(program)
+        setup_slid = np.asarray(getattr(self, "_setup_slid", np.eye(4)), float)
+        slid_rel = self.slid @ np.linalg.inv(setup_slid)
+        frame = np.linalg.inv(slid_rel) @ self.used()   # the page set up, its follows out
+        slide_rel = frame @ curved.in_plane(self.tracker.field.sheet()) @ np.linalg.inv(frame)
+        step, points = slide_rel @ np.linalg.inv(slid_rel), self._drawing(program)
+        slide = slide_rel @ setup_slid
         at = self.used() @ np.c_[points, np.zeros(len(points)), np.ones(len(points))].T
         off = (step @ at - at)[:3]
         moved, turn = float(np.max(np.linalg.norm(off, axis=0))), abs(_yaw(step))
@@ -1016,6 +1082,8 @@ class _TrackMixin:
         sheet then), in-plane: of each reading's move (_slides) the page centre's displacement and the turn in its own
         page frame, their medians, so a turn read in whole degrees is paired with the slide at the centre, never about
         the base's origin 0.3 m away; None with no reading since setup."""
+        if self._is_constellation_active():
+            return None
         frame, moves = self._slides()
         return _median_pose(frame, [frame @ m for m in moves]) @ np.linalg.inv(frame) if moves else None
 
@@ -1041,13 +1109,18 @@ class _TrackMixin:
             self._afresh = True
         self._reacquire(program, ledger, why, op_id)
 
+    def _is_constellation_active(self, program: dict | None = None) -> bool:
+        if bool(getattr(getattr(self, "node", None), "page_pose_live", False)):
+            return False
+        rec_source = (getattr(self, "page_record", None) or {}).get("source")
+        return _page_by_constellation(self.stack, program) or rec_source == "constellation"
+
     def _reacquire(self, program: dict, ledger, why: str, op_id: str = "") -> None:
         """Set the page up again mid-draw (the wrist camera is the page setup's while it runs) and start tracking
-        again from its gauge holds (_start_tracking). A curved page, a prescribed heading or a fresh move reacquisition
-        (`_afresh`, _reacquire_move) retracts, waits for the sheet to be still and sets up afresh; otherwise a pen
-        within the standoff first lifts along the normal of the page it stands on, before any travel (a pen-down
-        continuation, a resumed stroke, a hover under the standoff)."""
-        stroke = self._curved() or self._heading_deg is not None or self._afresh
+        again from its gauge holds (_start_tracking). In constellation mode with an existing reference and
+        `not _afresh`, attempt a fast Kabsch + 1-view wrist-confirmed re-lock before falling back to `_new_page`."""
+        afresh = bool(getattr(self, "_afresh", False))
+        stroke = self._curved() or self._heading_deg is not None or afresh
         self._retracked, self._carry_unread, self._carry_located = None, False, False
         self.event(Event.KIND_PAGE, f"track: {why}; " + ("the arm retracts and waits for the sheet to be still, then "
                    "sets the page up afresh where it lies" if stroke else "setting the page up again"), op_id)
@@ -1059,11 +1132,19 @@ class _TrackMixin:
         else:
             self.lift_off("lift before setting the page up again", ledger)
         self._stop_tracking()
-        self._again = True
-        self._new_page(program, self._goal_touch, ledger)
+        can_relock = (self._is_constellation_active(program)
+                      and getattr(self, "_constellation_ref", None) is not None and not afresh)
+        relocked = bool(can_relock and self._try_fast_relock_constellation(program, ledger))
+        if not relocked:
+            self._again = True
+            self._new_page(program, self._goal_touch, ledger)
         self._ease_trims(ledger, "the page was set up again")
         self._chain_snap = self._correction = None
         self._start_tracking(program, ledger, since)
+        if relocked and self.tracker is not None and getattr(self.tracker, "constellation", None) is not None:
+            ctrk = getattr(self, "_constellation_tracker", None)
+            if ctrk is not None:
+                self.tracker.constellation.set_seed_pose(ctrk._last_rot, ctrk._last_trans)
 
     # A resume's carry (_resume_carry, page.track.retrack_m) and its confirmation. A move mid-draw is never carried:
     # it retracts, waits and sets up afresh (_reacquire_move; the light mid-draw re-track that carried a flat page by
@@ -1180,10 +1261,29 @@ class _TrackMixin:
         print's markers since setup or a wrist camera's (`wrist_at`), the later, else the wait's start (`began`), once
         that is retreat_s old; None while it is read."""
         retreat = float(self._away()["retreat_s"])
-        seen = self._timed_moves(self.overhead_at) if retreat else []
-        last = [t for t in (seen[-1][0] if seen else None, wrist_at) if t is not None]
+        if not retreat:
+            return None
+        if self._is_constellation_active():
+            active_ids = self._constellation_active_ids()
+            min_req = min(2, len(active_ids)) if active_ids else 2
+            ov_at = None
+            if hasattr(self.node, "constellation_last_seen_at"):
+                try:
+                    ov_at = self.node.constellation_last_seen_at(
+                        self.overhead_at, active_ids=active_ids or None, min_markers=min_req,
+                    )
+                except TypeError:
+                    fresh_times = [
+                        t for t, obs in self._fresh_constellation_obs(self.overhead_at)
+                        if sum(1 for m in obs.corners_base if not active_ids or m in active_ids) >= min_req
+                    ]
+                    ov_at = fresh_times[-1] if fresh_times else None
+        else:
+            seen = self._timed_moves(self.overhead_at)
+            ov_at = seen[-1][0] if seen else None
+        last = [t for t in (ov_at, wrist_at) if t is not None]
         left = max(last) if last else began
-        return left if retreat and self.clock.now() - left >= retreat else None
+        return left if self.clock.now() - left >= retreat else None
 
     def _while_away(self, program: dict, gone: float, said: float, called: float,
                     reads=()) -> tuple[float, float, float]:
@@ -1192,7 +1292,16 @@ class _TrackMixin:
         (_call_back); every say_s it is said. (until: moving_s after its first reading back, else never; said;
         called)."""
         away, now = self._away(), self.clock.now()
-        back = sorted([t for t, _ in self._timed_moves(gone)] + [t for t, _ in reads if t >= gone])
+        if self._is_constellation_active(program):
+            active_ids = self._constellation_active_ids()
+            min_req = min(2, len(active_ids)) if active_ids else 2
+            ov_times = [
+                t for t, obs in self._fresh_constellation_obs(gone)
+                if sum(1 for m in obs.corners_base if not active_ids or m in active_ids) >= min_req
+            ]
+        else:
+            ov_times = [t for t, _ in self._timed_moves(gone)]
+        back = sorted(ov_times + [t for t, _ in reads if t >= gone])
         if not back and now - called >= self.REHOME_S and not self.stopping():
             called = now
             self._call_back(program)
@@ -1210,6 +1319,8 @@ class _TrackMixin:
         page_at). True once the bridge was asked. The bridge follows a sheet only while each reading stands within
         same_m of the last: a sheet put back ~50 mm off stayed lost in the overhead's plain view, and the wait would
         never have ended (run 0d44, 2026-11-18)."""
+        if self._is_constellation_active(program):
+            return False
         newest = self.node.camera_page(self.arm)
         if newest is None or newest[1].get("source") != "lost":
             return False
@@ -1231,11 +1342,121 @@ class _TrackMixin:
 
     AWAY_FRAMES = 2   # each wrist camera's frames for a reading while the sheet is away (_wrist_sheet)
 
+    def _constellation_wrist_cameras(self, cam):
+        from tatbot_session import inspect as ins
+
+        page = self.stack["page"]
+        cal = getattr(self.tracker, "cal", None)
+        path = gauge.calibration_path(self.arm)
+        if cal is None and path.exists():
+            cal = json.loads(path.read_text())
+        cameras = [(ins.session_role() or "the session camera", cam, ins.camera_frame(self.arm), cal)]
+        roles = (page.get("locate") or {}).get("cameras") or (page.get("track") or {}).get("cameras") or []
+        if roles and cal is not None:
+            for view in track.views(self, roles, cal):
+                if (other := track.view_camera(cam, view)) is not None:
+                    cameras.append((view["role"], other, view["frame"], view.get("cal")))
+        return cameras
+
+    @staticmethod
+    def _camera_intrinsics_and_meta(camera) -> tuple[dict | None, object | None]:
+        from tatbot_session.constellation import CameraIntrinsics
+
+        meta = getattr(camera, "depth_metadata", None)
+        ci = (meta or {}).get("color_intrinsics") or {}
+        if "k" not in ci and hasattr(camera, "k"):
+            k = np.asarray(camera.k, float)
+            dist = np.asarray(getattr(camera, "dist", np.zeros(5)), float)
+            meta = {**(meta or {}), "color_intrinsics": {"k": k.tolist(), "coeffs": dist.tolist()}}
+            return meta, CameraIntrinsics(k, dist)
+        if "k" not in ci:
+            return None, None
+        return meta, CameraIntrinsics(np.asarray(ci["k"], float), np.asarray(ci.get("coeffs") or np.zeros(5), float))
+
+    @staticmethod
+    def _lift_and_seed_wrist_constellation(bgr, depth_frame, meta, shown, t_bc, intr, ref, marker_sizes):
+        from tatbot_session.constellation import _pnp_square_seed, kabsch_se3
+
+        lifted = track.lift_constellation_corners(bgr, depth_frame, meta, shown, t_bc)
+        for mid, uv in shown.items():
+            if mid not in lifted:
+                size_m = float(marker_sizes.get(str(mid), marker_sizes.get(mid, 0.012)))
+                if (seed_c := _pnp_square_seed(uv, t_bc, intr, size_m)) is not None:
+                    lifted[mid] = seed_c
+        shared = sorted(m for m in ref.corners_base if m in lifted)
+        if not shared:
+            return None
+        src = np.vstack([ref.corners_base[m] for m in shared])
+        dst = np.vstack([lifted[m] for m in shared])
+        return kabsch_se3(src, dst)
+
+    def _solve_wrist_constellation_frame(self, role, camera, frame, cam_cal, q, ref, profile, marker_sizes):
+        from tatbot_session.constellation import ConstellationTracker, WristObservation
+
+        try:
+            frames, _ = camera.grab_both(self.AWAY_FRAMES, fresh=True)
+        except RuntimeError:
+            return None
+        bgr = frames[-1]
+        shown = track._detect_constellation_markers(bgr, set(ref.marker_ids()))
+        if not shown:
+            return None
+        meta, intr = self._camera_intrinsics_and_meta(camera)
+        if intr is None:
+            return None
+        t_bc = track._constellation_camera_pose({
+            "base_from_camera": self.kin.frame(q, frame),
+            "tcp": self.kin.fk(q),
+            "cal": cam_cal,
+        })
+        raw_d = getattr(camera, "raw_depth", [])
+        seed = self._lift_and_seed_wrist_constellation(
+            bgr, raw_d[0] if raw_d else None, meta, shown, t_bc, intr, ref, marker_sizes,
+        )
+        scratch = ConstellationTracker(ref, profile=profile)
+        if seed is not None:
+            scratch.set_seed_pose(*seed)
+        obs = WristObservation(role, t_bc, intr, shown)
+        warp = scratch.update(wrist=[obs])
+        if warp.locked and warp.peel_flags and len(ref.marker_ids()) - len(warp.peel_flags) >= 2 and len(warp.peel_flags) == 1:
+            scratch.exclude_markers(warp.peel_flags.keys())
+            warp = scratch.update(wrist=[obs])
+        if not warp.locked or warp.peel_flags:
+            return None
+        base_frame = self.overhead if getattr(self, "overhead", None) is not None else self.used()
+        centre_3d = (warp.se3 @ base_frame)[:3, 3]
+        off = float(np.linalg.norm(centre_3d - self.used()[:3, 3]))
+        self._wrist_read = {"turn_rad": _yaw(warp.rot), "rms_px": warp.reproj_rms_px,
+                            "markers": len(shown), "rot": warp.rot}
+        return role, centre_3d, off
+
+    def _wrist_sheet_constellation(self, program: dict) -> tuple[str, np.ndarray, float] | None:
+        self._wrist_read = None
+        cam = getattr(self.tracker, "cam", None) if self.tracker is not None else getattr(self, "_cam", None)
+        ref = self._active_constellation_ref()
+        if cam is None or ref is None or not self.tracks():
+            return None
+        q = self.io.measured()
+        c_rec = (getattr(self, "page_record", None) or {}).get("constellation") or {}
+        profile = getattr(self, "_constellation_profile", None) or c_rec.get("profile") or "scalp_rigid"
+        marker_sizes = c_rec.get("marker_sizes_m") or {}
+        for role, camera, frame, cam_cal in self._constellation_wrist_cameras(cam):
+            if self.stopping():
+                return None
+            solved = self._solve_wrist_constellation_frame(
+                role, camera, frame, cam_cal, q, ref, profile, marker_sizes,
+            )
+            if solved is not None:
+                return solved
+        return None
+
     def _wrist_sheet(self, program: dict) -> tuple[str, np.ndarray, float] | None:
         """(camera role, the print's centre xy in the arm's base, its distance from the page in use's centre) by the
         first wrist camera that places the print (_view_read) from where the arm stands; None when none reads it or no
         wrist camera reads through this draw (tracks). The session camera is the tracker's while it tracks;
         the further ones page.locate.cameras, as the set-up reads them (track.views)."""
+        if self._is_constellation_active(program):
+            return self._wrist_sheet_constellation(program)
         from tatbot_session import inspect as ins
 
         self._wrist_read = None
@@ -1272,6 +1493,19 @@ class _TrackMixin:
 
     WRIST_STILL_READS = 3   # a move's wait: the wrist's reads from where the arm waits that agree on a still sheet
 
+    @staticmethod
+    def _rot_to_se3(rot: np.ndarray) -> np.ndarray:
+        mat = np.eye(4, dtype=float)
+        mat[:3, :3] = rot
+        return mat
+
+    def _wrist_rot_still(self, since_t: float) -> bool:
+        rots = [r for t, r in getattr(self, "_wrist_rots", []) if t >= since_t - 1e-9][-self.WRIST_STILL_READS:]
+        if len(rots) < self.WRIST_STILL_READS:
+            return True
+        med = self._median_se3([self._rot_to_se3(r) for r in rots])
+        return all(geometry.rotation_angle(self._rot_to_se3(r), med) <= self.RETRACK_STILL_RAD for r in rots)
+
     def _wrist_still(self, program: dict, reads: list, gate: float) -> tuple[list, float] | None:
         """One read of the print by the wrist cameras from where the arm waits (_wrist_sheet), kept in `reads` (t, its
         centre in the base); ([], the first's time) once the newest WRIST_STILL_READS within `gate` s stand within
@@ -1279,19 +1513,25 @@ class _TrackMixin:
         self._wrist_read = None
         found = self._wrist_sheet(program)
         if found is not None:
-            reads.append((self.clock.now(), np.asarray(found[1], float)))
+            now = self.clock.now()
+            reads.append((now, np.asarray(found[1], float)))
             self._wrist_role = found[0]
+            if (rot := (self._wrist_read or {}).get("rot")) is not None:
+                rots = list(getattr(self, "_wrist_rots", []))
+                rots.append((now, np.asarray(rot, float)))
+                self._wrist_rots = rots[-self.WRIST_STILL_READS:]
         detail = self._wrist_read or {}
         turn = detail.get("turn_rad")
+        rms_key = "rms_px" if "rms_px" in detail else "rms_m"
         self._wait_log({"camera": None if found is None else found[0],
                         "centre_m": None if found is None else [float(v) for v in found[1]],
                         "turn_rad": None if turn is None or not np.isfinite(turn) else turn,
-                        "rms_m": detail.get("rms_m"), "markers": detail.get("markers")})
+                        rms_key: detail.get(rms_key), "markers": detail.get("markers")})
         recent = [r for r in reads if r[0] >= self.clock.now() - gate][-self.WRIST_STILL_READS:]
         if len(recent) < self.WRIST_STILL_READS:
             return None
         xy = np.array([p for _, p in recent])
-        if np.all(np.linalg.norm(xy - np.median(xy, axis=0), axis=1) <= self.RETRACK_STILL_M):
+        if np.all(np.linalg.norm(xy - np.median(xy, axis=0), axis=1) <= self.RETRACK_STILL_M) and self._wrist_rot_still(recent[0][0]):
             return [], recent[0][0]
         return None
 
@@ -1345,9 +1585,80 @@ class _TrackMixin:
         with open(Path(self.run_dir) / "wait.jsonl", "a") as f:
             f.write(json.dumps({"t": float(self.clock.now()), **row}) + "\n")
 
+    @staticmethod
+    def _interframe_constellation_poses(recent: list, active_ids: set[int] | None) -> list[np.ndarray] | None:
+        from tatbot_session.constellation import kabsch_se3
+
+        anchor = recent[-1][1].corners_base
+        poses: list[np.ndarray] = []
+        for _, obs in recent:
+            shared = sorted(m for m in anchor if m in obs.corners_base and (active_ids is None or m in active_ids))
+            if len(shared) < 2:
+                return None
+            rot, trans = kabsch_se3(
+                np.vstack([anchor[m] for m in shared]),
+                np.vstack([obs.corners_base[m] for m in shared]),
+            )
+            t_mat = np.eye(4, dtype=float)
+            t_mat[:3, :3], t_mat[:3, 3] = rot, trans
+            poses.append(t_mat)
+        return poses
+
+    def _still_constellation_poses(self, recent: list, ref) -> tuple[list[np.ndarray], bool] | None:
+        from tatbot_session.constellation import align_reference_to_overhead
+
+        if ref is not None:
+            poses: list[np.ndarray] = []
+            for _, obs in recent:
+                aligned = align_reference_to_overhead(ref, obs.corners_base)
+                if aligned is None:
+                    poses = []
+                    break
+                t_mat = np.eye(4, dtype=float)
+                t_mat[:3, :3], t_mat[:3, 3] = aligned
+                poses.append(t_mat)
+            if len(poses) == len(recent):
+                return poses, True
+        active_ids = None if ref is None else set(ref.corners_base)
+        inter = self._interframe_constellation_poses(recent, active_ids)
+        return None if inter is None else (inter, False)
+
+    def _still_constellation_moves(self, pts, since: float) -> tuple[list, float] | None:
+        from tatbot_session.constellation import fit_constellation_frame
+
+        ref = self._active_constellation_ref()
+        active_ids = None if ref is None else set(ref.corners_base)
+        valid = [
+            (t, obs) for t, obs in self._fresh_constellation_obs(since)
+            if sum(1 for m in obs.corners_base if active_ids is None or m in active_ids) >= 2
+        ][-self.RETRACK_POSES:]
+        if len(valid) < self.RETRACK_POSES:
+            return None
+        solved = self._still_constellation_poses(valid, ref)
+        if solved is None:
+            return None
+        poses, aligned_to_ref = solved
+        if aligned_to_ref:
+            base = self.overhead if getattr(self, "overhead", None) is not None else self.camera
+            anchor_frame = np.eye(4, dtype=float) if base is None else np.asarray(base, float)
+        else:
+            anchor_frame = fit_constellation_frame(valid[-1][1].corners_base)
+        pts_xy = np.atleast_2d(np.asarray(pts, float))[:, :2]
+        pts_h = anchor_frame @ np.c_[pts_xy, np.zeros(len(pts_xy)), np.ones(len(pts_xy))].T
+        med = self._median_se3(poses)
+        if all(
+            float(np.max(np.linalg.norm((p @ pts_h - med @ pts_h)[:3], axis=0))) <= self.RETRACK_STILL_M
+            and geometry.rotation_angle(p, med) <= self.RETRACK_STILL_RAD
+            for p in poses
+        ):
+            return poses, valid[0][0]
+        return None
+
     def _still_moves(self, pts, since: float) -> tuple[list, float] | None:
         """The overhead's newest RETRACK_POSES marker moves captured after `since`, and the first one's time, when each
         stands within RETRACK_STILL_M of their median at `pts` and RETRACK_STILL_RAD of its turn and tilt; else None."""
+        if self._is_constellation_active():
+            return self._still_constellation_moves(pts, since)
         timed = self._fresh_skin_moves(since)[-self.RETRACK_POSES:]
         moves = [m for _, m in timed]
         if len(moves) < self.RETRACK_POSES:
@@ -1471,7 +1782,7 @@ class _TrackMixin:
         goal is."""
         self._still_from = self._retire_markers()
         self._body_since = None
-        if not self.marks:
+        if not self.marks and not self._is_constellation_active(program):
             self.clock.sleep(self.STILL_WAIT_S)
             return
         while not self.stopping():

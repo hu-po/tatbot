@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 
 import numpy as np
+import pytest
 from tatbot_surface.developable import Developable
 from tatbot_surface.repo import repo_root
 
 DESIGN = repo_root() / "cad" / "half-skin-mount-v4" / "design.json"
+pytestmark = pytest.mark.skipif(not DESIGN.is_file(), reason="needs the half-skin mount's CAD design")
 
 
 def _design() -> dict:

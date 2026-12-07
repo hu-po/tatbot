@@ -969,12 +969,14 @@ STANDS_SLACK_M = 0.0005   # a back-out goes no deeper than where the tool stands
 
 def world_from_base(repo: Path, arm: str) -> np.ndarray | None:
     """The arm's base in the overhead camera's world, from the stack's adopted registration; None without one."""
+    from tatbot_description import registration, registration_path
+
     from tatbot_calib.cli import _stack
 
-    path = (_stack(repo).get("registration") or {}).get(arm)
-    if not path or not Path(path).expanduser().is_file():
+    path = registration_path(_stack(repo), arm)
+    if path is None or not path.is_file():
         return None
-    return np.asarray(json.loads(Path(path).expanduser().read_text())["world_from_arm_base"], float)
+    return np.asarray(registration(path), float)
 
 
 def retreat(rig: Rig, kin, cal: Calibration | None = None) -> str:

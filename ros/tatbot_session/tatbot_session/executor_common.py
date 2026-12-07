@@ -91,6 +91,14 @@ def motion_result(status, text, activity, allowed=('ok',)):
         raise RuntimeError(f'{activity}: {status}: {text}')
 
 
+def _page_by_constellation(stack: dict, program: dict | None) -> bool:
+    """Whether the page is placed by its stickers: the stack says so, or the program's page is a constellation.
+    A fixed page stands where the stack states, whatever the program's kind, and no sticker is read for it."""
+    source = stack["page"].get("source")
+    prog_kind = ((program or {}).get("page") or {}).get("kind")
+    return source == "constellation" or (prog_kind == "constellation" and source != "fixed")
+
+
 def _rinses(resource: dict) -> bool:
     """The resource takes the cartridge from the last ink by a rinse in a cap of water, not a landing."""
     return (resource.get("activation") or {}).get("method") == "rinse"

@@ -30,6 +30,7 @@ import re
 import time
 
 import numpy as np
+from tatbot_description import registration_path
 from tatbot_motion import dip as cap_motion
 from tatbot_motion import rinse, station
 from tatbot_motion.collision import PALETTE_BODY_MARGIN_M
@@ -175,7 +176,7 @@ def station_inputs(ex, directory):
     import ink_spec
     from tatbot_bridge.station import observe
 
-    fix = observe(ex.repo, ex.arm, 8, directory, ex.stack["registration"][ex.arm])
+    fix = observe(ex.repo, ex.arm, 8, directory, registration_path(ex.stack, ex.arm))
     return fix, station.load_touch(ex.arm), ink_spec.load_palette_load(ex.repo)
 
 
@@ -186,7 +187,7 @@ def overhead_fix(ex, directory):
     it. Declarations that cannot be read count every cap present at full height (station.inkcap_rims, load=None)."""
     from tatbot_bridge.station import observe
 
-    fix = observe(ex.repo, ex.arm, 8, directory, ex.stack["registration"][ex.arm])
+    fix = observe(ex.repo, ex.arm, 8, directory, registration_path(ex.stack, ex.arm))
     return fix, None, _declared_loads(ex)
 
 
@@ -302,7 +303,7 @@ def _station_to_prime(ex, dips: bool) -> bool:
     simulator's reader, or the arm's registration for the overhead); one that does not, where a palette stands to
     keep the arm off (the simulator's station, or the real rig's overhead and registration)."""
     reader = getattr(ex, "station_reader", None) is not None
-    registered = bool((ex.stack.get("registration") or {}).get(ex.arm))
+    registered = registration_path(ex.stack, ex.arm) is not None
     return reader or registered if dips else reader or (registered and ex.stack.get("hardware") == "real")
 
 

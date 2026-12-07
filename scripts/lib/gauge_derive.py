@@ -89,6 +89,7 @@ def derive(gauge: dict, tip_then: list[float], tip_now: list[float], mount_from_
                               f"limit: measure {tool_id} directly")
     moved = in_camera(mount_from_camera, [now - then for now, then in zip(tip_now, tip_then, strict=True)])
     out = dict(gauge)
+    out.pop("depth_seen_m", None)
     if "tip_cam_m" in gauge:
         out["tip_cam_m"] = [value + step for value, step in zip(gauge["tip_cam_m"], moved, strict=True)]
     step = {"utc": utc, "run": run, "from_tool": gauge.get("measured_with"),

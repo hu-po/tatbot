@@ -407,6 +407,8 @@ def skin_along(surface, skin_base, uv, near_m: float) -> np.ndarray:
 def _over(surface, skin_base) -> tuple[np.ndarray, np.ndarray]:
     """(skin points' page-plane xy, each one's height off `surface` along its normal)."""
     local = _local(surface.base, np.asarray(skin_base, float).reshape(-1, 3))
+    if isinstance(surface, WarpedSurface) or not hasattr(surface, "height"):
+        return local[:, :2], surface.heights_over(skin_base)
     grad = surface.height.gradient(local[:, :2])
     return local[:, :2], (local[:, 2] - surface.height(local[:, :2])) / np.sqrt(1.0 + np.sum(grad ** 2, axis=1))
 
@@ -468,8 +470,13 @@ class Ridden:
     def __init__(self, surface, path, extra):
         self.surface, self.path, self.extra = surface, np.asarray(path, float), np.asarray(extra, float)
 
-    def __getattr__(self, name):
-        return getattr(self.surface, name)
+    def __getattr__(self, name: str):
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        surface = self.__dict__.get("surface")
+        if surface is None:
+            raise AttributeError(name)
+        return getattr(surface, name)
 
     @property
     def flat(self) -> bool:   # a flat field ridden is planned as a surface, or the planners would take the plane
@@ -556,8 +563,13 @@ class Sampled:
     def __init__(self, surface, at, lift):
         self.surface, self.at_xy, self.lifts = surface, np.asarray(at, float), np.asarray(lift, float)
 
-    def __getattr__(self, name):
-        return getattr(self.surface, name)
+    def __getattr__(self, name: str):
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        surface = self.__dict__.get("surface")
+        if surface is None:
+            raise AttributeError(name)
+        return getattr(surface, name)
 
     @property
     def flat(self) -> bool:
@@ -572,6 +584,94 @@ class Sampled:
 
     def moved(self, base_from_page):
         return Sampled(self.surface.moved(base_from_page), self.at_xy, self.lifts)
+
+
+class WarpedSurface:
+    """PageSurface adapter applying WarpField's non-rigid GP residual + Jacobian normal transform
+    on top of a rigid-corrected PageSurface without double-applying `(rot, trans)`."""
+
+    def __init__(self, surface, warp, *, page_base=None):
+        self.surface = surface
+        self.warp = warp
+        self._page_base = None if page_base is None else np.asarray(page_base, float)
+
+    def __getattr__(self, name: str):
+        if name == "height":
+            raise AttributeError(f"{type(self).__name__} does not expose unwarped 'height'")
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        surface = self.__dict__.get("surface")
+        if surface is None:
+            raise AttributeError(name)
+        return getattr(surface, name)
+
+    @property
+    def extent(self):
+        return self.surface.height.extent
+
+    @property
+    def flat(self) -> bool:
+        out_of_plane = self._page_base is not None and not np.allclose(self.surface.base, self._page_base, atol=1e-5)
+        return bool(self.surface.flat and self.warp._alpha is None and not out_of_plane)
+
+    def moved(self, base_from_page):
+        return WarpedSurface(self.surface.moved(base_from_page), self.warp)
+
+    def lift(self, uv, offset_m=0.0) -> tuple[np.ndarray, np.ndarray]:
+        pts_rigid, nrms_rigid = self.surface.lift(uv, 0.0)
+        pts_live, nrms_live = self.warp.apply_nonrigid_over_rigid(pts_rigid, nrms_rigid)
+        if not (isinstance(offset_m, (int, float)) and offset_m == 0.0):
+            pts_live = pts_live + np.asarray(offset_m, float).reshape(-1, 1) * nrms_live
+        return pts_live, nrms_live
+
+    def foot(self, point_base) -> tuple[np.ndarray, float, np.ndarray]:
+        p = np.asarray(point_base, float).reshape(3)
+        p_rigid = self.warp.unapply_nonrigid_over_rigid(p)
+        uv, gap, n_rigid = self.surface.foot(p_rigid)
+        if self.warp._alpha is None:
+            return uv, float(gap), n_rigid
+        pt_s, n_s = self.lift(uv[None, :], 0.0)
+        n_live = n_s[0]
+        return uv, float((p - pt_s[0]) @ n_live), n_live
+
+    def height_over(self, point_base) -> tuple[float, np.ndarray]:
+        if self.warp._alpha is None:
+            return self.surface.height_over(self.warp.unapply_nonrigid_over_rigid(point_base))
+        _, gap, n_live = self.foot(point_base)
+        return gap, n_live
+
+    def heights_over(self, points_base) -> np.ndarray:
+        pts = np.atleast_2d(np.asarray(points_base, float))
+        p_rigid = self.warp.unapply_nonrigid_over_rigid(pts)
+        if self.warp._alpha is None:
+            return self.surface.heights_over(p_rigid)
+        local = self.surface._local(p_rigid)
+        x0, y0, x1, y1 = self.surface.height.extent
+        on = self.surface.flat | ((x0 <= local[:, 0]) & (local[:, 0] <= x1)
+                                  & (y0 <= local[:, 1]) & (local[:, 1] <= y1))
+        gaps = local[:, 2].copy()
+        if np.any(on):
+            xy, _, _ = self.surface._feet(local[on])
+            pt_s, n_s = self.lift(self.surface.chart.to_chart(xy), 0.0)
+            gaps[on] = np.einsum("ij,ij->i", pts[on] - pt_s, n_s)
+        return gaps
+
+    def along(self, point_base, direction_base) -> tuple[np.ndarray, float]:
+        from tatbot_motion.surface import ALONG_MIN_COS, FOOT_ITERATIONS, FOOT_TOL_M
+
+        p = np.asarray(point_base, float).reshape(3)
+        d = np.asarray(direction_base, float).reshape(3)
+        d = d / max(float(np.linalg.norm(d)), 1e-12)
+        if float(self.height_over(p)[1] @ d) > 0.0:
+            d = -d
+        s = 0.0
+        for _ in range(FOOT_ITERATIONS):
+            gap, normal = self.height_over(p + s * d)
+            step = gap / max(-float(normal @ d), ALONG_MIN_COS)
+            s += step
+            if abs(step) < FOOT_TOL_M:
+                break
+        return self.foot(p + s * d)[0], s
 
 
 def over_field(surface, frame: np.ndarray, xy, above: float) -> float:
@@ -599,7 +699,9 @@ def _fitted_skin(surface, points):
     """Base points and page-plane coordinates supported by the fitted height field."""
     pts = np.asarray(points, float).reshape(-1, 3)
     xy = _local(surface.base, pts)[:, :2]
-    extent = surface.height.extent
+    extent = getattr(surface, "extent", None)
+    if extent is None:
+        extent = surface.height.extent
     inside = np.all((xy >= extent[:2]) & (xy <= extent[2:]), axis=1)
     return pts[inside], xy[inside]
 
@@ -637,7 +739,8 @@ def skin_tilt(surface, points) -> float | None:
     tilt."""
     from tatbot_session import geometry
 
-    if getattr(surface, "base", None) is None or getattr(surface, "height", None) is None:
+    if getattr(surface, "base", None) is None or (getattr(surface, "extent", None) is None
+                                                and getattr(surface, "height", None) is None):
         return None
     pts, xy = _fitted_skin(surface, points)
     if len(pts) < 50:

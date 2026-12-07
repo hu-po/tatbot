@@ -47,7 +47,7 @@ jobs:
       - name: script suite
         run: |
           if [ -f scripts/tests/requirements.txt ]; then
-            uvx --with-requirements scripts/tests/requirements.txt --with pytest-timeout \
+            uvx --python 3.12 --with-requirements scripts/tests/requirements.txt --with pytest-timeout \
               pytest -q --timeout=120 scripts/tests/
           fi
 
@@ -60,7 +60,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch, 2026-10-16
         with:
-          toolchain: stable
+          toolchain: 1.98.1   # the release the private CI image builds with
           components: clippy
       - name: visiond
         run: |

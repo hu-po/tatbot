@@ -538,3 +538,89 @@ def test_wide_body_flank_hold_rescues_1d_chord_shadow_and_recovers_both_tilt_axe
     assert err_three < 0.00030 and err_three < 0.20 * err_two
     assert np.allclose(r_three["camera_tilt_rad"], true_tilt, atol=0.002)
 
+
+def test_warped_surface_preserves_skin_tilt_and_refuses_depth_plunge():
+    """curved.skin_tilt returns ~25 deg (not None) on WarpedSurface while check_depth_bound refuses -3 mm plunge."""
+    from tatbot_motion import PlanError
+    from tatbot_motion.plan import check_depth_bound
+    from tatbot_motion.surface import HeightField, PageSurface
+    from tatbot_session.constellation import WarpField
+
+    page = np.eye(4)
+    base_surf = PageSurface(page, HeightField((-0.05, -0.05, 0.05, 0.05)))
+    centers = np.array([[0.03, 0.03, 0.0], [-0.03, 0.03, 0.0], [0.03, -0.03, 0.0], [-0.03, -0.03, 0.0]])
+    k_gp = (0.008 ** 2) * np.exp(-0.5 * np.sum((centers[:, None, :] - centers[None, :, :]) ** 2, axis=2) / (0.06 ** 2))
+    alpha = np.linalg.solve(k_gp + 1e-16 * np.eye(4), np.array([[0.0, 0.0, 0.005]] * 4))
+    warp = WarpField(
+        rot=np.eye(3), trans=np.zeros(3), warps_m={}, peel_flags={}, modalities_used=("wrist_1",),
+        locked=True, reproj_rms_px=0.2, _centers_ref=centers, _alpha=alpha,
+        _sigma_warp_m=0.008, _ell_warp_m=0.06,
+    )
+    warped = curved.WarpedSurface(base_surf, warp)
+    xs, ys = np.meshgrid(np.linspace(-0.02, 0.02, 10), np.linspace(-0.02, 0.02, 10))
+    tilted_ring = np.column_stack([xs.ravel(), ys.ravel(), np.tan(np.radians(25.0)) * ys.ravel()])
+    tilt = curved.skin_tilt(warped, tilted_ring)
+    assert tilt is not None and np.degrees(tilt) == pytest.approx(25.0, abs=0.5)
+
+    plunge_pts, _ = warped.lift(np.array([[0.0, 0.0]]), offset_m=-0.003)
+    with pytest.raises(PlanError, match="below the surface"):
+        check_depth_bound(plunge_pts, base_from_page=page, surface=warped, max_depth_m=0.002)
+
+
+def _make_spawn_warped_surface(profile_nonrigid: bool):
+    from tatbot_motion.surface import HeightField, PageSurface
+    from tatbot_session.constellation import WarpField
+
+    page = np.eye(4, dtype=float)
+    page[:3, 3] = [0.35, 0.02, 0.05]
+    base_surf = PageSurface(page, HeightField((-0.05, -0.05, 0.05, 0.05)))
+    centers = np.array([[0.38, 0.05, 0.05], [0.32, 0.05, 0.05], [0.38, -0.01, 0.05], [0.32, -0.01, 0.05]])
+    if profile_nonrigid:
+        k_gp = (0.002 ** 2) * np.exp(-0.5 * np.sum((centers[:, None, :] - centers[None, :, :]) ** 2, axis=2) / (0.05 ** 2))
+        alpha = np.linalg.solve(k_gp + 1e-16 * np.eye(4), np.array([[0.0, 0.0, 0.0015]] * 4))
+    else:
+        alpha = None
+    warp = WarpField(
+        rot=np.eye(3), trans=np.zeros(3), warps_m={}, peel_flags={}, modalities_used=("wrist_1",),
+        locked=True, reproj_rms_px=0.4, _centers_ref=centers, _alpha=alpha,
+        _sigma_warp_m=0.002 if profile_nonrigid else 0.0, _ell_warp_m=0.05,
+    )
+    return curved.WarpedSurface(base_surf, warp, page_base=page)
+
+
+def _spawn_probe_surface(surface, pts):
+    assert getattr(surface, "height", None) is None
+    return surface.base.copy(), tuple(surface.extent), surface.heights_over(pts)
+
+
+def test_surface_wrappers_pickle_roundtrip_and_spawn_pool():
+    """Ridden, Sampled, and WarpedSurface (rigid + forearm_medium) survive pickle and ProcessPoolExecutor(spawn)."""
+    import multiprocessing
+    import pickle
+    from concurrent.futures import ProcessPoolExecutor
+
+    rigid_warp = _make_spawn_warped_surface(profile_nonrigid=False)
+    forearm_warp = _make_spawn_warped_surface(profile_nonrigid=True)
+    ridden = curved.Ridden(rigid_warp.surface, np.array([[0.0, 0.0]]), np.array([0.001]))
+    sampled = curved.Sampled(rigid_warp.surface, np.array([[0.0, 0.0]]), np.array([0.001]))
+
+    for wrapper in (ridden, sampled, rigid_warp, forearm_warp):
+        restored = pickle.loads(pickle.dumps(wrapper))
+        assert restored.flat == wrapper.flat
+        np.testing.assert_allclose(restored.base, wrapper.base)
+        assert tuple(restored.height.extent if hasattr(restored, "height") else restored.extent) == tuple(
+            wrapper.height.extent if hasattr(wrapper, "height") else wrapper.extent
+        )
+    assert getattr(pickle.loads(pickle.dumps(forearm_warp)), "height", None) is None
+    assert getattr(curved.WarpedSurface(None, None), "missing_attr", "fallback") == "fallback"
+
+    probe_pts = np.array([[0.35, 0.02, 0.052], [0.36, 0.03, 0.054]])
+    with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as pool:
+        for warp_surf in (rigid_warp, forearm_warp):
+            base_out, ext_out, heights_out = pool.submit(_spawn_probe_surface, warp_surf, probe_pts).result(timeout=30)
+            np.testing.assert_allclose(base_out, warp_surf.base)
+            assert ext_out == tuple(warp_surf.extent)
+            np.testing.assert_allclose(heights_out, warp_surf.heights_over(probe_pts))
+
+
+

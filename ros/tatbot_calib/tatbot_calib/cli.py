@@ -39,7 +39,7 @@ def _earlier(value: str, runs: Path):
 
 
 def measure(repo: Path, arm: str, shots: int, run_dir: Path):
-    return observe(repo, arm, shots, run_dir, (_stack(repo).get('registration') or {}).get(arm))
+    return observe(repo, arm, shots, run_dir, stack.registration_path(_stack(repo), arm))
 
 
 def fix(args) -> int:

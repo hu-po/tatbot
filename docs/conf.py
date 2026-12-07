@@ -3,8 +3,8 @@ import os
 project = "tatbot"
 copyright = "2026, Hugo Ponte"
 author = "Hugo Ponte"
-version = "0.13.0"
-release = "0.13.0"
+version = "0.13.1"
+release = "0.13.1"
 
 extensions = [
     "myst_parser",

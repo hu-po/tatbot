@@ -328,3 +328,16 @@ def test_station_fix_finalizes_run_log_when_measure_raises_unexpected_error(tmp_
     with pytest.raises(FileNotFoundError, match="missing stack.yaml"):
         cli.fix(args)
     assert updated == [{"outcome": "fail"}] and finalized == [(1, "fail")]
+
+
+def test_station_fix_measures_through_the_registration_beside_the_stack(tmp_path, monkeypatch):
+    """`station fix` reads the registration a relative stack.yaml entry names beside that stack.yaml."""
+    from tatbot_calib import cli
+
+    (tmp_path / "overhead-registration.json").write_text("{}")
+    stack = {"config_path": str(tmp_path / "stack.yaml"), "registration": {"xarm": "overhead-registration.json"}}
+    seen = []
+    monkeypatch.setattr(cli, "_stack", lambda repo: stack)
+    monkeypatch.setattr(cli, "observe", lambda repo, arm, shots, run_dir, path: seen.append(path) or "fix")
+    assert cli.measure(tmp_path, "xarm", 8, tmp_path / "run") == "fix"
+    assert seen == [tmp_path / "overhead-registration.json"]

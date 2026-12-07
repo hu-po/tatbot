@@ -151,6 +151,7 @@ def corrected(cal: dict, delta: float, normal: np.ndarray, tool: str, run: str, 
                       f"end kept from {cal.get('run') or cal.get('runs') or 'the installed fit'}")
     out.pop("note", None)
     out.pop("derived", None)   # measured now: a tip derived from the cartridge's (gauge_derive) is replaced by the holds'
+    out.pop("depth_seen_m", None)
     if tip_mount is not None:
         out["tip_mount_m"] = np.asarray(tip_mount, float).tolist()
     if "cone_end_cam_m" in cal and "axis_cam" in cal:
@@ -339,7 +340,7 @@ def run(args) -> int:
     ball_height = bool(getattr(args, "ball_height", False))
     run_log = program.open_run_log(tatbot_runlog, args, tool, "gaugecal", "ball height" if ball_height else "gauge")
     cal = program.Calibration(None, run_log, repo, args.arm, halo_tip, 0.0, kin)
-    camera, code = None, 1
+    camera, code, adopted = None, 1, False
     try:
         sweep.equip(cal, fix, load_motion())
         touched = program.touched_fix(cal, fix, tool.tool_id, camera_height=ball_height)
@@ -347,7 +348,7 @@ def run(args) -> int:
         touch = None if touched is fix else station.load_touch(args.arm)
         if refused := start_refusal(touched, fix, touch, gauge_path, tool.tool_id, ball_height):
             cal.say(refused)
-            print(json.dumps({"ok": False, "run_dir": str(run_log.dir)}))
+            print(json.dumps({"ok": False, "adopted": False, "run_dir": str(run_log.dir)}))
             return 1
         program.place_station(cal, touched)
         gauge_cal = json.loads(gauge_path.read_text())
@@ -360,22 +361,21 @@ def run(args) -> int:
             camera_role = gauge_path.stem.removeprefix(f"wrist-gauge-{args.arm}-")
             code = measure_ball(cal, rows, touched, touch, fix, camera_role, disc.dark_v)
         else:
-            code = finish(cal, rows, gauge_cal, gauge_path, tool.tool_id, args.adopt, disc.dark_v)
+            code, adopted = _finish(cal, rows, gauge_cal, gauge_path, tool.tool_id, args.adopt, disc.dark_v,
+                                    force=bool(getattr(args, "force", False)))
     except RuntimeError as error:
         cal.say(f"stopped: {error}")
     finally:
         program.close_run(cal, run_log, code, camera)
-    print(json.dumps({"ok": code == 0, "run_dir": str(run_log.dir)}), flush=True)
+    print(json.dumps({"ok": code == 0, "adopted": adopted, "run_dir": str(run_log.dir)}), flush=True)
     return code
 
 
-def finish(cal, rows: list[dict], gauge_cal: dict, gauge_path: Path, tool: str, adopt: bool, dark_v=255.0) -> int:
-    """Return 3 before writing a candidate if fewer than MIN_HOLDS holds were read. Build the correction and write
-    the candidate and report. Return 3 if the mean correction exceeds MAX_CORRECTION_M in magnitude. Otherwise return
-    0, replacing the installed gauge only when adopt is set and depth_seen_m is missing or false-valued. A grazing
-    correction ray raises ValueError."""
+def _finish(cal, rows: list[dict], gauge_cal: dict, gauge_path: Path, tool: str, adopt: bool, dark_v=255.0,
+            force: bool = False) -> tuple[int, bool]:
+    """Implementation of finish() returning `(exit_code, adopted)`."""
     if not _enough_holds(cal, rows, dark_v, "nothing measured"):
-        return 3
+        return 3, False
     delta, se, normal = correction(rows)
     run = cal.run.dir.name
     record = corrected(gauge_cal, delta, normal, tool, run, se, len(rows), cal.tip0)
@@ -393,15 +393,28 @@ def finish(cal, rows: list[dict], gauge_cal: dict, gauge_path: Path, tool: str, 
     if abs(delta) > MAX_CORRECTION_M:
         cal.say(f"not adopted: {delta * 1000:+.2f} mm is past {MAX_CORRECTION_M * 1000:.0f}; the station's height or "
                 "the registration it was measured under is off, not the gauge")
-        return 3
-    if adopt and gauge_cal.get("depth_seen_m"):
-        cal.say(f"not adopted: the installed tip stands at the depth its camera's depth frames show the pen at "
-                f"({gauge_cal['depth_seen_m'] * 1000:.1f} mm), which the gauge reads the skin by; "
-                f"the arm's heights over the probe's top stand {delta * 1000:+.2f} mm from it")
-    elif adopt:
+        return 3, False
+    adopted = False
+    if adopt and (force or not gauge_cal.get("depth_seen_m")):
+        record.pop("depth_seen_m", None)
         program.install_gauge(gauge_path, record)
         cal.say(f"adopted: {gauge_path} (the correction known to {se * 1000:.2f} mm)")
-    return 0
+        adopted = True
+    elif adopt and gauge_cal.get("depth_seen_m"):
+        cal.say(f"not adopted: the installed tip stands at the depth its camera's depth frames show the pen at "
+                f"({gauge_cal['depth_seen_m'] * 1000:.1f} mm), which the gauge reads the skin by; "
+                f"the arm's heights over the probe's top stand {delta * 1000:+.2f} mm from it "
+                "(pass --force to override)")
+    return 0, adopted
+
+
+def finish(cal, rows: list[dict], gauge_cal: dict, gauge_path: Path, tool: str, adopt: bool, dark_v=255.0,
+           force: bool = False) -> int:
+    """Return 3 before writing a candidate if fewer than MIN_HOLDS holds were read. Build the correction and write
+    the candidate and report. Return 3 if the mean correction exceeds MAX_CORRECTION_M in magnitude. Otherwise return
+    0, replacing the installed gauge only when adopt is set and (force is set or depth_seen_m is missing/false-valued).
+    A grazing correction ray raises ValueError."""
+    return _finish(cal, rows, gauge_cal, gauge_path, tool, adopt, dark_v, force=force)[0]
 
 
 def rederive(installed: dict, run_dir: Path) -> dict:
@@ -444,6 +457,8 @@ def main(argv=None) -> int:
     parser.add_argument("--max-age-s", type=float, default=station.MAX_AGE_S)
     parser.add_argument("--camera", default="", help="the wrist D405 by its vision.toml role (default: the session's)")
     parser.add_argument("--adopt", action="store_true")
+    parser.add_argument("--force", action="store_true",
+                        help="adopt the probe-top correction even when the installed gauge has depth_seen_m")
     parser.add_argument("--ball-height", action="store_true",
                         help="the station touch's ball height by the installed gauge, not the gauge by the ball's")
     parser.add_argument("--from-run", type=Path, help="convert a legacy normal-shift adoption to a ray shift using its holds")
