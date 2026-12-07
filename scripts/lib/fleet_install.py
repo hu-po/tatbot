@@ -9,11 +9,9 @@ import shutil
 import subprocess
 from pathlib import Path
 
-import artwork_runtime
 import fleet_release
 import fleet_source
 import schemas
-import tatbot_cli_install
 
 
 def run(*argv):
@@ -23,10 +21,6 @@ def run(*argv):
 
 RELEASE_SHA = re.compile(r'[0-9a-f]{40}\Z')
 RELEASES_KEPT = 3
-SYSTEMD_UNIT_ROOT = Path('/etc/systemd/system')
-CGROUP_ROOT = Path('/sys/fs/cgroup')
-PROC_ROOT = Path('/proc')
-HANDOFF_RULE = Path('/etc/sudoers.d/tatbot-d405-owner')
 
 
 def referenced_releases(units_dir=Path('/etc/systemd/system'), checkout: Path | None = None) -> set[str]:
@@ -168,20 +162,6 @@ def update_checkout(p, stage: Path, repo: Path, sha: str, node: str, service: li
     temporary.replace(stamp)
 
 
-def prepare_artwork_runtime(p, stage: Path, repo: Path, node: dict, service: list[str]) -> bool:
-    """Inkmap's Node dependencies in the checkout the CLI hop runs in, for the
-    CLI's inkmap resolve verb. Only the arm node's checkout gets them; a
-    `--service` deploy moved no checkout. npm resolves as the build did: the
-    release's private runtime, the user's provisioned one, then PATH."""
-    if service or 'arm' not in node.get('roles', []):
-        return False
-    npm = artwork_runtime.find_npm((stage / 'toolchain/node/bin',))
-    try:
-        return artwork_runtime.prepare(repo, npm=npm)
-    except ValueError as error:
-        p.exit(3, f'install stopped: {error}; the checkout is at the built revision\n')
-
-
 def _install_context(p, args):
     """Resolve the selected release and refuse mismatched node or bundle."""
     stage = args.stage.resolve()
@@ -218,7 +198,8 @@ def _render_units(p, args, stage, source, services, user, home):
     allowed = {'tatbot-zenohd.service', 'tatbot-zenoh-presence.service',
                'tatbot-visiond-d405.service', 'tatbot-visiond-d555.service',
                'tatbot-trackd.service', 'tatbot-stencild.service',
-               'tatbot-cockpit.service'}
+               'tatbot-constellationd.service', 'tatbot-posed.service',
+               'tatbot-headd.service', 'tatbot-cockpit.service'}
     for service in services:
         if service['unit'] not in allowed:
             p.exit(3, 'install refused: unapproved service in manifest\n')
@@ -269,140 +250,16 @@ def _activate_services(services, units, handoff_rule):
             run('sudo', '-n', 'systemctl', 'restart', service['unit'])
 
 
-def _installed_binaries(stage: Path, repo: Path, receipt: dict) -> dict[str, str]:
-    """Prove every copied executable still equals the verified release."""
-    digests = {name: record['sha256'] for name, record in receipt['binaries'].items()
-               if Path(record['path']).parent == stage / 'bin'}
-    for relative, digest in receipt.get('components', {}).items():
-        if Path(relative).parent == Path('bin'):
-            name = Path(relative).name
-            if name in digests and digests[name] != digest:
-                raise ValueError(f'conflicting executable receipt: {name}')
-            digests[name] = digest
-    staged = stage / 'bin'
-    if ({path.name for path in staged.iterdir()} != set(digests)
-            or any(path.is_symlink() or not path.is_file() for path in staged.iterdir())):
-        raise ValueError('staged executable set differs from its receipt')
-    for name, digest in digests.items():
-        installed = repo / 'rust/target/release' / name
-        if (installed.is_symlink() or not installed.is_file() or not os.access(installed, os.X_OK)
-                or fleet_release.sha256_file(installed) != digest):
-            raise ValueError(f'checkout executable differs from release: {name}')
-    return digests
-
-
-def _loaded_service_matches(stage: Path, unit: str, binary: str, digest: str) -> None:
-    """Prove the loaded unit and its one service executable, not just disk files."""
-    rendered = stage / 'units' / unit
-    installed = SYSTEMD_UNIT_ROOT / unit
-    if (installed.is_symlink() or not installed.is_file()
-            or installed.read_bytes() != rendered.read_bytes()):
-        raise ValueError(f'installed unit differs from release: {unit}')
-    command = next((line.removeprefix('ExecStart=') for line in rendered.read_text().splitlines()
-                    if line.startswith('ExecStart=')), '')
-    result = subprocess.run(
-        ['systemctl', 'show', '--property=Id,ActiveState,SubState,MainPID,'
-         'ExecMainStartTimestampMonotonic,InvocationID,NeedDaemonReload,FragmentPath,'
-         'ExecStart,UnitFileState,ControlGroup', unit],
-        capture_output=True, text=True, timeout=10, check=False)
-    if result.returncode:
-        raise ValueError(f'service generation unavailable: {unit}')
-    fields = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
-    if (fields.get('Id') != unit or fields.get('ActiveState') != 'active'
-            or fields.get('SubState') != 'running' or fields.get('NeedDaemonReload') != 'no'
-            or fields.get('UnitFileState') != 'enabled'
-            or fields.get('FragmentPath') != str(installed)
-            or not command.startswith(str(stage / 'source/scripts/fleet_service.sh'))
-            or f'path={command.split()[0]}' not in fields.get('ExecStart', '')
-            or not fields.get('InvocationID')):
-        raise ValueError(f'loaded service differs from installed release: {unit}')
-    main_pid = int(fields.get('MainPID', '0'))
-    started = int(fields.get('ExecMainStartTimestampMonotonic', '0'))
-    group = fields.get('ControlGroup', '')
-    if (main_pid <= 0 or started <= 0 or not group.startswith('/')
-            or '..' in Path(group).parts or Path(group).name != unit):
-        raise ValueError(f'service process generation is unproved: {unit}')
-    cgroup = (CGROUP_ROOT / group.lstrip('/')).resolve()
-    if not cgroup.is_relative_to(CGROUP_ROOT.resolve()):
-        raise ValueError(f'service cgroup escapes its root: {unit}')
-    pids = (cgroup / 'cgroup.procs').read_text().split()
-    if not 1 <= len(pids) <= 64 or str(main_pid) not in pids or any(not pid.isdecimal() for pid in pids):
-        raise ValueError(f'service process set is unproved: {unit}')
-    expected = str(stage / 'bin' / binary)
-    running = [pid for pid in pids if os.readlink(PROC_ROOT / pid / 'exe') == expected]
-    if (len(running) != 1
-            or fleet_release.sha256_file(PROC_ROOT / running[0] / 'exe') != digest):
-        raise ValueError(f'active executable differs from release: {unit}')
-
-
-def _installed_artwork_and_cli(repo: Path, installed: dict) -> None:
-    """Check the exact prepared artwork tree and launcher without writing either."""
-    project = repo / artwork_runtime.PROJECT
-    if (not artwork_runtime.current(project,
-                                    fleet_release.sha256_file(project / artwork_runtime.LOCK_FILE))
-            or installed.get('artwork_runtime_sha256') !=
-            fleet_release.tree_contents(project / 'node_modules')['sha256']):
-        raise ValueError('checkout artwork runtime differs from its lock')
-    launcher = repo.resolve() / 'scripts/tatbot'
-    link = tatbot_cli_install.DESTINATION
-    if (not link.is_symlink() or os.readlink(link) != str(launcher)
-            or not os.access(launcher, os.X_OK)
-            or subprocess.run([str(link), '--version'], capture_output=True,
-                              text=True, timeout=10, check=False,
-                              env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'}).returncode):
-        raise ValueError('installed Tatbot CLI differs from checkout')
-
-
-def verify_installed(stage: Path, repo: Path, sha: str, node: str,
-                     services: list[dict], user: str, home: Path) -> None:
-    """Read-only same-release proof; any gap requires the normal install."""
-    expected = fleet_release.verify(stage / 'source')
-    if (fleet_release.verify(repo) != expected or expected['source_sha'] != sha
-            or expected.get('node') != node or expected['release'] != str(stage)):
-        raise ValueError('checkout receipt differs from selected release')
-    installed = json.loads((stage / 'installed.json').read_bytes())
-    if (installed.get('schema') != schemas.RECEIPT or installed.get('kind') != 'deployment'
-            or installed.get('sha') != sha or installed.get('node') != node
-            or installed.get('mode') != 'services'
-            or installed.get('units') != [service['unit'] for service in services]):
-        raise ValueError('previous installation receipt differs')
-    for service in services:
-        unit = stage / 'units' / service['unit']
-        if unit.is_symlink() or unit.read_text() != _unit_text(stage, stage / 'source', service['unit'],
-                                                                user, home, node):
-            raise ValueError(f'staged unit differs from source: {service["unit"]}')
-    if any(service['unit'] == 'tatbot-visiond-d405.service' for service in services):
-        expected_rule = stage / 'tatbot-d405-owner.sudoers'
-        if (expected_rule.is_symlink() or expected_rule.read_text() != d405_handoff_rule(user)
-                or HANDOFF_RULE.is_symlink() or not HANDOFF_RULE.is_file()
-                or HANDOFF_RULE.read_bytes() != expected_rule.read_bytes()):
-            raise ValueError('installed camera handoff rule differs from release')
-    digests = _installed_binaries(stage, repo, expected)
-    _installed_artwork_and_cli(repo, installed)
-    for service in services:
-        name = service['binary']
-        if name not in digests:
-            raise ValueError(f'service executable lacks a build receipt: {name}')
-        _loaded_service_matches(stage, service['unit'], name, digests[name])
-
-
 def _install_release(p, args, stage, node, services, home, units, handoff_rule):
     run('sudo', '-n', 'true')
     repo = checkout_of(node, home)
     update_checkout(p, stage, repo, args.sha, args.node, args.service)
-    artwork_digest = None
-    prepare_artwork_runtime(p, stage, repo, node, args.service)
-    if not args.service and 'arm' in node.get('roles', []):
-        artwork_digest = fleet_release.tree_contents(
-            repo / artwork_runtime.PROJECT / 'node_modules')['sha256']
     # A deployed checkout is also an operator endpoint in non-login PATHs.
     run('python3', str(repo / 'scripts/lib/tatbot_cli_install.py'), '--repo', str(repo))
     _copy_checkout_binaries(stage, repo, services, args)
     _activate_services(services, units, handoff_rule)
     receipt = {**schemas.stamp(schemas.RECEIPT, 'deployment'), 'sha': args.sha, 'node': args.node,
                'units': [s['unit'] for s in services], 'mode': 'services'}
-    if artwork_digest is not None:
-        receipt['artwork_runtime_sha256'] = artwork_digest
     (stage / 'installed.json').write_text(json.dumps(receipt, indent=2) + '\n')
     for name in prune_releases(stage.parent, args.sha, referenced_releases(checkout=repo)):
         print('+ pruned superseded release', name, flush=True)
@@ -414,23 +271,9 @@ def main():
     p.add_argument('--node', required=True)
     p.add_argument('--sha', required=True)
     p.add_argument('--verify-only', action='store_true', help='render and verify staged units without installing')
-    p.add_argument('--verify-installed', action='store_true',
-                   help='prove an unchanged installed arm release without restarting services')
     p.add_argument('--service', action='append', default=[], help='install only this exact manifested unit; repeatable')
     args = p.parse_args()
-    if args.verify_installed and (args.verify_only or args.service):
-        p.error('--verify-installed requires an unfiltered full-service release')
     stage, source, node, services, user, home = _install_context(p, args)
-    if args.verify_installed and 'arm' not in node.get('roles', []):
-        p.exit(3, 'install refused: installed-state proof is arm-only\n')
-    if args.verify_installed:
-        try:
-            verify_installed(stage, checkout_of(node, home), args.sha, args.node,
-                             services, user, home)
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-            p.exit(3, f'install proof unavailable: {error}\n')
-        print('Installed release and selected service generations verified; no service restarted.')
-        return
     units, handoff_rule = _render_units(p, args, stage, source, services, user, home)
     if args.verify_only:
         print('Staged unit files verified; no checkout or system service changed.')

@@ -151,7 +151,7 @@ def generate(path: Path, output: Path, app: Path) -> dict:
 def _decoder_sources() -> dict:
     files = ["scripts/lib/drawingbot/job.py", "scripts/lib/drawingbot/artifacts.py",
              "scripts/lib/drawingbot/native_export.py", "scripts/lib/drawingbot/native_path.py",
-             "scripts/lib/drawingbot/pens.py",
+             "scripts/lib/drawingbot/pens.py", "scripts/lib/tatbot_digest.py",
              "python/tatbot_contracts/src/tatbot_contracts/canonical.py",
              "python/tatbot_contracts/src/tatbot_contracts/paths.py",
              "python/tatbot_contracts/src/tatbot_contracts/artwork.py"]

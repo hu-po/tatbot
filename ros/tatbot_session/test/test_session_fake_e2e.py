@@ -5,10 +5,12 @@ resumes at the arc, press -> release -> land to idle, and the landed arm refusin
 from __future__ import annotations
 
 import itertools
+import json
 import signal
 import socket
 import threading
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -40,7 +42,18 @@ def _fake_urdf(stack: dict) -> str:
 
     # the fake paper lies where the fixed page says and gives like the arm and EE mount
     stack["fake"] = {"page": True, "page_stiffness_n_m": 1500.0}
-    return robot_description(sg.repo(), arms=("right",), hardware="fake", ros2_control=stack)
+    return robot_description(sg.repo(), arms=("xarm",), hardware="fake", ros2_control=stack)
+
+
+def _fake_motion() -> dict:
+    """The configured motion with shorter guarded descents, never faster ones: touch.slow_m_s and the settling,
+    which the trip-confirmation and plane assertions depend on, stay. A first descent starts 4 mm over the fixed
+    page, which the fake paper lies on exactly, not 10; each plans a 10 mm leg, not 25, and trips within 6 mm. On
+    the configured motion the touches took 250 s (2026-11-18): 62 s in the first descent and 5-7 s planning each
+    125 s leg before it moved."""
+    motion = sg.fast_motion()
+    motion["touch"].update(start_above_m=0.004, max_travel_m=0.010)
+    return motion
 
 
 @pytest.fixture(scope="module")
@@ -52,21 +65,21 @@ def graph(tmp_path_factory):
     urdf = _fake_urdf(stack)
     pico = Pico(port)
     g = sg.Graph(tmp)
-    g.page_xyz = stack["page"]["fixed"]["right"]["xyz"]
-    g.pico, g.page_z = pico, g.page_xyz[2]
+    g.page_xyz = stack["page"]["fixed"]["xarm"]["xyz"]
+    g.pico, g.page_z, g.motion = pico, g.page_xyz[2], _fake_motion()
     try:
-        yield g.up(urdf, stack, motion=sg.fast_motion())
+        yield g.up(urdf, stack, motion=g.motion)
     finally:
         g.stop()
         pico.running = False
 
 
 def _status(graph) -> dict:
-    return sg.last_json(graph.client("status", "--json").stdout)["safety"]["right"]
+    return sg.last_json(graph.client("status", "--json").stdout)["safety"]["xarm"]
 
 
 def _decide(graph, decision: str) -> dict:
-    return sg.last_json(graph.client("decide", "right", decision).stdout)
+    return sg.last_json(graph.client("decide", decision).stdout)
 
 
 def test_startup_latch_clears_with_continue_without_a_step(graph):
@@ -79,20 +92,19 @@ def test_startup_latch_clears_with_continue_without_a_step(graph):
     assert right["latched"] is False and right["estop_ok"] is True and right["estop_source"] == 2
 
 
-def _touch_timeout_s() -> float:
-    """The page touches on the configured motion (motion.yaml touch). Every trip on the fake page meets the others,
-    so three descents confirm the first point and two each of the other two: seven. Each plans its whole guarded leg,
-    touch.max_travel_m at touch.slow_m_s, before it moves; at 0.2 mm/s a descent and its lift took 45-85 s of that
-    125 s leg on the ros node, 387 s in all (2026-10-04). Each gets the leg's whole duration."""
-    import tatbot_motion
-
-    touch = tatbot_motion.load_motion()["touch"]
-    return 7 * float(touch["max_travel_m"]) / float(touch["slow_m_s"])
+def _touch_timeout_s(motion: dict) -> float:
+    """The page touches on the fixture's motion. Every trip on the fake page meets the others, so three descents
+    confirm the first point and two each of the other two: seven. Each gets its whole guarded leg, touch.max_travel_m
+    at touch.slow_m_s, and 20 s for its planning, lift and travel, which the leg's length does not shorten (8-11 s
+    a descent on a 16-core x86 workstation, 2026-11-18; the ros node took 387 s in all on the configured motion,
+    2026-10-04)."""
+    touch = motion["touch"]
+    return 7 * (float(touch["max_travel_m"]) / float(touch["slow_m_s"]) + 20.0)
 
 
 @pytest.mark.slow
 def test_three_touches_find_the_fake_page(graph):
-    proc = graph.client("touch", "--arm", "right", timeout=_touch_timeout_s())
+    proc = graph.client("touch", timeout=_touch_timeout_s(graph.motion))
     result = sg.last_json(proc.stdout)
     assert proc.returncode == 0 and result["tripped"], proc.stdout
     normal, d = np.array(result["plane"][:3]), result["plane"][3]
@@ -108,17 +120,23 @@ def test_sigterm_mid_touch_cancels_its_goal(graph):
     from tatbot_description import names
 
     log = "touch-sigterm.log"
-    proc = graph.client_bg("touch", "--arm", "right", log=log)
+    proc = graph.client_bg("touch", log=log)
     try:
         deadline = time.monotonic() + 300
         while _status(graph)["guard_mode"] != names.GUARD_TIP_LAG:
             assert proc.poll() is None and time.monotonic() < deadline, (graph.tmp / log).read_text()
         proc.send_signal(signal.SIGTERM)
         assert graph.wait_for(log, "cancelling; the arm holds", 2), (graph.tmp / log).read_text()
-        assert proc.wait(timeout=10) == 1
+        # Bag.stop waits up to 15 s before the goal returns (rosbag2's Zenoh close can spend 10 s of it),
+        # ArmIO._cancel up to 2 s, cancel_goal_async up to 5 s, and client's own try_shutdown up to 10 s (32 s max).
+        assert proc.wait(timeout=35) == 1
     finally:
         graph.end(proc)
-    assert sg.last_json((graph.tmp / log).read_text())["message"] == "cancelled"
+    result = sg.last_json((graph.tmp / log).read_text())
+    assert result["message"] == "cancelled"
+    # With timeout=35 past the ~20 s carried-page descent, confirm the cancel stopped the descent before any trip.
+    events = [json.loads(line) for line in (Path(result["run_dir"]) / "run.jsonl").read_text().splitlines()]
+    assert not [e for e in events if e.get("kind") == "ros_event" and e.get("event") in ("latched", "touch")], events
     right = _status(graph)
     assert right["guard_mode"] == names.GUARD_NONE and right["latched"] is False
 
@@ -154,7 +172,7 @@ def test_estop_mid_stroke_then_continue_resumes_at_the_arc(graph):
 
 def _flight(graph) -> np.ndarray:
     """Every record of the driver's 400 Hz flight log so far (ros/README.md "Flight log")."""
-    raw = (graph.tmp / "right-flight.bin").read_bytes()
+    raw = (graph.tmp / "xarm-flight.bin").read_bytes()
     header, _, body = raw.partition(b"\n")
     dtype = np.dtype([("t", "<f8"), *((name, "<f4", 7) for name in ("q", "qd", "effort", "cmd_q", "sent_q", "sent_qd",
                                                                     "compensation", "rotor_temp")),
@@ -169,7 +187,8 @@ def test_numpad_trims_mid_stroke_replace_the_goal_without_a_step(graph):
     """Presses on /tatbot/keys/right while a stroke draws: each a pen_trim ledger row, the running goal replaced
     ahead of now on its own time base, so the driver's commanded tip steps motion.yaml's pen.trim step_m per press
     along the page normal and nowhere jumps (no restart from the lagging measured pose, no time shift along the
-    path); one goal."""
+    path); one goal. The presses lift: the needle stroke starts at the deepest its cap allows
+    (page.surface.rigid.trim_stop_m, 0 since pen.ride took its depth), which holds a press down."""
     import tatbot_motion
     from tatbot_description import names
 
@@ -180,24 +199,24 @@ def test_numpad_trims_mid_stroke_replace_the_goal_without_a_step(graph):
     proc = graph.client_bg("draw", str(program), log="trim.log")
     try:
         assert graph.wait_for("trim.log", " draw", 90)
-        for key in ("down", "down", "up"):
-            pub = graph.run(["ros2", "topic", "pub", "--once", "-w", "1", names.keys_topic("right"), "std_msgs/msg/String",
+        for key in ("up", "up", "down"):
+            pub = graph.run(["ros2", "topic", "pub", "--once", "-w", "1", names.keys_topic("xarm"), "std_msgs/msg/String",
                              f"{{data: {key}}}"])
             assert pub.returncode == 0, pub.stdout + pub.stderr
         assert proc.wait(timeout=180) == 0
     finally:
         graph.end(proc)
     rows = sg.ledger(sg.last_json((graph.tmp / "trim.log").read_text())["run_dir"])
-    assert [r["trim_m"] for r in rows if r["event"] == "pen_trim"] == pytest.approx([-step, -2 * step, -step])
+    assert [r["trim_m"] for r in rows if r["event"] == "pen_trim"] == pytest.approx([step, 2 * step, step])
     assert [r["event"] for r in rows if r["event"] in ("sent", "aborted", "done") and r["op"][0] == "s"] == ["sent", "done"]
     rec = _flight(graph)[before:]
-    kin = tatbot_motion.Kinematics.from_repo(arm="right")
+    kin = tatbot_motion.Kinematics.from_repo(arm="xarm")
     tip = np.array([kin.fk(q)[:3, 3] for q in rec["cmd_q"][rec["phase"] == 1].astype(float)])
     ride = graph.page_z + next(r for r in rows if r["event"] == "page")["page"]["pen"]["height_m"]
     down = tip[np.abs(tip[:, 2] - ride) < 2.5 * step]
-    level = [next((trim for trim in (0.0, -step, -2 * step) if abs(z - ride - trim) < 1.5e-5), None) for z in down[:, 2]]
+    level = [next((trim for trim in (0.0, step, 2 * step) if abs(z - ride - trim) < 1.5e-5), None) for z in down[:, 2]]
     runs = [(trim, len(list(run))) for trim, run in itertools.groupby(level)]
-    assert [trim for trim, n in runs if trim is not None and n > 100] == [0.0, -step, -2 * step, -step], runs
+    assert [trim for trim, n in runs if trim is not None and n > 100] == [0.0, step, 2 * step, step], runs
     smooth = np.stack([np.convolve(down[:, k], np.ones(5) / 5, mode="valid") for k in range(3)], axis=1)
     jump = float(np.linalg.norm(down[2:-2] - smooth, axis=1).max())
     assert jump < 1.5e-5, jump
@@ -227,15 +246,15 @@ def test_a_landed_arm_refuses_motion_until_it_is_woken(graph):
     reported a success with the arm at rest (2026-09-29). A Touch and a Draw are now refused before any run opens,
     and a jog before its goal is sent, each saying how to wake it."""
     if not _status(graph)["landed"]:   # test_estop_then_land_goes_idle leaves it landed
-        assert graph.client("land", "--arm", "right", timeout=150).returncode == 0
+        assert graph.client("land", timeout=150).returncode == 0
     runs = _runs(graph)
     # a registration hold of 2026-09-29, 120 mm over the page: from rest a joint move reaches it
-    move = graph.client("touch", "--arm", "right", "--move", "--start", "0.2767", "0.0233", "0.123",
+    move = graph.client("touch", "--move", "--start", "0.2767", "0.0233", "0.123",
                         "--rpy", "-2.9391", "-0.1671", "-0.8897")
     assert move.returncode == 1 and "until it is woken" in move.stderr, move.stdout + move.stderr
-    draw = graph.client("draw", str(sg.square_program(graph.tmp, name="landed")), "--arm", "right")
+    draw = graph.client("draw", str(sg.square_program(graph.tmp, name="landed")))
     assert draw.returncode == 1 and "until it is woken" in draw.stderr, draw.stdout + draw.stderr
-    jog = graph.client("jog", "--arm", "right", "--joint", "0", "--delta", "0.05")
+    jog = graph.client("jog", "--joint", "0", "--delta", "0.05")
     result = sg.last_json(jog.stdout)
     assert jog.returncode == 1 and "until it is woken" in result["text"], jog.stdout + jog.stderr
     assert abs(result["moved"]) < 1e-9 and result["q_after"] == result["q_before"]

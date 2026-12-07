@@ -1,5 +1,4 @@
 # Tool configuration only — this repo no longer ships a root Python package.
-# Installable Python code lives in python/lerobot_robot_tatbot (own pyproject).
 
 [tool.ruff]
 line-length = 110
@@ -9,7 +8,7 @@ line-length = 110
 # python/tatbot_contracts declares >=3.10 for the same reason. A higher target
 # lets ruff green-light — and, with UP selected, actively rewrite to — syntax
 # those runtimes do not have: at py311 it offers `datetime.UTC` in eight files
-# under scripts/. Roots with a higher floor (sim >=3.11, the plugin >=3.12) lose
+# under scripts/. Roots with a higher floor lose
 # only newer idiom suggestions, which is the cheap side of this trade.
 target-version = "py310"
 # Mutation is opt-in. With `fix = true` a bare `uvx ruff check .` rewrites the

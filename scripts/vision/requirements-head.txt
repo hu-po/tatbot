@@ -1,0 +1,6 @@
+# CPU dependencies for the overhead head-pose observer (`tatbot-headd.service`).
+# Installed into `head-venv` on the overhead camera node by `tatbot deploy`.
+mediapipe>=0.10.20,<2.0
+numpy>=1.26,<3
+opencv-python-headless>=4.10,<6
+scipy>=1.13,<2

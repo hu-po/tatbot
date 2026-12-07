@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Put each drawing arm's fitted tool into its model's URDF (urdf/tatbot.urdf, urdf/xarm7.urdf), where FK sees it.
+"""Put the fitted tool into the URDF selected by the drawing arm's model, where FK sees it.
 
     gen_tool_urdf.py [--check]
 

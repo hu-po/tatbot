@@ -10,7 +10,7 @@ import stencil_tile
 
 from tatbot_cli import nodes
 from tatbot_cli.registry import MUTATES_CONFIG, OFFLINE, REMOTE, SENSOR, Plan, RoleFrom, verb
-from tatbot_cli.verbs._common import lerobot_py, py, sh
+from tatbot_cli.verbs._common import py, sh
 
 
 def _depth_compare_args(p):
@@ -34,13 +34,11 @@ def depth_compare(ctx, ns, rest):
 # The throwaway uv environments' exact pins: the stencil renderer's, which the tests run (Pillow is
 # stencil_tile.PILLOW_REQUIREMENT).
 NUMPY, OPENCV = "numpy==2.5.3", "opencv-python-headless==5.0.0.93"
-CALIB_INV = ("config/fiducials.json is the only hand-edited fiducial inventory.",
-             "Golden copies live outside the repo: ~/tatbot-logs/vision/calibration-current.json, robot-world-current.json.")
 
 
 @verb(effects=('read_files', 'write_files', 'start_process'), visibility="public",
       noun="vision", verb="stencil generate", tier=OFFLINE, output="json",
-      summary="generate the skin stencil: a fiducial tile of AprilTag 16h5 markers with its 300 dpi print",
+      summary="generate the skin stencil: a fiducial tile of AprilTag markers with its 300 dpi print",
       wraps=("scripts/lib/stencil_generate.py", "scripts/lib/stencil_tile.py"), args=stencil_generate.add_arguments,
       example=("--preset", "silicone", "--seed", "0", "--output", "~/tatbot-logs/stencils/silicone-tile-0"),
       doc="docs/stencil-frames.md",
@@ -57,7 +55,7 @@ def stencil_generate_frame(ctx, ns, rest):
 
 @verb(effects=('read_files', 'write_files', 'start_process'), noun="vision", verb="stencil reference", visibility="public",
       tier=OFFLINE, output="json", args=stencil_reference.add_arguments,
-      summary="export a tracking manifest for a generated fiducial tile, and install it where the observer reads",
+      summary="write tracking.json beside the stencil artwork. Add --install to copy the reference to this node's observer",
       wraps=("scripts/lib/stencil_reference.py",), doc="docs/stencil-frames.md",
       example=("--settings", "stencil/settings.json"))
 def stencil_reference_export(ctx, ns, rest):
@@ -89,9 +87,12 @@ def tags_print(ctx, ns, rest):
                 notes=["renders with a throwaway uv env (opencv-python-headless, Pillow): first run downloads it"])
 
 
-@verb(effects=('read_files', 'write_config'), noun="vision", verb="tags export", tier=MUTATES_CONFIG, summary="publish the canonical wrist layout + generated URDF links",
-      wraps=("scripts/vision/export_wrist_tags.py",), passthrough="export_wrist_tags.py", example=("--", "--help"), doc="docs/fiducials.md",
-      invariants=CALIB_INV)
+@verb(effects=('read_files', 'write_config'), noun="vision", verb="tags export", tier=MUTATES_CONFIG,
+      summary="check, preview or update a wrist-tag layout and its generated URDF block",
+      wraps=("scripts/vision/export_wrist_tags.py",), passthrough="export_wrist_tags.py", example=("--", "--check"), doc="docs/fiducials.md",
+      invariants=("With a robot_world.json solve, the exporter previews the layout and URDF block. Add --write to publish them.",
+                  "--refresh-existing rewrites the existing layout and regenerates its URDF block.",
+                  "--check verifies that the generated URDF agrees with the layout."))
 def tags_export(ctx, ns, rest):
     return _vision_py(ctx, "scripts/vision/export_wrist_tags.py", *rest)
 
@@ -100,20 +101,17 @@ def tags_export(ctx, ns, rest):
 
 
 def _deploy_targets() -> tuple[str, ...]:
-    """The nodes deploy_visualizer.sh knows: the arm node (teleop + realsense visiond) and the fleet
-    viewer (blueprint sender + scripts), from config/nodes.json roles."""
-    seen: dict[str, None] = {}
-    for role in ("arm", "rerun-server"):
-        seen.setdefault(nodes.example_node(role), None)
-    return (*seen, "all")
+    """The node deploy_visualizer.sh knows: the fleet viewer (blueprint sender + scripts),
+    from config/nodes.json roles."""
+    return (nodes.example_node("rerun-server"), "all")
 
 
 def _deploy_args(p):
     p.add_argument("target", nargs="?", choices=_deploy_targets(), default="all")
 
 
-@verb(effects=('read_files', 'write_files', 'write_config', 'network', 'remote_exec'), noun="vision", verb="deploy", tier=REMOTE, summary="build + deploy the Rerun/teleop stack from one pushed commit",
-      wraps=("scripts/vision/deploy_visualizer.sh", "scripts/lib/tatbot_cli_install.py"), args=_deploy_args, example=(nodes.example_node("arm"),), doc="docs/vision.md",
+@verb(effects=('read_files', 'write_files', 'write_config', 'network', 'remote_exec'), noun="vision", verb="deploy", tier=REMOTE, summary="build + deploy the Rerun viewer stack from one pushed commit",
+      wraps=("scripts/vision/deploy_visualizer.sh", "scripts/lib/tatbot_cli_install.py"), args=_deploy_args, example=(nodes.example_node("rerun-server"),), doc="docs/vision.md",
       invariants=("Deploys what is PUSHED, not the working tree.",
                   "Every deployed node exposes the launcher as /usr/local/bin/tatbot."))
 def deploy(ctx, ns, rest):
@@ -138,13 +136,13 @@ def _target_track_args(p):
 
 @verb(effects=('read_files', 'write_files', 'sensor_read', 'network'), noun='vision', verb='track-target',
       tier=SENSOR, role='track', args=_target_track_args, wraps=('scripts/vision_track_target.sh',), doc='docs/fleet.md',
-      summary='publish a measured material target from the existing camera-owner socket',
+      summary='track a rigid material target using the existing camera-owner socket',
       example=('--target', 'paper', '--layout', 'paper-layout.json', '--calibration', 'calibration.json',
                '--connect', 'tcp/127.0.0.1:7447', '--socket', '/tmp/frames.sock', '--output', '/tmp/target.jsonl'))
 def track_target(ctx, ns, rest):
     from pathlib import Path
 
-    if ns.target == 'wrist':
+    if ns.target == 'xarm_cube':
         raise ValueError('track-target requires an independent material target')
     if Path(ns.output).resolve().is_relative_to(ctx.repo.resolve()):
         raise ValueError('target estimates must be written outside the source tree')
@@ -154,206 +152,75 @@ def track_target(ctx, ns, rest):
                       '--output', ns.output, '--temporal-initializers')
 
 
-def _surface_replay_args(p):
-    source = p.add_mutually_exclusive_group(required=True)
-    source.add_argument("--recording", help="one sensor's visiond frames.jsonl")
-    source.add_argument("--synthetic", action="store_true", help="known image motion and loss cases")
-    p.add_argument("--roi", type=int, nargs=4, metavar=("X", "Y", "W", "H"))
-    p.add_argument("--max-frames", type=int, default=300)
-    p.add_argument("--width", type=int, default=640)
-    p.add_argument("--height", type=int, default=480)
-    p.add_argument("--match-keyframes", action="store_true", help="experimental appearance bank (requires --match and --recover)")
-    p.add_argument("--match", choices=("orb", "sift"), help="advisory keyframe search")
-    p.add_argument("--recover", action="store_true", help="bounded reference-only reacquisition")
-    p.add_argument("--rerun", action="store_true", help="save a capped replay RRD")
-
-
-@verb(effects=('read_files', 'write_files'), noun="vision", verb="surface replay", tier=OFFLINE,
-      summary="evaluate experimental sparse surface tracks on recorded pixels or synthetic motion",
-      wraps=("scripts/vision/surface_replay.py",), args=_surface_replay_args,
-      example=("--synthetic", "--max-frames", "90"), doc="docs/vision.md",
-      invariants=("Default loss is latched; --recover uses bounded reference-only retries and never reseeds IDs.",))
-def surface_replay(ctx, ns, rest):
-    args = ["--synthetic"] if ns.synthetic else ["--recording", ns.recording]
-    if ns.roi:
-        args += ["--roi", *map(str, ns.roi)]
-    args += ["--max-frames", str(ns.max_frames), "--width", str(ns.width), "--height", str(ns.height)]
-    if ns.match_keyframes:
-        args.append("--match-keyframes")
-    if ns.match:
-        args += ["--match", ns.match]
-    if ns.recover:
-        args.append("--recover")
-    if ns.rerun:
-        args.append("--rerun")
-    return Plan(argv=["uv", "run", "--no-project", "--with", NUMPY, "--with", OPENCV,
-                      *(["--with", "rerun-sdk==0.36.0"] if ns.rerun else []),
-                      "python", ctx.path("scripts/vision/surface_replay.py"), *args])
-
-
-def _surface_rgbd_args(p):
-    source = p.add_mutually_exclusive_group(required=True)
-    source.add_argument("--synthetic", action="store_true", help="known 3D motion, dropout and ambiguity controls")
-    source.add_argument("--recording", help="visiond evidence root with SENSOR_color and SENSOR_depth")
-    p.add_argument("--sensor", help="recorded RealSense sensor prefix")
-    p.add_argument("--method", choices=("both", "colored", "point_to_plane"), default="both")
-    p.add_argument("--max-points", type=int, default=20000)
-    p.add_argument("--stationary-depth", action="store_true", help="stationary ROI depth coverage and repeatability; no registration")
-    p.add_argument("--image-check", action="store_true", help="advisory RGB-flow/depth consistency check")
-    p.add_argument("--ground-truth", help="independently measured object-to-camera pose JSON")
-    p.add_argument("--roi", type=int, nargs=4, metavar=("X", "Y", "W", "H"))
-    p.add_argument("--depth-range", type=float, nargs=2, metavar=("NEAR_M", "FAR_M"))
-    p.add_argument("--max-frames", type=int, default=30)
-    p.add_argument("--rerun", action="store_true", help="save a capped point-cloud comparison RRD")
-
-
-@verb(effects=('read_files', 'write_files'), noun="vision", verb="surface rgbd", tier=OFFLINE,
-      summary="benchmark offline RGB-D registration or stationary depth quality",
-      wraps=("scripts/vision/surface_rgbd.py",), args=_surface_rgbd_args,
-      example=("--synthetic", "--max-frames", "30"), doc="docs/vision.md",
-      invariants=("True error requires ground truth; recorded alignment residuals are not physical accuracy.",
-                  "Reuses visiond evidence decoding and the capped shared Rerun writer; numerical pools limited to one thread."))
-def surface_rgbd(ctx, ns, rest):
-    args = ["--synthetic"] if ns.synthetic else ["--recording", ns.recording]
-    if ns.stationary_depth:
-        args.append("--stationary-depth")
-    if ns.image_check:
-        args.append("--image-check")
-    for option in ("sensor", "roi", "depth_range", "ground_truth", "method", "max_points"):
-        value = getattr(ns, option)
-        if value is not None:
-            args += ["--" + option.replace("_", "-"), *map(str, value if isinstance(value, list) else [value])]
-    args += ["--max-frames", str(ns.max_frames)]
-    if ns.rerun:
-        args.append("--rerun")
-    open3d = [] if ns.stationary_depth else ["--with", "open3d==0.19.0"]
-    realsense = [] if ns.stationary_depth else ["--with", "pyrealsense2==2.58.4.10922"]   # the nodes' librealsense
-    return Plan(argv=["uv", "run", "--no-project", "--python", "3.12", *open3d,
-                      "--with", OPENCV, "--with", "threadpoolctl==3.6.0", *realsense,
-                      *(["--with", "rerun-sdk==0.36.0"] if ns.rerun else []),
-                      "python", ctx.path("scripts/vision/surface_rgbd.py"), *args])
-
-
-def _surface_attachment_benchmark_args(p):
-    p.add_argument('--output', required=True, help='new capped comparison directory outside the repository')
-    p.add_argument('--recording', action='append', default=[], help='retained RGB-D recording; repeat at most eight times')
-    p.add_argument('--sensor', default='realsense1')
-    p.add_argument('--roi', nargs=4, type=int)
-    p.add_argument('--depth-range', nargs=2, type=float, default=(.03, 2.0))
-    p.add_argument('--recording-max-frames', type=int, default=30)
-    p.add_argument('--recording-stride', type=int, default=8)
-    p.add_argument('--sustained-frames', type=int, default=300)
-    p.add_argument('--sparse-only', action='store_true')
-    p.add_argument('--skip-synthetic', action='store_true')
-
-
-@verb(effects=('read_files', 'write_files'), noun='vision', verb='surface attachment-benchmark', tier=OFFLINE,
-      summary='compare original-material attachment against sparse and dense RGB-D controls',
-      args=_surface_attachment_benchmark_args, wraps=('scripts/vision/surface_attachment_benchmark.py',),
-      doc='docs/vision.md', example=('--output', '/tmp/surface-comparison'),
-      invariants=('Image observations and generated truth remain separate.',))
-def surface_attachment_benchmark(ctx, ns, rest):
-    args = ['--output', ns.output, '--sensor', ns.sensor, '--depth-range', *map(str, ns.depth_range),
-            '--recording-max-frames', str(ns.recording_max_frames), '--recording-stride', str(ns.recording_stride),
-            '--sustained-frames', str(ns.sustained_frames)]
-    for recording in ns.recording:
-        args += ['--recording', recording]
-    if ns.roi:
-        args += ['--roi', *map(str, ns.roi)]
-    args += [f'--{flag.replace("_", "-")}' for flag in ('sparse_only', 'skip_synthetic') if getattr(ns, flag)]
-    return Plan(argv=['uv', 'run', '--no-project', '--python', '3.12',
-                      '--with', 'numpy==2.5.3', '--with', 'opencv-python-headless==5.0.0.93',
-                      '--with', 'open3d==0.19.0', '--with', 'threadpoolctl==3.6.0',
-                      '--with', 'pyrealsense2==2.58.4.10922',
-                      'python', ctx.path('scripts/vision/surface_attachment_benchmark.py'), *args])
-
-
 # --- the wrist D405s without an executor ----------------------------------------------------------
 
 
 def _capture_args(p):
     p.add_argument("mode", choices=("once",), help="once: one capture")
     p.add_argument("dir", help="where capture-<k>.npz go")
-    p.add_argument("--arm", help="the arm whose wrist cameras answer (required, never a default; vision.toml says "
-                                 "which carry any)")
     p.add_argument("--fake", action="store_true", help="synthetic tilted-plane depth; no cameras opened")
     p.add_argument("--from-owner", action="store_true", help="subscribe to the existing D405 camera owner")
 
 
-def _capture_arm(ns) -> str:
-    """The arm a capture invocation names: stated, never defaulted, and one vision.toml mounts wrist cameras on."""
-    from wrist_cameras import capture_roles
-
-    from tatbot_cli.registry import repo_root
-    carrying = sorted(arm for arm, roles in capture_roles(repo_root()).items() if roles)
-    if not ns.arm:
-        raise ValueError(f"vision capture once needs --arm ({' or '.join(carrying)}): the arm whose wrist cameras answer")
-    if ns.arm not in carrying:
-        raise ValueError(f"--arm {ns.arm}: vision.toml mounts no wrist camera on it (they ride {', '.join(carrying)})")
-    return ns.arm
-
-
-def _capture_validate(ctx, command, ns):
-    from tatbot_cli.cli import UsageError
-    try:
-        _capture_arm(ns)
-    except ValueError as error:
-        raise UsageError(str(error)) from error
-    return None
-
-
-def _capture_owner_role(ns) -> str:
-    """The fleet role owning the named arm's retained wrist cameras: the vision
-    registry's `owner_role` for that arm's `wrist_cameras.CAPTURE_ROLES`
+def _capture_owner_role(_ns) -> str:
+    """The xArm's retained wrist camera owner from the vision registry
     (config/nodes.json maps the role to its node)."""
     from wrist_cameras import CAPTURE_ROLES, registry
 
     from tatbot_cli.registry import repo_root
-    arm = _capture_arm(ns)
+    arm = "xarm"
     cameras = [camera for camera in registry(repo_root()) if camera.get("arm") == arm]
-    unretained = [camera["role"] for camera in cameras if camera["role"] not in CAPTURE_ROLES[arm]]
+    retained = CAPTURE_ROLES.get(arm, ())
+    unretained = [camera["role"] for camera in cameras if camera["role"] not in retained]
     owners = {camera["owner_role"] for camera in cameras}
     if not cameras or unretained or len(owners) != 1:
         raise ValueError(f"the {arm} arm's wrist cameras have no single capture owner in the vision registry "
-                         f"(roles {[c['role'] for c in cameras] or 'none'}, retained {list(CAPTURE_ROLES[arm])}, "
+                         f"(roles {[c['role'] for c in cameras] or 'none'}, retained {list(retained)}, "
                          f"owner roles {sorted(owners) or 'none'})")
     return owners.pop()
 
 
 @verb(effects=('read_files', 'write_files', 'sensor_read'), noun="vision", verb="capture", tier=SENSOR,
-      role_for=RoleFrom("the wrist camera owner of `--arm` (the vision registry's `owner_role`)", _capture_owner_role),
-      validate=_capture_validate,
-      summary="the wrist D405s without an executor: one capture of the named arm's wrist cameras",
+      role_for=RoleFrom("the xArm wrist camera owner (the vision registry's `owner_role`)", _capture_owner_role),
+      summary="the wrist D405s without an executor: one capture of the xArm's wrist cameras",
       wraps=("scripts/vision_capture.py",), passthrough="vision_capture.py", args=_capture_args,
-      example=("once", "/tmp/capture", "--arm", "xarm"),
+      example=("once", "/tmp/capture"),
       doc="docs/surface-formats.md",
       invariants=("Each capture carries t_wall.",
-                  "Runs on the owner of the named arm's wrist cameras (vision.toml `owner_role`); --arm is stated."))
+                  "Runs on the owner of the xArm's wrist cameras (vision.toml `owner_role`)."))
 def vision_capture(ctx, ns, rest):
-    flags = ["--arm", _capture_arm(ns)]
+    flags = []
     if ns.fake:
         flags.append("--fake")
     if ns.from_owner:
         flags.append("--from-owner")
-    return lerobot_py(ctx, "scripts/vision_capture.py", ns.mode, ns.dir, *flags, *rest)
+    return py(ctx, "scripts/vision_capture.py", ns.mode, ns.dir, *flags, *rest)
 
 
-def _handeye_args(p):
-    p.add_argument("captures", nargs="*", help="capture dirs with capture-*.npz of the touched-off paper")
-    p.add_argument("--out", help="where d405_handeye.json goes (default: the first capture dir)")
-    p.add_argument("--self-test", action="store_true", help="recover a known synthetic perturbation")
+def _snapshot_args(p):
+    p.add_argument("--camera", choices=("overhead", "wrist_1", "wrist_2"), default="overhead",
+                   help="camera view to sample passively from the fleet Zenoh bus")
+    p.add_argument("--max-width", type=int, default=768, help="resize width ceiling in pixels (160..1920)")
+    p.add_argument("--quality", type=int, default=80, help="JPEG quality (30..95)")
+    p.add_argument("--timeout", type=float, default=4.0, help="capture wait timeout in seconds")
+    p.add_argument("--out", help="optional path to write the JPEG image")
 
 
-@verb(effects=('read_files', 'write_files'), visibility="public", noun="vision", verb="handeye d405", tier=OFFLINE,
-      summary="plane-route hand-eye for the wrist D405s: fit depth planes against the touched-off paper",
-      wraps=("scripts/vision/d405_handeye_plane.py",), passthrough="d405_handeye_plane.py", args=_handeye_args,
-      example=("--self-test",), doc="docs/surface-formats.md",
-      invariants=("Files only; never edits the URDF — it prints the <origin xyz rpy> for a human to fold in.",
-                  "In-plane translation is unobservable from a plane and is regularised to zero; the report says so.",))
-def vision_handeye_d405(ctx, ns, rest):
-    args = list(ns.captures)
-    if ns.out:
-        args += ["--out", ns.out]
-    if ns.self_test:
-        args.append("--self-test")
-    return lerobot_py(ctx, "scripts/vision/d405_handeye_plane.py", *args, *rest)
+@verb(effects=("read_files", "sensor_read", "network"), noun="vision", verb="snapshot", tier=SENSOR,
+      visibility="public", output="json", args=_snapshot_args,
+      summary="capture one passive JPEG frame from the overhead D555 or wrist D405 bus stream",
+      wraps=("scripts/vision/snapshot.py",), doc="docs/vision.md",
+      example=("--camera", "overhead", "--json"),
+      invariants=("Reads passively from the running vision bus; opens no USB device and moves no arm.",
+                  "Resolves the overhead-depth owner and wrist sensor roles from config/nodes.json and vision.toml."))
+def vision_snapshot(ctx, ns, rest):
+    args = [
+        "--camera", ns.camera,
+        "--max-width", str(ns.max_width),
+        "--quality", str(ns.quality),
+        "--timeout", str(ns.timeout),
+        *(["--out", ns.out] if ns.out else []),
+        *(["--json"] if ctx.json else []),
+        *rest,
+    ]
+    return py(ctx, "scripts/vision/snapshot.py", *args)

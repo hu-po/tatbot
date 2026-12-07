@@ -178,7 +178,7 @@ export function buildDecal(
   rest: THREE.BufferGeometry,
   posed: THREE.BufferGeometry,
   params: DecalParams,
-): { geometry: THREE.BufferGeometry; frame: Frame; chartFaces: number[]; quality: DecalQuality } {
+): { geometry: THREE.BufferGeometry; frame: Frame; chartFaces: number[]; triangleFaces: number[]; quality: DecalQuality } {
   const width = params.sizeMm[0] / 1000;
   const height = params.sizeMm[1] / 1000;
   if (!(width > 0 && height > 0)) throw new SurfaceChartError("anchor_outside_domain", "design size must be positive");
@@ -225,10 +225,13 @@ export function buildDecal(
   const positions: number[] = [];
   const normals: number[] = [];
   const uvs: number[] = [];
+  // Each clipped output triangle retains its canonical parent for sparse pose replay.
+  const triangleFaces: number[] = [];
   let posedArea = 0;
   for (const entry of clipped) {
     for (let index = 1; index + 1 < entry.polygon.length; index++) {
       const triangle = [entry.polygon[0], entry.polygon[index], entry.polygon[index + 1]] as const;
+      triangleFaces.push(entry.face);
       posedArea += new THREE.Triangle(triangle[0].position, triangle[1].position, triangle[2].position).getArea();
       for (const vertex of triangle) {
         positions.push(vertex.position.x, vertex.position.y, vertex.position.z);
@@ -247,6 +250,7 @@ export function buildDecal(
   return {
     geometry,
     frame: posedFrame(rest, posed, params.anchor, params.rotationRad),
+    triangleFaces,
     chartFaces: clipped.map((entry) => entry.face),
     quality: {
       requestedAreaMm2: requestedArea * 1_000_000,

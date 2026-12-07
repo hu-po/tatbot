@@ -18,7 +18,7 @@ from pathlib import Path
 import yaml
 
 ZENOHD = Path("/opt/ros/jazzy/lib/rmw_zenoh_cpp/rmw_zenohd")
-STAGED = [0.0, 0.0, 0.0, 0.0, 0.0, 1.5707963267948966, 0.0]  # config/trossen/tatbot.yaml staged_positions
+STAGED = (0.0, -0.246998996, 0.0, 0.909002381, 0.0, 1.156437709, 0.0)
 
 
 def repo() -> Path:
@@ -44,28 +44,27 @@ def free_port(kind=socket.SOCK_STREAM) -> int:
 
 
 def mock_urdf() -> str:
-    """The kinematic description plus a mock_components <ros2_control> block for the right arm."""
+    """The kinematic description plus a mock_components <ros2_control> block for the xArm."""
     from tatbot_description import names, robot_description
 
     joints = "".join(
         f'<joint name="{j}"><command_interface name="position"/><command_interface name="velocity"/>'
         f'<state_interface name="position"><param name="initial_value">{q}</param></state_interface>'
         f'<state_interface name="velocity"/><state_interface name="effort"/></joint>'
-        for j, q in zip(names.joint_names("right"), STAGED, strict=True))
+        for j, q in zip(names.joint_names("xarm"), STAGED, strict=True))
     states = "".join(f'<state_interface name="{s}"><param name="initial_value">{1 if s == "estop_ok" else 0}'
                      f'</param></state_interface>' for s in names.SAFETY_STATE_INTERFACES)
     commands = "".join(f'<command_interface name="{c}"><param name="initial_value">0</param></command_interface>'
                        for c in names.SAFETY_COMMAND_INTERFACES)
-    block = (f'<ros2_control name="right_arm" type="system"><hardware><plugin>mock_components/GenericSystem'
-             f'</plugin></hardware>{joints}<gpio name="right_safety">{commands}{states}</gpio></ros2_control>')
-    return robot_description(repo(), arms=("right",)).replace("</robot>", block + "</robot>")
+    block = (f'<ros2_control name="xarm_arm" type="system"><hardware><plugin>mock_components/GenericSystem'
+             f'</plugin></hardware>{joints}<gpio name="xarm_safety">{commands}{states}</gpio></ros2_control>')
+    return robot_description(repo(), arms=("xarm",)).replace("</robot>", block + "</robot>")
 
 
 def base_stack(**changes) -> dict:
-    """The committed stack for this harness: the WXAI follower's (`right`, as mock_urdf and the controllers here
-    are), whichever arm stack.yaml draws with."""
+    """The committed stack for this harness, driving the xArm."""
     stack = yaml.safe_load(bringup_config("stack.yaml").read_text())
-    stack.update(registration={}, arms=["right"], **changes)
+    stack.update(registration={}, arms=["xarm"], **changes)
     stack["page"]["source"] = "fixed"
     stack["touch"]["enabled"] = False
     stack["page"].setdefault("locate", {})["wrist"] = False
@@ -114,7 +113,7 @@ class Graph:
 
         stack['controller_process_file'] = str(self.tmp / 'controller-process.json')
         stack['runtime_record'] = str(self.runtime_record)
-        controller_bytes = controller_config.render_text(bringup_config('controllers.yaml'), ("right",)).encode()
+        controller_bytes = controller_config.render_text(bringup_config('controllers.yaml'), ("xarm",)).encode()
         controller_file = self.tmp / 'controllers.yaml'
         controller_file.write_bytes(controller_bytes)
         stack['runtime_configuration_sha256'] = configuration_digest(stack, urdf, controller_bytes)
@@ -129,7 +128,7 @@ class Graph:
         self.start([executable("robot_state_publisher", "robot_state_publisher"), "--ros-args",
                     "--params-file", str(self.tmp / "rsp.yaml")], "rsp")
         spawn = self.run([executable("controller_manager", "spawner"), "joint_state_broadcaster",
-                          names.arm_controller("right"), names.safety_controller("right"), "--param-file", controllers,
+                          names.arm_controller("xarm"), names.safety_controller("xarm"), "--param-file", controllers,
                           "--controller-manager-timeout", "60"], timeout=90)
         assert spawn.returncode == 0, spawn.stdout + spawn.stderr
         session = [executable("tatbot_session", "session")]
@@ -224,8 +223,8 @@ class Graph:
 
 
 def square_program(tmp: Path, *, name: str, sides=(0.010,), pause: bool = False, speed_m_s: float = 0.020) -> Path:
-    """Compile closed squares (the first centred, the next ones 15 mm above) with tatbot_ink; with pause,
-    a pause op follows the first stroke (on a cartridge tool a colour change compiles to one)."""
+    """Compile closed squares, centred at successive 15 mm offsets along y starting at zero.
+    With pause=True, insert an unsupported pause op after the initial tool_change, after validation."""
     from tatbot_contracts.artwork import freeze_artwork
     from tatbot_contracts.paths import freeze_program
     from tatbot_ink import compile, write_program

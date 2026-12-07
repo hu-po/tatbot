@@ -1,27 +1,22 @@
 use std::{env, process::Command};
 
+fn git(args: &[&str]) -> Option<String> {
+    let output = Command::new("git").args(args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8(output.stdout).ok()?.trim().to_owned())
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=TATBOT_SOURCE_COMMIT");
-    for git_path in ["HEAD", "refs/heads/main"] {
-        if let Some(path) = Command::new("git")
-            .args(["rev-parse", "--git-path", git_path])
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .and_then(|output| String::from_utf8(output.stdout).ok())
-        {
-            println!("cargo:rerun-if-changed={}", path.trim());
+    let branch = git(&["symbolic-ref", "--quiet", "HEAD"]);
+    for git_path in std::iter::once("HEAD").chain(branch.as_deref()) {
+        if let Some(path) = git(&["rev-parse", "--git-path", git_path]) {
+            println!("cargo:rerun-if-changed={path}");
         }
     }
-    let commit = env::var("TATBOT_SOURCE_COMMIT").ok().or_else(|| {
-        Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .and_then(|output| String::from_utf8(output.stdout).ok())
-            .map(|value| value.trim().to_owned())
-    });
+    let commit = env::var("TATBOT_SOURCE_COMMIT").ok().or_else(|| git(&["rev-parse", "HEAD"]));
     println!(
         "cargo:rustc-env=TATBOT_BUILD_GIT_SHA={}",
         commit

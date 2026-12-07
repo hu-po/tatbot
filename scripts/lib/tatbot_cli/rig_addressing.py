@@ -2,9 +2,7 @@
 
 `__rig__` in config/nodes.json names the rig's own subnet and gateway. The
 addresses that have to live in it are spread over files that different tools
-read — the arm controllers in the hardware driver profile and in
-`config/trossen*/` (which
-`wxai_teleop` writes into the controllers' EEPROM), the `ssh_lan`/`lan`
+read, including the `ssh_lan`/`lan`
 addresses the bulk paths dial. None of those files may carry an address the
 map does not, so renumbering the rig is one edit to nodes.json followed by
 this check naming every file that still disagrees. A node's `links` (its
@@ -16,13 +14,12 @@ from __future__ import annotations
 
 import ipaddress
 import json
-import re
 from pathlib import Path
 
 from tatbot_cli import nodes
 
+ARMS = Path("config/arms.json")
 PROFILES = Path("config/profiles")
-CONTROLLER_YAMLS = ("leader.yaml", "follower.yaml")
 
 
 def _addr(value: str) -> ipaddress.IPv4Address | None:
@@ -55,10 +52,10 @@ def _in(subnet, value: str) -> bool:
 class Site:
     """One address-carrying field somewhere under the repo."""
 
-    __slots__ = ("label", "value", "role")
+    __slots__ = ("label", "value")
 
-    def __init__(self, label: str, value: str, role: str | None = None):
-        self.label, self.value, self.role = label, value, role
+    def __init__(self, label: str, value: str):
+        self.label, self.value = label, value
 
 
 def _profiles(repo: Path):
@@ -74,15 +71,21 @@ def _profiles(repo: Path):
             yield path.relative_to(repo), profile
 
 
-def _controller_yamls(repo: Path):
-    """(rel_path, role, parsed) for every controller YAML in every config set —
-    an alternate set (a battery-specific golden) is loaded into the same two
-    controllers and must name the same addresses."""
-    for ydir in sorted(p for p in repo.glob("config/trossen*") if p.is_dir()):
-        for yaml_name in CONTROLLER_YAMLS:
-            ypath = ydir / yaml_name
-            if ypath.is_file():
-                yield ypath.relative_to(repo), yaml_name.split(".")[0], controller_yaml(ypath.read_text())
+def _controller_ip_fields(repo: Path) -> tuple[str, ...]:
+    """Controller IP field names under profile `driver`, from config/arms.json."""
+    try:
+        raw = json.loads((repo / ARMS).read_text()).get("arms")
+    except (OSError, ValueError, AttributeError):
+        return ()
+    if not isinstance(raw, dict):
+        return ()
+    fields: list[str] = []
+    for entry in raw.values():
+        if isinstance(entry, dict):
+            field = entry.get("profile_ip_field")
+            if isinstance(field, str) and field.strip() and field not in fields:
+                fields.append(field)
+    return tuple(fields)
 
 
 def sites(repo: Path) -> list[Site]:
@@ -96,24 +99,30 @@ def sites(repo: Path) -> list[Site]:
         for key in ("ssh_lan", "lan"):
             if rec.get(key):
                 out.append(Site(f"{node}.{key}", str(rec[key]).split("@")[-1]))
+    ip_fields = _controller_ip_fields(repo)
     for rel, profile in _profiles(repo):
-        out += _profile_sites(rel, profile)
-    for yrel, role, y in _controller_yamls(repo):
-        out += [Site(f"{yrel}: {key}", y[key], role if key == "manual_ip" else None)
-                for key in ("manual_ip", "gateway", "dns") if y.get(key)]
+        out += _profile_sites(rel, profile, ip_fields)
     return out
 
 
-def _profile_sites(rel: Path, profile: dict) -> list[Site]:
+def _profile_sites(rel: Path, profile: dict, ip_fields: tuple[str, ...]) -> list[Site]:
     out = []
-    driver = profile.get("driver") or {}
-    for field, role in (("leader_ip", "leader"), ("follower_ip", "follower")):
-        if driver.get(field):  # null in the scrubbed public profile: nothing to hold
-            out.append(Site(f"{rel}: driver.{field}", str(driver[field]), role))
     for key, value in (profile.get("endpoints") or {}).items():
         if not key.startswith("//") and isinstance(value, str) and ":" in value:
             out.append(Site(f"{rel}: endpoints.{key}", value.rsplit(":", 1)[0]))
+    out += _controller_sites(rel, profile, ip_fields)
     return out
+
+
+def _controller_sites(rel: Path, profile: dict, ip_fields: tuple[str, ...]) -> list[Site]:
+    driver = profile.get("driver")
+    if not isinstance(driver, dict):
+        return []
+    return [
+        Site(f"{rel}: driver.{field}", str(driver[field]))
+        for field in ip_fields
+        if driver.get(field) is not None
+    ]
 
 
 def remaining(repo: Path) -> list[str]:
@@ -123,16 +132,6 @@ def remaining(repo: Path) -> list[str]:
         return []
     stale = _Subnets({"subnet": old})
     return [f"{site.label} {site.value}" for site in sites(repo) if _in(stale, site.value)]
-
-
-def controller_yaml(text: str) -> dict[str, str]:
-    """Top-level `key: value` scalars of a Trossen controller YAML."""
-    out = {}
-    for line in text.splitlines():
-        m = re.match(r"^([a-z_]+):\s*([^\s#]+)\s*(#.*)?$", line)
-        if m:
-            out[m.group(1)] = m.group(2)
-    return out
 
 
 def check(repo: Path) -> tuple[list[str], str | None]:
@@ -148,17 +147,13 @@ def check(repo: Path) -> tuple[list[str], str | None]:
         return [f"__rig__: {e}"], None
     gateway = str(stanza.get("gateway", ""))
     problems = [f"__rig__.gateway {gateway!r} is not in {subnet}"] if not _in(subnet, gateway) else []
-    # Membership: every site, one rule. A controller's gateway is held to the
-    # rig gateway below instead, and may still point at the old one mid-move.
     for site in sites(repo):
-        if site.label.endswith(": gateway"):
-            continue
-        if not _in(subnet, site.value):
+        addr = _addr(site.value)
+        if addr is None:
+            problems.append(f"{site.label} {site.value!r} is not an IPv4 address")
+        elif addr not in subnet:
             problems.append(f"{site.label} {site.value} is not in {subnet}")
     problems += _links_off_the_rig(repo, subnet)
-    arms, disagreements = _profile_arms(repo)
-    problems += disagreements
-    problems += _controllers_agree(repo, arms, gateway, subnet)
     return problems, None
 
 
@@ -182,27 +177,4 @@ def _links_off_the_rig(repo: Path, subnet: _Subnets) -> list[str]:
                 out.append(f"{label} is not an IPv4 address")
             elif _in(subnet, str(value)):
                 out.append(f"{label} is in the rig subnet {subnet}; a direct cable needs its own")
-    return out
-
-
-def _profile_arms(repo: Path) -> tuple[dict[str, str], list[str]]:
-    """role -> controller address every hardware profile agrees on, plus the
-    profiles that disagree."""
-    arms: dict[str, str] = {}
-    out = []
-    for site in sites(repo):
-        if site.role and "driver." in site.label and arms.setdefault(site.role, site.value) != site.value:
-            out.append(f"{site.label} {site.value} disagrees with another hardware profile ({arms[site.role]})")
-    return arms, out
-
-
-def _controllers_agree(repo: Path, arms: dict[str, str], gateway: str, subnet: _Subnets) -> list[str]:
-    """Each controller YAML drives its arm at the profile's address through the rig gateway."""
-    out = []
-    for yrel, role, y in _controller_yamls(repo):
-        want = arms.get(role)
-        if want and y.get("manual_ip") != want:
-            out.append(f"{yrel}: manual_ip {y.get('manual_ip')} but the profile drives the {role} at {want}")
-        if y.get("gateway") and y["gateway"] != gateway and not (subnet.old and _in(subnet.old, y["gateway"])):
-            out.append(f"{yrel}: gateway {y['gateway']} but __rig__.gateway is {gateway}")
     return out

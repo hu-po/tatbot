@@ -83,3 +83,10 @@ test("a JPEG's EXIF turn is read, and a file without one asks for none", () => {
   assert.equal(jpegOrientation(read("../public/designs/swallow-poppies.jpg")), 1);
   assert.equal(jpegOrientation(read("fixtures/art-exif6.jpg").subarray(0, 30)), 1, "a truncated header asks for nothing");
 });
+
+test("JPEG marker fill bytes preserve the photo's orientation and pixel size", async (t) => {
+  const jpeg = readFileSync(new URL("fixtures/art-exif6.jpg", import.meta.url));
+  const padded = Buffer.concat([jpeg.subarray(0, 2), Buffer.from([0xff, 0xff]), jpeg.subarray(2)]);
+  await t.test("EXIF orientation", () => assert.equal(jpegOrientation(padded), 6));
+  await t.test("frame dimensions", () => assert.deepEqual(imageDimensions(padded, "image/jpeg"), [200, 100]));
+});

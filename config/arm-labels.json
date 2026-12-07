@@ -1,7 +1,0 @@
-{
-  "schema": "tatbot.arm-labels/1",
-  "aliases": {"pink": "right"},
-  "descriptions": {
-    "pink": "Robot's own right hand looking forward through its fixed cameras; physical arm with pink tape. Identity stays with the arm when its tool changes."
-  }
-}

@@ -1,7 +1,7 @@
 """The wrist gauge's tip along the pen, on a surface at a known height (ros/README.md section 7).
 
 The wrist gauge reads the skin's height under the tip from the wrist D405: the plane it sees, against where the tip
-stands in that camera's view (calib/wrist-gauge-<arm>.json `tip_cam_m`). Its height is that point's distance from the
+stands in that camera's view (calib/wrist-gauge-<arm>-<role>.json `tip_cam_m`). Its height is that point's distance from the
 plane along the plane's normal, so the component of `tip_cam_m` along the normal is what sets every page's height.
 The fit that made it touched paper with another cartridge (2026-10-07); the fitted one's touches trip in the air.
 
@@ -9,10 +9,12 @@ This measures that component on the probe body's white top, which stands BODY_TO
 centre on the probe's own axis, so the palette's tilt hardly moves it there. The ball's height is the palette
 camera's (`calib height`), read through the tcp the arm commands, so the top's height is in the frame every dip and
 stroke is commanded in, and an error in the tcp's length cancels. The arm holds the tool upright OFFSET_M off the
-probe's axis at HEIGHTS_M over the top, toward the first side the way checks let it; at each hold the gauge reads
-FRAMES depth frames (gauge.measure: the top square to the pen; none from a side where the pen hides it behind the wall). Each hold's known height less its reading is the
-correction along the normal; their standard error says how well it is known. --adopt moves the installed tip so its
-height changes by their mean, and records the fitted tool as measured_with, and that error with it: the best estimate
+probe's axis at HEIGHTS_M over the top across eligible sides (SIDES_DEG) and ranked yaws (up to YAWS_TRIED) whose
+camera looks across the probe (VIEW_ROUND_DEG), finishing the current side/yaw’s height series before stopping once at
+least HOLDS_WANTED holds have qualified, or stopping when candidates run out. At each hold the gauge reads FRAMES
+depth frames (gauge.measure: the top square to the pen; none from a side where the pen hides it behind the wall).
+Each hold's known height less its reading is the correction along the normal; their standard error says how well it is known.
+--adopt moves the installed tip so its height changes by their mean, and records the fitted tool as measured_with, and that error with it: the best estimate
 the holds give, however few a camera's side allows (2026-11-09: the xArm's D405-1 read the top from 3 holds,
 +-0.27 mm). A mean past MAX_CORRECTION_M is not the gauge's, so nothing is adopted.
 
@@ -22,13 +24,23 @@ out right but the tip stood correction x tan(view) sideways of the markers the h
 toward the camera's view at the xArm's 47.5 deg, the ink's way on every lab cell (2026-11-10). `--from-run` re-derives an
 adopted gauge from its own run's holds, with no arm move.
 
-A gauge whose tip stands at the depth its own depth frames show the pen at (`depth_seen_m`, calib wristcam's since
-2026-11-11) is not moved: the gauge reads the skin by that depth stream, and set to the arm's heights here instead
+A gauge whose tip stands at the depth its own depth frames show the pen at (`depth_seen_m`, written by `calib wristcam`
+since 2026-11-11 and by `calib swap`) is not moved: the gauge reads the skin by that depth stream, and set to the arm's
+heights here instead
 its tip stood 2.2 mm nearer the camera than the stream showed the pen, the needles about 1.5 mm deep. The run then
 reports how far the arm's heights over the probe's top stand from the gauge's, and adopts nothing.
 
-Every hold is a probe-guarded move through Sweep.move: the tool's envelope off the station's parts and the ball,
-the arm's bodies off the station. The run writes holds.jsonl, frames/, candidate.json and report.md.
+Each hold uses a probe-guarded `Sweep.move` with tool-envelope and destination ball-clearance checks. Arm-body clearance
+against the station is checked when the scene and registration are available. Captured frames go in `frames/` and
+readable holds in `holds.jsonl`. A completed gauge fit writes `report.md` and `candidate.json`. A wrist ball-height
+measurement with enough holds writes `report.md` and writes `station-touch.json` only after its height check passes.
+
+`--ball-height` measures the ball using the installed wrist gauge, whose measured_with must match the fitted tool.
+A missing or stale touch fails the run. A valid touch supplies the lateral position and carries its palette-camera
+or wrist-gauge height if it has one; otherwise the overhead fix supplies Z. The gauge reads the probe body's white
+top at each hold (measure_ball). The resulting height is stored in the arm base frame after subtracting the vertical
+displacement due to the TCP change since the touch. A gauge is never fitted against a height it read itself
+(start_refusal).
 """
 from __future__ import annotations
 
@@ -74,16 +86,21 @@ FRAME_SPREAD_M = 0.0012    # a hold whose frames' middle half spreads past this 
 DARK_V = 30
 
 
+def _probe_top(ball: np.ndarray, up: np.ndarray) -> np.ndarray:
+    """The probe body's top centre in base-frame metres, below the ball along the palette's up axis."""
+    return ball - station.BODY_TOP_BELOW_BALL_M * up
+
+
 def known_height(tcp: np.ndarray, base_from_palette: np.ndarray, ball: np.ndarray) -> float:
     """The tcp's height over the probe body's top, along the palette's up."""
     up = base_from_palette[:3, 2]
-    top = np.asarray(ball, float) - station.BODY_TOP_BELOW_BALL_M * up
+    top = _probe_top(np.asarray(ball, float), up)
     return float((np.asarray(tcp, float) - top) @ up)
 
 
 def hold_poses(ball: np.ndarray, base_from_palette: np.ndarray, side_deg: float, yaw: float) -> list[np.ndarray]:
     up = base_from_palette[:3, 2]
-    top = np.asarray(ball, float) - station.BODY_TOP_BELOW_BALL_M * up
+    top = _probe_top(np.asarray(ball, float), up)
     side = math.radians(side_deg)
     out = []
     for h in HEIGHTS_M:
@@ -115,8 +132,8 @@ MIN_RAY_ON_NORMAL = 0.3   # the tip's ray this far onto the normal at least (72.
 
 def corrected(cal: dict, delta: float, normal: np.ndarray, tool: str, run: str, se: float, holds: int,
               tip_mount=None) -> dict:
-    """The installed gauge with its tip moved along its ray from the camera, keeping its pixel, so its height along the
-    plane's normal changes by `delta` (toward the camera when positive). `tip_mount`: the installed tip in the tool
+    """The gauge with its tip moved along its camera ray and its offset zeroed. Its reading changes by `delta`.
+    The tip's displacement along the normal is `delta - offset_m`. `tip_mount`: the installed tip in the tool
     mount the holds were commanded with, recorded as the tip the gauge stands for (scripts/lib/gauge_derive.py)."""
     tip = np.asarray(cal["tip_cam_m"], float)
     ray = tip / np.linalg.norm(tip)
@@ -124,10 +141,12 @@ def corrected(cal: dict, delta: float, normal: np.ndarray, tool: str, run: str, 
     if abs(on_normal) < MIN_RAY_ON_NORMAL:
         raise ValueError(f"the tip's ray lies {math.degrees(math.acos(min(1.0, abs(on_normal)))):.0f} deg off the "
                          "normal: too grazing to move it along")
-    tip = tip + (delta / on_normal) * ray
+    shift = delta - float(cal.get("offset_m", 0.0))
+    tip = tip + (shift / on_normal) * ray
     out = dict(cal)
     out.update(tip_cam_m=tip.tolist(), offset_m=0.0, measured_with=tool, tool=tool, run=run, holds=holds,
-               correction_m=delta, correction_se_m=se, utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+               correction_m=delta, correction_se_m=se, ray_shift_on_normal_m=shift,
+               utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                source="known heights over the probe body's top (tatbot ros calib gauge); the pen's axis and cone "
                       f"end kept from {cal.get('run') or cal.get('runs') or 'the installed fit'}")
     out.pop("note", None)
@@ -152,7 +171,7 @@ class DiscGauge:
         import cv2
         from tatbot_session import gauge
 
-        colors, _ = self.camera.grab_both(FRAMES)
+        colors, _ = self.camera.grab_both(FRAMES, fresh=True)
         out = self.cal.run.dir / "frames"
         out.mkdir(exist_ok=True)
         cv2.imwrite(str(out / f"{label}.png"), colors[0])
@@ -171,53 +190,132 @@ class DiscGauge:
                 "frame_spread_m": float(middle.max() - middle.min()),
                 "normal_cam": np.median([f.n for f in frames], axis=0).tolist()}
 
+    def _probe_series(self, side: int, yaw: float, poses: list[np.ndarray], palette: np.ndarray,
+                      ball: np.ndarray) -> None:
+        """Descend one side/yaw's heights, logging readable holds and keeping those within FRAME_SPREAD_M."""
+        for h, pose in reversed(list(zip(HEIGHTS_M, poses, strict=True))):   # down from the highest
+            label = f"side{side:03d}-yaw{yaw:+.0f}-h{h * 1000:.0f}"
+            try:
+                self.cal.approach(pose[:3, 3])
+                self.sweep.move(label, pose)
+            except RuntimeError as error:
+                if program._latched(self.cal):
+                    raise
+                self.cal.say(f"{label}: skipped ({error})")
+                break
+            self.cal.rig.spin(SETTLE_S)
+            q = self.cal.rig.joints()
+            tcp = self.cal.kin.fk(q)[:3, 3]
+            read = self.read(label, q)
+            if read is None:
+                self.cal.say(f"{label}: the gauge did not read the probe's top")
+                continue
+            row = {"label": label, "q": np.asarray(q).tolist(), "known_m": known_height(tcp, palette, ball), **read}
+            self.cal.log("holds.jsonl", row)
+            self.cal.say(f"{label}: {row['known_m'] * 1000:.2f} mm over the top by the arm, "
+                         f"{read['read_m'] * 1000:.2f} by the gauge ({read['frames']} frames, middle half "
+                         f"{read['frame_spread_m'] * 1000:.2f} mm)")
+            if read["frame_spread_m"] <= FRAME_SPREAD_M:
+                self.rows.append(row)
+
     def run(self) -> list[dict]:
         from tatbot_session import inspect as ins
 
         frame = self.frame or ins.camera_frame(self.cal.arm)
         program._preflight(self.cal)
         ball, palette = self.cal.ball, self.touched.base_from_palette
-        # the holds stand under the calibration's floor (10 mm under the ball's top): this run's floor is the top's
-        self.cal.floor_z = float((ball - station.BODY_TOP_BELOW_BALL_M * palette[:3, 2])[2]) + FLOOR_OVER_TOP_M
+        # the holds stand under place_station's floor (8 mm under the ball's top): this run's floor is the top's
+        self.cal.floor_z = float(_probe_top(ball, palette[:3, 2])[2]) + FLOOR_OVER_TOP_M
         yaws = self.sweep.yaws()[:YAWS_TRIED]
         q = self.cal.rig.joints()
         tcp_from_camera = np.linalg.inv(self.cal.kin.fk(q)) @ self.cal.kin.frame(q, frame)
         up = palette[:3, 2]
-        top = ball - station.BODY_TOP_BELOW_BALL_M * up
+        top = _probe_top(ball, up)
         for side, yaw in ((side, yaw) for side in SIDES_DEG for yaw in yaws):
-            poses = hold_poses(ball, palette, side, math.radians(yaw))
+            self.cal.heading = math.radians(yaw)
+            poses = hold_poses(ball, palette, side, self.cal.heading)
             round_deg = view_round_deg(poses[0], tcp_from_camera, top, up)
             if round_deg < VIEW_ROUND_DEG:
                 self.cal.say(f"side{side:03d}-yaw{yaw:+.0f}: skipped (the camera would stand {round_deg:.0f} deg round the "
                              "probe from the hold, looking past the pen)")
                 continue
-            for h, pose in reversed(list(zip(HEIGHTS_M, poses, strict=True))):   # down from the highest
-                label = f"side{side:03d}-yaw{yaw:+.0f}-h{h * 1000:.0f}"
-                try:
-                    self.cal.approach(pose[:3, 3])
-                    self.sweep.move(label, pose)
-                except RuntimeError as error:
-                    if program._latched(self.cal):
-                        raise
-                    self.cal.say(f"{label}: skipped ({error})")
-                    break
-                self.cal.rig.spin(SETTLE_S)
-                q = self.cal.rig.joints()
-                tcp = self.cal.kin.fk(q)[:3, 3]
-                read = self.read(label, q)
-                if read is None:
-                    self.cal.say(f"{label}: the gauge did not read the probe's top")
-                    continue
-                row = {"label": label, "q": np.asarray(q).tolist(), "known_m": known_height(tcp, palette, ball), **read}
-                self.cal.log("holds.jsonl", row)
-                self.cal.say(f"{label}: {row['known_m'] * 1000:.2f} mm over the top by the arm, "
-                             f"{read['read_m'] * 1000:.2f} by the gauge ({read['frames']} frames, middle half "
-                             f"{read['frame_spread_m'] * 1000:.2f} mm)")
-                if read["frame_spread_m"] <= FRAME_SPREAD_M:
-                    self.rows.append(row)
+            self._probe_series(side, yaw, poses, palette, ball)
             if len(self.rows) >= HOLDS_WANTED:
                 break
         return self.rows
+
+
+def start_refusal(touched, fix, touch, gauge_path: Path, tool: str, ball_height: bool) -> str:
+    """Why the run cannot start, or "": the station touched for this registration and tool, and a gauge file. Fitting
+    the gauge needs the ball's height by the palette camera, never one the gauge read; reading the ball's height needs
+    a gauge fitted to the fitted cartridge."""
+    if touched is fix or touch is None:
+        return "the station is not touched for this registration and tool (tatbot ros calib run --station-only)"
+    if not gauge_path.is_file():
+        return f"no wrist gauge file at {gauge_path} (tatbot ros calib wristcam --adopt)"
+    if ball_height:
+        fitted_with = json.loads(gauge_path.read_text()).get("measured_with")
+        if fitted_with != tool:
+            return (f"the gauge was fitted with {fitted_with or 'an unrecorded tool'}, and {tool} is fitted: fit it to "
+                    "this cartridge first (tatbot ros calib cartridge)")
+        return ""
+    if not touch.height_source.startswith(station.PALETTE_CAMERA):
+        return ("the gauge is fitted against the ball's height by the palette camera (tatbot ros calib height), never "
+                "against one the gauge read itself")
+    return ""
+
+
+def _enough_holds(cal, rows: list[dict], dark_v: float, empty_outcome: str) -> bool:
+    """Return True with at least MIN_HOLDS holds; else report the shortfall (noting dark frames under DARK_V)."""
+    if len(rows) >= MIN_HOLDS:
+        return True
+    dark = f"; its frames are dark (median V {dark_v:.0f} of 255): light the probe's top" if dark_v < DARK_V else ""
+    cal.say(f"only {len(rows)} holds read the probe's top, {MIN_HOLDS} needed: {empty_outcome}{dark}")
+    return False
+
+
+def _carry_z(cal, touch) -> float:
+    """Vertical base-frame shift from a TCP change since `touch`, or 0.0 when either is absent."""
+    tip0 = getattr(cal, "tip0", None)
+    if tip0 is None or not hasattr(touch, "rotation") or not hasattr(touch, "tcp_m"):
+        return 0.0
+    return float((np.asarray(touch.rotation, float) @ (np.asarray(tip0, float) - np.asarray(touch.tcp_m, float)))[2])
+
+
+def measure_ball(cal, rows: list[dict], touched, touch, fix, camera: str, dark_v=255.0) -> int:
+    """Measure the station touch's ball height with the installed gauge. Start from `touched`'s ball, with its carried
+    palette-camera or wrist-gauge height when present, else the overhead fix's Z. Add the mean of the accepted holds’
+    arm height minus gauge reading along the palette normal to the starting ball position, and take the resulting
+    base-frame Z. The writer refuses a measured ball Z more than 12 mm from the overhead fix before saving it.
+    The height is stored in the arm base frame after subtracting the vertical displacement due to the TCP change
+    since the touch. X and Y are preserved. 0, or 3."""
+    if not _enough_holds(cal, rows, dark_v, "no height measured"):
+        return 3
+    delta, se, _ = correction(rows)
+    up = np.asarray(touched.base_from_palette, float)[:3, 2]
+    z = float((np.asarray(touched.ball, float) + delta * up)[2])
+    off = z - float(fix.ball[2])
+    carry_z = _carry_z(cal, touch)
+    before = float(touch.ball[2]) + carry_z
+    lines = [f"- holds: {len(rows)}; the gauge put the probe's top {delta * 1000:+.2f} +- {se * 1000:.2f} mm along the "
+             "palette's normal from where the starting ball height has it (" + ", ".join(
+                 f"{(r['known_m'] - r['read_m']) * 1000:+.2f}" for r in rows) + ")",
+             f"- the ball's centre at z {z * 1000:.2f} mm: {off * 1000:+.2f} mm from the overhead fix, "
+             f"{(z - before) * 1000:+.2f} mm from the touches'"]
+    (cal.run.dir / "report.md").write_text("# The ball's height by the wrist gauge\n\n" + "\n".join(lines) + "\n")
+    for line in lines:
+        cal.say(line)
+    if abs(off) > station.FIX_HEIGHT_CAMERA_M:
+        cal.say(f"height: refused: past {station.FIX_HEIGHT_CAMERA_M * 1000:.0f} mm from the overhead fix: the gauge "
+                "misread, or the registration is off")
+        return 3
+    touch.ball = np.array([touch.ball[0], touch.ball[1], z - carry_z])
+    touch.height_source = (f"{station.WRIST_GAUGE} {camera}, {cal.run.dir.name} ({len(rows)} holds, "
+                           f"+-{se * 1000:.2f} mm)")
+    touch.write(cal.run.dir / "station-touch.json")
+    touch.write()
+    cal.say(f"height: the station touch's ball at z {z * 1000:.2f} mm by the wrist gauge {camera}")
+    return 0
 
 
 def run(args) -> int:
@@ -236,59 +334,58 @@ def run(args) -> int:
     sys.path.insert(0, str(repo / "scripts" / "lib"))
     import tatbot_runlog
 
-    fix = station.StationFix.from_dict(json.loads(Path(args.station).expanduser().read_text()))
-    station.require_fresh(fix, args.run_started, max_age_s=args.max_age_s)
+    fix = program.opening_fix(args)
     kin = Kinematics(robot_description(None, arms=(args.arm,)), args.arm)
-    run_log = tatbot_runlog.init(program.WORKFLOW, meta={"arm": args.arm, "tool": tool.tool_id, "method": "gauge",
-                                                         "station": args.station},
-                                 attach_logging=False, argv=["tatbot_calib", "gaugecal", "--arm", args.arm])
+    ball_height = bool(getattr(args, "ball_height", False))
+    run_log = program.open_run_log(tatbot_runlog, args, tool, "gaugecal", "ball height" if ball_height else "gauge")
     cal = program.Calibration(None, run_log, repo, args.arm, halo_tip, 0.0, kin)
-    sweep.equip(cal, fix, load_motion())
-    touched = program.touched_fix(cal, fix, tool.tool_id)
-    serial, frame, gauge_path = program.wrist_camera(repo, args.arm, args.camera)
-    touch = station.load_touch(args.arm)
-    if touched is fix or not touch.height_source or not gauge_path.is_file():
-        cal.say("the gauge needs the station touched for this registration and tool, its ball's height by the "
-                "palette camera (tatbot ros calib run --station-only, then tatbot ros calib height) and a wrist gauge "
-                f"file whose pen model it reads with ({gauge_path}: tatbot ros calib wristcam --adopt)")
-        run_log.finalize(1, status="fail")
-        print(json.dumps({"ok": False, "run_dir": str(run_log.dir)}))
-        return 1
-    program.place_station(cal, touched)
-    gauge_cal = json.loads(gauge_path.read_text())
-    camera = ins.WristCamera(serial=serial, depth=True)
-    cal.rig, code = program.Rig(args.arm), 1
+    camera, code = None, 1
     try:
+        sweep.equip(cal, fix, load_motion())
+        touched = program.touched_fix(cal, fix, tool.tool_id, camera_height=ball_height)
+        serial, frame, gauge_path = program.wrist_camera(repo, args.arm, args.camera)
+        touch = None if touched is fix else station.load_touch(args.arm)
+        if refused := start_refusal(touched, fix, touch, gauge_path, tool.tool_id, ball_height):
+            cal.say(refused)
+            print(json.dumps({"ok": False, "run_dir": str(run_log.dir)}))
+            return 1
+        program.place_station(cal, touched)
+        gauge_cal = json.loads(gauge_path.read_text())
+        camera = ins.open_wrist_camera(serial, depth=True)
+        cal.rig = program.Rig(args.arm)
         disc = DiscGauge(cal, sweep.Sweep(cal, touched, tool.tool_id, args.station), touched, camera, gauge_cal,
                          frame)
         rows = disc.run()
-        code = finish(cal, rows, gauge_cal, gauge_path, tool.tool_id, args.adopt, disc.dark_v)
+        if ball_height:
+            camera_role = gauge_path.stem.removeprefix(f"wrist-gauge-{args.arm}-")
+            code = measure_ball(cal, rows, touched, touch, fix, camera_role, disc.dark_v)
+        else:
+            code = finish(cal, rows, gauge_cal, gauge_path, tool.tool_id, args.adopt, disc.dark_v)
     except RuntimeError as error:
         cal.say(f"stopped: {error}")
     finally:
-        camera.close()
-        if not program._latched(cal):
-            program.retreat(cal.rig, kin)
-        cal.rig.close()
-        run_log.finalize(code, status="ok" if code == 0 else "fail")
+        program.close_run(cal, run_log, code, camera)
     print(json.dumps({"ok": code == 0, "run_dir": str(run_log.dir)}), flush=True)
     return code
 
 
 def finish(cal, rows: list[dict], gauge_cal: dict, gauge_path: Path, tool: str, adopt: bool, dark_v=255.0) -> int:
-    """The correction, its report and candidate; the gauge adopted when asked and the holds agree. 0, or 3."""
-    if len(rows) < MIN_HOLDS:   # too few read in frames darker than DARK_V (dark_v, the darkest's median V): a light
-        dark = f"; its frames are dark (median V {dark_v:.0f} of 255): light the probe's top" if dark_v < DARK_V else ""
-        cal.say(f"only {len(rows)} holds read the probe's top, {MIN_HOLDS} needed: nothing measured{dark}")
+    """Return 3 before writing a candidate if fewer than MIN_HOLDS holds were read. Build the correction and write
+    the candidate and report. Return 3 if the mean correction exceeds MAX_CORRECTION_M in magnitude. Otherwise return
+    0, replacing the installed gauge only when adopt is set and depth_seen_m is missing or false-valued. A grazing
+    correction ray raises ValueError."""
+    if not _enough_holds(cal, rows, dark_v, "nothing measured"):
         return 3
     delta, se, normal = correction(rows)
     run = cal.run.dir.name
     record = corrected(gauge_cal, delta, normal, tool, run, se, len(rows), cal.tip0)
-    lines = [f"- holds: {len(rows)}; the gauge read the probe's top {delta * 1000:+.2f} +- {se * 1000:.2f} mm off the "
-             "arm's height (" + ", ".join(f"{(r['known_m'] - r['read_m']) * 1000:+.2f}" for r in rows) + ")",
-             f"- the installed gauge ({gauge_cal.get('measured_with') or 'measured with an unrecorded tool'}, "
-             f"{gauge_cal.get('note') or gauge_cal.get('source', '')}) moves {delta * 1000:+.2f} mm along the normal, "
-             "along its ray from the camera"]
+    lines = [f"- {len(rows)} holds gave an arm height minus gauge reading of {delta * 1000:+.2f} +- "
+             f"{se * 1000:.2f} mm (" + ", ".join(f"{(r['known_m'] - r['read_m']) * 1000:+.2f}" for r in rows) + ")",
+             f"- from the installed gauge ({gauge_cal.get('measured_with') or 'unrecorded tool'}, "
+             f"{gauge_cal.get('note') or gauge_cal.get('source', '')}), the candidate moves the tip on its camera ray. "
+             "The displacement projects to "
+             f"{record['ray_shift_on_normal_m'] * 1000:+.2f} mm along the normal. The prior offset of "
+             f"{float(gauge_cal.get('offset_m', 0.0)) * 1000:+.2f} mm becomes zero."]
     (cal.run.dir / "candidate.json").write_text(json.dumps({"rows": rows, "gauge": record}, indent=1) + "\n")
     (cal.run.dir / "report.md").write_text("# Wrist gauge on the probe's top\n\n" + "\n".join(lines) + "\n")
     for line in lines:
@@ -299,12 +396,10 @@ def finish(cal, rows: list[dict], gauge_cal: dict, gauge_path: Path, tool: str, 
         return 3
     if adopt and gauge_cal.get("depth_seen_m"):
         cal.say(f"not adopted: the installed tip stands at the depth its camera's depth frames show the pen at "
-                f"({gauge_cal['depth_seen_m'] * 1000:.1f} mm, calib wristcam), which the gauge reads the skin by; "
+                f"({gauge_cal['depth_seen_m'] * 1000:.1f} mm), which the gauge reads the skin by; "
                 f"the arm's heights over the probe's top stand {delta * 1000:+.2f} mm from it")
     elif adopt:
-        gauge_path.rename(gauge_path.with_name(gauge_path.name + time.strftime(".replaced-%Y%m%dT%H%M%SZ",
-                                                                               time.gmtime())))
-        gauge_path.write_text(json.dumps(record, indent=1) + "\n")
+        program.install_gauge(gauge_path, record)
         cal.say(f"adopted: {gauge_path} (the correction known to {se * 1000:.2f} mm)")
     return 0
 
@@ -315,6 +410,8 @@ def rederive(installed: dict, run_dir: Path) -> dict:
     rows = json.loads((run_dir / "candidate.json").read_text())["rows"]
     if installed.get("run") != run_dir.name:
         raise ValueError(f"the installed gauge was adopted by {installed.get('run')}, not {run_dir.name}")
+    if "ray_shift_on_normal_m" in installed or installed.get("rederived"):
+        return dict(installed)
     delta, se, normal = correction(rows)
     before = dict(installed, tip_cam_m=(np.asarray(installed["tip_cam_m"], float) - delta * normal).tolist())
     record = corrected(before, delta, normal, installed["measured_with"], run_dir.name, se, len(rows))
@@ -324,30 +421,35 @@ def rederive(installed: dict, run_dir: Path) -> dict:
     return record
 
 
+def _rederive_cli(args) -> int:
+    from tatbot_description import repo_root
+
+    gauge_path = program.wrist_camera(repo_root(None), args.arm, args.camera)[2]
+    installed = json.loads(gauge_path.read_text())
+    record = rederive(installed, args.from_run.expanduser())
+    moved = np.linalg.norm(np.subtract(record["tip_cam_m"], installed["tip_cam_m"]))
+    if args.adopt and record != installed:
+        program.install_gauge(gauge_path, record)
+    print(json.dumps({"ok": True, "gauge": str(gauge_path), "adopted": args.adopt, "tip_moved_mm": round(moved * 1000, 3),
+                      "tip_cam_m": record["tip_cam_m"]}))
+    return 0
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="tatbot_calib gaugecal", description=__doc__.split("\n\n")[0])
-    parser.add_argument("--arm", required=True)
+    parser.set_defaults(arm="xarm")
     parser.add_argument("--tool", default=None)
     parser.add_argument("--station")
     parser.add_argument("--run-started", type=float)
     parser.add_argument("--max-age-s", type=float, default=station.MAX_AGE_S)
     parser.add_argument("--camera", default="", help="the wrist D405 by its vision.toml role (default: the session's)")
     parser.add_argument("--adopt", action="store_true")
-    parser.add_argument("--from-run", type=Path, help="re-derive the gauge that run adopted from its holds: no arm move")
+    parser.add_argument("--ball-height", action="store_true",
+                        help="the station touch's ball height by the installed gauge, not the gauge by the ball's")
+    parser.add_argument("--from-run", type=Path, help="convert a legacy normal-shift adoption to a ray shift using its holds")
     args = parser.parse_args(argv)
     if args.from_run:
-        from tatbot_description import repo_root
-
-        gauge_path = program.wrist_camera(repo_root(None), args.arm, args.camera)[2]
-        record = rederive(json.loads(gauge_path.read_text()), args.from_run.expanduser())
-        moved = np.linalg.norm(np.subtract(record["tip_cam_m"], json.loads(gauge_path.read_text())["tip_cam_m"]))
-        if args.adopt:
-            gauge_path.rename(gauge_path.with_name(gauge_path.name + time.strftime(".replaced-%Y%m%dT%H%M%SZ",
-                                                                                   time.gmtime())))
-            gauge_path.write_text(json.dumps(record, indent=1) + "\n")
-        print(json.dumps({"ok": True, "gauge": str(gauge_path), "adopted": args.adopt, "tip_moved_mm": round(moved * 1000, 3),
-                          "tip_cam_m": record["tip_cam_m"]}))
-        return 0
+        return _rederive_cli(args)
     if args.station is None or args.run_started is None:
         parser.error("--station and --run-started are required to measure")
     return run(args)

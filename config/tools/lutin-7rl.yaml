@@ -55,7 +55,7 @@ tip_mesh: pen_tip.stl
 # The mesh is a 40 mm cone; this cartridge measures 34 mm.
 tip_mesh_scale: [1.0, 1.0, 0.78]
 
-# The machine's stroke (operator, 2026-10-05; the cam was 3.5 mm with a 4.0 spare).
+# Stroke of the cam installed in the Lutin body.
 stroke_mm: 4.0
 
 # How far the needles reach past the tube's end at the bottom of the stroke:
@@ -84,17 +84,23 @@ seat_tolerance_deg: 15.0
 # strokes pull ink up into the tube (operator, 2026-10-04). Nothing presses the
 # tube into the ink.
 dip:
-  above_ink_m: 0.0029      # the tube's end this far over the declared ink level while the machine runs: just under
-                           # a large cap's rim with ink 3 mm below it. At 1.5 mm into the ink for 1.5 s the 1005RL's
-                           # five needles came out overloaded and dropped ink (operator, 2026-10-07); here ~1 mm
-  dwell_s: 0.5             # the machine running over the ink: a third of the 3RL's
+  above_ink_m: 0.0         # the tube's end at the declared ink level while the machine runs. 2.9 mm (just under
+                           # a large cap's rim with ink 3 mm below it: at 1.5 mm into the ink for 1.5 s the 1005RL's
+                           # five needles came out overloaded and dropped ink, operator 2026-10-07) dipped 2 mm too
+                           # shallow in M4 on a forearm (owner, 2026-11-20), and 0.9 mm held this wide tube too high
+                           # over M3 to take ink up well (owner, 2026-11-21)
+  dwell_s: 2.0             # starting dwell for an untested cartridge
   hover_m: 0.008           # the tube's end this far over the rim before it goes down and after it comes up
   speed_m_s: 0.010         # along the cap's axis, down and up
   wall_margin_m: 0.0015    # the tool's outside keeps this from the bore's wall, beyond the station's uncertainty
-  mm_per_dip: 120.0        # the 3RL's first figure until this cartridge's own fade block
+  mm_per_dip: 50.0         # its wide tube empties almost at once: at the 3RL's 120 mm it ran dry, and the owner
+                           # asked for dips at least twice as often (2026-11-21). Unmeasured until its fade block
+  uptake_ul: 40.0          # what one dip takes out of the cap, which lowers the cap's declared level for the next
+                           # (tatbot_session.cap took). An estimate: its dips took M3's level down fast (owner,
+                           # 2026-11-21); 40 ul is 0.5 mm of a medium cap
   mm_per_dip_by_ink: {}    # {ink_id: mm}: measured per ink on this tool's substrate; none yet
-  # None of the values above is this cartridge's own: the depth and dwell are the 11RL's, mm_per_dip the 3RL's
-  # first figure. It drew the chicano TATBOT's red on them (2026-11-10) and laid blobs. Until its dip card is read
+  # The dip height and mm_per_dip are the owner's corrections of 2026-11-21, by eye.
+  # The 7RL's dip settings await its own measurements. Until its dip card is read
   # (docs/lab.md, `tatbot lab propose STUDY --dip-card lutin-7rl`) the compile refuses it for a design; set the
   # measured values above and `status: read` with the study when it is.
   card:

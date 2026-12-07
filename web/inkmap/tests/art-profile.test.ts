@@ -22,6 +22,12 @@ test("coverage is the inked share of the rectangle; transparent and paper pixels
   assert.ok(Math.abs(profileArt(rgba, 100, 100, [ink("true_black")]).coverage - 0.495) < 1e-9);
 });
 
+test("profiling art with no known inks still measures coverage instead of throwing", () => {
+  const profile = profileArt(image(10, 10, [[0, 0, 5, 10, BLACK]]), 10, 10, []);
+  assert.equal(profile.coverage, 0.5);
+  assert.deepEqual(profile.inks, []);
+});
+
 test("an ink's radius is its fattest spot's, whatever its area", () => {
   // A 40 px square against a long 6 px stripe of the same area class.
   const { inks } = profileArt(image(200, 100, [[10, 10, 40, 40, GREEN], [60, 60, 130, 6, RED]]), 200, 100, [ink("light_green"), ink("bright_red")]);
@@ -54,6 +60,11 @@ test("suggested inks are the design's colours, most used first, a load at most",
   assert.equal(suggestInks(image(10, 10, []), 10, 10).length, 1, "a blank rectangle still names one ink");
   const greys: [number, number, number, number, [number, number, number]][] = [[0, 0, 30, 30, [0, 0, 0]], [30, 0, 30, 30, [10, 10, 12]], [60, 0, 30, 30, [45, 45, 48]]];
   assert.deepEqual(suggestInks(image(90, 30, greys), 90, 30), ["true_black"], "shades of one black are one ink, not a load of them");
+});
+
+test("sparse red artwork still suggests red when no colour covers 1% of its box", () => {
+  const rgba = image(100, 100, [[0, 0, 5, 5, RED], [95, 95, 5, 5, RED]]);
+  assert.deepEqual(suggestInks(rgba, 100, 100), ["bright_red"]);
 });
 
 test("a speck away from the design is noticed, with how much of the width the design really is", () => {

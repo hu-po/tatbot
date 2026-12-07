@@ -8,7 +8,7 @@ const tile = (id: string) => STENCIL_TILES.find((item) => item.id === id)!;
 test("the tiles are the generator's layouts, and the default is a skin tile", () => {
   const generator = readFileSync(new URL("../../../scripts/lib/stencil_tile.py", import.meta.url), "utf8");
   assert.match(generator, /config\/stencil-tiles\.json/, "the tile generator reads the same file");
-  assert.deepEqual(STENCIL_TILES.map((item) => item.id), ["forearm", "forearm18", "silicone"]);
+  assert.deepEqual(STENCIL_TILES.map((item) => item.id), ["forearm", "forearm18", "forearm-36h11", "mini-36h11", "silicone"]);
   assert.deepEqual(tile("forearm").size_mm, [45, 63]);
   assert.equal(tile(DEFAULT_TILE_ID).for, "skin");
 });

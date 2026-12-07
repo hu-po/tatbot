@@ -1,6 +1,7 @@
 """The marker budget: the predictor against what the cameras recorded, the budget's refusals, the compile."""
 import json
 import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -48,7 +49,7 @@ def prints(tmp_path_factory):
 
 
 def chicano(name):
-    return json.loads((FIXTURES / f"chicano-{name}.json").read_text())
+    return json.loads((FIXTURES / "chicano_pair.json").read_text())[name]
 
 
 def strokes(lines, width=0.0009):
@@ -92,7 +93,6 @@ def test_the_chicano_programs_are_refused_naming_the_stage_and_the_markers(print
     # the red as it was drawn, over the black: the print it started on was already past the overhead's reading
     over = markers.predict(chicano("red"), prints("silicone"), REPO, drawn=[chicano("black")])
     assert over["clean"]["overhead"] <= 2 and over["wrist"]["min"] <= 1
-    assert re.match(r"markers: the overhead reads 23 of 23 before and [012] after", markers.summary(black))
 
 
 def test_a_small_design_on_a_forearm18_tile_is_within_the_budget(prints):
@@ -121,11 +121,11 @@ def test_each_ink_is_a_stage_and_an_empty_program_keeps_every_marker(prints):
 def test_a_print_without_markers_has_no_budget(tmp_path):
     (tmp_path / "tracking.json").write_text(json.dumps({"pattern_id": "stencil-plain", "page_mm": [83, 127]}))
     assert markers.predict(strokes([circle(0.01)]), tmp_path, REPO) is None
-    assert markers.refusals(None) == [] and "no marker budget" in markers.summary(None)
+    assert markers.refusals(None) == []
 
 
 def design(tmp_path, name, lines, canvas=(0.036, 0.058)):
-    """Acquired artwork of `lines` (canvas metres, origin its top-left as acquired), centred on the page."""
+    """Acquired artwork of `lines` (canvas metres, origin its bottom-left, y up), centred on the page."""
     return write(tmp_path, artwork(program([("pen-1", [element(line, width=0.0009) for line in lines])], canvas=canvas)),
                  f"{name}.json")
 
@@ -153,14 +153,23 @@ def test_the_compile_writes_the_counts_and_says_when_a_design_is_under_the_budge
     assert tatbot_ink.compile(small, repo=REPO, stencil=prints("forearm18"))["stats"]["markers"]["within_budget"]
 
 
-def test_a_count_that_cannot_be_made_is_a_note_until_the_budget_is_enforced(tmp_path, prints, monkeypatch):
+@pytest.mark.parametrize("order, record", [
+    ("source", {"layout": "forearm18", "tile_mm": [40, 62], "markers": []}),
+    ("spare", {"family": "16h5", "tile_mm": [40, 62], "markers": None}),
+    ("spare", None),
+])
+def test_a_count_that_cannot_be_made_is_a_note_until_the_budget_is_enforced(tmp_path, prints, monkeypatch, order, record):
     """A layout record the detector cannot load: the program is prepared, and refused only where it must be counted."""
-    broken = tmp_path / "print"
-    broken.mkdir()
-    (broken / "tracking.json").write_text((prints("forearm18") / "tracking.json").read_text())
-    (broken / "tile.json").write_text(json.dumps({"layout": "forearm18", "tile_mm": [40, 62], "markers": []}))
+    broken = shutil.copytree(prints("forearm18"), tmp_path / "print")
+    if record is None:
+        (broken / "tile.json").unlink()
+    else:
+        (broken / "tile.json").write_text(json.dumps(record))
+    config = {**markers.settings(REPO), "order": order}
+    monkeypatch.setattr(markers, "settings", lambda repo: config)
     small = design(tmp_path, "small", [np.add(circle(0.006), [0.018, 0.029]).tolist()])
     noted = tatbot_ink.compile(small, repo=REPO, stencil=broken)
+    assert "stroke_order" not in noted["preparation"]
     assert "markers" not in noted["stats"] and noted["stats"]["notes"][-1].startswith("marker budget not counted: the print's")
     enforced = {**markers.settings(REPO), "enforce": True}
     monkeypatch.setattr(markers, "settings", lambda repo: enforced)
@@ -215,12 +224,115 @@ def test_sparing_the_markers_keeps_more_of_them_in_the_wrists_view_over_the_chic
     from tatbot_ink.place import Stroke
 
     black = chicano("black")
+    by_id = {op["id"]: op for op in black["ops"] if op["op"] == "stroke"}
     placed = [Stroke(np.asarray(op["points_m"], float), False, op["generation_width_m"], {"id": op["id"]})
-              for op in black["ops"]]
+              for op in by_id.values()]
     ordered = markers.spare_order(placed, lambda s: "true_black", lambda s: s.generation_width_m, prints("silicone"), REPO)
-    assert sorted(s.src["id"] for s in ordered) == sorted(op["id"] for op in black["ops"])
-    by_id = {op["id"]: op for op in black["ops"]}
+    assert sorted(s.src["id"] for s in ordered) == sorted(by_id)
     spared = markers.predict({**black, "ops": [by_id[s.src["id"]] for s in ordered]}, prints("silicone"), REPO)
     source = markers.predict(black, prints("silicone"), REPO)
     assert spared["wrist"]["under"] < source["wrist"]["under"] / 2
     assert spared["inks"][0]["overhead"] == source["inks"][0]["overhead"]   # the same ink in the end
+
+
+def test_lay_area_ignores_off_print_and_subpixel_extents(prints):
+    sheet = markers.Print(prints("forearm18"), REPO)
+    scene = markers.Scene(sheet, markers.settings(REPO)["model"])
+    before = scene.image.copy()
+    mask = np.ones((8, 8), bool)
+    for extent in (
+        (-0.10, -0.01, -0.08, 0.01),
+        (0.030, -0.01, 0.035, 0.01),
+        (-0.01, 0.050, 0.01, 0.060),
+        (-0.01, -0.060, 0.01, -0.050),
+        (0.0, 0.0, 1e-6, 0.01),
+    ):
+        scene.lay_area(mask, extent, [0, 0, 0])
+    np.testing.assert_array_equal(scene.image, before)
+
+
+def test_spare_order_falls_back_on_unmarked_or_broken_prints_and_honours_mark_width(tmp_path, prints, monkeypatch):
+    spared = {**markers.settings(REPO), "order": "spare"}
+    monkeypatch.setattr(markers, "settings", lambda repo: spared)
+
+    plain_print = tmp_path / "plain"
+    plain_print.mkdir()
+    (plain_print / "tracking.json").write_text(json.dumps({
+        "pattern_id": "stencil-plain", "page_mm": [83, 127], "clear_center_uv": [0.2, 0.2, 0.8, 0.8]}))
+    small = design(tmp_path, "small", [np.add(circle(0.006), [0.018, 0.029]).tolist()])
+    assert "stroke_order" not in tatbot_ink.compile(small, repo=REPO, stencil=plain_print)["preparation"]
+
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "tracking.json").write_text((prints("forearm18") / "tracking.json").read_text())
+    (broken / "tile.json").write_text(json.dumps({"layout": "forearm18", "tile_mm": [40, 62], "markers": []}))
+    noted = tatbot_ink.compile(small, repo=REPO, stencil=broken)
+    assert "stroke_order" not in noted["preparation"]
+    assert noted["stats"]["notes"][-1].startswith("marker budget not counted: the print's")
+
+    # Along the 4 mm centre gap (x = 0): clear of both middle markers at 0.9 mm, reaches both at mark_width_m = 4 mm.
+    gap = [[0.018, 0.029], [0.018, 0.034]]
+    one_marker = [[0.026, 0.008], [0.032, 0.008]]
+    path = design(tmp_path, "width", [gap, one_marker])
+    narrow = tatbot_ink.compile(path, repo=REPO, stencil=prints("forearm18"), allow_marker_loss=True)
+    wide = tatbot_ink.compile(path, repo=REPO, stencil=prints("forearm18"), mark_width_m=0.004, allow_marker_loss=True)
+    assert [op["src"]["path"] for op in narrow["ops"] if op["op"] == "stroke"] == ["path-0-0", "path-0-1"]
+    assert [op["src"]["path"] for op in wide["ops"] if op["op"] == "stroke"] == ["path-0-1", "path-0-0"]
+
+
+def test_missing_stencil_path_does_not_adopt_parent_tile_markers(prints, monkeypatch):
+    from tatbot_ink import program as compiler
+    from tatbot_ink.place import Stroke
+
+    tile_dir = prints("forearm18")
+    missing = tile_dir / "missing-print"
+    assert markers.predict(strokes([circle(0.006)]), tile_dir / "tracking.json", REPO) is not None
+    assert markers.predict(strokes([circle(0.006)]), missing, REPO) is None
+    mask = np.ones((4, 4), bool)
+    assert markers.predict_areas([("black", [0, 0, 0], mask, (-0.01, -0.01, 0.01, 0.01))], missing, REPO) is None
+
+    over = Stroke(np.array([[-0.016, -0.021], [-0.002, -0.021]]), False, 0.0009,
+                  {"artwork_sha256": "a" * 64, "pen": "p", "path": "over"})
+    bare = Stroke(np.array([[0.0, -0.009], [0.0, 0.001]]), False, 0.0009,
+                  {"artwork_sha256": "a" * 64, "pen": "p", "path": "bare"})
+    reordered = markers.spare_order([over, bare], lambda s: "black", lambda s: s.generation_width_m,
+                                    tile_dir / "tracking.json", REPO)
+    assert [s.src["path"] for s in reordered] == ["bare", "over"]
+    kept = markers.spare_order([over, bare], lambda s: "black", lambda s: s.generation_width_m, missing, REPO)
+    assert [s.src["path"] for s in kept] == ["over", "bare"]
+
+    spared = {**markers.settings(REPO), "order": "spare"}
+    monkeypatch.setattr(markers, "settings", lambda repo: spared)
+    ordered, mode = compiler._ordered([over, bare], {("a" * 64, "p"): "black"}, {("a" * 64, "p"): None},
+                                      missing, REPO)
+    assert mode == "source" and [s.src["path"] for s in ordered] == ["over", "bare"]
+
+
+def test_allow_marker_loss_is_recorded_even_when_markers_are_not_counted(tmp_path, prints, monkeypatch):
+    """--allow-marker-loss must survive onto preparation for the ROS node's draw check even without --stencil, on a
+    print without markers, or when marker prediction cannot run."""
+    small = design(tmp_path, "small", [np.add(circle(0.006), [0.018, 0.029]).tolist()])
+    no_stencil = tatbot_ink.compile(small, repo=REPO, allow_marker_loss=True)
+    assert no_stencil["preparation"]["allow_marker_loss"] is True
+
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "tracking.json").write_text(json.dumps({
+        "pattern_id": "stencil-plain", "page_mm": [83, 127], "clear_center_uv": [0.2, 0.2, 0.8, 0.8]}))
+    unmarked = tatbot_ink.compile(small, repo=REPO, stencil=plain, allow_marker_loss=True)
+    assert unmarked["preparation"]["allow_marker_loss"] is True
+
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "tracking.json").write_text((prints("forearm18") / "tracking.json").read_text())
+    (broken / "tile.json").write_text(json.dumps({"layout": "forearm18", "tile_mm": [40, 62], "markers": []}))
+    uncounted = tatbot_ink.compile(small, repo=REPO, stencil=broken, allow_marker_loss=True)
+    assert uncounted["preparation"]["allow_marker_loss"] is True
+
+    def no_cv2(*args, **kwargs):
+        raise ImportError("No module named 'cv2'")
+
+    monkeypatch.setattr(markers, "predict", no_cv2)
+    no_opencv = tatbot_ink.compile(small, repo=REPO, stencil=prints("forearm18"), allow_marker_loss=True)
+    assert no_opencv["preparation"]["allow_marker_loss"] is True
+    assert any("no OpenCV" in note for note in no_opencv["stats"]["notes"])

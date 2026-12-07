@@ -44,8 +44,8 @@ REMOTE_MARKER = "~/tatbot-logs/rig/state.json"
 STANDING_RUNS = ("fleet-service", "ros-stack")
 # Runs that use what sleep stops or the arm it leaves up, by workflow prefix: the drawing stack's clients
 # (`ros-cli` on the node the verb ran from; draw, touch, station and calibration runs on the ros node) and
-# the camera tools. Sleep refuses while one runs anywhere it asks; training or a simulation never does.
-RIG_RUNS = ("ros-", "vision", "calib", "surface-rgbd")
+# the camera tools. Sleep refuses while one runs anywhere it asks; simulation runs do not block sleep.
+RIG_RUNS = ("ros-", "vision", "calib")
 STOPPED = ("inactive", "failed")
 ENABLED = ("enabled", "enabled-runtime")
 BUS_WAIT_S = 20      # the router and its presence answer within seconds of a start
@@ -288,6 +288,32 @@ def _rig_check_notes() -> list[str]:
         return [f"rig check did not run: {exc}"]
 
 
+def _supply_switch(nmap: dict, on: bool) -> str | None:
+    """Switch the tattoo machine's USB bench supply (DP100) on the estop-relay node.
+
+    Best-effort: never blocks sleep/wake when no relay node or USB supply is attached,
+    while ensuring a wake restores the configured voltage/current so the supply never
+    stays off at 0 V behind the machine relay after power loss or sleep.
+    """
+    if not nodes.nodes_with(nmap, "estop-relay"):
+        return None
+    driver = REPO / "ros" / "tatbot_machine_supply" / "tatbot_dp100.py"
+    if not driver.exists():
+        return None
+    volts, amps = tatbot_ros.supply_defaults(REPO)
+    cmd = ["on", "--volts", f"{volts:g}", "--amps", f"{amps:g}"] if on else ["off"]
+    try:
+        r = subprocess.run(tatbot_ros.supply_argv(cmd), input=driver.read_text(),
+                           capture_output=True, text=True, timeout=15, check=False)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return f"machine supply: not switched ({exc})"
+    if r.returncode != 0:
+        detail = (r.stderr or r.stdout).strip().splitlines()
+        why = detail[-1][:160] if detail else f"exit {r.returncode}"
+        return f"machine supply: not switched ({why})"
+    return f"machine supply: on at {volts:g} V (limit {amps:g} A)" if on else "machine supply: off"
+
+
 def check_lines(report: dict) -> list[str]:
     """One line per part of a `tatbot rig check --json` report, naming each failed check."""
     out = []
@@ -495,6 +521,9 @@ def do_sleep(args) -> int:
         except (OSError, subprocess.SubprocessError) as exc:
             failed, node["error"] = True, str(exc)
             run.event("node.failed", node=name, error=str(exc))
+    if supply_note := _supply_switch(nmap, False):
+        report["notes"].append(supply_note)
+        run.event("supply.switched", on=False, note=supply_note)
     targets = dict.fromkeys((n for n in plan if report["nodes"][n]["host"] == "awake"), True)
     targets.update(dict.fromkeys(_operators(nmap, plan, me), False))
     failed |= any(targets[n] for n in _publish(nmap, me, marker, targets, report, run))
@@ -595,7 +624,7 @@ def _wake_services(nmap: dict, remote: Remote, p: dict, notes: list[str]) -> dic
 
 
 def _open_window(nmap: dict, remote: Remote) -> str:
-    """`tatbot viewer open` there, fullscreen behind whatever has the focus, and only over the node's direct
+    """`tatbot viewer open` there, fullscreen in front (taking focus), and only over the node's direct
     cable to the hub when it has one: on the rig port the window's stream (and a reconnect's replay of the
     hub's whole buffer) delays the arm controller's packets queued behind it."""
     co = _checkout(nmap, remote)
@@ -694,11 +723,15 @@ def _wake_markers(nmap: dict, me: str, plan: dict, report: dict, run, ctx: dict)
     sleepers = {m["by"] for m in (previous, *slept.values()) if m and m.get("by")}
     awake = [n for n in plan if report["nodes"][n].get("host") == "awake"]
     required = dict.fromkeys([*(n for n in awake if plan[n]["units"]), *sorted(sleepers)], True)
-    if _publish(nmap, me, marker, required, report, run) and not failed:
+    missed_required = _publish(nmap, me, marker, required, report, run)
+    if missed_required and not failed:
         if not previous:
             report["notes"].append("the rig was not asleep: a failed wake sets no gate")
             return None, True, []
         failed, marker = True, still_asleep()
+        restored = {n: True for n in required if n not in missed_required}
+        if restored:
+            _publish(nmap, me, marker, restored, report, run)
     rest = [n for n in [*plan, *_operators(nmap, plan, me)] if n not in required]
     missed = _publish(nmap, me, marker, dict.fromkeys(rest, False), report, run)
     gated = {*slept, *(previous or {}).get("nodes", {})}
@@ -723,6 +756,9 @@ def do_wake(args) -> int:
     failed, started, slept = _wake_all(nmap, me, plan, report, run)
     previous = _provenance(previous, slept, me, report["notes"])
     if not failed:
+        if supply_note := _supply_switch(nmap, True):
+            report["notes"].append(supply_note)
+            run.event("supply.switched", on=True, note=supply_note)
         report["notes"] += ([_stack_after_wake()] if nodes.nodes_with(nmap, "ros") else []) + _rig_check_notes()
     done = {n: {"units_started": started.get(n, [])} for n in plan}
     marker, failed, kept = _wake_markers(nmap, me, plan, report, run,

@@ -1,5 +1,10 @@
 {
  "families": {
+  "tatbot.track-reading/1": {
+   "keyed_by": "measures",
+   "default_kind": null,
+   "written_by": "tracker reading writers"
+  },
   "tatbot.session-surface/1": {
    "keyed_by": "kind",
    "default_kind": null,
@@ -12,6 +17,13 @@
   }
  },
  "kinds": {
+  "tatbot.track-reading/1": [
+   "print_pose",
+   "print_motion",
+   "skin_motion",
+   "limb_pose",
+   "head_pose"
+  ],
   "tatbot.session-surface/1": [
    "attachment",
    "check",
@@ -55,30 +67,27 @@
  },
  "program_versions": [],
  "bus": [
-  "tatbot.capture-clock-request/1",
-  "tatbot.capture-clock-sample/1",
+  "tatbot.arm-state/1",
+  "tatbot.body-pose/1",
+  "tatbot.body-pose/2",
   "tatbot.capture-health/1",
   "tatbot.estop-status/1",
   "tatbot.frame-set/1",
+  "tatbot.head-pose/1",
   "tatbot.liveliness/1",
+  "tatbot.overhead-corners/1",
   "tatbot.services/1",
   "tatbot.target-pose/1",
   "tatbot.tracking-pose/1",
   "tatbot.wrist-markers/1"
  ],
  "external": [
-  "tatbot.arm-guide-owner/1",
   "tatbot.arm-registration/1",
   "tatbot.camera-intrinsics/1",
-  "tatbot.capture-clock-exchange/1",
-  "tatbot.capture-fresh-selection/1",
   "tatbot.current-pose-wrist-binding/1",
   "tatbot.d405-handeye/1",
-  "tatbot.device-exposure-clock/1",
   "tatbot.draw-samples/1",
   "tatbot.joint-plan/1",
-  "tatbot.raw-device-clock-probe/1",
-  "tatbot.raw-device-clock-sample/1",
   "tatbot.stencil-reference/1",
   "tatbot.surface/1"
  ],

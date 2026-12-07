@@ -65,10 +65,6 @@ class FiducialInventory:
         except KeyError as error:
             raise ValueError(f"{self.source}: no fiducial target named {name!r}") from error
 
-    @property
-    def known_ids(self) -> frozenset[int]:
-        return frozenset(tag_id for target in self.targets.values() for tag_id in target.ids)
-
     def ids_by_family(self, target_name: str | None = None, *, include_spares: bool = False) -> dict[str, frozenset[int]]:
         targets = [self.target(target_name)] if target_name else self.targets.values()
         result: dict[str, set[int]] = {}
@@ -78,21 +74,10 @@ class FiducialInventory:
             result.setdefault(self.family, set()).update(self.spare_ids)
         return {family: frozenset(ids) for family, ids in result.items() if ids}
 
-    def size_hypotheses(self, tag_id: int, family: str | None = None) -> tuple[float, ...]:
-        return tuple(
-            sorted({target.edge_m for target in self.targets.values()
-                    if tag_id in target.ids and (family is None or target.family == family)})
-        )
-
     def owners(self, tag_id: int, family: str | None = None) -> tuple[str, ...]:
         """Physical target instances that carry one decoded numeric id."""
         return tuple(name for name, target in self.targets.items()
                      if tag_id in target.ids and (family is None or target.family == family))
-
-    @property
-    def cross_family_ids(self) -> frozenset[int]:
-        return frozenset(tag_id for tag_id in self.known_ids
-                         if len({t.family for t in self.targets.values() if tag_id in t.ids}) > 1)
 
 
 def _validate_owners(path, targets):

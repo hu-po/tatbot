@@ -12,7 +12,7 @@ the same full cover), so a solid fill uses the curve's `solid_grey` rather than 
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -21,21 +21,16 @@ from .raster import add_stroke
 
 WEDGE_GREYS = (0, 40, 80, 120, 160, 200, 230)
 # The flattened Streamlines Flow Field of `acquire.settings("hatch")` at a 0.6 mm pen, measured on the
-# Premium 1.6.22 worker on 2026-10-30 (grey 230 read 0.300, taken as the 200 stripe's 0.275: monotone).
-STREAMLINES_06 = {"pfm": "Streamlines Flow Field", "pen_width_mm": 0.6, "solid_grey": 70,
-                  "points": [[0, 1.0], [40, 0.999], [80, 0.917], [120, 0.568], [160, 0.403], [200, 0.275],
-                             [230, 0.275], [255, 0.0]],
-                  "source": "step wedge, 7 stripes of 10 x 30 mm at 10 px/mm, paths drawn at the pen width"}
+# Premium 1.6.22 worker on 2026-10-30 from a 7-stripe 10 x 30 mm step wedge at 10 px/mm (grey 230 read 0.300,
+# taken as the 200 stripe's 0.275: monotone).
+STREAMLINES_06 = ((0, 1.0), (40, 0.999), (80, 0.917), (120, 0.568), (160, 0.403), (200, 0.275),
+                  (230, 0.275), (255, 0.0))
 
 
 @dataclass(frozen=True)
 class ToneCurve:
-    pfm: str
-    pen_width_mm: float
     points: tuple[tuple[float, float], ...]
     solid_grey: int = 70
-    source: str = ""
-    extra: dict = field(default_factory=dict)
 
     def coverage(self, grey) -> np.ndarray:
         g, c = np.array(self.points).T
@@ -43,22 +38,21 @@ class ToneCurve:
 
     def grey(self, coverage) -> np.ndarray:
         """The source grey for a target coverage; full coverage takes `solid_grey`, none stays white."""
-        g, c = np.array([p for p in self.points if p[0] >= self.solid_grey]).T
+        above = [(float(self.solid_grey), float(self.coverage(self.solid_grey))),
+                 *(p for p in self.points if p[0] > self.solid_grey)]
+        g, c = np.array(above).T
         c = np.minimum.accumulate(c)  # coverage must not rise with grey for the inverse to exist
         cov = np.asarray(coverage, float)
         out = np.interp(-cov, -c, g)
         out = np.where(cov >= float(self.coverage(self.solid_grey)), self.solid_grey, out)
         return np.where(cov <= 0, 255, np.clip(np.rint(out), 0, 255)).astype(np.uint8)
 
-    def as_dict(self) -> dict:
-        return {"pfm": self.pfm, "pen_width_mm": self.pen_width_mm, "solid_grey": self.solid_grey,
-                "points": [list(p) for p in self.points], "source": self.source, **self.extra}
-
 
 def load(path: Path | str | None = None) -> ToneCurve:
-    data = json.loads(Path(path).read_text()) if path else STREAMLINES_06
-    return ToneCurve(data["pfm"], float(data["pen_width_mm"]), tuple(tuple(p) for p in data["points"]),
-                     int(data.get("solid_grey", 70)), data.get("source", ""))
+    if not path:
+        return ToneCurve(STREAMLINES_06)
+    data = json.loads(Path(path).read_text())
+    return ToneCurve(tuple(tuple(p) for p in data["points"]), int(data.get("solid_grey", 70)))
 
 
 def wedge(px_per_mm: float = 10.0) -> tuple[np.ndarray, dict]:

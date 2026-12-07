@@ -25,6 +25,7 @@ def build(engine: str, image: str, output: Path) -> None:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, target)
         shutil.copy2(REPO / "scripts/drawingbot.py", context / "scripts/drawingbot.py")
+        shutil.copy2(REPO / "scripts/lib/tatbot_digest.py", context / "scripts/lib")
         shutil.copytree(REPO / "python/tatbot_contracts/src", context / "python/tatbot_contracts/src",
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         subprocess.run([engine, "build", "--platform", "linux/amd64", "-t", image, str(context)], check=True)

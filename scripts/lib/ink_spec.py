@@ -3,13 +3,14 @@
     ink catalog     config/inks.yaml          hand-written
     palette         config/palette.yaml       hand-written, rarely
     palette load    config/palette_load.yaml  written by scripts/ink.py (session fact)
-    inventory       config/inventory.yaml     written by scripts/ink.py (reconciled snapshot)
+    inventory       config/inventory.yaml     written by scripts/ink.py (bottle/cartridge/caps)
     ledger          ~/tatbot-logs/ink/ledger.jsonl   append-only, every dip/stroke/fill/weigh
 
-Stdlib-only for the same reason ``tool_spec.py`` is: the sim is a separate uv
-project and loads this file by path. The tool's ink POLICY lives in its
-datasheet as an ``ink:`` block and is read from ``ToolSpec.raw`` here, so
-``tool_spec`` does not import this module and nothing is circular.
+Stdlib-only for the same reason ``tool_spec.py`` is: scripts load this
+directory on ``sys.path`` and the sim installs it as ``tatbot-scriptlib``.
+The tool's ink POLICY lives
+in its datasheet as an ``ink:`` block and is read from ``ToolSpec.raw`` here,
+so ``tool_spec`` does not import this module and nothing is circular.
 
 Design:
 
@@ -26,9 +27,9 @@ record in the same palette_load.yaml.
   change, or at session start, and the plan says WHY.
 * ``mode`` decides what the same arithmetic touches: ``real`` debits caps and
   stock; ``rehearsal`` runs the identical path with every event tagged and
-  nothing real mutated, dry caps allowed; ``none`` (the laser) refuses to plan
-  a dip at all; ``cartridge`` (a self-inking refill, exchanged by hand) carries
-  no charge and never dips.
+  nothing real mutated, dry caps allowed; ``none`` (a non-inking tool) refuses
+  to plan a dip at all; ``cartridge`` (a self-inking refill, exchanged by hand)
+  carries no charge and never dips.
 * Dip depth follows the cap's fill level, so an emptying cap gets a deeper
   plunge rather than a fixed one.
 """
@@ -44,8 +45,8 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
-# A plain sibling import: scripts put scripts/lib on sys.path, and the two uv
-# projects install this directory as tatbot-scriptlib. Both reach the same file.
+# A plain sibling import: scripts put scripts/lib on sys.path, and the sim
+# installs this directory as tatbot-scriptlib. Both reach the same file.
 import tool_spec as _tool_spec
 
 parse_simple_yaml = _tool_spec.parse_simple_yaml
@@ -63,9 +64,6 @@ NO_INK = "none"
 def utc_stamp() -> str:
     """Second-resolution UTC stamp the ink records share (`2026-09-15T13:00:00Z`)."""
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-_utc = utc_stamp
 
 
 def _node() -> str:
@@ -91,17 +89,7 @@ class Ink:
     display_name: str
     rgb: tuple[int, int, int]
     prompt_phrase: str
-    vendor: str | None = None
-    product: str | None = None
-    bottle_ml: float | None = None
     viscosity: str | None = None
-    dip: dict = field(default_factory=dict)
-    """Per-ink overrides of the tool's ``ink:`` block (a ``dip:`` map in
-    inks.yaml): any of DIP_OVERRIDE_KEYS. A thin liner takes up less than a
-    thick opaque; the tool's datasheet is the default, the ink refines it."""
-
-
-DIP_OVERRIDE_KEYS = ("uptake_ul", "deposit_ul_per_mm", "bleed_ul_per_s", "dip_depth_m", "dip_dwell_s")
 
 
 @dataclass(frozen=True)
@@ -122,6 +110,7 @@ class CapSize:
     capacity_ul: float
     usable_frac: float = 0.7
     product: str | None = None
+    standard_level_m: float | None = None   # the level `palette load` declares when none is given
 
     @property
     def bore_diameter_m(self) -> float:
@@ -147,6 +136,7 @@ class CapSize:
 class PaletteSlot:
     slot_id: str      # == URDF frame name
     size: CapSize
+    station: str = "palette"   # what the slot stands on: the palette, or the rinse holder (urdf/rinse.urdf)
 
 
 @dataclass(frozen=True)
@@ -204,52 +194,16 @@ def load_inks(repo: Path | str = REPO) -> dict[str, Ink]:
             display_name=d.get("display_name") or ink_id,
             rgb=(int(rgb[0]), int(rgb[1]), int(rgb[2])),
             prompt_phrase=d.get("prompt_phrase") or "with ink",
-            vendor=d.get("vendor"),
-            product=d.get("product"),
-            bottle_ml=d.get("bottle_ml"),
             viscosity=d.get("viscosity"),
-            dip=_dip_overrides(ink_id, d.get("dip")),
         )
     if NO_INK in out:
         raise ValueError(f"{INKS_RELPATH}: {NO_INK!r} is reserved for a dry cap")
     return out
 
 
-def _dip_overrides(ink_id: str, block) -> dict:
-    if not block:
-        return {}
-    if not isinstance(block, dict):
-        raise ValueError(f"{INKS_RELPATH}: {ink_id}: dip must be a map")
-    bad = sorted(set(block) - set(DIP_OVERRIDE_KEYS))
-    if bad:
-        raise ValueError(f"{INKS_RELPATH}: {ink_id}: dip keys {bad} not in {DIP_OVERRIDE_KEYS}")
-    out = {}
-    for k, v in block.items():
-        if v is None:
-            continue
-        v = float(v)
-        if v < 0:
-            raise ValueError(f"{INKS_RELPATH}: {ink_id}: dip.{k} must be >= 0")
-        out[k] = v
-    return out
-
-
-def policy_with_ink(policy: "InkPolicy", ink: Ink | None) -> "InkPolicy":
-    """The tool's policy refined by the ink it is about to carry: the ink's
-    ``dip:`` overrides replace the datasheet's numbers, uptake still capped
-    at the tool's capacity. No ink (a dry rehearsal cap) is the datasheet."""
-    if ink is None or not ink.dip:
-        return policy
-    fields = {k: v for k, v in ink.dip.items() if k in DIP_OVERRIDE_KEYS}
-    if "uptake_ul" in fields:
-        fields["uptake_ul"] = min(fields["uptake_ul"], policy.charge_capacity_ul)
-    return replace(policy, **fields)
-
-
-def load_palette(repo: Path | str = REPO) -> dict[str, PaletteSlot]:
-    data = _read(PALETTE_RELPATH, repo)
-    sizes = {}
-    for size_id, d in (data.get("sizes") or {}).items():
+def _parse_cap_sizes(raw_sizes: dict) -> dict[str, CapSize]:
+    sizes: dict[str, CapSize] = {}
+    for size_id, d in raw_sizes.items():
         cs = CapSize(
             size_id=size_id,
             diameter_m=float(d["diameter_m"]),
@@ -258,6 +212,7 @@ def load_palette(repo: Path | str = REPO) -> dict[str, PaletteSlot]:
             capacity_ul=float(d["capacity_ul"]),
             usable_frac=float(d.get("usable_frac", 0.7)),
             product=d.get("product"),
+            standard_level_m=None if d.get("standard_level_m") is None else float(d["standard_level_m"]),
         )
         if not 0.0 < cs.wall_m < cs.height_m / 2 or cs.bore_diameter_m <= 0.0:
             raise ValueError(
@@ -269,12 +224,21 @@ def load_palette(repo: Path | str = REPO) -> dict[str, PaletteSlot]:
                 f"{PALETTE_RELPATH}: size {size_id}: capacity_ul {cs.capacity_ul:.0f} disagrees "
                 f"with pi r^2 h = {geometric:.0f} uL by more than 5%")
         sizes[size_id] = cs
-    slots = {}
+    return sizes
+
+
+def load_palette(repo: Path | str = REPO) -> dict[str, PaletteSlot]:
+    data = _read(PALETTE_RELPATH, repo)
+    sizes = _parse_cap_sizes(data.get("sizes") or {})
+    slots: dict[str, PaletteSlot] = {}
     for slot_id, d in (data.get("slots") or {}).items():
         size = sizes.get(d.get("size"))
         if size is None:
             raise ValueError(f"{PALETTE_RELPATH}: slot {slot_id}: unknown size {d.get('size')!r}")
-        slots[slot_id] = PaletteSlot(slot_id=slot_id, size=size)
+        station = d.get("station", "palette")
+        if station not in ("palette", "rinse"):
+            raise ValueError(f"{PALETTE_RELPATH}: slot {slot_id}: station {station!r} is not palette or rinse")
+        slots[slot_id] = PaletteSlot(slot_id=slot_id, size=size, station=station)
     if not slots:
         raise ValueError(f"{PALETTE_RELPATH}: no slots")
     return slots
@@ -290,46 +254,20 @@ def load_palette_load(repo: Path | str = REPO,
             raise ValueError(f"{LOAD_RELPATH}: {slot_id} is not a slot in {PALETTE_RELPATH}")
         ink = d.get("ink")
         ink_id = None if ink in (None, NO_INK, "") else str(ink)
+        fill_ul = d.get("fill_ul")
         out[slot_id] = SlotLoad(
             slot_id=slot_id,
             ink_id=ink_id,
-            fill_ul=float(d.get("fill_ul") or 0.0),
+            fill_ul=float(fill_ul or 0.0),
             bottle=d.get("bottle"),
             utc=d.get("utc"),
             cap_present=d.get("cap_present"),
             level_lower_bound_m=d.get("level_lower_bound_m"),
-            fill_known=d.get("fill_known", True),
+            fill_known=d.get("fill_known", ink_id is None or fill_ul is not None),
         )
     for slot_id in palette:
         out.setdefault(slot_id, SlotLoad(slot_id=slot_id, ink_id=None, fill_known=False))
     return out
-
-
-SUPPLIES = ("bench", "wet", "dry")
-
-
-def supply_load(kind: str, palette: dict[str, PaletteSlot], ink_id: str | None = None,
-                repo: Path | str = REPO) -> dict[str, SlotLoad]:
-    """A palette load that is NOT the bench's: ``wet`` fills every cap
-    to its usable volume with ``ink_id`` (the sim's default — a simulator is
-    not the bench, and a batch should not be refused because nobody poured
-    this morning); ``dry`` empties every cap; ``bench`` is what
-    config/palette_load.yaml says right now."""
-    if kind not in SUPPLIES:
-        raise ValueError(f"supply {kind!r} not one of {SUPPLIES}")
-    if kind == "bench":
-        return load_palette_load(repo, palette)
-    if kind == "dry":
-        return {s: SlotLoad(s, None) for s in palette}
-    if not ink_id:
-        raise ValueError("a wet supply needs an ink_id")
-    inks = load_inks(repo)
-    if ink_id not in inks:
-        raise ValueError(f"unknown ink {ink_id!r}; have {', '.join(inks)}")
-    return {
-        s: SlotLoad(s, ink_id, p.size.capacity_ul * p.size.usable_frac, bottle=f"{kind}-supply")
-        for s, p in palette.items()
-    }
 
 
 def load_inventory(repo: Path | str = REPO) -> dict:
@@ -378,6 +316,10 @@ class InkSupplyError(ValueError):
     """The fitted tool and the palette load cannot supply what the task needs."""
 
 
+def _usable_ul(slot: PaletteSlot) -> float:
+    return slot.size.capacity_ul * slot.size.usable_frac
+
+
 def usable_slots(policy: InkPolicy, palette: dict[str, PaletteSlot],
                  load: dict[str, SlotLoad],
                  ink_id: str | None = None) -> list[SlotLoad]:
@@ -395,8 +337,7 @@ def usable_slots(policy: InkPolicy, palette: dict[str, PaletteSlot],
             continue
         if sl.dry or (ink_id is not None and sl.ink_id != ink_id):
             continue
-        usable = slot.size.capacity_ul * slot.size.usable_frac
-        if sl.fill_ul < policy.min_fill_frac * usable:
+        if sl.fill_ul < policy.min_fill_frac * _usable_ul(slot):
             continue
         out.append(sl)
     return out
@@ -448,10 +389,6 @@ class Charge:
     capacity_ul: float
     ink_id: str | None = None
 
-    @property
-    def frac(self) -> float:
-        return 0.0 if self.capacity_ul <= 0 else max(0.0, min(1.0, self.ul / self.capacity_ul))
-
     def debit(self, ul: float) -> float:
         """Take ink off the tool; returns what was actually available."""
         taken = min(self.ul, max(0.0, ul))
@@ -467,18 +404,25 @@ class Charge:
         return added
 
 
-# Which cap size an ink wants, best first. A liner takes little ink per
-# session and a small cap keeps it fresh; colour and opaque inks are poured
-# for fills and want room. Unknown viscosity behaves like colour.
-# Medium first for everything: small caps are narrow enough that the robot's
-# needle sometimes misses them (operator, 2026-08-28), so they are the last
-# resort even for a liner that would not need the volume.
+# Which cap size an ink wants, best first. Small caps are narrow enough that
+# the robot's needle sometimes misses them (operator, 2026-08-28), so they are
+# the last resort for every viscosity, even a liner that needs little volume.
+# Opaque inks are poured for fills and prefer large first; lining, colour and
+# unknown viscosities prefer medium first.
 CAP_SIZE_PREFERENCE: dict[str | None, tuple[str, ...]] = {
     "lining": ("medium", "large", "small"),
     "color": ("medium", "large", "small"),
     "opaque": ("large", "medium", "small"),
     None: ("medium", "large", "small"),
 }
+
+
+def _size_preference(viscosity: str | None) -> tuple[str, ...]:
+    return CAP_SIZE_PREFERENCE.get(viscosity, CAP_SIZE_PREFERENCE[None])
+
+
+def _size_rank(size_id: str, pref: tuple[str, ...]) -> int:
+    return pref.index(size_id) if size_id in pref else len(pref)
 
 
 @dataclass(frozen=True)
@@ -509,12 +453,10 @@ def select_slot(policy: InkPolicy, palette: dict[str, PaletteSlot], load: dict[s
         return None
     if policy.mode == "rehearsal":
         return SlotChoice(cands[0].slot_id, "rehearsal: first usable cap")
-    ink = (inks or {}).get(ink_id) if ink_id else None
-    if ink is None and ink_id is None and cands:
-        cand_ink_id = cands[0].ink_id
-        ink = (inks or {}).get(cand_ink_id) if cand_ink_id else None
+    target_ink_id = cands[0].ink_id if ink_id is None else ink_id
+    ink = (inks or {}).get(target_ink_id) if target_ink_id else None
     viscosity = ink.viscosity if ink is not None else None
-    pref = CAP_SIZE_PREFERENCE.get(viscosity, CAP_SIZE_PREFERENCE[None])
+    pref = _size_preference(viscosity)
     reasons = []
     pool = cands
     if need_ul is not None:
@@ -524,12 +466,10 @@ def select_slot(policy: InkPolicy, palette: dict[str, PaletteSlot], load: dict[s
             reasons.append(f"covers the remaining {need_ul:.1f} uL")
         else:
             reasons.append(f"no cap covers the remaining {need_ul:.1f} uL")
-    by_size = sorted(pool, key=lambda c: (
-        pref.index(palette[c.slot_id].size.size_id) if palette[c.slot_id].size.size_id in pref else 9,
-        -c.fill_ul))
-    best = by_size[0]
+    # Keep the historical sort order when a saved fill is NaN.
+    best = sorted(pool, key=lambda c: (_size_rank(palette[c.slot_id].size.size_id, pref), -c.fill_ul))[0]
     size = palette[best.slot_id].size.size_id
-    reasons.append(f"{getattr(ink, 'viscosity', None) or 'ink'} prefers {pref[0]}; took {size}")
+    reasons.append(f"{viscosity or 'ink'} prefers {pref[0]}; took {size}")
     same = [c for c in pool if palette[c.slot_id].size.size_id == size]
     if len(same) > 1:
         reasons.append(f"fullest of {len(same)} {size} caps")
@@ -618,12 +558,12 @@ def _ink_preps(ink_id: str, need: float, policy: InkPolicy, palette: dict[str, P
                load: dict[str, SlotLoad], ink: Ink, inventory: dict, taken: set[str]) -> list[Prep]:
     """Refills and fills that load ``need`` uL of one ink, claiming the caps they use in ``taken``."""
     out: list[Prep] = []
-    pref = CAP_SIZE_PREFERENCE.get(ink.viscosity, CAP_SIZE_PREFERENCE[None])
+    pref = _size_preference(ink.viscosity)
     have = 0.0
     for s, sl in load.items():
         if sl.ink_id != ink_id:
             continue
-        usable = palette[s].size.capacity_ul * palette[s].size.usable_frac
+        usable = _usable_ul(palette[s])
         if sl.fill_ul >= policy.min_fill_frac * usable:
             have += sl.fill_ul
         else:
@@ -640,10 +580,8 @@ def _ink_preps(ink_id: str, need: float, policy: InkPolicy, palette: dict[str, P
         if not dry:
             out.append(Prep("info", f"{ink_id}: {want - have:.0f} uL short and no dry cap left to fill"))
             break
-        dry.sort(key=lambda s: (pref.index(palette[s].size.size_id)
-                                if palette[s].size.size_id in pref else 9))
-        s = dry[0]
-        usable = palette[s].size.capacity_ul * palette[s].size.usable_frac
+        s = min(dry, key=lambda slot_id: _size_rank(palette[slot_id].size.size_id, pref))
+        usable = _usable_ul(palette[s])
         ul = min(usable, max(want - have, policy.min_fill_frac * usable + policy.uptake_ul * 2))
         bottle = _open_bottle(inventory, ink_id)
         src = f" from {bottle}" if bottle else " — no bottle of it in inventory.yaml"
@@ -674,7 +612,7 @@ def mise_en_place(policy: InkPolicy, palette: dict[str, PaletteSlot], load: dict
         for s in wet:
             out.append(Prep("dump", f"{s} holds {load[s].ink_id}; dump it or the rehearsal dips into pigment",
                             slot_id=s, ink_id=load[s].ink_id))
-        return out or [Prep("ok", "every cap is dry")]
+        return out
 
     out.append(_cartridge_prep(inventory, tool_id))
     taken: set[str] = set()
@@ -689,6 +627,16 @@ def mise_en_place(policy: InkPolicy, palette: dict[str, PaletteSlot], load: dict
                             slot_id=s, ink_id=sl.ink_id))
     out.append(Prep("weigh", "weigh each filled cap: `ink.py weigh <slot> <g> --when before`"))
     return out
+
+
+def _dip_reason(index: int, need: StrokeNeed, stroke_cost: float, charge: Charge) -> str | None:
+    if index == 0 and charge.ul <= 0:
+        return "session_start"
+    if need.ink_id is not None and charge.ink_id is not None and need.ink_id != charge.ink_id:
+        return "color_change"
+    if stroke_cost > charge.ul:
+        return "low_charge"
+    return None
 
 
 def plan_dips(strokes: list[StrokeNeed], policy: InkPolicy, palette: dict[str, PaletteSlot],
@@ -709,13 +657,8 @@ def plan_dips(strokes: list[StrokeNeed], policy: InkPolicy, palette: dict[str, P
     plans: list[DipPlan] = []
     for i, need in enumerate(strokes):
         want = need.ink_id
-        reason = None
-        if i == 0 and charge.ul <= 0:
-            reason = "session_start"
-        elif want is not None and charge.ink_id is not None and want != charge.ink_id:
-            reason = "color_change"
-        elif policy.stroke_ul(need.contact_mm, need.contact_s) > charge.ul:
-            reason = "low_charge"
+        cost = policy.stroke_ul(need.contact_mm, need.contact_s)
+        reason = _dip_reason(i, need, cost, charge)
         if reason is not None:
             remaining = sum(policy.stroke_ul(n.contact_mm, n.contact_s) for n in strokes[i:])
             choice = select_slot(policy, palette, load, want, inks, fills, need_ul=remaining)
@@ -733,7 +676,7 @@ def plan_dips(strokes: list[StrokeNeed], policy: InkPolicy, palette: dict[str, P
                 fills[slot_id] = max(0.0, fills[slot_id] - taken)
             plans.append(DipPlan(i, slot_id, reason, before, charge.ul, charge.ink_id,
                                  cap_fill_ul=fill_before, why_slot=choice.reason))
-        charge.debit(policy.stroke_ul(need.contact_mm, need.contact_s))
+        charge.debit(cost)
     return plans
 
 
@@ -747,22 +690,15 @@ def dip_plunge_m(policy: InkPolicy, slot: PaletteSlot, fill_ul: float) -> float:
 
 # --- where the caps are ----------------------------------------------------------------
 
-URDF_RELPATH = "urdf/tatbot.urdf"
-
-
-def _palette_urdf(repo: Path | str = REPO):
-    """(relative path, parsed root) of the installed palette's URDF, named by palette_geometry.json."""
-    import xml.etree.ElementTree as ET
-
-    relpath = palette_geometry(repo)["urdf"]
-    return relpath, ET.parse(Path(repo) / relpath).getroot()
-
 
 def palette_layout_from_urdf(repo: Path | str = REPO) -> dict[str, tuple[float, float, float]]:
     """Cap support-floor offsets in metres from the standalone palette URDF.
     Use palette_rim_layout for dipping; these are not seated cap rims.
     """
-    relpath, root = _palette_urdf(repo)
+    import xml.etree.ElementTree as ET
+
+    relpath = palette_geometry(repo)["urdf"]
+    root = ET.parse(Path(repo) / relpath).getroot()
     out = {}
     for joint in root.findall("joint"):
         child = joint.find("child")
@@ -781,78 +717,13 @@ def palette_layout_from_urdf(repo: Path | str = REPO) -> dict[str, tuple[float, 
     return out
 
 
-def _urdf_fixed_origin(root, child: str, relpath: str = URDF_RELPATH):
-    for joint in root.findall("joint"):
-        c = joint.find("child")
-        if c is not None and c.get("link") == child:
-            if joint.get("type") != "fixed":
-                raise ValueError(f"{relpath}: {child} is not on a fixed joint")
-            o = joint.find("origin")
-            xyz = [float(v) for v in (o.get("xyz") if o is not None else "0 0 0").split()]
-            rpy = [float(v) for v in (o.get("rpy") if o is not None else "0 0 0").split()]
-            return xyz, rpy, joint.find("parent").get("link")
-    raise ValueError(f"{relpath}: no joint has child {child!r}")
-
-
-def palette_from_tag(repo: Path | str = REPO):
-    """4x4 palette body <- installed tag: the palette URDF's palette_tag frame, the sticker as the
-    overhead cameras measured it on the roof (its position and its in-plane turn)."""
-    import numpy as _np
-
-    relpath, root = _palette_urdf(repo)
-    xyz, rpy, parent = _urdf_fixed_origin(root, "palette_tag", relpath)
-    if parent != "palette_root":
-        raise ValueError(f"{relpath}: palette_tag must hang off palette_root")
-    transform = _np.eye(4)
-    transform[:3, :3] = _tool_spec._rpy_matrix(rpy)
-    transform[:3, 3] = xyz
-    return transform
-
-
-def tag_in_palette_root(repo: Path | str = REPO) -> tuple[float, float, float]:
-    """The installed tag's centre in the palette body frame; not a contact datum."""
-    x, y, z = palette_from_tag(repo)[:3, 3]
-    return (float(x), float(y), float(z))
-
-
-def base_from_root_matrix(repo: Path | str = REPO, arm: str = "right"):
-    """4x4 rigid transform ROOT -> the arm's base frame, from the URDF. The
-    driver's Cartesian API and FK-derived poses live in the arm base; the
-    robot-world calibration bundle solves in the rig ROOT (see
-    docs/ee_fiducial_tracking.md), so a vision observation must cross this to
-    land in the same frame as the palette's caps."""
-    import xml.etree.ElementTree as ET
-
-    from tatbot_cli.arms import load as configured_arms
-
-    repo = Path(repo)
-    bindings = configured_arms(repo)
-    physical = bindings.get(arm)
-    if physical is None:
-        # FK callers already carry a validated URDF prefix. Its logical arm
-        # ID may have a different spelling in a renamed rig configuration.
-        matches = [entry for entry in bindings.values() if entry.urdf_prefix == arm]
-        if len(matches) != 1:
-            raise ValueError(f'{arm}: no configured arm binding with a unique ID or URDF prefix')
-        physical = matches[0]
-    prefix = physical.urdf_prefix
-    root = ET.parse(repo / URDF_RELPATH).getroot()
-    base_xyz, base_rpy, base_parent = _urdf_fixed_origin(root, f"{prefix}/base_link")
-    if base_parent != "root":
-        raise ValueError(f"{URDF_RELPATH}: {prefix}/base_link must hang off root")
-    rot = _tool_spec._rpy_matrix(base_rpy)       # base axes expressed in root
-    root_from_base = [[rot[i][j] for j in range(3)] + [base_xyz[i]] for i in range(3)] + [[0, 0, 0, 1]]
-    import numpy as _np
-    return _np.linalg.inv(_np.array(root_from_base, float))
-
-
 def palette_geometry(repo: Path | str = REPO) -> dict:
     """Installed asset metadata; measurement fields must never be inferred from CAD."""
     return json.loads((Path(repo) / "config/palette_geometry.json").read_text())
 
 
 def palette_rim_layout(repo: Path | str = REPO) -> dict:
-    """CAD XY plus the rim Z of each cap above the waist underside.
+    """CAD XY plus the rim Z of each cap in the palette_root frame.
 
     Rim Z is the pocket floor plus the cap's OUTER height — the outside is what
     rests in the pocket, so using the bore depth would sit every rim a wall
@@ -890,7 +761,7 @@ def ledger_path() -> Path:
 
 def remote_ledger_dir(path: Path | None = None) -> Path:
     """Copies of OTHER nodes' ledgers (``ink.py sync``), one file per node,
-    read alongside the local one. Sessions dip on the arm node while the
+    read alongside the local one. Sessions dip on the ROS node while the
     console runs elsewhere; without this the shared truth was only the committed
     palette_load.yaml after a by-hand reconcile."""
     return (path or ledger_path()).parent / "remote"
@@ -904,7 +775,7 @@ def append_event(kind: str, mode: str, path: Path | None = None,
     so the run carries its own ink story next to its flight log."""
     if mode not in ("real", "rehearsal", "sim"):
         raise ValueError(f"ledger mode {mode!r} must be real|rehearsal|sim")
-    ev = {"id": uuid.uuid4().hex, "utc": _utc(), "node": _node(), "kind": kind, "mode": mode,
+    ev = {"id": uuid.uuid4().hex, "utc": utc_stamp(), "node": _node(), "kind": kind, "mode": mode,
           **fields}
     path = path or ledger_path()
     line = json.dumps(ev, sort_keys=True) + "\n"
@@ -971,40 +842,50 @@ class Replay:
     weighs: list[dict] = field(default_factory=list)
 
 
+def _apply_cap_fill(r: Replay, ev: dict) -> None:
+    slot = ev["slot"]
+    previous_ul = r.cap_fill_ul.get(slot, 0.0)
+    ul = float(ev.get("ul", 0))
+    r.cap_fill_ul[slot] = previous_ul + ul
+    r.cap_ink[slot] = ev.get("ink_id")
+    bottle = ev.get("bottle")
+    if isinstance(bottle, str):
+        r.bottle_used_ul[bottle] = r.bottle_used_ul.get(bottle, 0.0) + ul
+    if cap_stock := ev.get("cap_stock"):
+        r.caps_used[cap_stock] = r.caps_used.get(cap_stock, 0) + 1
+
+
+def _apply_real_event(r: Replay, ev: dict) -> None:
+    kind = ev.get("kind")
+    if kind == "cap.fill":
+        _apply_cap_fill(r, ev)
+    elif kind == "cap.dump":
+        r.cap_fill_ul[ev["slot"]] = 0.0
+        r.cap_ink[ev["slot"]] = None
+    elif kind == "dip":
+        slot = ev["slot"]
+        r.cap_fill_ul[slot] = max(0.0, r.cap_fill_ul.get(slot, 0.0) - float(ev.get("uptake_ul", 0)))
+        r.dips += 1
+    elif kind == "stroke":
+        r.stroke_ul += float(ev.get("ul", 0))
+        r.contact_mm += float(ev.get("contact_mm", 0))
+        r.contact_s += float(ev.get("contact_s", 0))
+    elif kind == "cartridge.fit":
+        cid = ev["cartridge_id"]
+        r.cartridge_used[cid] = r.cartridge_used.get(cid, 0) + int(ev.get("n", 1))
+    elif kind == "weigh":
+        r.weighs.append(ev)
+
+
 def replay(events: list[dict]) -> Replay:
     r = Replay()
     for ev in events:
         mode = ev.get("mode")
-        kind = ev.get("kind")
         if not isinstance(mode, str) or mode != "real":
             if isinstance(mode, str):
                 r.ignored[mode] = r.ignored.get(mode, 0) + 1
             continue
-        if kind == "cap.fill":
-            slot = ev["slot"]
-            r.cap_fill_ul[slot] = r.cap_fill_ul.get(slot, 0.0) + float(ev.get("ul", 0))
-            r.cap_ink[slot] = ev.get("ink_id")
-            bottle = ev.get("bottle")
-            if isinstance(bottle, str):
-                r.bottle_used_ul[bottle] = r.bottle_used_ul.get(bottle, 0.0) + float(ev.get("ul", 0))
-            if ev.get("cap_stock"):
-                r.caps_used[ev["cap_stock"]] = r.caps_used.get(ev["cap_stock"], 0) + 1
-        elif kind == "cap.dump":
-            r.cap_fill_ul[ev["slot"]] = 0.0
-            r.cap_ink[ev["slot"]] = None
-        elif kind == "dip":
-            slot = ev["slot"]
-            r.cap_fill_ul[slot] = max(0.0, r.cap_fill_ul.get(slot, 0.0) - float(ev.get("uptake_ul", 0)))
-            r.dips += 1
-        elif kind == "stroke":
-            r.stroke_ul += float(ev.get("ul", 0))
-            r.contact_mm += float(ev.get("contact_mm", 0))
-            r.contact_s += float(ev.get("contact_s", 0))
-        elif kind == "cartridge.fit":
-            cid = ev["cartridge_id"]
-            r.cartridge_used[cid] = r.cartridge_used.get(cid, 0) + int(ev.get("n", 1))
-        elif kind == "weigh":
-            r.weighs.append(ev)
+        _apply_real_event(r, ev)
     return r
 
 
@@ -1018,7 +899,8 @@ def _yaml_scalar(v) -> str:
     if isinstance(v, (int, float)):
         return repr(v) if isinstance(v, float) else str(v)
     s = str(v)
-    if s in (NO_INK,) or (s and all(c.isalnum() or c in "_-." for c in s) and not s[0].isdigit()):
+    if (s and not s[0].isdigit() and all(c.isalnum() or c in "_-." for c in s)
+            and _tool_spec.parse_yaml_scalar(s) == s):
         return s
     return json.dumps(s)
 
@@ -1062,7 +944,7 @@ def write_palette_load(load: dict[str, SlotLoad], repo: Path | str = REPO,
     path = Path(repo) / LOAD_RELPATH
     body = {
         "schema_version": SCHEMA_VERSION,
-        "utc": _utc(),
+        "utc": utc_stamp(),
         "note": note if note is not None else _existing_note(path),
         "slots": {
             s.slot_id: {
@@ -1082,44 +964,8 @@ def write_palette_load(load: dict[str, SlotLoad], repo: Path | str = REPO,
 
 def write_inventory(inv: dict, repo: Path | str = REPO) -> Path:
     path = Path(repo) / INVENTORY_RELPATH
-    body = {"schema_version": SCHEMA_VERSION, "utc": _utc()}
+    body = {"schema_version": SCHEMA_VERSION, "utc": utc_stamp()}
     for section in ("bottles", "cartridges", "caps"):
         body[section] = inv.get(section) or {}
     path.write_text(_preserve_header(path) + "\n".join(_emit(body)) + "\n")
     return path
-
-
-# --- dataset stamp ---------------------------------------------------------------------
-
-def dataset_ink_metadata(tool, repo: Path | str = REPO, arm: str = "right",
-                         load: dict[str, SlotLoad] | None = None,
-                         palette: dict[str, PaletteSlot] | None = None) -> dict:
-    """What a dataset carries next to meta/tool.json: the policy and the palette
-    load at recording time, inlined so it stays readable after both change.
-    ``load`` is the supply the run actually used (a sim's synthetic wet rack,
-    say); None is the bench's palette_load.yaml."""
-    pol = policy_for(tool)
-    palette = palette if palette is not None else load_palette(repo)
-    load = load if load is not None else load_palette_load(repo, palette)
-    inks = load_inks(repo)
-    slots = {}
-    for slot_id, slot in palette.items():
-        sl = load[slot_id]
-        ink_id = sl.ink_id
-        ink = inks.get(ink_id) if ink_id else None
-        slots[slot_id] = {
-            "size": slot.size.size_id,
-            "ink": sl.ink_id or NO_INK,
-            "rgb": list(ink.rgb) if ink else None,
-            "fill_ul": sl.fill_ul if sl.fill_known else None,
-            'cap_present': sl.cap_present,
-            'level_lower_bound_m': sl.level_lower_bound_m,
-            "bottle": sl.bottle,
-        }
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "tool_id": getattr(tool, "tool_id", None),
-        "policy": pol.__dict__,
-        "arm": arm,
-        "slots": slots,
-    }

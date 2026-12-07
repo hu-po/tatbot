@@ -24,11 +24,17 @@ LOOKS = [_look("golden_yellow", YELLOW), _look("true_black", BLACK)]
 
 
 def test_tone_inverse_runs_from_white_to_the_solid_grey():
+    from tatbot_art.tone import ToneCurve
+
     tone = load_tone()
     assert tone.grey(0.0) == 255 and tone.grey(1.0) == tone.solid_grey
     light, mid = tone.grey(0.35), tone.grey(0.7)
     assert 255 > light > mid > tone.solid_grey
     assert float(tone.coverage(mid)) == pytest.approx(0.7, abs=0.05)
+    # Coverage between solid_grey and the next measured grey above it interpolates rather than snapping to the coarser point.
+    coarse = ToneCurve(((0, 1.0), (120, 0.5), (255, 0.0)), solid_grey=70)
+    assert int(coarse.grey(0.6)) == 96
+    assert 70 < int(tone.grey(0.93)) < 80
 
 
 def _flash(size=80):
@@ -99,7 +105,37 @@ def test_inks_file_puts_water_in_a_large_cap_and_the_most_line_next(tmp_path):
                              "lutin-3rl-bugpin").read_text()
     assert text.index("- id: true_black") < text.index("- id: golden_yellow")
     assert "slot: inkcap_large_2" in text.split("- id: golden_yellow")[0]
-    assert text.count("slot: inkcap_large_1") == 2 and "pen_id: golden-yellow" in text
+    assert text.count("slot: rinse_cup") == 2 and "pen_id: golden-yellow" in text
+
+
+def test_inks_file_breaks_equal_line_length_ties_deterministically(tmp_path):
+    """Sorting a set of inks by line_mm alone let PYTHONHASHSEED flip cap assignments on equal-line designs."""
+    import subprocess
+    import sys
+
+    inks = ("true_black", "golden_yellow", "bright_red", "blue_sky", "light_green")
+    arts = []
+    for k, ink in enumerate(inks):
+        art = tmp_path / f"{ink}.json"
+        art.write_text(json.dumps({"content_sha256": f"{k}" * 64}))
+        arts.append((ink, str(art)))
+    script = (
+        "import json, sys, yaml; from pathlib import Path; from types import SimpleNamespace; "
+        "from tatbot_art import acquire; "
+        f"arts = [(SimpleNamespace(ink_id=i), Path(p)) for i, p in {arts!r}]; "
+        f"line = dict.fromkeys({inks!r}, 100.0); "
+        "out = acquire.inks_file(Path(sys.argv[1]), arts, line, 'lutin-3rl-bugpin'); "
+        "print(json.dumps([(r['ink_id'], r['slot']) for r in yaml.safe_load(out.read_text())['resources']]))"
+    )
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+    runs = []
+    for seed in ("1", "2"):
+        out = tmp_path / f"inks-{seed}.yaml"
+        proc = subprocess.run([sys.executable, "-c", script, str(out)], env={**env, "PYTHONHASHSEED": seed},
+                              check=True, capture_output=True, text=True)
+        runs.append(json.loads(proc.stdout))
+    assert runs[0] == runs[1]
+    assert [ink for ink, _ in runs[0]] == sorted(inks)
 
 
 def test_plan_without_dbv3_writes_target_jobs_and_report(tmp_path):
@@ -157,3 +193,46 @@ def test_every_solid_fill_writes_a_valid_job_with_its_family_distribution(tmp_pa
     assert job["pfm"] == pfm and job["drawing_set"]["distribution_type"] == distribution
     family = {"Sketch": "Even weighted", "Streamlines": "Luminance weighted"}.get(pfm.split()[0], "Single pen")
     assert distribution == family
+
+
+def test_separate_with_no_drawable_layers_plans_only_without_app_and_refuses_build(tmp_path, capsys):
+    """A tiny mark under MIN_LAYER_MM2 separates to zero layers: without --app it must still plan only (not claim
+    DBV3 refused every layer), and building it must raise a ValueError rather than blaming DBV3."""
+    from tatbot_art import cli
+
+    img = np.full((100, 100, 3), 255, np.uint8)
+    img[10:15, 10:15] = BLACK
+    img[85:90, 85:90] = BLACK   # art_box spans 80 px -> at 10 mm width, two 0.5 mm squares (< 2 mm^2 total)
+    src = tmp_path / "tiny.png"
+    write_png(src, img)
+    out = tmp_path / "plan"
+    assert cli.main(["separate", str(src), "--inks", "true_black", "--width-mm", "10", "--style", "linocut",
+                     "--no-mixes", "--out", str(out)]) == 0
+    assert "planned only" in capsys.readouterr().out
+    assert json.loads((out / "separation.json").read_text())["layers"] == []
+    assert cli.main(["separate", str(src), "--inks", "true_black", "--width-mm", "10", "--style", "linocut",
+                     "--no-mixes", "--app", "/nonexistent", "--out", str(tmp_path / "build")]) == 2
+    assert "no drawable layers" in capsys.readouterr().err
+
+
+def test_job_id_keeps_layer_suffix_distinct_for_long_image_names(tmp_path):
+    """Truncating from the right on a long filename dropped the layer index/ink/fill and overwrote earlier jobs."""
+    long_name = "very-long-generated-design-name-" + "x" * 90
+    layers = [
+        Layer("golden_yellow", "solid", np.full((8, 8), 70, np.uint8), 45.0, 1.0),
+        Layer("true_black", "solid", np.full((8, 8), 70, np.uint8), 45.0, 1.0),
+        Layer("true_black", "edges", np.full((8, 8), 0, np.uint8), 45.0, 1.0),
+    ]
+    ids = [acquire.job_id(long_name, k, lay) for k, lay in enumerate(layers)]
+    assert len(set(ids)) == 3
+    for jid, lay in zip(ids, layers, strict=True):
+        assert len(jid) <= 100
+        d = acquire.write_job(tmp_path, jid, lay, _look(lay.ink_id, BLACK), (0.8, 0.8), 0.6, 1,
+                              acquire.provenance(jid, None, f"{long_name}.png"))
+        validate_job(json.loads((d / "job.json").read_text()))
+
+
+def test_short_job_ids_keep_the_existing_directory_names():
+    layer = Layer("true_black", "solid", np.zeros((8, 8), np.uint8), 45.0, 1.0)
+    assert acquire.job_id("rose", 0, layer) == "rose-00-true-black-solid"
+    assert acquire.job_id("rose!", 0, layer) == "rose--00-true-black-solid"

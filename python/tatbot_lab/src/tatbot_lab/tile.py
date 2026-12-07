@@ -52,8 +52,18 @@ def load(directory) -> Print:
     markers = {int(m["id"]): np.array([[x - w / 2, h / 2 - y] for x, y in m["corners_mm"]], float)
                for m in layout["markers"]}
     roles = {int(m["id"]): m["role"] for m in layout["markers"]}
-    return Print(tracking["pattern_id"], layout["layout"], directory, (w, h), float(layout["pitch_mm"]), markers,
-                 roles)
+    pitch = layout.get("pitch_mm") or _grid_pitch(markers, roles)
+    return Print(tracking["pattern_id"], layout["layout"], directory, (w, h), float(pitch), markers, roles)
+
+
+def _grid_pitch(markers: dict[int, np.ndarray], roles: dict[int, str]) -> float:
+    """The grid markers' closest spacing, for a print whose layout states no one pitch (a grid inside a ring of
+    anchors, its rows and columns spaced apart differently): the room a cell has."""
+    centres = np.array([corners.mean(axis=0) for marker_id, corners in markers.items() if roles[marker_id] == "marker"])
+    if len(centres) < 2:
+        raise ValueError("the print states no pitch and has under two grid markers to take one from")
+    apart = np.linalg.norm(centres[:, None] - centres[None], axis=-1)
+    return float(apart[apart > 1e-6].min())
 
 
 def cells(p: Print, cell_mm: float) -> list[Cell]:

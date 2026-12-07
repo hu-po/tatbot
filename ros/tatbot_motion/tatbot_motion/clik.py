@@ -1,6 +1,7 @@
-"""URDF kinematics and damped-least-squares CLIK; test_clik_parity checks the C++ reference."""
+"""URDF kinematics and damped-least-squares CLIK for the ROS drawing stack."""
 from __future__ import annotations
 
+import math
 import threading
 from dataclasses import dataclass
 
@@ -9,6 +10,10 @@ import numpy as np
 
 class PlanError(RuntimeError):
     """The planner cannot produce the motion: a joint limit on the way, or a tip it cannot follow."""
+
+
+class JointLimitError(PlanError):
+    """A joint step crosses its effective guarded range."""
 
 
 def orientation_error(r_cur: np.ndarray, r_tgt: np.ndarray) -> np.ndarray:
@@ -21,14 +26,32 @@ def orientation_error(r_cur: np.ndarray, r_tgt: np.ndarray) -> np.ndarray:
                      0.5 * ((a00 * b10 - a10 * b00) + (a01 * b11 - a11 * b01) + (a02 * b12 - a12 * b02))])
 
 
+def _tilt_error_xy(r_cur: np.ndarray, z_tgt: np.ndarray) -> np.ndarray:
+    """Tool-axis tilt error projected onto the current tool (x, y) plane: R_cur[:, :2]^T (z_cur x z_tgt)."""
+    return np.array([-float(r_cur[:, 1] @ z_tgt), float(r_cur[:, 0] @ z_tgt)])
+
+
+def _tilt_angle(r_cur: np.ndarray, z_tgt: np.ndarray) -> float:
+    """Exact angle (rad) between current tool +z (r_cur[:, 2]) and z_tgt."""
+    return math.atan2(math.hypot(float(r_cur[:, 1] @ z_tgt), float(r_cur[:, 0] @ z_tgt)),
+                      float(r_cur[:, 2] @ z_tgt))
+
+
+def _tilt_ff_xy(r_cur: np.ndarray, z_k: np.ndarray, z_next: np.ndarray, period_s: float) -> np.ndarray:
+    """Minimal tilt angular velocity (z_k x z_next) / dt projected onto the current tool (x, y) plane."""
+    ax, ay, az = float(z_k[0]), float(z_k[1]), float(z_k[2])
+    bx, by, bz = float(z_next[0]), float(z_next[1]), float(z_next[2])
+    omega = np.array([(ay * bz - az * by) / period_s, (az * bx - ax * bz) / period_s, (ax * by - ay * bx) / period_s])
+    return r_cur[:, :2].T @ omega
+
+
 class Kinematics:
     """pinocchio model of one arm from URDF text (tatbot_description.robot_description(), or the
     /robot_description topic). Frames: <arm>/base_link -> <arm>/tcp; joints: the arm's model's, in controller order
-    (scripts/lib/arm_model.py, as tatbot_description.arm_model). `revolute` indexes its revolute chain and `carriage` the WXAI's tool carriage, or
-    is None. Each thread has its own pinocchio data: sharing one with the stroke pre-planner, a lift read its
+    (scripts/lib/arm_model.py, as tatbot_description.arm_model). Each thread has its own pinocchio data: sharing one with the stroke pre-planner, a lift read its
     placements (2026-10-21)."""
 
-    def __init__(self, urdf_xml: str, arm: str = "right"):
+    def __init__(self, urdf_xml: str, arm: str = "xarm"):
         import pinocchio as pin
         from tatbot_description import arm_model, names
 
@@ -40,7 +63,6 @@ class Kinematics:
         self.arm_model = arm_model.for_arm(arm)
         self.n = self.arm_model.n
         self.revolute = self.arm_model.arm_index
-        self.carriage = self.arm_model.carriage
         ids = [self.model.getJointId(name) for name in self.joint_names]
         if any(i >= self.model.njoints for i in ids):
             raise ValueError(f"URDF lacks a joint of {self.joint_names}")
@@ -59,7 +81,7 @@ class Kinematics:
         self._p_bw = -self._r_bw @ np.array(world_from_base.translation)
 
     @classmethod
-    def from_repo(cls, repo=None, arm: str = "right") -> "Kinematics":
+    def from_repo(cls, repo=None, arm: str = "xarm") -> "Kinematics":
         from tatbot_description import robot_description
 
         return cls(robot_description(repo, arms=(arm,)), arm)
@@ -115,7 +137,7 @@ class Kinematics:
         return self.evaluate(q)[2]
 
     def solve(self, base_from_tcp: np.ndarray, q_seed, iterations: int = 200, tol: float = 1e-9) -> np.ndarray:
-        """Joints reaching a TCP pose from q_seed (Newton steps of the revolute chain, a carriage kept): a start
+        """Joints reaching a TCP pose from q_seed (Newton steps of the revolute chain): a start
         pose for tests and reach checks, not a path."""
         q = np.array(q_seed, float)
         target = np.asarray(base_from_tcp, float)
@@ -131,9 +153,7 @@ class Kinematics:
 
 def depth_sensitivity(kin: Kinematics, q, axis, damping: float = 1e-4) -> np.ndarray:
     """(M, n) joints per metre of TCP travel along `axis` (M, 3, unit, base) at each row of q (M, n), the tool's
-    rotation and a carriage held: a pen-height change's first-order map to joints, so a trim h composes as
-    q + h * dq_dh. On the WXAI follower's drawing poses that is within 18 um of the target at 2 mm and 53 um at 4 mm,
-    and on the plan's own IK branch by construction (ros/README.md 4.4, Trim)."""
+    rotation held. A pen-height change h composes as q + h * dq_dh."""
     out = np.zeros((len(q), kin.n))
     twist, eye6 = np.zeros(6), np.eye(6)
     for k, (qk, ak) in enumerate(zip(np.asarray(q, float), np.asarray(axis, float), strict=True)):
@@ -152,151 +172,185 @@ class ClikResult:
     orientation_error_rad: np.ndarray  # (N,)
 
 
-@dataclass(frozen=True)
-class _Carriage:
-    """The WXAI carriage's terms in the solve: its index, motion.yaml clik.carriage_center_gain_s and carriage.*."""
-    index: int
-    toward: np.ndarray        # (n,) the unit velocity along the carriage alone
-    center_gain: float
-    bias: float
-    speed: float
-    accel: float
-    window: list
+class _PostureConflictError(Exception):
+    """A nominal trajectory is approaching a joint guard."""
 
-
-def _check_chain(kin: Kinematics, carriage_ik: bool) -> None:
-    """Refuse carriage IK on an arm without a carriage. (A chain longer than the task's six has its model's posture
-    for its self-motion: arm_model refuses one without.)"""
-    if kin.carriage is None and carriage_ik:
-        raise PlanError("motion.yaml carriage.ik is set, but this arm has no carriage")
-
-
-def _joint_terms(kin: Kinematics, clik_cfg: dict, carriage_cfg: dict) -> tuple[np.ndarray, np.ndarray, _Carriage | None]:
-    """(inverse weights, limit margins) per joint, and the carriage's terms, or None for an arm without one."""
-    inverse_weights = np.ones(kin.n)
-    margin = np.full(kin.n, float(clik_cfg.get("joint_limit_margin_rad", 0.0)))
-    c = kin.carriage
-    if c is None:
-        return inverse_weights, margin, None
-    weight = float(clik_cfg.get("carriage_weight", 2.0))
-    inverse_weights[c] = 1.0 / (weight * weight)
-    margin[c] = 0.0   # the carriage: its own travel
-    toward = np.zeros(kin.n)
-    toward[c] = 1.0
-    return inverse_weights, margin, _Carriage(
-        c, toward, float(clik_cfg.get("carriage_center_gain_s", 2.0)), float(carriage_cfg["bias_m"]),
-        float(carriage_cfg["max_m_s"]), float(carriage_cfg.get("max_m_s2", 0.02)), carriage_cfg["window_m"])
+    def __init__(self, five_dof: bool = False):
+        self.five_dof = five_dof
 
 
 class _Solve:
     """CLIK's joint velocities each tick: damped least squares for the task twist, and that with a joint velocity sent
-    through the task's null space, which the tip does not feel (the carriage's centring, a long chain's posture)."""
+    through the task's null space, which the tip does not feel."""
 
-    def __init__(self, kin: Kinematics, damping: float):
+    def __init__(self, kin: Kinematics, damping: float, lower, upper, margin, dt, *, task_dim: int = 6):
+        self.task_dim = task_dim
         self.damping2 = damping ** 2
-        self.eye6 = np.eye(6)
+        self.eye = np.eye(task_dim)
         r = kin.revolute
-        posture = None if len(range(kin.n)[r]) <= 6 else kin.arm_model.posture   # a chain longer than the task's six
+        self.lower, self.upper = lower[r], upper[r]
+        self.dt = dt
+        posture = None if len(range(kin.n)[r]) <= task_dim else kin.arm_model.posture   # chain longer than task_dim
         self.target = None if posture is None else np.asarray(posture.target)[r]
         self.pull = None if posture is None else posture.gain_s * np.asarray(posture.weights)[r]
-        self.self_motion_max = None if posture is None else posture.max_rad_s
+        if posture is not None:
+            self.self_motion_max = posture.max_rad_s
+            self.band = max(margin, dt * posture.max_rad_s)
+            self.inner_lower, self.inner_upper = self.lower + self.band, self.upper - self.band
+            max_step = dt * posture.max_rad_s
+            self.free_lower, self.free_upper = self.inner_lower + max_step, self.inner_upper - max_step
 
-    def dls(self, jac6, twist):
-        return jac6.T @ np.linalg.solve(jac6 @ jac6.T + self.damping2 * self.eye6, twist)
+    def dls(self, jac, twist):
+        return jac.T @ np.linalg.solve(jac @ jac.T + self.damping2 * self.eye, twist)
 
-    def null_space(self, jac, twist, inverse_weights, z):
-        """The weighted damped least-squares velocity for `twist`, plus the joint velocity `z` through its null space."""
-        jw = jac * inverse_weights[None, :]
-        normal = jw @ jac.T + self.damping2 * self.eye6
-        velocity = jw.T @ np.linalg.solve(normal, twist)
-        velocity += z - jw.T @ np.linalg.solve(normal, jac @ z)
-        return velocity
-
-    def chain(self, jac, twist, q, inverse_weights):
+    def chain(self, jac, twist, q, guard_posture):
         """The revolute chain alone: the task, and a chain longer than six pulled toward its model's posture. The
-        pull goes through the task's exact (undamped) null space: through null_space's damped one it leaked into the
+        pull goes through the task's exact (undamped) null space: using a damped projection it leaked into the
         tip, which the position gain held 0.5 mm off its reference, and an xArm dip's dwell rose 0.54 mm in its hold
         and failed (2026-11-09). Its fastest joint moves at the posture's max_rad_s at most: the pull grows with the
         distance from the posture and no slower time law reaches it, so from a calibration hold a radian off the
         posture a plan's first tenth of a second ran a joint past its speed cap however slowly the tip was to move,
         and neither a lift nor a landing planned from there (2026-11-13)."""
+        task = self.dls(jac, twist)
         if self.target is None:
-            return self.dls(jac, twist)
+            return task
         z = self.pull * (self.target - q)
-        jw = jac * inverse_weights[None, :]
-        task = jw.T @ np.linalg.solve(jw @ jac.T + self.damping2 * self.eye6, twist)
-        self_motion = z - jw.T @ np.linalg.lstsq(jw @ jac.T, jac @ z, rcond=None)[0]
-        fastest = float(np.abs(self_motion).max())
+        if guard_posture:
+            return self.guarded_chain(jac, task, q, z)
+        motion = self.project(jac, z)
+        fastest = float(np.abs(motion).max())
         if fastest > self.self_motion_max:
-            self_motion *= self.self_motion_max / fastest
-        return task + self_motion
+            motion *= self.self_motion_max / fastest
+        velocity = task + motion
+        task_q = q + self.dt * task
+        # Even the largest allowed posture step cannot reach the band from here.
+        if ((self.free_lower < task_q) & (task_q < self.free_upper)).all():
+            return velocity
+        next_q = q + self.dt * velocity
+        approaching = ((next_q < self.inner_lower) & (velocity < 0)) | ((next_q > self.inner_upper) & (velocity > 0))
+        if approaching.any() and np.isfinite(next_q).all():
+            raise _PostureConflictError(self.task_dim == 5)
+        return velocity
+
+    @staticmethod
+    def project(jac, z):
+        return z - jac.T @ np.linalg.lstsq(jac @ jac.T, jac @ z, rcond=None)[0]
+
+    def guarded_chain(self, jac, task, q, z):
+        """Spend the redundant motion only on joints in the guard band, fading to zero at its inner edge."""
+        room = np.minimum(q - self.lower, self.upper - q)
+        weight = np.clip(1. - room / self.band, 0., 1.)
+        peak = weight.max()
+        if peak == 0:
+            return task
+        motion = self.project(jac, weight * z)
+        speed = np.linalg.norm(motion)
+        cap = peak * self.self_motion_max
+        if speed > cap:
+            motion *= cap / speed
+        velocity = task + motion
+        next_q = q + self.dt * velocity
+        if ((next_q < self.lower) | (next_q > self.upper)).any() and np.isfinite(next_q).all():
+            return task
+        return velocity
 
 
-def clik(kin: Kinematics, q0, p, v, rot, pen, period_s: float, clik_cfg: dict, carriage_cfg: dict, *,
-         carriage_v=None, carriage_ik: bool = False) -> ClikResult:
-    """Integrate per-tick base-frame position/velocity (N,3), rotation (N,3,3) and pen flags (N,).
-
-    The revolute chain (kin.revolute) tracks the task. An arm with a carriage (kin.carriage, the WXAI's):
-    pen-down carriage IK uses the weighted, centred solve; other rows hold or follow carriage_v. An arm without
-    one solves its chain alone, spending a chain longer than the task's six on its model's posture through the
-    task's null space. Joint limits refuse; the caller checks returned velocity and model error. See
-    ros/README.md §4.4.
-    """
-    _check_chain(kin, carriage_ik)
-    r, joints = kin.revolute, kin.n
-    q = np.array(q0, float).copy()
-    n = len(p)
-    solve = _Solve(kin, float(clik_cfg["damping"]))
-    kp, ko = float(clik_cfg["position_gain_s"]), float(clik_cfg["orientation_gain_s"])
-    inverse_weights, margin, cc = _joint_terms(kin, clik_cfg, carriage_cfg)
-    # a start already inside the margin (the rest pose lies ~1 deg off its stops; a trip leaves the arm there) may
-    # move, never farther toward the stop than it stands: before, its every plan failed at sample 0 (2026-10-21)
-    lower = np.minimum(kin.lower + margin, np.where(np.isfinite(q), q, np.inf))
-    upper = np.maximum(kin.upper - margin, np.where(np.isfinite(q), q, -np.inf))
-
-    out_q, out_qd = np.empty((n, joints)), np.empty((n, joints))
-    tip, model_err, orient_err = np.empty((n, 3)), np.empty(n), np.empty(n)
-    previous_cv = 0.0
-    position, rotation, jac = kin.evaluate(q)
-    for k in range(n):
+def _task_system(jac_r, rotation, position, p_k, v_k, rot, k: int, n: int, period_s: float, kp: float, ko: float,
+                 five_dof: bool):
+    """Build (task Jacobian, task twist) for 6-DOF hard pose or 5-DOF free tool-axis yaw."""
+    if not five_dof:
         twist = np.empty(6)
-        twist[:3] = v[k] + kp * (p[k] - position)
+        twist[:3] = v_k + kp * (p_k - position)
         omega_ff = orientation_error(rot[k], rot[k + 1]) / period_s if k + 1 < n else 0.0
         twist[3:] = omega_ff + ko * orientation_error(rotation, rot[k])
-        if cc is None:
-            velocity = np.empty(joints)
-            velocity[r] = solve.chain(jac[:, r], twist, q[r], inverse_weights[r])
-        elif pen[k] and carriage_ik:
-            c = cc.index
-            centering = cc.center_gain * (cc.bias - q[c])
-            velocity = solve.null_space(jac, twist, inverse_weights, cc.toward * centering)
-            step = 0.9 * cc.accel * period_s
-            slewed = float(np.clip(np.clip(velocity[c], -0.9 * cc.speed, 0.9 * cc.speed),
-                                   previous_cv - step, previous_cv + step))
-            if slewed != velocity[c]:
-                velocity[r] = solve.dls(jac[:, r], twist - jac[:, c] * slewed)
-                velocity[c] = slewed
-            previous_cv = float(velocity[c])
-        else:
-            c = cc.index
-            if carriage_v is not None and np.isfinite(carriage_v[k]):
-                held = float(carriage_v[k])
+        return jac_r, twist
+    jac5 = np.vstack([jac_r[:3], rotation[:, :2].T @ jac_r[3:]])
+    twist5 = np.empty(5)
+    twist5[:3] = v_k + kp * (p_k - position)
+    omega_ff = _tilt_ff_xy(rotation, rot[k, :, 2], rot[k + 1, :, 2], period_s) if k + 1 < n else 0.0
+    twist5[3:] = omega_ff + ko * _tilt_error_xy(rotation, rot[k, :, 2])
+    return jac5, twist5
+
+
+# A 5-DOF solve that takes over mid-motion from 6-DOF ticks eases in over this long. Started at once, its freed-yaw
+# posture pull stepped joint7 by up to 0.25 rad/s in one tick 3 mm over the skin (a review probe, 2026-12-07), and
+# 2.4-4.4 rad/s^2 joint moves have rung the tip 0.6-0.7 mm (ready.JOINT_ACCEL_RAD_S2).
+FREE_YAW_RAMP_S = 0.25
+
+
+def clik(kin: Kinematics, q0, p, v, rot, period_s: float, clik_cfg: dict, *,
+         free_yaw: bool = False, free_yaw_from: int = 0) -> ClikResult:
+    """Track the TCP pose while using the xArm's null space to stay near its model's posture.
+
+    With `free_yaw=True`, solves a 5-DOF task (TCP position + tool +z axis, 2-DOF null space on a 7-DOF arm)
+    from sample `free_yaw_from` onward (keeping samples `< free_yaw_from` strictly 6-DOF) so non-reading
+    transits can unwind tool-axis yaw and elbow swivel without dropping the elbow or hitting j7 limits. A handoff
+    at `free_yaw_from > 0` eases from the 6-DOF solve's velocity to the 5-DOF one's over FREE_YAW_RAMP_S."""
+    if free_yaw_from < 0:
+        raise ValueError(f"free_yaw_from must be non-negative, got {free_yaw_from!r}")
+    guard6 = guard5 = False
+    while True:
+        try:
+            return _track(kin, q0, p, v, rot, period_s, clik_cfg, guard6=guard6, guard5=guard5,
+                          free_yaw=free_yaw, free_yaw_from=int(free_yaw_from))
+        except _PostureConflictError as err:
+            # Earlier rest motion can use the room needed later on the same path. Reintegrate from the measured seed.
+            if err.five_dof:
+                guard5 = True
             else:
-                step = 0.5 * cc.accel * period_s
-                held = previous_cv - float(np.clip(previous_cv, -step, step))
-            velocity = np.empty(joints)
-            velocity[r] = solve.dls(jac[:, r], twist - jac[:, c] * held)
-            velocity[c] = held
-            previous_cv = held
+                guard6 = True
+
+
+def _require_finite(q, kin, k):
+    nonfinite = ~np.isfinite(q)
+    if nonfinite.any():
+        j = int(np.argmax(nonfinite))
+        raise PlanError(f"joint {kin.joint_names[j]} is non-finite at sample {k}")
+
+
+def _track(kin, q0, p, v, rot, period_s, clik_cfg, *, guard6: bool, guard5: bool,
+           free_yaw: bool = False, free_yaw_from: int = 0):
+    q0 = np.asarray(q0, float)
+    _require_finite(q0, kin, 0)
+    margin = float(clik_cfg.get("joint_limit_margin_rad", 0.0))
+    # A start already inside the margin may back out, never farther toward the stop than it stands.
+    lower, upper = np.minimum(kin.lower + margin, q0), np.maximum(kin.upper - margin, q0)
+    damping = float(clik_cfg["damping"])
+    solve6 = (None if (free_yaw and free_yaw_from <= 0)
+              else _Solve(kin, damping, lower, upper, margin, period_s, task_dim=6))
+    solve5 = _Solve(kin, damping, lower, upper, margin, period_s, task_dim=5) if free_yaw else None
+    r, joints = kin.revolute, kin.n
+    q, n = q0.copy(), len(p)
+    kp, ko = float(clik_cfg["position_gain_s"]), float(clik_cfg["orientation_gain_s"])
+    out_q, out_qd = np.empty((n, joints)), np.empty((n, joints))
+    tip, model_err, orient_err = np.empty((n, 3)), np.empty(n), np.empty(n)
+    position, rotation, jac = kin.evaluate(q)
+    ramp_ticks = math.ceil(FREE_YAW_RAMP_S / period_s) if free_yaw_from > 0 else 0
+    for k in range(n):
+        use_5dof = free_yaw and k >= free_yaw_from
+        jac_r = jac[:, r]
+        task_jac, twist = _task_system(jac_r, rotation, position, p[k], v[k], rot, k, n, period_s, kp, ko, use_5dof)
+        velocity = (solve5 if use_5dof else solve6).chain(task_jac, twist, q[r], guard5 if use_5dof else guard6)
+        eased = k - free_yaw_from + 1
+        if use_5dof and eased < ramp_ticks:
+            # Ease from the velocity the 6-DOF solve would command here, guarded as it is, to the 5-DOF one's.
+            jac6, twist6 = _task_system(jac_r, rotation, position, p[k], v[k], rot, k, n, period_s, kp, ko, False)
+            held = solve6.chain(jac6, twist6, q[r], guard6)
+            velocity = held + (eased / ramp_ticks) * (velocity - held)
         q += period_s * velocity
         bad = ~np.isfinite(q) | (q < lower) | (q > upper)
         if bad.any():
+            _require_finite(q, kin, k)
             j = int(np.argmax(bad))
-            raise PlanError(f"joint {kin.joint_names[j]} reaches its guarded limit ({q[j]:.4f}) at sample {k}")
-        if pen[k] and carriage_ik and not cc.window[0] <= q[cc.index] <= cc.window[1]:
-            raise PlanError(f"carriage leaves its drawing window ({q[cc.index] * 1e3:.2f} mm) at sample {k}")
+            raise JointLimitError(
+                f"joint {kin.joint_names[j]} reaches its guarded limit at sample {k}: "
+                f"planned {q[j]:.4f} rad from start {float(q0[j]):.4f} rad "
+                f"(guarded [{lower[j]:.4f}, {upper[j]:.4f}] rad, "
+                f"URDF [{kin.lower[j]:.4f}, {kin.upper[j]:.4f}] rad)"
+            )
         position, rotation, jac = kin.evaluate(q)
         out_q[k], out_qd[k], tip[k] = q, velocity, position
         model_err[k] = float(np.linalg.norm(p[k] - position))
-        orient_err[k] = float(np.linalg.norm(orientation_error(rotation, rot[k])))
+        orient_err[k] = (_tilt_angle(rotation, rot[k, :, 2]) if use_5dof
+                         else float(np.linalg.norm(orientation_error(rotation, rot[k]))))
     return ClikResult(out_q, out_qd, tip, model_err, orient_err)

@@ -32,6 +32,13 @@ def cameras(repo: Path) -> dict[str, str]:
     return dict(_document(repo).get("__cameras__", {}))
 
 
+def context_checkouts(repo: Path) -> dict[str, str | None]:
+    """The `__context_checkouts__` stanza: other repositories agents read beside this one, a checkout's name in
+    the home directory to the URL to clone it from where it is missing (null: never clone). {} without one."""
+    stanza = _document(repo).get("__context_checkouts__", {})
+    return {k: v for k, v in stanza.items() if not k.startswith("//")} if isinstance(stanza, dict) else {}
+
+
 def rig(repo: Path) -> dict:
     """The `__rig__` stanza (subnet, gateway) — the rig's own address space — or {}."""
     stanza = _document(repo).get("__rig__", {})
@@ -82,7 +89,7 @@ def require_role(nmap: dict, role: str) -> str:
 
 
 def bus_endpoint(nmap: dict, *, address: str = "ssh") -> str:
-    """The bus-router endpoint. Services use LAN; CLI clients use the SSH host."""
+    """The bus-router endpoint (`lan` or `ssh`; default `ssh`). Production services and CLI callers pass `lan`, where zenohd listens."""
     node = require_role(nmap, "bus-router")
     if address not in ("ssh", "lan"):
         raise ValueError(f"unsupported bus address kind: {address}")
@@ -94,8 +101,9 @@ def bus_endpoint(nmap: dict, *, address: str = "ssh") -> str:
 
 def bus_credentials() -> tuple[str, str] | None:
     """The fleet bus credential, (user, password) from the first non-blank line, `user:password`, of the file
-    $TATBOT_BUS_CREDENTIALS names, else ~/.config/tatbot/bus-credentials; None without one (an empty variable
-    states none), and the bus is then open. The router admits only it once its node holds the file (docs/fleet.md);
+    $TATBOT_BUS_CREDENTIALS names, else ~/.config/tatbot/bus-credentials; None without one (a missing file or
+    an empty variable selects an anonymous client connection). A router started with its credential file
+    authenticates clients against that dictionary and refuses anonymous clients (docs/fleet.md);
     tatbot_bus::transport::Credentials reads the same file the same way."""
     given = os.environ.get("TATBOT_BUS_CREDENTIALS")
     if given == "":
@@ -168,6 +176,17 @@ def rerun_proxy(nodes: dict, port: int = 9876) -> str | None:
     return f"rerun+http://{server[1]}:{port}/proxy" if server else None
 
 
+# The ros node's one network port carries the arm's real-time report, the overhead camera and the e-stop. A copy
+# off it at line rate held the report up for 0.24 to 3.8 s (5 copies, 2026-11), past the driver's 0.2 s limit, which
+# latches the arm. KiB/s, for rsync's --bwlimit.
+ROS_COPY_KIBPS = 5000
+
+
+def copy_cap(nodes: dict, node: str) -> list[str]:
+    """The rsync arguments a copy off `node` takes: the cap when the node holds the `ros` role, else none."""
+    return [f"--bwlimit={ROS_COPY_KIBPS}"] if "ros" in roles_of(nodes, node) else []
+
+
 def ssh_target(nodes: dict, node: str) -> str | None:
     return nodes.get(node, {}).get("ssh")
 
@@ -178,18 +197,23 @@ def host_of(nodes: dict, node: str) -> str | None:
     return t.split("@")[-1] if t else None
 
 
-def _quote_remote(arg: str) -> str:
+def quote_remote(arg: str) -> str:
     """shlex.quote, except a leading `~/` stays bare so the remote shell expands it.
 
     cli._home_relative rewrites this node's $HOME paths to `~/…` for the hop;
     shlex.quote would single-quote the tilde and the remote tool would open a
-    literal '~/tatbot-logs/…' (teleop analyze did, 2026-09-03). The shell expands
+    literal '~/tatbot-logs/…'. The shell expands
     no tilde inside `--flag=~/…`, so that spelling carries $HOME instead."""
+    if arg == "~":
+        return "~"
     if arg.startswith("~/"):
         return "~/" + shlex.quote(arg[2:]) if len(arg) > 2 else "~/"
     flag, assigned, value = arg.partition("=")
-    if arg.startswith("--") and assigned and value.startswith("~/"):
-        return f'{shlex.quote(flag)}="$HOME"/{shlex.quote(value[2:])}'
+    if arg.startswith("--") and assigned:
+        if value == "~":
+            return f'{shlex.quote(flag)}="$HOME"'
+        if value.startswith("~/"):
+            return f'{shlex.quote(flag)}="$HOME"/{shlex.quote(value[2:])}'
     return shlex.quote(arg)
 
 
@@ -215,17 +239,15 @@ def hop_argv(nodes: dict, node: str, argv: list[str], *, tty: bool, sync: bool =
     # testing a synthetic profile while using the rig's (found in the
     # 2026-08-31 parity session). A profile can only ever be less capable than
     # the default, so forwarding it cannot widen what the remote may do.
-    import os as _os
-
-    profile = _os.environ.get("TATBOT_PROFILE", "").strip()
+    profile = os.environ.get("TATBOT_PROFILE", "").strip()
     env_prefix = f"TATBOT_PROFILE={shlex.quote(profile)} " if profile else ""
     # visiond reads its own TATBOT_VISIOND_* overrides (the record root). Forward
     # that allowlist, and nothing else.
-    for key, value in sorted(_os.environ.items()):
+    for key, value in sorted(os.environ.items()):
         if key.startswith("TATBOT_VISIOND_") and value:
             env_prefix += f"{key}={shlex.quote(value)} "
-    remote = (f"cd {_quote_remote(checkout)} && {pull}{env_prefix}scripts/tatbot --no-hop "
-              + " ".join(_quote_remote(a) for a in argv))
+    remote = (f"cd {quote_remote(checkout)} && {pull}{env_prefix}scripts/tatbot --no-hop "
+              + " ".join(quote_remote(a) for a in argv))
     cmd = ["ssh", "-o", "BatchMode=yes"]
     if tty:
         cmd.append("-t")

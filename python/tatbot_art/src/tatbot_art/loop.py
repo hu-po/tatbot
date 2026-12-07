@@ -1,7 +1,7 @@
 """The voting loop: designs on the wall, votes back, the next round's prompts.
 
-Each design carries genes, the choices that made it: style, subject, palette (the ink load) and variant
-(a prompt modifier). A vote is +1 (keep) or -1 (drop). A gene's score is the sum of its designs' votes
+Each design carries genes, the choices that made it: style, subject, palette (the ink load), variant
+(a prompt modifier) and fill. A vote is +1 (keep) or -1 (drop). A gene's score is the sum of its designs' votes
 shrunk toward zero, (sum) / (count + PRIOR), so one lucky vote does not decide a direction. The next
 round keeps most of its prompts on the best-scoring genes and spends the rest on genes not tried yet.
 
@@ -251,7 +251,12 @@ def ballots(votes: dict) -> dict[str, dict[str, int]]:
     out = {}
     for viewer, doc in votes.items():
         doc = doc or {}
-        out[viewer] = doc["v"] if isinstance(doc.get("v"), dict) else doc
+        if isinstance(doc.get("v"), dict):
+            out[viewer] = doc["v"]
+        elif isinstance(doc.get("s"), dict) or ("v" in doc and doc["v"] is None):
+            out[viewer] = {}
+        else:
+            out[viewer] = doc
     return out
 
 
@@ -301,10 +306,6 @@ def prompt_text(style: str, subject: str, inks: list[str], catalog: dict) -> str
 def random_palette(rng: random.Random, max_inks: int = 5) -> list[str]:
     """One to four colour inks from everything owned (fewer under `max_inks`), black last: a palette nobody chose."""
     return sorted(rng.sample(COLOUR_INKS, rng.randint(1, min(4, max_inks - 1)))) + ["true_black"]
-
-
-def _gene(rng, exploring, options, scores):
-    return _pick(rng, options, scores, exploring)
 
 
 def parents_for(style: str, subject: str, palette: str, designs: dict[str, dict], totals: dict[str, int],
@@ -420,13 +421,13 @@ def propose(designs: dict[str, dict], votes: dict, catalog: dict, round_no: int,
     while len(out) < n and attempts < 100 * n:
         attempts += 1
         exploring = rng.random() < explore
-        style = _gene(rng, exploring, styles, scores.get("style", {}))
+        style = _pick(rng, styles, scores.get("style", {}), exploring)
         if per_style.get(style, 0) >= cap:
             continue
-        subject = _gene(rng, exploring, SUBJECTS, scores.get("subject", {}))
-        inks = random_palette(rng, max_inks) if exploring else PALETTES[_gene(rng, False, palettes, scores.get("palette", {}))]
+        subject = _pick(rng, SUBJECTS, scores.get("subject", {}), exploring)
+        inks = random_palette(rng, max_inks) if exploring else PALETTES[_pick(rng, palettes, scores.get("palette", {}), False)]
         palette = palette_key(inks)
-        fill = _gene(rng, exploring, FILLS, scores.get("fill", {}))
+        fill = _pick(rng, FILLS, scores.get("fill", {}), exploring)
         if (style, subject, palette) in seen:
             continue
         seen.add((style, subject, palette))

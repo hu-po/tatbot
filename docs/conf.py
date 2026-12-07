@@ -1,46 +1,24 @@
 import os
-import sys
-
-# Ensure package is importable if needed
-sys.path.insert(0, os.path.abspath(".."))
 
 project = "tatbot"
 copyright = "2026, Hugo Ponte"
 author = "Hugo Ponte"
-version = "0.12.0"
-release = "0.12.0"
+version = "0.13.0"
+release = "0.13.0"
 
 extensions = [
     "myst_parser",
-    "sphinxcontrib.mermaid",
-    "sphinx.ext.autodoc",
-    "sphinx.ext.napoleon",
     "sphinx_copybutton",
-    "sphinx_design",
     "sphinx.ext.intersphinx",
-    "sphinx.ext.viewcode",
 ]
 
-myst_fence_as_directive = ["mermaid"]
-
-myst_enable_extensions = [
-    "colon_fence",
-    "deflist",
-    "dollarmath",
-    "tasklist",
-    "attrs_inline",
-    "substitution",
-]
-
-# Generate HTML anchors for headings up to level 3 so in-page links work
+# Generate HTML anchors for headings up to level 4 so in-page links work
 myst_heading_anchors = 4
 
 exclude_patterns = ["_build", "Thumbs.db", ".DS_Store"]
 
 # Furo theme configuration
 html_theme = "furo"
-html_static_path = ["_static"]
-html_css_files = ["tatbot.css"]
 html_favicon = "logos/favicon.svg"
 
 html_theme_options = {
@@ -77,12 +55,6 @@ copybutton_prompt_is_regexp = True
 
 # Public docs intentionally have no deployment-node substitutions. Internal
 # topology and host labels live outside the Sphinx source tree.
-
-# Support both .rst and .md sources
-source_suffix = {
-    ".rst": "restructuredtext",
-    ".md": "markdown",
-}
 
 # Intersphinx configuration for cross-project references
 intersphinx_mapping = {

@@ -1,4 +1,4 @@
-"""palette_tag_adopt: a calib wristcam run's roof-tag seat moves the palette design's seat and urdf/palette.urdf's
+"""palette_tag_adopt: a calib wristcam run's palette-tag seat moves the palette design's seat and urdf/palette.urdf's
 tag joint together, to where the run measured the sticker: applied twice, or after another run, it gives the same seat."""
 from __future__ import annotations
 

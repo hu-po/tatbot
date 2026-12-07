@@ -238,6 +238,12 @@ const ARM_UP_BLEND_M: [number, number] = [0.2, 0.27];
 /** An arm site's long axis lies along x past this: the rest surface is a T-pose. Stubby sites keep the body's rule. */
 const ARM_AXIS_MIN = 0.7;
 
+function levelAt(u: number): Level {
+  if (u < 0.3) return "upper";
+  if (u > 0.7) return "lower";
+  return "mid";
+}
+
 function computeChart(
   entry: RegionRef & { faces: number[] },
   centroids: Float32Array,
@@ -500,7 +506,9 @@ export class AtlasIndex {
     const ref = this.regionByFace[face];
     const { x } = this.cvec(face);
     const along = ref && SITES[ref.id].group === "arm" ? THREE.MathUtils.smoothstep(Math.abs(x), ...ARM_UP_BLEND_M) : 0;
-    return new THREE.Vector3(-Math.sign(x) * along, 0, 1 - along).normalize();
+    // Blend the angle so the turn stays smooth through the middle of the cap.
+    const angle = along * Math.PI / 2;
+    return new THREE.Vector3(-Math.sign(x) * Math.sin(angle), 0, along === 1 ? 0 : Math.cos(angle));
   }
 
   regionOf(face: number): RegionRef | null {
@@ -596,7 +604,10 @@ export class AtlasIndex {
         return uv[0] > 0.28 && uv[0] < 0.72;
       });
       if (!band.length) throw new InkLangError("INKLANG_NO_REGION", `no ${level} partition for ${site.id}`);
-      faces = band;
+      // An irregular site can put the closest UV on the edge of the search
+      // band. Prefer faces that actually describe the requested level.
+      const matching = band.filter((face) => levelAt(this.uvOf(face)![0]) === level);
+      faces = matching.length ? matching : band;
     }
     let best = faces[0];
     let bestDistance = Infinity;
@@ -618,13 +629,8 @@ export class AtlasIndex {
     const regionUv = this.uvOf(anchor.face)!;
     const spec = SITES[ref.id];
     const laterality: Laterality | null = spec.laterality === "midline" ? null : ref.laterality;
-    const level: Level | null = spec.geometry === "crease"
-      ? null
-      : regionUv[0] < 0.3
-        ? "upper"
-        : regionUv[0] > 0.7
-          ? "lower"
-          : null;
+    const band = levelAt(regionUv[0]);
+    const level = spec.geometry === "crease" || band === "mid" ? null : band;
     return {
       id: ref.id,
       laterality,
@@ -819,9 +825,5 @@ export class AtlasIndex {
    */
   surfaceStepLimit(): number {
     return this.maxEdge;
-  }
-
-  presentSites(): string[] {
-    return this.atlas.sites;
   }
 }

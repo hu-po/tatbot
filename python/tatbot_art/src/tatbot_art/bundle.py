@@ -16,16 +16,16 @@ page but never turns or scales it; Inkmap places the source image instead (`tatb
 from __future__ import annotations
 
 import json
-import re
 import shutil
 from pathlib import Path
 
 import yaml
 from tatbot_contracts.digest import sha256_file
+from tatbot_ink.resources import _read_yaml
 
-from .acquire import INK_SLOTS
+from .acquire import INK_SLOTS, parse_at
 from .color import to_8bit
-from .loop import votes_by_design
+from .loop import votes_by_design, write_json
 from .png import write_png
 from .pyramid import stars
 from .render import render_program
@@ -61,7 +61,7 @@ def layers(sep_dir: Path) -> list[dict]:
 
 def one_load(sep_dirs: list[Path]) -> dict[str, str]:
     """One cap per ink across several designs, so none is swapped between them: the inks drawing the most line
-    together take the largest caps, as a single separation's draft orders its own. Water keeps its large cap."""
+    together take the largest caps, as a single separation's draft orders its own. Water stays in the rinse cup."""
     line: dict[str, float] = {}
     for sep in sep_dirs:
         for ink, mm in json.loads((sep / "separation.json").read_text()).get("line_mm", {}).items():
@@ -69,42 +69,30 @@ def one_load(sep_dirs: list[Path]) -> dict[str, str]:
     held = {r["ink_id"] for sep in sep_dirs for r in yaml.safe_load((sep / "inks.yaml").read_text())["resources"]}
     inks = sorted(held, key=lambda ink: (-line.get(ink, 0.0), ink))
     if len(inks) > len(INK_SLOTS):
-        raise ValueError(f"one load: {len(inks)} inks ({', '.join(inks)}) need more caps than the palette's "
-                         f"{len(INK_SLOTS)} beside water; bundle fewer designs together")
+        raise ValueError(f"one load: {len(inks)} inks ({', '.join(inks)}) need more caps than the "
+                         f"{len(INK_SLOTS)} a load takes; bundle fewer designs together")
     return dict(zip(inks, INK_SLOTS, strict=False))
 
 
-def _recapped(text: str, caps: dict[str, str]) -> str:
-    """The draft with each resource's own cap from `caps`; its rinse water's slot is indented deeper and stays."""
-    lines, ink = [], None
-    for line in text.splitlines(keepends=True):
-        if not line.startswith(" "):
-            ink = None
-        elif line.startswith("  ink_id: "):
-            ink = line.split(":", 1)[1].strip()
-        elif ink and line.startswith("  slot: "):
-            line = f"  slot: {caps[ink]}\n"
-        lines.append(line)
-    return "".join(lines)
-
-
-def inks_draft(sep_dir: Path, arts: dict[str, dict], substrate: str | None,
+def inks_draft(sep_dir: Path, artwork_digests: set[str], substrate: str | None,
                caps: dict[str, str] | None = None) -> tuple[str, dict]:
     """The separation's tatbot-inks/3 draft, its substrate and caps as asked; it must bind exactly these artworks."""
     text = (sep_dir / "inks.yaml").read_text()
-    draft = yaml.safe_load(text)
+    draft = _read_yaml(text)
     bound = {b["artwork_sha256"] for b in draft["bindings"]}
-    held = {a["content_sha256"] for a in arts.values()}
-    if bound != held:
+    if bound != artwork_digests:
         raise ValueError(f"{sep_dir.name}: inks.yaml binds other artwork than the acquisitions; separate it again")
-    if substrate and substrate != draft["substrate"]:
+    change_substrate = substrate is not None and substrate != draft["substrate"]
+    if change_substrate:
         if substrate not in INK_SUBSTRATES:
             raise ValueError(f"unknown ink substrate {substrate!r}; have {', '.join(INK_SUBSTRATES)}")
-        text = re.sub(r"(?m)^substrate: .*$", f"substrate: {substrate}", text, count=1)
         draft["substrate"] = substrate
     if caps:
-        text = _recapped(text, caps)
-        draft = yaml.safe_load(text)
+        for resource in draft["resources"]:
+            if resource.get("slot") is not None:
+                resource["slot"] = caps[resource["ink_id"]]
+    if change_substrate or caps:
+        text = yaml.safe_dump(draft, sort_keys=False)
     return text, draft
 
 
@@ -112,26 +100,29 @@ def build(sep_dir: Path, out: Path, catalog: dict, compile_program, *, at_mm=(0.
           stencil: Path | None = None, substrate: str = "silicone", ink_substrate: str | None = None,
           spread_mm: float = 0.0, wall: dict | None = None, caps: dict[str, str] | None = None) -> dict:
     """One design's bundle. `compile_program(artworks, inks, out_dir, extra_args)` returns the compile's stats."""
+    at_mm = parse_at(at_mm)
     report = json.loads((sep_dir / "separation.json").read_text())
     lays = layers(sep_dir)
     sep_sha = sha256_file(sep_dir / "separation.json")
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "layers").mkdir(exist_ok=True)
-    files = []
-    for lay in lays:   # the frozen records travel byte for byte, so inks.yaml still binds them
-        files.append(out / "layers" / f"{lay['layer']}.json")
-        shutil.copyfile(lay["path"], files[-1])
-    arts = {lay["layer"]: json.loads(path.read_text()) for lay, path in zip(lays, files, strict=True)}
-    inks_text, draft = inks_draft(sep_dir, arts, ink_substrate, caps)
+    digests = {lay["layer"]: json.loads(lay["path"].read_text())["content_sha256"] for lay in lays}
+    inks_text, draft = inks_draft(sep_dir, set(digests.values()), ink_substrate, caps)
+    layer_dir, program_dir = out / "layers", out / "program"
+    for directory in (layer_dir, program_dir):
+        if directory.exists():
+            shutil.rmtree(directory)
+    layer_dir.mkdir(parents=True)
+    files = [shutil.copyfile(lay["path"], layer_dir / f"{lay['layer']}.json") for lay in lays]
     (out / "inks.yaml").write_text(inks_text)
-    stats = compile_program(files, out / "inks.yaml", out / "program",
+    stats = compile_program(files, out / "inks.yaml", program_dir,
                             [f"--at={at_mm[0]},{at_mm[1]}", *(["--stencil", str(stencil)] if stencil else [])])
-    program = json.loads((out / "program" / "program.json").read_text())
+    program = json.loads((program_dir / "program.json").read_text())
     rendering = render_program(program, catalog, substrate, report.get("px_per_mm", 10.0), spread_mm=spread_mm)
     write_png(out / "render.png", to_8bit(rendering.srgb))
     for name in ("target.png", "drawn.png"):
         if (sep_dir / name).exists():
             shutil.copyfile(sep_dir / name, out / name)
+        else:
+            (out / name).unlink(missing_ok=True)
     caps = {r["ink_id"]: r.get("slot") for r in draft["resources"]}
     line = report.get("line_mm", {})
     side = report.get("generation") or {}
@@ -145,7 +136,7 @@ def build(sep_dir: Path, out: Path, catalog: dict, compile_program, *, at_mm=(0.
         "placement": {"page": str(stencil) if stencil else "nominal stencil page 128 x 172 mm",
                       "at_mm": list(at_mm)},
         "layers": [{"layer": lay["layer"], "file": f"layers/{lay['layer']}.json",
-                    "artwork_sha256": arts[lay["layer"]]["content_sha256"], "ink": lay["ink"], "fill": lay["fill"],
+                    "artwork_sha256": digests[lay["layer"]], "ink": lay["ink"], "fill": lay["fill"],
                     "angle_deg": lay["angle_deg"]} for lay in lays],
         "inks": [{"ink": ink, "cap": caps.get(ink), "line_mm": line.get(ink),
                   "evidence": report.get("inks", {}).get(ink, {}).get("source")} for ink in caps],
@@ -201,5 +192,5 @@ def run(ids: list[str], corpus: Path, out: Path, catalog: dict, compile_program,
     index = {"schema": "tatbot.art-bundles/1", "bundles": done, "waiting": waiting}
     if caps:
         index["load"] = caps
-    (out / "bundles.json").write_text(json.dumps(index, indent=1) + "\n")
+    write_json(out / "bundles.json", index)
     return index

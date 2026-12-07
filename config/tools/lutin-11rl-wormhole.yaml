@@ -7,10 +7,10 @@
 # The TCP is the centre of the tube's end, which the wrist gauge measures; the
 # needles reach needle_reach_mm past it at the bottom of each stroke.
 #
-# Fitted on the pink arm 2026-10-07 for the per-cartridge bench (gauge fit, ride
-# ladder, test lines, mm_per_dip). Its tip across its axis is its own since
-# 2026-10-12 (config/workspace.yaml, from station touches); its length is still
-# the 3RL's installed one (see measured: below).
+# Benchmarked for per-cartridge gauge fit, ride ladder, test lines, and
+# mm_per_dip. Its tip across its axis is its own since 2026-10-12
+# (config/workspace.yaml, from station touches); its length is still the 3RL's
+# installed one (see measured: below).
 schema_version: 2
 tool_id: lutin-11rl-wormhole
 kind: rotary_pen
@@ -90,7 +90,9 @@ dip:
   above_ink_m: 0.0029      # the tube's end this far over the declared ink level while the machine runs: just under
                            # a large cap's rim with ink 3 mm below it. At 1.5 mm into the ink for 1.5 s the 1005RL's
                            # five needles came out overloaded and dropped ink (operator, 2026-10-07); here ~1 mm
-  dwell_s: 0.5             # the machine running over the ink: a third of the 3RL's
+  dwell_s: 2.0             # the machine running over the ink: every needle cartridge 2 s since the owner asked
+                           # for longer dips on all of them (2026-11-20; this one was 0.5 s and the 5RL's 0.5 s
+                           # turned the machine on for half a second in M4)
   hover_m: 0.008           # the tube's end this far over the rim before it goes down and after it comes up
   speed_m_s: 0.010         # along the cap's axis, down and up
   wall_margin_m: 0.0015    # the tool's outside keeps this from the bore's wall, beyond the station's uncertainty

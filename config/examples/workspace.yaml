@@ -1,13 +1,12 @@
 # Example workspace.yaml — measured scene geometry. NOTHING HERE MOVES THE ARM.
 #
 # Every value below is a PLACEHOLDER: replace it with values measured on your
-# bench (`tatbot ros calib run`); it is read by rollout analysis and vision
-# fusion. A copied example is not a calibration.
-right:
+# bench (`tatbot ros calib run`); it is read by the drawing stack. A copied example is not a calibration.
+xarm:
   # Which physical tool is fitted — names a datasheet in config/tools/.
   tool_id: lutin-3rl-bugpin
   # Frame the tip offset is solved in.
-  tip_frame: right/tool_mount
+  tip_frame: xarm/tool_mount
   # Pen tip in that frame, metres — MEASURED by the touch-off, not typed.
   pen_tip_offset_x: 0.0
   pen_tip_offset_y: 0.0
@@ -16,13 +15,5 @@ right:
   # already qualifies the contact vector for an axisymmetric profile; null here
   # means the visual/collision body axis is inferred from mount origin -> tip.
   # Set status to `qualified` only with a timestamp, method, and the full pose.
-  # Carriage reading at the solve, metres.
-  carriage_m: 0.0
   # Surface Z in the arm base frame, metres.
   paper_plane_z: 0.006
-  paper_band_mm: null
-  # Pivot point in the arm base frame, metres.
-  pivot_point_x: 0.30
-  pivot_point_y: -0.23
-  pivot_point_z: 0.006
-  ee_contact_z: null

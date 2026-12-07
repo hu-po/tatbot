@@ -1,16 +1,4 @@
-"""A prepared program plans op after op on the configured page (stack.yaml page.fixed.right), the way
-the session sends it: each op from the last one's final joints, a continuing chunk joined pen down.
-This is the contract between the program's ops and tatbot_motion.plan_op, on the page the stack uses
-with page.source fixed (mock hardware, and the bench's fallback).
-
-The model error is held to the planner's own gate, motion.yaml clik.max_model_error_m, past which
-plan_op refuses a plan. clik.model_error_cap_m (0.1 mm) bounds the CLIK's parity with the C++
-planner; it is not a drawing bound. The demo table's page lies nearer the base than the old rig's,
-and the elbow bends to within 0.2-0.3 rad of its lower limit there. The CLIK trails its reference by
-0.1-0.4 mm on pen-up travel and by up to 0.12 mm pen down on the print's lower half, against under
-0.06 mm anywhere on the old rig's page: inside every gate. Along the page normal the tip stays
-within 0.02 mm, so the pen-down path stays within 0.1 mm of the resource's contact height.
-"""
+"""Check sequential and joined strokes on the xArm’s configured fixed page."""
 from __future__ import annotations
 
 import math
@@ -40,16 +28,16 @@ def test_a_prepared_program_plans_op_after_op_on_the_configured_page(tmp_path):
     prepared = tatbot_ink.compile(write(tmp_path, artwork(_shapes())), repo=REPO, max_segment_s=12.0, at_m=[0.0, -0.03])
     ops = [op for op in prepared["ops"] if op["op"] == "stroke"]
     assert any(op["continues"] for op in ops)
-    kin = tm.Kinematics.from_repo(REPO, arm="right")
+    kin = tm.Kinematics.from_repo(REPO, arm="xarm")
     motion = tm.load_motion(REPO / "ros/tatbot_motion/config/motion.yaml")
     resource = prepared['resources'][0]
     motion['pen']['mode'] = resource['pen_mode']
     pen = tm.pen_down(motion, load_tool(resource['tool']['id'], REPO))
-    fixed = load_stack(REPO)["page"]["fixed"]["right"]
+    fixed = load_stack(REPO)["page"]["fixed"]["xarm"]
     page = np.eye(4)
     page[:3, :3] = pin.rpy.rpyToMatrix(*fixed.get("rpy", [0.0, 0.0, 0.0]))  # URDF roll-pitch-yaw
     page[:3, 3] = fixed["xyz"]
-    q = np.array([-0.5, 1.0, 1.0, -0.3, 0.0, 0.0, 0.002])
+    q = np.array(kin.arm_model.rest)
     hover = np.eye(4)
     hover[:3, :3] = tm.plan.pen_rotation(page, kin.fk(q)[:3, :3])
     hover[:3, 3] = (page @ [0.0, 0.0, 0.03, 1.0])[:3]
@@ -65,5 +53,7 @@ def test_a_prepared_program_plans_op_after_op_on_the_configured_page(tmp_path):
         assert (traj.phase[-1] == tm.PHASE_DRAW) == joined_next
         drawn = traj.tip[traj.phase == tm.PHASE_DRAW]
         heights = (drawn - page[:3, 3]) @ page[:3, 2]
-        assert np.abs(heights - pen.height_m).max() < 1e-4
+        fly = tm.plan.stroke_ends(motion)
+        max_lift = 0.0 if fly is None else fly.height_m
+        assert heights.min() >= pen.height_m - 1e-4 and heights.max() <= pen.height_m + max_lift + 1e-4
         seed = traj.q[-1]

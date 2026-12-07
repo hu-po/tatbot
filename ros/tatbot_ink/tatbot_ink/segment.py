@@ -1,4 +1,4 @@
-"""Split strokes at a contact budget, cutting at sharp corners and keeping arc addresses (README 4.2 step 5).
+"""Split strokes at a contact budget, cutting at sharp corners and keeping arc addresses (README 4.2 step 4).
 
 The uniform partition fixes the piece count; each interior cut may move up to a fifth of the
 budget to the sharpest corner in reach, and every piece still fits the budget. A piece keeps its

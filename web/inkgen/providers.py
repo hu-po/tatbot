@@ -9,6 +9,7 @@ import base64
 import binascii
 import hashlib
 import io
+import math
 import time
 from dataclasses import dataclass
 
@@ -20,7 +21,7 @@ MODELS = {
     "gemini": ("gemini-3.1-flash-image", "gemini-3-pro-image"),
     "openai": ("gpt-image-2.5-flare", "gpt-image-2.5-sunburst"),
 }
-LABELS = {"inkgen": "Inkgen — default, no key", "fal": "fal", "gemini": "Google Gemini", "openai": "OpenAI"}
+LABELS = {"inkgen": "Inkgen — no key", "fal": "fal", "gemini": "Google Gemini", "openai": "OpenAI"}
 TIMEOUT_S = 180
 
 
@@ -53,15 +54,18 @@ class RemoteRequest:
 
 def normalize_remote(payload: dict) -> RemoteRequest:
     provider = payload.get("provider")
-    if provider not in MODELS:
+    if not isinstance(provider, str) or provider not in MODELS:
         raise RequestError("provider must be inkgen, fal, gemini or openai")
     if set(payload) - {"provider", "model", "subject", "style", "seed", "turnstile"}:
         raise RequestError("unsupported cloud generation setting; use subject, style, model and an optional fal seed")
-    model = payload.get("model") or MODELS[provider][0]
+    model_raw = payload.get("model")
+    if model_raw is not None and not isinstance(model_raw, str):
+        raise RequestError("choose a supported model for this provider")
+    model = model_raw or MODELS[provider][0]
     if model not in MODELS[provider]:
         raise RequestError("choose a supported model for this provider")
     if provider != "fal" and payload.get("seed") is not None:
-        raise RequestError("this provider does not support a generation seed; select Random seed")
+        raise RequestError("this provider does not support a generation seed. Omit the seed field.")
     request = normalize_request({key: payload[key] for key in ("subject", "style", "seed") if key in payload})
     return RemoteRequest(provider, model, request.prompt, request.seed if provider == "fal" else None,
                          provider == "fal" and request.seed_requested)
@@ -71,7 +75,6 @@ def normalize_remote(payload: dict) -> RemoteRequest:
 class RemoteResult:
     png: bytes
     original: bytes
-    media_type: str
     metadata: dict
 
 
@@ -82,22 +85,29 @@ def _decode(value: str) -> bytes:
         raise http.ProviderError("provider returned invalid image data") from None
 
 
+def _wait_for_fal(status_url: str, headers: dict[str, str], send) -> None:
+    deadline = time.monotonic() + TIMEOUT_S
+    while time.monotonic() < deadline:
+        timeout = min(30, max(1, deadline - time.monotonic()))
+        reply = http.document(send("GET", status_url, headers, timeout=timeout))
+        status = reply.get("status")
+        if status == "COMPLETED":
+            return
+        if status not in ("IN_QUEUE", "IN_PROGRESS"):
+            raise http.ProviderError("fal did not complete this generation; check its request history")
+        time.sleep(0.75)
+    raise http.ProviderError("fal timed out; it may still finish and bill this request; check its request history", 504)
+
+
 def _fal(request: RemoteRequest, key: str, send) -> tuple[bytes, dict]:
     headers = {"Authorization": f"Key {key}"}
     queued = http.document(send("POST", f"https://queue.fal.run/{request.model}", headers, request.parameters()))
     status_url = http.checked_url(queued["status_url"], ("queue.fal.run",))
     response_url = http.checked_url(queued["response_url"], ("queue.fal.run",))
-    deadline = time.monotonic() + TIMEOUT_S
-    while time.monotonic() < deadline:
-        status = http.document(send("GET", status_url, headers, timeout=min(30, max(1, deadline - time.monotonic()))))
-        if status.get("status") == "COMPLETED":
-            result = http.document(send("GET", response_url, headers))
-            url = http.checked_url(result["images"][0]["url"], ("fal.media",), subdomains=True)
-            return send("GET", url, {}), {"seed": result.get("seed"), "request_id": queued.get("request_id")}
-        if status.get("status") not in ("IN_QUEUE", "IN_PROGRESS"):
-            raise http.ProviderError("fal did not complete this generation; check its request history")
-        time.sleep(0.75)
-    raise http.ProviderError("fal timed out; it may still finish and bill this request; check its request history", 504)
+    _wait_for_fal(status_url, headers, send)
+    result = http.document(send("GET", response_url, headers))
+    image_url = http.checked_url(result["images"][0]["url"], ("fal.media",), subdomains=True)
+    return send("GET", image_url, {}), {"seed": result.get("seed")}
 
 
 def _openai(request: RemoteRequest, key: str, send) -> tuple[bytes, dict]:
@@ -127,11 +137,14 @@ def _image(data: bytes) -> tuple[bytes, str, tuple[int, int]]:
                 raise http.ProviderError("provider returned an unsupported image format or dimensions")
             media_type = Image.MIME[image.format]
             image.load()
+            if image.format == "PNG":
+                with Image.open(io.BytesIO(data)) as verified:
+                    verified.verify()
+                return data, media_type, image.size
             buffer = io.BytesIO()
             image.convert("RGBA" if "A" in image.getbands() else "RGB").save(buffer, format="PNG")
-            png = data if image.format == "PNG" else buffer.getvalue()
-            return png, media_type, image.size
-    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
+            return buffer.getvalue(), media_type, image.size
+    except (UnidentifiedImageError, OSError, ValueError, SyntaxError, Image.DecompressionBombError):
         raise http.ProviderError("provider returned an unreadable image") from None
 
 
@@ -140,7 +153,11 @@ def _usage(value: object) -> dict:
     if not isinstance(value, dict):
         return {}
     names = ("input_tokens", "output_tokens", "total_tokens", "total_input_tokens", "total_output_tokens")
-    return {name: value[name] for name in names if type(value.get(name)) in (int, float)}
+    return {
+        name: value[name]
+        for name in names
+        if type(value.get(name)) in (int, float) and math.isfinite(value[name])
+    }
 
 
 def generate(request: RemoteRequest, key: str, *, send=None) -> RemoteResult:
@@ -162,4 +179,4 @@ def generate(request: RemoteRequest, key: str, *, send=None) -> RemoteResult:
         "seconds": round(time.monotonic() - started, 3), "device": "provider",
         "producer": PRODUCER, "producer_version": PRODUCER_VERSION,
     }
-    return RemoteResult(png, original, media_type, metadata)
+    return RemoteResult(png, original, metadata)

@@ -1,27 +1,31 @@
-//! One fleet stencil observer on the overhead camera's node. Each turn it
-//! hands the newest overhead RGB-D set to the Python estimator as a
-//! digest-bound capture, and publishes every visible print's pose as
-//! `tatbot.target-pose/1` on `tatbot/tracking/target/<pattern_id>` with the
-//! support it rests on. No camera backend, no arm, no motion authority: a
-//! print's pose is a number the daemon compares, never a permission.
-use anyhow::{Result, ensure};
+//! One fleet stencil observer on the overhead camera's node. On a fresh input
+//! turn it passes the newest overhead RGB-D set to the Python estimator as a
+//! digest-bound capture. For each pattern in a valid reply it publishes a
+//! measured pose or a lost result with support as `tatbot.target-pose/1` on
+//! `tatbot/tracking/target/<pattern_id>`. No camera backend, no arm, no motion authority:
+//! a print's pose is a number a consumer compares, never a permission.
+use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tatbot_bus::{Envelope, Producer, Stamp, service::ServiceLease, transport::Bus};
-use tatbot_visiond::{CalibrationBundle, FrameRecord, ReceivedFrameSet};
-use trackd::{evidence::RollingEvidence, now_unix_ns, p95, worker::Worker};
+use tatbot_visiond::{CalibrationBundle, FrameRecord, ReceivedFrameSet, capture_is_current};
+use trackd::{
+    capture::{OVERHEAD, prepare_capture_dir, write_capture},
+    evidence::RollingEvidence,
+    now_unix_ns, p95, subscribe_socket,
+    worker::{Worker, finite_rows},
+};
 
-/// Recent sets kept per owner socket while a turn is paced.
+/// Recent sets kept from the overhead owner socket while a turn is paced.
 const RING: usize = 8;
 const SCHEMA: &str = "tatbot.target-pose/1";
-const OVERHEAD: &str = "overhead-depth";
 
 #[derive(Parser)]
 struct Args {
@@ -61,7 +65,7 @@ struct Args {
     max_turns: u64,
 }
 
-fn frame_stamp(frame: &tatbot_visiond::FrameRecord) -> i128 {
+fn frame_stamp(frame: &FrameRecord) -> i128 {
     frame
         .metadata
         .timestamps
@@ -70,15 +74,20 @@ fn frame_stamp(frame: &tatbot_visiond::FrameRecord) -> i128 {
 }
 
 /// A file's identity for the input fingerprint: path, size and mtime.
-fn fingerprint_file(digest: &mut Sha256, file: &Path) -> Result<()> {
-    let meta = std::fs::metadata(file)?;
+fn file_fingerprint(file: &Path) -> Result<Option<String>> {
+    let Some(meta) = file.metadata().ok().filter(std::fs::Metadata::is_file) else {
+        return Ok(None);
+    };
     let modified = meta
         .modified()?
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    digest.update(format!("{}\t{}\t{modified}\n", file.display(), meta.len()));
-    Ok(())
+    Ok(Some(format!(
+        "{}\t{}\t{modified}\n",
+        file.display(),
+        meta.len()
+    )))
 }
 
 /// Installed references and a fingerprint that changes when any is added,
@@ -86,131 +95,79 @@ fn fingerprint_file(digest: &mut Sha256, file: &Path) -> Result<()> {
 /// by path, size and mtime. The observer's loader verifies the
 /// files against the manifest; this only decides when to restart it.
 fn scan_references(directory: &Path) -> Result<(Vec<PathBuf>, String)> {
-    let mut paths = Vec::new();
-    let mut digest = Sha256::new();
-    if directory.is_dir() {
-        let mut entries = std::fs::read_dir(directory)?
-            .collect::<std::io::Result<Vec<_>>>()?
-            .into_iter()
-            .map(|entry| entry.path())
-            .filter(|path| path.is_dir())
-            .collect::<Vec<_>>();
-        entries.sort();
-        for entry in entries {
-            let manifest = entry.join("tracking.json");
-            let image = entry.join("stencil.png");
-            if !(manifest.is_file() && image.is_file()) {
-                continue;
+    let mut installed = BTreeMap::new();
+    match std::fs::read_dir(directory) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?.path();
+                let manifest = entry.join("tracking.json");
+                let Some(reference) = file_fingerprint(&manifest)? else {
+                    continue;
+                };
+                let Some(image) = file_fingerprint(&entry.join("stencil.png"))? else {
+                    continue;
+                };
+                let tile = file_fingerprint(&entry.join("tile.json"))?.unwrap_or_default();
+                installed.insert(manifest, [reference, image, tile]);
             }
-            for file in [&manifest, &image] {
-                fingerprint_file(&mut digest, file)?;
-            }
-            let tile = entry.join("tile.json");
-            if tile.is_file() {
-                fingerprint_file(&mut digest, &tile)?;
-            }
-            paths.push(manifest);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "opening stencil reference directory {}",
+                    directory.display()
+                )
+            });
         }
     }
-    Ok((paths, format!("{:x}", digest.finalize())))
-}
-
-/// Every frame of one role written digest-bound beside its manifest entry,
-/// with the exposure window the frames span.
-fn frame_entries(
-    directory: &Path,
-    role: &str,
-    frames: &[FrameRecord],
-) -> Result<(serde_json::Map<String, serde_json::Value>, (i128, i128))> {
-    ensure!(
-        !frames.is_empty() && frames.len() <= 5,
-        "live capture frame count"
-    );
-    let mut window: Option<(i128, i128)> = None;
-    let mut entries = serde_json::Map::new();
-    for (index, frame) in frames.iter().enumerate() {
-        let name = &frame.metadata.sensor_name;
-        ensure!(!entries.contains_key(name), "duplicate sensor {name}");
-        let stamp = frame
-            .metadata
-            .timestamps
-            .normalized_unix_ns
-            .ok_or_else(|| anyhow::anyhow!("camera timestamp missing"))?;
-        window = Some(window.map_or((stamp, stamp), |(a, b)| (a.min(stamp), b.max(stamp))));
-        let filename = format!("{role}-{index}.pixels");
-        let bytes = frame.payload.bytes();
-        std::fs::write(directory.join(&filename), bytes)?;
-        entries.insert(name.clone(), serde_json::json!({"metadata":frame.metadata,
-            "payload_file":filename, "payload_bytes":bytes.len(), "sha256":format!("{:x}", Sha256::digest(bytes))}));
+    let mut digest = Sha256::new();
+    for file in installed.values().flatten() {
+        digest.update(file);
     }
-    Ok((entries, window.expect("at least one frame")))
+    Ok((
+        installed.into_keys().collect(),
+        hex::encode(digest.finalize()),
+    ))
 }
 
-/// The overhead set as the estimator reads it: `tatbot.session-surface/1` kind `live-capture`,
-/// every payload digest-bound, the exposure window the frames span, the
-/// aligned RGB-D pair the bundle names.
-fn write_capture(
-    directory: &Path,
-    set: &ReceivedFrameSet,
-    producer: &serde_json::Value,
-    calibration: &str,
-) -> Result<PathBuf> {
-    for frame in &set.frames {
-        let name = &frame.metadata.sensor_name;
-        ensure!(
-            frame.metadata.calibration_id.as_deref() == Some(calibration),
-            "camera calibration identity differs"
-        );
-        ensure!(
-            ["overhead_depth_color", "overhead_depth_depth"].contains(&name.as_str()),
-            "unexpected overhead sensor"
-        );
-    }
-    let (frames, (after_ns, before_ns)) = frame_entries(directory, OVERHEAD, &set.frames)?;
-    tatbot_visiond::frame_bus::validate_capture_geometry(&tatbot_visiond::SynchronizedFrameSet {
-        sequence: set.sequence,
-        timestamp_basis: set.timestamp_basis.clone(),
-        timestamp_ns: set.timestamp_ns,
-        maximum_skew_ns: set.maximum_skew_ns,
-        frames: set
-            .frames
-            .iter()
-            .map(|f| (f.metadata.sensor_name.clone(), f.clone()))
-            .collect(),
-    })?;
-    let path = directory.join(format!("{OVERHEAD}.json"));
-    std::fs::write(
-        &path,
-        serde_json::to_vec(&serde_json::json!({
-            "schema":"tatbot.session-surface/1", "kind":"live-capture", "producer":producer,
-            "geometry_calibration_id":calibration,
-            "wrist_capture_window":{"after_ns":after_ns, "before_ns":before_ns}, "frames":frames,
-        }))?,
-    )?;
-    Ok(path)
+fn hex64(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-fn hex64(value: &serde_json::Value) -> bool {
-    value.as_str().is_some_and(|s| {
-        s.len() == 64
-            && s.bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    })
+fn valid_sigma(value: &serde_json::Value) -> bool {
+    value.as_f64().is_some_and(|v| v.is_finite() && v >= 0.0)
 }
 
-fn finite_matrix(value: &serde_json::Value) -> bool {
-    let Some(rows) = value.as_array() else {
-        return false;
+fn stamp_target_support(
+    support: &mut serde_json::Value,
+    bundle_id: &str,
+    observer_epoch: &str,
+) -> Result<()> {
+    let stamp = |block: &mut serde_json::Value| -> Result<()> {
+        let map = block
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("target without support"))?;
+        map.insert("motion_authority".into(), serde_json::json!(false));
+        map.insert("bundle_id".into(), serde_json::json!(bundle_id));
+        map.insert("observer_epoch".into(), serde_json::json!(observer_epoch));
+        Ok(())
     };
-    rows.len() == 4
-        && rows.iter().all(|row| {
-            row.as_array().is_some_and(|cells| {
-                cells.len() == 4
-                    && cells
-                        .iter()
-                        .all(|cell| cell.as_f64().is_some_and(f64::is_finite))
-            })
-        })
+    stamp(support)?;
+    if let Some(copies) = support
+        .get_mut("copies")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for copy in copies {
+            if let Some(copy_support) = copy.get_mut("support") {
+                stamp(copy_support)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Every target the estimator reported as one `tatbot.target-pose/1`
@@ -221,10 +178,10 @@ fn publications(
     bundle_id: &str,
     producer: &Producer,
     seq: u64,
-    basis: &str,
+    set: &ReceivedFrameSet,
 ) -> Result<Vec<(String, Envelope<serde_json::Value>)>> {
     ensure!(
-        hex64(&reply["inventory_sha256"]),
+        reply["inventory_sha256"].as_str().is_some_and(hex64),
         "estimator reply lacks the reference inventory digest"
     );
     let targets = reply["targets"]
@@ -241,9 +198,7 @@ fn publications(
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("target without a pattern id"))?;
         ensure!(
-            pattern
-                .strip_prefix("stencil-")
-                .is_some_and(|rest| hex64(&serde_json::json!(rest))),
+            pattern.strip_prefix("stencil-").is_some_and(hex64),
             "invalid pattern id {pattern}"
         );
         ensure!(
@@ -251,44 +206,38 @@ fn publications(
             "ambiguous duplicate physical print for pattern {pattern}"
         );
         ensure!(
-            hex64(&target["reference_id"]),
+            target["reference_id"].as_str().is_some_and(hex64),
             "target without its reference id"
         );
         let source = target["source"].as_str().unwrap_or("");
-        let measured = match source {
-            "measured" => true,
-            "lost" => false,
+        let pose = &target["world_from_target"];
+        let (translation_sigma_m, rotation_sigma_rad) = match source {
+            "measured" => {
+                let translation = &target["translation_sigma_m"];
+                let rotation = &target["rotation_sigma_rad"];
+                ensure!(
+                    finite_rows(pose, 4, 4) && valid_sigma(translation) && valid_sigma(rotation),
+                    "measured target lacks a finite pose or its sigmas"
+                );
+                (Some(translation), Some(rotation))
+            }
+            "lost" => {
+                ensure!(pose.is_null(), "a lost target carries no pose");
+                (None, None)
+            }
             _ => anyhow::bail!("target source must be measured or lost"),
         };
-        let pose = &target["world_from_target"];
-        let sigma = |key: &str| {
-            target[key]
-                .as_f64()
-                .is_some_and(|v| v.is_finite() && v >= 0.0)
-        };
-        if measured {
-            ensure!(
-                finite_matrix(pose) && sigma("translation_sigma_m") && sigma("rotation_sigma_rad"),
-                "measured target lacks a finite pose or its sigmas"
-            );
-        } else {
-            ensure!(pose.is_null(), "a lost target carries no pose");
-        }
-        let capture_ns = target["capture_ns"]
+        let reported_ns = target["capture_ns"]
             .as_u64()
             .ok_or_else(|| anyhow::anyhow!("target without a capture time"))?;
         let mut support = target["support"].clone();
-        ensure!(support.is_object(), "target without support");
-        support["motion_authority"] = serde_json::json!(false);
-        support["bundle_id"] = serde_json::json!(bundle_id);
-        support["observer_epoch"] = serde_json::json!(observer_epoch);
+        stamp_target_support(&mut support, bundle_id, observer_epoch)?;
         let payload = serde_json::json!({
             "target_id": pattern, "target_frame": "world", "source": source,
-            "world_from_target": if measured { pose.clone() } else { serde_json::Value::Null },
+            "world_from_target": pose,
             "calibration_id": bundle_id,
             "inventory_sha256": reply["inventory_sha256"], "layout_sha256": target["reference_id"],
-            "translation_sigma_m": if measured { target["translation_sigma_m"].clone() } else { serde_json::Value::Null },
-            "rotation_sigma_rad": if measured { target["rotation_sigma_rad"].clone() } else { serde_json::Value::Null },
+            "translation_sigma_m": translation_sigma_m, "rotation_sigma_rad": rotation_sigma_rad,
             "tag_ids": [], "support": support,
         });
         out.push((
@@ -298,8 +247,14 @@ fn publications(
                 producer: producer.clone(),
                 stamp: Stamp {
                     mono_ns: 0,
-                    wall_ns: capture_ns,
-                    basis: basis.into(),
+                    // Only a measured target has an anchor exposure. The estimator
+                    // dates a loss when it replies to this set.
+                    wall_ns: if source == "measured" {
+                        reported_ns
+                    } else {
+                        u64::try_from(set.timestamp_ns)?
+                    },
+                    basis: set.timestamp_basis.clone(),
                 },
                 seq,
                 payload,
@@ -308,8 +263,6 @@ fn publications(
     }
     Ok(out)
 }
-
-type Ring = Arc<Mutex<VecDeque<ReceivedFrameSet>>>;
 
 #[derive(Clone, Default, Serialize)]
 struct CameraDelivery {
@@ -328,6 +281,7 @@ struct CameraDelivery {
 struct SocketDelivery {
     socket_sets: u64,
     ring_overwrites: u64,
+    reconnects: u64,
     unselected_sets: u64,
     cameras: BTreeMap<String, CameraDelivery>,
 }
@@ -375,63 +329,28 @@ impl SocketDelivery {
     }
 }
 
-fn subscribe(
-    socket: &Path,
-    errors: Arc<Mutex<BTreeMap<String, String>>>,
-) -> Result<(Ring, Arc<Mutex<SocketDelivery>>)> {
-    // The capture owner is ordered first by the unit, and its `Type=notify`
-    // unit reports ready only once bound; an owner started by hand or
-    // restarted may still be binding, so absorb that gap here rather than
-    // exiting and leaning on `Restart=`.
-    let mut client =
-        tatbot_visiond::UnixFrameClient::connect_within(socket, tatbot_visiond::CONNECT_WINDOW)?;
-    client.set_read_timeout(Duration::from_secs(2))?;
-    let ring: Ring = Arc::new(Mutex::new(VecDeque::new()));
-    let incoming = ring.clone();
-    let delivery = Arc::new(Mutex::new(SocketDelivery::default()));
-    let received = delivery.clone();
-    let name = socket.display().to_string();
-    std::thread::spawn(move || {
-        loop {
-            match client.recv_if_ready() {
-                Ok(None) => continue,
-                Ok(Some(set)) => {
-                    received
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .received(&set);
-                    let mut slots = incoming.lock().unwrap_or_else(|e| e.into_inner());
-                    slots.push_back(set);
-                    while slots.len() > RING {
-                        slots.pop_front();
-                        received
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .ring_overwrites += 1;
-                    }
-                }
-                Err(e) => {
-                    errors
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(name, e.to_string());
-                    break;
-                }
-            }
-        }
-    });
-    Ok((ring, delivery))
+#[derive(Default)]
+struct OverheadRing {
+    sets: VecDeque<ReceivedFrameSet>,
+    delivery: SocketDelivery,
 }
 
-/// Take a set out of its ring, dropping anything older than the chosen
-/// exposure so a later turn never observes the past. Called under the lock
-/// the set was chosen in: an owner push between the two cannot shift the
-/// index.
-fn take(slots: &mut VecDeque<ReceivedFrameSet>, index: usize) -> (ReceivedFrameSet, usize) {
-    let chosen = slots.remove(index).expect("index from the same lock scope");
-    let before = slots.len();
-    slots.retain(|set| set.timestamp_ns > chosen.timestamp_ns);
-    (chosen, before - slots.len())
+impl OverheadRing {
+    fn push(&mut self, set: ReceivedFrameSet) {
+        self.delivery.received(&set);
+        if self.sets.len() == RING {
+            self.sets.pop_front();
+            self.delivery.ring_overwrites += 1;
+        }
+        self.sets.push_back(set);
+    }
+
+    fn take(&mut self) -> Option<ReceivedFrameSet> {
+        let buffered = self.sets.len();
+        let chosen = self.sets.drain(..).max_by_key(|set| set.timestamp_ns)?;
+        self.delivery.selected(&chosen, buffered - 1);
+        Some(chosen)
+    }
 }
 
 fn main() -> Result<()> {
@@ -449,19 +368,29 @@ fn main() -> Result<()> {
     let producer = Producer::this_process(args.node.clone(), "stencild");
     let lease = ServiceLease::declare(&bus, producer.clone(), "stencild", vec![SCHEMA.into()])
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let reader_errors = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
-    let (overhead, overhead_delivery) = subscribe(&args.overhead_socket, reader_errors.clone())?;
+    let overhead = Arc::new(Mutex::new(OverheadRing::default()));
+    let incoming = overhead.clone();
+    let reconnected = overhead.clone();
+    let reader_error = subscribe_socket(
+        &args.overhead_socket,
+        move |set| {
+            incoming.lock().unwrap_or_else(|e| e.into_inner()).push(set);
+        },
+        move || {
+            let mut ring = reconnected.lock().unwrap_or_else(|e| e.into_inner());
+            ring.delivery.reconnects += 1;
+            ring.delivery.reconnects
+        },
+    )?;
     let mut output = RollingEvidence::new(
         args.output.clone(),
         args.evidence_bytes,
         args.evidence_files,
     )?;
-    let stop = AtomicBool::new(false);
     let owner = serde_json::json!({"role": OVERHEAD, "node": tatbot_bus::fleet::node_with_role(OVERHEAD),
         "via": "frame-socket", "observer": producer});
     let mut worker: Option<Worker> = None;
     let mut fingerprint = String::new();
-    let mut references = 0_usize;
     let mut turns = 0_u64;
     let mut published = 0_u64;
     let mut measured = 0_u64;
@@ -477,36 +406,37 @@ fn main() -> Result<()> {
     let mut latencies = VecDeque::new();
     loop {
         let turn_started = Instant::now();
-        if let Some((socket, error)) = reader_errors
+        if let Some(error) = reader_error
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .next()
+            .as_ref()
         {
-            anyhow::bail!("camera owner socket {socket}: {error}");
+            anyhow::bail!(
+                "camera owner socket {}: {error}",
+                args.overhead_socket.display()
+            );
         }
-        let (paths, current) = scan_references(&args.references)?;
+        let (references, current) = scan_references(&args.references)?;
         if current != fingerprint {
             // A changed reference set restarts the estimator with the new
             // bank; an emptied one leaves the observer idle, never exited.
             worker = None;
             fingerprint = current;
-            references = paths.len();
-            eprintln!("references changed: {references} installed");
+            eprintln!("references changed: {} installed", references.len());
         }
-        if worker.is_none() && references > 0 {
+        if worker.is_none() && !references.is_empty() {
             let binding = args.work.join("binding.json");
             std::fs::write(
                 &binding,
                 serde_json::to_vec(&serde_json::json!({
-                    "references": paths, "calibration": calibration,
+                    "references": references, "calibration": calibration,
                     "robot_world": {"calibration_id": calibration.bundle_id, "frame": "world",
                         "world_from_base": [[1.0,0.0,0.0,0.0],[0.0,1.0,0.0,0.0],[0.0,0.0,1.0,0.0],[0.0,0.0,0.0,1.0]]},
                     "observer_epoch": format!("{}-{}", std::process::id(), now_unix_ns()?),
                     "evidence_kind": "live-rgbd",
                 }))?,
             )?;
-            match Worker::start(&args.python, &args.observer, &[&binding, &args.work], &stop) {
+            match Worker::start(&args.python, &args.observer, &[&binding, &args.work]) {
                 Ok(started) => worker = Some(started),
                 Err(error) => {
                     restarts += 1;
@@ -516,7 +446,7 @@ fn main() -> Result<()> {
         }
         {
             *lease.metrics.lock().unwrap() = BTreeMap::from([
-                ("references".into(), references as f64),
+                ("references".into(), references.len() as f64),
                 ("turns".into(), turns as f64),
                 ("published_targets".into(), published as f64),
                 ("measured_targets".into(), measured as f64),
@@ -540,47 +470,29 @@ fn main() -> Result<()> {
             std::thread::sleep(Duration::from_millis(args.turn_ms));
             continue;
         };
-        // Choose and take under the same lock: the index chosen is the one
-        // removed, whatever the owner pushes meanwhile.
-        let taken = {
-            let mut sets = overhead.lock().unwrap_or_else(|e| e.into_inner());
-            (0..sets.len())
-                .max_by_key(|&i| sets[i].timestamp_ns)
-                .map(|index| take(&mut sets, index))
-        };
-        let Some((set, skipped)) = taken else {
+        let taken = overhead.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(set) = taken else {
             std::thread::sleep(Duration::from_millis(5));
             continue;
         };
-        overhead_delivery
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .selected(&set, skipped);
         let newest = set.timestamp_ns;
         let age_ms = (now_unix_ns()? - newest) as f64 / 1e6;
         last_age_ms = age_ms;
-        if age_ms < 0.0 || age_ms > args.max_age_ms {
+        if !capture_is_current(age_ms, args.max_age_ms) {
             stale += 1;
             continue;
         }
-        let capture = args.work.join(format!("capture-{turns}"));
         let capture_started = Instant::now();
-        std::fs::create_dir(&capture)?;
-        let mut captures = serde_json::Map::new();
-        let mut errors = serde_json::Map::new();
-        match write_capture(&capture, &set, &owner, &calibration.bundle_id) {
-            Ok(path) => {
-                captures.insert(OVERHEAD.into(), serde_json::json!(path));
-            }
+        let capture = prepare_capture_dir(&args.work, turns)?;
+        let request = match write_capture(&capture, &set, &owner, &calibration.bundle_id) {
+            Ok(path) => serde_json::json!({"captures": {OVERHEAD: path}, "errors": {}}),
             Err(error) => {
-                errors.insert(OVERHEAD.into(), serde_json::json!(format!("{error:#}")));
+                serde_json::json!({"captures": {}, "errors": {OVERHEAD: format!("{error:#}")}})
             }
-        }
-        let basis = set.timestamp_basis.clone();
-        let request = serde_json::json!({"captures": captures, "errors": errors});
+        };
         last_capture_write_ms = capture_started.elapsed().as_secs_f64() * 1000.0;
         let estimator_started = Instant::now();
-        let reply = estimator.request_within(&request, &stop, Duration::from_secs(30));
+        let reply = estimator.request_within(&request, Duration::from_secs(30));
         last_estimator_ms = estimator_started.elapsed().as_secs_f64() * 1000.0;
         let _ = std::fs::remove_dir_all(&capture);
         let reply = match reply {
@@ -596,17 +508,14 @@ fn main() -> Result<()> {
             eprintln!("estimator turn {turns}: {error}");
         } else {
             last_observer_timings = reply["timings_ms"].clone();
-            match publications(&reply, &calibration.bundle_id, &producer, turns, &basis) {
+            match publications(&reply, &calibration.bundle_id, &producer, turns, &set) {
                 Ok(messages) => {
                     let publish_started = Instant::now();
                     for (topic, message) in messages {
                         let publish_ns = now_unix_ns()?;
                         let age_ms = (publish_ns - i128::from(message.stamp.wall_ns)) as f64 / 1e6;
                         last_publication_age_ms = age_ms;
-                        publication_ages.push_back(age_ms);
-                        if publication_ages.len() > 100 {
-                            publication_ages.pop_front();
-                        }
+                        trackd::record_sample(&mut publication_ages, age_ms);
                         output.write_record(&serde_json::to_vec(&message)?)?;
                         bus.publish(&topic, &message)
                             .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -619,7 +528,7 @@ fn main() -> Result<()> {
             }
         }
         turns += 1;
-        latencies.push_back(turn_started.elapsed().as_secs_f64() * 1000.0);
+        trackd::record_sample(&mut latencies, turn_started.elapsed().as_secs_f64() * 1000.0);
         eprintln!(
             "turn-profile {}",
             serde_json::json!({
@@ -628,13 +537,10 @@ fn main() -> Result<()> {
                 "capture_to_publication_ms": last_publication_age_ms,
                 "observer": last_observer_timings,
                 "inputs": {
-                    "overhead": overhead_delivery.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+                    "overhead": overhead.lock().unwrap_or_else(|e| e.into_inner()).delivery.clone(),
                 },
             })
         );
-        if latencies.len() > 100 {
-            latencies.pop_front();
-        }
         if args.max_turns > 0 && turns >= args.max_turns {
             break;
         }
@@ -711,6 +617,33 @@ mod tests {
             maximum_skew_ns: 0,
             frames,
         }
+    }
+
+    #[test]
+    fn ninth_arrival_evicts_the_oldest_even_when_it_has_the_newest_exposure() {
+        let mut ring = OverheadRing::default();
+        for (sequence, stamp) in (1..).zip([900, 100, 200, 300, 400, 500, 600, 700, 800]) {
+            ring.push(set(sequence, stamp, vec![]));
+        }
+        let before = serde_json::to_value(&ring.delivery).unwrap();
+        assert_eq!(before["ring_overwrites"], 1);
+        assert_eq!(before["unselected_sets"], 0);
+
+        let chosen = ring.take().unwrap();
+        assert_eq!((chosen.sequence, chosen.timestamp_ns), (9, 800));
+        let after = serde_json::to_value(&ring.delivery).unwrap();
+        assert_eq!(after["ring_overwrites"], 1);
+        assert_eq!(after["unselected_sets"], 7);
+        assert!(ring.take().is_none());
+    }
+
+    #[test]
+    fn equal_newest_exposures_select_the_later_arrival() {
+        let mut ring = OverheadRing::default();
+        for (sequence, stamp) in (1..).zip([200, 200, 100]) {
+            ring.push(set(sequence, stamp, vec![]));
+        }
+        assert_eq!(ring.take().unwrap().sequence, 2);
     }
 
     #[test]
@@ -811,7 +744,10 @@ mod tests {
         .unwrap();
         assert_eq!(bytes, vec![7; 12]);
         assert_eq!(entry["payload_bytes"], 12);
-        assert_eq!(entry["sha256"], format!("{:x}", Sha256::digest(&bytes)));
+        assert_eq!(
+            entry["sha256"],
+            "8c62e33c921a684edb51ef2a4d736908a18f35ff4ff8e56862d4021b81bea2fa"
+        );
         assert_eq!(entry["metadata"]["sensor_name"], "overhead_depth_color");
         // Another camera's frame and a foreign bundle are refused.
         let mut foreign = overhead_set(5, 1_000_000_000);
@@ -825,6 +761,68 @@ mod tests {
                 "other"
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn reinstalling_one_reference_keeps_the_others_observable() {
+        let directory = tempfile::tempdir().unwrap();
+        let steady = directory.path().join("steady");
+        let changing = directory.path().join("changing");
+        for reference in [&steady, &changing] {
+            std::fs::create_dir(reference).unwrap();
+            std::fs::write(reference.join("tracking.json"), b"{}").unwrap();
+            std::fs::write(reference.join("stencil.png"), b"png").unwrap();
+        }
+        let manifest = changing.join("tracking.json");
+        let staged = changing.join("staged");
+        let installed = scan_references(directory.path()).unwrap();
+        std::fs::rename(&manifest, &staged).unwrap();
+        let withdrawn = scan_references(directory.path()).unwrap();
+        assert_eq!(withdrawn.0, [steady.join("tracking.json")]);
+        std::fs::rename(&staged, &manifest).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..256 {
+                    std::fs::rename(&manifest, &staged).unwrap();
+                    std::fs::rename(&staged, &manifest).unwrap();
+                }
+            });
+            for _ in 0..256 {
+                let observed = scan_references(directory.path()).unwrap();
+                assert!(observed == installed || observed == withdrawn);
+            }
+        });
+    }
+
+    #[test]
+    fn removing_the_reference_directory_during_a_scan_keeps_the_observer_idle() {
+        let directory = tempfile::tempdir().unwrap();
+        let references = directory.path().join("references");
+        let idle = scan_references(&references).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..512 {
+                    std::fs::create_dir(&references).unwrap();
+                    std::fs::remove_dir(&references).unwrap();
+                }
+            });
+            for _ in 0..512 {
+                assert_eq!(scan_references(&references).unwrap(), idle);
+            }
+        });
+    }
+
+    #[test]
+    fn a_manifest_passed_as_the_reference_directory_is_a_scan_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let manifest = directory.path().join("tracking.json");
+        std::fs::write(&manifest, b"{}").unwrap();
+
+        let error = scan_references(&manifest).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotADirectory
         );
     }
 
@@ -866,32 +864,57 @@ mod tests {
         assert_eq!(scan_references(directory.path()).unwrap().1, idle);
     }
 
-    #[test]
-    fn an_observation_becomes_one_target_pose_per_print_with_support_and_no_motion_authority() {
-        let producer = Producer {
+    fn observer_producer() -> Producer {
+        Producer {
             node: "observer".into(),
             pid: 1,
             sha: "a".repeat(40),
             run_id: "test".into(),
-        };
-        let pattern = format!("stencil-{}", "b".repeat(64));
-        let lost = format!("stencil-{}", "c".repeat(64));
-        let identity = serde_json::json!([
-            [1.0, 0.0, 0.0, 0.1],
-            [0.0, 1.0, 0.0, 0.2],
-            [0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0]
-        ]);
-        let reply = serde_json::json!({"inventory_sha256": "d".repeat(64), "observer_epoch": "test-epoch-1",
-            "targets": [
-            {"pattern_id": pattern, "reference_id": "e".repeat(64), "source": "measured",
-             "world_from_target": identity, "translation_sigma_m": 0.001, "rotation_sigma_rad": 0.01,
-             "capture_ns": 1_000_000_000_u64,
-             "support": {"anchor_camera": "overhead_depth_color", "anchors": 12, "motion_authority": true}},
-            {"pattern_id": lost, "reference_id": "f".repeat(64), "source": "lost",
-             "world_from_target": null, "capture_ns": 1_000_000_000_u64,
-             "support": {"anchor_camera": null, "anchors": 0, "reason": "no measured anchors"}}]});
-        let messages = publications(&reply, "bundle", &producer, 7, "normalized_source").unwrap();
+        }
+    }
+
+    fn measured_reply() -> serde_json::Value {
+        serde_json::json!({
+            "inventory_sha256": "d".repeat(64),
+            "observer_epoch": "test-epoch-1",
+            "targets": [{
+                "pattern_id": format!("stencil-{}", "b".repeat(64)),
+                "reference_id": "e".repeat(64),
+                "source": "measured",
+                "world_from_target": [
+                    [1.0, 0.0, 0.0, 0.1],
+                    [0.0, 1.0, 0.0, 0.2],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0]
+                ],
+                "translation_sigma_m": 0.001,
+                "rotation_sigma_rad": 0.01,
+                "capture_ns": 1_000_000_000_u64,
+                "support": {"anchor_camera": "overhead_depth_color", "anchors": 12}
+            }]
+        })
+    }
+
+    #[test]
+    fn an_observation_becomes_one_target_pose_per_print_with_support_and_no_motion_authority() {
+        let producer = observer_producer();
+        let mut reply = measured_reply();
+        reply["targets"][0]["support"]["motion_authority"] = serde_json::json!(true);
+        let lost = serde_json::json!({
+            "pattern_id": format!("stencil-{}", "c".repeat(64)),
+            "reference_id": "f".repeat(64),
+            "source": "lost",
+            "world_from_target": null,
+            "capture_ns": 2_000_000_000_u64,
+            "support": {"anchor_camera": null, "anchors": 0, "reason": "no measured anchors"}
+        });
+        reply["targets"].as_array_mut().unwrap().push(lost);
+        let target = &reply["targets"][0];
+        let pattern = target["pattern_id"].as_str().unwrap();
+        let mut capture = overhead_set(3, 990_000_000);
+        capture.frames[0].metadata.timestamps.normalized_unix_ns = Some(1_000_000_000);
+        capture.maximum_skew_ns = 10_000_000;
+        let messages = publications(&reply, "bundle", &producer, 7, &capture).unwrap();
         assert_eq!(messages.len(), 2);
         let (topic, message) = &messages[0];
         assert_eq!(topic, &format!("tatbot/tracking/target/{pattern}"));
@@ -906,7 +929,7 @@ mod tests {
         assert_eq!(payload["layout_sha256"], "e".repeat(64));
         assert_eq!(payload["inventory_sha256"], "d".repeat(64));
         assert_eq!(payload["support"]["observer_epoch"], "test-epoch-1");
-        assert_eq!(payload["world_from_target"], identity);
+        assert_eq!(payload["world_from_target"], target["world_from_target"]);
         assert_eq!(payload["translation_sigma_m"], 0.001);
         assert_eq!(payload["tag_ids"], serde_json::json!([]));
         // The estimator cannot grant what the observer never holds.
@@ -915,6 +938,10 @@ mod tests {
         assert_eq!(payload["support"]["anchor_camera"], "overhead_depth_color");
         let (_, lost_message) = &messages[1];
         assert_eq!(lost_message.payload["source"], "lost");
+        assert_eq!(
+            lost_message.stamp.wall_ns, 990_000_000,
+            "a lost print must be dated at capture even when the estimator replies later"
+        );
         assert!(lost_message.payload["world_from_target"].is_null());
         assert!(lost_message.payload["translation_sigma_m"].is_null());
         // A malformed target refuses the turn: a measured print without a
@@ -922,23 +949,62 @@ mod tests {
         // its inventory digest.
         let mut broken = reply.clone();
         broken["targets"][0]["world_from_target"] = serde_json::Value::Null;
-        assert!(publications(&broken, "bundle", &producer, 8, "normalized_source").is_err());
+        assert!(publications(&broken, "bundle", &producer, 8, &capture).is_err());
         let mut broken = reply.clone();
         broken["targets"][0]["pattern_id"] = serde_json::json!("wrist");
-        assert!(publications(&broken, "bundle", &producer, 8, "normalized_source").is_err());
+        assert!(publications(&broken, "bundle", &producer, 8, &capture).is_err());
         let mut broken = reply.clone();
         broken["inventory_sha256"] = serde_json::Value::Null;
-        assert!(publications(&broken, "bundle", &producer, 8, "normalized_source").is_err());
+        assert!(publications(&broken, "bundle", &producer, 8, &capture).is_err());
         let mut ambiguous = reply.clone();
         ambiguous["targets"]
             .as_array_mut()
             .unwrap()
             .push(reply["targets"][0].clone());
         assert!(
-            publications(&ambiguous, "bundle", &producer, 8, "normalized_source")
+            publications(&ambiguous, "bundle", &producer, 8, &capture)
                 .unwrap_err()
                 .to_string()
                 .contains("ambiguous duplicate physical print")
         );
+    }
+
+    #[test]
+    fn copy_support_cannot_override_motion_authority_bundle_or_epoch() {
+        let producer = observer_producer();
+        let mut reply = measured_reply();
+        let target = &mut reply["targets"][0];
+        target["support"]["copies"] = serde_json::json!([{
+            "world_from_target": target["world_from_target"],
+            "translation_sigma_m": 0.002,
+            "rotation_sigma_rad": 0.02,
+            "support": {
+                "anchor_camera": "overhead_depth_color",
+                "motion_authority": true,
+                "bundle_id": "foreign",
+                "observer_epoch": "spoofed"
+            }
+        }]);
+        let capture = overhead_set(3, 1_000_000_000);
+        let messages = publications(&reply, "bundle", &producer, 7, &capture).unwrap();
+        let copy_support = &messages[0].1.payload["support"]["copies"][0]["support"];
+        assert_eq!(copy_support["motion_authority"], false);
+        assert_eq!(copy_support["bundle_id"], "bundle");
+        assert_eq!(copy_support["observer_epoch"], "test-epoch-1");
+        let mut malformed = reply;
+        malformed["targets"][0]["support"]["copies"][0]["support"] = serde_json::Value::Null;
+        assert!(publications(&malformed, "bundle", &producer, 8, &capture).is_err());
+    }
+
+    #[test]
+    fn capture_dir_recovers_from_leftover_turn_directory() {
+        let work = tempfile::tempdir().unwrap();
+        let stale = work.path().join("capture-0");
+        std::fs::create_dir(&stale).unwrap();
+        std::fs::write(stale.join("overhead-depth.json"), b"stale").unwrap();
+        let capture = prepare_capture_dir(work.path(), 0).unwrap();
+        assert_eq!(capture, stale);
+        assert!(capture.is_dir());
+        assert_eq!(std::fs::read_dir(&capture).unwrap().count(), 0);
     }
 }

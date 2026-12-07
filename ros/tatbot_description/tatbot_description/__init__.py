@@ -1,7 +1,7 @@
 """The robot description the whole stack uses, generated from the repo's own geometry.
 
 `robot_description()` is importable without ROS: the kinematic part (arm subtrees of
-urdf/tatbot.urdf, the corrected carriage limits, `<arm>/tcp` from config/workspace.yaml as the ROS owner fits it
+urdf/xarm7.urdf, `<arm>/tcp` from config/workspace.yaml as the ROS owner fits it
 (scripts/lib/cartridge_fit.py: its cartridge and tip over git's, the tool block rendered from them), and the
 fixed `world -> <arm>/base_link` joints from the adopted registrations) is plain ElementTree. Only
 the `<ros2_control>` blocks (hardware != None) run xacro, through the `xacro` Python module, on
@@ -21,10 +21,6 @@ from tatbot_description import names
 
 XACRO = Path("ros") / "tatbot_description" / "urdf" / "ros2_control.xacro"  # both read in the checkout
 STACK_YAML = Path("ros") / "tatbot_bringup" / "config" / "stack.yaml"
-# config/trossen/tatbot.yaml `follower` keys the driver takes as parameters of the same name. The
-# follower section describes the WXAI (right) arm's qualified carriage; every TatbotArm reads it.
-FOLLOWER_KEYS = ("carriage_contact_cap_n", "carriage_contact_deflect_m", "carriage_retract_m", "staged_positions",
-                 "motor_parameters", "idle_velocity_ki_scale")
 
 
 def repo_root(repo: str | Path | None = None) -> Path:
@@ -35,7 +31,7 @@ def repo_root(repo: str | Path | None = None) -> Path:
         return Path(os.environ["TATBOT_REPO"]).expanduser().resolve()
     here = Path(__file__).resolve()
     for parent in here.parents:
-        if (parent / "urdf" / "tatbot.urdf").is_file() and (parent / "config" / "workspace.yaml").is_file():
+        if (parent / "urdf" / "xarm7.urdf").is_file() and (parent / "config" / "workspace.yaml").is_file():
             return parent
     raise FileNotFoundError("no repo: pass repo= or set TATBOT_REPO (the checkout holding urdf/ and config/)")
 
@@ -62,29 +58,43 @@ def tcp_offset(repo: Path, arm: str) -> tuple[str, tuple[float, float, float]]:
     return section.get("tip_frame") or names.tool_mount_frame(arm), xyz
 
 
+def registration_path(stack: dict, arm: str) -> Path | None:
+    """An arm's registration, relative to the source stack.yaml when its path is supplied."""
+    value = (stack.get("registration") or {}).get(arm)
+    if not value:
+        return None
+    path = Path(value).expanduser()
+    if not path.is_absolute() and stack.get("config_path"):
+        path = Path(stack["config_path"]).expanduser().resolve().parent / path
+    return path
+
+
+def registrations(stack: dict) -> dict:
+    """Existing registration files for the arms driven by this stack."""
+    found = {}
+    for arm in stack.get("arms") or ():
+        path = registration_path(stack, arm)
+        if path is not None and path.is_file():
+            found[arm] = str(path)
+    return found
+
+
 def registration(path: str | Path) -> list[list[float]]:
     """world_from_arm_base (4x4) from a `tatbot.arm-registration/1` record."""
     return json.loads(Path(path).expanduser().read_text())["world_from_arm_base"]
 
 
-def carriage_limits(repo: Path, arm: str) -> tuple[float, float]:
-    """(lower, upper) metres: the carriage travel of the arm's controller config (config/arms.json
-    `controller_config`, its model's carriage row of joint_limits), not the CAD 0-44 mm in urdf/tatbot.urdf.
-    Rounded to 1 um."""
-    import yaml
-
-    config = json.loads((repo / "config" / "arms.json").read_text())["arms"][arm]["controller_config"]
-    limit = yaml.safe_load((repo / config).read_text())["joint_limits"][arm_model.for_arm(arm, repo).carriage]
-    return round(float(limit["position_min"]), 6), round(float(limit["position_max"]), 6)
-
-
 def _rpy(matrix) -> tuple[float, float, float]:
     """URDF roll-pitch-yaw (R = Rz(yaw) Ry(pitch) Rx(roll)) of a 3x3 rotation."""
     r = matrix
-    pitch = math.asin(max(-1.0, min(1.0, -r[2][0])))
-    if abs(math.cos(pitch)) > 1e-9:
-        return math.atan2(r[2][1], r[2][2]), pitch, math.atan2(r[1][0], r[0][0])
-    return math.atan2(-r[1][2], r[1][1]), pitch, 0.0
+    cos_pitch = math.hypot(r[0][0], r[1][0])
+    pitch = math.atan2(-r[2][0], cos_pitch)
+    yaw = math.atan2(r[1][0], r[0][0]) if cos_pitch > 4 * math.ulp(1.0) else 0.0
+    # Undo this yaw. Row 1 of Ry(pitch) Rx(roll) is [0, cos(roll), -sin(roll)]
+    # even at a pole, so recovering roll never divides out a tiny cos(pitch).
+    sy, cy = math.sin(yaw), math.cos(yaw)
+    roll = math.atan2(sy * r[0][2] - cy * r[1][2], cy * r[1][1] - sy * r[0][1])
+    return roll, pitch, yaw
 
 
 def _fmt(values) -> str:
@@ -101,17 +111,11 @@ def _arm_subtree(robot: ET.Element, arm: str, repo: Path) -> tuple[list[ET.Eleme
     for joint in joints:
         children.setdefault(joint.find("parent").get("link"), []).append(joint)
     mount = next(j for j in joints if j.find("child").get("link") == names.base_frame(arm))
-    carriage = None if model.carriage is None else model.joint_names(arm)[model.carriage]
     keep, stack = [], [names.base_frame(arm)]
     while stack:
         link = stack.pop()
         keep.append(links[link])
         for joint in children.get(link, []):
-            if carriage is not None and joint.get("name") == carriage:
-                limit = joint.find("limit")
-                lower, upper = carriage_limits(repo, arm)
-                limit.set("lower", repr(lower))
-                limit.set("upper", repr(upper))
             keep.append(joint)
             stack.append(joint.find("child").get("link"))
     for mesh in (m for e in keep for m in e.iter("mesh")):
@@ -124,10 +128,10 @@ def _arm_subtree(robot: ET.Element, arm: str, repo: Path) -> tuple[list[ET.Eleme
 def robot_description(repo: str | Path | None = None, *, arms, hardware: str | None = None,
                       registrations: dict | None = None, ros2_control: dict | None = None) -> str:
     """URDF XML text rooted at `world`, one arm subtree per entry of `arms`, each from its model's description
-    (config/arm-models `urdf`: urdf/tatbot.urdf for the WXAI, urdf/xarm7.urdf for the xArm).
+    (config/arm-models `urdf`: urdf/xarm7.urdf).
 
     registrations: {arm: path to arm-registration-<arm>-current.json, or a 4x4 world_from_arm_base}.
-        An arm without one hangs at its nominal urdf/tatbot.urdf mount (world = the URDF root); the
+        An arm without one hangs at its nominal URDF mount (world = the URDF root); the
         launch allows that only when the page is not the camera-tracked stencil (or the arm not real).
     hardware: None (kinematics only) | "mock" | "fake" | "real" | "sim" -> <ros2_control> per arm via xacro.
     ros2_control: the effective stack.yaml dict (launch overrides applied, plus "flight_path") that
@@ -204,18 +208,6 @@ def _param_text(value) -> str:
     return "" if value is None else str(value)
 
 
-def _carriage_position_offset(root: Path, arm_cfg: dict, model) -> float | str:
-    """The carriage's position_offset in the arm's golden (config/trossen/<role>.yaml): firmware 1.11 reads the
-    carriage 0.70 mm higher than 1.8.4, and the offset keeps the frame every calibration was measured in. Empty
-    without a golden (a clone without the rig's configuration) or a carriage: the driver leaves the controller's
-    own."""
-    import yaml
-
-    if model.carriage is None or not (path := root / arm_cfg["controller_config"]).is_file():
-        return ""
-    return float(yaml.safe_load(path.read_text())["joint_characteristics"][model.carriage].get("position_offset", 0.0))
-
-
 def same_machine(root: str | Path | None, tool_a: str | None, tool_b: str | None) -> bool:
     """Two tools are one machine body (config/tools/<id>.yaml `body`): cartridges swapped in one mount, which share
     its palm and its station touch."""
@@ -230,60 +222,11 @@ def same_machine(root: str | Path | None, tool_a: str | None, tool_b: str | None
     return bool(bodies[0]) and bodies[0] == bodies[1]
 
 
-def _palm(root: Path, arm_cfg: dict) -> dict[str, object]:
-    """The controller's palm for the arm's fitted tool: config/workspace.yaml `<arm>.payload` when it was identified
-    with (`identified_with`) the fitted tool (`<arm>.tool_id`) or another cartridge of its machine, else empty (the
-    preset's palm)."""
-    side = tool_spec.read_workspace(root).get(arm_cfg["workspace_section"]) or {}
-    payload = side.get("payload") or {}
-    if (not payload or not same_machine(root, payload.get("identified_with"), side.get("tool_id"))
-            or payload.get("preset") != arm_cfg["sdk_end_effector"]):
-        return {"palm_mass_kg": "", "palm_com_m": ""}
-    return {"palm_mass_kg": float(payload["palm_mass_kg"]), "palm_com_m": [float(v) for v in payload["palm_com_m"]]}
-
-
-TUNING_KEYS = ("position_kp_scale", "velocity_kp_scale", "velocity_ki_scale", "friction_transition_velocity",
-               "friction_constant_term")
-
-
-def _tuning(section: dict) -> dict:
-    """tatbot.yaml ros_tuning.<role>: six values per key (arm joints 0-5), null keeping the controller's own; an
-    absent key is empty, which the driver reads as Trossen's gains and the controller's friction."""
-    unknown = set(section) - set(TUNING_KEYS)
-    if unknown:
-        raise ValueError(f"tatbot.yaml ros_tuning: unknown keys {sorted(unknown)}")
-    out = {}
-    for key in TUNING_KEYS:
-        values = section.get(key)
-        if values is not None and len(values) != 6:
-            raise ValueError(f"tatbot.yaml ros_tuning {key}: six values, one per arm joint")
-        out[key] = [math.nan if v is None else float(v) for v in values] if values is not None else ""
-    return out
-
-
-def _tuning_section(ros_tuning: dict, role: str, profile: str) -> dict:
-    """tatbot.yaml ros_tuning.<role>, with ros_tuning.profiles.<profile>.<role> laid over it for a stack started on a
-    profile (stack.yaml tuning, `tatbot ros up --tuning`). Gains are set at connect only (ros/README.md ros2_control)."""
-    section = dict(ros_tuning.get(role) or {})
-    if profile:
-        profiles = ros_tuning.get("profiles") or {}
-        if profile not in profiles:
-            raise ValueError(f"tatbot.yaml ros_tuning: no profile {profile!r} (profiles: {sorted(profiles)})")
-        section.update((profiles[profile] or {}).get(role) or {})
-    return section
-
-
 def hardware_params(repo: str | Path | None, arm: str, stack: dict, hardware: str) -> dict[str, str]:
     """The `<param>`s of one arm's `<ros2_control>` system (README "ros2_control"). mock takes none.
 
-    Values resolve from the checkout, never from literals here: the arm address (real only; fake gets
-    none) and SDK end effector through config/arms.json and config/profiles/<profile>.json, the
-    carriage cap, deflection, retract, staged pose and motor parameter set from config/trossen/tatbot.yaml
-    `follower`, the carriage's position offset from the arm's golden, the palm from config/workspace.yaml
-    `<arm>.payload` when its tool is the calibrated one, everything else from `stack`. `stack["flight_path"]` (set by the launch) is where the driver
-    writes its flight rings. fake alone may add `fake_page_z` (with stack.yaml `fake.page`, page.fixed.<arm>'s
-    base-frame z: a simulated paper plane the fake tip cannot pass) after the HARDWARE_PARAMETERS; sim alone adds the sim
-    server's `sim_endpoint`, `sim_keepalive_s` and `sim_reply_timeout_s` (stack.yaml `sim.*`) there.
+    The xArm address comes from the selected profile, the payload from the fitted workspace,
+    and rest pose, command delay and collision sensitivity from the arm model.
     """
     if hardware == "mock":
         return {}
@@ -295,16 +238,13 @@ def hardware_params(repo: str | Path | None, arm: str, stack: dict, hardware: st
     root = repo_root(repo)
     arm_cfg = json.loads((root / "config" / "arms.json").read_text())["arms"][arm]
     model = arm_model.for_arm(arm, root)
-    trossen_arm = model.controller == "trossen"   # a Trossen golden: the SDK's preset, gains and carriage
     ip = _arm_address(root, arm, arm_cfg, stack) if hardware == "real" else ""   # fake and sim are handed none
     joints = model.joint_names(arm)
     estop, rt, probe = stack["estop"], stack["rt"], stack.get("probe") or {}
     params = {
         "arm": arm,
         "sdk": hardware,
-        "controller": model.controller,
         "ip": ip,
-        **({"end_effector": arm_cfg["sdk_end_effector"]} if trossen_arm else {}),
         "estop_source": estop["source"],
         "estop_device": estop["serial_device"],
         "estop_timeout_s": estop["udp_timeout_s" if estop["source"] == "udp" else "serial_timeout_s"],
@@ -320,10 +260,9 @@ def hardware_params(repo: str | Path | None, arm: str, stack: dict, hardware: st
         "base_frame": names.base_frame(arm),
         "tcp_frame": names.tcp_frame(arm),
         "joints": " ".join(joints),
-        "carriage_joint": "" if model.carriage is None else joints[model.carriage],
         "command_delay_s": model.command_delay_s,
         **_flatten(stack["safety"]),
-        **(_trossen_params(root, arm_cfg, model, stack) if trossen_arm else _xarm_params(root, arm_cfg, model)),
+        **_xarm_params(root, arm_cfg, model),
         "flight_path": stack.get("flight_path", ""),
     }
     if hardware == "fake" and model.fake_plant is not None:   # the arm model's fake response (the xArm's delay)
@@ -352,28 +291,28 @@ def _arm_address(root: Path, arm: str, arm_cfg: dict, stack: dict) -> str:
     return ip
 
 
-def _trossen_params(root: Path, arm_cfg: dict, model, stack: dict) -> dict:
-    """A Trossen arm's own parameters: the follower golden's carriage cap, staged pose and gain set, its role's
-    carriage qualification and tuning, its carriage's position offset and its palm."""
-    import yaml
-
-    trossen = yaml.safe_load((root / "config" / "trossen" / "tatbot.yaml").read_text())
-    follower = trossen["follower"]
-    role = Path(arm_cfg["controller_config"]).stem   # config/trossen/<role>.yaml keys its section of tatbot.yaml
-    return {
-        **{key: follower[key] for key in FOLLOWER_KEYS},
-        "carriage_qualified": bool((trossen.get(role) or {}).get("carriage_qualified", True)),
-        "carriage_position_offset_m": _carriage_position_offset(root, arm_cfg, model),
-        **_palm(root, arm_cfg),
-        **_tuning(_tuning_section(trossen.get("ros_tuning") or {}, role, stack.get("tuning") or "")),
-    }
+def tool_payload(root: Path, tool_id: str | None) -> dict:
+    """A tool's own `payload:` ({mass_kg, com_m}: the whole load on the flange with it fitted), or {} when its
+    datasheet declares none. The Lutin's cartridges declare none and share the arm section's; a tool in another
+    mount (the removal wand in its clamshell) is another load."""
+    if not tool_id:
+        return {}
+    payload = tool_spec.load_tool(tool_id, root).raw.get("payload") or {}
+    if not payload:
+        return {}
+    com = payload.get("com_m")
+    if not (isinstance(payload.get("mass_kg"), (int, float)) and 0.0 < payload["mass_kg"] < 5.0
+            and isinstance(com, list) and len(com) == 3 and all(isinstance(v, (int, float)) for v in com)):
+        raise ValueError(f"config/tools/{tool_id}.yaml: payload needs mass_kg (0-5 kg) and com_m as three metres")
+    return payload
 
 
 def _xarm_params(root: Path, arm_cfg: dict, model) -> dict:
-    """An xArm's own parameters: its model's rest as the staged pose, the load on its flange (config/workspace.yaml
-    `<arm>.payload`: the end effector and tool; empty keeps the controller's) and its collision sensitivity."""
+    """An xArm's own parameters: its model's rest as the staged pose, the load on its flange (the fitted tool's own
+    `payload:`, else config/workspace.yaml `<arm>.payload`: the end effector and tool; empty keeps the controller's)
+    and its collision sensitivity."""
     side = tool_spec.read_workspace(root).get(arm_cfg["workspace_section"]) or {}
-    payload = side.get("payload") or {}
+    payload = tool_payload(root, side.get("tool_id")) or side.get("payload") or {}
     return {
         "staged_positions": list(model.rest),
         "payload_mass_kg": float(payload["mass_kg"]) if payload else "",
@@ -383,15 +322,8 @@ def _xarm_params(root: Path, arm_cfg: dict, model) -> dict:
 
 
 def rest_positions(repo: str | Path | None, arm: str) -> list[float]:
-    """Where the arm rests, controller order: a Trossen arm's golden staged pose (config/trossen/tatbot.yaml, the one
-    source its driver and native tools read), else its model's rest."""
-    import yaml
-
-    root = repo_root(repo)
-    if arm_model.for_arm(arm, root).controller != "trossen":
-        return list(arm_model.for_arm(arm, root).rest)
-    staged = yaml.safe_load((root / "config" / "trossen" / "tatbot.yaml").read_text())["follower"]["staged_positions"]
-    return [float(v) for v in staged]
+    """The arm model’s rest pose, in controller order."""
+    return list(arm_model.for_arm(arm, repo_root(repo)).rest)
 
 
 def ros2_control_xml(repo: str | Path | None, arm: str, hardware: str, stack: dict) -> str:

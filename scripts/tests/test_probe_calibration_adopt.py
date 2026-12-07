@@ -12,12 +12,12 @@ import tool_spec
 
 REPO = Path(__file__).resolve().parents[2]
 WORKSPACE = tool_spec.parse_simple_yaml((REPO / "config" / "workspace.yaml").read_text())
-SECTION = WORKSPACE["right"]
+SECTION = WORKSPACE["xarm"]
 FITTED = SECTION["tool_id"]
 
 
 def candidate(**over):
-    base = {"arm": "right", "tool": FITTED, "run_id": "20261003T010000Z-node-abcd",
+    base = {"arm": "xarm", "tool": FITTED, "run_id": "20261003T010000Z-node-abcd",
             "utc": "2026-10-03T01:30:00Z", "contacts": 32, "tip0_m": [0.00002, -0.002674, 0.074495],
             "held_out_rms_m": {"S1": 0.0003, "S4 -60/+0": 0.0004}, "tip_moved_m": {"S1": 0.0002},
             "fit": {"tip_m": [0.00042, 0.000826, 0.074495], "rms_m": {"side": 0.0002}}}
@@ -80,8 +80,8 @@ def test_an_older_run_applied_after_a_newer_one_gives_the_older_runs_tip():
 
 
 def test_another_tools_candidate_and_a_nonfinite_tip_are_refused():
-    assert adopt.apply(candidate(tool="picosecond-laser-pen"), SECTION) == ({}, [
-        f"the candidate measured picosecond-laser-pen, but {FITTED} is fitted"])
+    assert adopt.apply(candidate(tool="lutin-11rl-wormhole"), SECTION) == ({}, [
+        f"the candidate measured lutin-11rl-wormhole, but {FITTED} is fitted"])
     bad = candidate()
     bad["fit"]["tip_m"][0] = float("nan")
     assert adopt.apply(bad, SECTION)[1] == ["the candidate's tip is not finite"]

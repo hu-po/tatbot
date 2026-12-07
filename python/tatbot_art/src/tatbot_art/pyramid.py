@@ -3,17 +3,19 @@
 0 sketch      every generated image: the Flow picture and its plan-only separation into the load's inks.
 1 drawn       a sketch the owner kept: DBV3 acquires its robot paths and the render model times them.
 2 fill study  a drawn design the owner kept: its solid regions acquired again in every other contained fill, each
-              variant a design of its own on the wall, so a vote on a variant is a vote on the fill alone.
+              variant a design of its own on the wall carrying the source's genes with its own fill and variant.
 3 shortlist   a design the owner starred: what to draw when the rig is back.
 
-A keep promotes; a pass spends a budget of DBV3 separations (one per drawing, one per variant), handed
-out round-robin across styles, so one style's run of keeps cannot take every slot.
+A keep promotes, and a star draws an unacquired sketch; a pass spends a budget of DBV3 separations (one per
+drawing, one per variant), handed out round-robin across styles, so one style's run of keeps cannot take every slot.
 """
 from __future__ import annotations
 
 import copy
 import json
 import shutil
+from collections import deque
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -47,35 +49,49 @@ def separation_of(doc: dict) -> str:
     return doc.get("separation") or SEPARATION.get(doc.get("style"), "flash")
 
 
+def _promotion_kind(doc: dict, tier: str, score: int) -> str | None:
+    if doc.get("study_of"):
+        return None
+    if (doc.get("views") or {}).get("drawn"):
+        return "study" if tier == "drawn" and score > 0 else None
+    return "draw" if tier == "shortlist" or score > 0 else None
+
+
+def _style_turns(by_style: dict[str, list[tuple[int, int, str]]]) -> Iterator[tuple[str, str]]:
+    """Yield one design per style per round. The best vote total sets each style's turn."""
+    queues = {style: deque(sorted(entries)) for style, entries in by_style.items()}
+    turns = deque(sorted(queues, key=lambda style: (queues[style][0][0], style)))
+    while turns:
+        style = turns.popleft()
+        _, _, design_id = queues[style].popleft()
+        yield style, design_id
+        if queues[style]:
+            turns.append(style)
+
+
 def promotions(designs: dict[str, dict], votes: dict, fills: list[str], budget: int) -> list[dict]:
-    """The pass's work: kept sketches to draw, then kept drawings to study, each stratified by style.
+    """Plan draws before studies, taking turns across styles until the next design exceeds the budget.
 
     Within a style the best-kept and newest go first; across styles one at a time, best style first.
     """
-    totals, level = votes_by_design(votes), tiers(designs, votes)
-    queues: dict[str, dict[str, list]] = {"draw": {}, "study": {}}
+    totals, levels = votes_by_design(votes), tiers(designs, votes)
+    queues: dict[str, dict[str, list[tuple[int, int, str]]]] = {"draw": {}, "study": {}}
     for did, doc in designs.items():
-        drawn = (doc.get("views") or {}).get("drawn")
-        if totals.get(did, 0) <= 0 or doc.get("study_of") or (level[did] > 1 and drawn):
-            continue   # a starred sketch is still drawn: its bundle waits on the robot's paths
-        kind = "study" if drawn else "draw"
-        queues[kind].setdefault(doc["genes"]["style"], []).append((-totals[did], -doc.get("round", 0), did))
+        score = totals.get(did, 0)
+        kind = _promotion_kind(doc, TIERS[levels[did]], score)
+        if kind is not None:
+            queues[kind].setdefault(doc["genes"]["style"], []).append((-score, -doc.get("round", 0), did))
     work, spent = [], 0
     for kind, by_style in queues.items():
-        for q in by_style.values():
-            q.sort()
-        order = sorted(by_style, key=lambda s: (by_style[s][0][0], s))
-        while any(by_style[s] for s in order):
-            for style in order:
-                if not by_style[style]:
-                    continue
-                _, _, did = by_style[style].pop(0)
-                own = designs[did].get("fill") or "packed"
-                todo = [own] if kind == "draw" else [f for f in fills if f != own]
-                if spent + len(todo) > budget:
-                    return work
-                work.append({"id": did, "kind": kind, "style": style, "fills": todo, "score": totals[did]})
-                spent += len(todo)
+        for style, did in _style_turns(by_style):
+            own = designs[did].get("fill") or "packed"
+            todo = [own] if kind == "draw" else [f for f in fills if f != own]
+            if not todo:
+                continue
+            if spent + len(todo) > budget:
+                return work
+            work.append({"id": did, "kind": kind, "style": style, "fills": todo, "score": totals.get(did, 0)})
+            spent += len(todo)
     return work
 
 

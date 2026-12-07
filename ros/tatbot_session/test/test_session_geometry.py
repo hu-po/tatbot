@@ -235,7 +235,7 @@ def test_marks_moved_reads_a_curved_skin_by_its_markers_and_no_depth(radius, alo
     printed, rng = _forearm_tile(), np.random.default_rng(0)
     ref = g.page_marks(_support(printed, ids, radius, along))
     lifted = g.page_marks(_support(printed, ids, radius, along, relift=lambda n: rng.uniform(0.99, 1.01, n)))
-    slide, turn, move, _, bend, _ = g.marks_moved(ref, lifted, printed)
+    slide, turn, move, _, bend, *_ = g.marks_moved(ref, lifted, printed)
     assert np.allclose([slide, turn], 0.0, atol=1e-9) and np.allclose(move, np.eye(3), atol=1e-9)
     assert np.isnan(bend) if len(ids) < 3 else bend < 1e-9   # under three markers no bend is read
     for du, dv in ((0.006, 0.0), (0.0, 0.006)):
@@ -371,8 +371,90 @@ def test_the_watch_fires_on_a_rise_or_a_bend_that_lasts_and_reads_the_setup_as_i
     assert g.sheet_watch(risen, DRAWING, np.eye(3), TOTAL) == ("fire", "+3.0 mm along its normal, held 14 s")
     assert g.sheet_watch(still + [(float(t), _move(0.0, rise=0.002)) for t in range(60, 80)], DRAWING, np.eye(3),
                          TOTAL) == (None, "")
-    bent = still + [(float(t), _move(0.0, bend=0.004)) for t in range(60, 80)]
-    assert g.sheet_watch(bent, DRAWING, np.eye(3), TOTAL) == ("fire", "bent 4.0 mm, held 14 s")
+    bent = still + [(float(t), _move(0.0, bend=0.007)) for t in range(60, 80)]
+    assert g.sheet_watch(bent, DRAWING, np.eye(3), TOTAL) == ("fire", "bent 7.0 mm, held 14 s")
+    curve = still + [(float(t), _move(0.0, bend=0.004)) for t in range(60, 80)]   # a forearm's curve read rigid
+    assert g.sheet_watch(curve, DRAWING, np.eye(3), TOTAL) == (None, "")
     early = [(float(t), _move(0.0075)) for t in range(5, 25)]       # 7.5 mm off the setup's reference 5 s after it
     assert g.sheet_watch(early, DRAWING, np.eye(3), TOTAL)[0] == "fire"
     assert g.sheet_watch(early, DRAWING, _move(0.0075)[2], TOTAL) == (None, "")   # the page followed it
+
+
+def test_a_lost_turns_sheets_and_the_one_read_alone_turn_after_turn():
+    """tatbot_bridge.page.held names each sheet a lost turn read; the one read alone on the newest turns, in one
+    place, is the sheet a session with its arm clear may choose."""
+    assert g.sheets_in_view("") is None and g.sheets_in_view('{"in_view_m": []}') == []
+    seen = g.sheets_in_view(json.dumps({"in_view_m": [[0.1, 0.2, 0.3]]}))
+    assert len(seen) == 1 and np.allclose(seen[0], [0.1, 0.2, 0.3])
+    a, b = np.array([0.1, 0.0, 0.0]), np.array([0.3, 0.0, 0.0])
+    assert np.allclose(g.lone_sheet([[a], [a + 0.001], [a]], 3, 0.05), a)
+    assert g.lone_sheet([[a], [a]], 3, 0.05) is None                 # too few turns
+    assert g.lone_sheet([[a], [a, b], [a]], 3, 0.05) is None         # two sheets in one
+    assert g.lone_sheet([[a], [], [a]], 3, 0.05) is None             # two turns read it: too few
+    assert np.allclose(g.lone_sheet([[a], [], [a], [], [a]], 3, 0.05), a)   # a turn that read none is no other sheet
+    assert g.lone_sheet([[a], [a, b], [], [a], [a]], 3, 0.05) is None
+    assert g.lone_sheet([[b], [a], [a]], 3, 0.05) is None            # read elsewhere
+    assert np.allclose(g.lone_sheet([[b], [a, b], [a], [a], [a]], 3, 0.05), a)
+
+
+def test_marks_moved_and_sheet_watch_catch_out_of_plane_tilt_from_markers_across_one_line():
+    """Two opposite 20 mm markers (a mini print's anchors) and a 12 mm one between them, tilted 8 deg about y = 0:
+    their rises cancel to ~0 at the median, yet their slope reads the 8 deg and fires sheet_watch. The two anchors alone read none: on the rig, still, they read 2.9 deg (median) and
+    9.1 at most (TILT_MARKERS). A single narrow 12 mm axis ignores depth noise."""
+    printed = {
+        300: np.array([[-0.010, 0.0585], [0.010, 0.0585], [0.010, 0.0385], [-0.010, 0.0385]]),
+        301: np.array([[-0.010, -0.0385], [0.010, -0.0385], [0.010, -0.0585], [-0.010, -0.0585]]),
+        302: np.array([[-0.006, 0.006], [0.006, 0.006], [0.006, -0.006], [-0.006, -0.006]]),
+    }
+    up = SEEN[:3, 2]
+
+    def marks_at(roll_deg: float, ids=(300, 301, 302)):
+        c, s = np.cos(np.radians(roll_deg)), np.sin(np.radians(roll_deg))
+        rot = np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]])
+        pts = []
+        for i in ids:
+            local = np.c_[printed[i], np.zeros(4)] @ rot.T
+            pts.append((SEEN @ np.c_[local, np.ones(4)].T).T[:, :3])
+        return g.page_marks(json.dumps({"markers": {"ids": list(ids)}, "anchor_points_m": np.concatenate(pts).tolist()}))
+
+    anchors = g.marks_moved(marks_at(0.0, (300, 301)), marks_at(8.0, (300, 301)), printed, up)
+    assert anchors is not None and g.move_slope(anchors) == (0.0, 0.0)   # two markers read no slope
+    ref, tilted = marks_at(0.0), marks_at(8.0)
+    mv = g.marks_moved(ref, tilted, printed, up)
+    assert mv is not None and abs(mv[3]) < 0.0005                  # median rise cancels across the tilt axis
+    assert np.degrees(g.tilt_rad(g.move_slope(mv))) == pytest.approx(8.0, abs=0.15)
+    still = [(float(t), g.marks_moved(ref, ref, printed, up)) for t in range(30)]
+    pending_verdict, pending_why = g.sheet_watch(still + [(float(t), mv) for t in range(30, 37)], DRAWING, np.eye(3), (0.020, 0.10))
+    assert pending_verdict == "pending" and "tilted 7.9 deg" in pending_why
+    verdict, why = g.sheet_watch(still + [(float(t), mv) for t in range(30, 42)], DRAWING, np.eye(3), (0.020, 0.10))
+    assert verdict == "fire" and "tilted 7.9 deg" in why
+
+    # Two narrow 12 mm side-by-side markers: depth noise across the 12 mm minor axis reads no slope there.
+    fore = _forearm_tile()
+    at_narrow = np.concatenate([fore[8], fore[22]])                # spans 28.5 mm in x, 12 mm in y
+    noise_y = np.where(at_narrow[:, 1] > at_narrow[:, 1].mean(), 0.002, -0.002)
+    gx, gy = g._rise_slope(at_narrow, noise_y)
+    assert abs(gy) < 1e-9 and abs(gx) < 1e-9
+
+
+
+def test_level_page_turns_a_page_level_about_a_pivot_its_turn_kept():
+    """A page the overhead tilted from two markers starts level: its normal the base's z, its x its own projected onto
+    the horizontal, the pivot (a base point) where it was on the page; about the origin without one; a level page as
+    it is; a page whose x stands upright keeps its y's turn."""
+    page = g.rpy_matrix([0.40, -0.02, 0.05], [0.6, 0.1, 0.9])   # ~35 deg off level
+    level = g.level_page(page)
+    assert np.allclose(level[:3, 2], [0, 0, 1]) and np.allclose(level[:3, 3], page[:3, 3])
+    assert np.allclose(level[:3, :3].T @ level[:3, :3], np.eye(3)) and np.linalg.det(level[:3, :3]) == pytest.approx(1)
+    x = page[:3, 0] * [1, 1, 0]
+    assert np.allclose(level[:3, 0], x / np.linalg.norm(x))
+    pivot = page[:3, 3] + [0.030, -0.010, 0.004]
+    about = g.level_page(page, pivot)
+    assert np.allclose(about[:3, :3], level[:3, :3])
+    assert np.allclose(about @ np.linalg.inv(page) @ np.r_[pivot, 1.0], np.r_[pivot, 1.0])
+    assert g.tilt_deg(page) == pytest.approx(np.degrees(np.arccos(page[2, 2])))
+    assert np.allclose(g.level_page(level), level) and g.tilt_deg(level) == pytest.approx(0.0, abs=1e-6)
+    upright = g.rpy_matrix([0.4, 0.0, 0.05], [0.0, -np.pi / 2, 0.3])   # its x along the base's z
+    flat = g.level_page(upright)
+    y = upright[:3, 1] * [1, 1, 0]
+    assert np.allclose(flat[:3, 2], [0, 0, 1]) and np.allclose(flat[:3, 1], y / np.linalg.norm(y))

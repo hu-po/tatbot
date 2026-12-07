@@ -1,16 +1,13 @@
-"""Hardware profiles — the single source for what arm this deployment drives.
+"""Hardware profiles supply this deployment's controller addresses and e-stop.
 
-A profile is a
-JSON file under config/profiles/ naming the driver backend, arm addresses,
-e-stop device, and limit provenance. Every hardware command must resolve a
-profile that passes `hardware_errors()` BEFORE any driver connection; missing
-or incomplete profiles fail closed with a nonzero exit and a hint.
+A profile is a JSON file under config/profiles/ naming the driver backend,
+controller addresses, e-stop device, and limit provenance for the shared CLI
+motion gate.
 
 Structural rules (decisions 2026-08-31):
 - synthetic/example profiles carry ``"hardware": false`` and no driver
   stanza — they can never satisfy the gate by editing one field;
-- the scrubbed public Trossen profile is hardware-capable in shape but ships
-  with null addresses: a deployment must state its own arms explicitly;
+- the scrubbed public xArm profile ships with a null controller address;
 - the private Tatbot profile (config/profiles/tatbot.json) carries the real
   addresses and is the implicit default ONLY where it exists — a public
   clone has no default profile and therefore no implicit hardware path.
@@ -85,8 +82,22 @@ def load(repo: Path, stated: str | None = None) -> dict:
     return p
 
 
-def hardware_errors(p: dict) -> list[str]:
-    """Why this profile may NOT drive hardware; empty list means it may."""
+def drawing_controller_field(repo: Path) -> str:
+    """The xArm controller's profile field, bound by config/arms.json."""
+    from tatbot_cli import arms
+
+    try:
+        return arms.load(repo)["xarm"].profile_ip_field
+    except (KeyError, ValueError) as exc:
+        raise ProfileError(f"config/arms.json: cannot resolve xarm controller binding ({exc})") from exc
+
+
+def hardware_errors(repo: Path, p: dict) -> list[str]:
+    """Structural prerequisites for the shared CLI motion gate."""
+    try:
+        controller_field = drawing_controller_field(repo)
+    except ProfileError as exc:
+        return [str(exc)]
     errs = []
     if p.get("hardware") is not True:
         errs.append("profile is not a hardware profile (hardware != true)")
@@ -96,7 +107,7 @@ def hardware_errors(p: dict) -> list[str]:
         return errs  # nothing more to check without one
     if not driver.get("backend"):
         errs.append("driver.backend missing")
-    for field in ("leader_ip", "follower_ip", "estop_device"):
+    for field in (controller_field, "estop_device"):
         if not driver.get(field):
             errs.append(f"driver.{field} not stated — complete the profile "
                         "with your deployment's value")
@@ -108,28 +119,6 @@ def hardware_errors(p: dict) -> list[str]:
     return errs
 
 
-def main(argv: list[str]) -> int:
-    """`python3 tatbot_profile.py --export` prints eval-able export lines for
-    launchers that are run directly rather than through the tatbot CLI. A
-    missing or gate-incapable profile prints nothing and exits 1 — the
-    launcher's own empty-address check then fails closed."""
-    if argv != ["--export"]:
-        print(__doc__)
-        return 2
-    repo = Path(__file__).resolve().parents[2]
-    try:
-        p = load(repo)
-    except ProfileError as e:
-        print(f"# tatbot_profile: {e}")
-        return 1
-    if hardware_errors(p):
-        print(f"# tatbot_profile: profile '{p['name']}' is not hardware-capable")
-        return 1
-    for k, v in env_exports(p).items():
-        print(f"export {k}={v!r}")
-    return 0
-
-
 def env_exports(p: dict) -> dict[str, str]:
     """Environment the launchers and drivers consume, from a gated profile."""
     driver = p.get("driver") or {}
@@ -137,18 +126,6 @@ def env_exports(p: dict) -> dict[str, str]:
     if p.get("_path") and p.get("_sha256"):
         out["TATBOT_PROFILE_PATH"] = p["_path"]
         out["TATBOT_PROFILE_SHA256"] = p["_sha256"]
-    if driver.get("leader_ip"):
-        out["TATBOT_LEADER_IP"] = str(driver["leader_ip"])
-    if driver.get("follower_ip"):
-        out["TATBOT_FOLLOWER_IP"] = str(driver["follower_ip"])
     if driver.get("estop_device"):
         out["TATBOT_ESTOP_DEVICE"] = str(driver["estop_device"])
-    endpoints = p.get("endpoints") or {}
-    if endpoints.get("teleop_telemetry_udp"):
-        out["TATBOT_TELEMETRY_UDP"] = str(endpoints["teleop_telemetry_udp"])
     return out
-
-
-if __name__ == "__main__":
-    import sys
-    sys.exit(main(sys.argv[1:]))

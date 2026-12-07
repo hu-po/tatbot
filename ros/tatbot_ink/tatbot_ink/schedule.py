@@ -37,7 +37,7 @@ def physical_sections(points, *, capacity_m, remaining_m):
     # Replenish at the preceding path end instead of spending a partial charge
     # on an avoidable extra contact. A full charge can start a long path as-is.
     dip = (remaining_m is None or remaining_m <= 1e-12 or
-           (remaining_m < capacity_m - 1e-12 and length > remaining_m + 1e-12))
+           (remaining_m < capacity_m * (1.0 - 1e-13) and math.ceil(length / remaining_m - 1e-12) > 1))
     if dip:
         remaining_m = capacity_m
     pieces = split(points, remaining_m)
@@ -62,7 +62,7 @@ def _wipe(resource, previous) -> dict:
 
 
 def schedule_ops(strokes, bindings, resources, *, speed, max_seconds, motion, max_stroke_m=None):
-    """Schedule every path in source order; cartridge changes invalidate dip credit. With `max_stroke_m` a path
+    """Schedule every path in the order given; resource changes invalidate dip credit. With `max_stroke_m` a path
     longer than it is drawn as strokes of at most that length, each lifted and read again at its own hover (a stroke
     on a person a few seconds long, 2026-10-21), not as chunks that continue pen-down."""
     table = {row['id']: row for row in resources}
@@ -122,7 +122,12 @@ def line_per_dip(ops, resources) -> dict:
         elif current is not None:
             points = np.asarray(op['points_m'], float)
             closing = float(np.linalg.norm(points[0] - points[-1])) if op.get('closed') else 0.0
-            current[-1].append((float(arc_lengths(points)[-1]) + closing) * 1000)
+            length_mm = (float(arc_lengths(points)[-1]) + closing) * 1000
+            strokes = current[-1]
+            if op.get('continues') and strokes:
+                strokes[-1] += length_mm
+            else:
+                strokes.append(length_mm)
     out = {}
     for identity, dips in cycles.items():
         per_dip = float(table[identity]['dip']['mm_per_dip'])

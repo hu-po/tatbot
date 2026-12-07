@@ -1,5 +1,5 @@
-// EST1 reader, ported from cpp/teleop/estop_monitor.cpp (parser, 3-frame debounce, reopen every
-// 0.5 s) with a UDP source added for the palette Pi's relay.
+// EST1 reader (parser, 3-frame debounce, reopen every 0.5 s) for serial and
+// the palette Pi's UDP relay.
 #include "tatbot_hardware/estop.hpp"
 
 #include <arpa/inet.h>

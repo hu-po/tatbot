@@ -11,6 +11,7 @@ import numpy as np
 OVERHEAD_TOPIC = "tatbot/vision/overhead-depth/capture"
 COLOR, DEPTH = "overhead_depth_color", "overhead_depth_depth"
 WORLD_FRAME = "overhead_depth_color_optical"
+MAX_WINDOW_AGE_NS = 3_000_000_000  # visiond's select_capture limit on the start of a request
 
 
 def _lib(repo: Path) -> None:
@@ -34,24 +35,13 @@ def _depth_m(frame) -> np.ndarray | None:
 
 def _decode(frame) -> np.ndarray:
     """A capture's colour payload as BGR, whatever encoding the owner published."""
-    import cv2
+    from visiond_wire import decode_video
 
     metadata, descriptor, data = frame
     profile = metadata["profile"]
     kind = str(descriptor.get("format", profile.get("format", ""))).lower()
-    width, height = int(profile["width"]), int(profile["height"])
-    if kind in ("jpeg", "jpg", "mjpeg"):
-        image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
-    elif kind == "yuyv":
-        image = cv2.cvtColor(np.frombuffer(data, np.uint8).reshape(height, width, 2), cv2.COLOR_YUV2BGR_YUYV)
-    elif kind in ("bgr8", "rgb8"):
-        image = np.frombuffer(data, np.uint8).reshape(height, width, 3)
-        image = image if kind == "bgr8" else image[:, :, ::-1]
-    else:
-        raise ValueError(f"{COLOR}: unhandled colour payload format {kind!r}")
-    if image is None or image.shape[:2] != (height, width):
-        raise ValueError(f"{COLOR}: colour payload does not decode to its {width}x{height} profile")
-    return np.ascontiguousarray(image)
+    fmt = "jpeg" if kind in ("jpg", "mjpeg") else kind
+    return np.ascontiguousarray(decode_video(data, {**profile, "format": fmt}))
 
 
 
@@ -74,45 +64,60 @@ class Camera:
     def close(self) -> None:
         self.session.close()
 
-    def capture(self, after_ns: int, timeout_s: float = 4.0, *, retain_original: bool = False) -> dict:
-        """The newest colour/depth set exposed after `after_ns`, as {image, metadata, stamp_ns, depth_profile,
-        depth_m}. With retain_original, original_packet is the exact validated frame-set reply."""
+    def capture(self, after_ns: int, timeout_s: float = 4.0) -> dict:
+        """A colour/depth set exposed at or after `after_ns`, as {image, metadata, stamp_ns, depth_profile,
+        depth_metadata, depth_m}."""
         from frame_set_wire import unpack
 
         deadline = time.monotonic() + timeout_s
         last = "no reply"
-        while time.monotonic() < deadline:
-            window = {"after_ns": int(after_ns), "before_ns": time.time_ns() - 30_000_000}
+        while (remaining := deadline - time.monotonic()) > 0:
+            now_ns = time.time_ns()
+            if now_ns - after_ns >= MAX_WINDOW_AGE_NS:
+                # Keep recent exposures eligible and leave time for the request to reach the owner.
+                after_ns = now_ns - MAX_WINDOW_AGE_NS // 2
+            window = {"after_ns": int(after_ns), "before_ns": now_ns - 30_000_000}
             if window["before_ns"] <= window["after_ns"]:
-                time.sleep(0.05)
+                time.sleep(min(0.05, remaining))
                 continue
-            replies = list(self.session.get(OVERHEAD_TOPIC, payload=json.dumps(window), timeout=2.0))
+            replies = list(self.session.get(OVERHEAD_TOPIC, payload=json.dumps(window), timeout=min(2.0, remaining)))
             if not replies:
                 last = "no reply"
             elif replies[0].err is not None:
                 last = replies[0].err.payload.to_bytes().decode(errors="replace")
             else:
-                original = replies[0].ok.payload.to_bytes()
-                header, frames = unpack(original, max_bytes=64 * 2**20)
-                producer = ((header.get("envelope") or {}).get("producer") or {}).get("node")
-                if producer != self.owner:
-                    raise RuntimeError(f"{OVERHEAD_TOPIC}: captured by {producer!r}, not the owner {self.owner!r}")
-                if COLOR not in frames:
-                    raise RuntimeError(f"{OVERHEAD_TOPIC}: the capture carries no {COLOR}")
-                metadata = frames[COLOR][0]
-                if DEPTH in frames and frames[DEPTH][0]['attributes'].get('aligned_to') != COLOR:
-                    raise RuntimeError(f'{DEPTH}: capture depth is not aligned to {COLOR}')
-                stamp = int(metadata["timestamps"]["normalized_unix_ns"])
-                if stamp >= after_ns:
-                    return {"image": _decode(frames[COLOR]), "metadata": metadata, "stamp_ns": stamp,
-                            "depth_profile": (frames.get(DEPTH) or ({},))[0].get("profile"),
-                            "depth_metadata": (frames.get(DEPTH) or (None,))[0],
-                            "depth_m": _depth_m(frames.get(DEPTH)),
-                            **({"original_packet": original} if retain_original else {})}
+                header, frames = unpack(replies[0].ok.payload.to_bytes(), max_bytes=64 * 2**20)
+                capture = self._decode_capture(header, frames, after_ns)
+                if capture is not None:
+                    return capture
                 last = "only older exposures"
-            time.sleep(0.1)
+            time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
         raise RuntimeError(f"{OVERHEAD_TOPIC}: no capture exposed after the hold within {timeout_s:g} s ({last})")
 
+    def _decode_capture(self, header: dict, frames: dict, after_ns: int) -> dict | None:
+        """Validate the frame set and decode its pixels. Return None for an older exposure."""
+        producer = ((header.get("envelope") or {}).get("producer") or {}).get("node")
+        if producer != self.owner:
+            raise RuntimeError(f"{OVERHEAD_TOPIC}: captured by {producer!r}, not the owner {self.owner!r}")
+        if COLOR not in frames:
+            raise RuntimeError(f"{OVERHEAD_TOPIC}: the capture carries no {COLOR}")
+        color = frames[COLOR]
+        metadata = color[0]
+        depth = frames.get(DEPTH)
+        depth_metadata = depth[0] if depth is not None else None
+        if depth_metadata is not None and depth_metadata["attributes"].get("aligned_to") != COLOR:
+            raise RuntimeError(f"{DEPTH}: capture depth is not aligned to {COLOR}")
+        stamp = int(metadata["timestamps"]["normalized_unix_ns"])
+        if stamp < after_ns:
+            return None
+        return {
+            "image": _decode(color),
+            "metadata": metadata,
+            "stamp_ns": stamp,
+            "depth_profile": depth_metadata.get("profile") if depth_metadata is not None else None,
+            "depth_metadata": depth_metadata,
+            "depth_m": _depth_m(depth),
+        }
 
 
 def intrinsics_of(metadata: dict) -> dict:

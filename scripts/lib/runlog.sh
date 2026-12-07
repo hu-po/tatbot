@@ -2,14 +2,14 @@
 # tatbot run logging, shell side. SOURCE this file, do not execute it.
 #
 #   source "$REPO/scripts/lib/runlog.sh"
-#   runlog::init rollout --set policy="$POLICY" --set server="$SERVER"
+#   runlog::init vision --set group="$GROUP"
 #   runlog::run <the command that used to follow `exec`>
 #
-# Everything the run prints lands in $RUN_DIR/console.log AND on the terminal.
+# After init, tee copies stdout and stderr to the terminal and $RUN_DIR/console.log
+# until finalize restores the original file descriptors.
 #
 # This library installs an EXIT trap and nothing else. It never traps INT or
-# TERM, so the coordinated-landing traps in teleop_start.sh keep working
-# exactly as they did. Nothing here runs while the arm is moving.
+# TERM, so caller signal traps keep working. Nothing here runs while the arm is moving.
 #
 # shellcheck shell=bash
 
@@ -69,12 +69,6 @@ runlog::artifact() {   # runlog::artifact <path>
   [ "$RUNLOG_ACTIVE" = 1 ] || return 0
   "$RUNLOG_PYTHON" "$RUNLOG_PY" artifact --dir "$RUN_DIR" --path "$1" \
     >/dev/null 2>&1 || true
-}
-
-# runlog::path <name> [fallback] — an artifact path inside the run dir, or the
-# fallback when there is no run (bench runs keep working unchanged).
-runlog::path() {
-  if [ "$RUNLOG_ACTIVE" = 1 ]; then echo "$RUN_DIR/$1"; else echo "${2:-}"; fi
 }
 
 # runlog::run <cmd...> — drop-in replacement for a trailing `exec`.

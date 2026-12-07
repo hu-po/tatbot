@@ -1,8 +1,9 @@
 """`tatbot art tiles`: a round composed for a stencil tile, each design separated at the size that tile holds.
 
-`tatbot art propose --tile LAYOUT` composes a round for a tile: every prompt asks for a small tattoo filling it. Each
-of the round's images then goes through `tatbot art separate --fit --stencil PRINT`, drawn at the widest its canvas
-the print's page holds and, with DBV3, compiled onto that print at its centre: one program a tile. The separations
+`tatbot art propose --tile LAYOUT` composes a round for a tile: every prompt asks for a small tattoo inside it,
+mostly outline and bare skin (no more than a third inked). Each of the round's images then goes through
+`tatbot art separate --fit --stencil PRINT`, which fits the canvas at the print's centre and steps down in width
+if needed to keep its markers. With DBV3, each design compiles to one program for that tile. The separations
 land in the corpus's `separations/<id>/`, as any round's do, so the wall, `promote` and `bundle` find them.
 
 A round proposed for no tile, or for another, is refused: a design is drawn at the size it was composed for, never
@@ -17,10 +18,11 @@ import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from statistics import median
 
 from tatbot_contracts.digest import sha256_file
 
-from .loop import round_images, tile_round
+from .loop import round_images, tile_round, write_json
 from .pipeline import lost_inks
 
 
@@ -73,7 +75,7 @@ def row(design: Design, sep_dir: Path, budget_min: float) -> dict:
              "inks": design.inks, "style": design.style, "fill": design.fill, "canvas_mm": report["canvas_mm"],
              "fits": report["page"]["fits"], "lost": lost_inks(report), "detail": report["detail"],
              "separation": str(sep_dir), "separation_sha256": sha256_file(sep_dir / "separation.json")}
-    if markers := (report.get("fit") or {}).get("markers"):   # the size the print's markers carry, under the page's
+    if markers := (report.get("fit") or {}).get("markers"):   # the size the print's markers carry, at or under the page's
         entry["markers"] = {key: markers[key] for key in ("page_mm", "carried_mm")}
     if "time" in report:
         t = report["time"]
@@ -89,8 +91,7 @@ def write_index(path: Path, plan_path: Path, tile: dict, manifest: dict, rows: l
              "plan": str(plan_path), "tile": tile["layout"], "minutes_budget": tile["minutes_budget"],
              "stencil": {"dir": manifest["dir"], "pattern_id": manifest["pattern_id"], "page_mm": manifest["page_mm"]},
              "acquired": acquired, "tiles": rows, "failed": failed}
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(index, indent=1) + "\n")
+    write_json(path, index)
     return index
 
 
@@ -98,8 +99,8 @@ def summary(index: dict) -> str:
     rows = index["tiles"]
     lost = sum(bool(r["lost"]) for r in rows)
     text = f"{len(rows)} designs on {index['tile']} print {index['stencil']['pattern_id'][:16]}, {lost} with an ink that drew nothing"
-    if minutes := sorted(r["minutes"] for r in rows if "minutes" in r):
+    if minutes := [r["minutes"] for r in rows if "minutes" in r]:
         over = sum(r["over_budget"] for r in rows if "minutes" in r)
-        text += (f", {minutes[0]}-{minutes[-1]} min each (median {minutes[len(minutes) // 2]}), {over} over the "
+        text += (f", {min(minutes)}-{max(minutes)} min each (median {median(minutes):g}), {over} over the "
                  f"{index['minutes_budget']} min budget")
     return text + (f", {len(index['failed'])} failed" if index["failed"] else "")

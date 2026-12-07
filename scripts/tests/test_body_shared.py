@@ -17,6 +17,7 @@ from tatbot_contracts.canonical import (  # noqa: E402
     ContractError,
     canonical_bytes,
     canonical_digest,
+    indented_bytes,
     parse_json,
 )
 
@@ -117,6 +118,7 @@ def test_strict_distribution_paths(cache_fixture):
 @pytest.mark.parametrize("data,code", [
     (b'{"key":1,"key":2}', "duplicate_key"),
     (b'{"n":-0.0}', "negative_zero"),
+    (b'{"n":-0}', "negative_zero"),   # json.loads read it as the int 0, a browser as -0 (schema.ts refuses it)
     (b'{"n":9007199254740992}', "unsafe_integer"),
     (b'{"n":NaN}', "non_finite"),
     (b'{"s":"\\ud800"}', "invalid_json"),
@@ -125,6 +127,13 @@ def test_strict_json(data, code):
     with pytest.raises(ContractError) as caught:
         parse_json(data)
     assert caught.value.code == code
+
+
+@pytest.mark.parametrize("reading,code", [(float("nan"), "non_finite"), ("\ud800", "invalid_json")])
+def test_indented_json_checks_tuple_items_at_their_array_index(reading, code):
+    with pytest.raises(ContractError) as caught:
+        indented_bytes({"samples": [(1, reading)]})
+    assert (caught.value.code, caught.value.path) == (code, "$.samples[0][1]")
 
 
 def test_a_contract_error_survives_pickling():

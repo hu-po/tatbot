@@ -29,14 +29,10 @@ def drawingbot_generate(ctx, ns, rest):
     return sh(ctx, SCRIPT, "generate", ns.job, "--out", ns.out, "--app", ns.app, *rest)
 
 
-def _replay_args(p):
+def _export_args(p):
     p.add_argument("recipe", help="saved variant recipe directory")
     p.add_argument("--out", required=True, help="new replay output directory")
     p.add_argument("--app", required=True, help="activated Premium 1.6.22 installation")
-
-
-def _export_args(p):
-    _replay_args(p)
     p.add_argument("--migrate-runtime", action="store_true", help="create a new native baseline for a different Java runtime")
 
 

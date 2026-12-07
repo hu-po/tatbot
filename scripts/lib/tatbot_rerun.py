@@ -1,10 +1,9 @@
 """The one Rerun contract for every Python producer (docs/vision.md).
 
 Every tatbot workflow streams into ONE persistent viewer (`tatbot viewer`) under
-ONE application id; a recording id joins the producers of a session, and the
-entity-path prefixes below say what each producer may log. A producer never
-spawns a viewer of its own: it connects to the proxy it was given (or writes an
-.rrd), states its rate cap, and stamps the shared wall-clock timeline.
+ONE application id, and a recording id joins the producers of a session. A
+producer never spawns a viewer of its own: it connects to the proxy it was given
+(or writes an .rrd), states its rate cap, and stamps the shared wall-clock timeline.
 
     import tatbot_rerun as tr
     ap = argparse.ArgumentParser(); tr.add_sink_args(ap)
@@ -12,7 +11,7 @@ spawns a viewer of its own: it connects to the proxy it was given (or writes an
     tr.set_capture_time(t_ns)
     rr.log("surface/status", rr.TextLog("..."))
 
-Import it with `scripts/lib` on sys.path; launchers that copy a producer to another node copy this file too.
+Import it with `scripts/lib` on sys.path.
 """
 
 from __future__ import annotations
@@ -47,19 +46,6 @@ lead with it, workflow ids follow a prefix. Same rule as `rerun_viewer::recordin
 
 PORT = 9876
 """The gRPC proxy port of the persistent viewer (scripts/vision/rerun_session.sh)."""
-
-ENTITY_PREFIXES = {
-    "cameras": "camera images: cameras/NN_<name>/{image|color|depth} (visiond)",
-    "robot": "URDF links and animated transforms (visiond stream-teleop / replay)",
-    "world": "calibration frame, frustums, zones, reconstructed surface",
-    "teleop": "teleop scalars: leader/follower joints, efforts, timing",
-    "surface": "surface images and status: stencil tracking, surface replay, RGB-D surfaces",
-    "calibration": "calibration evidence: the stencil camera's measured depth and candidate geometry",
-    "draw": "drawing: the ROS 2 stack's plan and progress (draw/ros, ros/tatbot_rerun)",
-    "session": "producer provenance (session/producers/<workflow>) and status",
-    "system": "host load at 1 Hz: system/<role>/{cpu_percent,mem_percent,temp_c,gpu_percent,gpu_temp_c}, "
-              "system/robot/{cpu_percent,temp_c} (tatbot_sysmon)",
-}
 
 
 # --- addressing ---------------------------------------------------------------------
@@ -209,8 +195,9 @@ def start(workflow: str, args: argparse.Namespace | None = None, *, connect: str
           calibration: Path | None = None, urdf: Path | None = None, view_coordinates: bool = True):
     """Init the shared recording, attach the sink(s), log provenance; returns the `rerun` module.
 
-    Sinks: --connect streams to the persistent viewer, --output writes an .rrd, both at once
-    write and stream (`set_sinks`). Nothing here ever spawns a viewer.
+    Sinks: `connect` (--connect) streams to the persistent viewer, `output` (--output) writes an
+    .rrd; passing both to `start()` writes and streams (`set_sinks`), though `add_sink_args` makes
+    the CLI flags mutually exclusive. Nothing here ever spawns a viewer.
     """
     import rerun as rr  # noqa: PLC0415  (after argparse so --help needs no SDK)
 
@@ -291,6 +278,66 @@ def watch_sink(say=print, *, exit_code: int = 0, period_s: float = 5.0, recordin
     thread = threading.Thread(target=watch, name="rerun-sink-watch", daemon=True)
     thread.start()
     return thread
+
+
+def hub_instance(connect: str | None) -> str | None:
+    """Which hub process answers at `connect`, as `<boot id>:<pid>:<its start>`, or None: no hub, one on another
+    host, or one whose process this user cannot see. A hub that restarted (empty) is another instance."""
+    from urllib.parse import urlparse
+
+    url = urlparse((connect or "").removeprefix("rerun+"))
+    try:
+        with socket.socket() as probe:   # an address binds only on the host that has it
+            probe.bind((url.hostname or "", 0))
+        listeners = subprocess.run(["ss", "-H", "-ltnp", f"sport = :{url.port or PORT}"], check=True,
+                                   capture_output=True, text=True, timeout=2).stdout
+        pid = re.search(r"pid=(\d+)", listeners).group(1)
+        start = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[19]
+        return f"{Path('/proc/sys/kernel/random/boot_id').read_text().strip()}:{pid}:{start}"
+    except (OSError, subprocess.SubprocessError, AttributeError, IndexError, ValueError):
+        return None
+
+
+class HubStatics:
+    """What this host's producers have already logged static into the hub that is running, so one that restarts does
+    not log it again.
+
+    Rerun 0.36's hub never deduplicates: it keeps every static message it is sent, and past its memory limit it drops
+    everything else first, then its oldest statics. A producer that logs megabytes of meshes at each start so fills
+    the buffer with copies, and a window that joins gets seconds of camera history and loses the earliest statics.
+    `path` records, per name, the hub instance, the content's digest and when it was sent. Sent again: to another
+    instance, on another digest, after `max_age_s` (the hub may have dropped it), or whenever the instance cannot be
+    told (a hub elsewhere, a file sink)."""
+
+    def __init__(self, path: Path, connect: str | None, *, max_age_s: float = 86400.0):
+        self.path, self.connect, self.max_age_s = Path(path), connect, max_age_s
+
+    def _rows(self) -> dict:
+        try:
+            rows = json.loads(self.path.read_text())
+        except (OSError, ValueError):
+            return {}
+        return rows if isinstance(rows, dict) else {}
+
+    def holds(self, name: str, digest: str) -> bool:
+        row, hub = self._rows().get(name), hub_instance(self.connect)
+        return (hub is not None and isinstance(row, dict) and row.get("hub") == hub and row.get("digest") == digest
+                and 0 <= time.time() - row.get("t", 0) < self.max_age_s)
+
+    def note(self, name: str, digest: str, recording) -> None:
+        """`name` is in the hub: recorded once the stream confirms it (a flush that fails leaves it to be sent again)."""
+        hub = hub_instance(self.connect)
+        if hub is None:
+            return
+        try:
+            recording.flush(timeout_sec=5.0)
+            rows = {k: v for k, v in self._rows().items() if isinstance(v, dict) and v.get("hub") == hub}
+            rows[name] = {"hub": hub, "digest": digest, "t": time.time()}
+            tmp = self.path.with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(rows, sort_keys=True))
+            tmp.replace(self.path)
+        except (OSError, RuntimeError):
+            return
 
 
 def set_capture_time(t_ns: int) -> None:

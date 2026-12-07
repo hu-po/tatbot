@@ -40,6 +40,7 @@ def trial(study: dict, trial_id: str, proposal: dict) -> dict:
         raise ValueError(f"proposal: unknown {sorted(stray)}")
     settings = dict(proposal.get("settings") or {})
     space.resolve(proposal["technique"], settings)
+    space.volts(study, settings)
     record = {"schema": lab.TRIAL, "study": study["id"], "id": trial_id, "created": store.now(), "status": "proposed",
               "technique": proposal["technique"],
               "cartridge": {"type": proposal["cartridge"], **({"instance": proposal["instance"]}

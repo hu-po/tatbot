@@ -8,7 +8,12 @@ at pixels 3.4 mm apart on one camera while the pen's end in their own frames sto
 
 `tip` finds that pixel in a run's frames: an edge of the pen holds still while the background's move with the arm,
 so the median over the frames of each frame's gradient keeps the pen's outline alone, and the pen's end is the
-outline's far end along the pen from its cone. `depth` reads how far that end stands from the camera in the same
+outline's far end along the pen from its cone. `read` also reads each half of the frames, as the swap's check that
+the end holds, within the whole's outline (FOOTPRINT_PX): the pass's holds look at the palette from much the same
+places, so a background edge can stand past the end in half of one half's frames and never reach the whole's median
+(2026-11-20: wrist_2's halves 2.4-4.4 px apart on the 7RL and 5-11 px on a clear 3RL, while the whole read the same
+pixel within 0.4 px over seven runs; within its outline, 0-0.4 px and 1.1-1.4 px). What the whole's outline holds and
+a half lacks still pulls that half's end back. `depth` reads how far that end stands from the camera in the same
 camera's depth frames: the pen's near side a few pixels back from its end, carried to the end along the pen. The
 tracker and the gauge read the skin from that depth stream, so the tip belongs at the range the stream itself gives
 the pen: set to the arm's heights over the probe's top instead (calib gauge) it stood 2.2 mm nearer, the needles
@@ -23,7 +28,9 @@ WINDOW_PX = 60        # the outline is read this far about the fit's tip: the fi
 EDGE_SHARE = 0.3      # an outline pixel's median gradient over the window's strongest (its 98th percentile): 0.15 let
                       # a clear tube's background join it, 0.25-0.4 agreed within a pixel on every run
 MIN_FRAMES = 12       # fewer and a background edge survives the median
+SEEN_APART_PX = 1.5   # each half's end from the whole's: 0–0.96 px over the 2026-11-11..18 wristcam runs, 0.25 mm/px
 END_PX = 1.5          # the outline's pixels this near its far end are the end
+FOOTPRINT_PX = 1      # a half's outline is read within this of the whole's: at 3 px the background by the end rejoined
 BACK_PX = (3, 20)     # the pen's depth is read this far back from its end: nearer, a pixel is half background
 NEAR_M = 0.012        # the pen's depth this near the fit's tip's: the fit stood 2-4 mm off, the background 30+
 BESIDE_PX = 2.5       # ... within this of the pen's line in the image
@@ -45,6 +52,27 @@ def tip(frames, tip_px, cone_px) -> np.ndarray | None:
     """The pen's end (x, y) in the frames' pixels, None when they are too few or show no outline by the cone.
     `tip_px`, `cone_px`: where the fit images the tcp and the pen's cone end, which say where to look and which way
     the pen points."""
+    found = _end(frames, tip_px, cone_px)
+    return None if found is None else found[0]
+
+
+def read(frames, tip_px, cone_px) -> tuple[np.ndarray | None, list[np.ndarray | None]]:
+    """(the pen's end as tip reads it, each half's): each half of the frames (alternate ones) read within FOOTPRINT_PX
+    of the whole's outline; (None, []) when the whole shows no end, a half's None when that half shows none."""
+    import cv2
+
+    found = _end(frames, tip_px, cone_px)
+    if found is None:
+        return None, []
+    end, pen = found
+    footprint = cv2.dilate(pen, np.ones((2 * FOOTPRINT_PX + 1,) * 2, np.uint8)).astype(bool)
+    halves = [_end(frames[i::2], tip_px, cone_px, footprint) for i in (0, 1)]
+    return end, [None if half is None else half[0] for half in halves]
+
+
+def _end(frames, tip_px, cone_px, within: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray] | None:
+    """tip's end and the pen's outline it was read from (a mask of the frames' size); the outline only where
+    `within` (the same size) holds."""
     import cv2
 
     if len(frames) < MIN_FRAMES:
@@ -56,20 +84,25 @@ def tip(frames, tip_px, cone_px) -> np.ndarray | None:
     along /= np.linalg.norm(along)
     edges = static_edges(frames)
     x0, y0 = np.maximum((tip_px - WINDOW_PX).astype(int), 0)
-    window = edges[y0:int(tip_px[1]) + WINDOW_PX, x0:int(tip_px[0]) + WINDOW_PX]
+    x1, y1 = max(int(tip_px[0]) + WINDOW_PX, 0), max(int(tip_px[1]) + WINDOW_PX, 0)
+    window = edges[y0:y1, x0:x1]
     if window.size == 0:
         return None
     outline = (window > EDGE_SHARE * np.quantile(window, 0.98)).astype(np.uint8)
     outline = cv2.dilate(outline, np.ones((3, 3), np.uint8))   # a thin end's two sides join
+    if within is not None:
+        outline &= within[y0:y0 + outline.shape[0], x0:x0 + outline.shape[1]]
     _, labels = cv2.connectedComponents(outline)
     ys, xs = np.nonzero(outline)
     if len(xs) == 0:
         return None
     points = np.c_[xs + x0, ys + y0].astype(float)
     nearest = int(np.argmin(np.linalg.norm(points - cone_px, axis=1)))
-    pen = points[labels[ys, xs] == labels[ys[nearest], xs[nearest]]]
+    on_pen = labels[ys, xs] == labels[ys[nearest], xs[nearest]]
+    pen, mask = points[on_pen], np.zeros(edges.shape, np.uint8)
+    mask[ys[on_pen] + y0, xs[on_pen] + x0] = 1
     reach = (pen - cone_px) @ along
-    return pen[reach >= reach.max() - END_PX].mean(axis=0) - PAST_PX * along
+    return pen[reach >= reach.max() - END_PX].mean(axis=0) - PAST_PX * along, mask
 
 
 def depth(shots, end_px, cone_px, about_m: float) -> float | None:
@@ -105,15 +138,19 @@ def image(points_cam, k, dist) -> np.ndarray:
     return cv2.projectPoints(pts, np.zeros(3), np.zeros(3), np.asarray(k, float), np.asarray(dist, float))[0].reshape(-1, 2)
 
 
+def point(pixel, k, dist, depth_m: float) -> np.ndarray:
+    """The camera-frame point that images at `pixel`, `depth_m` along the camera's axis."""
+    import cv2
+
+    ray = cv2.undistortPoints(np.asarray(pixel, float).reshape(1, 1, 2), np.asarray(k, float),
+                              np.asarray(dist, float)).reshape(2)
+    return np.array([ray[0], ray[1], 1.0]) * float(depth_m)
+
+
 def pinned(mount_from_camera: np.ndarray, tip_mount, pixel, k, dist, depth_m: float | None = None) -> np.ndarray:
     """`mount_from_camera` moved so the tcp images at `pixel`, at `depth_m` along the camera's axis (the fit's
     when None)."""
-    import cv2
-
     camera_from_mount = np.linalg.inv(np.asarray(mount_from_camera, float))
     tcp = camera_from_mount[:3, :3] @ np.asarray(tip_mount, float) + camera_from_mount[:3, 3]
-    ray = cv2.undistortPoints(np.asarray(pixel, float).reshape(1, 1, 2), np.asarray(k, float),
-                              np.asarray(dist, float)).reshape(2)
-    z = tcp[2] if depth_m is None else float(depth_m)
-    camera_from_mount[:3, 3] += np.array([ray[0] * z, ray[1] * z, z]) - tcp
+    camera_from_mount[:3, 3] += point(pixel, k, dist, tcp[2] if depth_m is None else depth_m) - tcp
     return np.linalg.inv(camera_from_mount)

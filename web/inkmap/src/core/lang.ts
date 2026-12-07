@@ -49,7 +49,6 @@ interface TermEntry {
   name: string;
   aliases: string[];
   default?: boolean;
-  prompt?: string;
 }
 
 export const STYLES: Record<string, TermEntry> = stylesJson.styles;
@@ -96,20 +95,6 @@ export function validateProgram(program: TattooProgram): void {
   } catch (error) {
     fail(error instanceof Error ? error.message : String(error));
   }
-}
-
-/** Design-generator prompt assembly is deliberately outside InkLang. */
-export function stylePrompt(program: TattooProgram): string | undefined {
-  const fragments: string[] = [];
-  const append = (table: Record<string, TermEntry>, id: string | null) => {
-    const entry = id === null ? undefined : table[id];
-    if (entry?.prompt) fragments.push(entry.prompt);
-  };
-  append(STYLES, program.style);
-  for (const style of program.secondary) append(STYLES, style);
-  append(TECHNIQUES, program.technique);
-  append(COLORS, program.color);
-  return fragments.length ? fragments.join(", ") : undefined;
 }
 
 const article = (word: string): "a" | "an" => (/^[aeiou]/.test(word) ? "an" : "a");

@@ -12,7 +12,11 @@
   <exec_depend>python3-scipy</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
   <exec_depend>pinocchio</exec_depend>
+  <exec_depend>coal</exec_depend>
+  <exec_depend>ament_index_python</exec_depend>
   <exec_depend>tatbot_description</exec_depend>
+  <!-- tatbot_contracts.dip (dip.py, rinse.py) and tool_spec (collision.py) are repo-local modules
+       ($TATBOT_REPO/python/tatbot_contracts/src and $TATBOT_REPO/scripts/lib on PYTHONPATH): no rosdep key -->
 
   <test_depend>python3-pytest</test_depend>
 

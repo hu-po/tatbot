@@ -1,6 +1,6 @@
 """A wrist gauge's tip derived from the fitted cartridge's tip, in place of measuring it again per camera.
 
-A wrist gauge file (calib/wrist-gauge-<arm>[-<role>].json) holds where the tip the arm commands stands in that camera's
+A wrist gauge file (calib/wrist-gauge-<arm>-<role>.json) holds where the tip the arm commands stands in that camera's
 view, `tip_cam_m`. The camera rides the tool mount, so when `tatbot ros calib apply` moves the tip by d in the mount
 (a sweep's tip after a cartridge swap), the tip moves by the same d in the camera, turned by the camera's hand-eye:
 tip_cam += R(camera <- mount) d. What `calib gauge` measured on top of the hand-eye, the camera's depth along the
@@ -19,11 +19,13 @@ not derived, and the reason is said. Pure: no ROS import, no numpy; ros_cartridg
 from __future__ import annotations
 
 import json
+import math
 import re
 from pathlib import Path
 
 RUN_ID = re.compile(r"\d{8}T\d{6}Z-[\w-]+?-[0-9a-f]{4}")
 CHAIN_MAX = 12   # runs followed back to a hand-eye: one `calib gauge` run per link
+MAX_DERIVE_MOVE_M = 0.025   # cartridge swaps move a few mm; larger jumps are a different tool body and must be measured
 
 
 class NotDerivedError(Exception):
@@ -76,12 +78,19 @@ def in_camera(mount_from_camera: list[list[float]], moved_mount: list[float]) ->
 def derive(gauge: dict, tip_then: list[float], tip_now: list[float], mount_from_camera: list[list[float]], *,
            tool_id: str, run: str, utc: str) -> dict:
     """The gauge with its tip, and its pen's cone end, moved as the tip moved in the mount from `tip_then` to
-    `tip_now`; marked `derived` with the run whose tip it follows, the gauge's own measurement kept beside it."""
+    `tip_now`; marked `derived` with the run whose tip it follows, the gauge's own measurement kept beside it.
+    Refuses cross-tool derivation from a wide-end gauge (`end_radius_m`) or moves past MAX_DERIVE_MOVE_M."""
+    if gauge.get("end_radius_m") and gauge.get("measured_with") != tool_id:
+        raise NotDerivedError(f"gauge carries wide end_radius_m from {gauge.get('measured_with')}: "
+                              f"measure {tool_id} directly instead of deriving")
+    delta_m = math.dist(tip_now, tip_then)
+    if delta_m > MAX_DERIVE_MOVE_M:
+        raise NotDerivedError(f"tip moved {delta_m * 1000:.1f} mm, past {MAX_DERIVE_MOVE_M * 1000:.0f} mm derive "
+                              f"limit: measure {tool_id} directly")
     moved = in_camera(mount_from_camera, [now - then for now, then in zip(tip_now, tip_then, strict=True)])
     out = dict(gauge)
-    for key in ("tip_cam_m", "cone_end_cam_m"):
-        if key in gauge:
-            out[key] = [value + step for value, step in zip(gauge[key], moved, strict=True)]
+    if "tip_cam_m" in gauge:
+        out["tip_cam_m"] = [value + step for value, step in zip(gauge["tip_cam_m"], moved, strict=True)]
     step = {"utc": utc, "run": run, "from_tool": gauge.get("measured_with"),
             "tip_moved_mount_mm": [round((now - then) * 1000, 3) for now, then in zip(tip_now, tip_then, strict=True)],
             "tip_moved_cam_mm": [round(value * 1000, 3) for value in moved]}

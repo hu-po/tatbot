@@ -5,18 +5,20 @@ licenses. Package dependencies are declared in their respective lockfiles.
 
 | Bundled content | Source and license |
 | --- | --- |
-| `urdf/meshes/wxai/`, `urdf/meshes/cameras/d405.stl` | [Trossen arm description](https://github.com/TrossenRobotics/trossen_arm_description/tree/21d8b360c211c2ad8a065d8f462cbec0207626e7), BSD-3-Clause. Eleven meshes match upstream bytes; `link_6.stl` is a simplified derivative. |
+| `urdf/meshes/wxai/camera_mount_d405.stl`, `urdf/meshes/cameras/d405.stl` | [Trossen arm description](https://github.com/TrossenRobotics/trossen_arm_description/tree/21d8b360c211c2ad8a065d8f462cbec0207626e7), BSD-3-Clause. Camera case and D405 body meshes match upstream bytes. |
 | `urdf/xarm7.urdf`, `urdf/meshes/xarm7_1305/` | [UFACTORY xarm_ros2 description](https://github.com/xArm-Developer/xarm_ros2/tree/d837f2e17f7f36043103b367fca3af8172626245/xarm_description), BSD-3-Clause. The xArm 7 (1305 series) xacro expanded by `scripts/gen_arm_urdf.py`, with its collision and visual meshes byte-identical; the mount, tool block and frame names are Tatbot's. |
 | `urdf/meshes/tags/` | Generated AprilTag 16h5 and 36h11 imagery, [AprilRobotics/apriltag](https://github.com/AprilRobotics/apriltag), BSD-2-Clause. |
 | `web/inkmap/public/bodies/mhr-soma-v1.*` | Derived nominal geometry, poses and region data from [SOMA-X v0.3.0](https://github.com/NVlabs/SOMA-X/tree/v0.3.0) and [MHR v1.0.1](https://github.com/facebookresearch/MHR/tree/v1.0.1), Apache-2.0. Exported by `web/inkmap/tools/export-soma.py`; topology and UVs are retained, nominal identity and browser buffers are generated. Source revisions and hashes: [model specification](config/body-models/mhr-soma-v1.json). |
-| `ros/tatbot_hardware/src/sdk_backend.cpp` | Adapted from Trossen Robotics' arm driver code, BSD-3-Clause; its notice is retained in the file and below. |
+| `web/inkmap/public/bodies/anatomy/mhr-soma-v1.anatomy.*`, `python/tatbot_surface/data/anatomy/fine/mhr-soma-v1.lod-8mm.*` | Derived per-face tissue prior (depth to bone, backing class, superficial vein distance, plus authored surface-anatomy cutaneous nerve corridors anchored to those registered bone landmarks with no third-party nerve meshes) computed from [BodyParts3D 4.0](https://dbarchive.biosciencedbc.jp/en/bodyparts3d/lic.html) (`isa_BP3D_4.0_obj_99.zip`), CC BY 4.0; the 8 mm fine sidecar subdivides the Apache-2.0 SOMA rest surface. Built by `scripts/build_body_anatomy.py` and `scripts/build_body_lod.py`; attribution notices, textbook citations, and source SHA-256s in [anatomy NOTICE](web/inkmap/public/bodies/anatomy/NOTICE), [fine NOTICE](python/tatbot_surface/data/anatomy/fine/NOTICE), and the manifests. |
+| Body observer model (not bundled) | [GEM-X](https://github.com/NVlabs/GEM-X/tree/4aef1452e5df171deff4f293c08e643eb450981e) code, Apache-2.0 (its hand utilities OpenMDW-1.1), installed into the observer's environment; its Body Pose weights, NVIDIA Open Model License; SOMA-X v0.3.3 geometry, Apache-2.0; and the YOLOX-HumanArt person detector published by OpenMMLab MMPose, whose weight licence is unreviewed. No model byte is in this repository: [the specification](config/pose-models/gem-x-v1.json) pins each file by size and hash for a node to install. |
 | `rust/vendor/realsense-rust/` | [realsense-rust](https://gitlab.com/tangram-vision/oss/realsense-rust), Apache-2.0; [license](rust/vendor/realsense-rust/LICENSE) and [upstream record](rust/vendor/realsense-rust/UPSTREAM.md) in that directory. |
-| Three `dbv3-acquired-v1` examples | Original Tatbot raster sources and native acquired outputs, CC0-1.0; [dedication](config/sim2/acquired/LICENSE.txt), recipes and per-design source metadata. |
+| Two `dbv3-acquired-v1` examples (sprout, ridges) | Original Tatbot raster sources and native acquired outputs, CC0-1.0; [dedication](config/sim2/acquired/LICENSE.txt), recipes and per-design source metadata. |
+| The `dbv3-acquired-v1` triskele and mini triskele | Generated with Google Flow (Nano Banana Pro) from a Tatbot prompt, and Tatbot's own drawing; not dedicated to the public domain and no licence granted ([notice](config/sim2/acquired/LICENSE.txt)). |
 | Three `flash-art-v1` images in `web/inkmap/public/designs/` | Generated with Google Flow (Nano Banana Pro) from Tatbot prompts; not dedicated to the public domain and no licence granted ([notice](web/inkmap/public/designs/LICENSE.txt)). |
 
-The Trossen arm SDK (v1.11.0, BSD-3-Clause) and UFACTORY's
+UFACTORY's
 [xArm-CPLUS-SDK](https://github.com/xArm-Developer/xArm-CPLUS-SDK/tree/f36794320a285c0b4bf1cd8ef181cbff6e3b794a)
-(1.18.2, BSD-3-Clause, notice below) are fetched at CMake configure time and linked
+(1.18.2, BSD-3-Clause, notice below) is fetched at CMake configure time and linked
 into `tatbot_hardware`, not vendored. DrawingBotV3 is not bundled; its acquisition tools expect a
 licensed installation supplied by the user. Other end-effector, frame and camera meshes are Tatbot's MIT work.
 The nominal body is synthetic, not a participant scan; model weights are not
@@ -332,4 +334,26 @@ Apache License
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
+```
+
+## BodyParts3D 4.0 — CC BY 4.0
+
+Derived per-face body tissue fields (both arms, both legs and feet, and the
+thoracic/back torso) in `web/inkmap/public/bodies/anatomy/`
+(`mhr-soma-v1.anatomy.bin`, `mhr-soma-v1.anatomy.json`) are computed from
+BodyParts3D 4.0 (`isa_BP3D_4.0_obj_99.zip`, SHA-256
+`40665852c49f218326590e204db91064a1ecfc3c6f8cbd7bbbcaac62c7cd409e`; raw atlas
+meshes are not committed). Cutaneous nerve distances (`dist_to_cutaneous_nerve_01mm`)
+are authored surface-anatomy corridors anchored to those registered BodyParts3D 4.0
+bone landmarks (no third-party nerve meshes, no Share-Alike datasets). Individual
+source element SHA-256 digests are recorded in
+`web/inkmap/public/bodies/anatomy/mhr-soma-v1.anatomy.json` and summarized in
+`web/inkmap/public/bodies/anatomy/NOTICE`.
+
+Required upstream attribution (licence page
+`https://dbarchive.biosciencedbc.jp/en/bodyparts3d/lic.html`, verified
+2026-11-22):
+
+```text
+BodyParts3D, © The Database Center for Life Science licensed under CC Attribution 4.0 International
 ```

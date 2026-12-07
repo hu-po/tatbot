@@ -34,6 +34,14 @@ def test_declared_caps_record_presence_and_level_and_no_volume(owner):
     assert ink_spec.load_palette_load(owner)['inkcap_medium_1'].dry is False
 
 
+def test_the_rinse_cup_takes_its_standard_level_when_given_none(owner):
+    """Water to the height of the holder's tag is the standing fill: `load CUP=water` needs no level."""
+    standard = ink_spec.load_palette(owner)['rinse_cup'].size.standard_level_m
+    assert standard == 0.020
+    assert ros_palette.declare(owner, ['CUP=water'], [])['slots']['rinse_cup']['level_lower_bound_m'] == standard
+    assert ros_palette.declare(owner, ['CUP=water'], ['CUP=12'])['slots']['rinse_cup']['level_lower_bound_m'] == 0.012
+
+
 @pytest.mark.parametrize('caps,levels', [
     ([], []), (['M1=missing-ink'], ['M1=6']), (['M1=nighthawk_black'], []),
     (['M1=nighthawk_black'], ['M1=nan']), (['M1=nighthawk_black'], ['M1=0']),

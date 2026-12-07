@@ -3,14 +3,11 @@ import type { DesignMeta } from "../core/schema.ts";
 import { useStore } from "../store.ts";
 import { useUi } from "../ui.ts";
 import { importArt } from "../exports.ts";
-import { SHORT_LIBRARY, shortLibrary, visibleLibrary } from "../library.ts";
+import { SHORT_LIBRARY, shortLibrary } from "../library.ts";
 
 /** The art library and Import art. `onPick` is what choosing means: the body places the design. */
-export function ArtworkChooser({ onPick, active = null }: { onPick: (designId: string) => void; active?: string | null; useLabel?: string }) {
-  const loaded = useStore((s) => s.designs);
-  // Filtered once per library change, never inside the selector: a selector
-  // that returns a fresh array every call re-renders forever.
-  const designs = useMemo(() => visibleLibrary(loaded), [loaded]);
+export function ArtworkChooser({ onPick }: { onPick: (designId: string) => void }) {
+  const designs = useStore((s) => s.designs);
   const browsing = useUi((s) => s.browsingAll);
   const setBrowsing = useUi((s) => s.setBrowsingAll);
   const [filter, setFilter] = useState("");
@@ -20,7 +17,7 @@ export function ArtworkChooser({ onPick, active = null }: { onPick: (designId: s
     return q ? designs.filter((d) => d.name.toLowerCase().includes(q)) : designs;
   }, [designs, browsing, filter]);
   const tile = (d: DesignMeta) => (
-    <button key={d.id} type="button" className={active === d.id ? "design active" : "design"} aria-pressed={active === d.id}
+    <button key={d.id} type="button" className="design"
       onClick={() => onPick(d.id)} aria-label={d.name} title={d.name}>
       <img src={d.path} alt="" />
       <span>{d.name}</span>

@@ -57,8 +57,8 @@ def scene_and_clouds(world_from_base, rng):
 
 
 def targets(world_from_base, rng, noise_px=0.3):
-    """The roof tag at the station, 4 x 3 tile markers on the holder: their corners where the D555 sees them."""
-    out = [overhead.Target("station", "roof tag", corners([0.30, 0.31, 0.081], 0.023), None)]
+    """The palette tag at the station, 4 x 3 tile markers on the holder: their corners where the D555 sees them."""
+    out = [overhead.Target("station", "palette tag", corners([0.30, 0.31, 0.081], 0.023), None)]
     for i, (x, y) in enumerate((x, y) for x in (0.27, 0.29, 0.31, 0.33) for y in (0.07, 0.10, 0.13)):
         out.append(overhead.Target("holder", f"tile {i}", corners([x, y, 0.051], 0.009), None, 0.8))
     for t in out:
@@ -80,6 +80,18 @@ def test_a_registration_is_recovered_from_both_regions_tags_and_depth():
     assert turn_and_shift(START, TRUE)[0] > 2.0
 
 
+@pytest.mark.parametrize("offset_m", [-0.003, 0.003])
+def test_signed_depth_miss_agrees_across_patches_with_opposite_normals(offset_m):
+    # Both wrist points stand the same distance from the plane. A plane fit can return either normal.
+    points = np.array([[0.01, 0.0, 0.5], [0.05, 0.0, 0.5]])
+    toward_camera = np.array([0.0, 0.0, -1.0])
+    scene = overhead.Scene(points, np.array([toward_camera, -toward_camera]), np.ones(2, bool))
+    clouds = [("station", points + offset_m * toward_camera)]
+
+    row = overhead.misses(np.eye(4), [], clouds, scene, K, DIST)["station"]
+    assert row["depth_median_m"] == pytest.approx(offset_m)
+
+
 def test_a_bad_tile_read_is_left_out_and_each_region_is_predicted_by_the_other():
     rng = np.random.default_rng(1)
     scene, clouds = scene_and_clouds(TRUE, rng)
@@ -93,6 +105,19 @@ def test_a_bad_tile_read_is_left_out_and_each_region_is_predicted_by_the_other()
     assert rows["fitted"]["station"]["tags_m"] < 0.0005 and rows["fitted"]["holder"]["tags_m"] < 0.0005
     assert all(rows["installed"][r]["tags_m"] > 3 * rows["fitted"][r]["tags_m"] for r in ("station", "holder"))
     assert abs(rows["fitted"]["holder"]["depth_median_m"]) < 0.0005
+
+    # The wrist fit replaces the cube registration and its error statistics.
+    old_camera = {register.COLOR: {"fit_observations": 80, "median_px": 9.0, "max_px": 14.0}}
+    installed = {"root_from_arm_base": np.eye(4).tolist(), "per_camera": old_camera}
+    candidate = overhead.record(installed, fitted, report, "wrist-fit")
+    kept = [t for t in ts if t.name != "tile 2"]
+    errors = np.concatenate([np.linalg.norm(overhead.project(t.base @ fitted[:3, :3].T + fitted[:3, 3], K, DIST)
+                                            - t.pixels, axis=1) for t in kept])
+    assert candidate["fit"]["median_px"] == pytest.approx(np.median(errors))
+    assert candidate["fit"]["p95_px"] == pytest.approx(np.percentile(errors, 95))
+    assert candidate["fit"]["max_px"] == pytest.approx(np.max(errors))
+    assert candidate["per_camera"][register.COLOR] == pytest.approx(
+        {"fit_observations": len(kept), "median_px": np.median(errors), "max_px": np.max(errors)})
 
 
 def test_a_small_tiles_markers_missed_alike_are_all_kept():
@@ -109,7 +134,7 @@ def test_a_small_tiles_markers_missed_alike_are_all_kept():
 
 
 def test_a_holder_no_d555_read_places_is_fitted_by_the_wrists_depth_alone():
-    """The forearm tile's 12 mm markers read 0 of 3 in the D555 (2026-10-22): the roof tag and both regions' depth
+    """The forearm tile's 12 mm markers read 0 of 3 in the D555 (2026-10-22): the palette tag and both regions' depth
     still recover the registration the cube's start is 2.5 deg off."""
     rng = np.random.default_rng(2)
     scene, clouds = scene_and_clouds(TRUE, rng)
@@ -122,7 +147,8 @@ def test_a_holder_no_d555_read_places_is_fitted_by_the_wrists_depth_alone():
 
 def test_stencilds_page_places_the_wrists_tile_corners_where_the_d555_sees_them():
     """The forearm tile's corners in the base (the wrist's) against stencild's page in the world: under the true
-    registration each lands where the D555 sees it; the page counts as one rigid observation, never left out."""
+    registration each lands where the D555 sees it; the page counts as one rigid observation kept whole when offset
+    together, while a single wrist marker far off its median is left out."""
     from types import SimpleNamespace
 
     tile = SimpleNamespace(corners={i: np.array([[x - 0.006, y + 0.006], [x + 0.006, y + 0.006], [x + 0.006, y - 0.006],
@@ -132,8 +158,8 @@ def test_stencilds_page_places_the_wrists_tile_corners_where_the_d555_sees_them(
     corners = {i: (base_from_page @ np.c_[c, np.zeros(4), np.ones(4)].T).T[:, :3] for i, c in tile.corners.items()}
     page = overhead.page_targets(tile, corners, TRUE @ base_from_page, 0.002, K, DIST)
     assert [t.name for t in page] == [f"page {i}" for i in range(6)]
-    assert max(overhead.target_miss_m(TRUE, t, K, DIST) for t in page) < 1e-6
-    assert min(overhead.target_miss_m(START, t, K, DIST) for t in page) > 0.002
+    assert max(overhead.tag_misses(TRUE, [t], K, DIST)["tags_m"] for t in page) < 1e-6
+    assert min(overhead.tag_misses(START, [t], K, DIST)["tags_m"] for t in page) > 0.002
     rng = np.random.default_rng(3)
     scene, clouds = scene_and_clouds(TRUE, rng)
     roof = [t for t in targets(TRUE, rng) if t.region == "station"]
@@ -148,10 +174,10 @@ def test_stencilds_page_places_the_wrists_tile_corners_where_the_d555_sees_them(
 
 
 @pytest.mark.parametrize("names, holder_views, why", [
-    (["roof tag", "tile 0"], 0, None),
-    (["roof tag"], 3, None),
-    (["roof tag"], 2, "the holder has no tile marker"),
-    (["tile 0"], 9, "no roof tag"),
+    (["palette tag", "tile 0"], 0, None),
+    (["palette tag"], 3, None),
+    (["palette tag"], 2, "the holder has no tile marker"),
+    (["tile 0"], 9, "no palette tag"),
 ])
 def test_a_region_is_measured_by_its_shared_targets_or_the_holder_by_its_depth(names, holder_views, why):
     ts = [overhead.Target("holder" if n.startswith("tile") else "station", n, np.zeros((4, 3)), np.zeros((4, 2)))
@@ -161,7 +187,7 @@ def test_a_region_is_measured_by_its_shared_targets_or_the_holder_by_its_depth(n
     assert said is None if why is None else why in said
 
 
-@pytest.mark.parametrize("frame", ["world", "right/base_link"])
+@pytest.mark.parametrize("frame", ["world", "xarm/base_link"])
 def test_the_bridges_page_is_placed_in_the_base(frame):
     from types import SimpleNamespace
 
@@ -217,8 +243,8 @@ def test_the_wrists_views_place_the_roof_tag_and_the_tiles_corners():
     assert max(np.max(np.linalg.norm(placed[i] - truth[i], axis=1)) for i in truth) < 6e-4
 
 
-def test_the_record_keeps_the_installed_cameras_and_adoption_installs_it_with_the_golden(tmp_path, monkeypatch):
-    installed = {"schema": "tatbot.arm-registration/1", "arm": "right", "calibration_id": "c" * 64,
+def test_the_record_keeps_the_installed_cameras_and_adoption_updates_both_copies(tmp_path, monkeypatch):
+    installed = {"schema": "tatbot.arm-registration/1", "arm": "xarm", "calibration_id": "c" * 64,
                  "camera_bundle_sha256": "b" * 64, "camera_bundle_path": "/bundle.json",
                  "root_from_arm_base": np.eye(4).tolist(), "world_from_arm_base": START.tolist(),
                  "world_from_root": START.tolist()}
@@ -232,21 +258,33 @@ def test_the_record_keeps_the_installed_cameras_and_adoption_installs_it_with_th
     monkeypatch.setattr(register, "VISION", tmp_path / "vision")
     monkeypatch.setattr(register, "STACK_CALIB", tmp_path / "calib")
     (tmp_path / "vision").mkdir()
-    (tmp_path / "vision" / "arm-registration-right-current.json").write_text(json.dumps(installed))
-    golden = {"world_from_base": START.tolist(), "link_from_tag": {"2": [[1.0]]}, "mode": "d555_wrist_tags"}
-    (tmp_path / "vision" / "robot-world-current.json").write_text(json.dumps(golden))
+    (tmp_path / "vision" / "arm-registration-xarm-current.json").write_text(json.dumps(installed))
     run = tmp_path / "run"
     run.mkdir()
     (run / "candidate.json").write_text(json.dumps(candidate))
-    done = overhead.adopt(run, "right")
-    assert len(done) == 3
+    done = overhead.adopt(run, "xarm")
+    assert len(done) == 2
     for directory in ("vision", "calib"):
-        now = json.loads((tmp_path / directory / "arm-registration-right-current.json").read_text())
+        now = json.loads((tmp_path / directory / "arm-registration-xarm-current.json").read_text())
         assert now["rig"]["method"] == "wrist"
-    assert json.loads((run / "replaced" / "vision" / "arm-registration-right-current.json").read_text()) == installed
-    world = json.loads((tmp_path / "vision" / "robot-world-current.json").read_text())
-    np.testing.assert_allclose(world["world_from_base"], fitted, atol=1e-12)
-    assert world["link_from_tag"] == golden["link_from_tag"] and (run / "replaced" / "robot-world-current.json").is_file()
+    assert json.loads((run / "replaced" / "vision" / "arm-registration-xarm-current.json").read_text()) == installed
+
+
+@pytest.mark.parametrize("half", [2, 3])
+def test_corner_depth_requires_at_least_half_the_full_patch(half):
+    width = 2 * half + 1
+    depth = np.zeros((width, width))
+    corner = [(half, half)]
+    depth.flat[:depth.size // 2] = 0.45
+    assert np.isnan(overhead.corner_depths(depth, corner, half)[0])
+    depth[half, half] = 0.45
+    assert overhead.corner_depths(depth, corner, half)[0] == pytest.approx(0.45)
+
+
+def test_corner_depth_does_not_sample_the_image_for_a_corner_outside_it():
+    depth = np.full((16, 16), 0.45)
+    corners = [(-5, 8), (8, -5)]
+    assert np.isnan(overhead.corner_depths(depth, corners)).all()
 
 
 def test_the_tiles_frame_is_the_pages_whatever_the_target_frame():
@@ -276,33 +314,6 @@ def test_the_tiles_frame_is_the_pages_whatever_the_target_frame():
     assert overhead.turn_deg(placed, page) < 0.3 and np.linalg.norm(placed[:3, 3] - page[:3, 3]) < 0.001
 
 
-def test_the_holder_views_start_from_rest_and_a_landed_arm_that_never_wakes_stops_the_run(monkeypatch):
-    from types import SimpleNamespace
-
-    calls = []
-
-    class Rig:
-        safety = SimpleNamespace(landed=True)
-
-        def spin(self, seconds):
-            calls.append("spin")
-
-    rig = Rig()
-    monkeypatch.setattr(overhead.program, "retreat", lambda r, kin: calls.append("land"))
-    capture = overhead.Capture.__new__(overhead.Capture)
-    capture.cal, capture.kin = SimpleNamespace(rig=rig, arm="right"), None
-
-    def wake(arm):
-        calls.append(f"wake {arm}")
-        rig.safety = SimpleNamespace(landed=False)
-
-    capture.from_rest(wake)
-    assert calls[:3] == ["land", "wake right", "spin"]
-    rig.safety = SimpleNamespace(landed=True)
-    with pytest.raises(RuntimeError, match="did not wake"):
-        capture.from_rest(lambda arm: None)
-
-
 def test_the_wrist_camera_stands_where_its_gauge_file_measured_it(tmp_path):
     """The xArm's D405s stood 4.4-5.6 mm off the robot model's mount (calib wristcam, 2026-11-09): with the gauge file
     the views, the tile's corners and the depth stand on the measured mount, without it on the model's."""
@@ -320,6 +331,7 @@ def test_the_wrist_camera_stands_where_its_gauge_file_measured_it(tmp_path):
     assert np.allclose(plain.camera_pose(q), kin.frame(q, plain.frame), atol=1e-9)
     assert np.allclose(plain.depth_pose(q), kin.frame(q, plain.depth_frame), atol=1e-9)
     measured = plain.mount.copy()
+    measured[:3, :3] = overhead.pose([0.0, 0.0, np.radians(2.0), 0, 0, 0])[:3, :3] @ measured[:3, :3]
     measured[:3, 3] += [0.003, -0.004, 0.002]
     gauge = wristcam.gauge_record(measured, tip0, "xarm", "lutin-3rl-bugpin")
     placed = overhead.Capture(cal, None, None, None, None, gauge)
@@ -350,3 +362,222 @@ def test_the_xarms_holder_views_look_at_the_tile_obliquely_where_none_looks_stra
     assert len(sent) == 3
     for _, tcp in sent:
         assert tcp[2, 3] > tile[2, 3] + 0.015
+
+
+def test_targets_from_returns_unmeasured_when_the_wrist_sees_no_roof_tag(tmp_path):
+    """When no station hold sees the palette tag, targets_from must return no station target so unmeasured() reports it
+    instead of crashing inside tag_in_base on empty views."""
+    from types import SimpleNamespace
+
+    meta = {"depth_units_m": 1e-4, "intrinsics": {"fx": 650.0, "fy": 650.0, "ppx": 32.0, "ppy": 32.0}}
+    capture = SimpleNamespace(
+        holds=[{"label": "station00", "region": "station", "q": np.zeros(7),
+                "color": np.zeros((64, 64, 3), np.uint8), "depth_raw": np.zeros((64, 64), np.uint16)}],
+        detector=SimpleNamespace(detect=lambda *a, **k: []),
+        camera=SimpleNamespace(k=WRIST_K, dist=WRIST_DIST),
+        model=0.023 * SQUARE,
+        tile=None,
+        camera_pose=lambda q: np.eye(4),
+        depth_pose=lambda q: np.eye(4),
+    )
+    targets, clouds, said = overhead.targets_from(capture, np.eye(4), np.zeros((64, 64, 3), np.uint8), {}, meta)
+    assert targets == [] and said["roof_tag_views"] == 0 and said["roof_tag_px"] == []
+    assert "no palette tag" in overhead.unmeasured(targets, clouds)
+
+
+def test_tile_in_base_excludes_markers_whose_reads_are_all_bad_and_handles_no_survivors():
+    """Markers whose only wrist reads exceed BAD_READ_PX must be dropped from corners instead of leaking bad points,
+    and rejecting every read must return empty corners instead of raising in np.concatenate."""
+    good_c = corners([0.28, 0.10, 0.05], 0.009)
+    bad_c = corners([0.32, 0.10, 0.05], 0.009)
+    views = []
+    for sign, aside in ((-1.0, (-0.02, 0.0)), (1.0, (0.02, 0.0))):
+        b_c = look_down([0.30, 0.10, 0.05], 0.25, aside)
+        cam_g = (np.linalg.inv(b_c)[:3, :3] @ good_c.T).T + np.linalg.inv(b_c)[:3, 3]
+        cam_b = (np.linalg.inv(b_c)[:3, :3] @ bad_c.T).T + np.linalg.inv(b_c)[:3, 3]
+        reads = {0: overhead.project(cam_g, WRIST_K, WRIST_DIST),
+                 1: overhead.project(cam_b, WRIST_K, WRIST_DIST) + sign * 80.0}
+        depths = {0: cam_g[:, 2], 1: cam_b[:, 2]}
+        views.append((b_c, WRIST_K, WRIST_DIST, reads, depths))
+    placed, rms, dropped = overhead.tile_in_base(views, {0: good_c, 1: bad_c})
+    assert dropped == 2 and set(placed) == {0} and rms < 1.0
+    assert np.max(np.linalg.norm(placed[0] - good_c, axis=1)) < 1e-4
+
+    only_bad = [(b_c, k, d, {1: r[1]}, {1: dp[1]}) for b_c, k, d, r, dp in views]
+    empty, empty_rms, all_dropped = overhead.tile_in_base(only_bad, {1: bad_c})
+    assert empty == {} and empty_rms == 0.0 and all_dropped == 2
+
+
+def test_solve_handles_empty_clouds_without_crashing_depth_alone_variant():
+    """unmeasured() accepts a run with targets in both regions and no depth clouds; solve() must not crash when
+    building the depth-alone diagnostic variant."""
+    rng = np.random.default_rng(7)
+    scene, _ = scene_and_clouds(TRUE, rng)
+    ts = targets(TRUE, rng)
+    assert overhead.unmeasured(ts, []) is None
+    fitted, report = overhead.solve(START, ts, [], scene, K, DIST)
+    assert turn_and_shift(fitted, TRUE)[0] < 0.05
+    assert report["variants"]["depth alone"]["turn_deg"] == pytest.approx(0.0, abs=1e-9)
+
+
+def test_overhead_run_closes_camera_and_finalizes_when_rig_fails(tmp_path, monkeypatch, capsys):
+    """If Rig() fails after open_wrist_camera() succeeded, overhead.run must still close the camera and finalize."""
+    import sys
+    from types import SimpleNamespace
+
+    import tatbot_description
+    import tatbot_motion
+    from tatbot_calib import halo, program, station, sweep, tool
+    from tatbot_session import inspect as ins
+
+    fix = station.StationFix("xarm", np.eye(4), np.array([0.3, 0.2, 0.08]), "2026-11-21T18:00:00Z", "overhead_tag")
+    station_file = tmp_path / "station.json"
+    station_file.write_text(json.dumps(fix.as_dict()))
+    reg_dir = tmp_path / "calib"
+    reg_dir.mkdir()
+    (reg_dir / "arm-registration-xarm-current.json").write_text(json.dumps({"world_from_arm_base": np.eye(4).tolist()}))
+    monkeypatch.setattr(register, "STACK_CALIB", reg_dir)
+    monkeypatch.setattr(tool, "fitted_tool",
+                        lambda repo, arm, stated: (SimpleNamespace(tool_id="lutin-7rl"), halo.Halo(0.001, 0.0003, 0.0006, 0.002)))
+    monkeypatch.setattr(ins, "print_artwork", lambda pattern: SimpleNamespace())
+    monkeypatch.setattr(tatbot_description, "robot_description", lambda *a, **k: "")
+    monkeypatch.setattr(tatbot_motion, "Kinematics", lambda *a, **k: SimpleNamespace(n=7))
+    monkeypatch.setattr(tatbot_motion, "load_motion", lambda: {})
+    monkeypatch.setattr(sweep, "equip", lambda cal, fix, motion: None)
+    monkeypatch.setattr(overhead, "placed_station", lambda cal, fix, tid, urdf: None)
+    monkeypatch.setattr(program, "place_station", lambda cal, placed: None)
+    closed = []
+    monkeypatch.setattr(ins, "open_wrist_camera", lambda **k: SimpleNamespace(close=lambda: closed.append(True)))
+    monkeypatch.setattr(program, "Rig", lambda arm: (_ for _ in ()).throw(RuntimeError("no ROS stack")))
+    finalized = []
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    fake_run = SimpleNamespace(dir=run_dir, finalize=lambda code, status="ok": finalized.append((code, status)))
+    monkeypatch.setitem(sys.modules, "tatbot_runlog", SimpleNamespace(init=lambda *a, **k: fake_run))
+    args = SimpleNamespace(arm="xarm", tool=None, station=str(station_file),
+                           run_started=station.parse_utc(fix.measured_utc), max_age_s=1e12, pattern="tile", adopt=False)
+    assert overhead.run(args) == 1
+    assert closed == [True] and finalized == [(1, "fail")]
+    assert json.loads(capsys.readouterr().out.strip().splitlines()[-1])["ok"] is False
+
+
+@pytest.mark.parametrize("matched", [0, 2])
+def test_depth_only_holder_needs_three_matched_views_before_writing(tmp_path, monkeypatch, matched):
+    from types import SimpleNamespace
+
+    rng = np.random.default_rng(7)
+    scene, clouds = scene_and_clouds(TRUE, rng)
+    roof = [t for t in targets(TRUE, rng) if t.region == "station"]
+    holder = next(c for region, c in clouds if region == "holder")
+    clouds = [("holder", holder if i < matched else holder + 1.0) for i in range(3)]
+    assert overhead.unmeasured(roof, clouds) is None
+    monkeypatch.setattr(overhead.Scene, "from_depth", lambda *args: scene)
+    adopted = []
+    monkeypatch.setattr(overhead, "adopt", lambda *args: adopted.append(args) or [])
+    messages = []
+    cal = SimpleNamespace(run=SimpleNamespace(dir=tmp_path), arm="xarm", say=messages.append)
+    installed = {"world_from_arm_base": START.tolist(), "root_from_arm_base": np.eye(4).tolist()}
+    code = overhead.write(cal, installed, roof, clouds, {"depth_m": []}, (K, DIST), {}, None, None, True)
+    assert code == 1 and not adopted and not (tmp_path / "candidate.json").exists()
+    assert any("matched" in message for message in messages)
+
+
+@pytest.mark.parametrize("count", [0, 11])
+def test_tags_in_both_regions_still_fit_when_the_d555_has_too_few_depth_points(count):
+    depth = np.zeros((24, 24))
+    depth[0, :2 * count:2] = 0.5
+    scene = overhead.Scene.from_depth(depth, K, DIST)
+    rng = np.random.default_rng(7)
+    ts = targets(TRUE, rng)
+    fitted, report = overhead.solve(START, ts, [], scene, K, DIST)
+    np.testing.assert_allclose(fitted, overhead.fit(START, ts, [], scene, K, DIST, depth=False))
+    assert "depth_points" not in report["variants"]["fitted"]["holder"]
+
+
+def test_static_color_only_capture_keeps_a_readable_empty_depth_image(tmp_path):
+    from types import SimpleNamespace
+
+    closed = []
+    camera = SimpleNamespace(capture=lambda stamp: {"image": np.zeros((2, 2, 3), np.uint8), "depth_m": None},
+                             close=lambda: closed.append(True))
+    shot = overhead.capture_static(camera, tmp_path)
+    with np.load(tmp_path / "static.npz", allow_pickle=False) as frames:
+        assert frames["overhead_depth_m"].shape == shot["depth_m"].shape == (0, 0)
+    assert closed == [True]
+
+
+def test_overhead_run_finalizes_run_log_when_registration_is_missing(tmp_path, monkeypatch):
+    """If the installed registration file is missing after tatbot_runlog.init, overhead.run must still finalize."""
+    import sys
+    from types import SimpleNamespace
+
+    import tatbot_description
+    import tatbot_motion
+    from tatbot_calib import halo, program, station, sweep, tool
+    from tatbot_session import inspect as ins
+
+    fix = station.StationFix("xarm", np.eye(4), np.array([0.3, 0.2, 0.08]), "2026-11-21T18:00:00Z", "overhead_tag")
+    (station_file := tmp_path / "station.json").write_text(json.dumps(fix.as_dict()))
+    monkeypatch.setattr(register, "STACK_CALIB", tmp_path / "missing-calib")
+    monkeypatch.setattr(tool, "fitted_tool", lambda *a: (SimpleNamespace(tool_id="lutin-7rl"), halo.Halo(0.001, 0.0003, 0.0006, 0.002)))
+    monkeypatch.setattr(ins, "print_artwork", lambda pattern: SimpleNamespace())
+    monkeypatch.setattr(tatbot_description, "robot_description", lambda *a, **k: "")
+    monkeypatch.setattr(tatbot_motion, "Kinematics", lambda *a, **k: SimpleNamespace(n=7))
+    monkeypatch.setattr(tatbot_motion, "load_motion", lambda: {})
+    monkeypatch.setattr(sweep, "equip", lambda *a: None)
+    monkeypatch.setattr(overhead, "placed_station", lambda *a: None)
+    monkeypatch.setattr(program, "place_station", lambda *a: None)
+    finalized = []
+    fake_run = SimpleNamespace(dir=tmp_path, finalize=lambda code, status="ok": finalized.append((code, status)))
+    monkeypatch.setitem(sys.modules, "tatbot_runlog", SimpleNamespace(init=lambda *a, **k: fake_run))
+    args = SimpleNamespace(arm="xarm", tool=None, station=str(station_file), run_started=station.parse_utc(fix.measured_utc),
+                           max_age_s=1e12, pattern="tile", adopt=False)
+    with pytest.raises(FileNotFoundError):
+        overhead.run(args)
+    assert finalized == [(1, "fail")]
+
+
+def test_report_uses_the_ball_placed_after_a_cartridge_swap_and_palette_shift(tmp_path, monkeypatch):
+    """A 1.5 mm palette shift is carried along with the changed TCP in both the views and their gap report."""
+    from types import SimpleNamespace
+
+    from tatbot_calib import halo, station
+    from tatbot_description import repo_root
+    from tatbot_motion import station as model
+
+    repo = repo_root(None)
+    urdf = repo / "urdf" / "palette.urdf"
+    ball_in_p = station.ball_in_palette(urdf)
+    true_ball = np.array([0.30, 0.20, 0.080])
+    # Through the installed registration START, the overhead fix sees the true physical ball off in base coordinates.
+    fix_ball = (np.linalg.inv(START) @ (TRUE @ np.append(true_ball, 1.0)))[:3]
+    palette = np.eye(4)
+    palette[:3, 3] = fix_ball - ball_in_p
+    fix = station.StationFix("xarm", palette, fix_ball, "2026-11-21T18:00:00Z", "overhead_tag")
+    rotation = halo.tool_pose(np.zeros(3), 0.0)[:3, :3]
+    tip_old = np.array([0.0, 0.0, 0.070])
+    tip_now = np.array([0.0, 0.0, 0.073])
+    shift = np.array([0.0015, 0.0, 0.0])
+    old_palette = palette.copy()
+    old_palette[:3, 3] -= shift
+    old_fix = fix.posed(old_palette, fix_ball - shift)
+    touch_ball = true_ball - shift - rotation @ (tip_now - tip_old)
+    touch = station.StationTouch("xarm", "lutin-3rl-bugpin", touch_ball, rotation, tip_old,
+                                 station.joint_offsets(repo, "xarm"), old_fix, "touch", "2026-11-21T18:05:00Z")
+
+    monkeypatch.setattr(model, "touch_path", lambda arm: tmp_path / "station-touch.json")
+    touch.write()
+    cal = SimpleNamespace(arm="xarm", repo=repo, tip0=tip_now, run=SimpleNamespace(dir=tmp_path), say=print)
+    placed = overhead.placed_station(cal, fix, "lutin-7rl", urdf)
+    assert placed is not None
+    np.testing.assert_allclose(placed.ball, true_ball, atol=1e-9)
+
+    rng = np.random.default_rng(11)
+    scene, clouds = scene_and_clouds(TRUE, rng)
+    ts = targets(TRUE, rng, noise_px=0.0)
+    monkeypatch.setattr(overhead.Scene, "from_depth", lambda *args: scene)
+    installed = {"world_from_arm_base": START.tolist(), "root_from_arm_base": np.eye(4).tolist()}
+    assert overhead.write(cal, installed, ts, clouds, {"depth_m": []}, (K, DIST), {}, placed, fix, False) == 0
+    report = json.loads((tmp_path / "report.json").read_text())
+    np.testing.assert_allclose(report["ball_gap_m"]["installed"], true_ball - fix_ball, atol=1e-12)
+    assert np.linalg.norm(report["ball_gap_m"]["fitted"]) < 5e-4

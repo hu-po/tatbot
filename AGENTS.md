@@ -1,17 +1,11 @@
 # Tatbot
 
-Dual Trossen WXAI arms, imitation learning with LeRobot. Independent build
-roots, no root Python package:
+Tatbot uses independent build roots with no root Python package.
 
 - `ros/`: the ROS 2 Jazzy drawing stack (colcon), the only drawing path; its
   design is `ros/README.md`.
-- `cpp/teleop/`: 400 Hz leader→follower teleop. CMake; the Trossen SDK is
-  fetched at configure time and the hardware-independent libraries build and
-  test without it.
 - `rust/visiond/`: camera ingestion, sync, recording, replay. Cargo. Sensors
   are described in a registry file — see `rust/visiond/config/vision.example.toml`.
-- `python/lerobot_robot_tatbot/`: the LeRobot environment for training and
-  policy serving. uv, Python 3.12.
 - `python/tatbot_surface/`: torch-free body-surface, chart and placement readers
   (numpy and scipy).
 - `web/inkmap/`, `web/inkgen/`: tattoo mapping and design generation.
@@ -19,7 +13,7 @@ roots, no root Python package:
 - `scripts/tatbot`: the CLI. `scripts/check` runs every check this tree can.
 
 Hardware requires a complete profile in `config/profiles/` — see
-`trossen-wxai.json` (fill in your arms' addresses) and `example.json`
+`xarm.json` (fill in your arm's address) and `example.json`
 (synthetic, cannot drive hardware). Example configuration lives under
 `config/examples/`; copy and adapt, never guess measured values.
 

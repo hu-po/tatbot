@@ -17,44 +17,10 @@ def test_revision_reads_deploys_file(tmp_path):
 def test_page_trim_is_read_from_the_launched_stack_yaml(tmp_path):
     path = tmp_path / "stack.yaml"
     assert config.page_trim(None) is None and config.page_trim(str(path)) is None
-    path.write_text("page:\n  trim:\n    right: [0.0012, -0.0005]\n")
-    assert config.page_trim(str(path)) == {"right": [0.0012, -0.0005]}
+    path.write_text("page:\n  trim:\n    xarm: [0.0012, -0.0005]\n")
+    assert config.page_trim(str(path)) == {"xarm": [0.0012, -0.0005]}
     path.write_text("page: {}\n")
     assert config.page_trim(str(path)) == {}
-
-
-def test_shared_stack_reader_preserves_required_installed_session_configuration(tmp_path, monkeypatch):
-    import sys
-
-    import pytest
-    from tatbot_bridge import stack
-    from tatbot_calib import cli
-
-    path = tmp_path/'ros/tatbot_bringup/config/stack.yaml'
-    path.parent.mkdir(parents=True)
-    path.write_text('registration: {right: fixture-registration}\n')
-    monkeypatch.setitem(sys.modules, 'ament_index_python.packages', None)
-    assert cli._stack(tmp_path) == stack.load(repo=tmp_path)
-    assert config.load_stack(str(path)) == {'registration': {'right': 'fixture-registration'}}
-    with pytest.raises(ImportError):
-        config.load_stack()
-
-
-def test_all_three_stack_readers_prefer_the_installed_share(tmp_path, monkeypatch):
-    import sys
-    from types import ModuleType
-
-    from tatbot_bridge import stack
-    from tatbot_calib import cli
-
-    path = tmp_path/'installed/config/stack.yaml'
-    path.parent.mkdir(parents=True)
-    path.write_text('registration: {right: installed-registration}\n')
-    package = ModuleType('ament_index_python.packages')
-    package.get_package_share_directory = lambda name: str(path.parent.parent)
-    monkeypatch.setitem(sys.modules, 'ament_index_python', ModuleType('ament_index_python'))
-    monkeypatch.setitem(sys.modules, 'ament_index_python.packages', package)
-    assert config.load_stack() == cli._stack(tmp_path) == stack.load(repo=tmp_path)
 
 
 def test_the_page_comes_from_the_installed_print(tmp_path):
@@ -71,3 +37,8 @@ def test_the_page_comes_from_the_installed_print(tmp_path):
     found = config.print_page(repo_root(None), page, tmp_path)
     assert found == {"source": "stencil", "pattern_id": "stencil-half", "size_m": [0.083, 0.127],
                      "clear_m": [0.045, 0.089], "max_lost_s": 5.0, "geometry": "print stencil-half"}
+
+    constellation_page = {**page, "source": "constellation"}
+    assert config.print_page(repo_root(None), constellation_page, tmp_path) == {
+        **constellation_page, "geometry": "stack.yaml",
+    }

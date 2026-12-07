@@ -46,10 +46,20 @@ export function overlapShare(rest: THREE.BufferGeometry, a: Placement, b: Placem
   return hits / SAMPLES_PER_SIDE ** 2;
 }
 
+/** The larger share either placement gives up to the other: symmetric so a large design covering a small one still counts. */
+export function pairOverlapShare(rest: THREE.BufferGeometry, a: Placement, b: Placement): number {
+  return Math.max(overlapShare(rest, a, b), overlapShare(rest, b, a));
+}
+
 /** Every pair of placements sharing skin, with the larger share either gives up to the other. */
 export function overlaps(rest: THREE.BufferGeometry, placements: readonly Placement[]): { a: Placement; b: Placement; share: number }[] {
   return placements.flatMap((a, index) => placements.slice(index + 1).flatMap((b) => {
-    const share = Math.max(overlapShare(rest, a, b), overlapShare(rest, b, a));
+    const share = pairOverlapShare(rest, a, b);
     return share >= OVERLAP_NOTICE_SHARE ? [{ a, b, share }] : [];
   }));
+}
+
+/** Every other placement sharing skin with `target`, using the same symmetric threshold as `overlaps`. */
+export function overlappingPlacements(rest: THREE.BufferGeometry, target: Placement, placements: readonly Placement[]): Placement[] {
+  return placements.filter((other) => other.id !== target.id && pairOverlapShare(rest, target, other) >= OVERLAP_NOTICE_SHARE);
 }

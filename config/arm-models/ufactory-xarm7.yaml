@@ -15,9 +15,14 @@ joints: [   # controller order
   {"name": "joint6", "kind": "revolute", "role": "wrist"},
   {"name": "joint7", "kind": "revolute", "role": "wrist"}      # turns the pen about itself: R7 holds it on its axis
 ]
-# Where it rests: 0 -14.152 0 52.082 0 66.259 0 deg, a home the arm moved to on 2026-11-03:
-# the pen straight down, its mount 400 mm out along the base's x axis.
-rest: [0.0, -0.246998996, 0.0, 0.909002381, 0.0, 1.156437709, 0.0]
+# ==== THE REST POSE: the one place it is defined (docs/robot.md "Rest pose"). ====
+# Where the arm parks: a landing ends here, a stack start expects to find it here, calibration and planning start from
+# it, and its self-motion (posture, below) pulls toward it. Radians, in the joint order above. Edit it here when the
+# rig is relocated and the arm needs a different parked pose, then `tatbot ros deploy` and `tatbot ros up`.
+# Now: -31.51 -11.46 0 31.51 0 42.97 -63.03 deg, parked tucked off to the side of the elevated bench mount
+# (2026-12-04): pen straight down at r=362 mm, z=+102 mm, clearing the overhead D555's view of the workspace
+# and palette while keeping the EE fiducial cube squarely in frame.
+rest: [-0.55, -0.20, 0.0, 0.55, 0.0, 0.75, -1.10]
 # Its self-motion: seven joints for a pose's six leave one, which CLIK spends pulling every joint toward rest at
 # gain_s through the task's null space (the tip never feels it). Rest keeps joint3 at 0 (the elbow up, over the
 # shoulder-wrist line), joint6 bent 66 deg off the wrist's singularity at 0, and joint7 inside its window.
@@ -27,14 +32,16 @@ posture:
                                   # dips, strokes and landing of two 47-stroke runs, 2026-11-12/13); a wrist-camera
                                   # calibration's holds stand over a radian from the target, where the unbounded pull
                                   # alone passed the 1 rad/s pen-up joint cap
+  # Explicit upright centered drawing posture (decoupled from the side-tucked `rest` pose above so CLIK's nullspace
+  # keeps the elbow up over the workspace instead of pulling j1/j7 sideways and dropping the elbow).
   target: [0.0, -0.246998996, 0.0, 0.909002381, 0.0, 1.156437709, 0.0]
   weights: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
 # Joint-space cost of an inspect view's move: wrist moves cost more.
 view_weights: [1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0]
 # Each wrist joint's range for inspect's own moves, in joint order: all three at their limits. No cables limit joint5
-# and joint6 on R7; R7's cable and bracket keep joint7 to -80..+85 deg, its limits in urdf/xarm7.urdf
+# and joint6 on R7; R7's cable and bracket keep joint7 to +-108 deg, its limits in urdf/xarm7.urdf
 # (scripts/gen_arm_urdf.py), which every planner keeps to. The next end effector states its own.
-wrist_range_rad: [[-3.1101767, 3.1101767], [-1.75, 3.1101767], [-1.3962634, 1.4835299]]
+wrist_range_rad: [[-3.1101767, 3.1101767], [-1.6929693744344996, 3.1101767], [-1.8849556, 1.8849556]]
 # The wrist's links as spheres about their frames (link, radius m), which a station move keeps clear of the overhead
 # camera's post (tatbot_calib.reach): link7 under R7's 72 mm adapter, links 6 and 5 their 78-90 mm housings' half
 # widths (their meshes, urdf/meshes/xarm7_1305), and the forearm. Links 4 and 5 run 0.18-0.2 m long, past their
@@ -54,6 +61,7 @@ fake_plant:
 # The controller's own collision detection, 0 (off) to 5, set at connect: the contact backstop with the plan-time
 # depth bound (2026-11-07). 3 is what the arm ran before; P2 measures the trip force at each level.
 collision_sensitivity: 3
-# None. The controller's DH parameters read exactly nominal, yet its own FK differs from the URDF's by 3.8 mm rms, and
-# joint offsets explained only a third of that (2026-11-03): no refit. Its page placement comes from the cameras.
+# None: no joint-offset refit. urdf/xarm7.urdf is built from the controller's own per-unit kinematics
+# (config/xarm-kinematics.yaml, 2026-11-09), which are not nominal; against the nominal URDF before them its FK differed by
+# 3.8 mm rms and joint offsets explained only a third of that (2026-11-03). Its page placement comes from the cameras.
 calibrated_offsets: []

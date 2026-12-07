@@ -1,13 +1,11 @@
-"""Every test here reads the station touch it writes itself: the ros node's live one (~/tatbot-ros/calib) would set the
-dips' heading the executor's pen heading prefers (ArmExecutor._dip_heading). And every test's rig is the WXAI wrist with
-its two D405s, whichever arm vision.toml mounts them on today (the xArm since 2026-11-08)."""
+"""The session tests use a local station touch and a synthetic registry for both xArm D405s."""
 from __future__ import annotations
 
 import os
 
 import pytest
 
-PINK_WRIST = """
+XARM_WRIST = """
 schema_version = 1
 [sync]
 """ + "".join(f"""
@@ -16,10 +14,10 @@ name = "{name}"
 serial = "{serial}"
 role = "{role}"
 group = "d405"
-arm = "right"
+arm = "xarm"
 owner_role = "ros"
-optical_frame = "right/{prefix}_color_optical_frame"
-depth_optical_frame = "right/{prefix}_depth_optical_frame"
+optical_frame = "xarm/{prefix}_color_optical_frame"
+depth_optical_frame = "xarm/{prefix}_depth_optical_frame"
 [cameras.realsense.color]
 stream = "color"
 width = 640
@@ -32,8 +30,8 @@ width = 640
 height = 480
 fps_num = 30
 fps_den = 1
-""" for name, serial, role, prefix in (("realsense2", "000000000000", "wrist_2", "realsense"),
-                                       ("realsense1", "000000000001", "wrist_1", "realsense_lower")))
+""" for name, serial, role, prefix in (("realsense2", "000000000000", "wrist_2", "realsense2"),
+                                       ("realsense1", "000000000001", "wrist_1", "realsense1")))
 
 
 @pytest.fixture(autouse=True)
@@ -44,12 +42,12 @@ def _no_live_station_touch(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _pink_wrist_cameras(tmp_path, monkeypatch):
+def _xarm_wrist_cameras(tmp_path, monkeypatch):
     import tatbot_description  # noqa: F401  (it puts scripts/lib, wrist_cameras' home, on the path)
     import wrist_cameras
 
     path = tmp_path / "vision.toml"
-    path.write_text(PINK_WRIST)
+    path.write_text(XARM_WRIST)
     monkeypatch.setattr(wrist_cameras, "registry_path", lambda _repo: path)
 
 

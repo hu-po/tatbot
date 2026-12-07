@@ -1,11 +1,11 @@
 """Idle stop: a locally hosted generator that goes away when nobody is using it.
 
-The model is ~13 GB of VRAM on a node that also runs simulation, and a warm
-start is about half a minute, so the generator is meant to be started on
-demand and to leave by itself. Only real work counts as use: `/api/generate`
-touches the timer, health probes and page loads do not.
+The model takes ~13 GB of VRAM on a shared GPU node, and a warm start is
+about half a minute, so the generator is meant to be started on demand and
+to leave by itself. Only real work counts as use: generation requests (the
+HTTP API and the page) hold the timer, health probes and page loads do not.
 
-Disabled (`timeout_s == 0`) under ZeroGPU, where the Space owns the lifecycle.
+Disabled (`timeout_s == 0`) on a Space, where the Hub owns the lifecycle.
 
 Stdlib only, and no model import, so `web/inkgen/tests/test_idle.py` can drive
 the whole thing with an injected clock on any node.
@@ -23,12 +23,12 @@ DEFAULT_IDLE_STOP_S = 900
 POLL_S = 5.0
 
 
-def idle_stop_seconds(env: dict[str, str] | os._Environ = os.environ, *, zero_gpu: bool = False) -> int:
+def idle_stop_seconds(env: dict[str, str] | os._Environ = os.environ, *, hosted: bool = False) -> int:
     """Seconds of idleness before the process stops; 0 never stops.
 
-    ZeroGPU forces 0: on the Hub the Space, not this timer, owns the lifecycle.
+    On a Space (`hosted=True`), the Hub owns the lifecycle and this timer is off.
     """
-    if zero_gpu:
+    if hosted:
         return 0
     raw = (env.get("INKGEN_IDLE_STOP_S") or "").strip()
     if not raw:
@@ -78,17 +78,6 @@ class IdleStop:
     def enabled(self) -> bool:
         return self.timeout_s > 0
 
-    @property
-    def fired(self) -> bool:
-        with self._lock:
-            return self._fired
-
-    def touch(self) -> None:
-        """Record real work. Health probes must not call this."""
-        with self._lock:
-            self._last = self._monotonic()
-            self._last_wall = self._wall()
-
     @contextmanager
     def hold(self) -> Iterator[None]:
         """Keep the generator alive for the length of one request."""
@@ -102,35 +91,23 @@ class IdleStop:
                 self._last = self._monotonic()
                 self._last_wall = self._wall()
 
-    def idle_s(self) -> float:
-        with self._lock:
-            return 0.0 if self._busy else max(0.0, self._monotonic() - self._last)
-
-    def remaining_s(self) -> float | None:
-        """Seconds until the stop, or None when the timer is disabled."""
-        if not self.enabled:
-            return None
-        return round(max(0.0, self.timeout_s - self.idle_s()), 1)
-
     def state(self) -> dict[str, object]:
         """The health document's idle fields."""
         with self._lock:
-            last_wall = self._last_wall
-            busy = self._busy
-        return {"idle_stop_s": self.timeout_s if self.enabled else None,
-                "idle_stop_in_s": self.remaining_s(),
-                "last_request_unix": round(last_wall, 1) if last_wall is not None else None,
-                "requests_in_flight": busy}
-
-    def expired(self) -> bool:
-        return self.enabled and not self.fired and self.idle_s() >= self.timeout_s
+            remaining = None
+            if self.enabled:
+                idle = 0.0 if self._busy else max(0.0, self._monotonic() - self._last)
+                remaining = round(max(0.0, self.timeout_s - idle), 1)
+            return {"idle_stop_s": self.timeout_s if self.enabled else None,
+                    "idle_stop_in_s": remaining,
+                    "last_request_unix": round(self._last_wall, 1) if self._last_wall is not None else None,
+                    "requests_in_flight": self._busy}
 
     def check(self) -> bool:
         """Stop once when idle long enough. Returns whether it fired."""
-        if not self.expired():
-            return False
         with self._lock:
-            if self._fired:
+            if (not self.enabled or self._fired or self._busy
+                    or max(0.0, self._monotonic() - self._last) < self.timeout_s):
                 return False
             self._fired = True
         print(f"inkgen: idle for {self.timeout_s} s — stopping (INKGEN_IDLE_STOP_S=0 keeps it running)", flush=True)

@@ -115,8 +115,8 @@ thead th{{font-size:12px;color:#52655b;text-transform:uppercase}}small{{display:
 <section class="panel"><h2>Where the time goes</h2><div class="scroll"><table>
 <thead><tr><th>Component</th><th>Minutes</th><th>Share</th><th>Basis</th></tr></thead>
 <tbody>{components}</tbody></table></div></section>
-<section class="panel"><h2>What drives the costs</h2><p class="note">Dips and rinses use fixed gaps only where
-the compiler left their costs out. Initial selections and changes keeping the same cartridge and ink add no
+<section class="panel"><h2>What drives the costs</h2><p class="note">Dips, rinses and swaps use fixed gaps only where
+the compiler left their costs out. Initial selections (without rinse_first) and changes keeping the same cartridge and ink add no
 rinse or swap. Touchdowns exclude chunks that continue pen-down. Counts explain costs; they do not change paths.</p>
 <div class="scroll"><table><thead><tr><th>Resource / ink / cartridge</th><th>Path mm</th><th>Chunks</th>
 <th>Touchdowns</th><th>Dips</th><th>Rinses</th><th>Swaps</th></tr></thead><tbody>{resources}</tbody></table></div></section>

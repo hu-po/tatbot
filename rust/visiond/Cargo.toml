@@ -11,24 +11,22 @@ description = "Tatbot 2.0 sensor capture, timestamping, and evidence service"
 default = []
 zenoh = ["dep:tatbot-bus", "dep:zenoh", "dep:image"]
 realsense = ["dep:realsense-rust"]
-realsense-raw-clock = ["realsense", "realsense-rust/raw-device-clock"]
 rerun = ["dep:rerun", "dep:urdf-rs", "dep:image", "dep:rayon", "dep:re_log_encoding", "dep:re_log_types"]
 fiducials = ["dep:apriltag", "dep:nalgebra", "dep:rayon"]
 
 [dependencies]
 tatbot-bus = { path = "../tatbot-bus", features = ["zenoh"], optional = true }
-zenoh = { version = "1.10", default-features = false, features = ["transport_tcp"], optional = true }
+zenoh = { version = "1.10.2", default-features = false, features = ["transport_tcp"], optional = true }
 anyhow = "1"
 libc = "0.2"
-clap = { version = "4", features = ["derive", "env"] }
+clap = { version = "4.6.7", features = ["derive", "env"] }
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 sha2 = "0.10"
-toml = "0.9"
+toml = "1.2.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-url = "2"
 
 realsense-rust = { version = "=1.3.0", optional = true }
 rerun = { version = "0.36.0", optional = true }

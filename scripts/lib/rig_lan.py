@@ -48,9 +48,9 @@ echo "$s"
 # Writes stdin to $1 as root unless it already holds exactly that; prints written|unchanged.
 PUT = """put() {
   new=$(cat)
-  if [ "$(sudo -n cat "$1" 2>/dev/null)" = "$new" ]; then echo unchanged; return 1; fi
-  sudo -n mkdir -p "$(dirname "$1")"
-  printf '%s\\n' "$new" | sudo -n tee "$1" >/dev/null
+  if old=$(sudo -n cat "$1" 2>/dev/null) && [ "$old" = "$new" ]; then echo unchanged; return 0; fi
+  sudo -n mkdir -p "$(dirname "$1")" || return 1
+  printf '%s\\n' "$new" | sudo -n tee "$1" >/dev/null || return 1
   echo written
 }
 """
@@ -64,7 +64,9 @@ if ! command -v chronyd >/dev/null; then
 fi
 grep -qs '^confdir /etc/chrony/conf.d' /etc/chrony/chrony.conf \\
   || {{ echo "/etc/chrony/chrony.conf reads no /etc/chrony/conf.d" >&2; exit 1; }}
-if put {rig_lan.CHRONY_SERVER_FILE} || [ -n "$fresh" ]; then
+state=$(put {rig_lan.CHRONY_SERVER_FILE})
+echo "$state"
+if [ "$state" = written ] || [ -n "$fresh" ]; then
   sudo -n systemctl enable -q chrony
   sudo -n systemctl restart chrony
 fi
@@ -77,11 +79,15 @@ else echo none; fi"""
 CHRONY_SCRIPT = PUT + f"""set -e
 grep -qs '^sourcedir /etc/chrony/sources.d' /etc/chrony/chrony.conf \\
   || {{ echo "/etc/chrony/chrony.conf reads no /etc/chrony/sources.d" >&2; exit 1; }}
-if put {rig_lan.CHRONY_CLIENT_FILE}; then sudo -n chronyc reload sources >/dev/null; fi
+state=$(put {rig_lan.CHRONY_CLIENT_FILE})
+echo "$state"
+if [ "$state" = written ]; then sudo -n chronyc reload sources >/dev/null; fi
 """
 
 TIMESYNCD_SCRIPT = PUT + f"""set -e
-if put {rig_lan.TIMESYNCD_FILE}; then sudo -n systemctl restart systemd-timesyncd; fi
+state=$(put {rig_lan.TIMESYNCD_FILE})
+echo "$state"
+if [ "$state" = written ]; then sudo -n systemctl restart systemd-timesyncd; fi
 """
 
 # The source a client syncs from now: chrony's selected server, or timesyncd's.

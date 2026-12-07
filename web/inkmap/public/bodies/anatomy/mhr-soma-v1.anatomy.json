@@ -1,0 +1,4753 @@
+{
+  "schema": "tatbot.body-anatomy/1",
+  "authority": "prior_only",
+  "note": "Prior only: selects starting settings and where to measure; never a motion limit.",
+  "body": {
+    "model_spec_id": "mhr-soma-v1",
+    "model_spec_sha256": "234a951c4e534b5ec7826907eaf2ee86d1d287f62e26e530b85e1dff5d44bd1d",
+    "identity_sha256": "ed4b000260e5e5598ea00848b6f664a828a241e1791afa292e12b8db54d1a993",
+    "topology_sha256": "e0ca7ee25dc0b4c8d841bb2626e364bb88b7af7fae037e30854728842e320a18",
+    "rest_surface_sha256": "caa66dff9b3625771c8f4c35bfe59556d30acdc3800880106f98f0ce75c49a95",
+    "asset_sha256": "e0431426524852e6e9822b9fef8401537da8887796aed5521f1abfccb4a9a716"
+  },
+  "payload": {
+    "path": "mhr-soma-v1.anatomy.bin",
+    "sha256": "67bb336ebb1026fc78039fa53e6707cb519cf4d2d61a2c83b87bf78639baaef9",
+    "face_count": 36108,
+    "record_bytes": 10,
+    "byte_length": 361080,
+    "endian": "little",
+    "layout": "<HHHBBH",
+    "unit_m": 0.0001,
+    "unit_mm": 0.1,
+    "sentinel": 65535,
+    "fields": [
+      {
+        "name": "depth_to_bone_ray_01mm",
+        "type": "uint16",
+        "unit": "0.1 mm",
+        "sentinel": 65535
+      },
+      {
+        "name": "dist_to_bone_3d_01mm",
+        "type": "uint16",
+        "unit": "0.1 mm",
+        "sentinel": 65535
+      },
+      {
+        "name": "dist_to_superficial_vein_01mm",
+        "type": "uint16",
+        "unit": "0.1 mm",
+        "sentinel": 65535
+      },
+      {
+        "name": "backing_class",
+        "type": "uint8",
+        "enum": [
+          "unmapped",
+          "bone",
+          "tendon",
+          "muscle",
+          "fat"
+        ]
+      },
+      {
+        "name": "flags",
+        "type": "uint8",
+        "bits": {
+          "mapped": 0,
+          "depth_to_bone_valid": 1,
+          "backing_class_valid": 2,
+          "superficial_vein_valid": 3,
+          "low_confidence": 4,
+          "bone_protrusion_clamped": 5,
+          "interosseous_gap": 6,
+          "cutaneous_nerve_valid": 7
+        }
+      },
+      {
+        "name": "dist_to_cutaneous_nerve_01mm",
+        "type": "uint16",
+        "unit": "0.1 mm",
+        "sentinel": 65535,
+        "distance_mask": 32767,
+        "low_confidence_bit": 15
+      }
+    ]
+  },
+  "coverage": {
+    "regions": [
+      "left_arm",
+      "right_arm",
+      "left_leg",
+      "right_leg",
+      "torso"
+    ],
+    "sites": [
+      "shoulder_cap",
+      "bicep",
+      "tricep",
+      "elbow",
+      "elbow_ditch",
+      "forearm",
+      "wrist",
+      "hand",
+      "palm",
+      "knuckles",
+      "fingers",
+      "thumb",
+      "thigh",
+      "knee",
+      "knee_ditch",
+      "calf",
+      "shin",
+      "achilles",
+      "ankle",
+      "heel",
+      "instep",
+      "foot_top",
+      "sole",
+      "toes",
+      "chest",
+      "pec",
+      "sternum",
+      "underboob",
+      "collarbone",
+      "ribs",
+      "traps",
+      "upper_back",
+      "mid_back",
+      "lower_back",
+      "spine",
+      "sacrum"
+    ],
+    "mapped_faces": 24340,
+    "total_faces": 36108,
+    "left_arm_faces": 7166,
+    "right_arm_faces": 7170,
+    "left_leg_faces": 4177,
+    "right_leg_faces": 4175,
+    "torso_faces": 1652,
+    "cutaneous_nerve_faces": 19531,
+    "cutaneous_nerve_sites": [
+      "forearm",
+      "wrist",
+      "hand",
+      "palm",
+      "knuckles",
+      "fingers",
+      "thumb",
+      "knee",
+      "knee_ditch",
+      "calf",
+      "shin",
+      "achilles",
+      "ankle",
+      "heel",
+      "instep",
+      "foot_top",
+      "sole",
+      "toes"
+    ],
+    "unmapped_note": "Anterior/lateral abdomen and groin (stomach, navel, obliques, groin: missing rectus abdominis, internal oblique, transversus abdominis and adipose), gluteal/hip and axilla (buttock, hip, armpit: adipose pad, asymmetric SOMA buttock labels, and hanging-vs-T-pose fold), and head/neck remain unmapped until source coverage and registration support them."
+  },
+  "sources": [
+    {
+      "id": "bodyparts3d-4.0",
+      "name": "BodyParts3D",
+      "version": "4.0 (isa_BP3D_4.0_obj_99)",
+      "url": "https://dbarchive.biosciencedbc.jp/data/bodyparts3d/LATEST/isa_BP3D_4.0_obj_99.zip",
+      "archive_filename": "isa_BP3D_4.0_obj_99.zip",
+      "archive_sha256": "40665852c49f218326590e204db91064a1ecfc3c6f8cbd7bbbcaac62c7cd409e",
+      "spdx_license": "CC-BY-4.0",
+      "license_url": "https://dbarchive.biosciencedbc.jp/en/bodyparts3d/lic.html",
+      "license_checked_date": "2026-11-22",
+      "attribution_required": true,
+      "credit": "BodyParts3D, © The Database Center for Life Science licensed under CC Attribution 4.0 International",
+      "structures_used": {
+        "registration_skin_element": "FJ2810",
+        "arm_bones_per_side": 30,
+        "arm_girdle_bones_loaded_not_baked_in_arms": 2,
+        "arm_muscle_elements_per_side": 47,
+        "leg_bones_per_side": 32,
+        "leg_muscle_elements_per_side": 62,
+        "torso_bone_elements": 65,
+        "torso_muscle_elements": 77,
+        "named_superficial_veins": {
+          "arms": {
+            "left": [
+              {
+                "element_id": "FJ2220",
+                "fma": "FMA:13326",
+                "name": "left cephalic vein"
+              },
+              {
+                "element_id": "FJ2218",
+                "fma": "FMA:22910",
+                "name": "left basilic vein"
+              },
+              {
+                "element_id": "FJ2235",
+                "fma": "FMA:22965",
+                "name": "left median cubital vein"
+              },
+              {
+                "element_id": "FJ2234",
+                "fma": "FMA:22969",
+                "name": "left median antebrachial vein"
+              },
+              {
+                "element_id": "FJ2228",
+                "fma": "FMA:62507",
+                "name": "dorsal venous network of left hand"
+              }
+            ],
+            "right": [
+              {
+                "element_id": "FJ2272",
+                "fma": "FMA:13325",
+                "name": "right cephalic vein"
+              },
+              {
+                "element_id": "FJ2270",
+                "fma": "FMA:22909",
+                "name": "right basilic vein"
+              },
+              {
+                "element_id": "FJ2287",
+                "fma": "FMA:22964",
+                "name": "right median cubital vein"
+              },
+              {
+                "element_id": "FJ2286",
+                "fma": "FMA:22968",
+                "name": "right median antebrachial vein"
+              },
+              {
+                "element_id": "FJ2280",
+                "fma": "FMA:62506",
+                "name": "dorsal venous network of right hand"
+              }
+            ]
+          },
+          "legs": {
+            "left": [
+              {
+                "element_id": "FJ2103",
+                "fma": "FMA:21380",
+                "name": "left great saphenous vein"
+              },
+              {
+                "element_id": "FJ2121",
+                "fma": "FMA:44335",
+                "name": "left small saphenous vein"
+              },
+              {
+                "element_id": "FJ2059",
+                "fma": "FMA:44882",
+                "name": "dorsal venous arch of left foot (lateral)"
+              },
+              {
+                "element_id": "FJ2060",
+                "fma": "FMA:44882",
+                "name": "dorsal venous arch of left foot (medial)"
+              },
+              {
+                "element_id": "FJ2128",
+                "fma": "FMA:44884",
+                "name": "plantar venous arch of left foot"
+              }
+            ],
+            "right": [
+              {
+                "element_id": "FJ2145",
+                "fma": "FMA:21379",
+                "name": "right great saphenous vein"
+              },
+              {
+                "element_id": "FJ2176",
+                "fma": "FMA:44334",
+                "name": "right small saphenous vein"
+              },
+              {
+                "element_id": "FJ2061",
+                "fma": "FMA:44881",
+                "name": "dorsal venous arch of right foot (lateral)"
+              },
+              {
+                "element_id": "FJ2062",
+                "fma": "FMA:44881",
+                "name": "dorsal venous arch of right foot (medial)"
+              },
+              {
+                "element_id": "FJ2129",
+                "fma": "FMA:44883",
+                "name": "plantar venous arch of right foot"
+              }
+            ]
+          },
+          "torso": "unmapped (BodyParts3D 4.0 has no dorsal back superficial venous network and only sparse axillary/epigastric veins)"
+        },
+        "omitted_structures": "BodyParts3D 4.0 omits latissimus dorsi, rectus abdominis, internal oblique, transversus abdominis, subcutaneous adipose tissue, and limb/torso cutaneous nerves.",
+        "cutaneous_nerves": "authored_surface_anatomy_prior (no third-party nerve meshes; 6 bilateral limb nerve corridors anchored to registered BodyParts3D 4.0 bone landmarks — see cutaneous_nerves)"
+      },
+      "file_sha256s": {
+        "FJ1383.obj": "d7bce4728ada3797b2ada290797ee98aeaf1d43d0279d83401c9d54ff72add3f",
+        "FJ1383M.obj": "9da478797a43866ef3b3e4750b76d37de5d35b3fd3fe659935200cb2426dd139",
+        "FJ1384.obj": "76db533b5ef8f3d4a85d142e0e5f7297c8996d0a75efcc4c5124d7643857e3a5",
+        "FJ1384M.obj": "66543fc74c686eb86051f82c9b7ed3931c0a5b72ebb14ff2e90ccbf65a70b522",
+        "FJ1385.obj": "76ad80b70d292c181e8947d623ddee8f373a20813e4d0fc8842c9b29800234a6",
+        "FJ1385M.obj": "7b8bad4fbf9ab385a923da194a35a1fb06c42d7301d4977e736f8da0f6f7db0a",
+        "FJ1386.obj": "aa653c971e6d50e27f0b0aa90e5a6bdf453038bc4c63c51395425d4e0f4bfa26",
+        "FJ1386M.obj": "f426c6d272285a14f588a479e91093b56f39862b90b7c614ca37c6d2b68a9f8f",
+        "FJ1387.obj": "11b4051e92be3f915e1ca7be08be43f1d8fc360d391903e6b0a83cda69b0a00f",
+        "FJ1387M.obj": "31a1eeffb990dc0f73817c3d53459bf3ef41b764a4c77eb04734f9d7e341c065",
+        "FJ1388.obj": "9b38a442bc6c67ecf339aa16a98f0c1aa3b83ec0f664cd6a443eed3ce381b464",
+        "FJ1388M.obj": "ab3cd072c60f5f08f8b02866569b99e4050d52b3da1e0c3585630278863b6e6a",
+        "FJ1389.obj": "86b7a17497e4efde3030ec8e542178caba1c875a7af62d491ef8c89e42528444",
+        "FJ1389M.obj": "56b4b576426370d783dbf71f4e37922411644b3146fea22c6cde7c7800e061e9",
+        "FJ1390.obj": "3053f68fa151832744775c9aa012e13ef575657ffc2638fcd466e49defcc86ad",
+        "FJ1390M.obj": "c10d0f8d9c56f95701d695be297c228e679d5929076a577cef82073d1be5e773",
+        "FJ1391.obj": "82b364ba67142432c00427d87596e82fafa4524929273e20a75aa6062f553d52",
+        "FJ1391M.obj": "bca42e734f25c397d2be5bee832c1abb263ba2c0263f8fb9c1fc3b961d31d183",
+        "FJ1393.obj": "4403ddd8a9fffab7fdf1cbb28fd9b90f461913bd9c28cfea23fc512844668985",
+        "FJ1393M.obj": "70464799f8eb4602132a0c94d955779e5a817d96dce207c7777a7e3a969eb858",
+        "FJ1394.obj": "621dc10e974bcc1c53a8843bf1db3a1c322c8327d279010c58533bd28952bf08",
+        "FJ1394M.obj": "18df6c6fe718aa0d60f4a98ad9ed3dab7d95c1da0aacd641a498b97ddf31ceb6",
+        "FJ1395.obj": "0c22806bfd2a0f8745023a7d438250411f9d013f3d966c5c75335f5b57f8e142",
+        "FJ1395M.obj": "f9b7a8bc5db9ff1c7a6dc25fb15cdac175c96d4a52ec9304709dff5468e8a11b",
+        "FJ1396.obj": "778a43d6a1540626e4e13f29c75a4ec75d335abd37ee9c7fdee4eea8188116e1",
+        "FJ1396M.obj": "9c20236d9fc8b34638f313248ec940dfa08c67718324d9cd21fed6beda989411",
+        "FJ1397.obj": "d7f3aa44801171baade1a59c40a8f8bda72097bec07047f93f24ebaac4546cb4",
+        "FJ1397M.obj": "43545b226adb517579273570e6bcb30943c5f22a1687aba6e11d6e1634175f05",
+        "FJ1398.obj": "346020de3eb54e85a76fed52b2742fb86c596db4a413a717ce93d55a6d589b34",
+        "FJ1398M.obj": "b5ac05430038cb79e795e8f957219f2cb1c4a7f5c30139745a8d44f7cd562bd9",
+        "FJ1399.obj": "fbe4139cda56df2fe947b59c6e09e20d6b0384760d3425056f48ff5f7aa6a84d",
+        "FJ1399M.obj": "c563ffeca1d282cf206accf4bc8f6052ede6e50089b04e8018704bf20e012c60",
+        "FJ1400.obj": "e09959b4180b40e4272430e9cd7bd1fbfce954cd9c39236a3acca1a4fc495553",
+        "FJ1400M.obj": "d598846d1738e708a810a4a1b621fddce3f0b170ccb8e9905cf1720108018567",
+        "FJ1401.obj": "388e7598162d73b22c18d198b9fa4abb5359eb95ffbbfbf0941740df85e0a4f6",
+        "FJ1401M.obj": "0d4bbe6e641e42b29c32bee8e8e9ad627ff8ed52c1eb6daf805e4661aab3c14f",
+        "FJ1402.obj": "f5165be945dbae2a81a1261b5f5c169c9ba677e80c70af263a08efc2f57f3f53",
+        "FJ1402M.obj": "6b2f97b45dddd3045655cd1495f09db6baa4d3b9c19a84af5e00f0745c193d88",
+        "FJ1403.obj": "e9a3ed2907b10d8f4d93c78f04eb0c4b3b96a44230958b90979a0d7142695fdd",
+        "FJ1403M.obj": "e4c650b3ce2ede4c4a4203a90bd553c1bcc82b0c7931180ec54251d744142759",
+        "FJ1404.obj": "04351a6f38fcadfe953f5e4bc7ab2c0bf568363bfc5f7985bfa51ea24bb85ee2",
+        "FJ1404M.obj": "548a7daab9c9609d01d7f7b6173c594cd6b782a362066770dd63a5f4bb48ed52",
+        "FJ1405.obj": "64696f68cd961e4dfb7809ab9899a6777e994ea3bf696213da7a0ac1a507bed9",
+        "FJ1405M.obj": "192692c7351198ed60745072f921cf10b0a3a73fa25bc2fe2df4fb1c45a449f0",
+        "FJ1406.obj": "cb5acc498691b7718bb7de1bada794e789687f2d91de9717c53e27cbeacceef8",
+        "FJ1406M.obj": "72a1f9f39600f04830b4639330d8503f4af27f358cb45177b3335d594b8cbb92",
+        "FJ1407.obj": "cbef129a1fd217b80efe9688ec6b4e0dbf7471d81b5f15a20e12ef7f04f42d17",
+        "FJ1407M.obj": "d2a516bfd3720c481ca3e8410729117d527c0d9af08d031d643d51554284e031",
+        "FJ1408.obj": "5d04387c23d30f567bd43765a7eb860bb5844bd67a16e8ddf3c571eaaad9facc",
+        "FJ1408M.obj": "e97e27e52e6bb56cf3dac144bb7e16bdb86ff9783b664b6ac1df12ce3d395807",
+        "FJ1409.obj": "ba330adc0128b26a50b4a5bd0a0cedcd3f32dbf09ae25f4e0587949dbd9d3d11",
+        "FJ1409M.obj": "00da03d824ec49bb50df14bf8f75af06e9fa095694ee215ae4ade2e42dd529cd",
+        "FJ1410.obj": "40c36bc4dc24e161c84daf6e96017f9d78b4cf964579a873e267d2619be4aa2c",
+        "FJ1410M.obj": "6a1b953dd854c4b09c59f52752ec38c38d5784c40d7da2bbbce94c713f52b8f4",
+        "FJ1411.obj": "e6e64e705d75002d677c0483c9c39a80ea3759ff1408e730ab9a5abc2d28e4cb",
+        "FJ1411M.obj": "767074f1747e3dccb4480a2375dc2cfa0b35e8a44fe49415cbc91f3c7c818757",
+        "FJ1412.obj": "861d6da24530c840934d94591e7f769d1b3298adb32ba7bb0ecbb78963cf6657",
+        "FJ1412M.obj": "376adf52d61b1f0e96e54d83084a4300d1f204c3d8e4484c5edceae146a1fa05",
+        "FJ1413.obj": "4910cc83a0e1558971c95ce4b73a4845e3ab63a19cd3e92769aaf46f0bd41333",
+        "FJ1413M.obj": "77dc59309567b31f6842f30c45f24fccb2a3e9b17fbde558d1ce036c640bfcca",
+        "FJ1414.obj": "532d7f590f1997884f6307408173068414857a6d7d1a576cdb8828946bf427af",
+        "FJ1414M.obj": "48b91d56ae11ea60d7ae335f6b89110de4e3cbe06a3774dbc6420fe3725831b3",
+        "FJ1415.obj": "b00ad979e807617650ab158b609e9c2c1032a9483be5e9c9ec5a4796455c809c",
+        "FJ1415M.obj": "2cbe6f64ab578445284e188c89f454feb8a3a986e5460639720384e8269e6421",
+        "FJ1416.obj": "4479931f789d919fe352532a1b377f88c48914d461d5bd68ffd008082e7e92c7",
+        "FJ1416M.obj": "9fc9803d6dc438dfccb5a12e8644927cefae78db28975a8e864f16bd3ac19d77",
+        "FJ1417.obj": "57a2cec17f38fe60323d68942a7458512f0fe836a6e9ace69cf5fe6535e64365",
+        "FJ1417M.obj": "b703d944a851871af8f4aab31d567e328a2b73e4709bc5703531faf7e9d6681d",
+        "FJ1418.obj": "e576dd907b8bb9b373beda7ba9cb14cce4c958def4b782ad6563b6e2fbe71d46",
+        "FJ1418M.obj": "abde060eaa4c4e1b3da0a865a804a2c8b7790d2994cc1fe8c133dd541c92d90e",
+        "FJ1419.obj": "e2e06899b8a61640b32086432ec4b577b2bf2db6f044d469c01bdceb38bd3831",
+        "FJ1419M.obj": "37f92300b952b93099dd8dd417b154b1af7484fd28780d990ff21e0e7684af84",
+        "FJ1420.obj": "61ebd1c4cd97adb69324aa74325c05425dbf37f83862a34c6a2f7400c3c017cd",
+        "FJ1420M.obj": "d4fd7a31338758607094164c2d8e3a39f8cd1f5baee7624a0391a7ddd8168272",
+        "FJ1421.obj": "82d12d8359e66303a7e5a21c2b9b24b26d33b8bbeab55f8f97c87881e25e5fa7",
+        "FJ1421M.obj": "1c760938cc531c810758cf5f9fb25ff3a6a0cfd7798d102da95b3269f6741b00",
+        "FJ1422.obj": "e7201ed4264a06a3689592625a20abcc9aed26435f0797a1e8e41b68335d1e24",
+        "FJ1422M.obj": "0f8dc9b412a3f0095a86db8aeca0bd80edf0a80b75d92f5edb5e0c4e1186e164",
+        "FJ1423.obj": "5be6b36001c18933694ec0871ed262da14c5b6c5f4d1f51b4cf5cd9b074bd76f",
+        "FJ1423M.obj": "bfd57c0dcc185bf4fd7396064bc1c27c7e438427605f7826b4cfdbeb5e40f589",
+        "FJ1424.obj": "661b56c07f5a39362806f1c62d10497f42dbe1da37a680da0d4359c0c5079c9c",
+        "FJ1424M.obj": "85a4d2965253a1638342e3295fb342ff0d8e8931c9d9b6373de6e6af7de3e79e",
+        "FJ1425.obj": "ccf94b03dc0f4c669c2ac96441127c17ad9287edc0001b5923879df99c75f3ae",
+        "FJ1425M.obj": "706257705ecc5fd6b12fa106eceea754e1200a68745e1d474ab4098e186c402a",
+        "FJ1426.obj": "977a261dc98ce11a53282b2400b4b1f89160000c5e254bbd1755b26bbbab8ed4",
+        "FJ1426M.obj": "48e688da5e4d5ce01ff70dbedcf4b6232a4a2f64295ee5c8d89f8b4ee7b3889c",
+        "FJ1427.obj": "8dfb6a8868ddbf1e72679a821fb79ed49573ed6ceab40108bd0d5b8c109171ba",
+        "FJ1427M.obj": "47b3318cda125c5ecb82ebace21dd8841c46af48b4f0eb9e568e9e0aa0275c36",
+        "FJ1428.obj": "b5420d081245d8f0dd276625a3c96fb5180dd2fcc4c0dc6a3f7990869090a23f",
+        "FJ1428M.obj": "358d903b3d4f530e4219cfc7e6a64e24afda7e544d74aea5df42e89b8ae543bc",
+        "FJ1429.obj": "49fdbe0ba556419a9c29efca287a944630275fb55b75f93168af254efaa777b7",
+        "FJ1429M.obj": "58b6f6b7d9707a72e660ca54b526b93a207ab549dd995ebc896588e8aaa3adad",
+        "FJ1430.obj": "78f5d5b80867116a0bbf59575efb8de3ed681030875a577bc00d310012df80fd",
+        "FJ1430M.obj": "96ece008a2edf30338e1b53611c86de64f2cc329af84fe5d54e9375469c3babd",
+        "FJ1431.obj": "b66009da13d6241d66de3c0242288abfe0c90ce1c76b38000f9a92b02e2f1e0f",
+        "FJ1431M.obj": "6ab42a645723e66a32b2c64e72be87e0a13fb497cbbf2ff29d26bc827fbaa0ce",
+        "FJ1432.obj": "3c1121d358ea50cfb88fe829c5128ecc3470309e3de5d7f642bc8cf35555fdb1",
+        "FJ1432M.obj": "50f5a96e1a54247754748700a75f30f65936e639da558845cdb73a4665a5c5cf",
+        "FJ1433.obj": "a5f75907d784dd2a44d7efa96cb31009aba2afe43465336b105561751b19f8ef",
+        "FJ1433M.obj": "3871310f1c1f76ca55cfa4fe043d2e3a25488903fe695674a87c7c893cdc99ae",
+        "FJ1434.obj": "670d0351a8f017d4792ee7c5780557b5468a298e128cf44da9443d2712d24eb7",
+        "FJ1434M.obj": "4c32d96cf9113542f135a32f8a709505fee10796b9b076cc16c7efe665778bc8",
+        "FJ1435.obj": "1fdce0f7db538e4731207af06a293e41037c2474192f61ca2cb5b0d663b16894",
+        "FJ1435M.obj": "27c6f7bdf85a103b4247153f4ca08c846ef0037b92d5032af542496822647cad",
+        "FJ1436.obj": "a9351992df5093e761784b73ca3f4a7d09d0c997e3cef2f840a45b863eb7097d",
+        "FJ1436M.obj": "e97560023348e6d7aa6d1586862a9717b6ae6ffb72f8ceee8ecf43f3f63c567f",
+        "FJ1437.obj": "c9c62b720ffe375a8eddf390608684a796f1ea54880a5c34fa440404addc399e",
+        "FJ1437M.obj": "66d10b2e0d114158a9b2aa8751b5967ca24f1231f2e2905ebde4755cab62902c",
+        "FJ1438.obj": "181553f080c8fad285e54ebca81432a691442a44d2e23d2dde6c21e000bc9ab0",
+        "FJ1438M.obj": "4a1bf02b6a7b3574d60f61ed9bbd264e9e52693b9b4a68dbfb6ac6474245f272",
+        "FJ1439.obj": "b03d2f54644969d153d3dfe4025ee629858e72c1e5ee3b0e7d5f16f54dc505b3",
+        "FJ1439M.obj": "948b094bcc119ddbfcfeec4cd27cf21125f27d2d3c25c5344091fbc05833e971",
+        "FJ1440.obj": "6fc367885524fc416139372b55c64d8e1e4bc9010bee64020a72ad8e6f34a57d",
+        "FJ1440M.obj": "889b43062ffa5bc75a7acd866f8a9cc5a6296413c5d0fcefd2f5cb144c82ac9a",
+        "FJ1441.obj": "c609da3e64f0fc6c295b66b575503e61cacc8bfd9a5e5ec9b79e4eb476da5bab",
+        "FJ1441M.obj": "5245d285eb09ba0364a1b4ad8a21a6621183310c544c412bb39542e1517815db",
+        "FJ1442.obj": "f67be78d7d0ddc6e78c0683ce4bd5be7492e4137f8661bc54039cbf535a88880",
+        "FJ1442M.obj": "507caa464730c508c2fd2f6958f9a5660fb6ca188bc38fafb5c9b5556ac6732b",
+        "FJ1443.obj": "5bdb79f52849241e20ff2280332f20efd38f1b4bda1fb1337e10a5c3e466002b",
+        "FJ1443M.obj": "8ca4d66734150402401722e8a82f52ada8af9d6973592e127431b742dfe46ad4",
+        "FJ1444.obj": "c071097501796cee5ff2a011b3d84c7bea4cb153241fce0f8b0a73d070bd990f",
+        "FJ1444M.obj": "2794a3899545d9b66f61fb9de3459132b577939c63b527fae101d497e28b154e",
+        "FJ1445.obj": "b62f353790db0c2b504f502e6fadd1be4f951290dc76bd39a8019fe202ef36c9",
+        "FJ1445M.obj": "35d51d3af78f7bbb4bf1bf10292f66a3c82485d66c0cdab1a38d3b0bb329b8c2",
+        "FJ1446.obj": "7a0d77a63b06d4212998bec86f84853287c3a21696ec7afc92c7767c987a726d",
+        "FJ1446M.obj": "3f9dbd5c3f6fdf043454f251d69ea96547dca4bc1efbf7bffd85315fc1a9fd34",
+        "FJ1447.obj": "e239a63adf99dfc094ece7efcd91ec7cd9ac802e9d7581141b311a7842fbbbe6",
+        "FJ1447M.obj": "aab8ea03eed46a79b3f765ef539df785deb333e5079c21f8c7bec14444768a18",
+        "FJ1448.obj": "0d96d74c45a498cc1bf1a5d6ea9b6028d050b234537455b42e6cfd407a669201",
+        "FJ1451.obj": "588de751687a05ae711f9b8d65f78ddac891994158fa4a94ea2ca48d36dc1b61",
+        "FJ1451M.obj": "d4c021ba00dbe2bd3c7e722cb5982df7659d7d68fe6f4ec980588bfd65d31214",
+        "FJ1452.obj": "8fb254f196b1e249b1aea667d195f00c355f901f5fa89e37f586a8316c2fcdcd",
+        "FJ1452M.obj": "2f0ba9782cf27bd57446c6f9f44a399bfb98e88a67136c7304e47098838fce1f",
+        "FJ1454.obj": "8e9a5c48482ba61dfe2ed19ced05121093a7bf3f8c6e0ac7d0c0b8ebe8bce45d",
+        "FJ1454M.obj": "7458ea18bdf836da68b0220da5421cddb1bb653da909d998dea14db3d5ef00c5",
+        "FJ1455.obj": "aa71a14eb5d50c91569fb348ccf3747438bf0e5a4a8cd73784f7ae9ad2f801e3",
+        "FJ1455M.obj": "d92760297b5c8ceacf1013460e372abcb05f97192ffc514758d74ac0b73af373",
+        "FJ1456.obj": "65831afdc2f80bf5fca581f196de727aa30c3adcc682ac4506a4a5d6cc71db05",
+        "FJ1456M.obj": "3fddf544e2ec4cf4f403cba3efe864a9aa6697ec75db0e12ca7589eb3229055b",
+        "FJ1459.obj": "33f4ae8c7a84785e2bc5f4f21432d13de0805e485a29f3e6762bac6f85cb61d5",
+        "FJ1459M.obj": "cb0e133829295b809e7dccc072318f335e34ccb3c33c80fbc68b8d6da327b7cb",
+        "FJ1460.obj": "39c2b495c92f2603b5df5cf4ae18e25ef9a34bf583c6e8657b667596d238c28e",
+        "FJ1460M.obj": "c35b0e090826dec2b6ce70de4f1e119e5791b171e2ae9737ce3e15f2af3309ac",
+        "FJ1461.obj": "bce9619bd5a8afcd77e28139313dd3d4c553127fc8832ecc2412931308bac390",
+        "FJ1461M.obj": "be04d1b4da0f157e45053496c8581dbc62f0b31ef20c576249d4debb54a75042",
+        "FJ1462.obj": "8b20ba474baae8ac19ef2a43364279f12286c24dbd54c6ffcea4984ba36a40e0",
+        "FJ1462M.obj": "ba1f178791d97838164dde76d1e3ec244c8e6289f26cac09ccc006db5b6525a1",
+        "FJ1463.obj": "cd5be879267b0cc9d9eb648a684a97931b4b4b0b44a16c30ca628cd1db357114",
+        "FJ1463M.obj": "23a79d5aa4231c94f27c4ead30389a621989fab6d78e80ae39052181d12e6de6",
+        "FJ1464.obj": "f446df845d19385cdbd5b86457c8690981cbc914f8f9595b50bdc4a44505aab7",
+        "FJ1464M.obj": "a2ffa047e9cff27df3ed7cb5f305491ce921f236cfe60ee90334cc5fead271c3",
+        "FJ1466.obj": "f43244169de921a1209484246543bec594bc3b282c647eaf6249f2320f10bfc0",
+        "FJ1466M.obj": "c863e99b725f694e708b560b9bf848ce4249bc512dd4d0284a79de20402f0c5f",
+        "FJ1467.obj": "2f69f1a13c836539abca85d9b77f55f96319ad3fdd75c62f498eabe49b266bfe",
+        "FJ1467M.obj": "a523b5f2ab862ad6505787f4936098fbcfe3f28a3742b57aac34307fe752f8eb",
+        "FJ1468.obj": "09eebb4a8d72c91936b0bfde7f35829a58f56103ac158f559186698458bcc616",
+        "FJ1468M.obj": "75340ac9157ea6c64baaa74c0bbfd6173114dcff0d30ea814702c288b002f104",
+        "FJ1469.obj": "090600879d9395564824bedc16918c66b8fac325cf7fb2bac6c062bdb62560aa",
+        "FJ1469M.obj": "dbab9fdb424e8370bed0229f47af76209ab5f61613fc1c910d427a73e6ee8bd7",
+        "FJ1470.obj": "a0320cbafea76dae73ef8b8e44bd716507e496fd07adacdb9c3f7530e3e10f0f",
+        "FJ1470M.obj": "8ff63d0bd489a325491ec40b4bff2bf591d04746c8122d7d707c899723e24856",
+        "FJ1471.obj": "71b49d4cdeb7da162dc51ac6afd5fcf713daa321c45de0b3f37d2825b4e4ffd0",
+        "FJ1471M.obj": "dfe8a84cb170a4f9450d345fb6182a98707d663be9c9d67723f75c4897581023",
+        "FJ1472.obj": "f6aadd5b1df9440ec0c4fabf21641f72447d5190bcaf58f357e8b5a76b3f5889",
+        "FJ1472M.obj": "6c47a0290d3c5952e858227ed655b6ef1caac88661a13d15618a8364d0af765f",
+        "FJ1473.obj": "ccab7efb32e7b3cfc21039a138811f2972df5f2d91d23bbdbe63f13354774795",
+        "FJ1473M.obj": "d5f425f4b708deeed63146f31f6e399d7acb180c685df4bee45204154c8fb00f",
+        "FJ1474.obj": "589e18d8dd9eac471404fae1035b01476ed0021af1cb2822c8c759164a2a45ba",
+        "FJ1474M.obj": "441ab2758c6c7f27fc5835edc070c02b2355e5222bf3a65c728853c38b424aa7",
+        "FJ1475.obj": "9b3877dcb9838ac4e37f2a1fbf0542fca888a32650285bb07278d6ba9fa968e1",
+        "FJ1475M.obj": "9174a210f8b7ce149355545208551a4d001f6c78570256a8596d3410023fb1ec",
+        "FJ1477.obj": "1d1c3b42eec0dffe696bd25cffa81784c87c15f16c9605050fdf1cb2f47698dd",
+        "FJ1477M.obj": "96d9859e983736f53864e53fa0579b8f6a18006067967df42e4fe7ea2d2b9e6f",
+        "FJ1478.obj": "2442d2b5ac30c5da42e72eeff83d143df51c7617001cbc6552096a504f29bc07",
+        "FJ1478M.obj": "10189f1d7b5220df3baef2b259ae9855ed301c1afaadfc2de25af3222c5a08fc",
+        "FJ1479.obj": "acc48f746bd07a117357a9c49a1a9850c96b85d7c63cf90a662a45717875a315",
+        "FJ1479M.obj": "4b8315f9134a213f45c3af830270f4526e705d0a149894516d3f5fba98878f15",
+        "FJ1480.obj": "1ea653667afa5ff0bf0e01d71ac648819655241c130e8dd1778ed2f9561c34c5",
+        "FJ1480M.obj": "fc35854102a057ca85a201eeff4c18f03722b1ceab52c311ce1b87abf4fa2ff8",
+        "FJ1481.obj": "7f95a0d24a061eefc13bbef6c842b7e685798dfd16e767b955015dafde1f858d",
+        "FJ1481M.obj": "6aae43f5745e133cfb7a1659dcc6d8e42e94d8772b984f1ad33d79c6a0f8397c",
+        "FJ1482.obj": "ac36154c8b29c5037e853509c15ecdb0ce778f83b8956b615a57a15b6897eff5",
+        "FJ1482M.obj": "73e7e15ed5f07af78166d6090cd0d2d60e953e1b46e668fb947e46cc19783b30",
+        "FJ1483.obj": "e8fae19efda4874793724ff541efd7d9ead31b50fbb343254e3f8effd8aa734d",
+        "FJ1483M.obj": "89f420938e9140ba1b2a97c6d386897131f5f2423b4a24c42ea37a92bf75b493",
+        "FJ1484.obj": "35a1077de93e2bdcaaa68e688f4f31a371c3c61e35d629314507e549e5241d14",
+        "FJ1484M.obj": "330a078635dd13630811d8725ab5919c0fae5b001071a6cb3b7282bcf955fc4e",
+        "FJ1485.obj": "5c2e838a39547c4cdbb799cd5a54258d4ff76ab54b2859aecbfae2ba4588c5d4",
+        "FJ1485M.obj": "4ca0901654d56656e4da354560abefb85bb958b3d786c148b5bb510fea106abf",
+        "FJ1486.obj": "be5f40b153fd6ce0c8c274eb4c26be8d1a29b4bbe75dd0e4a0dfe5c4d251fa03",
+        "FJ1486M.obj": "cedf106a4917deab99f86f077dde7d34d0672dbbb74f30652a4f81f75d7ef180",
+        "FJ1487.obj": "0ff651a5417f240c6a5205bef5218336a61fe3474752cca1b483d02aae0b92ad",
+        "FJ1487M.obj": "04555d88efe99e68a2b07441c4deffa4d1e7ebafb8d3f60995dd28c0ff42f147",
+        "FJ1488.obj": "7eb9835056883a0e35954d39ff930c4c8c32d41db000e9f0d656e3c663401e56",
+        "FJ1488M.obj": "4004a378ca0d8be2924ce0b614fa19a4819804977e374e7cebcd5faa1cd7aa6b",
+        "FJ1489.obj": "31ccd9ec738252ec2eae88cf68068679d0663425c98b8d90dcbca18b3cbd1988",
+        "FJ1489M.obj": "8c6a0274a546389ad6a4f615379ff0e9a020a7fb054cfd5e1e20401d4ecb06f7",
+        "FJ1490.obj": "8b6ec821491a2eafaee8c813cfad4532beae94c354595cc3e922d8cdbb36fb32",
+        "FJ1490M.obj": "f0ed6a659b2a1fd0d9138d2b7ca91535f62b70b9bc16f862173fdd85f69372d2",
+        "FJ1491.obj": "2717a761854ba7fe50d12f5ec4eca0f0728795777ae9a7ec87e019f01e3b8267",
+        "FJ1491M.obj": "f4126e4115bf25e98e13d5e646304ab526d500f5de28aef9167c72f7360fe702",
+        "FJ1492.obj": "31f528b3ba6a8fb26177c9f1455692be3acfbb173b4c4cbf9dc3d597acb5c5ff",
+        "FJ1492M.obj": "c2fa9cb48e9d70d9a180553623df0e8be92c507f323074b8b5bed41b266f47f2",
+        "FJ1493.obj": "b23d7087dbe581fa03e316dfed18f73ba4ccb54b16091d442ac057f9aa9c7b60",
+        "FJ1493M.obj": "67cc3af9eeaf1eecc32d6816dc86f2b7343fdec0be413a9e32313ca49b846d75",
+        "FJ1494.obj": "61cfb7481e1f7dea291cf59208719b08c27191156e38ffd25e744918836d957b",
+        "FJ1494M.obj": "13f92c6f30687f4b796bb9f449903d20f46b05a09418005baa8ce730cfd76352",
+        "FJ1495.obj": "99a201417061edb3b2adc54fcd2b41eefa81c0e9e31027b43c41c328d1ade4f5",
+        "FJ1495M.obj": "b60c5e22a80aaab2f77c88357babc1ae22bdec2d51ee7a4eef8413ffd73b0a8e",
+        "FJ1496.obj": "8e83c638e2353bb8ba65547f4b846d89a1f393c4761806faf8e09970c9b6b6bf",
+        "FJ1496M.obj": "3ee91fd59707361cb9fd6c55fa51c677df1744a779965c987e789e2be52758a2",
+        "FJ1497.obj": "e62f8adfa454bee523974952500aa32a16f086b249a434b4bbeabc333878ac39",
+        "FJ1497M.obj": "c3d1710b4b9465ab35cd53d18a3f00f38b37340d084c57fed2cb011d585a5013",
+        "FJ1498.obj": "e0fc87382350f38acb2a5197e83dabb450ba6d823222388c8e169e30c0bbfb94",
+        "FJ1498M.obj": "bca0645db90f8718edda9562da5ef5432d6df06dd4fdf7d5f5ef042d31ed8ca9",
+        "FJ1499.obj": "7f148f7db90d9723dcfe6742c55afc2100b712c00992d83356373ca27a2b0dc0",
+        "FJ1499M.obj": "471bfecbbe7dc3b66fc843daddcac42cd12e76e4df9f982d6b779a516433c083",
+        "FJ1500.obj": "28f61376a3a88a28d14c44e1c20e9b7a34129772c130afa003daceac801455b1",
+        "FJ1500M.obj": "9013158a3c598eb6dbf95dcaf72da439721dec4d3ebc37f660db9c2748f1e42e",
+        "FJ1501.obj": "abbd7e3223c7aae817ecd4e613e24c7dcd2aff20d56ea35a1517c73f6bae7a9e",
+        "FJ1501M.obj": "11f813334eaaed8e9502bfa9afaea44aec5c7cdd01e8acf038aeadac2bb13e25",
+        "FJ1502.obj": "2e033c8fbc77aa1922179eeae6d90075df9360d00882beb9b45b148074f91f8a",
+        "FJ1502M.obj": "0a10cb9a85663e719c4ae3536e7d514a1d09c66115656427bad5348da7fe13a8",
+        "FJ1503.obj": "04adea4b7060a08c9d734ea78156525b3d3983fc1da0601ac151198985e78cfd",
+        "FJ1503M.obj": "906e88ed35688a080946d565f157c89fcc50dd6fb0c4304c473cfc1800132266",
+        "FJ1504.obj": "fdcbfd01f93e2d24bd73f5cb259a311c9f9e90de08c41573439844eef5f605dd",
+        "FJ1504M.obj": "926fe07c8cf1056aa3aedda2f3a02a5027f4ef24cc5d41ba1359c53eedce1bc6",
+        "FJ1505.obj": "83c5940f2c6516ecf5b0eb69de5dc0a056177b29f7bc046b94cc20c85460ae46",
+        "FJ1505M.obj": "bfc240c7d0db047b5defe13bad862115bfcd7ec3cb426c40630ed1738c3cd3d5",
+        "FJ1506.obj": "793771eceb64385269ddeeb09245e8c53b67499194f6fa98049b5e17aafa8e0c",
+        "FJ1506M.obj": "6d6741ab840272a59d50c59cd87ccfa676e1f72fa9b600bba06bf9c24d1e01fe",
+        "FJ1507.obj": "217aa2d39fdaa682998c8a1a1ffe9c8b37fed881edbbeb8ed5c633fa1541eaac",
+        "FJ1507M.obj": "967a771f0d2e0950adfe251ac14b4878f9b12a3aacb16cbf472dac94db38519d",
+        "FJ1508.obj": "f56e595b86cea659891664706cd4443acddd8dc69e4e5bb3855445eef302641a",
+        "FJ1508M.obj": "4b07345bef6658a27bac6b2c7c2c52307bc769a804a80e7e657ce40e03427a17",
+        "FJ1509.obj": "9317e87149b2346714b59513c07d9d7bf36585f9866d3facc16f958e5411fcbd",
+        "FJ1509M.obj": "c9aead8e2cc5fd957fcc11fafc42a0d235bffd00bbea09eaf50c473a41a9a3bd",
+        "FJ1510.obj": "d3ce59c7785168a78c152a202480c2ed05b2c0b2798d70d89e3b9bd42fc2f9de",
+        "FJ1510M.obj": "00bab05fd9225e6c06a1dc7f572a01ec1771b23f5cde34bd6378960457c9c8e0",
+        "FJ1511.obj": "85929597b60bd904b7dcc17c56f72dc3d607534bbf11149589f88b9158060bc8",
+        "FJ1511M.obj": "1bcfb4935ff3bfe248e8ed537346ca4172ecb3a9ba1fff4e0865d1770a1792e7",
+        "FJ1512.obj": "2173b7cce29f11036907b80e068e9bd6c16f22359d6e7994af9684454b99b4d5",
+        "FJ1512M.obj": "6b0ed7b70973b3a2e08de4ea5ce59c05a4ddce2b90212ff734326be2726d1293",
+        "FJ1513.obj": "ef8308c92fd0d01d8c0d7ffd9238305eefc2f28710d7bb58f451512abdc08e99",
+        "FJ1513M.obj": "a806a9a20b68009f0071c22411b009f4baef3de118f00a37cc4a3be8cdf7ce2e",
+        "FJ1514.obj": "af5d19e0450559eaeacd54e6d332c507acc9b0dc4675311094c6c3b9c9715a71",
+        "FJ1514M.obj": "f0db75e6d23cd0cf9642ae4bc28012713314678a92fc9cff7b0ce16a281990d9",
+        "FJ1515.obj": "75f0a7b8130a70da1efb175638927868a2eb8d1f79916916666d100ec92190f2",
+        "FJ1515M.obj": "b280fa41da96bb2db519cb055f6ecaea6fe0786586db3f5d695da07a77395924",
+        "FJ1516.obj": "62058afdb37b3637c21f7ad15fe681acced1e36c986190a692f1733cb0a79760",
+        "FJ1516M.obj": "f4e663154e28ab0ad13e6c4facce145b50460bf5f2bbdb7d0199867a6d735b84",
+        "FJ1517.obj": "e6a4cec704d3601a33704b40ee1f3f7bce484017dd563d1f4d2da43331b3ffce",
+        "FJ1517M.obj": "dad2acf99146ad290d327a6d3e9e0c8fa214c26880d9f85292d4c4eb4554500f",
+        "FJ1518.obj": "22abf242ce9d43dd9c6e02ef297b8e5982227a7ec1c7ead965674b92b476bad2",
+        "FJ1518M.obj": "d3e731fc29ac9b42f06eb0a7c49979c7568813587c2b982e6c948163c02dccb8",
+        "FJ1520.obj": "6bb3d13198991bda4d0aae27561976b9ba53b0d21d817f180098307c7b99deb1",
+        "FJ1520M.obj": "5ca485d5bfe97fd5a9e17d76d2a77077577e13f19584f5634a8eb1bbc6d7da3d",
+        "FJ1521.obj": "19bd9d1cbbb84e10826eb770068f6e271cd79dde960bca62ac71da24120fc354",
+        "FJ1521M.obj": "fe756252f820a47e9c757f67de4ca37adf44837dbe0d10c6d2e5df3a5a6a0751",
+        "FJ1522.obj": "b0abdbd9843028107af0e4519e2013dc1c367c8ae70a4ed3aaffa3b18340fc4e",
+        "FJ1522M.obj": "6f0ac20f65a34e08cfe0097662326ba1e4521747b0d58a67b5396f5e067b0b49",
+        "FJ1525.obj": "b5f46d530a91ebdc474f9ed8072b4af9bdbb15ba0009f38fd8a3b0cb317ccca4",
+        "FJ1525M.obj": "35fbf235786f21571a30cde8bf3145790bdf623a6c3dfc50e17b5173e6d88e5a",
+        "FJ1526.obj": "0d2b4b780dd191b9e6518dc3a71ad8c032da0db3631a2a582969faf7dfdbb96b",
+        "FJ1526M.obj": "edb4c7f871b6cee0ab8de9d31ad428b779a087a7b66dccf4421a806bfb11812d",
+        "FJ1527.obj": "8a15295f08faac150ee5f16fe1035398dcfa60d3cba8b42b504b53764032b718",
+        "FJ1527M.obj": "1c7f20b34a9639d1996e3ec18873beb6dc114169ae1d310e88e2c3d8b1ff2133",
+        "FJ1528.obj": "0ee5ad819949cd4197dd96b00373547b42f7e1831b2add6baea4baf3661f38fa",
+        "FJ1528M.obj": "02a7addd5329689094506095570a458982b6dfc2f9509392bf310807183e3df7",
+        "FJ1532.obj": "ee7897cbc5cde540e9cc29b03617d90f1b3caaebee4489f6590ee9c4632dcd42",
+        "FJ1532M.obj": "cd98c83bc88a183c77b3eb10ce396f805843444d6f31053b1e3fb04f34647372",
+        "FJ1535.obj": "b555761d298a4bea88a05d2067b0cfff507522546bfc0dcb9b3bad576a3449fa",
+        "FJ1535M.obj": "d238f10400abb5754b2ef1e920eacc720b69835cd31a229ef3d68468f4064a57",
+        "FJ1536.obj": "81b84d6d2e7c859004ee2d71f8fef2768ec422fbace3967d54e3f3b2965bdb89",
+        "FJ1536M.obj": "89601e72c95415990585118c08e0fb1b9c388f5bfa2b45ac1de116759f663701",
+        "FJ1537.obj": "acbd2dcd51879085bb2ec7d12b45c0ba2514ce3a2a1bb680bcf78732a1f688ff",
+        "FJ1537M.obj": "c1708ef88207aef30c32673af54b7c3b8cad2863a29a17f1f7a54859f96232a4",
+        "FJ1540.obj": "91211e5154f7ee9191e807ec3e33f6d3ec734aefd6db83f6777c5b2d1b2afc44",
+        "FJ1540M.obj": "b2d28afd1fb9b2d08da28f10a13a042d3aba7defbd2ee27b22816a5cda1e2ca8",
+        "FJ1541.obj": "cc8b7d9461278c3d3a1270277fc656159ee47bd9eed290a0d5aa1c15d5c2c006",
+        "FJ1541M.obj": "819635eb6027fc8434ef0966a06efbb1d34bbe4798127729081c0eeefcaf87e0",
+        "FJ1542.obj": "5731a87fd7b629112dc376ce82570c8662618a1f6256f7b7d54384c363f6f6fd",
+        "FJ1542M.obj": "61070b6f1cb48d0e08434711f12d5a535867520ca16adb20e5cf70f7bd2f29a1",
+        "FJ1544.obj": "d269ffdde57349435a3cfcc3c53c3b2532acf4ddaabfc7fdc8b0e3df66b15232",
+        "FJ1544M.obj": "b9a3a13c4b797eb8f3115dac3e80b5a83b03b9b34c25f7f2ef721810fa0c52d2",
+        "FJ1551.obj": "9e16b2dd79e3da3c43afae531deb69faf3f0e59d547b72cfcda73e58073feae4",
+        "FJ1551M.obj": "392e9215469be48fbd56a29ce14e7d649d3eb693b6ce996adc0bac0b88a920dd",
+        "FJ1554.obj": "f7683d77a5bfe9ac6d07fdc913c46cf41db20298c087e71df73fab18192e90a4",
+        "FJ1554M.obj": "a08a23c17d20a120eebe96a9c8db1bb86672529fb8f34868d5f7cd28f5df98d5",
+        "FJ2059.obj": "9421947a4511ed928078ee25870fefc51632c373fd3c8918bd9d53c3fc8dd5fb",
+        "FJ2060.obj": "f882652c192b3c2e05405273755193989d5b1866dcba53b9c0653e7a1ee2b2f9",
+        "FJ2061.obj": "2b349be398677b9dab660a07b4e038b35cb458883e350340ff53a2754aebcc41",
+        "FJ2062.obj": "4c16febe531c5d2afacf9bb47a899602239f2424ebd6e6d97860691bc9a2669b",
+        "FJ2103.obj": "5aef9c656f07538f2a7c9dee150b00d93e98e567f083dec2c5e924b0ad9c377b",
+        "FJ2121.obj": "e95be7db2162c51e3024e4fb8549221f29f1e24ad86aca9f3b6999bfd4cae9ec",
+        "FJ2128.obj": "1dceba6badac3114601ce3d453b86b8e7810aea85f146feb8675741bce930fc2",
+        "FJ2129.obj": "92481625802756875b17b8323c78f3c058a58b9f02832de79afe13fe3f439a04",
+        "FJ2145.obj": "dee8dea4b9f286f40abec150d46f04bc1a1bb2f1a78c91c2431c4d225c33f925",
+        "FJ2176.obj": "400f2fe7647680e4e4e5ae842686644d9d84e71af30c2bb2e59bc0d81b5f6bb8",
+        "FJ2218.obj": "09bb227be0f517e81168edb3fa4eb7cdcdf2157355ca86be7366277b3859f9ca",
+        "FJ2220.obj": "1a3062828e09478913a2d9df9ef4e092c7b7bf8a5f4bd68b1603eb79e79273e2",
+        "FJ2228.obj": "f7ae1f851f00eb4378438f6de6a4bb9e109a9e2086a4475b9779cbe808e71d3e",
+        "FJ2234.obj": "572c2360da079d2a3eab28eb92e0a99ca268fe6550ff03d24a772391304f37fa",
+        "FJ2235.obj": "8ce3f9edc945531083041cf949011ebd8810c48b0e213399d90946267783cb87",
+        "FJ2270.obj": "9340492869064c52e522a426c4c2bdb73f0ccfc8392dee56f01a8186f6187ba5",
+        "FJ2272.obj": "b57bd07b9e940b76500243e88b2d0f32fac59fff6ddea84419b254c82a6256f8",
+        "FJ2280.obj": "58c25d369779e6a50757cd89d1deefb7da82d5790e1242cea4b9b7e3d5e77759",
+        "FJ2286.obj": "d7f83f57d6c7d22577bf5b5fa8c9f93dab356539dc36c509cff80395ceca75a5",
+        "FJ2287.obj": "82a121207952ed3f38b387186dbccef17f76fd6f2e90b080dc045796430a30f4",
+        "FJ2810.obj": "682f402206f15592acdeaae8ffb6b34c3e5c3267fa4685e63d2e4920ef2a80e0",
+        "FJ3152.obj": "99de26e5435a8397b6f39b44ada75319d5e8fa1433e1ea38fdd8de9e079ed9a9",
+        "FJ3153.obj": "371573a43e28506d674bf4999ee4c50c0497014aa8d69865f450a078d493a495",
+        "FJ3154.obj": "abf073c0206696c3baa5cb389831b28a6ce2c6770091065e834b8e4ef50676b1",
+        "FJ3155.obj": "1f9c9f6dfcd5585e09abc2cf9a8f54ba1c33df399c6d4dad1a92301d85cd88b3",
+        "FJ3156.obj": "ffeebd0dead6ed95395e35c0843888b079acf67543e2820437e99978c69642a0",
+        "FJ3157.obj": "67940f16382935851ebeb7a86c926dbf922070f390c438fdbbb56f7b7fb76057",
+        "FJ3158.obj": "aa69c48def3434d6a3e1c56fc78af45f01545931fde5422af17d5f98ce9ed8a3",
+        "FJ3159.obj": "5e6301d2020ba73167e71c274848ddcbec0f7936d9f26a78f2de8ffa82f095c7",
+        "FJ3160.obj": "20c1322be138314f42bbd1be3e69f3f6b590bbca7a8a3cd3414476f207721300",
+        "FJ3162.obj": "aa58bbebf75e858d5258926b3f85ef6bc27f765464e87bfc828baf24156bf155",
+        "FJ3163.obj": "3080ed603c54120fa5201816d77695354c81ea57275c599e68543bfb6ecb89c1",
+        "FJ3165.obj": "2b02ea3874d39295b15a7de2a2b2dd1367cf5a00a5ba5f87519f2a7064b2286f",
+        "FJ3166.obj": "cbd60a450a8b2f3ee90ccc655f79a63b090d8a3abf5e6849cf288a7b2d4207f2",
+        "FJ3168.obj": "0b8d0317800abd7c7cb66473cfa23bcecf2b2a8060a4434f32eb9f6ea93c1cc4",
+        "FJ3169.obj": "20c3b1dfed3a2ac5e631838ae924379672dac2047186711cfaa819b9a1db6e5b",
+        "FJ3171.obj": "ebee2a07751de0aa0b33974eea0a9228fed9980f740c619776003d5a38c370c5",
+        "FJ3173.obj": "3b66eb6444bc7b6ced9e32eacf2518861531b1296eff0e24db41a85bfdbaff66",
+        "FJ3174.obj": "531253894a89d60c78a5235bfba826e0c30c21003267258fe1fca244d9090c1a",
+        "FJ3175.obj": "34bd592e9f0282eea561a680697beeac655584ca9e4db9232b013535c57e7e61",
+        "FJ3178.obj": "ec90f03f2ce1edebc8793a9e9973229b198d6367eb5eab1dff6e238110e94d9d",
+        "FJ3179.obj": "99c76669f09d0758cd2baadbba001728458615370705ef255b933f184689941b",
+        "FJ3180.obj": "4b3b06a548ec2cf7eec686f9314dc0fb10fd7a72afc216b88d0b2bf857bb7bf1",
+        "FJ3181.obj": "71e7e83288bde730b7f2c04b3150de2d27236f0ed8e9db6a88704f6c1b9c9721",
+        "FJ3182.obj": "aa0a98125fc8e3cfafa4eb1a4a00df9f21b7eefbd6d66327561a70be6f15c5d9",
+        "FJ3183.obj": "53cd2e02023923e93f7651aed2b7b198fdaa9e0c8c8e83167b7ba371a2467396",
+        "FJ3184.obj": "56799202f865a5f250cf43da0619baebccde1dae3ee6cd3295e8e8171b4b6158",
+        "FJ3185.obj": "5978ed3c7d728bc03a558c5fe2a7db6fd272d02dc6ed67a1fbb21ce1693d659f",
+        "FJ3186.obj": "52a6da87eb85141fbfc47457b45704fbb360a64d30a9fe13b44edbfcdfcc7a8a",
+        "FJ3187.obj": "30fde420c59b5e151de258f9c358c4cc1463de8b85c60e7c4b0a4d7ff573b9ad",
+        "FJ3188.obj": "cafb49c4af872d990b2cd7a3ea279e088ea596cea25ee2fdce16b8ebbb04d37c",
+        "FJ3189.obj": "82657ea63694cff41a774da0ad28110e80ea4951e0ddaafcb2e2646275a22702",
+        "FJ3190.obj": "b31499b63bc1798909b2c8cec77b7ebbb422cf2e0f715381601aa7c136b32aa9",
+        "FJ3191.obj": "24a38431aa67546c25d938f7c5a572fb1206ffcf6bb6a14281c0322fc3d03bac",
+        "FJ3192.obj": "aa15fa88eb0a4643efca0763a8088091f970ae510003dcc78c63e9a3dece5b03",
+        "FJ3193.obj": "00d90373136e996def72c45bb2de42630f7533014b622d36bbf56c4121355e4b",
+        "FJ3194.obj": "0edc751d14c5260c93fcde78f868ce49521eec95085a613417a96ddfd6a8965d",
+        "FJ3195.obj": "8053dcba2724d596cd66546934df05d04e5019b3b95ed6ec46795dff1b9abfde",
+        "FJ3196.obj": "901e109df6e4a98b88dae7cdddda416c4cdd91e58093f1dc51d80ccc7c4e9b34",
+        "FJ3197.obj": "4fece0e70293449e99a1b27a0d40c9d4fedd548ff0471fa7c783e5d973cbfba3",
+        "FJ3198.obj": "bfae0f42c3cffa63b93403bf6fe1b446dcf0f8fc3e1f8994544ac256830a7b3e",
+        "FJ3225.obj": "40680b5a3556b5984a5006e01649ff20cb4c88d9d3a7fef79cbad0648a972d54",
+        "FJ3226.obj": "24a27d42732af55ad1e7142179f2dd4f906de78b701fbe5c459d8884a026f250",
+        "FJ3227.obj": "3b7e5d6673a1be5bc14d72a4ea659d361b143f3fda5bca3ec758c176daba16c5",
+        "FJ3228.obj": "803a7134c1e69f640b87f9c6c4a846c869379446e771a1a7c9d18914c331a603",
+        "FJ3229.obj": "631b4f63625fa6cc89ad83961b2156abe5878d1baf4a8cb2b2acbaa06bc97f58",
+        "FJ3230.obj": "8c097e93d79c610bed49d6c027d25c8439447c20bfb94fa64009b9c4db4d8f5b",
+        "FJ3231.obj": "c1259fcdaf463bdecfc0868a3acc964edd4901ab03eb539b28e40462671be1fb",
+        "FJ3232.obj": "c40bbcd5c2b98bb94161819a2cf824296289ce68eb62b37f3b175af4aadfd351",
+        "FJ3233.obj": "8160b28fd649aadd705a05cc3e6e9cfd7035c44d8258b5a50977ec89fe8e7414",
+        "FJ3234.obj": "372c650b2b7bc3f6767aa50a0f5b7e5dac6a15a17aeea5f5017166ba5d328757",
+        "FJ3235.obj": "7d9525200958a9545391a2e135649580282108d77f7ae88a34003a56f48f4c8b",
+        "FJ3236.obj": "ec09e201beaaa70c24a41eedcef4671118b453361f827be02fb73fc361208db8",
+        "FJ3237.obj": "2491009d53eaed99ccb2a802b29402eec715eb8d207fb819fad67b0720195cf2",
+        "FJ3239.obj": "dd8bec4169a10d30c45bfb2dc1136bfa67bc4d359457d6b815fdfbe433f5dfb6",
+        "FJ3240.obj": "f512f1433a67003297c3ca0fca775c94372313cf3c3de28774a1cd7556e08362",
+        "FJ3241.obj": "1bb41c84fddb65d6394a55c1f534102794942541212702008a6316f93ba08e16",
+        "FJ3242.obj": "edb9924bb7c01d1b0bfbbb05333f631e30db787e24951aeb86e19ded5678ed8a",
+        "FJ3243.obj": "728fb5278b0e3d2ac9fb0af78ade721c5cb8764144e318a85f07ff9cdb9d7f7d",
+        "FJ3244.obj": "4992101f55b96d8fe47abca6e441c902ba1e60429ee41576a1d3a9fc17e4f22a",
+        "FJ3245.obj": "50a443a62da274da125475e6fa9b0653eec26880dd0cc22344f2c6ceb2ca0f4e",
+        "FJ3246.obj": "fa86f28ff85a3a1e3ac6872a05912deece4d3f8489e08ea4d21b432db304938b",
+        "FJ3247.obj": "84d0c310fd1448e753ac7ed2bda2d62d9dfb8fbe78f749111aaae3a7281ac5cc",
+        "FJ3248.obj": "bb9f9646cabaa97db7beb20f90c02065ece1ea935f4b86e57b5fb2666e33f7fe",
+        "FJ3249.obj": "c5f7a10a04542437ff52fde75f81c5b0b2cba6a4a68c56b829c9e0de2fe1b72f",
+        "FJ3250.obj": "e1656035430f9bf5c5b5bb3de96fabfd18e3d78c6e47c39a403a47bd80dfa61b",
+        "FJ3251.obj": "153994f11ea01b550386323452501ef37f698d768c5e7189e224ec429e87fd24",
+        "FJ3252.obj": "ca8db2999ff2d7a14a61e9cbeb83a01011a3557df844ff1c47bb7ac3eaeccdb8",
+        "FJ3253.obj": "29642383bc5c2d96f7025b2da0b8139f5b71d5d0e1470622745fd9b606575010",
+        "FJ3254.obj": "117248128a238182e9a2585db775ba336eb8e5172523eff26882d094400d1183",
+        "FJ3255.obj": "bdf5071c36fa01955489b83366100e0d44cf7594a65319506fd44a8e01e08b9c",
+        "FJ3256.obj": "5424e3e394e233213071fbf46f178ed9123da4763d6b64125f32e7b8af1803d8",
+        "FJ3257.obj": "d229f9418122099af72721ebeee60b15b68604f3da3532c0625909dc2ac9520c",
+        "FJ3258.obj": "1d9269949005e15c6a39fc30cbe5499468e99c074d5ccf48e1032c8689e12664",
+        "FJ3259.obj": "d291cc3619c32c68edb9d29e0b755634c2cb85e3db89f0d0b63a316f879ef86d",
+        "FJ3260.obj": "b5fbb694e1d881033ec8318b97c41e9d9bedc89a8df9845573b1aac528829331",
+        "FJ3261.obj": "665e0be6779b9bc398e0947eaf190cc4d942e030a05d1a4cfe3ce4270bf8ddbf",
+        "FJ3262.obj": "4a07066d7c7f17dfeb61797dc31c529d0d6fd3fda8136912ebd8a92ccc1ac6fc",
+        "FJ3264.obj": "6770594a46c236c3585febbea87f2e19ce4e27e83def3f37d2a653888c7e60dc",
+        "FJ3266.obj": "cc2fc94a2ff8b65b6e6849fabadb902eb82cbe616157f978b28f0c3f10fbc083",
+        "FJ3267.obj": "60757ac856520feaac072a47e77d7fffb98571d099838a9c628ccad8fba28bbc",
+        "FJ3268.obj": "3d4a712f4ee30883f8967d15e8ac70e707d524213814bc7e2fbd51a123619b83",
+        "FJ3270.obj": "fb2a430917ad6e0fcaa13124476d12e15c2e99288d697e15e6084b01616a1e97",
+        "FJ3271.obj": "0924246c1693b45623469428ccc7dd86688078edbf7d3e43471f3b8d37e3644d",
+        "FJ3275.obj": "768362d04f0f91cea9a28f4aeae9d9f63f3c82450b68d185fa4afefe75d75cc1",
+        "FJ3276.obj": "6162726ac4bcb29a9ba8489570650ba8a323576b03423fb16b27bcd1e55c0658",
+        "FJ3277.obj": "c41a7de7eddf5b91543fb22cf34c7dcad50241ffe1faae6ae22e1be30ca9390a",
+        "FJ3278.obj": "5389b07855a3273ac4646092eaf667466eb3f00cf5f78ed90993e82200f550ab",
+        "FJ3279.obj": "e63a5675c6cdbe942322305920241b4a63762d7a65879572400f444fa3d42739",
+        "FJ3280.obj": "56b40cfe8944df25ebed250dbcc80794ee5435e6ab667edddabf4324553bdb3c",
+        "FJ3282.obj": "40e55d7d28f060be61815603ee5eb1c0ba4c2e93af6fed6b5db7ca88d4ed82ef",
+        "FJ3283.obj": "50006736c04d10ad0af5c94054c9cf64eac6e55fb0cdde25eefcad1170492f93",
+        "FJ3284.obj": "e4378dd24f9206c580457f09b75cc05a36f0a1b4049fc2c2ce57da51a2ebd7c5",
+        "FJ3285.obj": "3561c1648197f5c2f44c577e2b54c1fbf76b36bbcab207f8b67286ba134cea2c",
+        "FJ3286.obj": "0e3c48a4b664ffc37ef11eb4754c6c7f4adc8fd1d3e54d1286307432c7d04bfc",
+        "FJ3288.obj": "bfc8b489fee0945cd1d387cf64bd3691af8e033fa72f9fccae45cfd55ac88694",
+        "FJ3290.obj": "e94f731d044131260947146ab79fa7c4712865e1aac36a1410003358b96e0692",
+        "FJ3291.obj": "5c352c5c4329997419f731995176a2e293c749bc4896de37e6feb9d8b122cfac",
+        "FJ3292.obj": "11af3f3453af291b20b0f4a9002c3e0906535acdc0004bd175876ddeecb9a094",
+        "FJ3293.obj": "72afe21185eed25dbab98a1bb7cb28e64012f672bfb3a76d81fdbf5b531f4958",
+        "FJ3294.obj": "036f7e9bca027b8b7e6075976249ba90178a9639591878a1b5954d0f7d237c17",
+        "FJ3295.obj": "cffbba99a2d64e833cac9545d91dc21092b2d7ecef35dd276a80ff7d35157239",
+        "FJ3296.obj": "a2f1986d020da3ec013aeefb14b11223b18ab4181f0e7f2e56d54faee672e34f",
+        "FJ3297.obj": "536be862531dc82ab85bc0f7a49f1492574a39d613db552a1dc98b535e2c83f5",
+        "FJ3298.obj": "140d41e53c49bbbaea54972b738b215d3c3ef6bb9c5284f9f7e0516a25e2f68c",
+        "FJ3299.obj": "f0404230992ffcf77f1d3834c6015305abe10c2c40a84e2e920a21d9cc0743f2",
+        "FJ3300.obj": "505ff6d5185c0cec018be5a18206a2ccbcc8822f09b9282b9ad2586716d3a3d9",
+        "FJ3301.obj": "1da31f6465a4767ab9dc18df433e5e0df0da4e9578d2864b02e5a71e785b5d8c",
+        "FJ3302.obj": "dd69a8df55e8ff34f55fe2b906507aac2659be0d2784833b6a0c2046258929e3",
+        "FJ3303.obj": "af5955d21314bf58ed06fc28f28467e56ce366b658372b37a5e21936ed9f2c8b",
+        "FJ3304.obj": "4cd1972167a669afb93f288cf994101bb32083b95efbfc1696b1781560586ca0",
+        "FJ3305.obj": "e1a4698c0de159b1851711084ddb96ccaf85022d941f305d670789444d6395bf",
+        "FJ3306.obj": "60a6197d8d7dedcb1039f82613c3c9e968109a9588b89a767ba6a44202f7c830",
+        "FJ3307.obj": "a9608a209e96492213275d1592554855a6acbf0d3a5ec8b05fb5fadfceb5df6c",
+        "FJ3308.obj": "0e08f1570755a9675e2556013eda861f00f31fe7ae2139e24584129dfe78d2c2",
+        "FJ3310.obj": "bb72eb8ed4cedf8ad2ab9a0ee2de9c80232ab6bd0e8840259beb59b8bac3bd07",
+        "FJ3311.obj": "4787599e0e9fefaa45c40736f38ccacc8ec7e7e867cde692c5ea4f775e97364b",
+        "FJ3312.obj": "32b171c096dfe9993503b4f14e58d5b2996dadf73352efc506c04d1098370a5b",
+        "FJ3313.obj": "3eb71ace606cc3271523e30a405c061290d9da661b59310a682c9d50d9c0ddf1",
+        "FJ3314.obj": "8b824d96eed3bc1325665fa99592d58ebd43346b436154fefae6a3c2a98753af",
+        "FJ3315.obj": "4488ac24e66f25118feb375fbdf19e6e123595cbd26c726c3df1604bec59c7f8",
+        "FJ3316.obj": "5dccce5f8ff2f9152fb6b758b8cdd0bcf9fd73cc01a78464a965f69e90994bb6",
+        "FJ3317.obj": "099ccb27cdafeb169ffeb8bc73804910f30a6cefccf830d4dbfa6855bfebf46c",
+        "FJ3318.obj": "3b327f7169609c03540967f7f8ceba810afda27a427cb5f16ea6641ef429837a",
+        "FJ3319.obj": "f8f7d8f026953233fd9412b80ba897fdd329a48108cbfd11578b56dcf9edcc1e",
+        "FJ3320.obj": "49b6fc5fe03ba23422e852d1fcd419b94bafbdf69fd20552eca0620e1ed62e6e",
+        "FJ3321.obj": "87949e88d498df13a376db05c0b094bae55ade09d5dec4ebd1557a5022d4f8ea",
+        "FJ3322.obj": "03cb38d378f7eb94046e45a6fcc214c48b1081b6a35c37a491bde356cb948764",
+        "FJ3323.obj": "c3aaebcb7e86e3610f6d7a6896b33a60d7f544f924bdf0c4b639f8dae8c62e55",
+        "FJ3324.obj": "deeabcf2bf83d7b9f77acf1c1634650805d467188f05505a6898aa3cbbdcea2b",
+        "FJ3325.obj": "ea76430375e036eea61a11c3edcbece711496563e5f2d35e6bee7f1a1cb49569",
+        "FJ3326.obj": "5bb35c193650c9e390ad18d2e9ca834c19ab32d478a12446380d8cd50b9b0ca2",
+        "FJ3327.obj": "84d3df498603c91935ae8edfc341c17ad3e46b910249a98e1e3edd4ccf309e71",
+        "FJ3328.obj": "fd7064f417423cb6224e68867b0f3c5fd46c165a76fba035199e4db235d0616b",
+        "FJ3329.obj": "3b6770f4dd2bfc54fea30468a90eafd63c21aea8381688ce0912f85502f86f25",
+        "FJ3330.obj": "9e62a17a2ea9dc16797beec97bd0925c9692c2a4764391cbc1e289b0120e7aa4",
+        "FJ3331.obj": "1fdce776ea65919bf9aa418ec91c872b3eb835daca57dc69a7caa40bb02707d7",
+        "FJ3332.obj": "50dd4dac4ebb45fa245d700f7ceac89edd7503cb4caab154b644b0a808da2ecc",
+        "FJ3333.obj": "3d5d3e082d8125f35f1d13ee18db57260d81b692e7a4ab22c076b17421f6d1ac",
+        "FJ3334.obj": "3831c5c578d45fc491e7e72417cc436e04a1a3a1916138e51528ad0b0b212a54",
+        "FJ3335.obj": "75c0c3b0164c789a27f2a72872e5ce5f958b82b732606be820b68f5f8330964d",
+        "FJ3336.obj": "57084a626a91aa88782f2e836c75450cd90bf19717dfd3f31602b4c674b70c0c",
+        "FJ3337.obj": "0dc64f1b1e8abd86ce8c345dae47ae9f14c9e3d3addee7a9e4fb07755033fff7",
+        "FJ3338.obj": "b239419743f7320b8b1d4f4d96ab41c1ff7fccdc921fa3a99c700a9d6dbd2a6c",
+        "FJ3339.obj": "8b023d2e8ff32ef995b6f4e3db2423787a8255fc994c5260b663b2145290d4c2",
+        "FJ3340.obj": "ffca17251de4f457c4952e9d913070eb7a6f767493925ac3d8c3c744941b5dbd",
+        "FJ3341.obj": "78e34af57195fbade25925e556c858629c67e31213b75778252a4b000cc620d7",
+        "FJ3342.obj": "b2d1f3bc9478c51524628f4e79524290add55800ae85b06ff657f17f4c0c6f1f",
+        "FJ3343.obj": "22079c9ebfef0aafd27a366416e3e4a1a4c190a25ea5c6beac844eda78cbb42d",
+        "FJ3344.obj": "5e45ea5a527d3b7df56c508213020265ed1c8a0d9a99f31454b92059f4f1a95f",
+        "FJ3345.obj": "0bce64747fc720452920d6aa9061cba35430e31074ca35c655a310466a3c30a7",
+        "FJ3346.obj": "86cc62c1a0a754f2e01a30b5d7179c745f3c2404ef4031ae43568667c4041996",
+        "FJ3347.obj": "388e8f3dd5c308fe1454daed2aa3a2fced280d4ec60f97b547b476ca6b0da930",
+        "FJ3348.obj": "4ef4af4eb8a7ea76479b2d4a1b2973c7d950f6e3aa5593eca4377258222bdaf6",
+        "FJ3349.obj": "0f824e639b13ea02959734a0d9bd8d7ca67d0b51f531a138d769e1d3b22e0c98",
+        "FJ3350.obj": "92ef27746cf2c5b317b88558b42e171128f980ea16414ca6e3647d19d1594382",
+        "FJ3351.obj": "b70e565ec8ad8c09264ae66159415ca4f0cf639598812aac6fcf7b761c3758d3",
+        "FJ3352.obj": "6d4e9874925f542124ced9e041f340de5b9c8f872d6ad7e2d483e9d0ab159980",
+        "FJ3353.obj": "f6c034b6b18aee623f510ee40e4171346c084e8bdd092354d634c87fc9af6acf",
+        "FJ3354.obj": "98a26b8f08e6cd3578706a65d83c2e1e432d7a206202294cd525aa287b75072b",
+        "FJ3355.obj": "90b28dbcd11e3d3a6f253adb1ddaa33f30040a08c71bb3a86242372ea9b6170e",
+        "FJ3356.obj": "3bb88e2a98ce1cb0ab8af411397e5edc5777546c394b25d4d4ee585493ee3718",
+        "FJ3357.obj": "a5fd57a36b7525de383809bbbb37ff6a56a08ed0fb25af1684085418cc6e8202",
+        "FJ3358.obj": "23d26888c325fd6a2de2688e948de72057afaf383db13875445fe597bd2a8bfd",
+        "FJ3359.obj": "cc75b866a2d5ac0317eb3a1d64cef41a65231fab975613d108a4fcdcbc2c58b1",
+        "FJ3360.obj": "b53e7970e822e997e1b05f94f42514d07a3f98edcc63ec7dd7219354ce1d8176",
+        "FJ3361.obj": "982098ff86ccc18075bd4ecf422c4bca732f4d691d249c8f381bac574287c59b",
+        "FJ3362.obj": "9a111cac8351e79dd1315aea90108fe56f78e4bf0159473e6ad727ba91b60e6d",
+        "FJ3364.obj": "d5ac55e9aa466b0e14d8d7760f7ef2a6edb0d95cfea56205557f647c451a8079",
+        "FJ3365.obj": "5eff0f92905dd45bd0e79b1de0144dc15988c73c683468163255ba1452d58037",
+        "FJ3366.obj": "d03fee02cf8eefad1ecfcb9246e3f43ad3c4615c21ce08dc5e2b6901c6395a86",
+        "FJ3367.obj": "9c27cf5b75dd149f2469403af7ad68263e1eff29307864ae10481ac647262eba",
+        "FJ3368.obj": "85f5445a11ecb029b027db0b9b34933982836d442b19ff531d1ca35a3bc3a237",
+        "FJ3370.obj": "3501e34aec7f81bd12b237c9bdccf2c8185d05895637427a92b210edc8423c33",
+        "FJ3372.obj": "dc021f600274fc6dc6af862f213d0e8d61abb5822f44e3e4a2fe752781e1f16a",
+        "FJ3373.obj": "628c8da7294f477a1c8c50d6445159bbff0ecda91d35dde48f780eec9eb9657c",
+        "FJ3374.obj": "82da5ab98cc4f4e311eba2ee20b811bfa392a05d65d9f8c4ed0b9c7fd62880a1",
+        "FJ3376.obj": "d2d94ed0abef251d0d15ed0cc21814a4ea4810840e17d05488ae14bac68ac5a0",
+        "FJ3377.obj": "7ae757be0a8a55129816045c2e92b32576e2c96fe3b047f7841807092b5bf8f4",
+        "FJ3381.obj": "b513b8cb6b37e3eb4211fd35a4469efdf79de37887a0af8c582efc836a6f6307",
+        "FJ3382.obj": "c5b1ce6020acc6e1feff8f44a3f0b5ec717e3cb3218701fbe86644975d981684",
+        "FJ3383.obj": "e96e60d6c03b0581caa5733e3ab65aca6dc3671a476d78f123dcd48ecbee0050",
+        "FJ3384.obj": "1641b04e55f9d75bdd6f1f4f07ea596e5dea0a8cb6b348bff47281b8a0bc6e5d",
+        "FJ3385.obj": "8b35f0132c1a05b64f26746fdd0496a2495280cd0c2ac90dbf637fd74f79f54f",
+        "FJ3387.obj": "01879d7310938e82eecc02e1115332497e94085ff5cc1fa8eeee47ad1f5d3578",
+        "FJ3388.obj": "3b2475587f9ca59d43cb48c7275999f795f97f8b0ed6c68d5b37ff582382d81f",
+        "FJ3389.obj": "6823c47b6593463e65b85861e51026b06b76e0196dde1e8fae8b902a32f2a0e8",
+        "FJ3390.obj": "aa1d02ab7a2b7e2d87125a43fc92f497d9d35323de3d1a8b25185dbb7dd5cc09",
+        "FJ3391.obj": "0aad73148e036c980ab24dfa675fcc1f109e5c60d82c12f3696420cf93cb4a98",
+        "FJ3393.obj": "cd04cc9f78d758ba34e92896914f647d22d257b9e7e51b97764670f694033489"
+      }
+    }
+  ],
+  "builder": {
+    "name": "scripts/build_body_anatomy.py",
+    "version": 8,
+    "seed": 42,
+    "source_sha256": "57281b3140bba6477ffe6dc5e3d75958ac506fe585c5a664a0198b4a46dd6699",
+    "regions_sha256": "0a53410e6a3a43a24d3d0a0e4d709dba5da13d66cb83d217b4000f6b928ba6ab",
+    "backing_policy": "First bone, tendon or muscle on the inward ray bounded by the opposing skin. A missing skin exit or tissue hit leaves backing_class invalid. At the posterior elbow, a first bone hit on the registered olecranon landmark takes precedence over its muscle envelope.",
+    "tendon_split_offset_mm": 40.0,
+    "leg_tendon_cut_offset_mm": 25.0
+  },
+  "validation": {
+    "registration_method": {
+      "arms": "Shoulder through elbow use the envelope-centered registration. Forearm, wrist and hand use stationary-ulna pronation and posterior soft-tissue containment. Both use piecewise TPS. Segment thresholds and face statistics use each site's frame. Arm mesh and fit diagnostics describe the distal registration. The wrist residual shares its section with the fit.",
+      "legs": "stage1_articulated_yaw_foot + 3piece_tps + toe_articulation_lbs + sampled_skin_normal_containment",
+      "torso": "stage1_pose_invariant_z_xy + regularized_tps + sampled_skin_normal_containment"
+    },
+    "tps_smoothing_mm2": {
+      "upper_arm": 4000.0,
+      "distal_arm": 1200.0,
+      "thigh": 1200.0,
+      "shank": 1200.0,
+      "foot": 300.0,
+      "torso": 1200.0
+    },
+    "low_confidence_policy": "Face flagged low_confidence if raw or stored depth (bone ray, or 3D distance on miss) is below the segment threshold, or in documented clinical-US / girdle shortfall zones (dorsal wrist, posterior olecranon, subcutaneous forearm ulnar border, shoulder_cap ray miss). Grazing (ray > 2 * d3d) or clamped-zero hits on distal arms (forearm, wrist, hand, palm, knuckles, fingers, thumb) and distal legs/feet (ankle, heel, instep, foot_top, sole, toes), plus thoracic/back torso rays whose hit point lies more than 25% of opposing skin thickness from the nearest bone sample (||p_hit - p_near|| > 0.25 * skin_exit), exceeds half the opposing skin thickness (ray > 0.50 * skin_exit), or clamps to zero, also set low_confidence. These faces store the ray sentinel and retain d3d, with depth_to_bone_valid and interosseous_gap both clear.",
+    "segments": {
+      "upper_arm": {
+        "left": {
+          "n_heldout": 4,
+          "mean_mm": 10.92,
+          "median_mm": 9.88,
+          "max_mm": 14.74,
+          "landmarks_mm": {
+            "ua50_front": 10.31,
+            "ua50_back": 9.18,
+            "ua50_outer": 14.74,
+            "ua50_inner": 9.45
+          },
+          "low_confidence_threshold_mm": 10.92
+        },
+        "right": {
+          "n_heldout": 4,
+          "mean_mm": 8.59,
+          "median_mm": 7.72,
+          "max_mm": 15.35,
+          "landmarks_mm": {
+            "ua50_front": 6.26,
+            "ua50_back": 9.18,
+            "ua50_outer": 15.35,
+            "ua50_inner": 3.59
+          },
+          "low_confidence_threshold_mm": 8.59
+        },
+        "max_threshold_mm": 10.92
+      },
+      "elbow": {
+        "left": {
+          "n_heldout": 0,
+          "inherited_from": [
+            "upper_arm",
+            "forearm"
+          ],
+          "mean_mm": 10.92,
+          "median_mm": 10.92,
+          "max_mm": 14.74,
+          "landmarks_mm": {},
+          "low_confidence_threshold_mm": 10.92
+        },
+        "right": {
+          "n_heldout": 0,
+          "inherited_from": [
+            "upper_arm",
+            "forearm"
+          ],
+          "mean_mm": 8.59,
+          "median_mm": 8.59,
+          "max_mm": 15.35,
+          "landmarks_mm": {},
+          "low_confidence_threshold_mm": 8.59
+        },
+        "max_threshold_mm": 10.92
+      },
+      "forearm": {
+        "left": {
+          "n_heldout": 4,
+          "mean_mm": 7.39,
+          "median_mm": 5.31,
+          "max_mm": 15.22,
+          "landmarks_mm": {
+            "fa50_dorsal": 3.72,
+            "fa50_volar": 4.64,
+            "fa50_radial": 5.98,
+            "fa50_ulnar": 15.22
+          },
+          "low_confidence_threshold_mm": 7.39
+        },
+        "right": {
+          "n_heldout": 4,
+          "mean_mm": 8.47,
+          "median_mm": 6.8,
+          "max_mm": 15.97,
+          "landmarks_mm": {
+            "fa50_dorsal": 5.79,
+            "fa50_volar": 4.29,
+            "fa50_radial": 7.82,
+            "fa50_ulnar": 15.97
+          },
+          "low_confidence_threshold_mm": 8.47
+        },
+        "max_threshold_mm": 8.47
+      },
+      "wrist": {
+        "left": {
+          "n_heldout": 1,
+          "mean_mm": 13.16,
+          "median_mm": 13.16,
+          "max_mm": 13.16,
+          "landmarks_mm": {
+            "ulnar_styloid": 13.16
+          },
+          "low_confidence_threshold_mm": 13.16
+        },
+        "right": {
+          "n_heldout": 1,
+          "mean_mm": 12.47,
+          "median_mm": 12.47,
+          "max_mm": 12.47,
+          "landmarks_mm": {
+            "ulnar_styloid": 12.47
+          },
+          "low_confidence_threshold_mm": 12.47
+        },
+        "max_threshold_mm": 13.16
+      },
+      "hand": {
+        "left": {
+          "n_heldout": 1,
+          "mean_mm": 8.28,
+          "median_mm": 8.28,
+          "max_mm": 8.28,
+          "landmarks_mm": {
+            "midhand_radial": 8.28
+          },
+          "low_confidence_threshold_mm": 8.28
+        },
+        "right": {
+          "n_heldout": 1,
+          "mean_mm": 9.44,
+          "median_mm": 9.44,
+          "max_mm": 9.44,
+          "landmarks_mm": {
+            "midhand_radial": 9.44
+          },
+          "low_confidence_threshold_mm": 9.44
+        },
+        "max_threshold_mm": 9.44
+      },
+      "knuckles": {
+        "left": {
+          "n_heldout": 2,
+          "mean_mm": 3.6,
+          "median_mm": 3.6,
+          "max_mm": 4.51,
+          "landmarks_mm": {
+            "middle_mcp_dorsal": 2.7,
+            "ring_mcp_dorsal": 4.51
+          },
+          "low_confidence_threshold_mm": 3.6
+        },
+        "right": {
+          "n_heldout": 2,
+          "mean_mm": 2.27,
+          "median_mm": 2.27,
+          "max_mm": 2.3,
+          "landmarks_mm": {
+            "middle_mcp_dorsal": 2.3,
+            "ring_mcp_dorsal": 2.25
+          },
+          "low_confidence_threshold_mm": 2.92
+        },
+        "max_threshold_mm": 3.6
+      },
+      "digits": {
+        "left": {
+          "n_heldout": 6,
+          "mean_mm": 3.2,
+          "median_mm": 3.21,
+          "max_mm": 4.92,
+          "landmarks_mm": {
+            "thumb_ip_center": 4.92,
+            "index_pip_center": 2.14,
+            "index_dip_center": 1.32,
+            "middle_pip_center": 4.39,
+            "ring_dip_center": 3.89,
+            "little_pip_center": 2.52
+          },
+          "low_confidence_threshold_mm": 3.2
+        },
+        "right": {
+          "n_heldout": 6,
+          "mean_mm": 2.92,
+          "median_mm": 2.79,
+          "max_mm": 4.45,
+          "landmarks_mm": {
+            "thumb_ip_center": 4.45,
+            "index_pip_center": 2.63,
+            "index_dip_center": 1.69,
+            "middle_pip_center": 3.38,
+            "ring_dip_center": 2.94,
+            "little_pip_center": 2.41
+          },
+          "low_confidence_threshold_mm": 2.92
+        },
+        "max_threshold_mm": 3.2
+      },
+      "thigh": {
+        "left": {
+          "n_heldout": 4,
+          "mean_mm": 3.82,
+          "median_mm": 3.81,
+          "max_mm": 5.74,
+          "landmarks_mm": {
+            "th50_anterior": 3.96,
+            "th50_posterior": 3.66,
+            "th50_lateral": 5.74,
+            "th50_medial": 1.92
+          },
+          "low_confidence_threshold_mm": 3.82
+        },
+        "right": {
+          "n_heldout": 4,
+          "mean_mm": 4.0,
+          "median_mm": 3.96,
+          "max_mm": 5.79,
+          "landmarks_mm": {
+            "th50_anterior": 3.99,
+            "th50_posterior": 3.92,
+            "th50_lateral": 5.79,
+            "th50_medial": 2.31
+          },
+          "low_confidence_threshold_mm": 4.0
+        },
+        "max_threshold_mm": 4.0
+      },
+      "knee": {
+        "left": {
+          "n_heldout": 0,
+          "inherited_from": [
+            "thigh",
+            "lower_leg"
+          ],
+          "mean_mm": 3.96,
+          "median_mm": 3.96,
+          "max_mm": 6.32,
+          "landmarks_mm": {},
+          "low_confidence_threshold_mm": 3.96
+        },
+        "right": {
+          "n_heldout": 0,
+          "inherited_from": [
+            "thigh",
+            "lower_leg"
+          ],
+          "mean_mm": 4.0,
+          "median_mm": 4.0,
+          "max_mm": 6.12,
+          "landmarks_mm": {},
+          "low_confidence_threshold_mm": 4.0
+        },
+        "max_threshold_mm": 4.0
+      },
+      "lower_leg": {
+        "left": {
+          "n_heldout": 4,
+          "mean_mm": 3.96,
+          "median_mm": 3.71,
+          "max_mm": 6.32,
+          "landmarks_mm": {
+            "ll50_anterior": 4.52,
+            "ll50_posterior": 2.91,
+            "ll50_lateral": 2.11,
+            "ll50_medial": 6.32
+          },
+          "low_confidence_threshold_mm": 3.96
+        },
+        "right": {
+          "n_heldout": 4,
+          "mean_mm": 3.92,
+          "median_mm": 3.77,
+          "max_mm": 6.12,
+          "landmarks_mm": {
+            "ll50_anterior": 4.38,
+            "ll50_posterior": 3.16,
+            "ll50_lateral": 2.0,
+            "ll50_medial": 6.12
+          },
+          "low_confidence_threshold_mm": 3.92
+        },
+        "max_threshold_mm": 3.96
+      },
+      "ankle": {
+        "left": {
+          "n_heldout": 8,
+          "mean_mm": 2.64,
+          "median_mm": 2.5,
+          "max_mm": 5.28,
+          "landmarks_mm": {
+            "ank25_anterior": 4.36,
+            "ank25_posterior": 1.78,
+            "ank25_lateral": 2.72,
+            "ank25_medial": 0.82,
+            "ank50_anterior": 5.28,
+            "ank50_posterior": 1.09,
+            "ank50_lateral": 2.28,
+            "ank50_medial": 2.79
+          },
+          "low_confidence_threshold_mm": 2.64
+        },
+        "right": {
+          "n_heldout": 8,
+          "mean_mm": 2.7,
+          "median_mm": 2.33,
+          "max_mm": 4.99,
+          "landmarks_mm": {
+            "ank25_anterior": 4.92,
+            "ank25_posterior": 1.91,
+            "ank25_lateral": 2.93,
+            "ank25_medial": 0.96,
+            "ank50_anterior": 4.99,
+            "ank50_posterior": 1.21,
+            "ank50_lateral": 2.11,
+            "ank50_medial": 2.55
+          },
+          "low_confidence_threshold_mm": 2.7
+        },
+        "max_threshold_mm": 2.7
+      },
+      "foot": {
+        "left": {
+          "n_heldout": 8,
+          "mean_mm": 2.61,
+          "median_mm": 2.21,
+          "max_mm": 6.11,
+          "landmarks_mm": {
+            "midfoot_dorsal": 2.08,
+            "midfoot_sole": 2.26,
+            "midfoot_lateral": 2.29,
+            "midfoot_medial": 0.74,
+            "ball_dorsal": 6.11,
+            "ball_sole": 2.16,
+            "ball_lateral": 3.09,
+            "ball_medial": 2.15
+          },
+          "low_confidence_threshold_mm": 2.61
+        },
+        "right": {
+          "n_heldout": 8,
+          "mean_mm": 3.0,
+          "median_mm": 2.54,
+          "max_mm": 5.96,
+          "landmarks_mm": {
+            "midfoot_dorsal": 4.49,
+            "midfoot_sole": 1.68,
+            "midfoot_lateral": 2.6,
+            "midfoot_medial": 1.07,
+            "ball_dorsal": 5.96,
+            "ball_sole": 2.49,
+            "ball_lateral": 3.47,
+            "ball_medial": 2.24
+          },
+          "low_confidence_threshold_mm": 3.0
+        },
+        "max_threshold_mm": 3.0
+      },
+      "toes": {
+        "left": {
+          "n_heldout": 5,
+          "mean_mm": 5.31,
+          "median_mm": 5.72,
+          "max_mm": 8.04,
+          "landmarks_mm": {
+            "toe1_joint": 4.42,
+            "toe2_joint": 1.55,
+            "toe3_joint": 6.82,
+            "toe4_joint": 5.72,
+            "toe5_joint": 8.04
+          },
+          "low_confidence_threshold_mm": 5.31,
+          "evaluation_kind": "skin_derived_proxy",
+          "proxy_note": "Skin-derived joint-location proxies evaluated on observed interior Y cross-sections (50% toe1, 45% toes 2-5 between web-derived MTP and tip); missing slices are reported explicitly in missing_slices rather than interpolated.",
+          "missing_slices": []
+        },
+        "right": {
+          "n_heldout": 5,
+          "mean_mm": 4.56,
+          "median_mm": 5.31,
+          "max_mm": 6.59,
+          "landmarks_mm": {
+            "toe1_joint": 4.33,
+            "toe2_joint": 0.79,
+            "toe3_joint": 5.77,
+            "toe4_joint": 5.31,
+            "toe5_joint": 6.59
+          },
+          "low_confidence_threshold_mm": 4.56,
+          "evaluation_kind": "skin_derived_proxy",
+          "proxy_note": "Skin-derived joint-location proxies evaluated on observed interior Y cross-sections (50% toe1, 45% toes 2-5 between web-derived MTP and tip); missing slices are reported explicitly in missing_slices rather than interpolated.",
+          "missing_slices": []
+        },
+        "max_threshold_mm": 5.31
+      },
+      "chest": {
+        "n_heldout": 3,
+        "mean_mm": 9.11,
+        "median_mm": 9.49,
+        "max_mm": 11.55,
+        "landmarks_mm": {
+          "chest_mid_ant_mid": 6.28,
+          "chest_mid_ant_l": 11.55,
+          "chest_mid_ant_r": 9.49
+        },
+        "low_confidence_threshold_mm": 9.11,
+        "max_threshold_mm": 9.11
+      },
+      "ribs": {
+        "n_heldout": 4,
+        "mean_mm": 9.35,
+        "median_mm": 9.36,
+        "max_mm": 11.38,
+        "landmarks_mm": {
+          "ribs_mid_lat_l": 7.29,
+          "ribs_mid_lat_r": 7.48,
+          "ribs_mid_ant_l": 11.38,
+          "ribs_mid_ant_r": 11.24
+        },
+        "low_confidence_threshold_mm": 9.35,
+        "max_threshold_mm": 9.35
+      },
+      "upper_back": {
+        "n_heldout": 3,
+        "mean_mm": 2.55,
+        "median_mm": 2.5,
+        "max_mm": 2.83,
+        "landmarks_mm": {
+          "chest_mid_post_mid": 2.31,
+          "chest_mid_post_l": 2.5,
+          "chest_mid_post_r": 2.83
+        },
+        "low_confidence_threshold_mm": 2.55,
+        "max_threshold_mm": 2.55
+      },
+      "lower_back": {
+        "n_heldout": 6,
+        "mean_mm": 3.15,
+        "median_mm": 2.73,
+        "max_mm": 5.77,
+        "landmarks_mm": {
+          "ribs_mid_post_mid": 5.77,
+          "ribs_mid_post_l": 2.04,
+          "ribs_mid_post_r": 2.03,
+          "ab50_post_mid": 2.98,
+          "ab50_post_l": 2.48,
+          "ab50_post_r": 3.61
+        },
+        "low_confidence_threshold_mm": 3.15,
+        "max_threshold_mm": 3.15
+      }
+    },
+    "sides": {
+      "left": {
+        "n_arm_faces": 7166,
+        "bone_ray_hit_pct": 72.1,
+        "low_confidence_pct": 34.1,
+        "protruding_faces_after": 2,
+        "bone_containment": {
+          "total_arm_bone_verts": 9074,
+          "verts_outside_skin_before": 172,
+          "verts_outside_skin_before_pct": 1.9,
+          "max_bone_protrusion_before_mm": 3.88,
+          "verts_outside_skin_after": 0,
+          "verts_outside_skin_after_pct": 0.0
+        },
+        "stage1_scales": {
+          "scale_ua": 0.935,
+          "scale_fa": 0.9317,
+          "s_sh_d": 1.1994,
+          "s_sh_r": 1.45,
+          "s_el_d": 1.2232,
+          "s_el_r": 0.9811,
+          "s_wr_d": 1.0034,
+          "s_wr_r": 1.0303,
+          "phi_wr_deg": 9.27,
+          "dz_carp_mm": 5.3652
+        },
+        "fit_residual_mean_mm": 5.17,
+        "heldout_all_18_mean_mm": 6.73,
+        "heldout_all_18_median_mm": 4.78,
+        "spot_checks": {
+          "shoulder_cap": {
+            "n": 270,
+            "hit_pct": 35.9,
+            "low_confidence_pct": 66.7,
+            "med_mm": 22.57,
+            "q25_mm": 17.58,
+            "q75_mm": 31.32,
+            "d3d_med_mm": 51.01
+          },
+          "elbow_olecranon": {
+            "n": 36,
+            "hit_pct": 97.2,
+            "low_confidence_pct": 100.0,
+            "med_mm": 17.4,
+            "q25_mm": 11.55,
+            "q75_mm": 26.92,
+            "d3d_med_mm": 12.41
+          },
+          "ulnar_border_forearm": {
+            "n": 85,
+            "hit_pct": 50.6,
+            "low_confidence_pct": 100.0,
+            "med_mm": 10.0,
+            "q25_mm": 8.14,
+            "q75_mm": 13.53,
+            "d3d_med_mm": 11.0
+          },
+          "wrist_dorsal": {
+            "n": 61,
+            "hit_pct": 91.8,
+            "low_confidence_pct": 100.0,
+            "med_mm": 10.79,
+            "q25_mm": 8.97,
+            "q75_mm": 12.1,
+            "d3d_med_mm": 9.13
+          },
+          "wrist_volar": {
+            "n": 94,
+            "hit_pct": 59.6,
+            "low_confidence_pct": 68.1,
+            "med_mm": 13.66,
+            "q25_mm": 8.15,
+            "q75_mm": 17.37,
+            "d3d_med_mm": 8.73
+          },
+          "hand_dorsal": {
+            "n": 545,
+            "hit_pct": 57.1,
+            "low_confidence_pct": 61.3,
+            "med_mm": 4.75,
+            "q25_mm": 2.25,
+            "q75_mm": 7.41,
+            "d3d_med_mm": 5.79
+          },
+          "knuckles_mcp": {
+            "n": 227,
+            "hit_pct": 80.2,
+            "low_confidence_pct": 51.1,
+            "med_mm": 3.41,
+            "q25_mm": 2.33,
+            "q75_mm": 4.67,
+            "d3d_med_mm": 3.38
+          },
+          "fingers_dorsal": {
+            "n": 1521,
+            "hit_pct": 85.1,
+            "low_confidence_pct": 40.9,
+            "med_mm": 3.51,
+            "q25_mm": 2.61,
+            "q75_mm": 4.26,
+            "d3d_med_mm": 3.24
+          },
+          "fingers_volar": {
+            "n": 876,
+            "hit_pct": 90.3,
+            "low_confidence_pct": 5.1,
+            "med_mm": 6.06,
+            "q25_mm": 4.7,
+            "q75_mm": 7.86,
+            "d3d_med_mm": 5.23
+          }
+        },
+        "soft_tissue_containment": {
+          "anconeus": {
+            "n_verts": 1106,
+            "outside_before": 242,
+            "outside_after": 0,
+            "max_prot_before_mm": 14.06,
+            "min_depth_after_mm": 1.0
+          },
+          "forearm_extrinsic": {
+            "n_verts": 40425,
+            "outside_before": 2204,
+            "outside_after": 0,
+            "max_prot_before_mm": 11.36,
+            "min_depth_after_mm": 1.0
+          },
+          "forearm_pure": {
+            "n_verts": 7028,
+            "outside_before": 23,
+            "outside_after": 0,
+            "max_prot_before_mm": 1.0,
+            "min_depth_after_mm": 1.0
+          },
+          "hypothenar": {
+            "n_verts": 1556,
+            "outside_before": 226,
+            "outside_after": 0,
+            "max_prot_before_mm": 7.58,
+            "min_depth_after_mm": 1.0
+          },
+          "hand_intrinsic": {
+            "n_verts": 8011,
+            "outside_before": 32,
+            "outside_after": 0,
+            "max_prot_before_mm": 1.57,
+            "min_depth_after_mm": 1.0
+          },
+          "triceps_group": {
+            "n_verts": 3402,
+            "outside_before": 21,
+            "outside_after": 0,
+            "max_prot_before_mm": 1.16,
+            "min_depth_after_mm": 1.0
+          },
+          "veins_posterior": {
+            "n_verts": 26777,
+            "outside_before": 859,
+            "outside_after": 0,
+            "max_prot_before_mm": 7.75,
+            "min_depth_after_mm": 0.5
+          },
+          "posterior_soft_tissue_outside_before": 3607,
+          "posterior_soft_tissue_outside_after": 0
+        }
+      },
+      "right": {
+        "n_arm_faces": 7170,
+        "bone_ray_hit_pct": 72.6,
+        "low_confidence_pct": 31.9,
+        "protruding_faces_after": 1,
+        "bone_containment": {
+          "total_arm_bone_verts": 9315,
+          "verts_outside_skin_before": 170,
+          "verts_outside_skin_before_pct": 1.83,
+          "max_bone_protrusion_before_mm": 3.69,
+          "verts_outside_skin_after": 0,
+          "verts_outside_skin_after_pct": 0.0
+        },
+        "stage1_scales": {
+          "scale_ua": 0.8988,
+          "scale_fa": 0.9711,
+          "s_sh_d": 1.1816,
+          "s_sh_r": 1.45,
+          "s_el_d": 1.2353,
+          "s_el_r": 0.9663,
+          "s_wr_d": 1.0038,
+          "s_wr_r": 1.051,
+          "phi_wr_deg": 10.46,
+          "dz_carp_mm": 6.0702
+        },
+        "fit_residual_mean_mm": 5.14,
+        "heldout_all_18_mean_mm": 6.23,
+        "heldout_all_18_median_mm": 4.37,
+        "spot_checks": {
+          "shoulder_cap": {
+            "n": 268,
+            "hit_pct": 35.8,
+            "low_confidence_pct": 65.3,
+            "med_mm": 27.13,
+            "q25_mm": 19.22,
+            "q75_mm": 34.43,
+            "d3d_med_mm": 48.56
+          },
+          "elbow_olecranon": {
+            "n": 35,
+            "hit_pct": 94.3,
+            "low_confidence_pct": 100.0,
+            "med_mm": 19.21,
+            "q25_mm": 10.73,
+            "q75_mm": 28.38,
+            "d3d_med_mm": 12.06
+          },
+          "ulnar_border_forearm": {
+            "n": 91,
+            "hit_pct": 49.5,
+            "low_confidence_pct": 100.0,
+            "med_mm": 9.2,
+            "q25_mm": 7.18,
+            "q75_mm": 13.48,
+            "d3d_med_mm": 10.86
+          },
+          "wrist_dorsal": {
+            "n": 61,
+            "hit_pct": 91.8,
+            "low_confidence_pct": 100.0,
+            "med_mm": 8.96,
+            "q25_mm": 6.97,
+            "q75_mm": 10.74,
+            "d3d_med_mm": 7.66
+          },
+          "wrist_volar": {
+            "n": 93,
+            "hit_pct": 57.0,
+            "low_confidence_pct": 58.1,
+            "med_mm": 14.54,
+            "q25_mm": 9.18,
+            "q75_mm": 19.65,
+            "d3d_med_mm": 9.32
+          },
+          "hand_dorsal": {
+            "n": 541,
+            "hit_pct": 57.1,
+            "low_confidence_pct": 73.4,
+            "med_mm": 4.27,
+            "q25_mm": 1.77,
+            "q75_mm": 6.54,
+            "d3d_med_mm": 5.41
+          },
+          "knuckles_mcp": {
+            "n": 225,
+            "hit_pct": 79.1,
+            "low_confidence_pct": 47.6,
+            "med_mm": 3.02,
+            "q25_mm": 1.86,
+            "q75_mm": 4.32,
+            "d3d_med_mm": 2.95
+          },
+          "fingers_dorsal": {
+            "n": 1523,
+            "hit_pct": 85.8,
+            "low_confidence_pct": 30.1,
+            "med_mm": 3.64,
+            "q25_mm": 2.65,
+            "q75_mm": 4.6,
+            "d3d_med_mm": 3.44
+          },
+          "fingers_volar": {
+            "n": 876,
+            "hit_pct": 91.6,
+            "low_confidence_pct": 5.5,
+            "med_mm": 5.82,
+            "q25_mm": 4.66,
+            "q75_mm": 7.93,
+            "d3d_med_mm": 5.15
+          }
+        },
+        "soft_tissue_containment": {
+          "anconeus": {
+            "n_verts": 1105,
+            "outside_before": 304,
+            "outside_after": 0,
+            "max_prot_before_mm": 16.31,
+            "min_depth_after_mm": 1.0
+          },
+          "forearm_extrinsic": {
+            "n_verts": 40415,
+            "outside_before": 2107,
+            "outside_after": 0,
+            "max_prot_before_mm": 11.38,
+            "min_depth_after_mm": 1.0
+          },
+          "forearm_pure": {
+            "n_verts": 7004,
+            "outside_before": 22,
+            "outside_after": 0,
+            "max_prot_before_mm": 0.98,
+            "min_depth_after_mm": 1.0
+          },
+          "hypothenar": {
+            "n_verts": 1563,
+            "outside_before": 271,
+            "outside_after": 0,
+            "max_prot_before_mm": 8.6,
+            "min_depth_after_mm": 1.0
+          },
+          "hand_intrinsic": {
+            "n_verts": 8009,
+            "outside_before": 64,
+            "outside_after": 0,
+            "max_prot_before_mm": 2.49,
+            "min_depth_after_mm": 1.0
+          },
+          "triceps_group": {
+            "n_verts": 3403,
+            "outside_before": 29,
+            "outside_after": 0,
+            "max_prot_before_mm": 2.09,
+            "min_depth_after_mm": 1.0
+          },
+          "veins_posterior": {
+            "n_verts": 26617,
+            "outside_before": 970,
+            "outside_after": 0,
+            "max_prot_before_mm": 8.39,
+            "min_depth_after_mm": 0.5
+          },
+          "posterior_soft_tissue_outside_before": 3767,
+          "posterior_soft_tissue_outside_after": 0
+        }
+      }
+    },
+    "bilateral_agreement": {
+      "n_paired_faces_lt6mm": 7080,
+      "n_paired_ray_hits": 4715,
+      "bone_surface_median_mm": 1.67,
+      "bone_surface_mean_mm": 1.94,
+      "ray_depth_abs_diff_median_mm": 0.62,
+      "ray_depth_corr": 0.9726,
+      "dist3d_abs_diff_median_mm": 0.55,
+      "dist3d_corr": 0.9949
+    },
+    "leg_sides": {
+      "left": {
+        "n_leg_faces": 4177,
+        "bone_ray_hit_pct": 54.4,
+        "low_confidence_pct": 24.6,
+        "protruding_faces_after": 32,
+        "bone_containment": {
+          "total_leg_bone_verts": 12500,
+          "verts_outside_skin_before": 522,
+          "verts_outside_skin_before_pct": 4.18,
+          "max_bone_protrusion_before_mm": 5.72,
+          "verts_outside_skin_after": 0,
+          "verts_outside_skin_after_pct": 0.0
+        },
+        "stage1_scales": {
+          "scale_thigh": 0.9801,
+          "scale_shank": 1.1565,
+          "scale_foot_len": 0.9819,
+          "scale_foot_wid": 0.9917,
+          "scale_foot_hgt": 0.816,
+          "delta_foot_yaw_deg": -18.46
+        },
+        "fit_residual_mean_mm": 1.9,
+        "heldout_all_29_mean_mm": 3.44,
+        "heldout_all_29_median_mm": 2.79,
+        "spot_checks": {
+          "thigh": {
+            "n": 725,
+            "hit_pct": 55.7,
+            "low_confidence_pct": 0.0,
+            "med_mm": 63.81,
+            "q25_mm": 52.63,
+            "q75_mm": 82.19,
+            "d3d_med_mm": 66.11
+          },
+          "knee_patella": {
+            "n": 62,
+            "hit_pct": 93.5,
+            "low_confidence_pct": 0.0,
+            "med_mm": 14.44,
+            "q25_mm": 11.47,
+            "q75_mm": 25.27,
+            "d3d_med_mm": 13.88
+          },
+          "prox_shin_ant": {
+            "n": 37,
+            "hit_pct": 40.5,
+            "low_confidence_pct": 0.0,
+            "med_mm": 11.88,
+            "q25_mm": 10.69,
+            "q75_mm": 14.9,
+            "d3d_med_mm": 17.53
+          },
+          "shin_crest": {
+            "n": 152,
+            "hit_pct": 63.8,
+            "low_confidence_pct": 3.9,
+            "med_mm": 11.18,
+            "q25_mm": 7.97,
+            "q75_mm": 13.6,
+            "d3d_med_mm": 12.23
+          },
+          "calf": {
+            "n": 187,
+            "hit_pct": 44.4,
+            "low_confidence_pct": 0.0,
+            "med_mm": 76.49,
+            "q25_mm": 65.96,
+            "q75_mm": 79.94,
+            "d3d_med_mm": 51.48
+          },
+          "achilles": {
+            "n": 132,
+            "hit_pct": 50.8,
+            "low_confidence_pct": 0.0,
+            "med_mm": 25.75,
+            "q25_mm": 19.76,
+            "q75_mm": 44.8,
+            "d3d_med_mm": 23.78
+          },
+          "ankle_inner": {
+            "n": 46,
+            "hit_pct": 95.7,
+            "low_confidence_pct": 2.2,
+            "med_mm": 13.91,
+            "q25_mm": 11.63,
+            "q75_mm": 17.23,
+            "d3d_med_mm": 12.83
+          },
+          "heel": {
+            "n": 26,
+            "hit_pct": 100.0,
+            "low_confidence_pct": 0.0,
+            "med_mm": 24.0,
+            "q25_mm": 21.84,
+            "q75_mm": 25.25,
+            "d3d_med_mm": 20.57
+          },
+          "instep": {
+            "n": 24,
+            "hit_pct": 95.8,
+            "low_confidence_pct": 4.2,
+            "med_mm": 16.37,
+            "q25_mm": 13.58,
+            "q75_mm": 19.63,
+            "d3d_med_mm": 14.13
+          },
+          "foot_top": {
+            "n": 48,
+            "hit_pct": 91.7,
+            "low_confidence_pct": 0.0,
+            "med_mm": 19.73,
+            "q25_mm": 18.0,
+            "q75_mm": 22.37,
+            "d3d_med_mm": 18.65
+          },
+          "sole": {
+            "n": 656,
+            "hit_pct": 50.0,
+            "low_confidence_pct": 14.5,
+            "med_mm": 8.68,
+            "q25_mm": 6.6,
+            "q75_mm": 13.67,
+            "d3d_med_mm": 6.18
+          },
+          "toes": {
+            "n": 1513,
+            "hit_pct": 45.1,
+            "low_confidence_pct": 60.2,
+            "med_mm": 6.14,
+            "q25_mm": 3.76,
+            "q75_mm": 7.96,
+            "d3d_med_mm": 4.45
+          }
+        },
+        "missing_heldout_slices": []
+      },
+      "right": {
+        "n_leg_faces": 4175,
+        "bone_ray_hit_pct": 55.9,
+        "low_confidence_pct": 22.1,
+        "protruding_faces_after": 30,
+        "bone_containment": {
+          "total_leg_bone_verts": 12531,
+          "verts_outside_skin_before": 475,
+          "verts_outside_skin_before_pct": 3.79,
+          "max_bone_protrusion_before_mm": 3.32,
+          "verts_outside_skin_after": 0,
+          "verts_outside_skin_after_pct": 0.0
+        },
+        "stage1_scales": {
+          "scale_thigh": 0.9661,
+          "scale_shank": 1.1464,
+          "scale_foot_len": 0.9818,
+          "scale_foot_wid": 0.9904,
+          "scale_foot_hgt": 0.8346,
+          "delta_foot_yaw_deg": -18.52
+        },
+        "fit_residual_mean_mm": 1.78,
+        "heldout_all_29_mean_mm": 3.45,
+        "heldout_all_29_median_mm": 3.16,
+        "spot_checks": {
+          "thigh": {
+            "n": 723,
+            "hit_pct": 56.4,
+            "low_confidence_pct": 0.0,
+            "med_mm": 64.48,
+            "q25_mm": 53.61,
+            "q75_mm": 81.85,
+            "d3d_med_mm": 66.55
+          },
+          "knee_patella": {
+            "n": 53,
+            "hit_pct": 92.5,
+            "low_confidence_pct": 0.0,
+            "med_mm": 15.69,
+            "q25_mm": 11.66,
+            "q75_mm": 31.1,
+            "d3d_med_mm": 14.39
+          },
+          "prox_shin_ant": {
+            "n": 48,
+            "hit_pct": 45.8,
+            "low_confidence_pct": 0.0,
+            "med_mm": 11.14,
+            "q25_mm": 9.27,
+            "q75_mm": 13.34,
+            "d3d_med_mm": 14.92
+          },
+          "shin_crest": {
+            "n": 161,
+            "hit_pct": 62.1,
+            "low_confidence_pct": 3.7,
+            "med_mm": 10.82,
+            "q25_mm": 7.95,
+            "q75_mm": 13.61,
+            "d3d_med_mm": 11.95
+          },
+          "calf": {
+            "n": 202,
+            "hit_pct": 47.5,
+            "low_confidence_pct": 0.0,
+            "med_mm": 76.1,
+            "q25_mm": 63.53,
+            "q75_mm": 80.13,
+            "d3d_med_mm": 49.93
+          },
+          "achilles": {
+            "n": 117,
+            "hit_pct": 49.6,
+            "low_confidence_pct": 0.0,
+            "med_mm": 28.13,
+            "q25_mm": 20.08,
+            "q75_mm": 42.25,
+            "d3d_med_mm": 22.87
+          },
+          "ankle_inner": {
+            "n": 49,
+            "hit_pct": 95.9,
+            "low_confidence_pct": 2.0,
+            "med_mm": 12.14,
+            "q25_mm": 9.99,
+            "q75_mm": 15.67,
+            "d3d_med_mm": 11.38
+          },
+          "heel": {
+            "n": 24,
+            "hit_pct": 100.0,
+            "low_confidence_pct": 0.0,
+            "med_mm": 23.2,
+            "q25_mm": 22.31,
+            "q75_mm": 23.87,
+            "d3d_med_mm": 21.35
+          },
+          "instep": {
+            "n": 19,
+            "hit_pct": 100.0,
+            "low_confidence_pct": 0.0,
+            "med_mm": 16.56,
+            "q25_mm": 11.2,
+            "q75_mm": 17.55,
+            "d3d_med_mm": 11.87
+          },
+          "foot_top": {
+            "n": 48,
+            "hit_pct": 91.7,
+            "low_confidence_pct": 0.0,
+            "med_mm": 21.64,
+            "q25_mm": 19.08,
+            "q75_mm": 23.97,
+            "d3d_med_mm": 19.72
+          },
+          "sole": {
+            "n": 565,
+            "hit_pct": 58.8,
+            "low_confidence_pct": 14.3,
+            "med_mm": 8.92,
+            "q25_mm": 7.12,
+            "q75_mm": 13.26,
+            "d3d_med_mm": 6.67
+          },
+          "toes": {
+            "n": 1604,
+            "hit_pct": 45.4,
+            "low_confidence_pct": 51.2,
+            "med_mm": 5.93,
+            "q25_mm": 3.51,
+            "q75_mm": 7.8,
+            "d3d_med_mm": 4.26
+          }
+        },
+        "missing_heldout_slices": []
+      }
+    },
+    "leg_bilateral_agreement": {
+      "n_paired_faces_lt6mm": 4175,
+      "n_paired_ray_hits": 2072,
+      "bone_surface_median_mm": 1.53,
+      "bone_surface_mean_mm": 1.65,
+      "ray_depth_abs_diff_median_mm": 0.8,
+      "ray_depth_corr": 0.9967,
+      "dist3d_abs_diff_median_mm": 0.61,
+      "dist3d_corr": 0.9989
+    },
+    "torso": {
+      "n_torso_faces": 1652,
+      "bone_ray_hit_pct": 55.8,
+      "low_confidence_pct": 37.5,
+      "protruding_faces_after": 0,
+      "bone_containment": {
+        "total_torso_bone_verts": 162668,
+        "verts_outside_skin_before": 162,
+        "verts_outside_skin_before_pct": 0.1,
+        "max_bone_protrusion_before_mm": 5.04,
+        "verts_outside_skin_after": 0,
+        "verts_outside_skin_after_pct": 0.0
+      },
+      "stage1_scales": {
+        "scale_z_lower": 1.1481,
+        "scale_z_upper": 0.7938,
+        "scale_x_ribcage": 1.1036
+      },
+      "fit_residual_mean_mm": 0.88,
+      "heldout_all_16_mean_mm": 5.7,
+      "heldout_all_16_median_mm": 4.69,
+      "spot_checks": {
+        "chest": {
+          "n": 103,
+          "hit_pct": 50.5,
+          "low_confidence_pct": 40.8,
+          "med_mm": 11.37,
+          "q25_mm": 7.14,
+          "q75_mm": 16.22,
+          "d3d_med_mm": 13.36
+        },
+        "pec": {
+          "n": 165,
+          "hit_pct": 49.7,
+          "low_confidence_pct": 27.3,
+          "med_mm": 26.48,
+          "q25_mm": 23.94,
+          "q75_mm": 30.48,
+          "d3d_med_mm": 25.47
+        },
+        "sternum": {
+          "n": 241,
+          "hit_pct": 47.3,
+          "low_confidence_pct": 63.5,
+          "med_mm": 6.01,
+          "q25_mm": 1.71,
+          "q75_mm": 12.14,
+          "d3d_med_mm": 13.56
+        },
+        "sternum_upper_midline": {
+          "n": 78,
+          "hit_pct": 67.9,
+          "low_confidence_pct": 87.2,
+          "med_mm": 1.62,
+          "q25_mm": 1.51,
+          "q75_mm": 3.07,
+          "d3d_med_mm": 2.66
+        },
+        "underboob": {
+          "n": 46,
+          "hit_pct": 4.3,
+          "low_confidence_pct": 56.5,
+          "med_mm": 20.89,
+          "q25_mm": 20.54,
+          "q75_mm": 21.24,
+          "d3d_med_mm": 36.74
+        },
+        "collarbone": {
+          "n": 494,
+          "hit_pct": 58.9,
+          "low_confidence_pct": 57.5,
+          "med_mm": 9.34,
+          "q25_mm": 3.9,
+          "q75_mm": 18.79,
+          "d3d_med_mm": 9.08
+        },
+        "ribs": {
+          "n": 70,
+          "hit_pct": 50.0,
+          "low_confidence_pct": 24.3,
+          "med_mm": 24.46,
+          "q25_mm": 22.12,
+          "q75_mm": 26.66,
+          "d3d_med_mm": 24.59
+        },
+        "traps": {
+          "n": 52,
+          "hit_pct": 32.7,
+          "low_confidence_pct": 7.7,
+          "med_mm": 43.09,
+          "q25_mm": 37.22,
+          "q75_mm": 47.12,
+          "d3d_med_mm": 30.38
+        },
+        "upper_back": {
+          "n": 163,
+          "hit_pct": 85.3,
+          "low_confidence_pct": 8.0,
+          "med_mm": 40.59,
+          "q25_mm": 36.91,
+          "q75_mm": 43.31,
+          "d3d_med_mm": 34.73
+        },
+        "mid_back": {
+          "n": 31,
+          "hit_pct": 48.4,
+          "low_confidence_pct": 16.1,
+          "med_mm": 35.5,
+          "q25_mm": 32.24,
+          "q75_mm": 38.0,
+          "d3d_med_mm": 33.93
+        },
+        "lower_back": {
+          "n": 101,
+          "hit_pct": 70.3,
+          "low_confidence_pct": 9.9,
+          "med_mm": 47.08,
+          "q25_mm": 36.09,
+          "q75_mm": 63.3,
+          "d3d_med_mm": 38.83
+        },
+        "spine": {
+          "n": 155,
+          "hit_pct": 52.9,
+          "low_confidence_pct": 9.7,
+          "med_mm": 47.77,
+          "q25_mm": 42.03,
+          "q75_mm": 55.15,
+          "d3d_med_mm": 36.49
+        },
+        "sacrum": {
+          "n": 31,
+          "hit_pct": 67.7,
+          "low_confidence_pct": 16.1,
+          "med_mm": 46.76,
+          "q25_mm": 38.61,
+          "q75_mm": 59.06,
+          "d3d_med_mm": 36.76
+        }
+      }
+    }
+  },
+  "cutaneous_nerves": {
+    "origin": "authored_surface_anatomy_prior",
+    "is_authored_prior": true,
+    "is_measurement": false,
+    "third_party_nerve_meshes": false,
+    "statement": "Authored prior, not a measurement: cutaneous nerve corridors are constructed from cited textbook surface anatomy anchored to bone landmarks already registered from BodyParts3D 4.0 (CC BY 4.0), with zero third-party nerve meshes or copied figures. Per-face nerve confidence is never better than any corridor's stated tapered half-width, which combines anatomical landmark spread, the interpolated segment registration threshold, and linear growth with corridor-graph arc distance from registered bone landmarks; any face inside a corridor's tapered half-width sets the independent cutaneous_nerve_low_confidence bit (bit 15 of dist_to_cutaneous_nerve_01mm), leaving bone/registration FLAG_LOW_CONFIDENCE unchanged.",
+    "width_model": {
+      "formula": "half_width_mm(s) = anatomical_landmark_half_width_mm + local_registration_error_mm(s) + width_growth_per_mm * dist_to_nearest_landmark_mm(s)",
+      "unit": "mm",
+      "subcutaneous_depth_mm": 2.0,
+      "subcutaneous_clamp_note": "Interior samples are normal-clamped into [1.5, 4.0] mm against sampled skin tangent planes.",
+      "polyline_step_mm": 2.0,
+      "confidence_rule": "Per-face nerve confidence is independent of bone/registration FLAG_LOW_CONFIDENCE and is encoded in bit 15 of dist_to_cutaneous_nerve_01mm (cutaneous_nerve_low_confidence). A face sets cutaneous_nerve_low_confidence iff any point along any corridor segment has a face-centroid distance strictly below the linearly interpolated half-width at that point, before or after rounding the distance to the nearest 0.1 mm (ties to even)."
+    },
+    "covered_sites": {
+      "distal_arm": [
+        "forearm",
+        "wrist",
+        "hand",
+        "palm",
+        "knuckles",
+        "fingers",
+        "thumb"
+      ],
+      "lower_leg_and_foot": [
+        "knee",
+        "knee_ditch",
+        "calf",
+        "shin",
+        "achilles",
+        "ankle",
+        "heel",
+        "instep",
+        "foot_top",
+        "sole",
+        "toes"
+      ]
+    },
+    "unmapped_sites_note": "Proximal arm (shoulder_cap, bicep, tricep, elbow, elbow_ditch), thigh, and torso remain unmapped for dist_to_cutaneous_nerve_01mm (sentinel 65535, cutaneous_nerve_valid=0) because the brachial, antebrachial, femoral, and truncal cutaneous nerves innervating those sites are not modeled here.",
+    "corridors": [
+      {
+        "id": "left_radial_superficial",
+        "nerve": "superficial branch of radial nerve",
+        "latin_name": "Ramus superficialis nervi radialis",
+        "side": "left",
+        "region": "arm",
+        "covered_sites": [
+          "forearm",
+          "wrist",
+          "hand",
+          "palm",
+          "knuckles",
+          "fingers",
+          "thumb"
+        ],
+        "citations": [
+          {
+            "work": "Gray's Anatomy: The Anatomical Basis of Clinical Practice",
+            "edition": "42nd ed.",
+            "editor": "Susan Standring",
+            "year": "2020",
+            "publisher": "Elsevier",
+            "section": "Section 6: Pectoral Girdle and Upper Limb, Chapter 50 (Elbow and forearm) and Chapter 51 (Wrist and hand)"
+          },
+          {
+            "work": "Moore's Clinically Oriented Anatomy",
+            "edition": "9th ed.",
+            "authors": "Arthur F. Dalley II, Anne M. R. Agur",
+            "year": "2023",
+            "publisher": "Wolters Kluwer",
+            "section": "Chapter 3: Upper Limb (Forearm, Wrist, and Hand — cutaneous nerves and surface anatomy)"
+          }
+        ],
+        "width_model": {
+          "anatomical_landmark_half_width_mm": 6.0,
+          "width_growth_per_mm": 0.12,
+          "min_half_width_mm": 9.6,
+          "max_half_width_mm": 23.03
+        },
+        "total_length_mm": 261.6,
+        "bone_landmarks": [
+          {
+            "name": "radius_distal_third_emergence",
+            "is_landmark_anchor": false,
+            "bone": "radius",
+            "bp3d_element_id": "FJ3277",
+            "segment": "forearm",
+            "bone_point_mm": [
+              599.31,
+              9.17,
+              423.45
+            ],
+            "subcutaneous_point_mm": [
+              599.17,
+              -5.26,
+              435.32
+            ],
+            "anatomical_basis": "Fascial piercing beneath brachioradialis ~80 mm proximal to radial styloid"
+          },
+          {
+            "name": "radial_styloid",
+            "is_landmark_anchor": true,
+            "bone": "radius",
+            "bp3d_element_id": "FJ3277",
+            "segment": "wrist",
+            "bone_point_mm": [
+              677.87,
+              -14.57,
+              424.49
+            ],
+            "subcutaneous_point_mm": [
+              677.95,
+              -15.08,
+              425.45
+            ],
+            "anatomical_basis": "Dorsoradial crossing over the radial styloid process"
+          },
+          {
+            "name": "snuffbox_trapezium",
+            "is_landmark_anchor": true,
+            "bone": "trapezium",
+            "bp3d_element_id": "FJ3283",
+            "segment": "hand",
+            "bone_point_mm": [
+              682.71,
+              -5.03,
+              419.32
+            ],
+            "subcutaneous_point_mm": [
+              682.8,
+              -10.22,
+              431.25
+            ],
+            "anatomical_basis": "Anatomical snuffbox superficial to scaphoid and trapezium"
+          },
+          {
+            "name": "mc1_dorsal_mcp",
+            "is_landmark_anchor": true,
+            "bone": "mc1",
+            "bp3d_element_id": "FJ3240",
+            "segment": "hand",
+            "bone_point_mm": [
+              747.68,
+              -29.49,
+              403.35
+            ],
+            "subcutaneous_point_mm": [
+              747.49,
+              -30.38,
+              407.39
+            ],
+            "anatomical_basis": "Lateral dorsal branch over 1st metacarpal head toward dorsal thumb"
+          },
+          {
+            "name": "mc2_mc3_dorsal_mcp",
+            "is_landmark_anchor": true,
+            "bone": "mc2",
+            "bp3d_element_id": "FJ3243",
+            "segment": "knuckles",
+            "bone_point_mm": [
+              782.0,
+              0.61,
+              418.51
+            ],
+            "subcutaneous_point_mm": [
+              781.17,
+              0.14,
+              421.69
+            ],
+            "anatomical_basis": "Medial dorsal branch over 2nd-3rd metacarpal heads"
+          }
+        ],
+        "branches": [
+          {
+            "name": "lateral_thumb_branch",
+            "length_mm": 161.74,
+            "n_samples": 83,
+            "waypoints": [
+              {
+                "name": "radius_distal_third_emergence",
+                "is_landmark_anchor": false,
+                "point_mm": [
+                  599.17,
+                  -5.26,
+                  435.32
+                ],
+                "arc_mm": 0.0,
+                "dist_to_nearest_landmark_mm": 80.3,
+                "local_registration_error_mm": 7.39,
+                "half_width_mm": 23.03
+              },
+              {
+                "name": "radial_styloid",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  677.95,
+                  -15.08,
+                  425.45
+                ],
+                "arc_mm": 80.3,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 13.16,
+                "half_width_mm": 19.16
+              },
+              {
+                "name": "snuffbox_trapezium",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  682.8,
+                  -10.22,
+                  431.25
+                ],
+                "arc_mm": 89.28,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 8.28,
+                "half_width_mm": 14.28
+              },
+              {
+                "name": "mc1_dorsal_mcp",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  747.49,
+                  -30.38,
+                  407.39
+                ],
+                "arc_mm": 161.74,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 8.28,
+                "half_width_mm": 14.28
+              }
+            ]
+          },
+          {
+            "name": "medial_dorsal_branch",
+            "length_mm": 99.85,
+            "n_samples": 51,
+            "waypoints": [
+              {
+                "name": "snuffbox_trapezium",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  682.8,
+                  -10.22,
+                  431.25
+                ],
+                "arc_mm": 0.0,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 8.28,
+                "half_width_mm": 14.28
+              },
+              {
+                "name": "mc2_mc3_dorsal_mcp",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  781.17,
+                  0.14,
+                  421.69
+                ],
+                "arc_mm": 99.85,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 3.6,
+                "half_width_mm": 9.6
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "left_ulnar_dorsal_cutaneous",
+        "nerve": "dorsal cutaneous branch of ulnar nerve",
+        "latin_name": "Ramus dorsalis nervi ulnaris",
+        "side": "left",
+        "region": "arm",
+        "covered_sites": [
+          "forearm",
+          "wrist",
+          "hand",
+          "palm",
+          "knuckles",
+          "fingers",
+          "thumb"
+        ],
+        "citations": [
+          {
+            "work": "Gray's Anatomy: The Anatomical Basis of Clinical Practice",
+            "edition": "42nd ed.",
+            "editor": "Susan Standring",
+            "year": "2020",
+            "publisher": "Elsevier",
+            "section": "Section 6: Pectoral Girdle and Upper Limb, Chapter 50 (Elbow and forearm) and Chapter 51 (Wrist and hand)"
+          },
+          {
+            "work": "Moore's Clinically Oriented Anatomy",
+            "edition": "9th ed.",
+            "authors": "Arthur F. Dalley II, Anne M. R. Agur",
+            "year": "2023",
+            "publisher": "Wolters Kluwer",
+            "section": "Chapter 3: Upper Limb (Forearm, Wrist, and Hand — cutaneous nerves and surface anatomy)"
+          }
+        ],
+        "width_model": {
+          "anatomical_landmark_half_width_mm": 6.5,
+          "width_growth_per_mm": 0.12,
+          "min_half_width_mm": 10.1,
+          "max_half_width_mm": 22.89
+        },
+        "total_length_mm": 175.4,
+        "bone_landmarks": [
+          {
+            "name": "ulna_distal_third_origin",
+            "is_landmark_anchor": false,
+            "bone": "ulna",
+            "bp3d_element_id": "FJ3286",
+            "segment": "forearm",
+            "bone_point_mm": [
+              601.7,
+              40.58,
+              406.34
+            ],
+            "subcutaneous_point_mm": [
+              601.39,
+              48.84,
+              403.44
+            ],
+            "anatomical_basis": "Origin ~60 mm proximal to ulnar styloid deep to flexor carpi ulnaris"
+          },
+          {
+            "name": "ulnar_styloid_triquetrum",
+            "is_landmark_anchor": true,
+            "bone": "ulna",
+            "bp3d_element_id": "FJ3286",
+            "segment": "wrist",
+            "bone_point_mm": [
+              673.29,
+              26.58,
+              410.12
+            ],
+            "subcutaneous_point_mm": [
+              673.27,
+              36.13,
+              420.6
+            ],
+            "anatomical_basis": "Dorsoulnar wrap around ulnar styloid and triquetrum"
+          },
+          {
+            "name": "mc5_dorsal_base",
+            "is_landmark_anchor": true,
+            "bone": "mc5",
+            "bp3d_element_id": "FJ3252",
+            "segment": "hand",
+            "bone_point_mm": [
+              691.14,
+              21.42,
+              409.08
+            ],
+            "subcutaneous_point_mm": [
+              690.92,
+              29.3,
+              427.49
+            ],
+            "anatomical_basis": "Dorsal ulnar hand crossing proximal 5th metacarpal base"
+          },
+          {
+            "name": "mc4_mc5_dorsal_mcp",
+            "is_landmark_anchor": true,
+            "bone": "mc5",
+            "bp3d_element_id": "FJ3252",
+            "segment": "knuckles",
+            "bone_point_mm": [
+              770.31,
+              36.64,
+              409.48
+            ],
+            "subcutaneous_point_mm": [
+              769.79,
+              35.31,
+              414.85
+            ],
+            "anatomical_basis": "Terminal dorsal digital division at 4th-5th metacarpal heads"
+          }
+        ],
+        "branches": [
+          {
+            "name": "dorsal_ulnar_trunk",
+            "length_mm": 175.4,
+            "n_samples": 91,
+            "waypoints": [
+              {
+                "name": "ulna_distal_third_origin",
+                "is_landmark_anchor": false,
+                "point_mm": [
+                  601.39,
+                  48.84,
+                  403.44
+                ],
+                "arc_mm": 0.0,
+                "dist_to_nearest_landmark_mm": 74.99,
+                "local_registration_error_mm": 7.39,
+                "half_width_mm": 22.89
+              },
+              {
+                "name": "ulnar_styloid_triquetrum",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  673.27,
+                  36.13,
+                  420.6
+                ],
+                "arc_mm": 74.99,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 13.16,
+                "half_width_mm": 19.66
+              },
+              {
+                "name": "mc5_dorsal_base",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  690.92,
+                  29.3,
+                  427.49
+                ],
+                "arc_mm": 95.13,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 8.28,
+                "half_width_mm": 14.78
+              },
+              {
+                "name": "mc4_mc5_dorsal_mcp",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  769.79,
+                  35.31,
+                  414.85
+                ],
+                "arc_mm": 175.4,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 3.6,
+                "half_width_mm": 10.1
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "left_median_palmar_cutaneous",
+        "nerve": "palmar cutaneous branch of median nerve",
+        "latin_name": "Ramus palmaris nervi mediani",
+        "side": "left",
+        "region": "arm",
+        "covered_sites": [
+          "forearm",
+          "wrist",
+          "hand",
+          "palm",
+          "knuckles",
+          "fingers",
+          "thumb"
+        ],
+        "citations": [
+          {
+            "work": "Gray's Anatomy: The Anatomical Basis of Clinical Practice",
+            "edition": "42nd ed.",
+            "editor": "Susan Standring",
+            "year": "2020",
+            "publisher": "Elsevier",
+            "section": "Section 6: Pectoral Girdle and Upper Limb, Chapter 50 (Elbow and forearm) and Chapter 51 (Wrist and hand)"
+          },
+          {
+            "work": "Moore's Clinically Oriented Anatomy",
+            "edition": "9th ed.",
+            "authors": "Arthur F. Dalley II, Anne M. R. Agur",
+            "year": "2023",
+            "publisher": "Wolters Kluwer",
+            "section": "Chapter 3: Upper Limb (Forearm, Wrist, and Hand — cutaneous nerves and surface anatomy)"
+          }
+        ],
+        "width_model": {
+          "anatomical_landmark_half_width_mm": 6.0,
+          "width_growth_per_mm": 0.12,
+          "min_half_width_mm": 14.28,
+          "max_half_width_mm": 20.09
+        },
+        "total_length_mm": 106.21,
+        "bone_landmarks": [
+          {
+            "name": "forearm_distal_volar_origin",
+            "is_landmark_anchor": false,
+            "bone": "radius",
+            "bp3d_element_id": "FJ3277",
+            "segment": "forearm",
+            "bone_point_mm": [
+              630.15,
+              16.12,
+              413.13
+            ],
+            "subcutaneous_point_mm": [
+              629.85,
+              16.49,
+              386.27
+            ],
+            "anatomical_basis": "Origin ~50 mm proximal to bistyloid wrist line radial to palmaris longus"
+          },
+          {
+            "name": "volar_scaphoid_carpal_bridge",
+            "is_landmark_anchor": true,
+            "bone": "scaphoid",
+            "bp3d_element_id": "FJ3278",
+            "segment": "wrist",
+            "bone_point_mm": [
+              677.49,
+              9.21,
+              413.51
+            ],
+            "subcutaneous_point_mm": [
+              677.39,
+              9.59,
+              395.74
+            ],
+            "anatomical_basis": "Superficial crossing over flexor retinaculum medial to scaphoid tubercle"
+          },
+          {
+            "name": "palm_mc2_mc3_volar_mid",
+            "is_landmark_anchor": true,
+            "bone": "mc2",
+            "bp3d_element_id": "FJ3243",
+            "segment": "hand",
+            "bone_point_mm": [
+              733.14,
+              1.34,
+              418.37
+            ],
+            "subcutaneous_point_mm": [
+              732.5,
+              0.32,
+              385.15
+            ],
+            "anatomical_basis": "Central proximal-to-mid palm over 2nd-3rd metacarpal shafts"
+          }
+        ],
+        "branches": [
+          {
+            "name": "palmar_cutaneous_trunk",
+            "length_mm": 106.21,
+            "n_samples": 55,
+            "waypoints": [
+              {
+                "name": "forearm_distal_volar_origin",
+                "is_landmark_anchor": false,
+                "point_mm": [
+                  629.85,
+                  16.49,
+                  386.27
+                ],
+                "arc_mm": 0.0,
+                "dist_to_nearest_landmark_mm": 49.03,
+                "local_registration_error_mm": 7.39,
+                "half_width_mm": 19.27
+              },
+              {
+                "name": "volar_scaphoid_carpal_bridge",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  677.39,
+                  9.59,
+                  395.74
+                ],
+                "arc_mm": 49.03,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 13.16,
+                "half_width_mm": 19.16
+              },
+              {
+                "name": "palm_mc2_mc3_volar_mid",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  732.5,
+                  0.32,
+                  385.15
+                ],
+                "arc_mm": 106.21,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 8.28,
+                "half_width_mm": 14.28
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "right_radial_superficial",
+        "nerve": "superficial branch of radial nerve",
+        "latin_name": "Ramus superficialis nervi radialis",
+        "side": "right",
+        "region": "arm",
+        "covered_sites": [
+          "forearm",
+          "wrist",
+          "hand",
+          "palm",
+          "knuckles",
+          "fingers",
+          "thumb"
+        ],
+        "citations": [
+          {
+            "work": "Gray's Anatomy: The Anatomical Basis of Clinical Practice",
+            "edition": "42nd ed.",
+            "editor": "Susan Standring",
+            "year": "2020",
+            "publisher": "Elsevier",
+            "section": "Section 6: Pectoral Girdle and Upper Limb, Chapter 50 (Elbow and forearm) and Chapter 51 (Wrist and hand)"
+          },
+          {
+            "work": "Moore's Clinically Oriented Anatomy",
+            "edition": "9th ed.",
+            "authors": "Arthur F. Dalley II, Anne M. R. Agur",
+            "year": "2023",
+            "publisher": "Wolters Kluwer",
+            "section": "Chapter 3: Upper Limb (Forearm, Wrist, and Hand — cutaneous nerves and surface anatomy)"
+          }
+        ],
+        "width_model": {
+          "anatomical_landmark_half_width_mm": 6.0,
+          "width_growth_per_mm": 0.12,
+          "min_half_width_mm": 8.92,
+          "max_half_width_mm": 23.72
+        },
+        "total_length_mm": 256.27,
+        "bone_landmarks": [
+          {
+            "name": "radius_distal_third_emergence",
+            "is_landmark_anchor": false,
+            "bone": "radius",
+            "bp3d_element_id": "FJ3349",
+            "segment": "forearm",
+            "bone_point_mm": [
+              -601.6,
+              7.15,
+              422.02
+            ],
+            "subcutaneous_point_mm": [
+              -601.4,
+              -5.81,
+              433.57
+            ],
+            "anatomical_basis": "Fascial piercing beneath brachioradialis ~80 mm proximal to radial styloid"
+          },
+          {
+            "name": "radial_styloid",
+            "is_landmark_anchor": true,
+            "bone": "radius",
+            "bp3d_element_id": "FJ3349",
+            "segment": "wrist",
+            "bone_point_mm": [
+              -677.41,
+              -13.58,
+              426.14
+            ],
+            "subcutaneous_point_mm": [
+              -677.52,
+              -14.19,
+              427.26
+            ],
+            "anatomical_basis": "Dorsoradial crossing over the radial styloid process"
+          },
+          {
+            "name": "snuffbox_trapezium",
+            "is_landmark_anchor": true,
+            "bone": "trapezium",
+            "bp3d_element_id": "FJ3388",
+            "segment": "hand",
+            "bone_point_mm": [
+              -681.24,
+              -4.59,
+              419.6
+            ],
+            "subcutaneous_point_mm": [
+              -681.29,
+              -10.26,
+              431.72
+            ],
+            "anatomical_basis": "Anatomical snuffbox superficial to scaphoid and trapezium"
+          },
+          {
+            "name": "mc1_dorsal_mcp",
+            "is_landmark_anchor": true,
+            "bone": "mc1",
+            "bp3d_element_id": "FJ3350",
+            "segment": "hand",
+            "bone_point_mm": [
+              -746.3,
+              -31.14,
+              403.03
+            ],
+            "subcutaneous_point_mm": [
+              -746.12,
+              -31.86,
+              406.71
+            ],
+            "anatomical_basis": "Lateral dorsal branch over 1st metacarpal head toward dorsal thumb"
+          },
+          {
+            "name": "mc2_mc3_dorsal_mcp",
+            "is_landmark_anchor": true,
+            "bone": "mc2",
+            "bp3d_element_id": "FJ3352",
+            "segment": "knuckles",
+            "bone_point_mm": [
+              -779.88,
+              -1.1,
+              418.76
+            ],
+            "subcutaneous_point_mm": [
+              -779.06,
+              -1.56,
+              421.87
+            ],
+            "anatomical_basis": "Medial dorsal branch over 2nd-3rd metacarpal heads"
+          }
+        ],
+        "branches": [
+          {
+            "name": "lateral_thumb_branch",
+            "length_mm": 157.3,
+            "n_samples": 81,
+            "waypoints": [
+              {
+                "name": "radius_distal_third_emergence",
+                "is_landmark_anchor": false,
+                "point_mm": [
+                  -601.4,
+                  -5.81,
+                  433.57
+                ],
+                "arc_mm": 0.0,
+                "dist_to_nearest_landmark_mm": 77.11,
+                "local_registration_error_mm": 8.47,
+                "half_width_mm": 23.72
+              },
+              {
+                "name": "radial_styloid",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  -677.52,
+                  -14.19,
+                  427.26
+                ],
+                "arc_mm": 77.11,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 12.47,
+                "half_width_mm": 18.47
+              },
+              {
+                "name": "snuffbox_trapezium",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  -681.29,
+                  -10.26,
+                  431.72
+                ],
+                "arc_mm": 84.15,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 9.44,
+                "half_width_mm": 15.44
+              },
+              {
+                "name": "mc1_dorsal_mcp",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  -746.12,
+                  -31.86,
+                  406.71
+                ],
+                "arc_mm": 157.3,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 9.44,
+                "half_width_mm": 15.44
+              }
+            ]
+          },
+          {
+            "name": "medial_dorsal_branch",
+            "length_mm": 98.97,
+            "n_samples": 51,
+            "waypoints": [
+              {
+                "name": "snuffbox_trapezium",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  -681.29,
+                  -10.26,
+                  431.72
+                ],
+                "arc_mm": 0.0,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 9.44,
+                "half_width_mm": 15.44
+              },
+              {
+                "name": "mc2_mc3_dorsal_mcp",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  -779.06,
+                  -1.56,
+                  421.87
+                ],
+                "arc_mm": 98.97,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 2.92,
+                "half_width_mm": 8.92
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "right_ulnar_dorsal_cutaneous",
+        "nerve": "dorsal cutaneous branch of ulnar nerve",
+        "latin_name": "Ramus dorsalis nervi ulnaris",
+        "side": "right",
+        "region": "arm",
+        "covered_sites": [
+          "forearm",
+          "wrist",
+          "hand",
+          "palm",
+          "knuckles",
+          "fingers",
+          "thumb"
+        ],
+        "citations": [
+          {
+            "work": "Gray's Anatomy: The Anatomical Basis of Clinical Practice",
+            "edition": "42nd ed.",
+            "editor": "Susan Standring",
+            "year": "2020",
+            "publisher": "Elsevier",
+            "section": "Section 6: Pectoral Girdle and Upper Limb, Chapter 50 (Elbow and forearm) and Chapter 51 (Wrist and hand)"
+          },
+          {
+            "work": "Moore's Clinically Oriented Anatomy",
+            "edition": "9th ed.",
+            "authors": "Arthur F. Dalley II, Anne M. R. Agur",
+            "year": "2023",
+            "publisher": "Wolters Kluwer",
+            "section": "Chapter 3: Upper Limb (Forearm, Wrist, and Hand — cutaneous nerves and surface anatomy)"
+          }
+        ],
+        "width_model": {
+          "anatomical_landmark_half_width_mm": 6.5,
+          "width_growth_per_mm": 0.12,
+          "min_half_width_mm": 9.42,
+          "max_half_width_mm": 23.24
+        },
+        "total_length_mm": 165.43,
+        "bone_landmarks": [
+          {
+            "name": "ulna_distal_third_origin",
+            "is_landmark_anchor": false,
+            "bone": "ulna",
+            "bp3d_element_id": "FJ3391",
+            "segment": "forearm",
+            "bone_point_mm": [
+              -607.13,
+              42.59,
+              402.89
+            ],
+            "subcutaneous_point_mm": [
+              -606.79,
+              47.74,
+              400.96
+            ],
+            "anatomical_basis": "Origin ~60 mm proximal to ulnar styloid deep to flexor carpi ulnaris"
+          },
+          {
+            "name": "ulnar_styloid_triquetrum",
+            "is_landmark_anchor": true,
+            "bone": "ulna",
+            "bp3d_element_id": "FJ3391",
+            "segment": "wrist",
+            "bone_point_mm": [
+              -671.93,
+              28.51,
+              410.44
+            ],
+            "subcutaneous_point_mm": [
+              -671.97,
+              37.04,
+              420.54
+            ],
+            "anatomical_basis": "Dorsoulnar wrap around ulnar styloid and triquetrum"
+          },
+          {
+            "name": "mc5_dorsal_base",
+            "is_landmark_anchor": true,
+            "bone": "mc5",
+            "bp3d_element_id": "FJ3358",
+            "segment": "hand",
+            "bone_point_mm": [
+              -687.7,
+              29.85,
+              407.83
+            ],
+            "subcutaneous_point_mm": [
+              -687.53,
+              35.16,
+              422.21
+            ],
+            "anatomical_basis": "Dorsal ulnar hand crossing proximal 5th metacarpal base"
+          },
+          {
+            "name": "mc4_mc5_dorsal_mcp",
+            "is_landmark_anchor": true,
+            "bone": "mc5",
+            "bp3d_element_id": "FJ3358",
+            "segment": "knuckles",
+            "bone_point_mm": [
+              -768.07,
+              36.52,
+              410.94
+            ],
+            "subcutaneous_point_mm": [
+              -767.56,
+              35.19,
+              413.81
+            ],
+            "anatomical_basis": "Terminal dorsal digital division at 4th-5th metacarpal heads"
+          }
+        ],
+        "branches": [
+          {
+            "name": "dorsal_ulnar_trunk",
+            "length_mm": 165.43,
+            "n_samples": 85,
+            "waypoints": [
+              {
+                "name": "ulna_distal_third_origin",
+                "is_landmark_anchor": false,
+                "point_mm": [
+                  -606.79,
+                  47.74,
+                  400.96
+                ],
+                "arc_mm": 0.0,
+                "dist_to_nearest_landmark_mm": 68.9,
+                "local_registration_error_mm": 8.47,
+                "half_width_mm": 23.24
+              },
+              {
+                "name": "ulnar_styloid_triquetrum",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  -671.97,
+                  37.04,
+                  420.54
+                ],
+                "arc_mm": 68.9,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 12.47,
+                "half_width_mm": 18.97
+              },
+              {
+                "name": "mc5_dorsal_base",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  -687.53,
+                  35.16,
+                  422.21
+                ],
+                "arc_mm": 84.66,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 9.44,
+                "half_width_mm": 15.94
+              },
+              {
+                "name": "mc4_mc5_dorsal_mcp",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  -767.56,
+                  35.19,
+                  413.81
+                ],
+                "arc_mm": 165.43,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 2.92,
+                "half_width_mm": 9.42
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "right_median_palmar_cutaneous",
+        "nerve": "palmar cutaneous branch of median nerve",
+        "latin_name": "Ramus palmaris nervi mediani",
+        "side": "right",
+        "region": "arm",
+        "covered_sites": [
+          "forearm",
+          "wrist",
+          "hand",
+          "palm",
+          "knuckles",
+          "fingers",
+          "thumb"
+        ],
+        "citations": [
+          {
+            "work": "Gray's Anatomy: The Anatomical Basis of Clinical Practice",
+            "edition": "42nd ed.",
+            "editor": "Susan Standring",
+            "year": "2020",
+            "publisher": "Elsevier",
+            "section": "Section 6: Pectoral Girdle and Upper Limb, Chapter 50 (Elbow and forearm) and Chapter 51 (Wrist and hand)"
+          },
+          {
+            "work": "Moore's Clinically Oriented Anatomy",
+            "edition": "9th ed.",
+            "authors": "Arthur F. Dalley II, Anne M. R. Agur",
+            "year": "2023",
+            "publisher": "Wolters Kluwer",
+            "section": "Chapter 3: Upper Limb (Forearm, Wrist, and Hand — cutaneous nerves and surface anatomy)"
+          }
+        ],
+        "width_model": {
+          "anatomical_landmark_half_width_mm": 6.0,
+          "width_growth_per_mm": 0.12,
+          "min_half_width_mm": 15.44,
+          "max_half_width_mm": 20.45
+        },
+        "total_length_mm": 106.12,
+        "bone_landmarks": [
+          {
+            "name": "forearm_distal_volar_origin",
+            "is_landmark_anchor": false,
+            "bone": "radius",
+            "bp3d_element_id": "FJ3349",
+            "segment": "forearm",
+            "bone_point_mm": [
+              -630.65,
+              23.11,
+              412.57
+            ],
+            "subcutaneous_point_mm": [
+              -630.26,
+              22.94,
+              386.88
+            ],
+            "anatomical_basis": "Origin ~50 mm proximal to bistyloid wrist line radial to palmaris longus"
+          },
+          {
+            "name": "volar_scaphoid_carpal_bridge",
+            "is_landmark_anchor": true,
+            "bone": "scaphoid",
+            "bp3d_element_id": "FJ3383",
+            "segment": "wrist",
+            "bone_point_mm": [
+              -677.01,
+              9.33,
+              413.8
+            ],
+            "subcutaneous_point_mm": [
+              -677.3,
+              9.56,
+              396.38
+            ],
+            "anatomical_basis": "Superficial crossing over flexor retinaculum medial to scaphoid tubercle"
+          },
+          {
+            "name": "palm_mc2_mc3_volar_mid",
+            "is_landmark_anchor": true,
+            "bone": "mc2",
+            "bp3d_element_id": "FJ3352",
+            "segment": "hand",
+            "bone_point_mm": [
+              -731.97,
+              0.8,
+              418.43
+            ],
+            "subcutaneous_point_mm": [
+              -731.31,
+              -0.22,
+              385.24
+            ],
+            "anatomical_basis": "Central proximal-to-mid palm over 2nd-3rd metacarpal shafts"
+          }
+        ],
+        "branches": [
+          {
+            "name": "palmar_cutaneous_trunk",
+            "length_mm": 106.12,
+            "n_samples": 54,
+            "waypoints": [
+              {
+                "name": "forearm_distal_volar_origin",
+                "is_landmark_anchor": false,
+                "point_mm": [
+                  -630.26,
+                  22.94,
+                  386.88
+                ],
+                "arc_mm": 0.0,
+                "dist_to_nearest_landmark_mm": 49.84,
+                "local_registration_error_mm": 8.47,
+                "half_width_mm": 20.45
+              },
+              {
+                "name": "volar_scaphoid_carpal_bridge",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  -677.3,
+                  9.56,
+                  396.38
+                ],
+                "arc_mm": 49.84,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 12.47,
+                "half_width_mm": 18.47
+              },
+              {
+                "name": "palm_mc2_mc3_volar_mid",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  -731.31,
+                  -0.22,
+                  385.24
+                ],
+                "arc_mm": 106.12,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 9.44,
+                "half_width_mm": 15.44
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "left_sural",
+        "nerve": "sural nerve",
+        "latin_name": "Nervus suralis",
+        "side": "left",
+        "region": "leg",
+        "covered_sites": [
+          "knee",
+          "knee_ditch",
+          "calf",
+          "shin",
+          "achilles",
+          "ankle",
+          "heel",
+          "instep",
+          "foot_top",
+          "sole",
+          "toes"
+        ],
+        "citations": [
+          {
+            "work": "Gray's Anatomy: The Anatomical Basis of Clinical Practice",
+            "edition": "42nd ed.",
+            "editor": "Susan Standring",
+            "year": "2020",
+            "publisher": "Elsevier",
+            "section": "Section 9: Pelvic Girdle and Lower Limb, Chapter 78 (Knee and leg) and Chapter 79 (Ankle and foot)"
+          },
+          {
+            "work": "Moore's Clinically Oriented Anatomy",
+            "edition": "9th ed.",
+            "authors": "Arthur F. Dalley II, Anne M. R. Agur",
+            "year": "2023",
+            "publisher": "Wolters Kluwer",
+            "section": "Chapter 7: Lower Limb (Knee, Leg, Ankle, and Foot — cutaneous nerves and surface anatomy)"
+          }
+        ],
+        "width_model": {
+          "anatomical_landmark_half_width_mm": 7.0,
+          "width_growth_per_mm": 0.1,
+          "min_half_width_mm": 9.61,
+          "max_half_width_mm": 36.51
+        },
+        "total_length_mm": 407.79,
+        "bone_landmarks": [
+          {
+            "name": "sural_mid_calf_posterior",
+            "is_landmark_anchor": false,
+            "bone": "tibia",
+            "bp3d_element_id": "FJ3282",
+            "segment": "lower_leg",
+            "bone_point_mm": [
+              136.74,
+              -8.87,
+              -726.61
+            ],
+            "subcutaneous_point_mm": [
+              136.44,
+              52.73,
+              -726.08
+            ],
+            "anatomical_basis": "Mid-posterior calf fascial emergence between gastrocnemius heads"
+          },
+          {
+            "name": "sural_distal_leg_achilles_fibula",
+            "is_landmark_anchor": false,
+            "bone": "fibula",
+            "bp3d_element_id": "FJ3260",
+            "segment": "ankle",
+            "bone_point_mm": [
+              131.33,
+              -5.82,
+              -925.81
+            ],
+            "subcutaneous_point_mm": [
+              136.5,
+              3.28,
+              -925.88
+            ],
+            "anatomical_basis": "Posterolateral distal leg midway between fibula and calcaneal tendon (~35 mm proximal to lateral malleolus)"
+          },
+          {
+            "name": "sural_retromalleolar_lateral",
+            "is_landmark_anchor": true,
+            "bone": "fibula",
+            "bp3d_element_id": "FJ3260",
+            "segment": "ankle",
+            "bone_point_mm": [
+              135.43,
+              -9.36,
+              -969.35
+            ],
+            "subcutaneous_point_mm": [
+              146.22,
+              1.8,
+              -974.29
+            ],
+            "anatomical_basis": "Retromalleolar groove posterior-inferior to lateral malleolus toward calcaneus"
+          },
+          {
+            "name": "mt5_lateral_base",
+            "is_landmark_anchor": true,
+            "bone": "mt5",
+            "bp3d_element_id": "FJ3253",
+            "segment": "foot",
+            "bone_point_mm": [
+              153.64,
+              -72.65,
+              -1000.59
+            ],
+            "subcutaneous_point_mm": [
+              165.71,
+              -72.98,
+              -994.99
+            ],
+            "anatomical_basis": "Lateral border of foot over 5th metatarsal base tuberosity"
+          },
+          {
+            "name": "mt5_lateral_head",
+            "is_landmark_anchor": true,
+            "bone": "mt5",
+            "bp3d_element_id": "FJ3253",
+            "segment": "foot",
+            "bone_point_mm": [
+              172.07,
+              -144.52,
+              -1001.8
+            ],
+            "subcutaneous_point_mm": [
+              174.38,
+              -144.3,
+              -1000.43
+            ],
+            "anatomical_basis": "Lateral dorsal cutaneous continuation to 5th metatarsal head"
+          }
+        ],
+        "branches": [
+          {
+            "name": "sural_trunk",
+            "length_mm": 407.79,
+            "n_samples": 207,
+            "waypoints": [
+              {
+                "name": "sural_mid_calf_posterior",
+                "is_landmark_anchor": false,
+                "point_mm": [
+                  136.44,
+                  52.73,
+                  -726.08
+                ],
+                "arc_mm": 0.0,
+                "dist_to_nearest_landmark_mm": 255.46,
+                "local_registration_error_mm": 3.96,
+                "half_width_mm": 36.51
+              },
+              {
+                "name": "sural_distal_leg_achilles_fibula",
+                "is_landmark_anchor": false,
+                "point_mm": [
+                  136.5,
+                  3.28,
+                  -925.88
+                ],
+                "arc_mm": 206.01,
+                "dist_to_nearest_landmark_mm": 49.45,
+                "local_registration_error_mm": 2.64,
+                "half_width_mm": 14.59
+              },
+              {
+                "name": "sural_retromalleolar_lateral",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  146.22,
+                  1.8,
+                  -974.29
+                ],
+                "arc_mm": 255.46,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 2.64,
+                "half_width_mm": 9.64
+              },
+              {
+                "name": "mt5_lateral_base",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  165.71,
+                  -72.98,
+                  -994.99
+                ],
+                "arc_mm": 335.46,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 2.61,
+                "half_width_mm": 9.61
+              },
+              {
+                "name": "mt5_lateral_head",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  174.38,
+                  -144.3,
+                  -1000.43
+                ],
+                "arc_mm": 407.79,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 2.61,
+                "half_width_mm": 9.61
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "left_saphenous",
+        "nerve": "saphenous nerve",
+        "latin_name": "Nervus saphenus",
+        "side": "left",
+        "region": "leg",
+        "covered_sites": [
+          "knee",
+          "knee_ditch",
+          "calf",
+          "shin",
+          "achilles",
+          "ankle",
+          "heel",
+          "instep",
+          "foot_top",
+          "sole",
+          "toes"
+        ],
+        "citations": [
+          {
+            "work": "Gray's Anatomy: The Anatomical Basis of Clinical Practice",
+            "edition": "42nd ed.",
+            "editor": "Susan Standring",
+            "year": "2020",
+            "publisher": "Elsevier",
+            "section": "Section 9: Pelvic Girdle and Lower Limb, Chapter 78 (Knee and leg) and Chapter 79 (Ankle and foot)"
+          },
+          {
+            "work": "Moore's Clinically Oriented Anatomy",
+            "edition": "9th ed.",
+            "authors": "Arthur F. Dalley II, Anne M. R. Agur",
+            "year": "2023",
+            "publisher": "Wolters Kluwer",
+            "section": "Chapter 7: Lower Limb (Knee, Leg, Ankle, and Foot — cutaneous nerves and surface anatomy)"
+          }
+        ],
+        "width_model": {
+          "anatomical_landmark_half_width_mm": 6.0,
+          "width_growth_per_mm": 0.08,
+          "min_half_width_mm": 8.61,
+          "max_half_width_mm": 26.95
+        },
+        "total_length_mm": 561.52,
+        "bone_landmarks": [
+          {
+            "name": "medial_tibial_condyle",
+            "is_landmark_anchor": true,
+            "bone": "tibia",
+            "bp3d_element_id": "FJ3282",
+            "segment": "knee",
+            "bone_point_mm": [
+              95.26,
+              -23.72,
+              -524.38
+            ],
+            "subcutaneous_point_mm": [
+              57.5,
+              -0.68,
+              -523.77
+            ],
+            "anatomical_basis": "Subcutaneous emergence at medial knee posteromedial to medial tibial condyle"
+          },
+          {
+            "name": "tibia_mid_medial_border",
+            "is_landmark_anchor": false,
+            "bone": "tibia",
+            "bp3d_element_id": "FJ3282",
+            "segment": "lower_leg",
+            "bone_point_mm": [
+              111.48,
+              -23.32,
+              -739.95
+            ],
+            "subcutaneous_point_mm": [
+              82.16,
+              -15.8,
+              -739.73
+            ],
+            "anatomical_basis": "Medial subcutaneous tibial border alongside great saphenous vein"
+          },
+          {
+            "name": "medial_malleolus_anterior",
+            "is_landmark_anchor": true,
+            "bone": "tibia",
+            "bp3d_element_id": "FJ3282",
+            "segment": "ankle",
+            "bone_point_mm": [
+              96.14,
+              -35.67,
+              -938.3
+            ],
+            "subcutaneous_point_mm": [
+              88.39,
+              -41.33,
+              -938.15
+            ],
+            "anatomical_basis": "Immediately anterior to medial malleolus alongside great saphenous vein"
+          },
+          {
+            "name": "cuneiform_mt1_medial_base",
+            "is_landmark_anchor": true,
+            "bone": "med_cuneiform",
+            "bp3d_element_id": "FJ3271",
+            "segment": "foot",
+            "bone_point_mm": [
+              101.65,
+              -99.25,
+              -983.72
+            ],
+            "subcutaneous_point_mm": [
+              88.34,
+              -99.41,
+              -984.07
+            ],
+            "anatomical_basis": "Medial border of foot across medial cuneiform and 1st metatarsal base"
+          },
+          {
+            "name": "mt1_medial_head",
+            "is_landmark_anchor": true,
+            "bone": "mt1",
+            "bp3d_element_id": "FJ3241",
+            "segment": "foot",
+            "bone_point_mm": [
+              91.34,
+              -159.86,
+              -995.53
+            ],
+            "subcutaneous_point_mm": [
+              83.22,
+              -159.59,
+              -992.38
+            ],
+            "anatomical_basis": "Distal medial foot termination near 1st metatarsal head"
+          }
+        ],
+        "branches": [
+          {
+            "name": "saphenous_trunk",
+            "length_mm": 561.52,
+            "n_samples": 280,
+            "waypoints": [
+              {
+                "name": "medial_tibial_condyle",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  57.5,
+                  -0.68,
+                  -523.77
+                ],
+                "arc_mm": 0.0,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 3.96,
+                "half_width_mm": 9.96
+              },
+              {
+                "name": "tibia_mid_medial_border",
+                "is_landmark_anchor": false,
+                "point_mm": [
+                  82.16,
+                  -15.8,
+                  -739.73
+                ],
+                "arc_mm": 218.34,
+                "dist_to_nearest_landmark_mm": 207.54,
+                "local_registration_error_mm": 3.96,
+                "half_width_mm": 26.56
+              },
+              {
+                "name": "medial_malleolus_anterior",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  88.39,
+                  -41.33,
+                  -938.15
+                ],
+                "arc_mm": 425.88,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 2.64,
+                "half_width_mm": 8.64
+              },
+              {
+                "name": "cuneiform_mt1_medial_base",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  88.34,
+                  -99.41,
+                  -984.07
+                ],
+                "arc_mm": 500.55,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 2.61,
+                "half_width_mm": 8.61
+              },
+              {
+                "name": "mt1_medial_head",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  83.22,
+                  -159.59,
+                  -992.38
+                ],
+                "arc_mm": 561.52,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 2.61,
+                "half_width_mm": 8.61
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "left_superficial_fibular",
+        "nerve": "superficial fibular nerve",
+        "latin_name": "Nervus fibularis superficialis",
+        "side": "left",
+        "region": "leg",
+        "covered_sites": [
+          "knee",
+          "knee_ditch",
+          "calf",
+          "shin",
+          "achilles",
+          "ankle",
+          "heel",
+          "instep",
+          "foot_top",
+          "sole",
+          "toes"
+        ],
+        "citations": [
+          {
+            "work": "Gray's Anatomy: The Anatomical Basis of Clinical Practice",
+            "edition": "42nd ed.",
+            "editor": "Susan Standring",
+            "year": "2020",
+            "publisher": "Elsevier",
+            "section": "Section 9: Pelvic Girdle and Lower Limb, Chapter 78 (Knee and leg) and Chapter 79 (Ankle and foot)"
+          },
+          {
+            "work": "Moore's Clinically Oriented Anatomy",
+            "edition": "9th ed.",
+            "authors": "Arthur F. Dalley II, Anne M. R. Agur",
+            "year": "2023",
+            "publisher": "Wolters Kluwer",
+            "section": "Chapter 7: Lower Limb (Knee, Leg, Ankle, and Foot — cutaneous nerves and surface anatomy)"
+          }
+        ],
+        "width_model": {
+          "anatomical_landmark_half_width_mm": 7.5,
+          "width_growth_per_mm": 0.12,
+          "min_half_width_mm": 10.11,
+          "max_half_width_mm": 22.97
+        },
+        "total_length_mm": 333.73,
+        "bone_landmarks": [
+          {
+            "name": "fibula_distal_third_emergence",
+            "is_landmark_anchor": false,
+            "bone": "fibula",
+            "bp3d_element_id": "FJ3260",
+            "segment": "lower_leg",
+            "bone_point_mm": [
+              142.03,
+              -24.86,
+              -859.72
+            ],
+            "subcutaneous_point_mm": [
+              149.86,
+              -33.29,
+              -859.53
+            ],
+            "anatomical_basis": "Crural fascia piercing in anterolateral distal third of leg (~105 mm proximal to lateral malleolus)"
+          },
+          {
+            "name": "ankle_anterolateral_bifurcation",
+            "is_landmark_anchor": false,
+            "bone": "fibula",
+            "bp3d_element_id": "FJ3260",
+            "segment": "ankle",
+            "bone_point_mm": [
+              128.24,
+              -37.61,
+              -917.53
+            ],
+            "subcutaneous_point_mm": [
+              135.99,
+              -54.45,
+              -917.85
+            ],
+            "anatomical_basis": "Subcutaneous bifurcation into medial and intermediate dorsal cutaneous branches (~45 mm proximal to lateral malleolus)"
+          },
+          {
+            "name": "talus_dorsal_neck",
+            "is_landmark_anchor": true,
+            "bone": "talus",
+            "bp3d_element_id": "FJ3280",
+            "segment": "ankle",
+            "bone_point_mm": [
+              111.1,
+              -49.9,
+              -942.05
+            ],
+            "subcutaneous_point_mm": [
+              111.27,
+              -71.71,
+              -929.17
+            ],
+            "anatomical_basis": "Medial dorsal cutaneous branch crossing anterior ankle over talar neck"
+          },
+          {
+            "name": "mt1_mt2_dorsal_distal",
+            "is_landmark_anchor": true,
+            "bone": "mt1",
+            "bp3d_element_id": "FJ3241",
+            "segment": "foot",
+            "bone_point_mm": [
+              110.12,
+              -157.91,
+              -993.75
+            ],
+            "subcutaneous_point_mm": [
+              109.35,
+              -157.01,
+              -983.78
+            ],
+            "anatomical_basis": "Medial dorsal cutaneous terminal path over 1st-2nd metatarsals"
+          },
+          {
+            "name": "cuboid_dorsal_lateral",
+            "is_landmark_anchor": true,
+            "bone": "cuboid",
+            "bp3d_element_id": "FJ3258",
+            "segment": "foot",
+            "bone_point_mm": [
+              135.2,
+              -55.25,
+              -961.26
+            ],
+            "subcutaneous_point_mm": [
+              143.8,
+              -64.0,
+              -950.18
+            ],
+            "anatomical_basis": "Intermediate dorsal cutaneous branch crossing anterolateral foot over cuboid"
+          },
+          {
+            "name": "mt3_mt4_dorsal_distal",
+            "is_landmark_anchor": true,
+            "bone": "mt3",
+            "bp3d_element_id": "FJ3247",
+            "segment": "foot",
+            "bone_point_mm": [
+              148.01,
+              -155.4,
+              -997.29
+            ],
+            "subcutaneous_point_mm": [
+              147.33,
+              -154.71,
+              -991.06
+            ],
+            "anatomical_basis": "Intermediate dorsal cutaneous terminal path over 3rd-4th metatarsals"
+          }
+        ],
+        "branches": [
+          {
+            "name": "superficial_fibular_trunk",
+            "length_mm": 63.68,
+            "n_samples": 33,
+            "waypoints": [
+              {
+                "name": "fibula_distal_third_emergence",
+                "is_landmark_anchor": false,
+                "point_mm": [
+                  149.86,
+                  -33.29,
+                  -859.53
+                ],
+                "arc_mm": 0.0,
+                "dist_to_nearest_landmark_mm": 95.95,
+                "local_registration_error_mm": 3.96,
+                "half_width_mm": 22.97
+              },
+              {
+                "name": "ankle_anterolateral_bifurcation",
+                "is_landmark_anchor": false,
+                "point_mm": [
+                  135.99,
+                  -54.45,
+                  -917.85
+                ],
+                "arc_mm": 63.68,
+                "dist_to_nearest_landmark_mm": 32.28,
+                "local_registration_error_mm": 2.64,
+                "half_width_mm": 14.01
+              }
+            ]
+          },
+          {
+            "name": "medial_dorsal_cutaneous",
+            "length_mm": 135.44,
+            "n_samples": 69,
+            "waypoints": [
+              {
+                "name": "ankle_anterolateral_bifurcation",
+                "is_landmark_anchor": false,
+                "point_mm": [
+                  135.99,
+                  -54.45,
+                  -917.85
+                ],
+                "arc_mm": 0.0,
+                "dist_to_nearest_landmark_mm": 32.28,
+                "local_registration_error_mm": 2.64,
+                "half_width_mm": 14.01
+              },
+              {
+                "name": "talus_dorsal_neck",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  111.27,
+                  -71.71,
+                  -929.17
+                ],
+                "arc_mm": 32.28,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 2.64,
+                "half_width_mm": 10.14
+              },
+              {
+                "name": "mt1_mt2_dorsal_distal",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  109.35,
+                  -157.01,
+                  -983.78
+                ],
+                "arc_mm": 135.44,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 2.61,
+                "half_width_mm": 10.11
+              }
+            ]
+          },
+          {
+            "name": "intermediate_dorsal_cutaneous",
+            "length_mm": 134.61,
+            "n_samples": 69,
+            "waypoints": [
+              {
+                "name": "ankle_anterolateral_bifurcation",
+                "is_landmark_anchor": false,
+                "point_mm": [
+                  135.99,
+                  -54.45,
+                  -917.85
+                ],
+                "arc_mm": 0.0,
+                "dist_to_nearest_landmark_mm": 32.28,
+                "local_registration_error_mm": 2.64,
+                "half_width_mm": 14.01
+              },
+              {
+                "name": "cuboid_dorsal_lateral",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  143.8,
+                  -64.0,
+                  -950.18
+                ],
+                "arc_mm": 34.92,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 2.61,
+                "half_width_mm": 10.11
+              },
+              {
+                "name": "mt3_mt4_dorsal_distal",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  147.33,
+                  -154.71,
+                  -991.06
+                ],
+                "arc_mm": 134.61,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 2.61,
+                "half_width_mm": 10.11
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "right_sural",
+        "nerve": "sural nerve",
+        "latin_name": "Nervus suralis",
+        "side": "right",
+        "region": "leg",
+        "covered_sites": [
+          "knee",
+          "knee_ditch",
+          "calf",
+          "shin",
+          "achilles",
+          "ankle",
+          "heel",
+          "instep",
+          "foot_top",
+          "sole",
+          "toes"
+        ],
+        "citations": [
+          {
+            "work": "Gray's Anatomy: The Anatomical Basis of Clinical Practice",
+            "edition": "42nd ed.",
+            "editor": "Susan Standring",
+            "year": "2020",
+            "publisher": "Elsevier",
+            "section": "Section 9: Pelvic Girdle and Lower Limb, Chapter 78 (Knee and leg) and Chapter 79 (Ankle and foot)"
+          },
+          {
+            "work": "Moore's Clinically Oriented Anatomy",
+            "edition": "9th ed.",
+            "authors": "Arthur F. Dalley II, Anne M. R. Agur",
+            "year": "2023",
+            "publisher": "Wolters Kluwer",
+            "section": "Chapter 7: Lower Limb (Knee, Leg, Ankle, and Foot — cutaneous nerves and surface anatomy)"
+          }
+        ],
+        "width_model": {
+          "anatomical_landmark_half_width_mm": 7.0,
+          "width_growth_per_mm": 0.1,
+          "min_half_width_mm": 9.7,
+          "max_half_width_mm": 36.51
+        },
+        "total_length_mm": 409.16,
+        "bone_landmarks": [
+          {
+            "name": "sural_mid_calf_posterior",
+            "is_landmark_anchor": false,
+            "bone": "tibia",
+            "bp3d_element_id": "FJ3387",
+            "segment": "lower_leg",
+            "bone_point_mm": [
+              -133.95,
+              -9.12,
+              -727.52
+            ],
+            "subcutaneous_point_mm": [
+              -133.64,
+              52.49,
+              -726.98
+            ],
+            "anatomical_basis": "Mid-posterior calf fascial emergence between gastrocnemius heads"
+          },
+          {
+            "name": "sural_distal_leg_achilles_fibula",
+            "is_landmark_anchor": false,
+            "bone": "fibula",
+            "bp3d_element_id": "FJ3366",
+            "segment": "ankle",
+            "bone_point_mm": [
+              -129.03,
+              -6.38,
+              -925.43
+            ],
+            "subcutaneous_point_mm": [
+              -135.31,
+              4.46,
+              -925.48
+            ],
+            "anatomical_basis": "Posterolateral distal leg midway between fibula and calcaneal tendon (~35 mm proximal to lateral malleolus)"
+          },
+          {
+            "name": "sural_retromalleolar_lateral",
+            "is_landmark_anchor": true,
+            "bone": "fibula",
+            "bp3d_element_id": "FJ3366",
+            "segment": "ankle",
+            "bone_point_mm": [
+              -134.08,
+              -10.56,
+              -969.89
+            ],
+            "subcutaneous_point_mm": [
+              -146.78,
+              2.15,
+              -975.61
+            ],
+            "anatomical_basis": "Retromalleolar groove posterior-inferior to lateral malleolus toward calcaneus"
+          },
+          {
+            "name": "mt5_lateral_base",
+            "is_landmark_anchor": true,
+            "bone": "mt5",
+            "bp3d_element_id": "FJ3359",
+            "segment": "foot",
+            "bone_point_mm": [
+              -153.61,
+              -75.44,
+              -999.85
+            ],
+            "subcutaneous_point_mm": [
+              -165.61,
+              -75.74,
+              -994.26
+            ],
+            "anatomical_basis": "Lateral border of foot over 5th metatarsal base tuberosity"
+          },
+          {
+            "name": "mt5_lateral_head",
+            "is_landmark_anchor": true,
+            "bone": "mt5",
+            "bp3d_element_id": "FJ3359",
+            "segment": "foot",
+            "bone_point_mm": [
+              -172.45,
+              -145.77,
+              -1001.94
+            ],
+            "subcutaneous_point_mm": [
+              -174.72,
+              -145.54,
+              -1000.61
+            ],
+            "anatomical_basis": "Lateral dorsal cutaneous continuation to 5th metatarsal head"
+          }
+        ],
+        "branches": [
+          {
+            "name": "sural_trunk",
+            "length_mm": 409.16,
+            "n_samples": 208,
+            "waypoints": [
+              {
+                "name": "sural_mid_calf_posterior",
+                "is_landmark_anchor": false,
+                "point_mm": [
+                  -133.64,
+                  52.49,
+                  -726.98
+                ],
+                "arc_mm": 0.0,
+                "dist_to_nearest_landmark_mm": 255.95,
+                "local_registration_error_mm": 3.92,
+                "half_width_mm": 36.51
+              },
+              {
+                "name": "sural_distal_leg_achilles_fibula",
+                "is_landmark_anchor": false,
+                "point_mm": [
+                  -135.31,
+                  4.46,
+                  -925.48
+                ],
+                "arc_mm": 204.38,
+                "dist_to_nearest_landmark_mm": 51.57,
+                "local_registration_error_mm": 2.7,
+                "half_width_mm": 14.86
+              },
+              {
+                "name": "sural_retromalleolar_lateral",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  -146.78,
+                  2.15,
+                  -975.61
+                ],
+                "arc_mm": 255.95,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 2.7,
+                "half_width_mm": 9.7
+              },
+              {
+                "name": "mt5_lateral_base",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  -165.61,
+                  -75.74,
+                  -994.26
+                ],
+                "arc_mm": 338.23,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 3.0,
+                "half_width_mm": 10.0
+              },
+              {
+                "name": "mt5_lateral_head",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  -174.72,
+                  -145.54,
+                  -1000.61
+                ],
+                "arc_mm": 409.16,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 3.0,
+                "half_width_mm": 10.0
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "right_saphenous",
+        "nerve": "saphenous nerve",
+        "latin_name": "Nervus saphenus",
+        "side": "right",
+        "region": "leg",
+        "covered_sites": [
+          "knee",
+          "knee_ditch",
+          "calf",
+          "shin",
+          "achilles",
+          "ankle",
+          "heel",
+          "instep",
+          "foot_top",
+          "sole",
+          "toes"
+        ],
+        "citations": [
+          {
+            "work": "Gray's Anatomy: The Anatomical Basis of Clinical Practice",
+            "edition": "42nd ed.",
+            "editor": "Susan Standring",
+            "year": "2020",
+            "publisher": "Elsevier",
+            "section": "Section 9: Pelvic Girdle and Lower Limb, Chapter 78 (Knee and leg) and Chapter 79 (Ankle and foot)"
+          },
+          {
+            "work": "Moore's Clinically Oriented Anatomy",
+            "edition": "9th ed.",
+            "authors": "Arthur F. Dalley II, Anne M. R. Agur",
+            "year": "2023",
+            "publisher": "Wolters Kluwer",
+            "section": "Chapter 7: Lower Limb (Knee, Leg, Ankle, and Foot — cutaneous nerves and surface anatomy)"
+          }
+        ],
+        "width_model": {
+          "anatomical_landmark_half_width_mm": 6.0,
+          "width_growth_per_mm": 0.08,
+          "min_half_width_mm": 8.7,
+          "max_half_width_mm": 26.79
+        },
+        "total_length_mm": 560.84,
+        "bone_landmarks": [
+          {
+            "name": "medial_tibial_condyle",
+            "is_landmark_anchor": true,
+            "bone": "tibia",
+            "bp3d_element_id": "FJ3387",
+            "segment": "knee",
+            "bone_point_mm": [
+              -94.06,
+              -18.78,
+              -527.66
+            ],
+            "subcutaneous_point_mm": [
+              -58.81,
+              2.78,
+              -527.05
+            ],
+            "anatomical_basis": "Subcutaneous emergence at medial knee posteromedial to medial tibial condyle"
+          },
+          {
+            "name": "tibia_mid_medial_border",
+            "is_landmark_anchor": false,
+            "bone": "tibia",
+            "bp3d_element_id": "FJ3387",
+            "segment": "lower_leg",
+            "bone_point_mm": [
+              -110.39,
+              -22.03,
+              -737.8
+            ],
+            "subcutaneous_point_mm": [
+              -81.02,
+              -14.49,
+              -737.6
+            ],
+            "anatomical_basis": "Medial subcutaneous tibial border alongside great saphenous vein"
+          },
+          {
+            "name": "medial_malleolus_anterior",
+            "is_landmark_anchor": true,
+            "bone": "tibia",
+            "bp3d_element_id": "FJ3387",
+            "segment": "ankle",
+            "bone_point_mm": [
+              -94.29,
+              -35.61,
+              -937.73
+            ],
+            "subcutaneous_point_mm": [
+              -88.16,
+              -40.28,
+              -937.59
+            ],
+            "anatomical_basis": "Immediately anterior to medial malleolus alongside great saphenous vein"
+          },
+          {
+            "name": "cuneiform_mt1_medial_base",
+            "is_landmark_anchor": true,
+            "bone": "med_cuneiform",
+            "bp3d_element_id": "FJ3377",
+            "segment": "foot",
+            "bone_point_mm": [
+              -100.32,
+              -100.87,
+              -981.87
+            ],
+            "subcutaneous_point_mm": [
+              -88.46,
+              -100.83,
+              -982.18
+            ],
+            "anatomical_basis": "Medial border of foot across medial cuneiform and 1st metatarsal base"
+          },
+          {
+            "name": "mt1_medial_head",
+            "is_landmark_anchor": true,
+            "bone": "mt1",
+            "bp3d_element_id": "FJ3351",
+            "segment": "foot",
+            "bone_point_mm": [
+              -90.59,
+              -162.2,
+              -994.71
+            ],
+            "subcutaneous_point_mm": [
+              -83.55,
+              -161.89,
+              -991.64
+            ],
+            "anatomical_basis": "Distal medial foot termination near 1st metatarsal head"
+          }
+        ],
+        "branches": [
+          {
+            "name": "saphenous_trunk",
+            "length_mm": 560.84,
+            "n_samples": 278,
+            "waypoints": [
+              {
+                "name": "medial_tibial_condyle",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  -58.81,
+                  2.78,
+                  -527.05
+                ],
+                "arc_mm": 0.0,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 4.0,
+                "half_width_mm": 10.0
+              },
+              {
+                "name": "tibia_mid_medial_border",
+                "is_landmark_anchor": false,
+                "point_mm": [
+                  -81.02,
+                  -14.49,
+                  -737.6
+                ],
+                "arc_mm": 212.81,
+                "dist_to_nearest_landmark_mm": 210.18,
+                "local_registration_error_mm": 3.92,
+                "half_width_mm": 26.73
+              },
+              {
+                "name": "medial_malleolus_anterior",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  -88.16,
+                  -40.28,
+                  -937.59
+                ],
+                "arc_mm": 422.99,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 2.7,
+                "half_width_mm": 8.7
+              },
+              {
+                "name": "cuneiform_mt1_medial_base",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  -88.46,
+                  -100.83,
+                  -982.18
+                ],
+                "arc_mm": 498.85,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 3.0,
+                "half_width_mm": 9.0
+              },
+              {
+                "name": "mt1_medial_head",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  -83.55,
+                  -161.89,
+                  -991.64
+                ],
+                "arc_mm": 560.84,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 3.0,
+                "half_width_mm": 9.0
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "right_superficial_fibular",
+        "nerve": "superficial fibular nerve",
+        "latin_name": "Nervus fibularis superficialis",
+        "side": "right",
+        "region": "leg",
+        "covered_sites": [
+          "knee",
+          "knee_ditch",
+          "calf",
+          "shin",
+          "achilles",
+          "ankle",
+          "heel",
+          "instep",
+          "foot_top",
+          "sole",
+          "toes"
+        ],
+        "citations": [
+          {
+            "work": "Gray's Anatomy: The Anatomical Basis of Clinical Practice",
+            "edition": "42nd ed.",
+            "editor": "Susan Standring",
+            "year": "2020",
+            "publisher": "Elsevier",
+            "section": "Section 9: Pelvic Girdle and Lower Limb, Chapter 78 (Knee and leg) and Chapter 79 (Ankle and foot)"
+          },
+          {
+            "work": "Moore's Clinically Oriented Anatomy",
+            "edition": "9th ed.",
+            "authors": "Arthur F. Dalley II, Anne M. R. Agur",
+            "year": "2023",
+            "publisher": "Wolters Kluwer",
+            "section": "Chapter 7: Lower Limb (Knee, Leg, Ankle, and Foot — cutaneous nerves and surface anatomy)"
+          }
+        ],
+        "width_model": {
+          "anatomical_landmark_half_width_mm": 7.5,
+          "width_growth_per_mm": 0.12,
+          "min_half_width_mm": 10.2,
+          "max_half_width_mm": 22.87
+        },
+        "total_length_mm": 333.82,
+        "bone_landmarks": [
+          {
+            "name": "fibula_distal_third_emergence",
+            "is_landmark_anchor": false,
+            "bone": "fibula",
+            "bp3d_element_id": "FJ3366",
+            "segment": "lower_leg",
+            "bone_point_mm": [
+              -143.09,
+              -25.5,
+              -861.41
+            ],
+            "subcutaneous_point_mm": [
+              -149.94,
+              -33.6,
+              -861.09
+            ],
+            "anatomical_basis": "Crural fascia piercing in anterolateral distal third of leg (~105 mm proximal to lateral malleolus)"
+          },
+          {
+            "name": "ankle_anterolateral_bifurcation",
+            "is_landmark_anchor": false,
+            "bone": "fibula",
+            "bp3d_element_id": "FJ3366",
+            "segment": "ankle",
+            "bone_point_mm": [
+              -129.11,
+              -38.01,
+              -916.66
+            ],
+            "subcutaneous_point_mm": [
+              -136.44,
+              -54.96,
+              -916.89
+            ],
+            "anatomical_basis": "Subcutaneous bifurcation into medial and intermediate dorsal cutaneous branches (~45 mm proximal to lateral malleolus)"
+          },
+          {
+            "name": "talus_dorsal_neck",
+            "is_landmark_anchor": true,
+            "bone": "talus",
+            "bp3d_element_id": "FJ3385",
+            "segment": "ankle",
+            "bone_point_mm": [
+              -109.49,
+              -50.44,
+              -941.59
+            ],
+            "subcutaneous_point_mm": [
+              -109.67,
+              -72.14,
+              -928.8
+            ],
+            "anatomical_basis": "Medial dorsal cutaneous branch crossing anterior ankle over talar neck"
+          },
+          {
+            "name": "mt1_mt2_dorsal_distal",
+            "is_landmark_anchor": true,
+            "bone": "mt1",
+            "bp3d_element_id": "FJ3351",
+            "segment": "foot",
+            "bone_point_mm": [
+              -110.52,
+              -160.22,
+              -992.74
+            ],
+            "subcutaneous_point_mm": [
+              -109.95,
+              -159.17,
+              -984.17
+            ],
+            "anatomical_basis": "Medial dorsal cutaneous terminal path over 1st-2nd metatarsals"
+          },
+          {
+            "name": "cuboid_dorsal_lateral",
+            "is_landmark_anchor": true,
+            "bone": "cuboid",
+            "bp3d_element_id": "FJ3364",
+            "segment": "foot",
+            "bone_point_mm": [
+              -137.13,
+              -65.16,
+              -966.38
+            ],
+            "subcutaneous_point_mm": [
+              -145.27,
+              -73.43,
+              -955.95
+            ],
+            "anatomical_basis": "Intermediate dorsal cutaneous branch crossing anterolateral foot over cuboid"
+          },
+          {
+            "name": "mt3_mt4_dorsal_distal",
+            "is_landmark_anchor": true,
+            "bone": "mt3",
+            "bp3d_element_id": "FJ3355",
+            "segment": "foot",
+            "bone_point_mm": [
+              -146.74,
+              -155.55,
+              -995.08
+            ],
+            "subcutaneous_point_mm": [
+              -146.31,
+              -154.91,
+              -989.79
+            ],
+            "anatomical_basis": "Intermediate dorsal cutaneous terminal path over 3rd-4th metatarsals"
+          }
+        ],
+        "branches": [
+          {
+            "name": "superficial_fibular_trunk",
+            "length_mm": 61.32,
+            "n_samples": 32,
+            "waypoints": [
+              {
+                "name": "fibula_distal_third_emergence",
+                "is_landmark_anchor": false,
+                "point_mm": [
+                  -149.94,
+                  -33.6,
+                  -861.09
+                ],
+                "arc_mm": 0.0,
+                "dist_to_nearest_landmark_mm": 95.41,
+                "local_registration_error_mm": 3.92,
+                "half_width_mm": 22.87
+              },
+              {
+                "name": "ankle_anterolateral_bifurcation",
+                "is_landmark_anchor": false,
+                "point_mm": [
+                  -136.44,
+                  -54.96,
+                  -916.89
+                ],
+                "arc_mm": 61.32,
+                "dist_to_nearest_landmark_mm": 34.09,
+                "local_registration_error_mm": 2.7,
+                "half_width_mm": 14.29
+              }
+            ]
+          },
+          {
+            "name": "medial_dorsal_cutaneous",
+            "length_mm": 139.3,
+            "n_samples": 70,
+            "waypoints": [
+              {
+                "name": "ankle_anterolateral_bifurcation",
+                "is_landmark_anchor": false,
+                "point_mm": [
+                  -136.44,
+                  -54.96,
+                  -916.89
+                ],
+                "arc_mm": 0.0,
+                "dist_to_nearest_landmark_mm": 34.09,
+                "local_registration_error_mm": 2.7,
+                "half_width_mm": 14.29
+              },
+              {
+                "name": "talus_dorsal_neck",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  -109.67,
+                  -72.14,
+                  -928.8
+                ],
+                "arc_mm": 34.09,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 2.7,
+                "half_width_mm": 10.2
+              },
+              {
+                "name": "mt1_mt2_dorsal_distal",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  -109.95,
+                  -159.17,
+                  -984.17
+                ],
+                "arc_mm": 139.3,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 3.0,
+                "half_width_mm": 10.5
+              }
+            ]
+          },
+          {
+            "name": "intermediate_dorsal_cutaneous",
+            "length_mm": 133.2,
+            "n_samples": 69,
+            "waypoints": [
+              {
+                "name": "ankle_anterolateral_bifurcation",
+                "is_landmark_anchor": false,
+                "point_mm": [
+                  -136.44,
+                  -54.96,
+                  -916.89
+                ],
+                "arc_mm": 0.0,
+                "dist_to_nearest_landmark_mm": 34.09,
+                "local_registration_error_mm": 2.7,
+                "half_width_mm": 14.29
+              },
+              {
+                "name": "cuboid_dorsal_lateral",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  -145.27,
+                  -73.43,
+                  -955.95
+                ],
+                "arc_mm": 44.87,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 3.0,
+                "half_width_mm": 10.5
+              },
+              {
+                "name": "mt3_mt4_dorsal_distal",
+                "is_landmark_anchor": true,
+                "point_mm": [
+                  -146.31,
+                  -154.91,
+                  -989.79
+                ],
+                "arc_mm": 133.2,
+                "dist_to_nearest_landmark_mm": 0.0,
+                "local_registration_error_mm": 3.0,
+                "half_width_mm": 10.5
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "validation": {
+      "arm_sides": {
+        "left": {
+          "n_covered_faces": 6316,
+          "n_within_half_width": 942,
+          "min_dist_mm": 1.5,
+          "median_dist_mm": 35.51,
+          "max_dist_mm": 125.71,
+          "corridors": {
+            "left_radial_superficial": {
+              "n_faces_nearest": 3872,
+              "n_faces_within_half_width": 453,
+              "min_dist_mm": 1.5,
+              "median_dist_mm": 46.43,
+              "min_half_width_mm": 9.6,
+              "median_half_width_mm": 9.6,
+              "max_half_width_mm": 23.03,
+              "all_within_width_flagged_low_confidence": true
+            },
+            "left_ulnar_dorsal_cutaneous": {
+              "n_faces_nearest": 1967,
+              "n_faces_within_half_width": 238,
+              "min_dist_mm": 1.65,
+              "median_dist_mm": 29.42,
+              "min_half_width_mm": 10.1,
+              "median_half_width_mm": 10.1,
+              "max_half_width_mm": 22.89,
+              "all_within_width_flagged_low_confidence": true
+            },
+            "left_median_palmar_cutaneous": {
+              "n_faces_nearest": 477,
+              "n_faces_within_half_width": 251,
+              "min_dist_mm": 1.7,
+              "median_dist_mm": 16.91,
+              "min_half_width_mm": 14.28,
+              "median_half_width_mm": 17.65,
+              "max_half_width_mm": 20.09,
+              "all_within_width_flagged_low_confidence": true
+            }
+          }
+        },
+        "right": {
+          "n_covered_faces": 6311,
+          "n_within_half_width": 945,
+          "min_dist_mm": 1.42,
+          "median_dist_mm": 35.96,
+          "max_dist_mm": 132.01,
+          "corridors": {
+            "right_radial_superficial": {
+              "n_faces_nearest": 3904,
+              "n_faces_within_half_width": 464,
+              "min_dist_mm": 1.42,
+              "median_dist_mm": 46.51,
+              "min_half_width_mm": 8.92,
+              "median_half_width_mm": 8.92,
+              "max_half_width_mm": 23.72,
+              "all_within_width_flagged_low_confidence": true
+            },
+            "right_ulnar_dorsal_cutaneous": {
+              "n_faces_nearest": 1945,
+              "n_faces_within_half_width": 225,
+              "min_dist_mm": 1.56,
+              "median_dist_mm": 28.67,
+              "min_half_width_mm": 9.42,
+              "median_half_width_mm": 9.42,
+              "max_half_width_mm": 23.24,
+              "all_within_width_flagged_low_confidence": true
+            },
+            "right_median_palmar_cutaneous": {
+              "n_faces_nearest": 462,
+              "n_faces_within_half_width": 256,
+              "min_dist_mm": 1.59,
+              "median_dist_mm": 16.3,
+              "min_half_width_mm": 15.44,
+              "median_half_width_mm": 18.21,
+              "max_half_width_mm": 20.45,
+              "all_within_width_flagged_low_confidence": true
+            }
+          }
+        }
+      },
+      "arm_bilateral_agreement": {
+        "n_paired_faces_lt6mm": 6311,
+        "abs_diff_median_mm": 1.48,
+        "abs_diff_mean_mm": 1.66,
+        "corr": 0.9979
+      },
+      "leg_sides": {
+        "left": {
+          "n_covered_faces": 3452,
+          "n_within_half_width": 502,
+          "min_dist_mm": 1.12,
+          "median_dist_mm": 31.38,
+          "max_dist_mm": 121.8,
+          "corridors": {
+            "left_sural": {
+              "n_faces_nearest": 917,
+              "n_faces_within_half_width": 201,
+              "min_dist_mm": 1.52,
+              "median_dist_mm": 23.75,
+              "min_half_width_mm": 9.61,
+              "median_half_width_mm": 10.08,
+              "max_half_width_mm": 36.51,
+              "all_within_width_flagged_low_confidence": true
+            },
+            "left_saphenous": {
+              "n_faces_nearest": 932,
+              "n_faces_within_half_width": 147,
+              "min_dist_mm": 1.12,
+              "median_dist_mm": 42.77,
+              "min_half_width_mm": 8.61,
+              "median_half_width_mm": 11.48,
+              "max_half_width_mm": 26.77,
+              "all_within_width_flagged_low_confidence": true
+            },
+            "left_superficial_fibular": {
+              "n_faces_nearest": 1603,
+              "n_faces_within_half_width": 154,
+              "min_dist_mm": 1.5,
+              "median_dist_mm": 35.24,
+              "min_half_width_mm": 10.11,
+              "median_half_width_mm": 10.11,
+              "max_half_width_mm": 22.97,
+              "all_within_width_flagged_low_confidence": true
+            }
+          }
+        },
+        "right": {
+          "n_covered_faces": 3452,
+          "n_within_half_width": 514,
+          "min_dist_mm": 1.47,
+          "median_dist_mm": 31.56,
+          "max_dist_mm": 121.91,
+          "corridors": {
+            "right_sural": {
+              "n_faces_nearest": 936,
+              "n_faces_within_half_width": 210,
+              "min_dist_mm": 1.84,
+              "median_dist_mm": 23.84,
+              "min_half_width_mm": 9.7,
+              "median_half_width_mm": 10.25,
+              "max_half_width_mm": 36.51,
+              "all_within_width_flagged_low_confidence": true
+            },
+            "right_saphenous": {
+              "n_faces_nearest": 936,
+              "n_faces_within_half_width": 146,
+              "min_dist_mm": 1.47,
+              "median_dist_mm": 42.4,
+              "min_half_width_mm": 8.7,
+              "median_half_width_mm": 11.41,
+              "max_half_width_mm": 26.76,
+              "all_within_width_flagged_low_confidence": true
+            },
+            "right_superficial_fibular": {
+              "n_faces_nearest": 1580,
+              "n_faces_within_half_width": 158,
+              "min_dist_mm": 1.5,
+              "median_dist_mm": 36.56,
+              "min_half_width_mm": 10.2,
+              "median_half_width_mm": 10.5,
+              "max_half_width_mm": 22.87,
+              "all_within_width_flagged_low_confidence": true
+            }
+          }
+        }
+      },
+      "leg_bilateral_agreement": {
+        "n_paired_faces_lt6mm": 3452,
+        "abs_diff_median_mm": 1.06,
+        "abs_diff_mean_mm": 1.19,
+        "corr": 0.9982
+      }
+    }
+  }
+}

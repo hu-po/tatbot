@@ -26,27 +26,23 @@ use std::{
 
 use anyhow::{Context, Result};
 
-/// Declare this process ready to serve, naming what became available.
+/// Declare a capture process ready, naming the socket its consumers wait on.
+///
+/// `capture-realsense-all` calls this once the listener is bound and before
+/// the cameras connect. A subscriber needs the listener; one camera slow to
+/// come up must not hold the unit's start open.
 ///
 /// Returns whether a datagram was sent. `false` means `NOTIFY_SOCKET` is
 /// unset -- every operator-invoked run, and every unit that is not
 /// `Type=notify`. A delivery failure is reported on stderr and swallowed:
 /// systemd will fail the start on its own timeout, and aborting a capture
 /// that is otherwise up would turn a reporting problem into an outage.
-pub fn notify_ready(status: &str) -> bool {
-    ready_with(std::env::var_os("NOTIFY_SOCKET").as_deref(), status)
-}
-
-/// Declare a capture process ready, naming the socket its consumers wait on.
-///
-/// Both capture paths call this at the same point -- the listener is bound,
-/// the cameras are not yet connected. A subscriber needs the listener; one
-/// camera slow to come up must not hold the unit's start open.
 pub fn notify_socket_ready(socket: Option<&Path>) -> bool {
-    notify_ready(&match socket {
+    let status = match socket {
         Some(path) => format!("frame socket bound at {}", path.display()),
         None => "capturing without a frame socket".into(),
-    })
+    };
+    ready_with(std::env::var_os("NOTIFY_SOCKET").as_deref(), &status)
 }
 
 fn ready_with(address: Option<&OsStr>, status: &str) -> bool {

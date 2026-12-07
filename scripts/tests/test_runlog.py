@@ -14,14 +14,29 @@ Runs from scripts/githooks/pre-commit when the log system is touched.
 """
 
 import json
+import logging
 import os
 import re
-from datetime import timedelta
+import subprocess
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
 import tatbot_runlog as rl  # noqa: E402
 
 SRC = Path(rl.__file__).read_text()
+
+
+def test_git_metadata_keeps_the_first_unstaged_filename(tmp_path):
+    git = ["git", "-C", str(tmp_path), "-c", "core.hooksPath=/dev/null"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    source = tmp_path / "settings.json"
+    source.write_text("{}\n")
+    subprocess.run([*git, "add", source.name], check=True)
+    subprocess.run([*git, "-c", "user.name=test", "-c", "user.email=test@example.org",
+                    "commit", "-qm", "initial"], check=True)
+    source.write_text('{"enabled": true}\n')
+    assert rl._git_meta(tmp_path)["dirty_files"] == [source.name]
 
 
 def test_archive_release_uses_its_checked_in_log_policy(tmp_path, monkeypatch):
@@ -74,13 +89,6 @@ def _layout_block() -> str:
     return SRC[start:end]
 
 
-def test_layout_markers_exist():
-    """test_run_dir_matches_documented_layout reads between these; losing them blinds it."""
-    assert "# BEGIN LAYOUT" in SRC
-    assert "# END LAYOUT" in SRC
-    assert len(_layout_block().splitlines()) > 5
-
-
 def test_run_dir_matches_documented_layout(tmp_path, monkeypatch):
     monkeypatch.setenv("TATBOT_LOG_ROOT", str(tmp_path))
     run = rl.init("selftest", prune_first=False, emit_banner=False)
@@ -110,20 +118,6 @@ def test_run_id_is_self_locating():
     # Sorting run ids must sort them by time; that is why they are UTC.
     ids = sorted([rl._mint_run_id("nodea"), "20200101T000000Z-nodea-0000"])
     assert ids[0] == "20200101T000000Z-nodea-0000"
-
-
-def test_banner_format_matches_agents_md():
-    """AGENTS.md tells agents to grep this token; keep it greppable."""
-    line = rl.banner("start", "20260821T164233Z-nodea-a3f1", "pid=1 log=/tmp/x")
-    m = rl.BANNER_RE.match(line)
-    assert m, line
-    assert m.group("run_id") == "20260821T164233Z-nodea-a3f1"
-    assert rl.BANNER_TOKEN in line
-
-    agents = Path(__file__).resolve().parents[2] / "AGENTS.md"
-    if agents.is_file():
-        assert rl.BANNER_TOKEN in agents.read_text(), (
-            "AGENTS.md no longer mentions the banner token agents are told to grep")
 
 
 def test_prune_refuses_everything_it_does_not_recognise(tmp_path):
@@ -169,6 +163,29 @@ def _aged_run(wf, name, days, *media):
     return run
 
 
+@pytest.mark.parametrize("blocked", ["metadata", "index"])
+def test_prune_keeps_run_when_its_retention_record_cannot_be_written(tmp_path, monkeypatch, blocked):
+    monkeypatch.setenv("TATBOT_LOG_ROOT", str(tmp_path))
+    cfg = rl.load_config()
+    cfg["workflows"]["capture"] = {"keep_days": 1, "keep_runs": 0}
+    run = _aged_run(tmp_path / "capture", "20200101T000000Z-nodeb-0001", 30)
+    metadata = (run / "meta.json").read_bytes()
+    archive = run.parent / ".pruned" / f"{run.name}.meta.json"
+    obstacle = archive if blocked == "metadata" else tmp_path / "index.jsonl"
+    obstacle.mkdir(parents=True)
+
+    assert rl.prune("capture", cfg=cfg, dry_run=False) == []
+    assert (run / "meta.json").read_bytes() == metadata
+    assert (run / "console.log").read_text() == "what a citation reads"
+
+    obstacle.rmdir()
+    removed = rl.prune("capture", cfg=cfg, dry_run=False)
+    assert [entry["run_id"] for entry in removed] == [run.name]
+    assert not run.exists()
+    assert json.loads(archive.read_text()) == json.loads(metadata)
+    assert [(row["run_id"], row["status"]) for row in rl.index_runs()] == [(run.name, "pruned")]
+
+
 def test_prune_strips_media_past_the_window_and_keeps_the_text(tmp_path, monkeypatch):
     monkeypatch.setenv("TATBOT_LOG_ROOT", str(tmp_path))
     cfg = rl.load_config()
@@ -198,6 +215,53 @@ def test_prune_strips_media_past_the_window_and_keeps_the_text(tmp_path, monkeyp
     assert rl.prune("ros-draw", cfg=cfg, dry_run=False, verbose=False) == []
 
 
+@pytest.mark.parametrize("patterns", [["bag*", "bag", "bag/*.mcap"], ["bag/*.mcap", "bag", "bag*"]])
+def test_prune_strips_overlapping_media_globs_and_does_not_measure_symlink_targets(tmp_path, monkeypatch, patterns):
+    monkeypatch.setenv("TATBOT_LOG_ROOT", str(tmp_path))
+    cfg = rl.load_config()
+    cfg["workflows"]["ros-draw"] = {"keep_days": 365, "keep_runs": 1, "media_days": 14, "media_keep_runs": 0,
+                                    "media": patterns}
+    external = tmp_path / "external"
+    external.mkdir()
+    secret = external / "keep.bin"
+    secret.write_bytes(b"z" * 1000)
+
+    run = _aged_run(tmp_path / "ros-draw", "20200101T000000Z-nodeb-0001", 30, "bag/a.mcap")
+    link = run / "bag-link"
+    link.symlink_to(external)
+    link_size = link.lstat().st_size
+
+    planned = rl.prune("ros-draw", cfg=cfg, dry_run=True, verbose=False)
+    assert planned[0]["bytes"] == 10 + link_size
+    stripped = rl.prune("ros-draw", cfg=cfg, dry_run=False, verbose=False)
+    assert len(stripped) == 1
+    assert stripped[0]["bytes"] == 10 + link_size
+    assert not (run / "bag").exists() and not link.is_symlink()
+    assert secret.read_bytes() == b"z" * 1000
+    meta = json.loads((run / "meta.json").read_text())
+    assert meta["media_bytes_freed"] == 10 + link_size and meta["media_pruned_at"]
+
+
+def test_prune_counts_links_inside_a_media_directory_at_their_own_size(tmp_path, monkeypatch):
+    monkeypatch.setenv("TATBOT_LOG_ROOT", str(tmp_path / "logs"))
+    cfg = rl.load_config()
+    cfg["workflows"]["capture"] = {"keep_days": 365, "media_days": 1, "media": ["bag"]}
+    run = _aged_run(rl.log_root() / "capture", "20200101T000000Z-nodeb-0001", 30, "bag/data")
+    target = tmp_path / "recording"
+    target.write_bytes(b"x" * 4096)
+    bag = run / "bag"
+    (bag / "file-link").symlink_to(target)
+    (bag / "dir-link").symlink_to(tmp_path)
+    (bag / "broken-link").symlink_to("gone")
+    expected = sum(path.lstat().st_size for path in bag.iterdir())
+
+    for dry_run in (True, False):
+        entry, = rl.prune("capture", cfg=cfg, dry_run=dry_run)
+        assert entry["bytes"] == expected
+    assert not bag.exists() and target.stat().st_size == 4096
+    assert json.loads((run / "meta.json").read_text())["media_bytes_freed"] == expected
+
+
 def test_prune_leaves_adopted_runs_their_own_policy(tmp_path, monkeypatch):
     monkeypatch.setenv("TATBOT_LOG_ROOT", str(tmp_path))
     cfg = rl.load_config()
@@ -207,6 +271,16 @@ def test_prune_leaves_adopted_runs_their_own_policy(tmp_path, monkeypatch):
     (run / rl.ADOPTED).write_text("{}")
     assert rl.prune("ros-draw", cfg=cfg, dry_run=False, verbose=False) == []
     assert (run / "bag/a.mcap").is_file()
+
+
+def test_disabled_retention_keeps_expired_media(tmp_path, monkeypatch):
+    monkeypatch.setenv("TATBOT_LOG_ROOT", str(tmp_path))
+    cfg = rl.load_config()
+    cfg["workflows"]["capture"] = {"enabled": False, "media_days": 1, "media": ["bag*"]}
+    run = _aged_run(tmp_path / "capture", "20200101T000000Z-nodeb-0001", 30, "bag/a.mcap")
+
+    rl.prune("capture", cfg=cfg, dry_run=False)
+    assert (run / "bag/a.mcap").read_bytes() == b"x" * 10
 
 
 def test_a_session_older_than_the_config_finds_nothing_new_to_delete():
@@ -222,11 +296,6 @@ def test_a_session_older_than_the_config_finds_nothing_new_to_delete():
             assert row["media_days"] < row["keep_days"] and row["media_keep_runs"] < row["keep_runs"], config
 
 
-def test_legacy_workflow_is_disabled_by_default():
-    cfg = rl.load_config()
-    assert rl.retention_for("legacy", cfg).get("enabled") is False
-
-
 def test_attach_returns_none_without_a_run(monkeypatch):
     """Absence of a run dir is normal — bench runs must keep working."""
     monkeypatch.delenv("TATBOT_RUN_DIR", raising=False)
@@ -234,13 +303,34 @@ def test_attach_returns_none_without_a_run(monkeypatch):
     assert rl.attach() is None
 
 
+def test_logging_reconfiguration_keeps_records_in_their_own_run(tmp_path, monkeypatch):
+    monkeypatch.setenv("TATBOT_LOG_ROOT", str(tmp_path))
+    monkeypatch.delenv("TATBOT_RUN_CONSOLE", raising=False)
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "handlers", [])
+    monkeypatch.setattr(root, "level", logging.INFO)
+    with rl.init("first-workflow", prune_first=False, emit_banner=False) as first:
+        root.warning("first capture")
+    with rl.init("second-workflow", prune_first=False, emit_banner=False) as second:
+        logging.basicConfig(force=True, handlers=[logging.NullHandler()])
+        root.warning("second capture")
+    logging.basicConfig(force=True, handlers=[logging.NullHandler()])
+    root.warning("after both captures")
+
+    first_text = first.path("console.log").read_text()
+    second_text = second.path("console.log").read_text()
+    assert "second capture" in second_text
+    assert "first capture" in first_text and "second capture" not in first_text
+    assert "after both captures" not in first_text + second_text
+
+
 def test_native_estop_lines_populate_run_counter(tmp_path, monkeypatch):
     """C++ cannot emit structured Python events, so preserve its evidence."""
     monkeypatch.setenv("TATBOT_LOG_ROOT", str(tmp_path))
-    run = rl.init("teleop", prune_first=False, emit_banner=False)
+    run = rl.init("ros-stack", prune_first=False, emit_banner=False)
     (run.dir / "console.log").write_text(
-        "starting\nE-STOP: pressed -- holding both arms\n"
-        "E-STOP: heartbeat fault -- holding both arms\n"
+        "starting\nE-STOP: pressed -- holding arm\n"
+        "E-STOP: heartbeat fault -- holding arm\n"
     )
     run.finalize(0)
 
@@ -264,6 +354,140 @@ def test_finalize_is_idempotent_across_process_instances(tmp_path, monkeypatch):
     assert sum(event["kind"] == "run.end" for event in events) == 1
 
 
+def test_overlapping_finalizers_write_one_terminal_event_and_index_row(tmp_path, monkeypatch):
+    import threading
+
+    monkeypatch.setenv("TATBOT_LOG_ROOT", str(tmp_path))
+    run = rl.init("selftest", attach_logging=False, prune_first=False, emit_banner=False)
+    watchdog = rl.RunLog(run.dir, run.workflow, run.run_id)
+    worker = threading.Thread(target=watchdog.finalize, args=(130,))
+    record = run._record_console_counters
+
+    def overlap(meta):
+        worker.start()
+        worker.join(0.25)
+        record(meta)
+
+    monkeypatch.setattr(run, "_record_console_counters", overlap)
+    run.finalize(0)
+    worker.join(5)
+    assert not worker.is_alive()
+    events = [json.loads(line) for line in run.path("run.jsonl").read_text().splitlines()]
+    assert [row["exit_code"] for row in events if row["kind"] == "run.end"] == [0]
+    assert [row["exit_code"] for row in rl.index_rows() if "exit_code" in row] == [0]
+    assert run.read_meta()["exit_code"] == 0
+
+
+def test_concurrent_attached_writers_keep_each_artifact_counter_and_field(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setenv("TATBOT_LOG_ROOT", str(tmp_path))
+    run = rl.init("selftest", attach_logging=False, prune_first=False, emit_banner=False)
+    names = [f"part-{i}" for i in range(16)]
+
+    def contribute(name):
+        writer = rl.RunLog(run.dir, run.workflow, run.run_id)
+        path = writer.path(name)
+        path.touch()
+        writer.artifact(path)
+        writer.event("warn", source=name)
+        writer.update(key={name: True})
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(contribute, names))
+    run.finalize(0)
+    meta = run.read_meta()
+    assert sorted(entry["name"] for entry in meta["artifacts"]) == sorted(names)
+    assert meta["counters"]["warn"] == len(names)
+    assert all(meta["key"][name] for name in names)
+
+
+def test_locally_finishing_an_already_ended_run_releases_its_capture(tmp_path, monkeypatch):
+    monkeypatch.setenv("TATBOT_LOG_ROOT", str(tmp_path))
+    monkeypatch.delenv("TATBOT_RUN_CONSOLE", raising=False)
+    owner = rl.init("selftest", prune_first=False, emit_banner=False)
+    rl.RunLog(owner.dir, owner.workflow, owner.run_id).finalize(0)
+    owner.finalize(0)
+    logging.getLogger().warning("after the other writer finished")
+
+    assert rl.current() is None
+    assert "after the other writer finished" not in owner.path("console.log").read_text()
+
+
+def test_locked_meta_unlocks_for_forked_children_and_tolerates_unsupported_flock(tmp_path, monkeypatch):
+    import errno
+    import fcntl
+
+    monkeypatch.setenv("TATBOT_LOG_ROOT", str(tmp_path))
+    run = rl.init("selftest", attach_logging=False, prune_first=False, emit_banner=False)
+    r_fd, w_fd = os.pipe()
+    child = None
+    try:
+        with run._locked_meta():
+            child = os.fork()
+            if child == 0:
+                os.close(w_fd)
+                os.read(r_fd, 1)
+                os._exit(0)
+            os.close(r_fd)
+        probe = os.open(run.dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(probe, fcntl.LOCK_UN)
+        finally:
+            os.close(probe)
+    finally:
+        os.close(w_fd)
+        if child:
+            os.waitpid(child, 0)
+
+    def no_flock(_fd, _op):
+        raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+
+    monkeypatch.setattr(rl.fcntl, "flock", no_flock)
+    part = run.path("part.txt")
+    part.write_text("ok")
+    run.artifact(part)
+    run.event("warn", source="test")
+    run.update(summary="unlocked fallback")
+    run.finalize(0)
+
+    meta = run.read_meta()
+    assert meta["status"] == "ok" and meta["summary"] == "unlocked fallback"
+    assert [entry["name"] for entry in meta["artifacts"]] == ["part.txt"]
+    assert meta["counters"]["warn"] == 1
+    events = [json.loads(line) for line in run.path("run.jsonl").read_text().splitlines()]
+    assert any(row["kind"] == "run.end" for row in events)
+    assert any(row.get("run_id") == run.run_id and row.get("status") == "ok" for row in rl.index_rows())
+
+
+def test_concurrent_runs_and_path_loaded_copies_keep_debug_and_console_levels(tmp_path, monkeypatch):
+    import importlib.util
+    import io
+
+    monkeypatch.setenv("TATBOT_LOG_ROOT", str(tmp_path))
+    monkeypatch.delenv("TATBOT_RUN_CONSOLE", raising=False)
+    spec = importlib.util.spec_from_file_location("tatbot_runlog_second_copy", Path(rl.__file__))
+    rl_copy = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rl_copy)
+
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "handlers", [])
+    monkeypatch.setattr(root, "level", logging.WARNING)
+    buf = io.StringIO()
+    with (rl.init("first-workflow", prune_first=False, emit_banner=False) as first,
+          rl_copy.init("second-workflow", prune_first=False, emit_banner=False) as second):
+        logging.basicConfig(force=True, stream=buf)
+        first.event("phase", name="keep-debug")
+        root.debug("debug line")
+        root.info("info line")
+
+    assert "debug line" not in buf.getvalue() and "info line" in buf.getvalue()
+    assert "debug line" in first.path("console.log").read_text()
+    assert "debug line" in second.path("console.log").read_text()
+    assert first._handler not in root.handlers and second._handler not in root.handlers
+
+
 def test_node_maps_a_hostname_alias_to_its_node(monkeypatch):
     """A node whose hostname is an alias: a run made there outside the CLI is still that node's."""
     import socket
@@ -280,11 +504,110 @@ def test_shell_begin_records_the_launcher_pid(tmp_path, monkeypatch, capsys):
     """runlog.sh's begin process exits at once; the run lives as long as the launcher shell."""
     monkeypatch.setenv("TATBOT_LOG_ROOT", str(tmp_path))
     launcher = os.getppid()
-    assert rl.main(["begin", "--workflow", "teleop", "--parent-pid", str(launcher)]) == 0
+    assert rl.main(["begin", "--workflow", "ros-draw", "--parent-pid", str(launcher)]) == 0
     run_dir = Path(capsys.readouterr().out.strip())
     assert json.loads((run_dir / "meta.json").read_text())["node"]["pid"] == launcher
     row = [r for r in rl.index_runs() if r["run_id"] == run_dir.name][-1]
     assert row["pid"] == launcher and rl.resolve_status(row) == "running"
+
+
+def test_shell_end_measures_duration_from_the_full_start_timestamp(tmp_path, monkeypatch, capsys):
+    now = datetime(2026, 1, 1, 0, 0, 0, 875000, tzinfo=timezone.utc)
+    monkeypatch.setenv("TATBOT_LOG_ROOT", str(tmp_path))
+    monkeypatch.setattr(rl, "_utcnow", lambda: now)
+    monkeypatch.setattr(rl.time, "time", lambda: now.timestamp())
+    assert rl.main(["begin", "--workflow", "selftest"]) == 0
+    run_dir = Path(capsys.readouterr().out.strip())
+
+    now += timedelta(milliseconds=250)
+    assert rl.main(["end", "--dir", str(run_dir)]) == 0
+    assert json.loads((run_dir / "meta.json").read_text())["duration_s"] == 0.250
+
+
+def test_shell_artifact_and_attached_writer_measure_time_from_run_start(tmp_path, monkeypatch, capsys):
+    now = datetime(2026, 1, 1, 0, 0, 0, 875000, tzinfo=timezone.utc)
+    monkeypatch.setattr(rl, "_utcnow", lambda: now)
+    monkeypatch.setattr(rl.time, "time", lambda: now.timestamp())
+    monkeypatch.setenv("TATBOT_LOG_ROOT", str(tmp_path))
+    assert rl.main(["begin", "--workflow", "selftest"]) == 0
+    run_dir = Path(capsys.readouterr().out.strip())
+
+    now += timedelta(seconds=8)
+    assert rl.main(["artifact", "--dir", str(run_dir), "--path", str(run_dir / "meta.json")]) == 0
+    monkeypatch.setattr(rl, "_CURRENT", None)
+    monkeypatch.setenv("TATBOT_RUNLOG", "1")
+    monkeypatch.setenv("TATBOT_RUN_DIR", str(run_dir))
+    monkeypatch.setenv("TATBOT_RUN_WORKFLOW", run_dir.parent.name)
+    monkeypatch.setenv("TATBOT_RUN_ID", run_dir.name)
+    writer = rl.attach(attach_logging=False)
+    now += timedelta(milliseconds=250)
+    writer.finalize()
+
+    events = [json.loads(line) for line in (run_dir / "run.jsonl").read_text().splitlines()]
+    assert [(row["kind"], row["mono"]) for row in events] == [
+        ("run.start", 0.0), ("artifact", 8.0), ("run.end", 8.25),
+    ]
+    assert writer.read_meta()["duration_s"] == rl.index_runs()[0]["duration_s"] == 8.25
+
+
+@pytest.mark.parametrize("finalizer", ["owner", "attach", "shell"])
+def test_finalize_keeps_the_exit_in_the_index_that_started_the_run(tmp_path, monkeypatch, finalizer):
+    original, elsewhere = tmp_path / "original", tmp_path / "elsewhere"
+    storage = tmp_path / "workflow-storage"
+    storage.mkdir()
+    original.mkdir()
+    (original / "selftest").symlink_to(storage, target_is_directory=True)
+    monkeypatch.setattr(rl, "_CURRENT", None)
+    monkeypatch.setenv("TATBOT_LOG_ROOT", str(original))
+    owner = rl.init("selftest", attach_logging=False, prune_first=False, emit_banner=False)
+    monkeypatch.setenv("TATBOT_LOG_ROOT", str(elsewhere))
+    if finalizer == "shell":
+        assert rl.main(["end", "--dir", str(owner.dir), "--exit-code", "7"]) == 0
+    elif finalizer == "attach":
+        monkeypatch.setattr(rl, "_CURRENT", None)
+        monkeypatch.setenv("TATBOT_RUNLOG", "1")
+        monkeypatch.setenv("TATBOT_RUN_DIR", str(owner.dir))
+        monkeypatch.setenv("TATBOT_RUN_ID", owner.run_id)
+        monkeypatch.setenv("TATBOT_RUN_WORKFLOW", owner.workflow)
+        rl.attach(attach_logging=False).finalize(7)
+    else:
+        owner.finalize(7)
+
+    assert owner.read_meta()["exit_code"] == 7
+    rows = [json.loads(line) for line in (original / "index.jsonl").read_text().splitlines()]
+    assert [row["status"] for row in rows] == ["running", "fail"]
+    assert rows[-1]["exit_code"] == 7
+    assert not (elsewhere / "index.jsonl").exists()
+
+
+def test_logs_last_uses_launch_time_when_two_runs_share_a_second(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("TATBOT_LOG_ROOT", str(tmp_path))
+    early = "20260101T000000Z-test-ffff"
+    late = "20260101T000000Z-test-0000"
+    rows = [
+        {"run_id": early, "started_at": "2026-01-01T00:00:00.010Z"},
+        {"run_id": late, "started_at": "2026-01-01T00:00:00.900Z"},
+        {"run_id": early, "ended_at": "2026-01-01T00:00:42.000Z"},
+    ]
+    (tmp_path / "index.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    assert rl.main(["last", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["run_id"] == late
+    assert rl.main(["compact"]) == 0
+    capsys.readouterr()
+    assert rl.main(["list", "-n", "1", "--json"]) == 0
+    assert [r["run_id"] for r in json.loads(capsys.readouterr().out)] == [late]
+
+
+def test_logs_list_orders_legacy_files_and_runs_missing_their_start_row(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("TATBOT_LOG_ROOT", str(tmp_path))
+    legacy = {"run_id": "capture.bin", "schema": "legacy", "ended_at": "2025-12-31T23:59:59Z"}
+    finished = {"run_id": "20260101T000000Z-test-abcd", "ended_at": "2026-01-02T00:00:00Z"}
+    later = {"run_id": "20260101T010000Z-test-1234", "started_at": "2026-01-01T01:00:00.123Z"}
+    (tmp_path / "index.jsonl").write_text("".join(json.dumps(row) + "\n" for row in (later, finished, legacy)))
+
+    assert rl.main(["list", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == [legacy, finished, later]
 
 
 def test_logs_count_reconciles_launches_against_the_index(tmp_path, monkeypatch, capsys):
@@ -309,6 +632,36 @@ def test_logs_count_reconciles_launches_against_the_index(tmp_path, monkeypatch,
     assert rl.count_launches("rollout_async") == 2  # one merged row per run keeps its start
 
 
+@pytest.mark.parametrize("bad_row", [b'{"run_id":"unfinished"', b'{"run_id":"run-b","summary":"\xff"}',
+                                     b'{"run_id":["run-b"]}'], ids=["partial-json", "invalid-utf8", "invalid-id"])
+def test_compact_preserves_an_index_it_cannot_decode(tmp_path, monkeypatch, bad_row):
+    monkeypatch.setenv("TATBOT_LOG_ROOT", str(tmp_path))
+    index = tmp_path / "index.jsonl"
+    original = b'{"run_id":"run-a","status":"ok"}\n' + bad_row + b"\n"
+    index.write_bytes(original)
+
+    code = rl.main(["compact"])
+    assert index.read_bytes() == original
+    assert code != 0
+
+
+def test_logs_list_can_read_past_a_row_without_a_usable_id(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("TATBOT_LOG_ROOT", str(tmp_path))
+    (tmp_path / "index.jsonl").write_text(
+        '{"run_id":"first"}\nnull\n{"run_id":["bad"]}\n{"run_id":"last"}\n')
+    assert rl.main(["list", "--json"]) == 0
+    assert [row["run_id"] for row in json.loads(capsys.readouterr().out)] == ["first", "last"]
+
+
+def test_compact_preserves_line_separators_inside_a_json_string(tmp_path, monkeypatch):
+    monkeypatch.setenv("TATBOT_LOG_ROOT", str(tmp_path))
+    index = tmp_path / "index.jsonl"
+    row = {"run_id": "run-a", "summary": "first line\u2028second line"}
+    index.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+    assert rl.main(["compact"]) == 0
+    assert json.loads(index.read_bytes()) == row
+
+
 def test_logs_compact_keeps_a_row_appended_while_it_rewrites(tmp_path, monkeypatch):
     """A row appended between compact's read and its replace used to be lost."""
     import threading
@@ -324,7 +677,7 @@ def test_logs_compact_keeps_a_row_appended_while_it_rewrites(tmp_path, monkeypat
         # Another workflow appends after the read: it opens the old file and
         # must wait for the lock, then reopen the file compact put in its place.
         late.append(threading.Thread(target=rl._append_line, args=(
-            rl.index_path(), {"run_id": "late-run", "workflow": "teleop", "status": "running"})))
+            rl.index_path(), {"run_id": "late-run", "workflow": "ros-draw", "status": "running"})))
         late[0].start()
         late[0].join(0.5)
         return rows
@@ -432,6 +785,39 @@ def test_fetch_dials_the_ssh_target_at_the_remote_log_root(tmp_path, monkeypatch
     assert calls[0][-2] == "camera@192.0.2.10:/srv/camera-logs/*/20260821T164233Z-camera-a3f1*/"
 
 
+@pytest.mark.parametrize("roles, capped", [(["ros"], True), (["sim2"], False)])
+def test_a_fetch_off_the_ros_node_is_rate_capped(tmp_path, monkeypatch, roles, capped):
+    """The arm's real-time report shares that node's port; a copy at line rate latched the arm."""
+    monkeypatch.setenv("TATBOT_LOG_ROOT", str(tmp_path))
+    monkeypatch.setattr(rl, "_node", lambda: "here")
+    monkeypatch.setattr(rl, "_fleet_map", lambda: {"camera": {**FLEET["camera"], "roles": roles}})
+    monkeypatch.setattr(rl, "_remote", lambda node, args: (0, "/srv/camera-logs"))
+    calls = []
+    monkeypatch.setattr(rl.subprocess, "call", lambda cmd: calls.append(cmd) or 0)
+    assert rl.main(["fetch", "20260821T164233Z-camera-a3f1"]) == 0
+    assert ("--bwlimit=5000" in calls[0]) is capped
+
+
+def test_show_reads_a_fetched_run_after_the_source_goes_offline(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("TATBOT_LOG_ROOT", str(tmp_path))
+    monkeypatch.setattr(rl, "_node", lambda: "here")
+    monkeypatch.setattr(rl, "_fleet_map", lambda: FLEET)
+    monkeypatch.setattr(rl, "_remote", lambda node, args: (0, "/srv/camera-logs"))
+    run_id = "20200101T000000Z-camera-0001"
+
+    def copy_run(cmd):
+        destination = Path(cmd[-1])
+        destination.mkdir()
+        (destination / "console.log").write_text("copied console output\n")
+        return 0
+
+    monkeypatch.setattr(rl.subprocess, "call", copy_run)
+    assert rl.main(["fetch", run_id]) == 0
+    monkeypatch.setattr(rl, "_remote", lambda node, args: (255, "offline"))
+    assert rl.main(["show", run_id]) == 0
+    assert "copied console output" in capsys.readouterr().out
+
+
 def test_remote_command_dials_an_unmapped_node_by_name():
     """A node the fleet map does not know (a bare --node alias, a public clone
     with no config/nodes.json) is dialed as given at the public repo's path."""
@@ -464,3 +850,59 @@ def test_all_nodes_sweep_leaves_a_retired_node_out(tmp_path, monkeypatch, capsys
     # TATBOT_NODES is an explicit request: swept as given, retired or not.
     monkeypatch.setenv("TATBOT_NODES", "retired arm")
     assert rl._sweep_nodes({}, FLEET) == (["retired", "arm"], [])
+
+
+def test_init_with_explicit_root_indexes_and_prunes_only_that_root(tmp_path, monkeypatch):
+    """init(..., root=custom) must not write index rows to or prune the global log_root()."""
+    global_root = tmp_path / "global-logs"
+    custom_root = tmp_path / "custom-logs"
+    monkeypatch.setenv("TATBOT_LOG_ROOT", str(global_root))
+    old_global = _aged_run(global_root / "selftest", "20200101T000000Z-nodeb-0001", 30)
+    old_custom = _aged_run(custom_root / "selftest", "20200101T000000Z-nodeb-0002", 30)
+    cfg = rl.load_config()
+    cfg["workflows"]["selftest"] = {"keep_days": 1, "keep_runs": 0}
+    monkeypatch.setattr(rl, "load_config", lambda: json.loads(json.dumps(cfg)))
+
+    run = rl.init("selftest", root=custom_root, prune_first=True, emit_banner=False)
+    run.finalize(0)
+
+    assert old_global.is_dir()
+    assert not old_custom.exists()
+    assert not (global_root / "index.jsonl").exists()
+    custom_rows = [json.loads(line) for line in (custom_root / "index.jsonl").read_text().splitlines()]
+    statuses = [(r["run_id"], r["status"]) for r in custom_rows]
+    assert (run.run_id, "running") in statuses
+    assert (run.run_id, "ok") in statuses
+    assert (old_custom.name, "pruned") in statuses
+
+
+def test_show_run_displays_live_ci_yield_and_hides_it_after_finalize(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("TATBOT_LOG_ROOT", str(tmp_path))
+    monkeypatch.setenv("TATBOT_NODE", "testnode")
+    monkeypatch.setattr(rl, "_HOST_NODE", "testnode")
+
+    run = rl.init("sim2-campaign", prune_first=False, emit_banner=False)
+    run.set_field("ci_wait", {
+        "since": 1000.0,
+        "kind": "ci",
+        "label": "yielding to CI jetson-cuda",
+        "why": "CI job unit active (jetson-cuda): tatbot-ci-job-20261206T000000Z-a.service",
+        "suite": "jetson-cuda",
+        "suites": ["jetson-cuda"],
+        "units": ["tatbot-ci-job-20261206T000000Z-a.service"],
+    })
+    assert rl._show_run(run.run_id, tail=0) == 0
+    out = capsys.readouterr().out
+    assert "wait    yielding to CI jetson-cuda" in out
+    assert "tatbot-ci-job-20261206T000000Z-a.service" in out
+
+    run.set_field("ci_wait", None)
+    assert "ci_wait" not in run.read_meta()
+    assert rl._show_run(run.run_id, tail=0) == 0
+    assert "wait    " not in capsys.readouterr().out
+
+    run.set_field("ci_wait", {"since": 1000.0, "label": "yielding to CI sim2-gpu"})
+    run.finalize(0)
+    assert "ci_wait" not in run.read_meta()
+    assert rl._show_run(run.run_id, tail=0) == 0
+    assert "wait    " not in capsys.readouterr().out

@@ -177,6 +177,14 @@ def test_a_reference_that_is_not_a_tile_is_refused_by_name(tmp_path, tile_refere
     assert target['pattern_id'] == manifest['pattern_id'] and target['source'] == 'lost'
     assert 'not a fiducial-tile print' in target['support']['reason']
 
+    # A bound refusal describes the identity at the path on this turn, including disappearance and replacement.
+    tile_reference.unlink()
+    assert surface.targets({}, {}) == []
+    manifest['reference_id'] = 'c' * 64
+    tile_reference.write_text(json.dumps(manifest))
+    [replaced] = surface.targets({}, {})
+    assert replaced['reference_id'] == manifest['reference_id'] and replaced['source'] == 'lost'
+
 
 def test_the_worker_answers_stencild(tmp_path):
     binding = tmp_path / 'binding.json'
@@ -231,3 +239,47 @@ def test_each_marker_names_where_it_was_read_in_the_overhead_image(monkeypatch, 
         assert np.abs(read - projected[:, :2] / projected[:, 2:]).max() < 1.0
     lost = stencil_observer.target('p', {'reference_id': 'r', 'seed': 0}, None, 'no view', 'b')
     assert lost['support']['anchor_pixels'] == []
+
+
+def test_tiles_sharing_family_and_scale_run_one_full_frame_detection_per_turn(monkeypatch, tmp_path, capsys):
+    """One scan for cold tiles, but a placed sheet still wins inside its window when a distant copy appears."""
+    from fiducials.detector import FiducialDetector
+
+    refs = []
+    for preset in ('silicone-ring', 'forearm-36h11', 'mini-36h11'):
+        assert stencil_generate.main(['--preset', preset, '--seed', '0', '--output', str(tmp_path / preset)]) == 0
+        refs.append(str(tmp_path / preset / 'tracking.json'))
+    capsys.readouterr()
+    surface = stencil_observer.LiveSurface({'references': refs, 'calibration': CALIBRATION, 'robot_world': ROBOT})
+    pattern = json.loads(Path(refs[-1]).read_text())['pattern_id']
+    left, right = pose_at(-0.24, z=0.56), pose_at(0.24, z=0.56)
+    first, depth, rays, _ = overhead_view('mini-36h11', left)
+    pair, pair_depth, _ = sheets_in_view('mini-36h11', [left, right])
+    last, last_depth, _, _ = overhead_view('mini-36h11', right)
+    stamps, scans = [], []
+    detect = FiducialDetector.detect
+
+    def counted_detect(self, camera, frame, stamp, roi_xyxy=None, **kw):
+        scans.append(roi_xyxy)
+        return detect(self, camera, frame, stamp, roi_xyxy, **kw)
+
+    def rgbd(frame):
+        stamps.append(frame['timestamp_ns'])
+        return {'depth_m': frame['depth_m'], 'rays': rays}, []
+
+    monkeypatch.setattr(FiducialDetector, 'detect', counted_detect)
+    monkeypatch.setattr(stencil_observer, 'rgbd_frame', rgbd)
+    for stamp, (image, z, truth) in enumerate(((first, depth, left), (pair, pair_depth, left),
+                                               (last, last_depth, right)), 1):
+        scans.clear()
+        previous_window = surface.windows[pattern].get('overhead')
+        views = {'overhead': ({'image': image, 'depth_m': z, 'timestamp_ns': stamp}, np.eye(4))}
+        targets = surface.targets(views, {})
+        [sheet] = [t for t in targets if t['source'] == 'measured']
+        assert sheet['pattern_id'] == pattern and sheet['support']['copies'] == []
+        assert np.linalg.norm(np.asarray(sheet['world_from_target'])[:3, 3] - truth[:3, 3]) < 0.002
+        assert all(t['support']['reason'] == 'markers: overhead: no marker of the print read'
+                   for t in targets if t['pattern_id'] != pattern)
+        assert stamps.count(stamp) == 1
+        assert scans.count(None) == 1
+        assert [roi for roi in scans if roi is not None] == ([previous_window] if stamp > 1 else [])

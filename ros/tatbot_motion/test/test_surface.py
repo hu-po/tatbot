@@ -1,12 +1,12 @@
 """tatbot_motion.surface: a page that may bend, flat as the plane, a curve as its arc lengths."""
 import numpy as np
 import pytest
-from tatbot_motion.surface import HeightField, PageSurface, fit_height, unfold
+from tatbot_motion.surface import HeightField, PageSurface, fit_fields, fit_height, held_out, unfold
 
 R = 0.040   # a forearm's radius
 
 
-def cylinder(xy):   # a forearm along page y, its crest along y = 0, falling off across x
+def cylinder(xy):   # a forearm along page y, its crest along x = 0, falling off across x
     xy = np.atleast_2d(xy)
     return np.sqrt(R ** 2 - xy[:, 0] ** 2) - R
 
@@ -121,6 +121,24 @@ def test_a_curved_surface_lifts_print_points_along_their_own_normals():
     assert HeightField().flat and not s.flat
 
 
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_a_line_meets_the_skin_where_a_pen_down_its_axis_would_not_where_the_normal_would(sign):
+    """A pen 10 mm over a forearm's flank, tilted 15 deg off the skin's normal there, comes down where its axis meets
+    the skin (PageSurface.along), about 10 mm x sin(15 deg) from the normal's foot (PageSurface.foot); the line's
+    direction either way along it."""
+    xy = np.stack(np.meshgrid(np.linspace(-0.022, 0.022, 23), np.linspace(-0.045, 0.045, 31)), -1).reshape(-1, 2)
+    s = PageSurface(np.eye(4), fit_height(np.c_[xy, cylinder(xy)]))
+    on, n = s.lift([[0.012, 0.005]])
+    on, n = on[0], n[0]
+    tilt = np.radians(15.0)
+    side = np.cross(n, [0.0, 1.0, 0.0])
+    axis = -(np.cos(tilt) * n + np.sin(tilt) * side)   # into the skin
+    tip = on - 0.010 * axis
+    uv, dist = s.along(tip, sign * axis)
+    assert np.allclose(uv, s.foot(on)[0], atol=1e-5) and abs(dist - 0.010) < 1e-5
+    assert np.linalg.norm(s.foot(tip)[0] - uv) > 0.0015   # the normal's foot, ~2 mm aside on this curve
+
+
 def test_past_the_fields_extent_a_point_is_measured_from_the_plane():
     """2026-10-08: on a skin pinned over a holder the field's polynomial, carried out to the arm's rest, put the pen
     under the standoff and a resume tried to lift from the rest pose's joint limit."""
@@ -156,3 +174,146 @@ def test_many_points_heights_found_together_are_each_points_own():
     points = np.c_[rng.uniform([-0.03, -0.05], [0.03, 0.05], (60, 2)), rng.uniform(-0.002, 0.06, 60)] + base[:3, 3]
     for s in (PageSurface(base, field), PageSurface(base)):
         assert np.allclose(s.heights_over(points), [s.height_over(p)[0] for p in points], rtol=0, atol=1e-12)
+
+
+def test_a_field_without_a_hold_is_the_fit_made_afresh_without_it():
+    """held_out takes a hold's part out of the whole set's normal equations; the field it gives is the one fit_height
+    gives through the other holds' points, stray points among them left out round by round alike."""
+    rng = np.random.default_rng(5)
+    centres = np.stack(np.meshgrid([-0.015, 0.0, 0.015], [-0.03, 0.0, 0.03]), -1).reshape(-1, 2)
+    xy = np.concatenate([c + rng.uniform(-0.015, 0.015, (300, 2)) for c in centres])
+    hold = np.repeat(np.arange(len(centres)), 300)
+    pts = np.c_[xy, cylinder(xy) + rng.normal(0, 0.0002, len(xy))]
+    pts[::40, 2] += 0.004                                     # glare: points far off the skin in every hold
+    weights = np.where(np.arange(len(pts)) % 300 == 0, 50.0, 1.0)
+    whole = fit_height(pts, weights, groups=hold)
+    alone = held_out(pts, weights, hold, whole)
+    grid = np.stack(np.meshgrid(np.linspace(-0.03, 0.03, 21), np.linspace(-0.045, 0.045, 21)), -1).reshape(-1, 2)
+    for k in (0, 4, 8):                                       # a corner, the centre, the far corner
+        rest = hold != k
+        afresh = fit_height(pts[rest], weights[rest], extent=whole.extent, groups=hold[rest], stiffness=whole.stiffness)
+        assert np.abs(alone[k](grid) - afresh(grid)).max() < 1e-9
+    assert np.abs(alone[0](grid) - whole(grid)).max() > 1e-5   # the corner's own skin is what the whole fit adds
+
+
+def test_the_shared_unknowns_border_the_banded_solve():
+    """A camera's turn every point shares (curved.camera_tilt) is solved with the fields: the banded block's border."""
+    rng = np.random.default_rng(6)
+    centres = np.stack(np.meshgrid([-0.012, 0.0, 0.012], [-0.02, 0.0, 0.02]), -1).reshape(-1, 2)
+    hold = np.repeat(np.arange(len(centres)), 400)
+    xy = centres[hold] + rng.uniform(-0.015, 0.015, (len(hold), 2))
+    d = xy - centres[hold]
+    z = cylinder(xy) + 0.02 * d[:, 0] - 0.01 * d[:, 1]         # each hold's skin turned about its own tip
+    extent = (*xy.min(axis=0), *xy.max(axis=0))
+    fields, turn = fit_fields(z, np.ones(len(z)), [(np.arange(len(z)), xy, extent)], np.c_[-d[:, 1], d[:, 0]],
+                              groups=hold)
+    assert np.allclose(turn, [0.01, 0.02], atol=2e-4)
+    assert np.abs(fields[0](xy) - cylinder(xy)).max() < 0.0002
+
+
+def test_value_and_gradient_and_lift_local_match_separate_calls():
+    xy = np.stack(np.meshgrid(np.linspace(-0.022, 0.022, 23), np.linspace(-0.045, 0.045, 31)), -1).reshape(-1, 2)
+    field = fit_height(np.c_[xy, cylinder(xy)])
+    h, g = field.value_and_gradient(xy)
+    np.testing.assert_array_equal(h, field(xy))
+    np.testing.assert_array_equal(g, field.gradient(xy))
+    pose = np.eye(4)
+    pose[:3, 3] = [0.25, -0.04, 0.012]
+    s = PageSurface(pose, field)
+    uv = np.array([[0.0, 0.0], [0.012, -0.02], [-0.015, 0.01]])
+    local, normals = s.lift_local(uv)
+    pts, ns = s.lift(uv)
+    np.testing.assert_array_equal(pts, local @ pose[:3, :3].T + pose[:3, 3])
+    np.testing.assert_array_equal(ns, normals @ pose[:3, :3].T)
+
+
+def test_fit_height_and_held_out_handle_single_or_mod_folds_colliding_groups():
+    """Groups congruent mod FOLDS (e.g. holds 0 and 5 after intervening holds drop out) or a single surviving
+    group previously collapsed into one fold and crashed _Normal.solve with a singular zero matrix."""
+    rng = np.random.default_rng(7)
+    xy = rng.uniform([-0.02, -0.03], [0.02, 0.03], (400, 2))
+    pts = np.c_[xy, cylinder(xy) + rng.normal(0, 0.0001, len(xy))]
+    colliding = np.where(xy[:, 0] < 0, 0, 5)
+    field_two = fit_height(pts, groups=colliding)
+    assert np.max(np.abs(field_two(xy) - cylinder(xy))) < 0.0003
+    single = np.zeros(len(pts), int)
+    field_one = fit_height(pts, groups=single)
+    assert np.max(np.abs(field_one(xy) - cylinder(xy))) < 0.0003
+    assert held_out(pts, np.ones(len(pts)), single, field_one) == {}
+
+
+def test_grouped_fold_errors_on_a_level_offset_surface():
+    rng = np.random.default_rng(7)
+    xy = rng.uniform(-0.02, 0.02, (400, 2))
+    pts = np.c_[xy, np.full(len(xy), 0.001)]
+    height = fit_height(pts, groups=np.where(xy[:, 0] < 0, 0, 5))
+    np.testing.assert_allclose(height(xy), pts[:, 2], atol=1e-8)
+
+
+def test_foot_does_not_clamp_points_in_the_chart_margin_collar():
+    """Points in the 5 mm chart-margin collar outside extent previously matched `over` but failed `fitted`,
+    clamping flat-plane feet onto EXTENT and creating a 5 mm discontinuity on curved surfaces."""
+    flat = PageSurface(np.eye(4))
+    for x in (0.052, 0.054, -0.053):
+        uv, gap, n = flat.foot([x, 0.0, 0.003])
+        np.testing.assert_allclose(uv, [x, 0.0], atol=1e-12)
+        assert gap == pytest.approx(0.003) and np.allclose(n, [0.0, 0.0, 1.0])
+    uv_along, dist = flat.along([0.053, 0.0, 0.010], [0.0, 0.0, -1.0])
+    np.testing.assert_allclose(uv_along, [0.053, 0.0], atol=1e-12)
+    assert dist == pytest.approx(0.010)
+    xy = np.stack(np.meshgrid(np.linspace(-0.020, 0.020, 21), np.linspace(-0.030, 0.030, 31)), -1).reshape(-1, 2)
+    curved = PageSurface(np.eye(4), fit_height(np.c_[xy, cylinder(xy)], extent=(-0.020, -0.030, 0.020, 0.030)))
+    for y in (0.032, 0.034, 0.036):
+        uv, gap, _ = curved.foot([0.0, y, 0.003])
+        assert uv[1] == pytest.approx(y, abs=1e-4) and gap == pytest.approx(0.003, abs=1e-4)
+
+
+def test_a_collar_shadow_can_converge_inside_or_run_away():
+    xy = np.stack(np.meshgrid(np.linspace(-0.020, 0.020, 21), np.linspace(-0.030, 0.030, 31)), -1).reshape(-1, 2)
+    surface = PageSurface(np.eye(4), fit_height(np.c_[xy, cylinder(xy)]))
+    low, high = [0.021, 0., 0.003], [0.021, 0., 0.055]
+    # The low point's normal meets the cylinder inside the edge, between grid points.
+    x = R * low[0] / np.hypot(low[0], R + low[2])
+    np.testing.assert_allclose(surface.foot(low)[0], surface.chart.to_chart([[x, 0.]])[0], atol=2e-5)
+    slow = [0.021, 0., 0.017]  # still converging inside the measured field at the iteration limit
+    x = R * slow[0] / np.hypot(slow[0], R + slow[2])
+    np.testing.assert_allclose(surface.foot(slow)[0], surface.chart.to_chart([[x, 0.]])[0], atol=2e-5)
+    np.testing.assert_allclose(surface.foot(high)[0], surface.chart.to_chart(surface._nearest(high))[0])
+    assert surface.height_over(high)[0] == high[2]
+
+
+def test_flat_feet_preserve_gap_dtype_and_invalid_projection():
+    flat = PageSurface(np.eye(4))
+    xy, gaps, normals = flat._feet(np.empty((0, 3), dtype=np.float32))
+    assert (xy.shape, gaps.shape, normals.shape) == ((0, 2), (0,), (0, 3))
+    assert (xy.dtype, gaps.dtype, normals.dtype) == (np.float32, np.float64, np.float64)
+    xy, gaps, _ = flat._feet(np.array([[0., 0., np.nan]]))
+    np.testing.assert_equal(xy[0], flat.height.extent[:2])  # the nearest-grid fallback on invalid height
+    assert np.isnan(gaps[0])
+
+
+def test_fit_fields_extra_penalty_pins_rank_deficient_axis_and_keeps_none_exact():
+    """An optional PSD extra_penalty regularizes a rank-deficient shared unknown without perturbing an
+    orthogonal identifiable direction; extra_penalty=None stays bit-identical to the default."""
+    rng = np.random.default_rng(11)
+    centres = np.array([[-0.015, 0.0], [0.015, 0.0]])
+    hold = np.repeat(np.arange(2), 400)
+    xy = centres[hold] + rng.uniform(-0.018, 0.018, (len(hold), 2))
+    d = xy - centres[hold]
+    # Cylinder tilted in y: without penalty, w_x (col 0) leaks into the plane slope y.
+    z = cylinder(xy) + 0.12 * xy[:, 1] + 0.015 * d[:, 0] - 0.010 * d[:, 1]
+    extent = (*xy.min(axis=0), *xy.max(axis=0))
+    extra = np.c_[-d[:, 1], d[:, 0]]
+    w = np.ones(len(z))
+    f_def, t_def = fit_fields(z, w, [(np.arange(len(z)), xy, extent)], extra, groups=hold)
+    f_none, t_none = fit_fields(z, w, [(np.arange(len(z)), xy, extent)], extra, groups=hold, extra_penalty=None)
+    np.testing.assert_array_equal(t_def, t_none)
+    np.testing.assert_array_equal(f_def[0].coeffs, f_none[0].coeffs)
+
+    pen = np.diag([float(w.sum()) * 0.004 ** 2, 0.0])
+    _, t_pen = fit_fields(z, w, [(np.arange(len(z)), xy, extent)], extra, groups=hold, extra_penalty=pen)
+    assert abs(t_pen[0]) < 1e-5
+    assert t_pen[1] == pytest.approx(0.015, abs=3e-4)
+
+    with pytest.raises(ValueError, match="extra_penalty"):
+        fit_fields(z, w, [(np.arange(len(z)), xy, extent)], extra, groups=hold, extra_penalty=np.eye(3))

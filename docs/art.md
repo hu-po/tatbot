@@ -2,8 +2,8 @@
 
 `python/tatbot_art` is the offline art studio: what each ink looks like, which colours a palette load
 can draw, and how a drawing program is predicted to look on paper, the silicone tile or skin. It runs
-in the shared offline drawing interpreter (numpy, PyYAML, scipy) and contacts no robot, camera or
-network. DrawingBotV3 makes the robot's paths ([DrawingBotV3](drawingbot.md)), and the studio decides colour
+in the shared offline drawing interpreter (numpy, Pillow, PyYAML, scipy, OpenCV) and contacts no robot, camera or
+network. DrawingBotV3 makes the robot's paths, and the studio decides colour
 around them. Two kinds of path are the studio's own acquired paths: `tatbot art shade` makes whip and pendulum
 shading, and the offset fill ([below](#the-offset-fill)) draws regions one pass per mark.
 
@@ -20,7 +20,7 @@ strongest:
 | `photo` | a photograph of drawn ink without a colour reference |
 | `swatch` | a drawn swatch card measured against a colour reference |
 
-The studio takes the strongest observation for the requested substrate, then one recorded for `any`.
+The studio takes the strongest matching observation (for the requested substrate or `any`), preferring the requested substrate on a tie.
 Every output names the weakest source it used, so a render built on a nominal ink says so.
 
 ## The achievable set
@@ -28,13 +28,15 @@ Every output names the weakest source it used, so a render built on a nominal in
 `tatbot art swatch --inks a,b,c --out DIR` lists every colour a palette load can draw. An ink alone gives
 tints by line pitch: coverage is the deposited width over the pitch. Two inks hatched at their own angles
 give optical mixes. Each ink of a load keeps one hatch angle, at least 15 degrees from the next, and
-black-like inks take 45 degrees.
+black-like inks take 45 degrees. Inks tied on RGB sum receive their angles in load order.
 
 The far colour of a hatched area follows a Yule-Nielsen modified Neugebauer model in linear sRGB
 reflectance over the substrate, each ink, and their overlap, with `n = 2` until a swatch card fits it. A
 translucent ink filters what lies under it. An opaque ink (`viscosity: opaque`, such as white or silver)
-covers it. Two recipes within `--min-delta-e` CIEDE2000 of each other count as one colour, and the one
-with less line per cm² is kept, because line length is what costs dips.
+covers it. A pair containing an opaque ink is mixed and drawn lightest first, with load order breaking
+lightness ties. Two recipes within `--min-delta-e` CIEDE2000 of each other count as one colour, and the one
+with less line per cm² is kept, because line length is what costs dips. At equal cost, the first candidate
+in load enumeration order wins.
 
 The command writes:
 
@@ -42,23 +44,53 @@ The command writes:
 - `swatches.json`: each colour's hex value, its layers (ink, angle, coverage, pitch) and its mm of line
   per cm² for each ink.
 
+## Choosing a load
+
+`tatbot art palette IMAGE... --width-mm W --out DIR` chooses which catalogue inks to load, at most five, for each
+piece and for all of them together. Image file stems must be distinct. The report reserves `collection` for the shared load.
+
+- **Score.** Each pixel snaps to the nearest colour the load can draw over white by `separate`'s rule: paper, a
+  tint, or a two-ink mix that beats the nearest single ink by 4 ΔE00. `separate` first drops recipes within 2 ΔE00
+  of a cheaper one, so the two can pick neighbouring recipes. A load scores the area-weighted
+  ΔE00 of that snap over the artwork, plus 0.02 per predicted minute: an hour of drawing weighs about one
+  just-noticeable difference.
+- **Minutes.** Each ink layer's area times its coverage at 2.3 min/cm², plus a 40 s rinse between each two inks a piece draws.
+  The rate is a 3RL's offset fill at 0.9 mm passes dipping every 60 mm, as the Great Wave and Starry Night were
+  compiled (2.39 and 2.20 min/cm²). It ranks loads; `tatbot art render` times a compiled program.
+- **Search.** The greedy search adds the ink that most improves the score while a cap is free. When no addition helps
+  or the caps are full, it tries dropping or swapping one ink. Once the load settles, it tries removing each used mix,
+  smallest area first, and keeps the mix if removal makes the score worse.
+- **Order.** The report lists only inks that draw pixels after mix selection, lightest first, including opaque overlaps.
+  The rinses column counts changes across those inks.
+  Predicted minutes charge each piece only for changes between the inks it draws.
+- **Missing hues.** For each hue the catalogue lacks (a deep blue, a teal, a greywash ladder of three dilutions of
+  black, at guessed colours), the search is run again with it allowed. The table gives what that gains in ΔE00
+  per piece, in minutes and in score, and whether it was loaded. That table decides the next ink order.
+
+It prints both tables and writes `palette.json` (`tatbot.art-palette/1`): each load's inks, ΔE00, minutes and
+admitted mixes by piece, and the missing hues' rows. The colour errors compare the source to the snapped colours at a nominal
+0.5 mm per pixel, before path generation.
+
 ## Predicted render and minutes
 
 `tatbot art render PROGRAM --substrate S --out DIR` draws a `tatbot-program` as ink:
 
-- **Width.** Each stroke uses the tool's measured `line_width_m`, else `--width-mm`, else the stroke's
-  generation width.
-- **Dose.** A compiled program carries its needle pokes (`stats.dose`, from the planner's time law and the
-  machine's rate). Each stroke's first and last millimetre, its middle and its turns then darken as that many
-  steady passes, with a spot where the pen came down and lifted with the machine running, in place of the pass
-  count alone. That a poke darkens as its share of a pass does is an assumption no ink has measured; where a
-  stroke already covers fully the render shows no difference. A program without the record is drawn by its passes.
+- **Width.** For a round mark, the tool's measured `line_width_m` takes precedence over `--width-mm`.
+  If both are absent, the renderer uses the stroke's generation width, falling back to 0.6 mm. A tool with
+  a recorded magnum row sweeps that row at its recorded angle and thickness.
+- **Dose.** For a round mark with a stroke entry in `stats.dose`, the renderer uses the planner's estimated
+  needle pokes to darken the ends, middle and turns. It also accounts for pokes while the pen dwells at either
+  end. The model assumes each poke contributes its share of a steady pass. Extra pokes have no visible
+  effect where coverage is already full. Magnum rows and strokes without a dose entry use the pass model below.
 - **Passes.** Repeated passes of one ink darken, counted as `tatbot_ink.passes` counts them: another
   stroke, or one coming back over its own line after going more than its width along it (a retrace, a
   pendulum's next swing). Its joints and turns stay one pass, and so does a magnum's swept row. A render
   from before 2026-11-02, which took a stroke as one pass, differs by +0.02 ΔE on average in fidelity over
-  46 corpus separations (at most +0.14) and ranks every fill study the same. Inks composite in program
-  order, translucent ones filtering and opaque ones covering.
+  46 corpus separations (at most +0.14) and ranks every fill study the same.
+- **Layer order.** Each resource accumulates one layer across all its strokes. Layers composite in the order
+  of each resource's first stroke, with translucent inks filtering and opaque inks covering what lies below.
+  If a program draws red, then opaque white, then returns to the same red resource, the white layer covers
+  both red strokes wherever they overlap it.
 - **Fade.** A dipped ink fades over the last quarter of its `mm_per_dip` to 40% strength, so the dip
   schedule shows in the picture.
 - **Deposition.** A stroke's `deposition`, one value or one per point, scales its ink linearly, so a
@@ -79,9 +111,10 @@ modeled seconds plus fixed gaps for the operations it leaves out:
 | rinse | 40 s | allowance |
 | cartridge swap | 180 s | allowance |
 
-Initial resource selections and changes keeping the same cartridge and ink incur no rinse or swap,
-as in the executor. A workflow component already included by the compiler is retained once; the gaps
-fill only missing components. These defaults are historical planning inputs, not current-rig measurements.
+Initial resource selections (unless `rinse_first` is set on a rinsing resource) and changes keeping the
+same cartridge and ink incur no rinse or swap, as in the executor. A workflow component already included by
+the compiler is retained once; the gaps fill only missing components. These defaults are historical planning
+inputs, not current-rig measurements.
 
 The render is a prediction. It is not `preview.svg` from `tatbot ros compile`, which colours strokes by
 display rgb to show their order.
@@ -125,13 +158,15 @@ whose deposition follows the tone along each stroke:
   default, as the rig's 9M and 5M did (2026-10-08, within about 22 deg); `--row-deg` gives another
   placement. `--angle-deg` overrides either. Strokes lie `--pitch-mm` apart, by default the mark's width
   at their angle, so tone 1 is solid. Each point's deposition is the tone under it. Tone under `--floor`
-  (0.05) draws nothing.
+  (0.05) draws nothing. In the Python API, `Shading(tol_mm=0)` keeps every sampled point and its deposition.
+  The saved coordinates are rounded to nanometres.
 - **Off the descent.** `off_descent_deg` in the report is how far the strokes stray from the tone's
   descent. At 90 deg a magnum lays the gradient as constant bands, one swath each: turn the page (and
   `--row-deg` with it) or shade with a liner.
 - **whip.** One stroke per run of tone, begun at its darker end. Each pays its own descent and lift.
 - **pendulum.** Runs joined into zigzags where their ends lie within 3 mm or two pitches, whichever is
-  more. A turn at the light end is lifted out (deposition 0), one at the dark end stays in, and a join
+  more. In Python, `Shading(join_mm=0)` keeps each scan-line run in its own stroke.
+  A turn at the light end is lifted out (deposition 0), one at the dark end stays in, and a join
   through untoned paper between two dark ends is refused.
 - **Rise.** Deposition never rises along a stroke faster than 1 per `--rise-mm` (4 mm: the skin ride's 0.5
   slope over an assumed 2 mm lift). A pendulum's swings toward a steep dark edge therefore reach it
@@ -139,21 +174,24 @@ whose deposition follows the tone along each stroke:
   edge) is trimmed rather than ramped.
 
 It writes `render.png` (no dip fade), `shade.json` (the settings, the angle used, the strokes and the
-render's report), `artwork.json` and `preview-program.json`. The artwork is acquired paths
-(`tatbot-art-shade/1`, its recipe digest binding the settings to the tone image's bytes) that
-`tatbot ros compile artwork.json --ee-tool <tool>` places and draws, each point riding `(1 - deposition)`
-of the tool's `fade_lift_mm` higher ([tools](tools.md)); a tool without one is refused, as every needle
-cartridge but the 3RL is until a ride ladder measures its fade. Inkmap admits only DBV3 artwork, so it does not open
-one. The preview program only previews: it has no format or measured page. Its minutes are the planner's
-own estimate. On a 30 x 15 mm block fading left to right, 3RL whips model 5.7 min and one 3RL pendulum 3.8 min,
-which still slows to a stop at each sharp turn. A 24 mm square fading downward takes 45 3RL whips (8.9 min)
-or 8 9M whips (1.6 min).
+render's report), `artwork.json` and `preview-program.json`. The artwork's
+`tatbot-art-shade/1` recipe digest binds the settings to the tone image's bytes. Both the shade and offset adapters write
+floating-point zero as positive zero when freezing geometry and hashing settings.
+`tatbot ros compile artwork.json --ee-tool lutin-3rl-bugpin` writes `program.json` and
+`preview.svg` offline. At draw time the planner raises each point by
+`(1 - deposition) * fade_lift_mm`. The compiler requires a fade lift for a fading
+stroke. The 3RL is the only shipped cartridge with one. See [the tool registry](tools.md).
+For Inkmap, import the source image. `preview-program.json` uses the artwork's
+canvas for the preview. Its minutes are the planner's estimate. On a 30 x 15 mm block fading
+left to right, 3RL whips model 5.2 min and one 3RL pendulum 3.7 min,
+which still slows to a stop at each sharp turn. A 24 mm square fading downward takes 45 3RL whips (7.7 min)
+or 8 9M whips (1.4 min).
 
 ## Separation
 
 `tatbot art separate IMAGE --inks a,b,c --width-mm W --style S --out DIR --app INSTALLATION` turns a
-flat-colour image, such as generated flash, into a drawable multi-ink program. DBV3 makes every path; the
-separation writes only the greyscale sources DBV3 draws from.
+flat-colour image, such as generated flash, into a drawable multi-ink program. DBV3 makes every path except the
+offset fill's; for DBV3 layers, the separation writes only the greyscale sources DBV3 draws from.
 
 1. **Prepare.** The image is read as a person sees it: turned as its EXIF says, transparency over white.
    Light, nearly neutral pixels become paper. The image is cropped to its artwork and
@@ -172,27 +210,46 @@ separation writes only the greyscale sources DBV3 draws from.
    | `solid` | ECS Drawing, edges and contours off | Regions the ink covers fully, packed along their contours |
    | `edges` | ECS Drawing, edges only | The darkest ink's solid regions, traced, in the `flash` style |
 
-5. **Build.** Jobs are acquired with `tatbot drawingbot generate`. A layer DBV3 refuses is recorded and
-   left out. A `tatbot-inks/3` draft binds each ink to an assumed cap: water in a large cap, the inks
-   drawing the most line in the next largest. It is a draft; the palette decides which cap really holds
+5. **Build.** `tatbot drawingbot generate` acquires DBV3 layers. The offset fill acquires its own paths.
+   Job IDs keep the layer index, ink and fill when a long image name needs trimming to fit the 100-character limit.
+   If DBV3 refuses a layer or an offset layer yields no paths, `jobs/<id>/refused.txt` gives the reason.
+   The build compiles the remaining layers and fails if every layer was refused.
+   A `tatbot-inks/3` draft binds each ink to an assumed cap, the inks
+   drawing the most line in the largest (ties broken by ink ID), and every rinse to the rinse cup. It is a draft; the palette decides which cap really holds
    which ink. `tatbot ros compile` makes the program, which is rendered on `--substrate`.
+
+### Page fit and marker budget
 
 Before DBV3 runs, the canvas is checked against the page the compile will use: the print `--stencil` names, else
 the nominal page's 90 x 134 mm clear centre. A design that cannot fit is refused there, and a plan only says so.
-The page check and any failure are kept in `separation.json` (`page`, `failed`), and the summary line names any ink
-that drew nothing, which a design's thinnest colour does at small sizes.
+In `separation.json`, `page.fits` gives the page check. A build refused for exceeding the page also records the
+reason under `failed`. The summary line names any ink that drew nothing at the chosen size.
 
-`--fit` instead of `--width-mm` draws at the widest width whose canvas that page holds at `--at`, measured on the
-crop the separation makes, and records the room as `fit`. It sizes a design composed for that page, such as a tile
+`--fit` instead of `--width-mm` starts at the widest width whose canvas that page holds at `--at`, measured on the
+crop the separation makes, and records the room as `fit`. Omitting `--at` centres the canvas. An explicit
+`--at=X,Y` takes two finite page coordinates in millimetres. Use the equals form for a negative X
+coordinate, for example `--at=-2,3`. Both dimensions are checked after rounding to output
+pixels, including the eight-pixel minimum on each axis. It sizes a design composed for that page, such as a tile
 round's ([Designs for a stencil tile](#designs-for-a-stencil-tile)); it is not for shrinking a larger design.
 
-On a fiducial-tile print `--fit` has a second bound. A design drawn over the tile covers the markers the print is
-tracked by, so the width is stepped down, a tenth at a time, until the marker budget holds (`stack.yaml`
-`page.markers`; `ros/README.md`, section 4.2): first on the separation's own regions, each taken
-as inked all over, then, with `--app`, on the compiled program's count of the drawn paths. `fit.markers` records the
-width the page holds (`page_mm`), the width the print can carry (`carried_mm`) and every size tried with what the
-overhead and the wrist would still read at it. A design no size of which keeps the markers is refused.
-`--allow-marker-loss` skips the second bound and prepares the program past the budget, for a sheet fixed on its mount.
+On a fiducial-tile print, `--fit` checks the marker budget (`stack.yaml` `page.markers`, described in
+`ros/README.md` section 4.2). It first treats each separation region as fully inked. When building a program,
+including an all-offset design built without `--app`, it checks the drawn paths too. After a failed check it
+tries 90% of the previous width, rounded down to a whole output pixel. It stops at the first passing width
+or fails if the next step would be below 6 mm.
+
+In `separation.json`, `fit.markers` gives the page-fit width (`page_mm`), the accepted width (`carried_mm`)
+and the steps tried. Steps with a marker count include the overhead, anchor and wrist counts. When the
+compiler refuses a width for marker loss, its step records the width, `by: program` and `within: false`.
+
+`--allow-marker-loss` keeps the page-fit width and allows compilation past the marker budget, for a sheet fixed on its mount.
+
+### Report and fidelity
+
+The `separation.json` report gives the colours used and their shares, each layer, line per ink, the
+compile's statistics, minutes, refused layers and the weakest ink evidence. It also scores **fidelity**:
+CIEDE2000 between the target and the acquired paths drawn over white, after a blur standing in for viewing
+from 30 cm (lightness 0.5 mm, a and b 1.5 mm; an approximation of S-CIELAB, not its fitted filters).
 
 `separation.json` also records `detail`, what the drawn size costs by the style skills' limits:
 
@@ -203,10 +260,7 @@ overhead and the wrist would still read at it. A design no size of which keeps t
 
 The summary line gives the share of colour under 2 mm, naming each colour ink mostly under it, and the narrow gaps.
 
-The `separation.json` report gives the colours used and their shares, each layer, line per ink, the
-compile's statistics, minutes, refused layers and the weakest ink evidence. It also scores **fidelity**:
-CIEDE2000 between the target and the acquired paths drawn over white, after a blur standing in for viewing
-from 30 cm (lightness 0.5 mm, a and b 1.5 mm; an approximation of S-CIELAB, not its fitted filters).
+### Fills, styles and tone
 
 `--fill` picks the texture for regions an ink covers fully:
 - `packed` (ECS, the default);
@@ -214,7 +268,10 @@ from 30 cm (lightness 0.5 mm, a and b 1.5 mm; an approximation of S-CIELAB, not 
 - `flow` (Streamlines Flow Field);
 - `sweep` (Sketch Sweeping Curves);
 - `maze` (Voronoi TSP);
-- `waves` (Sketch Waves).
+- `waves` (Sketch Waves);
+- `squares` (Sketch Squares);
+- `curves` (Sketch Curves);
+- `superformula` (Sketch Superformula).
 Only `packed` is measured. The others are for the voting loop to explore, and the drawn view shows
 whether each stays inside its regions. `offset` is not DBV3's ([the offset fill](#the-offset-fill)).
 
@@ -226,6 +283,9 @@ Why these fills:
   used.
 - **Streamlines seed only beside earlier streamlines,** so in narrow or ragged shapes they fill the cores
   and miss the rest. That is why solid regions are packed by ECS instead.
+
+`tatbot art tone --app INSTALLATION --out DIR` re-measures the hatch fill's grey-to-coverage curve with a
+step wedge. Pass the result to `separate --tone` when the DBV3 version or pen width changes.
 
 ### The offset fill
 
@@ -241,7 +301,8 @@ flourishes still broke up. `--fill offset` draws every ink's solid regions with 
 1. **Rings.** The region's edge, moved in half a pitch, then one pitch more each time. Each is one closed pass where
    what it encloses is at least a pitch across.
 2. **Middles.** A band narrower than that is drawn once along its middle, from the region's own skeleton, so it
-   stays one pass where the band narrows under a mark. Branches join where they continue straightest.
+   stays one pass where the band narrows under a mark. The path follows each staircase corner and includes
+   the edge between adjacent junctions once. Branches join where they continue straightest.
 3. **Gaps.** Paper the marks leave, such as the core between two rings or a strip two pixels across between two
    passes, gets its skeleton too.
 
@@ -251,18 +312,20 @@ widths.
 Its regions are neither eroded nor traced: the outer pass is set in from each region's own edge. It needs no DBV3,
 so an all-offset separation compiles and renders without `--app`. The artwork's adapter is `tatbot-art-offset/1`.
 
-- `--tool INK=TOOL` draws an ink with another cartridge than the fitted one. Each cartridge's inks are drawn together,
-  lightest first. In the inks draft, the first ink on a cartridge is a manual exchange, the arm landed while the
-  operator swaps it. An ink after another on the same cartridge is a rinse.
+- `--tool INK=TOOL` draws an ink with another cartridge than the fitted one (available with any fill). With `--fill offset`,
+  each cartridge's inks are drawn together (lightest first, or darkest first with a negative `--overlap-mm`); DBV3 fills
+  keep lightest-first ink order without grouping by cartridge. When a separation uses more than one cartridge, an ink
+  immediately following another on the same cartridge is a rinse in the inks draft, and every other ink is a manual
+  exchange (the arm landed while the operator swaps it); a single-cartridge load rinses every ink.
 - `--pitch-mm INK=MM` spaces an ink's passes. The default is its cartridge's simulated mark (`tatbot_art.cartridge`):
-  the 3RL's 0.55 mm and the 11RL's 1.16 mm. Pass the mark at the depth you will draw at: the 3RL laid about 0.9 mm
+  the 3RL's 0.567 mm and the 11RL's 1.122 mm. Pass the mark at the depth you will draw at: the 3RL laid about 0.9 mm
   at a -2.5 mm trim on silicone (lab, 2026-11-09). A magnum lays its row only across a stroke, so it is refused.
 - `--overlap-mm MM` grows a lighter ink's regions that far under the inks drawn after it, never into paper. A small
   misplacement between two cartridges' calibrations then hides under the darker line instead of showing paper.
   That is for the lightest ink drawn first. A negative value separates for the darkest ink first: the layers come
   darkest first and each lighter ink keeps that far clear of the darker ones, a gap in place of the underlap, because
   needles drawn through a darker ink carry it into their own cap. `tatbot ros compile` refuses a lighter ink over a
-  darker one's mark in any other case (`ros/README.md` §6).
+  darker one's mark unless the print is wiped between them (`ros/README.md` §6).
 
 ### From an Inkmap brief
 
@@ -270,9 +333,10 @@ so an all-offset separation compiles and renders without `--app`. The artwork's 
 placed in [Inkmap](inkmap.md). Inkmap places the source image and chooses its width; its tattoo brief
 (`tatbot.inkmap-brief/1`, [design format](design-format.md#tattoo-brief)) carries the image and that width,
 so DBV3 computes the strokes at the size the tattoo will be. The command checks the brief's digests, writes
-the placement's image to `DIR/source/` with a `tatbot.art-generation/1` sidecar when the art was generated,
-and separates it at the placed width. The inks and style are the art's own unless `--inks` or `--style`
-names others; an image or a `--width-mm` beside `--brief` is refused, since the width is chosen in Inkmap.
+the placement's image to `DIR/source/` and separates it at the placed width. Art with `source.generation` carries a
+`tatbot.art-generation/1` sidecar; separating art without generation metadata into the same directory clears any
+existing generation sidecar for that image name. The inks and style are the art's own unless `--inks` or `--style`
+names others; an image, `--width-mm` or `--fit` beside `--brief` is refused, since the width is chosen in Inkmap.
 
 - The brief's `art_px` is the rectangle Inkmap sized. The crop here must agree with it to within 2 px, or
   the design would be drawn at another size; a disagreement is refused.
@@ -281,12 +345,9 @@ names others; an image or a `--width-mm` beside `--brief` is refused, since the 
   surface, not the page.
 - It writes `inkmap-render.json` and `ink-on-white.png`, the predicted ink over white at the design's canvas, for
   Inkmap to [show on the body](inkmap.md#the-robot-render). `tatbot art stock-renders` makes the ones Inkmap ships for
-  its stock designs.
+  its stock designs. It checks each source image against the SHA-256 in the collection manifest before rendering it.
 - A brief with several placements separates each in drawing order, into `OUT/01-<name>/`, `02-<name>/` and so on.
   `--placement` names one instead. One that fails does not stop the rest, and the command then exits nonzero.
-
-`tatbot art tone --app INSTALLATION --out DIR` re-measures the hatch fill's grey-to-coverage curve with a
-step wedge. Pass the result to `separate --tone` when the DBV3 version or pen width changes.
 
 ## The voting loop
 
@@ -336,21 +397,22 @@ keep their own votes.
 
 | Tier | Holds | Promoted by | Costs |
 | --- | --- | --- | --- |
-| sketch | every Flow image, and its plan-only separation into the load's inks | Keep | seconds |
+| sketch | every Flow image, and its plan-only separation into the load's inks | Keep or Shortlist | seconds |
 | drawn | DBV3 robot paths and the render model's minutes | Keep | one separation |
 | fill study | the design re-acquired in every other contained fill, each variant its own design | Shortlist | one separation per fill |
 | shortlist | starred designs, bundled for review and the rig | | none: `tatbot art bundle` reuses the acquisitions |
 
 - `tatbot art promote --designs FILE --votes FILE --corpus DIR --out WORK [--budget N] [--app DBV3]`
   plans a pass and, with `--app`, runs it.
-  - Kept sketches are drawn first, then kept drawings are studied.
+  - Kept or starred sketches are drawn first. A star alone qualifies a sketch so its bundle can be prepared.
+    Fill studies then go to kept drawings that have no study and are off the shortlist.
   - The budget counts DBV3 separations and is shared out one design at a time across styles, so one
-    style's run of keeps cannot take every slot.
+    style's run of keeps cannot take every slot. The pass stops when the next design's fills exceed the remaining budget.
 - A study variant lives in `separations/<id>~<fill>/` with a `study.json`.
   - It starts from its source's acquisitions, so only the solid layers go back to DBV3.
   - `tatbot art wall` writes its document with `study_of` and `parents` naming the source.
-  - Because a variant differs from its source only in fill, a vote on it scores the fill gene, not the
-    image.
+  - A variant carries the source's style, subject and palette genes with its own fill and `variant: "fill-study"`,
+    so `tatbot art propose` scores a vote on it across all of those genes.
 
 ### The map
 
@@ -359,11 +421,12 @@ are as a blend of two distances:
 
 - **genes**: style, subject, ink-load overlap and fill. Styles that share a separation family count as
   half apart.
-- **look**: a 12 × 12 OKLab thumbnail and a chroma-weighted hue histogram of the Flow image.
+- **look**: a 12 × 12 OKLab thumbnail and a chroma-weighted hue histogram of the Flow image in its displayed orientation.
 
 Ward-linkage clustering groups the designs into neighbourhoods of comparable size, about one per ten designs. Classical MDS places each neighbourhood
-from the mean distances between neighbourhoods, then lays out its members by their own distances. Each
-design links to its five nearest, and a fill-study variant stays beside its source. The page relaxes this
+from the mean distances between neighbourhoods, then lays out its members by their own distances, even
+when there are only two. Designs with identical genes and images in one neighbourhood share a map coordinate.
+Each design links to its five nearest, and a fill-study variant stays beside its source. The page relaxes this
 layout with a force simulation.
 
 ### Proposing the next round
@@ -403,7 +466,8 @@ The agent running a round follows the `tatbot-art-loop` skill.
 `tatbot art bundle [ID ...] --corpus DIR [--votes FILE [--kept]] --out DIR` turns drawn designs into
 what review and the rig take. `--votes` adds every starred design, and `--kept` every design with
 a positive vote total. A design without robot paths yet is listed as waiting for `promote`. Bundling runs no
-DBV3: it reuses the separation's acquisitions.
+DBV3: it reuses the separation's acquisitions, validates `inks.yaml` before writing, and clears stale layer,
+program and preview files when reusing a design's output directory.
 
 Each `OUT/<id>/` holds:
 
@@ -413,7 +477,8 @@ Each `OUT/<id>/` holds:
   `--ink-substrate human_skin` is for a person.
   `--one-load` gives every bundled design the same caps, so designs drawn one after another need no cap
   swapped between them. The inks that draw the most line across all of them take the largest caps, and
-  the strokes stay the same. More inks than the palette has caps beside water are refused.
+  the strokes stay the same. More inks than a load takes are refused.
+  Both overrides apply to block-style and flow-style YAML. The bundled draft retains its rinse settings and artwork bindings.
   `bundles.json` records the shared load as `load`.
 - `program/`: `tatbot ros compile layers/*.json --inks inks.yaml --at=X,Y`, every layer on one canvas.
   At the page centre its strokes and dips are the separation's own. `--at X,Y` centres the design on
@@ -461,15 +526,16 @@ inked 40–78% of it and ran 9–155 min, median 82.
 3. **Separate.** `tatbot art tiles --plan prompts-rN.json --corpus DIR --stencil PRINT --out DIR/tiles-rN.json
    [--app DBV3]` separates every design of the round, or the ids named, with `tatbot art separate --fit --stencil
    PRINT`:
-   - each at the widest width the print's page holds and its markers carry, at its centre, into the corpus's
-     `separations/<id>/`, where the wall, `promote` and `bundle` find it as any round's; the index gives both
-     widths as `markers` where the markers are the tighter bound;
+   - each fitted at the print's centre and checked against its marker budget, into the corpus's
+     `separations/<id>/`, where the wall, `promote` and `bundle` find it as any round's; on a print with markers,
+     the index gives both widths as `markers`;
    - with `--app`, each is a program compiled onto the print, with its render and minutes: one program a tile,
      for `tatbot ros draw separations/<id>/program/program.json` once that tile's page is set up;
    - the index, `tatbot.art-tiles/1`, lists per design its canvas, the inks that drew nothing, its `detail` and,
      once acquired, its minutes, dips, fidelity, program and render, with `over_budget` when its minutes pass the
      tile's budget. The flag is advisory: the design stays on the wall and in the index, and the votes decide. A
-     design that fails is listed under `failed` and the rest go on.
+     design that fails is listed under `failed` and the rest go on. The terminal summary gives the range and
+     median of the designs with recorded minutes.
    - Without `--app` it plans: a design already acquired is planned again and its report loses its minutes, so
      re-run an acquired round with `--app`, which reuses the acquisitions.
 
@@ -493,5 +559,6 @@ The generation sidecar travels as for any separation, in `separation.json` and e
   solid with no visible fade, at 60 or 200 mm per dip, with fine ink speckle around it.
 - Read a shaded patch by measurement, from wrist frames taken before and after it, which cancel the print:
   at a glance a fade reads as full-length lines, needles mark the print even dry, and wet ink may hide a fade.
-- Shading runs well over its modelled minutes, which leave out dips and each whip's own descent and lift.
+- Shading runs well over its modelled minutes, which leave out dips (in `preview-program.json`) and use rough
+  kinematic estimates for each whip's descent and lift while excluding setup, IK retiming and tracking holds.
   Four 20 mm patches took 70 min against 24 modelled. Whether a gradient made by lifting the needle survives healing is untested.

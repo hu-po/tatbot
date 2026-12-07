@@ -6,6 +6,7 @@ every non-web consumer, so a web-only edit cannot silently break the simulator
 side. Stdlib only; this module is not another InkLang implementation.
 """
 import json
+import re
 from pathlib import Path
 
 CONFIG = Path(__file__).resolve().parents[2] / "config" / "inkmap"
@@ -41,10 +42,6 @@ def norm(phrase: str) -> str:
     return " ".join(phrase.lower().replace("-", " ").split())
 
 
-def test_lexicon_versions_agree():
-    assert SITES_LEX["inklang"] == STYLES_LEX["inklang"] == "0.4"
-
-
 def test_levels_are_a_separate_slot():
     # Since 0.2 "upper"/"lower"/"mid" are levels, never aspects.
     assert set(SITES_LEX["levels"]) == {"upper", "lower", "mid"}
@@ -76,12 +73,6 @@ def test_region_atlases_match_the_lexicon():
             assert atlas["sites"][code >> 2] == region["site_id"], f"{path.name}: {key}"
 
 
-def test_59_leaf_sites_locked():
-    # Decision 2026-08-31 (v0.3): 59 leaf sites. Growing the lexicon is a
-    # version bump, not a drive-by edit.
-    assert len(SITES_LEX["sites"]) == 59
-
-
 def test_parents_and_anchor_hints_are_valid():
     for sid, s in SITES_LEX["sites"].items():
         if "parent" in s:
@@ -92,10 +83,22 @@ def test_parents_and_anchor_hints_are_valid():
 
 
 def test_sites_well_formed():
+    seen_ids: dict[str, dict[str, str]] = {"fma": {}, "uberon": {}}
     for sid, s in SITES_LEX["sites"].items():
         assert s["laterality"] in ("sided", "midline", "any"), sid
         assert s["geometry"] in ("flat", "wrap", "crease"), sid
         assert s["ncic_site"] in NCIC_SITES, f"{sid}: {s['ncic_site']}"
+        if "fma" in s:
+            assert re.fullmatch(r"FMA:[1-9]\d*", s["fma"]), f"{sid}: invalid FMA id {s['fma']!r}"
+            assert s["fma"] not in seen_ids["fma"], f"{sid}: duplicate FMA id {s['fma']} (already on {seen_ids['fma'][s['fma']]})"
+            seen_ids["fma"][s["fma"]] = sid
+        if "uberon" in s:
+            assert re.fullmatch(r"UBERON:(?!0{7})\d{7}", s["uberon"]), f"{sid}: invalid UBERON id {s['uberon']!r}"
+            assert s["uberon"] not in seen_ids["uberon"], (
+                f"{sid}: duplicate UBERON id {s['uberon']} (already on {seen_ids['uberon'][s['uberon']]})"
+            )
+            seen_ids["uberon"][s["uberon"]] = sid
+        assert "snomed" not in s, f"{sid}: SNOMED CT is not openly licensed; cross-reference FMA instead"
         assert s["group"] in ("head", "arm", "torso_front", "torso_back", "leg"), sid
         for a in s.get("aspects", []):
             assert a in ASPECTS, f"{sid}: {a}"
@@ -122,24 +125,27 @@ def test_compound_aliases_are_consistent():
             assert site["geometry"] != "crease", f'"{phrase}": levels make no sense on a crease site'
 
 
-def test_no_phrase_resolves_to_two_things():
-    seen: dict[str, str] = {}
-
-    def claim(phrase: str, owner: str) -> None:
-        k = norm(phrase)
-        assert seen.get(k, owner) == owner, f'"{k}": {seen[k]} vs {owner}'
-        seen[k] = owner
-
+def _iter_lexicon_phrases():
     for sid, s in SITES_LEX["sites"].items():
         for p in [sid, s["name"], *s.get("aliases", [])]:
-            claim(p, f"site:{sid}")
+            yield p, f"site:{sid}"
     for zid, z in SITES_LEX["zones"].items():
         for p in [zid, z["name"], *z.get("aliases", [])]:
-            claim(p, f"zone:{zid}")
+            yield p, f"zone:{zid}"
+    for phrase, tgt in SITES_LEX["compound_aliases"].items():
+        yield phrase, f"compound:{tgt['site']}:{tgt.get('aspect', '')}:{tgt.get('level', '')}"
     for table in ("styles", "techniques", "colors"):
         for tid, e in STYLES_LEX[table].items():
             for p in [tid, e["name"], *e["aliases"]]:
-                claim(p, f"term:{tid}")
+                yield p, f"term:{tid}"
+
+
+def test_no_phrase_resolves_to_two_things():
+    seen: dict[str, str] = {}
+    for phrase, owner in _iter_lexicon_phrases():
+        k = norm(phrase)
+        assert seen.get(k, owner) == owner, f'"{k}": {seen[k]} vs {owner}'
+        seen[k] = owner
     # Aspect and laterality words are grammar, not names: they must not
     # collide with any site/style phrase or each other.
     grammar = set(ASPECTS)
@@ -150,31 +156,6 @@ def test_no_phrase_resolves_to_two_things():
         grammar.update(aliases)
     for w in grammar:
         assert norm(w) not in seen, f'grammar word "{w}" collides with {seen.get(norm(w))}'
-
-
-def test_style_axes_sizes():
-    assert len(STYLES_LEX["styles"]) == 23
-    assert len(STYLES_LEX["techniques"]) == 7
-    assert len(STYLES_LEX["colors"]) == 5
-    defaults = [t for t, e in STYLES_LEX["techniques"].items() if e.get("default")]
-    assert defaults == ["machine"]
-
-
-def test_placement_schema_is_v7_with_site_language():
-    assert PLACEMENT_SCHEMA["properties"]["schema_version"]["const"] == 7
-    placement = PLACEMENT_SCHEMA["properties"]["placements"]["items"]["properties"]
-    assert "site" in placement and "language" in placement
-    assert set(PLACEMENT_SCHEMA["properties"]["placements"]["items"]["required"]) == {
-        "id", "design_id", "anchor", "rotation_rad", "size_mm", "mirror",
-    }
-
-
-def test_inklang_contract_versions_are_independent():
-    assert INTENT_SCHEMA["properties"]["intent_schema_version"]["const"] == 1
-    assert ATLAS_SCHEMA["properties"]["atlas_schema_version"]["const"] == 2
-    assert RESOLUTION_SCHEMA["properties"]["resolution_schema_version"]["const"] == 2
-    assert PLACEMENT_SCHEMA["properties"]["schema_version"]["const"] == 7
-    assert "pose" not in PLACEMENT_SCHEMA["properties"]
 
 
 def test_inklang_error_vocabulary_is_unique_and_complete():

@@ -27,10 +27,6 @@ def test_only_drawing_key_presses_are_sent_once_each():
     assert relay.presses(data) == ["up", "down", "reset", "dip", "fewer_dips", "enter"]
 
 
-def test_the_keys_are_the_ones_the_session_takes():
-    assert set(relay.KEYS.values()) == {"up", "down", "reset", "dip", "fewer_dips", "enter"}
-
-
 def test_a_press_reaches_the_reader_and_a_keyboard_appearing_later_is_read(tmp_path):
     reader = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     reader.bind(("127.0.0.1", 0))

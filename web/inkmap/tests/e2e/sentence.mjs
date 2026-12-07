@@ -4,8 +4,6 @@ import { chromium } from "playwright";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SvgDOMParser } from "../../tools/svg-dom.ts";
-Object.assign(globalThis, { DOMParser: SvgDOMParser });
 
 const url = process.argv[2] ?? "http://127.0.0.1:4181/";
 const out = process.env.INKMAP_E2E_EVIDENCE ?? mkdtempSync(join(tmpdir(), "inkmap-e2e-"));
@@ -108,7 +106,6 @@ try {
 
   // A placement-only intent waits for the operator to pick a design, then
   // places that design at the exact already-resolved anchor.
-  const lineSvg = "<svg viewBox='0 0 20 20'><path d='M2 10h16' stroke='black' fill='none'/></svg>";
   const lineArtwork = JSON.parse(readFileSync(new URL("../../../../config/inkmap/examples/forearm-placement-v7.json", import.meta.url), "utf8")).designs.ring;
   await page.evaluate(embedded => window.__inkmap.getState().addDesign({
     id: "e2e-line",

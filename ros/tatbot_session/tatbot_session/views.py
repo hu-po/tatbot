@@ -3,17 +3,19 @@ read` pairs by name and differences.
 
 A view holds the pen over a page point the way a close-up hold does (client._closeup_hold): a joint move to the close-up
 approach height over the point, straight down to its hover height, frames, straight back up. Every wrist D405 the arm
-carries grabs `frames` frames there and its per-pixel median is kept, as v<NN>-<role>.png. With no points the arm stays
-where it stands and the cameras take that one view (a rest view, 2026-11-05's).
+carries grabs `frames` frames there and its per-pixel median is kept, as v<NN>-<role>.png. With neither
+`--points` nor `--overhead-pages`, the wrist cameras take one view where the arm stands.
 
-Before and after must stand at the same poses, so both aim by one page record: the after capture names the run whose
-page the before capture used (views.json's `page_run`). Every hold is planned, its wrist checked against the model's
-range, before the arm moves at all (2026-11-05: a hold over a bad page turned the wrist into its cables).
+When aiming by a recorded page, the after capture names the run whose page the before capture used
+(views.json's `page_run`). Before the first move, `plan` solves each approach pose and checks the wrist against
+the model's range. At each hold, `capture` plans the descent and lift from the measured joints.
 
 Without a page set-up the views can aim from the overhead instead (`sheets`): one tracker sample of a print gives
 every sheet of it in view, each its own page through the arm's adopted registration (tatbot_bridge.page), so a hold
-can stand over each mount carrying one print, or with `sheet_at` over the one nearest a point. The tracker reads a page
-several millimetres off, so such holds hover higher than a set-up's.
+can stand over each sheet. For this capture, `--sheet-at` selects the sheet whose centre is nearest the given
+base-frame point, within `page.copies.same_m`.
+Without explicit points the wrist targets each selected sheet's centre. Both page sources use
+`page.inspect.closeup_hover_m` unless the caller supplies a hover height.
 
 The overhead D555 is a view of its own, overhead.png: the median of `frames` exposures from its owner's capture over
 the bus (tatbot_bridge.capture), each newer than the last. It is taken before any hold, with the arm where it stands
@@ -145,6 +147,14 @@ def grab(cameras: dict, frames: int) -> dict[str, np.ndarray]:
             for role, cam in cameras.items()}
 
 
+def keep_depth(cam, frame: Path, q: np.ndarray) -> None:
+    """A camera opened with depth (views --depth): its first depth frame beside `frame` as the tracker keeps a hover's
+    (frame.npz: depth_raw, q, meta), so track.print_read reads the print's markers lifted by it, as while drawing."""
+    if getattr(cam, "raw_depth", None):
+        np.savez_compressed(frame.with_suffix(".npz"), depth_raw=cam.raw_depth[0], q=np.asarray(q, float),
+                            meta=json.dumps(cam.depth_metadata))
+
+
 def capture(io, kin, cameras: dict, pages: list[np.ndarray], over: list[np.ndarray], *, approach_m: float, motion,
             frames: int, settle_s: float, speed_rad_s: float, out_dir: Path, write) -> list[dict]:
     """Each planned view: the joint move over it, straight down approach_m along its page's normal (`pages`, one a
@@ -158,7 +168,7 @@ def capture(io, kin, cameras: dict, pages: list[np.ndarray], over: list[np.ndarr
     for k, (q_over, used) in enumerate(zip(over, pages, strict=True)):
         normal = np.asarray(used, float)[:3, 2]
         moves = [("over", lambda q=q_over: joint_move(kin.joint_names, io.measured(), q, max_rad_s=speed_rad_s,
-                                                      max_m_s=0.002, rate_hz=100.0, kin=kin)),
+                                                      rate_hz=100.0, kin=kin)),
                  ("down", lambda n=normal: to_knots(plan_lift(q_seed=io.measured(), direction=-n,
                                                               distance_m=approach_m, kin=kin, motion=motion), 100.0))]
         for what, make in moves:
@@ -171,6 +181,7 @@ def capture(io, kin, cameras: dict, pages: list[np.ndarray], over: list[np.ndarr
             q_at = np.asarray(io.measured(), float)
             for role, image in images.items():
                 write(out_dir / name(k, role), image)
+                keep_depth(cameras[role], out_dir / name(k, role), q_at)
             records.append({"view": k, "names": [name(k, role) for role in images], "q": q_at.tolist(),
                             "base_from_tcp": np.asarray(kin.fk(q_at), float).tolist()})
         finally:
@@ -186,7 +197,9 @@ def rest_view(io, kin, cameras: dict, *, frames: int, out_dir: Path, write) -> l
     images = grab(cameras, frames)
     q_at = np.asarray(io.measured(), float)
     for role, image in images.items():
-        write(out_dir / name(0, role), image)
+        frame = out_dir / name(0, role)
+        write(frame, image)
+        keep_depth(cameras[role], frame, q_at)
     return [{"view": 0, "names": [name(0, role) for role in images], "q": q_at.tolist(),
              "base_from_tcp": np.asarray(kin.fk(q_at), float).tolist()}]
 

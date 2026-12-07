@@ -40,11 +40,13 @@ def _status_effects(effects, ns, rest):
     return effects if ns.fleet else effects - {"remote_exec"}
 
 
-@verb(refine_effects=_status_effects, effects=('read_files', 'network', 'sensor_read', 'remote_exec'), native=True, output="json", noun="status", verb="", tier=SENSOR, summary="node, arms, e-stop, tool, ink, runs, locks, policy server",
+@verb(refine_effects=_status_effects, effects=('read_files', 'network', 'sensor_read', 'remote_exec'), native=True,
+      output="json", noun="status", verb="", tier=SENSOR,
+      summary="node, xArm, ROS e-stop, fitted tools, runs and GPU leases",
       args=_status_args, example=("--json",), doc="docs/cli.md",
       invariants=("Local observations by default; --fleet uses bounded read-only collectors, no sync, tty, or service start.",
-                  "Pings controllers only on their arm node; cameras only with --cams.",
-                  "The tool shown is the last touch-off record."))
+                  "Pings the xArm controller from the ROS node. Pings cameras only with --cams.",
+                  "The tool shown is config/workspace.yaml's record, overlaid on a ROS owner by its fitted-cartridge record (not physical verification)."))
 def status(ctx, ns, rest):
     from tatbot_cli import status as st
     collector = st.collect_fleet if ns.fleet else st.collect
@@ -62,7 +64,7 @@ def _schema_args(p):
     p.add_argument("--schema-version", type=int, choices=(1, 2), default=2, help="JSON schema version; 1 retains the legacy field projection")
     p.add_argument("--md", action="store_true", help="Markdown (what docs/cli.md is generated from)")
     p.add_argument("--full", action="store_true",
-                   help="with --md: the complete private table (docs/cli-full.md), not the public subset")
+                   help="with --md: the complete private table, not the public subset")
     p.add_argument("--disposition", action="store_true",
                    help="the whole-CLI command audit as Markdown: the audience of every command "
                         "and the reason it sits there")
@@ -104,7 +106,8 @@ def schema(ctx, ns, rest):
 # --- check / logs (pure aliases) ------------------------------------------------
 
 
-@verb(effects=('read_files', 'write_files', 'delete_files', 'network', 'start_process'), noun="check", verb="", tier=OFFLINE, summary="run every check this node can (PASS/FAIL/SKIP)",
+@verb(effects=('read_files', 'write_files', 'delete_files', 'network', 'start_process'), noun="check", verb="", tier=OFFLINE,
+      summary="run the fast tier by default, all jobs with --full, or named jobs",
       wraps=("scripts/check",), passthrough="scripts/check", example=("--list",), doc="docs/development.md")
 def check(ctx, ns, rest):
     return sh(ctx, "scripts/check", *rest)
@@ -128,7 +131,7 @@ def _logs_effects(effects, ns, rest):
 
 @verb(refine_effects=_logs_effects, select_output=_logs_output, output_modes=LOG_OUTPUT_MODES, effects=('read_files', 'write_files', 'delete_files', 'network', 'remote_exec'), native=True, output="json", noun="logs", verb="", tier=OFFLINE, summary="list / last / show / tail / fetch / count / du / prune run logs",
       wraps=("scripts/tatbot-logs", "scripts/lib/tatbot_runlog.py"), passthrough="scripts/tatbot-logs",
-      example=("last", "rollout"), doc="docs/run_logs.md",
+      example=("last", "ros-draw"), doc="docs/run_logs.md",
       invariants=("Debug from the log, never from the operator: `tatbot logs last <workflow>` first.",
                   "`logs count <workflow> --expect N --before M` reconciles launch COUNT against the index before "
                   "anyone calls a launch uncommanded."))
@@ -158,15 +161,24 @@ def _node_list_args(p):
     p.add_argument("node", nargs="?", help="one node: print its full record (JSON)")
 
 
+def _resolve_node(nmap: dict, name: str) -> str | None:
+    """Accept either an exact node name or a singleton fleet role name (e.g. `agent`, `ros`)."""
+    if name in nmap:
+        return name
+    matches = nodes.nodes_with(nmap, name)
+    return matches[0] if len(matches) == 1 else None
+
+
 @verb(effects=('read_files',), native=True, output="json", noun="node", verb="list", tier=OFFLINE, summary="every node, its ssh target and roles; `node list <node>` is one node's record",
       args=_node_list_args, example=())
 def node_list(ctx, ns, rest):
     nmap = nodes.load(ctx.repo)
     if ns.node:
-        if ns.node not in nmap:
+        resolved = _resolve_node(nmap, ns.node)
+        if not resolved:
             print(f"unknown node {ns.node} (known: {', '.join(nmap)})", file=sys.stderr)
             return EXIT_USAGE
-        print(json.dumps({ns.node: nmap[ns.node]}, indent=2))
+        print(json.dumps({resolved: nmap[resolved]}, indent=2))
         return EXIT_OK
     if ctx.json:
         print(json.dumps(nmap, indent=2))
@@ -188,16 +200,17 @@ def _node_run_args(p):
       example=(nodes.example_node(), "--", "git", "rev-parse", "--short", "HEAD"))
 def node_run(ctx, ns, rest):
     nmap = nodes.load(ctx.repo)
-    target = nodes.ssh_target(nmap, ns.node)
+    resolved = _resolve_node(nmap, ns.node)
+    target = nodes.ssh_target(nmap, resolved) if resolved else None
     if not target:
         print(f"unknown node {ns.node} (known: {', '.join(nmap)})", file=sys.stderr)
         return EXIT_USAGE
     cmd = [*ns.cmd, *rest]
-    rec = nmap[ns.node]
+    rec = nmap[resolved]
     # `checkout: null` marks a node with no git checkout (the palette Pi): run in its home.
     checkout = None if "checkout" in rec and rec["checkout"] is None else rec.get("checkout") or "~/tatbot"
-    cd = f"cd {checkout} && " if checkout else ""
-    where = f"{ns.node}'s checkout {checkout}" if checkout else f"{ns.node}'s home directory (it has no checkout)"
+    cd = f"cd {nodes.quote_remote(checkout)} && " if checkout else ""
+    where = f"{resolved}'s checkout {checkout}" if checkout else f"{resolved}'s home directory (it has no checkout)"
     if not cmd:
         # Interactive: a tty is only wanted here, and Verb.tty is static (it is
         # about --on hops), so the -t is built into the argv for this case alone.

@@ -42,11 +42,6 @@ def oklab(srgb) -> np.ndarray:
     return np.cbrt(lms) @ _LMS_TO_OKLAB.T
 
 
-def oklab_to_srgb(lab) -> np.ndarray:
-    lms = (np.asarray(lab, float) @ np.linalg.inv(_LMS_TO_OKLAB).T) ** 3
-    return linear_to_srgb(lms @ np.linalg.inv(_RGB_TO_LMS).T)
-
-
 def oklch(srgb) -> np.ndarray:
     """Lightness, chroma and hue in degrees: the space the colour skill's harmonies are stated in."""
     lab = oklab(srgb)

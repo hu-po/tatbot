@@ -1,6 +1,7 @@
 """Actual protocol/process failure paths and immutable bundle verification; no licensed app required."""
 from __future__ import annotations
 
+import importlib.util
 import json
 import selectors
 import subprocess
@@ -11,10 +12,13 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+from drawingbot import container as drawingbot_container
 from drawingbot.artifacts import digest
 from drawingbot.bridge import Bridge, stop_process_group
 from drawingbot.pens import verify_pen_readback
 from drawingbot.recipe import read_json, runtime_project, save_bundle, verify_bundle
+
+REPO = Path(__file__).resolve().parents[2]
 
 
 def effective():
@@ -111,3 +115,27 @@ def test_native_recipe_removes_cached_drawing_and_job_local_directories(tmp_path
     assert settings == {"batch_processing": {"inputFolder": "", "outputFolder": "", "format": "SVG"},
                         "pfm": {"seed": 42}}
     assert read_json(project)["data"]["settings"]["drawingState"]["uuid"] == "random"
+
+
+def test_container_export_cli_requires_state_and_recipe_before_running(tmp_path, monkeypatch, capsys):
+    """`drawingbot.py container export` must refuse missing --state or --recipe at CLI parse time."""
+    spec = importlib.util.spec_from_file_location("drawingbot_cli", REPO / "scripts/drawingbot.py")
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    called = []
+    monkeypatch.setattr(drawingbot_container, "run", lambda *a, **k: called.append((a, k)))
+
+    for missing_args in (
+        ["container", "export", "--app", str(tmp_path), "--recipe", str(tmp_path), "--out", str(tmp_path / "out")],
+        ["container", "export", "--app", str(tmp_path), "--state", str(tmp_path), "--out", str(tmp_path / "out")],
+        ["container", "smoke", "--out", str(tmp_path / "out")],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            cli.main(missing_args)
+        assert exc.value.code == 2
+        assert "requires --app" in capsys.readouterr().err
+    assert called == []
+
+    assert cli.main(["container", "smoke", "--app", str(tmp_path), "--out", str(tmp_path / "out")]) == 0
+    assert len(called) == 1
+    assert called[0][1]["recipe"] is None and called[0][1]["state"] is None

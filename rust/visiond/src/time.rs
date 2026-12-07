@@ -1,44 +1,6 @@
-use std::collections::BTreeMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-
-pub const RAW_DEVICE_CLOCK_SAMPLE_SCHEMA: &str = "tatbot.raw-device-clock-sample/1";
-
-/// One raw counter read bracketed on the camera owner's host. A failed read
-/// remains visible and never dates a selected frame's exposure.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct RawDeviceClockRead {
-    pub status: String,
-    pub owner_before_unix_ns: Option<u64>,
-    pub owner_after_unix_ns: Option<u64>,
-    pub owner_monotonic_elapsed_ns: Option<u64>,
-    pub device_time_us: Option<u64>,
-}
-
-/// The SDK worker reads the same active pipeline device around one returned
-/// RGBD pair after a request-generation queue drain.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct RawDeviceClockProbe {
-    pub schema: String,
-    pub sdk_version: Option<String>,
-    pub generation: u64,
-    pub capture_epoch: String,
-    pub frames: BTreeMap<String, RawClockProbeFrame>,
-    pub owner_pair_monotonic_elapsed_ns: u64,
-    pub before: RawDeviceClockRead,
-    pub after: RawDeviceClockRead,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct RawClockProbeFrame {
-    pub device_frame_number: Option<String>,
-    pub sensor_timestamp_us: Option<String>,
-    pub actual_exposure_us: Option<String>,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -84,6 +46,15 @@ impl MonotonicClock {
     }
 }
 
+// A capture stamp is the camera's clock mapped onto this host's, so a fresh frame can read a
+// fraction of a millisecond ahead of the clock here. That is the mapping's jitter, not a stale frame.
+const CLOCK_AHEAD_MS: f64 = 5.0;
+
+/// Whether a capture `age_ms` old is fresh enough to use.
+pub fn capture_is_current(age_ms: f64, max_age_ms: f64) -> bool {
+    (-CLOCK_AHEAD_MS..=max_age_ms).contains(&age_ms)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,5 +67,14 @@ mod tests {
         let second = clock.now();
         assert!(second.monotonic_ns > first.monotonic_ns);
         assert!(second.unix_ns >= first.unix_ns);
+    }
+
+    #[test]
+    fn a_capture_stamped_just_ahead_of_this_clock_is_current() {
+        assert!(capture_is_current(-0.64, 250.0));
+        assert!(capture_is_current(250.0, 250.0));
+        assert!(!capture_is_current(-5.1, 250.0));
+        assert!(!capture_is_current(250.1, 250.0));
+        assert!(!capture_is_current(f64::NAN, 250.0));
     }
 }

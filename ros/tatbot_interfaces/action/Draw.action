@@ -3,7 +3,7 @@
 
 # Goal
 string program_json   # the complete program.json text (format tatbot-program, version 2)
-string[] arms         # arms to draw with, e.g. ["right"]; empty = every arm the stack runs
+string[] arms         # xarm (empty uses the configured arm)
 string from_op        # op id to start at; "" = the first op that is not done
 string run_id         # "" = a new run; a run id = resume that run's ledger (~/tatbot-logs/ros-draw/<run_id>/)
 ---

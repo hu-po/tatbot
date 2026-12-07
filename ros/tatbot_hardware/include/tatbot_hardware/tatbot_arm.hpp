@@ -1,5 +1,5 @@
 #pragma once
-// tatbot_hardware/TatbotArm: the thin ros2_control adapter around ArmCore for one Trossen WXAI arm.
+// tatbot_hardware/TatbotArm: the thin ros2_control adapter around ArmCore for the xArm.
 // It owns the backend (SDK, fake or sim), the shared e-stop reader and driver lock, the 10 Hz aux
 // thread for TCP getters, the flight recorder and the <arm>_safety GPIO. ros/README.md section 13.
 #include <atomic>
@@ -64,8 +64,6 @@ private:
   double now() const;
 
   std::string arm_, sdk_, ip_, flight_path_;
-  SdkOptions sdk_options_;
-  std::string controller_ = "trossen";
   XArmOptions xarm_options_;
   SimOptions sim_options_;
   int rt_priority_ = 80;
@@ -77,7 +75,6 @@ private:
   TipFk fk_;
   double fake_page_z_ = 0, fake_page_stiffness_ = 0;
   FakeOptions fake_plant_;   // the arm model's fake_plant: its command delay and lag
-  double carriage_min_m_ = -0.006, carriage_max_m_ = 0.040;   // config/trossen/follower.yaml
   double controller_query_period_s_ = 1.0;
   bool fake_page_ = false;
   std::array<size_t, kJoints> index_{};   // info_.joints[i] is core joint index_[i]
@@ -102,6 +99,7 @@ private:
   std::shared_ptr<Aux> aux_ = std::make_shared<Aux>();
   std::thread aux_thread_;
   std::atomic<bool> sticky_error_{false};
+  std::string last_fast_error_;
 
   Feedback fb_;
   Output last_out_;

@@ -1,6 +1,8 @@
 """Source images: load, whiten the paper, crop to the artwork and fit it to the drawn size."""
 from __future__ import annotations
 
+import json
+from bisect import bisect_right
 from pathlib import Path
 
 import numpy as np
@@ -8,6 +10,15 @@ from PIL import Image, ImageOps
 from scipy.ndimage import median_filter, minimum_filter
 
 from .color import cielab
+
+
+def generation_sidecar(image_path: Path) -> dict | None:
+    side = image_path.with_suffix(".json")
+    if side.exists():
+        data = json.loads(side.read_text())
+        if isinstance(data, dict) and data.get("schema") == "tatbot.art-generation/1":
+            return data
+    return None
 
 
 def on_paper(im: Image.Image) -> Image.Image:
@@ -53,17 +64,23 @@ def crop_to_art(rgb: np.ndarray, margin: float = 0.03) -> np.ndarray:
     return rgb[y:y + h, x:x + w]
 
 
-def fit(rgb: np.ndarray, width_mm: float, px_per_mm: float, keep_lines: bool = False) -> np.ndarray:
-    """Resample to the drawn width at `px_per_mm`, keeping the aspect, then a 3 px median against JPEG noise.
+def _height_px(w: int, h: int, width_px: int) -> int:
+    return max(8, round(h * width_px / w))
 
-    `keep_lines` first spreads dark pixels over one output pixel's footprint, so line art thinner than an
-    output pixel survives the resample as a line instead of averaging into near-white.
+
+def fit(rgb: np.ndarray, width_mm: float, px_per_mm: float, keep_lines: bool = False) -> np.ndarray:
+    """Resample to the drawn width at `px_per_mm`, keeping the aspect, then (unless `keep_lines`) a 3 px median
+    against JPEG noise.
+
+    `keep_lines` skips that median and, when downsampling by more than 1.5x, first spreads dark pixels over one
+    output pixel's footprint, so line art thinner than an output pixel survives the resample as a line instead of
+    averaging into near-white.
     """
     width_px = max(8, int(round(width_mm * px_per_mm)))
     factor = rgb.shape[1] / width_px
     if keep_lines and factor > 1.5:
         rgb = minimum_filter(rgb, size=(int(np.ceil(factor)), int(np.ceil(factor)), 1))
-    height_px = max(8, int(round(rgb.shape[0] * width_px / rgb.shape[1])))
+    height_px = _height_px(rgb.shape[1], rgb.shape[0], width_px)
     im = Image.fromarray(np.clip(np.rint(rgb * 255), 0, 255).astype(np.uint8))
     out = np.asarray(im.resize((width_px, height_px), Image.Resampling.LANCZOS), float) / 255.0
     return out if keep_lines else median_filter(out, size=(3, 3, 1))
@@ -77,9 +94,9 @@ def fit_width(path: Path | str, room_mm: tuple[float, float], px_per_mm: float) 
     """The widest drawn width, in whole output pixels, at which `prepare`'s canvas stays inside `room_mm`
     (width, height): the art cropped as `prepare` crops it, so its aspect is the drawn one."""
     _, _, w, h = art_box(flatten_paper(load(path)))
-    width_px = int(np.floor(min(room_mm[0], room_mm[1] * w / h) * px_per_mm + 1e-9))
-    while width_px > 8 and round(h * width_px / w) > room_mm[1] * px_per_mm + 1e-9:
-        width_px -= 1   # the height rounds as `fit` rounds it
-    if width_px < 8 or round(h * width_px / w) > room_mm[1] * px_per_mm + 1e-9:
+    max_width, max_height = (int(np.floor(mm * px_per_mm + 1e-9)) for mm in room_mm)
+    # Heights increase monotonically: the last fitting width precedes the first oversized height.
+    width_px = bisect_right(range(max_width + 1), max_height, key=lambda width: _height_px(w, h, width)) - 1
+    if width_px < 8:
         raise ValueError(f"{Path(path).name}: the page leaves {room_mm[0]:g} x {room_mm[1]:g} mm, too little to draw it")
     return width_px / px_per_mm

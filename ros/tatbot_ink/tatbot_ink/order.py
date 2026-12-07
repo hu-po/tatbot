@@ -41,8 +41,8 @@ def lightness(rgb) -> float | None:
 
 
 def runs(program: dict, *, wiped_after: bool = False) -> list[dict]:
-    """The program's inks in drawing order, one entry per run of one ink: {ink_id, lightness, lines, first, last (op
-    ids), wiped (the print was wiped before it drew)}. `wiped_after` marks the print wiped once the program ended."""
+    """The program's inks in drawing order, one entry per run of one ink: {ink_id, lightness, lines, first (op id),
+    wiped (the print was wiped before it drew)}. `wiped_after` marks the print wiped once the program ended."""
     table = {row["id"]: row for row in program["resources"]}
     width = passes._widths(program)
     out, wipe = [], False
@@ -58,7 +58,6 @@ def runs(program: dict, *, wiped_after: bool = False) -> list[dict]:
             wipe = False
         points = op["points_m"] + ([op["points_m"][0]] if op.get("closed") else [])
         out[-1]["lines"].append((np.asarray(points, float), width[op["id"]]))
-        out[-1]["last"] = op["id"]
     if out and wiped_after:
         out[-1]["wiped_after"] = True
     return out

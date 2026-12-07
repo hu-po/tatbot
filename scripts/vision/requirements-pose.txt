@@ -1,0 +1,22 @@
+# The body observer's interpreter on the camera node (`posed`).
+#
+# fleet_deploy.py builds `<release>/pose-venv` from this file for the node
+# that runs tatbot-posed.service. The observer runs
+# scripts/vision/pose_observer.py: GEM-X Body Pose at the commit
+# config/pose-models/gem-x-v1.json pins, decoding through SOMA 0.3.3, on a
+# CUDA PyTorch. The model files are not installed from here; they are placed
+# under the node's model directory and checked against that specification.
+#
+# cholespy (a py-soma-x dependency) publishes no aarch64 wheel and builds only
+# with BLAS/LAPACK headers, so an aarch64 node supplies its wheel, built once
+# against `nanobind<3`, in its toolchain directory.
+--extra-index-url https://download.pytorch.org/whl/cu130
+--find-links ${HOME}/.local/share/tatbot/toolchain/pose-wheels
+torch==2.14.1
+torchvision==0.29.1
+# GEM-X's `video` extra would install the CPU onnxruntime, which shares its
+# module with the GPU build; the person detector takes seconds a frame on it.
+gem @ git+https://github.com/NVlabs/GEM-X@4aef1452e5df171deff4f293c08e643eb450981e
+onnxruntime-gpu==1.32.0
+py-soma-x==0.3.3
+cholespy==2.2.0

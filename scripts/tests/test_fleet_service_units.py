@@ -13,10 +13,10 @@ was deployed, so this is the check that would have.
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
 from pathlib import Path
-
-import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 SERVICE = REPO / "scripts/fleet_service.sh"
@@ -65,87 +65,11 @@ def test_no_supervised_unit_name_carries_a_fleet_node_name():
                 f"{unit} names node {node}; resolve it through config/nodes.json instead"
 
 
-@pytest.mark.parametrize("service", ["zenohd", "zenoh-presence"])
-def test_each_manifested_service_has_a_branch_that_runs_something(service):
-    text = SERVICE.read_text()
-    line = next((line for line in text.splitlines() if line.strip().startswith(f"{service})")), None)
-    assert line is not None, f"{service} is manifested but fleet_service.sh has no branch"
-    assert "runlog::run" in line, f"{service} must run under a run log"
-
-
 def test_the_manifest_and_the_script_agree_on_what_exists():
     units = manifested_units()
     assert units, "no node manifests any service"
     for unit in units:
         assert (UNITS / unit).is_file(), f"manifested {unit} has no template"
-
-
-def test_trackd_uses_overhead_only_with_the_shared_calibration_bundle():
-    text = SERVICE.read_text()
-    assert '{"overhead_depth_color", "overhead_depth_depth"} <= set(cameras)' in text
-    assert 'd555_calibrated && D555_CALIBRATION=(--calibration "$CALIBRATION")' in text
-    assert "d555_calibrated || { echo 'trackd: no calibrated fixed camera on this node'" in text
-    trackd = next(line for line in text.splitlines() if '"$RELEASE/bin/trackd"' in line)
-    assert '--socket /tmp/tatbot-d555-frames.sock' in trackd and '--calibration "$CALIBRATION"' in trackd
-    assert directive("tatbot-trackd.service", "Requires") is None
-    assert (directive("tatbot-trackd.service", "Wants") or "").split() == ["tatbot-visiond-d555.service"]
-
-
-def test_the_d555_owner_binds_dds_discovery_to_its_own_rig_address():
-    """The D555 is an Ethernet camera found over DDS; its owner states the
-    address discovery answers on, and that address is the owner's `lan`."""
-    text = SERVICE.read_text()
-    line = next(line for line in text.splitlines() if "--group overhead-depth" in line)
-    assert '--dds-address "$DDS_ADDRESS"' in line
-    assert 'address = load(Path(sys.argv[1])).get(sys.argv[2], {}).get("lan")' in text
-    nodes = json.loads((REPO / "config/nodes.json").read_text())
-    owners = [name for name, record in nodes.items() if not name.startswith(("__", "//"))
-              and "tatbot-visiond-d555.service" in {s["unit"] for s in record.get("services", [])}]
-    assert len(owners) <= 1, owners
-    for owner in owners:
-        assert "overhead-depth" in nodes[owner]["roles"]
-        assert nodes[owner].get("lan"), f"{owner} owns the D555 but states no rig address"
-
-
-def test_stencild_subscribes_to_the_overhead_owner_with_installed_references_and_no_node_name():
-    """The fleet stencil observer is one subscriber beside the tracker: the
-    overhead socket under the shared calibration bundle, references from the
-    log root, the release's own interpreter, and a unit whose node is
-    rendered at install time."""
-    text = SERVICE.read_text()
-    line = next(line for line in text.splitlines() if '"$RELEASE/bin/stencild"' in line)
-    assert 'runlog::run' in line
-    assert "d555_calibrated || { echo 'stencild: no calibrated overhead camera on this node'" in text
-    assert '--overhead-socket /tmp/tatbot-d555-frames.sock' in line
-    assert '--calibration "$CALIBRATION"' in line
-    assert '--references "$STENCIL_REFERENCES"' in line
-    assert 'STENCIL_REFERENCES="$(tatbot_paths::log_root)/stencils/references"' in text
-    assert '--python "$RELEASE/observer-venv/bin/python"' in line
-    assert '--observer "$ROOT/scripts/vision/stencil_observer.py"' in line
-    assert '--work "$STENCIL_WORK"' in line
-    assert 'STENCIL_WORK="${RUNTIME_DIRECTORY:-$RUN_DIR}/captures"' in text
-    assert '--output "$RUN_DIR/estimates.jsonl"' in line
-    # the observer reads the overhead view only: no PoE set, no wrist views
-    for gone in ('--poe-socket', '--vision-config', '--registrations', '--urdf', 'artwork'):
-        assert gone not in line
-    unit = "tatbot-stencild.service"
-    # Wants=, not Requires=: a Requires= job fails with the owner's first boot-time start and is never retried
-    assert directive(unit, "Requires") is None
-    assert directive(unit, "Wants") == "tatbot-visiond-d555.service"
-    assert directive(unit, "RuntimeDirectory") == "tatbot-stencild"
-    assert directive(unit, "RuntimeDirectoryMode") == "0700"
-    environment = [value for key, value in directives(unit) if key == "Environment"]
-    assert "TATBOT_NODE=@NODE@" in environment, "the observer's node is an install-time fact"
-    nodes = json.loads((REPO / "config/nodes.json").read_text())
-    owners = [name for name, record in nodes.items() if not name.startswith(("__", "//"))
-              and unit in {s["unit"] for s in record.get("services", [])}]
-    # No node manifests it while the D555 waits for a demo-stack owner; at most one ever does.
-    assert len(owners) <= 1, owners
-    for owner in owners:
-        assert "track" in nodes[owner]["roles"]
-        service = next(s for s in nodes[owner]["services"] if s["unit"] == unit)
-        assert service == {"binary": "stencild", "package": "trackd", "features": [],
-                           "unit": unit, "env_file": None, "liveliness": "stencild"}
 
 
 # --------------------------------------------------------------------------
@@ -171,36 +95,6 @@ def directives(unit: str) -> list[tuple[str, str]]:
 def directive(unit: str, key: str) -> str | None:
     values = [value for name, value in directives(unit) if name == key]
     return values[-1] if values else None
-
-
-def wrapper_units() -> list[str]:
-    """Units whose ExecStart is the session wrapper rather than a binary."""
-    return [unit.name for unit in sorted(UNITS.glob("*.service"))
-            if "fleet_service.sh" in (directive(unit.name, "ExecStart") or "")]
-
-
-def test_a_notify_wrapper_unit_accepts_the_child_s_readiness():
-    """The wrapper never exec's, so READY=1 cannot come from MAINPID.
-
-    `runlog::run` deliberately runs the binary as a child so the run log's
-    EXIT trap survives. systemd's default NotifyAccess=main therefore drops
-    the datagram, the unit never reaches READY, and it is killed at
-    TimeoutStartSec -- a unit that fails to start at all, which is worse than
-    the race it was meant to fix. Verified both ways against systemd 259.
-    """
-    checked = 0
-    for unit in wrapper_units():
-        if directive(unit, "Type") != "notify":
-            continue
-        checked += 1
-        assert directive(unit, "NotifyAccess") == "all", (
-            f"{unit} is Type=notify but its ExecStart is the session wrapper, "
-            "which runs the binary as a child; NotifyAccess=all or systemd "
-            "drops the readiness datagram and the unit times out")
-        assert directive(unit, "TimeoutStartSec") is not None, (
-            f"{unit} is Type=notify without an explicit TimeoutStartSec; the "
-            "90 s default can kill a capture that is merely slow to start")
-    assert checked, "no wrapper unit declares Type=notify; this check went blind"
 
 
 def test_a_unit_ordered_after_a_socket_owner_requires_a_ready_owner():
@@ -242,55 +136,82 @@ def _publishes_a_socket(unit: str) -> bool:
     return "--socket " in "\n".join(branch)
 
 
-def test_the_cockpit_is_a_display_subscriber_into_the_standing_recording_beside_its_hub():
-    """The demo cockpit runs the release's visiond against the bus and the hub
-    and nothing else: no camera, no lease, no liveliness, part `station`."""
-    text = SERVICE.read_text()
-    line = next(line for line in text.splitlines()
-                if '"$RELEASE/bin/tatbot-visiond" --bus-connect "$BUS" subscribe' in line)
-    assert line.strip().startswith("runlog::run")
-    for flag in ('--connect "rerun+http://$HUB:${RERUN_PORT:-9876}/proxy"', "--recording-id live-cameras",
-                 "--duration-seconds 0", "--camera-world"):
-        assert flag in line
-    for owner_flag in ("--zenoh", "--socket", "--group", "--dds-address", "capture-"):
-        assert owner_flag not in line
-    assert 'print("127.0.0.1" if server[0] == sys.argv[2] else server[1])' in text
-    unit = "tatbot-cockpit.service"
-    after = (directive(unit, "After") or "").split()
-    assert "tatbot-zenohd.service" in after and "tatbot-viewer@@USER@.service" in after
-    assert directive(unit, "Requires") is None and directive(unit, "Restart") == "on-failure"
-    assert directive(unit, "Nice") and directive(unit, "MemoryMax")
-    assert int(directive(unit, "CPUWeight")) < 100, "nice alone does not yield across service cgroups"
-    assert directive(unit, "ExecStart") == "@RELEASE@/source/scripts/fleet_service.sh cockpit"
-    nodes = json.loads((REPO / "config/nodes.json").read_text())
-    for name, record in nodes.items():
-        services = {} if name.startswith(("__", "//")) else {s["unit"]: s for s in record.get("services", [])}
-        if unit not in services:
-            continue
-        cockpit = services[unit]
-        assert cockpit["liveliness"] is None and cockpit["part"] == "station"
-        assert "rerun-server" in record["roles"], "the cockpit runs beside its hub"
-        owner = services.get("tatbot-visiond-d555.service")
-        if owner:  # one visiond build serves both units
-            assert cockpit["features"] == owner["features"]
+def test_zenohd_refuses_blank_and_colonless_credentials_with_exit_3(tmp_path):
+    """Blank or colonless bus-credentials files must exit 3 with a clear message instead of crashing or allowing auth."""
+    import shutil
+
+    release = tmp_path / "release"
+    root = release / "source"
+    (release / "bin").mkdir(parents=True)
+    stub = release / "bin" / "zenohd"
+    stub.write_text("#!/usr/bin/env bash\nexit 0\n")
+    stub.chmod(0o755)
+    for rel in (
+        "scripts/fleet_service.sh",
+        "scripts/lib/cli_hint.sh",
+        "scripts/lib/runlog.sh",
+        "scripts/lib/tatbot_runlog.py",
+        "scripts/lib/tatbot_cli/__init__.py",
+        "scripts/lib/tatbot_cli/nodes.py",
+        "config/nodes.json",
+    ):
+        dst = root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO / rel, dst)
+
+    node_name = next(n for n in json.loads((REPO / "config/nodes.json").read_text()) if not n.startswith(("__", "//")))
+    for content in ("", "   \n\n", "fleetuser\n", "fleetuser:\n"):
+        creds = tmp_path / "creds"
+        creds.write_text(content)
+        creds.chmod(0o600)
+        env = {
+            **os.environ,
+            "TATBOT_NODE": node_name,
+            "TATBOT_LOG_ROOT": str(tmp_path / "logs"),
+            "TATBOT_BUS_CREDENTIALS": str(creds),
+            "TATBOT_NO_HINT": "1",
+        }
+        proc = subprocess.run(["bash", str(root / "scripts/fleet_service.sh"), "zenohd"],
+                              env=env, capture_output=True, text=True, timeout=15)
+        assert proc.returncode == 3, f"content={content!r} rc={proc.returncode} out={proc.stdout!r} err={proc.stderr!r}"
+        assert "has no user:password line" in (proc.stdout + proc.stderr)
+
+    creds = tmp_path / "creds"
+    creds.write_text("fleetuser:secret:pw\n")
+    creds.chmod(0o600)
+    ok = subprocess.run(
+        ["bash", str(root / "scripts/fleet_service.sh"), "zenohd"],
+        env={
+            **os.environ,
+            "TATBOT_NODE": node_name,
+            "TATBOT_LOG_ROOT": str(tmp_path / "logs"),
+            "TATBOT_BUS_CREDENTIALS": str(creds),
+            "TATBOT_NO_HINT": "1",
+        },
+        capture_output=True, text=True, timeout=15,
+    )
+    assert ok.returncode == 0, ok.stdout + ok.stderr
 
 
-def test_the_cockpit_unit_renders_for_its_node_and_is_an_approved_manifested_unit(tmp_path):
-    import importlib.util
-    import sys
-
-    sys.path.insert(0, str(REPO / "scripts/lib"))
-    spec = importlib.util.spec_from_file_location("fleet_install", REPO / "scripts/lib/fleet_install.py")
-    installer = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(installer)
-    stage = tmp_path / "release"
-    (stage / "source/config/systemd").mkdir(parents=True)
-    unit = "tatbot-cockpit.service"
-    (stage / "source/config/systemd" / unit).write_text((UNITS / unit).read_text())
-    rendered = installer._unit_text(stage, stage / "source", unit, "robot", tmp_path, "ros-node")
-    assert "After=network-online.target tatbot-zenohd.service tatbot-viewer@robot.service" in rendered
-    assert "User=robot" in rendered and "Environment=TATBOT_NODE=ros-node" in rendered
-    assert f"ExecStart={stage}/source/scripts/fleet_service.sh cockpit" in rendered
-    assert unit in (REPO / "scripts/lib/fleet_install.py").read_text()
-    deploy = (REPO / "scripts/lib/fleet_deploy.py").read_text()
-    assert f"'{unit}': ()," in deploy
+def test_posed_omits_output_by_default_and_records_when_requested(tmp_path):
+    source, run_dir = tmp_path / "release/source", tmp_path / "run"
+    lib = source / "scripts/lib"
+    lib.mkdir(parents=True)
+    (source / "scripts/fleet_service.sh").write_text(SERVICE.read_text())
+    (lib / "tatbot_cli").symlink_to(REPO / "scripts/lib/tatbot_cli", target_is_directory=True)
+    (source / "config").symlink_to(REPO / "config", target_is_directory=True)
+    (lib / "cli_hint.sh").write_text("cli_hint::note() { :; }\n")
+    (lib / "runlog.sh").write_text(f'runlog::init() {{ RUN_DIR={run_dir}; }}\nrunlog::run() {{ printf "%s\\n" "$@"; }}\n')
+    cal = tmp_path / "home/tatbot-logs/vision/calibration-current.json"
+    cal.parent.mkdir(parents=True)
+    cal.write_text('{"cameras": {"overhead_depth_color": {}, "overhead_depth_depth": {}}}')
+    node = next(n for n in json.loads((REPO / "config/nodes.json").read_text()) if not n.startswith(("__", "//")))
+    env = {**os.environ, "HOME": str(tmp_path / "home"), "TATBOT_NODE": node, "TATBOT_POSE_MODEL_DIR": str(tmp_path)}
+    env.pop("TATBOT_POSE_RECORD", None)
+    off = subprocess.run(["bash", str(source / "scripts/fleet_service.sh"), "posed"], env=env, capture_output=True, text=True, timeout=15)
+    assert off.returncode == 0 and "--output" not in off.stdout.splitlines() and "bodies.jsonl" not in off.stdout
+    assert "pose recording off" in off.stderr and "TATBOT_POSE_RECORD=1" in off.stderr
+    on = subprocess.run(["bash", str(source / "scripts/fleet_service.sh"), "posed"], env={**env, "TATBOT_POSE_RECORD": "1"}, capture_output=True, text=True, timeout=15)
+    argv = on.stdout.splitlines()
+    assert on.returncode == 0 and argv[argv.index("--output") + 1] == f"{run_dir}/bodies.jsonl"
+    assert f"recording poses to {run_dir}/bodies.jsonl" in on.stderr

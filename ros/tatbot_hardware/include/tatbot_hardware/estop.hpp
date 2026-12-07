@@ -1,7 +1,7 @@
 #pragma once
 // The e-stop reader: the Pico's EST1 heartbeat from a local serial port or from the palette Pi's
-// UDP relay (ros/tatbot_estop_relay). Ported from cpp/teleop/estop_monitor.cpp. One reader per
-// process, shared by both arms. The status is judged by the age of the last valid frame at every
+// UDP relay (ros/tatbot_estop_relay). One reader per
+// process. The status is judged by the age of the last valid frame at every
 // call, never by a latched flag: silence is a stop.
 #include <array>
 #include <atomic>
@@ -123,7 +123,7 @@ private:
   std::thread thread_;
 };
 
-// The process-wide probe reader, shared by both arms (one touches at a time).
+// The process-wide probe reader.
 std::shared_ptr<ProbeReader> shared_probe(const ProbeSettings & settings);
 
 }  // namespace tatbot_hardware::estop

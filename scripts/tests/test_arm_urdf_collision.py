@@ -54,7 +54,7 @@ def test_the_brackets_boxes_hold_its_mesh_and_reach_no_farther_than_the_margin()
 
 @pytest.mark.parametrize("camera", gen.CAMERA_CARRIERS)
 def test_a_cameras_case_is_its_mesh_its_body_a_box_and_its_cable_leaves_the_shroud(camera):
-    """The case as the WXAI's URDF has it, no margin: a box about it refused dips the arm makes every draw."""
+    """The camera case uses its mesh with no margin: a box about it refused dips the arm makes every draw."""
     case_mesh = URDF.find(f"link[@name='xarm/{camera}_mount_d405']/collision/geometry/mesh")
     assert case_mesh.get("filename") == "meshes/wxai/camera_mount_d405.stl" and case_mesh.get("scale") is None
     (centre, size), = _collisions(f"xarm/{camera}_link", "box")
@@ -72,11 +72,12 @@ def test_a_cameras_case_is_its_mesh_its_body_a_box_and_its_cable_leaves_the_shro
 
 
 def test_the_cables_leave_toward_the_flange_on_one_camera_and_outward_on_the_other():
-    """The cases mirror each other in the bracket, so the connector shroud of the session camera points in toward
-    the pen and back to the flange, and the other's out and on toward the tip: the one that hangs lowest."""
+    """In link 7's frame, realsense2's cable (carrier 1) leaves the shroud toward the pen and flange
+    (negative x and z). On realsense1 (carrier 2) it points outward and toward the tip (positive x and z)."""
     from urdf_kinematics import UrdfChain
 
     chain = UrdfChain(REPO / "urdf" / "xarm7.urdf")
     link7 = np.linalg.inv(chain.link_pose("xarm/link7", {}))
-    session, other = ((link7 @ chain.link_pose(f"xarm/{camera}_link", {}))[:3, 1] for camera in gen.CAMERA_CARRIERS)
-    assert session[0] < -0.5 and session[2] < -0.5 and other[0] > 0.5 and other[2] > 0.5
+    realsense2, realsense1 = ((link7 @ chain.link_pose(f"xarm/{camera}_link", {}))[:3, 1]
+                              for camera in gen.CAMERA_CARRIERS)
+    assert realsense2[0] < -0.5 and realsense2[2] < -0.5 and realsense1[0] > 0.5 and realsense1[2] > 0.5

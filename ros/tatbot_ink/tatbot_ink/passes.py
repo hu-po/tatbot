@@ -10,6 +10,35 @@ HOTSPOT_M, HOTSPOT_APART_M = 0.001, 0.002
 SMOOTH = 5                # measured samples each drawn line is averaged over (drawn_lines)
 
 
+def _bounds(lines):
+    cell = min(width for _, width in lines) / 6
+    pad = max(width for _, width in lines) / 2 + cell
+    every = np.vstack([points for points, _ in lines])
+    origin = every.min(axis=0) - pad
+    nx, ny = np.ceil((every.max(axis=0) + pad - origin) / cell).astype(int) + 1
+    return origin, cell, int(nx), int(ny)
+
+
+def _footprints(points, width, origin, cell, nx):
+    """Flat cell and point indices for each cell centre covered by a point's circular mark."""
+    xy = points - origin
+    offsets = np.arange(-int(np.ceil(width / 2 / cell)), int(np.ceil(width / 2 / cell)) + 1)
+    col = np.floor(xy[:, 0] / cell).astype(int)[:, None, None] + offsets[None, None, :]
+    row = np.floor(xy[:, 1] / cell).astype(int)[:, None, None] + offsets[None, :, None]
+    near = ((col + 0.5) * cell - xy[:, 0, None, None]) ** 2 + ((row + 0.5) * cell - xy[:, 1, None, None]) ** 2
+    sample, r, c = np.nonzero(near <= (width / 2) ** 2)
+    return row[sample, r, 0] * nx + col[sample, 0, c], sample
+
+
+def _sweep(points, arc, s, width, origin, cell, nx):
+    xy = np.c_[np.interp(s, arc, points[:, 0]), np.interp(s, arc, points[:, 1])]
+    flat, sample = _footprints(xy, width, origin, cell, nx)
+    order = np.lexsort((sample, flat))
+    flat, sample = flat[order], sample[order]
+    again = np.r_[True, (np.diff(flat) != 0) | (np.diff(s[sample]) > width)]
+    return flat, sample, again
+
+
 def grid(lines):
     """(passes [row y, column x], the grid's lower-left corner (x, y), its cell) of (points m, pen width m) lines, or
     None without one."""
@@ -18,27 +47,31 @@ def grid(lines):
     lines = [(np.asarray(points, float).reshape(-1, 2), float(width)) for points, width in lines if len(points)]
     if not lines:
         return None
-    cell = min(width for _, width in lines) / 6
-    pad = max(width for _, width in lines) / 2 + cell
-    every = np.vstack([points for points, _ in lines])
-    origin = every.min(axis=0) - pad
-    nx, ny = np.ceil((every.max(axis=0) + pad - origin) / cell).astype(int) + 1
+    origin, cell, nx, ny = _bounds(lines)
     counts = np.zeros(nx * ny, np.int32)
     for points, width in lines:
         points = points[np.r_[True, np.linalg.norm(np.diff(points, axis=0), axis=1) > 0]]
         arc = arc_lengths(points)
         s = np.linspace(0.0, arc[-1], int(np.ceil(arc[-1] / cell)) + 2)
-        xy = np.c_[np.interp(s, arc, points[:, 0]), np.interp(s, arc, points[:, 1])] - origin
-        offsets = np.arange(-int(np.ceil(width / 2 / cell)), int(np.ceil(width / 2 / cell)) + 1)
-        col = np.floor(xy[:, 0] / cell).astype(int)[:, None, None] + offsets[None, None, :]
-        row = np.floor(xy[:, 1] / cell).astype(int)[:, None, None] + offsets[None, :, None]
-        near = ((col + 0.5) * cell - xy[:, 0, None, None]) ** 2 + ((row + 0.5) * cell - xy[:, 1, None, None]) ** 2
-        sample, r, c = np.nonzero(near <= (width / 2) ** 2)
-        flat = row[sample, r, 0] * nx + col[sample, 0, c]
-        order = np.lexsort((sample, flat))
-        flat, sample = flat[order], sample[order]
-        np.add.at(counts, flat[np.r_[True, (np.diff(flat) != 0) | (np.diff(sample) > round(width / cell))]], 1)
+        flat, _, again = _sweep(points, arc, s, width, origin, cell, nx)
+        np.add.at(counts, flat[again], 1)
     return counts.reshape(ny, nx), origin, cell
+
+
+def _hotspots(score, origin, cell, offset=0.5):
+    """Up to HOTSPOTS peaks of `score > 1.0`, at least HOTSPOT_APART_M apart: [(row, col, at_mm, value)]."""
+    rows, cols = np.nonzero(score > 1.0)
+    order = np.argsort(-score[rows, cols], kind="stable")
+    rows, cols = rows[order], cols[order]
+    at = (np.c_[cols, rows] + offset) * cell + origin
+    hotspots = []
+    while len(rows) and len(hotspots) < HOTSPOTS:
+        r, c = int(rows[0]), int(cols[0])
+        # + 0.0: a spot just under the axis rounds to -0.0, which no program may hold (canonical numbers)
+        hotspots.append((r, c, [round(float(v) * 1000, 1) + 0.0 for v in at[0]], float(score[r, c])))
+        keep = np.linalg.norm(at - at[0], axis=1) >= HOTSPOT_APART_M
+        rows, cols, at = rows[keep], cols[keep], at[keep]
+    return hotspots
 
 
 def summary(lines) -> dict:
@@ -49,18 +82,13 @@ def summary(lines) -> dict:
                 "hotspots": []}
     counts, origin, cell = raster
     inked, area = counts[counts > 0], cell * cell * 1e6
-    k = min(max(1, round(HOTSPOT_M / cell)), *counts.shape)
+    k = max(1, round(HOTSPOT_M / cell))
+    # Cells beyond the raster have zero passes. Centre the square on any axis it spans in full.
+    h, w = (min(k, size) for size in counts.shape)
     total = np.pad(counts, ((1, 0), (1, 0))).cumsum(0).cumsum(1)
-    mean = (total[k:, k:] - total[:-k, k:] - total[k:, :-k] + total[:-k, :-k]) / (k * k)
-    rows, cols = np.nonzero(mean > 1.0)
-    order = np.argsort(-mean[rows, cols], kind="stable")
-    at, value = (np.c_[cols[order], rows[order]] + k / 2) * cell + origin, mean[rows[order], cols[order]]
-    hotspots = []
-    while len(value) and len(hotspots) < HOTSPOTS:
-        # + 0.0: a spot just under the axis rounds to -0.0, which no program may hold (canonical numbers)
-        hotspots.append({"at_mm": [round(float(v) * 1000, 1) + 0.0 for v in at[0]], "mean_passes": round(float(value[0]), 2)})
-        keep = np.linalg.norm(at - at[0], axis=1) >= HOTSPOT_APART_M
-        at, value = at[keep], value[keep]
+    mean = (total[h:, w:] - total[:-h, w:] - total[h:, :-w] + total[:-h, :-w]) / (k * k)
+    hotspots = [{"at_mm": spot, "mean_passes": round(value, 2)}
+                for _, _, spot, value in _hotspots(mean, origin, cell, (w / 2, h / 2))]
     return {"cell_mm": round(cell * 1000, 4), "inked_mm2": round(inked.size * area, 2), "max": int(inked.max()),
             "p95": int(np.percentile(inked, 95)),
             "mm2_at_least": {str(n): round(float((inked >= n).sum() * area), 2) for n in AT_LEAST}, "hotspots": hotspots}
@@ -68,7 +96,7 @@ def summary(lines) -> dict:
 
 def mark(tool: dict, given_m: float | None = None) -> dict:
     """{"width_mm", "from"} a resource's lines are counted at: `given_m`, else its tool's line width, else (width_mm
-    None) each path's generation width (0.3 mm for the 3RL, whose mark on skin is not measured)."""
+    None) each path's generation width."""
     if given_m:
         return {"width_mm": round(given_m * 1000, 6), "from": "given"}
     if tool["line_width_m"]:
@@ -95,9 +123,26 @@ def _widths(program: dict) -> dict:
 
 
 def program_lines(program: dict):
-    width = _widths(program)
-    return [(op["points_m"] + ([op["points_m"][0]] if op["closed"] else []), width[op["id"]])
-            for op in program["ops"] if op["op"] == "stroke"]
+    """Planned lines at their counted widths, one per continuous contact."""
+    widths = _widths(program)
+    lines = []
+    previous_resource = None
+    for op in program["ops"]:
+        if op["op"] != "stroke":
+            previous_resource = None
+            continue
+        points, width = op["points_m"], widths[op["id"]]
+        if (op.get("continues") and lines and previous_resource == op["resource_id"]
+                and lines[-1][1] == width and lines[-1][0][-1] == points[0]):
+            line = lines[-1][0]
+            line.extend(points[1:])
+        else:
+            line = list(points)
+            lines.append((line, width))
+        if op["closed"]:
+            line.append(points[0])
+        previous_resource = op["resource_id"]
+    return lines
 
 
 def drawn_lines(program: dict, drawn: dict):

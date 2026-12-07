@@ -1,18 +1,34 @@
-//! Fleet trackers on the camera node. The wrist tracker (`trackd`) merges
-//! frame sockets, the stencil observer (`stencild`) supervises the Python
-//! estimator, and both write the bounded evidence file. No camera backend or
+//! Fleet trackers on the camera node. The wrist tracker (`trackd`) estimates
+//! end-effector poses, while the stencil observer (`stencild`), body observer
+//! (`posed`), head-pose observer (`headd`), and overhead constellation observer
+//! (`constellationd`) each supervise a Python estimator. No camera backend or
 //! arm driver lives here; every binary is a subscriber to an owner's socket.
+pub mod capture;
 pub mod evidence;
+pub mod supervisor;
 pub mod worker;
 
-use anyhow::{Result, ensure};
-use std::collections::{BTreeMap, VecDeque};
+use anyhow::Result;
+use std::{
+    collections::VecDeque,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tatbot_visiond::ReceivedFrameSet;
 
 pub fn now_unix_ns() -> Result<i128> {
     Ok(std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos() as i128)
+}
+
+/// Append to a tracker's rolling window of the latest 100 metric samples.
+pub fn record_sample(samples: &mut VecDeque<f64>, value: f64) {
+    samples.push_back(value);
+    if samples.len() > 100 {
+        samples.pop_front();
+    }
 }
 
 /// The 95th percentile of a metric window, 0 before its first sample.
@@ -25,92 +41,103 @@ pub fn p95(samples: &VecDeque<f64>) -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Merge the fresh auxiliary sets that share the cadence set's timestamp
-/// basis and fall within `tolerance_ns` of it. Returns the merged set, how
-/// many sources it holds, and each source's sequence number.
-pub fn merge_auxiliary(
-    mut primary: ReceivedFrameSet,
-    pending: &mut BTreeMap<usize, ReceivedFrameSet>,
-    tolerance_ns: u128,
-) -> Result<(ReceivedFrameSet, usize, BTreeMap<usize, u64>)> {
-    let mut sequences = BTreeMap::from([(0, primary.sequence)]);
-    let mut used = 1;
-    for source in pending.keys().copied().collect::<Vec<_>>() {
-        let Some(candidate) = pending.get(&source) else {
-            continue;
-        };
-        if candidate.timestamp_basis != primary.timestamp_basis {
-            pending.remove(&source);
-            continue;
-        }
-        let delta = candidate.timestamp_ns.abs_diff(primary.timestamp_ns);
-        if delta > tolerance_ns {
-            // An older auxiliary can never match a later cadence frame. A
-            // newer one may match the next primary, so retain only that case.
-            if candidate.timestamp_ns < primary.timestamp_ns {
-                pending.remove(&source);
+/// Connect to a camera owner's frame socket and read sets on a background
+/// thread, reconnecting whenever the owner drops a lagging reader.
+pub fn subscribe_socket(
+    socket: &Path,
+    mut on_set: impl FnMut(ReceivedFrameSet) + Send + 'static,
+    mut on_reconnect: impl FnMut() -> u64 + Send + 'static,
+) -> Result<Arc<Mutex<Option<String>>>> {
+    // The capture owner is ordered first by the unit, and its `Type=notify`
+    // unit reports ready only once bound; an owner started by hand or
+    // restarted may still be binding, so absorb that gap here rather than
+    // exiting and leaning on `Restart=`.
+    let mut client =
+        tatbot_visiond::UnixFrameClient::connect_within(socket, tatbot_visiond::CONNECT_WINDOW)?;
+    client.set_read_timeout(Duration::from_secs(2))?;
+    let reader_error = Arc::new(Mutex::new(None));
+    let error = reader_error.clone();
+    let path = socket.display().to_string();
+    std::thread::spawn(move || {
+        loop {
+            match client.recv_if_ready() {
+                Ok(None) => continue,
+                Ok(Some(set)) => on_set(set),
+                // The owner drops a reader that falls its write window behind
+                // (busy host): connect again rather than exit.
+                Err(e) if tatbot_visiond::UnixFrameClient::dropped(&e) => {
+                    let total = on_reconnect();
+                    eprintln!("camera owner socket {path}: {e}; connecting again ({total})");
+                    if let Err(e) = client.reconnect() {
+                        *error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("{e:#}"));
+                        break;
+                    }
+                }
+                Err(e) => {
+                    *error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
+                    break;
+                }
             }
-            continue;
         }
-        let candidate = pending.remove(&source).expect("candidate exists");
-        for frame in &candidate.frames {
-            ensure!(
-                primary
-                    .frames
-                    .iter()
-                    .all(|existing| existing.metadata.sensor_name != frame.metadata.sensor_name),
-                "camera owners published duplicate sensor names"
-            );
-        }
-        primary.maximum_skew_ns = primary
-            .maximum_skew_ns
-            .max(candidate.maximum_skew_ns)
-            .max(delta);
-        sequences.insert(source, candidate.sequence);
-        primary.frames.extend(candidate.frames);
-        used += 1;
-    }
-    Ok((primary, used, sequences))
+    });
+    Ok(reader_error)
 }
 
 #[cfg(test)]
-mod auxiliary_tests {
+mod tests {
     use super::*;
-
-    fn set(sequence: u64, timestamp_ns: i128, basis: &str) -> ReceivedFrameSet {
-        ReceivedFrameSet {
-            envelope: None,
-            sequence,
-            timestamp_basis: basis.into(),
-            timestamp_ns,
-            maximum_skew_ns: 2,
-            frames: Vec::new(),
-        }
-    }
+    use std::{
+        io::Write,
+        os::unix::net::UnixListener,
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            mpsc,
+        },
+    };
+    use tatbot_visiond::{SynchronizedFrameSet, transport::encode_frame_set};
 
     #[test]
-    fn merges_only_timestamp_compatible_auxiliary_sets() {
-        let mut pending = BTreeMap::from([(1, set(7, 1_040, "normalized_source"))]);
-        let (merged, used, sequences) =
-            merge_auxiliary(set(3, 1_000, "normalized_source"), &mut pending, 50).unwrap();
-        assert_eq!(used, 2);
-        assert_eq!(merged.maximum_skew_ns, 40);
-        assert_eq!(sequences, BTreeMap::from([(0, 3), (1, 7)]));
-        assert!(pending.is_empty());
-    }
+    fn subscriber_delivers_after_reconnect_and_latches_a_protocol_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("frames.sock");
+        let owner = UnixListener::bind(&path).unwrap();
+        let reconnects = Arc::new(AtomicU64::new(0));
+        let count = reconnects.clone();
+        let (delivered, received) = mpsc::channel();
+        let error = subscribe_socket(
+            &path,
+            move |set| delivered.send(set.sequence).unwrap(),
+            move || count.fetch_add(1, Ordering::Relaxed) + 1,
+        )
+        .unwrap();
+        drop(owner.accept().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut second, _) = owner.accept().unwrap();
+            let set = SynchronizedFrameSet {
+                sequence: 42,
+                timestamp_basis: "normalized_unix_ns".into(),
+                timestamp_ns: 100,
+                maximum_skew_ns: 0,
+                frames: Default::default(),
+            };
+            second
+                .write_all(&encode_frame_set(&set, None).unwrap())
+                .unwrap();
+            second.write_all(&0_u32.to_be_bytes()).unwrap();
+        });
 
-    #[test]
-    fn discards_old_auxiliary_but_retains_future_candidate() {
-        let mut old = BTreeMap::from([(1, set(1, 900, "normalized_source"))]);
-        let (_, used, _) =
-            merge_auxiliary(set(2, 1_000, "normalized_source"), &mut old, 50).unwrap();
-        assert_eq!(used, 1);
-        assert!(old.is_empty());
-
-        let mut future = BTreeMap::from([(1, set(4, 1_100, "normalized_source"))]);
-        let (_, used, _) =
-            merge_auxiliary(set(3, 1_000, "normalized_source"), &mut future, 50).unwrap();
-        assert_eq!(used, 1);
-        assert_eq!(future.get(&1).unwrap().sequence, 4);
+        let timeout = Duration::from_secs(5);
+        assert_eq!(received.recv_timeout(timeout).unwrap(), 42);
+        // Dropping the reader's delivery callback signals that the thread exited.
+        assert_eq!(
+            received.recv_timeout(timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert_eq!(
+            error.lock().unwrap().as_deref(),
+            Some("invalid frame-set header length 0")
+        );
+        assert_eq!(reconnects.load(Ordering::Relaxed), 1);
+        server.join().unwrap();
     }
 }

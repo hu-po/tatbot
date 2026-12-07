@@ -63,7 +63,6 @@ void FakeBackend::command(const Vec7 & q, const Vec7 & qd)
     const TipPose tip = o_.fk(next);
     const double depth = std::max(0.0, o_.page_z - tip.p[2]);
     for (size_t j = 0; j < kJoints; ++j) {
-      if (j == o_.carriage) {continue;}
       Vec7 dq = next;
       dq[j] += 1e-6;
       const TipPose pj = o_.fk(dq);
@@ -103,6 +102,11 @@ std::string FakeBackend::error()
 {
   std::lock_guard<std::mutex> lock(mutex_);
   return connected_ ? error_ : "";
+}
+
+std::string FakeBackend::fast_error()
+{
+  return error();
 }
 
 void FakeBackend::inject_error(const std::string & text)

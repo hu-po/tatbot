@@ -1,4 +1,4 @@
-import { Component, Suspense, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { Component, lazy, Suspense, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { Canvas, useLoader, useThree, type ThreeEvent } from "@react-three/fiber";
 import { Html, OrbitControls } from "@react-three/drei";
 import * as THREE from "three";
@@ -9,8 +9,10 @@ import {
   BODY_SPEC,
   buildPosedSkin,
   buildSkin,
+  buildSkinOverlay,
   canonicalSurfaceBytes,
   canonicalTopologyBytes,
+  disposeSkinOverlay,
   sha256Hex,
   type BodySpec,
 } from "../core/body.ts";
@@ -27,7 +29,13 @@ import type { Placement } from "../core/schema.ts";
 import { AtlasIndex, parseAtlas, validateExclusionMask, type RegionRef } from "../core/atlas.ts";
 import type { OrbitControls as OrbitControlsImpl } from "three/examples/jsm/controls/OrbitControls.js";
 
-export function Scene() {
+const TissueOverlay = lazy(() => import("./TissueOverlay.tsx").then(module => ({ default: module.TissueOverlay })));
+function PlacementTissueOverlay() {
+  const field = useUi(s => s.tissueOverlay);
+  return field && <Suspense fallback={null}><TissueOverlay field={field}/></Suspense>;
+}
+
+export function Scene({ inspection }: { inspection?: ReactNode } = {}) {
   const spec = BODY_SPEC;
   const poseId = useStore((s) => s.poseId);
   const neutralLight = useStore((s) => s.neutralLight);
@@ -49,16 +57,19 @@ export function Scene() {
         <Suspense fallback={null}>
           <Body key={`${spec.id}:${poseId}`} spec={spec} poseId={poseId} />
         </Suspense>
-        <AtlasOverlay />
-        <RegionHighlight />
-        <Placements />
-        <ShowcaseSiteMarker />
-        <ShowcaseCamera />
-        <ProjectCamera />
-        <ViewCapture />
-        <SelectionControls />
+        {inspection !== undefined ? inspection : <>
+          <AtlasOverlay />
+          <PlacementTissueOverlay />
+          <RegionHighlight />
+          <Placements />
+          <ShowcaseSiteMarker />
+          <ShowcaseCamera />
+          <ProjectCamera />
+          <ViewCapture />
+          <SelectionControls />
+        </>}
       </CanvasErrorBoundary>
-      <OrbitControls enabled={!surfaceInteraction} makeDefault target={[0, 0, eye * 0.6]} minDistance={0.3} maxDistance={8} />
+      <OrbitControls enabled={!surfaceInteraction} makeDefault target={[0, 0, eye * 0.6]} minDistance={inspection !== undefined ? 0.015 : 0.3} maxDistance={8} />
     </Canvas>
   );
 }
@@ -214,7 +225,7 @@ function ShowcaseSiteMarker() {
   );
 }
 
-/** The Canvas is its own React root: an uncaught error there blanks the scene silently. Surface it in the sidebar instead. */
+/** The Canvas is its own React root: an uncaught error there blanks the scene silently. Surface it through the store error instead. */
 class CanvasErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
   state = { failed: false };
   static getDerivedStateFromError() { return { failed: true }; }
@@ -409,9 +420,6 @@ function AtlasOverlay() {
   const geometry = useMemo(() => {
     if (!body || !atlas) return null;
     const src = body.skin.geometry.getAttribute("position") as THREE.BufferAttribute;
-    const g = new THREE.BufferGeometry();
-    g.setAttribute("position", src);
-    g.setAttribute("normal", body.skin.geometry.getAttribute("normal"));
     const colors = new Float32Array(src.count * 3);
     const nFaces = src.count / 3;
     for (let f = 0; f < nFaces; f++) {
@@ -419,10 +427,9 @@ function AtlasOverlay() {
       const c = ref ? regionColor(ref) : new THREE.Color("#15161a");
       for (let v = 0; v < 3; v++) { colors[9 * f + 3 * v] = c.r; colors[9 * f + 3 * v + 1] = c.g; colors[9 * f + 3 * v + 2] = c.b; }
     }
-    g.setAttribute("color", new THREE.BufferAttribute(colors, 3));
-    return g;
+    return buildSkinOverlay(body.skin.geometry, colors);
   }, [body, atlas]);
-  useEffect(() => () => geometry?.dispose(), [geometry]);
+  useEffect(() => () => { if (geometry) disposeSkinOverlay(geometry); }, [geometry]);
   if (!show || !geometry) return null;
   return (
     <mesh geometry={geometry} raycast={() => null}>
@@ -460,6 +467,9 @@ function RegionHighlight() {
   );
 }
 
+const rulerAxis = new THREE.Vector3(1, 0, 0);
+const rulerEndpoints = new Float32Array([-0.5, 0, 0, 0.5, 0, 0]);
+
 function SelectionControls() {
   const body = useStore(s => s.body);
   const selected = useStore(s => s.selected);
@@ -468,22 +478,6 @@ function SelectionControls() {
   const frame = useMemo(() => body && placement
     ? posedFrame(body.restSkin.geometry, body.skin.geometry, placement.anchor, placement.rotation_rad)
     : null, [body, placement]);
-  const line = useMemo(() => {
-    if (!frame || !placement) return null;
-    const half = placement.size_mm[0] / 2000;
-    const geometry = new THREE.BufferGeometry().setFromPoints([
-      frame.p.clone().addScaledVector(frame.u, -half).addScaledVector(frame.n, 0.004),
-      frame.p.clone().addScaledVector(frame.u, half).addScaledVector(frame.n, 0.004),
-    ]);
-    const material = new THREE.LineBasicMaterial({ color: "#ffe071", depthTest: false });
-    const object = new THREE.Line(geometry, material);
-    object.raycast = () => undefined;
-    return object;
-  }, [frame, placement]);
-  useEffect(() => () => {
-    line?.geometry.dispose();
-    (line?.material as THREE.Material | undefined)?.dispose();
-  }, [line]);
   if (!body || !placement || !frame || selected !== placement.id) return null;
   const handlePosition = frame.p.clone().addScaledVector(frame.u, placement.size_mm[0] / 2000 + 0.025).addScaledVector(frame.n, 0.008);
   const drag = (kind: "rotate" | "size") => ({
@@ -507,7 +501,15 @@ function SelectionControls() {
     onPointerCancel: () => useStore.getState().setSurfaceInteraction(null),
   });
   return <>
-    {line && <primitive object={line} />}
+    <lineSegments
+      position={frame.p.clone().addScaledVector(frame.n, 0.004)}
+      quaternion={new THREE.Quaternion().setFromUnitVectors(rulerAxis, frame.u)}
+      scale={[placement.size_mm[0] / 1000, 1, 1]}
+      raycast={() => undefined}
+    >
+      <bufferGeometry><bufferAttribute attach="attributes-position" args={[rulerEndpoints, 3]} /></bufferGeometry>
+      <lineBasicMaterial color="#ffe071" depthTest={false} />
+    </lineSegments>
     <Html center position={handlePosition} zIndexRange={[12, 0]}>
       <div className="surface-handles" onPointerDown={event => event.stopPropagation()}>
         <span className="ruler" aria-label={`Tattoo width ${placement.size_mm[0].toFixed(0)} millimeters`}>{placement.size_mm[0].toFixed(0)} mm</span>

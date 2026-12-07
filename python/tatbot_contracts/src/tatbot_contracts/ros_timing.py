@@ -39,27 +39,29 @@ def summarize(path: Path) -> dict:
 
 def _attempts(rows: list[dict]) -> list[dict]:
     expected = sum(row.get('kind') in ('run.start', 'run.resume') for row in rows)
-    attempts = {}
+    durations = {}
     for row in rows:
         kind = row.get('kind')
         if kind not in ('draw.attempt.start', 'draw.attempt.end'):
             continue
-        key = row['attempt']
-        if not isinstance(key, str) or not key:
+        attempt_id = row['attempt']
+        if not isinstance(attempt_id, str) or not attempt_id:
             raise ValueError('invalid draw timing attempt identity')
         if kind == 'draw.attempt.start':
-            if key in attempts:
+            if attempt_id in durations:
                 raise ValueError('duplicate draw timing start')
-            attempts[key] = {'id': key, 'duration_s': None}
-        else:
-            if key not in attempts or attempts[key]['duration_s'] is not None:
-                raise ValueError('unmatched or duplicate draw timing end')
-            seconds = row['duration_s']
-            if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds < 0:
-                raise ValueError('invalid measured draw duration')
-            attempts[key]['duration_s'] = seconds
-    if not attempts or len(attempts) != expected:
+            durations[attempt_id] = None
+            continue
+
+        if attempt_id not in durations or durations[attempt_id] is not None:
+            raise ValueError('unmatched or duplicate draw timing end')
+        seconds = row['duration_s']
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds < 0:
+            raise ValueError('invalid measured draw duration')
+        durations[attempt_id] = seconds
+
+    if not durations or len(durations) != expected:
         raise ValueError('draw timing is missing for one or more action attempts')
-    if any(a['duration_s'] is None for a in attempts.values()):
+    if None in durations.values():
         raise ValueError('an unfinished action attempt has unknown duration')
-    return list(attempts.values())
+    return [{'id': attempt_id, 'duration_s': seconds} for attempt_id, seconds in durations.items()]

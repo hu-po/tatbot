@@ -37,10 +37,9 @@ def fixture(tmp_path):
 
 
 def test_registered_fixed_frame_preserves_optics_color_timestamp_and_root_chain(tmp_path):
-    import capture_geometry
     entry, camera, robot, manifest = fixture(tmp_path)
     frame, matrix = registered_frame(entry, camera, robot, manifest, 'measured',
-                                     lambda entry: capture_geometry._verified_overhead_payload(tmp_path/'capture', entry))
+                                     lambda entry: (tmp_path/'capture'/entry['payload_file']).read_bytes())
     np.testing.assert_array_equal(frame['image'][0, 0], [33, 22, 11])
     np.testing.assert_allclose(matrix[:3, 3], [-.3, .2, .3])
     assert frame['timestamp_ns'] == 100
@@ -48,16 +47,16 @@ def test_registered_fixed_frame_preserves_optics_color_timestamp_and_root_chain(
     assert 'depth_m' not in frame
 
 
-@pytest.mark.parametrize('joints', [[0.]*6, [.2, .3, .5, -.2, .15, .4]])
-def test_fixed_rgb_and_depth_roundtrip_solver_root_fk_with_arm_mount(tmp_path, joints):
+@pytest.mark.parametrize('joints', [[0.]*7, [.2, .3, .5, -.2, .15, .4, .1]])
+def test_fixed_rgb_roundtrips_solver_root_fk_with_arm_mount(tmp_path, joints):
     """A point seen by a camera must return to solver FK, with one arm mount."""
-    import arm_kinematics as dk
-    import capture_geometry
-    from calib_synth import pose_joint_values, vector_to_rotation
+    from calib_synth import vector_to_rotation
+    from urdf_kinematics import UrdfChain
 
     entry, camera, robot, manifest = fixture(tmp_path)
-    root_from_wrist = dk.urdf_chain().link_pose('right/link_6', pose_joint_values({'joints': joints}, 'right'))
-    assert np.linalg.norm(dk.urdf_chain().link_pose('right/base_link')[:3, 3]) > .1  # A zero mount would hide the original bug.
+    chain = UrdfChain(REPO / 'urdf' / 'xarm7.urdf')
+    root_from_wrist = chain.link_pose('xarm/link7', {f'xarm/joint{i}': q for i, q in enumerate(joints, 1)})
+    assert np.linalg.norm(chain.link_pose('xarm/base_link')[:3, 3]) > .1  # A zero mount would hide the original bug.
     world_from_root = np.eye(4)
     world_from_root[:3, :3] = vector_to_rotation(np.array([.4, -.2, .6]))
     world_from_root[:3, 3] = [.2, -.1, .5]
@@ -67,19 +66,15 @@ def test_fixed_rgb_and_depth_roundtrip_solver_root_fk_with_arm_mount(tmp_path, j
     world_from_camera[:3, 3] = [-.3, .25, -.5]
     camera['world_from_camera'] = {'rotation': world_from_camera[:3, :3].ravel().tolist(),
                                    'translation_m': world_from_camera[:3, 3].tolist()}
-    calibration = {'bundle_id': 'measured', 'cameras': {
-        'overhead_depth_depth': camera, 'overhead_depth_color': camera}}
-    _, _, root_from_depth = capture_geometry._overhead_registration(calibration, robot)
     _, root_from_rgb = registered_frame(entry, camera, robot, manifest, 'measured',
-                                         lambda _: (tmp_path/'capture/tracking.pixels').read_bytes())
+                                        lambda _: (tmp_path/'capture/tracking.pixels').read_bytes())
     # Match the solver equation Z @ root_from_link @ point_in_link, including
-    # translation AND orientation, then independently invert each camera sighting.
+    # translation AND orientation, then independently invert the camera sighting.
     points_link = np.array([[0., 0., 0., 1.], [.03, .02, .01, 1.], [-.02, .01, .04, 1.]]).T
     points_root = root_from_wrist @ points_link
     points_world = world_from_root @ points_root
     points_camera = np.linalg.solve(world_from_camera, points_world)
-    for matrix in (root_from_rgb, root_from_depth):
-        np.testing.assert_allclose(matrix @ points_camera, points_root, atol=1e-12)
+    np.testing.assert_allclose(root_from_rgb @ points_camera, points_root, atol=1e-12)
 
 
 @pytest.mark.parametrize('source_format', ['yuyv', None, 'bgr8'])

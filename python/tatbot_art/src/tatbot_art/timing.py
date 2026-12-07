@@ -21,25 +21,31 @@ def seconds(value, name: str) -> float:
 
 
 def workflow(program: dict) -> list[dict]:
-    """Initial selections and the same tool/ink cost no rinse or swap, as in the executor.
+    """Initial selections (without rinse_first) and the same tool/ink cost no rinse or swap, as in the executor.
 
     A different resource can change a ride height while keeping its cartridge and ink.
     Resume/recovery work is outside this uninterrupted-program estimate.
     """
     table = {r["id"]: r for r in program["resources"]}
-    current, steps = None, []
+    previous_tool_ink = None
+    steps = []
     for op in program["ops"]:
         if op["op"] == "stroke":
             continue
         resource = table[op["resource_id"]]
         kind = op["op"]
         if kind == "tool_change":
-            identity = ((resource.get("tool") or {}).get("id"), resource["ink_id"])
-            same = identity[0] is not None and identity == current
+            tool_id = (resource.get("tool") or {}).get("id")
+            tool_ink = (tool_id, resource["ink_id"])
             activation = resource.get("activation") or op.get("activation") or {}
-            kind = "selection" if op.get("initial") or same else (
-                "rinse" if activation.get("method") == "rinse" else "swap")
-            current = identity
+            rinses = activation.get("method") == "rinse"
+            if op.get("initial"):
+                kind = "rinse" if program.get("rinse_first") and rinses else "selection"
+            elif tool_id is not None and tool_ink == previous_tool_ink:
+                kind = "selection"
+            else:
+                kind = "rinse" if rinses else "swap"
+            previous_tool_ink = tool_ink
         steps.append({"op": op.get("id"), "resource_id": resource["id"], "kind": kind})
     return steps
 
@@ -61,7 +67,8 @@ def minutes(program: dict, gaps_s: dict | None = None) -> dict:
     """One accounting path for renders and profiles. Never add a workflow cost twice.
 
     Compiler-provided dip/pen_change components take precedence over fixed gaps. Initial
-    and same-tool/same-ink selections are free when adding the missing workflow costs.
+    selections (without rinse_first) and same-tool/same-ink selections are free when adding
+    the missing workflow costs.
     Programs used only as render canvases may have no timing; the profile requires it.
     """
     given = gaps_s or {}

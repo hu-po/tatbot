@@ -1,5 +1,3 @@
-// The README section 8 interlocks for one arm. Ported from cpp/teleop (arm_recover landing,
-// the no-step start) and rust/tatbot-arm (contact.rs carriage cap, tracking_watchdog.rs stall).
 #include "tatbot_hardware/core.hpp"
 
 #include <algorithm>
@@ -13,23 +11,22 @@ namespace tatbot_hardware
 namespace
 {
 constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
-constexpr double kSettleS = 0.15;       // arm_recover PHASE_SETTLE_S: after a move, before judging it
-constexpr double kLimitMargin = 1e-4;   // arm_recover LIMIT_MARGIN
+constexpr double kSettleS = 0.15;       // settle time after a move before judging it
+constexpr double kLandingMinS = 1.0;    // a landing leg at least this long at landing_peak_rad_s
+constexpr double kLimitMargin = 1e-4;   // margin inside joint limits
 
 bool all_finite(const Vec7 & v)
 {
   return std::all_of(v.begin(), v.end(), [](double x) {return std::isfinite(x);});
 }
 
-// The largest revolute-joint difference (rad), and the carriage's (m; 0 on an arm without one).
-void step_size(
-  std::optional<size_t> carriage_joint, const Vec7 & a, const Vec7 & b, double & arm, double & carriage)
+double step_size(const Vec7 & a, const Vec7 & b)
 {
-  arm = 0;
+  double largest = 0;
   for (size_t i = 0; i < kJoints; ++i) {
-    if (i != carriage_joint) {arm = std::max(arm, std::fabs(a[i] - b[i]));}
+    largest = std::max(largest, std::fabs(a[i] - b[i]));
   }
-  carriage = carriage_joint ? std::fabs(a[*carriage_joint] - b[*carriage_joint]) : 0.0;
+  return largest;
 }
 
 std::string fmt(const Vec7 & v)
@@ -82,81 +79,9 @@ Vec7 History::at(double t) const
   return v_[newer];   // older than the history: its oldest sample
 }
 
-void ContactCap::configure(const Config & c)
-{
-  cap_ = c.carriage_contact_cap_n;
-  deflect_ = c.carriage_contact_deflect_m;
-  judge_below_ = c.carriage_judge_below_rad_s;
-  need_ = std::max(1, c.carriage_baseline_samples);
-  trip_ticks_ = std::max(1, c.carriage_trip_ticks);
-  settle_ticks_ = std::max(0, c.carriage_settle_ticks);
-  rebaseline_need_ = std::max(1, c.carriage_rebaseline_samples);
-  effort_ = c.carriage_qualified;
-  rebasing_ = false;
-  last_target_ = std::numeric_limits<double>::quiet_NaN();
-  since_moved_ = settle_ticks_;
-  samples_.clear();
-  samples_.reserve(static_cast<size_t>(need_));
-  armed_ = false;
-  over_ = 0;
-}
-
-bool ContactCap::observe(
-  double effort_n, double position_m, double target_m, double arm_speed, bool aligning)
-{
-  if (!std::isfinite(effort_n) || !std::isfinite(position_m) || !std::isfinite(target_m)) {
-    over_ = 0;
-    return false;
-  }
-  // A commanded carriage move changes the effort that holds it: from its floor (-13 N) to the 2 mm
-  // travel bias (+13-15 N, steady) with the arm still (bench 2026-09-27), so a rest baseline taken on
-  // the floor reads the hold as 27 N of contact. The force is not judged while the target moves nor
-  // settle_ticks after; then a fresh rest median at the held target becomes the baseline. The
-  // deflection check stays live throughout.
-  // Any change of the commanded target is a move: a lift's quintic start creeps under 1 um a tick while
-  // its effort rises 24 N (bench 2026-09-27); a held target repeats bit for bit. A move of more than
-  // kRebaseMoveM from the target the baseline was taken at re-takes it; the sub-um splices at a
-  // stroke's start only pause the judging.
-  constexpr double kMoveM = 1e-9, kRebaseMoveM = 5e-6;
-  const bool moving = std::isfinite(last_target_) && std::fabs(target_m - last_target_) > kMoveM;
-  last_target_ = target_m;
-  since_moved_ = moving ? 0 : std::min(since_moved_ + 1, settle_ticks_);
-  if (moving && armed_ && std::fabs(target_m - baseline_target_) > kRebaseMoveM) {
-    armed_ = false;
-    rebasing_ = true;
-  }
-  // A rest median must be contiguous and exclude commanded carriage motion.
-  if (!armed_) {
-    if (aligning || since_moved_ < settle_ticks_) {
-      samples_.clear();
-    } else {
-      samples_.push_back(effort_n);
-      if (static_cast<int>(samples_.size()) >= (rebasing_ ? rebaseline_need_ : need_)) {
-        std::nth_element(samples_.begin(), samples_.begin() + samples_.size() / 2, samples_.end());
-        baseline_ = samples_[samples_.size() / 2];
-        baseline_target_ = target_m;
-        armed_ = true;
-        rebasing_ = false;
-        samples_.clear();
-      }
-    }
-  }
-  double contact = std::fabs(effort_n - (armed_ ? baseline_ : 0.0));
-  const bool judged = armed_ && arm_speed < judge_below_ && since_moved_ >= settle_ticks_;
-  if (judged && contact < cap_ * 0.25) {
-    baseline_ += (effort_n - baseline_) * (0.0025 / 10.0);   // slow drift, contact.rs
-    contact = std::fabs(effort_n - baseline_);
-  }
-  // An unqualified carriage (the leader's) is screened by its deflection alone.
-  const bool pushed = (effort_ && judged && contact > cap_) || position_m - target_m > deflect_;
-  over_ = pushed ? over_ + 1 : 0;
-  return over_ >= trip_ticks_;
-}
-
 ArmCore::ArmCore(Config config, TipFk fk)
 : cfg_(std::move(config)), fk_(std::move(fk))
 {
-  cap_.configure(cfg_);
   safety_.fill(0.0);
   safety_[kOk] = 1.0;
   safety_[kAge] = -1.0;
@@ -183,7 +108,7 @@ Vec7 ArmCore::clamp(Vec7 q) const
 void ArmCore::observe_feedback(double now, const Feedback & fb)
 {
   // configure() returns before the SDK daemon has any robot output: an all-zero pose is the
-  // SDK's default, not a measurement (arm_recover fresh_measurement).
+  // SDK's default, not a fresh measurement.
   const bool nonzero = all_finite(fb.q) &&
     std::any_of(fb.q.begin(), fb.q.end(), [](double x) {return x != 0.0;});
   if (nonzero && nonzero_since_ < 0) {nonzero_since_ = now;}
@@ -193,9 +118,7 @@ void ArmCore::activate(double now, const Feedback & fb)
 {
   if (!all_finite(fb.q)) {throw std::runtime_error("activation refused: joint feedback is not finite");}
   const Vec7 held = clamp(fb.q);
-  double arm_step, carriage_step;
-  step_size(cfg_.carriage, held, fb.q, arm_step, carriage_step);
-  if (arm_step > cfg_.step_limit_rad || carriage_step > cfg_.step_limit_m) {
+  if (step_size(held, fb.q) > cfg_.step_limit_rad) {
     throw std::runtime_error("activation refused: clamping the measured pose would exceed the first-command "
             "step limit; power off and reposition the out-of-range joint before restarting");
   }
@@ -210,7 +133,7 @@ void ArmCore::activate(double now, const Feedback & fb)
   }
   // A latch from before the deactivate (anything but the deactivate hold itself) survives
   // re-activation: hold the measured pose until a Decide.
-  const bool keep = (phase_ == Phase::kLatched || phase_ == Phase::kRetracting) &&
+  const bool keep = phase_ == Phase::kLatched &&
     safety_[kReason] != names::kLatchDeactivated;
   phase_ = keep ? Phase::kLatched : Phase::kRunning;
   first_pending_ = true;
@@ -221,7 +144,6 @@ void ArmCore::activate(double now, const Feedback & fb)
     safety_[kReason] = names::kLatchNone;
   }
   stall_since_ = lag_since_ = snag_since_ = -1;
-  cap_.configure(cfg_);
 }
 
 void ArmCore::latch(double now, const Feedback & fb, int reason)
@@ -229,10 +151,8 @@ void ArmCore::latch(double now, const Feedback & fb, int reason)
   if (phase_ == Phase::kLanded || phase_ == Phase::kInactive || phase_ == Phase::kLatched) {
     return;   // the hold pose and the first reason are kept until unlatch
   }
-  if (phase_ != Phase::kRetracting) {   // a retract is already latched with reason 3
-    safety_[kLatched] = 1;
-    safety_[kReason] = reason;
-  }
+  safety_[kLatched] = 1;
+  safety_[kReason] = reason;
   safety_[kLanding] = 0;
   phase_ = Phase::kLatched;
   hold_ = clamp(fb.q);
@@ -253,18 +173,6 @@ Output ArmCore::hold_now(double now, const Feedback & fb, int reason)
   latch(now, fb, reason);
   sent_.add(now, hold_);
   return hold();
-}
-
-bool ArmCore::carriage_pushed(const Feedback & fb, const Vec7 & target, const Vec7 & ff)
-{
-  if (!cfg_.carriage) {return false;}
-  const size_t c = *cfg_.carriage;
-  double arm_speed = 0;
-  for (size_t i = 0; i < kJoints; ++i) {
-    if (i != c) {arm_speed = std::max(arm_speed, std::fabs(fb.qd[i]));}
-  }
-  const bool aligning = std::isfinite(ff[c]) && std::fabs(ff[c]) > 1e-6;
-  return cap_.observe(fb.effort[c], fb.q[c], target[c], arm_speed, aligning);
 }
 
 Output ArmCore::trip(double now, const Feedback & fb, int reason)
@@ -300,8 +208,7 @@ Vec7 ArmCore::answered(double now, const Vec7 & target) const
 
 bool ArmCore::stalled(double now, const Vec7 & target, const Vec7 & q)
 {
-  double error = 0, unused = 0;
-  step_size(cfg_.carriage, target, q, error, unused);
+  const double error = step_size(target, q);
   if (error < cfg_.stall_error_rad) {
     stall_since_ = -1;
     return false;
@@ -312,8 +219,7 @@ bool ArmCore::stalled(double now, const Vec7 & target, const Vec7 & q)
     return false;
   }
   if (now - stall_since_ <= cfg_.stall_time_s) {return false;}
-  double progress = 0;
-  step_size(cfg_.carriage, q, stall_anchor_, progress, unused);
+  const double progress = step_size(q, stall_anchor_);
   if (progress >= cfg_.stall_progress_rad) {
     stall_since_ = now;
     stall_anchor_ = q;
@@ -337,7 +243,7 @@ bool ArmCore::guard_tripped(double now, const Vec7 & target, const Feedback & fb
   // millimetre. The force is judged against its mean over the first contact_baseline_s after
   // arming, which carries the pose's gravity-compensation and friction bias.
   if (cfg_.contact_force_n > 0) {
-    const double force = tip_force_along_tool(fk_, cfg_.carriage, fb.q, fb.effort);
+    const double force = tip_force_along_tool(fk_, fb.q, fb.effort);
     if (std::isfinite(force)) {
       if (now - guard_armed_at_ < cfg_.tip_lag_arm_after_s + cfg_.contact_baseline_s) {
         force_sum_ += force;
@@ -433,28 +339,23 @@ bool ArmCore::probe_stop(double now, const ProbeStatus & probe, Vec7 & q_edge, b
 }
 
 double tip_force_along_tool(
-  const TipFk & fk, std::optional<size_t> carriage, const Vec7 & q, const Vec7 & tau)
+  const TipFk & fk, const Vec7 & q, const Vec7 & tau)
 {
   if (!fk) {return kNaN;}
   constexpr double h = 1e-6;
   const TipPose p0 = fk(q);
-  std::array<size_t, kJoints> joint{};   // the revolute joints, the Jacobian's columns
-  size_t n = 0;
-  for (size_t j = 0; j < kJoints; ++j) {
-    if (j != carriage) {joint[n++] = j;}
-  }
   double jac[3][kJoints];
-  for (size_t c = 0; c < n; ++c) {
+  for (size_t c = 0; c < kJoints; ++c) {
     Vec7 dq = q;
-    dq[joint[c]] += h;
+    dq[c] += h;
     const TipPose pj = fk(dq);
     for (size_t i = 0; i < 3; ++i) {jac[i][c] = (pj.p[i] - p0.p[i]) / h;}
   }
   double a[3][3] = {}, b[3] = {};
   for (size_t i = 0; i < 3; ++i) {
-    for (size_t c = 0; c < n; ++c) {b[i] += jac[i][c] * tau[joint[c]];}
+    for (size_t c = 0; c < kJoints; ++c) {b[i] += jac[i][c] * tau[c];}
     for (size_t k = 0; k < 3; ++k) {
-      for (size_t c = 0; c < n; ++c) {a[i][k] += jac[i][c] * jac[k][c];}
+      for (size_t c = 0; c < kJoints; ++c) {a[i][k] += jac[i][c] * jac[k][c];}
     }
     a[i][i] += 1e-9;
   }
@@ -479,10 +380,9 @@ void ArmCore::start_landing(double now, const Feedback & fb)
   phase_ = Phase::kLanding;
   motion_t0_ = now;
   from_ = clamp(fb.q);
-  // arm_recover: the staged sweep keeps the measured carriage; the sleep then ends at the staged pose (the WXAI's:
-  // every joint at zero but the wrist roll), the carriage at its rest.
-  staged_ = sleep_ = clamp(cfg_.staged_positions);
-  if (cfg_.carriage) {staged_[*cfg_.carriage] = from_[*cfg_.carriage];}
+  staged_ = clamp(cfg_.staged_positions);
+  staged_dur_ = landing_leg(from_, staged_, cfg_.landing_staged_s);
+  sleep_dur_ = cfg_.landing_peak_rad_s > 0 ? 0 : cfg_.landing_sleep_s;
   safety_[kLatched] = 0;
   safety_[kReason] = names::kLatchNone;
   safety_[kTripped] = 0;
@@ -491,29 +391,36 @@ void ArmCore::start_landing(double now, const Feedback & fb)
   set_event("landing from " + fmt(from_));
 }
 
+double ArmCore::landing_leg(const Vec7 & a, const Vec7 & b, double fixed) const
+{
+  if (cfg_.landing_peak_rad_s <= 0) {return fixed;}
+  const double far = step_size(a, b);
+  if (far < 1e-9) {return 0.0;}
+  return std::clamp(1.875 * far / cfg_.landing_peak_rad_s, std::min(kLandingMinS, fixed), fixed);
+}
+
 Output ArmCore::landing(double now, const Feedback & fb)
 {
   const double t = now - motion_t0_;
-  const double t1 = cfg_.landing_takeover_s, t2 = t1 + cfg_.landing_staged_s;
-  const double t3 = t2 + cfg_.landing_sleep_s;
+  const double t1 = cfg_.landing_takeover_s, t2 = t1 + staged_dur_;
+  const double t3 = t2 + sleep_dur_;
   Output out;
   out.send = true;
   if (t < t1) {
     out.q = from_;
   } else if (t < t2) {
-    min_jerk(from_, staged_, t - t1, cfg_.landing_staged_s, out.q, out.qd);
+    min_jerk(from_, staged_, t - t1, staged_dur_, out.q, out.qd);
   } else {
-    min_jerk(staged_, sleep_, t - t2, cfg_.landing_sleep_s, out.q, out.qd);
+    out.q = staged_;
   }
   if (t >= t3 + kSettleS) {
-    double arm = 0, carriage = 0;
-    step_size(cfg_.carriage, fb.q, sleep_, arm, carriage);
-    if (arm <= cfg_.landing_verify_rad && carriage <= cfg_.landing_verify_carriage_m) {
+    const double arm = step_size(fb.q, staged_);
+    if (arm <= cfg_.landing_verify_rad) {
       phase_ = Phase::kLanded;
       safety_[kLanding] = 0;
       safety_[kLanded] = 1;
       std::ostringstream text;
-      text << "landed and idle: worst joint " << arm << " rad, carriage " << carriage * 1e3 << " mm";
+      text << "landed and idle: worst joint " << arm << " rad";
       set_event(text.str());
       Output idle;
       idle.idle_request = !idle_sent_;
@@ -582,8 +489,7 @@ Output ArmCore::decide(
   } else if (phase_ == Phase::kRunning || phase_ == Phase::kLanding) {
     bool fast = false;
     for (size_t i = 0; i < kJoints; ++i) {
-      const double limit = i == cfg_.carriage ? cfg_.over_velocity_m_s : cfg_.over_velocity_rad_s;
-      fast = fast || !(std::fabs(fb.qd[i]) <= limit);
+      fast = fast || !(std::fabs(fb.qd[i]) <= cfg_.over_velocity_rad_s);
     }
     if (fast) {latch(now, fb, names::kLatchOverVelocity);}
   }
@@ -596,24 +502,18 @@ Output ArmCore::decide(
       set_event("land refused: e-stop not released");
     } else if (controller_error) {
       set_event("land refused: controller error (restart the stack, then land)");
-    } else if (phase_ == Phase::kRetracting) {
-      set_event("land refused: carriage retracting");
     } else if (phase_ == Phase::kLatched || phase_ == Phase::kRunning) {
       start_landing(now, fb);
     }
   }
   if (unlatch_req) {
     safety_[kUnlatchAck] = cmd.unlatch;
-    if (phase_ == Phase::kRetracting) {set_event("unlatch refused: carriage retracting");}
     if (phase_ == Phase::kLatched) {
-      double arm = 0, carriage = 0;
-      step_size(cfg_.carriage, cmd.q, hold_, arm, carriage);
       if (!estop.ok) {
         safety_[kReason] = estop_reason;
       } else if (controller_error) {
         safety_[kReason] = names::kLatchControllerError;
-      } else if (!all_finite(cmd.q) || !(arm <= cfg_.step_limit_rad) ||
-        !(carriage <= cfg_.step_limit_m))
+      } else if (!all_finite(cmd.q) || !(step_size(cmd.q, hold_) <= cfg_.step_limit_rad))
       {
         safety_[kReason] = names::kLatchStepRefused;
         set_event("unlatch refused: command steps from the held pose");
@@ -636,19 +536,6 @@ Output ArmCore::decide(
   switch (phase_) {
     case Phase::kLatched:
       return hold();
-    case Phase::kRetracting: {
-        const double t = now - motion_t0_;
-        min_jerk(from_, hold_, t, cfg_.carriage_retract_s, out.q, out.qd);
-        out.send = true;
-        if (t >= cfg_.carriage_retract_s + kSettleS) {
-          phase_ = Phase::kLatched;
-          std::ostringstream text;
-          text << "carriage retract: measured " << fb.q[*cfg_.carriage] * 1e3 << " mm (target "
-               << hold_[*cfg_.carriage] * 1e3 << " mm)";
-          set_event(text.str());
-        }
-        return out;
-      }
     case Phase::kLanding:
       if (stalled(now, answered(now, last_target_), fb.q)) {
         latch(now, fb, names::kLatchStall);
@@ -662,10 +549,8 @@ Output ArmCore::decide(
   // Running.
   if (first_pending_) {
     if (!all_finite(cmd.q)) {return hold();}
-    double arm = 0, carriage = 0;
-    step_size(cfg_.carriage, cmd.q, fb.q, arm, carriage);
     const bool warm = nonzero_since_ >= 0 && now - nonzero_since_ >= cfg_.feedback_warmup_s;
-    if (!warm || !(arm <= cfg_.step_limit_rad) || !(carriage <= cfg_.step_limit_m)) {
+    if (!warm || !(step_size(cmd.q, fb.q) <= cfg_.step_limit_rad)) {
       latch(now, fb, names::kLatchStepRefused);
       return hold();
     }
@@ -691,24 +576,6 @@ Output ArmCore::decide(
     }
   }
   if (guard_tripped(now, answering, fb)) {return trip(now, fb, names::kLatchGuardTipLag);}
-  if (carriage_pushed(fb, target, ff)) {
-    const size_t c = *cfg_.carriage;
-    latch(now, fb, names::kLatchCarriageContact);
-    if (!cfg_.carriage_qualified) {   // no retract has been exercised on this carriage: hold
-      set_event("carriage deflected over its screen: holding (an unqualified carriage never retracts)");
-      return hold();
-    }
-    phase_ = Phase::kRetracting;
-    motion_t0_ = now;
-    from_ = hold_;
-    hold_[c] = std::min(cfg_.carriage_retract_m, cfg_.upper[c] - kLimitMargin);
-    if (!(cfg_.lower[c] < cfg_.upper[c])) {hold_[c] = cfg_.carriage_retract_m;}
-    set_event("carriage contact over its cap: retracting");
-    min_jerk(from_, hold_, 0.0, cfg_.carriage_retract_s, out.q, out.qd);
-    out.send = true;
-    return out;
-  }
-  // After the carriage cap: a carriage pushed past it in the same tick retracts, as it would unguarded.
   if (snagged(now, answering, fb)) {return trip(now, fb, names::kLatchGuardSnag);}
   return track(target, ff);
 }

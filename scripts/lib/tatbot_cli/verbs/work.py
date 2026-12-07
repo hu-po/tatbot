@@ -3,14 +3,10 @@
 from __future__ import annotations
 
 from tatbot_cli.registry import OFFLINE, verb
-from tatbot_cli.verbs._common import py
+from tatbot_cli.verbs._common import py_json
 
 BACKEND = "scripts/lib/tatbot_work.py"
 DOC = "docs/work.md"
-
-
-def _backend(ctx, *args):
-    return py(ctx, BACKEND, *(["--json"] if ctx.json else []), *args)
 
 
 def _start_args(p):
@@ -33,13 +29,13 @@ def work_start(ctx, ns, rest):
         args += ["--session", ns.session]
     if ns.adopt:
         args.append("--adopt")
-    return _backend(ctx, *args, *rest)
+    return py_json(ctx, BACKEND, *args, *rest)
 
 
 @verb(effects=("read_files",), noun="work", verb="status", tier=OFFLINE, output="json", wraps=(BACKEND,), example=(), doc=DOC,
       summary="every worktree on this node: dirty, ahead of main, unpushed, parked; stale agent branches on origin")
 def work_status(ctx, ns, rest):
-    return _backend(ctx, "status", *rest)
+    return py_json(ctx, BACKEND, "status", *rest)
 
 
 def _land_args(p):
@@ -66,7 +62,7 @@ def work_land(ctx, ns, rest):
         args.append("--no-check")
     if ns.full_check:
         args.append("--full-check")
-    return _backend(ctx, *args, *rest)
+    return py_json(ctx, BACKEND, *args, *rest)
 
 
 def _park_args(p):
@@ -78,14 +74,14 @@ def _park_args(p):
       summary="leave the work unlanded on purpose: a wip commit if needed, pushed, with the reason recorded",
       invariants=("A parked worktree satisfies the session stop hook; an unparked, unlanded one does not.",))
 def work_park(ctx, ns, rest):
-    return _backend(ctx, "park", ns.reason, *rest)
+    return py_json(ctx, BACKEND, "park", ns.reason, *rest)
 
 
 def _sweep_args(p):
     p.add_argument("--autosave-after", type=float, metavar="MIN", default=30.0,
                    help="autosave a dirty worktree idle this long as a wip commit (default 30)")
-    p.add_argument("--prune-after", type=float, metavar="HOURS", default=24.0,
-                   help="remove a clean, landed, unparked worktree idle this long (default 24)")
+    p.add_argument("--prune-after", type=float, metavar="HOURS", default=1.0,
+                   help="remove a clean, landed, unparked worktree idle this long (default 1)")
     p.add_argument("--rescue-after", type=float, metavar="HOURS", default=24.0,
                    help="move edits left in the mirror this long into a pushed mirror-rescue worktree (default 24)")
 
@@ -95,22 +91,19 @@ def _sweep_args(p):
       summary="what the hourly timer runs: autosave idle worktrees, push, fast-forward the mirror, prune merged branches",
       invariants=("Never deletes a commit: a wip autosave is a commit on a pushed branch, a pruned branch is contained in main.",))
 def work_sweep(ctx, ns, rest):
-    return _backend(ctx, "sweep", "--autosave-after", str(ns.autosave_after), "--prune-after", str(ns.prune_after),
-                    "--rescue-after", str(ns.rescue_after), *rest)
+    return py_json(ctx, BACKEND, "sweep", "--autosave-after", str(ns.autosave_after), "--prune-after", str(ns.prune_after),
+                   "--rescue-after", str(ns.rescue_after), *rest)
 
 
 def _init_args(p):
     p.add_argument("--no-timer", action="store_true", help="do not install the user systemd sweeper timer")
-    p.add_argument("--pinned", action="store_true",
-                   help="a deploy checkout advanced by hand (the station's): the sweeper never fast-forwards it")
 
 
 @verb(effects=("read_files", "write_files", "start_process"), noun="work", verb="init", tier=OFFLINE, output="json",
       args=_init_args, wraps=(BACKEND,), example=("--no-timer",), doc=DOC,
       summary="make this checkout the mirror: refuse commits here, arm the hooks, install the hourly sweeper timer")
 def work_init(ctx, ns, rest):
-    flags = [f for f, on in (("--no-timer", ns.no_timer), ("--pinned", ns.pinned)) if on]
-    return _backend(ctx, "init", *flags, *rest)
+    return py_json(ctx, BACKEND, "init", *(["--no-timer"] if ns.no_timer else []), *rest)
 
 
 def _hook_args(p):
@@ -121,4 +114,4 @@ def _hook_args(p):
       args=_hook_args, wraps=(BACKEND,), example=("post-commit",), doc=DOC,
       summary="the Claude Code SessionStart and Stop hooks and the git hooks (.claude/settings.json, scripts/githooks)")
 def work_hook(ctx, ns, rest):
-    return _backend(ctx, "hook", ns.event, *rest)
+    return py_json(ctx, BACKEND, "hook", ns.event, *rest)

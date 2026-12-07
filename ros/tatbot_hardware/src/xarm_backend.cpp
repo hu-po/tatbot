@@ -47,6 +47,7 @@ using Clock = std::chrono::steady_clock;
 
 constexpr double kFirstFrameS = 3.0;      // both report streams answer within this of connecting
 constexpr double kReportSilentS = 0.2;    // 50 real-time frames missing: the stream has stopped
+constexpr double kNormalSilentS = 2.0;    // 10 normal frames missing at 5 Hz: the error/status stream has stopped
 constexpr double kModeChangeS = 2.0;      // servo mode and a ready state within this of the wake
 constexpr int kRefusedSends = 25;         // 0.1 s of refused servo commands with no controller error to explain them
 constexpr double kOffsetToleranceMm = 0.01, kLoadToleranceKg = 0.005, kComToleranceMm = 0.5;
@@ -112,10 +113,14 @@ public:
       *fd = open_report(o_.ip, port, kFirstFrameS);
     }
     connected_at_ = Clock::now();
+    realtime_at_ = connected_at_;
+    normal_at_ = connected_at_;
     stop_.store(false);
     stream_lost_.store(false);
     realtime_frames_.store(0);
     normal_frames_.store(0);
+    refused_sends_.store(0);
+    last_refusal_.store(0);
     reports_ = std::thread([this]() {report_loop();});
     wait_for([this]() {return realtime_frames_ > 0 && normal_frames_ > 0;}, kFirstFrameS,
       "no report from the controller within 3 s of connecting");
@@ -161,6 +166,12 @@ public:
     enter_mode(0, "position mode");   // motors on, holding where they stand
     configure();
     enter_mode(xarm::kModeServo, "servo mode");
+    refused_sends_.store(0);
+    last_refusal_.store(0);
+    {
+      std::lock_guard<std::mutex> slot_lock(slot_mutex_);
+      slot_set_ = false;   // hold off send_loop until on_activate() seeds hold_pose()
+    }
     enabled_.store(true);
     if (!sender_.joinable()) {
       stop_send_.store(false);
@@ -181,7 +192,12 @@ public:
     std::lock_guard<std::mutex> lock(sdk_mutex_);
     api_.reset();   // closes the SDK's sockets; the motors stay on, holding
     enabled_.store(false);
-    slot_set_ = false;
+    refused_sends_.store(0);
+    last_refusal_.store(0);
+    {
+      std::lock_guard<std::mutex> slot_lock(slot_mutex_);
+      slot_set_ = false;
+    }
   }
 
   std::string error() override
@@ -191,6 +207,8 @@ public:
     if (stream_lost_) {return "the controller's report stream closed or fell out of step";}
     const double silent = realtime_frames_ ? seconds_since(realtime_at_) : seconds_since(connected_at_);
     if (silent > kReportSilentS) {return "no real-time report for " + std::to_string(silent) + " s";}
+    const double normal_silent = normal_frames_ ? seconds_since(normal_at_) : seconds_since(connected_at_);
+    if (normal_silent > kNormalSilentS) {return "no normal report for " + std::to_string(normal_silent) + " s";}
     if (normal_.error_code != 0) {return error_text(normal_.error_code, normal_.collision_sensitivity);}
     if (enabled_.load() && (realtime_.state == xarm::kStateStopped || realtime_.state == xarm::kStateReconfigured)) {
       return "the controller left servo mode (state " + std::to_string(realtime_.state) + ") without an error code";
@@ -200,6 +218,11 @@ public:
              std::to_string(last_refusal_.load()) + ")";
     }
     return "";
+  }
+
+  std::string fast_error() override
+  {
+    return error();
   }
 
   std::string describe() const override
@@ -307,7 +330,7 @@ private:
 
   void report_loop()
   {
-    xarm::FrameReader realtime_reader, normal_reader;
+    xarm::FrameReader realtime_reader{xarm::kRealtimeMinFrame}, normal_reader{xarm::kNormalMinFrame};
     pollfd fds[2] = {{realtime_fd_, POLLIN, 0}, {normal_fd_, POLLIN, 0}};
     xarm::FrameReader * readers[2] = {&realtime_reader, &normal_reader};
     uint8_t buffer[16384];
@@ -341,6 +364,7 @@ private:
       }
     } else if (const auto n = xarm::decode_normal(frame)) {
       normal_ = *n;
+      normal_at_ = Clock::now();
       ++normal_frames_;
     }
   }
@@ -393,7 +417,7 @@ private:
   xarm::Realtime realtime_;
   xarm::Normal normal_;
   std::atomic<int> realtime_frames_{0}, normal_frames_{0}, refused_sends_{0}, last_refusal_{0};
-  Clock::time_point realtime_at_{}, connected_at_{};
+  Clock::time_point realtime_at_{}, normal_at_{}, connected_at_{};
   std::atomic<bool> stream_lost_{false};
   std::mutex slot_mutex_;
   Vec7 slot_{};

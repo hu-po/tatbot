@@ -5,10 +5,12 @@ robot_description.urdf, world_from_link from tf on a timer, a link again when it
 timer, never the 400 Hz /joint_states), the run's strokes (planned, done, current) in 3D and on the design map
 (draw/ros/design, in the print's mm, over the print they are drawn on), the page, a nominal table and `level` (the arm
 base, z up: the Demo 3D view's origin), the palette and caps, each arm's wrist D405 cloud from the tatbot bus, the
-status board (draw/ros/status_board, tatbot_contracts.ros_status), its card (draw/ros/status) and events. A run is rebuilt from its files (ros_scene), so a
-bridge (re)started mid-draw, or one replaying a bag on its clock (use_sim_time), draws the same scene, and nothing is
-stamped before that clock runs. Display only: a failing handler logs once and is swallowed; a bridge that cannot start
-idles; one whose hub went away exits 0 for the launch to respawn it (rerun never redials). The stream opens only through
+status board (draw/ros/status_board, tatbot_contracts.ros_status), its card (draw/ros/status) and events.
+
+On restart or bag replay, ros_scene reads planned strokes from the program and measured strokes from ledger rows due
+on the node clock. Draw feedback supplies the current stroke. Wrist frames arrive separately on the tatbot bus.
+A display handler logs its first error. A bridge that cannot start idles. If its hub disconnects, the bridge exits 0
+so launch can respawn it with a fresh connection. The stream opens only through
 $TATBOT_REPO/scripts/lib/tatbot_rerun.py start() (scripts/check rerun-caps); never a viewer.
 
 Parameters (strings; '' = stack.yaml / the fleet viewer): config, arms, max_hz, connect, output.
@@ -16,9 +18,10 @@ Parameters (strings; '' = stack.yaml / the fleet viewer): config, arms, max_hz, 
 from __future__ import annotations
 
 import functools
+import json
 import sys
 import threading
-from collections import Counter
+from collections import Counter, deque
 
 import numpy as np
 import rclpy
@@ -27,6 +30,7 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
 from tatbot_bridge import stack
+from tatbot_contracts import kiosk_scene
 from tatbot_contracts import ros_scene as scene
 from tatbot_contracts import ros_status as status
 from tatbot_description import names, repo_root
@@ -39,8 +43,12 @@ ROOT = "draw/ros"
 PAGE_QOS = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
 PHASES = {getattr(Draw.Feedback, k): k[6:] for k in dir(Draw.Feedback) if k.startswith("PHASE_")}
 LATCHES = {v: k[6:].lower() for k, v in vars(names).items() if k.startswith("LATCH_")}
-LAYERS = ("plan", "design", "planned", "done", "page", "table", "palette")
-RUN_LAYERS = ("plan", "design", "planned", "done")   # the followed run's: shown only while it draws
+RUN_LAYERS = frozenset({"plan", "design", "planned", "done"})   # shown only while the followed run draws
+LAYERS = RUN_LAYERS | {"page", "table", "palette"}
+# The plan's entities, logged static so the hub's GC never drops them mid-draw, and cleared one by one: Rerun ranks a
+# static row above every time, so a static Clear on strokes/ or design/ would hide their done and current strokes for good
+PLAN_STATIC = ("design/page", "design/planned", "design/frame", "design/stencil",
+               "design/constellation", "design/constellation/id", "strokes/planned")
 KEYFRAME_S = 60.0   # every layer and link again this often: a viewer joining the hub's buffer late still gets them
 
 
@@ -96,8 +104,7 @@ class RerunBridge(Node):
             nodes = stack.fleet()
             connect = nodes.rerun_proxy(nodes.load(self.repo))
         self.tr = rerun_helper()
-        import tatbot_runlog  # scripts/lib, on sys.path now: the session's own log root (TATBOT_LOG_ROOT, runlog.json)
-        self.log_root = tatbot_runlog.log_root(tatbot_runlog.load_config())
+        self.log_root = stack.log_root()
         self.rr = self.tr.start("ros", connect=connect, output=param["output"] or None,
                                 recording_id=self.tr.STANDING_RECORDING, view_coordinates=False)
         if connect:
@@ -105,9 +112,13 @@ class RerunBridge(Node):
         self.paths = {arm: scene.TipPath() for arm in self.arms}
         self.failed, self.dirty, self.logged, self.poses, self.safety, self.wrist = set(), set(LAYERS), {}, {}, {}, {}
         self.page_msg = self.run = self.feedback = self.surface = self.palette = self.caps = self.highlight = None
-        self.frame, self.tip_shown = None, False   # the design map's frame (design_frame); a tip dot drawn in it
+        self.frame = self.tip_mm = None   # the design map's frame and last visible tip position
+        self.base_from_rinse = None   # holder pose from the last fix that placed it
         self.drawing = None   # whether the followed run draws (DrawState.drawing); None until the first tick
         self.keyframe, self.wrist_failed, self.followed, self.board = self._now_s(), False, False, {}
+        self.kiosk_plan_pub = self.kiosk_frame_pub = None
+        self.kiosk_plan_ver, self.kiosk_plan_sig, self.kiosk_plan_at, self.kiosk_frame_at = 0, None, 0.0, 0.0
+        self.kiosk_trail, self.kiosk_prev_tcp = deque(maxlen=80), None
         self.buffer = Buffer()
         self.listener = TransformListener(self.buffer, self)
         self.create_subscription(Page, names.PAGE_TOPIC, self._on_page, PAGE_QOS)
@@ -115,7 +126,7 @@ class RerunBridge(Node):
         self.create_subscription(SafetyState, names.SAFETY_TOPIC, self._on_safety, 10)
         # Draw feedback, passively: the action's own feedback topic, never an action client
         self.create_subscription(Draw.Impl.FeedbackMessage, f"{names.DRAW_ACTION}/_action/feedback", self._on_feedback, 10)
-        self.rr.log(f"{ROOT}/robot", self.rr.Clear(recursive=True), static=True)
+        self.statics = self.tr.HubStatics(self.log_root / "rerun-statics.json", connect)
         robot = self.config_dir / "robot_description.urdf"
         self.links = self._meshes(f"{ROOT}/robot", scene.urdf_visuals, robot, packages=share)
         self._meshes(f"{ROOT}/palette/mesh", scene.palette_visuals, self.repo, robot)   # in the arm's black, with its tag
@@ -145,17 +156,25 @@ class RerunBridge(Node):
     @shown
     def _meshes(self, prefix: str, visuals, *args, **kwargs) -> list[str]:
         """visuals(*args, **kwargs)'s meshes and cylinders (scene.urdf_visuals' items), logged once (static) under
-        prefix/<link>/; returns their links."""
+        prefix/<link>/; returns their links. A hub that already holds this set is not sent it again (HubStatics)."""
         visuals = visuals(*args, **kwargs)
-        for v in (v for v in visuals if v["kind"] == "mesh"):
+        meshes = [(v, *scene.mesh_asset(v["path"])) for v in visuals if v["kind"] == "mesh"]   # bytes, media type
+        cylinders = scene.cylinders(visuals)
+        links = sorted({v["link"] for v in visuals})
+        digest = scene.visuals_digest(meshes, cylinders)
+        if self.statics.holds(prefix, digest):
+            return links
+        self.rr.log(prefix, self.rr.Clear(recursive=True), static=True)
+        for v, contents, media in meshes:
             entity = f"{prefix}/{v['link']}/{v['name']}"
             self._pose(entity, v["link_from_visual"], scale=v["scale"], static=True)
-            contents, media = scene.mesh_asset(v["path"])   # a GLB without its samplers; else the file
+            # a GLB without its samplers, else the file itself
             asset = {"contents": contents, "media_type": media} if media else {"path": v["path"]}
             self.rr.log(entity, self.rr.Asset3D(**asset, albedo_factor=v["rgba"]), static=True)
-        for link, batch in scene.cylinders(visuals).items():
+        for link, batch in cylinders.items():
             self.rr.log(f"{prefix}/{link}/cylinders", self.rr.Cylinders3D(**batch), static=True)
-        return sorted({v["link"] for v in visuals})
+        self.statics.note(prefix, digest, self.rr.get_global_data_recording())
+        return links
 
     @shown
     def _on_robot(self):
@@ -168,42 +187,62 @@ class RerunBridge(Node):
                 self.poses[link] = pose
                 self._pose(f"{ROOT}/robot/{link}", pose)
 
+    def _run_page(self) -> bool:
+        """Whether the followed run is actively drawing on its own ledger page row (else live /tatbot/page)."""
+        return bool(self.drawing and self.run is not None and (self.run.page or {}).get("used"))
+
     def _page_pose(self):
-        """world <- the page in use: tf world -> <arm>/base_link and the newest page row's `used`; before the
-        first page row, tf world -> page/<pattern_id> from /tatbot/page."""
-        if self.run is not None and (self.run.page or {}).get("used"):
+        """While drawing, compose world_from_base with the latest ledger page's `used` pose if present.
+        Otherwise look up the page frame named by /tatbot/page in world."""
+        if self._run_page():
             base = self._lookup(names.base_frame(self.run.arm))
             return None if base is None else base @ np.asarray(self.run.page["used"], float)
         return None if self.page_msg is None else self._lookup(names.page_frame(self.page_msg.pattern_id))
 
     @shown
     def _on_tip(self):
+        """Extend each arm's trail when its tip moves in world. The design dot also moves when the print moves."""
         self._now()
         for arm, path in self.paths.items():
-            tcp = self._lookup(names.tcp_frame(arm))
-            if tcp is not None and path.add(tcp[:3, 3]):
+            world_from_tcp = self._lookup(names.tcp_frame(arm))
+            if world_from_tcp is None:
+                continue
+            tip_world = world_from_tcp[:3, 3]
+            if path.add(tip_world):
                 self.rr.log(f"{ROOT}/{arm}/tip/{path.index:05d}", self.rr.LineStrips3D([path.array()], radii=0.0003))
-                self.rr.log(f"{ROOT}/{arm}/tcp", self.rr.Points3D([tcp[:3, 3]], radii=0.002))
-                page = self._page_pose() if self.run is not None and self.run.arm == arm else None
-                if page is not None:
-                    self._design_tip(scene.design_mm(   # the tip on the print: plus where the newest stroke moved it
-                        scene.transform(np.linalg.inv(page), [tcp[:3, 3]])[:, :2] + self.run.shift, self.size))
+                self.rr.log(f"{ROOT}/{arm}/tcp", self.rr.Points3D([tip_world], radii=0.002))
 
-    def _design_tip(self, tip):
+            if self.frame is None or self.run is None or self.run.arm != arm:
+                continue
+            world_from_page = self._page_pose()
+            if world_from_page is None:
+                continue
+            tip_page_xy = scene.transform(np.linalg.inv(world_from_page), [tip_world])[:, :2]
+            tip_page_uv = self.surface.chart.to_chart(tip_page_xy) if self.surface is not None else tip_page_xy
+            tip_print_xy = self.run.on_print(tip_page_uv)
+            self._design_tip(scene.design_mm(tip_print_xy, self.size), path.min_step_m * 1000)
+        if getattr(self, "kiosk_frame_pub", None) is not None:
+            self._publish_kiosk_frame()
+
+    def _design_tip(self, tip, min_step_mm):
         """The tip dot on the design map, only inside the design's frame: off it (travel, rest) it would widen the
         view's fit and push the design off centre."""
-        if self.frame is not None and scene.within(self.frame, tip[0]):
+        if scene.within(self.frame, tip[0]):
+            if self.tip_mm is not None and np.linalg.norm(tip - self.tip_mm) < min_step_mm:
+                return
             self.rr.log(f"{ROOT}/design/tip", self.rr.Points2D(tip, radii=0.6, colors=[scene.CURRENT_RGB]))
-            self.tip_shown = True
-        elif self.tip_shown:
+            self.tip_mm = tip
+        elif self.tip_mm is not None:
             self.rr.log(f"{ROOT}/design/tip", self.rr.Clear(recursive=False))
-            self.tip_shown = False
+            self.tip_mm = None
 
     @shown
     def _on_page(self, msg: Page):
         self.page_msg = msg
-        if self.run is None or not self.run.page:
+        if not self._run_page():
             self.dirty.add("page")
+            if self.drawing:
+                self.dirty.update(("planned", "done"))
 
     @shown
     def _on_event(self, msg: Event):
@@ -219,17 +258,22 @@ class RerunBridge(Node):
     def _follow(self, run_id: str | None, clear_tips: bool = False):
         """Show a ros-draw run (the newest when run_id is None), rebuilt from its files. Another workflow's run (a
         touch's events) leaves the scene as it is."""
-        runs, self.followed = self.log_root / names.RUN_WORKFLOW_DRAW, True
-        run = scene.DrawState.load(runs / run_id if run_id else scene.newest_run(runs, self._now_s()) or runs / "-")
+        runs = self.log_root / names.RUN_WORKFLOW_DRAW
+        self.followed = self.followed or run_id is None
+        run = scene.DrawState.load(
+            runs / run_id if run_id else scene.newest_run(runs, self._now_s(), containing="program.json") or runs / "-")
         if run is None:
             return
+        self.followed = True
         self.run, self.surface, self.feedback = run, None, None
+        self.frame = self.tip_mm = None
+        self.logged.pop("current", None)
         for arm, path in self.paths.items() if clear_tips else ():
             path.clear()
             self.rr.log(f"{ROOT}/{arm}/tip", self.rr.Clear(recursive=True))
-        for layer in ("strokes", "design", "status_board/arc"):   # the retired arc cell: the trim's now
-            self.rr.log(f"{ROOT}/{layer}", self.rr.Clear(recursive=True))
-        self.dirty |= set(LAYERS)
+        self._clear_run_layers()
+        self.rr.log(f"{ROOT}/status_board/arc", self.rr.Clear(recursive=True))   # the retired arc cell: the trim's now
+        self.dirty.update(LAYERS)
 
     @shown
     def _on_safety(self, msg: SafetyState):
@@ -237,9 +281,7 @@ class RerunBridge(Node):
             "t": Time.from_msg(msg.stamp).nanoseconds / 1e9 or self._now_s(), "estop_source": msg.estop_source,
             "estop_ok": msg.estop_ok, "estop_age_s": msg.estop_age_s, "probe_triggered": msg.probe_triggered,
             "latched": msg.latched, "latch": LATCHES.get(msg.latch_reason, str(msg.latch_reason)),
-            # SafetyState's MCS1 reply fields; None on an interface that predates them
-            "machine_powered": getattr(msg, "machine_powered", None),
-            "machine_reply_age_s": getattr(msg, "machine_reply_age_s", None)}
+            "machine_powered": msg.machine_powered, "machine_reply_age_s": msg.machine_reply_age_s}
         state = (msg.estop_ok, msg.latched, msg.latch_reason, msg.guard_tripped, msg.landing, msg.landed)
         if self.logged.get(f"safety/{msg.arm}") != state:
             self.logged[f"safety/{msg.arm}"] = state
@@ -252,22 +294,27 @@ class RerunBridge(Node):
     @shown
     def _on_feedback(self, msg):
         fb = msg.feedback
-        if self.run is None or fb.arm != self.run.arm:
+        if self.run is None or fb.arm != self.run.arm or not self.run.drawing(self._now_s()):
             return
-        self.feedback = {"t": self._now_s(), "op_id": fb.op_id, "index": fb.index, "total": fb.total,
-                         "phase": PHASES.get(fb.phase, str(fb.phase)), "arc_m": fb.arc_m}
         current = self.run.current(fb.op_id, fb.arc_m) if fb.phase == Draw.Feedback.PHASE_DRAW else None
+        self.feedback = {"t": self._now_s(), "index": fb.index, "total": fb.total, "op_id": fb.op_id,
+                         "phase": PHASES.get(fb.phase, str(fb.phase)), "arc_m": fb.arc_m, "current": current}
         key = None if current is None else (fb.op_id, round(fb.arc_m, 4))
         if key == self.logged.get("current"):
             return
         self.logged["current"] = key
         self._now()
         page = self._page_pose()
+        self._log_current_world(page, current)
+        if page is None and current is not None:
+            self.dirty.add("planned")
+        self.rr.log(f"{ROOT}/design/current", self.rr.LineStrips2D(
+            [] if current is None else [scene.design_mm(current, self.size)], colors=[scene.CURRENT_RGB], radii=0.3))
+
+    def _log_current_world(self, page, current):
         world = [] if current is None or page is None else [scene.transform(page, scene.page_local(
             self.run.on_page(current), self.surface))]
         self.rr.log(f"{ROOT}/strokes/current", self.rr.LineStrips3D(world, colors=[scene.CURRENT_RGB], radii=0.0003))
-        self.rr.log(f"{ROOT}/design/current", self.rr.LineStrips2D(
-            [] if current is None else [scene.design_mm(current, self.size)], colors=[scene.CURRENT_RGB], radii=0.3))
 
     @shown
     def _on_tick(self):
@@ -281,18 +328,26 @@ class RerunBridge(Node):
             changed = self.run.poll(now)
             if "page" in changed:
                 self.surface = scene.page_surface(self.run.page, self.fitted)
-            self.dirty |= changed & set(LAYERS)
+                if self._is_constellation():
+                    self.dirty.add("plan")
+            self.dirty.update(changed & LAYERS)
         self._blank_between_draws(now)
         index = self.feedback["index"] if self.feedback else self.run and self.run.next_op()
-        if self.run is not None and self.run.dip_slot(index) != self.highlight:
-            self.highlight = self.run.dip_slot(index)
+        highlight = self.run.dip_slot(index) if self.drawing else None
+        if highlight != self.highlight:
+            self.highlight = highlight
             self.dirty.add("palette")
         if now - self.keyframe > KEYFRAME_S:
-            self.keyframe, self.dirty, self.poses, self.board = now, self.dirty | set(LAYERS), {}, {}
+            self.keyframe = now
+            self.dirty.update(LAYERS)
+            self.poses.clear()
+            self.board.clear()
         for layer in sorted(self.dirty):
             if getattr(self, f"_log_{layer}")() is not False:
                 self.dirty.discard(layer)
         self._log_status(now, index)
+        if getattr(self, "kiosk_plan_pub", None) is not None:
+            self._publish_kiosk_plan(now)
 
     def _blank_between_draws(self, now: float):
         """The design map and the strokes show only while the followed run draws: when it ends, or when the bridge
@@ -300,11 +355,24 @@ class RerunBridge(Node):
         drawing = self.run is not None and self.run.drawing(now)
         if drawing == self.drawing:
             return
-        self.drawing = drawing
+        was_drawing, self.drawing = self.drawing, drawing
         if drawing:
-            self.dirty |= set(RUN_LAYERS)
+            self.dirty.update(RUN_LAYERS)
+            if was_drawing is False and (getattr(self.run, "page", None) or {}).get("used"):
+                self.dirty.add("page")
             return
-        self.frame, self.tip_shown = None, False
+        self.feedback = None
+        self.frame = self.tip_mm = None
+        self.logged.pop("current", None)
+        if was_drawing:
+            self.dirty.add("page")
+        self._clear_run_layers()
+
+    def _clear_run_layers(self):
+        """Blank the strokes and the design map: each static plan entity (PLAN_STATIC) by its own static Clear, the
+        rest by a Clear of both layers now."""
+        for entity in PLAN_STATIC:
+            self.rr.log(f"{ROOT}/{entity}", self.rr.Clear(recursive=False), static=True)
         for layer in ("strokes", "design"):
             self.rr.log(f"{ROOT}/{layer}", self.rr.Clear(recursive=True))
 
@@ -315,28 +383,69 @@ class RerunBridge(Node):
 
     @shown
     def _log_plan(self):
-        """The design map, page mm like drawn.svg: the print, its clear centre and the planned strokes (once a run)."""
+        """Log the print outline, clear centre, planned strokes and stencil in design-map millimetres."""
         if self.drawing:
             outline = [scene.design_mm(scene.rectangle(*s)[:, :2], self.size) for s in (self.size, self.clear)]
-            self.rr.log(f"{ROOT}/design/page", self.rr.LineStrips2D(outline, colors=[scene.PAGE_RGB], radii=0.2))
+            self.rr.log(f"{ROOT}/design/page", self.rr.LineStrips2D(outline, colors=[scene.PAGE_RGB], radii=0.2),
+                        static=True)
             planned = [scene.design_mm(s, self.size) for s in self.run.planned.values()]
-            self.rr.log(f"{ROOT}/design/planned", self.rr.LineStrips2D(planned, colors=[scene.PLANNED_RGBA], radii=0.15))
+            self.rr.log(f"{ROOT}/design/planned", self.rr.LineStrips2D(planned, colors=[scene.PLANNED_RGBA], radii=0.15),
+                        static=True)
             self.frame = scene.design_frame(planned)
             if self.frame is not None:   # what the Demo's Design view fits to (it leaves the print outline out)
-                self.rr.log(f"{ROOT}/design/frame", self.rr.LineStrips2D([self.frame], colors=[(70, 76, 84)], radii=0.1))
+                self.rr.log(f"{ROOT}/design/frame", self.rr.LineStrips2D([self.frame], colors=[(70, 76, 84)], radii=0.1),
+                            static=True)
             self._log_stencil()
+            self._log_design_constellation()
+
+    def _is_constellation(self) -> bool:
+        page = (getattr(self, "stack", None) or {}).get("page") or {}
+        return getattr(self.run, "page_kind", None) == "constellation" or page.get("source") == "constellation"
+
+    def _constellation_ref_and_frame(self):
+        if not self._is_constellation():
+            return None, None
+        page = (getattr(self, "stack", None) or {}).get("page") or {}
+        cfg = {**(page.get("constellation") or {}),
+               **(getattr(self.run, "page_constellation", None) or {})}
+        ref = cfg.get("reference")
+        base_from_page = cfg.get("frame") or ((getattr(self.run, "page", None) or {}).get("used"))
+        return ref, base_from_page
+
+    @shown
+    def _log_design_constellation(self):
+        """Log medium-framed constellation stickers and IDs onto the design map for constellation runs."""
+        ref, base_from_page = self._constellation_ref_and_frame()
+        if not ref or base_from_page is None or self.frame is None:
+            return
+        stickers = scene.constellation_design_stickers(ref, base_from_page, self.size, self.frame)
+        if not stickers:
+            return
+        self.rr.log(f"{ROOT}/design/constellation",
+                    self.rr.LineStrips2D([s["quad"] for s in stickers],
+                                         colors=[scene.CONSTELLATION_DESIGN_RGBA], radii=0.25),
+                    static=True)
+        self.rr.log(f"{ROOT}/design/constellation/id",
+                    self.rr.Points2D([s["center"] for s in stickers],
+                                     labels=[s["id"] for s in stickers], show_labels=True,
+                                     colors=[scene.CONSTELLATION_DESIGN_RGBA], radii=0.4),
+                    static=True)
 
     @shown
     def _log_stencil(self):
         """The print the run draws on (its installed stencil.png) under the design map, cut to the frame: the run's
-        own, or on a fixed page the stack's, whose geometry that page takes (`ros up` logs `page fixed (print ...)`);
-        none with no print installed."""
+        own, or on a fixed page the stack's, whose geometry that page takes (`stack.launch.py` logs
+        `page geometry from print ...`); none with no print installed."""
         import cv2
         import stencil_reference as ref
 
+        if getattr(self.run, "page_kind", None) == "constellation" or self.stack["page"].get("source") == "constellation":
+            return
         pattern = self.run.pattern_id
         if pattern in (None, names.fixed_pattern_id(self.run.arm)):
             pattern = self.stack["page"].get("pattern_id")
+        if not pattern:
+            return
         path = ref.observer_references(self.log_root) / str(pattern) / "tracking.json"
         manifest, image = ref.load(path) if path.is_file() else (None, None)
         under = manifest and scene.stencil_underlay(cv2.imread(str(image), cv2.IMREAD_GRAYSCALE), manifest["page_mm"],
@@ -345,7 +454,7 @@ class RerunBridge(Node):
             png = cv2.imencode(".png", cv2.cvtColor(under["rgba"], cv2.COLOR_RGBA2BGRA))[1].tobytes()
             self.rr.log(f"{ROOT}/design/stencil", self.rr.Transform3D(translation=under["translation"], scale=under["scale"]),
                         self.rr.EncodedImage(contents=png, media_type="image/png", draw_order=-20.0,   # under every line
-                                             magnification_filter="Linear"))
+                                             magnification_filter="Linear"), static=True)
 
     @shown
     def _log_design(self):
@@ -357,12 +466,14 @@ class RerunBridge(Node):
 
     @shown
     def _log_planned(self):
-        """The program's strokes in 3D, a translucent ghost (False: no page pose yet, try again)."""
+        """Place the planned strokes and the current feedback segment on the same page. Retry while tf is pending."""
         page = self._page_pose()
         if self.drawing and page is not None:
             self.rr.log(f"{ROOT}/strokes/planned", self.rr.LineStrips3D(
                 [scene.transform(page, scene.page_local(self.run.on_page(s), self.surface)) for s in self.run.planned.values()],
-                colors=[scene.PLANNED_RGBA], radii=0.00015))
+                colors=[scene.PLANNED_RGBA], radii=0.00015), static=True)
+            if self.feedback is not None and self.feedback["current"] is not None:
+                self._log_current_world(page, self.feedback["current"])
         return not self.drawing or page is not None
 
     @shown
@@ -379,14 +490,47 @@ class RerunBridge(Node):
     @shown
     def _log_page(self):
         """The page in use: its edge, clear centre and a 10 mm grid on its plane or fitted surface."""
+        run_page = self._run_page()
         page = self._page_pose()
         if page is None:
-            return self.page_msg is None and not (self.run and self.run.page)
-        lost = not (self.run and self.run.page) and self.page_msg.source == Page.SOURCE_LOST
-        lines = scene.page_lines(self.size, self.clear, self.surface)
+            return self.page_msg is None and not run_page
+        lost = not run_page and self.page_msg.source == Page.SOURCE_LOST
+        lines = scene.page_lines(self.size, self.clear, self.surface if run_page else None)
         self.rr.log(f"{ROOT}/page", self.rr.LineStrips3D([scene.transform(page, line) for line in lines],
                     colors=[scene.LOST_RGB if lost else scene.PAGE_RGB], radii=[0.0004] * 2 + [0.0001] * (len(lines) - 2)))
+        self._log_page_constellation()
         return True
+
+    @shown
+    def _log_page_constellation(self):
+        """Log all 3D anchored constellation reference stickers in world for comparison with live detections."""
+        ref, base_from_page = self._constellation_ref_and_frame()
+        if not ref or base_from_page is None:
+            self.rr.log(f"{ROOT}/page/constellation", self.rr.Clear(recursive=False))
+            return
+        arm = self.run.arm if self.run else self.arms[0]
+        world_from_base = self._lookup(names.base_frame(arm))
+        if world_from_base is None:
+            return
+        corners_base = ref.get("corners_base") if isinstance(ref, dict) else None
+        if not isinstance(corners_base, dict) or not corners_base:
+            self.rr.log(f"{ROOT}/page/constellation", self.rr.Clear(recursive=False))
+            return
+        strips = []
+        for key in sorted(corners_base, key=lambda k: (int(k) if str(k).isdigit() else 10**9, str(k))):
+            try:
+                pts = np.asarray(corners_base[key], float)
+            except (TypeError, ValueError):
+                continue
+            if pts.shape != (4, 3) or not np.all(np.isfinite(pts)):
+                continue
+            world_pts = scene.transform(world_from_base, pts)
+            strips.append(np.vstack([world_pts, world_pts[:1]]))
+        if strips:
+            self.rr.log(f"{ROOT}/page/constellation",
+                        self.rr.LineStrips3D(strips, colors=[scene.CONSTELLATION_REF_RGBA], radii=0.0003))
+        else:
+            self.rr.log(f"{ROOT}/page/constellation", self.rr.Clear(recursive=False))
 
     @shown
     def _log_table(self):
@@ -400,25 +544,47 @@ class RerunBridge(Node):
             self._pose(f"{ROOT}/level", base, static=True)
             self.rr.log(f"{ROOT}/level", self.rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
         self.rr.log(f"{ROOT}/table", self.rr.LineStrips3D(
-            [scene.transform(base, line) for line in scene.table_grid()], colors=[(150, 150, 150, 70)], radii=0.0002))
+            [scene.transform(base, line) for line in scene.table_grid()], colors=[(150, 150, 150, 70)], radii=0.0002),
+            static=True)
         self.rr.log(f"{ROOT}/table/label", self.rr.Points3D(scene.transform(base, [[0.6, -0.45, 0.0]]),
-                                                            labels=["nominal table"]))
+                                                            labels=["nominal table"]), static=True)
         return True
 
     @shown
     def _log_palette(self):
-        """The palette at the newest station fix carried onto the station touch, and its caps by state, fill and label
-        (its print and tag are palette/mesh, static)."""
+        """Log the palette and caps at the station pose. Retry when a fix is available but its base tf is pending.
+
+        The first rinse pose adds the holder mesh. A palette-only fix reuses the last measured holder pose
+        while refreshing the cup and its status-board entry.
+        """
         arm = self.run.arm if self.run else self.arms[0]
         fix = scene.palette_fix_path(self.log_root, self.run and self.run.run_dir, self._now_s())
-        base = self._lookup(names.base_frame(arm))
-        if fix is None or base is None:
-            return fix is None
+        world_from_base = self._lookup(names.base_frame(arm))
+        if fix is None:
+            return True
+        if world_from_base is None:
+            return False
+
         self.palette = scene.palette_pose(self.repo, arm, fix)
-        self._pose(f"{ROOT}/palette", base @ (pose := self.palette["base_from_palette"]))
-        self.caps = scene.caps(self.repo, pose, self.run.dips if self.run else Counter())
-        for name, (kind, args) in scene.palette_layers(self.caps, pose, self.highlight).items():   # caps, ink, marks, …
+        base_from_palette = self.palette["base_from_palette"]
+        self._pose(f"{ROOT}/palette", world_from_base @ base_from_palette)
+        dips = self.run.dips if self.run else Counter()
+        self.caps = scene.caps(self.repo, base_from_palette, dips)
+        layers = scene.palette_layers(self.caps, base_from_palette, self.highlight)
+        for name, (kind, args) in layers.items():
             self.rr.log(f"{ROOT}/palette/{name}", getattr(self.rr, kind)(**args))
+
+        measured_holder = self.palette["base_from_rinse"]
+        if measured_holder is not None:
+            if self.base_from_rinse is None:
+                self._meshes(f"{ROOT}/rinse/mesh", scene.rinse_visuals, self.repo, self.config_dir / "robot_description.urdf")
+            self.base_from_rinse = measured_holder
+        if self.base_from_rinse is not None:
+            self._pose(f"{ROOT}/rinse", world_from_base @ self.base_from_rinse)
+            cup = scene.rinse_cup(self.repo, dips)
+            for name, (kind, args) in scene.rinse_layers(cup, self.highlight).items():   # body, cup, water, label, leader
+                self.rr.log(f"{ROOT}/rinse/{name}", getattr(self.rr, kind)(**args))
+            self.caps = [*self.caps, cup]   # the status board's caps: the cup with them
         return True
 
     @shown
@@ -450,10 +616,94 @@ class RerunBridge(Node):
                 for arm in self.arms for cam in wrist_cameras.mounted_for_arm(self.repo, arm)}
             self.limits = {key: self.tr.RateLimiter(1.0) for key in feeds}
             self.bus = stack.open_bus(stack.bus_endpoint())
+            self._open_kiosk_publishers()
             self.wrist_subs = [self.bus.declare_subscriber(key, functools.partial(self._on_wrist, key, *feed))
                                for key, feed in feeds.items()]
         except Exception as error:  # noqa: BLE001
             self._wrist_off(error)
+
+    def _open_kiosk_publishers(self):
+        import zenoh
+
+        opts = {"congestion_control": zenoh.CongestionControl.DROP, "priority": zenoh.Priority.DATA_LOW, "express": True}
+        self.kiosk_plan_pub = self.bus.declare_publisher(kiosk_scene.PLAN_TOPIC, **opts)
+        self.kiosk_frame_pub = self.bus.declare_publisher(kiosk_scene.FRAME_TOPIC, **opts)
+
+    @shown
+    def _publish_kiosk_plan(self, now: float):
+        pub = getattr(self, "kiosk_plan_pub", None)
+        if pub is None:
+            return
+        page = self._page_pose()
+        pattern_id = getattr(self.page_msg, "pattern_id", None) if self.page_msg is not None else None
+        sig = (
+            self.run.run_dir.name if (self.run is not None and getattr(self.run, "run_dir", None)) else None,
+            bool(self.drawing),
+            len(getattr(self.run, "planned", None) or ()),
+            self.surface is not None,
+            pattern_id,
+        )
+        changed = sig != getattr(self, "kiosk_plan_sig", None)
+        if not changed and (now - getattr(self, "kiosk_plan_at", 0.0)) < 5.0:
+            return
+        if changed:
+            self.kiosk_plan_ver = getattr(self, "kiosk_plan_ver", 0) + 1
+            self.kiosk_plan_sig = sig
+            if hasattr(self, "kiosk_trail"):
+                self.kiosk_trail.clear()
+        self.kiosk_plan_at = now
+        msg = kiosk_scene.build_plan_message(
+            version=max(1, getattr(self, "kiosk_plan_ver", 1)),
+            run=self.run,
+            drawing=bool(self.drawing),
+            size_m=self.size,
+            clear_m=self.clear,
+            surface=self.surface,
+            world_from_page=page,
+            pattern_id=pattern_id,
+        )
+        pub.put(json.dumps(msg, separators=(",", ":")).encode("utf-8"))
+
+    @shown
+    def _publish_kiosk_frame(self):
+        pub = getattr(self, "kiosk_frame_pub", None)
+        if pub is None:
+            return
+        now = self._now_s()
+        dt = now - getattr(self, "kiosk_frame_at", 0.0)
+        period = 0.066 if self.drawing else 0.45
+        if dt < period:
+            return
+        self.kiosk_frame_at = now
+        arm = self.run.arm if self.run else (self.arms[0] if self.arms else None)
+        world_from_tcp = self._lookup(names.tcp_frame(arm)) if arm else None
+        world_from_page = self._page_pose()
+        index = self.feedback["index"] if self.feedback else (self.run and self.run.next_op())
+        trim = self.run.trim(index) if (self.run and self.drawing) else None
+        trail = getattr(self, "kiosk_trail", None)
+        msg = kiosk_scene.build_frame_message(
+            now_s=now,
+            plan_version=max(1, getattr(self, "kiosk_plan_ver", 1)),
+            run=self.run,
+            drawing=bool(self.drawing),
+            feedback=self.feedback,
+            safety=self.safety.get(arm) if arm else None,
+            trim=trim,
+            world_from_tcp=world_from_tcp,
+            world_from_page=world_from_page,
+            surface=self.surface,
+            trail=list(trail) if trail is not None else [],
+            prev_tcp=getattr(self, "kiosk_prev_tcp", None),
+            dt_s=dt,
+        )
+        tcp = msg.get("tcp")
+        if tcp is not None:
+            pos = tcp["pos_m"]
+            self.kiosk_prev_tcp = pos
+            if trail is not None and (self.drawing or msg["phase"] != "IDLE"):
+                trail.append([pos[0], pos[1], pos[2], 1 if tcp["contact"] else 0])
+                msg["trail"] = list(trail)
+        pub.put(json.dumps(msg, separators=(",", ":")).encode("utf-8"))
 
     def _wrist_off(self, error):
         if not self.wrist_failed:
@@ -493,7 +743,7 @@ class RerunBridge(Node):
 
 
 def _decode_jpeg(data: bytes):
-    """The wrist tap's colour JPEG as RGB, or None: the stack's cv2 (apt), imported where it is used so the bridge
+    """The wrist tap's colour JPEG as RGB, or None: the stack's cv2, imported where it is used so the bridge
     runs, tint-coloured, on a node without it."""
     try:
         import cv2

@@ -1,4 +1,4 @@
-"""What drawing a cell changed: its after raster aligned to its before, matched in brightness, and differenced.
+"""What drawing a cell changed: aligned before and after rasters matched in brightness and differenced.
 
 The difference cancels the print: a cell sits over markers (2026-11-08: the dense tag tiles stay), and ink is
 read as what changed on them, not as what is dark. The rasters come aligned (frames.pair); a per-channel gain and
@@ -17,7 +17,7 @@ import cv2
 import numpy as np
 
 KEEP_OUT_MM = 1.5    # the strokes' box grown by this is left out of alignment and brightness matching
-LIGHT_L = 60.0       # before-raster L* above this is unprinted skin
+PRINT_STEP_L = 8.0   # the print stands this far in L* under the skin about it, or the raster holds no print
 
 
 @dataclass
@@ -27,7 +27,6 @@ class Diff:
     db: np.ndarray
     c: np.ndarray
     valid: np.ndarray
-    outside: np.ndarray
     light: np.ndarray
     noise: float     # sd of dl outside the strokes: the read's own floor
 
@@ -42,20 +41,40 @@ def _linear_y(bgr: np.ndarray) -> np.ndarray:
     return 0.0722 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.2126 * lin[..., 2]
 
 
+def light_skin(l_before: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """Where the before raster is unprinted skin: above the level that best parts its two lightnesses (Otsu's, over
+    the valid pixels), when they stand PRINT_STEP_L apart; all of it where they do not, a raster with no print in
+    it. Not a fixed L*: the wrist's exposure put this pale silicone's bare skin under 60 (2026-11-28), and a fixed
+    level called the whole sheet print."""
+    values = l_before[valid]
+    if values.size < 100:
+        return np.zeros(l_before.shape, bool)
+    counts, edges = np.histogram(values, bins=64)
+    mids = (edges[:-1] + edges[1:]) / 2
+    below, total = np.cumsum(counts), values.size
+    mass = np.cumsum(counts * mids)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        low, high = mass / below, (mass[-1] - mass) / (total - below)
+        between = below * (total - below) * (high - low) ** 2
+    k = int(np.nanargmax(between[:-1]))
+    if high[k] - low[k] < PRINT_STEP_L:
+        return np.ones(l_before.shape, bool)
+    return l_before > edges[k + 1]
+
+
 def difference(before: np.ndarray, after: np.ndarray, valid: np.ndarray, keep_out: np.ndarray) -> Diff:
     """`before` and `after`: aligned float32 BGR rasters on one Frame (frames.pair, fuse); `valid`: where both are;
     `keep_out`: the strokes' neighbourhood, left out of the brightness match."""
-    aligned = after
     outside = valid & ~keep_out
     if outside.sum() < 100:
-        raise ValueError("too little skin outside the strokes to align and match brightness on")
-    matched = np.empty_like(aligned)
+        raise ValueError("too little skin outside the strokes to match brightness on")
+    matched = np.empty_like(after)
     for k in range(3):
-        gain, offset = np.polyfit(aligned[..., k][outside], before[..., k][outside], 1)
-        matched[..., k] = aligned[..., k] * gain + offset
+        gain, offset = np.polyfit(after[..., k][outside], before[..., k][outside], 1)
+        matched[..., k] = after[..., k] * gain + offset
     la, lb = _lab(before), _lab(matched)
     dl = la[..., 0] - lb[..., 0]
     ya, yb = _linear_y(before), _linear_y(matched)
     c = np.where(ya > 1e-3, 1.0 - yb / np.maximum(ya, 1e-3), 0.0)
-    return Diff(dl=dl, da=lb[..., 1] - la[..., 1], db=lb[..., 2] - la[..., 2], c=c, valid=valid, outside=outside,
-                light=la[..., 0] > LIGHT_L, noise=float(dl[outside].std()))
+    return Diff(dl=dl, da=lb[..., 1] - la[..., 1], db=lb[..., 2] - la[..., 2], c=c, valid=valid,
+                light=light_skin(la[..., 0], valid), noise=float(dl[outside].std()))

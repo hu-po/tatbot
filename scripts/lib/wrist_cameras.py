@@ -1,10 +1,7 @@
 """Resolve physical wrist cameras from the vision registry without opening devices."""
 from __future__ import annotations
 
-import json
-import math
 import re
-from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import tomllib
@@ -35,124 +32,6 @@ def capture_arm(roles, *, repo: Path = REPO, config: Path | None = None) -> str:
     return mounted.pop()
 
 
-@dataclass(frozen=True)
-class CameraDescription:
-    """Portable camera geometry and features; contains no device credentials."""
-
-    role: str
-    arm: str
-    optical_frame: str
-    depth_optical_frame: str
-    width: int
-    height: int
-    fps: float
-    intrinsic: tuple[float, float, float, float]
-    intrinsic_basis: str
-    geometry_basis: str = 'nominal-urdf'
-
-    def as_dict(self) -> dict:
-        return asdict(self)
-
-
-def describe(repo: Path, *, arms: tuple[str, ...] = ('right',),
-             config: Path | None = None) -> tuple[CameraDescription, ...]:
-    """Resolve render/feature descriptions without checking device ownership.
-
-    Live capture still uses ``for_arm`` to enforce ownership. Streams here are
-    aligned RGB-D; differing stream dimensions/rates need an explicit alignment
-    adapter. When intrinsics are absent, the nominal vertical FOV is recorded
-    rather than being represented as measured calibration.
-    """
-    configured = arm_registry.load(repo)
-    if not arms or len(set(arms)) != len(arms) or any(a not in configured for a in arms):
-        raise ValueError('camera description requires distinct configured arms')
-    cameras = registry(repo, config)
-    if any(camera.get('arm') is None for camera in cameras):
-        raise ValueError('D405 physical-arm assignment is incomplete')
-    result = []
-    for arm in arms:
-        selected = [camera for camera in cameras if camera['arm'] == arm]
-        if selected:
-            color_frames = optical_frames(repo, arm=arm, stream='color', config=config)
-            depth_frames = optical_frames(repo, arm=arm, stream='depth', config=config)
-            result.extend(_describe_camera(camera, arm, color_frames[camera['role']],
-                                           depth_frames[camera['role']]) for camera in selected)
-    return tuple(result)
-
-
-def _describe_camera(camera: dict, arm: str, optical: str, depth_optical: str) -> CameraDescription:
-    color, depth = camera['color'], camera['depth']
-    fields = ('width', 'height', 'fps_num', 'fps_den')
-    if any(type(color.get(k)) is not int or color[k] <= 0 for k in fields):
-        raise ValueError(f"{camera['role']}: invalid RGB profile")
-    if any(color[k] != depth.get(k) for k in fields):
-        raise ValueError(f"{camera['role']}: aligned RGB-D dimensions and rates must match")
-    intrinsic, basis = _intrinsics(camera)
-    return CameraDescription(
-        role=camera['role'], arm=arm, optical_frame=optical,
-        depth_optical_frame=depth_optical, width=color['width'], height=color['height'],
-        fps=color['fps_num'] / color['fps_den'],
-        intrinsic=intrinsic, intrinsic_basis=basis,
-    )
-
-
-def _intrinsics(camera: dict) -> tuple[tuple[float, ...], str]:
-    color = camera['color']
-    intrinsic = color.get('intrinsics')
-    basis = 'declared-intrinsics'
-    if intrinsic is None:
-        fovy = float(color.get('nominal_fov_y_rad', 0.96))
-        if not math.isfinite(fovy) or not 0 < fovy < math.pi:
-            raise ValueError(f"{camera['role']}: invalid nominal FOV")
-        focal = color['height'] / (2 * math.tan(fovy / 2))
-        intrinsic = (focal, focal, color['width'] / 2, color['height'] / 2)
-        basis = 'nominal-fov'
-    if (not isinstance(intrinsic, (list, tuple)) or len(intrinsic) != 4
-            or not all(math.isfinite(float(x)) for x in intrinsic)
-            or min(float(intrinsic[0]), float(intrinsic[1])) <= 0):
-        raise ValueError(f"{camera['role']}: invalid camera intrinsics")
-    return tuple(float(x) for x in intrinsic), basis
-
-
-def validate_checkpoint_views(checkpoint: dict, roles: tuple[str, ...], *, use_depth: bool,
-                              image_shapes: dict[str, tuple[int, int, int]] | None = None) -> None:
-    """Compare exact feature identities; never synthesize a missing view."""
-    features = checkpoint.get('policy', checkpoint).get('input_features', {})
-    expected = {name.removeprefix('observation.images.') for name in features
-                if name.startswith('observation.images.')}
-    actual = set(roles)
-    if use_depth:
-        actual |= {f'{role}_depth' for role in roles}
-    if expected != actual:
-        raise ValueError(f'checkpoint camera keys {sorted(expected)} do not match '
-                         f'the selected views {sorted(actual)}; no view substitution is allowed')
-    if image_shapes is not None:
-        if set(image_shapes) != actual:
-            raise ValueError('image shape declarations differ from selected views')
-        for role, shape in image_shapes.items():
-            declared = features[f'observation.images.{role}'].get('shape')
-            if declared != list(shape):
-                raise ValueError(f'{role}: checkpoint camera shape {declared} differs from {shape}')
-
-
-def read_checkpoint_config(policy: str, config: Path | None = None) -> tuple[Path, dict]:
-    """Read a local config, including an explicit copy for a server-side model.
-
-    LeRobot's policy setup response does not expose the loaded checkpoint's
-    input features. Require its config locally so a mismatch refuses before
-    the first action query. The evaluation records these exact config bytes.
-    """
-    path = Path(config or policy).expanduser()
-    if path.is_dir():
-        path = path / 'config.json'
-        if not path.is_file():
-            path = path.parent / 'train_config.json'
-    if not path.is_file():
-        raise ValueError('checkpoint config unavailable locally; provide --checkpoint-config '
-                         'with the config.json for the selected server-side checkpoint')
-    return path.resolve(), json.loads(path.read_text())
-
-
 def arm_urdf(repo: Path, arm: str) -> Path:
     """The URDF that carries the arm's chain and its cameras: its model's (config/arm-models)."""
     import arm_model
@@ -161,40 +40,11 @@ def arm_urdf(repo: Path, arm: str) -> Path:
 
 
 def wrist_joint(repo: Path, arm: str) -> str:
-    """The joint a wrist camera rides behind, on fixed joints alone: the arm's last revolute (the WXAI's joint_5,
-    before link_6; the xArm's joint7, before link7)."""
+    """The model’s last revolute joint, which carries the fixed camera chain."""
     import arm_model
 
     model = arm_model.for_arm(arm, repo)
     return f'{arm_registry.load(repo)[arm].urdf_prefix}/{model.joints[model.arm[-1]].name}'
-
-
-def fixed_chain(repo: Path, parent: str, child: str, *, urdf: Path | None = None) -> tuple:
-    """Parent-to-child fixed joint origins, in order, without a physics engine; in the URDF of the arm whose prefix
-    `parent` carries, unless `urdf` names one."""
-    import xml.etree.ElementTree as ET
-
-    if urdf is None:
-        prefix = parent.split('/', 1)[0]
-        arm = next((a for a, physical in arm_registry.load(repo).items() if physical.urdf_prefix == prefix), None)
-        if arm is None:
-            raise ValueError(f'{parent}: no configured arm has the prefix {prefix!r}')
-        urdf = arm_urdf(repo, arm)
-    tree = ET.parse(urdf).getroot()
-    parents = {joint.find('child').get('link'): joint for joint in tree.findall('joint')}
-    result, seen = [], set()
-    cursor = child
-    while cursor != parent:
-        if cursor in seen or cursor not in parents or parents[cursor].get('type') != 'fixed':
-            raise ValueError(f'{child}: no fixed camera chain to {parent}')
-        seen.add(cursor)
-        joint = parents[cursor]
-        origin = joint.find('origin')
-        xyz = origin.get('xyz', '0 0 0') if origin is not None else '0 0 0'
-        rpy = origin.get('rpy', '0 0 0') if origin is not None else '0 0 0'
-        result.append((tuple(map(float, xyz.split())), tuple(map(float, rpy.split()))))
-        cursor = joint.find('parent').get('link')
-    return tuple(reversed(result))
 
 
 def registry_path(repo: Path) -> Path:
@@ -266,7 +116,7 @@ def for_arm(repo: Path, arm: str, node: str, config: Path | None = None) -> list
     for camera in selected:
         if owner(camera, mapping) != node:
             raise ValueError(f"{camera['name']}: {arm} wrist camera belongs to another capture host; "
-                             "local LeRobot capture cannot open it")
+                             "local capture cannot open it")
     return selected
 
 

@@ -31,18 +31,30 @@ class StationFix:
     measured_utc: str               # when the fiducials were seen: the scan's capture time
     source: str                     # overhead_tag | wrist_tag
     detail: dict = field(default_factory=dict)
+    rinse: np.ndarray | None = None  # <arm>/base_link <- rinse_root, when the same shots placed the rinse holder
 
     def as_dict(self) -> dict:
         return {"schema": SCHEMA, "arm": self.arm, "base_from_palette": np.asarray(self.base_from_palette).tolist(),
                 "ball": [float(v) for v in self.ball], "measured_utc": self.measured_utc, "source": self.source,
-                "detail": self.detail}
+                "detail": self.detail, **({} if self.rinse is None else {"rinse": np.asarray(self.rinse).tolist()})}
+
+    def posed(self, base_from_palette, ball) -> StationFix:
+        """This fix with its palette at another pose and ball (the station touch's, a sighting's): the rinse holder
+        moves with the palette, since the fix measured the two against each other."""
+        pose = np.asarray(base_from_palette, float)
+        holder = None if self.rinse is None else np.array(self.rinse, float)
+        if holder is not None:
+            holder[:3, 3] += pose[:3, 3] - np.asarray(self.base_from_palette, float)[:3, 3]
+        return replace(self, base_from_palette=pose, ball=np.asarray(ball, float), rinse=holder)
 
     @classmethod
     def from_dict(cls, data: dict) -> StationFix:
         if data.get("schema") != SCHEMA:
             raise ValueError(f"not a {SCHEMA} record")
+        rinse = data.get("rinse")
         return cls(data["arm"], np.asarray(data["base_from_palette"], float), np.asarray(data["ball"], float),
-                   data["measured_utc"], data["source"], dict(data.get("detail") or {}))
+                   data["measured_utc"], data["source"], dict(data.get("detail") or {}),
+                   None if rinse is None else np.asarray(rinse, float))
 
 
 def parse_utc(text: str) -> float:
@@ -67,7 +79,8 @@ def ball_in_palette(palette_urdf: Path) -> np.ndarray:
 def inkcap_rims(palette_urdf: Path, palette_yaml: Path, *, load=None, base_from_palette=None) -> list[tuple[str, np.ndarray, float]]:
     """Each inkcap as (slot, its rim's centre in palette_root, its outside radius): urdf/palette.urdf places the
     cap's support floor, and config/palette.yaml gives its outside dimensions.
-    A tilted cap gets a conservative vertical post; an absent cap retains its support."""
+    A tilted cap gets a conservative vertical post; an absent cap retains its support. A slot that stands off the
+    palette (the rinse cup, tatbot_motion.rinse) is not one of them."""
     import yaml
 
     from tatbot_motion.dip import _positive, cap_support_frame
@@ -76,10 +89,13 @@ def inkcap_rims(palette_urdf: Path, palette_yaml: Path, *, load=None, base_from_
     out = []
     joints = list(ET.parse(palette_urdf).getroot().iter('joint'))
     for name, slot in palette['slots'].items():
+        if slot.get('station', 'palette') != 'palette':
+            continue
         frame = cap_support_frame([j for j in joints if j.find('child') is not None
                                    and j.find('child').get('link') == name])
         size = palette["sizes"][slot["size"]]
-        height = 0. if load is not None and load[name].cap_present is False else _positive(size['height_m'])
+        height = (0. if load is not None and load[name].cap_present is False   # a cap stands seat_m over its pocket
+                  else _positive(size['height_m']) + float(size.get('seat_m', 0.0)))
         rotation = np.eye(3) if base_from_palette is None else np.asarray(base_from_palette)[:3, :3]
         lateral = float(np.linalg.norm((rotation @ frame[:3, 2])[:2]))
         radius = _positive(size['diameter_m'])/2
@@ -88,7 +104,7 @@ def inkcap_rims(palette_urdf: Path, palette_yaml: Path, *, load=None, base_from_
     return out
 
 # Part positions come from the installed standalone asset. These conservative radii
-# cover the camera, v11 housing and actuator, and diamond tag seat.
+# cover the camera, v11 housing and actuator, and 60 mm square tag seat.
 # The E-stop frame is its panel; its envelope centre is halfway down the housing.
 # The camera's case, plate and mount stand behind its lens, away from the probe along +X, which the lens's sphere
 # misses: on v11 the case to 12 mm behind the lens and the plate and mount 16-22 mm behind, 21.5 mm to each side,
@@ -266,9 +282,10 @@ def _level(x: np.ndarray) -> np.ndarray:
 
 def level_pose(corners_px, k, dist, camera_from_base: np.ndarray, model_corners, palette_tag: np.ndarray,
                max_tilt_rad: float = MAX_TILT_RAD) -> tuple[np.ndarray, float]:
-    """Fit level palette position/yaw to roof-tag corners; return pose and reprojection RMS.
+    """Fit a level object's position/yaw to its tag's corners; return pose and reprojection RMS.
+    The palette (its palette tag) and the rinse holder (its rinse tag) both call this.
     Seed from the more level IPPE pose; refuse if it exceeds max_tilt_rad.
-    Corner order must match the detector; palette_tag is palette_root <- palette_tag."""
+    Corner order must match the detector; palette_tag is object_root <- tag."""
     import cv2
     from scipy.optimize import least_squares
 
@@ -283,12 +300,12 @@ def level_pose(corners_px, k, dist, camera_from_base: np.ndarray, model_corners,
         camera_from_tag[:3, :3], camera_from_tag[:3, 3] = cv2.Rodrigues(rvec)[0], np.ravel(tvec)
         free.append(base_from_camera @ camera_from_tag @ tag_from_palette)
     if not free:
-        raise ValueError("no pose of the roof tag fits its corners")
+        raise ValueError("no pose of the tag fits its corners")
     guess = max(free, key=lambda pose: pose[2, 2])
     tilt = math.acos(max(-1.0, min(1.0, guess[2, 2])))
     if tilt > max_tilt_rad:
-        raise ValueError(f"the roof tag's most level pose tilts {math.degrees(tilt):.1f} deg from the arm's vertical, "
-                         f"over {math.degrees(max_tilt_rad):.0f}: not the palette standing on the table")
+        raise ValueError(f"the object's most level pose tilts {math.degrees(tilt):.1f} deg from the arm's vertical, "
+                         f"over {math.degrees(max_tilt_rad):.0f}: not the object standing on the table")
     corners = np.c_[model, np.ones(4)].T
 
     def residual(x):
@@ -330,13 +347,13 @@ def placed_at(pose: np.ndarray, palette_tag: np.ndarray, tag_in_base) -> np.ndar
     return out
 
 
-def from_poses(arm: str, poses, measured_utc: str, palette_urdf: Path, source: str, detail: dict | None = None,
-               *, agree_m: float = SHOTS_AGREE_M, agree_rad: float = SHOTS_AGREE_RAD) -> StationFix:
-    """Mean several level palette positions/yaws; refuse disagreement beyond agree_m/agree_rad.
-    Return a fix with its URDF ball position, exposure time, source and spread evidence."""
+def mean_level(poses, what: str, *, agree_m: float = SHOTS_AGREE_M,
+               agree_rad: float = SHOTS_AGREE_RAD) -> tuple[np.ndarray, float, float]:
+    """(the mean of several shots' level poses of one thing, their largest shift from it in metres, their largest
+    turn in radians); ValueError when they disagree beyond agree_m or agree_rad."""
     poses = [np.asarray(pose, float) for pose in poses]
     if not poses:
-        raise ValueError("no shot measured the station")
+        raise ValueError(f"no shot measured the {what}")
     yaws = np.array([math.atan2(pose[1, 0], pose[0, 0]) for pose in poses])
     yaw = math.atan2(float(np.mean(np.sin(yaws))), float(np.mean(np.cos(yaws))))
     position = np.mean([pose[:3, 3] for pose in poses], axis=0)
@@ -344,8 +361,15 @@ def from_poses(arm: str, poses, measured_utc: str, palette_urdf: Path, source: s
     turn = max(abs(math.remainder(float(y) - yaw, 2.0 * math.pi)) for y in yaws)
     if shift > agree_m or turn > agree_rad:
         raise ValueError(f"the {len(poses)} shots disagree by up to {shift * 1000:.1f} mm and {math.degrees(turn):.2f} "
-                         "deg: the palette moved during the fix, or a shot saw something else")
-    base_from_palette = _level(np.array([*position, yaw]))
+                         f"deg: the {what} moved during the fix, or a shot saw something else")
+    return _level(np.array([*position, yaw])), shift, turn
+
+
+def from_poses(arm: str, poses, measured_utc: str, palette_urdf: Path, source: str, detail: dict | None = None,
+               *, agree_m: float = SHOTS_AGREE_M, agree_rad: float = SHOTS_AGREE_RAD) -> StationFix:
+    """Mean several level palette positions/yaws; refuse disagreement beyond agree_m/agree_rad.
+    Return a fix with its URDF ball position, exposure time, source and spread evidence."""
+    base_from_palette, shift, turn = mean_level(poses, "palette", agree_m=agree_m, agree_rad=agree_rad)
     ball = (base_from_palette @ np.append(ball_in_palette(palette_urdf), 1.0))[:3]
     detail = dict(detail or {}, shots=len(poses), shot_spread_mm=round(shift * 1000.0, 3),
                   shot_spread_deg=round(math.degrees(turn), 3))
@@ -389,6 +413,15 @@ FIX_HEIGHT_M = 0.004
 # 12.1 mm low (2026-10-22) is now refused before any height is read, by the sweep's in-focus sighting and scale checks.
 FIX_HEIGHT_CAMERA_M = 0.012
 CARRY_HEIGHT_XY_M = 0.003
+# What measured a touch's ball height (StationTouch.height_source), each an arm's own reading of the ball's top: the
+# palette camera's (calib height), the reference the wrist gauge is fitted against, and the wrist gauge's over the probe
+# body's white top (calib height --camera), which stands in while the palette camera cannot read (2026-11-21).
+PALETTE_CAMERA, WRIST_GAUGE = "the palette camera", "the wrist gauge"
+
+
+def height_measured(touch) -> bool:
+    """Whether an arm's reading of the ball's top (the palette camera's or the wrist gauge's) set `touch`'s height."""
+    return any(source in touch.height_source for source in (PALETTE_CAMERA, WRIST_GAUGE))
 
 
 def touch_path(arm: str) -> Path:
@@ -445,16 +478,31 @@ def load_touch(arm: str, path: Path | None = None) -> StationTouch:
 
     path = path or touch_path(arm)
     if not path.is_file():
-        raise StaleStationError(f"the station has not been touched with the {arm} arm: tatbot ros calib run --arm "
-                                f"{arm} --station-only")
+        raise StaleStationError("the station has not been touched: tatbot ros calib run --station-only")
     return StationTouch.from_dict(json.loads(path.read_text()))
 
 
+# A shift both fixes' rinse holders share is the camera's, not the palette's. Overnight the overhead's fixes of the
+# palette stepped 1.04 mm in x and the rinse holder's, 200 mm off, 1.4-1.6 mm the same way; the step was carried
+# into every dip, and a touch with the fitted tool then found the ball 1.1 mm from that aim and 0.1 mm from the old
+# touch's own (ros-calib run 76dc, 2026-11-22). The holder stands apart from the palette, so the two moving alike
+# within the fix's repeatability is the view that moved; a palette moved on the table leaves the holder behind.
+def view_shifted(before: StationFix, after: StationFix) -> bool:
+    """Whether the palette's shift between two fixes is one the rinse holder they both placed shares within the
+    fix's repeatability (MOVED_M): the camera's view moved, and the palette stands where it was touched."""
+    if before.rinse is None or after.rinse is None:
+        return False
+    palette = (np.asarray(after.ball, float) - np.asarray(before.ball, float))[:2]
+    holder = (np.asarray(after.rinse, float)[:3, 3] - np.asarray(before.rinse, float)[:3, 3])[:2]
+    tolerance = max(MOVED_M.get(before.source, 0.003), MOVED_M.get(after.source, 0.003))
+    return bool(np.linalg.norm(palette - holder) <= tolerance)
+
+
 def _carried_ball(touch: StationTouch, fix: StationFix, delta) -> np.ndarray:
-    """The touched ball at the tcp now (delta since the touches), carried across by the fixes' own shift once the
-    palette moved past the fix's repeatability (MOVED_M)."""
+    """Apply the TCP change at the touch rotation. Add the ball's measured XY shift if station_moved detects
+    translation or rotation beyond repeatability and view_shifted finds no shared shift with the rinse holder."""
     ball = touch.ball + touch.rotation @ delta
-    if station_moved(touch.fix, fix)["moved"]:
+    if station_moved(touch.fix, fix)["moved"] and not view_shifted(touch.fix, fix):
         ball[:2] += (np.asarray(fix.ball, float) - np.asarray(touch.fix.ball, float))[:2]
     return ball
 
@@ -463,12 +511,11 @@ def touched_palette(touch: StationTouch, fix: StationFix, *, tool_id: str, tcp_m
                     palette_urdf: Path, same_body: bool = False, check_height: bool = True) -> np.ndarray:
     """<arm>/base_link <- palette_root for aiming at the caps: the fresh fix's rotation about the touched ball.
 
-    Refused (StaleStationError) when the touches cannot speak for now: another tool, another joint model, another
-    registration (the fix would not be comparable), a tcp moved past TOUCH_TCP_CHANGE_M, or a palette the fix sees
-    moved past DIP_MOVED_M or DIP_MOVED_RAD since; one moved less, past the fix's repeatability (MOVED_M), carries the
-    ball across by the fixes' shift. A tcp moved less (a probe calibration adopted since) carries the ball with it: at the touches'
-    rotation the same joints put the new tcp R (t_new - t_old) further on. Another cartridge in the same machine
-    (`same_body`: tatbot_description.same_machine) carries it the same way: its tcp is the touched cartridge's
+    Raises StaleStationError for another arm, an incompatible tool, changed joint offsets or registration, a TCP
+    change over TOUCH_TCP_CHANGE_M, or palette translation over DIP_MOVED_M or rotation over DIP_MOVED_RAD.
+    Within those limits, _carried_ball applies the TCP change and any lateral palette correction.
+    At the touches' rotation the same joints put the new tcp R (t_new - t_old) further on. Another cartridge
+    in the same machine (`same_body`: tatbot_description.same_machine) carries it the same way: its tcp is the touched cartridge's
     plus their tips' difference, which the wrist gauge's fits of the two measure. `check_height` False skips the
     touched height against the overhead fix's: the overhead's registration through the wrist (tatbot_calib.overhead)
     places its views by the touch while that registration is what stands the two apart."""
@@ -490,22 +537,23 @@ def touched_palette(touch: StationTouch, fix: StationFix, *, tool_id: str, tcp_m
             why = (f"the palette moved {moved['shift_m'] * 1000:.1f} mm, {math.degrees(moved['rotation_rad']):.2f} deg "
                    f"since the touch ({touch.fix.measured_utc})")
     if why is not None:
-        raise StaleStationError(f"{why}: touch the station again (tatbot ros calib run --arm {fix.arm} --station-only)")
+        raise StaleStationError(f"{why}: touch the station again (tatbot ros calib run --station-only)")
     ball = _carried_ball(touch, fix, delta)
     height = float(ball[2] - np.asarray(fix.ball, float)[2])
-    limit = FIX_HEIGHT_CAMERA_M if "palette camera" in touch.height_source else FIX_HEIGHT_M
+    limit = FIX_HEIGHT_CAMERA_M if height_measured(touch) else FIX_HEIGHT_M
     if check_height and abs(height) > limit:
         raise StaleStationError(
             f"the touched ball stands {height * 1000:+.1f} mm from the overhead fix in height (at most "
-            f"{limit * 1000:.1f}): measure its height with the palette camera (tatbot ros calib height --arm "
-            f"{fix.arm}), or touch the station again")
+            f"{limit * 1000:.1f}): measure its height with the palette camera (tatbot ros calib height) or, while "
+            "that camera cannot read, the wrist gauge (tatbot ros calib height --camera wrist_1), or touch the "
+            "station again")
     return anchored(fix.base_from_palette, ball, ball_in_palette(palette_urdf))
 
 
 def carry_height(touch: StationTouch, previous: StationTouch | None) -> tuple[StationTouch, str]:
-    """A re-touch keeps the camera's height of the touch it replaces (the touches cannot measure the ball's top):
-    the same tool, joint model and registration, and the ball moved less than CARRY_HEIGHT_XY_M across. Returns the
-    touch to adopt and what happened to the height, for the log."""
+    """A re-touch without its own height source inherits the previous ball Z and its recorded source when the
+    arm, tool, TCP, joint offsets and registration match and the XY displacement is at most 3 mm. The source
+    can be the palette camera or the wrist gauge. Return the touch to adopt and a note for the log."""
     if previous is None or not previous.height_source or touch.height_source:
         return touch, ""
     across = float(np.linalg.norm(np.asarray(touch.ball, float)[:2] - np.asarray(previous.ball, float)[:2]))
@@ -517,7 +565,7 @@ def carry_height(touch: StationTouch, previous: StationTouch | None) -> tuple[St
         why = "another tool, joint model, tcp or registration" if not same else f"the ball moved {across * 1000:.1f} mm"
         return touch, (f"the camera's height of touch {previous.run} does not carry ({why}): this touch's height is the "
                        "touches' own, which cannot measure the ball's top; measure it before dipping "
-                       f"(tatbot ros calib height --arm {touch.arm})")
+                       f"(tatbot ros calib height)")
     ball = np.asarray(touch.ball, float).copy()
     dropped = float(ball[2] - previous.ball[2])
     ball[2] = float(previous.ball[2])

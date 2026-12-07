@@ -1,8 +1,7 @@
-"""The lab: studies of what the rig can tattoo, as trials in cells read with the rig's cameras; offline."""
+"""The lab: studies of what the rig can tattoo, as trials in cells planned offline and run/captured on the rig."""
 from __future__ import annotations
 
 from tatbot_cli.registry import MOTION_AUTO, OFFLINE, declare_noun, verb
-from tatbot_cli.stack import drawing_arm
 
 from ._common import sh
 
@@ -19,11 +18,10 @@ def _new_args(p):
     p.add_argument("--id", required=True, help="the study's id, a directory under the lab root")
     p.add_argument("--question", required=True)
     p.add_argument("--stencil", required=True, help="the generated print its cells sit on (its directory)")
-    p.add_argument("--arm", help="the drawing arm, whose caps the palette names (default: the first of stack.yaml arms)")
     p.add_argument("--cell-mm", default="16", help="a cell's side; one cell is centred on each grid marker")
     p.add_argument("--cartridges", required=True, help="tool ids, in the order to fit them")
     p.add_argument("--inks", required=True, help="catalogue ink ids")
-    p.add_argument("--palette", required=True, help="ink=slot,...,water=slot: the caps that hold them")
+    p.add_argument("--palette", required=True, help="ink=slot,...: the cap that holds each ink (rinses go into the rinse cup)")
     p.add_argument("--techniques", help="line,carry,solid,whip,corners by default")
     p.add_argument("--bound", action="append", default=[], help="setting=low:high, repeated; trim_mm and "
                    "speed_mm_s are always needed (dose_per_mm, pokes per mm, may stand for the speed), other "
@@ -37,12 +35,11 @@ def _new_args(p):
       args=_new_args, wraps=(*WRAPS, f"{LIB}/tile.py"), doc="docs/lab.md",
       example=("--id", "card-3rl", "--question", "What does the 3RL lay at each depth?", "--stencil",
                "/tmp/stencil-bef888", "--cartridges", "lutin-3rl-bugpin", "--inks",
-               "true_black,bright_red", "--palette", "true_black=inkcap_large_2,bright_red=inkcap_medium_1,"
-               "water=inkcap_large_1", "--bound", "trim_mm=-2.5:-1.0", "--bound", "speed_mm_s=2.5:6"),
+               "true_black,bright_red", "--palette", "true_black=inkcap_large_2,bright_red=inkcap_medium_1", "--bound", "trim_mm=-2.5:-1.0", "--bound", "speed_mm_s=2.5:6"),
       invariants=("A study is written once; its machine constants default to 6.0 V, 51 Hz and a 4.0 mm stroke.",
                   "Records live under TATBOT_LAB_ROOT or ~/tatbot-lab, never in the repo."))
 def lab_new(ctx, ns, rest):
-    args = ["new", "--id", ns.id, "--question", ns.question, "--stencil", ns.stencil, "--arm", ns.arm or drawing_arm(),
+    args = ["new", "--id", ns.id, "--question", ns.question, "--stencil", ns.stencil,
             "--cell-mm", ns.cell_mm, "--cartridges", ns.cartridges, "--inks", ns.inks, "--palette", ns.palette]
     for name in ("techniques", "constants"):
         if value := getattr(ns, name):
@@ -66,7 +63,7 @@ def _propose_args(p):
     p.add_argument("--cartridge", help="with --search: the cartridge (default the study's first)")
     p.add_argument("--ink", help="with --search: the ink (default the study's first)")
     p.add_argument("--seed", help="with --search: the random seed (default 0)")
-    p.add_argument("--max-runs", dest="max_runs", help="with --search: distinct depth and speed pairs, each a run "
+    p.add_argument("--max-runs", dest="max_runs", help="with --search: distinct depths, speeds and voltages together, each a run "
                                                        "(default 3)")
 
 
@@ -89,7 +86,7 @@ def _map_args(p):
     p.add_argument("study")
 
 
-@verb(noun="lab", verb="map", tier=OFFLINE, visibility="public", audience="primary",
+@verb(noun="lab", verb="map", tier=OFFLINE, visibility="public", audience="primary", output="json",
       disposition="shows which marks a study has reached, so the search can aim at the rest",
       effects=EFFECTS, summary="each archive's bins of darkness and its second descriptor, and the elite trial of each",
       args=_map_args, wraps=(*WRAPS, f"{LIB}/search.py"), doc="docs/lab.md", example=("card-3rl",),
@@ -120,12 +117,28 @@ def _status_args(p):
     p.add_argument("study", nargs="?", help="one study (default every study under the lab root)")
 
 
-@verb(noun="lab", verb="status", tier=OFFLINE, visibility="public", audience="primary",
+@verb(noun="lab", verb="status", tier=OFFLINE, visibility="public", audience="primary", output="json",
       disposition="what each study has proposed, planned, drawn and read, and which cells it has spent",
       effects=EFFECTS, summary="each study's trials by status, its plans and the cells used on each sheet",
       args=_status_args, wraps=WRAPS, doc="docs/lab.md", example=("card-3rl",))
 def lab_status(ctx, ns, rest):
     return sh(ctx, SCRIPT, "status", *([ns.study] if ns.study else []), *(["--json"] if ctx.json else []), *rest)
+
+
+def _record_args(p):
+    p.add_argument("studies", nargs="+", help="the studies the experiment ran")
+    p.add_argument("--id", required=True, help="the experiment's directory name, e.g. 2026-11-16-xarm-lab")
+    p.add_argument("--out", help="the wiki's experiments directory: writes OUT/ID/README.md (default stdout)")
+
+
+@verb(noun="lab", verb="record", tier=OFFLINE, visibility="public", audience="primary",
+      disposition="writes a lab day's wiki experiment from its studies instead of by hand",
+      effects=EFFECTS, summary="the wiki experiment record of studies: question, bounds and every read trial's numbers",
+      args=_record_args, wraps=(*WRAPS, f"{LIB}/record.py"), doc="docs/lab.md",
+      example=("card-3rl", "--id", "2026-11-16-xarm-lab"),
+      invariants=("Numbers come from the ledger only: each trial's latest wrist and overhead reads after its draw.",))
+def lab_record(ctx, ns, rest):
+    return sh(ctx, SCRIPT, "record", *ns.studies, "--id", ns.id, *(["--out", ns.out] if ns.out else []), *rest)
 
 
 def _capture_args(p):
@@ -134,23 +147,25 @@ def _capture_args(p):
     p.add_argument("--run", required=True)
     p.add_argument("--side", required=True, choices=("before", "after", "dry"),
                    help="before the run draws, after it, or dry: the same views once the ink has dried")
-    p.add_argument("--rest-view", action="store_true", help="the one view where the arm stands, no motion")
+    p.add_argument("--rest-view", action="store_true",
+                   help="take one wrist view where the arm stands. The usual wake and landing steps still apply")
     p.add_argument("--no-overhead", dest="overhead", action="store_false", help="no overhead D555 view")
     p.add_argument("--overhead-only", action="store_true", help="the overhead's view alone: the arm is not touched")
     p.add_argument("--sheet-at", dest="sheet_at", metavar="X,Y",
-                   help="aim at the sheet nearest this point, mm in the arm's base, as the overhead reads it (no "
-                        "set-up; `tatbot ros page` lists them); after and dry take the before side's")
+                   help="aim at the sheet nearest this point in the arm's base (mm) using overhead tracking. "
+                        "After and dry default to the before capture's selection")
 
 
 @verb(noun="lab", verb="capture", tier=MOTION_AUTO, visibility="public", audience="primary",
       disposition="photographs a run's cells on the rig before it draws and after, for `lab read`",
       effects=(*EFFECTS, "remote_exec", "autonomous_motion"),
-      summary="a run's cells photographed by the overhead and every wrist camera from a hold over each (tatbot ros views)",
+      summary="photograph the run from overhead, then take wrist views over each cell",
       args=_capture_args, wraps=(*WRAPS, "scripts/lib/tatbot_cli/tatbot_ros.py",
                                  "ros/tatbot_session/tatbot_session/views.py"), doc="docs/lab.md",
       example=("card-3rl", "--plan", "p0001", "--run", "run-01", "--side", "before"),
-      invariants=("The after side aims by the page the before side used, so the views stand at the same poses.",
-                  "Before leaves the arm holding for the draw; after lands it. Frames go to <run>/views/<side>/."))
+      invariants=("By default, after and dry aim the wrist views using the sheet or page run from before.",
+                  "Wrist capture wakes a landed arm. Before leaves it holding for the draw. After and dry land it.",
+                  "--overhead-only captures without operating the arm. Frames go to <run>/views/<side>/."))
 def lab_capture(ctx, ns, rest):
     flags = [flag for flag, on in (("--rest-view", ns.rest_view), ("--no-overhead", not ns.overhead),
                                    ("--overhead-only", ns.overhead_only)) if on]

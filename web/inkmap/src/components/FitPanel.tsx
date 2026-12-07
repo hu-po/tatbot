@@ -1,11 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { artProfile, knownInks } from "../core/art-image.ts";
 import { thinInks, type ArtProfile } from "../core/art-profile.ts";
 import type { ArtRecord } from "../core/art.ts";
 import { buildDecal } from "../core/decal.ts";
 import { estimateCost, formatMinutes } from "../core/estimate.ts";
 import { inkById, INKS, MAX_INKS } from "../core/inks.ts";
-import { OVERLAP_NOTICE_SHARE, overlapShare } from "../core/overlap.ts";
+import { overlappingPlacements } from "../core/overlap.ts";
 import { renderAtOtherWidth } from "../core/render-record.ts";
 import type { Placement } from "../core/schema.ts";
 import { fitWidthMm, overflowMm, STENCIL_TILES, type StencilTile } from "../core/tiles.ts";
@@ -13,6 +13,8 @@ import { importRenders } from "../exports.ts";
 import { useSettled } from "../settled.ts";
 import { renderFor, useStore } from "../store.ts";
 import { useUi } from "../ui.ts";
+
+const TissuePanel = lazy(() => import("./TissuePanel.tsx").then(module => ({ default: module.TissuePanel })));
 
 function verdict(tile: StencilTile, size: readonly [number, number]): string | null {
   const [wide, tall] = overflowMm(tile, size);
@@ -67,27 +69,28 @@ export function FitPanel({ placement }: { placement: Placement }) {
   const tile = STENCIL_TILES.find((item) => item.id === tileId)!;
   const size = placement.size_mm;
   const profile = useArtProfile(record);
-  const settled = useSettled(placement);
-  const wrapDeg = useMemo(() => {
-    if (!body) return null;
+  const placements = useStore((s) => s.placements);
+  const settledPlacements = useSettled(placements);
+  const settled = settledPlacements.find((p) => p.id === placement.id);
+  const [tissueOpen, setTissueOpen] = useState(false);
+  const footprint = useMemo(() => {
+    if (!body || !settled) return null;
     try {
       const built = buildDecal(body.restSkin.geometry, body.skin.geometry,
         { anchor: settled.anchor, rotationRad: settled.rotation_rad, sizeMm: settled.size_mm });
       built.geometry.dispose();
-      return built.quality.wrapDeg;
+      return { wrapDeg: built.quality.wrapDeg, faces: built.chartFaces };
     } catch { return null; }
   }, [body, settled]);
   const renders = useStore((s) => s.renders);
   const stockRenders = useStore((s) => s.stockRenders);
   const showRender = useStore((s) => s.showRender);
   const toggleRender = useStore((s) => s.toggleRender);
-  const placements = useStore((s) => s.placements);
   const designs = useStore((s) => s.designs);
   const overlapping = useMemo(() => {
-    if (!body) return [];
-    return placements.filter((other) => other.id !== settled.id && overlapShare(body.restSkin.geometry, settled, other) >= OVERLAP_NOTICE_SHARE)
-      .map((other) => designs.find((d) => d.id === other.design_id)?.name ?? other.design_id);
-  }, [body, settled, placements, designs]);
+    if (!body || !settled) return [];
+    return overlappingPlacements(body.restSkin.geometry, settled, settledPlacements);
+  }, [body, settled, settledPlacements]);
   const inks = record?.palette?.inks ?? [];
   const cost = profile && estimateCost(profile.coverage, size, inks.length);
   const thin = profile && record ? thinInks(profile, knownInks(record), size[0]) : [];
@@ -115,11 +118,19 @@ export function FitPanel({ placement }: { placement: Placement }) {
       <dl className="fit-row">
         {render ? <><dt>Time</dt><dd>{formatMinutes(render.minutes)}, {render.dips} dips, {render.rinses} rinses</dd></>
           : cost && <><dt>Time</dt><dd>about {formatMinutes(cost.minutes)}, {Math.round(cost.dips / 5) * 5} dips</dd></>}
-        {wrapDeg !== null && <><dt>Wraps</dt><dd>{Math.round(wrapDeg)}° of the skin's curve</dd></>}
+        {footprint && <><dt>Wraps</dt><dd>{Math.round(footprint.wrapDeg)}° of the skin's curve</dd></>}
         {render ? render.lost_inks.length > 0 && <><dt>Detail</dt><dd className="warn">{render.lost_inks.map((id) => <div key={id}>{inkById.get(id)?.name ?? id} drew nothing at this size</div>)}</dd></>
           : thin.length > 0 && <><dt>Detail</dt><dd className="warn">{thin.map(({ ink, minWidthMm }) => <div key={ink.id}>{ink.name} may be lost below about {Math.ceil(minWidthMm)} mm</div>)}</dd></>}
-        {overlapping.length > 0 && <><dt>Overlaps</dt><dd className="warn">{overlapping.join(", ")}</dd></>}
+        {overlapping.length > 0 && <><dt>Overlaps</dt><dd className="warn">
+          {overlapping.map((other) => designs.find((d) => d.id === other.design_id)?.name ?? other.design_id).join(", ")}
+        </dd></>}
       </dl>
+      <details className="tissue" onToggle={event => setTissueOpen(event.currentTarget.open)}>
+        <summary>Tissue prior</summary>
+        {tissueOpen && <Suspense fallback={<p>Loading tissue field…</p>}>
+          <TissuePanel faces={settled === placement ? footprint?.faces : undefined}/>
+        </Suspense>}
+      </details>
       {record && <><h3>Inks</h3><InkChips designId={placement.design_id} inks={inks} /></>}
       <h3>Robot render</h3>
       {render && <label className="fit-check"><input type="checkbox" checked={showRender} onChange={toggleRender} />Show it on the body</label>}

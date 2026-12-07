@@ -1,15 +1,15 @@
-"""Adopting a probe tip candidate (tatbot_calib.program, or the joint-6 sweep's, tatbot_calib.sweep): the fitted
-cartridge's tip, for the record its ROS owner keeps (cartridge_fit).
+"""Adopting a probe tip candidate (tatbot_calib.program, the joint-7 sweep's tatbot_calib.sweep, or a cartridge swap's
+tatbot_calib.swap): the fitted cartridge's tip, for the record its ROS owner keeps (cartridge_fit).
 
-`tatbot ros calib apply --run ID` calls this on the ROS owner when the operator asks for it. It sets the arm's
-pen_tip_offset_x/y to the tip the run fitted across the axis, and its _z to the fitted length when the run measured it
-(a sweep's tilts: `fit.length_measured`), carries mechanical_contact_* along with the tip, and names the run in the
-touch-off record. The fitted tip (`fit.tip_m`) is the tip in the tool mount itself, not a change to the tip the run
-was commanded with (`tip0_m`): a run adopted twice, or after a newer one, gives the same tip. A candidate measured
-with another tool than the one fitted now is refused, because its tip belongs to that
-tool. A cartridge's first adoption (its tip still nominal: `tool_fit.status: nominal`) writes the touch-off record in
-place of that mark, its contact at the nominal tip and its reference and profile the tool datasheet's `calibration`,
-before the run moves them. Pure: no ROS import, no file.
+`tatbot ros calib apply --run ID` (and `tatbot ros calib swap`) calls this on the ROS owner to adopt a run. It sets the
+arm's pen_tip_offset_x/y to the tip the run fitted across the axis, and its _z to the fitted length when the run
+measured it (a sweep's tilts: `fit.length_measured`), carries mechanical_contact_* along with the tip, and names the run
+in the touch-off record. The fitted tip (`fit.tip_m`) is the tip in the tool mount itself, not a change to the tip the
+run was commanded with (`tip0_m`): a run adopted twice, or after a newer one, gives the same tip. A candidate measured
+with another tool than the one fitted now is refused, because its tip belongs to that tool. A cartridge's first
+adoption (its tip still nominal: `tool_fit.status: nominal`) writes the touch-off record in place of that mark, its
+contact at the nominal tip and its reference and profile the tool datasheet's `calibration`, before the run moves
+them. Pure: no ROS import, no file.
 """
 from __future__ import annotations
 

@@ -1,6 +1,6 @@
 {
   "inklang": "0.4",
-  "comment": "Inklang site lexicon v0.4: 59 leaf body sites for tattoo placement language. Scope: standard commercial tattoo placements. IDs are stable keys (mesh-independent) and never rename; the region atlas maps them to faces per body. laterality: sided = takes left/right, midline = center only, any = both. level (upper/lower/mid) is a separate slot from aspect. geometry: flat | wrap | crease. `parent` marks a leaf that is a sub-part of another leaf (containment rolls up). `anchor` hints where the default point goes: centroid (default) | extremum_front | extremum_back. ncic_site = the ANSI/NIST-NCIC base site each leaf refines; snomed = SNOMED CT cross-reference where known.",
+  "comment": "Inklang site lexicon v0.4: 59 leaf body sites for tattoo placement language. Scope: standard commercial tattoo placements. IDs are stable keys (mesh-independent) and never rename; the region atlas maps them to faces per body. laterality: sided = takes left/right, midline = center only, any = both. level (upper/lower/mid) is a separate slot from aspect. geometry: flat | wrap | crease. `parent` marks a leaf that is a sub-part of another leaf (containment rolls up). `anchor` hints where the default point goes: centroid (default) | extremum_front | extremum_back. ncic_site = the ANSI/NIST-NCIC base site each leaf refines; fma = Foundational Model of Anatomy (FMA 5.1.0, UW SIG, CC BY 4.0) cross-reference to the body/surface/skin region (omitted where FMA only models an underlying deep muscle or joint); uberon = Uberon multi-species anatomy ontology (CC BY 3.0) cross-reference to the body/surface/skin region (omitted where Uberon only models an underlying bone, muscle, tendon, or joint). Cross-references come from openly licensed ontologies only.",
   "laterality_words": {
     "left": [],
     "right": [],
@@ -17,8 +17,12 @@
       "outside",
       "lateral"
     ],
-    "front": [],
-    "back": [],
+    "front": [
+      "anterior"
+    ],
+    "back": [
+      "posterior"
+    ],
     "side": [],
     "top": []
   },
@@ -29,8 +33,11 @@
       "laterality": "midline",
       "geometry": "wrap",
       "ncic_site": "HEAD",
+      "fma": "FMA:46494",
+      "uberon": "UBERON:0000403",
       "aliases": [
-        "head"
+        "head",
+        "top of the head"
       ]
     },
     "face": {
@@ -38,14 +45,22 @@
       "group": "head",
       "laterality": "midline",
       "geometry": "flat",
-      "ncic_site": "FACE"
+      "ncic_site": "FACE",
+      "fma": "FMA:24728",
+      "uberon": "UBERON:0001456"
     },
     "cheek": {
       "name": "cheek",
       "group": "head",
       "laterality": "sided",
       "geometry": "flat",
-      "ncic_site": "CHEEK"
+      "ncic_site": "CHEEK",
+      "fma": "FMA:46476",
+      "uberon": "UBERON:0001567",
+      "aliases": [
+        "buccal region",
+        "cheekbone"
+      ]
     },
     "chin": {
       "name": "chin",
@@ -53,14 +68,27 @@
       "laterality": "midline",
       "geometry": "wrap",
       "ncic_site": "CHIN",
-      "anchor": "extremum_front"
+      "fma": "FMA:46495",
+      "uberon": "UBERON:0008199",
+      "anchor": "extremum_front",
+      "aliases": [
+        "mentum"
+      ]
     },
     "ear": {
       "name": "ear",
       "group": "head",
       "laterality": "sided",
       "geometry": "crease",
-      "ncic_site": "EAR"
+      "ncic_site": "EAR",
+      "fma": "FMA:52781",
+      "uberon": "UBERON:0001691",
+      "aliases": [
+        "outer ear",
+        "external ear",
+        "pinna",
+        "auricle"
+      ]
     },
     "behind_ear": {
       "name": "behind the ear",
@@ -68,8 +96,14 @@
       "laterality": "sided",
       "geometry": "crease",
       "ncic_site": "EAR",
+      "fma": "FMA:322630",
+      "uberon": "UBERON:8480047",
       "aliases": [
-        "behind ear"
+        "behind ear",
+        "postauricular",
+        "retroauricular",
+        "retroauricular region",
+        "mastoid"
       ]
     },
     "jaw": {
@@ -78,8 +112,12 @@
       "laterality": "sided",
       "geometry": "crease",
       "ncic_site": "FACE",
+      "fma": "FMA:54396",
+      "uberon": "UBERON:0011595",
       "aliases": [
-        "jawline"
+        "jawline",
+        "mandible",
+        "jaw line"
       ]
     },
     "neck": {
@@ -88,6 +126,8 @@
       "laterality": "any",
       "geometry": "wrap",
       "ncic_site": "NECK",
+      "fma": "FMA:7155",
+      "uberon": "UBERON:0000974",
       "aspects": [
         "front",
         "side",
@@ -100,11 +140,13 @@
       "laterality": "sided",
       "geometry": "wrap",
       "ncic_site": "SHOULDER",
-      "snomed": "23547007",
+      "fma": "FMA:25202",
+      "uberon": "UBERON:0001467",
       "aliases": [
         "shoulder cap",
         "deltoid",
-        "delt"
+        "delt",
+        "deltoid region"
       ],
       "aspects": [
         "front",
@@ -117,8 +159,10 @@
       "laterality": "sided",
       "geometry": "flat",
       "ncic_site": "SHOULDER",
+      "fma": "FMA:87581",
       "aliases": [
-        "scapula"
+        "scapula",
+        "scapular region"
       ]
     },
     "bicep": {
@@ -127,13 +171,16 @@
       "laterality": "sided",
       "geometry": "wrap",
       "ncic_site": "UPPER ARM",
+      "fma": "FMA:37673",
       "aspects": [
         "inner",
         "outer"
       ],
       "aliases": [
         "biceps",
-        "upper arm"
+        "upper arm",
+        "brachium",
+        "biceps brachii"
       ]
     },
     "tricep": {
@@ -142,13 +189,16 @@
       "laterality": "sided",
       "geometry": "wrap",
       "ncic_site": "UPPER ARM",
+      "fma": "FMA:37676",
       "aspects": [
         "inner",
         "outer"
       ],
       "aliases": [
         "triceps",
-        "back of the arm"
+        "back of the arm",
+        "triceps brachii",
+        "back of arm"
       ]
     },
     "elbow": {
@@ -157,7 +207,14 @@
       "laterality": "sided",
       "geometry": "crease",
       "ncic_site": "ELBOW",
-      "anchor": "extremum_back"
+      "fma": "FMA:24901",
+      "uberon": "UBERON:0001461",
+      "anchor": "extremum_back",
+      "aliases": [
+        "olecranon",
+        "cubital region",
+        "point of the elbow"
+      ]
     },
     "elbow_ditch": {
       "name": "elbow ditch",
@@ -165,12 +222,16 @@
       "laterality": "sided",
       "geometry": "crease",
       "ncic_site": "ELBOW",
-      "snomed": "17957002",
+      "fma": "FMA:39848",
       "aliases": [
         "elbow crease",
         "elbow pit",
         "inner elbow",
-        "antecubital fossa"
+        "antecubital fossa",
+        "cubital fossa",
+        "antecubital",
+        "crook of the arm",
+        "crook of the elbow"
       ]
     },
     "forearm": {
@@ -179,9 +240,16 @@
       "laterality": "sided",
       "geometry": "wrap",
       "ncic_site": "FOREARM",
+      "fma": "FMA:9663",
+      "uberon": "UBERON:0002386",
       "aspects": [
         "inner",
         "outer"
+      ],
+      "aliases": [
+        "antebrachium",
+        "antebrachial region",
+        "lower arm"
       ]
     },
     "wrist": {
@@ -190,9 +258,15 @@
       "laterality": "sided",
       "geometry": "wrap",
       "ncic_site": "WRIST",
+      "fma": "FMA:24922",
+      "uberon": "UBERON:0004452",
       "aspects": [
         "inner",
         "outer"
+      ],
+      "aliases": [
+        "carpus",
+        "carpal region"
       ]
     },
     "hand": {
@@ -201,9 +275,14 @@
       "laterality": "sided",
       "geometry": "flat",
       "ncic_site": "HAND",
+      "fma": "FMA:9712",
+      "uberon": "UBERON:0002398",
       "aspects": [
         "top",
         "side"
+      ],
+      "aliases": [
+        "manus"
       ]
     },
     "palm": {
@@ -211,7 +290,17 @@
       "group": "arm",
       "laterality": "sided",
       "geometry": "flat",
-      "ncic_site": "HAND"
+      "ncic_site": "HAND",
+      "fma": "FMA:24920",
+      "uberon": "UBERON:0008878",
+      "aliases": [
+        "palm of the hand",
+        "palm of hand",
+        "palmar hand",
+        "palmar surface",
+        "thenar",
+        "hypothenar"
+      ]
     },
     "fingers": {
       "name": "fingers",
@@ -219,9 +308,13 @@
       "laterality": "sided",
       "geometry": "wrap",
       "ncic_site": "FINGER",
+      "fma": "FMA:9666",
+      "uberon": "UBERON:0002389",
       "plural": true,
       "aliases": [
-        "finger"
+        "finger",
+        "manual digit",
+        "manual digits"
       ]
     },
     "knuckles": {
@@ -232,7 +325,12 @@
       "ncic_site": "FINGER",
       "plural": true,
       "aliases": [
-        "knuckle"
+        "knuckle",
+        "mcp joints",
+        "mcp joint",
+        "metacarpophalangeal joints",
+        "metacarpophalangeal joint",
+        "mcp"
       ]
     },
     "chest": {
@@ -241,9 +339,13 @@
       "laterality": "midline",
       "geometry": "flat",
       "ncic_site": "CHEST",
+      "fma": "FMA:24816",
+      "uberon": "UBERON:0001443",
       "aspects": [],
       "aliases": [
-        "chest panel"
+        "chest panel",
+        "thorax",
+        "anterior chest"
       ]
     },
     "pec": {
@@ -252,9 +354,13 @@
       "laterality": "sided",
       "geometry": "flat",
       "ncic_site": "CHEST",
+      "fma": "FMA:24850",
       "aliases": [
         "pecs",
-        "pectoral"
+        "pectoral",
+        "pectoralis",
+        "pectoral region",
+        "pectorals"
       ]
     },
     "collarbone": {
@@ -263,10 +369,11 @@
       "laterality": "sided",
       "geometry": "crease",
       "ncic_site": "CHEST",
-      "snomed": "91009005",
+      "fma": "FMA:322175",
       "aliases": [
         "collar bone",
-        "clavicle"
+        "clavicle",
+        "clavicular region"
       ]
     },
     "sternum": {
@@ -275,7 +382,11 @@
       "laterality": "midline",
       "geometry": "flat",
       "ncic_site": "CHEST",
-      "snomed": "244107007"
+      "fma": "FMA:75025",
+      "aliases": [
+        "breastbone",
+        "sternal region"
+      ]
     },
     "underboob": {
       "name": "underboob",
@@ -283,9 +394,14 @@
       "laterality": "midline",
       "geometry": "crease",
       "ncic_site": "BREAST",
+      "fma": "FMA:62109",
+      "uberon": "UBERON:0013692",
       "aliases": [
         "underbust",
-        "under bust"
+        "under bust",
+        "inframammary fold",
+        "inframammary crease",
+        "under the bust"
       ]
     },
     "ribs": {
@@ -294,13 +410,16 @@
       "laterality": "sided",
       "geometry": "wrap",
       "ncic_site": "CHEST",
-      "snomed": "34284005",
+      "fma": "FMA:10428",
+      "uberon": "UBERON:0016403",
       "aspects": [],
       "aliases": [
         "rib",
         "rib cage",
         "ribcage",
-        "flank"
+        "flank",
+        "thoracic wall",
+        "thoracic cage"
       ]
     },
     "stomach": {
@@ -309,13 +428,16 @@
       "laterality": "midline",
       "geometry": "flat",
       "ncic_site": "ABDOMEN",
+      "fma": "FMA:9577",
+      "uberon": "UBERON:0000916",
       "aspects": [
         "side"
       ],
       "aliases": [
         "belly",
         "tummy",
-        "abdomen"
+        "abdomen",
+        "midriff"
       ]
     },
     "hip": {
@@ -323,14 +445,26 @@
       "group": "torso_front",
       "laterality": "sided",
       "geometry": "wrap",
-      "ncic_site": "HIP"
+      "ncic_site": "HIP",
+      "fma": "FMA:24964",
+      "uberon": "UBERON:0001464",
+      "aliases": [
+        "hip bone",
+        "iliac crest"
+      ]
     },
     "groin": {
       "name": "groin",
       "group": "torso_front",
       "laterality": "midline",
       "geometry": "crease",
-      "ncic_site": "GROIN"
+      "ncic_site": "GROIN",
+      "fma": "FMA:24040",
+      "uberon": "UBERON:0008337",
+      "aliases": [
+        "inguinal region",
+        "inguinal"
+      ]
     },
     "armpit": {
       "name": "armpit",
@@ -338,9 +472,12 @@
       "laterality": "sided",
       "geometry": "crease",
       "ncic_site": "ARM",
+      "fma": "FMA:24864",
+      "uberon": "UBERON:0009472",
       "aliases": [
         "underarm",
-        "axilla"
+        "axilla",
+        "axillary region"
       ]
     },
     "upper_back": {
@@ -348,7 +485,13 @@
       "group": "torso_back",
       "laterality": "midline",
       "geometry": "flat",
-      "ncic_site": "BACK"
+      "ncic_site": "BACK",
+      "fma": "FMA:24217",
+      "uberon": "UBERON:0008231",
+      "aliases": [
+        "thoracic back",
+        "back of the thorax"
+      ]
     },
     "mid_back": {
       "name": "mid back",
@@ -356,8 +499,11 @@
       "laterality": "midline",
       "geometry": "flat",
       "ncic_site": "BACK",
+      "fma": "FMA:25056",
+      "uberon": "UBERON:0001137",
       "aliases": [
-        "middle of the back"
+        "middle of the back",
+        "middle back"
       ]
     },
     "lower_back": {
@@ -366,14 +512,27 @@
       "laterality": "midline",
       "geometry": "flat",
       "ncic_site": "BACK",
-      "snomed": "51027004"
+      "fma": "FMA:61681",
+      "uberon": "UBERON:0005462",
+      "aliases": [
+        "lumbar",
+        "lumbar region",
+        "small of the back"
+      ]
     },
     "spine": {
       "name": "spine",
       "group": "torso_back",
       "laterality": "midline",
       "geometry": "crease",
-      "ncic_site": "BACK"
+      "ncic_site": "BACK",
+      "fma": "FMA:76616",
+      "aliases": [
+        "backbone",
+        "vertebral column",
+        "spinal column",
+        "vertebral region"
+      ]
     },
     "buttock": {
       "name": "buttock",
@@ -381,11 +540,15 @@
       "laterality": "sided",
       "geometry": "wrap",
       "ncic_site": "BUTTOCKS",
+      "fma": "FMA:25245",
+      "uberon": "UBERON:0013691",
       "aliases": [
         "butt",
         "buttocks",
         "glute",
-        "bum"
+        "bum",
+        "glutes",
+        "gluteal region"
       ]
     },
     "thigh": {
@@ -394,11 +557,16 @@
       "laterality": "sided",
       "geometry": "wrap",
       "ncic_site": "THIGH",
+      "fma": "FMA:24967",
+      "uberon": "UBERON:0000376",
       "aspects": [
         "front",
         "back",
         "inner",
         "outer"
+      ],
+      "aliases": [
+        "upper leg"
       ]
     },
     "knee": {
@@ -407,9 +575,13 @@
       "laterality": "sided",
       "geometry": "crease",
       "ncic_site": "KNEE",
+      "fma": "FMA:24974",
+      "uberon": "UBERON:0001465",
       "aliases": [
         "kneecap",
-        "knee cap"
+        "knee cap",
+        "patella",
+        "patellar region"
       ],
       "anchor": "extremum_front",
       "aspects": [
@@ -423,11 +595,16 @@
       "laterality": "sided",
       "geometry": "crease",
       "ncic_site": "KNEE",
-      "snomed": "84507004",
+      "fma": "FMA:22525",
+      "uberon": "UBERON:0013069",
       "aliases": [
         "knee pit",
         "back of the knee",
-        "popliteal fossa"
+        "popliteal fossa",
+        "popliteal",
+        "popliteal area",
+        "popliteal region",
+        "back of knee"
       ]
     },
     "calf": {
@@ -436,8 +613,12 @@
       "laterality": "sided",
       "geometry": "wrap",
       "ncic_site": "CALF",
+      "fma": "FMA:24984",
+      "uberon": "UBERON:8480048",
       "aliases": [
-        "calves"
+        "calves",
+        "sural region",
+        "back of the lower leg"
       ],
       "aspects": [
         "inner",
@@ -450,9 +631,16 @@
       "laterality": "sided",
       "geometry": "wrap",
       "ncic_site": "LEG",
+      "fma": "FMA:24985",
+      "uberon": "UBERON:8480049",
       "aspects": [
         "inner",
         "outer"
+      ],
+      "aliases": [
+        "tibia",
+        "anterior leg",
+        "front of the lower leg"
       ]
     },
     "ankle": {
@@ -461,9 +649,16 @@
       "laterality": "sided",
       "geometry": "wrap",
       "ncic_site": "ANKLE",
+      "fma": "FMA:9665",
+      "uberon": "UBERON:0004454",
       "aspects": [
         "inner",
         "outer"
+      ],
+      "aliases": [
+        "malleolus",
+        "tarsal region",
+        "ankle bone"
       ]
     },
     "foot_top": {
@@ -472,9 +667,13 @@
       "laterality": "sided",
       "geometry": "flat",
       "ncic_site": "FOOT",
+      "fma": "FMA:25045",
       "aliases": [
         "foot",
-        "top of foot"
+        "top of foot",
+        "dorsum of the foot",
+        "dorsum of foot",
+        "dorsal foot"
       ]
     },
     "sole": {
@@ -483,9 +682,15 @@
       "laterality": "sided",
       "geometry": "flat",
       "ncic_site": "FOOT",
+      "fma": "FMA:25000",
+      "uberon": "UBERON:0008338",
       "aliases": [
         "bottom of the foot",
-        "sole of the foot"
+        "sole of the foot",
+        "plantar",
+        "plantar foot",
+        "plantar surface of the foot",
+        "bottom of foot"
       ]
     },
     "heel": {
@@ -494,7 +699,13 @@
       "laterality": "sided",
       "geometry": "wrap",
       "ncic_site": "FOOT",
-      "anchor": "extremum_back"
+      "fma": "FMA:24994",
+      "uberon": "UBERON:0015875",
+      "anchor": "extremum_back",
+      "aliases": [
+        "calcaneus",
+        "calcaneal region"
+      ]
     },
     "toes": {
       "name": "toes",
@@ -502,9 +713,13 @@
       "laterality": "sided",
       "geometry": "wrap",
       "ncic_site": "TOE",
+      "fma": "FMA:25046",
+      "uberon": "UBERON:0001466",
       "plural": true,
       "aliases": [
-        "toe"
+        "toe",
+        "pedal digit",
+        "pedal digits"
       ]
     },
     "temple": {
@@ -513,7 +728,12 @@
       "laterality": "sided",
       "geometry": "flat",
       "ncic_site": "FACE",
-      "parent": "face"
+      "fma": "FMA:312872",
+      "uberon": "UBERON:8480027",
+      "parent": "face",
+      "aliases": [
+        "temporal region"
+      ]
     },
     "eyebrow": {
       "name": "eyebrow",
@@ -521,9 +741,12 @@
       "laterality": "sided",
       "geometry": "flat",
       "ncic_site": "FACE",
+      "fma": "FMA:54237",
+      "uberon": "UBERON:0010163",
       "parent": "face",
       "aliases": [
-        "brow"
+        "brow",
+        "supercilium"
       ]
     },
     "forehead": {
@@ -532,6 +755,8 @@
       "laterality": "midline",
       "geometry": "flat",
       "ncic_site": "FOREHEAD",
+      "fma": "FMA:63864",
+      "uberon": "UBERON:0008200",
       "parent": "face"
     },
     "nose": {
@@ -540,8 +765,14 @@
       "laterality": "midline",
       "geometry": "wrap",
       "ncic_site": "NOSE",
+      "fma": "FMA:46472",
+      "uberon": "UBERON:0000004",
       "parent": "face",
-      "anchor": "extremum_front"
+      "anchor": "extremum_front",
+      "aliases": [
+        "nasal bridge",
+        "bridge of the nose"
+      ]
     },
     "ear_lobe": {
       "name": "ear lobe",
@@ -549,9 +780,15 @@
       "laterality": "sided",
       "geometry": "flat",
       "ncic_site": "EAR",
+      "fma": "FMA:60984",
+      "uberon": "UBERON:0001847",
       "parent": "ear",
       "aliases": [
-        "earlobe"
+        "earlobe",
+        "lobule",
+        "ear lobule",
+        "lobule of pinna",
+        "lobe of the ear"
       ]
     },
     "throat": {
@@ -560,6 +797,8 @@
       "laterality": "midline",
       "geometry": "flat",
       "ncic_site": "NECK",
+      "fma": "FMA:24223",
+      "uberon": "UBERON:0010854",
       "parent": "neck"
     },
     "nape": {
@@ -568,10 +807,15 @@
       "laterality": "midline",
       "geometry": "flat",
       "ncic_site": "NECK",
+      "fma": "FMA:24189",
+      "uberon": "UBERON:0012477",
       "parent": "neck",
       "aliases": [
         "back of the neck",
-        "nape of the neck"
+        "nape of the neck",
+        "nucha",
+        "nuchal region",
+        "back of neck"
       ]
     },
     "traps": {
@@ -584,7 +828,8 @@
       "aliases": [
         "trap",
         "trapezius",
-        "top of the shoulder"
+        "top of the shoulder",
+        "trapezius muscle"
       ]
     },
     "thumb": {
@@ -593,7 +838,12 @@
       "laterality": "sided",
       "geometry": "wrap",
       "ncic_site": "FINGER",
-      "parent": "hand"
+      "fma": "FMA:24938",
+      "uberon": "UBERON:0001463",
+      "parent": "hand",
+      "aliases": [
+        "pollex"
+      ]
     },
     "obliques": {
       "name": "obliques",
@@ -601,10 +851,14 @@
       "laterality": "sided",
       "geometry": "wrap",
       "ncic_site": "ABDOMEN",
+      "fma": "FMA:14603",
+      "uberon": "UBERON:0000180",
       "parent": "ribs",
       "aliases": [
         "oblique",
-        "love handles"
+        "love handles",
+        "lateral abdomen",
+        "waist"
       ]
     },
     "navel": {
@@ -613,9 +867,13 @@
       "laterality": "midline",
       "geometry": "flat",
       "ncic_site": "ABDOMEN",
+      "fma": "FMA:61584",
+      "uberon": "UBERON:0007118",
       "parent": "stomach",
       "aliases": [
-        "belly button"
+        "belly button",
+        "umbilicus",
+        "umbilical region"
       ]
     },
     "sacrum": {
@@ -624,9 +882,12 @@
       "laterality": "midline",
       "geometry": "flat",
       "ncic_site": "BACK",
+      "fma": "FMA:24228",
+      "uberon": "UBERON:0005473",
       "parent": "lower_back",
       "aliases": [
-        "tailbone"
+        "tailbone",
+        "sacral region"
       ]
     },
     "achilles": {
@@ -635,10 +896,12 @@
       "laterality": "sided",
       "geometry": "crease",
       "ncic_site": "ANKLE",
+      "fma": "FMA:321760",
       "parent": "ankle",
       "aliases": [
         "achilles tendon",
-        "achilles heel"
+        "achilles heel",
+        "calcaneal tendon"
       ]
     },
     "instep": {
@@ -647,10 +910,14 @@
       "laterality": "sided",
       "geometry": "flat",
       "ncic_site": "FOOT",
+      "fma": "FMA:324013",
+      "uberon": "UBERON:0035133",
       "parent": "foot_top",
       "aliases": [
         "arch",
-        "arch of the foot"
+        "arch of the foot",
+        "longitudinal arch",
+        "arch of foot"
       ]
     }
   },
@@ -694,6 +961,98 @@
     "quads": {
       "site": "thigh",
       "aspect": "front"
+    },
+    "volar forearm": {
+      "site": "forearm",
+      "aspect": "inner"
+    },
+    "palmar forearm": {
+      "site": "forearm",
+      "aspect": "inner"
+    },
+    "flexor forearm": {
+      "site": "forearm",
+      "aspect": "inner"
+    },
+    "anterior forearm": {
+      "site": "forearm",
+      "aspect": "inner"
+    },
+    "dorsal forearm": {
+      "site": "forearm",
+      "aspect": "outer"
+    },
+    "extensor forearm": {
+      "site": "forearm",
+      "aspect": "outer"
+    },
+    "posterior forearm": {
+      "site": "forearm",
+      "aspect": "outer"
+    },
+    "volar wrist": {
+      "site": "wrist",
+      "aspect": "inner"
+    },
+    "palmar wrist": {
+      "site": "wrist",
+      "aspect": "inner"
+    },
+    "dorsal wrist": {
+      "site": "wrist",
+      "aspect": "outer"
+    },
+    "dorsum of the hand": {
+      "site": "hand",
+      "aspect": "top"
+    },
+    "dorsum of hand": {
+      "site": "hand",
+      "aspect": "top"
+    },
+    "dorsal hand": {
+      "site": "hand",
+      "aspect": "top"
+    },
+    "back of hand": {
+      "site": "hand",
+      "aspect": "top"
+    },
+    "top of the hand": {
+      "site": "hand",
+      "aspect": "top"
+    },
+    "top of hand": {
+      "site": "hand",
+      "aspect": "top"
+    },
+    "side of the hand": {
+      "site": "hand",
+      "aspect": "side"
+    },
+    "side of hand": {
+      "site": "hand",
+      "aspect": "side"
+    },
+    "ulnar border of the hand": {
+      "site": "hand",
+      "aspect": "side"
+    },
+    "front delt": {
+      "site": "shoulder_cap",
+      "aspect": "front"
+    },
+    "rear delt": {
+      "site": "shoulder_cap",
+      "aspect": "back"
+    },
+    "side of the neck": {
+      "site": "neck",
+      "aspect": "side"
+    },
+    "lateral neck": {
+      "site": "neck",
+      "aspect": "side"
     }
   },
   "zones": {

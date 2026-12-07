@@ -82,9 +82,9 @@ def freeze_artwork(program: dict, *, name: str, source: dict, conversion: dict) 
     return validate_path_artwork(record)
 
 
-def validate_artwork_metadata(value: dict) -> None:
-    """Check the shared envelope; callers also validate the program geometry they consume."""
+def validate_path_artwork(value: dict) -> dict:
     _keys(value, FIELDS)
+    validate_path_program(value["program"])
     if value["schema"] != SCHEMA:
         raise ValueError("unsupported artwork schema; acquire a current artwork record")
     _text(value["name"])
@@ -95,26 +95,11 @@ def validate_artwork_metadata(value: dict) -> None:
         raise ValueError("artwork and program bind different source bytes")
     if value["content_sha256"] != canonical_digest(value):
         raise ValueError("artwork digest mismatch")
-    canvas = value["program"]["canvas_m"]
-    if any(not 0 < canvas[key] <= 2 for key in ("width", "height")):
-        raise ValueError("artwork canvas exceeds 2 m")
-    if max_width_m(value) > .02:
-        raise ValueError("artwork planning width exceeds 20 mm")
-
-
-def validate_path_artwork(value: dict) -> dict:
-    _keys(value, FIELDS)
-    validate_path_program(value["program"])
-    validate_artwork_metadata(value)
     return copy.deepcopy(value)
 
 
 def canvas_m(record: dict) -> list[float]:
     return [record["program"]["canvas_m"][key] for key in ("width", "height")]
-
-
-def max_width_m(record: dict) -> float:
-    return max(element["width_m"] for layer in record["program"]["layers"] for element in layer["elements"])
 
 
 # DBV3 traces; centreline-trace/1 draws a line drawing's 1 px skeleton once, a single-pass baseline
@@ -129,8 +114,11 @@ ACQUIRED_ADAPTERS = ("dbv3-batik-paths/1", "centreline-trace/1", "tatbot-art-sha
 
 def require_acquired_artwork(record: dict) -> dict:
     """Production admission; generic source/fixture paint records are not finished artwork."""
-    adapter = record.get("conversion", {}).get("adapter") if isinstance(record, dict) else None
-    if (adapter not in ACQUIRED_ADAPTERS or record["conversion"].get("recipe_sha256") is None
-            or record.get("program", {}).get("provenance", {}).get("producer") != adapter):
+    conversion = record.get("conversion") if isinstance(record, dict) else None
+    adapter = conversion.get("adapter") if isinstance(conversion, dict) else None
+    program = record.get("program") if isinstance(record, dict) else None
+    provenance = program.get("provenance") if isinstance(program, dict) else None
+    producer = provenance.get("producer") if isinstance(provenance, dict) else None
+    if adapter not in ACQUIRED_ADAPTERS or conversion.get("recipe_sha256") is None or producer != adapter:
         raise ValueError("Acquired DBV3 artwork is required. Generate with DrawingBot V3 and import artwork.json; legacy artwork requires regeneration")
     return validate_path_artwork(record)

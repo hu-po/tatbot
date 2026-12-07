@@ -18,13 +18,13 @@ TCP = np.array([-0.0005, -0.00697, 0.074495])
 
 @pytest.fixture
 def fix():
-    return station.StationFix("right", POSE, (POSE @ np.append(station.ball_in_palette(PALETTE), 1.0))[:3],
+    return station.StationFix("xarm", POSE, (POSE @ np.append(station.ball_in_palette(PALETTE), 1.0))[:3],
                               "2026-10-15T21:17:09Z", "overhead_tag", {"registration_sha256": "r" * 64})
 
 
 def touch(fix, dz, **kw):
     """A touch with the ball dz under the fix in height: 2.4-2.8 mm with the camera's height (2026-10-14/15)."""
-    return station.StationTouch("right", "lutin-3rl-bugpin", fix.ball + [0.0017, 0.009, -dz], ROTATION, TCP,
+    return station.StationTouch("xarm", "lutin-3rl-bugpin", fix.ball + [0.0017, 0.009, -dz], ROTATION, TCP,
                                 [0.0] * 7, fix, kw.pop("run", "ros-calib-test"), fix.measured_utc, **kw)
 
 
@@ -78,3 +78,17 @@ def test_a_retouch_keeps_the_camera_height_of_the_touch_it_replaces(fix):
     assert station.carry_height(other, camera)[0] is other
     assert station.carry_height(retouch, touch(fix, 0.0028)) == (retouch, "")
     assert station.carry_height(retouch, None) == (retouch, "")
+
+
+def test_a_wrist_gauge_height_is_held_like_the_palette_cameras(fix):
+    """2026-11-21: the palette camera stopped answering after the palettes moved, and the touch's own height stood
+    4.8 mm under the overhead's. The wrist gauge's reading of the probe's top is the arm's own too."""
+    wrist = "the wrist gauge wrist_1, a calib height --camera run"
+    assert station.height_measured(touch(fix, 0.0, height_source=wrist))
+    assert station.height_measured(touch(fix, 0.0, height_source="the palette camera, a run; carried over touch t"))
+    assert not station.height_measured(touch(fix, 0.0))
+    place(touch(fix, 0.0048, height_source=wrist), fix)
+    with pytest.raises(station.StaleStationError, match=r"at most 4\.0.*calib height --camera wrist_1"):
+        place(touch(fix, 0.0048), fix)
+    with pytest.raises(station.StaleStationError, match=r"at most 12\.0"):
+        place(touch(fix, 0.0125, height_source=wrist), fix)

@@ -92,6 +92,20 @@ try {
   await page.getByRole("button", { name: "Resolve", exact: true }).click();
   await page.waitForFunction(() => document.querySelector(".fit")?.innerText.includes("Overlaps"), null, { timeout: 10_000 });
   assert.match(await fit.innerText(), /Overlaps\s+Swallow and poppies/);
+
+  // Switch directly from the small design to the one covering it. Even the first
+  // render of the new selection must name its neighbour, not the selected design.
+  await page.evaluate(() => { const s = window.__inkmap.getState(); s.update(s.selected, { size_mm: [15, 15] }); });
+  await page.waitForFunction(() => window.__inkmap.getState().saveStatus === "saved");
+  const firstReading = await page.evaluate(async () => {
+    const s = window.__inkmap.getState();
+    s.accept();
+    s.select(s.placements[0].id);
+    await Promise.resolve();
+    return document.querySelector(".dock-body.adjust").innerText;
+  });
+  assert.match(firstReading, /Drawn at 100\.0 × 102\.7 mm/);
+  assert.match(firstReading, /Overlaps\s+Sun and moon/);
   await page.getByRole("button", { name: /Accept/ }).click();
   await page.getByRole("status").filter({ hasText: "Swallow and poppies overlaps Sun and moon" }).waitFor();
 

@@ -174,11 +174,13 @@ def newest_rotor_temps(path: Path) -> list[float] | None:
         with open(path, "rb") as fh:
             header = fh.readline(256)
             words = header.split()
-            if len(words) < 3 or words[:2] != [b"tatbot-flight", FLIGHT_VERSION]:
+            if not header.endswith(b"\n") or len(words) < 3 or words[:2] != [b"tatbot-flight", FLIGHT_VERSION]:
                 return None
             size = int(words[-1])
+            if size < ROTOR_TEMP_AT + 28:
+                return None
             records = (os.fstat(fh.fileno()).st_size - len(header)) // size
-            if records < 1 or size < ROTOR_TEMP_AT + 28:
+            if records < 1:
                 return None
             fh.seek(len(header) + (records - 1) * size)
             record = fh.read(size)

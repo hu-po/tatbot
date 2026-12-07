@@ -1,8 +1,9 @@
 """Source art (`tatbot.inkmap-art/1`, config/inkmap/art.schema.json): a design as an image, what Inkmap places.
 
-Stdlib only, the Python half of web/inkmap/src/core/art.ts. The art pipeline reads it from a tattoo brief
-(`tatbot.inkmap-brief/1`) to separate the image at the width chosen in Inkmap; DrawingBot V3 makes the strokes
-there. `art_px` is the art's rectangle by the pipeline's own rule (python/tatbot_art image.art_box).
+Stdlib only, the Python half of web/inkmap/src/core/art.ts and render-record.ts. The art pipeline reads it from a
+tattoo brief (`tatbot.inkmap-brief/1`) to separate the image at the width chosen in Inkmap, using DrawingBot V3 or
+the offset fill (`tatbot-art-offset/1`) to make the strokes. `art_px` is the art's rectangle by the pipeline's own
+rule (python/tatbot_art image.art_box).
 """
 from __future__ import annotations
 
@@ -37,43 +38,64 @@ def _text(value: Any, where: str, *, nullable: bool = False) -> None:
         raise ValueError(f"{where}: expected a bounded nonempty string")
 
 
-def image_size(data: bytes, media_type: str) -> tuple[int, int]:
-    """(width, height) from a PNG's IHDR or a JPEG's frame header, without decoding the image."""
-    if media_type == "image/png":
-        if data[:8] != b"\x89PNG\r\n\x1a\n" or len(data) < 24:
-            raise ValueError("art image: not a PNG")
-        return struct.unpack(">II", data[16:24])
+_JPEG_FRAMES = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
+_JPEG_STANDALONE = {0xD8, 0x01, *range(0xD0, 0xD8)}
+
+
+def _jpeg_size(data: bytes) -> tuple[int, int]:
     if data[:2] != b"\xff\xd8":
         raise ValueError("art image: not a JPEG")
     i = 2
-    frames = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
-    while i + 9 < len(data):
-        if data[i] != 0xFF:
+    while i + 9 <= len(data):
+        if data[i] != 0xFF or data[i + 1] == 0xFF:
             i += 1
             continue
         marker = data[i + 1]
-        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+        if marker in _JPEG_STANDALONE:
             i += 2
             continue
+        if marker in (0xD9, 0xDA):
+            break
         length = struct.unpack(">H", data[i + 2:i + 4])[0]
-        if marker in frames:
+        if length < 2:
+            raise ValueError("art image: invalid JPEG segment length")
+        if marker in _JPEG_FRAMES:
+            if length < 7:
+                raise ValueError("art image: truncated JPEG frame header")
             height, width = struct.unpack(">HH", data[i + 5:i + 9])
             return width, height
         i += 2 + length
     raise ValueError("art image: JPEG has no frame header")
 
 
+def image_size(data: bytes, media_type: str) -> tuple[int, int]:
+    """(width, height) from a PNG's IHDR or a JPEG's frame header, without decoding the image."""
+    if media_type == "image/png":
+        if data[:8] != b"\x89PNG\r\n\x1a\n" or len(data) < 24:
+            raise ValueError("art image: not a PNG")
+        return struct.unpack(">II", data[16:24])
+    return _jpeg_size(data)
+
+
 def image_bytes(record: dict) -> bytes:
+    raw = record["image"]["data_base64"]
+    if not isinstance(raw, str):
+        raise ValueError("art image: data_base64 is not base64")
     try:
-        return base64.b64decode(record["image"]["data_base64"], validate=True)
+        return base64.b64decode(raw, validate=True)
     except (binascii.Error, ValueError) as exc:
         raise ValueError("art image: data_base64 is not base64") from exc
 
 
-def _image(record: dict) -> None:
+def _image(record: dict, *, min_pixels: int, media_types: tuple[str, ...] = ("image/png", "image/jpeg")) -> None:
     image = _keys(record["image"], {"media_type", "sha256", "width_px", "height_px", "data_base64"}, "art.image")
-    if image["media_type"] not in ("image/png", "image/jpeg"):
-        raise ValueError("art.image.media_type: PNG or JPEG only")
+    if image["media_type"] not in media_types:
+        kind = "PNG only" if media_types == ("image/png",) else "PNG or JPEG only"
+        raise ValueError(f"art.image.media_type: {kind}")
+    for field in ("width_px", "height_px"):
+        side = image[field]
+        if type(side) is not int or not min_pixels <= side <= 16_384:
+            raise ValueError(f"image.{field}: expected {min_pixels}..16384 whole pixels")
     data = image_bytes(record)
     if len(data) > MAX_ART_BYTES:
         raise ValueError("art image exceeds 8 MB")
@@ -125,11 +147,36 @@ def validate_art_record(record: Any) -> dict:
         raise ValueError("art.content_sha256: expected SHA-256")
     if canonical_digest(record) != record["content_sha256"]:
         raise ValueError("art: content digest differs")
-    _image(record)
+    _image(record, min_pixels=8)
     _art_box(record)
     _source(record["source"])
     _palette(record["palette"])
     return record
+
+
+def _placement_geometry(place: dict) -> None:
+    width = place.get("width_mm")
+    if not (type(width) in (int, float) and width > 0 and abs(width * 10 - round(width * 10)) < 1e-9):
+        raise ValueError(f"brief placement {place['id']}: width_mm must be positive, to 0.1 mm")
+    height = place.get("height_mm")
+    if type(height) not in (int, float) or height <= 0:
+        raise ValueError(f"brief placement {place['id']}: height_mm must be positive")
+    if type(place["rotation_rad"]) not in (int, float):
+        raise ValueError(f"brief placement {place['id']}: rotation_rad must be a number")
+    if not isinstance(place.get("mirror"), bool):
+        raise ValueError(f"brief placement {place['id']}: mirror must be a boolean")
+
+
+def _placement_ids(placements: list[Any]) -> tuple[list[str], set[str]]:
+    ids, used = [], set()
+    for place in placements:
+        _keys(place, {"id", "art_id", "width_mm", "height_mm", "rotation_rad", "mirror", "anchor", "site", "sentence"},
+              "brief placement")
+        _text(place.get("id"), "brief placement.id")
+        _text(place.get("art_id"), "brief placement.art_id")
+        ids.append(place["id"])
+        used.add(place["art_id"])
+    return ids, used
 
 
 def validate_brief(brief: Any) -> dict:
@@ -137,22 +184,24 @@ def validate_brief(brief: Any) -> dict:
     _keys(brief, {"schema", "content_sha256", "name", "body", "art", "placements"}, "brief")
     if brief["schema"] != BRIEF_SCHEMA:
         raise ValueError(f"brief: expected {BRIEF_SCHEMA}")
+    _text(brief["name"], "brief.name")
     if canonical_digest(brief) != brief["content_sha256"]:
         raise ValueError("brief: content digest differs")
+    if not isinstance(brief["art"], dict):
+        raise ValueError("brief.art: expected an object")
     if not isinstance(brief["placements"], list) or not brief["placements"]:
         raise ValueError("brief: needs at least one placement")
+    if len(brief["placements"]) > 100:
+        raise ValueError("brief: allows at most 100 placements")
     for record in brief["art"].values():
         validate_art_record(record)
-    used = {p["art_id"] for p in brief["placements"]}
+    ids, used = _placement_ids(brief["placements"])
     if used != set(brief["art"]):
         raise ValueError("brief: the art registry must hold exactly the placed art")
-    ids = [p["id"] for p in brief["placements"]]
     if len(set(ids)) != len(ids):
         raise ValueError("brief: duplicate placement id")
-    for p in brief["placements"]:
-        width = p["width_mm"]
-        if not (isinstance(width, (int, float)) and width > 0 and abs(width * 10 - round(width * 10)) < 1e-9):
-            raise ValueError(f"brief placement {p['id']}: width_mm must be positive, to 0.1 mm")
+    for place in brief["placements"]:
+        _placement_geometry(place)
     return brief
 
 
@@ -171,6 +220,25 @@ def make_render(*, art_sha256: str, width_mm: float, height_mm: float, mirror: b
     return validate_render(record)
 
 
+def _render_fields(record: dict) -> None:
+    for field in ("width_mm", "height_mm"):
+        value = record[field]
+        if type(value) not in (int, float) or value <= 0:
+            raise ValueError(f"render.{field}: must be positive")
+    if not isinstance(record["mirror"], bool):
+        raise ValueError("render.mirror: must be a boolean")
+    if type(record["minutes"]) not in (int, float) or record["minutes"] < 0:
+        raise ValueError("render.minutes: must be nonnegative")
+    for field in ("dips", "rinses"):
+        value = record[field]
+        if type(value) is not int or value < 0:
+            raise ValueError(f"render.{field}: must be a nonnegative integer")
+    lost = record["lost_inks"]
+    if not isinstance(lost, list) or not all(isinstance(i, str) and _INK.fullmatch(i) for i in lost):
+        raise ValueError("render.lost_inks: expected ink ids")
+    _text(record["weakest_source"], "render.weakest_source")
+
+
 def validate_render(record: Any) -> dict:
     _keys(record, {"schema", "content_sha256", "art_sha256", "width_mm", "height_mm", "mirror", "image", "minutes",
                    "dips", "rinses", "lost_inks", "weakest_source"}, "render")
@@ -180,5 +248,6 @@ def validate_render(record: Any) -> dict:
         raise ValueError("render: content digest differs")
     if not isinstance(record["art_sha256"], str) or not _SHA.fullmatch(record["art_sha256"]):
         raise ValueError("render.art_sha256: expected SHA-256")
-    _image(record)
+    _render_fields(record)
+    _image(record, min_pixels=1, media_types=("image/png",))
     return record

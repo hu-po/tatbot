@@ -1,13 +1,12 @@
 """Strict reader for v7 body placements bound to the reference SOMA surface.
 
-A placement addresses the body by canonical face and barycentric point. The
-shared helpers here (body binding, anchors, affine matrices) are the one
-implementation every body-relative record reader uses.
+A placement addresses the body by canonical face and barycentric point.
+``validate_placement`` checks the body binding, anchors, embedded source art
+and optional site/language provenance.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -26,175 +25,197 @@ PLACEMENT_CURRENT = 7
 IDENTITY_SHA256 = "ed4b000260e5e5598ea00848b6f664a828a241e1791afa292e12b8db54d1a993"
 REST_ASSET_PATH = "bodies/mhr-soma-v1.glb"
 REST_ASSET_SHA256 = "e0431426524852e6e9822b9fef8401537da8887796aed5521f1abfccb4a9a716"
-POSE_ASSET_SHA256 = "8270809809ca874efed77257c96eb6b36be3afe50d126c177b8fade44e7329d3"
 FACE_COUNT = 36_108
 _HEX = frozenset("0123456789abcdef")
+_LATERALITIES = (None, "left", "right", "center")
+_LEVELS = (None, "upper", "lower", "mid")
+_REFERENCE_BODY = {
+    "model_spec_id": MODEL_ID,
+    "model_spec_sha256": MODEL_SPEC_SHA256,
+    "identity_sha256": IDENTITY_SHA256,
+    "topology_sha256": TOPOLOGY_SHA256,
+    "rest_surface_sha256": REST_SURFACE_SHA256,
+    "asset_sha256": REST_ASSET_SHA256,
+}
 
 
 class ContractError(ValueError):
     """A body-relative record is structurally unsafe or unsupported."""
 
 
-def _fail(kind: str, message: str) -> NoReturn:
-    raise ContractError(f"{kind}: {message}")
+def _fail(message: str) -> NoReturn:
+    raise ContractError(f"placement file: {message}")
 
 
-def _keys(value: dict, required: set[str], optional: set[str], where: str, kind: str) -> None:
+def _keys(
+    value: dict, required: set[str], where: str, *, optional: set[str] | frozenset[str] = frozenset(),
+) -> None:
     missing = sorted(required - value.keys())
     unknown = sorted(value.keys() - required - optional)
     if missing:
-        _fail(kind, f"{where} missing {', '.join(missing)}")
+        _fail(f"{where} missing {', '.join(missing)}")
     if unknown:
-        _fail(kind, f"{where} has unknown fields: {', '.join(unknown)}")
+        _fail(f"{where} has unknown fields: {', '.join(unknown)}")
 
 
-def _is_sha256(value: object) -> bool:
-    return isinstance(value, str) and len(value) == 64 and set(value) <= _HEX
+def _digest(value: object, where: str) -> None:
+    if not isinstance(value, str) or len(value) != 64 or not set(value) <= _HEX:
+        _fail(f"{where} must be a lowercase sha256 hex digest")
 
 
-def _digest(value: object, where: str, kind: str) -> str:
-    if not _is_sha256(value):
-        _fail(kind, f"{where} must be a lowercase sha256 hex digest")
-    return str(value)
+def _is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 def _finite(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if not _is_number(value):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
-def _anchor(value: object, where: str, kind: str) -> dict[str, Any]:
+def _anchor(value: object, where: str) -> None:
     if not isinstance(value, dict):
-        _fail(kind, f"{where} must be an object")
-    _keys(value, {"face", "barycentric"}, set(), where, kind)
+        _fail(f"{where} must be an object")
+    _keys(value, {"face", "barycentric"}, where)
     face = value["face"]
     bary = value["barycentric"]
     if not isinstance(face, int) or isinstance(face, bool) or not 0 <= face < FACE_COUNT:
-        _fail(kind, f"{where}.face must be in [0,{FACE_COUNT})")
-    if not isinstance(bary, list) or len(bary) != 3 or not all(_finite(v) and -1e-6 <= v <= 1 + 1e-6 for v in bary):
-        _fail(kind, f"{where}.barycentric must be three finite normalized weights")
+        _fail(f"{where}.face must be in [0,{FACE_COUNT})")
+    if not isinstance(bary, list) or len(bary) != 3 or not all(_is_number(v) and -1e-6 <= v <= 1 + 1e-6 for v in bary):
+        _fail(f"{where}.barycentric must be three finite normalized weights")
     if abs(sum(bary) - 1.0) > 1e-6:
-        _fail(kind, f"{where}.barycentric must sum to 1")
-    return value
+        _fail(f"{where}.barycentric must sum to 1")
 
 
-def canonical_json_bytes(document: object) -> bytes:
-    """The canonical JSON byte representation used at this boundary."""
-
-    return json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
-
-
-def document_sha256(document: object) -> str:
-    return hashlib.sha256(canonical_json_bytes(document)).hexdigest()
-
-
-def _body_binding(body: object, *, scenario: bool, kind: str) -> dict[str, Any]:
+def _body_binding(body: object) -> None:
     if not isinstance(body, dict):
-        _fail(kind, "body binding is required")
-    required = {
-        "model_spec_id", "model_spec_sha256", "identity_sha256", "topology_sha256",
-        "rest_surface_sha256", "asset_path", "asset_sha256",
-    }
-    if scenario:
-        required.add("pose_asset_sha256")
-    _keys(body, required, set(), "body", kind)
-    expected = {
-        "model_spec_id": MODEL_ID,
-        "model_spec_sha256": MODEL_SPEC_SHA256,
-        "identity_sha256": IDENTITY_SHA256,
-        "topology_sha256": TOPOLOGY_SHA256,
-        "rest_surface_sha256": REST_SURFACE_SHA256,
-        "asset_path": REST_ASSET_PATH,
-        "asset_sha256": REST_ASSET_SHA256,
-    }
-    if scenario:
-        expected["pose_asset_sha256"] = POSE_ASSET_SHA256
+        _fail("body binding is required")
+    expected = {**_REFERENCE_BODY, "asset_path": REST_ASSET_PATH}
+    _keys(body, set(expected), "body")
     if body != expected:
-        _fail(kind, "unsupported schema/model")
-    return body
+        _fail("unsupported schema/model")
 
 
-def _placement_record(value: object, where: str, kind: str) -> dict[str, Any]:
+def _placement_record(value: object, where: str) -> None:
     if not isinstance(value, dict):
-        _fail(kind, f"{where} must be an object")
+        _fail(f"{where} must be an object")
     _keys(
         value,
         {"id", "design_id", "anchor", "rotation_rad", "size_mm", "mirror"},
-        {"source_sha256", "site", "language"},
         where,
-        kind,
+        optional={"source_sha256", "site", "language"},
     )
     if not isinstance(value["id"], str) or not value["id"] or not isinstance(value["design_id"], str) or not value["design_id"]:
-        _fail(kind, f"{where} needs non-empty string id and design_id")
-    _anchor(value["anchor"], f"{where}.anchor", kind)
+        _fail(f"{where} needs non-empty string id and design_id")
+    _anchor(value["anchor"], f"{where}.anchor")
     if not _finite(value["rotation_rad"]):
-        _fail(kind, f"{where}.rotation_rad must be finite")
+        _fail(f"{where}.rotation_rad must be finite")
     size = value["size_mm"]
     if not isinstance(size, list) or len(size) != 2 or not all(_finite(v) and v > 0 for v in size):
-        _fail(kind, f"{where}.size_mm must be positive [width,height]")
+        _fail(f"{where}.size_mm must be positive [width,height]")
     if not isinstance(value["mirror"], bool):
-        _fail(kind, f"{where}.mirror must be boolean")
+        _fail(f"{where}.mirror must be boolean")
     if "source_sha256" in value:
-        _digest(value["source_sha256"], f"{where}.source_sha256", kind)
-    return value
+        _digest(value["source_sha256"], f"{where}.source_sha256")
+    if "site" in value:
+        _placement_site(value["site"], f"{where}.site")
 
 
-def _designs(value: object, kind: str) -> dict[str, Any]:
-    if value is None:
-        return {}
+def _placement_site(value: object, where: str) -> None:
     if not isinstance(value, dict):
-        _fail(kind, "designs must be an object keyed by design id")
+        _fail(f"{where} must be an object")
+    _keys(value, {"id", "lexicon"}, where, optional={"laterality", "aspect", "level", "uv"})
+    if not isinstance(value["id"], str) or not value["id"] or not isinstance(value["lexicon"], str) or not value["lexicon"]:
+        _fail(f"{where} needs non-empty string id and lexicon")
+    if "laterality" in value and value["laterality"] not in _LATERALITIES:
+        _fail(f"{where}.laterality must be left/right/center/null")
+    if "aspect" in value and value["aspect"] is not None and not isinstance(value["aspect"], str):
+        _fail(f"{where}.aspect must be a string or null")
+    if "level" in value and value["level"] not in _LEVELS:
+        _fail(f"{where}.level must be upper/lower/mid/null")
+    if "uv" in value:
+        uv = value["uv"]
+        if not isinstance(uv, list) or len(uv) != 2 or not all(_is_number(v) and 0 <= v <= 1 for v in uv):
+            _fail(f"{where}.uv must be two numbers in [0,1]")
+
+
+def _placement_resolution(value: object, placement: dict[str, Any], where: str) -> None:
+    if not isinstance(value, dict) or value.get("status") != "resolved":
+        _fail("placement language resolution is inconsistent")
+    anchor = value.get("anchor")
+    if anchor != placement["anchor"]:
+        _fail("placement language resolution is inconsistent")
+    # Equality with the validated anchor checks its shape and coordinates, but True == 1.
+    if not _is_number(anchor["face"]) or not all(_is_number(v) for v in anchor["barycentric"]):
+        _fail(f"{where}.anchor coordinates must be numbers")
+    if value.get("body") != _REFERENCE_BODY:
+        _fail("placement language resolution body differs from placement body")
+
+
+def _placement_language(value: object, placement: dict[str, Any], where: str) -> None:
+    if not isinstance(value, dict):
+        _fail("placement language needs sentence and program")
+    _keys(value, {"sentence", "program"}, where, optional={"intent", "resolution", "consumer_policy"})
+    if not isinstance(value["sentence"], str) or not value["sentence"] or not isinstance(value["program"], dict):
+        _fail("placement language needs sentence and program")
+    if "intent" in value and not isinstance(value["intent"], dict):
+        _fail(f"{where}.intent must be an object")
+    if "consumer_policy" in value and (not isinstance(value["consumer_policy"], str) or not value["consumer_policy"]):
+        _fail(f"{where}.consumer_policy must be a non-empty string")
+    if "resolution" in value:
+        _placement_resolution(value["resolution"], placement, f"{where}.resolution")
+
+
+def _designs(value: object) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        _fail("designs must be an object keyed by design id")
     for design_id, artwork in value.items():
         if not isinstance(design_id, str) or not design_id:
-            _fail(kind, "design entries need nonempty IDs")
-        validate_art_record(artwork)
+            _fail("design entries need nonempty IDs")
+        try:
+            validate_art_record(artwork)
+        except (ValueError, TypeError) as exc:
+            raise ContractError(f"placement file: designs[{design_id}]: {exc}") from exc
     return value
+
+
+def _placement_records(placements: object) -> None:
+    if not isinstance(placements, list):
+        _fail("placements must be an array")
+    if len(placements) > 100:
+        _fail("allows at most 100 placements")
+    ids: set[str] = set()
+    for index, placement in enumerate(placements):
+        where = f"placements[{index}]"
+        _placement_record(placement, where)
+        if placement["id"] in ids:
+            _fail(f"{where}: duplicate placement id {placement['id']!r}")
+        ids.add(placement["id"])
 
 
 def validate_placement(document: object) -> dict[str, Any]:
-    kind = "placement file"
     if not isinstance(document, dict):
-        _fail(kind, "not an object")
+        _fail("not an object")
     if document.get("schema_version") != PLACEMENT_CURRENT:
-        _fail(kind, "unsupported schema/model")
-    _keys(document, {"schema_version", "units", "body", "placements"}, {"designs"}, "$", kind)
+        _fail("unsupported schema/model")
+    _keys(document, {"schema_version", "units", "body", "placements"}, "$", optional={"designs"})
     if document["units"] != {"length": "m", "tattoo_size": "mm", "up": "+z"}:
-        _fail(kind, "units must be {length:m, tattoo_size:mm, up:+z}")
-    _body_binding(document["body"], scenario=False, kind=kind)
+        _fail("units must be {length:m, tattoo_size:mm, up:+z}")
+    _body_binding(document["body"])
     placements = document["placements"]
-    if not isinstance(placements, list):
-        _fail(kind, "placements must be an array")
+    _placement_records(placements)
+    designs = _designs(document["designs"]) if "designs" in document else {}
     for index, placement in enumerate(placements):
-        _placement_record(placement, f"placements[{index}]", kind)
-    designs = _designs(document.get("designs"), kind)
-    for placement in placements:
         if placement["design_id"].startswith("gen-") and placement["design_id"] not in designs:
-            _fail(kind, f"generated design {placement['design_id']} is not embedded")
-        language = placement.get("language")
-        if language is None:
-            continue
-        if not isinstance(language, dict) or not isinstance(language.get("sentence"), str) or not isinstance(language.get("program"), dict):
-            _fail(kind, "placement language needs sentence and program")
-        resolution = language.get("resolution")
-        if resolution is not None:
-            if not isinstance(resolution, dict) or resolution.get("status") != "resolved" or resolution.get("anchor") != placement["anchor"]:
-                _fail(kind, "placement language resolution is inconsistent")
-            resolved_body = resolution.get("body")
-            comparable = {
-                key: document["body"][key]
-                for key in (
-                    "model_spec_id", "model_spec_sha256", "identity_sha256",
-                    "topology_sha256", "rest_surface_sha256", "asset_sha256",
-                )
-            }
-            if resolved_body != comparable:
-                _fail(kind, "placement language resolution body differs from placement body")
+            _fail(f"generated design {placement['design_id']} is not embedded")
+        if "language" in placement:
+            _placement_language(placement["language"], placement, f"placements[{index}].language")
     return document
 
 
-def _load(path: str | Path) -> Any:
-    with Path(path).expanduser().open(encoding="utf-8") as stream:
-        return json.load(stream)
-
-
 def load_placement(path: str | Path) -> dict[str, Any]:
-    return validate_placement(_load(path))
+    with Path(path).expanduser().open(encoding="utf-8") as stream:
+        return validate_placement(json.load(stream))

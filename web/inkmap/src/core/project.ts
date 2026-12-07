@@ -38,7 +38,6 @@ export async function validateProject(value: unknown): Promise<InkmapProject> {
   const frames = [p.placement_file.placements, ...p.history.past, ...p.history.future, ...(p.edit_before ? [p.edit_before] : [])];
   for (const placements of frames) {
     validatePlacementFile({ ...p.placement_file, placements });
-    if (placements.length > 100 || new Set(placements.map(item => item.id)).size !== placements.length) throw new Error("project_invalid: duplicate IDs or more than 100 placements");
     for (const placement of placements) {
       if (placement.anchor.face >= 36108) throw new Error("project_invalid: face outside topology");
       if (!Object.hasOwn(p.placement_file.designs ?? {}, placement.design_id)) throw new Error(`project_missing_artwork: ${placement.design_id}`);

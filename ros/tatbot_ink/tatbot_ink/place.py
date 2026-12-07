@@ -5,11 +5,14 @@ import copy
 import json
 import math
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
 from tatbot_contracts.artwork import canvas_m
+from tatbot_contracts.ros_program import COMPLIANCE_PROFILES
 from tatbot_motion.timelaw import arc_lengths
 
 from tatbot_ink.errors import CompileError
@@ -17,12 +20,14 @@ from tatbot_ink.errors import CompileError
 STENCIL_SIZE_M = (0.128, 0.172)
 STENCIL_CLEAR_M = (0.090, 0.134)
 STENCIL_MARGIN_M = 0.005
-# A path no wider than this is a dot: a DBV3 contour's sub-mm fragments lie on its other lines (one forearm
-# design: 38 of its 103 paths, 24 mm).
+# A path whose points are all less than this apart is a dot: a DBV3 contour's sub-mm fragments lie on its other
+# lines (one forearm design: 38 of its 103 paths, 24 mm).
 MIN_STROKE_M = 0.001
 # A path crossing a keep region's edge goes with the side holding most of its length, unless the other side holds more
 # than this of it: a line of its own there (a DBV3 contour outline can trace a whole design), so it is cut at the edge.
 KEEP_CUT_M = 0.020
+# Parameter window for stroke endpoints and for rechecking ambiguous polygon hits.
+_CUT_EPS = 1e-12
 
 
 @dataclass(frozen=True)
@@ -32,7 +37,7 @@ class Stroke:
     generation_width_m: float
     src: dict
     arc0_m: float = 0.0     # where points_m starts along its source path: a path cut at a keep region's edge
-    deposition: np.ndarray | None = None   # per point where the path fades; None: full ink all along
+    deposition: np.ndarray | None = None   # per point for list or <1 deposition; None: scalar full deposition (1)
 
     def deposition_at(self, arc_m) -> np.ndarray | None:
         """Its deposition at arc positions along points_m, interpolated (a cut, a chunk); None: full ink."""
@@ -67,7 +72,7 @@ def relocate(design, *, at_m=None, width_m=None):
         if at_m is not None:
             if len(at_m) != 2 or not np.isfinite(at_m).all():
                 raise CompileError("--at requires two finite page coordinates")
-            item["placement"]["target"]["anchor_uv_m"] = list(at_m)
+            item["placement"]["target"]["anchor_uv_m"] = [float(v) + 0.0 for v in at_m]
     return result
 
 
@@ -78,9 +83,129 @@ def stencil_page() -> dict:
             "margin_m": STENCIL_MARGIN_M}
 
 
+_SITE_PROFILE_KEYWORDS = (
+    (("rigid", "mount", "fixture", "bottle"), "rigid"),
+    (("scalp", "head", "cranium", "forehead", "temple", "face", "cheek", "chin", "nose"), "scalp_rigid"),
+    (("abdomen", "stomach", "belly", "flank", "ribs", "thigh", "buttock", "glute", "hip", "back"), "abdomen_spongy"),
+    (("forearm", "wrist", "bicep", "tricep", "arm", "calf", "shin", "ankle", "hand", "foot"), "forearm_medium"),
+)
+
+
+def site_compliance_profile(site: str) -> str:
+    """Map a site or compliance profile name to a COMPLIANCE_PROFILES key."""
+    if not isinstance(site, str) or not site.strip():
+        raise CompileError("--site must be a non-empty site name")
+    key = site.strip().lower().replace("-", "_").replace(" ", "_")
+    if key in COMPLIANCE_PROFILES:
+        return key
+    for tokens, profile in _SITE_PROFILE_KEYWORDS:
+        if any(token in key for token in tokens):
+            return profile
+    return "scalp_rigid"
+
+
+def _load_constellation_payload(constellation) -> dict:
+    if constellation is None:
+        return {}
+    if isinstance(constellation, Mapping):
+        return dict(constellation)
+    if not isinstance(constellation, (str, Path)):
+        raise CompileError("--constellation must be a JSON file path or mapping")
+    try:
+        payload = json.loads(Path(constellation).expanduser().read_text())
+    except (OSError, ValueError, TypeError) as error:
+        raise CompileError(f"--constellation {constellation}: {error}") from error
+    if not isinstance(payload, dict):
+        raise CompileError(f"--constellation {constellation}: expected a JSON object")
+    return payload
+
+
+def _resolve_site(site: str | None, payload: dict) -> str | None:
+    resolved = payload.get("site") if site is None else site
+    if resolved is not None and (not isinstance(resolved, str) or not resolved.strip()):
+        raise CompileError("constellation site must be a non-empty string")
+    return resolved.strip() if resolved is not None else None
+
+
+def _resolve_constellation_profile(payload: dict, resolved_site: str | None) -> str:
+    if "profile" in payload:
+        profile = payload["profile"]
+    elif resolved_site is not None:
+        profile = site_compliance_profile(resolved_site)
+    else:
+        profile = "scalp_rigid"
+    if not isinstance(profile, str) or profile not in COMPLIANCE_PROFILES:
+        raise CompileError(f"--constellation profile must be one of {', '.join(COMPLIANCE_PROFILES)}")
+    return profile
+
+
+def _extract_constellation_cfg(payload: dict, resolved_site: str | None) -> dict:
+    if "corners_base" in payload:
+        bare_allowed = {"corners_base", "overhead_bias", "frame", "profile", "size_m", "clear_m", "site"}
+        if not set(payload) <= bare_allowed:
+            extra = ", ".join(sorted(set(payload) - bare_allowed))
+            raise CompileError(f"--constellation has unsupported keys: {extra}")
+        ref = {"corners_base": payload["corners_base"]}
+        if "overhead_bias" in payload:
+            if payload["overhead_bias"] is None:
+                raise CompileError("--constellation overhead_bias cannot be null")
+            ref["overhead_bias"] = payload["overhead_bias"]
+        cfg: dict = {"profile": _resolve_constellation_profile(payload, resolved_site), "reference": ref}
+        if payload.get("frame") is not None:
+            cfg["frame"] = payload["frame"]
+        return cfg
+    allowed = {"frame", "reference", "profile", "size_m", "clear_m", "site"}
+    if not set(payload) <= allowed:
+        extra = ", ".join(sorted(set(payload) - allowed))
+        raise CompileError(f"--constellation has unsupported keys: {extra}")
+    cfg = {"profile": _resolve_constellation_profile(payload, resolved_site)}
+    for key in ("frame", "reference"):
+        if payload.get(key) is not None:
+            cfg[key] = payload[key]
+    return cfg
+
+
+def _page_extent_pair(values, fallback, name: str) -> list[float]:
+    raw = fallback if values is None else values
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+        raise CompileError(f"constellation {name} must be a 2-element [width, height] list")
+    out = []
+    for v in raw:
+        if type(v) not in (int, float) or not math.isfinite(v) or v <= 0:
+            raise CompileError(f"constellation {name} entries must be finite positive numbers")
+        out.append(round(float(v), 9))
+    return out
+
+
+def resolve_constellation(site: str | None = None, constellation=None, *,
+                          size_m=None, clear_m=None) -> tuple[dict, str | None]:
+    """Build a constellation page dict and resolved site name from --site and/or --constellation."""
+    payload = _load_constellation_payload(constellation)
+    resolved_site = _resolve_site(site, payload)
+    cfg = _extract_constellation_cfg(payload, resolved_site)
+    resolved_size = _page_extent_pair(size_m if size_m is not None else payload.get("size_m"), STENCIL_SIZE_M, "size_m")
+    resolved_clear = _page_extent_pair(clear_m if clear_m is not None else payload.get("clear_m"), STENCIL_CLEAR_M, "clear_m")
+    if any(c > s for c, s in zip(resolved_clear, resolved_size, strict=True)):
+        raise CompileError("constellation clear_m must fit inside size_m")
+    band = min((s - c) / 2 for s, c in zip(resolved_size, resolved_clear, strict=True))
+    page = {"kind": "constellation", "size_m": resolved_size, "clear_m": resolved_clear,
+            "margin_m": round(min(STENCIL_MARGIN_M, band), 9), "constellation": cfg}
+    return page, resolved_site
+
+
+def constellation_page(site: str | None = None, constellation=None, *, size_m=None, clear_m=None) -> dict:
+    """Return a constellation page dict for placement and compilation."""
+    return resolve_constellation(site=site, constellation=constellation, size_m=size_m, clear_m=clear_m)[0]
+
+
 def drawable_half(page: dict) -> np.ndarray:
     """Half the width and height a canvas may reach about the page centre: its clear centre, off the edge by the margin."""
     return np.minimum(np.asarray(page["clear_m"]) / 2, np.asarray(page["size_m"]) / 2 - page["margin_m"])
+
+
+def print_folder(stencil) -> Path:
+    path = Path(stencil).expanduser()
+    return path.parent if path.is_file() else path
 
 
 def print_page(stencil, repo) -> dict:
@@ -93,8 +218,7 @@ def print_page(stencil, repo) -> dict:
         sys.path.insert(0, lib)
     import stencil_reference
 
-    directory = Path(stencil).expanduser()
-    directory = directory if directory.is_dir() else directory.parent
+    directory = print_folder(stencil)
     try:
         manifest = json.loads((directory / "tracking.json").read_text())
         page = stencil_reference.page_geometry(manifest)
@@ -115,24 +239,60 @@ def _pen_width(tool_width, tool_widths, key):
 
 
 def _covered(points, raster):
-    counts, origin, cell = raster or (np.zeros((0, 0)), 0, 1)
-    col, row = np.floor((points - origin) / cell).astype(int).T
+    if raster is None:
+        return False
+    counts, origin, cell = raster
+    xy = (points - origin) / cell
+    col, row = np.floor(xy).astype(int).T
     inside = (col >= 0) & (col < counts.shape[1]) & (row >= 0) & (row < counts.shape[0])
-    return inside.all() and (counts[row[inside], col[inside]] > 0).all()
+    if not inside.all() or not counts[row, col].all():
+        return False
+    for start, end in zip(xy[:-1], xy[1:], strict=True):
+        # Between consecutive grid crossings the segment stays in one cell.
+        cuts = [0., 1.]
+        for a, b in zip(start, end, strict=True):
+            if a != b:
+                edges = np.arange(math.floor(min(a, b)) + 1, math.ceil(max(a, b)))
+                cuts.extend((edges - a) / (b - a))
+        cuts = np.unique(cuts)
+        mid = (cuts[:-1] + cuts[1:]) / 2
+        col, row = np.floor(start + mid[:, None] * (end - start)).astype(int).T
+        if not counts[row, col].all():
+            return False
+    return True
+
+
+def _full_ink_lines(stroke):
+    """Contiguous sections whose deposition stays at one along the entire segment."""
+    if stroke.deposition is None:
+        yield stroke.points_m
+        return
+    # Use the first vertex at a repeated arc position, as deposition_at does.
+    keep = np.r_[True, np.diff(arc_lengths(stroke.points_m)) > 0]
+    points = stroke.points_m[keep]
+    full = stroke.deposition[keep] == 1
+    segments = full[:-1] & full[1:]
+    edges = np.flatnonzero(np.diff(segments, prepend=False, append=False))
+    for start, stop in edges.reshape(-1, 2):
+        yield points[start:stop + 1]
 
 
 def drop_dots(strokes, width, ink, min_size_m=MIN_STROKE_M):
-    """(kept, dropped, dots kept): a path whose points all lie within `min_size_m` of each other, and within a pen
-    width (`width(stroke)`) of a larger path's line of its own ink (`ink(stroke)`: its resource), is a dot over ink
-    the program lays anyway."""
+    """(kept, dropped, dots kept): a path whose points are all less than `min_size_m` apart, and within a pen
+    width of full-deposition segments from larger paths of its own resource, is a dot over ink the program
+    lays anyway."""
     # Each is a descent and a lift (~10 s on the arm) and a repass for nothing. A dot on bare skin is the design's,
     # and so is one on another ink's line: dropping it would lose that colour there.
     from tatbot_ink import passes
 
     small = {i for i, s in enumerate(strokes) if np.ptp(s.points_m, axis=0).max() < min_size_m
              and np.linalg.norm(s.points_m[:, None] - s.points_m[None], axis=-1).max() < min_size_m}
-    rasters = {key: passes.grid([(s.points_m, 2 * width(s)) for i, s in enumerate(strokes)
-                                 if i not in small and ink(s) == key]) for key in {ink(strokes[i]) for i in small}}
+    lines = {ink(strokes[i]): [] for i in small}
+    for i, stroke in enumerate(strokes):
+        key = ink(stroke)
+        if i not in small and key in lines:
+            lines[key].extend((points, 2 * width(stroke)) for points in _full_ink_lines(stroke))
+    rasters = {key: passes.grid(paths) for key, paths in lines.items()}
     dropped = {i for i in small if _covered(strokes[i].points_m, rasters[ink(strokes[i])])}
     return [s for i, s in enumerate(strokes) if i not in dropped], [strokes[i] for i in sorted(dropped)], len(small) - len(dropped)
 
@@ -146,11 +306,42 @@ def _inside(points, polygon):
     return (((a[:, 1] > y) != (b[:, 1] > y)) & (x < at)).sum(axis=1) % 2 == 1
 
 
+def _exact_cut(start, end, a, b):
+    """Intersect two segments using the exact values of their input floats, rounding only the output point."""
+    (px, py), (qx, qy), (ax, ay), (bx, by) = (map(Fraction, xy.tolist()) for xy in (start, end, a, b))
+    dx, dy, ex, ey = qx - px, qy - py, bx - ax, by - ay
+    cross = dx * ey - dy * ex
+    if not cross:
+        return None
+    t = ((ax - px) * ey - (ay - py) * ex) / cross
+    u = ((ax - px) * dy - (ay - py) * dx) / cross
+    if 0 <= u <= 1 and _CUT_EPS < t < 1 - _CUT_EPS:
+        return t, [float(px + t * dx), float(py + t * dy)]
+    return None
+
+
+def _cuts(start, end, polygon, t, u, edges):
+    """Resolve hits near an edge endpoint or another hit before deciding which cuts coincide."""
+    if not edges.size:
+        return []
+    edges = edges[np.argsort(t[edges])]
+    params = t[edges]
+    close = np.diff(params) <= _CUT_EPS
+    ambiguous = (u[edges] <= _CUT_EPS) | (u[edges] >= 1 - _CUT_EPS)
+    ambiguous[:-1] |= close
+    ambiguous[1:] |= close
+    cuts = {s: start + s * (end - start) for s in params[~ambiguous]}
+    for i in edges[ambiguous]:
+        hit = _exact_cut(start, end, polygon[i], polygon[(i + 1) % len(polygon)])
+        if hit is not None:
+            parameter, point = hit
+            cuts[parameter] = point
+    return [cuts[s] for s in sorted(cuts)]
+
+
 def _runs(points, polygon):
     """[(points, inside, start arc)] of a polyline cut where it crosses the polygon's edge; every cut lies on the
     segment it cuts, so no point leaves the line."""
-    if len(points) < 2:
-        return [(points, bool(_inside(points, polygon)[0]), 0.0)]
     p, q = points[:-1, None], points[1:, None]
     a, b = polygon[None], np.roll(polygon, -1, axis=0)[None]
     d, e = q - p, b - a
@@ -158,20 +349,30 @@ def _runs(points, polygon):
     with np.errstate(divide="ignore", invalid="ignore"):
         t = ((a - p)[..., 0] * e[..., 1] - (a - p)[..., 1] * e[..., 0]) / cross
         u = ((a - p)[..., 0] * d[..., 1] - (a - p)[..., 1] * d[..., 0]) / cross
-    hit = (cross != 0) & (t > 1e-12) & (t < 1 - 1e-12) & (u >= 0) & (u <= 1)
-    pieces = [[points[i]] + [points[i] + s * (points[i + 1] - points[i]) for s in np.unique(t[i][hit[i]])]
+    hit = (cross != 0) & (t > _CUT_EPS) & (t < 1 - _CUT_EPS) & (u >= -_CUT_EPS) & (u <= 1 + _CUT_EPS)
+    pieces = [[points[i]] + _cuts(points[i], points[i + 1], polygon, t[i], u[i], np.flatnonzero(hit[i]))
               for i in range(len(points) - 1)]
     dense = np.array([v for piece in pieces for v in piece] + [points[-1]])
+    dense = dense[np.r_[True, np.any(dense[1:] != dense[:-1], axis=1)]]
+    if len(dense) == 1:
+        return [(dense, bool(_inside(dense, polygon)[0]), 0.0)]
     side = _inside((dense[:-1] + dense[1:]) / 2, polygon)
     arc = arc_lengths(dense)
     edges = np.flatnonzero(np.diff(side.astype(int))) + 1
     return [(dense[lo:hi + 1], bool(side[lo]), float(arc[lo])) for lo, hi in zip(np.r_[0, edges], np.r_[edges, len(side)], strict=True)]
 
 
+def _longer(length_m, threshold_m):
+    """Compare placed lengths strictly, allowing for roundoff at a polygon intersection."""
+    return length_m > threshold_m and not math.isclose(length_m, threshold_m, rel_tol=1e-12)
+
+
 def keep_region(strokes, polygon_m, *, cut_m=KEEP_CUT_M, min_size_m=MIN_STROKE_M):
-    """(the strokes kept, their record): the paths inside `polygon_m` (page metres). A path crossing its edge is kept
-    whole or dropped by where most of its length lies, unless the other side holds more than `cut_m` of it: then it
-    is cut at the edge and its runs inside kept, those no wider than `min_size_m` dropped. Nothing is moved."""
+    """Return the strokes kept by `polygon_m` (page metres) and their record.
+
+    When a crossing path has more than `cut_m` on each side, keep the inside pieces that span more than
+    `min_size_m` on at least one page axis. For other crossings, keep the whole path if at least half lies inside.
+    """
     polygon = np.asarray(polygon_m, float)
     if polygon.ndim != 2 or polygon.shape[1:] != (2,) or len(polygon) < 3 or not np.isfinite(polygon).all():
         raise CompileError("a keep region is a polygon of three or more finite page points")
@@ -179,22 +380,32 @@ def keep_region(strokes, polygon_m, *, cut_m=KEEP_CUT_M, min_size_m=MIN_STROKE_M
     for stroke in strokes:
         runs = _runs(stroke.points_m, polygon)
         if len(runs) == 1:
-            counts["inside" if runs[0][1] else "outside"] += 1
-            kept += [stroke] if runs[0][1] else []
+            if runs[0][1]:
+                counts["inside"] += 1
+                kept.append(stroke)
+            else:
+                counts["outside"] += 1
             continue
         lengths = [(float(np.linalg.norm(np.diff(pts, axis=0), axis=1).sum()), inside) for pts, inside, _ in runs]
-        inside_m, length_m = sum(n for n, inside in lengths if inside), sum(n for n, _ in lengths)
-        decision = "cut" if min(inside_m, length_m - inside_m) > cut_m else "kept" if inside_m >= length_m / 2 else "dropped"
-        pieces = [stroke] if decision == "kept" else [] if decision == "dropped" else [
-            Stroke(pts, False, stroke.generation_width_m, stroke.src, stroke.arc0_m + arc0,
-                   stroke.deposition_at(arc0 + arc_lengths(pts))) for pts, inside, arc0 in runs
-            if inside and np.ptp(pts, axis=0).max() > min_size_m]
-        kept += pieces
+        inside_m = math.fsum(n for n, inside in lengths if inside)
+        outside_m = math.fsum(n for n, inside in lengths if not inside)
+        if _longer(min(inside_m, outside_m), cut_m):
+            decision = "cut"
+            pieces = [
+                Stroke(pts, False, stroke.generation_width_m, stroke.src, stroke.arc0_m + arc0,
+                       stroke.deposition_at(arc0 + arc_lengths(pts)))
+                for pts, inside, arc0 in runs if inside and _longer(np.ptp(pts, axis=0).max(), min_size_m)
+            ]
+        elif _longer(outside_m, inside_m):
+            decision, pieces = "dropped", []
+        else:
+            decision, pieces = "kept", [stroke]
+        kept.extend(pieces)
         crossing.append({**{k: stroke.src[k] for k in ("placement", "layer", "path")}, "inside_m": round(inside_m, 9),
-                         "length_m": round(length_m, 9), "decision": decision, "pieces": len(pieces)})
+                         "length_m": round(inside_m + outside_m, 9), "decision": decision, "pieces": len(pieces)})
     if not kept:
         raise CompileError("the keep region holds none of the design's paths")
-    return kept, {"polygon_m": polygon.round(9).tolist(), "cut_m": cut_m, "paths": counts, "crossing": crossing}
+    return kept, {"polygon_m": (polygon.round(9) + 0.0).tolist(), "cut_m": cut_m, "paths": counts, "crossing": crossing}
 
 
 def placed_strokes(design, tool_width=None, *, tool_widths=None, page=None):

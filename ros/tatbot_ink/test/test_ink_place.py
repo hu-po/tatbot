@@ -4,7 +4,8 @@ import math
 
 import numpy as np
 import pytest
-from ink_designs import artwork, element, placement, program
+import tatbot_ink
+from ink_designs import REPO, artwork, element, placement, program, write
 from tatbot_description import repo_root
 from tatbot_ink import CompileError
 from tatbot_ink.input import read_input
@@ -57,8 +58,15 @@ def test_a_generated_print_is_the_page_its_design_must_fit(tmp_path):
         print_page(tmp_path / "empty", repo_root(None))
 
 
+def test_missing_stencil_does_not_use_its_parents_print(tmp_path):
+    (tmp_path / "tracking.json").write_text(json.dumps({
+        "pattern_id": "parent", "page_mm": [83, 127], "clear_center_uv": [.1, .1, .9, .9]}))
+    with pytest.raises(CompileError, match="missing-print"):
+        print_page(tmp_path / "missing-print", repo_root(None))
+
+
 def test_acquired_layers_stack_on_one_origin_and_move_together():
-    """One DBV3 acquisition per pen, drawn in order: the layers share one origin and move together."""
+    """One Artwork/2 acquisition per pen, drawn in order: the layers share one origin and move together."""
     from tatbot_ink.input import read_layers
 
     first = artwork(program([("ink", [element([(0, 0), (0.01, 0)])])]))
@@ -117,9 +125,6 @@ def test_a_keep_region_keeps_its_paths_as_placed_and_cuts_one_drawn_on_both_side
 
 
 def test_a_kept_region_compiles_on_the_whole_designs_placement(tmp_path):
-    import tatbot_ink
-    from ink_designs import REPO, write
-
     zigzag = [[.004, .018], [.016, .018], [.004, .017], [.016, .016], [.004, .015]]   # 24 mm each side of x = 0
     lines = [element([[.004, .01], [.018, .01]]), element([[.002, .004], [.008, .004]]), element(zigzag)]
     path = write(tmp_path, artwork(program([("pen", lines)])))
@@ -134,3 +139,172 @@ def test_a_kept_region_compiles_on_the_whole_designs_placement(tmp_path):
     assert half["stats"]["strokes"] == 3 and not any(op["continues"] for op in ops)
     assert '<polygon id="keep-region"' in tatbot_ink.write_preview(half, tmp_path / "p.svg").read_text()
     assert "keep_region" not in whole["preparation"]
+
+
+def test_negative_zero_options_and_keep_region_rounding_write_canonical_program(tmp_path):
+    path = write(tmp_path, artwork(program([("pen", [element([[.004, .01], [.018, .01]])])])))
+    result = tatbot_ink.compile(
+        path, repo=REPO, at_m=[-0.0, 0.0], min_stroke_m=-0.0,
+        keep_region_m=[[-1e-12, -0.01], [0.01, -0.01], [0.01, 0.01], [-0.0, 0.01]],
+    )
+    out = tatbot_ink.write_program(result, tmp_path / "program.json")
+    assert out.is_file()
+    assert math.copysign(1.0, result["design"]["at_m"][0]) > 0
+    assert math.copysign(1.0, result["preparation"]["min_stroke_m"]) > 0
+    polygon = result["preparation"]["keep_region"]["polygon_m"]
+    assert math.copysign(1.0, polygon[0][0]) > 0 and math.copysign(1.0, polygon[3][0]) > 0
+
+
+def test_a_repeated_vertex_on_the_keep_region_edge_preserves_the_inside_turn(tmp_path):
+    # Touch the right edge, turn back inside, then leave across the left edge.
+    start, turn, end = [.0445, .0105], [.045, .010], [.001, .010]
+    region = [[-.021, -.005], [0, -.005], [0, .005], [-.021, .005]]
+    for points in ([start, turn, end], [start, turn, turn, end]):
+        design = artwork(program([("pen", [element(points)])], canvas=(.090, .020)))
+        result = tatbot_ink.compile(write(tmp_path, design), repo=REPO, keep_region_m=region)
+        [stroke] = [op for op in result["ops"] if op["op"] == "stroke"]
+        np.testing.assert_allclose(stroke["points_m"], [[-.0005, .0005], [0, 0], [-.021, 0]], atol=1e-12)
+        assert stroke["src"]["arc_m"] == pytest.approx([0, np.hypot(.0005, .0005) + .021])
+
+
+@pytest.mark.parametrize(("canvas_width", "start", "end"), [
+    pytest.param(.020, .002, .018, id="half-inside"),
+    pytest.param(.070, .015, .056, id="exactly-20-mm-outside"),
+])
+def test_keep_region_keeps_the_whole_path_at_its_length_thresholds(tmp_path, canvas_width, start, end):
+    points = [[start, .010], [end, .010]]
+    region = [[0, -.005], [.040, -.005], [.040, .005], [0, .005]]
+    for ordered in (points, points[::-1]):
+        path = write(tmp_path, artwork(program([("pen", [element(ordered)])], canvas=(canvas_width, .020))))
+        result = tatbot_ink.compile(path, repo=REPO, keep_region_m=region)
+        [stroke] = [op for op in result["ops"] if op["op"] == "stroke"]
+        np.testing.assert_allclose(stroke["points_m"], np.asarray(ordered) - [canvas_width / 2, .010], atol=1e-12)
+
+
+def test_a_cut_piece_spanning_exactly_the_minimum_is_dropped(tmp_path):
+    # The first excursion into the right half spans 1 mm. The second spans 27 mm.
+    points = [[.010, .010], [.041, .010], [.010, .010], [.010, .014], [.067, .014]]
+    path = write(tmp_path, artwork(program([("pen", [element(points)])], canvas=(.080, .020))))
+    region = [[0, -.010], [.040, -.010], [.040, .010], [0, .010]]
+    result = tatbot_ink.compile(path, repo=REPO, keep_region_m=region)
+    strokes = [op for op in result["ops"] if op["op"] == "stroke"]
+    assert len(strokes) == 1
+    np.testing.assert_allclose(strokes[0]["points_m"], [[0, .004], [.027, .004]], atol=1e-12)
+
+
+def test_a_stroke_crossing_a_keep_region_vertex_is_cut_at_the_vertex(tmp_path):
+    # Crosses the bottom-left vertex (1 mm, 1 mm) with 41.5 mm outside and 31.9 mm inside.
+    region = [[.001, .001], [.031, .001], [.031, .031], [.001, .031]]
+    path = write(tmp_path, artwork(program([("pen", [element([[.0137, .0098], [.062, .065]])])], canvas=(.080, .080))))
+    result = tatbot_ink.compile(path, repo=REPO, keep_region_m=region)
+    [stroke] = [op for op in result["ops"] if op["op"] == "stroke"]
+    np.testing.assert_allclose(stroke["points_m"], [[.001, .001], [.022, .025]], atol=1e-12)
+    assert result["preparation"]["keep_region"]["crossing"][0]["decision"] == "cut"
+
+
+def test_touching_a_concave_keep_region_reflex_vertex_does_not_split_an_inside_stroke():
+    from tatbot_ink.place import keep_region
+
+    # L-shaped region whose reflex vertex sits at (15 mm, 15 mm).
+    region = [[0.0, 0.0], [.030, .001], [.030, .016], [.015, .015], [.014, .030], [0.0, .030]]
+    # Stays inside while passing through (15 mm, 15 mm); extending past 20 mm outside must cut only at the exit.
+    inside_only = _stroke([[.006, .024], [.022, .008]], "tangent")
+    kept, record = keep_region([inside_only], region)
+    assert kept == [inside_only]
+    assert record["paths"] == {"inside": 1, "outside": 0}
+    assert record["crossing"] == []
+
+    exiting = _stroke([[.006, .024], [.022, .008], [.055, .008]], "tangent-exit")
+    kept, record = keep_region([exiting], region)
+    assert len(kept) == 1
+    assert record["crossing"][0]["decision"] == "cut"
+    assert record["crossing"][0]["pieces"] == 1
+    np.testing.assert_allclose(kept[0].points_m[0], [.006, .024], atol=1e-12)
+    np.testing.assert_allclose(kept[0].points_m[-1], [.030, .008], atol=1e-12)
+
+
+@pytest.mark.parametrize("width", [2.0**-45, 2.0**-60])
+def test_cut_stroke_lifts_across_a_narrow_notch(tmp_path, width):
+    right = 1 / 64
+    polygon = [[-.04, -.02], [right, -.02], [right, .02], [width, .02], [width, -.01],
+               [0., -.01], [0., .02], [-.04, .02]]
+    canvas = (.0859375, .020)
+    start, end = -1 / 32, 5 / 128
+    points = [[x + canvas[0] / 2, .010] for x in (start, end)]
+    path = write(tmp_path, artwork(program([("pen", [element(points)])], canvas=canvas)))
+    result = tatbot_ink.compile(path, repo=REPO, keep_region_m=polygon)
+    left, right_piece = [op for op in result["ops"] if op["op"] == "stroke"]
+    assert not right_piece["continues"]
+    np.testing.assert_array_equal(left["points_m"], [[start, 0.], [0., 0.]])
+    np.testing.assert_array_equal(right_piece["points_m"], [[width, 0.], [right, 0.]])
+
+
+def test_cut_stroke_clearing_a_notch_tip_has_no_intersection_with_its_sides():
+    from tatbot_ink.place import keep_region
+
+    polygon = [[-.04, -.02], [.015625, -.02], [.015625, .02],
+               [.005, .02], [0., 1e-14], [-.005, .02], [-.04, .02]]
+    stroke = _stroke([[-1 / 32, 0.], [3 / 64, 0.]], "below-notch")
+    [kept], _ = keep_region([stroke], polygon)
+    np.testing.assert_array_equal(kept.points_m, [stroke.points_m[0], [.015625, 0.]])
+
+
+def test_constellation_page_supports_sites_bare_references_and_structured_specs(tmp_path):
+    from tatbot_ink.place import constellation_page, site_compliance_profile
+
+    assert site_compliance_profile("scalp") == "scalp_rigid"
+    assert site_compliance_profile("forearm") == "forearm_medium"
+    assert site_compliance_profile("abdomen") == "abdomen_spongy"
+    assert site_compliance_profile("curved_mount") == "rigid"
+    assert site_compliance_profile("forearm_medium") == "forearm_medium"
+    with pytest.raises(CompileError, match="non-empty site"):
+        site_compliance_profile("   ")
+
+    bare_ref = {
+        "corners_base": {"414": [[0.0, 0.0, 0.0], [0.012, 0.0, 0.0], [0.012, 0.012, 0.0], [0.0, 0.012, 0.0]]},
+        "overhead_bias": {},
+    }
+    bare_path = tmp_path / "ref.json"
+    bare_path.write_text(json.dumps(bare_ref))
+    page_from_bare = constellation_page(site="forearm", constellation=bare_path)
+    assert page_from_bare["kind"] == "constellation"
+    assert page_from_bare["constellation"] == {"profile": "forearm_medium", "reference": bare_ref}
+
+    structured = {
+        "frame": np.eye(4).tolist(),
+        "reference": bare_ref,
+        "profile": "abdomen_spongy",
+        "size_m": [0.08, 0.10],
+        "clear_m": [0.05, 0.07],
+        "site": "abdomen",
+    }
+    page_from_struct = constellation_page(constellation=structured)
+    assert page_from_struct["size_m"] == [0.08, 0.10]
+    assert page_from_struct["clear_m"] == [0.05, 0.07]
+    assert page_from_struct["constellation"]["profile"] == "abdomen_spongy"
+    assert page_from_struct["constellation"]["frame"] == structured["frame"]
+    assert page_from_struct["constellation"]["reference"] == bare_ref
+
+    with pytest.raises(CompileError, match="unsupported keys"):
+        constellation_page(constellation={"bogus": 1})
+    with pytest.raises(CompileError, match="unsupported keys"):
+        constellation_page(constellation={**bare_ref, "bogus": 1})
+    with pytest.raises(CompileError, match="unsupported keys"):
+        constellation_page(constellation={**bare_ref, "reference": bare_ref})
+    with pytest.raises(CompileError, match="overhead_bias cannot be null"):
+        constellation_page(constellation={"corners_base": bare_ref["corners_base"], "overhead_bias": None})
+    for bad_profile in ("", None, False, "unknown"):
+        with pytest.raises(CompileError, match="profile must be one of"):
+            constellation_page(site="scalp", constellation={"profile": bad_profile})
+        with pytest.raises(CompileError, match="profile must be one of"):
+            constellation_page(site="scalp", constellation={**bare_ref, "profile": bad_profile})
+    bare_with_opts = constellation_page(
+        constellation={**bare_ref, "profile": "rigid", "frame": np.eye(4).tolist()}
+    )
+    assert bare_with_opts["constellation"] == {
+        "profile": "rigid",
+        "frame": np.eye(4).tolist(),
+        "reference": bare_ref,
+    }
+    with pytest.raises(CompileError, match="clear_m must fit inside size_m"):
+        constellation_page(site="scalp", size_m=[0.05, 0.05], clear_m=[0.06, 0.04])

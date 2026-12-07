@@ -1,0 +1,22 @@
+{
+  "//": "The rig's lights, driven by `tatbot light` (scripts/lib/tatbot_light.py, docs/lights.md). Each is driven from the node holding `role` in config/nodes.json: a USB light from the node its cable is on, a Bluetooth light from one within radio range. `white` is what `tatbot light on` sets when no brightness or colour is stated, so the cameras see the same light every time.",
+  "//session": "`session`: the drawing session drives this light itself (ros/tatbot_session/tatbot_session/light.py, a light whose role is `ros`): `white` while a goal runs and for `linger_s` after, the `stopped` colour while an arm is stopped, the `waiting` colour while it waits on a decision (when no reading is taken), dark otherwise. Colours are hue in degrees and saturation and brightness in percent.",
+  "ee": {
+    "model": "neewer-rgb62",
+    "role": "ros",
+    "ble_name": "NEEWER-RGB62",
+    "white": {"brightness": 50, "kelvin": 5600},
+    "session": {
+      "linger_s": 60,
+      "stopped": {"hue": 0, "sat": 100, "brightness": 40},
+      "waiting": {"hue": 35, "sat": 100, "brightness": 40}
+    },
+    "where": "on the xArm's end-effector, lighting the wrist cameras' view"
+  },
+  "station": {
+    "model": "litra-glow",
+    "role": "station",
+    "white": {"brightness": 40, "kelvin": 5600},
+    "where": "on top of the station touchscreen"
+  }
+}

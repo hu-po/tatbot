@@ -27,7 +27,7 @@ def publish(path, value):
     temporary.replace(path)
 
 
-def _executable_files(pid, *, proc=PROC):
+def _executable_files(pid, *, proc):
     files = {}
     for line in (proc/str(pid)/'maps').read_text().splitlines():
         fields = line.split(maxsplit=5)
@@ -86,21 +86,29 @@ def configuration_digest(stack, description, controllers):
     for param in robot.findall('.//ros2_control/hardware/param[@name="flight_path"]'):
         param.text = ''
     dynamic = {'flight_path', 'controller_process_file', 'config_path', 'runtime_record', 'runtime_configuration_sha256',
-               'service_refresh_id', 'runtime_workspace_sha256'}
+               'runtime_workspace_sha256'}
     return canonical_digest({'stack': {k: v for k, v in stack.items() if k not in dynamic},
                              'robot_description': ET.tostring(robot, encoding='unicode'),
                              'controllers_sha256': hashlib.sha256(controllers).hexdigest()})
 
 
+def _workspace_paths(repo):
+    return [Path(repo)/'config/workspace.yaml',
+            *sorted((Path(repo).expanduser().resolve().parent/'calib').glob('cartridge-*.json'))]
+
+
 def workspace_description(repo, render):
     """(the description `render` built, the digest of the workspace it read): config/workspace.yaml and the ROS
     owner's fitted cartridges beside its repo (scripts/lib/cartridge_fit.py's calib/cartridge-<arm>.json)."""
-    paths = [Path(repo)/'config/workspace.yaml',
-             *sorted((Path(repo).expanduser().resolve().parent/'calib').glob('cartridge-*.json'))]
+    paths = _workspace_paths(repo)
     raw = b''.join(path.read_bytes() for path in paths)   # the workspace's alone where nothing is fitted
     description = render()
-    if b''.join(path.read_bytes() for path in paths) != raw:
-        raise ValueError('workspace changed while constructing the launched robot description')
+    after = _workspace_paths(repo)
+    try:
+        if after != paths or b''.join(path.read_bytes() for path in after) != raw:
+            raise ValueError('workspace changed while constructing the launched robot description')
+    except FileNotFoundError as error:
+        raise ValueError('workspace changed while constructing the launched robot description') from error
     return description, hashlib.sha256(raw).hexdigest()
 
 
@@ -116,9 +124,17 @@ def software_digest(identity):
         files = [{'path': item['path'], 'sha256': item['sha256']} for item in identity['controller']['files']]
         if not files or not identity['sources_sha256'] or not identity['configuration_sha256']:
             raise ValueError('missing code identity')
-        return canonical_digest({'schema': 'tatbot.ros-software/1',
-                                 **{k: identity[k] for k in ('sources_sha256', 'configuration_sha256', 'python', 'numpy')},
-                                 'controller_files': sorted(files, key=lambda item: item['path'])})
+        software = {
+            'schema': 'tatbot.ros-software/1',
+            'sources_sha256': identity['sources_sha256'],
+            'configuration_sha256': identity['configuration_sha256'],
+            'python': identity['python'],
+            'numpy': identity['numpy'],
+            'controller_files': sorted(files, key=lambda item: item['path']),
+        }
+        if identity.get('opencv'):
+            software['opencv'] = identity['opencv']
+        return canonical_digest(software)
     except (KeyError, TypeError) as error:
         raise ValueError('missing code identity') from error
 

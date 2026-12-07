@@ -6,7 +6,7 @@ world. A tile print's markers are each its own code, so a marker read names its 
 the colour has each corner lifted to the depth about its own pixel, the reads that lie as far apart as printed are
 kept, and the tile's pose fitted to them (fiducials.stencil.rgbd_pose). A print that is not a tile is refused by name.
 The wrist camera's readings are the drawing session's own. This process opens no device and holds no motion
-authority: a print's pose is a number for the daemon to compare, never a permission.
+authority: a print's pose is a number for a consumer to compare, never a permission.
 """
 
 import hashlib
@@ -14,6 +14,7 @@ import json
 import re
 import sys
 import time
+from functools import cache
 from pathlib import Path
 
 import cv2
@@ -23,9 +24,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(REPO/'scripts/lib'), str(REPO/'scripts')]
 import stencil_reference  # noqa: E402
 from fiducials import stencil as tile_stencil  # noqa: E402
-from live_inputs import capture  # noqa: E402
 from rgbd_geometry import rgbd_frame  # noqa: E402
-from view_assets import read  # noqa: E402
 
 SCHEMA = 'tatbot.stencil-observer-turn/1'
 SUPPORT_SCHEMA = 'tatbot.target-support/1'
@@ -62,6 +61,8 @@ def usable_references(paths):
 def refused_target(path, reason, bundle_id):
     """A `lost` target for a refused reference whose manifest still names its pattern and
     reference id, so a consumer waiting for it reads why; None otherwise."""
+    from view_assets import read
+
     try:
         manifest = json.loads(read(path, 64_000))
     except (OSError, ValueError):
@@ -103,7 +104,28 @@ def placed(found, camera, root_from_camera, capture_ns, page_m):
                         'rms_m': found['rms_m']}}
 
 
-def marker_anchor(views, tile, reading, page_m, windows=None):
+def read_view(name, image, depth_m, rays, tile, reading, windows, *, full_frame=None):
+    """Decode one aligned view, reacquiring over the full image when the last placement is lost."""
+    roi = None if windows is None else windows.pop(name, None)
+    if roi is not None:
+        found = tile_stencil.rgbd_pose(image, depth_m, rays, tile, roi_xyxy=roi, **reading)
+    if roi is None or not found['found']:
+        detections = None if full_frame is None else full_frame(name, tile)
+        found = tile_stencil.rgbd_pose(image, depth_m, rays, tile, detections=detections, **reading)
+    if windows is not None and found['found'] and not found['copies']:
+        windows[name] = window(found['pixels'], image.shape)
+    return found
+
+
+def _prepare_view(frame):
+    try:
+        rgbd, _ = rgbd_frame(frame)
+        return rgbd, None
+    except (ValueError, KeyError, TypeError) as error:
+        return None, str(error)
+
+
+def marker_anchor(views, tile, reading, page_m, windows=None, *, prepare=None, full_frame=None):
     """(the tile placed by its markers in the fixed RGB-D view that reads the most of them, None) or (None, why), its
     'copies' the other sheets of the print in that view. `views`: {name: (frame, root_from_camera)}; `reading`:
     rgbd_pose's detector arguments (overhead_reading). `windows` ({view: (x0, y0, x1, y1)}, updated): read each view
@@ -113,17 +135,12 @@ def marker_anchor(views, tile, reading, page_m, windows=None):
     ms and 0.17 s; 2026-10-19)."""
     best, reasons = None, []
     for name, (frame, matrix) in views.items():
-        try:
-            rgbd, _ = rgbd_frame(frame)
-        except (ValueError, KeyError, TypeError) as error:
+        rgbd, error = _prepare_view(frame) if prepare is None else prepare(name)
+        if error is not None:
             reasons.append(f'{name}: {error}')
             continue
-        roi = None if windows is None else windows.pop(name, None)
-        found = tile_stencil.rgbd_pose(frame['image'], rgbd['depth_m'], rgbd['rays'], tile, roi_xyxy=roi, **reading)
-        if roi is not None and not found['found']:
-            found = tile_stencil.rgbd_pose(frame['image'], rgbd['depth_m'], rgbd['rays'], tile, **reading)
-        if windows is not None and found['found'] and not found['copies']:
-            windows[name] = window(found['pixels'], frame['image'].shape)
+        found = read_view(name, frame['image'], rgbd['depth_m'], rgbd['rays'], tile, reading, windows,
+                          full_frame=full_frame)
         if not found['found']:
             reasons.append(f"{name}: {found['reason']}")
         elif best is None or found['markers'] > best[1]['markers']:
@@ -186,21 +203,54 @@ class LiveSurface:
         self.inventory_sha256 = hashlib.sha256(json.dumps(sorted(
             manifest['reference_id'] for manifest, _ in self.references.values())).encode()).hexdigest()
         self.readings = {pattern: tile_stencil.overhead_reading(tile) for pattern, (_, tile) in self.references.items()}
+        groups = {}
+        for _, tile in self.references.values():
+            groups.setdefault((tile.family, tile_stencil.small_markers(tile)), set()).update(tile.ids)
+        self.group_readings = {
+            (family, small): tile_stencil.overhead_group_reading(family, frozenset(ids), small=small)
+            for (family, small), ids in groups.items()
+        }
         # small-marker tiles are read in a window about their last placement (marker_anchor)
         self.windows = {pattern: {} for pattern, (_, tile) in self.references.items()
                         if tile_stencil.small_markers(tile)}
         self.provenance = {key: binding.get(key) for key in ('observer_epoch', 'evidence_kind')}
         self.provenance['calibration_id'] = self.calibration.get('bundle_id')
+        from live_inputs import capture
+
         self.capture_reader = capture
         self.sequence = 0
+
+    def _full_frame_reader(self, views):
+        """Share full-frame scans within these exposures. Keep all reads of each tile's IDs in detector order."""
+        @cache
+        def gray(name, contrast):
+            return tile_stencil.skin_gray(views[name][0]['image'], contrast)
+
+        @cache
+        def detect(name, family, small):
+            reading = self.group_readings[family, small]
+            return reading['det'].detect('tile', gray(name, reading['contrast']), 0)
+
+        def read(name, tile):
+            ids = tile.ids
+            return [d for d in detect(name, tile.family, tile_stencil.small_markers(tile)) if d.tag_id in ids]
+
+        return read
 
     def targets(self, views, errors):
         """One target per installed tile, then one per refused reference."""
         bundle_id = self.calibration.get('bundle_id')
+
+        @cache
+        def prepare(name):
+            return _prepare_view(views[name][0])
+
+        full_frame = self._full_frame_reader(views)
         out = []
         for pattern, (manifest, tile) in self.references.items():
             page_m = np.asarray(manifest['page_mm'], float) / 1000.
-            anchor, reason = marker_anchor(views, tile, self.readings[pattern], page_m, self.windows.get(pattern))
+            anchor, reason = marker_anchor(views, tile, self.readings[pattern], page_m, self.windows.get(pattern),
+                                           prepare=prepare, full_frame=full_frame)
             if anchor is None and errors:
                 reason += '; ' + '; '.join(f'{k}: {v}' for k, v in errors.items())
             out.append(target(pattern, manifest, anchor, None if anchor else f'markers: {reason}', bundle_id))
@@ -238,6 +288,8 @@ class LiveSurface:
 
 
 def main():
+    from view_assets import read
+
     binding, directory = Path(sys.argv[1]), Path(sys.argv[2])
     worker = LiveSurface(json.loads(read(binding, 8*1024*1024)), directory)
     print(json.dumps({'ready': True}), flush=True)

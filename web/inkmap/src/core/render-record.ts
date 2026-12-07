@@ -4,6 +4,8 @@
  * It is a picture, never strokes: Inkmap shows it on the body so the client approves what will be drawn, not the source
  * image. Strokes are made at one size, so a render holds only for its art, width and mirror. Python's half is
  * `tatbot_contracts.art`. */
+import Ajv2020 from "ajv/dist/2020.js";
+import renderSchema from "../../../../config/inkmap/render.schema.json" with { type: "json" };
 import { base64ToBytes, imageDimensions, sha256Bytes } from "./art.ts";
 import { canonicalDigest } from "./human-representation/schema.ts";
 
@@ -27,17 +29,15 @@ export interface InkmapRender {
   weakest_source: string;
 }
 
-const FIELDS = "art_sha256|content_sha256|dips|height_mm|image|lost_inks|minutes|mirror|rinses|schema|weakest_source|width_mm";
+const ajv = new Ajv2020();
+const checkRender = ajv.compile<InkmapRender>(renderSchema);
 const fail = (detail: string): never => { throw new Error(`render_invalid: ${detail}`); };
 
-export async function validateRender(value: unknown): Promise<InkmapRender> {
-  if (!value || typeof value !== "object") fail("not an object");
-  const render = value as InkmapRender;
-  if (render.schema !== RENDER_SCHEMA) fail("this is not a robot render");
-  if (Object.keys(render).sort().join("|") !== FIELDS) fail("missing or unknown fields");
+export async function validateRender(render: unknown): Promise<InkmapRender> {
+  if (!render || typeof render !== "object") return fail("not an object");
+  if (!("schema" in render) || render.schema !== RENDER_SCHEMA) return fail("this is not a robot render");
+  if (!checkRender(render)) return fail(`invalid or unknown fields: ${ajv.errorsText(checkRender.errors)}`);
   if (render.content_sha256 !== await canonicalDigest(render)) fail("content digest differs");
-  if (!/^[0-9a-f]{64}$/.test(render.art_sha256)) fail("art_sha256 must be a SHA-256");
-  if (!(render.width_mm > 0 && render.height_mm > 0)) fail("needs a positive size");
   const bytes = base64ToBytes(render.image.data_base64);
   if (await sha256Bytes(bytes) !== render.image.sha256) fail("image bytes differ from their digest");
   const [width, height] = imageDimensions(bytes, "image/png");

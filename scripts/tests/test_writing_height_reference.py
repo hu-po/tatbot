@@ -35,15 +35,15 @@ def trial(tmp_path):
     used[2, 3] = .0082
     page = {'locate': {'overhead': overhead.tolist()}, 'used': used.tolist(), 'pattern_id': 'pattern',
             'pen': {'mode': 'ride', 'height_m': .003325, 'stroke_m': .0035}}
-    rows = [{'arm': 'right', 'event': 'page', 'page': copy.deepcopy(page), 'workspace': workspace},
-            {'arm': 'right', 'event': 'done', 'op': source['ops'][1]['id']}]
+    rows = [{'arm': 'xarm', 'event': 'page', 'page': copy.deepcopy(page), 'workspace': workspace},
+            {'arm': 'xarm', 'event': 'done', 'op': source['ops'][1]['id']}]
     directory = tmp_path/'source'
     directory.mkdir()
     (directory/'program.json').write_text(json.dumps(source))
     target = copy.deepcopy(source)
     target['writing_height_reference'] = {'run_id': 'source', 'page_sha256': program_sha256(page), 'lift_m': .002}
     freeze(target)
-    return {'program': target, 'arm': 'right', 'run_dir': tmp_path/'next', 'page': copy.deepcopy(page),
+    return {'program': target, 'arm': 'xarm', 'run_dir': tmp_path/'next', 'page': copy.deepcopy(page),
             'pen': Pen(), 'workspace': workspace, 'rows': rows}
 
 
@@ -113,7 +113,7 @@ def test_changed_identity_or_incomplete_source_refuses(trial, change):
     elif change == 'digest':
         trial['rows'][0]['page']['used'][2][3] += .001
     else:
-        trial['rows'].append({'arm': 'right', 'event': 'sent', 'op': trial['program']['ops'][1]['id']})
+        trial['rows'].append({'arm': 'xarm', 'event': 'sent', 'op': trial['program']['ops'][1]['id']})
     with pytest.raises(ValueError):
         run(trial)
 
@@ -134,3 +134,9 @@ def test_reference_is_bounded(trial, change):
         ref['page_sha256'] = 'invalid'
     with pytest.raises(ValueError):
         validate_for_execution(p)
+
+
+def test_constellation_page_refuses_writing_height_reference(trial):
+    trial['page']['source'] = 'constellation'
+    with pytest.raises(ValueError, match='physical print'):
+        run(trial)

@@ -73,7 +73,8 @@ impl ColorRaster {
     pub fn from_frame(frame: &FrameRecord) -> Option<Self> {
         match &frame.payload {
             RecordedPayload::Video { format, width, height, bytes } => {
-                Self::from_raw(*format, *width, *height, bytes, *width as usize * *height as usize)
+                let pixels = (*width as usize).checked_mul(*height as usize)?;
+                Self::from_raw(*format, *width, *height, bytes, pixels)
             }
             // The image's own size, which the cockpit's profile also carries.
             RecordedPayload::Encoded { format: PixelFormat::Jpeg, bytes } => {
@@ -87,14 +88,17 @@ impl ColorRaster {
     }
 
     fn from_raw(format: PixelFormat, width: u32, height: u32, bytes: &[u8], pixels: usize) -> Option<Self> {
+        if width == 0 || height == 0 || (width as usize).checked_mul(height as usize) != Some(pixels) {
+            return None;
+        }
         let rgb = match format {
-            PixelFormat::Rgb8 if bytes.len() == pixels * 3 => bytes.to_vec(),
-            PixelFormat::Bgr8 if bytes.len() == pixels * 3 => bytes
+            PixelFormat::Rgb8 if pixels.checked_mul(3) == Some(bytes.len()) => bytes.to_vec(),
+            PixelFormat::Bgr8 if pixels.checked_mul(3) == Some(bytes.len()) => bytes
                 .chunks_exact(3)
                 .flat_map(|p| [p[2], p[1], p[0]])
                 .collect(),
             PixelFormat::Y8 if bytes.len() == pixels => bytes.iter().flat_map(|&l| [l, l, l]).collect(),
-            PixelFormat::Yuyv if width % 2 == 0 && bytes.len() == pixels * 2 => {
+            PixelFormat::Yuyv if width % 2 == 0 && pixels.checked_mul(2) == Some(bytes.len()) => {
                 crate::frame_ops::yuyv_to_rgb(bytes)
             }
             _ => return None,
@@ -181,16 +185,30 @@ pub fn back_project(
 ) -> ColoredCloud {
     let (width, height, bytes) = depth;
     let mut cloud = ColoredCloud::default();
+    let Some(expected_bytes) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(2))
+    else {
+        return cloud;
+    };
     if width == 0
         || height == 0
         || max_points == 0
-        || bytes.len() != width as usize * height as usize * 2
+        || bytes.len() != expected_bytes
         || !(raw_per_metre.is_finite() && raw_per_metre > 0.0)
-        || !(focal[0] > 0.0 && focal[1] > 0.0)
+        || !(focal[0].is_finite() && focal[0] > 0.0 && focal[1].is_finite() && focal[1] > 0.0)
+        || !(principal[0].is_finite() && principal[1].is_finite())
     {
         return cloud;
     }
-    let color = color.filter(|c| c.width > 0 && c.height > 0);
+    let color = color.filter(|c| {
+        c.width > 0
+            && c.height > 0
+            && (c.width as usize)
+                .checked_mul(c.height as usize)
+                .and_then(|pixels| pixels.checked_mul(3))
+                == Some(c.rgb.len())
+    });
     let step = sample_step(width as usize, height as usize, max_points);
     let tint = source.tint();
     cloud.spacing_per_m = step as f32 * 2.0 / (focal[0] + focal[1]);
@@ -366,5 +384,36 @@ mod tests {
         assert_eq!((raster.width, raster.height), (16, 8));
         let [r, g, b] = raster.at(8, 4);
         assert!(r > 150 && g < 80 && b < 80, "{r} {g} {b}");
+    }
+
+    #[test]
+    fn invalid_dimensions_optics_and_truncated_color_do_not_overflow_or_panic() {
+        assert!(ColorRaster::from_raw(PixelFormat::Rgb8, 0, 4, &[], 0).is_none());
+        if let Some(pixels) = (u32::MAX as usize).checked_mul(u32::MAX as usize) {
+            assert!(ColorRaster::from_raw(PixelFormat::Rgb8, u32::MAX, u32::MAX, &[], pixels).is_none());
+        }
+        assert!(
+            back_project((u32::MAX, u32::MAX, &[]), 1000.0, [80.0, 80.0], [50.0, 50.0], None, CloudSource::Overhead, 100)
+                .positions
+                .is_empty()
+        );
+        let bytes = plane(2, 2, 1000);
+        for (focal, principal) in [
+            ([f32::INFINITY, 80.0], [1.0, 1.0]),
+            ([80.0, f32::NAN], [1.0, 1.0]),
+            ([80.0, 80.0], [f32::NAN, 1.0]),
+            ([80.0, 80.0], [1.0, f32::INFINITY]),
+        ] {
+            assert!(
+                back_project((2, 2, &bytes), 1000.0, focal, principal, None, CloudSource::Overhead, 10)
+                    .positions
+                    .is_empty(),
+                "focal={focal:?} principal={principal:?}"
+            );
+        }
+        let truncated = ColorRaster { width: 4, height: 4, rgb: vec![255, 0, 0] };
+        let cloud = back_project((2, 2, &bytes), 1000.0, [80.0, 80.0], [1.0, 1.0], Some(&truncated), CloudSource::Overhead, 10);
+        assert_eq!(cloud.positions.len(), 4);
+        assert_eq!(cloud.colors, [CloudSource::Overhead.tint(); 4]);
     }
 }

@@ -18,34 +18,31 @@
   "//7j": "temperature over ssh, installing nothing there; docs/vision.md).",
   "//8": "Every role the code resolves is held by some node here (the Rust",
   "//9": "workspace compiles this map in), laid out as the demo rig: a",
-  "//10": "workstation plans and serves; the arm host runs the left arm and its",
-  "//11": "wrist D405; the ROS host runs the drawing stack on the right arm, the",
-  "//12": "bus router, the viewer, the networked overhead depth camera and the",
-  "//13": "trackers; a small board relays the one e-stop button to both arms; a",
-  "//14": "trainer trains. USB cameras are addressed by serial in the vision",
-  "//15": "config, not listed here; __cameras__ lists networked cameras.",
+  "//10": "workstation plans and serves; the ROS host runs the drawing stack on",
+  "//11": "the xArm with its wrist D405s, the bus router, the viewer, the",
+  "//12": "networked overhead depth camera and the trackers; a small board",
+  "//13": "relays the hardware e-stop button to the ROS host. USB cameras are",
+  "//14": "addressed by serial in the vision config, not listed here;",
+  "//15": "__cameras__ lists networked cameras.",
   "//16": "__rig__ names the rig's own subnet and gateway: networked cameras,",
   "//17": "arm controllers and every ssh_lan/lan address live in it, and",
-  "//18": "`tatbot check nodes` holds the vision config, driver profile and",
-  "//19": "controller YAMLs to it, so renumbering the rig is one edit here.",
+  "//18": "`tatbot check nodes` holds the vision config and driver profile",
+  "//19": "to it, so renumbering the rig is one edit here.",
+  "//20": "__listen__ (optional, {\"bind\": address}) is where the fleet's",
+  "//21": "services (viewer, design generator) listen; without",
+  "//22": "it they bind 127.0.0.1 and serve only their own machine.",
   "workstation": {
     "arch": "x86_64",
     "ssh": "user@203.0.113.10",
-    "roles": ["operator", "serve", "inkgen", "ci-supervisor"],
+    "roles": ["operator", "inkgen", "ci-supervisor"],
     "gpu": {"slots": 2, "reserve_mib": 2048}
-  },
-  "arm-host": {
-    "arch": "aarch64",
-    "ssh": "user@203.0.113.20",
-    "lan": "192.0.2.20",
-    "roles": ["arm", "estop", "realsense", "cameras-lan"]
   },
   "ros-host": {
     "arch": "aarch64",
     "platform": "jetson",
     "ssh": "user@203.0.113.30",
     "lan": "192.0.2.30",
-    "roles": ["ros", "bus-router", "rerun-server", "overhead-depth", "track"]
+    "roles": ["ros", "bus-router", "rerun-server", "overhead-depth", "track", "cameras-lan", "estop"]
   },
   "estop-board": {
     "arch": "aarch64",
@@ -54,12 +51,6 @@
     "lan": "192.0.2.40",
     "checkout": null,
     "roles": ["estop-relay"]
-  },
-  "trainer": {
-    "arch": "aarch64",
-    "ssh": "user@203.0.113.50",
-    "roles": ["train", "tb-hub"],
-    "checkout": "~/tatbot"
   },
   "__rig__": {"subnet": "192.0.2.0/24", "gateway": "192.0.2.1"},
   "__cameras__": {

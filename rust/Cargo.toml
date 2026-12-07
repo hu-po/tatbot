@@ -1,5 +1,5 @@
 [workspace]
-members = ["visiond", "tatbot-bus", "tatbot-arm", "fleetctl", "trackd", "trossen-arm-sys"]
+members = ["visiond", "tatbot-bus", "fleetctl", "trackd"]
 resolver = "2"
 
 [patch.crates-io]

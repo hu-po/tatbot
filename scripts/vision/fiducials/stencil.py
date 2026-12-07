@@ -59,7 +59,13 @@ def tile(record: dict) -> Tile:
 def load(directory) -> Tile | None:
     """The tile beside an installed reference (LAYOUT_FILE), None for any other print."""
     path = Path(directory) / LAYOUT_FILE
-    return tile(json.loads(path.read_text())) if path.exists() else None
+    if not path.exists():
+        return None
+    record = json.loads(path.read_text())
+    try:
+        return tile(record)
+    except TypeError as error:
+        raise ValueError(f"{path}: invalid tile record ({error})") from error
 
 
 SKIN_CONTRAST = (2.0, 8)   # skin_gray's CLAHE: clip limit, tiles a side
@@ -75,13 +81,17 @@ def skin_gray(image: np.ndarray, contrast=SKIN_CONTRAST) -> np.ndarray:
     return cv2.createCLAHE(clip, (tiles, tiles)).apply(np.ascontiguousarray(green, np.uint8))
 
 
-def detector(t: Tile, min_side_px: float = 10.0, *, upsample: bool = False):
-    """A detector of this tile's codes only, edge-fitted corners; with `upsample`, SMALL's."""
+def _detector(family: str, ids: frozenset[int], min_side_px: float = 10.0, *, upsample: bool = False):
     from .detector import DetectorConfig, FiducialDetector
 
     config = DetectorConfig(adaptive_window_max=53, min_side_px=min_side_px, refinement="edges", cell_margin=0.25,
                             skin=True, **(SMALL if upsample else {}))
-    return FiducialDetector(t.ids, config, ids_by_family={t.family: t.ids})
+    return FiducialDetector(ids, config, ids_by_family={family: ids})
+
+
+def detector(t: Tile, min_side_px: float = 10.0, *, upsample: bool = False):
+    """A detector of this tile's codes only, edge-fitted corners; with `upsample`, SMALL's."""
+    return _detector(t.family, t.ids, min_side_px, upsample=upsample)
 
 
 # The overhead D555's colour (1280x720) reads the forearm tile's 12 mm markers at ~10 px a side, 1.5-1.9 px a code
@@ -101,10 +111,15 @@ def small_markers(t: Tile) -> bool:
     return min(t.sides_m.values()) < SMALL_MARKER_M
 
 
+def overhead_group_reading(family: str, ids: frozenset[int], *, small: bool):
+    """Detector and contrast for overhead reads of these IDs at the same marker scale."""
+    return {"det": _detector(family, ids, min_side_px=6.0, upsample=small),
+            "contrast": SMALL_CONTRAST if small else SKIN_CONTRAST}
+
+
 def overhead_reading(t: Tile) -> dict:
     """rgbd_pose's reading of this tile in the stencil observer's overhead colour: {"det", "contrast"}."""
-    small = small_markers(t)
-    return {"det": detector(t, min_side_px=6.0, upsample=small), "contrast": SMALL_CONTRAST if small else SKIN_CONTRAST}
+    return overhead_group_reading(t.family, t.ids, small=small_markers(t))
 
 
 def find_all(image: np.ndarray, t: Tile, det=None, roi_xyxy=None, *, contrast=SKIN_CONTRAST, only=None) -> list:
@@ -148,10 +163,11 @@ def _largest(reads) -> dict[int, tuple[np.ndarray, float]]:   # id -> (corners, 
     return seen
 
 
-def rigid(src: np.ndarray, dst: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """(R, t) of the 2-D rigid move taking src onto dst in least squares."""
-    ms, md = src.mean(axis=0), dst.mean(axis=0)
-    u, _, vt = np.linalg.svd((src - ms).T @ (dst - md))
+def rigid(src: np.ndarray, dst: np.ndarray, weight: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """(R, t) of the 2-D rigid move taking src onto dst in least squares, each point weighed by `weight` (all alike)."""
+    w = np.ones(len(src)) if weight is None else np.asarray(weight, float)
+    ms, md = w @ src / w.sum(), w @ dst / w.sum()
+    u, _, vt = np.linalg.svd(((src - ms) * w[:, None]).T @ (dst - md))
     d = np.diag([1.0, np.sign(np.linalg.det(vt.T @ u.T))])
     rot = vt.T @ d @ u.T
     return rot, md - rot @ ms
@@ -162,14 +178,32 @@ def rigid(src: np.ndarray, dst: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 # reads 0.52 mm median from the frames' own RGB-D pose of the print (itself good to ~2 mm). A misread code stands
 # where another marker is printed, a pitch (16 mm and more) away, far outside either. On the arm (2026-10-18, the
 # silicone tile on the curved holder, three rehearsals, 66 wrist readings) the rms ran 0.96 mm median, 1.24 p95: the
-# five between 1.2 and 1.45 mm sat on the plan as tightly as the rest (0.14 mm MAD against ~0.7-1.1), so the cap is
-# 1.4 mm (65 of 66 taken).
+# five between 1.2 and 1.45 mm sat on the plan as tightly as the rest (0.14 mm MAD against ~0.7-1.1), so the cap was
+# 1.4 mm (65 of 66 taken). On the packed 36h11 silicone print (2026-11-16, a five-ink draw, 4058 wrist readings) the
+# half where its skin fell away about twice as steeply read 1.31 mm median against 1.17, 28% of it past 1.4 mm: both
+# hovers before a stroke missed 39 times in two hours (23 strokes), each sending the arm out of the overhead's view
+# and six on to a full set-up. The readings between 1.4 and 1.6 mm put the tip on the plan as tightly as the taken
+# ones (0.33 mm median against 0.30), the 34 past 1.6 mm at 0.40. The cap is 1.6 mm, as the depth-lifted reading's
+# (tatbot_session.track.LIFTED_RMS_M): 99% of those readings taken, and 22 of the 23 strokes' hovers read. Both
+# went to 2.5 mm when a live forearm's agreeing views read 1.60-2.14 mm (2026-11-18).
 AGREE_M = 0.0025
-MAX_RMS_M = 0.0014
+MAX_RMS_M = 0.0025
+
+
+def near_weight(seen: dict[int, np.ndarray], ids: list[int], about, near_m: float) -> np.ndarray | None:
+    """Each corner's weight in a fit made for the page point `about` (believed page metres): 1 / (1 + (d / near_m)^2)
+    of its marker's distance d from there, so the fit is truest where the pen is; None (all alike) without a point or
+    with near_m 0. A curved silicone print is no rigid sheet to this fit: its markers, rectified on a skin field two
+    gauge holds gave, miss one rigid move by 0.8-1.6 mm rms. The weight falls off slowly, so a print read only by
+    markers 50-65 mm off (its near ones inked over) is still fitted on all of them, not on the nearest one."""
+    if about is None or not near_m > 0.0:
+        return None
+    d = np.array([np.linalg.norm(seen[i].mean(axis=0) - np.asarray(about, float)) for i in ids])
+    return np.repeat(1.0 / (1.0 + (d / near_m) ** 2), 4)
 
 
 def fit_points(seen: dict[int, np.ndarray], t: Tile, *, tol_m: float = AGREE_M, min_markers: int = 2,
-               max_rms_m: float = MAX_RMS_M) -> dict | None:
+               max_rms_m: float = MAX_RMS_M, about=None, near_m: float = 0.0) -> dict | None:
     """The in-plane correction p_print = R(theta) q + t taking markers seen at page points q (id -> (4, 2) believed
     page metres) onto their printed places: one marker's four corners propose a move, the move most markers agree
     with within tol_m is refitted on all of their corners. An extra marker of the right id where another of the
@@ -180,7 +214,8 @@ def fit_points(seen: dict[int, np.ndarray], t: Tile, *, tol_m: float = AGREE_M, 
     "margin" is 1 when accepted and 0 when not, on the scale the artwork's acceptance reads. A lone marker is also
     accepted when the move it reads is under half the way to its nearest neighbour on the print (lone_ok): a
     misread code stands where another marker is printed, so it reads a move of that distance or more. At the curved
-    holder's gauge holds (2026-10-18) two of six views saw one marker, read to 0.27 and 0.61 mm rms."""
+    holder's gauge holds (2026-10-18) two of six views saw one marker, read to 0.27 and 0.61 mm rms.
+    `about` with `near_m`: the refit and its rms weigh each marker by its distance from that page point (near_weight)."""
     ids = [i for i in seen if i in t.corners]
     if not ids:
         return None
@@ -194,9 +229,10 @@ def fit_points(seen: dict[int, np.ndarray], t: Tile, *, tol_m: float = AGREE_M, 
         return None
     q = np.concatenate([seen[i] for i in best])
     p = np.concatenate([t.corners[i] for i in best])
-    rot, shift = rigid(q, p)
+    weight = near_weight(seen, best, about, near_m)
+    rot, shift = rigid(q, p, weight)
     res = np.linalg.norm(q @ rot.T + shift - p, axis=1)
-    rms = float(np.sqrt(np.mean(res ** 2)))
+    rms = float(np.sqrt(np.average(res ** 2, weights=weight)))
     accepted = rms <= max_rms_m and (len(best) >= min_markers or lone_ok(t, best[0], rot, shift))
     # the turn's sigma from the corners' spread about their centre, the shift's from the residual
     spread = float(np.sqrt(np.mean(np.sum((p - p.mean(axis=0)) ** 2, axis=1))))
@@ -336,7 +372,7 @@ DEPTH_RANGE_M = (0.05, 3.0)
 # mount (r 146-191 mm along v under the forearm transfer's markers, 32 views, 2026-10-19), never round a forearm: at
 # 35 mm its anchors printed 118 mm apart agreed down to 66 mm, and a code read 45 mm off its place beside two
 # anchors was kept for one of them (2026-10-19 review, synthetic).
-CURVE_RADIUS_M = {"forearm": 0.035, "silicone": 0.10}
+CURVE_RADIUS_M = {"forearm": 0.035, "silicone": 0.10, "silicone-ring": 0.10, "wrist-band": 0.10}
 
 
 def corner_depth(depth_m: np.ndarray, px: np.ndarray, half: int = CORNER_PX, band_m: float = 0.01) -> np.ndarray | None:
@@ -374,7 +410,7 @@ def corner_depth(depth_m: np.ndarray, px: np.ndarray, half: int = CORNER_PX, ban
 
 def rgbd_pose(image: np.ndarray, depth_m: np.ndarray, rays: np.ndarray, t: Tile, det=None, *,
               tol_m: float = 0.004, min_markers: int = 2, radius_m: float | None = None, roi_xyxy=None,
-              contrast=SKIN_CONTRAST) -> dict:
+              contrast=SKIN_CONTRAST, detections=None) -> dict:
     """camera <- target of a tile print in one aligned RGB-D view. Every read of its codes (find_all) has each corner
     lifted along its own ray to the depth about its own pixel (corner_depth) and is kept when it spans its printed
     side (a false decode elsewhere in the scene does not hide the print's own read of that code). The reads kept are
@@ -384,14 +420,16 @@ def rgbd_pose(image: np.ndarray, depth_m: np.ndarray, rays: np.ndarray, t: Tile,
     the flat layout's rigid fit (the chord plane of the markers in view) when they cannot show a bend. `rays`: the
     camera ray of every pixel (z = 1), aligned with `depth_m` (metres along z). Fewer than min_markers agreeing is no
     pose: under the arm one stray read decoded off the wrist-tag cube is as likely as one of the print's.
-    `roi_xyxy`, `contrast`: find_all's. {"found", "camera_from_target", "markers", "ids", "seen", "rms_m" (the
+    `roi_xyxy`, `contrast`: find_all's. `detections`: precomputed reads of this tile's codes when the caller shares one
+    full-frame detector pass across installed tiles. {"found", "camera_from_target", "markers", "ids", "seen", "rms_m" (the
     corners about that layout), "radius_m" (the skin's, inf flat), "points_camera" (the kept markers' corners,
     ids[k]'s at rows 4k:4k+4), "pixels" (the same corners in the image), "copies"} or {"found": False, "reason"}.
     Several sheets of one print read the same codes, and no marker says which sheet it is on: the reads left once the
     largest group is kept are grouped the same way, and each further group is one of `copies`, largest first, a dict
     of the same keys but "found" and "copies". Which copy matters is its reader's to say, by where it stands."""
     # keyed (id, n): a code can read in more than one place, a false decode elsewhere beside the print's own
-    seen = {(d.tag_id, n): d.corners_px for n, d in enumerate(find_all(image, t, det, roi_xyxy, contrast=contrast))}
+    reads = find_all(image, t, det, roi_xyxy, contrast=contrast) if detections is None else detections
+    seen = {(d.tag_id, n): d.corners_px for n, d in enumerate(reads)}
     if not seen:
         return {"found": False, "reason": "no marker of the print read"}
     lifted = {}

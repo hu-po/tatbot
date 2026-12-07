@@ -1,8 +1,8 @@
 {
   "schema_version": 2,
-  "calibration_status": "nominal",
-  "generated_utc": "2026-11-08T21:00:00Z",
-  "inventory_hash": "ca861f24458ddb890ac6f40231c95b35010cc09ca7ebae43b96a0d8b4e97442a",
+  "calibration_status": "calibrated",
+  "generated_utc": "2026-12-04T15:09:07Z",
+  "inventory_hash": "67e93e55ca92e3b459d8f81c3a30c082199b0922d6dc19e6544e2caf8652d547",
   "target_ids": [
     5,
     30,
@@ -10,28 +10,40 @@
   ],
   "edge_m": 0.046,
   "parent_frame": "xarm/end_effector",
-  "note": "R7's three-face cube as the dual-D405 bracket holds it: each sticker centred on its 72 mm face. Nominal: the faces are CAD's; which face carries which ID and each sticker's quarter turn were fitted to one D555 view of the arm at rest (1.15 px rms over 8 frames, the black edge fitting 47.0 mm), the table's plane in that frame's depth choosing among the corner's three symmetric fits (base up 1.1 deg from the table's normal; the others 89). A registration's chain report measures it.",
-  "source": "urdf/xarm7.urdf's cube (urdf/meshes/ee/xarm-dual-d405-v5/provenance.json) and one D555 rest view",
+  "source": "tatbot ros chain wrist-layout.json (seat model, two registrations from rest: 41 holds, 74 sightings)",
+  "source_link": "xarm/end_effector",
+  "source_metrics": {
+    "observations": 74,
+    "pose_observations_by_tag": {
+      "4": 11,
+      "5": 32,
+      "30": 31
+    },
+    "mode": "corner_reprojection",
+    "corner_px_median": 2.778469403550964,
+    "residual_mm_median": 0.8108108992857701,
+    "residual_mm_max": 2.7050841809551165
+  },
   "tags": {
     "5": {
       "ee_from_tag": [
         [
-          -0.0,
-          1.0,
-          0.0,
-          0.146569933
+          -0.0004768477275855399,
+          0.9998254304569206,
+          0.018678362558814925,
+          0.1479793309321676
         ],
         [
-          1.0,
-          0.0,
-          0.0,
-          0.001936
+          0.999992102173341,
+          0.0005504592515631956,
+          -0.0039360621889099655,
+          0.0008908426516994813
         ],
         [
-          0.0,
-          0.0,
-          -1.0,
-          -0.069511889
+          -0.003945656749806691,
+          0.018676338138034737,
+          -0.9998177964942248,
+          -0.06703495566749333
         ],
         [
           0.0,
@@ -44,22 +56,22 @@
     "30": {
       "ee_from_tag": [
         [
-          -0.0,
-          0.0,
-          1.0,
-          0.182569933
+          -0.00047684772758597836,
+          -0.018678352945183316,
+          0.999825430636519,
+          0.18330061878666593
         ],
         [
-          1.0,
-          -0.0,
-          0.0,
-          0.001936
+          0.9999921021733411,
+          0.003936062194202569,
+          0.0005504592137170734,
+          0.0010523493051984966
         ],
         [
-          0.0,
-          1.0,
-          0.0,
-          -0.033511889
+          -0.003945656749806794,
+          0.9998177966738035,
+          0.018676328524476205,
+          -0.030369162140372725
         ],
         [
           0.0,
@@ -72,22 +84,22 @@
     "4": {
       "ee_from_tag": [
         [
-          -0.0,
-          1.0,
-          0.0,
-          0.146569933
+          0.018678360225473357,
+          0.9998254305036677,
+          0.0004768411085121026,
+          0.14732407529685126
         ],
         [
-          -0.0,
-          0.0,
-          -1.0,
-          -0.034064
+          -0.003936064406393303,
+          0.0005504526635987766,
+          -0.9999921021682391,
+          -0.034967173481601894
         ],
         [
-          -1.0,
-          -0.0,
-          0.0,
-          -0.033511889
+          -0.9998177965290856,
+          0.018676335829611968,
+          0.003945658842750047,
+          -0.030899465165383236
         ],
         [
           0.0,

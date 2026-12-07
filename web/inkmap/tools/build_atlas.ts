@@ -231,7 +231,12 @@ function girthMin(faces: number[], coord: (f: number) => number, lo: number, hi:
     if (score > bScore) { bScore = score; best = i; }
   }
   if (best < 0 || bScore < 0.04 * meanA) return null;
-  return lo + ((best + 0.5) / BINS) * (hi - lo);
+  // A limb's narrow point is a flat floor several bins wide, and which bin is lowest is noise that differs
+  // between the left and right limb. The joint is the middle of the floor: the bins within 5% of the minimum.
+  let first = best, last = best;
+  while (first > 0 && sm[first - 1] <= 1.05 * sm[best]) first--;
+  while (last < BINS - 1 && sm[last + 1] <= 1.05 * sm[best]) last++;
+  return lo + (((first + last) / 2 + 0.5) / BINS) * (hi - lo);
 }
 
 /** Where a joint actually is: its sculpted CREASE. Concave dihedral edges
@@ -275,7 +280,10 @@ for (const side of ["left", "right"] as const) {
   const elbowT = creasePoint(a.faces, tOf, 0, 1, 0.38, 0.50);
   if (elbowT !== null) armJoints[side].elbowT = elbowT;
   const e = armJoints[side].elbowT;
-  const wristT = creasePoint(a.faces, tOf, 0, 1, e + 0.18, 0.90) ?? girthMin(a.faces, tOf, 0, 1, e + 0.18, 0.90);
+  // The wrist is the arm's narrowest point between the forearm and the hand. It has no crease on this mesh:
+  // the most concave band past the elbow is the web between the thumb and the palm, about 10 cm further out,
+  // and taking that for the wrist moved every hand site toward the fingertips.
+  const wristT = girthMin(a.faces, tOf, 0, 1, e + 0.18, 0.90);
   armJoints[side].wristT = wristT ?? e + 0.62 * (1 - e);
 }
 
@@ -309,6 +317,43 @@ const lat: ("left" | "right" | null)[] = new Array(nFaces).fill(null);
 const sideOf = (f: number): "left" | "right" => (cx(f) >= 0 ? "left" : "right");
 const torsoT = (z: number) => (z - crotchZ) / (neckZ - crotchZ);
 
+// BodyParts3D registration on this rest mesh, in metres. Across the hand
+// (y, |x|), each MCP is midway between the metacarpal head and phalanx base.
+const mcpLine = {
+  left: [[-0.0085, 0.7836], [0.0121, 0.7820], [0.0321, 0.7755], [0.0494, 0.7663]],
+  right: [[-0.0113, 0.7815], [0.0096, 0.7796], [0.0306, 0.7732], [0.0474, 0.7643]],
+} as const;
+
+function mcpXAt(side: "left" | "right", y: number): number {
+  const joints = mcpLine[side];
+  for (let i = 1; i < joints.length; i++) {
+    const [y0, x0] = joints[i - 1], [y1, x1] = joints[i];
+    if (y <= y1) return THREE.MathUtils.lerp(x0, x1, Math.max(0, (y - y0) / (y1 - y0)));
+  }
+  return joints[joints.length - 1][1];
+}
+
+function handSite(f: number, side: "left" | "right"): string {
+  const offset = Math.abs(cx(f)) - mcpXAt(side, cy(f));
+  // The metacarpal heads extend proximally from the joint. On the palmar
+  // side the skin over the joint is the distal edge of the palm.
+  if (nz(f) > 0.35 && offset >= -0.016 && offset <= 0.006) return "knuckles";
+  if (offset > 0.003) return "fingers";
+  return nz(f) < -0.35 ? "palm" : "hand";
+}
+
+// Closest skin point to the distal attachment of the registered deltoid
+// (|x|, y, z). The cap narrows toward this point on the outer upper arm.
+const deltoidInsertion = {
+  left: [0.3138, 0.0375, 0.4548],
+  right: [0.3105, 0.0468, 0.4506],
+} as const;
+function overDeltoid(f: number, side: "left" | "right"): boolean {
+  const [x, y, z] = deltoidInsertion[side];
+  const across = Math.hypot(cy(f) - y, C[3 * f + 2] - z);
+  return Math.abs(cx(f)) <= x - across;
+}
+
 for (let f = 0; f < bodyFaces; f++) {
   const z = cz(f);
   const arm = isArm(f);
@@ -317,22 +362,13 @@ for (let f = 0; f < bodyFaces; f++) {
     const t = arms[arm].t.get(f)!;
     const { elbowT, wristT } = armJoints[arm];
     const front = ny(f) < 0 || cy(f) < -0.02 * H; // anterior of a hanging arm
-    const handRel = (t - (wristT + 0.035)) / (1 - wristT - 0.035);
     let s: string;
-    if (t < 0.06) s = "shoulder_cap";
+    if (t < 0.06 || overDeltoid(f, arm)) s = "shoulder_cap";
     else if (t < elbowT - 0.05) s = front ? "bicep" : "tricep";
     else if (t < elbowT + 0.05) s = front ? "elbow_ditch" : "elbow";
     else if (t < wristT - 0.035) s = "forearm";
     else if (t < wristT + 0.035) s = "wrist";
-    else if (handRel < 0.5) {
-      // Hand: the rest surface is a T-pose with palms down, so the palm is
-      // the -z face of the hand and the back of the hand faces +z.
-      const out = nz(f);
-      s = out < -0.35 ? "palm" : "hand";
-    } else if (handRel < 0.65) {
-      const out = nz(f);
-      s = out > 0.35 ? "knuckles" : handRel > 0.58 ? "fingers" : (out < -0.35 ? "palm" : "hand");
-    } else s = "fingers";
+    else s = handSite(f, arm);
     label[f] = s; lat[f] = arm;
     continue;
   }
@@ -489,7 +525,9 @@ const keyOf = (f: number) => (label[f] === null ? null : `${label[f]}|${lat[f] ?
     }
     if (changed === 0) break;
   }
-  // Islands: connected components per (site, side); absorb all but the largest.
+  // Islands: connected components per (site, side); absorb all but the largest. Fingers and knuckles are
+  // the exception: the webs between the fingers split each into real parts, so a component at least a
+  // quarter the size of the site's largest is a finger or its knuckle, not an island, and stays.
   const comp = new Int32Array(bodyFaces).fill(-1);
   const comps: { key: string; faces: number[] }[] = [];
   for (let f = 0; f < bodyFaces; f++) {
@@ -510,9 +548,11 @@ const keyOf = (f: number) => (label[f] === null ? null : `${label[f]}|${lat[f] ?
     const cur = largest.get(c.key);
     if (cur === undefined || comps[cur].faces.length < c.faces.length) largest.set(c.key, i);
   }
+  const isDigit = (c: { key: string; faces: number[] }) =>
+    /^(fingers|knuckles)\|/.test(c.key) && 4 * c.faces.length >= comps[largest.get(c.key)!].faces.length;
   let absorbed = 0;
   for (const [i, c] of comps.entries()) {
-    if (largest.get(c.key) === i) continue;
+    if (largest.get(c.key) === i || isDigit(c)) continue;
     const tally = new Map<string, number>();
     for (const f of c.faces) {
       for (const g of adj[f]) {
@@ -592,7 +632,7 @@ const out = {
   },
   builder: {
     name: "web/inkmap/tools/build_atlas.ts",
-    version: 3,
+    version: 5,
     source_sha256: await sha256Hex(toolBuffer),
   },
   frame: { front: "-y", left: "+x", up: "+z" },

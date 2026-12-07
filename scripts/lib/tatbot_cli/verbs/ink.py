@@ -42,7 +42,7 @@ usage: tatbot ink edit -- <subcommand> …        (mutates-config; commit the re
   cartridge add|fit|count|retire <id> [n]         needle cartridges → inventory.yaml
   caps count <id> <n>                             blank caps → inventory.yaml
   weigh <slot|bottle_id> <grams> --when before|after   one `weigh` ledger event (the input of `ink -- fit`)
-  reconcile [--write]                             ledger use vs inventory.yaml; --write folds it in
+  reconcile [--write]                             ledger use vs palette_load.yaml; --write folds it in
 
 `tatbot ink edit -- <subcommand> --help` shows that subcommand's options (ink.py validates them).
 Reads are `tatbot ink status`; anything else ink.py offers is `tatbot ink -- …`."""
@@ -99,7 +99,7 @@ def ink_mise(ctx, ns, rest):
       example=("--", "load", "inkcap_medium_1", "nighthawk_black", "--ul", "400"), doc=DOC,
       invariants=(COMMIT_INV, LEDGER_INV,
                   "Only the seven writing subcommands are accepted after --; a read is `ink status`, anything else is `ink -- …`.",
-                  "reconcile shows the drift and only --write changes inventory.yaml; it explains a mismatch, it never rewrites the ledger."))
+                  "reconcile shows the drift and only --write updates palette_load.yaml; it explains a mismatch, it never rewrites the ledger."))
 def ink_edit(ctx, ns, rest):
     if not rest or rest[0] in ("-h", "--help"):
         print(EDIT_USAGE, file=sys.stdout if rest else sys.stderr)

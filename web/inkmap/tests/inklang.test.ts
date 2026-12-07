@@ -1,7 +1,9 @@
 import { before, test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import type { BufferGeometry } from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { anchorToPoint } from "../src/core/anchor.ts";
 import { AtlasIndex, parseAtlas } from "../src/core/atlas.ts";
 import {
   BODY_SPEC,
@@ -11,12 +13,15 @@ import {
   canonicalSurfaceBytes,
 } from "../src/core/body.ts";
 import {
+  DEFAULT_LEXICON,
   SITES,
   acceptResolutionCandidate,
+  createLexicon,
   intentFromSite,
   parsePlacement,
   realizePlacement,
   resolveIntent,
+  type RawLexiconData,
   type SitePhrase,
 } from "../src/core/inklang/index.ts";
 import { parseSentence } from "../src/core/lang.ts";
@@ -24,12 +29,14 @@ import { sha256Hex } from "../src/core/sha256.ts";
 import { canonicalJson, resolvePrompt } from "../tools/resolve.ts";
 
 let index: AtlasIndex;
+let rest: BufferGeometry;
 
 before(async () => {
   const bytes = readFileSync(new URL(`../public/${BODY_SPEC.path}`, import.meta.url));
   const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
   const gltf = await new GLTFLoader().parseAsync(buffer, "");
   const skin = buildSkin(gltf.scene);
+  rest = skin.geometry;
   const raw = JSON.parse(readFileSync(
     new URL(`../public/bodies/${MODEL_SPEC_ID}.regions.json`, import.meta.url),
     "utf8",
@@ -106,6 +113,66 @@ test("interactive resolution exposes eligible laterality choices", () => {
   assert.equal(accepted.status, "resolved");
   assert.equal(accepted.choice?.laterality, "right");
   assert.ok(index.isValidAnchor(accepted.anchor!));
+});
+
+for (const site of ["sternum", "center chest"]) {
+  test(`beside the ${site} offers each label on that side of the body`, () => {
+    const reference = resolveIntent(parsePlacement(site), index);
+    const result = resolveIntent(parsePlacement(`beside the ${site}`), index);
+    assert.equal(reference.status, "resolved");
+    assert.equal(result.status, "needs_choice");
+    const referenceX = anchorToPoint(rest, reference.anchor!).p.x;
+    for (const side of ["left", "right"]) {
+      const i = result.candidates.findIndex(candidate => candidate.label === `${side} of ${site}`);
+      const chosen = acceptResolutionCandidate(result, i, index);
+      assert.equal(chosen.status, "resolved");
+      const dx = anchorToPoint(rest, chosen.anchor!).p.x - referenceX;
+      assert.ok(side === "left" ? dx > 0 : dx < 0, `${side} of ${site} moved ${dx * 1000} mm along body x`);
+    }
+  });
+}
+
+test("between phrases with an unsided second site expose laterality choices instead of rejecting", () => {
+  for (const [prompt, expectedCount] of [
+    ["between the left elbow and the wrist", 2],
+    ["between the sternum and the elbow", 2],
+    ["between the elbow and the wrist", 4],
+  ] as const) {
+    const intent = parsePlacement(prompt);
+    assert.ok(intent.ambiguities.some((item) => item.field === "laterality"), prompt);
+    const interactive = resolveIntent(intent, index);
+    assert.equal(interactive.status, "needs_choice", prompt);
+    assert.equal(interactive.candidates.length, expectedCount, prompt);
+    for (const candidate of interactive.candidates) assert.ok(index.isValidAnchor(candidate.anchor), candidate.label);
+    const chosen = acceptResolutionCandidate(interactive, 0, index);
+    assert.equal(chosen.status, "resolved", prompt);
+    assert.ok(index.isValidAnchor(chosen.anchor!), prompt);
+    const seeded = resolveIntent(intent, index, { id: "seeded-v1", seed: 7 });
+    assert.equal(seeded.status, "resolved", prompt);
+    assert.ok(index.isValidAnchor(seeded.anchor!), prompt);
+  }
+});
+
+test("between preserves the two independent side choices even when their midpoints coincide", () => {
+  const sides = ["left", "right"];
+  const pairs = sides.flatMap(first => sides.map(second => `${first}:${second}`));
+  for (const [first, second] of [["elbow", "wrist"], ["ankle", "cheek"], ["arm", "wrist"]]) {
+    const prompt = `between the ${first} and the ${second}`;
+    const intent = parsePlacement(prompt);
+    assert.deepEqual(intent.ambiguities.find(item => item.field === "laterality")?.candidates, pairs);
+    const result = resolveIntent(intent, index);
+    assert.equal(result.status, "needs_choice");
+    const members = first === "arm" ? ["bicep", "tricep", "forearm"] : [first];
+    const labels = sides.flatMap(a => members.flatMap(member => sides.map(b => `between the ${a} ${member} and the ${b} ${second}`)));
+    assert.deepEqual(result.candidates.map(candidate => candidate.label), labels);
+    for (const [i, label] of labels.entries()) {
+      const explicit = resolveIntent(parsePlacement(label), index);
+      assert.equal(explicit.status, "resolved", label);
+      const chosen = acceptResolutionCandidate(result, i, index);
+      assert.equal(chosen.actual?.canonical_phrase, label);
+      assert.deepEqual(chosen.anchor, explicit.anchor, label);
+    }
+  }
 });
 
 test("seeded resolution is deterministic and records the full body binding", () => {
@@ -235,4 +302,132 @@ test("people's words for the arm reach it", async () => {
   const arm = await resolvePrompt({ prompt: "left arm" });
   assert.equal(arm.status, "needs_choice");
   assert.deepEqual(arm.candidates.map((candidate) => candidate.site_id), ["bicep", "tricep", "forearm"]);
+});
+
+test("clinical and ontology aliases resolve cleanly without colliding or losing laterality", async () => {
+  const resolveSite = async (prompt: string) => (await resolvePrompt({ prompt })).actual;
+  assert.deepEqual(
+    [(await resolveSite("left volar forearm"))?.site_id, (await resolveSite("left volar forearm"))?.aspect, (await resolveSite("left volar forearm"))?.laterality],
+    ["forearm", "inner", "left"],
+  );
+  assert.deepEqual(
+    [(await resolveSite("left upper volar forearm"))?.site_id, (await resolveSite("left upper volar forearm"))?.aspect, (await resolveSite("left upper volar forearm"))?.level],
+    ["forearm", "inner", "upper"],
+  );
+  assert.deepEqual(
+    [(await resolveSite("right dorsal forearm"))?.site_id, (await resolveSite("right dorsal forearm"))?.aspect, (await resolveSite("right dorsal forearm"))?.laterality],
+    ["forearm", "outer", "right"],
+  );
+  assert.deepEqual(
+    [(await resolveSite("on the dorsum of the left hand"))?.site_id, (await resolveSite("on the dorsum of the left hand"))?.aspect, (await resolveSite("on the dorsum of the left hand"))?.laterality],
+    ["hand", "top", "left"],
+  );
+  assert.equal((await resolveSite("left cubital fossa"))?.site_id, "elbow_ditch");
+  assert.equal((await resolveSite("left mcp joints"))?.site_id, "knuckles");
+  assert.equal((await resolveSite("right olecranon"))?.site_id, "elbow");
+  assert.equal((await resolveSite("left carpus"))?.site_id, "wrist");
+  assert.equal((await resolveSite("left anterior thigh"))?.aspect, "front");
+  assert.equal((await resolveSite("right posterior thigh"))?.aspect, "back");
+  assert.equal((await resolveSite("lumbar region"))?.site_id, "lower_back");
+  assert.equal((await resolveSite("umbilicus"))?.site_id, "navel");
+  assert.equal((await resolveSite("right dorsum of the foot"))?.site_id, "foot_top");
+  assert.equal(parsePlacement("volar forearm").ambiguities[0]?.field, "laterality");
+  assert.equal(parsePlacement("cubital fossa").ambiguities[0]?.field, "laterality");
+  // Neck and arm phrase consistency: front/anterior neck stay on neck/front,
+  // back of (the) neck both reach nape, lower arm reaches forearm, and coccyx is not sacrum.
+  for (const prompt of ["front of the neck", "front of neck", "anterior neck"]) {
+    assert.deepEqual(
+      [(await resolveSite(prompt))?.site_id, (await resolveSite(prompt))?.aspect],
+      ["neck", "front"],
+      prompt,
+    );
+  }
+  assert.deepEqual(
+    parsePlacement("front of the left neck").site,
+    { id: "neck", laterality: "left", aspect: "front", level: null },
+  );
+  assert.deepEqual(
+    [(await resolveSite("front of the left neck"))?.site_id, (await resolveSite("front of the left neck"))?.aspect],
+    ["neck", "front"],
+  );
+  for (const prompt of ["back of the neck", "back of neck"]) {
+    assert.equal((await resolveSite(prompt))?.site_id, "nape", prompt);
+  }
+  assert.deepEqual(
+    [(await resolveSite("left lower arm"))?.site_id, (await resolveSite("left lower arm"))?.laterality],
+    ["forearm", "left"],
+  );
+  assert.equal(parsePlacement("lower arm").site?.id, "forearm");
+  assert.equal(parsePlacement("lower arm").ambiguities[0]?.field, "laterality");
+  assert.equal(parsePlacement("coccyx").issues[0]?.code, "INKLANG_UNKNOWN_SITE");
+});
+
+test("every '<aspect> of (the) <site>' and modifier phrase matches the v0.4 baseline unless allow-listed", () => {
+  const baselineRaw = JSON.parse(readFileSync(
+    new URL("./fixtures/sites-v0.4-baseline.json", import.meta.url),
+    "utf8",
+  )) as RawLexiconData;
+  const baselineLex = createLexicon(baselineRaw);
+  const sig = (phrase: string, lex = DEFAULT_LEXICON): string => {
+    const intent = parsePlacement(phrase, lex);
+    if (intent.site) {
+      return `${intent.site.id}:${intent.site.laterality ?? ""}:${intent.site.aspect ?? ""}:${intent.site.level ?? ""}`;
+    }
+    return `ERR:${intent.issues[0]?.code ?? ""}`;
+  };
+
+  // Explicit allow-list of intentional changes from the v0.4 baseline lexicon.
+  // Only one previously-valid resolution changes ("back of neck" -> nape,
+  // matching the pre-existing "back of the neck" -> nape).
+  const ALLOWED_PHRASE_CHANGES: Record<string, { before: string; after: string }> = {
+    "back of neck": { before: "neck::back:", after: "nape:::" },
+    "back of arm": { before: "ERR:INKLANG_INVALID_ASPECT", after: "tricep:::" },
+    "back of hand": { before: "ERR:INKLANG_INVALID_ASPECT", after: "hand::top:" },
+    "back of knee": { before: "ERR:INKLANG_INVALID_ASPECT", after: "knee_ditch:::" },
+    "top of the head": { before: "ERR:INKLANG_INVALID_ASPECT", after: "scalp:::" },
+    "lateral abdomen": { before: "ERR:INKLANG_INVALID_ASPECT", after: "obliques:::" },
+    "lateral neck": { before: "ERR:INKLANG_INVALID_ASPECT", after: "neck::side:" },
+    "outer ear": { before: "ERR:INKLANG_INVALID_ASPECT", after: "ear:::" },
+    "lower arm": { before: "ERR:INKLANG_INVALID_LEVEL", after: "forearm:::" },
+  };
+
+  const sitePhrases = new Set<string>();
+  for (const [id, entry] of Object.entries(baselineRaw.sites)) {
+    for (const phrase of [id, entry.name, ...(entry.aliases ?? [])]) sitePhrases.add(phrase);
+  }
+  for (const [id, entry] of Object.entries(baselineRaw.zones)) {
+    for (const phrase of [id, entry.name, ...(entry.aliases ?? [])]) sitePhrases.add(phrase);
+  }
+  const aspectWords = [...new Set(
+    Object.entries(baselineRaw.aspects).flatMap(([id, aliases]) => [id, ...aliases]),
+  )];
+  const levelWords = [...new Set(
+    Object.entries(baselineRaw.levels).flatMap(([id, aliases]) => [id, ...aliases]),
+  )];
+
+  const observedChanges = new Map<string, { before: string; after: string }>();
+  for (const sitePhrase of sitePhrases) {
+    for (const aspect of aspectWords) {
+      for (const phrase of [`${aspect} of ${sitePhrase}`, `${aspect} of the ${sitePhrase}`, `${aspect} ${sitePhrase}`]) {
+        const before = sig(phrase, baselineLex);
+        const after = sig(phrase, DEFAULT_LEXICON);
+        if (before !== after) observedChanges.set(phrase, { before, after });
+      }
+    }
+    for (const level of levelWords) {
+      const phrase = `${level} ${sitePhrase}`;
+      const before = sig(phrase, baselineLex);
+      const after = sig(phrase, DEFAULT_LEXICON);
+      if (before !== after) observedChanges.set(phrase, { before, after });
+    }
+  }
+
+  for (const [phrase, change] of observedChanges) {
+    const allowed = ALLOWED_PHRASE_CHANGES[phrase];
+    assert.ok(allowed, `unexpected phrase resolution change for "${phrase}": ${change.before} -> ${change.after}`);
+    assert.deepEqual(change, allowed, `allow-list mismatch for "${phrase}"`);
+  }
+  for (const phrase of Object.keys(ALLOWED_PHRASE_CHANGES)) {
+    assert.ok(observedChanges.has(phrase), `stale allow-list entry "${phrase}" no longer differs from baseline`);
+  }
 });

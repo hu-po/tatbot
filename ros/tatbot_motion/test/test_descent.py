@@ -11,6 +11,7 @@ from tatbot_description import arm_model, load_stack, robot_description
 SPEED = 0.0035
 GAUGE_LOW_M = 0.0010      # the gauge reads the skin about this much low (motion.yaml pen.ride)
 SCATTER_M = 0.0005        # one gauge reading's scatter on silicone (stack.yaml page.surface.frames)
+FIELD_M = 0.0009          # the surface field's own miss at the skin (the surface check's limit until 2026-11-19)
 STROKE = {"op": "stroke", "id": "s0001", "ink": "black", "closed": False, "continues": False,
           "points_m": [[0.004, 0.002], [0.024, 0.002]]}
 
@@ -22,7 +23,8 @@ def kin():
 
 @pytest.fixture(scope="module")
 def motion():
-    return tm.load_motion()
+    m = tm.load_motion()
+    return {**m, "draw": {**m["draw"], "ends": tm.STOP}}
 
 
 @pytest.fixture(scope="module")
@@ -76,15 +78,16 @@ def _contact_m_s(sent, page, pen, skin_over_m):
 
 def test_the_needles_first_meet_the_skin_at_the_slow_speed_at_every_trim_the_keys_reach(motion, stack, pen, page, plans):
     """The descent's last approach.final_m runs at final_m_s so that running needles meet the skin gently. They meet
-    it (trim + skin error - 1) mm over the stop for the 3RL, so the stretch has to cover the deepest trim the keys
+    it (trim + skin error + 2.3) mm over the stop for the 3RL, so the stretch has to cover the deepest trim the keys
     take (page.surface.rigid.trim_stop_m) over skin as far over its gauged height as the gauge, the surface's field
-    and one reading can put it together; and a trim eased in from a hover has to be in before it."""
+    and one reading can put it together; and a trim eased in from a hover has to be in before it. The trims are the
+    keys' range, from that stop up to pen.trim.limit_m: the stroke's cap holds any deeper one at the stop."""
     approach, surface = motion["approach"], stack["page"]["surface"]
     deepest = -float(surface["rigid"]["trim_stop_m"])
-    worst = GAUGE_LOW_M + float(surface["max_loo_m"]) + SCATTER_M
-    assert worst - (pen.height_m + deepest - pen.reach_m) < approach["final_m"]   # 4.7 mm of the 5
+    worst = GAUGE_LOW_M + FIELD_M + SCATTER_M
+    assert worst - (pen.height_m + deepest - pen.reach_m) < approach["final_m"]   # 7.2 mm of the 7.5
     _, from_hover, one_move = plans
-    for trim in (0.0, -0.001, -0.0025, deepest):
+    for trim in (deepest, deepest + 0.001, deepest + 0.0025, float(motion["pen"]["trim"]["limit_m"])):
         for skin in (0.0, GAUGE_LOW_M, worst):
             for what, sent in (("eased in from its hover", _eased(from_hover, trim, motion)),
                                ("already in", tm.compose(one_move, tm.Trim(trim)))):
@@ -177,3 +180,28 @@ def test_the_pen_up_legs_stay_inside_the_snag_guard_on_a_plant_as_late_as_the_ri
             assert off < 0.75 * snag["off_m"], (delay, lag, off)
     late = _snag_off_m(kin, hover, model.command_delay_s + 0.020, 0.0, model.command_delay_s, snag["hold_s"], dt)
     assert late > snag["off_m"]
+
+
+def test_plan_op_refuses_trajectory_deeper_than_plan_time_depth_bound(kin, motion, pen, page, plans):
+    """plan_op checks the tip height against the page/surface and refuses any plan deeper than
+    safety.max_depth_below_surface_m before motion is dispatched."""
+    hover, from_hover, _ = plans
+    assert from_hover.info["min_height_m"] >= -motion["safety"]["max_depth_below_surface_m"]
+    too_deep_pen = tm.PenDown(mode=tm.PRESS, height_m=-0.006, settle_s=0.0, reach_m=0.0)
+    with pytest.raises(tm.PlanError, match="below the surface"):
+        tm.plan_op(STROKE, base_from_page=page, q_seed=hover.q[-1], kin=kin, motion=motion,
+                   speed_m_s=SPEED, pen=too_deep_pen)
+    # Curved PageSurface: a dome standing +3 mm above the flat plane turns a -3 mm press into -6 mm below the surface.
+    from tatbot_motion.surface import PageSurface, fit_height
+    xy = np.stack(np.meshgrid(np.linspace(-0.02, 0.04, 9), np.linspace(-0.02, 0.04, 9)), -1).reshape(-1, 2)
+    dome = PageSurface(page, fit_height(np.c_[xy, np.full(len(xy), 0.003)]))
+    with pytest.raises(tm.PlanError, match="below the surface"):
+        tm.plan.check_depth_bound(
+            np.array([[page[0, 3] + 0.01, page[1, 3] + 0.01, page[2, 3] - 0.003]]),
+            base_from_page=page, surface=dome, max_depth_m=0.005,
+        )
+    # Normal press (-2 mm) passes the 5 mm bound.
+    ok_pen = tm.PenDown(mode=tm.PRESS, height_m=-0.002, settle_s=0.0, reach_m=0.0)
+    traj = tm.plan_op(STROKE, base_from_page=page, q_seed=hover.q[-1], kin=kin, motion=motion,
+                      speed_m_s=SPEED, pen=ok_pen)
+    assert traj.info["min_height_m"] == pytest.approx(-0.002, abs=1e-4)

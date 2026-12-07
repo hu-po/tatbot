@@ -13,7 +13,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 from rgbd_geometry import paired_alignment
-from vision.visiond_wire import UnixWireReader
+from vision.visiond_wire import UnixWireReader, exposure_ns
 from wrist_cameras import capture_arm
 
 
@@ -71,16 +71,12 @@ def _depth_by_serial(frame_set):
     return by_serial
 
 
-def _exposed_after(dm, attr, requested_ns):
+def _exposed_after(dm, requested_ns):
     """False when the source clock says the exposure began before the request."""
-    source_ns = dm['timestamps'].get('normalized_unix_ns')
-    if source_ns is None:
-        return True
-    exposure_ns = float(attr.get('actual_exposure_us', 0))*1000
-    if (type(source_ns) is not int or not np.isfinite(exposure_ns)
-            or not 0 < exposure_ns <= 100_000_000):
+    window = exposure_ns(dm)
+    if window is not None and window[1] <= window[0]:
         raise ValueError("invalid owner exposure timing")
-    return source_ns - exposure_ns >= requested_ns
+    return window is None or window[0] >= requested_ns
 
 
 def _frame_profile(attr, depth, color):
@@ -143,7 +139,7 @@ class OwnerCameras(list):
             self.batch['unmatched_rgbd_sets'] += 1
             return None
         host_ns = int(dm['timestamps']['host_unix_ns'])
-        if not _exposed_after(dm, attr, requested_ns):
+        if not _exposed_after(dm, requested_ns):
             return None
         frame_number = int(attr['frame_number'])
         if host_ns < requested_ns or frame_number <= cam.last_frame:

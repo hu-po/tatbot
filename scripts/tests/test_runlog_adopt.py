@@ -88,6 +88,39 @@ def test_a_dry_run_moves_nothing(roots, capsys):
     assert not (node / "ros-draw").exists() and not (node / "index.jsonl").exists()
 
 
+@pytest.mark.parametrize(("extra_row", "artifact"), [
+    (None, "input\u2028drawing.svg"),
+    ({"run_id": ["bad"]}, "drawing.svg"),
+], ids=["unicode-line-separator", "invalid-run-id"])
+def test_adopt_keeps_valid_source_index_fields_despite_unusable_rows(roots, extra_row, artifact):
+    _, lane = roots
+    run_id = "20260101T000200Z-simnode-0a02"
+    with (lane / "index.jsonl").open("a", encoding="utf-8") as index:
+        index.write(json.dumps(extra_row) + "\n")
+        index.write(json.dumps({"run_id": run_id, "artifacts": [artifact]}, ensure_ascii=False) + "\n")
+
+    rl.adopt(lane)
+    row = next(row for row in rl.index_runs() if row["run_id"] == run_id)
+    assert row["artifacts"] == [artifact]
+
+
+def test_show_finds_a_pruned_adopted_run_when_its_source_is_offline(roots, monkeypatch, capsys):
+    node, lane = roots
+    monkeypatch.setattr(rl, "_node", lambda: "here")
+    monkeypatch.setattr(rl, "_remote", lambda node, args: (255, "offline"))
+    rl.adopt(lane)
+    cfg = rl.load_config()
+    cfg["workflows"][rl.ADOPTED_POLICY] = {"keep_runs": 0, "keep_days": 1}
+    run_id = "20260101T000200Z-simnode-0a02"
+    assert [e["run_id"] for e in rl.prune("ros-draw", cfg=cfg, dry_run=False)] == [run_id]
+    assert not (node / "ros-draw" / run_id).exists()
+
+    assert rl.main(["show", run_id]) == 0
+    output = capsys.readouterr().out
+    assert f"{run_id}: pruned" in output
+    assert json.loads(output.split("\n", 1)[1])["ended_at"] == OLD
+
+
 @pytest.mark.parametrize("which", ["same", "inside", "above"])
 def test_a_root_is_never_adopted_into_itself(roots, which):
     node, _ = roots

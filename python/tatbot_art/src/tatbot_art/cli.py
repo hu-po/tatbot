@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import shutil
 import sys
 from pathlib import Path
 
-from .acquire import REPO, SOLID_FILLS
+from .acquire import REPO, SOLID_FILLS, parse_at
 from .color import to_8bit
 from .gamut import achievable
 from .inks import load_catalog, look, weakest
@@ -80,8 +81,6 @@ def _separation_input(ns) -> tuple[Path, float, list[str], str, dict]:
                 {"fit": {"room_mm": [round(v, 2) for v in room]}})
     from . import brief
 
-    if ns.image is not None or ns.width_mm is not None or ns.fit:
-        raise ValueError("--brief carries the image and its width; Inkmap is where they change")
     given = brief.source(ns.brief, ns.placement, ns.out)
     inks = ns.inks.split(",") if ns.inks else given["inks"]
     if not inks:
@@ -138,6 +137,28 @@ def _built(ns, catalog: dict, planned, record: dict | None) -> tuple[dict, bool]
     return report, counted["within_budget"]
 
 
+def _needs_dbv3(ns, sep) -> bool:
+    """Whether any layer requires DBV3 acquisition (an all-offset fill builds without --app)."""
+    return ns.fill != "offset" or any(lay.fill != "solid:offset" for lay in sep.layers)
+
+
+def _write_separation(ns, catalog: dict, canvas_mm, report: dict, how: dict, record: dict | None,
+                      width_mm: float) -> None:
+    from . import fit, pipeline
+
+    if record:
+        record["carried_mm"] = round(width_mm, 2)
+        report["fit"]["markers"] = record
+        print(f"art separate: {fit.line(record)}")
+    (ns.out / "separation.json").write_text(json.dumps(report, indent=1) + "\n")
+    print(f"art separate: {pipeline.summary_line(report)} -> {ns.out}")
+    if "brief" in how:
+        from . import brief
+
+        picture = pipeline.ink_on_white(ns.out, catalog, canvas_mm, ns.px_per_mm, report["page"]["at_mm"])
+        print(f"art separate: load {brief.write_render(ns.out, report, picture, pipeline.lost_inks(report))} in Inkmap")
+
+
 def _separate_one(ns, catalog: dict) -> None:
     import tempfile
 
@@ -161,31 +182,26 @@ def _separate_one(ns, catalog: dict) -> None:
     record = None
     if "fit" in how and ns.stencil is not None and not ns.allow_marker_loss:
         width_mm, record = fit.carried(tried, width_mm, ns.px_per_mm, ns.stencil, ns.at)
-    written = ns.out / "separation.json"
     while True:
         planned = plan_at(width_mm, ns.out)
-        sep, canvas_mm, report = planned[0], planned[3], planned[4]
+        sep, _looks, _jobs, canvas_mm, report = planned
         report.update(how if record is None else {**how, "fit": {**how["fit"], "markers": record}})
-        if not ns.app and any(lay.fill != "solid:offset" for lay in sep.layers):
+        if not ns.app and _needs_dbv3(ns, sep):
             return _planned_only(ns, report, canvas_mm, record)
         report, stands = _built(ns, catalog, planned, record)
         if stands:
             break
         width_mm = fit.smaller(width_mm, ns.px_per_mm)
-    if record:
-        record["carried_mm"] = round(width_mm, 2)
-        report["fit"]["markers"] = record
-        print(f"art separate: {fit.line(record)}")
-    written.write_text(json.dumps(report, indent=1) + "\n")
-    print(f"art separate: {pipeline.summary_line(report)} -> {ns.out}")
-    if "brief" in how:
-        from . import brief
-
-        picture = pipeline.ink_on_white(ns.out, catalog, canvas_mm, ns.px_per_mm, report["page"]["at_mm"])
-        print(f"art separate: load {brief.write_render(ns.out, report, picture, pipeline.lost_inks(report))} in Inkmap")
+    _write_separation(ns, catalog, canvas_mm, report, how, record, width_mm)
 
 
 def cmd_separate(ns) -> int:
+    from . import pipeline
+
+    parse_at(ns.at)
+    pipeline.validate_overlap(ns.overlap_mm)
+    if ns.brief and (ns.image is not None or ns.width_mm is not None or ns.fit):
+        raise ValueError("--brief carries the image and its width; Inkmap is where they change")
     catalog = load_catalog(ns.catalog)
     if ns.brief and ns.placement is None:
         from . import brief
@@ -235,6 +251,38 @@ def cmd_stock_renders(ns) -> int:
     return 0
 
 
+def cmd_palette(ns) -> int:
+    from . import image, palette
+    from .color import from_8bit
+    from .inks import InkLook
+    from .pipeline import MAX_INKS
+
+    catalog = load_catalog(ns.catalog)
+    pool = [look(catalog, i) for i, entry in catalog.items() if entry.get("viscosity")]   # water has none
+    if not math.isfinite(ns.width_mm) or ns.width_mm <= 0:
+        raise ValueError("palette needs a finite, positive drawn width")
+    names = [p.stem for p in ns.images]
+    if len(set(names)) != len(names) or "collection" in names:
+        raise ValueError("palette names each piece by its file name: give images distinct names, none 'collection'")
+    pieces = []
+    for path in ns.images:
+        rgb = image.prepare(path, ns.width_mm, palette.PX_PER_MM)
+        pieces.append(palette.Piece(path.stem, rgb, rgb.shape[1] / ns.width_mm))
+    lacking = {hue: [InkLook(i, i, tuple(from_8bit(rgb)), "nominal", False) for i, rgb in inks.items() if i not in catalog]
+               for hue, inks in palette.LACKING.items()}
+    loads = {p.name: palette.choose([p], pool, MAX_INKS) for p in pieces}
+    loads["collection"] = loads[names[0]] if len(pieces) == 1 else palette.choose(pieces, pool, MAX_INKS)
+    values = palette.marginal(pieces, pool, lacking, MAX_INKS, loads["collection"])
+    report = {"schema": "tatbot.art-palette/1", "width_mm": ns.width_mm, "max_inks": MAX_INKS,
+              "minutes_weight": palette.MINUTES_WEIGHT, "min_per_cm2": palette.MIN_PER_CM2,
+              "weakest_source": weakest(pool), "loads": {k: vars(v) for k, v in loads.items()}, "lacking": values}
+    _out(ns.out)
+    (ns.out / "palette.json").write_text(json.dumps(report, indent=1) + "\n")
+    print(palette.tables(loads, values))
+    print(f"art palette: {len(pieces)} pieces, {len(pool)} inks (weakest source {report['weakest_source']}) -> {ns.out}")
+    return 0
+
+
 def cmd_tone(ns) -> int:
     from . import pipeline
 
@@ -244,7 +292,7 @@ def cmd_tone(ns) -> int:
 
 
 def cmd_shade(ns) -> int:
-    import hashlib
+    from tatbot_contracts.digest import sha256_file
 
     from . import cartridge
     from .shade import Shading, artwork, generate, preview_program, tone_from_image
@@ -261,8 +309,8 @@ def cmd_shade(ns) -> int:
     out = _out(ns.out)
     write_png(out / "render.png", to_8bit(rendering.srgb))
     (out / "preview-program.json").write_text(json.dumps(program) + "\n")
-    art = artwork(strokes, size_mm, ns.ink, info, name=f"{Path(ns.image).stem}-{ns.technique}",
-                  source_sha256=hashlib.sha256(Path(ns.image).read_bytes()).hexdigest(), identifier=Path(ns.image).name)
+    art = artwork(strokes, size_mm, ns.ink, info, name=f"{ns.image.stem}-{ns.technique}",
+                  source_sha256=sha256_file(ns.image), identifier=ns.image.name)
     (out / "artwork.json").write_text(json.dumps(art, indent=1) + "\n")
     report = {"image": str(ns.image), "size_mm": [round(v, 2) for v in size_mm], "ink": ns.ink, "shading": info,
               "strokes": len(strokes), "render": rendering.report}
@@ -319,6 +367,7 @@ def cmd_propose(ns) -> int:
 
 def cmd_map(ns) -> int:
     from datetime import UTC, datetime
+    from functools import cache
 
     from .atlas import descriptor, graph
     from .loop import votes_by_design, write_json
@@ -327,11 +376,9 @@ def cmd_map(ns) -> int:
     designs = json.loads(ns.designs.read_text())
     votes = json.loads(ns.votes.read_text()) if ns.votes and ns.votes.exists() else {}
     found = images(ns.corpus)
-    looks, cache = {}, {}
-    for did in designs:
-        src = found.get(did.split("~")[0])  # a fill-study variant looks like its source image
-        if src is not None:
-            looks[did] = cache.setdefault(src, descriptor(src))
+    image_descriptor = cache(descriptor)
+    looks = {did: image_descriptor(src) for did in designs
+             if (src := found.get(did.partition("~")[0])) is not None}
     family = {d["genes"]["style"]: separation_of(d) for d in designs.values() if "genes" in d}
     doc = graph({k: v for k, v in designs.items() if "genes" in v}, looks, family, votes_by_design(votes),
                 datetime.now(UTC).isoformat(timespec="seconds"))
@@ -368,6 +415,24 @@ def cmd_promote(ns) -> int:
     return 0
 
 
+def _bundle_poses(values: list[str], ids: list[str]) -> tuple[tuple[float, float], dict[str, tuple[float, float]]]:
+    """Parse repeatable `--at` values (`X,Y` default pose, or `ID=X,Y` for one bundled design)."""
+    at = (0.0, 0.0)
+    poses: dict[str, tuple[float, float]] = {}
+    for given in values:
+        did, sep, xy = given.rpartition("=")
+        if sep and not did:
+            raise ValueError(f"--at takes X,Y or ID=X,Y in page millimetres, got {given!r}")
+        pose = parse_at(xy)
+        if not did:
+            at = pose
+        elif did in ids:
+            poses[did] = pose
+        else:
+            raise ValueError(f"--at {given}: {did} is not among the designs bundled")
+    return at, poses
+
+
 def cmd_bundle(ns) -> int:
     from . import acquire
     from .bundle import chosen, run
@@ -377,21 +442,7 @@ def cmd_bundle(ns) -> int:
         ids += [did for did in chosen(json.loads(ns.votes.read_text()), kept=ns.kept) if did not in ids]
     if not ids:
         raise ValueError("name designs, or pass --votes to bundle the starred ones")
-    at, poses = (0.0, 0.0), {}
-    for given in ns.at:
-        did, _, xy = given.rpartition("=")
-        try:
-            pose = tuple(float(v) for v in xy.split(","))
-        except ValueError:
-            pose = ()
-        if len(pose) != 2:
-            raise ValueError(f"--at takes X,Y or ID=X,Y in page millimetres, got {given!r}")
-        if not did:
-            at = pose
-        elif did in ids:
-            poses[did] = pose
-        else:
-            raise ValueError(f"--at {given}: {did} is not among the designs bundled")
+    at, poses = _bundle_poses(ns.at, ids)
     index = run(ids, ns.corpus, ns.out, load_catalog(ns.catalog),
                 acquire.compile_program,
                 designs=json.loads(ns.designs.read_text()) if ns.designs else None, at_mm=at, poses=poses,
@@ -412,6 +463,7 @@ def cmd_tiles(ns) -> int:
     manifest = tiles.print_of(ns.stencil)
     tiles.check_print(tile, manifest)
     catalog = load_catalog(ns.catalog)
+    parser = build_parser()
     rows, failed = [], []
     for design in designs:
         out = ns.corpus / "separations" / design.id
@@ -419,7 +471,7 @@ def cmd_tiles(ns) -> int:
                 "--fill", design.fill, "--fit", "--stencil", str(ns.stencil), "--substrate", ns.substrate,
                 "--out", str(out), *(["--app", str(ns.app)] if ns.app else [])]
         try:
-            _separate_one(build_parser().parse_args(argv), catalog)
+            _separate_one(parser.parse_args(argv), catalog)
         except (ValueError, RuntimeError) as exc:
             failed.append({"id": design.id, "reason": str(exc)})
             print(f"art tiles: {design.id}: {exc}", file=sys.stderr)
@@ -432,10 +484,7 @@ def cmd_tiles(ns) -> int:
     return 1 if failed else 0
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="tatbot art", description=__doc__)
-    parser.add_argument("--catalog", type=Path, help="ink catalogue (default: config/inks.yaml)")
-    sub = parser.add_subparsers(dest="command", required=True)
+def _add_preview_parsers(sub) -> None:
     sw = sub.add_parser("swatch", help="the achievable-palette sheet for a palette load")
     sw.add_argument("--inks", required=True, help="comma-separated catalogue ink ids, the palette load")
     sw.add_argument("--substrate", default="silicone", choices=sorted(SUBSTRATES))
@@ -445,6 +494,7 @@ def build_parser() -> argparse.ArgumentParser:
     sw.add_argument("--px-per-mm", type=float, default=10.0)
     sw.add_argument("--out", type=Path, required=True)
     sw.set_defaults(func=cmd_swatch)
+
     rd = sub.add_parser("render", help="predicted appearance and minutes of a tatbot-program")
     rd.add_argument("program", type=Path)
     rd.add_argument("--substrate", default="silicone", choices=sorted(SUBSTRATES))
@@ -454,25 +504,31 @@ def build_parser() -> argparse.ArgumentParser:
     rd.add_argument("--px-per-mm", type=float, default=10.0)
     rd.add_argument("--out", type=Path, required=True)
     rd.set_defaults(func=cmd_render)
+
     pf = sub.add_parser("profile", help="explain a saved program's drawing, travel and workflow time")
     pf.add_argument("program", type=Path, help="an original compiled tatbot-program with duration/2 statistics")
     pf.add_argument("--out", type=Path, required=True, help="directory for profile.html and profile.json")
     for kind in ("dip", "rinse", "swap"):
         pf.add_argument(f"--{kind}-s", type=float, help=f"{kind} gap in seconds, overriding the historical allowance")
     pf.set_defaults(func=cmd_profile)
+
+
+def _add_separate_parser(sub) -> None:
     sp = sub.add_parser("separate", help="a flat-colour image into per-ink DBV3 layers, a program and a render")
     sp.add_argument("image", type=Path, nargs="?", help="the source image; --brief supplies it instead")
     sp.add_argument("--inks", help="comma-separated catalogue ink ids, at most five (with --brief: the art's own)")
     sp.add_argument("--width-mm", type=float, help="drawn width; height follows the image (--brief: the placed one)")
     sp.add_argument("--fit", action="store_true",
-                    help="instead of --width-mm, the widest the page holds: --stencil's print at --at, else the "
-                         "nominal; on a print with markers, the widest that also keeps its marker budget")
+                    help="fit the canvas to the page at --at (the --stencil print or the nominal page), "
+                         "stepping down in width if needed to keep the print's marker budget")
     sp.add_argument("--brief", type=Path, help="an Inkmap tattoo brief: separate its placed image at its width")
     sp.add_argument("--placement", help="with --brief, one placement; without it, every placement in drawing order")
     sp.add_argument("--style", choices=STYLES,
-                    help="outline policy: linocut traces no edges (default flash, or the art's own with --brief)")
+                    help="outline policy: flash traces edges, geometric keeps lines without tracing, linocut keeps "
+                         "neither (default flash, or the art's own with --brief)")
     sp.add_argument("--out", type=Path, required=True)
-    sp.add_argument("--app", type=Path, help="activated DBV3 Premium 1.6.22; without it the jobs are only planned")
+    sp.add_argument("--app", type=Path, help="activated DBV3 Premium 1.6.22 to acquire DBV3 layers. Omit to plan "
+                                             "those jobs or to build a design made entirely of offset layers")
     sp.add_argument("--substrate", default="silicone", choices=sorted(SUBSTRATES))
     sp.add_argument("--no-mixes", action="store_true", help="single-ink tints only, no two-ink hatch mixes")
     sp.add_argument("--fill", default="packed", choices=(*SOLID_FILLS, "offset"),
@@ -496,12 +552,22 @@ def build_parser() -> argparse.ArgumentParser:
                          "with --fit keep the widest the page holds (a sheet fixed on its mount)")
     sp.add_argument("--at", help="passed to tatbot ros compile: the canvas centre, X,Y mm in the page frame")
     sp.set_defaults(func=cmd_separate)
-    tn = sub.add_parser("tone", help="measure DBV3 Sketch Lines' grey-to-coverage response with a step wedge")
+
+
+def _add_design_parsers(sub) -> None:
+    pl = sub.add_parser("palette", help="the inks to load per piece and for the collection, and what missing hues are worth")
+    pl.add_argument("images", type=Path, nargs="+", help="flat-colour source images, one piece each")
+    pl.add_argument("--width-mm", type=float, required=True, help="drawn width of every piece")
+    pl.add_argument("--out", type=Path, required=True, help="output directory for palette.json")
+    pl.set_defaults(func=cmd_palette)
+
+    tn = sub.add_parser("tone", help="measure the hatch fill's grey-to-coverage response with a DBV3 step wedge")
     tn.add_argument("--app", type=Path, required=True)
     tn.add_argument("--width-mm", type=float, default=0.6)
     tn.add_argument("--seed", type=int, default=42)
     tn.add_argument("--out", type=Path, required=True)
     tn.set_defaults(func=cmd_tone)
+
     sh = sub.add_parser("shade", help="a tone image as whip strokes or pendulum zigzags fading with the tone")
     sh.add_argument("image", type=Path, help="darker is more ink; white and transparent draw nothing")
     sh.add_argument("--width-mm", type=float, required=True, help="drawn width; the height follows the image")
@@ -518,6 +584,9 @@ def build_parser() -> argparse.ArgumentParser:
     sh.add_argument("--px-per-mm", type=float, default=10.0)
     sh.add_argument("--out", type=Path, required=True)
     sh.set_defaults(func=cmd_shade)
+
+
+def _add_wall_parsers(sub) -> None:
     wl = sub.add_parser("wall", help="a round's designs as voting-wall documents")
     wl.add_argument("--round", type=int, required=True)
     wl.add_argument("--plan", type=Path, required=True, help="the round's Flow prompt plan (prompt ids and inks)")
@@ -526,6 +595,7 @@ def build_parser() -> argparse.ArgumentParser:
     wl.add_argument("--stencil-previews", type=Path, help="export scale previews for recorded stencil placements")
     wl.add_argument("--out", type=Path, required=True)
     wl.set_defaults(func=cmd_wall)
+
     pr = sub.add_parser("propose", help="the next round's prompts from the wall's votes")
     pr.add_argument("--designs", type=Path, required=True, help="the wall's designs, {id: document}")
     pr.add_argument("--votes", type=Path, required=True, help="the wall's votes, {viewer: {design: +1 or -1}}")
@@ -537,13 +607,15 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--tile", help="compose every design for this stencil tile (config/stencil-tiles.json), e.g. forearm18")
     pr.add_argument("--out", type=Path, required=True)
     pr.set_defaults(func=cmd_propose)
+
     mp = sub.add_parser("map", help="the wall's map: layout, neighbourhoods and nearest designs")
     mp.add_argument("--designs", type=Path, required=True, help="the wall's designs, {id: document}")
     mp.add_argument("--votes", type=Path, help="the wall's votes, to score each neighbourhood")
     mp.add_argument("--corpus", type=Path, required=True, help="the art corpus: flow/ images")
     mp.add_argument("--out", type=Path, required=True)
     mp.set_defaults(func=cmd_map)
-    pm = sub.add_parser("promote", help="the pyramid's next pass: kept sketches to draw, kept drawings to study")
+
+    pm = sub.add_parser("promote", help="the pyramid's next pass: kept or starred sketches to draw, kept drawings to study")
     pm.add_argument("--designs", type=Path, required=True, help="the wall's designs, {id: document}")
     pm.add_argument("--votes", type=Path, required=True, help="the wall's vote documents, {viewer: {v, s}}")
     pm.add_argument("--corpus", type=Path, required=True, help="the art corpus: flow/ images and separations/")
@@ -552,6 +624,9 @@ def build_parser() -> argparse.ArgumentParser:
     pm.add_argument("--app", type=Path, help="activated DBV3 Premium 1.6.22; without it the pass is only planned")
     pm.add_argument("--out", type=Path, required=True)
     pm.set_defaults(func=cmd_promote)
+
+
+def _add_delivery_parsers(sub) -> None:
     bd = sub.add_parser("bundle", help="drawn designs as reviewable bundles: layers, inks, program, render")
     bd.add_argument("ids", nargs="*", help="design ids: separations/<id> in the corpus")
     bd.add_argument("--corpus", type=Path, required=True, help="the art corpus: flow/ images and separations/")
@@ -570,12 +645,14 @@ def build_parser() -> argparse.ArgumentParser:
                     help="give every design the same caps, by their combined line, so none is swapped between them")
     bd.add_argument("--out", type=Path, required=True, help="one directory per design, and bundles.json")
     bd.set_defaults(func=cmd_bundle)
+
     sr = sub.add_parser("stock-renders", help="Inkmap's robot renders of its stock designs, through DBV3")
     sr.add_argument("--app", type=Path, required=True, help="activated DBV3 Premium 1.6.22")
     sr.add_argument("--widths", default="45,60", help="comma-separated drawn widths, mm: the skin tile's and the default")
     sr.add_argument("--designs", type=Path, default=REPO / "web/inkmap/public/designs", help="the stock collection")
     sr.add_argument("--out", type=Path, required=True, help="working directory: each separation, kept for review")
     sr.set_defaults(func=cmd_stock_renders)
+
     tl = sub.add_parser("tiles", help="a round composed for a tile, separated at its size: one program a tile")
     tl.add_argument("ids", nargs="*", help="the round's designs to take (default: all of them)")
     tl.add_argument("--plan", type=Path, required=True, help="the round's Flow prompt plan, from propose --tile")
@@ -586,6 +663,17 @@ def build_parser() -> argparse.ArgumentParser:
     tl.add_argument("--substrate", default="silicone", choices=sorted(SUBSTRATES))
     tl.add_argument("--out", type=Path, required=True, help="the index, tatbot.art-tiles/1 JSON")
     tl.set_defaults(func=cmd_tiles)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="tatbot art", description=__doc__)
+    parser.add_argument("--catalog", type=Path, help="ink catalogue (default: config/inks.yaml)")
+    sub = parser.add_subparsers(dest="command", required=True)
+    _add_preview_parsers(sub)
+    _add_separate_parser(sub)
+    _add_design_parsers(sub)
+    _add_wall_parsers(sub)
+    _add_delivery_parsers(sub)
     return parser
 
 

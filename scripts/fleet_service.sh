@@ -34,11 +34,15 @@ PY
 # else at the handshake, and the access-control list denies all but that user (docs/fleet.md).
 zenohd_args() {
   ZENOHD=(--config "$ROOT/config/zenoh/router.json5" --listen "$BUS")
-  local creds="${TATBOT_BUS_CREDENTIALS-$HOME/.config/tatbot/bus-credentials}" user messages
+  local creds="${TATBOT_BUS_CREDENTIALS-$HOME/.config/tatbot/bus-credentials}" line user pass messages
   [[ -n "$creds" && -f "$creds" ]] || return 0
   [[ "$(stat -c %a "$creds")" == [4-7]00 ]] || { echo "zenohd: $creds is readable by others: chmod 600 it" >&2; exit 3; }
-  user="$(grep -m 1 -v -E '^[[:space:]]*$' "$creds" | cut -d: -f1 | tr -d '[:space:]')"
-  [[ "$user" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "zenohd: $creds has no user:password line" >&2; exit 3; }
+  line="$(grep -m 1 -v -E '^[[:space:]]*$' "$creds" || true)"
+  user="${line%%:*}"
+  pass="${line#*:}"
+  user="${user//[[:space:]]/}"
+  pass="${pass//[[:space:]]/}"
+  [[ "$line" == *:* && "$user" =~ ^[A-Za-z0-9._-]+$ && -n "$pass" ]] || { echo "zenohd: $creds has no user:password line" >&2; exit 3; }
   messages='"put","delete","declare_subscriber","query","reply","declare_queryable","liveliness_token","declare_liveliness_subscriber","liveliness_query"'
   ZENOHD+=(--cfg "transport/auth/usrpwd/dictionary_file:\"$creds\""
            --cfg "access_control:{enabled:true,default_permission:\"deny\",rules:[{id:\"fleet\",messages:[$messages],flows:[\"egress\",\"ingress\"],permission:\"allow\",key_exprs:[\"**\"]}],subjects:[{id:\"fleet\",usernames:[\"$user\"]}],policies:[{rules:[\"fleet\"],subjects:[\"fleet\"]}]}")
@@ -80,16 +84,15 @@ PY
 )"
     runlog::run "$RELEASE/bin/tatbot-visiond" --zenoh --bus-connect "$BUS" --bus-node "$NODE" capture-realsense-all "$VISION_CONFIG" --group overhead-depth --dds-address "$DDS_ADDRESS" --duration-seconds 0 --no-record --socket /tmp/tatbot-d555-frames.sock "${D555_CALIBRATION[@]}" ;;
   trackd)
-    # The follower wrist's tracker (`wrist`: its unsuffixed topic and lease),
-    # on its calibrated tag layout, subscribed to the D555 owner's socket.
     d555_calibrated || { echo 'trackd: no calibrated fixed camera on this node' >&2; exit 3; }
-    # A 47 mm wrist tag spans ~50 px in the D555's 1280x720 colour (~20 px at
-    # 640x360, where it was searched at full scale: at a 0.3 reacquire scale it
-    # was ~6 px and never acquired, 0 of 150 live frames). The full-frame search
-    # at half scale keeps 640x360's pixels and its ~25 px tags; quad decimation
-    # stays 1: on a 1280x720 frame of the parked arm, half scale with 2 found one
-    # of its three tags, with 1 two, as 640x360 did. The ROI margin is 80 px doubled.
-    runlog::run "$RELEASE/bin/trackd" --connect "$BUS" --node "$NODE" --socket /tmp/tatbot-d555-frames.sock --inventory "$ROOT/config/fiducials.json" --calibration "$CALIBRATION" --target wrist --wrist-layout "$ROOT/config/wrist_tags_measured.json" --temporal-initializers --reacquire-scale 0.5 --quad-decimate 1 --roi-margin-px 160 --output "$RUN_DIR/estimates.jsonl" ;;
+    # The xArm cube tags have 46 mm black squares. On the earlier 47 mm wrist
+    # target, the D555 saw tags about 50 px wide at 1280×720 and about 20 px at
+    # 640×360. At the lower resolution, 0.3-scale reacquisition reduced the tags
+    # to about 6 px and acquired none in 150 frames. On a parked-arm 1280×720
+    # frame at half scale, quad decimation 2 found one tag and decimation 1
+    # found two. The current search uses half scale, quad decimation 1 and a
+    # 160 px ROI margin.
+    runlog::run "$RELEASE/bin/trackd" --connect "$BUS" --node "$NODE" --socket /tmp/tatbot-d555-frames.sock --inventory "$ROOT/config/fiducials.json" --calibration "$CALIBRATION" --wrist-layout "$ROOT/config/xarm_cube_tags.json" --temporal-initializers --reacquire-scale 0.5 --quad-decimate 1 --roi-margin-px 160 --output "$RUN_DIR/estimates.jsonl" ;;
   stencild)
     # One stencil observer for the fleet, beside the overhead RGB-D owner:
     # each turn its newest set, every installed print placed by its markers
@@ -112,12 +115,71 @@ PY
     # systemd-managed tmpfs directory; run logs and estimates stay on disk.
     STENCIL_WORK="${RUNTIME_DIRECTORY:-$RUN_DIR}/captures"
     runlog::run "$RELEASE/bin/stencild" --connect "$BUS" --node "$NODE" --overhead-socket /tmp/tatbot-d555-frames.sock --calibration "$CALIBRATION" --references "$STENCIL_REFERENCES" --python "$RELEASE/observer-venv/bin/python" --observer "$ROOT/scripts/vision/stencil_observer.py" --work "$STENCIL_WORK" --output "$RUN_DIR/estimates.jsonl" ;;
+  posed)
+    # One body observer for the fleet, beside the overhead RGB-D owner: each
+    # turn its newest set, the person in it as a SOMA skeleton whose joints
+    # are each confirmed by the depth or marked a guess, published as
+    # tatbot.body-pose/2. A subscriber to the same owner socket as stencild;
+    # no device, no arm, no motion authority. The observer's interpreter is
+    # the release's own venv (scripts/vision/requirements-pose.txt); its model
+    # files are installed once under the data root and checked against
+    # config/pose-models/gem-x-v1.json at every start.
+    d555_calibrated || { echo 'posed: no calibrated overhead camera on this node' >&2; exit 3; }
+    POSE_MODEL="${TATBOT_POSE_MODEL_DIR:-$HOME/.local/share/tatbot/models/gem-x-v1}"
+    [[ -d "$POSE_MODEL" ]] || { echo "posed: no pose model installed at $POSE_MODEL (config/pose-models/gem-x-v1.json)" >&2; exit 3; }
+    POSE_WORK="${RUNTIME_DIRECTORY:-$RUN_DIR}/captures"
+    POSE_OUTPUT=()
+    if [[ "${TATBOT_POSE_RECORD:-0}" == 1 ]]; then
+      POSE_OUTPUT=(--output "$RUN_DIR/bodies.jsonl")
+      echo "posed: recording poses to $RUN_DIR/bodies.jsonl (TATBOT_POSE_RECORD=1)" >&2
+    else
+      echo "posed: pose recording off (set TATBOT_POSE_RECORD=1 to write bodies.jsonl)" >&2
+    fi
+    runlog::run "$RELEASE/bin/posed" --connect "$BUS" --node "$NODE" --overhead-socket /tmp/tatbot-d555-frames.sock --calibration "$CALIBRATION" --python "$RELEASE/pose-venv/bin/python" --observer "$ROOT/scripts/vision/pose_observer.py" --model-dir "$POSE_MODEL" --work "$POSE_WORK" "${POSE_OUTPUT[@]}" ;;
+  headd)
+    # One head-pose observer for the fleet, beside the overhead RGB-D owner:
+    # each turn its newest set, MediaPipe facial landmarks lifted with D555
+    # depth and rigid-fitted to an anatomical head frame, published as
+    # tatbot.head-pose/1. No device, no arm, no motion authority.
+    d555_calibrated || { echo 'headd: no calibrated overhead camera on this node' >&2; exit 3; }
+    HEAD_MODEL="${TATBOT_HEAD_MODEL_DIR:-$HOME/.local/share/tatbot/models/mediapipe-face-v1}"
+    [[ -d "$HEAD_MODEL" ]] || { echo "headd: no head model installed at $HEAD_MODEL (config/pose-models/mediapipe-face-v1.json)" >&2; exit 3; }
+    HEAD_WORK="${RUNTIME_DIRECTORY:-$RUN_DIR}/captures"
+    HEAD_OUTPUT=()
+    if [[ "${TATBOT_HEAD_RECORD:-0}" == 1 ]]; then
+      HEAD_OUTPUT=(--output "$RUN_DIR/heads.jsonl")
+      echo "headd: recording head poses to $RUN_DIR/heads.jsonl (TATBOT_HEAD_RECORD=1)" >&2
+    fi
+    HEAD_ROI=()
+    if [[ -n "${TATBOT_HEAD_ROI:-}" ]]; then
+      read -r -a _roi_vals <<< "$TATBOT_HEAD_ROI"
+      HEAD_ROI=(--roi "${_roi_vals[@]}")
+    fi
+    runlog::run "$RELEASE/bin/headd" --connect "$BUS" --node "$NODE" --overhead-socket /tmp/tatbot-d555-frames.sock --calibration "$CALIBRATION" --python "$RELEASE/head-venv/bin/python" --observer "$ROOT/scripts/vision/head_observer.py" --model-dir "$HEAD_MODEL" --device cpu --work "$HEAD_WORK" "${HEAD_ROI[@]}" "${HEAD_OUTPUT[@]}" ;;
+  constellationd)
+    # One overhead fiducial constellation observer for the fleet, beside the
+    # overhead RGB-D owner: each turn its newest set, 3D AprilTag 36h11
+    # sticker corners lifted with D555 depth and published as
+    # tatbot.overhead-corners/1. No device, no arm, no motion authority.
+    d555_calibrated || { echo 'constellationd: no calibrated overhead camera on this node' >&2; exit 3; }
+    CONSTELLATION_WORK="${RUNTIME_DIRECTORY:-$RUN_DIR}/captures"
+    CONSTELLATION_OUTPUT=()
+    if [[ "${TATBOT_CONSTELLATION_RECORD:-0}" == 1 ]]; then
+      CONSTELLATION_OUTPUT=(--output "$RUN_DIR/constellations.jsonl")
+      echo "constellationd: recording constellations to $RUN_DIR/constellations.jsonl (TATBOT_CONSTELLATION_RECORD=1)" >&2
+    fi
+    CONSTELLATION_ROI=()
+    if [[ -n "${TATBOT_CONSTELLATION_ROI:-}" ]]; then
+      read -r -a _roi_vals <<< "$TATBOT_CONSTELLATION_ROI"
+      CONSTELLATION_ROI=(--roi "${_roi_vals[@]}")
+    fi
+    runlog::run "$RELEASE/bin/constellationd" --connect "$BUS" --node "$NODE" --overhead-socket /tmp/tatbot-d555-frames.sock --calibration "$CALIBRATION" --python "$RELEASE/observer-venv/bin/python" --observer "$ROOT/scripts/vision/constellation_observer.py" --fiducials "$ROOT/config/fiducials.json" --device cpu --work "$CONSTELLATION_WORK" "${CONSTELLATION_ROI[@]}" "${CONSTELLATION_OUTPUT[@]}" ;;
   cockpit)
     # The demo cockpit: a display subscriber to what the camera owners
-    # publish (the D555's colour and depth, the wrist tap, trackd and
-    # stencild's overlays in the D555's camera-world frame), and the palette's
-    # tag it reads in the D555's colour itself, streamed into
-    # the standing recording. The hub binds every address
+    # publish (the D555's colour and depth, the wrist tap, and trackd's,
+    # stencild's and posed's overlays in the D555's camera-world frame), and the scene tags
+    # (palette, rinse and xarm_cube) it reads in the D555's colour itself,
+    # streamed into the standing recording. The hub binds every address
     # (scripts/viewer.sh serve), so beside it loopback reaches it whether or
     # not the rig address is up; elsewhere the hub's `lan`.
     HUB="$(PYTHONPATH="$ROOT/scripts/lib${PYTHONPATH:+:$PYTHONPATH}" python3 - "$ROOT" "$NODE" <<'PY'

@@ -2,10 +2,10 @@
 
 A façade over the launchers and tools in this repo. It adds a noun-verb
 grammar, safety tiers, node routing, ``--dry-run``/``--explain``/``--json``
-and a machine-readable schema; it does **not** reimplement the bash safety
-libraries (``estop_guard``, ``arm_gate``, ``ee_tool``) — every
-hardware verb ``exec``s the launcher that sources them, so they run exactly
-as they do when the launcher is called by path.
+and a machine-readable schema; every hardware verb ``exec``s its launcher,
+so the launcher runs exactly as it does when called by path. The CLI's own
+e-stop override gate (``gates.py``) mirrors the patterns of
+``scripts/lib/estop_guard.sh``, which no launcher sources any more.
 
 Standard library only, Python >= 3.10 (the oldest system interpreter in the fleet).
 """
@@ -25,10 +25,10 @@ if _CONTRACTS_SOURCE.is_dir() and str(_CONTRACTS_SOURCE) not in sys.path:
 EXIT_OK = 0
 EXIT_TOOL_FAILED = 1
 EXIT_USAGE = 2
-EXIT_GATE_REFUSED = 3   # e-stop override, tool not stated, ...
+EXIT_GATE_REFUSED = 3   # e-stop override, unknown or unconfigured tool, ...
 EXIT_WRONG_NODE = 4     # this verb needs a role this node does not have
 EXIT_HW_UNREACHABLE = 5 # arm / camera / e-stop not present
-EXIT_BUSY = 6           # arm held, training lock, SWEEP_PAUSE
+EXIT_BUSY = 6           # arm held
 
 EXIT_NAMES = {
     EXIT_OK: "ok",

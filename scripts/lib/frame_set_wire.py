@@ -16,7 +16,7 @@ MAGIC, VERSION = 'tatbot-vision-frame-set', 1
 SCHEMA = 'tatbot.frame-set/1'                 # the bus envelope's schema
 BASIS = 'normalized_unix_ns'
 MAX_WIRE_BYTES = 16 * 1024 * 1024
-MAX_HEADER_BYTES = 256 * 1024                 # unpack's bound; Rust allows 4 MiB
+MAX_HEADER_BYTES = 256 * 1024                 # pack/unpack's bound; Rust allows 4 MiB
 MAX_FRAMES = 16
 METADATA = ('sensor_name', 'sensor_kind', 'sequence', 'profile', 'timestamps', 'dropped_before', 'calibration_id',
             'flags', 'attributes')

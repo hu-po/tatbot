@@ -40,6 +40,24 @@ test("a well-formed v7 file validates", () => {
   assert.doesNotThrow(() => validatePlacementFile(structuredClone(good)));
 });
 
+test("two copies of the same art need distinct placement IDs to edit them independently", () => {
+  const first = good.placements[0];
+  const second = { ...first, mirror: true };
+  assert.throws(() => validatePlacementFile({ ...good, placements: [first, second] }), /duplicate placement id/i);
+  assert.doesNotThrow(() => validatePlacementFile({ ...good, placements: [first, { ...second, id: "p-2" }] }));
+});
+
+test("a placement with an empty ID cannot be selected or saved", () => {
+  const placement = { ...good.placements[0], id: "" };
+  assert.throws(() => validatePlacementFile({ ...good, placements: [placement] }), /id/i);
+});
+
+test("placement imports respect the same 100-placement limit as project recovery", () => {
+  const placements = Array.from({ length: 101 }, (_, i) => ({ ...good.placements[0], id: `p-${i}` }));
+  assert.doesNotThrow(() => validatePlacementFile({ ...good, placements: placements.slice(0, 100) }));
+  assert.throws(() => validatePlacementFile({ ...good, placements }), /100 placements/);
+});
+
 test("old schemas, old models, and malformed geometry fail closed", () => {
   const bad = (mutate: (file: any) => void, pattern: RegExp) => {
     const file = structuredClone(good) as any;
@@ -55,6 +73,11 @@ test("old schemas, old models, and malformed geometry fail closed", () => {
   bad((file) => { file.placements[0].anchor.barycentric = [0.5, 0.5, 0.5]; }, /sum to 1/);
   bad((file) => { file.placements[0].anchor.face = -1; }, /face/);
   bad((file) => { file.placements[0].size_mm = [0, 10]; }, /size_mm/);
+  bad((file) => { file.placements[0].size_mm = [Infinity, 10]; }, /size_mm/);
+  bad((file) => { file.placements[0].design_id = ""; }, /design_id/);
+  bad((file) => { file.placements = [null]; }, /placement file:/);
+  bad((file) => { file.placements[0].site = null; }, /placement file:.*site/);
+  bad((file) => { file.placements[0].language = null; }, /placement file:.*language/);
   bad((file) => { delete file.placements[0].mirror; }, /mirror/);
 });
 

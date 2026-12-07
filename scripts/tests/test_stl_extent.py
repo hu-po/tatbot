@@ -43,3 +43,11 @@ def test_slabs_hold_the_surface_cut_at_their_faces():
     assert stl_extent.slabs(FOOT, 2, 4)[-1][1][2] == pytest.approx(1.0)
     whole = stl_extent.bounds([p for triangle in FOOT + POST for p in triangle])
     assert len(stl_extent.slabs(FOOT + POST, 0, 1)) == 1 and stl_extent.slabs(FOOT + POST, 0, 1)[0] == whole
+
+
+def test_slabs_keep_a_face_on_the_outer_cut_plane(tmp_path):
+    mesh = [((x, 0, 0), (x, 10, 0), (x, 0, 10)) for x in (-20, 10)]
+    path = tmp_path / "faces.stl"
+    _write(path, mesh)
+    faces = stl_extent.triangles(path, scale=0.001)
+    assert stl_extent.slabs(faces, 0, 6) == [stl_extent.bounds(face) for face in faces]

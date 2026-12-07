@@ -1,0 +1,30 @@
+{
+  "schema": "tatbot.head-pose/1",
+  "producer": {"node": "example", "pid": 1, "sha": "test", "run_id": "test"},
+  "stamp": {"mono_ns": 0, "wall_ns": 123456789, "basis": "normalized_unix_ns"},
+  "seq": 7,
+  "payload": {
+    "head_id": "overhead",
+    "frame": "world",
+    "source": "measured",
+    "world_from_head": [
+      [1.0, 0.0, 0.0, 0.05],
+      [0.0, 1.0, 0.0, -0.02],
+      [0.0, 0.0, 1.0, 0.62],
+      [0.0, 0.0, 0.0, 1.0]
+    ],
+    "translation_sigma_m": 0.0012,
+    "rotation_sigma_rad": 0.009,
+    "fit_rms_m": 0.0008,
+    "landmark_count": 3,
+    "on_arm_count": 0,
+    "landmarks_3d_m": [[0.05, -0.02, 0.62], [0.02, -0.05, 0.64], [0.08, -0.05, 0.64]],
+    "pixels": [[640.0, 360.0], [600.0, 330.0], [680.0, 330.0]],
+    "reason": null,
+    "camera": "overhead_depth_color",
+    "calibration_id": "fixture",
+    "model": "mediapipe-face-v1",
+    "observer_epoch": "1-2",
+    "motion_authority": false
+  }
+}

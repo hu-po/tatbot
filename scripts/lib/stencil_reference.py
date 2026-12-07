@@ -6,7 +6,9 @@ artwork. Dimensions describe the requested print and are not a measurement.
 The stencil is the fiducial tile (`stencil_tile.py`), named by its layout:
 `tile.json`, every marker's code and printed corners, bound by hash in the
 manifest, so a reference loads only beside the layout it was exported with.
-Its page is the tile, all of it clear: the design is drawn over the markers.
+Its page is the tile, all of it clear: the design is drawn over the markers. A
+layout with anchors past the tile's ends prints a longer page, and its clear
+area (`clear_mm` in the settings) is the tile, centred on that page.
 """
 
 import argparse
@@ -25,8 +27,8 @@ SCHEMA = "tatbot.stencil-reference/1"
 # one directory per pattern holding tracking.json beside its stencil.png and tile.json.
 OBSERVER_REFERENCES = "stencils/references"
 SETTINGS_FILE = "settings.json"
-# stencil_tile.GENERATOR, repeated here so this module stays stdlib-only; a test pins them together.
-TILE_GENERATORS = frozenset({"tile-16h5-1"})
+# stencil_tile.FAMILIES' generator versions, repeated here so this module stays stdlib-only; a test pins them together.
+TILE_GENERATORS = frozenset({"tile-16h5-1", "tile-36h11-1"})
 TILE_FILE = "tile.json"
 
 
@@ -50,7 +52,9 @@ def build(settings):
         raise ValueError("reference dimensions must be positive and finite")
     identity = {"generator_version": settings["generator_version"], "tile_sha256": settings["files"][TILE_FILE]}
     pattern = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-    margin = settings["margin_mm"] + settings["frame_mm"]
+    margin_x = margin_y = settings["margin_mm"] + settings["frame_mm"]
+    if "clear_mm" in settings:
+        margin_x, margin_y = (width - settings["clear_mm"][0]) / 2, (height - settings["clear_mm"][1]) / 2
     result = {
         "schema": SCHEMA, "pattern_id": "stencil-" + pattern,
         "seed": settings["seed"], "generator": identity,
@@ -60,7 +64,7 @@ def build(settings):
         "coordinates": {"origin": "page_top_left", "u_direction": "right", "v_direction": "down",
                         "domain": "whole_page", "pixel_centers": "uv=((x+0.5)/width,(y+0.5)/height)",
                         "uv_to_print_mm": [[width, 0, 0], [0, height, 0], [0, 0, 1]]},
-        "clear_center_uv": [margin/width, margin/height, 1-margin/width, 1-margin/height],
+        "clear_center_uv": [margin_x/width, margin_y/height, 1-margin_x/width, 1-margin_y/height],
         "physical_instance_encoded": False,
         "tile": {"file": TILE_FILE, "sha256": settings["files"][TILE_FILE], "family": settings["family"]},
     }
@@ -135,38 +139,54 @@ def installed_page(pattern_id, root=None):
     return page_geometry(manifest)
 
 
-def _copy(source, destination, name, sha256=None):
-    """One file into the installed directory, staged then replaced atomically, its hash checked when given."""
+def _copy(source, destination, name, sha256):
+    """Check the staged file's digest before replacing the installed copy."""
     staged = destination / f".{name}.{os.getpid()}"
     shutil.copyfile(source, staged)
-    if sha256 is not None and digest(staged) != sha256:
+    if digest(staged) != sha256:
         staged.unlink()
         raise ValueError(f"{name} changed while it was being installed")
     os.replace(staged, destination / name)
 
 
+def _settings_digest(path, reference):
+    if not path.is_file():
+        return None
+    data = path.read_bytes()
+    if build(json.loads(data))["reference_id"] != reference["reference_id"]:
+        raise ValueError("settings.json does not describe this stencil reference")
+    return hashlib.sha256(data).hexdigest()
+
+
 def install(manifest_path, root=None):
-    """Install a validated reference where the observer reads it. The image, tile.json and the generator's
-    settings.json land first and the manifest last, each atomically, so the observer's mtime scan never pairs a
-    manifest with files it does not describe; a same-content install touches nothing, and a changed one withdraws
-    the manifest before the other files change, so the print reads as absent, never as a mismatch. Returns the
-    installed directory."""
+    """Install the validated artwork and optional generator settings where the observer reads them.
+
+    Withdraw a changed manifest before replacing the artwork and publish it last. For an already
+    installed reference only the settings may need updating. Return the installed directory.
+    """
     reference, image_path = load(manifest_path)
-    source = Path(manifest_path).expanduser().resolve().parent
+    source = image_path.parent
+    settings = source / SETTINGS_FILE
+    settings_sha256 = _settings_digest(settings, reference)
     destination = observer_references(root) / reference["pattern_id"]
     destination.mkdir(parents=True, exist_ok=True)
     manifest = destination / "tracking.json"
-    if manifest.is_file():
-        try:
-            if load(manifest)[0]["reference_id"] == reference["reference_id"]:
-                return destination
-        except (ValueError, OSError, KeyError):
-            pass
-        manifest.unlink()
-    _copy(image_path, destination, "stencil.png")
+    try:
+        installed_id = load(manifest)[0]["reference_id"]
+    except (ValueError, OSError, KeyError):
+        installed_id = None
+    installed_settings = destination / SETTINGS_FILE
+    if installed_id == reference["reference_id"]:
+        if settings_sha256 and (not installed_settings.is_file() or digest(installed_settings) != settings_sha256):
+            _copy(settings, destination, SETTINGS_FILE, settings_sha256)
+        return destination
+    manifest.unlink(missing_ok=True)
+    _copy(image_path, destination, "stencil.png", reference["image"]["sha256"])
     _copy(source / TILE_FILE, destination, TILE_FILE, reference["tile"]["sha256"])
-    if (source / SETTINGS_FILE).is_file():
-        _copy(source / SETTINGS_FILE, destination, SETTINGS_FILE)
+    if settings_sha256:
+        _copy(settings, destination, SETTINGS_FILE, settings_sha256)
+    else:
+        installed_settings.unlink(missing_ok=True)
     staged = destination / f".tracking.json.{os.getpid()}"
     staged.write_text(json.dumps(reference, sort_keys=True, indent=2) + "\n")
     os.replace(staged, manifest)

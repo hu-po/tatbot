@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import copy
+import shutil
 
 import yaml
-from ink_designs import artwork, program
+from ink_designs import REPO, artwork, program
 from tatbot_ink.input import read_input
 
 SPEED = .0035
@@ -28,7 +29,7 @@ def fixture_repo(path):
     save(config / 'inks.yaml', {key: {'rgb': rgb} for key, rgb in
                               [('black', [0, 0, 0]), ('other-black', [0, 0, 0]), ('red', [255, 0, 0]),
                                ('water', [170, 210, 235])]})
-    save(config / 'palette.yaml', {'slots': {'inkcap_medium_1': {}, 'inkcap_large_1': {}}})
+    save(config / 'palette.yaml', {'slots': {'inkcap_medium_1': {}, 'inkcap_large_1': {}, 'rinse_cup': {'station': 'rinse'}}})
     # A self-inking cartridge (ink.mode cartridge): exchanged by hand, never dipped.
     refill = {'substrate': 'flat', 'substrates': ['flat'], 'line': {'width_mm': .5, 'status': 'measured'},
               'ink': {'mode': 'cartridge'}, 'stroke_mm': 3.5, 'tip_out_at_top_mm': 2}
@@ -37,6 +38,9 @@ def fixture_repo(path):
               'stroke_mm': 3.5, 'tip_out_at_top_mm': 1.5}
     for identity, sheet in [('refill', refill), ('round-3', needle), ('round-5', copy.deepcopy(needle))]:
         save(config / 'tools' / f'{identity}.yaml', sheet)
+    motion = path / 'ros/tatbot_motion/config/motion.yaml'
+    motion.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(REPO / 'ros/tatbot_motion/config/motion.yaml', motion)
     return path
 
 

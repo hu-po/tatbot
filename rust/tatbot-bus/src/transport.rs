@@ -1,14 +1,54 @@
-//! TCP-only Zenoh transport. Scouting is disabled; endpoints are explicit.
+//! TCP-only Zenoh transport with explicit endpoints and multicast scouting disabled.
 use crate::Envelope;
-use serde::{Serialize, de::DeserializeOwned};
-use zenoh::Wait;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use zenoh::{
+    Wait,
+    handlers::{RingChannel, RingChannelHandler},
+    pubsub::Subscriber,
+    sample::{Locality, Sample},
+};
 pub struct Bus {
     pub session: zenoh::Session,
 }
+
+/// Tracks the single TCP link of an explicitly connected client across a discovery scan.
+pub struct ClientLink<'a> {
+    session: &'a zenoh::Session,
+    key: String,
+    transport_changes: Subscriber<RingChannelHandler<Sample>>,
+}
+
+fn local_link_key(session: &zenoh::Session, selector: &str) -> zenoh::Result<String> {
+    let replies = session
+        .get(selector)
+        .allowed_destination(Locality::SessionLocal)
+        .wait()?;
+    let reply = replies
+        .into_iter()
+        .next()
+        .ok_or("bus client link is down")?;
+    let sample = reply
+        .into_result()
+        .map_err(|e| format!("bus client link query: {e}"))?;
+    Ok(sample.key_expr().to_string())
+}
+
+impl ClientLink<'_> {
+    pub fn check(self) -> zenoh::Result<()> {
+        // During teardown Zenoh removes the link before finalizing outstanding
+        // queries. The transport ID can still be listed when their streams end.
+        local_link_key(self.session, &self.key)?;
+        if self.transport_changes.try_recv()?.is_some() {
+            return Err("bus client transport changed during discovery".into());
+        }
+        Ok(())
+    }
+}
+
 /// The fleet bus credential: the `user:password` line of the file
 /// `$TATBOT_BUS_CREDENTIALS` names, else `~/.config/tatbot/bus-credentials`.
-/// The router admits only it once its node holds the file; without one the
-/// bus is open, as it was. An empty variable means no credential.
+/// A missing file or an empty variable selects an anonymous client connection.
+/// A router configured with the fleet credential refuses anonymous clients.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Credentials {
     pub user: String,
@@ -24,30 +64,54 @@ impl std::fmt::Debug for Credentials {
     }
 }
 impl Credentials {
-    pub fn load() -> zenoh::Result<Option<Self>> {
-        let path = match std::env::var_os("TATBOT_BUS_CREDENTIALS") {
-            Some(path) if path.is_empty() => return Ok(None),
-            Some(path) => std::path::PathBuf::from(path),
-            None => match std::env::var_os("HOME") {
-                Some(home) => std::path::Path::new(&home).join(".config/tatbot/bus-credentials"),
-                None => return Ok(None),
+    fn resolve_path(
+        env_path: Option<&std::ffi::OsStr>,
+        home: Option<&std::ffi::OsStr>,
+    ) -> Option<std::path::PathBuf> {
+        match env_path {
+            Some(path) if path.is_empty() => None,
+            Some(path) => Some(std::path::PathBuf::from(path)),
+            None => match home {
+                Some(home) if !home.is_empty() => {
+                    Some(std::path::Path::new(home).join(".config/tatbot/bus-credentials"))
+                }
+                _ => None,
             },
-        };
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
+        }
+    }
+
+    fn load_path(path: &std::path::Path) -> zenoh::Result<Option<Self>> {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        let mut file = match std::fs::File::open(path) {
+            Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("{}: {e}", path.display()).into()),
         };
-        use std::os::unix::fs::PermissionsExt;
-        if std::fs::metadata(&path)?.permissions().mode() & 0o077 != 0 {
+        let metadata = file
+            .metadata()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if !metadata.is_dir() && metadata.permissions().mode() & 0o077 != 0 {
             return Err(format!("{} is readable by others: chmod 600 it", path.display()).into());
         }
+        let mut text = String::new();
+        file.read_to_string(&mut text)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         Self::parse(&text)
             .map(Some)
             .ok_or_else(|| format!("{}: no user:password line", path.display()).into())
     }
-    /// The first non-blank line, `user:password` with both trimmed and non-empty:
-    /// zenohd reads the same file as its dictionary and refuses anything else.
+
+    pub fn load() -> zenoh::Result<Option<Self>> {
+        let env_path = std::env::var_os("TATBOT_BUS_CREDENTIALS");
+        let home = std::env::var_os("HOME");
+        let Some(path) = Self::resolve_path(env_path.as_deref(), home.as_deref()) else {
+            return Ok(None);
+        };
+        Self::load_path(&path)
+    }
+    /// Read the first nonblank line as `user:password`. Split at the first colon,
+    /// trim both fields and require both to be nonempty.
     pub fn parse(text: &str) -> Option<Self> {
         let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
         let (user, password) = line.split_once(':')?;
@@ -71,7 +135,8 @@ impl Bus {
         };
         Self::open_with(connect, credentials.as_ref())
     }
-    /// `open` with the credential stated: a test's own router needs none.
+    /// Open a session with the supplied credential, bypassing credential file lookup.
+    /// Pass `None` to connect anonymously.
     pub fn open_with(connect: &[String], credentials: Option<&Credentials>) -> zenoh::Result<Self> {
         let mut config = zenoh::Config::default();
         // Fleet services attach to the explicit router. Peer mode depends on
@@ -98,32 +163,105 @@ impl Bus {
             session: zenoh::open(config).wait()?,
         })
     }
+    pub fn watch_client_link(&self) -> zenoh::Result<ClientLink<'_>> {
+        let transports = format!("@/{}/session/transport/unicast/*", self.session.zid());
+        // A reconnect can reuse the router ID and socket addresses.
+        let transport_changes = self
+            .session
+            .declare_subscriber(&transports)
+            .allowed_origin(Locality::SessionLocal)
+            .with(RingChannel::new(1))
+            .wait()?;
+        let key = local_link_key(&self.session, &format!("{transports}/link/*"))?;
+        Ok(ClientLink {
+            session: &self.session,
+            key,
+            transport_changes,
+        })
+    }
+
     pub fn publish<T: Serialize>(&self, key: &str, value: &Envelope<T>) -> zenoh::Result<()> {
         self.session.put(key, serde_json::to_vec(value)?).wait()
     }
 }
-pub fn decode<T: DeserializeOwned>(bytes: &[u8], expected: &str) -> zenoh::Result<Envelope<T>> {
-    let value: Envelope<T> = serde_json::from_slice(bytes)?;
-    if value.schema != expected {
-        return Err(format!("unknown schema {}; expected {expected}", value.schema).into());
+#[derive(Deserialize)]
+struct EnvelopeHeader {
+    schema: String,
+}
+
+/// The newest payload of every key a subscription matches, kept while this
+/// value lives: a reader that wants the present state, not every sample.
+pub struct Latest {
+    slots: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>,
+    _subscriber: Box<dyn std::any::Any>,
+}
+
+impl Latest {
+    /// Each key's newest payload so far, by key.
+    pub fn snapshot(&self) -> std::collections::BTreeMap<String, Vec<u8>> {
+        self.slots
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
-    Ok(value)
+}
+
+impl Bus {
+    /// Follow `key_expr`, keeping only the newest payload of each key.
+    pub fn latest(&self, key_expr: &str) -> zenoh::Result<Latest> {
+        use zenoh::Wait;
+        let slots: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>> =
+            Default::default();
+        let incoming = slots.clone();
+        let subscriber = self
+            .session
+            .declare_subscriber(key_expr.to_owned())
+            .callback(move |sample| {
+                incoming
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .insert(
+                        sample.key_expr().as_str().to_owned(),
+                        sample.payload().to_bytes().to_vec(),
+                    );
+            })
+            .wait()?;
+        Ok(Latest {
+            slots,
+            _subscriber: Box::new(subscriber),
+        })
+    }
+}
+
+/// Check the wire schema before decoding the payload as `T`.
+pub fn decode<T: DeserializeOwned>(bytes: &[u8], expected: &str) -> zenoh::Result<Envelope<T>> {
+    decode_any(bytes, &[expected])
+}
+
+/// Read one of a subscriber's supported wire versions after checking the header.
+pub fn decode_any<T: DeserializeOwned>(
+    bytes: &[u8],
+    expected: &[&str],
+) -> zenoh::Result<Envelope<T>> {
+    let header: EnvelopeHeader = serde_json::from_slice(bytes)?;
+    if !expected.contains(&header.schema.as_str()) {
+        return Err(format!(
+            "unknown schema {}; expected {}",
+            header.schema,
+            expected.join(" or ")
+        )
+        .into());
+    }
+    serde_json::from_slice(bytes).map_err(Into::into)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Producer, Stamp};
-    #[test]
-    fn zenoh_pubsub_and_queryable_roundtrip() {
-        // Session-local transport test has no fleet endpoint and never discovers peers.
-        let bus = Bus::open(&[]).unwrap();
-        let subscriber = bus
-            .session
-            .declare_subscriber("tatbot/test/value")
-            .wait()
-            .unwrap();
-        let msg = Envelope {
-            schema: "tatbot.test/1".into(),
+
+    fn envelope<T>(schema: &str, payload: T) -> Envelope<T> {
+        Envelope {
+            schema: schema.into(),
             producer: Producer {
                 node: "mock".into(),
                 pid: 0,
@@ -136,8 +274,49 @@ mod tests {
                 basis: "mock".into(),
             },
             seq: 1,
-            payload: 42u64,
-        };
+            payload,
+        }
+    }
+
+    #[test]
+    fn a_new_router_connection_cannot_complete_an_earlier_scan() {
+        let (router_a, [endpoint_a]) = crate::tests::local_router(zenoh::Config::default());
+        let (router_b, [endpoint_b]) = crate::tests::local_router(zenoh::Config::default());
+        let bus = Bus::open_with(&[endpoint_a, endpoint_b], None).unwrap();
+        let link = bus.watch_client_link().unwrap();
+        let (original, replacement) =
+            if bus.session.info().routers_zid().wait().next() == Some(router_a.zid()) {
+                (router_a, router_b)
+            } else {
+                (router_b, router_a)
+            };
+        let key = "test/replacement";
+        let seen = bus
+            .session
+            .liveliness()
+            .declare_subscriber(key)
+            .history(true)
+            .wait()
+            .unwrap();
+        let _token = replacement.liveliness().declare_token(key).wait().unwrap();
+        original.close().wait().unwrap();
+        seen.recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .expect("client did not reach replacement");
+        assert!(link.check().is_err());
+        bus.watch_client_link().unwrap().check().unwrap();
+    }
+
+    #[test]
+    fn zenoh_pubsub_roundtrip() {
+        // Session-local transport test has no fleet endpoint and never discovers peers.
+        let bus = Bus::open(&[]).unwrap();
+        let subscriber = bus
+            .session
+            .declare_subscriber("tatbot/test/value")
+            .wait()
+            .unwrap();
+        let msg = envelope("tatbot.test/1", 42u64);
         bus.publish("tatbot/test/value", &msg).unwrap();
         let sample = subscriber
             .recv_timeout(std::time::Duration::from_secs(2))
@@ -148,24 +327,15 @@ mod tests {
             msg
         );
         assert!(decode::<u64>(&sample.payload().to_bytes(), "tatbot.test/2").is_err());
-        let _queryable = bus
-            .session
-            .declare_queryable("tatbot/session/ctl/status")
-            .callback(|q| {
-                q.reply("tatbot/session/ctl/status", b"idle".as_slice())
-                    .wait()
-                    .unwrap();
-            })
-            .wait()
-            .unwrap();
-        let replies = bus.session.get("tatbot/session/ctl/status").wait().unwrap();
-        let reply = replies
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .unwrap()
-            .unwrap();
+    }
+    #[test]
+    fn decode_reports_schema_mismatch_before_payload_type_errors() {
+        let msg = envelope("tatbot.test/2", serde_json::json!({"version": 2}));
+        let bytes = serde_json::to_vec(&msg).unwrap();
+        let err = decode::<u64>(&bytes, "tatbot.test/1").unwrap_err();
         assert_eq!(
-            reply.result().unwrap().payload().to_bytes().as_ref(),
-            b"idle"
+            err.to_string(),
+            "unknown schema tatbot.test/2; expected tatbot.test/1"
         );
     }
     #[test]
@@ -184,38 +354,83 @@ mod tests {
         }
     }
     #[test]
+    fn credentials_path_ignores_empty_home_and_empty_override() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            Credentials::resolve_path(Some(OsStr::new("")), Some(OsStr::new("/tmp/test-home"))),
+            None
+        );
+        assert_eq!(Credentials::resolve_path(None, Some(OsStr::new(""))), None);
+        assert_eq!(Credentials::resolve_path(None, None), None);
+        assert_eq!(
+            Credentials::resolve_path(None, Some(OsStr::new("/tmp/test-home"))),
+            Some(std::path::PathBuf::from(
+                "/tmp/test-home/.config/tatbot/bus-credentials"
+            ))
+        );
+        assert_eq!(
+            Credentials::resolve_path(
+                Some(OsStr::new("/etc/tatbot/creds")),
+                Some(OsStr::new("/tmp/test-home"))
+            ),
+            Some(std::path::PathBuf::from("/etc/tatbot/creds"))
+        );
+    }
+    #[test]
+    fn credentials_load_path_checks_existence_mode_and_syntax() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "tatbot-bus-creds-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bus-credentials");
+        assert_eq!(Credentials::load_path(&path).unwrap(), None);
+        std::fs::write(&path, "tatbot:secret\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(
+            Credentials::load_path(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("chmod 600")
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            Credentials::load_path(&path).unwrap(),
+            Some(Credentials {
+                user: "tatbot".into(),
+                password: "secret".into(),
+            })
+        );
+        std::fs::write(&path, "# comment only\n").unwrap();
+        assert!(
+            Credentials::load_path(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("no user:password line")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
     fn a_router_with_the_fleet_dictionary_admits_only_its_credential() {
         let dir = std::env::temp_dir().join(format!("tatbot-bus-auth-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let dictionary = dir.join("bus-credentials");
         std::fs::write(&dictionary, "tatbot:fleet-secret\n").unwrap();
-        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let endpoint = format!("tcp/{}", socket.local_addr().unwrap());
-        drop(socket);
         let mut config = zenoh::Config::default();
-        config.insert_json5("mode", "\"router\"").unwrap();
-        config
-            .insert_json5("scouting/multicast/enabled", "false")
-            .unwrap();
-        config
-            .insert_json5(
-                "listen/endpoints",
-                &serde_json::to_string(&[&endpoint]).unwrap(),
-            )
-            .unwrap();
         config
             .insert_json5(
                 "transport/auth/usrpwd/dictionary_file",
                 &serde_json::to_string(&dictionary).unwrap(),
             )
             .unwrap();
-        let _router = zenoh::open(config).wait().unwrap();
-        let connect = std::slice::from_ref(&endpoint);
+        let (_router, connect) = crate::tests::local_router(config);
         let fleet = Credentials::parse("tatbot:fleet-secret").unwrap();
         let wrong = Credentials::parse("tatbot:guess").unwrap();
-        assert!(Bus::open_with(connect, Some(&fleet)).is_ok());
-        assert!(Bus::open_with(connect, None).is_err());
-        assert!(Bus::open_with(connect, Some(&wrong)).is_err());
+        assert!(Bus::open_with(&connect, Some(&fleet)).is_ok());
+        assert!(Bus::open_with(&connect, None).is_err());
+        assert!(Bus::open_with(&connect, Some(&wrong)).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

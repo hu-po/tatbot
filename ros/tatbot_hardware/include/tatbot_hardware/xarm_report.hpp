@@ -19,6 +19,8 @@ namespace tatbot_hardware::xarm
 
 inline constexpr int kRealtimePort = 30000;
 inline constexpr int kNormalPort = 30001;
+inline constexpr size_t kRealtimeMinFrame = 256;   // 32-byte header + 8 * 7 floats (fw 2.7.0 is 784 B, 2.8.2 is 804 B)
+inline constexpr size_t kNormalMinFrame = 132;     // through collision_sensitivity byte (fw 2.7.0/2.8.2 is 145 B)
 
 // The controller's state (the low nibble of a report's state byte): 1 moving, 2 sleeping, 3 paused, 4 stopped
 // (an e-stop, an error or motors off), 5 reconfigured (a mode or setting changed: set the state to 0 to move again).

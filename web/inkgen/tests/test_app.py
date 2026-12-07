@@ -1,8 +1,8 @@
 """The serving adapter, driven with a stand-in engine: no weights, no GPU.
 
-Skipped where gradio/fastapi are not installed (the stdlib policy tests in
-`test_serving.py` still run there); `scripts/inkgen_serve.sh`'s venv has both,
-and that is where these are run for evidence.
+Skipped where gradio/fastapi/httpx are not installed (the stdlib policy tests
+in `test_serving.py` still run there); run the full model-free suite with
+`uvx --with pytest --with-requirements web/inkgen/requirements.txt.api pytest -q web/inkgen/tests/`.
 """
 from __future__ import annotations
 
@@ -208,7 +208,7 @@ def test_concurrent_visitor_keys_are_isolated_and_never_exported(monkeypatch):
         seen.append((request.provider, key))
         metadata = {"provider": request.provider, "model": request.model, "seed": None, "model_revision": None,
                     "seconds": 0, "png_sha256": "a" * 64, "source_media_type": "image/png"}
-        return providers.RemoteResult(png, png, "image/png", metadata)
+        return providers.RemoteResult(png, png, metadata)
 
     monkeypatch.setattr(providers, "generate", generate)
 
@@ -266,3 +266,195 @@ def test_api_only_startup_does_not_load_local_weights():
     result = subprocess.run([sys.executable, "-c", command], cwd=Path(app.__file__).parent,
                             env=env, capture_output=True, text=True, timeout=15, check=True)
     assert "api-only startup passed" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("case_id", "space_id", "spaces_zero_gpu", "install_spaces", "idle_env",
+     "want_public", "want_zero_gpu", "want_idle_s", "want_device"),
+    [
+        ("ordinary-hosted-no-spaces", "example/inkgen", None, False, None, True, False, 0, "cpu"),
+        ("ordinary-hosted-with-spaces", "example/inkgen", None, True, "120", True, False, 0, "cpu"),
+        ("ordinary-hosted-zero-flag", "example/inkgen", "0", True, None, True, False, 0, "cpu"),
+        ("zerogpu-hosted", "example/inkgen", "true", True, None, True, True, 0, "cuda"),
+        ("zerogpu-flag-without-spaces", "example/inkgen", "true", False, None, True, False, 0, "cpu"),
+        ("local", None, "true", True, None, False, False, 900, "cpu"),
+    ],
+)
+def test_hosted_lifecycle_and_zero_gpu_detection(
+        tmp_path, case_id, space_id, spaces_zero_gpu, install_spaces, idle_env,
+        want_public, want_zero_gpu, want_idle_s, want_device):
+    env = dict(os.environ, INKGEN_FAKE_ENGINE="1", GRADIO_ANALYTICS_ENABLED="False")
+    for key in ("SPACE_ID", "SPACES_ZERO_GPU", "ZEROGPU", "INKGEN_IDLE_STOP_S", "PYTHONPATH"):
+        env.pop(key, None)
+    if space_id is not None:
+        env["SPACE_ID"] = space_id
+    if spaces_zero_gpu is not None:
+        env["SPACES_ZERO_GPU"] = spaces_zero_gpu
+    if idle_env is not None:
+        env["INKGEN_IDLE_STOP_S"] = idle_env
+    if install_spaces:
+        (tmp_path / "spaces.py").write_text("def GPU(*_a, **_k):\n    return (lambda f: f)\n")
+        env["PYTHONPATH"] = str(tmp_path)
+    prelude = "import sys; sys.modules['torch'] = None; "
+    if not install_spaces:
+        prelude += "sys.modules['spaces'] = None; "
+    probe = (
+        f"{prelude}"
+        "import app, engine; "
+        f"assert app.PUBLIC_SERVICE is {want_public!r}, app.PUBLIC_SERVICE; "
+        f"assert app.ZERO_GPU is {want_zero_gpu!r}, app.ZERO_GPU; "
+        f"assert app.IDLE.timeout_s == {want_idle_s!r}, app.IDLE.timeout_s; "
+        f"assert app.IDLE.enabled is {want_idle_s > 0!r}, app.IDLE.enabled; "
+        "doc = app.health_document(); "
+        f"assert doc['zero_gpu'] is {want_zero_gpu!r}, doc['zero_gpu']; "
+        f"assert doc['idle_stop_s'] == {want_idle_s or None!r}, doc['idle_stop_s']; "
+        f"assert engine.default_device() == {want_device!r}, engine.default_device(); "
+        f"assert engine.Engine(app.SETTINGS, device='cuda' if app.ZERO_GPU else None).device == {want_device!r}; "
+        f"assert engine.zero_gpu_active() is {want_zero_gpu!r}, engine.zero_gpu_active()"
+    )
+    result = subprocess.run([sys.executable, "-c", probe], cwd=Path(app.__file__).parent,
+                            env=env, capture_output=True, text=True, timeout=15, check=False)
+    assert result.returncode == 0, f"{case_id}: {result.stderr}"
+
+
+def test_fake_engine_zero_disables_stand_in_engine():
+    env = dict(os.environ, INKGEN_PROVIDER="openai", INKGEN_FAKE_ENGINE="0", INKGEN_GPU_SECONDS="12",
+               GRADIO_ANALYTICS_ENABLED="False")
+    env.pop("SPACE_ID", None)
+    result = subprocess.run([sys.executable, "-c", "import app; assert app.FAKE_ENGINE is False"],
+                            cwd=Path(app.__file__).parent, env=env, capture_output=True, text=True,
+                            timeout=15, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("raw", ["", "   "])
+def test_blank_gpu_seconds_defaults_to_twelve(raw):
+    env = dict(os.environ, INKGEN_PROVIDER="openai", INKGEN_FAKE_ENGINE="1", INKGEN_GPU_SECONDS=raw,
+               GRADIO_ANALYTICS_ENABLED="False")
+    env.pop("SPACE_ID", None)
+    result = subprocess.run([sys.executable, "-c", "import app; assert app.GPU_SECONDS_PER_CALL == 12"],
+                            cwd=Path(app.__file__).parent, env=env, capture_output=True, text=True,
+                            timeout=15, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+def test_keep_download_does_not_unlink_a_reused_filename(tmp_path, monkeypatch):
+    monkeypatch.setattr(app, "DOWNLOADS", tmp_path)
+    monkeypatch.setattr(app, "_downloads", [])
+    app._keep_download("same.png", b"first", keep=2)
+    app._keep_download("other.png", b"second", keep=2)
+    reused = Path(app._keep_download("same.png", b"third", keep=2))
+    assert reused.is_file() and reused.read_bytes() == b"third"
+
+
+def test_serve_pins_unpinned_request_to_loaded_revision():
+    _png, meta = app.serve(app.normalize_request({"subject": "a moth", "seed": 9}), "198.51.100.30")
+    assert meta["model_revision"] == "c" * 40
+
+
+def test_lazy_engine_resolves_revision_before_checking_pinned_request(monkeypatch):
+    """An API-only startup leaves Inkgen unloaded and unpinned until selected."""
+    from contracts import GenerationSettings
+    from fake_engine import FakeEngine
+
+    resolved = "e" * 40
+
+    class LazyFakeEngine(FakeEngine):
+        def pin(self) -> str | None:
+            self.settings = self.settings.pinned(resolved)
+            return resolved
+
+    lazy = LazyFakeEngine(GenerationSettings(model=app.ENGINE.settings.model, model_revision=None))
+    monkeypatch.setattr(app, "ENGINE", lazy)
+    monkeypatch.setattr(app, "DEFAULT_PROVIDER", "openai")
+
+    async def scenario():
+        async with client() as c:
+            ok = await c.post("/api/generate", json={"provider": "inkgen", "subject": "a moth", "seed": 4,
+                                                     "model_revision": resolved},
+                              headers={"x-forwarded-for": "198.51.100.31"})
+            assert ok.status_code == 200, ok.text
+            assert ok.json()["model_revision"] == resolved
+            bad = await c.post("/api/generate", json={"provider": "inkgen", "subject": "a moth", "seed": 4,
+                                                      "model_revision": "f" * 40},
+                               headers={"x-forwarded-for": "198.51.100.32"})
+            assert bad.status_code == 400 and resolved in bad.json()["error"]
+
+    run(scenario())
+    assert len(lazy.calls) == 1
+
+
+def test_lazy_engine_refuses_mismatched_pinned_request_after_pinning_without_rendering(monkeypatch):
+    from contracts import GenerationSettings
+    from fake_engine import FakeEngine
+
+    resolved = "e" * 40
+
+    class LazyFakeEngine(FakeEngine):
+        def pin(self) -> str | None:
+            self.settings = self.settings.pinned(resolved)
+            return resolved
+
+    lazy = LazyFakeEngine(GenerationSettings(model=app.ENGINE.settings.model, model_revision=None))
+    monkeypatch.setattr(app, "ENGINE", lazy)
+    monkeypatch.setattr(app, "DEFAULT_PROVIDER", "openai")
+
+    async def scenario():
+        async with client() as c:
+            bad = await c.post("/api/generate", json={"provider": "inkgen", "subject": "a moth", "seed": 4,
+                                                      "model_revision": "f" * 40},
+                               headers={"x-forwarded-for": "198.51.100.33"})
+            assert bad.status_code == 400 and resolved in bad.json()["error"]
+
+    run(scenario())
+    assert lazy.calls == []
+
+
+@pytest.mark.parametrize(("token", "upstream", "expected"), [
+    pytest.param(["tok"], None, 400, id="non-text-token"),
+    pytest.param("  ", None, 400, id="blank-token"),
+    pytest.param("tok", httpx.ConnectTimeout("timed out"), 503, id="timeout"),
+    pytest.param("tok", httpx.Response(502, json={"success": False}), 503, id="upstream-error"),
+    pytest.param("tok", httpx.Response(200, content=b"unavailable"), 503, id="non-json"),
+    pytest.param("tok", httpx.Response(200, json=[]), 503, id="non-object"),
+    pytest.param("tok", httpx.Response(200, json={}), 503, id="missing-verdict"),
+    pytest.param("tok", httpx.Response(200, json={"success": "false"}), 503, id="non-boolean-verdict"),
+    pytest.param("tok", httpx.Response(200, json={"success": False}), 403, id="denied"),
+    pytest.param("tok", httpx.Response(200, json={"success": True}), 200, id="verified"),
+])
+def test_turnstile_generate_response(monkeypatch, token, upstream, expected):
+    monkeypatch.setattr(app, "TURNSTILE_SECRET", "dummy-secret")
+
+    def verify(request):
+        assert upstream is not None, "an invalid token reached Siteverify"
+        if isinstance(upstream, Exception):
+            raise upstream
+        return upstream
+
+    async def scenario():
+        async with client() as c:
+            client_type = httpx.AsyncClient
+            monkeypatch.setattr(app.httpx, "AsyncClient", lambda **kw: client_type(
+                transport=httpx.MockTransport(verify), **kw))
+            reply = await c.post("/api/generate", json={"subject": "a moth", "turnstile": token},
+                                 headers={"x-forwarded-for": "198.51.100.40"})
+            assert reply.status_code == expected
+            assert reply.headers["access-control-allow-origin"] == "*"
+            if expected != 200:
+                assert reply.json()["error"]
+
+    run(scenario())
+
+
+def test_huge_integer_guidance_returns_400_instead_of_overflow_500():
+    async def scenario():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=api(), raise_app_exceptions=False),
+            base_url="http://inkgen.test",
+        ) as c:
+            body = ('{"subject": "a moth", "guidance": ' + "9" * 400 + "}").encode()
+            reply = await c.post("/api/generate", content=body, headers={"Content-Type": "application/json"})
+            assert reply.status_code == 400
+            assert "guidance" in reply.json()["error"]
+
+    run(scenario())

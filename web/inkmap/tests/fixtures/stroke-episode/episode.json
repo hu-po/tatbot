@@ -1,0 +1,35 @@
+{
+  "kind": "episode",
+  "driver": "batch",
+  "event_kinds": [
+    "sent",
+    "strike",
+    "done"
+  ],
+  "strings": [
+    "",
+    "s0002"
+  ],
+  "scenario_sha256": "d7be614990a7c805a240c9a89d2795f6c3c977a4b2f1ad18e8690361c0ba5379",
+  "program_sha256": "4a72c31919ed79774fd8d36c57f56b12ce8f783f77a2062ab7056a2963dd250b",
+  "children": {
+    "deposition_store": "48e2b11f2cd704949ef2adbf4d1d7f2df9ff072fc15a0ba7026e51db78395884",
+    "site_instance": "dcc9639e10de3e57a21f8c7485ff4138ff1950f9784b23892e9207de8ef97469"
+  },
+  "seed": 7,
+  "t0_s": 13.375,
+  "streams": {
+    "tool": {
+      "rate_hz": 400
+    }
+  },
+  "sidecars": {
+    "events": {
+      "sha256": "143006347b0248b58a700711455d2442c08a246ee4c547848eb5db1fc4d196e3"
+    },
+    "tool": {
+      "sha256": "dd0326a411cb1c7bc07db72a0260cfe14b799f2232eee64444612bfe833f5663"
+    }
+  },
+  "content_sha256": "b5f5086b7717faed3795fc980374150c225975ccda3162d73040c83932730539"
+}

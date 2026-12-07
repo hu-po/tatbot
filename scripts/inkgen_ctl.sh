@@ -33,7 +33,7 @@ case "$cmd" in
       case "$idle_minutes" in
         ''|*[!0-9]*) echo "inkgen_ctl: --idle-minutes takes a whole number of minutes (0 = never stop)" >&2; exit 2 ;;
       esac
-      export INKGEN_IDLE_STOP_S=$((idle_minutes * 60))
+      export INKGEN_IDLE_STOP_S=$((10#$idle_minutes * 60))
     fi
     nohup "$repo/scripts/inkgen_serve.sh" --port "$port" > "$log" 2>&1 &
     echo $! > "$pidfile"

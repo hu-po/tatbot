@@ -53,7 +53,7 @@ def main(argv=None) -> int:
         if args.action == "build":
             container_build(args.engine, args.image, args.out.resolve())
         else:
-            if args.app is None or (args.action == "export" and args.recipe is None):
+            if args.app is None or (args.action == "export" and (args.recipe is None or args.state is None)):
                 parser.error("container smoke/export requires --app; export also requires --recipe and --state")
             container_run(args.engine, args.image, args.app.resolve(), args.out.resolve(),
                           recipe=args.recipe.resolve() if args.action == "export" else None,

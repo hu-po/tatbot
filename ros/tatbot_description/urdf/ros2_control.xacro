@@ -2,18 +2,19 @@
 <!-- One arm's <ros2_control> system (ros/README.md §13 "ros2_control"). Rendered once per arm by
      tatbot_description.ros2_control_xml(), which fills every argument from names.py and the
      checkout's config, so nothing here repeats a name or a number:
-       arm              left | right
+       arm              xarm
        hardware         mock -> mock_components/GenericSystem (GPIO estop_ok 1, the rest 0;
                                 joint positions start at `initial`, the staged pose)
-                        fake -> tatbot_hardware/TatbotArm, sdk=fake (every interlock live, no network)
-                        real -> tatbot_hardware/TatbotArm, sdk=real (the Trossen SDK, driver lock)
+                        fake -> tatbot_hardware/TatbotArm, sdk=fake (in-process arm backend)
+                        real -> tatbot_hardware/TatbotArm, sdk=real (the xArm SDK, driver lock)
+                        sim  -> tatbot_hardware/TatbotArm, sdk=sim (server at stack.yaml sim.endpoint)
        joints           the seven controlled joints, controller order (names.joint_names)
        initial          mock only: one initial position per joint
        safety_states    names.SAFETY_STATE_INTERFACES, in order
        safety_commands  names.SAFETY_COMMAND_INTERFACES
        params           TatbotArm parameters as "name=value;name=value" (hardware_params) -->
 <robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="tatbot_ros2_control">
-  <xacro:arg name="arm" default="right"/>
+  <xacro:arg name="arm" default="xarm"/>
   <xacro:arg name="hardware" default="mock"/>
   <xacro:arg name="joints" default=""/>
   <xacro:arg name="initial" default=""/>

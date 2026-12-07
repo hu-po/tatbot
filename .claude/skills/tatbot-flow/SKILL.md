@@ -53,10 +53,12 @@ Submit each prompt like this:
 1. Click the prompt box, press `ctrl+a`, then `Delete`.
 2. Type the prompt.
 3. Click the **send arrow** (bottom right of the box), not Return.
+   Take its position from a fresh screenshot: the window's height changes (a download bar), and the arrow
+   moves with it. A scripted `click()` on the button is ignored (2026-11-16).
 4. Wait about 4 s. In `javascript_tool`, confirm both:
    - the box (`[contenteditable="true"]`) is empty;
-   - the first `div.batch-container`'s text, after scrolling the grid to the top, starts with your
-     prompt.
+   - the grid gained one tile per output. Since 2026-11-16 the grid is flat `flow-grid-tile-container`
+     tiles, newest first, with no batch rows; count the tiles' **Reuse prompt** buttons.
 5. If the box still holds the text, wait 10–15 s and click send again. Keep at most two batches in
    flight.
 
@@ -70,13 +72,15 @@ Write the planned prompts first to `<corpus>/flow/prompts.json`:
 ## Collecting the results
 
 - The grid is virtualized: only tiles near the viewport exist in the DOM.
-- Each image is a signed `flow-content.google/image/<id>` URL, since 2026-11-06. It already is the
-  original, a 1024×1024 JPEG for Nano Banana Pro at 1:1. Fetch it with `credentials: 'omit'`, because
-  `include` fails its CORS check.
+- Each tile shows a 512 px preview, `flow.google.com/asb/<id>=s512-rw`, since 2026-11-24. The same URL
+  ending `=s0` is the original (1024×1024 for Nano Banana Pro at 1:1, 896×1200 at 3:4), and it needs the
+  page's session: fetch it with `credentials: 'include'`. Before that date a tile held a signed
+  `flow-content.google/image/<id>` original, which fails its CORS check unless fetched with `omit`.
+  `collect_zip.js` handles both. Check the filed images' sizes: a 512 px side means previews were collected.
 - Chrome throttles bursts of programmatic downloads, so download one zip, not many files.
 
 1. Run [collect_zip.js](collect_zip.js) in the project tab with `javascript_tool`. It scrolls the grid,
-   reads each batch's prompt and images, fetches the originals and downloads one zip
+   reads each tile's prompt back through its **Reuse prompt** button, groups the images by prompt, fetches the originals and downloads one zip
    (`batches.json` and `bNN-K.jpg`).
 2. Confirm the zip landed in `~/Downloads`. Extract it into a new, empty directory with
    `python3 -I` and `zipfile`, checking that no member name has a `/`.

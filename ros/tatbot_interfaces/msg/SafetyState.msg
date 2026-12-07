@@ -8,7 +8,6 @@ uint8 ESTOP_SOURCE_UDP=2
 uint8 LATCH_NONE=0
 uint8 LATCH_ESTOP=1             # a valid frame reports the button pressed
 uint8 LATCH_ESTOP_STALE=2       # no valid frame within the source's limit (serial 0.10 s, udp 0.15 s)
-uint8 LATCH_CARRIAGE_CONTACT=3  # carriage contact over its cap; retracted, then held
 uint8 LATCH_STALL=4             # tracking stall
 uint8 LATCH_OVER_VELOCITY=5     # measured over-velocity
 uint8 LATCH_GUARD_TIP_LAG=6     # tip-lag guard trip (a stop, not a fault)
@@ -33,7 +32,7 @@ bool latched                # the driver holds the latched pose and ignores comm
 uint8 latch_reason          # LATCH_* (the first reason since the last unlatch)
 bool guard_tripped
 uint8 guard_mode            # GUARD_* currently armed
-float64[] trip_joints       # measured joints at the guard trip: 6 revolute (rad) then carriage (m); empty if none
+float64[] trip_joints       # measured joints at the guard trip: seven revolute joints (rad); empty if none
 bool landing                # the landing sequence is running
 bool landed                 # verified landed and idle
 bool controller_error

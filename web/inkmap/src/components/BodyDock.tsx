@@ -56,8 +56,8 @@ export function BodyDock({ mobile }: { mobile: boolean }) {
         <h2>Choose artwork</h2>
         {placements.length > 0 && <button type="button" className="link" onClick={() => setChoosing(false)}>back to placements</button>}
       </div>
-      <ArtworkChooser onPick={pick} useLabel="Place this artwork" />
-      <SentenceBar compact />
+      <ArtworkChooser onPick={pick} />
+      <SentenceBar />
       <BodyStrip />
     </div>
   );
@@ -75,7 +75,7 @@ export function BodyDock({ mobile }: { mobile: boolean }) {
           <p className="muted small">{mobile ? "Tap the body" : "Click the body"} where it should go, or describe a location.</p>
         </div>
       </div>
-      <SentenceBar compact />
+      <SentenceBar />
     </div>
   );
 
@@ -134,7 +134,7 @@ export function BodyDock({ mobile }: { mobile: boolean }) {
         <button type="button" onClick={() => void exportBrief()}>Export brief</button>
         <button type="button" onClick={() => void exportCard()}>Placement card</button>
       </div>
-      <SentenceBar compact />
+      <SentenceBar />
       <BodyStrip />
     </div>
   );

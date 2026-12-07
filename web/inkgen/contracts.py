@@ -40,6 +40,10 @@ STEPS_MIN, STEPS_MAX = 1, 100
 # A resolved revision is a git object id on the Hub; a branch or tag name is a
 # moving reference and is never accepted as one.
 REVISION_RE = re.compile(r"[0-9a-f]{40}")
+_REQUEST_FIELDS = frozenset({
+    "subject", "style", "seed", "turnstile",
+    "model", "model_revision", "width", "height", "steps", "guidance",
+})
 
 
 class RequestError(ValueError):
@@ -75,7 +79,7 @@ class GenerationSettings:
         env = os.environ if env is None else env
         size = _int(env.get("INKGEN_SIZE"), DEFAULT_SIZE, "INKGEN_SIZE", SIZE_MIN, SIZE_MAX)
         return cls(
-            model=(env.get("INKGEN_MODEL") or DEFAULT_MODEL).strip(),
+            model=(env.get("INKGEN_MODEL") or "").strip() or DEFAULT_MODEL,
             model_revision=_revision(env.get("INKGEN_MODEL_REVISION")),
             width=size, height=size,
             steps=_int(env.get("INKGEN_STEPS"), DEFAULT_STEPS, "INKGEN_STEPS", STEPS_MIN, STEPS_MAX),
@@ -93,10 +97,14 @@ class GenerationSettings:
 def _int(raw: object, default: int, name: str, low: int, high: int) -> int:
     if raw is None or raw == "":
         return default
+    if isinstance(raw, bool) or not isinstance(raw, (int, str, float)):
+        raise RequestError(f"{name} must be an integer, got {raw!r}")
     try:
         value = int(raw)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise RequestError(f"{name} must be an integer, got {raw!r}") from exc
+    if isinstance(raw, float) and value != raw:
+        raise RequestError(f"{name} must be a whole number, got {raw!r}")
     if not low <= value <= high:
         raise RequestError(f"{name} must be {low}-{high}, got {value}")
     return value
@@ -105,13 +113,15 @@ def _int(raw: object, default: int, name: str, low: int, high: int) -> int:
 def _float(raw: object, default: float, name: str) -> float:
     if raw is None or raw == "":
         return default
+    if isinstance(raw, bool) or not isinstance(raw, (int, str, float)):
+        raise RequestError(f"{name} must be a number, got {raw!r}")
     try:
         value = float(raw)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise RequestError(f"{name} must be a number, got {raw!r}") from exc
     if not 0.0 <= value <= 50.0:
         raise RequestError(f"{name} must be 0-50, got {value}")
-    return value
+    return 0.0 if value == 0.0 else value
 
 
 def _revision(raw: object) -> str | None:
@@ -125,23 +135,40 @@ def _revision(raw: object) -> str | None:
     return text
 
 
-def normalize_seed(raw: object) -> int:
-    """Seed zero is a seed. `None` and only `None` means 'choose one for me'."""
+def _optional_text(raw: object, name: str) -> str | None:
     if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise RequestError(f"{name} must be text")
+    return raw
+
+
+def normalize_subject(raw: object) -> str:
+    if not isinstance(raw, str):
+        raise RequestError("subject must be text")
+    subject = " ".join(raw.split())
+    if not 1 <= len(subject) <= SUBJECT_MAX:
+        raise RequestError(f"subject must be 1-{SUBJECT_MAX} characters")
+    return subject
+
+
+def normalize_style(raw: object) -> str | None:
+    text = _optional_text(raw, "style") or ""
+    style = " ".join(text.split())
+    if len(style) > STYLE_MAX:
+        raise RequestError(f"style must be at most {STYLE_MAX} characters")
+    return style or None
+
+
+def _seed_specified(raw: object) -> bool:
+    return raw is not None and not (isinstance(raw, str) and not raw.strip())
+
+
+def normalize_seed(raw: object) -> int:
+    """Seed zero is a seed. `None` or a blank string means 'choose one for me'."""
+    if not _seed_specified(raw):
         return random_seed()
-    if isinstance(raw, bool) or not isinstance(raw, (int, str, float)):
-        raise RequestError(f"seed must be an integer 0-{SEED_MAX}, got {raw!r}")
-    if isinstance(raw, str) and not raw.strip():
-        return random_seed()
-    try:
-        value = int(raw)
-    except (TypeError, ValueError) as exc:
-        raise RequestError(f"seed must be an integer 0-{SEED_MAX}, got {raw!r}") from exc
-    if isinstance(raw, float) and value != raw:
-        raise RequestError(f"seed must be a whole number, got {raw!r}")
-    if not 0 <= value <= SEED_MAX:
-        raise RequestError(f"seed must be 0-{SEED_MAX}, got {value}")
-    return value
+    return _int(raw, 0, "seed", 0, SEED_MAX)
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,11 +208,24 @@ class GenerationRequest:
 
 def canonical_digest(document: object) -> str:
     """One spelling of a document, so a digest means the same thing everywhere."""
-    return hashlib.sha256(canonical_json(document).encode()).hexdigest()
+    encoded = json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    return hashlib.sha256(encoded).hexdigest()
 
 
-def canonical_json(document: object) -> str:
-    return json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False)
+def _normalize_settings(payload: dict, base: GenerationSettings) -> GenerationSettings:
+    model_raw = _optional_text(payload.get("model"), "model")
+    model = (model_raw or base.model).strip()
+    if not model:
+        raise RequestError("model must not be empty")
+    revision_raw = _optional_text(payload.get("model_revision"), "model_revision")
+    return GenerationSettings(
+        model=model,
+        model_revision=_revision(revision_raw or base.model_revision),
+        width=_int(payload.get("width"), base.width, "width", SIZE_MIN, SIZE_MAX),
+        height=_int(payload.get("height"), base.height, "height", SIZE_MIN, SIZE_MAX),
+        steps=_int(payload.get("steps"), base.steps, "steps", STEPS_MIN, STEPS_MAX),
+        guidance=_float(payload.get("guidance"), base.guidance, "guidance"),
+    )
 
 
 def normalize_request(payload: dict, *, defaults: GenerationSettings | None = None) -> GenerationRequest:
@@ -196,35 +236,15 @@ def normalize_request(payload: dict, *, defaults: GenerationSettings | None = No
     """
     if not isinstance(payload, dict):
         raise RequestError("request must be a JSON object")
-    base = defaults or GenerationSettings()
-    subject = " ".join(str(payload.get("subject", "")).split())
-    if not 1 <= len(subject) <= SUBJECT_MAX:
-        raise RequestError(f"subject must be 1-{SUBJECT_MAX} characters")
-    style_raw = payload.get("style")
-    style = " ".join(str(style_raw).split()) if style_raw is not None else ""
-    if len(style) > STYLE_MAX:
-        raise RequestError(f"style must be at most {STYLE_MAX} characters")
-    unknown = set(payload) - {"subject", "style", "seed", "turnstile", "model", "model_revision",
-                              "width", "height", "steps", "guidance"}
+    subject = normalize_subject(payload.get("subject", ""))
+    style = normalize_style(payload.get("style"))
+    unknown = set(payload) - _REQUEST_FIELDS
     if unknown:
         raise RequestError(f"unknown request field(s): {', '.join(sorted(unknown))}")
-    model = str(payload.get("model") or base.model).strip()
-    if not model:
-        raise RequestError("model must not be empty")
-    size = _int(payload.get("width"), base.width, "width", SIZE_MIN, SIZE_MAX), \
-        _int(payload.get("height"), base.height, "height", SIZE_MIN, SIZE_MAX)
-    settings = GenerationSettings(
-        model=model,
-        model_revision=_revision(payload.get("model_revision") if payload.get("model_revision")
-                                 else base.model_revision),
-        width=size[0], height=size[1],
-        steps=_int(payload.get("steps"), base.steps, "steps", STEPS_MIN, STEPS_MAX),
-        guidance=_float(payload.get("guidance"), base.guidance, "guidance"),
-    )
+    settings = _normalize_settings(payload, defaults or GenerationSettings())
     raw_seed = payload.get("seed")
-    return GenerationRequest(subject=subject, seed=normalize_seed(raw_seed), style=style or None,
-                             settings=settings, seed_requested=raw_seed is not None
-                             and not (isinstance(raw_seed, str) and not raw_seed.strip()))
+    return GenerationRequest(subject=subject, seed=normalize_seed(raw_seed), style=style,
+                             settings=settings, seed_requested=_seed_specified(raw_seed))
 
 
 def result_document(request: GenerationRequest, *, png_sha256: str, seconds: float,

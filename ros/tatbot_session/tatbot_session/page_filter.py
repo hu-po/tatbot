@@ -11,7 +11,8 @@ random walks; b decays to its own scatter in bias_s. Each wrist fit is taken wit
 rms)^2 / markers; a gauge hold's hold_m more) and each overhead reading of the print's markers (geometry.marks_moved
 against the setup's reference) as M plus b, with its frame's noise by the markers read, weighed down past its gate
 rather than dropped, until move_n in a row read one place: the sheet moved. A wrist reading past its gate is held; a second that agrees as one rigid move, apart_m away,
-opens the sheet's covariance and both are taken. A further wrist camera (`cameras`) reads the same residual plus an
+opens the sheet's covariance and both are taken, as do wrist_n readings in a row that pull one way and agree with each
+other (a pull). A further wrist camera (`cameras`) reads the same residual plus an
 offset of its own, a state learned where both read, and both share the stop's own error: on the forearm18 holder
 (2026-10-23) the two D405s' readings at one stop differed by 0.12-0.15 mm about their offset, where each sat ~0.4 mm
 from the next stop's, so a stop's second reading is mostly the same reading again (view_sd_m its own part).
@@ -66,7 +67,7 @@ class PageFilter:
                  grad_prior=0.2, hold_m=0.003, gate=7.0, confirm_m=0.0015, apart_m=0.003, open_m=0.003,
                  open_rad=0.05, cap_m=0.060, cameras=1, view_m=0.003, view_m_min=0.0001, view_sd_m=0.00015,
                  stop_s=1.0, move_n=3, move_m=0.0015, move_rad=0.03, wrist_n=4, pull_gate=13.8, moving_m=0.003,
-                 turn_gate_rad=0.08, turn_rad=0.03):
+                 turn_gate_rad=0.08, turn_rad=0.03, move_markers=1, move_rms_m=0.0014, stroke_stop_m=0.0):
         extra = 2 * int(cameras) if cameras > 1 else 0   # the stop's error (2), each further camera's offset (2)
         self.c, self.n, self.views = np.asarray(centre, float), CAMERAS + extra, CAMERAS + 2
         self.q = np.r_[np.array([drift_m_min, drift_m_min, turn_rad_min, arm_m_min, arm_m_min, *[arm_grad_min] * 4]) ** 2,
@@ -79,14 +80,20 @@ class PageFilter:
         self.gate, self.confirm, self.apart, self.open, self.cap = gate, confirm_m, apart_m, (open_m, open_rad), cap_m
         self.wrist_n, self.pull_gate, self.recent = int(wrist_n), pull_gate, []   # the last checked readings' jumps
         self.turn_gate, self.turn_sd = turn_gate_rad, turn_rad
+        self.stroke_stop_m = stroke_stop_m
+        self.move_markers = int(move_markers)   # a wrist reading by fewer says nothing of a moved sheet
+        self.move_rms = float(move_rms_m)       # nor one whose markers agree worse than this (corner rms, m)
         self.setup = np.array([setup_m, setup_m, setup_rad]) ** 2
         self.x = np.zeros(self.n)
         self.P = np.diag(np.r_[self.setup, np.array([arm_prior_m, arm_prior_m, *[grad_prior] * 4]) ** 2, self.bias,
                                np.zeros(min(extra, 2)), [view_m ** 2] * max(extra - 2, 0)])
         self.t = None
         self.held = None
+        self.loose = None         # (t, its jump): a far reading too loose to decide a move; it stops a stroke
         self.samples: list = []   # the wrist readings taken: (t, u, r)
         self.follow = np.eye(3)   # a snapshot's: the page's follows since setup when it was taken
+        self._base_n = self.n
+        self._anchors: dict[float, int] = {}
 
     # --- the model ---------------------------------------------------------------------------------------------------
     def _parts(self, x, u, follow) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -142,13 +149,34 @@ class PageFilter:
             jac[:, CAMERAS:self.views] = np.eye(2)
         y, s = r - self._read(u, follow, jac), jac @ self.P @ jac.T + cov_r
         still = np.eye(2) * (var - stop)
-        if check and (pull := self._pulls(y, s - still)) is not None:   # the sheet moved: opened to it, taken whole
+        # A print whose markers warped (a silicone skin, 2026-11-15) reads 10 mm displaced wherever one bad marker is
+        # all the wrist sees: two such readings agreed, and the page followed 4.7 and 7.5 mm back and forth under a
+        # still skin once ink had blinded the overhead. Past the gate, a reading by fewer than move_markers is no
+        # evidence of a move: not held, no second's partner, no pull. Nor is one whose markers agree worse than
+        # move_rms_m as to where the sheet went: the stencil's fit takes readings up to 1.6 mm rms for the still
+        # sheet's tracking (32fd8a219), and in a shove (sim2 xarm-mount-shove) a 5-marker reading at 1.45 mm, taken
+        # while the sheet still turned, agreed with a first and the page followed it turned 5 deg short, the strokes
+        # after 1.1 mm off, not 0.56. Such a reading still stops the stroke (jump): it is no partner, not no warning.
+        mute = markers < self.move_markers or rms > self.move_rms
+        stop_cov = s - still
+        gate_cov = s
+        # A single frame can warn at stop noise where the fit and the local field together are
+        # better known than the moving scatter. Extrapolating onto an unread flank can cost more.
+        if (moving and not mute and markers >= 2 and 0 < self.stroke_stop_m < np.linalg.norm(y)
+                and np.linalg.eigvalsh(stop_cov)[-1] < self.moving ** 2):
+            gate_cov = stop_cov
+        outlier = check and float(y @ np.linalg.solve(gate_cov, y)) > self.gate
+        if outlier and mute:
+            if markers >= self.move_markers:
+                self.loose = (t, y)
+            return "held"
+        if check and (pull := self._pulls(y, stop_cov)) is not None:   # the sheet moved: opened to it, taken whole
             self.P[SHEET, SHEET] += np.diag(np.r_[np.maximum(self.open[0] ** 2, pull ** 2), self.open[1] ** 2])
             self._update(y, jac, cov_r - still)
             self.samples.append((t, u, r))
-            self.held = None
+            self.held = self.loose = None
             return "moved"
-        if check and float(y @ np.linalg.solve(s, y)) > self.gate:
+        if outlier:
             held = self.held
             if held is not None and np.linalg.norm(u - held[0]) < self.apart:
                 return "held"   # the same place again: no second view
@@ -162,11 +190,11 @@ class PageFilter:
                 hj = self._view_jac(hu, hf, hc)
                 self._update(hr - self._read(hu, hf, hj), hj, hcov)
                 self.samples.append((ht, hu, hr))
-            self.held = None
+            self.held = self.loose = None
             return "moved"
         self._update(y, jac, cov_r)
         self.samples.append((t, u, r))
-        self.held = None
+        self.held = self.loose = None
         return "added"
 
     # A wrist reading is the residual at one point: a sheet's turn shows only as readings at several. On the rig
@@ -192,14 +220,21 @@ class PageFilter:
 
     # On a bicep (2026-10-24) a 6.5 mm move read at once while its stroke drew, on one marker a reading, was taken a
     # little at a time over some 17 s: each such reading weighs little, and the sheet drifts drift_m_min a minute.
+    # On the owner's forearm (ros-draw run 6ba5, 2026-11-19) one hover reading 17 mm off (9 markers) after three still
+    # ones made a mean 4.3 mm off, past pull_gate of the mean's spread, and the arm stopped for a move one reading read:
+    # a single far reading among wrist_n is a mean past the gate whenever it is past ~wrist_n x pull_gate itself. A
+    # pull's readings agree with each other: each lies within pull_gate of their mean by its own spread, as a moved
+    # sheet's do. A lone far one is no pull; past the gate it is held, and a second must agree (_one_move).
     def _pulls(self, y, s) -> np.ndarray | None:
         """The mean jump of the last wrist_n checked readings when it lies past pull_gate (chi-square 99.9%, 2 dof) of
-        its own spread: they keep pulling one way, as a moved sheet does and a misread or a breath does not."""
+        its own spread and each of them within pull_gate of it: they keep pulling one way, together, as a moved sheet
+        does and a misread or a breath does not."""
         self.recent = [*self.recent, (y, s)][-self.wrist_n:]
         if len(self.recent) < self.wrist_n:
             return None
         mean, spread = (np.mean(v, axis=0) for v in zip(*self.recent, strict=True))
-        if float(mean @ np.linalg.solve(spread / self.wrist_n, mean)) <= self.pull_gate:
+        if float(mean @ np.linalg.solve(spread / self.wrist_n, mean)) <= self.pull_gate or any(
+                float((v - mean) @ np.linalg.solve(c, v - mean)) > self.pull_gate for v, c in self.recent):
             return None
         self.recent = []
         return mean
@@ -249,16 +284,71 @@ class PageFilter:
         # wrist's next reading, of which the weighing down alone had taken 74%.
         n, m, rad = self.move
         self.far = [] if nis <= self.o_gate else [
-            f for f in self.far if np.linalg.norm(f[:2] - z[:2]) < m and abs(f[2] - z[2]) < rad] + [z]
+            f for f in self.far if np.linalg.norm(f[:2] - z[:2]) < m
+            and abs((f[2] - z[2] + np.pi) % (2 * np.pi) - np.pi) < rad] + [z]
         if len(self.far) >= n:
             self.P[SHEET, SHEET] += np.diag(y ** 2)
             self.far, nis = [], 0.0
         self._update(y, jac, cov_r * max(1.0, nis / self.o_gate))   # a misread weighs as little as its distance says
 
+    def anchor(self, t: float) -> None:
+        """Pin a delayed copy of the sheet state at `t` so a later `between(t, t1, move, cov)` ties `t` to `t1`."""
+        self.to(t)
+        if t in self._anchors:
+            return
+        col = self.n
+        self._anchors[t] = col
+        self.x = np.r_[self.x, self.x[SHEET]]
+        self.q = np.r_[self.q, np.zeros(3)]
+        p = np.zeros((col + 3, col + 3))
+        p[:col, :col] = self.P
+        p[col:, :col] = self.P[SHEET, :]
+        p[:col, col:] = self.P[:, SHEET]
+        p[col:, col:] = self.P[SHEET, SHEET]
+        self.P = p
+        self.n = col + 3
+
+    def between(self, t0: float, t1: float, move, cov) -> None:
+        """A relative SE(2) motion `move` (3x3, setup page metres) of the sheet from `t0` to `t1` with 3x3 `cov`."""
+        if t0 not in self._anchors:
+            raise KeyError(f"no anchored sheet state at t0={t0}")
+        if t1 < t0:
+            raise ValueError(f"t1 ({t1}) must be >= t0 ({t0})")
+        self.to(t1)
+        col = self._anchors[t0]
+        x0, x1 = self.x[col:col + 3], self.x[SHEET]
+        dth = float(x1[2] - x0[2])
+        r_dth = _rot(dth)
+        pred_xy = x1[:2] - r_dth @ x0[:2]
+        z = np.r_[_apply(move, self.c)[0] - self.c, _yaw(move)]
+        y = z - np.r_[pred_xy, dth]
+        y[2] = (y[2] + np.pi) % (2 * np.pi) - np.pi
+        jac = np.zeros((3, self.n))
+        jac[:2, 0:2] = np.eye(2)
+        jac[:2, 2] = -(r_dth @ J @ x0[:2])
+        jac[2, 2] = 1.0
+        jac[:2, col:col + 2] = -r_dth
+        jac[:2, col + 2] = r_dth @ J @ x0[:2]
+        jac[2, col + 2] = -1.0
+        cov_r = np.asarray(cov, float)
+        if cov_r.ndim == 1:
+            cov_r = np.diag(cov_r)
+        self._update(y, jac, cov_r)
+
+    def _clear_anchors(self) -> None:
+        if not self._anchors:
+            return
+        self._anchors.clear()
+        self.n = self._base_n
+        self.x = self.x[:self.n]
+        self.q = self.q[:self.n]
+        self.P = self.P[:self.n, :self.n]
+
     def rebased(self, follow) -> None:
         """The overhead's watch starts again from the sheet as it reads it now (ArmExecutor._rebase), the page in use
         standing for it and its follows cleared: what the state predicts on the page in use goes into the arm's part,
         and the sheet and the overhead's error start again from the setup's."""
+        self._clear_anchors()
         corners = self.c + np.array([[0.0, 0.0], [0.01, 0.0], [0.0, 0.01]])
         r = self.predict(corners, follow)[0]
         grad = np.c_[r[1] - r[0], r[2] - r[0]] / 0.01
@@ -267,23 +357,26 @@ class PageFilter:
         keep, views = self.P[ARM, ARM], self.P[CAMERAS:, CAMERAS:]
         self.P = np.diag(np.r_[self.setup, np.zeros(6), self.bias, np.zeros(self.n - CAMERAS)])
         self.P[ARM, ARM], self.P[CAMERAS:, CAMERAS:] = keep, views
-        self.held = None
+        self.held = self.loose = None
 
     def retracked(self, sheet_m: float, sheet_rad: float) -> None:
         """The page in use carried onto the sheet where the overhead's markers read it moved (ArmExecutor._retrack),
         its follows cleared: the sheet starts again within sheet_m and sheet_rad of it (the carry's own error) and the
         overhead's error from its own; the arm's part and the cameras' offsets stand, being the arm's and the cameras'."""
+        self._clear_anchors()
         for part in (SHEET, BIAS):
             self.x[part], self.P[part, :], self.P[:, part] = 0.0, 0.0, 0.0
         self.P[SHEET, SHEET] = np.diag([sheet_m ** 2, sheet_m ** 2, sheet_rad ** 2])
         self.P[BIAS, BIAS] = np.diag(self.bias)
-        self.stop, self.far, self.recent, self.held = None, [], [], None
+        self.stop, self.far, self.recent, self.held, self.loose = None, [], [], None, None
 
     # --- the tracker's -----------------------------------------------------------------------------------------------
     def jump(self, after: float = -np.inf) -> float:
-        """How far the held reading (past its gate, no second agreeing yet) lies from where the filter has the print
-        (m); 0 with none held, or one taken at or before `after`."""
-        return 0.0 if self.held is None or self.held[5] <= after else float(np.linalg.norm(self.held[4]))
+        """How far the held reading (past its gate, no second agreeing yet), or a loose one past it (move_rms_m), lies
+        from where the filter has the print (m); 0 with none, or one taken at or before `after`."""
+        seen = ((self.held[5], self.held[4]) if self.held else None, self.loose)
+        return max((float(np.linalg.norm(y)) for one in seen if one is not None and one[0] > after for y in one[1:]),
+                   default=0.0)
 
     def sheet(self) -> np.ndarray:
         """The sheet's move since setup as the filter has it (3 x 3, setup page metres): its turn about the drawing's

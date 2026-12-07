@@ -57,6 +57,7 @@ export function profileArt(rgba: Uint8ClampedArray, width: number, height: numbe
     const [r, g, b, a] = rgba.subarray(4 * pixel, 4 * pixel + 4);
     if (a < 128 || isPaper(r, g, b)) continue;
     inked++;
+    if (!colours.length) continue;
     const [L, A, B] = lab(r, g, b);
     let nearest = 0, best = Infinity;
     colours.forEach(([l, u, v], index) => {
@@ -132,8 +133,9 @@ export function artNotes(rgba: Uint8ClampedArray, width: number, height: number,
 /** The inks a design needs, most used first, at most a load's worth: a suggestion for art that names none. */
 export function suggestInks(rgba: Uint8ClampedArray, width: number, height: number): string[] {
   const { inks } = profileArt(rgba, width, height, INKS.filter((ink) => ink.suggest !== false));
-  const used = [...inks].sort((a, b) => b.share - a.share).filter((area) => area.share >= SUGGEST_MIN_SHARE);
-  return (used.length ? used : inks.slice(0, 1)).slice(0, MAX_INKS).map((area) => area.ink);
+  const ranked = inks.sort((a, b) => b.share - a.share);
+  return ranked.filter((area, index) => index === 0 || area.share >= SUGGEST_MIN_SHARE)
+    .slice(0, MAX_INKS).map((area) => area.ink);
 }
 
 /** The colours this width puts at risk, each with the width that would hold it. The darkest ink is traced, not opened. */

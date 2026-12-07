@@ -22,6 +22,7 @@ def test_relative_clearance_cancels_a_common_upstream_rigid_error_only():
     tcp[:3, 3] = [.01, -.01, .025]
     args = {'frame_age_s': .05, 'joint_age_s': .01}
     a = wrist_clearance(fit, np.eye(4), depth, tcp, **args)
+    pytest.importorskip('scipy')
     from scipy.spatial.transform import Rotation
     bias = np.eye(4)
     bias[:3, :3] = Rotation.from_euler('xyz', [.1, -.2, .3]).as_matrix()
@@ -111,7 +112,7 @@ def test_capture_preserves_paired_raw_units_rgb_and_measurement_lifetime(tmp_pat
         assert fit is None and 'relative_clearance_m' not in result
     meta = json.loads(stem.with_suffix('.json').read_text())
     assert meta['reference_lifetime'].startswith('this capture only')
-    # the camera's own frames on its arm, never the WXAI wrist's stock name (the xArm's draw died on it, 2026-11-09)
+    # the camera's own frames on its arm, never another arm's stock name
     assert meta['frame'] == 'xarm/realsense2_depth_optical_frame'
     assert asked == {'xarm/realsense2_depth_optical_frame', 'xarm/realsense2_color_optical_frame'}
     assert not meta['clearance']['used_for_drawing']
@@ -128,3 +129,37 @@ def test_exposure_staleness_is_not_hidden_by_a_fresh_host_receipt():
     assert wrist_frame_age([stamp], 20.1) == (None, 'unmapped_depth_clock')
     assert wrist_frame_age([], 20.1) == (None, 'missing_depth_timestamps')
     assert wrist_frame_age([{}], 20.1) == (None, 'missing_depth_timestamps')
+
+
+@pytest.mark.parametrize('missing_joints', [None, {}])
+def test_partial_missing_joint_observations_reject_the_wrist_depth_burst(missing_joints):
+    """If any depth frame in the median burst lacks a joint timestamp, joint freshness must not rely on the other frames."""
+    stamp = time.monotonic()
+    now_ns = time.time_ns()
+    raw = np.full((80, 120), 1960, np.uint16)
+    k = np.array([[150., 0, 60], [0, 150., 40], [0, 0, 1]])
+    intr = {'fx': 150., 'fy': 150., 'ppx': 60., 'ppy': 40., 'model': 'distortion.brown_conrady', 'coeffs': [0.] * 5}
+    base_stamp = {'received_monotonic_s': stamp, 'received_at_ns': now_ns,
+                  'depth_ms': now_ns * 1e-6, 'depth_domain': 'timestamp_domain.global_time'}
+    cam = SimpleNamespace(
+        k_depth=k, raw_depth=[raw, raw], depth_metadata={'intrinsics': intr, 'depth_units_m': .0001},
+        capture_timestamps=[
+            {**base_stamp, 'joints': {'q': [0.] * 7, 'measured_monotonic_s': stamp - .01}},
+            {**base_stamp, 'joints': missing_joints},
+        ],
+    )
+    optical = np.diag([1., -1., -1., 1.])
+    optical[2, 3] = .2
+    tcp = np.eye(4)
+    tcp[2, 3] = .020
+    kin = SimpleNamespace(frame=lambda q, frame: optical, fk=lambda q: tcp)
+    rgb = np.full((80, 120, 3), 127, np.uint8)
+    fit, obs, result = ros_depth.retain(
+        cam, [rgb, rgb], [raw * .0001, raw * .0001], kin, np.zeros(7), np.eye(4), None,
+        depth_frame='xarm/realsense2_depth_optical_frame',
+        color_frame='xarm/realsense2_color_optical_frame',
+        reference={'captured_at_monotonic_s': stamp + .05},
+    )
+    assert fit is None
+    assert obs['reason'] == 'stale_joints'
+    assert result['reason'] == 'stale_joints' and 'relative_clearance_m' not in result

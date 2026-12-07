@@ -6,10 +6,10 @@
 - no orphans: every executable under scripts/ is
   wrapped by a verb or listed with a reason in config/cli-orphans.txt, and every
   listed path still exists;
-- docs/cli.md is what `schema --md` generates now;
+- docs/cli.md is what `schema --md` generates now (and, on a private tree, its complete table what `--md --full` does);
 - (nodes) config/nodes.json agrees with the deployment network document
   (tatbot_cli.nodes_parity, present only where a fleet is described), and
-  every rig-LAN address in vision.toml, the driver profile and config/trossen
+  every rig-LAN address in the node registry and the rig endpoints in the profiles
   lives in the `__rig__` subnet it names (tatbot_cli.rig_addressing).
 """
 
@@ -25,8 +25,6 @@ from pathlib import Path
 
 from tatbot_cli import EXIT_WRONG_NODE, nodes
 from tatbot_cli.registry import all_verbs, repo_root
-
-EXTRA_ENTRY_POINTS = ("cpp/teleop/analyze_log.py",)
 
 
 def _shim(repo: Path) -> list[str]:
@@ -108,7 +106,7 @@ def _verb_problems(repo: Path, v, nmap, public_checkout: bool) -> list[str]:
     role = example_role(v)
     role_nodes = nodes.nodes_with(nmap, role) if role else []
     node = role_nodes[0] if role_nodes else (next(iter(nmap), "") or "localnode")
-    env = {"TATBOT_NODE": node, "TATBOT_EE_TOOL": "lutin-3rl-bugpin", "TATBOT_TRAIN_ROOT": "/nonexistent"}
+    env = {"TATBOT_NODE": node, "TATBOT_EE_TOOL": "lutin-3rl-bugpin"}
     if public_checkout:
         env["TATBOT_PROFILE"] = "example"
     if any(a.startswith("<") for a in v.example):
@@ -166,45 +164,31 @@ def entry_points(repo: Path) -> list[str]:
             text = p.read_text(errors="replace")
             if "__main__" in text or "tyro.cli" in text:
                 found.append(rel)
-    found.extend(EXTRA_ENTRY_POINTS)
     return sorted(set(found))
 
 
-def _orphan_rows(repo: Path) -> list[tuple[str, str]]:
+def _read_orphans(repo: Path) -> tuple[dict[str, str], list[str]]:
     path = repo / "config" / "cli-orphans.txt"
     if not path.is_file():
-        return []
-    rows = []
+        return {}, []
+    listed = {}
+    problems = []
     for line in path.read_text().splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
         entry, _, reason = line.partition(" ")
-        rows.append((entry, reason.strip()))
-    return rows
-
-
-def orphans_file(repo: Path) -> dict[str, str]:
-    return dict(_orphan_rows(repo))
-
-
-def duplicate_orphans(repo: Path) -> list[str]:
-    seen = set()
-    problems = []
-    for path, _reason in _orphan_rows(repo):
-        if path in seen:
-            problems.append(f"config/cli-orphans.txt lists {path} more than once")
-        seen.add(path)
-    return problems
+        if entry in listed:
+            problems.append(f"config/cli-orphans.txt lists {entry} more than once")
+        listed[entry] = reason.strip()
+    return listed, problems
 
 
 def check_orphans(repo: Path) -> list[str]:
-    problems = []
     # A helper keeps its declared owner when a filtered checkout lacks another
     # launcher required by that verb. Help still lists only available commands.
     wrapped = {w for v in all_verbs(include_unavailable=True) for w in v.wraps}
-    listed = orphans_file(repo)
-    problems.extend(duplicate_orphans(repo))
+    listed, problems = _read_orphans(repo)
     for path in entry_points(repo):
         if path in wrapped or path in listed:
             continue
@@ -233,8 +217,8 @@ def check_docs(repo: Path) -> list[str]:
     # The complete private table lives only on the private tree (the export drops internal/).
     full_doc = repo / "internal" / "reference" / "cli-full.md"
     if full_doc.is_file() and full_doc.read_text().rstrip("\n") != schema.as_markdown(repo, full=True).rstrip("\n"):
-        problems.append("docs/cli-full.md is stale — regenerate: "
-                        "scripts/tatbot schema --md --full > docs/cli-full.md")
+        problems.append(f"{full_doc.relative_to(repo)} is stale — regenerate: "
+                        f"scripts/tatbot schema --md --full > {full_doc.relative_to(repo)}")
     # The command audit is generated from the registry and the audience table,
     # so it describes what this checkout provides rather than a past review.
     audit = repo / "internal" / "reference" / "cli-disposition.md"
@@ -243,28 +227,30 @@ def check_docs(repo: Path) -> list[str]:
         # has no such directory, so a literal would be a dead link in it.
         problems.append(f"{audit.relative_to(repo)} is stale — regenerate: "
                         f"scripts/tatbot schema --disposition > {audit.relative_to(repo)}")
-    paths = {repo / v.doc.split("#")[0] for v in all_verbs() if v.doc}
+    # A public export leaves the operations guides out, so there a verb may name one that is absent.
+    exported = not (repo / "internal").is_dir()
+    guides = [v.doc for v in all_verbs() if v.doc and not (exported and not (repo / v.doc.split("#")[0]).is_file())]
+    paths = {repo / g.split("#")[0] for g in guides}
     paths.add(doc)
     if full_doc.is_file():
-        paths.update((full_doc, repo / "docs/cli.md", audit))
+        paths.update((full_doc, full_doc.with_name("cli-contract.md"), audit))
     problems.extend(doclinks.check(repo, paths))
-    for v in all_verbs():
-        if v.doc:
-            problem = doclinks.target_problem(repo, repo / "registry.md", v.doc)
-            if problem:
-                problems.append(problem)
+    for guide in guides:
+        problem = doclinks.target_problem(repo, repo / "registry.md", guide)
+        if problem:
+            problems.append(problem)
     return problems
 
 
-def _declaration_problems(v, names, nouns, audiences) -> list[str]:
+def _declaration_problems(v, nouns, audiences) -> list[str]:
     """What a command must declare about itself."""
     problems = []
     if v.noun not in nouns:
         problems.append(f"{v.name}: missing noun declaration")
     if v.group not in ("operator", "development", "administration"):
         problems.append(f"{v.name}: unknown help group {v.group}")
-    if not v.effects or not v.group:
-        problems.append(f"{v.name}: effects and group must be declared")
+    if not v.effects:
+        problems.append(f"{v.name}: effects must be declared")
     if v.output not in ("text", "json", "json-lines"):
         problems.append(f"{v.name}: invalid output capability {v.output}")
     if v.visibility not in ("private", "public"):
@@ -274,8 +260,6 @@ def _declaration_problems(v, names, nouns, audiences) -> list[str]:
     if not v.disposition:
         problems.append(f"{v.name}: no entry in tatbot_cli/audience.py — every command needs a "
                         "stated audience and the reason it sits there")
-    if v.canonical_name not in names:
-        problems.append(f"{v.name}: missing canonical command {v.canonical_name}")
     return problems
 
 
@@ -314,7 +298,7 @@ def check_registry(repo: Path) -> list[str]:
     for v in verbs:
         if counts[v.name] != 1:
             problems.append(f"duplicate command: {v.name}")
-        problems += _declaration_problems(v, counts, NOUNS, AUDIENCES)
+        problems += _declaration_problems(v, NOUNS, AUDIENCES)
         problems += _argument_problems(v)
     try:
         json.dumps(schema.as_dict(repo))

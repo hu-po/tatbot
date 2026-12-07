@@ -69,21 +69,25 @@ class Cartridge:
                 "thickness_mm": round(thickness, 4)}
 
     def describe(self, heading_deg: float) -> dict:
-        widths = [self.swath_mm(h) for h in range(0, 180, 5)]
+        base = self.row_deg or 0.0
+        width = self.swath_mm(heading_deg)
+        widths = [width, *(self.swath_mm(base + h) for h in range(0, 180, 5))]
         return {"tool_id": self.tool_id, "kind": self.kind, "source": self.source,
-                "width_mm": round(self.swath_mm(heading_deg), 3), "widest_mm": round(max(widths), 3),
+                "width_mm": round(width, 3), "widest_mm": round(max(widths), 3),
                 "narrowest_mm": round(min(widths), 3), "magnum": self.magnum()}
 
 
 def load(tool_id: str, row_deg: float = 0.0, repo: Path = REPO) -> Cartridge:
+    if not math.isfinite(row_deg):
+        raise ValueError("--row-deg must be finite")
     path = repo / "config" / "tools" / f"{tool_id}.yaml"
     if not path.is_file():
         raise ValueError(f"no tool datasheet {path.relative_to(repo)}")
     sheet = yaml.safe_load(path.read_text())
     tip, line = sheet.get("tip_detail") or {}, sheet.get("line") or {}
-    if tip.get("kind") == "ball" or (tip.get("kind") == "needles" and line.get("width_mm")):
+    if tip.get("kind") == "ball":
         width = float(line.get("width_mm") or 2000.0 * float(tip["radius_m"]))
-        return Cartridge(tool_id, "round" if tip.get("kind") == "needles" else "ball", np.zeros((1, 2)), width,
+        return Cartridge(tool_id, "ball", np.zeros((1, 2)), width,
                          f"line.width_mm ({line.get('status', 'assumed')})" if line.get("width_mm") else "ball diameter")
     if tip.get("kind") != "needles":
         raise ValueError(f"{tool_id} lays no mark to shade with (tip {tip.get('kind')!r})")
@@ -95,6 +99,9 @@ def load(tool_id: str, row_deg: float = 0.0, repo: Path = REPO) -> Cartridge:
     if found is None:
         raise ValueError(f"{sim_path.name} names no grouping: round or magnum")
     kind = found.group(1)
+    if kind == "round" and line.get("width_mm"):
+        return Cartridge(tool_id, "round", np.zeros((1, 2)), float(line["width_mm"]),
+                         f"line.width_mm ({line.get('status', 'assumed')})")
     count, radius_mm = int(tip["count"]), 1000.0 * float(tip["radius_m"])
     groups = _groups()
     if kind == "round":

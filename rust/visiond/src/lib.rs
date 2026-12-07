@@ -5,8 +5,6 @@
 //! not need to know which device a frame came from.
 
 pub mod calibration;
-#[cfg(feature = "zenoh")]
-pub mod capture_clock;
 pub mod config;
 #[cfg(feature = "zenoh")]
 pub mod frame_bus;
@@ -16,7 +14,6 @@ pub mod ownership;
 pub mod record;
 pub mod sync;
 pub mod systemd;
-pub mod teleop;
 pub mod time;
 pub mod transport;
 
@@ -49,13 +46,12 @@ pub use health::{HealthSnapshot, SensorHealth};
 pub use record::read_recording_frame;
 pub use record::{EvidenceRecorder, RecordedPayload, RecordingEntry, read_recording_entries};
 #[cfg(feature = "rerun")]
-pub use rerun_viewer::{RerunSink, RerunViewer, TeleopSetup};
+pub use rerun_viewer::{RerunSink, RerunViewer};
 pub use sync::{
     ClockOffsetEstimator, FrameSynchronizer, PairwiseSyncReport, SyncAssessment,
     SynchronizedFrameSet, pairwise_sync_report,
 };
-pub use teleop::{LiveTeleopTick, TeleopLog, TeleopTick};
-pub use time::{ClockSample, TimestampDomain};
+pub use time::{ClockSample, TimestampDomain, capture_is_current};
 pub use transport::{CONNECT_WINDOW, ReceivedFrameSet, UnixFrameClient, UnixFramePublisher};
 
 /// The standing Rerun recording on the rerun-server node: the fixed
@@ -96,6 +92,16 @@ pub struct StreamProfile {
 }
 
 impl StreamProfile {
+    pub(crate) fn same_geometry_and_rate(&self, other: &Self) -> bool {
+        self.stream == other.stream
+            && self.width == other.width
+            && self.height == other.height
+            && self.fps_den != 0
+            && other.fps_den != 0
+            && u64::from(self.fps_num) * u64::from(other.fps_den)
+                == u64::from(other.fps_num) * u64::from(self.fps_den)
+    }
+
     pub fn fps(&self) -> f64 {
         if self.fps_den == 0 {
             return 0.0;

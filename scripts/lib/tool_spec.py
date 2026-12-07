@@ -2,11 +2,11 @@
 """The tool registry: one datasheet per physical tattoo tool, loaded once.
 
 A tool is described by ``config/tools/<tool_id>.yaml`` and nothing else. Every
-consumer — the sim URDF builder, the touch-off solver, the dataset writers —
+consumer — the URDF builders and the touch-off solver —
 derives what it needs from that file instead of carrying its own copy of the
 pen's dimensions. Adding a second pen is adding a second file.
 
-Three rules keep this from rotting:
+Two rules keep this from rotting:
 
 1. **One file per PHYSICAL UNIT, not per product.** Two Lutins off the same
    shelf get two files. Nominally identical pens differ after wear and
@@ -16,18 +16,14 @@ Three rules keep this from rotting:
    of ``[z_m, radius_m]`` samples along the tool axis, tip last. Calipers
    produce one in a minute; a 3D scan is *reduced* to one (plus an optional
    display mesh). The schema never depends on having scanned anything.
-3. **Datasets snapshot the spec, they never reference it.** This file will be
-   edited and this pen will be retired; a dataset recorded today has to stay
-   readable anyway. See :func:`dataset_tool_metadata`.
 
 Frame (schema 2, since 2026-08-30): ``z = 0`` at the MOUNT BORE FACE — the
 face of the printed mount block the tool leaves through, which is the origin
-of the ``*/tool_mount`` link in ``urdf/tatbot.urdf`` — and ``+z`` along the
+of the ``*/tool_mount`` link in ``urdf/xarm7.urdf`` — and ``+z`` along the
 tool axis toward the tip, so ``z_max`` of the profile is the tip and the
 protrusion past the bore face. Negative ``z`` is the part of the body that
-sits inside the block. Where the mount itself sits on the arm (the printed
-chain on the left finger carriage; the bore runs 45 deg between the
-carriage's -y and +x) is ARM geometry and lives in the URDF, not here.
+sits inside the block. Where the mount itself sits on the arm is ARM geometry
+and lives in the URDF, not here.
 
 Schema 1 put ``z = 0`` at the gripper fingertips and carried five ``grip_*``
 fields, because the tool was pinched between two fingers. It is not any more:
@@ -56,18 +52,7 @@ TOOLS_DIRNAME = "config/tools"
 SUBSTRATES_FILENAME = "config/substrates.yaml"
 WORKSPACE_RELPATH = "config/workspace.yaml"
 SCHEMA_VERSION = 2
-# Which physical follower this code describes. Stamped into every dataset's
-# meta/tool.json; a training manifest that mixes embodiments has to say so.
-# gripper-held-v1: tool pinched between two fingers, wrist cameras an
-#   upper/lower pair (every recording before 2026-08-30).
-# fixed-mount-v2: tool in a bore on the left-carriage mount, wrist rolled 90
-#   deg so the cameras are a left/right pair.
-EMBODIMENT = "fixed-mount-v2"
 TOOL_GEOMETRY_VERSION = "resolved-tool-v1"
-# Contact tools put material at the working point. Half a millimetre is below
-# the narrowest modelled ink line and is the largest visual/FK mismatch a
-# contact dataset may claim as aligned.
-CONTACT_ALIGNMENT_TOLERANCE_M = 0.0005
 # A fixed-point/pivot touch-off identifies the contact point in the mount
 # frame when its wrist poses span enough orientations.  These are calibration
 # observability gates, not claims of sub-millimetre body metrology.
@@ -79,7 +64,6 @@ CONTACT_TOUCH_RESIDUAL_FLOOR_M = 0.0015
 # it (`tip_frame`), and a file that names any other frame — or none, as every
 # gripper-era file did — is treated as having no measured tip at all.
 TIP_FRAME = "{arm}/tool_mount"
-TIP_LINK = "{arm}/tattoo_needle"
 # What a datasheet that names no substrate works on: the needle cartridges'
 # silicone practice skin (config/substrates.yaml).
 DEFAULT_SUBSTRATE = "silicon_skin"
@@ -111,26 +95,29 @@ AXIS_TOLERANCE_DEG = 5.0
 def _strip_comment(line: str) -> str:
     """Drop a trailing ``#`` comment, respecting double quotes."""
     quoted = False
-    for i, ch in enumerate(line):
-        if ch == '"':
+    chars = enumerate(line)
+    for i, ch in chars:
+        if quoted and ch == "\\":
+            next(chars, None)
+        elif ch == '"':
             quoted = not quoted
         elif ch == "#" and not quoted:
             return line[:i]
     return line
 
 
-def _scalar(text: str):
+def parse_yaml_scalar(text: str):
     text = text.strip()
     if text in ("null", "~", ""):
         return None
     if text in ("true", "false"):
         return text == "true"
-    if text[0] in "[{":
+    if text[0] in '"[{':
         return json.loads(text)
     try:
         return int(text) if text.lstrip("-").isdigit() else float(text)
     except ValueError:
-        return text.strip('"')
+        return text
 
 
 def parse_simple_yaml(text: str) -> dict:
@@ -147,18 +134,10 @@ def parse_simple_yaml(text: str) -> dict:
     lines = text.splitlines()
     root: dict = {}
     stack: list[tuple[int, dict]] = [(-2, root)]
-    pending_key: str | None = None
-    pending_text = ""
     index = 0
     while index < len(lines):
         line = lines[index]
         index += 1
-        if pending_key is not None:
-            pending_text += " " + _strip_comment(line).strip()
-            if pending_text.count("[") - pending_text.count("]") <= 0:
-                stack[-1][1][pending_key] = json.loads(pending_text)
-                pending_key, pending_text = None, ""
-            continue
         raw = _strip_comment(line).rstrip()
         if not raw.strip():
             continue
@@ -180,11 +159,9 @@ def parse_simple_yaml(text: str) -> dict:
             parent[key] = child
             stack.append((indent, child))
         elif value.startswith("[") and value.count("[") > value.count("]"):
-            pending_key, pending_text = key, value
+            parent[key], index = _read_array(lines, index, value, key)
         else:
-            parent[key] = _scalar(value)
-    if pending_key is not None:
-        raise ValueError(f"unterminated array for key {pending_key!r}")
+            parent[key] = parse_yaml_scalar(value)
     _refuse_non_finite(root)
     return root
 
@@ -222,6 +199,17 @@ def _read_block(lines: list[str], index: int, indent: int) -> tuple[list[str], i
     return out, index
 
 
+def _read_array(lines: list[str], index: int, initial: str, key: str) -> tuple[list, int]:
+    """Accumulate lines of a multi-line JSON array until its brackets balance."""
+    text = initial
+    while index < len(lines):
+        text += " " + _strip_comment(lines[index]).strip()
+        index += 1
+        if text.count("[") - text.count("]") <= 0:
+            return json.loads(text), index
+    raise ValueError(f"unterminated array for key {key!r}")
+
+
 # --- the spec ---------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -234,8 +222,8 @@ class ToolSpec:
     prompt_phrase: str
     profile: tuple[tuple[float, float], ...]
     # What this tool works on. A tool and a substrate are a pair on this bench:
-    # the needle cartridges tattoo silicone or human skin, the laser works on
-    # the silicone skin. See config/substrates.yaml.
+    # the needle cartridges tattoo silicone or human skin. See
+    # config/substrates.yaml.
     substrate: str = DEFAULT_SUBSTRATE
     # Every substrate this tool may work on; the default above is first.
     substrates: tuple[str, ...] = (DEFAULT_SUBSTRATE,)
@@ -244,10 +232,6 @@ class ToolSpec:
     # Scale for tip_mesh, when the mesh was modelled at a different size than
     # the tool measures (ours is a 40 mm cone; the cartridge is 35 mm).
     tip_mesh_scale: tuple[float, float, float] = (1.0, 1.0, 1.0)
-    # One colour per profile SEGMENT, when a tool changes material along its
-    # length. Null entries fall back to the body/tip default. Without this the
-    # renderer guesses from shape — constant radius is body, a taper is tip —
-    # which is right for a pen and wrong for anything built out of sections.
     tip_detail: dict = field(default_factory=dict)
     """What the last millimetres of the tool actually look like, beyond the
     profile of revolution. A profile can only make a cone, and the tools end in
@@ -255,17 +239,19 @@ class ToolSpec:
     emitter window. Keys: ``kind`` (needles | emitter) plus that kind's own
     dimensions. Absent = the profile is the whole story, which is what every
     tool said until 2026-08-27."""
+    # One colour per profile SEGMENT, when a tool changes material along its
+    # length. Null entries fall back to the body/tip default. Without this the
+    # renderer guesses from shape — constant radius is body, a taper is tip —
+    # which is right for a pen and wrong for anything built out of sections.
     segment_colors: tuple = ()
     body_color: str = "0.04 0.04 0.045 1"
     tip_color: str = "0.93 0.93 0.92 1"
     # The URDF link this tool's frame IS, per arm ("{arm}" is substituted).
-    # Every fitted tool sits in the same printed mount on the left finger
-    # carriage, so this is the one value — a tool with `mount: none` has no
-    # mount on this arm yet (the laser pen, until its adapter exists) and is
-    # refused by everything that would fly it.
+    # Every fitted tool sits in `<arm>/tool_mount` (a fixed joint off
+    # `<arm>/link7`), so this is the one value — a tool with `mount: none`
+    # has no mount on this arm and is refused by everything that would fly it.
     mount: str | None = "tool_mount"
     mass_kg: float | None = None
-    com_z_m: float | None = None
     tip_tolerance_m: float = 0.015
     # How the tool actually sits in that mount. A bore with real clearance
     # (the printed mount: ~33 mm bore, ~20 mm wall, 29 mm body) locates the
@@ -305,13 +291,13 @@ class ToolSpec:
     # motion limit. Absent = nothing is known about the drawn line.
     line: dict = field(default_factory=dict)
     # Where a rotary machine's working tip travels: its stroke, and how far the tip stands out of the
-    # cartridge's tube at the top of it, where a top-down touch jams it (negative: inside the tube). The
-    # collar sets the second, so a change needs a new touch-off. A touch meets the tip at the top of its
-    # stroke, and motion.yaml pen.mode ride rides a fraction of the stroke over that (tatbot_motion.pen_down).
-    # None: not recorded; such a tool cannot ride.
+    # cartridge's tube at the top of it, where a top-down touch jams it (negative: inside the tube). For a
+    # tip-referenced tool, the collar sets the second (so a change needs a new touch-off) and both fields
+    # are required to ride; a tube-end tool (`calibration.contact_reference: tube_end`, e.g. needle
+    # cartridges) rides on `stroke_m` alone with `tip_out_at_top_m` unset (tatbot_motion.pen_down).
     stroke_m: float | None = None
     tip_out_at_top_m: float | None = None
-    # How much higher than its path the tool rides where a stroke's deposition is 0 (tatbot_motion.deposition_lift):
+    # How much higher than its path the tool rides where a stroke's deposition is 0 (tatbot_motion.plan.deposition_lift):
     # the lift over which its mark fades out, from a ride ladder. None: not measured; it draws no deposition.
     fade_lift_m: float | None = None
     source: Path | None = None
@@ -326,16 +312,11 @@ class ToolSpec:
         return float(self.line["width_mm"]) / 1000.0 if self.line else None
 
     @property
-    def back_m(self) -> float:
-        """Rear end of the body. Negative means it sits inside the mount block."""
-        return self.profile[0][0]
-
-    @property
     def mounted(self) -> bool:
         """Does this tool have a mount on the arm at all?"""
         return bool(self.mount)
 
-    def mount_frame(self, arm: str = "right") -> str:
+    def mount_frame(self, arm: str = "xarm") -> str:
         if not self.mount:
             raise ToolMountError(
                 f"{self.tool_id} has no mount on the arm (mount: none in its "
@@ -371,11 +352,6 @@ class ToolSpec:
         return self.profile[-1][1]
 
     @property
-    def nominal_tip_offset_m(self) -> tuple[float, float, float]:
-        """Where the working point should be, in the mount frame: along +z."""
-        return (0.0, 0.0, self.protrusion_m)
-
-    @property
     def touchoff_nominal_m(self) -> tuple[float, float, float]:
         """What a touch-off should measure — which is not always the TCP.
 
@@ -394,40 +370,33 @@ class ToolSpec:
             for (z0, r0), (z1, r1) in zip(self.profile, self.profile[1:], strict=False)
         ]
 
-    def meshes(self) -> tuple[str, ...]:
-        return (self.tip_mesh,) if self.tip_mesh else ()
-
     def geometry_parts(self, taper_steps: int = TAPER_STEPS) -> list[dict]:
         """The profile as renderable parts along the tool axis.
 
         One definition, two consumers: the sim's derived URDF and the real
         rig's. Each turns these into its own XML; neither owns the geometry.
-        A part is either a cylinder (``length``/``radius``) or the tool's
-        display mesh, both positioned by their own ``z`` convention — a
-        cylinder by its centre, a mesh by its origin.
+        A part is a cylinder (``length``/``radius``), a sphere (``radius``,
+        from ``tip_detail``), or the tool's display mesh, each positioned by
+        its own ``z`` convention — cylinders and spheres by their centre, a
+        mesh by its origin.
         """
         parts: list[dict] = []
+        last_segment = len(self.profile) - 2
         for index, (z0, z1, r0, r1) in enumerate(self.segments()):
             override = (self.segment_colors[index]
                         if index < len(self.segment_colors) else None)
+            is_tip = index == last_segment
             if r0 == r1:
                 parts.append({"kind": "cylinder", "z": (z0 + z1) / 2,
                               "length": z1 - z0, "radius": r0,
                               "color": override or self.body_color})
-            elif self.tip_mesh and index == len(self.profile) - 2:
+            elif self.tip_mesh and is_tip:
                 parts.append({"kind": "mesh", "z": z0, "mesh": self.tip_mesh,
                               "scale": self.tip_mesh_scale,
                               "color": override or self.tip_color})
             else:
-                # URDF has no cone primitive, so a taper is either a mesh or
-                # a stack of cylinders. 8 steps reads as a cone at wrist-
-                # camera resolution, and costs nothing to render.
-                step = (z1 - z0) / taper_steps
-                for k in range(taper_steps):
-                    frac = (k + 0.5) / taper_steps
-                    parts.append({"kind": "cylinder", "z": z0 + step * (k + 0.5),
-                                  "length": step, "radius": r0 + (r1 - r0) * frac,
-                                  "color": override or (self.tip_color if index == len(self.profile) - 2 else self.body_color)})
+                color = override or (self.tip_color if is_tip else self.body_color)
+                parts.extend(_taper_parts(z0, z1, r0, r1, taper_steps, color))
         parts += self.tip_detail_parts()
         for center, half_len, extra_r in self.rings:
             parts.append({"kind": "cylinder", "z": center, "length": 2 * half_len,
@@ -490,6 +459,17 @@ class ToolSpec:
                 f"{self.body_radius_m * 2000:.0f} mm body{standoff}{unverified}")
 
 
+def _taper_parts(z0: float, z1: float, r0: float, r1: float, steps: int, color: str) -> list[dict]:
+    """Approximate a tapered segment as a stack of cylinders (URDF has no cone primitive)."""
+    step = (z1 - z0) / steps
+    return [
+        {"kind": "cylinder", "z": z0 + step * (k + 0.5),
+         "length": step, "radius": r0 + (r1 - r0) * ((k + 0.5) / steps),
+         "color": color}
+        for k in range(steps)
+    ]
+
+
 @dataclass(frozen=True)
 class ResolvedToolGeometry:
     """One runtime answer for body pose, planted point, and working TCP.
@@ -516,7 +496,6 @@ class ResolvedToolGeometry:
     body_pose_status: str
     contact_qualification_error: str | None
     contact_uncertainty_m: float | None
-    calibration_delta_m: tuple[float, float, float]
     body_origin_m: tuple[float, float, float]
     body_rpy_rad: tuple[float, float, float]
     body_tip_offset_m: tuple[float, float, float]
@@ -557,7 +536,7 @@ def _transpose_matvec(matrix, vector) -> tuple[float, float, float]:
 
 
 def contact_pose_qualification_error(spec: ToolSpec, workspace: dict,
-                                     arm: str = "right") -> str | None:
+                                     arm: str = "xarm") -> str | None:
     """Why a planted-point calibration cannot qualify contact geometry.
 
     The fixed-point solve identifies the mount-to-tip vector directly.  It
@@ -605,7 +584,7 @@ def contact_pose_qualification_error(spec: ToolSpec, workspace: dict,
     return None
 
 
-def contact_uncertainty_m(workspace: dict, arm: str = "right") -> float | None:
+def contact_uncertainty_m(workspace: dict, arm: str = "xarm") -> float | None:
     """Conservative scalar from the touch-off's retained diagnostics.
 
     It is metadata for domain randomisation and comparison, not a clearance
@@ -621,8 +600,7 @@ def contact_uncertainty_m(workspace: dict, arm: str = "right") -> float | None:
 
 
 def resolved_tool_geometry(spec: ToolSpec, workspace: dict | None = None,
-                           arm: str = "right", repo: Path | str = REPO,
-                           tip_delta_m: tuple[float, float, float] | None = None,
+                           arm: str = "xarm", repo: Path | str = REPO,
                            ) -> ResolvedToolGeometry:
     """Resolve the exact geometry used by URDF, sim, and metadata consumers.
 
@@ -635,13 +613,7 @@ def resolved_tool_geometry(spec: ToolSpec, workspace: dict | None = None,
     measured_tip = (tip_offset_m(ws, arm)
                     if active_tool_id(repo, arm, ws) == spec.tool_id else None)
     measured = measured_tip is not None
-    delta = tuple(float(value) for value in (tip_delta_m or (0.0, 0.0, 0.0)))
-    if len(delta) != 3 or not all(math.isfinite(value) for value in delta):
-        raise ValueError(f"tip_delta_m must be three finite metres, got {tip_delta_m!r}")
-    if any(delta) and not measured:
-        raise ValueError("tip_delta_m requires a measured mount-frame touch-off")
-    base_touch = measured_tip or spec.touchoff_nominal_m
-    touch = (base_touch[0] + delta[0], base_touch[1] + delta[1], base_touch[2] + delta[2])
+    touch = measured_tip or spec.touchoff_nominal_m
     tcp = tcp_from_touchoff_m(spec, touch)
 
     contact_error = (contact_pose_qualification_error(spec, ws, arm)
@@ -649,23 +621,20 @@ def resolved_tool_geometry(spec: ToolSpec, workspace: dict | None = None,
     contact_status = ("pivot-calibrated" if measured and contact_error is None
                       else "unqualified" if spec.contact else "not-applicable")
     uncertainty = contact_uncertainty_m(ws, arm) if measured else None
+    body_rpy = axis_rpy(touch) if measured else (0.0, 0.0, 0.0)
+    rotation = _rpy_matrix(body_rpy)
+    rotated_tip = _matvec(rotation, (0.0, 0.0, spec.body_tip_z_m))
     if measured:
-        body_rpy = axis_rpy(touch)
-        rotation = _rpy_matrix(body_rpy)
-        rotated_tip = _matvec(rotation, (0.0, 0.0, spec.body_tip_z_m))
         body_origin = (touch[0] - rotated_tip[0], touch[1] - rotated_tip[1], touch[2] - rotated_tip[2])
         source = "touch-axis-inferred"
         status = "contact-qualified" if contact_status == "pivot-calibrated" else "provisional"
         body_pose_status = "axis-inferred"
     else:
         body_origin = (0.0, 0.0, 0.0)
-        body_rpy = (0.0, 0.0, 0.0)
         source = "datasheet-nominal"
         status = "nominal"
         body_pose_status = "nominal"
 
-    rotation = _rpy_matrix(body_rpy)
-    rotated_tip = _matvec(rotation, (0.0, 0.0, spec.body_tip_z_m))
     body_tip = (body_origin[0] + rotated_tip[0], body_origin[1] + rotated_tip[1], body_origin[2] + rotated_tip[2])
     tcp_delta = (tcp[0] - body_origin[0], tcp[1] - body_origin[1], tcp[2] - body_origin[2])
     tcp_in_body = _transpose_matvec(rotation, tcp_delta)
@@ -682,7 +651,6 @@ def resolved_tool_geometry(spec: ToolSpec, workspace: dict | None = None,
         body_pose_status=body_pose_status,
         contact_qualification_error=contact_error,
         contact_uncertainty_m=uncertainty,
-        calibration_delta_m=delta,
         body_origin_m=body_origin,
         body_rpy_rad=body_rpy,
         body_tip_offset_m=body_tip,
@@ -699,8 +667,7 @@ def _require(data: dict, key: str, source: Path):
     return data[key]
 
 
-def _validate(spec: ToolSpec) -> ToolSpec:
-    source = spec.source
+def _validate_profile(spec: ToolSpec, source) -> None:
     if len(spec.profile) < 2:
         raise ValueError(f"{source}: profile needs at least two [z, radius] samples")
     zs = [z for z, _ in spec.profile]
@@ -708,6 +675,13 @@ def _validate(spec: ToolSpec) -> ToolSpec:
         raise ValueError(f"{source}: profile z values must strictly increase (tip last), got {zs}")
     if any(r <= 0 for _, r in spec.profile):
         raise ValueError(f"{source}: profile radii must be positive")
+    if spec.segment_colors and len(spec.segment_colors) != len(spec.profile) - 1:
+        raise ValueError(
+            f"{source}: segment_colors has {len(spec.segment_colors)} entries for "
+            f"{len(spec.profile) - 1} profile segments")
+
+
+def _validate_working_point(spec: ToolSpec, source) -> None:
     if spec.protrusion_m <= 0:
         raise ValueError(f"{source}: the tip must protrude past the mount bore face (z > 0)")
     if spec.standoff_m < 0:
@@ -723,19 +697,23 @@ def _validate(spec: ToolSpec) -> ToolSpec:
         raise ValueError(
             f"{source}: contact_radius_m requires a contact tool and must be in "
             f"(0, 0.01), got {spec.contact_radius_m}")
-    if spec.segment_colors and len(spec.segment_colors) != len(spec.profile) - 1:
-        raise ValueError(
-            f"{source}: segment_colors has {len(spec.segment_colors)} entries for "
-            f"{len(spec.profile) - 1} profile segments")
+
+
+def _refuse_schema1_fields(raw: dict, source) -> None:
     for key in ("grip_diameter_m", "grip_rest_m", "grip_force_n",
                 "grip_rest_tolerance_m", "grip_slop_m"):
-        if key in spec.raw:
+        if key in raw:
             raise ValueError(
                 f"{source}: {key} is a schema-1 field. Nothing grips this tool any "
                 "more — it sits in a bore on the mount — so the field has no "
                 "referent; delete it rather than carrying a number nobody reads")
+
+
+def _validate_seat_and_mass(spec: ToolSpec, source) -> None:
     if spec.mass_kg is not None and spec.mass_kg <= 0:
         raise ValueError(f"{source}: mass_kg must be positive, got {spec.mass_kg}")
+    if not spec.tip_tolerance_m > 0:
+        raise ValueError(f"{source}: tip_tolerance_m must be positive, got {spec.tip_tolerance_m}")
     if not 0 < spec.seat_tolerance_deg < 45:
         raise ValueError(
             f"{source}: seat_tolerance_deg must be in (0, 45), got "
@@ -744,6 +722,14 @@ def _validate(spec: ToolSpec) -> ToolSpec:
         raise ValueError(
             f"{source}: seat_residual_m must be in [0, 0.02), got "
             f"{spec.seat_residual_m} — 2 cm of seat play is a broken clamp, not a budget")
+
+
+def _validate(spec: ToolSpec) -> ToolSpec:
+    source = spec.source
+    _validate_profile(spec, source)
+    _validate_working_point(spec, source)
+    _refuse_schema1_fields(spec.raw, source)
+    _validate_seat_and_mass(spec, source)
     _validate_line(spec.line, source)
     _validate_stroke(spec, source)
     return spec
@@ -874,27 +860,6 @@ def load_substrate(name: str, repo: Path | str = REPO) -> Substrate:
     return sub
 
 
-def list_substrates(repo: Path | str = REPO) -> list[str]:
-    path = substrates_path(repo)
-    data = parse_simple_yaml(path.read_text())
-    return sorted(k for k, v in data.items() if isinstance(v, dict))
-
-
-def substrate_for(spec: "ToolSpec", repo: Path | str = REPO, name: str | None = None) -> Substrate:
-    """The substrate this tool works on: its default, or one it admits.
-
-    A tool and its substrates are a pair on this bench. Naming one the
-    datasheet does not admit (a laser on human skin) is refused here rather than
-    letting the scene follow a claim the bench cannot make.
-    """
-    chosen = name or spec.substrate
-    if chosen not in spec.substrates:
-        raise ValueError(
-            f"tool {spec.tool_id!r} does not work on substrate {chosen!r} "
-            f"(its datasheet admits: {', '.join(spec.substrates)})")
-    return load_substrate(chosen, repo)
-
-
 def _millimetres(data: dict, key: str, path: Path) -> float | None:
     """An optional millimetre field in metres."""
     value = data.get(key)
@@ -950,10 +915,11 @@ def load_tool(tool_id: str, repo: Path | str = REPO, *, snapshot: bytes | None =
         mount=(None if str(data.get("mount", "tool_mount")).lower() in ("none", "null", "")
                else str(data.get("mount", "tool_mount"))),
         mass_kg=data.get("mass_kg"),
-        com_z_m=data.get("com_z_m"),
-        tip_tolerance_m=data.get("tip_tolerance_m") or ToolSpec.tip_tolerance_m,
-        seat_tolerance_deg=data.get("seat_tolerance_deg") or ToolSpec.seat_tolerance_deg,
-        seat_residual_m=data.get("seat_residual_m") or 0.0,
+        tip_tolerance_m=(ToolSpec.tip_tolerance_m if data.get("tip_tolerance_m") is None
+                         else data["tip_tolerance_m"]),
+        seat_tolerance_deg=(ToolSpec.seat_tolerance_deg if data.get("seat_tolerance_deg") is None
+                            else data["seat_tolerance_deg"]),
+        seat_residual_m=0.0 if data.get("seat_residual_m") is None else data["seat_residual_m"],
         contact=data.get("contact", True),
         contact_radius_m=data.get("contact_radius_m"),
         tcp_z_m=data.get("tcp_z_m"),
@@ -971,31 +937,6 @@ def load_tool(tool_id: str, repo: Path | str = REPO, *, snapshot: bytes | None =
     return _validate(spec)
 
 
-# --- the arm golden the scripts share ---------------------------------------
-
-ARM_GOLDEN_RELPATH = "config/trossen/tatbot.yaml"
-
-
-def arm_golden(repo: Path | str = REPO) -> dict:
-    """The ``follower:`` section of config/trossen/tatbot.yaml.
-
-    One source for the staged pose and the carriage constants. Scripts used
-    to carry literal copies of the staged pose (three of them by 2026-08-30);
-    they read this instead, and scripts/tests/test_staged_pose_single_source.py
-    fails if a copy comes back.
-    """
-    data = parse_simple_yaml((Path(repo) / ARM_GOLDEN_RELPATH).read_text())
-    return data["follower"]
-
-
-def staged_positions(repo: Path | str = REPO) -> list[float]:
-    """The follower's 7-value staged/idle pose: six joints, then the carriage."""
-    pose = [float(v) for v in arm_golden(repo)["staged_positions"]]
-    if len(pose) != 7:
-        raise ValueError(f"{ARM_GOLDEN_RELPATH}: staged_positions has {len(pose)} values, need 7")
-    return pose
-
-
 # --- which tool is fitted right now -----------------------------------------
 
 def read_workspace(repo: Path | str = REPO) -> dict:
@@ -1005,16 +946,16 @@ def read_workspace(repo: Path | str = REPO) -> dict:
     return cartridge_fit.overlay(parse_simple_yaml(path.read_text()) if path.is_file() else {}, repo)
 
 
-def active_tool_id(repo: Path | str = REPO, arm: str = "right",
+def active_tool_id(repo: Path | str = REPO, arm: str = "xarm",
                    workspace: dict | None = None) -> str | None:
-    """The tool the touch-off says is fitted. One pointer, set during
-    calibration — so a recording can never silently disagree with the
-    calibration it is using."""
+    """The tool recorded as fitted for `arm` in `read_workspace(repo)`
+    (`config/workspace.yaml`, overlaid with `cartridge_fit`'s record on the
+    ROS owner, where `tatbot ros cartridge fit` writes it)."""
     ws = read_workspace(repo) if workspace is None else workspace
     return (ws.get(arm) or {}).get("tool_id")
 
 
-def load_active_tool(repo: Path | str = REPO, arm: str = "right",
+def load_active_tool(repo: Path | str = REPO, arm: str = "xarm",
                      workspace: dict | None = None) -> ToolSpec:
     tool_id = active_tool_id(repo, arm, workspace)
     if not tool_id:
@@ -1026,68 +967,11 @@ def load_active_tool(repo: Path | str = REPO, arm: str = "right",
     return load_tool(tool_id, repo)
 
 
-class ToolMismatchError(RuntimeError):
-    """The stated tool is not the one the live calibration was measured with."""
-
-
-def require_stated_tool(tool_id: str | None, repo: Path | str = REPO,
-                        arm: str = "right", workspace: dict | None = None,
-                        context: str = "this run") -> ToolSpec:
-    """The fitted tool, STATED by the caller and cross-checked against the
-    calibration in workspace.yaml. Never inferred.
-
-    Two failures are possible and both are refusals, because each one produces
-    a plausible number that is wrong:
-
-    - Nothing stated. Reading workspace.yaml instead is how you silently
-      inherit the PREVIOUS tool. On 2026-08-26 that gated a laser-pen
-      touch-off against the previous pen's datasheet, and the same inheritance
-      would have handed a 130 mm tool a 63.7 mm tip offset and a 33 N grip
-      chosen for a machined pen body.
-    - Stated, but not what the calibration was measured with. Everything else
-      under `right:` — the tip offset, the paper plane, the pivot — belongs to
-      the tool named there. Loading THIS tool's datasheet while using THAT
-      tool's geometry mixes two tools into one arm, which is worse than
-      either alone.
-
-    So the arg is what the mount holds, and workspace.yaml is what the
-    constants were measured with; they have to agree, and the fix for a real
-    swap is a new touch-off, not a louder assertion.
-    """
-    if not tool_id:
-        known = ", ".join(list_tools(repo)) or "none"
-        calibrated = active_tool_id(repo, arm, workspace)
-        raise ToolMismatchError(
-            f"{context}: no end-effector tool stated. Name what is in the "
-            f"mount — tip offset, prompt phrase and ink policy all come from it, "
-            f"and guessing means using the last tool's numbers on this one. "
-            f"Known tools: {known}."
-            + (f" The live calibration was measured with {calibrated!r}."
-               if calibrated else ""))
-    spec = load_tool(tool_id, repo)
-    spec.mount_frame(arm)  # raises ToolMountError for a tool with no mount
-    calibrated = active_tool_id(repo, arm, workspace)
-    if calibrated and calibrated != tool_id:
-        raise ToolMismatchError(
-            f"{context}: {tool_id!r} is fitted but {WORKSPACE_RELPATH} was "
-            f"measured with {calibrated!r}. Every constant under `{arm}:` "
-            f"(tip offset, paper plane, pivot) belongs to {calibrated!r}, so "
-            f"running {tool_id!r} against them mixes two tools. Fit it on the "
-            f"arm's ROS owner, which starts it at its last measured or its "
-            f"datasheet's nominal tip, and measure its tip:\n"
-            f"  tatbot ros cartridge fit {tool_id} --arm {arm}")
-    return spec
-
-
-def tip_frame(arm: str = "right") -> str:
+def tip_frame(arm: str = "xarm") -> str:
     return TIP_FRAME.format(arm=arm)
 
 
-def tip_link(arm: str = "right") -> str:
-    return TIP_LINK.format(arm=arm)
-
-
-def tip_offset_m(workspace: dict, arm: str = "right") -> tuple[float, float, float] | None:
+def tip_offset_m(workspace: dict, arm: str = "xarm") -> tuple[float, float, float] | None:
     """The MEASURED tip offset in the mount frame, or None before a touch-off.
 
     None also for a workspace whose `tip_frame` is not the mount frame: every
@@ -1172,92 +1056,6 @@ def axis_rpy(direction) -> tuple[float, float, float]:
 
 class ToolMountError(RuntimeError):
     """The tool has no mount on the arm, so nothing can fit or fly it."""
-
-
-# --- dataset metadata -------------------------------------------------------
-
-def dataset_tool_metadata(spec: ToolSpec, workspace: dict | None = None,
-                          arm: str = "right", extra: dict | None = None) -> dict:
-    """The ``meta/tool.json`` payload: the full spec INLINED, not referenced.
-
-    A dataset outlives the datasheet that made it. Anyone re-reading this in a
-    year gets the geometry itself, plus the hash of the file it came from so a
-    match against a still-living datasheet is checkable.
-    """
-    side = (workspace or {}).get(arm) or {}
-    touchoff = side.get("touchoff") or {}
-    geometry = resolved_tool_geometry(spec, workspace, arm)
-    payload = {
-        "schema_version": SCHEMA_VERSION,
-        "tool_geometry_version": geometry.version,
-        "tool_id": spec.tool_id,
-        "arm": arm,
-        "spec": dict(spec.raw),
-        "spec_sha256": spec.sha256,
-        "protrusion_m": spec.protrusion_m,
-        "contact": spec.contact,
-        "contact_radius_m": spec.contact_radius_m,
-        # What this run actually modelled. Nominal geometry is concrete too;
-        # source/status say whether it came from measurement, inference, or
-        # the datasheet instead of forcing readers to reconstruct nulls.
-        "geometry_source": geometry.source,
-        "geometry_status": geometry.status,
-        "geometry_measured": geometry.measured,
-        # Contact calibration and physical-body provenance are deliberately
-        # separate.  A pivot solve qualifies the TCP used to make marks; an
-        # axisymmetric profile may still place its body by inference.
-        "contact_geometry_status": geometry.contact_status,
-        "contact_geometry_error": geometry.contact_qualification_error,
-        "contact_uncertainty_m": geometry.contact_uncertainty_m,
-        "calibration_delta_m": list(geometry.calibration_delta_m),
-        "body_pose_status": geometry.body_pose_status,
-        "body_origin_m": list(geometry.body_origin_m),
-        "body_rpy_rad": list(geometry.body_rpy_rad),
-        "body_tip_offset_m": list(geometry.body_tip_offset_m),
-        "tip_offset_m": list(geometry.touch_offset_m),
-        "tcp_offset_m": list(geometry.tcp_offset_m),
-        "tcp_in_body_m": list(geometry.tcp_in_body_m),
-        "alignment_error_m": geometry.alignment_error_m,
-        # the frame tip_offset_m is expressed in, and the URDF link that sits
-        # at the working point once scripts/gen_tool_urdf.py has run
-        "tip_frame": tip_frame(arm),
-        "tip_link": tip_link(arm),
-        "mount": spec.mount,
-        "embodiment": EMBODIMENT,
-        "verified": spec.verified,
-        "touchoff": {
-            "utc": touchoff.get("utc"),
-            "session": touchoff.get("session"),
-            "residual_mm": touchoff.get("residual_mm"),
-            "holdout_mm": touchoff.get("holdout_mm"),
-            "tip_loo_max_mm": touchoff.get("tip_loo_max_mm"),
-            "cond": touchoff.get("cond"),
-            "spread_deg": touchoff.get("spread_deg"),
-            "n_plate": touchoff.get("n_plate"),
-            "n_pad": touchoff.get("n_pad"),
-        } if touchoff else None,
-        "paper_plane_z_m": side.get("paper_plane_z"),
-    }
-    if extra:
-        payload.update(extra)
-    return payload
-
-
-def write_dataset_tool_metadata(dataset_root: Path | str, spec: ToolSpec,
-                                workspace: dict | None = None, arm: str = "right",
-                                extra: dict | None = None) -> Path:
-    """Write ``<dataset>/meta/tool.json``. Returns the path written."""
-    meta_dir = Path(dataset_root).expanduser() / "meta"
-    meta_dir.mkdir(parents=True, exist_ok=True)
-    path = meta_dir / "tool.json"
-    payload = dataset_tool_metadata(spec, workspace, arm, extra)
-    path.write_text(json.dumps(payload, indent=2) + "\n")
-    return path
-
-
-def read_dataset_tool_metadata(dataset_root: Path | str) -> dict | None:
-    path = Path(dataset_root).expanduser() / "meta" / "tool.json"
-    return json.loads(path.read_text()) if path.is_file() else None
 
 
 if __name__ == "__main__":  # a datasheet reader, for eyeballing

@@ -38,8 +38,11 @@ def retain(cam, images, depths, kin, q, page, out, *, depth_frame, color_frame, 
     diagnostics = {}
     fit = page_height_from_depth(base, page, diagnostics=diagnostics)
     times = cam.capture_timestamps
-    joint_age = max((abs(t['received_monotonic_s']-t['joints']['measured_monotonic_s'])
-                     for t in times if t.get('joints')), default=float('inf'))
+    if times and all(isinstance(t.get('joints'), dict) and 'measured_monotonic_s' in t['joints']
+                     and 'received_monotonic_s' in t for t in times):
+        joint_age = max(abs(t['received_monotonic_s'] - t['joints']['measured_monotonic_s']) for t in times)
+    else:
+        joint_age = float('inf')
     age, time_reason = wrist_frame_age(times, evaluated)
     result = wrist_clearance(fit, page, base_from_depth, base_from_tcp, frame_age_s=float('inf') if age is None else age, joint_age_s=joint_age)
     if time_reason:
@@ -95,7 +98,7 @@ def stationary(node, io, kin, page, out_dir, args):
         if not safety or not safety[-1].machine_off:
             raise RuntimeError('stationary depth capture requires fresh native machine-off evidence')
         before = time.time_ns()
-        camera = inspect.WristCamera(serial=args.serial, depth=True)
+        camera = inspect.open_wrist_camera(args.serial, depth=True)
         images, depths = camera.grab_both(args.frames, observe=lambda: observe(io))
         q = io.measured()
         reference = {'run': args.run, 'page': page, 'runtime': json.loads(runtime.workspace_record(repo_root(None)).read_text()),

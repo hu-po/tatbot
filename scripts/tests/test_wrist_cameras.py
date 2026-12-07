@@ -1,4 +1,4 @@
-"""One USB owner per camera; an arm's recording and policy views are its own cameras', never another's."""
+"""One USB owner per camera, with recording views scoped to each arm."""
 from __future__ import annotations
 
 import json
@@ -31,24 +31,24 @@ def write_config(root, entries):
 
 @pytest.fixture
 def rig(tmp_path):
-    # The WXAI wrist's two D405s (2026-10-23), here on two USB owners.
+    # The xArm wrist cameras, assigned to two synthetic USB owners.
     entries = [
-        {'name': 'depth-a', 'serial': 'device-a', 'role': 'wrist_1', 'group': 'd405', 'arm': 'right',
-         'owner_role': 'lower-cameras', 'optical_frame': 'right/realsense_lower_color_optical_frame',
-         'depth_optical_frame': 'right/realsense_lower_depth_optical_frame'},
-        {'name': 'depth-b', 'serial': 'device-b', 'role': 'wrist_2', 'group': 'd405', 'arm': 'right',
-         'owner_role': 'realsense', 'optical_frame': 'right/realsense_color_optical_frame',
-         'depth_optical_frame': 'right/realsense_depth_optical_frame'},
+        {'name': 'depth-a', 'serial': 'device-a', 'role': 'wrist_1', 'group': 'd405', 'arm': 'xarm',
+         'owner_role': 'lower-cameras', 'optical_frame': 'xarm/realsense1_color_optical_frame',
+         'depth_optical_frame': 'xarm/realsense1_depth_optical_frame'},
+        {'name': 'depth-b', 'serial': 'device-b', 'role': 'wrist_2', 'group': 'd405', 'arm': 'xarm',
+         'owner_role': 'realsense', 'optical_frame': 'xarm/realsense2_color_optical_frame',
+         'depth_optical_frame': 'xarm/realsense2_depth_optical_frame'},
     ]
     write_config(tmp_path, entries)
     (tmp_path / 'config').mkdir()
     shutil.copyfile(REPO / 'config/arms.json', tmp_path / 'config/arms.json')
     shutil.copytree(REPO / 'config/arm-models', tmp_path / 'config/arm-models')   # each arm's model names its URDF
     (tmp_path / 'urdf').mkdir()
-    shutil.copyfile(REPO / 'urdf/tatbot.urdf', tmp_path / 'urdf/tatbot.urdf')
+    shutil.copyfile(REPO / 'urdf/xarm7.urdf', tmp_path / 'urdf/xarm7.urdf')
     (tmp_path / 'config/nodes.json').write_text(json.dumps({
         'capture-a': {'roles': ['lower-cameras'], 'ssh': 'user@lower.invalid'},
-        'capture-b': {'roles': ['realsense', 'arm'], 'ssh': 'user@right.invalid'},
+        'capture-b': {'roles': ['realsense'], 'ssh': 'user@right.invalid'},
     }))
     return tmp_path, entries
 
@@ -61,66 +61,19 @@ def test_each_capture_owner_selects_only_its_device(rig):
         cameras.owned_names(root, 'operator')
 
 
-def test_descriptions_resolve_without_device_ownership_and_keep_physical_arms(rig):
-    root, _ = rig
-    (root / 'config/nodes.json').unlink()
-    lower, upper = cameras.describe(root)
-    assert (upper.role, upper.arm, lower.role, lower.arm) == ('wrist_2', 'right', 'wrist_1', 'right')
-    assert upper.optical_frame == 'right/realsense_color_optical_frame'
-    assert lower.optical_frame == 'right/realsense_lower_color_optical_frame'
-    assert (upper.width, upper.height, upper.fps) == (640, 480, 30)
-    assert upper.intrinsic_basis == 'nominal-fov'
-    assert 'serial' not in json.dumps(upper.as_dict())
-    # Each optical frame has a rigid mount on its arm's link_6; the teleop leader carries no camera.
-    for description in (lower, upper):
-        cameras.fixed_chain(REPO, 'right/link_6', description.optical_frame)
-        with pytest.raises(ValueError, match='fixed camera chain'):
-            cameras.fixed_chain(REPO, 'right/link_5_unknown', description.optical_frame)
-    assert cameras.describe(root, arms=('left',)) == ()
-
-
-def test_description_rejects_ambiguous_or_cross_arm_camera_geometry(rig):
-    root, entries = rig
-    del entries[0]['optical_frame']
-    write_config(root, entries)
-    with pytest.raises(ValueError, match='explicit optical frames'):
-        cameras.describe(root)
-    entries[0]['optical_frame'] = 'left/realsense_color_optical_frame'
-    write_config(root, entries)
-    with pytest.raises(ValueError, match='another arm'):
-        cameras.describe(root)
-
-
-def test_remote_checkpoint_needs_its_config_before_any_action_query(tmp_path):
-    with pytest.raises(ValueError, match='--checkpoint-config'):
-        cameras.read_checkpoint_config('/server-only/model')
-    config = tmp_path / 'config.json'
-    config.write_text(json.dumps({'input_features': {
-        'observation.images.wrist_2': {'shape': [3, 480, 640]},
-    }}))
-    path, value = cameras.read_checkpoint_config('/server-only/model', config)
-    assert path == config
-    cameras.validate_checkpoint_views(value, ('wrist_2',), use_depth=False)
-    with pytest.raises(ValueError, match='camera shape'):
-        cameras.validate_checkpoint_views(value, ('wrist_2',), use_depth=False,
-                                          image_shapes={'wrist_2': (3, 240, 320)})
-    with pytest.raises(ValueError, match='no view substitution'):
-        cameras.validate_checkpoint_views(value, ('wrist_2', 'wrist_1'), use_depth=False)
-
-
 def test_an_arms_recording_needs_every_one_of_its_cameras_on_this_host(rig):
     root, _ = rig
     with pytest.raises(ValueError, match='another capture host'):
-        cameras.for_arm(root, 'right', 'capture-b')
-    with pytest.raises(ValueError, match='no D405 camera is assigned to the left arm'):
-        cameras.for_arm(root, 'left', 'capture-a')
+        cameras.for_arm(root, 'xarm', 'capture-b')
+    with pytest.raises(ValueError, match="physical camera arm 'other' is not configured"):
+        cameras.for_arm(root, 'other', 'capture-a')
 
 
 def test_two_cameras_on_the_same_physical_arm_remain_supported(rig):
     root, entries = rig
     entries[0].update(owner_role='realsense')
     write_config(root, entries)
-    assert len(cameras.for_arm(root, 'right', 'capture-b')) == 2
+    assert len(cameras.for_arm(root, 'xarm', 'capture-b')) == 2
     assert cameras.owned_names(root, 'capture-b') == ['depth-a', 'depth-b']
 
 
@@ -130,7 +83,7 @@ def test_unknown_mount_allows_raw_capture_but_refuses_arm_observations(rig):
     write_config(root, entries)
     assert cameras.owned_names(root, 'capture-a') == ['depth-a']
     with pytest.raises(ValueError, match='assignment is incomplete'):
-        cameras.for_arm(root, 'right', 'capture-b')
+        cameras.for_arm(root, 'xarm', 'capture-b')
 
 
 @pytest.mark.parametrize('field', ['serial', 'name', 'role'])
@@ -152,25 +105,10 @@ def test_ambiguous_capture_owner_never_chooses_first_node(rig):
         cameras.owned_names(root, 'capture-b')
 
 
-def checkpoint(*roles):
-    return {'input_features': {f'observation.images.{r}': {'shape': [3, 480, 640]} for r in roles}}
-
-
-def test_checkpoint_must_match_the_actual_local_view_set(rig):
-    root, _ = rig
-    roles = tuple(c['role'] for c in cameras.mounted_for_arm(root, 'right'))
-    cameras.validate_checkpoint_views(checkpoint('wrist_1', 'wrist_2'), roles, use_depth=False)
-    cameras.validate_checkpoint_views(checkpoint('wrist_1', 'wrist_2', 'wrist_1_depth', 'wrist_2_depth'),
-                                      roles, use_depth=True)
-    for policy in [checkpoint('wrist_2'), checkpoint('wrist_left'), checkpoint(),
-                   checkpoint('wrist_1', 'wrist_2', 'wrist_2_depth')]:
-        with pytest.raises(ValueError, match='no view substitution'):
-            cameras.validate_checkpoint_views(policy, roles, use_depth=False)
-
-
 def _capture_module(root, monkeypatch, name):
     import importlib.util
 
+    pytest.importorskip('numpy')
     spec = importlib.util.spec_from_file_location(name, REPO / 'scripts/vision_capture.py')
     capture = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(capture)
@@ -183,14 +121,14 @@ def test_session_capture_refuses_an_arm_whose_cameras_another_host_owns(rig, mon
     capture = _capture_module(root, monkeypatch, 'vision_capture_wrist_test')
     monkeypatch.setenv('TATBOT_NODE', 'capture-b')
     with pytest.raises(SystemExit, match='another capture host'):
-        capture.registry_cameras('right')
+        capture.registry_cameras()
     entries[0]['owner_role'] = 'realsense'
     write_config(root, entries)
-    assert capture.registry_cameras('right') == {'wrist_1': 'device-a', 'wrist_2': 'device-b'}
+    assert capture.registry_cameras() == {'wrist_1': 'device-a', 'wrist_2': 'device-b'}
 
 
-def test_session_capture_names_the_arm_whose_wrist_cameras_answer(rig, monkeypatch):
-    import numpy as np
+def test_session_capture_uses_the_xarm_wrist_roles(rig, monkeypatch):
+    np = pytest.importorskip('numpy')
 
     root, entries = rig
     capture = _capture_module(root, monkeypatch, 'vision_capture_arm_test')
@@ -199,21 +137,13 @@ def test_session_capture_names_the_arm_whose_wrist_cameras_answer(rig, monkeypat
     entries[0].update(owner_role='realsense', role='wrist_probe')
     write_config(root, entries)
     monkeypatch.setenv('TATBOT_NODE', 'capture-b')
-    assert capture.registry_cameras('right') == {'wrist_probe': 'device-a', 'wrist_2': 'device-b'}
-    assert capture.ROLES == ('wrist_1', 'wrist_2')   # the live registry's, both on the xArm
-    with pytest.raises(SystemExit, match='not configured'):
-        capture.registry_cameras('centre')
-    with pytest.raises(ValueError, match='not configured'):
-        capture.open_cameras(True, False, 'centre')
-    # `once` and `serve` require --arm; the synthetic cameras answer with that arm's roles only.
-    out = root / 'fake-right'
-    assert capture.main(['once', str(out), '--fake', '--arm', 'right']) == 0
+    assert capture.registry_cameras() == {'wrist_probe': 'device-a', 'wrist_2': 'device-b'}
+    out = root / 'fake-xarm'
+    assert capture.main(['once', str(out), '--fake']) == 0
     assert (out / 'capture-1.done').is_file()
     with np.load(out / 'capture-1.npz') as arrays:
         assert json.loads(str(arrays['camera_roles'])) == ['wrist_probe', 'wrist_2']
         assert 'depth_wrist_probe' in arrays.files and 'depth_wrist_1' not in arrays.files
-    with pytest.raises(SystemExit):
-        capture.main(['once', str(root / 'fake-none'), '--fake'])
 
 
 @pytest.mark.parametrize('node,expected', [('capture-a', 'depth-a'), ('capture-b', 'depth-b')])
@@ -249,14 +179,12 @@ def test_service_passes_an_exact_sensor_selection_before_running_capture(rig, no
 
 
 def test_live_manifest_puts_both_wrist_cameras_on_the_xarm_under_one_owner():
-    """Both D405s ride the xArm's dual-D405 bracket since 2026-11-08 (the WXAI wrist's from 2026-10-23), upper and
-    lower, on one node's USB; the WXAI follower and the blue arm have none."""
+    """Both D405s ride the xArm's bracket and share a USB owner."""
     entries = cameras.registry(REPO)
     mapping = cameras.nodes.load(REPO)
     assert {c['arm'] for c in entries} == {'xarm'}
     assert len({cameras.owner(c, mapping) for c in entries}) == 1
     assert sorted(cameras.CAPTURE_ROLES['xarm']) == ['wrist_1', 'wrist_2']
-    assert cameras.CAPTURE_ROLES['right'] == cameras.CAPTURE_ROLES['left'] == ()
     assert cameras.capture_arm(['wrist_2']) == 'xarm'
     assert cameras.capture_arm(['wrist_1', 'wrist_2']) == 'xarm'
     assert cameras.optical_frames(REPO, arm='xarm', stream='color') == {

@@ -1,0 +1,216 @@
+# The ways this rig can follow a place on skin, one entry per method, each with
+# the error it has been measured to have and where that was measured.
+#
+# A drawing lands by where the print, the skin and the limb are. Several
+# methods say so, each measuring a different thing with a different error, and
+# a tool picks among them: a needle needs tenths of a millimetre at the pen, a
+# probe a millimetre over a wider patch, and a customer who should leave with
+# no marks rules the print out. This file is the list they are picked from.
+#
+# What an entry may claim:
+#
+# - measures / reference say WHAT is measured. A print's pose is absolute; its
+#   motion since set-up drifts with a slow error of its own; skin motion
+#   between two frames is relative and adds up along a chain of frames; a limb
+#   pose finds the arm, not a point on it. Weighing two entries together is
+#   sound only where they measure the same thing, or a model ties them.
+# - error is ONE reading's error. sigma_m is per axis at the point under the
+#   tool; median_m is a median distance, for a method too coarse or too
+#   skewed for a sigma. per names the count a reading comes with (markers
+#   read, matches that agree) and min_count the count the number holds from.
+#   far is the error at_m away from the features, where it was measured.
+# - status: `fused` is weighed by the session's page filter today, and its
+#   filter block names that filter's own parameters (ros/tatbot_session
+#   page_filter.PageFilter, the authority: scripts/tests holds the block
+#   equal to its defaults); `published` is on the bus with no say over
+#   motion; `replayed` has been run on recorded frames only.
+# - measured_on lists every context a number here was taken in. A context
+#   that is not listed is unmeasured, whatever the number says: the loader
+#   (scripts/lib/tracker_catalogue.py) gives no error for it. A context may
+#   carry a sigma_m of its own, where the method measured differently there.
+#   contact is what touched the skin: hover (nothing), ink (a needle, ink and
+#   wiping), probe (a pressed head and gel). Stencil is the print layout ID
+#   or "none" and tool is the datasheet kind. The existing rows leave these
+#   fields unspecified because their errors were not recorded at that
+#   granularity: sigma_m and fusion of non-baseline trackers match an
+#   unspecified field only to another unspecified field. Trackers already
+#   marked status: fused keep their printed-run coverage on surfaces and
+#   contacts they hold admissible evidence on (never probe or stencil "none").
+#   Evidence is rig (live measurements), replay (recorded rig data), or sim.
+# - wrong_when names how the method is confidently wrong, which no weight
+#   repairs, and gate what refuses such a reading.
+#
+# Numbers are measured, never nominal. Add a context when a run measures it.
+
+schema_version: 1
+
+wrist_tags:
+  display_name: wrist camera, print's markers
+  measures: print_pose
+  reference: absolute
+  sensor: wrist
+  needs_print: true
+  status: fused
+  # the filter's variance: floor_m^2 + (k * rms)^2 / markers, rms the fit's own
+  error: {sigma_m: 0.0006, per: markers}
+  filter: {floor_m: 0.0006, k: 2.8}
+  # Replayed 2026-11-24 against two other methods on a forearm, a hover and a
+  # small tattoo: one fit of four or more markers erred 0.25 mm an axis at the
+  # print's surface.
+  # Its tilt is the weaker part: against the depth image's skin normal a fit
+  # of four or more markers leaned 2.5 deg (median) and one of one to three
+  # 17 deg. The session's reading does not take that tilt times the pen's
+  # height: it follows the pen's axis down to the print (inspect.tip_on_print).
+  measured_on:
+    - {surface: human_skin, site: forearm, contact: hover, evidence: rig}
+    - {surface: human_skin, site: forearm, contact: ink, evidence: rig}
+    - {surface: silicon_skin, site: mount, contact: ink, evidence: rig}
+  wrong_when: a code is misread; a second print of the pattern is in view; few markers read, its tilt is a guess
+  gate: the fit's consensus over the printed layout; the filter holds a reading past its gate
+  cost: {gpu: false, seconds: 0.07}   # a frame's decode, 19 markers in view
+
+overhead_tags:
+  display_name: overhead camera, print's markers
+  measures: print_motion
+  reference: since_setup
+  sensor: overhead
+  needs_print: true
+  status: fused
+  # the filter's: overhead_m at four markers read, growing as
+  # (4 / read)^overhead_p, over a slow error of bias_m that decays in bias_s
+  error: {sigma_m: 0.0006, per: markers, min_count: 4}
+  filter: {overhead_m: 0.0006, overhead_p: 1.25, bias_m: 0.001, bias_s: 60.0}
+  measured_on:
+    - {surface: human_skin, site: forearm, contact: hover, evidence: rig}
+    - {surface: human_skin, site: forearm, contact: ink, evidence: rig}
+    - {surface: silicon_skin, site: mount, contact: ink, evidence: rig}
+  wrong_when: fresh ink or a hand covers the markers; two markers alone read a tilt that is not there
+  gate: move_n readings in a row at one place before the sheet is taken to have moved
+  cost: {gpu: false, seconds: 2.0}   # about one page pose every two seconds on a forearm
+
+skin_dense:
+  display_name: wrist camera, bare skin by a learned dense matcher
+  measures: skin_motion
+  reference: between_frames
+  sensor: wrist
+  needs_print: false
+  status: replayed
+  # 2026-11-24, 294 frame pairs of one forearm at 4 px/mm: 0.2 mm an axis
+  # with 300 or more agreeing matches, from how three methods disagree. With
+  # every print painted out of view the median miss rose from 0.34 to 0.53 mm.
+  # Two of those runs were hovers and one a centimetre-wide tattoo, through
+  # which it held at 0.2 mm; in a second small tattoo it was 0.6 mm, level
+  # with the markers there. The ink context takes the worse. Neither tattoo
+  # covered its markers, and no ink lay on the skin that was matched.
+  # Replayed through the page filter the same day: a print pose read once a
+  # set-up and carried by skin predicted the next marker reading at 0.81 mm
+  # (median) and 1.54 mm (p90), against 0.58 and 1.50 mm for marker readings
+  # at the same frames and 0.90 and 1.96 mm for the first reading alone;
+  # without the overhead 0.83 mm against 1.39. Marker fits pooled through
+  # skin motion matched the markers alone (0.59 against 0.58). It follows as
+  # well as its start allows; it does not locate.
+  error: {sigma_m: 0.0002, per: matches, min_count: 300}
+  measured_on:
+    - {surface: human_skin, site: forearm, contact: hover, evidence: replay}
+    - {surface: human_skin, site: forearm, contact: ink, sigma_m: 0.0006, evidence: replay}
+  # Adding blur and noise to rendered wrist views reproduced D405 match counts
+  # (0–15 SIFT, 102–1208 LoFTR). LoFTR recovered 97.7–101.3% of the slide.
+  wrong_when: >-
+    In rendered wrist views LoFTR followed surface texture across 72 rigid
+    slides against a fixed limb outline, including faint texture. On featureless
+    skin or silicone a still camera can lock onto static shading or a cuff edge
+    with over 300 agreeing matches. At 5% and 15% stretch and shear the dense
+    matches followed the warp to 0.097–0.128 mm median error per match.
+    Global ransac_rigid with a 1 mm threshold fit an off-centre
+    strip with 307–1063 inliers and missed the pen target by 1.16–5.65 mm.
+    A poor starting pose carries its error forward. A re-applied print can
+    match itself at its new location. A turned arm a day later yielded no match.
+  gate: >-
+    Require at least 300 agreeing matches and either camera motion of at least
+    4 mm (about 15 px at the measured scale) or matches spread across the skin
+    patch. Exclude pairs spanning a re-applied print. Before fusion under high
+    strain or contact, require a fit local to the pen or a strain gate that
+    rejects a global rigid fit when the skin deforms.
+  cost: {gpu: true}   # untimed; 3.5 GB of GPU memory at 1280x720
+
+tattoo_ink_dense:
+  display_name: wrist camera, existing tattoo ink by a learned dense matcher
+  measures: skin_motion
+  reference: between_frames
+  sensor: wrist
+  needs_print: false
+  status: replayed
+  # 2026-11-24: at the ink, a median miss of 0.14 mm (0.09 mm an axis); at the
+  # point under the pen 35-75 mm from the ink, 0.6 mm an axis. Tattoos of a
+  # few millimetres each.
+  error: {sigma_m: 0.00009, per: matches, far: {sigma_m: 0.0006, at_m: 0.055}}
+  measured_on:
+    - {surface: human_skin, site: forearm, contact: hover, evidence: replay}
+  wrong_when: a small tattoo cannot hold a turn, so its error grows with distance from it
+  gate: used at the ink, or with a second anchor
+  cost: {gpu: true}
+
+skin_sift:
+  display_name: wrist camera, bare skin by SIFT
+  measures: skin_motion
+  reference: between_frames
+  sensor: wrist
+  needs_print: false
+  status: replayed
+  # 2026-11-24: 11 agreeing matches a pair (median), 24 of 228 pairs unsolved
+  error: {sigma_m: 0.0004, per: matches}
+  measured_on:
+    - {surface: human_skin, site: forearm, contact: hover, evidence: replay}
+  wrong_when: one pair in ten finds too few matches to answer
+  gate: four agreeing matches
+  cost: {gpu: false}
+
+body_pose:
+  display_name: overhead camera, the person's skeleton
+  measures: limb_pose
+  reference: absolute
+  sensor: overhead
+  needs_print: false
+  status: published
+  # a sleeved forearm's surface against the posed body, one recorded clip
+  error: {median_m: 0.0145}
+  measured_on:
+    - {surface: human_skin, site: forearm, contact: hover, evidence: replay}
+  wrong_when: a joint out of view is reported lost, not guessed; clothing stands off the skin
+  gate: per-joint visibility; it carries no authority over motion
+  cost: {gpu: true}
+
+head_pose:
+  display_name: overhead camera, rigid facial-landmark head pose
+  measures: head_pose
+  reference: absolute
+  sensor: overhead
+  needs_print: false
+  status: published
+  # 2026-12-04: 10-frame stationary silicone-head D555 burst (19 rigid landmarks, 0.36-0.45 mm std, 0.37 deg std)
+  error: {sigma_m: 0.0012, per: landmarks, min_count: 8}
+  measured_on:
+    - {surface: silicon_skin, site: scalp, contact: hover, evidence: replay}
+  wrong_when: face is turned out of the overhead view or occluded by the robot arm
+  gate: at least 8 depth-lifted unoccluded landmarks and Kabsch fit RMS under 15 mm; no motion authority
+  cost: {gpu: false}
+
+constellation:
+  display_name: multi-modal 3D fiducial sticker constellation (wrist + overhead + prior)
+  measures: print_motion
+  reference: since_setup
+  sensor: wrist
+  needs_print: false
+  status: fused
+  # 2026-12-06: 10-pose curved silicone-scalp survey (3-view triangulated 4-sticker constellation,
+  # 0.93 mm / 0.28 deg median needle-tip repeatability; 0.66 mm / 0.25 deg live mid-session re-lock)
+  error: {sigma_m: 0.0009, per: markers, min_count: 2}
+  filter: {floor_m: 0.0006, k: 2.8, overhead_m: 0.0006, overhead_p: 1.25, bias_m: 0.001, bias_s: 60.0}
+  measured_on:
+    - {surface: silicon_skin, site: scalp, contact: hover, evidence: rig}
+    - {surface: silicon_skin, site: scalp, contact: ink, evidence: rig}
+    - {surface: silicon_skin, site: scalp, contact: hover, stencil: "none", evidence: rig}
+    - {surface: silicon_skin, site: scalp, contact: ink, stencil: "none", evidence: rig}
+  wrong_when: a sticker peels or detaches without triggering the compliance peel gate, or all cameras lose sight
+  gate: at least 2 markers or a valid coarse prior; compliance warp z-score flags peeled stickers
+  cost: {gpu: false, seconds: 0.04}

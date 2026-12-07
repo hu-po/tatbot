@@ -3,6 +3,8 @@
 
 # Goal
 string[] arms         # empty = every arm the stack runs
+bool clear_of_skin    # the caller checked the landing's joint line to rest clear of everything near it (a calibration
+                      # at the palette: tatbot_calib.program.home): no lift off the skin before it
 ---
 # Result
 bool[] landed         # per arm in goal order (or the stack's arm order when empty)

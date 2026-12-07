@@ -21,7 +21,7 @@ pipe.poll_for_frames() under the camera's lock, which grab_both holds while it r
 pipeline at once, but they compete for frames. A polled frame is one grab_both does not get (it waits for the
 next) and grab_both waits while a poll copies its frames, which is why the poll is off by default.
 
-stack.yaml `wrist_tap.preview` names display-only D405s (vision.toml roles on the same arm: D405-1, `wrist_1`)
+stack.yaml `wrist_tap.preview` names display-only D405s (vision.toml roles on the same arm: D405-2, `wrist_2`)
 opened beside the session's own, small and slow, for as long as it is open (previews, Preview). Nothing grabs them, so
 each one's tap polls it at 2 Hz and the viewer shows it as it shows the session's camera. A reading may grab one
 (the tracker's further views); its poll then holds HOLD_S, so the cockpit shows the frame the reading read, with the
@@ -165,7 +165,7 @@ def describe(camera, *, arm: str, frames) -> dict:
     import numpy as np
 
     color_frame, depth_frame = (frame.format(arm=arm) for frame in frames)
-    k, aligned = camera.k, camera.align is not None
+    k, aligned = camera.k, getattr(camera, 'aligned', camera.align is not None)
     color = {'fx': k[0, 0], 'fy': k[1, 1], 'ppx': k[0, 2], 'ppy': k[1, 2], 'coeffs': list(camera.dist),
              'model': camera.model}
     out = {'arm': arm, 'serial': str(camera.serial), 'fps': int(camera.fps), 'aligned': aligned, 'color': color,
@@ -250,12 +250,15 @@ def show_markers(camera, stamp_ns, shape, reading: str, found, fit) -> None:
 
 def when_read(camera, stamp_ns: int, shape, reading: str):
     """A done-callback for a tracker reading's future (tatbot_session.track._measure's row: the markers read under
-    "shown", the fit "ids" and "accepted" when read by the markers, else "print_sol"): show_markers on its result."""
+    "shown", the fit "ids" and "accepted" when read by the markers, else "print_sol" or constellation): show_markers
+    on its result."""
     def shown(future) -> None:
         if not future.cancelled() and future.exception() is None:
             row = future.result()
-            show_markers(camera, stamp_ns, shape, reading, row.get('shown'),
-                         row if row.get('fit') else row.get('print_sol'))
+            fit = row if row.get('fit') else row.get('print_sol')
+            if fit is None and row.get('constellation_seen'):
+                fit = {'ids': row['constellation_seen'], 'accepted': True}
+            show_markers(camera, stamp_ns, shape, reading, row.get('shown'), fit)
     return shown
 
 
@@ -361,6 +364,9 @@ class WristTap:
         camera = self._camera()
         if camera is None:
             return None
+        if hasattr(camera, 'newest'):   # an owner's stream (owner_camera.OwnerWristCamera): its newest kept frame
+            newest = None if self._stop.is_set() else camera.newest()
+            return None if newest is None else (*newest, time.monotonic_ns(), 'poll')
         with camera.lock:
             if self._stop.is_set():
                 return None

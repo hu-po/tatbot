@@ -7,13 +7,15 @@
    to the nearest surviving colour. The darkest ink and paper are not opened: a black outline thinner
    than the tool is still drawn (as a traced edge, one line wide), and a white gap is the artist's.
 4. Per ink, a coverage map from each region's recipe, at the ink's hatch angle in the load.
-5. Per (ink, fill), a greyscale source, eroded half a line inside its regions:
-   - `hatch`: tints and mix layers, the coverage through the measured tone curve, drawn as parallel
-     streamlines at the ink's angle, which is what lets two inks mix optically;
-   - `solid`: regions the ink covers fully, for ECS to pack along their contours. Streamlines seed only
-     beside earlier streamlines, so in narrow or ragged shapes they fill the cores and miss the rest
+5. Per (ink, fill), a greyscale source:
+   - `hatch`: tints and mix layers, eroded half a line inside their regions, the coverage through the
+     measured tone curve, drawn as parallel streamlines at the ink's angle, which is what lets two inks
+     mix optically;
+   - `solid`: regions the ink covers fully, eroded half a line inside except for the darkest ink in
+     non-outlining styles (`geometric`, `linocut`), for ECS to pack along their contours. Streamlines seed
+     only beside earlier streamlines, so in narrow or ragged shapes they fill the cores and miss the rest
      (34% coverage on traditional black shadows, against 80% packed with a fifth of the strokes);
-   - `edges`: the darkest ink's solid regions, traced, when the style outlines.
+   - `edges`: the darkest ink's solid regions (uneroded), traced, when the style outlines.
    With the offset fill the solid regions stay whole and none is traced: its passes are set in from each
    region's own edge.
 

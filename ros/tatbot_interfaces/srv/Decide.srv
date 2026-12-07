@@ -4,7 +4,7 @@ uint8 LAND=2      # unlatch and land to idle
 uint8 SKIP=3      # an op left `sent` by a crash: mark it skipped
 uint8 REDRAW=4    # an op left `sent` by a crash: draw it again from its start
 
-string arm        # "right"
+string arm        # xarm
 uint8 decision
 ---
 bool accepted

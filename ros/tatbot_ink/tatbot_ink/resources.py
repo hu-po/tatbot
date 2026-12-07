@@ -1,4 +1,4 @@
-"""Acquired DBV3 pens bound to physical resources (tatbot-inks/3): which tool and ink draws each pen, and for a
+"""Acquired Artwork/2 pens bound to physical resources (tatbot-inks/3): which tool and ink draws each pen, and for a
 dipping tool its palette cap, the dip settings coming from the tool's datasheet. A resource may set its own
 `dip: {mm_per_dip, dwell_s, above_ink_m, drain_s, drain_above_rim_m}` (any of them) over the datasheet's, so a trial
 can draw at another dip cadence, dwell, depth in the cap or drain (tatbot lab); the rest of the dip stays the
@@ -13,7 +13,7 @@ import re
 from pathlib import Path
 
 import yaml
-from tatbot_contracts.dip import DRAIN, resolve_dip, resolve_rinse, validate_dip
+from tatbot_contracts.dip import DRAIN, resolve_dip, resolve_rinse
 from tatbot_contracts.ros_fitted import fitted_resource
 from tatbot_contracts.ros_program import riding_keys
 
@@ -42,9 +42,9 @@ def _id(value, name):
     return value
 
 
-def _number(value, name, *, positive=True):
-    if type(value) not in (int, float) or not math.isfinite(value) or (value <= 0 if positive else value < 0):
-        raise CompileError(f'{name} requires a finite {"positive" if positive else "nonnegative"} value')
+def _number(value, name):
+    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+        raise CompileError(f'{name} requires a finite positive value')
     return value
 
 
@@ -54,17 +54,21 @@ def acquired_pens(design):
             for layer in art['program']['layers']}
 
 
+def _check_riding(tool, pen_mode):
+    if pen_mode == 'ride':
+        for key in riding_keys(tool):
+            _number(tool[key], 'riding tool ' + key)
+
+
 def fitted_bindings(design, *, repo, arm, tool_id, pen_mode):
     """One acquired pen constrains the configured assembly without declaring its pigment. A dipping tool drawn
     this way names no cap, so it never dips: a dry pass (a hover rehearsal, a diagnostic)."""
     pens = acquired_pens(design)
     if len(pens) != 1:
         raise CompileError('multiple acquired pens require explicit tatbot-inks/3 resource bindings')
-    tool = load_tool(repo, arm, tool_id, allow_dip=True)
-    tool.pop('dip_block', None)
-    if pen_mode == 'ride':
-        for key in riding_keys(tool):
-            _number(tool[key], 'riding tool '+key)
+    tool = load_tool(repo, arm, tool_id)
+    tool.pop('dip_block')
+    _check_riding(tool, pen_mode)
     resource = fitted_resource(tool, pen_mode)
     return [resource], {next(iter(pens)): resource['id']}, {'mode': 'owner_fitted', 'file_sha256': None, 'substrate': None}
 
@@ -99,24 +103,24 @@ DIP_OVERRIDES = ('mm_per_dip', 'dwell_s', 'above_ink_m', *DRAIN)
 
 def _dip(block, ink_id, override):
     """The datasheet's dip for the ink, with the resource's own values over it. A drain is resolved with the
-    datasheet's: a resource that sets drain_s alone drains at the datasheet's height, and drain_s 0 does not drain."""
+    datasheet's: a resource that sets drain_s alone drains at the datasheet's height (or the 3 mm default when
+    omitted), and drain_s 0 does not drain."""
     if override is None:
         return resolve_dip(block, ink_id)
     if not isinstance(override, dict) or not override or set(override) - set(DIP_OVERRIDES):
         raise ValueError(f'a resource dip sets any of {", ".join(DIP_OVERRIDES)} over the datasheet')
     if not isinstance(block, dict):
         return resolve_dip(block, ink_id)   # its refusal: the tool declares no dip
-    drain = {key: value for key, value in override.items() if key in DRAIN}
-    settings = {**resolve_dip({**block, **drain}, ink_id), **{k: v for k, v in override.items() if k not in DRAIN}}
-    if 'drain_above_rim_m' in drain and 'drain_s' not in settings:
+    merged = {**block, **override, **({'mm_per_dip_by_ink': {}} if 'mm_per_dip' in override else {})}
+    settings = resolve_dip(merged, ink_id)
+    if 'drain_above_rim_m' in override and 'drain_s' not in settings:
         raise ValueError('a resource dip sets drain_above_rim_m for a dip that drains: give it a drain_s')
-    validate_dip(settings)
     return settings
 
 
 def _card(block) -> dict:
     """{'dip_card': 'borrowed'} for a cartridge whose datasheet says its dip values are another's (`dip.card.status:
-    borrowed`), until its characterization card is read (docs/lab.md); nothing for one that says `read` or nothing."""
+    borrowed`), until its dip card is read (docs/lab.md); nothing for one that says `read` or nothing."""
     card = block.get('card')
     if card is None:
         return {}
@@ -135,41 +139,46 @@ def borrowed_dips(resources, *, allowed: bool = False) -> None:
             "and record it in the datasheet's dip.card, or draw on the borrowed values with --allow-borrowed-dip")
 
 
+def _supply(identity, value, tool, block, ink_id, palette):
+    """Resolve (slot, dip, dip_card) for a dipping resource, or refuse slot/dip on a dry or non-dipping one."""
+    slot, dip = value.get('slot'), value.get('dip')
+    if tool['ink'] == 'dip' and slot is not None:   # without a cap it draws dry: no dips
+        slot = _id(slot, 'canonical palette slot')
+        if slot not in (palette.get('slots') or {}):
+            raise CompileError('dipping requires a canonical palette slot')
+        try:
+            return slot, _dip(block, ink_id, dip), _card(block)
+        except ValueError as error:
+            raise CompileError(f'{identity}: {error}') from error
+    if slot is not None or dip is not None:
+        raise CompileError('cartridge/none supplies and dry resources cannot declare dips or palette slots')
+    return None, None, {}
+
+
 def _resource(value, repo, arm, substrate, catalog, palette):
     base = {'id', 'tool_id', 'ink_id', 'pen_mode', 'activation'}
     if not isinstance(value, dict) or not base <= value.keys() or value.keys() - base - {'slot', 'dip', 'wipe_before'}:
         raise CompileError('resource requires id, tool_id, ink_id, pen_mode and activation')
     identity = _id(value['id'], 'resource id')
-    tool = load_tool(repo, arm, _id(value['tool_id'], 'tool id'), allow_dip=True)
+    tool = load_tool(repo, arm, _id(value['tool_id'], 'tool id'))
     block = tool.pop('dip_block')
     supported = tool['substrates']
     if not isinstance(supported, list) or any(not isinstance(name, str) for name in supported) or substrate not in supported:
         raise CompileError(f'{identity}: tool does not support substrate {substrate}')
     ink_id = _id(value['ink_id'], 'physical ink id')
     rgb = _ink(tool, ink_id, catalog)
-    if value['pen_mode'] not in ('press', 'ride', 'hover'):
+    pen_mode = value['pen_mode']
+    if pen_mode not in ('press', 'ride', 'hover'):
         raise CompileError('resource pen_mode must be press, ride or hover')
-    if value['pen_mode'] == 'ride':
-        for key in riding_keys(tool):
-            _number(tool[key], 'riding tool '+key)
-    result = {'id': identity, 'tool': tool, 'ink_id': ink_id, 'rgb': rgb, 'pen_mode': value['pen_mode'],
-              'activation': None, 'slot': None, 'dip': None}
-    if tool['ink'] == 'dip' and value.get('slot') is not None:   # without a cap it draws dry: no dips
-        slot = _id(value.get('slot'), 'canonical palette slot')
-        if slot not in (palette.get('slots') or {}):
-            raise CompileError('dipping requires a canonical palette slot')
-        try:
-            result.update(slot=slot, dip=_dip(block, ink_id, value.get('dip')), **_card(block))
-        except ValueError as error:
-            raise CompileError(f'{identity}: {error}') from error
-    elif value.get('slot') is not None or value.get('dip') is not None:
-        raise CompileError('cartridge/none supplies and dry resources cannot declare dips or palette slots')
+    _check_riding(tool, pen_mode)
+    slot, dip, card = _supply(identity, value, tool, block, ink_id, palette)
     activation = value['activation']
     rinse = isinstance(activation, dict) and activation.get('method') == 'rinse'
-    result['activation'] = (_rinse(activation, result, block, catalog, palette) if rinse
-                            else _activation(activation, tool))
-    result.update(_wipe_before(value, rinse))
-    return result
+    resolved_activation = (_rinse(activation, identity, tool, dip, block, catalog, palette) if rinse
+                           else _activation(activation, tool))
+    wipe = _wipe_before(value, rinse)
+    return {'id': identity, 'tool': tool, 'ink_id': ink_id, 'rgb': rgb, 'pen_mode': pen_mode,
+            'activation': resolved_activation, 'slot': slot, 'dip': dip, **card, **wipe}
 
 
 def _wipe_before(value, rinse) -> dict:
@@ -184,37 +193,45 @@ def _wipe_before(value, rinse) -> dict:
     return {'wipe_before': True} if asked else {}
 
 
-def _rinse(value, resource, block, catalog, palette):
-    """A dipping cartridge that takes this ink by rinsing the last one out in a cap of water: no landing."""
-    if resource['dip'] is None or set(value) != {'method', 'slot', 'ink_id'}:
-        raise CompileError(f"{resource['id']}: a rinse names its cap and liquid (slot, ink_id), for a resource that dips")
+def _rinse(value, identity, tool, dip, block, catalog, palette):
+    """A dipping cartridge that takes this ink by rinsing the last one out in the rinse cup: no landing. The cup
+    stands in its own holder (config/palette.yaml `station: rinse`), and no palette cap is rinsed in: a cap holds too
+    little water to stay clear past a few rinses."""
+    if dip is None or set(value) != {'method', 'slot', 'ink_id'}:
+        raise CompileError(f'{identity}: a rinse names its cup and liquid (slot, ink_id), for a resource that dips')
     slot = _id(value['slot'], 'rinse slot')
-    if slot not in (palette.get('slots') or {}) or slot == resource['slot']:
-        raise CompileError(f"{resource['id']}: a rinse needs a palette slot other than its ink's")
+    cups = [name for name, item in (palette.get('slots') or {}).items() if item.get('station') == 'rinse']
+    if slot not in cups:
+        raise CompileError(f"{identity}: a rinse goes into the rinse cup ({', '.join(cups) or 'none configured'}), "
+                           f'not {slot}')
     ink_id = _id(value['ink_id'], 'rinse liquid')
-    _ink(resource['tool'], ink_id, catalog)
+    _ink(tool, ink_id, catalog)
     try:   # the new ink's first dip holds a multiple of the dwell this resource dips with
-        return resolve_rinse({**block, 'dwell_s': resource['dip']['dwell_s']}, slot, ink_id)
+        return resolve_rinse({**block, 'dwell_s': dip['dwell_s']}, slot, ink_id)
     except ValueError as error:
-        raise CompileError(f"{resource['id']}: {error}") from error
+        raise CompileError(f'{identity}: {error}') from error
+
+
+def _binding_entry(binding):
+    if not isinstance(binding, dict) or set(binding) != {'artwork_sha256', 'pen_id', 'resource_id'}:
+        raise CompileError('binding requires artwork_sha256, pen_id and resource_id')
+    if not isinstance(binding['artwork_sha256'], str) or not re.fullmatch('[0-9a-f]{64}', binding['artwork_sha256']):
+        raise CompileError('binding requires an exact artwork digest')
+    if not isinstance(binding['pen_id'], str) or not binding['pen_id']:
+        raise CompileError('binding requires an acquired pen identifier')
+    resource_id = _id(binding['resource_id'], 'bound resource id')
+    return (binding['artwork_sha256'], binding['pen_id']), resource_id
 
 
 def _bindings(value, pens, resources):
-    bindings = {}
     if not isinstance(value, list):
         raise CompileError('resource bindings must be a list')
+    bindings = {}
     for binding in value:
-        if not isinstance(binding, dict) or set(binding) != {'artwork_sha256', 'pen_id', 'resource_id'}:
-            raise CompileError('binding requires artwork_sha256, pen_id and resource_id')
-        if not isinstance(binding['artwork_sha256'], str) or not re.fullmatch('[0-9a-f]{64}', binding['artwork_sha256']):
-            raise CompileError('binding requires an exact artwork digest')
-        if not isinstance(binding['pen_id'], str) or not binding['pen_id']:
-            raise CompileError('binding requires an acquired pen identifier')
-        _id(binding['resource_id'], 'bound resource id')
-        key = (binding['artwork_sha256'], binding['pen_id'])
-        if key not in pens or key in bindings or binding['resource_id'] not in resources:
+        key, resource_id = _binding_entry(binding)
+        if key not in pens or key in bindings or resource_id not in resources:
             raise CompileError('duplicate or unresolved acquired-pen/resource binding')
-        bindings[key] = binding['resource_id']
+        bindings[key] = resource_id
     if set(bindings) != pens:
         raise CompileError('every acquired pen requires an exact resource binding')
     return bindings

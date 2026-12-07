@@ -110,18 +110,36 @@ if [[ "${0##*/}" == colcon && "$1" == build ]]; then
   mkdir -p "$TATBOT_ROS_CHECK_DIR/install"
   touch "$TATBOT_ROS_CHECK_DIR/install/setup.bash"
 fi
+if [[ "${0##*/}" == ros-python && "$*" == *"-m not slow"* ]]; then
+  # A synchronous pytest would block the foreground CTest before it gets here.
+  for _ in {1..100}; do
+    [[ -e "$TATBOT_ROS_CHECK_DIR/ctest.ready" ]] && break
+    sleep 0.02
+  done
+  [[ -e "$TATBOT_ROS_CHECK_DIR/ctest.ready" ]] || exit 1
+  if [[ -n "$FAIL_GROUP" && "$*" == *"/$FAIL_GROUP/pytest.xml "* ]]; then exit 1; fi
+elif [[ "${0##*/}" == ctest ]]; then
+  touch "$TATBOT_ROS_CHECK_DIR/ctest.ready"
+fi
 ''')
     recorder.chmod(0o755)
-    for command in ("python3", "colcon"):
+    for command in ("python3", "ros-python", "colcon", "ctest"):
         (tools / command).symlink_to(recorder)
-    job = function("job_ros").replace("/opt/ros/jazzy/setup.bash", str(setup))
+    job = "\n".join(function(name) for name in ("ros_cache_space", "ros_cache_open", "job_ros"))
+    job = job.replace("/opt/ros/jazzy/setup.bash", str(setup))
     for full in (0, 1):
         calls = tmp_path / f"calls-{full}"
+        cache = tmp_path / f"cache-{full}"
+        stale = [cache / "build/ros-unit/pytest.xml", cache / "build/old/test_results/old/test.xml"]
+        for report in stale:
+            report.parent.mkdir(parents=True)
+            report.touch()
         env = dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}", CALLS=str(calls),
-                   TATBOT_ROS_CHECK_DIR=str(tmp_path / f"cache-{full}"), PYTEST_ADDOPTS="",
-                   TATBOT_ROS_PYTHON=str(tools / "python3"))   # the session tier's interpreter, recorded
+                   TATBOT_ROS_CHECK_DIR=str(cache), PYTEST_ADDOPTS="",
+                   TATBOT_ROS_PYTHON=str(tools / "ros-python"))
         code = f'FULL={full}\nhave() {{ return 0; }}\nrun_job() {{ shift; "$@"; }}\n'
         subprocess.run(["bash", "-c", code + job + "\njob_ros"], cwd=REPO, env=env, check=True)
+        assert not any(report.exists() for report in stale)
         recorded = calls.read_text()
         assert "colcon|build" in recorded
         if full:
@@ -130,11 +148,31 @@ fi
             assert "--pytest-args -m slow or not slow --durations=0" in " ".join(recorded.split())
             assert "tatbot_estop_relay/test" in recorded
             assert "tatbot_session/test -m not slow" not in recorded
+            # the session suite runs beside colcon: each e2e module its own pytest, the rest one more, every
+            # report where colcon test-result and the private CI read them
+            assert "--packages-skip tatbot_session" in recorded
+            reports = f"{tmp_path}/cache-1/build/tatbot_session/test_results/tatbot_session"
+            session = REPO / "ros/tatbot_session/test"
+            modules = sorted(session.glob("test_*_e2e.py"))
+            assert modules
+            for module in modules:
+                assert f"--junitxml {reports}/{module.stem}.xml {module}|" in recorded
+            ignores = "".join(f" --ignore {module}" for module in modules)
+            assert f"--junitxml {reports}/session.xml {session}{ignores}|" in recorded
         else:
-            assert "tatbot_session/test -m not slow" in recorded and "colcon|test " not in recorded
-            # private CI reads this report as the developer tier's ROS coverage
-            assert f"--junitxml {tmp_path}/cache-0/build/tatbot_session/pytest.xml" in recorded
-            assert "tatbot_estop_relay/test" not in recorded
+            groups = [line for line in recorded.splitlines() if line.startswith("ros-python|-m pytest ")]
+            assert len(groups) == 3
+            for directory in (REPO / "ros").glob("*/test"):
+                group, = [line for line in groups if str(directory) in line.rstrip("|").split()]
+                name = directory.parent.name if directory.parent.name in {"tatbot_session", "tatbot_calib"} else "ros-unit"
+                assert f"--basetemp {cache}/tmp/{name} " in group
+                assert f"--junitxml {cache}/build/{name}/pytest.xml " in group
+                assert "-m not slow" in group
+            assert "ctest|--test-dir build/tatbot_hardware --no-tests=error --output-on-failure" in recorded
+            assert "colcon|test " not in recorded
+            failed = subprocess.run(["bash", "-c", code + job + "\njob_ros"], cwd=REPO,
+                                    env=dict(env, FAIL_GROUP="tatbot_calib"), capture_output=True)
+            assert failed.returncode == 1
 
 
 def test_ros_session_budget_fails_only_unmarked_overruns(monkeypatch):
@@ -161,25 +199,10 @@ def test_named_profile_refuses_missing_dependency(monkeypatch):
 
     namespace = runpy.run_path(str(REPO / "scripts/tests/conftest.py"))
     start = namespace["pytest_sessionstart"]
-    monkeypatch.setenv("TATBOT_TEST_PROFILE", "integration")
-    monkeypatch.setitem(start.__globals__, "_absent", lambda required: ["lerobot"])
-    with pytest.raises(pytest.UsageError, match="integration profile missing required dependencies: lerobot"):
+    monkeypatch.setenv("TATBOT_TEST_PROFILE", "light")
+    monkeypatch.setitem(start.__globals__, "_absent", lambda required: ["numpy"] if "numpy" in required else [])
+    with pytest.raises(pytest.UsageError, match="light profile missing required dependencies: numpy"):
         start(None)
-
-
-def test_offline_profile_requires_metric_rgbd_dependencies(monkeypatch):
-    import runpy
-
-    import pytest
-
-    namespace = runpy.run_path(str(REPO / "scripts/tests/conftest.py"))
-    start = namespace["pytest_sessionstart"]
-    monkeypatch.setenv("TATBOT_TEST_PROFILE", "offline")
-    for dependency in ("open3d", "threadpoolctl"):
-        monkeypatch.setitem(start.__globals__, "_absent",
-                            lambda required, dep=dependency: [dep] if dep in required else [])
-        with pytest.raises(pytest.UsageError, match=f"missing required dependencies: {dependency}"):
-            start(None)
 
 
 def test_offline_profile_resolves_source_compiler_and_checks_external_dependencies(monkeypatch):
@@ -198,32 +221,16 @@ def test_offline_profile_resolves_source_compiler_and_checks_external_dependenci
         start(None)
 
 
-def test_light_profile_discloses_unavailable_attachment_modules(monkeypatch):
-    import importlib.util
-    import runpy
-
-    original = importlib.util.find_spec
-    monkeypatch.setattr(importlib.util, "find_spec",
-                        lambda name: None if name == "cv2" else original(name))
-    namespace = runpy.run_path(str(REPO / "scripts/tests/conftest.py"))
-    for stem in ("test_surface_attachment", "test_surface_attachment_inputs",
-                 "test_surface_attachment_benchmark"):
-        assert "cv2" in namespace["_missing"][stem]
-        assert f"{stem}.py" in namespace["collect_ignore"]
-    monkeypatch.setenv("TATBOT_TEST_PROFILE", "light")
-    namespace["pytest_sessionstart"](None)
-
-
 def test_coverage_summary_only_reports_selected_modules(monkeypatch):
     import runpy
     from types import SimpleNamespace
 
     namespace = runpy.run_path(str(REPO / "scripts/tests/conftest.py"))
     report = namespace["pytest_report_header"]
-    monkeypatch.setitem(report.__globals__, "_missing", {"test_selected": ["lerobot"], "test_other": ["torch"]})
+    monkeypatch.setitem(report.__globals__, "_missing", {"test_selected": ["cv2"], "test_other": ["open3d"]})
     config = SimpleNamespace(args=[str(REPO / "scripts/tests/test_selected.py")])
     result = report(config)
-    assert "lerobot (1)" in result and "torch" not in result
+    assert "cv2 (1)" in result and "open3d" not in result
     lines = []
     namespace["pytest_terminal_summary"](SimpleNamespace(write_line=lines.append), 0, config)
     assert result.splitlines() == lines
@@ -292,11 +299,11 @@ def test_body_scan_ignores_the_fields_the_bake_derives(tmp_path):
 
 
 def schema_checkout(tmp_path, source):
-    """A checkout with the repository's schema table and one session source file."""
+    """A checkout with the repository's schema table and one scanned Rust source file."""
     table = tmp_path / "config/schemas.json"
     table.parent.mkdir(parents=True)
     shutil.copyfile(REPO / "config/schemas.json", table)
-    path = tmp_path / "rust/tatbot-arm/src/witness.rs"
+    path = tmp_path / "rust/fleetctl/src/witness.rs"
     path.parent.mkdir(parents=True)
     path.write_text(source)
     return table
@@ -311,14 +318,14 @@ def test_schemas_fails_a_literal_outside_the_table_and_names_the_file(tmp_path):
     table = schema_checkout(tmp_path, 'let s = "tatbot.never-written/1";\n#[cfg(test)]\nmod tests { const T: &str = "tatbot.only-in-a-test/1"; }\n')
     result = run_schemas(tmp_path)
     assert result.returncode == 1
-    assert "rust/tatbot-arm/src/witness.rs writes tatbot.never-written/1" in result.stderr
+    assert "rust/fleetctl/src/witness.rs writes tatbot.never-written/1" in result.stderr
     assert "only-in-a-test" not in result.stderr, "a test module is not scanned"
     # Listing the file under pending with its lane admits it; a family needs no row.
     t = json.loads(table.read_text())
-    t["pending"] = {"tatbot.never-written/1": {"disposition": "delete", "sites": {"rust/tatbot-arm/src/witness.rs": "F step 9"}}}
+    t["pending"] = {"tatbot.never-written/1": {"disposition": "delete", "sites": {"rust/fleetctl/src/witness.rs": "F step 9"}}}
     table.write_text(json.dumps(t))
     assert run_schemas(tmp_path).returncode == 0
-    (tmp_path / "rust/tatbot-arm/src/witness.rs").write_text('let s = "tatbot.receipt/1";\n')
+    (tmp_path / "rust/fleetctl/src/witness.rs").write_text('let s = "tatbot.receipt/1";\n')
     t["pending"] = {}
     table.write_text(json.dumps(t))
     assert run_schemas(tmp_path).returncode == 0
@@ -327,14 +334,14 @@ def test_schemas_fails_a_literal_outside_the_table_and_names_the_file(tmp_path):
 def test_schemas_fails_a_stale_pending_row_so_the_table_only_shrinks(tmp_path):
     table = schema_checkout(tmp_path, 'let s = "tatbot.receipt/1";\n')
     t = json.loads(table.read_text())
-    t["pending"] = {"tatbot.scan-settled/1": {"disposition": "rename", "sites": {"rust/tatbot-arm/src/witness.rs": "B step 4a"}}}
+    t["pending"] = {"tatbot.scan-settled/1": {"disposition": "rename", "sites": {"rust/fleetctl/src/witness.rs": "B step 4a"}}}
     table.write_text(json.dumps(t))
     result = run_schemas(tmp_path)
     assert result.returncode == 1
-    assert "pending['tatbot.scan-settled/1'].sites['rust/tatbot-arm/src/witness.rs'] is stale" in result.stderr
+    assert "pending['tatbot.scan-settled/1'].sites['rust/fleetctl/src/witness.rs'] is stale" in result.stderr
     assert "remove the row" in result.stderr
-    t["pending"] = {"tatbot.scan-settled/1": {"disposition": "rename", "sites": {"rust/tatbot-arm/src/witness.rs": ""}}}
-    (tmp_path / "rust/tatbot-arm/src/witness.rs").write_text("let s = 'tatbot.scan-settled/1';\n")
+    t["pending"] = {"tatbot.scan-settled/1": {"disposition": "rename", "sites": {"rust/fleetctl/src/witness.rs": ""}}}
+    (tmp_path / "rust/fleetctl/src/witness.rs").write_text("let s = 'tatbot.scan-settled/1';\n")
     table.write_text(json.dumps(t))
     result = run_schemas(tmp_path)
     assert result.returncode == 1 and "names no lane" in result.stderr
@@ -381,10 +388,9 @@ def test_fast_test_cache_key_includes_native_build_inputs(tmp_path):
     lock.write_text('new lock')
     after_lock = key()
     assert after_lock != baseline
-    source = tmp_path / 'rust/trossen-arm-sys/src/lib.rs'
-    source.parent.mkdir(parents=True)
-    source.write_text('new source')
-    subprocess.run(['git', 'add', 'rust/trossen-arm-sys/src/lib.rs'], cwd=tmp_path, check=True)
+    manifest = tmp_path / 'rust/Cargo.toml'
+    manifest.write_text('[workspace]\n')
+    subprocess.run(['git', 'add', 'rust/Cargo.toml'], cwd=tmp_path, check=True)
     assert key() != after_lock
 
 

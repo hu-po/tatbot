@@ -98,9 +98,11 @@ def _returns(pts, width_px, box):
     r, c = row[sample, i, 0] - r0, col[sample, 0, j] - c0
     inside = (r >= 0) & (r < r1 - r0) & (c >= 0) & (c < c1 - c0)
     flat, sample = r[inside] * (c1 - c0) + c[inside], sample[inside]
+    if not flat.size:
+        return np.ones((r1 - r0, c1 - c0), dtype=int)
     order = np.lexsort((sample, flat))
     flat, sample = flat[order], sample[order]
-    first = np.r_[True, (np.diff(flat) != 0) | (np.diff(sample) > width_px / RETURN_STEP_PX)]
+    first = np.r_[True, (np.diff(flat) != 0) | (np.diff(s[sample]) > width_px)]
     passes = np.bincount(flat[first], minlength=(r1 - r0) * (c1 - c0)).reshape(r1 - r0, c1 - c0)
     return np.maximum(passes, 1)
 
@@ -116,14 +118,14 @@ def add_stroke(coverage: np.ndarray, points_px, width_px: float, opacity=1.0, ro
         view[...] = 1.0 - (1.0 - view) * (1.0 - patch)
 
 
-def composite(substrate_srgb, layers) -> np.ndarray:
+def composite(substrate_srgb, layers, shape: tuple[int, int] | None = None) -> np.ndarray:
     """Linear-light image of inks laid in order over a substrate.
 
     `layers` is [(InkLook, coverage)]. A translucent ink filters what is under it by its own colour
     against white (tattoo and ballpoint inks); an opaque one (white, silver) covers it. Returns sRGB
     linear values; callers convert for display.
     """
-    shape = next((c.shape for _, c in layers), (1, 1))
+    shape = shape if shape is not None else next((c.shape for _, c in layers), (1, 1))
     out = np.broadcast_to(srgb_to_linear(np.asarray(substrate_srgb, float)), (*shape, 3)).copy()
     for lk, cov in layers:
         ink = srgb_to_linear(np.asarray(lk.srgb, float))

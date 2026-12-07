@@ -15,6 +15,7 @@ import {
 } from "./body.ts";
 
 export const SCHEMA_VERSION = 7;
+export const MAX_PLACEMENTS = 100;
 
 export interface DesignMeta {
   id: string;
@@ -29,8 +30,6 @@ export interface DesignMeta {
   sourcePath?: string;
   /** The robot renders the collection ships for it. */
   renderPaths?: string[];
-  /** False keeps an entry out of the picker. */
-  library?: boolean;
 }
 
 /** Art carried inside the placement file so it stays self-contained. */
@@ -45,7 +44,7 @@ export interface Placement {
   mirror: boolean;
   /** v3: the named inklang body site this placement belongs to (ids from config/inkmap/sites.json). */
   site?: PlacementSite;
-  /** v3: the tattoo program and its canonical sentence; the program is validated by the inklang core (lang.ts), not here. */
+  /** v3: the tattoo program and its canonical sentence; the program is validated by the legacy sentence adapter (lang.ts), not here. */
   language?: {
     sentence: string;
     program: Record<string, unknown>;
@@ -98,9 +97,9 @@ export function validatePlacementFile(x: unknown): asserts x is PlacementFile {
   const f = x as Record<string, unknown>;
   if (f.schema_version !== SCHEMA_VERSION) fail("unsupported schema/model");
   const u = f.units as Record<string, unknown> | undefined;
-  if (!u || u.length !== "m" || u.tattoo_size !== "mm" || u.up !== "+z") fail("units must be {length:m, tattoo_size:mm, up:+z}");
+  if (!u || typeof u !== "object" || Array.isArray(u) || u.length !== "m" || u.tattoo_size !== "mm" || u.up !== "+z") fail("units must be {length:m, tattoo_size:mm, up:+z}");
   const b = f.body as Record<string, unknown> | undefined;
-  if (!b) return fail("body binding is required");
+  if (!b || typeof b !== "object" || Array.isArray(b)) return fail("body binding is required");
   const bodyKeys = [
     "asset_path", "asset_sha256", "identity_sha256", "model_spec_id",
     "model_spec_sha256", "rest_surface_sha256", "topology_sha256",
@@ -118,21 +117,28 @@ export function validatePlacementFile(x: unknown): asserts x is PlacementFile {
   for (const field of ["model_spec_sha256", "identity_sha256", "topology_sha256", "rest_surface_sha256", "asset_sha256"] as const) {
     if (!/^[0-9a-f]{64}$/.test(b[field] as string)) fail(`body.${field} is not a sha256 hex digest`);
   }
-  if (!Array.isArray(f.placements)) fail("placements must be an array");
-  for (const [i, p0] of (f.placements as unknown[]).entries()) {
-    const p = p0 as Record<string, unknown>;
+  if (!Array.isArray(f.placements)) return fail("placements must be an array");
+  if (f.placements.length > MAX_PLACEMENTS) fail(`project limit is ${MAX_PLACEMENTS} placements`);
+  const ids = new Set<string>();
+  for (const [i, p0] of f.placements.entries()) {
     const where = `placements[${i}]`;
-    if (typeof p.id !== "string" || typeof p.design_id !== "string") fail(`${where}: id and design_id must be strings`);
+    if (typeof p0 !== "object" || p0 === null || Array.isArray(p0)) return fail(`${where} must be an object`);
+    const p = p0 as Record<string, unknown>;
+    if (typeof p.id !== "string" || !p.id) return fail(`${where}: id must be a nonempty string`);
+    if (ids.has(p.id)) fail(`${where}: duplicate placement id "${p.id}"`);
+    ids.add(p.id);
+    if (typeof p.design_id !== "string" || !p.design_id) fail(`${where}: design_id must be a nonempty string`);
     const a = p.anchor as Record<string, unknown> | undefined;
-    if (!a || !Number.isInteger(a.face) || (a.face as number) < 0) return fail(`${where}.anchor.face must be a non-negative integer`);
+    if (!a || typeof a !== "object" || Array.isArray(a) || !Number.isInteger(a.face) || (a.face as number) < 0) return fail(`${where}.anchor.face must be a non-negative integer`);
     const bc = a.barycentric as unknown;
     if (!Array.isArray(bc) || bc.length !== 3 || !bc.every((w) => typeof w === "number" && w >= 0 && w <= 1)) fail(`${where}.anchor.barycentric must be three weights in [0,1]`);
     if (Math.abs((bc as number[]).reduce((s, w) => s + w, 0) - 1) > 1e-6) fail(`${where}.anchor.barycentric must sum to 1`);
     if (typeof p.rotation_rad !== "number" || !Number.isFinite(p.rotation_rad)) fail(`${where}.rotation_rad must be a finite number`);
     const s = p.size_mm as unknown;
-    if (!Array.isArray(s) || s.length !== 2 || !s.every((v) => typeof v === "number" && v > 0)) fail(`${where}.size_mm must be two positive numbers`);
+    if (!Array.isArray(s) || s.length !== 2 || !s.every((v) => typeof v === "number" && Number.isFinite(v) && v > 0)) fail(`${where}.size_mm must be two positive finite numbers`);
     if (typeof p.mirror !== "boolean") fail(`${where}.mirror must be a boolean`);
     if (p.site !== undefined) {
+      if (typeof p.site !== "object" || p.site === null || Array.isArray(p.site)) fail(`${where}.site must be an object`);
       const st = p.site as Record<string, unknown>;
       if (typeof st.id !== "string" || st.id.length === 0) fail(`${where}.site.id must be a non-empty string`);
       if (typeof st.lexicon !== "string" || st.lexicon.length === 0) fail(`${where}.site.lexicon must name the inklang lexicon version`);
@@ -145,6 +151,7 @@ export function validatePlacementFile(x: unknown): asserts x is PlacementFile {
       }
     }
     if (p.language !== undefined) {
+      if (typeof p.language !== "object" || p.language === null || Array.isArray(p.language)) fail(`${where}.language must be an object`);
       const lg = p.language as Record<string, unknown>;
       if (typeof lg.sentence !== "string" || lg.sentence.length === 0) fail(`${where}.language.sentence must be a non-empty string`);
       if (typeof lg.program !== "object" || lg.program === null) fail(`${where}.language.program must be an object`);
@@ -155,8 +162,8 @@ export function validatePlacementFile(x: unknown): asserts x is PlacementFile {
         const resolvedAnchor = resolution.anchor as Record<string, unknown> | undefined;
         const resolvedBody = resolution.body as Record<string, unknown> | undefined;
         if (resolution.status !== "resolved") fail(`${where}.language.resolution must be resolved`);
-        if (!resolvedAnchor) fail(`${where}.language.resolution must have an anchor`);
-        if (!resolvedBody) fail(`${where}.language.resolution must have a body`);
+        if (!resolvedAnchor || typeof resolvedAnchor !== "object" || Array.isArray(resolvedAnchor)) fail(`${where}.language.resolution must have an anchor`);
+        if (!resolvedBody || typeof resolvedBody !== "object" || Array.isArray(resolvedBody)) fail(`${where}.language.resolution must have a body`);
         if (resolvedAnchor!.face !== a.face || JSON.stringify(resolvedAnchor!.barycentric) !== JSON.stringify(a.barycentric)) {
           fail(`${where}.language.resolution anchor differs from placement anchor`);
         }

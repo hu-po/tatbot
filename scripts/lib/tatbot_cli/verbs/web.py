@@ -25,19 +25,13 @@ INKGEN_SPACE = "hu-po/inkgen"
 INKGEN_SPACE_URL = "https://hu-po-inkgen.hf.space"
 
 
-def inkgen_node(ctx) -> str | None:
-    """The node that carries the inkgen role in config/nodes.json."""
-    cands = nodes.nodes_with(nodes.load(ctx.repo), "inkgen")
-    return cands[0] if cands else None
-
-
 def inkgen_url(ctx) -> str:
     """Where a fleet generator answers: this node if it has the role, else the role's node."""
     nmap = nodes.load(ctx.repo)
     if "inkgen" in nodes.roles_of(nmap, ctx.node):
         return f"http://127.0.0.1:{INKGEN_PORT}"
-    node = inkgen_node(ctx)
-    host = nodes.host_of(nmap, node) if node else None
+    cands = nodes.nodes_with(nmap, "inkgen")
+    host = nodes.host_of(nmap, cands[0]) if cands else None
     return f"http://{host}:{INKGEN_PORT}" if host else INKGEN_SPACE_URL
 
 
@@ -52,6 +46,27 @@ def _dev_args(p):
 def inkmap_dev(ctx, ns, rest):
     argv = [ctx.path("scripts/inkmap_dev.sh"), "--host", ns.host, "--port", str(ns.port)]
     return Plan(argv=[*argv, *rest], notes=[f"serves http://{ns.host}:{ns.port}/"])
+
+
+def _replay_args(p):
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument("--input", help="local body-pose JSONL excerpt")
+    source.add_argument("--demo", action="store_true", help="use the synthetic catalogue forearm turn")
+    p.add_argument("--output", required=True, help="new local replay JSON file")
+    p.add_argument("--frame-ms", type=float, default=100, help="maximum display interval per exposure")
+
+
+@verb(effects=("read_files", "write_files", "start_process"), visibility="public", noun="inkmap",
+      verb="replay-prepare", tier=OFFLINE, summary="prepare a local SOMA pose track for Inkmap",
+      wraps=("python/tatbot_surface/src/tatbot_surface/pose_replay.py",), args=_replay_args,
+      example=("--demo", "--output", "/tmp/forearm-demo.json"), doc=DOC)
+def inkmap_replay_prepare(ctx, ns, rest):
+    source = ["--demo"] if ns.demo else ["--input", ns.input]
+    return Plan(argv=["uv", "run", "--no-project", "--python", "3.12",
+                      "--with-editable", ctx.path("python/tatbot_contracts"),
+                      "--with-editable", ctx.path("python/tatbot_surface"),
+                      "python", "-m", "tatbot_surface.pose_replay", *source,
+                      "--output", ns.output, "--frame-ms", str(ns.frame_ms), *rest])
 
 
 def _resolve_args(p):
@@ -198,7 +213,7 @@ def inkgen_ctl(ctx, ns, rest):
       args=lambda p: (_port_arg(p), p.add_argument("--model", default=None, help="Hugging Face model id (default Tongyi-MAI/Z-Image-Turbo)")),
       example=(), doc=GEN_DOC, invariants=GEN_INV)
 def inkgen_serve(ctx, ns, rest):
-    argv = [ctx.path("scripts/inkgen_serve.sh"), "--port", str(ns.port), "--host", "127.0.0.1"]
+    argv = [ctx.path("scripts/inkgen_serve.sh"), "--port", str(ns.port)]
     if ns.model:
         argv += ["--model", ns.model]
     return Plan(argv=[*argv, *rest], notes=["foreground; prefer `tatbot inkgen ctl -- start` for a generator that outlives the terminal"])

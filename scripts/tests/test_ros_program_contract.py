@@ -15,12 +15,12 @@ def test_a_one_pen_program_with_the_fitted_tool_is_admitted():
     assert value['resources'][0]['rgb'] is None
 
 
-@pytest.mark.parametrize('arm', ['right', 'xarm'])
-def test_a_program_names_an_arm_the_stack_drives(arm):
+def test_a_program_names_the_xarm():
+    arm = "xarm"
     value = program()
     value['arm'] = arm
     validate_for_execution(value)
-    value['arm'] = 'left'   # the blue arm, the teleop leader alone
+    value['arm'] = 'unknown'
     with pytest.raises(ValueError, match='names no drawing arm'):
         validate_for_execution(value)
 
@@ -64,7 +64,7 @@ CHANGES = {
     'plane_page': ('stencil print', lambda value: value['page'].update(kind='plane')),
     'dip_without_profile': ('dips at no cap', lambda value: value['ops'].insert(
         1, {'op': 'dip', 'id': 'd0001', 'resource_id': 'fitted', 'slot': 'cap'})),
-    'pause': ('only tool_change, dip and stroke', lambda value: value['ops'].insert(
+    'pause': ('only tool_change, dip, stroke, stipple', lambda value: value['ops'].insert(
         1, {'op': 'pause', 'id': 'p0001', 'resource_id': 'fitted'})),
     'ride_without_stroke': ("riding tool's stroke_mm", lambda value: value['resources'][0].update(pen_mode='ride')),
     'slot_without_dipping': ('only a dipping tool', lambda value: value['resources'][0].update(slot='inkcap_medium_1')),
@@ -209,7 +209,8 @@ def test_a_height_ladder_is_a_native_diagnostic_of_one_tool_and_ink():
 
 def test_a_rehearsal_is_the_same_strokes_in_the_air_with_no_dips(monkeypatch):
     """ros_program.rehearsal: every resource hovers (the machine off) at the given height, its cap and dips gone and
-    its rinse a manual change, one tool's resources one ink (no landing between them), the source's digest kept."""
+    its rinse a manual change, one tool's resources one ink (no landing between them), the source's digest kept.
+    The reported dip count follows the dip ops kept in each rehearsal."""
     from tatbot_contracts.ros_program import program_sha256, rehearsal
 
     value = program()
@@ -223,11 +224,13 @@ def test_a_rehearsal_is_the_same_strokes_in_the_air_with_no_dips(monkeypatch):
     value['ops'] = [{**value['ops'][0], 'resource_id': 'black'}, {'op': 'dip', 'id': 'd0001', 'resource_id': 'black',
                     'slot': 'cap1'}, stroke, {**value['ops'][0], 'id': 't0002', 'initial': False, 'resource_id': 'grey'},
                     {**stroke, 'id': 's0004', 'resource_id': 'grey'}]
+    value['stats'] = {'dips': 1}
     import tatbot_contracts.ros_program as contract
     monkeypatch.setattr(contract, 'validate_dip', lambda dip: None)   # the profile's checks are the dip contract's
     contract.validate_for_execution(value)
     out = rehearsal(value, 0.006)
     assert [op['op'] for op in out['ops']] == ['tool_change', 'stroke', 'tool_change', 'stroke']
+    assert out['stats']['dips'] == 0
     assert all(r['pen_mode'] == 'hover' and r['dip'] is None and r['slot'] is None and 'ride_fraction' not in r
                and r['hover_height_m'] == 0.006 and r['ink_id'] == 'black' for r in out['resources'])
     assert out['rehearsal'] == {'of': program_sha256(value), 'height_m': 0.006}
@@ -241,12 +244,220 @@ def test_a_rehearsal_is_the_same_strokes_in_the_air_with_no_dips(monkeypatch):
     assert [op['slot'] for op in dry['ops'] if op['op'] == 'dip'] == ['cap9']
     assert all(r['pen_mode'] == 'hover' and r['slot'] == 'cap9' and r['dip'] == dip for r in dry['resources'])
     assert dry['rehearsal'] == {'of': program_sha256(value), 'height_m': 0.006, 'dip_slot': 'cap9'}
-    assert 'stats' not in value or dry['stats']['dips'] == 1
+    assert dry['stats']['dips'] == 1
     real = rehearsal(value, 0.006, real_dips=True)   # the dips practised over empty caps: each into its own
     assert [op['op'] for op in real['ops']] == ['tool_change', 'dip', 'stroke', 'tool_change', 'stroke']
+    assert real['stats']['dips'] == 1
     assert [(r['slot'], r['ink_id'], r['dip_in_cap']) for r in real['resources']] == [('cap1', 'black', True),
                                                                                        ('cap2', 'grey', True)]
     assert all(r['pen_mode'] == 'hover' and 'ride_fraction' not in r for r in real['resources'])
     assert real['rehearsal'] == {'of': program_sha256(value), 'height_m': 0.006, 'real_dips': True}
     with pytest.raises(ValueError, match='not both'):
         rehearsal(value, 0.006, 'cap9', real_dips=True)
+
+
+def test_a_program_may_rinse_its_cartridge_before_its_first_ink_when_that_resource_rinses():
+    from tatbot_contracts.ros_program import rinsed_first
+
+    value = program()
+    with pytest.raises(ValueError, match="rinse_first"):
+        validate_for_execution({**value, "rinse_first": "yes"})
+    first = next(op for op in value["ops"] if op["op"] == "tool_change")
+    resource = next(r for r in value["resources"] if r["id"] == first["resource_id"])
+    if (resource.get("activation") or {}).get("method") == "rinse":
+        assert rinsed_first(value)["rinse_first"] is True and "rinse_first" not in value
+    else:
+        with pytest.raises(ValueError, match="activated by a rinse"):
+            rinsed_first(value)
+
+
+def test_every_rinse_drains_over_its_cup_whatever_the_datasheet_says():
+    from tatbot_contracts.dip import (
+        DRAIN_ABOVE_RIM_M,
+        RINSE_DRAIN_S,
+        resolve_rinse,
+        rinse_drain,
+        validate_rinse,
+    )
+
+    block = {"dwell_s": 0.5, "rinse_dwell_s": 30.0, "rinse_above_ink_m": 0.0}
+    standard = {"drain_s": RINSE_DRAIN_S, "drain_above_rim_m": DRAIN_ABOVE_RIM_M}
+    for sheet in (block, {**block, "rinse_drain_s": 0.0}, {**block, "rinse_drain_s": 4.0}):   # no key governs it
+        rinse = resolve_rinse(sheet, "rinse_cup", "water")
+        assert {k: rinse[k] for k in standard} == standard
+    old = {k: v for k, v in rinse.items() if not k.startswith("drain")}   # a program compiled before: still drains
+    validate_rinse(old)
+    assert rinse_drain(old) == standard and rinse_drain({**old, "drain_s": 5.0})["drain_s"] == 5.0
+    for bad in ({"drain_s": 10.0}, {"drain_s": 0.0, "drain_above_rim_m": 0.003}, {"drain_above_rim_m": 0.003}):
+        with pytest.raises(ValueError, match="a rinse that states its drain"):
+            validate_rinse({**old, **bad})
+
+def test_a_rehearsal_of_a_wipe_between_two_inks_of_one_tool_drops_the_wipe():
+    """One tool's inks become one ink in a rehearsal, so the change between them no longer lands, and a wipe kept
+    there made the rehearsal refuse the program it rehearses."""
+    from tatbot_contracts.ros_program import rehearsal
+
+    value = program()
+    black = value['resources'][0]
+    value['resources'] = [{**black, 'id': 'black', 'ink_id': 'black'}, {**black, 'id': 'red', 'ink_id': 'red'}]
+    stroke = {**value['ops'][1], 'resource_id': 'black'}
+    value['ops'] = [{**value['ops'][0], 'resource_id': 'black'}, stroke,
+                    {**value['ops'][0], 'id': 't0002', 'initial': False, 'resource_id': 'red', 'wipe': True},
+                    {**stroke, 'id': 's0004', 'resource_id': 'red'}]
+    validate_for_execution(value)
+    out = rehearsal(value)
+    assert not any('wipe' in op for op in out['ops'])
+    assert value['ops'][2]['wipe'] is True                              # the source is untouched
+    assert rehearsal(value, real_dips=True)['ops'][2]['wipe'] is True   # its own inks: the change still lands
+
+
+def test_a_rehearsal_drops_rinse_first_when_dry_and_merges_inks_per_tool():
+    from tatbot_contracts.ros_program import rehearsal, rinsed_first
+
+    value = program()
+    dipping = copy.deepcopy(value['resources'][0])
+    dipping['tool'].update(id='needles', ink='dip', stroke_mm=4.0, contact_reference='tube_end')
+    dip = {'above_ink_m': .0005, 'dwell_s': 1.5, 'hover_m': .008, 'speed_m_s': .01, 'wall_margin_m': .0015,
+           'mm_per_dip': 40.}
+    rinse = {'method': 'rinse', 'slot': 'rinse_cup', 'ink_id': 'water', 'dwell_s': 10., 'above_ink_m': 0.}
+    second_tool = copy.deepcopy(value['resources'][0])
+    second_tool['tool'].update(id='liner-b')
+    value['resources'] = [
+        {**dipping, 'id': 'black', 'ink_id': 'black', 'pen_mode': 'ride', 'slot': 'cap1', 'dip': dip,
+         'activation': copy.deepcopy(rinse)},
+        {**second_tool, 'id': 'red', 'ink_id': 'red'},
+        {**second_tool, 'id': 'blue', 'ink_id': 'blue'},
+    ]
+    stroke = value['ops'][1]
+    value['ops'] = [
+        {**value['ops'][0], 'resource_id': 'black'},
+        {'op': 'dip', 'id': 'd0001', 'resource_id': 'black', 'slot': 'cap1'},
+        {**stroke, 'id': 's0001', 'resource_id': 'black', 'ink': 'black'},
+        {**value['ops'][0], 'id': 't0002', 'initial': False, 'resource_id': 'red'},
+        {**stroke, 'id': 's0002', 'resource_id': 'red', 'ink': 'red'},
+        {**value['ops'][0], 'id': 't0003', 'initial': False, 'resource_id': 'blue'},
+        {**stroke, 'id': 's0003', 'resource_id': 'blue', 'ink': 'blue'},
+    ]
+    rinsed = rinsed_first(value)
+    dry = rehearsal(rinsed)
+    assert 'rinse_first' not in dry
+    by_id = {r['id']: r for r in dry['resources']}
+    assert by_id['red']['ink_id'] == by_id['blue']['ink_id'] == 'red'
+    assert [op['ink'] for op in dry['ops'] if op['op'] == 'stroke'] == ['black', 'red', 'red']
+    real = rehearsal(rinsed, real_dips=True)
+    assert [op['ink'] for op in real['ops'] if op['op'] == 'stroke'] == ['black', 'red', 'blue']
+    assert real['rinse_first'] is True and real['resources'][0]['dip_in_cap']
+    with pytest.raises(ValueError, match='rinse_first'):
+        rehearsal({**rinsed, 'rinse_first': False})
+
+    dry = rehearsal(real, dip_slot='cap2')
+    assert [op['ink'] for op in dry['ops'] if op['op'] == 'stroke'] == ['black', 'red', 'red']
+    assert dry['ops'][1]['slot'] == dry['resources'][0]['slot'] == 'cap2'
+    assert not dry['resources'][0].get('dip_in_cap')
+    assert dry['resources'][0]['activation']['method'] == 'manual' and 'rinse_first' not in dry
+    assert real['resources'][0]['dip_in_cap'] and real['rinse_first']
+
+
+def test_rehearsal_without_height_clears_a_saved_rehearsals_hover_height():
+    from tatbot_contracts.ros_program import rehearsal
+
+    saved = rehearsal(program(), 0.008)
+    assert saved['resources'][0]['hover_height_m'] == 0.008
+    default = rehearsal(saved)
+    assert default['rehearsal']['height_m'] is None
+    assert 'hover_height_m' not in default['resources'][0]
+    assert saved['resources'][0]['hover_height_m'] == 0.008
+
+
+@pytest.mark.parametrize('mutate', [
+    lambda p: (p['page'].update(clear_m=[math.nan, math.nan]),
+               p['ops'][1].update(points_m=[[10.0, 10.0], [10.01, 10.0]])),
+    lambda p: (p['page'].update(size_m=[math.inf, math.inf], clear_m=[math.inf, math.inf]),
+               p['ops'][1].update(points_m=[[10.0, 10.0], [10.01, 10.0]])),
+    lambda p: (p['resources'][0]['tool'].update(line_width_m=math.nan),
+               p['ops'][1].update(points_m=[[10.0, 10.0], [10.01, 10.0]])),
+    lambda p: (p['page'].update(size_m=[0.1, 0.15, 0.2], clear_m=[0.062, 0.112, 0.1]), p['ops'].pop(1)),
+    lambda p: (p['page'].update(clear_m=[-0.01, 0.1]), p['ops'].pop(1)),
+    lambda p: p['resources'][0]['tool'].update(line_width_m=-0.001),
+    lambda p: (p['resources'][0]['tool'].update(line_width_m=None), p['ops'][1].update(generation_width_m=math.nan)),
+    lambda p: (p['resources'][0]['tool'].update(line_width_m=None), p['ops'][1].update(generation_width_m=-0.001)),
+])
+def test_nonfinite_or_invalid_page_and_stroke_widths_cannot_bypass_clear_area(mutate):
+    value = program()
+    mutate(value)
+    with pytest.raises(ValueError):
+        validate_for_execution(value)
+
+
+def _sample_constellation():
+    corners = [[0.0, 0.0, 0.0], [0.012, 0.0, 0.0], [0.012, 0.012, 0.0], [0.0, 0.012, 0.0]]
+    frame = [[1.0, 0.0, 0.0, 0.3], [0.0, 1.0, 0.0, 0.1], [0.0, 0.0, 1.0, 0.05], [0.0, 0.0, 0.0, 1.0]]
+    return {
+        'profile': 'scalp_rigid',
+        'frame': frame,
+        'reference': {'corners_base': {'414': corners}, 'overhead_bias': {}},
+    }
+
+
+def test_a_constellation_page_and_placement_site_are_admitted_and_preserved_by_rehearsal():
+    from tatbot_contracts.ros_program import COMPLIANCE_PROFILES, PAGE_KINDS, rehearsal
+
+    assert PAGE_KINDS == ('constellation', 'stencil')
+    assert COMPLIANCE_PROFILES == ('rigid', 'scalp_rigid', 'forearm_medium', 'abdomen_spongy')
+
+    minimal = program()
+    minimal['page'] = {'kind': 'constellation', 'size_m': [0.1, 0.15], 'clear_m': [0.062, 0.112]}
+    validate_for_execution(minimal)
+
+    full = program()
+    constellation = _sample_constellation()
+    constellation['reference']['overhead_bias'] = {'414': [[0.001, 0.0, 0.0]] * 4}
+    full['page'] = {
+        'kind': 'constellation',
+        'size_m': [0.1, 0.15],
+        'clear_m': [0.062, 0.112],
+        'constellation': constellation,
+    }
+    full['placement'] = {'site': 'scalp'}
+    validate_for_execution(full)
+
+    int_keys = copy.deepcopy(full)
+    int_keys['page']['constellation']['reference'] = {
+        'corners_base': {414: constellation['reference']['corners_base']['414']},
+    }
+    validate_for_execution(int_keys)
+
+    rehearsed = rehearsal(full, 0.006)
+    assert rehearsed['page'] == full['page']
+    assert rehearsed['placement'] == {'site': 'scalp'}
+
+
+@pytest.mark.parametrize('mutate', [
+    lambda p: p['page'].update(constellation={'profile': 'scalp_rigid'}),
+    lambda p: p['page'].update(kind='constellation', constellation={'profile': 'spongy'}),
+    lambda p: p['page'].update(kind='constellation', constellation={'extra': 1}),
+    lambda p: p['page'].update(kind='constellation', constellation={'frame': [[1.0] * 4] * 3}),
+    lambda p: p['page'].update(kind='constellation', constellation={'frame': [[True, 0, 0, 0]] + [[0, 1, 0, 0]] * 3}),
+    lambda p: p['page'].update(kind='constellation', constellation={'frame': [[math.nan, 0, 0, 0]] + [[0, 1, 0, 0]] * 3}),
+    lambda p: p['page'].update(kind='constellation', constellation={'reference': {}}),
+    lambda p: p['page'].update(kind='constellation', constellation={'reference': {'corners_base': {}}}),
+    lambda p: p['page'].update(kind='constellation', constellation={'reference': {'corners_base': {'414': [[0, 0, 0]] * 4}, 'extra': {}}}),
+    lambda p: p['page'].update(kind='constellation', constellation={'reference': {'corners_base': {'-1': [[0, 0, 0]] * 4}}}),
+    lambda p: p['page'].update(kind='constellation', constellation={'reference': {'corners_base': {True: [[0, 0, 0]] * 4}}}),
+    lambda p: p['page'].update(kind='constellation', constellation={'reference': {'corners_base': {'414': [[0, 0]] * 4}}}),
+    lambda p: p['page'].update(kind='constellation', constellation={'reference': {'corners_base': {'414': [[0, 0, math.inf]] * 4}}}),
+    lambda p: p['page'].update(kind='constellation', constellation={'reference': {'corners_base': {'414': [[0, 0, 0]] * 4}, 'overhead_bias': {'abc': [[0, 0, 0]] * 4}}}),
+    lambda p: p['page'].update(kind='constellation', constellation={'reference': {'corners_base': {'0100': [[0, 0, 0]] * 4}}}),
+    lambda p: p['page'].update(kind='constellation', constellation={'reference': {'corners_base': {'٢': [[0, 0, 0]] * 4}}}),
+    lambda p: p['page'].update(kind='constellation', constellation={'reference': {'corners_base': {414: [[0, 0, 0]] * 4, '415': [[0, 0, 0]] * 4}}}),
+    lambda p: p['page'].update(kind='constellation', constellation={'reference': {'corners_base': {414: [[0, 0, 0]] * 4, '414': [[0, 0, 0]] * 4}}}),
+    lambda p: p.update(placement='scalp'),
+    lambda p: p.update(placement={'site': ''}),
+    lambda p: p.update(placement={'site': '   '}),
+    lambda p: p.update(placement={'site': 42}),
+])
+def test_invalid_constellation_pages_and_placements_are_refused(mutate):
+    value = program()
+    mutate(value)
+    with pytest.raises(ValueError):
+        validate_for_execution(value)

@@ -3,12 +3,11 @@ from __future__ import annotations
 
 import copy
 import json
-import shutil
 from pathlib import Path
 
 import pytest
 import tatbot_ink
-from ink_designs import REPO, artwork, element, program, write
+from ink_designs import artwork, element, program, write
 from resource_fixtures import fixture_repo, manifest, resource
 from tatbot_contracts.ros_program import validate_for_execution
 from tatbot_ink import order
@@ -76,9 +75,6 @@ def two_inks(tmp_path, first, then, *, gap=0.0, resources=None):
     art = artwork(program(layers))
     design = read_input(art)
     repo = fixture_repo(tmp_path / 'repo')
-    motion = repo / 'ros/tatbot_motion/config/motion.yaml'
-    motion.parent.mkdir(parents=True)
-    shutil.copyfile(REPO / 'ros/tatbot_motion/config/motion.yaml', motion)
     inks = manifest(tmp_path / 'inks.yaml', design,
                     resources or [resource('K', ink='black'), resource('R', ink='red')],
                     [('black', 'K'), ('red', 'R')])
@@ -161,7 +157,7 @@ def test_after_names_the_programs_already_on_the_print(tmp_path):
         tatbot_ink.compile(red_path, repo=repo, inks_path=red_inks, wiped=True)
     with pytest.raises(CompileError, match='--after .*artwork.json'):
         tatbot_ink.compile(red_path, repo=repo, inks_path=red_inks, after=[red_path])
-    assert main(['compile', str(red_path), '--repo', str(repo), '--arm', 'right', '--inks', str(red_inks),
+    assert main(['compile', str(red_path), '--repo', str(repo), '--inks', str(red_inks),
                                      '--after', str(earlier), '-o', str(tmp_path / 'out')]) == 1
-    assert main(['compile', str(red_path), '--repo', str(repo), '--arm', 'right', '--inks', str(red_inks),
+    assert main(['compile', str(red_path), '--repo', str(repo), '--inks', str(red_inks),
                                      '--after', str(earlier), '--wiped', '-o', str(tmp_path / 'out')]) == 0

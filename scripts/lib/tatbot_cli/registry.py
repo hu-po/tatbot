@@ -32,18 +32,15 @@ TIER_MEANING = {
     REMOTE: "changes another node or a long-running service",
 }
 
-# What a tier implies, for the tier table. A verb's own gates (``Verb.gates``)
-# are computed from what it actually declares — ``needs_tool``, ``launch_id`` —
-# so a verb never advertises a gate its launcher does not run.
-GATE_ESTOP = "e-stop required (launcher: estop_guard)"
+GATE_ESTOP = "e-stop required (CLI: estop_guard)"
+GATE_PROFILE = "complete hardware profile required (CLI: profile)"
 GATE_TOOL = "tool named to the launcher: --ee-tool, else TATBOT_EE_TOOL, else the owner's fitted tool"
-GATE_LAUNCH_ID = "launch id ledgered and audited (launcher: arm_gate)"
 
 TIER_GATES = {
     OFFLINE: (),
     SENSOR: (),
-    MOTION_HUMAN: (GATE_ESTOP, GATE_TOOL),
-    MOTION_AUTO: (GATE_ESTOP, GATE_TOOL, GATE_LAUNCH_ID),
+    MOTION_HUMAN: (GATE_ESTOP, GATE_PROFILE),
+    MOTION_AUTO: (GATE_ESTOP, GATE_PROFILE),
     MUTATES_CONFIG: ("writes a tracked config file; commit the result",),
     REMOTE: ("names the target node/service in the plan",),
 }
@@ -90,9 +87,8 @@ GLOBAL_ORDER = ("--json", "--dry-run", "--explain", "--no-hop", "-q", "-v")
 class Invocation:
     """Token ownership, normalized once so every consumer renders the same command.
 
-    Globals may be typed anywhere before the first ``--``; they are collected
-    here by meaning rather than by position, so ``canonical`` and
-    ``remote_tokens`` are rebuilt rather than sliced out of the original argv.
+    The parser separates global flags from command and backend arguments so
+    ``canonical`` and ``remote_tokens`` can rebuild the invocation in order.
     ``routing`` (``--on <node>``) is held apart because the hop consumes it:
     the remote is already the named node and must not hop again.
     """
@@ -137,16 +133,16 @@ class Ctx:
         return str(self.repo / rel)
 
 
-Handler = Callable[[Ctx, argparse.Namespace, list[str]], "Plan | list[str] | int"]
+Handler = Callable[[Ctx, argparse.Namespace, list[str]], "Plan | int"]
 
 
 @dataclass(frozen=True)
 class RoleFrom:
-    """A fleet role resolved from the invocation's own operands, for a verb no
-    one node owns for every invocation (`vision capture`: the wrist camera owner
-    of `--arm`). `describe` is what the tables and `--explain` print; `resolve`
-    returns the role the parsed operands need, or raises ValueError when they
-    name no single owner role."""
+    """A fleet role resolved at dispatch rather than statically declared on the
+    verb (`vision capture`: the xArm wrist camera `owner_role` in the vision
+    registry). `describe` is what the tables and `--explain` print; `resolve`
+    returns the role the invocation needs, or raises ValueError when no single
+    owner role resolves."""
     describe: str
     resolve: Callable[[argparse.Namespace], str]
 
@@ -164,8 +160,7 @@ class Verb:
     doc: str | None = None         # where the human documentation lives
     example: tuple[str, ...] = ()  # args after the verb; used by selfcheck + docs
     args: Callable[[argparse.ArgumentParser], None] | None = None
-    needs_tool: bool = False       # --ee-tool must be stated
-    launch_id: bool = False        # the launch carries an automatic launch id (ledgered + audited by arm_gate)
+    needs_tool: bool = False       # tool resolved (--ee-tool, TATBOT_EE_TOOL, or configured fitted tool)
     passthrough: str | None = None # what receives the args after `--`
     tty: bool = False              # --on hops with `ssh -t`
     auto_hop: bool = False         # route to the role owner before execution-node gates
@@ -178,13 +173,9 @@ class Verb:
     visibility: str = "private"   # PUBLIC EXPORT visibility; not the help audience
     audience: str = ""            # who the command is for (tatbot_cli.audience)
     disposition: str = ""         # why it sits there; part of the command audit
-    canonical_name: str | None = None
-    deprecated: str | None = None
     native: bool = False           # defer native execution until after planning
-    prepare: Callable | None = None  # read-only input binding on the EXECUTION node, before gates
-    validate: Callable | None = None  # pure check of the parsed namespace, BEFORE routing:
-                                      # an impossible selection must not cost an ssh. Returns an
-                                      # exit code to stop, or None to continue.
+    # Before routing, use the handler's parsed arguments. Return an exit code to stop or None to continue.
+    validate: Callable[[Ctx, argparse.Namespace, list[str]], int | None] | None = None
     refine_effects: Callable | None = None  # (effects, namespace, backend args) -> effects
     select_output: Callable | None = None
     output_modes: dict[str, str] = field(default_factory=dict)
@@ -208,18 +199,12 @@ class Verb:
         g: list[str] = []
         if self.tier in MOTION_TIERS:
             g.append(GATE_ESTOP)
+            g.append(GATE_PROFILE)
         if self.needs_tool:
             g.append(GATE_TOOL)
-        if self.launch_id:
-            g.append(GATE_LAUNCH_ID)
         if self.tier in (MUTATES_CONFIG, REMOTE):
             g.extend(TIER_GATES[self.tier])
         return tuple(g)
-
-    def autonomous(self, ns) -> bool:
-        """Does THIS invocation move the arm on its own? A motion-auto verb does."""
-        return self.tier == MOTION_AUTO
-
 
 
 # One noun declaration owns ordering, help summary, and command grouping.
@@ -227,24 +212,17 @@ NOUNS = {
     "status": ("operator", "local observations; explicit fleet collection"),
     "schema": ("administration", "the command tree, tiers and nodes as JSON or Markdown"),
     "completion": ("administration", "generate opt-in shell completion"),
-    "check": ("administration", "every check this repo has (scripts/check)"),
+    "check": ("administration", "fast checks by default, --full for all jobs"),
     "logs": ("operator", "find and read the full log of any run"),
     "estop": ("operator", "the Pico e-stop, bench-checked"),
-    "arm": ("operator", "reach, recover and land the Trossen arms"),
     "tool": ("operator", "the end-effector tool registry"),
     "body": ("development", "immutable human body model assets and cache audit"),
     "ink": ("operator", "inks, caps, palette and the ledger"),
-    "teleop": ("operator", "leader→follower teleoperation"),
     "ros": ("operator", "the ROS 2 drawing stack: deploy, up/down, compile, draw, touch, decide"),
-    "rollout": ("development", "offline checks of a trained policy: its contract, its action plausibility"),
-    "serve": ("administration", "the async policy server"),
-    "train": ("development", "policy training on the training nodes"),
-    "data": ("development", "datasets: the hub archive and the LeRobot dataset tools"),
-    "calib": ("operator", "native arm measurements and retained overhead registration"),
     "vision": ("operator", "cameras, calibration, tracking, deploy"),
     "live": ("operator", "every live sensor in one Rerun viewer"),
     "node": ("administration", "the node→role map and ssh dispatch"),
-    "drawingbot": ("development", "DrawingBotV3 stroke experiments and preference review"),
+    "drawingbot": ("development", "DrawingBotV3 acquisition and replay"),
     "inkmap": ("development", "ground InkLang placements and preview tattoos on canonical bodies"),
     "inkgen": ("development", "generate tattoo artwork for Inkmap"),
     "profile": ("administration", "inspect and validate hardware profiles"),
@@ -254,8 +232,10 @@ NOUNS = {
     "work": ("development", "one session, one worktree, one branch, pushed always"),
     "release": ("administration", "publish the public export of main to hu-po/tatbot"),
 }
-NOUN_ORDER = tuple(NOUNS)
-NOUN_SUMMARY = {name: summary for name, (_, summary) in NOUNS.items()}
+
+
+def noun_summary(name: str) -> str:
+    return NOUNS[name][1] if name in NOUNS else ""
 
 
 def declare_noun(name: str, group: str, summary: str) -> None:
@@ -264,17 +244,9 @@ def declare_noun(name: str, group: str, summary: str) -> None:
     It sorts after every noun above. A noun already declared keeps its line, so
     a discovered module can never reword or reorder a listed one.
     """
-    global NOUN_ORDER
     if group not in ("operator", "development", "administration"):
         raise ValueError(f"noun {name!r}: unknown group {group!r}")
-    if name in NOUNS:
-        return
-    NOUNS[name] = (group, summary)
-    NOUN_SUMMARY[name] = summary
-    NOUN_ORDER = tuple(NOUNS)
-    from tatbot_cli import metadata  # its GROUPS were read from NOUNS when it loaded
-    if name not in metadata.GROUPS[group]:
-        metadata.GROUPS[group] = (*metadata.GROUPS[group], name)
+    NOUNS.setdefault(name, (group, summary))
 
 
 _REGISTRY: list[Verb] = []
@@ -328,7 +300,7 @@ def all_verbs(*, include_unavailable: bool = False) -> list[Verb]:
 
     global _SNAPSHOT
     if _SNAPSHOT is None or _SNAPSHOT[0] is not _REGISTRY or _SNAPSHOT[1] != len(_REGISTRY):
-        order = {n: i for i, n in enumerate(NOUN_ORDER)}
+        order = {n: i for i, n in enumerate(NOUNS)}
         ranked = sorted(enumerate(_REGISTRY), key=lambda iv: (order.get(iv[1].noun, 99), iv[0]))
         every = tuple(v for _, v in ranked)
         _SNAPSHOT = (_REGISTRY, len(_REGISTRY), every, tuple(v for v in every if _available(v)))

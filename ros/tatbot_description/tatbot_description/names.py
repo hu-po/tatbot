@@ -5,15 +5,12 @@ Joint names are the arm's model's (scripts/lib/arm_model.py, config/arm-models/)
 """
 from __future__ import annotations
 
-# The physical arms (config/arms.json) stack.yaml `arms` may name: the right WXAI and the xArm 7. The blue (left) WXAI
-# is the teleop leader alone, never on this stack.
-ARMS = ("right", "xarm")
+ARMS = ("xarm",)
 WORLD = "world"
 
 
 def joint_names(arm: str) -> tuple[str, ...]:
-    """The physical arm's controlled joints in controller order, from its model: on the WXAI joint_0..joint_5
-    (rad), then the carriage (m)."""
+    """The controlled joints in controller order, from the arm model."""
     from tatbot_description import arm_model  # scripts/lib's, which the package makes importable
 
     return arm_model.for_arm(arm).joint_names(arm)
@@ -64,7 +61,7 @@ SAFETY_STATE_INTERFACES = (
     "latch_reason",      # LATCH_* below
     "guard_mode",        # GUARD_* armed now
     "guard_tripped",     # 0/1 until the next accepted unlatch
-    # the joints at the trip in controller order, NaN until a trip: rad (the WXAI's carriage, trip_q6, m)
+    # the joints at the trip in controller order, NaN until a trip: radians
     "trip_q0", "trip_q1", "trip_q2", "trip_q3", "trip_q4", "trip_q5", "trip_q6",
     "unlatch_ack",       # last unlatch request id the driver processed
     "land_ack",          # last land request id the driver processed
@@ -82,59 +79,33 @@ SAFETY_COMMAND_INTERFACES = (
     "land",        # request id, same rule
 )
 
-# tatbot_hardware/TatbotArm <param>s (fake and real), all text; tatbot_description.hardware_params()
-# fills them from stack.yaml, config/arms.json, config/profiles/<profile>.json, config/trossen/tatbot.yaml.
+# Common tatbot_hardware/TatbotArm <param>s (fake, real and sim), all text; tatbot_description.hardware_params()
+# fills them from stack.yaml, config/arms.json, config/arm-models/, config/workspace.yaml and (for real)
+# config/profiles/<profile>.json (plus backend-specific fake_* / sim_* params).
 HARDWARE_PARAMETERS = (
     "arm", "sdk",
-    "controller",  # the arm model's: trossen or xarm, the SDK tatbot_hardware drives it with
-    "ip", "end_effector",
+    "ip",
     "estop_source", "estop_device", "estop_timeout_s", "estop_udp_port", "estop_relay_addr", "estop_debounce_frames",
     # stack.yaml probe.*: the station probe's own relay (PRB1); relay_addr resolved like the e-stop's
     "probe_enabled", "probe_udp_port", "probe_timeout_s", "probe_relay_addr",
     "rt_priority", "rt_cpus", "base_frame", "tcp_frame",
-    # the arm's model (config/arm-models): its joints in controller order, its tool carriage ("": none), and the
-    # controller's command-to-measurement delay the guards take out
-    "joints", "carriage_joint", "command_delay_s",
+    "joints", "command_delay_s",
     # stack.yaml safety.*, flattened with "_"
-    "step_limit_rad", "step_limit_m", "feedback_warmup_s", "stall_error_rad", "stall_time_s", "stall_progress_rad",
-    "over_velocity_rad_s", "over_velocity_m_s", "carriage_baseline_samples", "carriage_trip_ticks", "carriage_settle_ticks",
-    "carriage_rebaseline_samples",
-    "carriage_judge_below_rad_s", "carriage_retract_s", "tip_lag_trip_m", "tip_lag_hold_s", "tip_lag_arm_after_s",
+    "step_limit_rad", "feedback_warmup_s", "stall_error_rad", "stall_time_s", "stall_progress_rad",
+    "over_velocity_rad_s", "tip_lag_trip_m", "tip_lag_hold_s", "tip_lag_arm_after_s",
     "contact_force_n", "contact_hold_s", "contact_baseline_s", "snag_off_m", "snag_hold_s",
-    "landing_takeover_s", "landing_staged_s", "landing_sleep_s", "landing_verify_rad", "landing_verify_carriage_m",
-    "landing_budget_s",
-    # config/trossen/tatbot.yaml follower; staged_positions is 7 comma-separated values
-    "carriage_contact_cap_n", "carriage_contact_deflect_m", "carriage_retract_m", "staged_positions",
-    "motor_parameters",  # tatbot.yaml follower: Trossen's named position-mode gain set, set at connect
-    "idle_velocity_ki_scale",  # tatbot.yaml follower: 6 factors on that set's idle velocity ki (a lost connection idles)
-    "carriage_qualified",  # tatbot.yaml <controller role>: false for the leader, whose carriage never retracts
-    "carriage_position_offset_m",  # config/trossen/<role>.yaml: the carriage's joint_characteristics position_offset
-    "palm_mass_kg", "palm_com_m",  # config/workspace.yaml <arm>.payload for its calibrated tool; empty: the preset's
-    # tatbot.yaml ros_tuning.<controller role>: position-mode gain factors on the named set (arm joints 0-5), and
-    # friction terms written into the controller's joint characteristics where they differ (nan keeps its own)
-    "position_kp_scale", "velocity_kp_scale", "velocity_ki_scale",
-    "friction_transition_velocity", "friction_constant_term",
+    "landing_takeover_s", "landing_staged_s", "landing_sleep_s", "landing_verify_rad",
+    "landing_budget_s", "landing_peak_rad_s",
+    "staged_positions",
     # an xArm's: the load on its flange (config/workspace.yaml <arm>.payload; empty keeps the controller's) and its
     # model's collision sensitivity (0-5; empty keeps the controller's)
     "payload_mass_kg", "payload_com_m", "collision_sensitivity",
     "flight_path",  # the ros-stack run directory
 )
-# The parameters only a Trossen arm takes (its SDK preset, its golden's carriage cap and gain set, its role's tuning and
-# its palm): another make's arm has none, and its staged_positions is its model's rest.
-TROSSEN_HARDWARE_PARAMETERS = (
-    "end_effector", "carriage_contact_cap_n", "carriage_contact_deflect_m", "carriage_retract_m", "motor_parameters",
-    "idle_velocity_ki_scale", "carriage_qualified", "carriage_position_offset_m", "palm_mass_kg", "palm_com_m",
-    "position_kp_scale", "velocity_kp_scale", "velocity_ki_scale", "friction_transition_velocity",
-    "friction_constant_term",
-)
-# The parameters only an xArm takes.
-XARM_HARDWARE_PARAMETERS = ("payload_mass_kg", "payload_com_m", "collision_sensitivity")
-
 ESTOP_SOURCE = {"none": 0, "serial": 1, "udp": 2}
 LATCH_NONE = 0
 LATCH_ESTOP = 1
 LATCH_ESTOP_STALE = 2
-LATCH_CARRIAGE_CONTACT = 3
 LATCH_STALL = 4
 LATCH_OVER_VELOCITY = 5
 LATCH_GUARD_TIP_LAG = 6
@@ -185,7 +156,9 @@ DECIDE_SERVICE = "/tatbot/decide"  # tatbot_interfaces/srv/Decide
 EVENTS_TOPIC = "/tatbot/events"   # tatbot_interfaces/msg/Event
 SAFETY_TOPIC = "/tatbot/safety"   # tatbot_interfaces/msg/SafetyState, one per arm
 PAGE_TOPIC = "/tatbot/page"       # tatbot_interfaces/msg/Page
-EE_TRACKING_FRAME = "{arm}/gripper_left"   # the frame the overhead fiducial tracker estimates (visiond)
+HEAD_TOPIC = "/tatbot/head"       # geometry_msgs/PoseWithCovarianceStamped (read-only overhead head pose)
+CONSTELLATION_OVERHEAD_TOPIC = "/tatbot/constellation_overhead"  # std_msgs/String JSON (read-only overhead 3D corners)
+EE_TRACKING_FRAME = "{arm}/end_effector"   # the frame the overhead fiducial tracker estimates (visiond)
 
 
 def ee_topic(arm: str) -> str:
@@ -210,6 +183,7 @@ SESSION_NODE = "tatbot_session"
 BRIDGE_NODE = "tatbot_bridge"
 RERUN_NODE = "tatbot_rerun"
 KEYPAD_NODE = "tatbot_keypad"
+ARM_STATE_NODE = "tatbot_arm_state"
 
 # Run-log workflows (~/tatbot-logs/<workflow>/<run-id>/).
 RUN_WORKFLOW_DRAW = "ros-draw"
@@ -229,4 +203,4 @@ def bag_topics(arms) -> tuple[str, ...]:
         per_arm += [f"/{arm_controller(arm)}/controller_state", f"{follow_joint_trajectory(arm)}/_action/feedback",
                     f"{follow_joint_trajectory(arm)}/_action/status", safety_states_topic(arm), ee_topic(arm)]
     return (JOINT_STATES_TOPIC, "/tf", "/tf_static", ROBOT_DESCRIPTION_TOPIC, EVENTS_TOPIC, SAFETY_TOPIC, PAGE_TOPIC,
-            f"{DRAW_ACTION}/_action/feedback", *per_arm)
+            HEAD_TOPIC, CONSTELLATION_OVERHEAD_TOPIC, f"{DRAW_ACTION}/_action/feedback", *per_arm)

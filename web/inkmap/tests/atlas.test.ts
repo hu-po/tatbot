@@ -14,6 +14,7 @@ import {
 } from "../src/core/body.ts";
 import { POSE_CATALOG } from "../src/core/pose.ts";
 import { SITES } from "../src/core/inklang/index.ts";
+import { useStore } from "../src/store.ts";
 
 let atlas: AtlasData;
 let index: AtlasIndex;
@@ -30,6 +31,26 @@ before(async () => {
     skin.centroids.length / 3,
   );
   index = new AtlasIndex(atlas, skin.geometry, skin.centroids);
+});
+
+test("placement on a valid anchor with no design leaves store subscribers idle", (t) => {
+  const anchor = index.anchorFor({ id: "forearm", laterality: "left" });
+  const state = useStore.getState();
+  t.after(() => useStore.setState(state, true));
+  state.setAtlas(index);
+  const changed = t.mock.fn();
+  const unsubscribe = useStore.subscribe(changed);
+  try {
+    state.commit(anchor);
+    state.placeAt("missing-design", anchor, null);
+    assert.equal(changed.mock.callCount(), 0);
+    state.startPlacing("missing-design");
+    changed.mock.resetCalls();
+    state.commit(anchor);
+    assert.equal(changed.mock.callCount(), 0);
+  } finally {
+    unsubscribe();
+  }
 });
 
 test("the atlas is bound to the one reviewed MHR/SOMA surface", () => {

@@ -1,7 +1,7 @@
 ---
 summary: InkLang tattoo-placement language and body-surface grounding
 tags: [inklang, inkmap, placement, schema]
-updated: 2026-09-03
+updated: 2026-11-23
 audience: [artist, dev, contributor]
 ---
 
@@ -30,7 +30,7 @@ body-independent intent -- needs_choice / rejected
 rest-surface resolution = face + barycentric coordinates
         |
         +--> Inkmap preview / manual adjustment
-        +--> PlacementFile v6 (pose is downstream)
+        +--> PlacementFile v7 (pose is downstream)
 ```
 
 ## Examples
@@ -46,22 +46,35 @@ rest-surface resolution = face + barycentric coordinates
 
 The older full tattoo sentence remains compatible, for example “a fine line
 octopus on the left knee ditch.” Only its placement clause is InkLang. The
-motif and style fields are handled by the surrounding legacy TattooRequest
-adapter and may feed Inkgen; they never change how the location is grounded.
+motif and style fields are handled by the surrounding legacy full-sentence
+adapter (`parseSentence` in `web/inkmap/src/core/lang.ts`, which returns that
+file's own `TattooProgram` record, not the `TattooProgram/1` artwork contract)
+and may feed Inkgen; they never change how the location is grounded.
+The adapter uses the rightmost placement marker. In “a skull on the throne on
+the left forearm,” the motif is “skull on the throne.”
 
-Resolve one description offline:
+On a fresh checkout, run `npm ci --prefix web/inkmap` from the repository root
+to install the resolver's dependencies. Then resolve a description offline.
 
 ```bash
-tatbot inkmap resolve \
+scripts/tatbot inkmap resolve \
   --prompt "left upper inner forearm"
 ```
 
-The command emits canonical JSON. Use `--input FILE` for a JSON batch.
-Interactive policy never guesses a missing side, multi-site zone member, or
-`beside` direction: it returns concrete candidates. A non-interactive caller
-must explicitly select `--policy seeded-v1 --seed N`; the policy and seed are
-part of the resolution. Unknown or impossible descriptions return a structured
-`rejected` result.
+The default `interactive` policy returns JSON without prompting. It resolves
+an unambiguous site and returns `needs_choice` with candidates when a side,
+zone member, or `beside` direction needs a choice. For a deterministic choice
+with `--prompt`, pass `--policy seeded-v1 --seed N`. Unknown or impossible
+descriptions return `rejected`.
+
+For a batch, use `--input FILE` or pipe JSON to `--input -`. Put the policy
+and seed in each request that needs a deterministic choice. Results come
+back in input order. For example, this prints `needs_choice` then `resolved`.
+
+```sh
+printf '%s\n' '[{"prompt":"forearm"},{"prompt":"forearm","policy":"seeded-v1","seed":7}]' |
+  scripts/tatbot inkmap resolve --input - | jq -r '.[].status'
+```
 
 ## Intent, atlas, and resolution
 
@@ -79,11 +92,12 @@ A successful path records three independently versioned contracts:
   `relative` walk record. An unresolved result carries candidates or named
   issues instead of an invented anchor.
 
-`actual` always describes the placement that was made, never the wording that
-asked for it. When a seeded policy or an accepted candidate resolves an
-ambiguity, `actual.canonical_phrase` names the side and leaf site that were
-chosen, so it re-resolves to the same anchor; the original wording stays in
-`intent.canonical_phrase` and `intent.description`.
+`actual.site_id` and `actual.laterality` describe where the anchor landed.
+`actual.canonical_phrase` can name a chosen side or leaf site, but a seeded
+choice of either direction for “beside the sternum” gives the same phrase.
+To preserve the exact point, save the resolution with its `body` and `anchor`.
+`intent.description` keeps the original wording and `intent.canonical_phrase`
+its normalized form.
 
 Versions have separate meanings:
 
@@ -91,10 +105,9 @@ Versions have separate meanings:
   laterality, 6 aspects, 3 levels, and 6 relative relation kinds.
 - intent schema 1 describes body-independent meaning.
 - atlas schema 2 describes the sole SOMA-specific grounding dataset.
-- resolver version 2 and resolution schema 2 describe the grounding behavior
-  and its result. Schema 2 adds the optional `relative` walk record. Version 2
-  reads the arm by its own axis (below).
-- PlacementFile version 6 stores all model, identity, topology, and
+- resolver version 3 grounds arm sites against the registered hand and shoulder
+  landmarks. Resolution schema 2 carries the optional `relative` walk record.
+- PlacementFile version 7 stores all model, identity, topology, and
   rest-surface bindings with canonical rest-surface anchors;
   pose does not belong in a PlacementFile.
 
@@ -124,24 +137,36 @@ can sit inside a compound, as in `the back of the left arm`.
 
 ## Relative placement
 
-Relative distance is surface distance, not a Cartesian jump. The resolver
-starts at the referenced default anchor, walks the connected labeled
-rest-surface face graph using centroid-to-centroid edge costs, restricts the
-search to the requested body-frame direction, and selects the deterministic
-face nearest the requested path length. `between` selects the midpoint of the
-shortest connected surface path. A direction that cannot reach the requested
-distance fails with `INKLANG_OFFSET_OUT_OF_BOUNDS`.
+The resolver starts at the anchor for the reference site, including any
+requested aspect or level. It measures shortest paths across adjacent,
+eligible labeled faces by summing the distances between their centroids.
+For a directional offset, it considers endpoints within a band around the
+requested path length that lie in the requested direction from the anchor.
+It weighs distance error, sideways displacement and shortfall along that
+direction. If no endpoint qualifies, it returns `INKLANG_OFFSET_OUT_OF_BOUNDS`.
+For an interactive request such as `beside the sternum`, the left and right
+choices follow the person's own left (+x) and right (−x) in the rest pose.
+Naming the center explicitly, as in `beside the center chest`, also offers both directions.
 
-A resolved relative placement reports what the walk actually did:
+For `between`, the resolver picks the face on the shortest path nearest its
+halfway distance. The result records `requested_m` as `null` and `achieved_m`
+as the distance from the first anchor to that face.
 
-```json
-"relative": {
-  "kind": "below",
-  "requested_m": 0.0508,
-  "achieved_m": 0.049796991458917020,
-  "reference_face": 6540
-}
+When both endpoints need a side, the intent lists the four ordered side pairs
+under `laterality`. For example, `left:right` means the first site is on the
+left and the second is on the right. The interactive labels name both endpoints,
+including when two pairs reach the same face.
+
+To inspect the two-inch example on the current atlas, use `jq` to select the
+resolver's `relative` record.
+
+```sh
+scripts/tatbot inkmap resolve --prompt "two inches below the left collarbone" | jq -e '.relative'
 ```
+
+`reference_face` is the left collarbone face where the walk starts. The
+resolution's `anchor.face` is where it ends. Compare `requested_m` (0.0508 m)
+with `achieved_m` to see how far the walk went on this mesh.
 
 `achieved_m` is surface path length, not straight-line distance, so it exceeds
 the chord between the two anchors wherever the body curves. The walk cannot
@@ -180,18 +205,22 @@ candidates for a pose, but it cannot redefine the requested site.
 
 The vocabulary source is
 [`config/inkmap/sites.json`](../config/inkmap/sites.json). Site identifiers are
-stable machine keys. Add colloquial wording as an alias when meaning is
-unchanged; add a leaf only when it represents a distinct commercial placement,
-and bump the lexicon version when the accepted meaning changes. Aspects and
-levels refine an existing leaf instead of multiplying near-duplicate site ids.
-A zone is explicitly non-unique and therefore resolves to candidates or a
-named deterministic policy.
+stable machine keys, cross-referenced to the Foundational Model of Anatomy
+(FMA 5.1.0, Structural Informatics Group, University of Washington, CC BY 4.0)
+and Uberon (CC BY 3.0) where a body/surface/skin region class exists (omitted
+where an ontology only models an underlying bone, muscle, tendon, or joint). Add
+colloquial or clinical wording as an alias when
+meaning is unchanged; add a leaf only when it represents a distinct commercial
+placement, and bump the lexicon version when the accepted meaning changes.
+Aspects and levels refine an existing leaf instead of multiplying near-duplicate
+site ids. A zone is explicitly non-unique and therefore resolves to candidates
+or a named deterministic policy.
 
 Every vocabulary or geometry change must regenerate the normative corpus and
 the SOMA atlas, pass exhaustive containment and determinism checks, and receive a
 visual anchor review. The checked-in
 [`config/inkmap/examples/inklang/corpus-v1.json`](../config/inkmap/examples/inklang/corpus-v1.json) contains
-146 cases covering the fixed body and all grounding axes. Structured issue meanings are in
+168 cases covering the fixed body and all grounding axes. Structured issue meanings are in
 [`config/inkmap/inklang-errors.json`](../config/inkmap/inklang-errors.json).
 
 ## Schemas, implementation, and checks

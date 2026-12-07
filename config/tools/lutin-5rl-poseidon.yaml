@@ -1,0 +1,102 @@
+# Ambition Lutin rotary machine fitted with a Poseidon 1205RL cartridge: 5 round
+# liner, 0.35 mm (#12 standard) needles. Shorter needle extension (~2.0 mm past
+# the tube at the bottom of the stroke) than the 1005RL MAST Pro / 1003RL HAWINK.
+schema_version: 2
+tool_id: lutin-5rl-poseidon
+kind: rotary_pen
+substrate: silicon_skin
+substrates: ["silicon_skin", "human_skin"]
+display_name: "Ambition Lutin + Poseidon 1205RL"
+body: "Ambition Lutin Rotary (short pen, RCA)"
+cartridge: "Poseidon 1205RL, 5 round liner, 0.35 mm (#12)"
+prompt_phrase: "using a 5RL liner"
+
+profile: [
+  [-0.042,  0.0165 ],
+  [ 0.005,  0.0165 ],
+  [ 0.013,  0.016  ],
+  [ 0.038,  0.016  ],
+  [ 0.0385, 0.0070 ],
+  [ 0.0530, 0.0070 ],
+  [ 0.0553, 0.0039 ],
+  [ 0.0580, 0.0028 ],
+  [ 0.0606, 0.0020 ],
+  [ 0.0630, 0.00145],
+  [ 0.0660, 0.0012 ],
+  [ 0.0685, 0.0009 ],
+  [ 0.074,  0.0005 ]
+]
+tip_detail:
+  kind: needles
+  count: 5
+  radius_m: 0.000175
+  length_m: 0.0020
+  color: "0.80 0.81 0.84 1"
+contact_radius_m: 0.00065
+
+tip_mesh: pen_tip.stl
+tip_mesh_scale: [1.0, 1.0, 0.78]
+
+# 4.0 mm cam recommended for bold #12 5RL linework (6.0-7.0 V silicone, 7.0-8.0 V human skin).
+stroke_mm: 4.0
+
+# Poseidon 1205RL needles extend ~2.0 mm past the tube end at bottom of stroke (operator, 2026-11-30).
+needle_reach_mm: 2.0
+tip_out_at_top_mm: null
+
+rings: []
+body_color: "0.04 0.04 0.045 1"
+tip_color: "0.93 0.93 0.92 1"
+
+mount: tool_mount
+mass_kg: 0.113
+com_z_m: null
+
+tip_tolerance_m: 0.025
+seat_tolerance_deg: 15.0
+
+dip:
+  above_ink_m: 0.0015      # keep the plastic tube end 1.5 mm clear of the declared ink level so only the needles dip
+  dwell_s: 2.0
+  drain_s: 1.0             # hold over the rim with machine running so excess ink falls back into the cap, not onto skin
+  drain_above_rim_m: 0.002
+  hover_m: 0.008
+  speed_m_s: 0.010
+  wall_margin_m: 0.0015
+  mm_per_dip: 100.0
+  uptake_ul: 25.0
+  mm_per_dip_by_ink:
+    nighthawk_black: 100.0
+    kuro_sumi_black: 85.0
+  rinse_dwell_s: 30.0
+  rinse_above_ink_m: 0.0
+  rinse_first_dip_dwell_x: 2.0
+
+ink:
+  mode: real
+  charge_capacity_ul: 2.0
+  uptake_ul: 1.5
+  deposit_ul_per_mm: 0.004
+  bleed_ul_per_s: 0.01
+  dip_depth_m: 0.003
+  dip_dwell_s: 0.4
+  min_fill_frac: 0.25
+
+calibration:
+  contact_reference: tube_end
+  accuracy_profile: needle-tube
+  feature: "the cartridge nozzle's end, needles retracted"
+  face_kind: halo
+  wall_radius_m: 0.00075
+  face_radius_m: 0.0003
+  rim_touch_radius_m: 0.0004
+  side_touch_height_m: 0.003
+
+measured:
+  status: assumed
+  utc: 2026-11-30T00:00:00Z
+  method: "Poseidon 1205RL needle_reach_mm=2.0 observed on 2026-11-30; nozzle profile carries 3RL/5RL until dedicated silhouette"
+  note: |
+    SOURCED: cartridge code 1205RL: #12 = 0.35 mm standard needle gauge, 05 = 5
+    needles, RL = round liner. Recommended operating voltage 6.0-7.0 V silicone,
+    7.0-8.0 V human skin, 4.0 mm stroke cam for bold lining.

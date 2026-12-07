@@ -60,12 +60,16 @@ class Claim:
 
     def __init__(self, root: Path = ROOT, wait_s: float = WAIT_S, log=None):
         self._handle = _lock(root / "claims", fcntl.LOCK_SH)
-        deadline = time.monotonic() + wait_s
-        while not _free(root / "feed"):
-            if time.monotonic() >= deadline:
-                (log or _stderr)(f"the idle feed kept the wrist D405s {wait_s:g} s; opening anyway")
-                break
-            time.sleep(0.05)
+        try:
+            deadline = time.monotonic() + wait_s
+            while not _free(root / "feed"):
+                if time.monotonic() >= deadline:
+                    (log or _stderr)(f"the idle feed kept the wrist D405s {wait_s:g} s; opening anyway")
+                    break
+                time.sleep(0.05)
+        except BaseException:
+            self.release()
+            raise
 
     def release(self) -> None:
         if self._handle is not None:
@@ -107,19 +111,27 @@ class IdleFeed:
 
     def _open(self) -> None:
         self._handle = _lock(self.root / "feed", fcntl.LOCK_SH)
-        if claimed(self.root):   # a claim that came in after the last look: it is waiting for this lock
+        try:
+            if claimed(self.root):   # a claim that came in after the last look: it is waiting for this lock
+                self._release()
+                return
+            self.preview = self.start()
+        except BaseException:
             self._release()
-            return
-        self.preview = self.start()
+            raise
+        if self.preview is None:
+            self._release()
 
     def _close(self) -> None:
         preview, self.preview = self.preview, None
-        if preview is not None:
-            preview.close()
-            thread = getattr(preview, "thread", None)
-            if thread is not None:
-                thread.join(JOIN_S)
-        self._release()
+        try:
+            if preview is not None:
+                preview.close()
+                thread = getattr(preview, "thread", None)
+                if thread is not None:
+                    thread.join(JOIN_S)
+        finally:
+            self._release()
 
     def _release(self) -> None:
         if self._handle is not None:

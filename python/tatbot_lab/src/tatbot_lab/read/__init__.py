@@ -2,7 +2,7 @@
 
 `frames` puts a view's before and after frames on a cell's raster by the print's markers and fuses a scan's views;
 `diff` differences them, cancelling the print; `measure` turns the difference into a cell's numbers. `read_cell` is
-the whole read of one cell from (before, after) frame pairs: one pair from a rest view, or one per hold of a scan. OpenCV and the fiducials package (scripts/vision) are needed here and nowhere else in the lab.
+the whole read of one cell from (before, after) frame pairs: one pair from a rest view, or one per hold of a scan. OpenCV, SciPy and the fiducials package (scripts/vision) are needed here and nowhere else in the lab.
 """
 from __future__ import annotations
 
@@ -27,10 +27,8 @@ def read_cell(cell: dict, technique: str, settings: dict, views: list[tuple[np.n
     of the alignment and the brightness match with this one."""
     strokes = [np.asarray(s, float) for s in cell["strokes_mm"]]
     frame = frames.frame_for(strokes)
-    pts = np.vstack(strokes)
-    centre = pts.mean(axis=0)
-    lo, hi = pts.min(axis=0) - diff.KEEP_OUT_MM, pts.max(axis=0) + diff.KEEP_OUT_MM
-    changed = [(*lo, *hi)] + [_box(o) for o in others]
+    centre = np.vstack(strokes).mean(axis=0)
+    changed = [_box(cell), *(_box(o) for o in others)]
     pairs, unplaced = [], []
     for before, after in views:   # a run's holds aim one at each cell: one aimed at a cell across the sheet may not
         try:                      # see this one's markers, and is left out of its read (2026-11-09)
@@ -38,7 +36,8 @@ def read_cell(cell: dict, technique: str, settings: dict, views: list[tuple[np.n
         except frames.UnplacedError as error:
             unplaced.append(str(error))
     if not pairs:
-        raise ValueError(f"cell {cell['id']}: no view places it: {unplaced[0]}")
+        reason = unplaced[0] if unplaced else "no views given"
+        raise ValueError(f"cell {cell['id']}: no view places it: {reason}")
     fused = frames.fuse(pairs)
     x, y = frame.page()
     keep_out = np.zeros(x.shape, bool)
@@ -50,6 +49,8 @@ def read_cell(cell: dict, technique: str, settings: dict, views: list[tuple[np.n
            "ecc": round(min(p["ecc"] for p in pairs), 4), "noise_dL": round(d.noise, 2)}
     if technique in STRAIGHT:
         out.update(measure.straight(d, frame, strokes, technique, settings, cell.get("dips_mm", ())))
+    elif technique == "wave":
+        out.update(measure.curve(d, frame, strokes))
     else:
         out.update(measure.corners(d, frame, strokes))
     return out

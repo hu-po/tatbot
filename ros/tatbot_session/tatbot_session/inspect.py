@@ -1,7 +1,10 @@
 """Wrist camera observation, page-depth fitting and print/ink inspection; see ros/README.md."""
 from __future__ import annotations
 
+import collections
+import contextlib
 import functools
+import hashlib
 import itertools
 import re
 import sys
@@ -19,7 +22,7 @@ from rgbd_geometry import depth_points, page_height_from_depth  # noqa: E402,F40
 
 # The stock chain's optical frames (z forward, x right, y down): the session camera's on an arm vision.toml mounts no
 # wrist camera on (a simulator's, a test's); camera_frame finds a mounted one's.
-CAMERA_FRAME = "{arm}/realsense_color_optical_frame"
+CAMERA_FRAME = "{arm}/realsense1_color_optical_frame"
 
 
 def page_extent(size_m, more_m: float = 0.010) -> tuple[float, float, float, float]:
@@ -28,14 +31,20 @@ def page_extent(size_m, more_m: float = 0.010) -> tuple[float, float, float, flo
     return (-hx, -hy, hx, hy)
 
 
-def camera_frame(arm: str, stream: str = "color") -> str:
-    """The session camera's optical frame on `arm` (`stream` color or depth): the one vision.toml binds to the role
-    stack.yaml page.locate.camera names, when that camera rides `arm` (the xArm's xarm/realsense2_*, the WXAI wrist's
-    right/realsense_*); else the stock chain's (CAMERA_FRAME, DEPTH_FRAME)."""
-    import wrist_cameras
+def session_role() -> str:
+    """The session camera's vision.toml role, stack.yaml page.locate.camera ("" when it names none): the wrist D405
+    whose frames are a reading's own, the others voting beside it (page.locate.cameras)."""
     from tatbot_description import load_stack
 
-    role = (load_stack()["page"].get("locate") or {}).get("camera")
+    return str((load_stack()["page"].get("locate") or {}).get("camera") or "")
+
+
+def camera_frame(arm: str, stream: str = "color") -> str:
+    """The session camera's optical frame on `arm` (`stream` color or depth): the one vision.toml binds to its role
+    (session_role), with the primary xArm D405 as the default."""
+    import wrist_cameras
+
+    role = session_role()
     bound = _bound_frames(str(wrist_cameras.registry_path(repo_root())), arm, stream) if role else {}
     return bound.get(role) or (CAMERA_FRAME if stream == "color" else DEPTH_FRAME).format(arm=arm)
 
@@ -82,9 +91,9 @@ SIDE_LINKS = ("{arm}/link_3", "{arm}/link_4", "{arm}/link_5", "{arm}/link_6")
 # The wrist's own bodies, which the pen's clearance says nothing about (wrist_bodies): the fiducial cube's tag faces,
 # the wrist cameras (on the xArm since 2026-11-08) and the tool mount. A view keeps each on the arm's side
 # and BODY_CLEARANCE_M over the page: the last post-draw view (roll 90) put the cube's lowest tag face 33 mm over
-# the table and 140-180 mm past the camera toward the palette (2026-09-30). The cube's tags are 47 mm, so 70 mm to
-# a face centre keeps its corners clear. Over 51 locate views of 2026-10-23 the lower camera stood 141 mm over the
-# page at least and up to 69 mm past its centre line: within a top-down view's TOP_DOWN_SIDE_M (41 of 42 were).
+# the table and 140-180 mm past the camera toward the palette (2026-09-30). The xArm cube's tags are 46 mm on a side,
+# so 70 mm to a face centre keeps its corners clear. Over 51 locate views of 2026-10-23 the lower camera stood at least
+# 141 mm over the page and up to 69 mm past its centre line: within a top-down view's TOP_DOWN_SIDE_M (41 of 42 were).
 CAMERA_LINK = r"realsense\w*_link"   # a wrist D405's camera link in the stock chain, however its prefix names it
 BODY_CLEARANCE_M = 0.070
 # A view stays near the pen-down pose over its target, not the folded sleep pose: scored from the sleep pose, the
@@ -100,14 +109,12 @@ def _frames_named(kin, pattern: str) -> list[str]:
 
 
 def cube_frames(kin) -> list[str]:
-    """The wrist cube's tag faces: every generated wrist fiducial on the arm (the WXAI's 2, 3 and 4, the xArm's 5, 30
-    and 4)."""
+    """The wrist cube's tag faces: every generated wrist fiducial on the arm (the xArm's 5, 30 and 4)."""
     return _frames_named(kin, WRIST_TAG)
 
 
 def camera_links(kin) -> list[str]:
-    """Each wrist D405's camera link on the arm (the WXAI wrist's realsense_link and realsense_lower_link, the xArm's
-    realsense1_link and realsense2_link)."""
+    """Each wrist D405's camera link on the arm (the xArm's realsense1_link and realsense2_link)."""
     return _frames_named(kin, CAMERA_LINK)
 
 
@@ -326,13 +333,15 @@ def aim(kin, solve_ik, base_from_page, xy, q_seed, *, frame: str, clearance_m: f
     joint distance from it: scored from the folded sleep pose, the chooser picked contortions, and one folded
     the cube into the arm's own upper link (2026-09-30). With `self_gap` (Guard.self_gap for this arm) the view
     and the straight joint way to it from q_seed keep the arm off itself (path_clear).
-    The right wrist D405 sits ~48 deg off the pen axis; the pen reaches ~160 mm past it, so the nearest pose
-    with the pen 15 mm clear is ~180 mm out (~3.7 px/mm). With `max_y`, the camera and the wrist links stay at
-    base y <= max_y, so the right arm keeps to its own side of the table, clear of the palette mid-table; the
-    wrist's bodies (wrist_bodies) keep to it too, and stay `body_clearance_m` over the page wherever the pen is.
+    The wrist D405 sits ~48 deg off the pen axis and ~160 mm from the tip. The nearest default search distance
+    is 180 mm (~3.6 px/mm nominal optical scale). The inspection client requests 15 mm pen clearance by default.
+    The pose is selected relative to the pen-down reference. The inspection client's `max_y` keeps the named
+    camera and wrist frames at or below the design’s base-y limit. The wrist bodies also stay at least
+    `body_clearance_m` over the page.
     A view whose revolute joints come within `margin_rad` of their limits is skipped (ready.MARGIN_RAD, twice
     the planner's guard): the next plan starts from it, and one left joint_1 at -0.004 rad, which the planner
-    refused to leave (bench 2026-09-27). With `max_arm_rad`, joint_0-joint_2 within it of the reference too.
+    refused to leave (bench 2026-09-27). With `max_arm_rad`, the placing joints (`base`, `shoulder`, `elbow` roles;
+    `joint1`-`joint4` on the xArm) stay within it of the reference too.
     With `see` (base_from_camera -> the print's markers it sees: markers_seen) the views seeing the most that are
     reachable come first, solved in that order (most never are), and `around` moves the point looked at aside.
     Returns (q, {"tilt_deg", "azimuth_deg", "distance_m", "roll_deg", "aside_m", "seen", "cost"}) or None."""
@@ -345,8 +354,6 @@ def aim(kin, solve_ik, base_from_page, xy, q_seed, *, frame: str, clearance_m: f
     if ref is None:
         return None
     seed = ref.copy()
-    if kin.carriage is not None:
-        seed[kin.carriage] = q_seed[kin.carriage]
     placing = list(kin.arm_model.of_roles("base", "shoulder", "elbow"))   # the arm, not its wrist
     weights = np.asarray(kin.arm_model.view_weights)
     cube, mount = cube_frames(kin), (frames_of(kin, q_seed, ("{arm}/tool_mount",)) or [None])[0]
@@ -405,12 +412,10 @@ def over_centre(kin, solve_ik, base_from_page, xy, q_seed, heading, *, frame: st
     the page (view_clear), its straight way from q_seed off the arm itself (path_clear); with `see`, the print's markers
     the camera `frame` sees there (else None). (q, {"over_m", "seen"}) or None. No side line: the ready pose under it
     has none, and a wrist tag stood 1-13 mm past the top-down views' over 5 of those 37 pages."""
-    from tatbot_session import geometry
+    from tatbot_session import geometry, ready
 
     page = np.asarray(base_from_page, float)
-    start = np.asarray(kin.arm_model.rest if seed is None else seed, float).copy()
-    if kin.carriage is not None:
-        start[kin.carriage] = q_seed[kin.carriage]
+    start = ready.default_seed(kin) if seed is None else np.asarray(seed, float).copy()
     try:
         q = np.asarray(solve_ik(kin, geometry.tool_down_pose(page, xy, height_m, heading), start), float)
     except ValueError:
@@ -495,6 +500,69 @@ def page_grid(extent_m, px_per_mm: float):
 
 
 SKIN_FACING = 0.3   # a curved page's skin is rectified where it faces the camera within ~73 deg
+_GRID_SURFACE_CACHE_SIZE = 8
+_GRID_SURFACE_LOCK = threading.Lock()
+_GRID_SURFACE_CACHE: collections.OrderedDict = collections.OrderedDict()
+
+
+def _project_cam(cam: np.ndarray, k: np.ndarray, dist: np.ndarray) -> np.ndarray:
+    x, y = cam[:, 0] / cam[:, 2], cam[:, 1] / cam[:, 2]
+    k1, k2, p1, p2, k3 = (list(np.asarray(dist, float)) + [0.0] * 5)[:5]
+    r2 = x * x + y * y
+    radial = 1 + k1 * r2 + k2 * r2 * r2 + k3 * r2 ** 3
+    xd = x * radial + 2 * p1 * x * y + p2 * (r2 + 2 * x * x)
+    yd = y * radial + p1 * (r2 + 2 * y * y) + 2 * p2 * x * y
+    return np.c_[k[0, 0] * xd + k[0, 2], k[1, 1] * yd + k[1, 2]]
+
+
+def _surface_grid_local(surface, extent_m, px_per_mm: float):
+    """Cached page-frame (shape, uv_grid, local_points, local_normals) for a PageSurface on page_grid(extent_m, px_per_mm).
+
+    A curved page keeps one HeightField and Chart across every frame of a draw while only cam_from_page changes;
+    caching the chart-inversion and spline evaluation avoids repeating them on the same grid every frame.
+    """
+    h = hashlib.blake2b(digest_size=16)
+    h.update(np.ascontiguousarray(surface.height.coeffs).tobytes())
+    h.update(np.ascontiguousarray(surface.chart.u).tobytes())
+    h.update(np.ascontiguousarray(surface.chart.v).tobytes())
+    key = (tuple(float(v) for v in extent_m), float(px_per_mm),
+           tuple(float(v) for v in surface.height.extent),
+           float(surface.chart.x0), float(surface.chart.y0), float(surface.chart.step),
+           surface.height.coeffs.shape, surface.chart.u.shape, h.digest())
+    with _GRID_SURFACE_LOCK:
+        cached = _GRID_SURFACE_CACHE.get(key)
+        if cached is not None:
+            _GRID_SURFACE_CACHE.move_to_end(key)
+            return cached
+    gx, gy = page_grid(extent_m, px_per_mm)
+    page = np.c_[gx.ravel(), gy.ravel()]
+    local, normals = surface.lift_local(page)
+    entry = (gx.shape, page, local, normals)
+    with _GRID_SURFACE_LOCK:
+        _GRID_SURFACE_CACHE[key] = entry
+        _GRID_SURFACE_CACHE.move_to_end(key)
+        while len(_GRID_SURFACE_CACHE) > _GRID_SURFACE_CACHE_SIZE:
+            _GRID_SURFACE_CACHE.popitem(last=False)
+    return entry
+
+
+def _grid_to_pixel(extent_m, px_per_mm: float, base_from_page: np.ndarray, base_from_camera: np.ndarray,
+                   k: np.ndarray, dist: np.ndarray, surface=None) -> tuple[tuple[int, int], np.ndarray, np.ndarray]:
+    from tatbot_motion.surface import PageSurface
+
+    if surface is not None and type(surface) is PageSurface:
+        shape, page, local, normals = _surface_grid_local(surface, extent_m, px_per_mm)
+        pose = np.asarray(base_from_page, float)
+        lifted = local @ pose[:3, :3].T + pose[:3, 3]
+        normals_base = normals @ pose[:3, :3].T
+        cam_from_base = np.linalg.inv(base_from_camera)
+        cam = (cam_from_base @ np.c_[lifted, np.ones(len(lifted))].T)[:3].T
+        facing = -np.sum((normals_base @ cam_from_base[:3, :3].T) * cam, axis=1) / np.linalg.norm(cam, axis=1)
+        cam[facing < SKIN_FACING] = np.nan
+        return shape, page, _project_cam(cam, k, dist)
+    gx, gy = page_grid(extent_m, px_per_mm)
+    page = np.c_[gx.ravel(), gy.ravel()]
+    return gx.shape, page, page_to_pixel(page, base_from_page, base_from_camera, k, dist, surface)
 
 
 def page_to_pixel(points_page: np.ndarray, base_from_page: np.ndarray, base_from_camera: np.ndarray,
@@ -512,13 +580,7 @@ def page_to_pixel(points_page: np.ndarray, base_from_page: np.ndarray, base_from
         cam = (cam_from_base @ np.c_[lifted, np.ones(len(lifted))].T)[:3].T
         facing = -np.sum((normals @ cam_from_base[:3, :3].T) * cam, axis=1) / np.linalg.norm(cam, axis=1)
         cam[facing < SKIN_FACING] = np.nan
-    x, y = cam[:, 0] / cam[:, 2], cam[:, 1] / cam[:, 2]
-    k1, k2, p1, p2, k3 = (list(np.asarray(dist, float)) + [0.0] * 5)[:5]
-    r2 = x * x + y * y
-    radial = 1 + k1 * r2 + k2 * r2 * r2 + k3 * r2 ** 3
-    xd = x * radial + 2 * p1 * x * y + p2 * (r2 + 2 * x * x)
-    yd = y * radial + p1 * (r2 + 2 * y * y) + 2 * p2 * x * y
-    return np.c_[k[0, 0] * xd + k[0, 2], k[1, 1] * yd + k[1, 2]]
+    return _project_cam(cam, k, dist)
 
 
 def rectify(image: np.ndarray, base_from_page, base_from_camera, k, dist, extent_m, px_per_mm: float,
@@ -527,11 +589,10 @@ def rectify(image: np.ndarray, base_from_page, base_from_camera, k, dist, extent
     curved page's `surface` onto it, in the print's millimetres (page_to_pixel)."""
     import cv2
 
-    gx, gy = page_grid(extent_m, px_per_mm)
-    uv = page_to_pixel(np.c_[gx.ravel(), gy.ravel()], base_from_page, base_from_camera, k, dist, surface)
+    shape, _, uv = _grid_to_pixel(extent_m, px_per_mm, base_from_page, base_from_camera, k, dist, surface)
     uv = np.where(np.isfinite(uv), uv, -1.0)   # unseen skin: outside the image, black
-    mx = uv[:, 0].reshape(gx.shape).astype(np.float32)
-    my = uv[:, 1].reshape(gx.shape).astype(np.float32)
+    mx = uv[:, 0].reshape(shape).astype(np.float32)
+    my = uv[:, 1].reshape(shape).astype(np.float32)
     return cv2.remap(image, mx, my, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
 
 
@@ -569,18 +630,43 @@ def median_stack(images) -> np.ndarray:
 
 
 def configured_serial() -> str:
-    """The serial of the wrist D405 stack.yaml's page.locate.camera names by its vision.toml role, "" when it names none:
-    every opener's default, as a second D405 shares the ros node's USB (2026-10-23) and no serial opened whichever
-    enumerated first."""
+    """The session camera's serial (session_role, through vision.toml), "" when stack.yaml names none: every opener's
+    default, as a second D405 shares the ros node's USB (2026-10-23) and no serial opened whichever enumerated
+    first."""
     import wrist_cameras
-    from tatbot_description import load_stack
 
-    if not (role := (load_stack()["page"].get("locate") or {}).get("camera")):
+    if not (role := session_role()):
         return ""
     for camera in wrist_cameras.registry(repo_root()):
         if camera["role"] == role:
             return camera["serial"]
     raise RuntimeError(f"stack.yaml page.locate.camera {role!r}: no D405 of that role in vision.toml")
+
+
+def wrist_source(stack: dict | None = None) -> dict:
+    """stack.yaml `wrist_source`: who opens the wrist D405s (ros/README.md, beside the wrist tap).
+    `mode: device` (the default) opens each one in the reading's own process (WristCamera); `owner` reads them from
+    their owner's stream (owner_camera)."""
+    from tatbot_description import load_stack
+
+    source = dict(((stack if stack is not None else load_stack()).get("wrist_source")) or {})
+    if (mode := source.setdefault("mode", "device")) not in ("device", "owner"):
+        raise ValueError(f"stack.yaml wrist_source.mode {mode!r}: device or owner")
+    return source
+
+
+def open_wrist_camera(serial: str = "", *, stack: dict | None = None, **kwargs):
+    """The wrist D405 `serial` (stack.yaml's by role when empty) as `wrist_source` has it: WristCamera(serial,
+    **kwargs) opened here, or owner_camera.OwnerWristCamera on the owner's stream. Every reading opens its camera
+    through this, so with an owner nothing else opens a D405."""
+    source = wrist_source(stack)
+    if source["mode"] == "device":
+        return WristCamera(serial, **kwargs)
+    from tatbot_session import owner_camera
+
+    return owner_camera.OwnerWristCamera(serial, socket=str(source.get("socket", owner_camera.SOCKET)),
+                                         keep=int(source.get("keep", owner_camera.KEEP)),
+                                         wait_s=float(source.get("wait_s", owner_camera.WAIT_S)), **kwargs)
 
 
 class WristCamera:
@@ -595,38 +681,43 @@ class WristCamera:
         import pyrealsense2 as rs
 
         self.rs = rs
+        self.tap = self.preview = None
+        self.lock = threading.Lock()
+        started = False
         self.claim = wrist_claim.Claim() if claim else None
-        self.pipe = rs.pipeline()
-        serial = serial or configured_serial()
         try:
-            profile, fps = self._start(serial, width, height, fps, depth)
+            self.pipe = rs.pipeline()
+            serial = serial or configured_serial()
+            profile, rate = self._start(serial, width, height, fps, depth)
+            started = True
+            self._report_link(profile, width, height, rate, fps)
+            intr = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
+            self.k = np.array([[intr.fx, 0, intr.ppx], [0, intr.fy, intr.ppy], [0, 0, 1]])
+            self.dist = np.array(intr.coeffs[:5], dtype=float)
+            self.model = str(intr.model)
+            self.serial = profile.get_device().get_info(rs.camera_info.serial_number)
+            self.depth, self.fps, self.stamp_ns = depth, rate, None
+            self.align = rs.align(rs.stream.color) if depth and aligned else None
+            if depth:
+                dp = profile.get_stream(rs.stream.depth).as_video_stream_profile()
+                di = dp.get_intrinsics()
+                ex = dp.get_extrinsics_to(profile.get_stream(rs.stream.color))
+                self.k_depth = self.k if self.align else np.array([[di.fx, 0, di.ppx], [0, di.fy, di.ppy], [0, 0, 1]])
+                self.depth_scale = float(profile.get_device().first_depth_sensor().get_depth_scale())
+                self.depth_metadata = {"serial": self.serial, "aligned_to_color": bool(self.align),
+                                       "depth_units_m": self.depth_scale, "width": di.width, "height": di.height,
+                                       "color_intrinsics": {"k": self.k.tolist(), "coeffs": self.dist.tolist(), "model": self.model},
+                                       "color_from_depth": {"rotation": list(ex.rotation), "translation_m": list(ex.translation),
+                                                            "rotation_layout": "column_major"},
+                                       "intrinsics": {"fx": di.fx, "fy": di.fy, "ppx": di.ppx, "ppy": di.ppy,
+                                                      "model": str(di.model), "coeffs": list(di.coeffs)}}
+            for _ in range(30):   # auto exposure settles
+                self.pipe.wait_for_frames(5000)
+            self.tap = tap(self) if tap else None
+            self.preview = preview() if preview else None
         except BaseException:
-            self._release_claim()
+            self._cleanup(stop_pipe=started)
             raise
-        intr = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
-        self.k = np.array([[intr.fx, 0, intr.ppx], [0, intr.fy, intr.ppy], [0, 0, 1]])
-        self.dist = np.array(intr.coeffs[:5], dtype=float)
-        self.model = str(intr.model)
-        self.serial = profile.get_device().get_info(rs.camera_info.serial_number)
-        self.depth, self.fps, self.lock, self.stamp_ns = depth, fps, threading.Lock(), None
-        self.align = rs.align(rs.stream.color) if depth and aligned else None
-        if depth:
-            dp = profile.get_stream(rs.stream.depth).as_video_stream_profile()
-            di = dp.get_intrinsics()
-            ex = dp.get_extrinsics_to(profile.get_stream(rs.stream.color))
-            self.k_depth = self.k if self.align else np.array([[di.fx, 0, di.ppx], [0, di.fy, di.ppy], [0, 0, 1]])
-            self.depth_scale = float(profile.get_device().first_depth_sensor().get_depth_scale())
-            self.depth_metadata = {"serial": self.serial, "aligned_to_color": bool(self.align),
-                                   "depth_units_m": self.depth_scale, "width": di.width, "height": di.height,
-                                   "color_intrinsics": {"k": self.k.tolist(), "coeffs": self.dist.tolist(), "model": self.model},
-                                   "color_from_depth": {"rotation": list(ex.rotation), "translation_m": list(ex.translation),
-                                                        "rotation_layout": "column_major"},
-                                   "intrinsics": {"fx": di.fx, "fy": di.fy, "ppx": di.ppx, "ppy": di.ppy,
-                                                  "model": str(di.model), "coeffs": list(di.coeffs)}}
-        for _ in range(30):   # auto exposure settles
-            self.pipe.wait_for_frames(5000)
-        self.tap = tap(self) if tap else None
-        self.preview = preview() if preview else None
 
     # Slower rates a D405 offers at a size when its link cannot carry the asked one: on USB 2.1 it streams colour and
     # depth at 1280x720 only at 5 fps. Both wrist D405s share one cable and hub on the xArm, and one of them came up
@@ -639,12 +730,12 @@ class WristCamera:
         rates = (fps, *(r for r in self.SLOWER_FPS if r < fps))
         for rate in rates[:-1]:
             try:
-                return self._open(serial, width, height, rate, depth, fps), rate
+                return self._open(serial, width, height, rate, depth), rate
             except RuntimeError:   # "Couldn't resolve requests": not at this rate on this link
                 continue
-        return self._open(serial, width, height, rates[-1], depth, fps), rates[-1]
+        return self._open(serial, width, height, rates[-1], depth), rates[-1]
 
-    def _open(self, serial: str, width: int, height: int, rate: int, depth: bool, asked: int):
+    def _open(self, serial: str, width: int, height: int, rate: int, depth: bool):
         rs = self.rs
         cfg = rs.config()
         if serial:
@@ -652,7 +743,10 @@ class WristCamera:
         cfg.enable_stream(rs.stream.color, width, height, rs.format.bgr8, rate)
         if depth:
             cfg.enable_stream(rs.stream.depth, width, height, rs.format.z16, rate)
-        profile = self.pipe.start(cfg)
+        return self.pipe.start(cfg)
+
+    def _report_link(self, profile, width: int, height: int, rate: int, asked: int) -> None:
+        rs = self.rs
         device = profile.get_device()
         usb = (device.get_info(rs.camera_info.usb_type_descriptor)
                if device.supports(rs.camera_info.usb_type_descriptor) else "unknown")
@@ -663,7 +757,6 @@ class WristCamera:
             print(f"{name}: on a USB {usb} link, not USB 3: {width}x{height} at {rate} fps as asked, but 1280x720 "
                   f"colour and depth only at {self.SLOWER_FPS[-1]} fps", file=sys.stderr, flush=True)
         self.USB2_SEEN.add(name)
-        return profile
 
     def grab(self, n: int) -> list[np.ndarray]:
         return self.grab_both(n)[0]
@@ -672,9 +765,9 @@ class WristCamera:
         """n colour frames, and n depth frames in metres (empty without depth); `fresh`: none queued before the call
         (a camera kept open while the arm moved), so they are taken where the arm stands now."""
         colors, depths = [], []
-        self.capture_timestamps = []
-        self.raw_depth = []
         with self.lock:
+            self.capture_timestamps = []
+            self.raw_depth = []
             while fresh and self.pipe.poll_for_frames():
                 pass
             for _ in range(n):
@@ -695,9 +788,11 @@ class WristCamera:
                                                     "depth_domain": str(frame.get_frame_timestamp_domain()),
                                                     "color_ms": fs.get_color_frame().get_timestamp(),
                                                     "color_domain": str(fs.get_color_frame().get_frame_timestamp_domain())})
-        self.stamp_ns = time.time_ns()   # the stamp the tap publishes the last frame at (wrist_tap.show_markers)
+            self.stamp_ns = time.time_ns()   # the stamp the tap publishes the last frame at (wrist_tap.show_markers)
+            last_depth = self.raw_depth[-1] if self.depth and self.raw_depth else None
+            stamp_ns = self.stamp_ns
         if self.tap is not None and colors:   # references only; the tap thread encodes and publishes
-            self.tap.put(colors[-1], self.raw_depth[-1] if self.depth else None, self.stamp_ns)
+            self.tap.put(colors[-1], last_depth, stamp_ns)
         return colors, depths
 
     def close(self) -> None:
@@ -711,12 +806,24 @@ class WristCamera:
             self.pipe.stop()
         self._release_claim()
 
+    def _cleanup(self, *, stop_pipe: bool) -> None:
+        """Attempt every release after a failed open, preserving the initialization exception."""
+        for part in (self.preview, self.tap):
+            if part is not None:
+                with contextlib.suppress(BaseException):
+                    part.close()
+        if stop_pipe:
+            with contextlib.suppress(BaseException), self.lock:
+                self.pipe.stop()
+        with contextlib.suppress(BaseException):
+            self._release_claim()
+
     def _release_claim(self) -> None:
         if self.claim is not None:
             self.claim.release()
 
 
-DEPTH_FRAME = "{arm}/realsense_depth_optical_frame"
+DEPTH_FRAME = "{arm}/realsense1_depth_optical_frame"
 
 
 def fuse_heights(sources: list[tuple[str, float, float]], *, warn_m: float) -> dict:
@@ -772,10 +879,21 @@ def snap_to_plane(cam_from_print: np.ndarray, n: np.ndarray, d: float) -> np.nda
     return out
 
 
-def tip_on_print(cam_from_print: np.ndarray, tip_cam) -> np.ndarray:
-    """A camera-frame point in the print's frame: (x, y, height over the paper)."""
+AXIS_MIN_COS = 0.5   # a pen within 60 deg of the print's normal is followed down its axis (tip_on_print)
+
+
+def tip_on_print(cam_from_print: np.ndarray, tip_cam, axis_cam=None) -> np.ndarray:
+    """A camera-frame point in the print's frame: (x, y, height over the paper). With `axis_cam` (the pen's axis in the
+    camera, the gauge calibration's), x, y are where that axis through the point meets the print's plane, as the arm's
+    foot is taken (track.Tracker.tcp_on_print, surface.PageSurface.along): the normal's foot of a tip 10 mm over the
+    skin lies 10 mm x tan(tilt) aside of where the pen comes down (surface.PageSurface.along)."""
     pfc = np.linalg.inv(cam_from_print)
-    return pfc[:3, :3] @ np.asarray(tip_cam, float) + pfc[:3, 3]
+    tip = pfc[:3, :3] @ np.asarray(tip_cam, float) + pfc[:3, 3]
+    if axis_cam is not None:
+        d = pfc[:3, :3] @ np.asarray(axis_cam, float)
+        if abs(d[2]) >= AXIS_MIN_COS * np.linalg.norm(d):
+            tip[:2] -= d[:2] * (tip[2] / d[2])
+    return tip
 
 
 def view_fit(page_image: np.ndarray, tile, extent_m, px_per_mm: float) -> dict | None:
@@ -791,7 +909,8 @@ def view_fit(page_image: np.ndarray, tile, extent_m, px_per_mm: float) -> dict |
 
 
 def hold_tip(colors, frames, meta: dict, tip_cam, cam_from_page: np.ndarray, page: dict, tile,
-             surface=None, markers: dict | None = None, every=None) -> dict | None:
+             surface=None, markers: dict | None = None, every=None, axis_cam=None, curved: bool = False,
+             near_m: float = 0.0) -> dict | None:
     """Where the pen's tip is on the print in one gauge hold's wrist frames, from the camera's own geometry: the
     surface the gauge fitted (gauge.Frame, the paper's plane by the pen: a whole-frame plane fit takes the mat under
     a 5 mm silicone skin, 3.8 mm off), the page believed there (`cam_from_page`, FK: it only seeds the fit) carried
@@ -800,14 +919,18 @@ def hold_tip(colors, frames, meta: dict, tip_cam, cam_from_page: np.ndarray, pag
     "margin", "markers", "ids" (theirs), "rms_m", "accepted", "cam_from_print"}, or None when the gauge saw no surface or no marker
     of the print keeps its shape. On a curved page (`surface`, a PageSurface: its shape, carried by cam_from_page)
     the page is the skin in the print's millimetres, moved along its normal onto the skin the gauge measured under
-    the tip, and the tip's place is the print point under it. `markers` (a dict) takes every marker read (tile_fit).
+    the tip, and the tip's place is the print point under it: with `axis_cam` (the pen's axis in the camera) where
+    the pen's axis meets it (tip_on_print). `markers` (a dict) takes every marker read (tile_fit).
     `every`: every colour frame the hold took, its markers read in all of them (else in the gauge frames' own). A
     curved hold's 25 frames read in fives (gauge.WristGauge._pooled) left 20 unread: on a faint bicep transfer
     (2026-10-24) a frame decoded 0-4 of its six markers, a different few each time, and three of five holds read
     none or one in their five; in all 25 they read 4-5, two of them keeping their printed shape (OpenCV 4.6, the
-    ros node's)."""
+    ros node's). `curved` with no `surface` (a curved page's first hold before its skin is fitted): None, since the
+    only map left is the gauge's plane through the tip, 2.9 mm off a 40 mm forearm 15 mm out; the markers' own
+    depth reads that frame (track.trusted_read, lifted_hold). `near_m` (page.track.near_m): the markers' fit weighs
+    each by its distance from the tip's believed page point (fiducials.stencil.near_weight); 0: all alike."""
     seen = [(c, f) for c, f in zip(colors, frames, strict=True) if f is not None]
-    if not seen:
+    if not seen or (curved and surface is None):
         return None
     measured = seen[0][1]
     k, dist = (np.asarray(meta["color_intrinsics"][key], float) for key in ("k", "coeffs"))
@@ -825,15 +948,18 @@ def hold_tip(colors, frames, meta: dict, tip_cam, cam_from_page: np.ndarray, pag
         snapped = np.asarray(cam_from_page, float).copy()
         snapped[:3, 3] += (gap if about is None else about) * normal
         skin = surface.moved(snapped)
+    uv = None   # a curved page's point under the tip, in the page believed
+    if skin is not None:
+        uv = skin.foot(tip_cam)[0] if axis_cam is None else skin.along(tip_cam, axis_cam)[0]
+    about = tip_on_print(snapped, tip_cam, axis_cam)[:2] if uv is None else np.asarray(uv, float)[:2]
     fit = tile_fit(colors=[c for c, _ in seen] if every is None else list(every), tile=tile, cam_from_page=snapped,
-                   k=k, dist=dist, extent_m=extent, surface=skin, markers=markers)
+                   k=k, dist=dist, extent_m=extent, surface=skin, markers=markers, about=about, near_m=near_m)
     if fit is None:
         return None
     correction = correction_matrix(fit["tx_m"], fit["ty_m"], fit["theta_rad"])
     on_print = snapped @ np.linalg.inv(correction)
-    tip = tip_on_print(on_print, tip_cam)
-    if skin is not None:   # the print point under the tip, in the print's frame
-        uv = skin.foot(tip_cam)[0]
+    tip = tip_on_print(on_print, tip_cam, axis_cam)
+    if uv is not None:   # the print point under the tip, in the print's frame
         tip[:2] = (correction @ [uv[0], uv[1], 0.0, 1.0])[:2]
     return {"tip_m": [float(v) for v in tip], "score": fit["score"], "margin": fit["margin"], "markers": fit["markers"],
             "ids": fit["ids"], "rms_m": fit["rms_m"], "accepted": fit["accepted"], "cam_from_print": on_print.tolist(),
@@ -841,21 +967,20 @@ def hold_tip(colors, frames, meta: dict, tip_cam, cam_from_page: np.ndarray, pag
 
 
 def tile_fit(colors, tile, cam_from_page, k, dist, extent_m, surface=None, grid_px_per_mm: float = 2.5,
-             reach_px: float = 12.0, markers: dict | None = None) -> dict | None:
+             reach_px: float = 12.0, markers: dict | None = None, about=None, near_m: float = 0.0) -> dict | None:
     """A fiducial-tile print's in-plane correction (fiducials.stencil.fit_points) from its markers found in the
     camera's own frames, each corner carried onto the page through the map rectify samples by (page_to_pixel, onto
     a curved page's skin), inverted by an affine fit to the eight map points nearest it. Over the curved holder
     (2026-10-18) the raw frames held 9 markers a view, the rectified page 5: a curved page's resampling lost the
     markers its field bends. A corner farther than reach_px from the map (skin facing away) drops its marker.
-    `markers` (a dict) takes every marker read, kept or dropped: id -> its corners' median in the frames' pixels."""
+    `markers` (a dict) takes every marker read, kept or dropped: id -> its corners' median in the frames' pixels.
+    `about`, `near_m`: fit_points' (the page point the fit is for, and how fast markers away from it weigh less)."""
     from scipy.spatial import cKDTree
 
     sys.path.insert(0, str(repo_root(None) / "scripts/vision"))
     from fiducials import stencil
 
-    gx, gy = page_grid(extent_m, grid_px_per_mm)
-    page = np.c_[gx.ravel(), gy.ravel()]
-    uv = page_to_pixel(page, cam_from_page, np.eye(4), k, dist, surface)
+    _, page, uv = _grid_to_pixel(extent_m, grid_px_per_mm, cam_from_page, np.eye(4), k, dist, surface)
     ok = np.isfinite(uv).all(axis=1)
     page, uv = page[ok], uv[ok]
     if len(uv) < 8:
@@ -874,7 +999,7 @@ def tile_fit(colors, tile, cam_from_page, k, dist, extent_m, surface=None, grid_
             continue
         seen[tag_id] = np.array([np.r_[c, 1.0] @ np.linalg.lstsq(np.c_[uv[j], np.ones(len(j))], page[j], rcond=None)[0]
                                  for c, j in zip(corners, near, strict=True)])
-    return stencil.fit_points(seen, tile)
+    return stencil.fit_points(seen, tile, about=about, near_m=near_m)
 
 
 READ_MARGIN = 0.5   # a reading's margin to be taken: a tile reading's is 1 when its markers were accepted, else 0
@@ -885,26 +1010,22 @@ def holds_shift(holds, *, outlier_m: float = 0.003, min_holds: int = 3, min_marg
                 max_turn_rad: float = 0.087) -> dict | None:
     """The page's in-plane move from the gauge holds: each hold's believed page point "xy" and the tip's measured
     point on the print "tip_m" (hold_tip), the believed point moved = print. With `turned` (a curved page) the
-    median of each hold's own marker fit's turn ("turn_rad", hold_tip; 0.1-0.4 deg apart over 9-10 holds on a
-    forearm, 2026-10-19) within max_turn_rad turns the believed points first, and the holds within `outlier_m` of
-    the median of tip - xy turn them on about their centre (a 2-D Kabsch fit of their places); the median of what
-    they leave shifts them. Else the turn stays the locate's. A hold whose "margin" is under `min_margin` (its
-    markers not accepted) is left out, as the track leaves out such a reading. {"shift_m" at "about_m" (the holds'
+    median marker turn within max_turn_rad turns the believed points. The median residual of the kept holds
+    shifts those points onto the print. Shear can rotate the rigid fit of the hold positions on a stationary
+    print, so fit_turn_rad is diagnostic at every count (turn_holds is retained for existing callers). Holds with
+    margin below `min_margin` are left out as in tracking. {"shift_m" at "about_m" (the holds'
     centre), "turn_rad" (taken in all), "fit_turn_rad" (the places' in all), "move" (as correction_matrix's tx, ty,
-    theta), "spread_m" (1.4826 MAD per axis about it), "off_m", "places" (below), "holds", "dropped"}, or None with
-    fewer than `min_holds`."""
+    theta), "spread_m" (1.4826 MAD per axis about it), "off_m", "moved_m", "places" (below), "holds", "dropped"}, or
+    None with fewer than `min_holds`. `holds` are in the order they were made."""
     # "off_m": the farthest from the shift of the holds kept and of every one read by two "markers" or more, dropped or
     # not; "places": the kept ones' read by two markers or more. A curved page's holds past their limit move it only
     # on these (executor._hold_page): three lone markers outvoted two holds by three, or one place read again counted
     # as agreeing readings, under a MAD spread and a count of records (2026-10-20 review).
-    # The places' turn is what the track's residual sees: on a forearm print (2026-10-19) the holds' places put the
-    # page 2-3 deg off the locate's while their markers read it within 1 deg (a camera mount's yaw turns the markers'
-    # reading, not the places'), a spot read again later agreed to 0.04-0.23 mm, and the track carried the turn as
-    # corrections of up to 2.4 mm. It is not taken from fewer than turn_holds places (one misread then turns the page
-    # and nothing is left to show it: four holds turned one 3.3 deg the track read as 0.7; holds nearer each other
-    # than span_m are one place: a hold made again is recorded again, 2026-10-19's runs), from holds spanning under
-    # span_m one way (the track's Field takes no turn there either), or past max_turn_rad in all: the locate holds the
-    # yaw to 1-1.5 deg and a curved page is set up again past 5 deg (page.surface.rigid.max_rad), so it is a misread.
+    # "moved_m": the farthest such hold among those made before the first kept one or after the last, 0.0 with none: a
+    # sheet that moved under a set-up leaves every hold on one side of the move apart from the rest. A hold apart with
+    # kept holds made on both sides of it is a misread, the sheet having been where they put it before and after: one
+    # hold of 31 read a silicone print 5.3-6.6 mm off by four markers at its edge, the nine after it within 2 mm
+    # of the rest, and three set-ups running were made again for it (2026-11-15).
     holds = [h for h in holds if h.get("margin") is None or h["margin"] >= min_margin]
     turns = [h["turn_rad"] for h in holds if turned and h.get("turn_rad") is not None]
     marks = float(np.median(turns)) if len(turns) >= min_holds and abs(np.median(turns)) <= max_turn_rad else 0.0
@@ -919,15 +1040,13 @@ def holds_shift(holds, *, outlier_m: float = 0.003, min_holds: int = 3, min_marg
     about = xy[keep].mean(axis=0)
     a, b = xy[keep] - about, (xy + r)[keep] - (xy + r)[keep].mean(axis=0)
     fit = float(np.arctan2((a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]).sum(), (a * b).sum())) if turned else 0.0
-    wide = _places(xy[keep], span_m) >= turn_holds and np.linalg.eigvalsh(a.T @ a / len(a))[0] >= span_m ** 2
-    turn = fit if wide and abs(marks + fit) <= max_turn_rad else 0.0
-    rot = np.array([[np.cos(turn), -np.sin(turn)], [np.sin(turn), np.cos(turn)]])
-    left = r + (xy - about) - (xy - about) @ rot.T   # each hold's shift at the centre once the turn is out
-    shift = np.median(left[keep], axis=0)
-    spread, off = 1.4826 * np.median(np.abs(left[keep] - shift), axis=0), np.linalg.norm(left - shift, axis=1)
-    return {"shift_m": shift.tolist(), "about_m": about.tolist(), "turn_rad": marks + turn, "fit_turn_rad": marks + fit,
-            "move": [*(about + shift - rot @ about).tolist(), marks + turn], "spread_m": spread.tolist(),
-            "off_m": float(off[keep | sure].max()), "places": _places(xy[keep & sure], span_m),
+    shift = np.median(r[keep], axis=0)
+    spread, off = 1.4826 * np.median(np.abs(r[keep] - shift), axis=0), np.linalg.norm(r - shift, axis=1)
+    made = np.flatnonzero(keep)
+    outside = sure & ((np.arange(len(keep)) < made[0]) | (np.arange(len(keep)) > made[-1]))
+    return {"shift_m": shift.tolist(), "about_m": about.tolist(), "turn_rad": marks, "fit_turn_rad": marks + fit,
+            "move": [*shift.tolist(), marks], "spread_m": spread.tolist(),
+            "off_m": float(off[keep | sure].max()), "moved_m": float(off[outside].max(initial=0.0)), "places": _places(xy[keep & sure], span_m),
             "holds": int(keep.sum()), "dropped": int((~keep).sum())}
 
 
@@ -1088,7 +1207,7 @@ def analyse(views, program: dict, clear_m, extent_m, px_per_mm: float, *, tile, 
                      "views": len(pairs)}
     result = {"border": border, "border_per_pose": borders, "ink": ink, "ink_per_pose": inks, "placement": placement}
     if program.get('version') == 2:
-        from tatbot_session.fidelity import analyse as fidelity
+        from tatbot_contracts.ros_fidelity import analyse as fidelity
 
         result["fidelity"] = fidelity(views, program, borders, centre_m, extent_m, px_per_mm)
     return result

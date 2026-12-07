@@ -46,6 +46,17 @@ def test_the_fitted_width_is_the_widest_the_room_holds(tmp_path, size):
     assert wider[1] / 10 > room[0] or wider[0] / 10 > room[1]
 
 
+@pytest.mark.parametrize("size,room,canvas", [((40, 10), (40, 8), (34, 8)),
+                                              ((40, 10), (40, 9), (37, 9)),
+                                              ((20, 21), (8, 8), (8, 8))])
+def test_fit_accepts_the_widest_canvas_whose_height_rounds_into_the_room(tmp_path, size, room, canvas):
+    src = tmp_path / "block.png"
+    Image.new("RGB", size, "black").save(src)
+    width = image.fit_width(src, room, px_per_mm=1)
+    h, w = image.prepare(src, width, px_per_mm=1).shape[:2]
+    assert (w, h) == canvas
+
+
 def test_the_room_is_the_print_less_the_offset_of_the_centre(tmp_path):
     tile = _print(tmp_path / "print")
     assert acquire.page_room(tile) == (40.0, 62.0)
@@ -138,6 +149,13 @@ def test_a_design_over_the_tile_budget_is_flagged_not_dropped(tmp_path):
     assert tiles.row(design, sep, 51)["over_budget"] and not tiles.row(design, sep, 90)["over_budget"]
 
 
+def test_tile_summary_averages_the_middle_times_for_an_even_number_of_drawn_designs():
+    rows = [{"minutes": minutes, "over_budget": minutes > 51, "lost": []} for minutes in (72, 18)]
+    index = {"tiles": [*rows, {"lost": []}], "tile": "forearm18", "stencil": {"pattern_id": "test"},
+             "minutes_budget": 51, "failed": []}
+    assert "median 45)" in tiles.summary(index)
+
+
 def _tile_round(tmp_path: Path, tile="forearm18") -> tuple[Path, Path]:
     """A corpus holding one round's Flow images and sidecars, and its plan."""
     corpus = tmp_path / "corpus"
@@ -212,3 +230,10 @@ def test_the_summary_line_names_colour_mostly_under_the_fine_width():
     line = pipeline.summary_line(report)
     assert "colour under 2 mm 75% (bright_red 75%)" in line and "3.5 mm² of paper gaps under 1 mm" in line
     assert "nothing drawn in true_black" in line
+
+
+def test_fit_width_refuses_a_room_shorter_than_fits_minimum_height(tmp_path):
+    """image.fit clamps height_px to at least 8; fit_width must not return a width whose canvas overflows room_mm."""
+    src = _art(tmp_path / "wide.png", size=(200, 10))
+    with pytest.raises(ValueError, match="too little to draw"):
+        image.fit_width(src, (50.0, 5.0), px_per_mm=1.0)

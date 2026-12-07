@@ -1,0 +1,53 @@
+{
+  "schema": "tatbot.pose-model-spec/1",
+  "name": "gem-x-v1",
+  "purpose": "the body observer's model (scripts/vision/pose_observer.py): GEM-X Body Pose, one RGB frame to a SOMA body, with its person detector, its 77-joint 2D keypoint detector and the SOMA 0.3.3 geometry it decodes through",
+  "sources": {
+    "gem_x": {
+      "repository": "https://github.com/NVlabs/GEM-X",
+      "commit": "4aef1452e5df171deff4f293c08e643eb450981e",
+      "license": "Apache-2.0 (code); LicenseRef-OpenMDW-1.1 for the hand utilities its ATTRIBUTIONS.md lists"
+    },
+    "gem_x_weights": {
+      "repository": "https://huggingface.co/nvidia/GEM-X",
+      "revision": "b111f2dcf3ebcf57965fd53499cb645dfa5ba25c",
+      "license": "NVIDIA Open Model License Agreement"
+    },
+    "soma_x": {
+      "repository": "https://huggingface.co/nvidia/SOMA-X",
+      "revision": "d281db2d01553f7230c56e764cec00fe27ef23f7",
+      "tag": "v0.3.3",
+      "license": "Apache-2.0"
+    },
+    "person_detector": {
+      "archive": "https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/yolox_x_8xb8-300e_humanart-a39d44ed.zip",
+      "member": "end2end.onnx",
+      "license": "unreviewed: published by OpenMMLab MMPose (Apache-2.0 code), trained on Human-Art; review before any redistribution"
+    }
+  },
+  "python": {
+    "version": "3.12",
+    "requirements": "scripts/vision/requirements-pose.txt"
+  },
+  "keypoints_release_id": "vitpose77-dinov3-huge-metrosim-256x192-v1",
+  "entries": {
+    "body_pose": "weights/body_s240000.ckpt",
+    "detector": "weights/yolox_humanart.onnx",
+    "keypoints": "weights/vitpose.pth",
+    "soma_assets": "assets/soma"
+  },
+  "files": [
+    {"path": "weights/body_s240000.ckpt", "size": 3538753341, "sha256": "e244d27f2834eb6382c5f6b9cbf2a38681b685514a1b2e86f8f3d2592d614959", "source": "gem_x_weights"},
+    {"path": "weights/body_config.json", "size": 1086, "sha256": "61c29c72b93f88789ecb7beb21c526c78e92e24ffbce91d91e51984272b26368", "source": "gem_x_weights"},
+    {"path": "weights/vitpose.pth", "size": 3388483384, "sha256": "8e3eec71dbd6bb745eba8c6debe3e4b97bcfd1d01f300099f2eedf50b9a80c8e", "source": "gem_x_weights"},
+    {"path": "weights/yolox_humanart.onnx", "size": 396283264, "sha256": "8e9ea96a176bd48501eaaa77216e49ee30794d2f8ba80c7b9862beca4ea972da", "source": "person_detector"},
+    {"path": "assets/soma/SOMA_neutral.npz", "size": 26608121, "sha256": "5829af4a5333abdba5ad449360b868faacee99d395971e62f35c0e7169432b63", "source": "soma_x"},
+    {"path": "assets/soma/SOMA_template_rig.usda", "size": 28306038, "sha256": "a952cb7bdf4ccd801e355d53122d395b985b69d0d9181439edad5081bb171856", "source": "soma_x"},
+    {"path": "assets/soma/SOMA_procedural_transforms.json", "size": 20045, "sha256": "9853e19ab51625ffaa7d9e7ccf0e443272c2740837604e6bacd66604e8edf509", "source": "soma_x"},
+    {"path": "assets/soma/correctives_model.pt", "size": 70549157, "sha256": "411d061a651051a7a4ec941543495d35eac21e5a7a69c8ce042b89cd12772a43", "source": "soma_x"}
+  ],
+  "security": {
+    "automatic_download": false,
+    "note": "the checkpoint and correctives are PyTorch pickles: install only bytes matching these hashes"
+  }
+}

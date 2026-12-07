@@ -117,8 +117,8 @@ export function posedFrame(rest: THREE.BufferGeometry, posed: THREE.BufferGeomet
 }
 
 /**
- * Smooth vertex normals keyed by *position*, so a non-indexed mesh (which is
- * what Loop subdivision hands back) still gets a continuous normal field across
+ * Smooth vertex normals keyed by *position*, so a non-indexed mesh (such as
+ * the expanded SOMA skin) still gets a continuous normal field across
  * the seams that per-face UVs force into the vertex buffer.
  */
 export function computeSmoothNormals(g: THREE.BufferGeometry, weld = 1e-6): void {

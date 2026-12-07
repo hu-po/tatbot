@@ -12,7 +12,7 @@
 #
 #   EST1 <seq> <state>\n      e.g.  "EST1 4711 1\n"
 #
-# The stream itself is the heartbeat: the host (wxai_teleop) e-stops when no
+# The stream itself is the heartbeat: the host e-stops when no
 # valid frame arrives for its timeout, so unplugging the cable, killing this
 # firmware, or wedging the Pico all read as STOP. seq is a monotonically
 # increasing frame counter so the host can spot a rebooted or wedged sender.

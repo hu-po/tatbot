@@ -18,22 +18,7 @@ use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::teleop::{LiveTeleopTick, TeleopLog};
 use crate::{PixelFormat, RecordedPayload, SynchronizedFrameSet};
-
-/// A teleop flight log plus the mapping of its two arms onto URDF joint names;
-/// an arm the URDF does not model animates nothing.
-#[derive(Debug)]
-pub struct TeleopSetup {
-    pub log: TeleopLog,
-    /// URDF joint-name prefix of the arm the leader drove (e.g. "left").
-    pub leader_prefix: String,
-    /// URDF joint-name prefix of the follower arm (e.g. "right").
-    pub follower_prefix: String,
-    /// Rate at which 3D link transforms are logged; scalar time series are
-    /// always logged at the full recorded tick rate.
-    pub transform_fps: f64,
-}
 
 /// One application id for the whole project: Rerun keys blueprints by
 /// application id, so every producer shares the display-owned blueprint
@@ -182,7 +167,7 @@ impl rerun::sink::LogSink for HubSink {
     }
 }
 
-/// Where the subscriber draws trackd's and stencild's world-frame poses.
+/// Where the subscriber draws trackd's, stencild's and posed's world-frame overlays.
 #[derive(Debug, Clone)]
 enum TrackingPlacement {
     /// As published: the bus's camera world, which on the demo stack is the
@@ -210,9 +195,9 @@ struct PinholeModel {
 /// How a camera's panes are turned in the viewer, degrees about the image
 /// normal (Rerun's 2D frame is y-down, so a negative angle reads
 /// counter-clockwise on screen). The D405s sit rotated on the wrist, so
-/// their panes are turned back upright: RealSense 2 (the session's)
-/// clockwise, RealSense 1 (its mount turned 180 degrees about the wrist from
-/// 2's) counter-clockwise. This is a static
+/// their panes are turned back upright: RealSense 1 (`wrist_1`, the
+/// session's) counter-clockwise, RealSense 2 (`wrist_2`, turned 180 degrees
+/// about the wrist from 1's) clockwise. This is a static
 /// in-plane `Transform3D` on the camera entity: the pixels, the recording,
 /// and every hover readout stay in sensor coordinates.
 fn display_rotation_deg(sensor_name: &str) -> Option<f32> {
@@ -306,8 +291,8 @@ type Placeholder = (String, [u32; 2]);
 const PLACEHOLDER_GREY: [u8; 3] = [127, 140, 141];
 
 /// Green while live, amber once a frame is a few seconds behind, red when
-/// the camera has stopped sending (the wrist D405 is open only inside a Draw
-/// goal on hardware, so red there is normal between goals).
+/// the camera has stopped sending (the wrist D405s pause between readings
+/// until the idle feed reopens them, or while the rig sleeps).
 fn age_color(age_ns: i128) -> [u8; 3] {
     if age_ns < 2_000_000_000 {
         [90, 220, 90]
@@ -361,23 +346,27 @@ fn marker_color(fit: bool, accepted: bool) -> [u8; 3] {
     }
 }
 
-/// The fiducials the trackers read in the overhead D555's colour, drawn on
-/// it at `<image>/fiducials/<group>` ([`RerunViewer::log_tracking`]: the
+/// The tracker overlays drawn on the overhead D555's colour at
+/// `<image>/fiducials/<group>` ([`RerunViewer::log_tracking`]: the
 /// wrist cube's tags, `ee/<target>`; [`RerunViewer::log_target`]: a print's
-/// markers, `print/<pattern>`; [`RerunViewer::log_scene_tags`]: a scene
-/// target's, the palette's or the xArm cube's, `<target>`, read by the
-/// cockpit itself). The cubes' and scene targets' few tags are labelled with
-/// their ids alone (a target's name beside each overlapped its neighbour's
-/// on the cube's adjacent faces, station 2026-11-09); a print's markers are
-/// too many and too small in that pane to label.
+/// markers, `print/<pattern>`; [`RerunViewer::log_body`]: the body observer's
+/// 2D skeleton, `body/<body_id>`; [`RerunViewer::log_head`]: the head
+/// observer's 2D landmarks, `head/<head_id>`; [`RerunViewer::log_constellation`]:
+/// the constellation tracker's fiducial stickers, `constellation/<view>`;
+/// [`RerunViewer::log_scene_tags`]: a scene target's — palette, rinse holder or
+/// xArm cube — `<target>`, read by the cockpit itself). The cubes', scene
+/// targets' and constellation's few tags are labelled with their ids alone (a
+/// target's name beside each overlapped its neighbour's on the cube's adjacent
+/// faces, station 2026-11-09); a print's markers are too many and too small in
+/// that pane to label.
 const OVERHEAD_FIDUCIALS: &str = "fiducials";
 /// The cube's tags the pose was solved from, and those read beside them.
 const EE_TAG_USED: [u8; 3] = [80, 200, 255];
 const EE_TAG_READ: [u8; 3] = [150, 150, 150];
 /// A print's markers, in its outline's colour ([`RerunViewer::log_target`]).
 const PRINT_MARKER: [u8; 3] = [255, 200, 0];
-/// A scene target's tags, the palette's and the xArm cube's
-/// ([`RerunViewer::log_scene_tags`]).
+/// A scene target's tags: the palette's, the rinse holder's and the xArm
+/// cube's ([`RerunViewer::log_scene_tags`]).
 #[cfg(feature = "fiducials")]
 const SCENE_TAG: [u8; 3] = [120, 230, 140];
 
@@ -636,16 +625,36 @@ impl RerunSink {
     }
 
     pub fn finish(mut self) -> Result<RerunSinkStats> {
+        self.close();
+        self.join()
+    }
+
+    fn close(&self) {
         let (lock, wake) = &*self.state;
         lock.lock()
             .unwrap_or_else(|error| error.into_inner())
             .closed = true;
         wake.notify_one();
+    }
+
+    fn join(&mut self) -> Result<RerunSinkStats> {
         self.worker
             .take()
             .expect("Rerun sink worker exists")
             .join()
             .map_err(|_| anyhow!("Rerun sink worker panicked"))?
+    }
+}
+
+impl Drop for RerunSink {
+    fn drop(&mut self) {
+        if self.worker.is_some() {
+            self.close();
+            // The worker can still be flushing to disk or the hub.
+            if !thread::panicking() {
+                let _ = self.join();
+            }
+        }
     }
 }
 
@@ -696,12 +705,14 @@ impl RerunViewer {
         *self.tracking_registration.lock().unwrap() = Some(TrackingPlacement::CameraWorld);
     }
 
-    /// One entity per tracked target, the WXAI follower's `wrist` at its
-    /// unsuffixed path.
+    /// One entity per tracked target: axes at `world/tracking/<target>`,
+    /// status at `world/tracking/status/<target>`, and overhead detections on
+    /// the D555 colour image.
     pub fn log_tracking(&self, stamp_ns: u64, value: &serde_json::Value) -> Result<()> {
         let (axes_entity, status) = tracking_entities(value)?;
         let group = format!("ee/{}", value["target"].as_str().unwrap_or_default());
         self.log_overhead_fiducials(&group, stamp_ns, |scale| ee_tag_quads(value, scale))?;
+        self.recording.reset_time();
         self.recording
             .set_timestamp_nanos_since_epoch(TIMELINE, i64::try_from(stamp_ns)?);
         self.recording.log(
@@ -713,8 +724,9 @@ impl RerunViewer {
                 .log(axes_entity.as_str(), &rerun::Clear::recursive())?;
             return Ok(());
         }
-        let pose = match registered_tracking_pose(
+        let pose = match registered_pose(
             value,
+            "pose",
             self.tracking_registration.lock().unwrap().as_ref(),
         ) {
             Ok(pose) => pose,
@@ -728,18 +740,13 @@ impl RerunViewer {
                 return Ok(());
             }
         };
-        let matrix = pose;
-        let origin = [
-            matrix.translation[0] as f32,
-            matrix.translation[1] as f32,
-            matrix.translation[2] as f32,
-        ];
+        let origin = pose.translation.map(|value| value as f32);
         let axes = (0..3)
             .map(|axis| {
                 vec![
                     origin,
                     std::array::from_fn(|row| {
-                        origin[row] + matrix.rotation[row][axis] as f32 * 0.03
+                        origin[row] + pose.rotation[row][axis] as f32 * 0.03
                     }),
                 ]
             })
@@ -751,16 +758,10 @@ impl RerunViewer {
         Ok(())
     }
 
-    /// One entity per print the stencil observer publishes: the page outline
-    /// (the sample's `support.corners_m`, else axes at its pose) at
-    /// `world/tracking/target/<pattern_id>`, in the URDF root or the camera
-    /// world (`TrackingPlacement`), the sample beside it. A lost print clears
-    /// its outline and keeps its status. The axes are the target frame the
-    /// observer publishes, not the page frame (y and z flipped).
     /// A scene target's tags (`detections`, the cockpit's own reading of the
     /// overhead colour frame stamped `stamp_ns`, corners in the camera's own
     /// pixels) outlined on that image at `fiducials/<target>`, each labelled
-    /// with the target's name; none read clears them.
+    /// with its tag id; none read clears them.
     #[cfg(feature = "fiducials")]
     pub fn log_scene_tags(
         &self,
@@ -779,10 +780,17 @@ impl RerunViewer {
         })
     }
 
+    /// One entity per print the stencil observer publishes: the page outline
+    /// (the sample's `support.corners_m`, else axes at its pose) at
+    /// `world/tracking/target/<pattern_id>`, in the URDF root or the camera
+    /// world (`TrackingPlacement`), the sample beside it. A lost print clears
+    /// its outline and keeps its status. The axes are the target frame the
+    /// observer publishes, not the page frame (y and z flipped).
     pub fn log_target(&self, stamp_ns: u64, value: &serde_json::Value) -> Result<()> {
         let (outline_entity, status) = target_entities(value)?;
         let group = format!("print/{}", value["target_id"].as_str().unwrap_or_default());
         self.log_overhead_fiducials(&group, stamp_ns, |scale| print_marker_quads(value, scale))?;
+        self.recording.reset_time();
         self.recording
             .set_timestamp_nanos_since_epoch(TIMELINE, i64::try_from(stamp_ns)?);
         self.recording.log(
@@ -813,6 +821,277 @@ impl RerunViewer {
                 )?;
             }
         }
+        Ok(())
+    }
+
+    /// The body observer's skeleton: the joints the depth confirmed and the
+    /// bones between two of them, at `world/tracking/body/<body_id>` in the
+    /// URDF root or the camera world (`TrackingPlacement`) and on the overhead
+    /// colour image at `<image>/fiducials/body/<body_id>`, a summary beside
+    /// them. A joint the model only guessed is not drawn. A lost body clears
+    /// both and keeps its summary.
+    pub fn log_body(&self, stamp_ns: u64, value: &serde_json::Value) -> Result<()> {
+        let (entity, status, group) = body_entities(value)?;
+        let (_, image) = camera_entity(OVERHEAD_COLOR_SENSOR);
+        let overlay = format!("{image}/{OVERHEAD_FIDUCIALS}/{group}");
+        self.recording.reset_time();
+        self.recording
+            .set_timestamp_nanos_since_epoch(TIMELINE, i64::try_from(stamp_ns)?);
+        let log_status = |message: String| {
+            self.recording.log(status.as_str(), &rerun::TextDocument::new(message))
+        };
+        let clear = |path: &str| self.recording.log(path, &rerun::Clear::recursive());
+        if value["source"] != "measured" {
+            clear(&entity)?;
+            clear(&overlay)?;
+            log_status(body_summary(value))?;
+            return Ok(());
+        }
+        let skeleton = match BodySkeleton::from_json(value) {
+            Ok(skeleton) => skeleton,
+            Err(error) => {
+                clear(&entity)?;
+                clear(&overlay)?;
+                log_status(format!("Invalid body sample: {error}"))?;
+                return Err(error);
+            }
+        };
+        let (bones, seen) = (skeleton.seen_bones(), skeleton.seen_joints());
+        // Nothing before the image's first frame gives the overlay its scale.
+        let scale = self
+            .pinholes
+            .lock()
+            .unwrap()
+            .get(&image)
+            .map(|model| model.scale);
+        if let Some(scale) = scale {
+            let pixels: Vec<[f32; 2]> = skeleton
+                .pixels
+                .iter()
+                .map(|[u, v]| [(u + 0.5) * scale[0], (v + 0.5) * scale[1]])
+                .collect();
+            self.recording.log(
+                format!("{overlay}/bones"),
+                &rerun::LineStrips2D::new(bones.iter().map(|&(a, b)| vec![pixels[a], pixels[b]]))
+                    .with_colors([BODY_SEEN])
+                    .with_radii([rerun::Radius::new_ui_points(1.5)]),
+            )?;
+            self.recording.log(
+                format!("{overlay}/joints"),
+                &rerun::Points2D::new(seen.iter().map(|&joint| pixels[joint]))
+                    .with_colors([BODY_SEEN])
+                    .with_radii([rerun::Radius::new_ui_points(2.5)]),
+            )?;
+        }
+        let placement = self.tracking_registration.lock().unwrap().clone();
+        let viewer_from_world = match viewer_from_world(value, placement.as_ref()) {
+            Ok(transform) => transform,
+            Err(error) => {
+                clear(&entity)?;
+                log_status(format!("Body geometry unavailable: {error}"))?;
+                return Ok(());
+            }
+        };
+        let points: Vec<[f32; 3]> = skeleton
+            .joints
+            .iter()
+            .map(|joint| viewer_from_world.transform_point(*joint).map(|v| v as f32))
+            .collect();
+        self.recording.log(
+            format!("{entity}/bones"),
+            &rerun::LineStrips3D::new(bones.iter().map(|&(a, b)| vec![points[a], points[b]]))
+                .with_colors([BODY_SEEN])
+                .with_radii([rerun::Radius::new_ui_points(2.0)]),
+        )?;
+        self.recording.log(
+            format!("{entity}/joints"),
+            &rerun::Points3D::new(seen.iter().map(|&joint| points[joint]))
+                .with_colors([BODY_SEEN])
+                .with_radii([rerun::Radius::new_ui_points(3.0)]),
+        )?;
+        log_status(body_summary(value))?;
+        Ok(())
+    }
+
+    /// Log a head-pose observer sample (`tatbot.head-pose/1`): 3D anatomical
+    /// axes and depth-confirmed facial landmarks at `world/tracking/head/<id>`,
+    /// 2D landmark dots on the overhead colour image, and a status summary.
+    pub fn log_head(&self, stamp_ns: u64, value: &serde_json::Value) -> Result<()> {
+        let (entity, status, group) = head_entities(value)?;
+        let (_, image) = camera_entity(OVERHEAD_COLOR_SENSOR);
+        let overlay = format!("{image}/{OVERHEAD_FIDUCIALS}/{group}");
+        self.recording.reset_time();
+        self.recording
+            .set_timestamp_nanos_since_epoch(TIMELINE, i64::try_from(stamp_ns)?);
+        let log_status = |message: String| {
+            self.recording
+                .log(status.as_str(), &rerun::TextDocument::new(message))
+        };
+        let clear = |path: &str| self.recording.log(path, &rerun::Clear::recursive());
+        if value["source"] != "measured" {
+            clear(&entity)?;
+            clear(&overlay)?;
+            log_status(head_summary(value))?;
+            return Ok(());
+        }
+        let pose = match serde_json::from_value::<[[f64; 4]; 4]>(value["world_from_head"].clone()) {
+            Ok(m) if m.iter().flatten().all(|v| v.is_finite()) => m,
+            _ => {
+                clear(&entity)?;
+                clear(&overlay)?;
+                log_status("Invalid head sample: world_from_head not a finite 4x4 matrix".into())?;
+                anyhow::bail!("head world_from_head is not a finite 4x4 matrix");
+            }
+        };
+        let pixels: Vec<[f32; 2]> =
+            serde_json::from_value(value["pixels"].clone()).unwrap_or_default();
+        let scale = self
+            .pinholes
+            .lock()
+            .unwrap()
+            .get(&image)
+            .map(|model| model.scale);
+        if let Some(scale) = scale
+            && !pixels.is_empty()
+        {
+            let scaled: Vec<[f32; 2]> = pixels
+                .iter()
+                .map(|[u, v]| [(u + 0.5) * scale[0], (v + 0.5) * scale[1]])
+                .collect();
+            self.recording.log(
+                format!("{overlay}/landmarks"),
+                &rerun::Points2D::new(scaled)
+                    .with_colors([HEAD_SEEN])
+                    .with_radii([rerun::Radius::new_ui_points(2.5)]),
+            )?;
+        }
+        let placement = self.tracking_registration.lock().unwrap().clone();
+        let viewer_from_world = match viewer_from_world(value, placement.as_ref()) {
+            Ok(transform) => transform,
+            Err(error) => {
+                clear(&entity)?;
+                log_status(format!("Head geometry unavailable: {error}"))?;
+                return Ok(());
+            }
+        };
+        let origin_w = [pose[0][3], pose[1][3], pose[2][3]];
+        let origin_v = viewer_from_world.transform_point(origin_w);
+        let axis_len = 0.08_f64;
+        let origins = [[origin_v[0] as f32, origin_v[1] as f32, origin_v[2] as f32]; 3];
+        let mut vectors = [[0.0_f32; 3]; 3];
+        for col in 0..3 {
+            let tip_w = [
+                origin_w[0] + pose[0][col] * axis_len,
+                origin_w[1] + pose[1][col] * axis_len,
+                origin_w[2] + pose[2][col] * axis_len,
+            ];
+            let tip_v = viewer_from_world.transform_point(tip_w);
+            vectors[col] = [
+                (tip_v[0] - origin_v[0]) as f32,
+                (tip_v[1] - origin_v[1]) as f32,
+                (tip_v[2] - origin_v[2]) as f32,
+            ];
+        }
+        self.recording.log(
+            format!("{entity}/axes"),
+            &rerun::Arrows3D::from_vectors(vectors)
+                .with_origins(origins)
+                .with_colors([[240, 80, 80], [80, 220, 120], [80, 140, 240]]),
+        )?;
+        let landmarks: Vec<[f64; 3]> =
+            serde_json::from_value(value["landmarks_3d_m"].clone()).unwrap_or_default();
+        if !landmarks.is_empty() {
+            let pts: Vec<[f32; 3]> = landmarks
+                .iter()
+                .map(|p| viewer_from_world.transform_point(*p).map(|v| v as f32))
+                .collect();
+            self.recording.log(
+                format!("{entity}/landmarks"),
+                &rerun::Points3D::new(pts)
+                    .with_colors([HEAD_SEEN])
+                    .with_radii([rerun::Radius::new_ui_points(3.0)]),
+            )?;
+        }
+        log_status(head_summary(value))?;
+        Ok(())
+    }
+
+    /// Log a constellation tracker sample (`tatbot.overhead-corners/1`): 2D
+    /// sticker outlines and IDs on the overhead colour image, 3D sticker quads
+    /// and IDs at `world/tracking/constellation/<view>`, and a status summary.
+    pub fn log_constellation(&self, stamp_ns: u64, value: &serde_json::Value) -> Result<()> {
+        let (entity, status, group) = constellation_entities(value)?;
+        self.log_overhead_fiducials(&group, stamp_ns, |scale| {
+            constellation_pixel_quads(value, scale)
+        })?;
+        self.recording.reset_time();
+        self.recording
+            .set_timestamp_nanos_since_epoch(TIMELINE, i64::try_from(stamp_ns)?);
+        let log_status = |message: String| {
+            self.recording
+                .log(status.as_str(), &rerun::TextDocument::new(message))
+        };
+        let clear = |path: &str| self.recording.log(path, &rerun::Clear::recursive());
+        if value["source"] != "measured" {
+            clear(&entity)?;
+            log_status(constellation_summary(value))?;
+            return Ok(());
+        }
+        let placement = self.tracking_registration.lock().unwrap().clone();
+        let viewer_from_world = match viewer_from_world(value, placement.as_ref()) {
+            Ok(transform) => transform,
+            Err(error) => {
+                clear(&entity)?;
+                log_status(format!("Constellation geometry unavailable: {error}"))?;
+                return Ok(());
+            }
+        };
+        let mut entries: Vec<(u64, &String, &serde_json::Value)> = value["corners_world"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(id, corners)| Some((id.parse::<u64>().ok()?, id, corners)))
+            .collect();
+        entries.sort_by_key(|(num, _, _)| *num);
+        let mut strips: Vec<[[f32; 3]; 5]> = Vec::with_capacity(entries.len());
+        let mut centres: Vec<[f32; 3]> = Vec::with_capacity(entries.len());
+        let mut labels: Vec<String> = Vec::with_capacity(entries.len());
+        for (_, id, corners_val) in entries {
+            let Ok(corners) = serde_json::from_value::<[[f64; 3]; 4]>(corners_val.clone()) else {
+                continue;
+            };
+            if !corners.iter().flatten().all(|v| v.is_finite()) {
+                continue;
+            }
+            let pts = corners.map(|p| viewer_from_world.transform_point(p).map(|v| v as f32));
+            let centre = [
+                (pts[0][0] + pts[1][0] + pts[2][0] + pts[3][0]) / 4.0,
+                (pts[0][1] + pts[1][1] + pts[2][1] + pts[3][1]) / 4.0,
+                (pts[0][2] + pts[1][2] + pts[2][2] + pts[3][2]) / 4.0,
+            ];
+            strips.push([pts[0], pts[1], pts[2], pts[3], pts[0]]);
+            centres.push(centre);
+            labels.push(id.clone());
+        }
+        if strips.is_empty() {
+            clear(&entity)?;
+        } else {
+            self.recording.log(
+                format!("{entity}/stickers"),
+                &rerun::LineStrips3D::new(strips)
+                    .with_colors([CONSTELLATION_MARKER])
+                    .with_radii([rerun::Radius::new_ui_points(1.5)]),
+            )?;
+            self.recording.log(
+                format!("{entity}/id"),
+                &rerun::Points3D::new(centres)
+                    .with_labels(labels)
+                    .with_show_labels(true)
+                    .with_colors([CONSTELLATION_MARKER])
+                    .with_radii([rerun::Radius::new_ui_points(2.0)]),
+            )?;
+        }
+        log_status(constellation_summary(value))?;
         Ok(())
     }
 
@@ -853,9 +1132,10 @@ impl RerunViewer {
         install_blueprint: bool,
     ) -> Result<Self> {
         let mut builder = rerun::RecordingStreamBuilder::new(APP_ID).recording_name("Tatbot");
-        // A shared recording id lets another producer — the Python surface
-        // reconstruction — log into this same recording, so its geometry
-        // overlays the live camera stream instead of opening beside it.
+        // A shared recording id lets another producer — such as the ROS
+        // `tatbot_rerun` bridge or host load monitors — log into this same
+        // recording, so its geometry overlays the live camera stream instead
+        // of opening beside it.
         if let Some(id) = recording_id {
             builder = builder.recording_id(id);
         }
@@ -979,88 +1259,6 @@ impl RerunViewer {
         result
     }
 
-    pub fn prepare_live_teleop(
-        &self,
-        urdf_path: &Path,
-        leader_prefix: &str,
-        follower_prefix: &str,
-    ) -> Result<LiveTeleopScene> {
-        self.recording
-            .log_static("/", &rerun::ViewCoordinates::RIGHT_HAND_Z_UP())?;
-        let leader_joints = arm_joint_names(leader_prefix);
-        let follower_joints = arm_joint_names(follower_prefix);
-        let animated_joints = leader_joints
-            .iter()
-            .chain(&follower_joints)
-            .cloned()
-            .collect::<Vec<_>>();
-        let model = self.log_urdf(urdf_path, &animated_joints)?;
-        self.recording.set_time_sequence("teleop_live_tick", -1);
-        // A zero-pose sample makes the model visible while waiting for the
-        // first packet. It is stamped with this host's clock, not 0: a row at
-        // the epoch stretched every time-series view and the time panel from
-        // 1970 to today (2026-09-02). The first tick may land a few ms before
-        // it across hosts; one unsorted row costs nothing.
-        let now_ns = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as i64);
-        self.recording
-            .set_timestamp_nanos_since_epoch(TIMELINE, now_ns);
-        let zero_pose = animated_joints
-            .iter()
-            .map(|name| (name.clone(), 0.0))
-            .collect::<HashMap<_, _>>();
-        self.log_joint_transforms(&model, &zero_pose)?;
-        Ok(LiveTeleopScene {
-            model,
-            leader_joints,
-            follower_joints,
-        })
-    }
-
-    pub fn log_live_teleop_tick(
-        &self,
-        scene: &LiveTeleopScene,
-        tick: &LiveTeleopTick,
-    ) -> Result<()> {
-        if tick.leader_pos.len() != scene.leader_joints.len()
-            || tick.follower_pos.len() != scene.follower_joints.len()
-        {
-            anyhow::bail!(
-                "live teleop has {} joints, URDF mapping needs {}",
-                tick.leader_pos.len(),
-                scene.leader_joints.len()
-            );
-        }
-        self.recording.set_time_sequence(
-            "teleop_live_tick",
-            i64::try_from(tick.sequence).unwrap_or(i64::MAX),
-        );
-        self.recording
-            .set_timestamp_nanos_since_epoch(TIMELINE, tick.timestamp_ns);
-        let mut joint_values = HashMap::new();
-        let (left, right) = tick.physical_positions();
-        for (names, positions) in [
-            (&scene.leader_joints, left),
-            (&scene.follower_joints, right),
-        ] {
-            for (name, value) in names.iter().zip(positions) {
-                joint_values.insert(name.clone(), *value);
-            }
-        }
-        self.log_joint_transforms(&scene.model, &joint_values)?;
-        for (entity, values) in [
-            ("teleop/leader/pos", &tick.leader_pos),
-            ("teleop/follower/pos", &tick.follower_pos),
-            ("teleop/follower/target", &tick.target),
-            ("teleop/follower/external_effort", &tick.follower_eff),
-        ] {
-            self.recording
-                .log(entity, &rerun::Scalars::new(values.iter().copied()))?;
-        }
-        Ok(())
-    }
-
     pub fn set_jpeg_quality(&mut self, quality: Option<u8>) {
         self.jpeg_quality = quality;
     }
@@ -1080,9 +1278,8 @@ impl RerunViewer {
         &self,
         reconstruction_dir: Option<&Path>,
         urdf_path: Option<&Path>,
-        teleop: Option<&TeleopSetup>,
     ) -> Result<()> {
-        if reconstruction_dir.is_none() && urdf_path.is_none() && teleop.is_none() {
+        if reconstruction_dir.is_none() && urdf_path.is_none() {
             return Ok(());
         }
 
@@ -1091,26 +1288,8 @@ impl RerunViewer {
         if let Some(directory) = reconstruction_dir {
             self.log_reconstruction(directory)?;
         }
-        let animated_joints = teleop
-            .map(|setup| {
-                let mut joints = arm_joint_names(&setup.leader_prefix);
-                joints.extend(arm_joint_names(&setup.follower_prefix));
-                joints
-            })
-            .unwrap_or_default();
-        let model = if let Some(path) = urdf_path {
-            Some(self.log_urdf(path, &animated_joints)?)
-        } else {
-            None
-        };
-        if let Some(setup) = teleop {
-            if let Some(model) = &model {
-                self.log_teleop_motion(model, setup)?;
-            }
-            self.log_teleop_series(setup)?;
-            // Clear the teleop timelines so later camera rows are not stamped
-            // with the last teleop tick.
-            self.recording.reset_time();
+        if let Some(path) = urdf_path {
+            self.log_urdf(path)?;
         }
         Ok(())
     }
@@ -1128,7 +1307,7 @@ impl RerunViewer {
     /// calibration frame.
     ///
     /// Placement of that frame against the robot, best first:
-    /// 1. `robot_world`: a robot-world JSON from `tatbot ros calib apply` — the
+    /// 1. `robot_world`: a robot-world registration JSON — the
     ///    MEASURED world-from-URDF-root (legacy key `world_from_base`).
     /// 2. URDF + explicit fixed anchor: diagnostic placement only. The movable
     ///    palette tag is not a robot link and cannot anchor camera calibration.
@@ -1143,6 +1322,7 @@ impl RerunViewer {
         self.recording
             .log_static("/", &rerun::ViewCoordinates::RIGHT_HAND_Z_UP())?;
         let base = "world/calibration";
+        let mut robot = None;
         if let Some(path) = robot_world {
             let (measured, solved_against) = root_from_world_transform(path)?;
             // The bundle's world frame is re-derived by every sweep, so an
@@ -1154,7 +1334,7 @@ impl RerunViewer {
                 Some(id) if id == bundle.bundle_id => {}
                 Some(id) => anyhow::bail!(
                     "robot-world alignment {} was solved against calibration {id}, not the bundle \
-                     being placed ({}); re-run `tatbot ros calib apply` against the current bundle",
+                     being placed ({}); supply a robot-world registration solved against the current bundle",
                     path.display(),
                     bundle.bundle_id
                 ),
@@ -1170,27 +1350,23 @@ impl RerunViewer {
             self.recording
                 .log_static(base, &rerun_transform(measured, [1.0, 1.0, 1.0]))?;
         } else if let (Some(path), Some(anchor)) = (urdf_path, anchor_link) {
-            let robot = urdf_rs::read_file(path)
+            let loaded = urdf_rs::read_file(path)
                 .with_context(|| format!("reading URDF {}", path.display()))?;
-            if !robot.links.iter().any(|link| link.name == anchor) {
+            if !loaded.links.iter().any(|link| link.name == anchor) {
                 anyhow::bail!(
                     "calibration anchor {anchor:?} is not a robot link; the palette is movable, supply --robot-world"
                 );
             }
-            let joints_by_child = robot
-                .joints
-                .iter()
-                .map(|joint| (joint.child.link.clone(), joint.clone()))
-                .collect::<HashMap<_, _>>();
+            let joints = joints_by_child(&loaded);
             let anchor_pose = resolve_link_pose(
                 anchor,
-                &joints_by_child,
-                &HashMap::new(),
+                &joints,
                 &mut HashMap::new(),
                 &mut Vec::new(),
             )?;
             self.recording
                 .log_static(base, &rerun_transform(anchor_pose, [1.0, 1.0, 1.0]))?;
+            robot = Some(loaded);
         }
         self.recording.log_static(
             format!("{base}/axes").as_str(),
@@ -1205,7 +1381,10 @@ impl RerunViewer {
                 rerun::Color::from_rgb(80, 80, 240),
             ]),
         )?;
-        let robot = urdf_path.map(urdf_rs::read_file).transpose()?;
+        let robot = match robot {
+            Some(loaded) => Some(loaded),
+            None => urdf_path.map(urdf_rs::read_file).transpose()?,
+        };
         let camera_bodies = robot
             .as_ref()
             .map(fixed_camera_bodies)
@@ -1248,7 +1427,6 @@ impl RerunViewer {
                             entity_component(name)
                         ),
                         body_pose.multiply(pose_transform(&visual.origin)),
-                        false,
                     )?;
                 }
             }
@@ -1262,8 +1440,8 @@ impl RerunViewer {
     }
 
     /// Log many sets, JPEG-encoding every color frame of the whole batch in
-    /// one parallel pass — a single set has at most 7 frames, which starves a
-    /// many-core machine; a batch keeps every core busy.
+    /// one parallel pass — a single set has too few frames to keep a many-core
+    /// machine busy; a batch keeps every core busy.
     pub fn log_sets(&self, sets: &[SynchronizedFrameSet]) -> Result<()> {
         use rayon::prelude::*;
         let encoded = sets
@@ -1297,7 +1475,8 @@ impl RerunViewer {
             .collect::<Vec<_>>()
             .into_par_iter()
             .map(|(name, (format, width, height, bytes))| {
-                encode_jpeg(format, width, height, bytes, quality).map(|jpeg| (name, jpeg))
+                crate::frame_ops::encode_jpeg(format, width, height, bytes, quality)
+                    .map(|jpeg| (name, jpeg))
             })
             .collect::<Result<_>>()
     }
@@ -1362,36 +1541,35 @@ impl RerunViewer {
                             image_entity.as_str(),
                             &rerun::EncodedImage::from_file_contents(jpeg.clone()),
                         )?;
-                        let metadata = serde_json::to_string(&frame.metadata)?;
-                        self.recording.log(
-                            format!("diagnostics/{sensor_name}/metadata"),
-                            &rerun::TextLog::new(metadata),
-                        )?;
-                        continue;
+                    } else {
+                        let resolution = [*width, *height];
+                        let image = match format {
+                            PixelFormat::Bgr8 => rerun::Image::from_elements(
+                                bytes,
+                                resolution,
+                                rerun::ColorModel::BGR,
+                            ),
+                            PixelFormat::Rgb8 => rerun::Image::from_elements(
+                                bytes,
+                                resolution,
+                                rerun::ColorModel::RGB,
+                            ),
+                            PixelFormat::Y8 => rerun::Image::from_l8(bytes.clone(), resolution),
+                            PixelFormat::Yuyv => rerun::Image::from_pixel_format(
+                                resolution,
+                                rerun::PixelFormat::YUY2,
+                                bytes.clone(),
+                            ),
+                            other => {
+                                return Err(anyhow!(
+                                    "Rerun image adapter does not support {:?} for {}",
+                                    other,
+                                    sensor_name
+                                ));
+                            }
+                        };
+                        self.recording.log(image_entity.as_str(), &image)?;
                     }
-                    let resolution = [*width, *height];
-                    let image = match format {
-                        PixelFormat::Bgr8 => {
-                            rerun::Image::from_elements(bytes, resolution, rerun::ColorModel::BGR)
-                        }
-                        PixelFormat::Rgb8 => {
-                            rerun::Image::from_elements(bytes, resolution, rerun::ColorModel::RGB)
-                        }
-                        PixelFormat::Y8 => rerun::Image::from_l8(bytes.clone(), resolution),
-                        PixelFormat::Yuyv => rerun::Image::from_pixel_format(
-                            resolution,
-                            rerun::PixelFormat::YUY2,
-                            bytes.clone(),
-                        ),
-                        other => {
-                            return Err(anyhow!(
-                                "Rerun image adapter does not support {:?} for {}",
-                                other,
-                                sensor_name
-                            ));
-                        }
-                    };
-                    self.recording.log(image_entity.as_str(), &image)?;
                 }
                 RecordedPayload::Depth {
                     width,
@@ -1595,7 +1773,7 @@ impl RerunViewer {
             .log(format!("{image}/markers").as_str(), &rerun::Clear::recursive())?;
         let [width, height] = frame;
         let black = vec![0; width as usize * height as usize * 3];
-        let blank = encode_jpeg(PixelFormat::Rgb8, width, height, &black, 70)?;
+        let blank = crate::frame_ops::encode_jpeg(PixelFormat::Rgb8, width, height, &black, 70)?;
         self.recording
             .log(image.as_str(), &rerun::EncodedImage::from_file_contents(blank))?;
         self.awaited
@@ -1718,11 +1896,6 @@ impl RerunViewer {
         Ok(())
     }
 
-    /// Re-log every colour image's age label, `<image>/age`: a point inside
-    /// the image's top-left corner, in its pixels (far enough in that the
-    /// centred label is not cut by the pane's edge), labelled with how long
-    /// ago the newest frame seen for it was captured. An awaited image with
-    /// no frame yet shows its placeholder instead ([`Self::log_waiting`]).
     /// Outlines of `quads` at `entity`, `radius` UI points wide, and the
     /// labelled ones' labels at their centres (`<entity>/id`), at the
     /// recording's current time.
@@ -1780,6 +1953,11 @@ impl RerunViewer {
         self.log_quads(&entity, &quads, 1.0)
     }
 
+    /// Re-log every colour image's age label, `<image>/age`: a point inside
+    /// the image's top-left corner, in its pixels (far enough in that the
+    /// centred label is not cut by the pane's edge), labelled with how long
+    /// ago the newest frame seen for it was captured. An awaited image with
+    /// no frame yet shows its placeholder instead ([`Self::log_waiting`]).
     pub fn log_ages(&self, now_ns: i128) -> Result<()> {
         let newest = self.newest.lock().unwrap().clone();
         let (arrived, waiting) = self.take_awaited(&newest);
@@ -1889,10 +2067,8 @@ impl RerunViewer {
         visual: &urdf_rs::Visual,
         entity: &str,
         visual_pose: RigidTransform,
-        animated: bool,
-    ) -> Result<Option<[f32; 3]>> {
+    ) -> Result<bool> {
         let color = visual_color(robot, visual);
-        let mut scale = [1.0_f32, 1.0, 1.0];
         match &visual.geometry {
             urdf_rs::Geometry::Mesh {
                 filename,
@@ -1902,90 +2078,58 @@ impl RerunViewer {
                 let asset = rerun::Asset3D::from_file_path(&mesh_path)
                     .with_context(|| format!("loading URDF mesh {}", mesh_path.display()))?
                     .with_albedo_factor(color);
-                scale = mesh_scale
+                let scale = mesh_scale
                     .map(|value| [value[0] as f32, value[1] as f32, value[2] as f32])
                     .unwrap_or([1.0, 1.0, 1.0]);
-                if !animated {
-                    self.recording
-                        .log_static(entity, &rerun_transform(visual_pose, scale))?;
-                }
+                self.recording
+                    .log_static(entity, &rerun_transform(visual_pose, scale))?;
                 self.recording.log_static(entity, &asset)?;
             }
             urdf_rs::Geometry::Box { size } => {
                 let mesh = box_mesh(*size, color);
-                if !animated {
-                    self.recording
-                        .log_static(entity, &rerun_transform(visual_pose, [1.0, 1.0, 1.0]))?;
-                }
+                self.recording
+                    .log_static(entity, &rerun_transform(visual_pose, [1.0, 1.0, 1.0]))?;
                 self.recording.log_static(entity, &mesh)?;
             }
             urdf_rs::Geometry::Cylinder { radius, length } => {
                 let mesh = cylinder_mesh(*radius, *length, color);
-                if !animated {
-                    self.recording
-                        .log_static(entity, &rerun_transform(visual_pose, [1.0, 1.0, 1.0]))?;
-                }
+                self.recording
+                    .log_static(entity, &rerun_transform(visual_pose, [1.0, 1.0, 1.0]))?;
                 self.recording.log_static(entity, &mesh)?;
             }
             urdf_rs::Geometry::Sphere { .. } | urdf_rs::Geometry::Capsule { .. } => {
-                return Ok(None);
+                return Ok(false);
             }
         }
-        Ok(Some(scale))
+        Ok(true)
     }
 
-    /// Log the URDF's visual assets. Links whose pose depends on one of
-    /// `animated_joints` get no static transform — their transforms are
-    /// logged on the timeline by `log_teleop_motion` — and are returned in
-    /// the model for animation. All joints not named are held at zero.
-    fn log_urdf(&self, urdf_path: &Path, animated_joints: &[String]) -> Result<UrdfModel> {
+    /// Log the URDF's static visual assets with all joints held at zero.
+    fn log_urdf(&self, urdf_path: &Path) -> Result<()> {
         // A standing recording survives producer restarts. Clear retired links
         // before replacing the whole model, including removed fiducial visuals.
-        // Arm-scoped producers call log_urdf_scoped directly and keep their peers.
         self.recording
             .log_static("robot/links", &rerun::Clear::recursive())?;
-        self.log_urdf_scoped(urdf_path, animated_joints, None)
-    }
-
-    fn log_urdf_scoped(
-        &self,
-        urdf_path: &Path,
-        animated_joints: &[String],
-        arm: Option<&str>,
-    ) -> Result<UrdfModel> {
         if !urdf_path.is_file() {
             anyhow::bail!("URDF file does not exist: {}", urdf_path.display());
         }
         let robot = urdf_rs::read_file(urdf_path)
             .with_context(|| format!("reading URDF {}", urdf_path.display()))?;
-        let joints_by_child = robot
-            .joints
-            .iter()
-            .map(|joint| (joint.child.link.clone(), joint.clone()))
-            .collect::<HashMap<_, _>>();
-        let no_values = HashMap::new();
+        let joints = joints_by_child(&robot);
         let mut link_poses = HashMap::new();
         let mut skipped = Vec::new();
-        let mut animated_visuals = Vec::new();
 
         let camera_bodies = fixed_camera_bodies(&robot)?;
         for link in &robot.links {
             if camera_bodies.contains_key(&link.name) {
                 continue;
             }
-            if arm.is_some()
-                && link_has_unobserved_joint(&link.name, &joints_by_child, animated_joints)
-            {
-                continue;
-            }
             let link_pose = resolve_link_pose(
                 &link.name,
-                &joints_by_child,
-                &no_values,
+                &joints,
                 &mut link_poses,
                 &mut Vec::new(),
             )?;
-            let animated = link_depends_on_joints(&link.name, &joints_by_child, animated_joints);
             for (visual_index, visual) in link.visual.iter().enumerate() {
                 let visual_origin = pose_transform(&visual.origin);
                 let visual_pose = link_pose.multiply(visual_origin);
@@ -1993,22 +2137,11 @@ impl RerunViewer {
                     "robot/links/{}/visual_{visual_index}",
                     entity_component(&link.name)
                 );
-                let Some(scale) =
-                    self.log_visual(&robot, urdf_path, visual, &entity, visual_pose, animated)?
-                else {
+                if !self.log_visual(&robot, urdf_path, visual, &entity, visual_pose)? {
                     skipped.push(format!(
                         "{} visual {}: unsupported primitive geometry",
                         link.name, visual_index
                     ));
-                    continue;
-                };
-                if animated {
-                    animated_visuals.push(AnimatedVisual {
-                        link_name: link.name.clone(),
-                        entity,
-                        origin: visual_origin,
-                        scale,
-                    });
                 }
             }
         }
@@ -2019,272 +2152,33 @@ impl RerunViewer {
                 &rerun::TextLog::new(skipped.join("\n")),
             )?;
         }
-        Ok(UrdfModel {
-            joints_by_child,
-            animated_visuals,
-        })
-    }
-
-    /// Animate the URDF arm links from the teleop flight log: leader joint
-    /// positions drive the leader-prefix chain and follower positions the
-    /// follower-prefix chain, decimated to `transform_fps`.
-    fn log_teleop_motion(&self, model: &UrdfModel, setup: &TeleopSetup) -> Result<()> {
-        if model.animated_visuals.is_empty() {
-            return Ok(());
-        }
-        let log = &setup.log;
-        let stride = (1.0 / (setup.transform_fps * log.period_s))
-            .round()
-            .max(1.0) as usize;
-        let leader_joints = arm_joint_names(&setup.leader_prefix);
-        let follower_joints = arm_joint_names(&setup.follower_prefix);
-
-        for (index, tick) in log.ticks.iter().enumerate().step_by(stride) {
-            self.set_teleop_time(log, index, tick.t_wake);
-            let mut joint_values = HashMap::new();
-            let (left, right) = if log.right_leader {
-                (&tick.follower_pos, &tick.leader_pos)
-            } else {
-                (&tick.leader_pos, &tick.follower_pos)
-            };
-            for (names, positions) in [(&leader_joints, left), (&follower_joints, right)] {
-                for (name, value) in names.iter().zip(positions) {
-                    joint_values.insert(name.clone(), *value);
-                }
-            }
-            self.log_joint_transforms(model, &joint_values)?;
-        }
         Ok(())
     }
-
-    fn log_joint_transforms(
-        &self,
-        model: &UrdfModel,
-        joint_values: &HashMap<String, f64>,
-    ) -> Result<()> {
-        let mut link_poses = HashMap::new();
-        for visual in &model.animated_visuals {
-            let link_pose = resolve_link_pose(
-                &visual.link_name,
-                &model.joints_by_child,
-                joint_values,
-                &mut link_poses,
-                &mut Vec::new(),
-            )?;
-            self.recording.log(
-                visual.entity.as_str(),
-                &rerun_transform(link_pose.multiply(visual.origin), visual.scale),
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Log the teleop diagnostics as time series at the full recorded rate:
-    /// loop timing under `teleop/timing/`, and per-joint positions, tracking
-    /// error, leader velocity, and follower external efforts under `teleop/`.
-    /// Log the teleop time series in bulk columnar form: one send per series
-    /// instead of one log call per tick — a 400 Hz multi-minute session would
-    /// otherwise spend minutes in per-row logging overhead.
-    fn log_teleop_series(&self, setup: &TeleopSetup) -> Result<()> {
-        let log = &setup.log;
-        let ticks = &log.ticks;
-        let rows = ticks.len();
-        let sequence: Vec<i64> = (0..rows as i64).collect();
-        let timestamps_ns: Vec<i64> = ticks
-            .iter()
-            .map(|tick| log.wall_start_ns.saturating_add((tick.t_wake * 1e9) as i64))
-            .collect();
-        let indexes = || {
-            [
-                rerun::TimeColumn::new_sequence("teleop_tick", sequence.clone()),
-                rerun::TimeColumn::new_timestamp_nanos_since_epoch(TIMELINE, timestamps_ns.clone()),
-            ]
-        };
-
-        // Single-value series (loop timing, in ms). The first tick has no
-        // predecessor; NaN renders as a gap.
-        let mut periods = Vec::with_capacity(rows);
-        periods.push(f64::NAN);
-        periods.extend(
-            ticks
-                .windows(2)
-                .map(|pair| (pair[1].t_wake - pair[0].t_wake) * 1e3),
-        );
-        let singles: [(&str, Vec<f64>); 3] = [
-            ("teleop/timing/period_ms", periods),
-            (
-                "teleop/timing/busy_ms",
-                ticks.iter().map(|t| (t.t_cmd - t.t_wake) * 1e3).collect(),
-            ),
-            (
-                "teleop/timing/lateness_ms",
-                ticks.iter().map(|t| (t.t_wake - t.t_sched) * 1e3).collect(),
-            ),
-        ];
-        for (entity, values) in singles {
-            self.recording.send_columns(
-                entity,
-                indexes(),
-                rerun::Scalars::new(values).columns_of_unit_batches()?,
-            )?;
-        }
-
-        // Multi-value series: one row of num_joints scalars per tick.
-        let joints = log.num_joints;
-        let flatten = |get: &dyn Fn(&crate::teleop::TeleopTick) -> Vec<f64>| -> Vec<f64> {
-            ticks.iter().flat_map(get).collect()
-        };
-        let multis: [(&str, Vec<f64>); 6] = [
-            ("teleop/leader/pos", flatten(&|t| t.leader_pos.clone())),
-            ("teleop/follower/pos", flatten(&|t| t.follower_pos.clone())),
-            ("teleop/follower/target", flatten(&|t| t.target.clone())),
-            (
-                "teleop/follower/tracking_error",
-                flatten(&|t| {
-                    t.target
-                        .iter()
-                        .zip(&t.follower_pos)
-                        .map(|(target, actual)| actual - target)
-                        .collect()
-                }),
-            ),
-            ("teleop/leader/vel", flatten(&|t| t.leader_vel.clone())),
-            (
-                "teleop/follower/external_effort",
-                flatten(&|t| t.follower_eff.clone()),
-            ),
-        ];
-        for (entity, values) in multis {
-            self.recording.send_columns(
-                entity,
-                indexes(),
-                rerun::Scalars::new(values).columns(std::iter::repeat_n(joints, rows))?,
-            )?;
-        }
-        Ok(())
-    }
-
-    fn set_teleop_time(&self, log: &TeleopLog, tick_index: usize, tick_seconds: f64) {
-        self.recording
-            .set_time_sequence("teleop_tick", i64::try_from(tick_index).unwrap_or(i64::MAX));
-        let timestamp_ns = log
-            .wall_start_ns
-            .saturating_add((tick_seconds * 1e9) as i64);
-        self.recording
-            .set_timestamp_nanos_since_epoch(TIMELINE, timestamp_ns);
-    }
 }
 
-#[derive(Debug)]
-struct UrdfModel {
-    joints_by_child: HashMap<String, urdf_rs::Joint>,
-    animated_visuals: Vec<AnimatedVisual>,
+fn joints_by_child(robot: &urdf_rs::Robot) -> HashMap<&str, &urdf_rs::Joint> {
+    robot
+        .joints
+        .iter()
+        .map(|joint| (joint.child.link.as_str(), joint))
+        .collect()
 }
 
-pub struct LiveTeleopScene {
-    model: UrdfModel,
-    leader_joints: Vec<String>,
-    follower_joints: Vec<String>,
-}
-
-#[derive(Debug)]
-struct AnimatedVisual {
-    link_name: String,
-    entity: String,
-    origin: RigidTransform,
-    scale: [f32; 3],
-}
-
-/// URDF joint names of one WXAI arm chain, in driver joint order (six
-/// revolute arm joints, then the actuated gripper carriage; the opposite
-/// carriage is a URDF mimic joint and follows automatically).
-fn arm_joint_names(prefix: &str) -> Vec<String> {
-    let mut names = (0..6)
-        .map(|index| format!("{prefix}/joint_{index}"))
-        .collect::<Vec<_>>();
-    names.push(format!("{prefix}/left_carriage_joint"));
-    names
-}
-
-// Fixed cameras and supports are useful even when only one arm has feedback.
-// Following ancestry also handles camera links attached to an unobserved arm.
-fn link_has_unobserved_joint(
-    link: &str,
-    joints: &HashMap<String, urdf_rs::Joint>,
-    observed: &[String],
-) -> bool {
+// Fixed cameras and supports are not mounted on any movable joint.
+// Following ancestry also catches camera links attached to an arm.
+fn link_has_movable_joint(link: &str, joints: &HashMap<&str, &urdf_rs::Joint>) -> bool {
+    let mut seen = HashSet::new();
     let mut current = link;
-    while let Some(joint) = joints.get(current) {
-        let driven_by = joint.mimic.as_ref().map_or(&joint.name, |m| &m.joint);
-        if joint.joint_type != urdf_rs::JointType::Fixed && !observed.contains(driven_by) {
+    while seen.insert(current) {
+        let Some(joint) = joints.get(current) else {
+            break;
+        };
+        if joint.joint_type != urdf_rs::JointType::Fixed {
             return true;
         }
-        current = &joint.parent.link;
+        current = joint.parent.link.as_str();
     }
     false
-}
-
-fn link_depends_on_joints(
-    link_name: &str,
-    joints_by_child: &HashMap<String, urdf_rs::Joint>,
-    joint_names: &[String],
-) -> bool {
-    let mut current = link_name;
-    while let Some(joint) = joints_by_child.get(current) {
-        let driven_by = joint
-            .mimic
-            .as_ref()
-            .map(|mimic| mimic.joint.as_str())
-            .unwrap_or(&joint.name);
-        if joint_names.iter().any(|name| name == driven_by) {
-            return true;
-        }
-        current = &joint.parent.link;
-    }
-    false
-}
-
-/// JPEG-encode one decoded video frame. BGR and YUYV are converted to RGB
-/// first; Y8 encodes as grayscale.
-fn encode_jpeg(
-    format: PixelFormat,
-    width: u32,
-    height: u32,
-    bytes: &[u8],
-    quality: u8,
-) -> Result<Vec<u8>> {
-    use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
-    let mut out = Vec::new();
-    let mut encoder = JpegEncoder::new_with_quality(&mut out, quality);
-    match format {
-        PixelFormat::Rgb8 => encoder.encode(bytes, width, height, ExtendedColorType::Rgb8)?,
-        PixelFormat::Bgr8 => {
-            let mut rgb = bytes.to_vec();
-            for pixel in rgb.chunks_exact_mut(3) {
-                pixel.swap(0, 2);
-            }
-            encoder.encode(&rgb, width, height, ExtendedColorType::Rgb8)?;
-        }
-        PixelFormat::Y8 => encoder.encode(bytes, width, height, ExtendedColorType::L8)?,
-        PixelFormat::Yuyv => {
-            let rgb = yuyv_to_rgb(bytes, width as usize, height as usize)?;
-            encoder.encode(&rgb, width, height, ExtendedColorType::Rgb8)?;
-        }
-        other => anyhow::bail!("JPEG encoding does not support {other:?}"),
-    }
-    Ok(out)
-}
-
-/// BT.601 YUYV (YUY2) to RGB8.
-fn yuyv_to_rgb(bytes: &[u8], width: usize, height: usize) -> Result<Vec<u8>> {
-    if bytes.len() != width * height * 2 {
-        anyhow::bail!(
-            "YUYV buffer is {} bytes, expected {} for {width}x{height}",
-            bytes.len(),
-            width * height * 2
-        );
-    }
-    Ok(crate::frame_ops::yuyv_to_rgb(bytes))
 }
 
 #[derive(Debug, Deserialize)]
@@ -2339,29 +2233,9 @@ impl RigidTransform {
                     .sum();
             }
         }
-        let translation = [
-            self.translation[0]
-                + self.rotation[0]
-                    .iter()
-                    .zip(other.translation)
-                    .map(|(a, b)| a * b)
-                    .sum::<f64>(),
-            self.translation[1]
-                + self.rotation[1]
-                    .iter()
-                    .zip(other.translation)
-                    .map(|(a, b)| a * b)
-                    .sum::<f64>(),
-            self.translation[2]
-                + self.rotation[2]
-                    .iter()
-                    .zip(other.translation)
-                    .map(|(a, b)| a * b)
-                    .sum::<f64>(),
-        ];
         Self {
             rotation,
-            translation,
+            translation: self.transform_point(other.translation),
         }
     }
 }
@@ -2381,12 +2255,10 @@ fn pose_transform(pose: &urdf_rs::Pose) -> RigidTransform {
     }
 }
 
-/// Resolve a link's world pose given joint values by name; joints without an
-/// entry sit at zero (their bare origin transform).
+/// Resolve a link's static pose in the URDF root with all joints at zero.
 fn resolve_link_pose(
     link_name: &str,
-    joints_by_child: &HashMap<String, urdf_rs::Joint>,
-    joint_values: &HashMap<String, f64>,
+    joints_by_child: &HashMap<&str, &urdf_rs::Joint>,
     cache: &mut HashMap<String, RigidTransform>,
     visiting: &mut Vec<String>,
 ) -> Result<RigidTransform> {
@@ -2398,26 +2270,8 @@ fn resolve_link_pose(
     }
     visiting.push(link_name.to_owned());
     let pose = if let Some(joint) = joints_by_child.get(link_name) {
-        let parent = resolve_link_pose(
-            &joint.parent.link,
-            joints_by_child,
-            joint_values,
-            cache,
-            visiting,
-        )?;
-        let mut pose = parent.multiply(pose_transform(&joint.origin));
-        // A mimic joint tracks its source joint's value scaled and offset.
-        let value = if let Some(mimic) = &joint.mimic {
-            joint_values.get(&mimic.joint).map(|source| {
-                source * mimic.multiplier.unwrap_or(1.0) + mimic.offset.unwrap_or(0.0)
-            })
-        } else {
-            joint_values.get(&joint.name).copied()
-        };
-        if let Some(value) = value {
-            pose = pose.multiply(joint_motion(joint, value));
-        }
-        pose
+        let parent = resolve_link_pose(&joint.parent.link, joints_by_child, cache, visiting)?;
+        parent.multiply(pose_transform(&joint.origin))
     } else {
         RigidTransform::IDENTITY
     };
@@ -2426,73 +2280,12 @@ fn resolve_link_pose(
     Ok(pose)
 }
 
-/// The transform contributed by a joint's value: rotation about its axis for
-/// revolute/continuous joints, translation along it for prismatic ones.
-fn joint_motion(joint: &urdf_rs::Joint, value: f64) -> RigidTransform {
-    let [x, y, z] = joint.axis.xyz.0;
-    let norm = (x * x + y * y + z * z).sqrt();
-    if norm < 1e-12 {
-        return RigidTransform::IDENTITY;
-    }
-    let axis = [x / norm, y / norm, z / norm];
-    match joint.joint_type {
-        urdf_rs::JointType::Revolute | urdf_rs::JointType::Continuous => RigidTransform {
-            rotation: axis_angle_rotation(axis, value),
-            translation: [0.0, 0.0, 0.0],
-        },
-        urdf_rs::JointType::Prismatic => RigidTransform {
-            rotation: RigidTransform::IDENTITY.rotation,
-            translation: [axis[0] * value, axis[1] * value, axis[2] * value],
-        },
-        _ => RigidTransform::IDENTITY,
-    }
-}
-
-/// Rodrigues' rotation formula.
-fn axis_angle_rotation(axis: [f64; 3], angle: f64) -> [[f64; 3]; 3] {
-    let (sin, cos) = angle.sin_cos();
-    let one_minus_cos = 1.0 - cos;
-    let [x, y, z] = axis;
-    [
-        [
-            cos + x * x * one_minus_cos,
-            x * y * one_minus_cos - z * sin,
-            x * z * one_minus_cos + y * sin,
-        ],
-        [
-            y * x * one_minus_cos + z * sin,
-            cos + y * y * one_minus_cos,
-            y * z * one_minus_cos - x * sin,
-        ],
-        [
-            z * x * one_minus_cos - y * sin,
-            z * y * one_minus_cos + x * sin,
-            cos + z * z * one_minus_cos,
-        ],
-    ]
-}
-
 fn camera_from_world_pose(extrinsic: [[f64; 4]; 3]) -> RigidTransform {
-    let rotation = [
-        [extrinsic[0][0], extrinsic[1][0], extrinsic[2][0]],
-        [extrinsic[0][1], extrinsic[1][1], extrinsic[2][1]],
-        [extrinsic[0][2], extrinsic[1][2], extrinsic[2][2]],
-    ];
-    let translation = [
-        -(rotation[0][0] * extrinsic[0][3]
-            + rotation[0][1] * extrinsic[1][3]
-            + rotation[0][2] * extrinsic[2][3]),
-        -(rotation[1][0] * extrinsic[0][3]
-            + rotation[1][1] * extrinsic[1][3]
-            + rotation[1][2] * extrinsic[2][3]),
-        -(rotation[2][0] * extrinsic[0][3]
-            + rotation[2][1] * extrinsic[1][3]
-            + rotation[2][2] * extrinsic[2][3]),
-    ];
     RigidTransform {
-        rotation,
-        translation,
+        rotation: std::array::from_fn(|row| std::array::from_fn(|col| extrinsic[row][col])),
+        translation: std::array::from_fn(|row| extrinsic[row][3]),
     }
+    .inverse()
 }
 
 /// Read a robot-world JSON and return the transform that places
@@ -2550,11 +2343,192 @@ fn target_entities(value: &serde_json::Value) -> Result<(String, String)> {
     ))
 }
 
-fn registered_tracking_pose(
-    value: &serde_json::Value,
-    placement: Option<&TrackingPlacement>,
-) -> Result<RigidTransform> {
-    registered_pose(value, "pose", placement)
+/// The colour of a body's joints and bones that the depth confirmed.
+const BODY_SEEN: [u8; 3] = [0, 220, 120];
+/// The colour of a head observer's depth-confirmed facial landmarks.
+const HEAD_SEEN: [u8; 3] = [80, 200, 255];
+/// The colour of a constellation tracker's fiducial stickers (warm amber/gold).
+const CONSTELLATION_MARKER: [u8; 3] = [255, 190, 40];
+
+fn constellation_entities(value: &serde_json::Value) -> Result<(String, String, String)> {
+    let view = value["view_id"].as_str().unwrap_or("overhead");
+    if view.is_empty()
+        || view.len() > 32
+        || !view
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+    {
+        anyhow::bail!("constellation sample names an invalid view");
+    }
+    Ok((
+        format!("world/tracking/constellation/{view}"),
+        format!("world/tracking/status/constellation-{view}"),
+        format!("constellation/{view}"),
+    ))
+}
+
+fn constellation_summary(value: &serde_json::Value) -> String {
+    let fields = [
+        "source",
+        "reason",
+        "marker_count",
+        "on_arm_count",
+        "sigma_m",
+        "camera",
+    ];
+    let summary: serde_json::Map<String, serde_json::Value> = fields
+        .iter()
+        .filter(|field| !value[**field].is_null())
+        .map(|field| ((*field).to_owned(), value[*field].clone()))
+        .collect();
+    serde_json::to_string_pretty(&summary).unwrap_or_default()
+}
+
+fn constellation_pixel_quads(value: &serde_json::Value, scale: [f32; 2]) -> Vec<Quad> {
+    if value["source"] != "measured" {
+        return Vec::new();
+    }
+    let Some(pixels) = value["pixels"].as_object() else {
+        return Vec::new();
+    };
+    let mut entries: Vec<(u64, &String, &serde_json::Value)> = pixels
+        .iter()
+        .filter_map(|(id, corners)| Some((id.parse::<u64>().ok()?, id, corners)))
+        .collect();
+    entries.sort_by_key(|(num, _, _)| *num);
+    entries
+        .into_iter()
+        .filter_map(|(_, id, corners)| {
+            let pts: [[f32; 2]; 4] = json_corners(corners)?.try_into().ok()?;
+            if !pts.iter().flatten().all(|v| v.is_finite()) {
+                return None;
+            }
+            Some(Quad::scaled(pts, scale, CONSTELLATION_MARKER, Some(id.clone())))
+        })
+        .collect()
+}
+
+fn head_entities(value: &serde_json::Value) -> Result<(String, String, String)> {
+    let head = value["head_id"]
+        .as_str()
+        .filter(|h| {
+            !h.is_empty()
+                && h.len() <= 32
+                && h.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+        })
+        .context("head pose names no head")?;
+    Ok((
+        format!("world/tracking/head/{head}"),
+        format!("world/tracking/status/head-{head}"),
+        format!("head/{head}"),
+    ))
+}
+
+fn head_summary(value: &serde_json::Value) -> String {
+    let fields = [
+        "source",
+        "reason",
+        "landmark_count",
+        "on_arm_count",
+        "fit_rms_m",
+        "translation_sigma_m",
+        "model",
+        "camera",
+    ];
+    let summary: serde_json::Map<String, serde_json::Value> = fields
+        .iter()
+        .filter(|field| !value[**field].is_null())
+        .map(|field| ((*field).to_owned(), value[*field].clone()))
+        .collect();
+    serde_json::to_string_pretty(&summary).unwrap_or_default()
+}
+
+/// The viewer entities a body lands on: the skeleton at
+/// `world/tracking/body/<body_id>`, its summary among the statuses, and its
+/// group on the overhead colour image.
+fn body_entities(value: &serde_json::Value) -> Result<(String, String, String)> {
+    let body = value["body_id"]
+        .as_str()
+        .filter(|b| {
+            !b.is_empty()
+                && b.len() <= 32
+                && b.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+        })
+        .context("body pose names no body")?;
+    Ok((
+        format!("world/tracking/body/{body}"),
+        format!("world/tracking/status/body-{body}"),
+        format!("body/{body}"),
+    ))
+}
+
+/// What a body sample says of itself, without its joint arrays.
+fn body_summary(value: &serde_json::Value) -> String {
+    let fields = ["source", "reason", "visible_count", "scale", "skeleton", "model", "camera"];
+    let summary: serde_json::Map<String, serde_json::Value> = fields
+        .iter()
+        .filter(|field| !value[**field].is_null())
+        .map(|field| ((*field).to_owned(), value[*field].clone()))
+        .collect();
+    serde_json::to_string_pretty(&summary).unwrap_or_default()
+}
+
+/// A measured body sample's joints in the bus's calibration world, their
+/// pixels in the overhead colour image, which of them the depth confirmed,
+/// and each joint's parent (-1 for none).
+struct BodySkeleton {
+    joints: Vec<[f64; 3]>,
+    pixels: Vec<[f32; 2]>,
+    visible: Vec<bool>,
+    parents: Vec<i64>,
+}
+
+impl BodySkeleton {
+    fn from_json(value: &serde_json::Value) -> Result<Self> {
+        let skeleton = Self {
+            joints: serde_json::from_value(value["joints_m"].clone())
+                .context("body joints are not 3-vectors")?,
+            pixels: serde_json::from_value(value["pixels"].clone())
+                .context("body pixels are not pairs")?,
+            visible: serde_json::from_value(value["visible"].clone())
+                .context("body visibility is not a list of flags")?,
+            parents: serde_json::from_value(value["parents"].clone())
+                .context("body parents are not indices")?,
+        };
+        let count = skeleton.joints.len();
+        anyhow::ensure!(
+            skeleton.pixels.len() == count
+                && skeleton.visible.len() == count
+                && skeleton.parents.len() == count
+                && skeleton.joints.iter().flatten().all(|v| v.is_finite())
+                && skeleton.pixels.iter().flatten().all(|v| v.is_finite())
+                && skeleton
+                    .parents
+                    .iter()
+                    .all(|parent| (-1..count as i64).contains(parent)),
+            "body skeleton arrays disagree"
+        );
+        Ok(skeleton)
+    }
+
+    fn seen_joints(&self) -> Vec<usize> {
+        (0..self.joints.len())
+            .filter(|&joint| self.visible[joint])
+            .collect()
+    }
+
+    /// Each (parent, joint) whose two ends the depth both confirmed.
+    fn seen_bones(&self) -> Vec<(usize, usize)> {
+        self.seen_joints()
+            .into_iter()
+            .filter_map(|joint| {
+                let parent = usize::try_from(self.parents[joint]).ok()?;
+                self.visible[parent].then_some((parent, joint))
+            })
+            .collect()
+    }
 }
 
 /// The viewer frame's pose of the bus's calibration (camera) world: identity
@@ -2656,34 +2630,19 @@ fn rigid_from_json(value: &serde_json::Value) -> Result<RigidTransform> {
 
 /// Only fixed external cameras are relocated. Wrist cameras remain articulated.
 fn fixed_camera_bodies(robot: &urdf_rs::Robot) -> Result<HashMap<String, RigidTransform>> {
-    let joints = robot
-        .joints
-        .iter()
-        .map(|j| (j.child.link.clone(), j.clone()))
-        .collect::<HashMap<_, _>>();
+    let joints = joints_by_child(robot);
+    let mut poses = HashMap::new();
     let mut result = HashMap::new();
     for link in &robot.links {
         let optical = format!("{}_optical_frame", link.name);
         if link.visual.is_empty()
             || !robot.links.iter().any(|l| l.name == optical)
-            || link_has_unobserved_joint(&optical, &joints, &[])
+            || link_has_movable_joint(&optical, &joints)
         {
             continue;
         }
-        let body = resolve_link_pose(
-            &link.name,
-            &joints,
-            &HashMap::new(),
-            &mut HashMap::new(),
-            &mut Vec::new(),
-        )?;
-        let optical = resolve_link_pose(
-            &optical,
-            &joints,
-            &HashMap::new(),
-            &mut HashMap::new(),
-            &mut Vec::new(),
-        )?;
+        let body = resolve_link_pose(&link.name, &joints, &mut poses, &mut Vec::new())?;
+        let optical = resolve_link_pose(&optical, &joints, &mut poses, &mut Vec::new())?;
         result.insert(link.name.clone(), body.inverse().multiply(optical));
     }
     Ok(result)
@@ -2867,11 +2826,10 @@ fn camera_entity(sensor_name: &str) -> (String, String) {
 /// `depth_units_m`. Frames without it (pre-2026-08-30 evidence) keep the old
 /// 1 mm assumption, which is 10x too far for a D405.
 fn depth_meter(attributes: &BTreeMap<String, String>) -> f32 {
-    attributes
-        .get("depth_units_m")
-        .and_then(|value| value.parse::<f32>().ok())
-        .filter(|units| units.is_finite() && *units > 0.0)
-        .map_or(1000.0, |units| 1.0 / units)
+    crate::frame_ops::depth_units_m(attributes)
+        .map(|units| (1.0 / units) as f32)
+        .filter(|meter| meter.is_finite() && *meter > 0.0)
+        .unwrap_or(1000.0)
 }
 
 /// The Demo scene's default eye, in its origin frame (`draw/ros/level`: the
@@ -2892,13 +2850,13 @@ const STATUS_BOARD_BOUNDS: ([f64; 2], [f64; 2]) = ([0.0, 860.0], [0.0, 150.0]);
 
 /// The wrist D405s' colour images in the Demo tab, each pane's title and
 /// sensor (`camera_entity` places its image), by device number: D405-1
-/// (vision.toml wrist_1) and D405-2 (wrist_2), the session's own
-/// (2026-10-23: "D405-1 and D405-2, not upper/lower wrist"). A title
-/// is short: a 270 px pane's bar shows ten characters beside its buttons.
-/// Each camera
-/// is open only inside a Draw goal (the lower one beside the session's own,
-/// display only: stack.yaml `wrist_tap.preview`), so the cockpit labels an
-/// empty pane until a frame comes.
+/// (vision.toml `wrist_1`, the session's own) and D405-2 (`wrist_2`, read
+/// beside it through stack.yaml `wrist_tap.preview`; 2026-10-23: "D405-1
+/// and D405-2, not upper/lower wrist"). A title is short: a 270 px pane's
+/// bar shows ten characters beside its buttons. The cameras stream during
+/// readings and, between readings while awake, through the idle feed
+/// (stack.yaml `wrist_tap.idle`), so the cockpit labels an empty pane until
+/// a frame comes.
 pub const DEMO_WRISTS: [(&str, &str); 2] = [
     ("D405-1", "realsense1_color"),
     ("D405-2", "realsense2_color"),
@@ -3171,7 +3129,7 @@ impl FleetBlueprint {
 pub fn viewer_blueprint() -> FleetBlueprint {
     use rerun::blueprint::{
         Blueprint, Grid, Horizontal, Spatial2DView, Spatial3DView, Tabs, TextDocumentView,
-        TextLogView, TimeSeriesView, Vertical,
+        TextLogView, Vertical,
     };
 
     fn view(
@@ -3256,9 +3214,6 @@ pub fn viewer_blueprint() -> FleetBlueprint {
         ),
         overhead_rgb(),
         pinhole_view("Overhead depth", "/cameras/08_overhead_depth/depth"),
-        TimeSeriesView::new("Tracking error")
-            .with_contents(["/teleop/follower/tracking_error/**"])
-            .into(),
     ])
     .with_name("Telemetry")
     .with_grid_columns(4)
@@ -3364,17 +3319,18 @@ mod tests {
             root_from_world: world.inverse(),
         };
         let value = serde_json::json!({"calibration_id":"calib", "pose":[[0,-1,0,0.8],[1,0,0,2.1],[0,0,1,3.3],[0,0,0,1]]});
-        let pose = registered_tracking_pose(&value, Some(&registration)).unwrap();
+        let pose = registered_pose(&value, "pose", Some(&registration)).unwrap();
         for (a, b) in pose.translation.into_iter().zip([0.1, 0.2, 0.3]) {
             assert!((a - b).abs() < 1e-12);
         }
         assert_eq!(pose.rotation, RigidTransform::IDENTITY.rotation);
-        assert!(registered_tracking_pose(&value, None).is_err());
+        assert!(registered_pose(&value, "pose", None).is_err());
         let mut wrong = value.clone();
         wrong["calibration_id"] = "other".into();
-        assert!(registered_tracking_pose(&wrong, Some(&registration)).is_err());
+        assert!(registered_pose(&wrong, "pose", Some(&registration)).is_err());
         // Camera world draws the published pose as is, whatever bundle it names.
-        let camera = registered_tracking_pose(&wrong, Some(&TrackingPlacement::CameraWorld)).unwrap();
+        let camera =
+            registered_pose(&wrong, "pose", Some(&TrackingPlacement::CameraWorld)).unwrap();
         assert_eq!(camera.translation, [0.8, 2.1, 3.3]);
         assert_eq!(camera.rotation, [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]);
     }
@@ -3520,12 +3476,22 @@ mod tests {
         let (rec, storage) = rerun::RecordingStreamBuilder::new(APP_ID).memory().unwrap();
         let viewer = RerunViewer::from_recording(rec);
         viewer.place_tracking_in_camera_world();
+        // A camera set on this thread can precede either pose before the first overhead pinhole.
+        viewer.recording.set_time_sequence("frame", 7);
         viewer.log_target(1, &target).unwrap();
+        viewer.recording.set_time_sequence("frame", 8);
         viewer.log_tracking(2, &wrist).unwrap();
         let mut strips = BTreeMap::<String, Vec<Vec<[f32; 3]>>>::new();
         for msg in storage.take() {
             if let rerun::log::LogMsg::ArrowMsg(_, msg) = msg {
                 let chunk = rerun::log::Chunk::from_arrow_msg(&msg).unwrap();
+                let entity = chunk.entity_path().to_string();
+                if entity.starts_with("/world/tracking/") {
+                    let stamp = if entity.starts_with("/world/tracking/target/") { 1 } else { 2 };
+                    let (_, capture) = chunk.timelines().iter().find(|(name, _)| name.as_str() == TIMELINE).unwrap();
+                    assert_eq!(capture.times_raw(), &[stamp], "{entity}");
+                    assert!(!chunk.timelines().keys().any(|name| name.as_str() == "frame"), "{entity}");
+                }
                 for row in chunk.iter_component::<rerun::components::LineStrip3D>(
                     rerun::LineStrips3D::descriptor_strips().component,
                 ) {
@@ -3546,16 +3512,236 @@ mod tests {
     }
 
     #[test]
+    fn body_skeleton_clears_3d_on_mismatched_bundle_while_updating_2d_overlay() {
+        let measured = serde_json::json!({
+            "body_id": "overhead", "frame": "world", "source": "measured",
+            "calibration_id": "calib",
+            "parents": [-1, 0], "visible": [true, true], "visible_count": 2,
+            "joints_m": [[1.1, 2.0, 3.0], [1.2, 2.0, 3.0]],
+            "pixels": [[199.5, 99.5], [219.5, 99.5]]
+        });
+        let mut other_bundle = measured.clone();
+        other_bundle["calibration_id"] = "other".into();
+        other_bundle["pixels"] = serde_json::json!([[299.5, 99.5], [319.5, 99.5]]);
+        let mut malformed = measured.clone();
+        malformed["visible"] = serde_json::json!([true]);
+        let (rec, storage) = rerun::RecordingStreamBuilder::new(APP_ID).memory().unwrap();
+        let viewer = RerunViewer::from_recording(rec);
+        *viewer.tracking_registration.lock().unwrap() = Some(TrackingPlacement::RobotRoot {
+            calibration_id: "calib".into(),
+            root_from_world: RigidTransform::IDENTITY,
+        });
+        let (_, image) = camera_entity(OVERHEAD_COLOR_SENSOR);
+        viewer.pinholes.lock().unwrap().insert(
+            image.clone(),
+            PinholeModel {
+                focal: [320.0, 320.0],
+                principal: [320.0, 180.0],
+                resolution: [640.0, 360.0],
+                scale: [0.5, 0.5],
+            },
+        );
+        viewer.log_body(1, &measured).unwrap();
+        viewer.log_body(2, &other_bundle).unwrap();
+        viewer.log_body(3, &measured).unwrap();
+        assert!(viewer.log_body(4, &malformed).is_err());
+        viewer.finish().unwrap();
+        let overlay = format!("/{image}/{OVERHEAD_FIDUCIALS}/body/overhead");
+        let mut clears = BTreeMap::<String, Vec<i64>>::new();
+        let mut statuses = BTreeMap::new();
+        let mut bones_3d = 0;
+        let mut bones_2d: Vec<Vec<[f32; 2]>> = Vec::new();
+        for msg in storage.take() {
+            if let rerun::log::LogMsg::ArrowMsg(_, msg) = msg {
+                let chunk = rerun::log::Chunk::from_arrow_msg(&msg).unwrap();
+                let entity = chunk.entity_path().to_string();
+                let Some((_, capture)) = chunk.timelines().iter().find(|(name, _)| name.as_str() == TIMELINE) else {
+                    continue;
+                };
+                let clear_rows = chunk.iter_component::<rerun::components::ClearIsRecursive>(
+                    rerun::Clear::descriptor_is_recursive().component,
+                );
+                for (at, row) in capture.times_raw().iter().zip(clear_rows) {
+                    assert_eq!(row[0], rerun::components::ClearIsRecursive::from(true));
+                    clears.entry(entity.clone()).or_default().push(*at);
+                }
+                if entity == "/world/tracking/status/body-overhead" {
+                    let rows = chunk.iter_component::<rerun::components::Text>(
+                        rerun::TextDocument::descriptor_text().component,
+                    );
+                    for (at, row) in capture.times_raw().iter().zip(rows) {
+                        assert!(statuses.insert(*at, row[0].0.to_string()).is_none());
+                    }
+                } else if entity == "/world/tracking/body/overhead/bones" {
+                    for row in chunk.iter_component::<rerun::components::LineStrip3D>(
+                        rerun::LineStrips3D::descriptor_strips().component,
+                    ) {
+                        bones_3d += row.len();
+                    }
+                } else if entity == format!("{overlay}/bones") {
+                    for row in chunk.iter_component::<rerun::components::LineStrip2D>(
+                        rerun::LineStrips2D::descriptor_strips().component,
+                    ) {
+                        bones_2d.extend(row.iter().map(|s| s.0.iter().map(|p| p.0).collect()));
+                    }
+                }
+            }
+        }
+        assert_eq!(bones_3d, 2, "only matching samples draw 3D bones");
+        assert_eq!(clears["/world/tracking/body/overhead"], [2, 4]);
+        assert_eq!(clears[&overlay], [4]);
+        let matched = vec![[100.0, 50.0], [110.0, 50.0]];
+        assert_eq!(bones_2d, [matched.clone(), vec![[150.0, 50.0], [160.0, 50.0]], matched]);
+        assert!(statuses[&2].contains("calibration ID differs"));
+        assert!(statuses[&4].contains("body skeleton arrays disagree"));
+    }
+
+    #[test]
+    fn constellation_pixel_quads_scales_sorts_and_handles_lost() {
+        let measured = serde_json::json!({
+            "source": "measured",
+            "pixels": {
+                "12": [[19.5, 9.5], [29.5, 9.5], [29.5, 19.5], [19.5, 19.5]],
+                "3": [[1.5, 3.5], [5.5, 3.5], [5.5, 7.5], [1.5, 7.5]]
+            }
+        });
+        let quads = constellation_pixel_quads(&measured, [0.5, 0.5]);
+        assert_eq!(quads.len(), 2);
+        assert_eq!(quads[0].label.as_deref(), Some("3"));
+        assert_eq!(quads[0].corners[0], [1.0, 2.0]);
+        assert_eq!(quads[1].label.as_deref(), Some("12"));
+        assert_eq!(quads[1].corners[0], [10.0, 5.0]);
+        assert_eq!(quads[0].color, CONSTELLATION_MARKER);
+
+        let lost = serde_json::json!({"source": "lost", "pixels": measured["pixels"]});
+        assert!(constellation_pixel_quads(&lost, [0.5, 0.5]).is_empty());
+    }
+
+    #[test]
+    fn log_constellation_logs_2d_and_3d_overlays_and_clears_on_lost() {
+        let measured = serde_json::json!({
+            "source": "measured",
+            "frame": "world",
+            "calibration_id": "calib",
+            "marker_count": 2,
+            "on_arm_count": 0,
+            "sigma_m": 0.0012,
+            "camera": "overhead_depth_color",
+            "corners_world": {
+                "12": [[0.10, 0.20, 0.50], [0.12, 0.20, 0.50], [0.12, 0.22, 0.50], [0.10, 0.22, 0.50]],
+                "3": [[0.00, 0.00, 0.50], [0.02, 0.00, 0.50], [0.02, 0.02, 0.50], [0.00, 0.02, 0.50]]
+            },
+            "pixels": {
+                "12": [[199.5, 99.5], [219.5, 99.5], [219.5, 119.5], [199.5, 119.5]],
+                "3": [[99.5, 49.5], [119.5, 49.5], [119.5, 69.5], [99.5, 69.5]]
+            }
+        });
+        let lost = serde_json::json!({
+            "source": "lost",
+            "frame": "world",
+            "calibration_id": "calib",
+            "marker_count": 0,
+            "reason": "no stickers seen",
+            "camera": "overhead_depth_color",
+            "corners_world": {},
+            "pixels": {}
+        });
+        let (rec, storage) = rerun::RecordingStreamBuilder::new(APP_ID).memory().unwrap();
+        let viewer = RerunViewer::from_recording(rec);
+        *viewer.tracking_registration.lock().unwrap() = Some(TrackingPlacement::RobotRoot {
+            calibration_id: "calib".into(),
+            root_from_world: RigidTransform::IDENTITY,
+        });
+        let (_, image) = camera_entity(OVERHEAD_COLOR_SENSOR);
+        viewer.pinholes.lock().unwrap().insert(
+            image.clone(),
+            PinholeModel {
+                focal: [320.0, 320.0],
+                principal: [320.0, 180.0],
+                resolution: [640.0, 360.0],
+                scale: [0.5, 0.5],
+            },
+        );
+        viewer.log_constellation(1, &measured).unwrap();
+        viewer.log_constellation(2, &lost).unwrap();
+        viewer.finish().unwrap();
+
+        let overlay = format!("/{image}/{OVERHEAD_FIDUCIALS}/constellation/overhead");
+        let mut clears = BTreeMap::<String, Vec<i64>>::new();
+        let mut statuses = BTreeMap::new();
+        let mut stickers_3d = 0;
+        let mut labels_3d = Vec::new();
+        let mut quads_2d = 0;
+        let mut labels_2d = Vec::new();
+        for msg in storage.take() {
+            if let rerun::log::LogMsg::ArrowMsg(_, msg) = msg {
+                let chunk = rerun::log::Chunk::from_arrow_msg(&msg).unwrap();
+                let entity = chunk.entity_path().to_string();
+                let Some((_, capture)) = chunk.timelines().iter().find(|(name, _)| name.as_str() == TIMELINE) else {
+                    continue;
+                };
+                let clear_rows = chunk.iter_component::<rerun::components::ClearIsRecursive>(
+                    rerun::Clear::descriptor_is_recursive().component,
+                );
+                for (at, row) in capture.times_raw().iter().zip(clear_rows) {
+                    assert_eq!(row[0], rerun::components::ClearIsRecursive::from(true));
+                    clears.entry(entity.clone()).or_default().push(*at);
+                }
+                if entity == "/world/tracking/status/constellation-overhead" {
+                    let rows = chunk.iter_component::<rerun::components::Text>(
+                        rerun::TextDocument::descriptor_text().component,
+                    );
+                    for (at, row) in capture.times_raw().iter().zip(rows) {
+                        statuses.insert(*at, row[0].0.to_string());
+                    }
+                } else if entity == "/world/tracking/constellation/overhead/stickers" {
+                    for row in chunk.iter_component::<rerun::components::LineStrip3D>(
+                        rerun::LineStrips3D::descriptor_strips().component,
+                    ) {
+                        stickers_3d += row.len();
+                    }
+                } else if entity == "/world/tracking/constellation/overhead/id" {
+                    for row in chunk.iter_component::<rerun::components::Text>(
+                        rerun::Points3D::descriptor_labels().component,
+                    ) {
+                        labels_3d.extend(row.iter().map(|t| t.0.to_string()));
+                    }
+                } else if entity == overlay {
+                    for row in chunk.iter_component::<rerun::components::LineStrip2D>(
+                        rerun::LineStrips2D::descriptor_strips().component,
+                    ) {
+                        quads_2d += row.len();
+                    }
+                } else if entity == format!("{overlay}/id") {
+                    for row in chunk.iter_component::<rerun::components::Text>(
+                        rerun::Points2D::descriptor_labels().component,
+                    ) {
+                        labels_2d.extend(row.iter().map(|t| t.0.to_string()));
+                    }
+                }
+            }
+        }
+        assert_eq!(stickers_3d, 2);
+        assert_eq!(labels_3d, vec!["3", "12"]);
+        assert_eq!(quads_2d, 2);
+        assert_eq!(labels_2d, vec!["3", "12"]);
+        assert_eq!(clears["/world/tracking/constellation/overhead"], [2]);
+        assert_eq!(clears[&overlay], [2]);
+        assert!(statuses[&1].contains("\"marker_count\": 2"));
+        assert!(statuses[&2].contains("no stickers seen"));
+    }
+
+    #[test]
     fn reloading_a_whole_urdf_clears_retired_visuals_in_the_standing_recording() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rig.urdf");
         let (rec, storage) = rerun::RecordingStreamBuilder::new(APP_ID).memory().unwrap();
         let viewer = RerunViewer::from_recording(rec);
         std::fs::write(&path, r#"<robot name="rig"><link name="retired_tag"><visual><geometry><box size="0.1 0.1 0.001"/></geometry></visual></link></robot>"#).unwrap();
-        viewer.log_urdf(&path, &[]).unwrap();
+        viewer.log_urdf(&path).unwrap();
         storage.take();
         std::fs::write(&path, r#"<robot name="rig"><link name="root"/></robot>"#).unwrap();
-        viewer.log_urdf(&path, &[]).unwrap();
+        viewer.log_urdf(&path).unwrap();
         let mut cleared = false;
         for msg in storage.take() {
             if let rerun::log::LogMsg::ArrowMsg(_, msg) = msg {
@@ -3598,7 +3784,7 @@ mod tests {
                     .log_calibration(&bundle, Some(&path), None, None)
                     .unwrap();
             }
-            arm.log_urdf(&path, &[]).unwrap();
+            arm.log_urdf(&path).unwrap();
             if !calibration_first {
                 camera
                     .log_calibration(&bundle, Some(&path), None, None)
@@ -3627,25 +3813,32 @@ mod tests {
     }
 
     #[test]
-    fn observed_arm_scope_keeps_fixed_rig_and_omits_unknown_motion() {
+    fn fixed_camera_scope_separates_fixed_rig_from_articulated_links() {
         let robot = urdf_rs::read_from_string(r#"<robot name="rig">
             <link name="root"/><link name="camera"/><link name="arm"/><link name="wrist"/>
             <joint name="mount" type="fixed"><parent link="root"/><child link="camera"/></joint>
             <joint name="drive" type="continuous"><parent link="root"/><child link="arm"/><axis xyz="0 0 1"/></joint>
             <joint name="wrist_mount" type="fixed"><parent link="arm"/><child link="wrist"/></joint>
         </robot>"#).unwrap();
-        let joints = robot
-            .joints
-            .into_iter()
-            .map(|j| (j.child.link.clone(), j))
-            .collect();
-        assert!(!link_has_unobserved_joint("camera", &joints, &[]));
-        assert!(link_has_unobserved_joint("wrist", &joints, &[]));
-        assert!(!link_has_unobserved_joint(
-            "wrist",
-            &joints,
-            &["drive".into()]
-        ));
+        let joints = joints_by_child(&robot);
+        assert!(!link_has_movable_joint("camera", &joints));
+        assert!(link_has_movable_joint("wrist", &joints));
+    }
+
+    #[test]
+    fn cyclic_fixed_camera_urdf_reports_a_cycle_instead_of_hanging() {
+        let robot = urdf_rs::read_from_string(r#"<robot name="rig">
+            <link name="camera"><visual><geometry><box size="0.1 0.1 0.1"/></geometry></visual></link>
+            <link name="camera_optical_frame"/>
+            <link name="mount"/>
+            <joint name="a" type="fixed"><parent link="mount"/><child link="camera"/></joint>
+            <joint name="b" type="fixed"><parent link="camera"/><child link="mount"/></joint>
+            <joint name="lens" type="fixed"><parent link="camera"/><child link="camera_optical_frame"/></joint>
+        </robot>"#).unwrap();
+        let joints = joints_by_child(&robot);
+        assert!(!link_has_movable_joint("camera_optical_frame", &joints));
+        let error = fixed_camera_bodies(&robot).unwrap_err();
+        assert!(error.to_string().contains("cycle"), "{error:#}");
     }
 
     #[test]
@@ -3986,7 +4179,7 @@ mod tests {
         assert!(!scene.query.iter().any(|q| q.contains("/robot")));
         // The portrait panes side by side: the design's page, then each
         // upright wrist from `/` (under its camera's display rotation),
-        // framed on its turned frame: D405-1 (the lower), then D405-2.
+        // framed on its turned frame: D405-1 (`wrist_1`), then D405-2 (`wrist_2`).
         let portrait = &rows[2].children;
         assert_eq!(portrait.len(), 3);
         assert_eq!(nodes[&portrait[0]].name.as_deref(), Some("Design"));
@@ -4001,7 +4194,7 @@ mod tests {
             assert_eq!(nodes[pane].origin.as_deref().unwrap_or("/"), "/");
             assert_eq!(nodes[pane].bounds, bounds);
         }
-        // The landscape D555 beside CPU over TEMP.
+        // The landscape D555 beside CPU and TEMP.
         let landscape = &rows[3].children;
         let d555 = &nodes[&landscape[0]];
         assert_eq!(d555.origin.as_deref(), Some("/cameras/08_overhead_depth/color"));
@@ -4142,6 +4335,95 @@ mod tests {
         assert_eq!(state.stats.submitted, 2);
         assert_eq!(state.stats.dropped_replaced, 1);
         assert_eq!(state.pending.as_ref().unwrap().sequence, 2);
+    }
+
+    #[test]
+    fn dropping_rerun_sink_without_finish_joins_worker_and_flushes_pending_set() {
+        let (rec, storage) = rerun::RecordingStreamBuilder::new(APP_ID).memory().unwrap();
+        let sink = RerunSink::new(RerunViewer::from_recording(rec));
+        let worker_state = Arc::downgrade(&sink.state);
+        sink.submit(SynchronizedFrameSet {
+            sequence: 1,
+            timestamp_basis: "test".into(),
+            timestamp_ns: 1_000_000_000,
+            maximum_skew_ns: 0,
+            frames: BTreeMap::from([(
+                "realsense1_color".into(),
+                crate::FrameRecord {
+                    metadata: crate::FrameMetadata {
+                        sensor_name: "realsense1_color".into(),
+                        sensor_kind: crate::SensorKind::RealSense,
+                        sequence: 1,
+                        profile: crate::StreamProfile {
+                            stream: "color".into(),
+                            width: 1,
+                            height: 1,
+                            fps_num: 30,
+                            fps_den: 1,
+                            format: PixelFormat::Rgb8,
+                        },
+                        timestamps: crate::FrameTimestamps {
+                            source_ns: None,
+                            source_domain: crate::TimestampDomain::HostUnix,
+                            rtp_timestamp: None,
+                            pipeline_pts_ns: None,
+                            pipeline_dts_ns: None,
+                            host_monotonic_ns: 1,
+                            host_unix_ns: 1_000_000_000,
+                            normalized_unix_ns: Some(1_000_000_000),
+                        },
+                        dropped_before: 0,
+                        calibration_id: None,
+                        flags: Vec::new(),
+                        attributes: BTreeMap::new(),
+                    },
+                    payload: RecordedPayload::Video {
+                        format: PixelFormat::Rgb8,
+                        width: 1,
+                        height: 1,
+                        bytes: vec![10, 20, 30],
+                    },
+                },
+            )]),
+        });
+        drop(sink);
+        assert_eq!(
+            worker_state.strong_count(),
+            0,
+            "dropping RerunSink must close and join its worker thread"
+        );
+        let logged = storage.take().into_iter().any(|msg| {
+            let rerun::log::LogMsg::ArrowMsg(_, arrow) = msg else {
+                return false;
+            };
+            rerun::log::Chunk::from_arrow_msg(&arrow)
+                .unwrap()
+                .entity_path()
+                .to_string()
+                == "/cameras/06_realsense1/color"
+        });
+        assert!(logged, "dropping RerunSink must flush submitted frames");
+    }
+
+    #[test]
+    fn panic_closes_rerun_sink_without_waiting_for_its_worker() {
+        // Model a flush that can finish only after the caller has unwound.
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let state = Arc::new((Mutex::new(LatestFrameState::default()), Condvar::new()));
+        let sink_state = Arc::clone(&state);
+        let caller = thread::spawn(move || {
+            let _sink = RerunSink {
+                state: sink_state,
+                worker: Some(thread::spawn(move || {
+                    wait.recv_timeout(std::time::Duration::from_secs(5))?;
+                    Ok(RerunSinkStats::default())
+                })),
+            };
+            panic!("capture interrupted");
+        });
+        assert!(caller.join().is_err());
+        assert!(state.0.lock().unwrap().closed);
+        release.send(()).expect("unwind must complete before the flush");
     }
 
     #[test]

@@ -2,7 +2,7 @@ import { create } from "zustand";
 import type { Anchor } from "./core/anchor.ts";
 import { BODY_SPEC, type BodySpec, type Skin } from "./core/body.ts";
 import { DEFAULT_POSE_ID, DEFAULT_SKIN_TONE } from "./core/defaults.ts";
-import { newPlacementId, SCHEMA_VERSION, validatePlacementFile, type DesignMeta, type EmbeddedDesign, type Placement, type PlacementFile } from "./core/schema.ts";
+import { MAX_PLACEMENTS, newPlacementId, SCHEMA_VERSION, validatePlacementFile, type DesignMeta, type Placement, type PlacementFile } from "./core/schema.ts";
 import type { AtlasIndex } from "./core/atlas.ts";
 import { INKLANG_VERSION, realize, type TattooProgram } from "./core/lang.ts";
 import {
@@ -35,7 +35,7 @@ export interface LoadedBody {
   topologySha256: string;
   poseAssetSha256: string;
   poseId: string;
-  /** Bounds before the catalog display rotation; support proxies share this frame. */
+  /** Bounds before the catalog display rotation. */
   nominalBounds: { min: [number, number, number]; max: [number, number, number] };
 }
 
@@ -83,15 +83,15 @@ export interface State {
   future: Placement[][];
   undo: () => void;
   redo: () => void;
-  /** Shared named pose currently baked into the body's canonical surface. */
+  /** Shared named pose currently baked into the body's posed surface. */
   poseId: string;
   body: LoadedBody | null;
-  /** Skin colour as #rrggbb; tints the body's (white) vertex colour. Cosmetic, not part of a placement file. */
+  /** Skin colour as #rrggbb; sets the untextured body material colour. Cosmetic, not part of a placement file. */
   skinTone: string;
   designs: DesignMeta[];
   placements: Placement[];
   selected: string | null;
-  /** Design id currently being dragged onto the body, if any. */
+  /** Design id currently being placed on the body, if any. */
   placing: string | null;
   /** Rotation/size the ghost carries while placing; applied at commit. Reset on each pick. */
   draft: { rotation_rad: number; size_mm: [number, number] };
@@ -102,14 +102,10 @@ export interface State {
   showAtlas: boolean;
   /** A parsed request and its canonical body resolution, waiting for choice or design. */
   pending: PendingTattoo | null;
-  /** Bumps whenever `pending` changes: work started against one intent checks it before acting on another. */
-  intentRevision: number;
-  /** Bumps whenever the project is replaced (open, restore, scenario): the same check for the project. */
-  projectEpoch: number;
   error: string | null;
   /** Short-lived message shown over the viewport (cleared by App after a moment). */
   toast: string | null;
-  /** Bumps once per accepted tattoo; the picker pulses on change. */
+  /** Bumps once per accepted tattoo. */
   accepted: number;
   /** The guided showcase's current slide: one collection artwork placed on a named pose. */
   showcaseSlide: ShowcaseSlide | null;
@@ -119,7 +115,7 @@ export interface State {
   setPoseId: (id: string) => void;
   setSkinTone: (hex: string) => void;
   setDesigns: (d: DesignMeta[]) => void;
-  /** Add a session design (generated) to the picker; returns its id. */
+  /** Add a session design (imported or generated) to the picker. */
   addDesign: (d: DesignMeta) => void;
   /** Change the inks a design's art names: what `tatbot art separate --brief` loads. */
   setArtInks: (designId: string, inks: string[]) => Promise<void>;
@@ -142,12 +138,12 @@ export interface State {
   update: (id: string, patch: Partial<Omit<Placement, "id">>) => void;
   remove: (id: string) => void;
   reorder: (id: string, index: number) => void;
-  /** Keyboard nudges: rotate the ghost (while placing) or the selected placement by `rad`. */
   /** Lock in the selected tattoo (deselect) and invite the next one. */
   accept: () => void;
-  /** Throw away the selected tattoo. */
+  /** Cancel the current edit (restore `editBefore`, removing an unaccepted new tattoo). */
   discard: () => void;
   setToast: (t: string | null) => void;
+  /** Keyboard nudges: rotate the ghost (while placing) or the selected placement by `rad`. */
   nudgeRotation: (rad: number) => void;
   /** Keyboard nudges: scale the ghost or the selected placement by `factor`, aspect locked, kept within the size limits. */
   nudgeSize: (factor: number) => void;
@@ -181,9 +177,8 @@ export const renderFor = (s: Pick<State, "renders" | "stockRenders">, artSha: st
 export function findDesignForMotif(designs: DesignMeta[], motif: string): DesignMeta | undefined {
   const normal = (value: string) => value.toLowerCase().replace(/[-_]+/g, " ");
   const m = normal(motif);
-  const offered = designs.filter((d) => d.library !== false);
-  return offered.find((d) => normal(d.name) === m)
-    ?? offered.find((d) => m.includes(normal(d.name)) || normal(d.name).includes(m));
+  return designs.find((d) => normal(d.name) === m)
+    ?? designs.find((d) => m.includes(normal(d.name)) || normal(d.name).includes(m));
 }
 
 function loadShowRender(): boolean {
@@ -307,6 +302,154 @@ function historyRefusal(state: State, placements: Placement[]): string | null {
   return null;
 }
 
+const nextCameraCommand = (
+  current: State["cameraCommand"],
+  preset: CameraPreset,
+): NonNullable<State["cameraCommand"]> => ({
+  revision: (current?.revision ?? 0) + 1,
+  preset,
+});
+
+function admitPlacement(
+  state: State,
+  designId: string,
+  anchor: Anchor,
+  pending: PendingTattoo | null,
+  layout: (design: DesignMeta) => State["draft"],
+  announce: boolean,
+): Partial<State> {
+  if (state.editBefore) return { error: "Accept or cancel the current edit before adding another tattoo." };
+  if (!state.atlas?.isValidAnchor(anchor)) {
+    return { error: "surface_region_unsupported: anchor is outside the reviewed SOMA tattoo domain" };
+  }
+  const design = state.designs.find((x) => x.id === designId);
+  if (!design) return state;
+  if (state.placements.length >= MAX_PLACEMENTS) return { error: `Project limit: ${MAX_PLACEMENTS} placements.` };
+  const { rotation_rad, size_mm } = layout(design);
+  const placement = annotate(
+    { id: newPlacementId(), design_id: design.id, anchor, rotation_rad, size_mm, mirror: false },
+    pending,
+    state.atlas,
+    design,
+  );
+  const refusal = placementGeometryRefusal(state.body, placement);
+  if (refusal) return { error: refusal };
+  const next: Partial<State> = {
+    editBefore: state.placements,
+    placements: [...state.placements, placement],
+    placing: null,
+    pending: null,
+    hover: null,
+    selected: placement.id,
+    error: null,
+    cameraCommand: nextCameraCommand(state.cameraCommand, "selection"),
+  };
+  if (announce) next.toast = placement.language ? `“${placement.language.sentence}”` : null;
+  return next;
+}
+
+function nudgePlacement(
+  state: State,
+  adjust: (target: State["draft"]) => State["draft"],
+): Partial<State> {
+  if (state.placing) return { draft: adjust(state.draft) };
+  if (!state.selected) return {};
+  const current = state.placements.find((placement) => placement.id === state.selected);
+  if (!current) return {};
+  const { rotation_rad, size_mm } = adjust(current);
+  const next: Placement = { ...current, rotation_rad, size_mm };
+  const refusal = placementGeometryRefusal(state.body, next);
+  if (refusal) return { error: refusal };
+  return {
+    placements: state.placements.map((placement) => (placement.id === current.id ? next : placement)),
+    error: null,
+  };
+}
+
+/** What an older lexicon or resolver called a place is out of date, not false: the anchor is the record, so its
+ *  words are made again on load, and only a current resolution is held to the atlas. */
+function isOutdatedPlacement(placement: Placement): boolean {
+  return Boolean(placement.site && placement.site.lexicon !== INKLANG_VERSION)
+    || Boolean(placement.language?.resolution && placement.language.resolution.resolver.version !== RESOLVER_VERSION);
+}
+
+function bodyBindingMatches(fileBody: PlacementFile["body"], body: LoadedBody): boolean {
+  return fileBody.model_spec_id === body.spec.id
+    && fileBody.model_spec_sha256 === body.spec.modelSpecSha256
+    && fileBody.identity_sha256 === body.spec.identitySha256
+    && fileBody.topology_sha256 === body.topologySha256
+    && fileBody.rest_surface_sha256 === body.surfaceSha256
+    && fileBody.asset_path === body.spec.path
+    && fileBody.asset_sha256 === body.assetSha256;
+}
+
+function assertAtlasProvenance(atlas: AtlasIndex, file: PlacementFile): void {
+  for (const placement of file.placements) {
+    if (!atlas.isValidAnchor(placement.anchor)) {
+      throw new Error(`placement ${placement.id} has an invalid or unlabeled anchor`);
+    }
+    const resolution = placement.language?.resolution;
+    if (!resolution || isOutdatedPlacement(placement)) continue;
+    const actual = atlas.describe(placement.anchor);
+    const sameBarycentric = resolution.anchor?.barycentric.every(
+      (value, index) => Math.abs(value - placement.anchor.barycentric[index]) <= 1e-9,
+    );
+    const sameRegionUv = resolution.actual?.region_uv.every(
+      (value, index) => Math.abs(value - (actual?.region_uv?.[index] ?? Number.NaN)) <= 1e-6,
+    );
+    const sameBody = resolution.body.model_spec_id === file.body.model_spec_id
+      && resolution.body.model_spec_sha256 === file.body.model_spec_sha256
+      && resolution.body.identity_sha256 === file.body.identity_sha256
+      && resolution.body.topology_sha256 === file.body.topology_sha256
+      && resolution.body.rest_surface_sha256 === file.body.rest_surface_sha256
+      && resolution.body.asset_sha256 === file.body.asset_sha256;
+    const sameActual = actual !== null
+      && resolution.actual?.site_id === actual.id
+      && resolution.actual?.laterality === actual.laterality
+      && resolution.actual?.aspect === actual.aspect
+      && resolution.actual?.level === actual.level
+      && Boolean(sameRegionUv)
+      && placement.site?.id === actual.id
+      && placement.site?.laterality === actual.laterality;
+    if (
+      resolution.status !== "resolved"
+      || !sameBody
+      || resolution.anchor?.face !== placement.anchor.face
+      || !sameBarycentric
+      || !sameActual
+    ) {
+      throw new Error(`placement ${placement.id} has inconsistent InkLang resolution provenance`);
+    }
+  }
+}
+
+// An ID alone is not collection provenance: an entry identical to one already held stays that entry;
+// the rest show their image at once, and their ink-only thumbnail once it is decoded.
+function restoreFileDesigns(
+  rawDesigns: PlacementFile["designs"],
+  existing: DesignMeta[],
+): { restored: DesignMeta[]; fromFile: DesignMeta[] } {
+  const restored: DesignMeta[] = [];
+  const fromFile: DesignMeta[] = [];
+  for (const [id, embedded] of Object.entries(rawDesigns ?? {})) {
+    const held = existing.find((d) => d.id === id && d.embedded?.content_sha256 === embedded.content_sha256);
+    if (held) {
+      restored.push(held);
+      continue;
+    }
+    const entry: DesignMeta = {
+      id,
+      name: embedded.name,
+      path: `data:${embedded.image.media_type};base64,${embedded.image.data_base64}`,
+      default_size_mm: artSizeMm(embedded),
+      embedded,
+    };
+    fromFile.push(entry);
+    restored.push(entry);
+  }
+  return { restored, fromFile };
+}
+
 export const useStore = create<State>((set, get) => ({
   projectReady: false,
   projectName: "Untitled project",
@@ -329,15 +472,15 @@ export const useStore = create<State>((set, get) => ({
     const s = get();
     const file = s.snapshotFile();
     if (!file) throw new Error(s.error ?? "Wait for the body before saving a project.");
-    return makeProject({ name: s.projectName, placement_file: file,
+    return makeProject({ name: s.projectName.trim() ? s.projectName : "Untitled project", placement_file: file,
       editor: { pose_id: s.poseId, skin_tone: s.skinTone, show_atlas: s.showAtlas, camera: s.cameraSnapshot },
       history: { past: s.past, future: s.future }, edit_before: s.editBefore, selected_id: s.selected });
   },
-  newProject: () => set(s => ({
+  newProject: () => set({
     projectName: "Untitled project", placements: [], selected: null, placing: null, hover: null, draft: { rotation_rad: 0, size_mm: [50, 50] },
-    pending: null, intentRevision: s.intentRevision + 1, projectEpoch: s.projectEpoch + 1,
+    pending: null,
     past: [], future: [], editBefore: null, surfaceInteraction: null, error: null, toast: "New project",
-  })),
+  }),
   restoreProject: (project) => {
     get().loadFile(project.placement_file);
     get().setPoseId(project.editor.pose_id);
@@ -373,8 +516,6 @@ export const useStore = create<State>((set, get) => ({
   atlas: null,
   showAtlas: loadShowAtlas(),
   pending: null,
-  intentRevision: 0,
-  projectEpoch: 0,
   error: null,
   toast: null,
   accepted: 0,
@@ -383,13 +524,14 @@ export const useStore = create<State>((set, get) => ({
 
   setBody: (body) => set((s) => {
     if (body.spec.id !== BODY_SPEC.id || body.poseId !== s.poseId) return {};
-    const invalid = s.placements.find((placement) => placementGeometryRefusal(body, placement));
-    if (!invalid) return { body, error: null };
-    return {
-      body,
-      // Keep recoverable intent; a pose/render failure must never erase it.
-      error: `placement ${invalid.id} refused: ${placementGeometryRefusal(body, invalid)}`,
-    };
+    for (const placement of s.placements) {
+      const refusal = placementGeometryRefusal(body, placement);
+      if (refusal) {
+        // Keep recoverable intent; a pose/render failure must never erase it.
+        return { body, error: `placement ${placement.id} refused: ${refusal}` };
+      }
+    }
+    return { body, error: null };
   }),
   setSkinTone: (skinTone) => {
     try { localStorage.setItem("inkmap.skinTone", skinTone); } catch { /* private mode etc. */ }
@@ -429,37 +571,23 @@ export const useStore = create<State>((set, get) => ({
     try { localStorage.setItem("inkmap.showAtlas", s.showAtlas ? "0" : "1"); } catch { /* private mode etc. */ }
     return { showAtlas: !s.showAtlas };
   }),
-  requestCamera: (preset) => set((s) => ({ cameraCommand: { revision: (s.cameraCommand?.revision ?? 0) + 1, preset } })),
+  requestCamera: (preset) => set((s) => ({ cameraCommand: nextCameraCommand(s.cameraCommand, preset) })),
   setSurfaceInteraction: (surfaceInteraction) => set({ surfaceInteraction }),
   toggleQuality: () => set((s) => ({ showQuality: !s.showQuality })),
   toggleNeutralLight: () => set((s) => ({ neutralLight: !s.neutralLight })),
-  setPending: (pending) => set((s) => ({ pending, intentRevision: s.intentRevision + 1 })),
+  setPending: (pending) => set({ pending }),
   choosePending: (candidateIndex) => set((s) => {
     if (!s.pending || !s.atlas) return {};
     const resolution = acceptResolutionCandidate(s.pending.resolution, candidateIndex, s.atlas);
-    return { pending: { ...s.pending, resolution }, intentRevision: s.intentRevision + 1 };
+    return { pending: { ...s.pending, resolution } };
   }),
-  placeAt: (designId, anchor, pending) => {
-    if (get().editBefore) { set({ error: "Accept or cancel the current edit before adding another tattoo." }); return; }
-    const { body, designs, atlas } = get();
-    if (!atlas?.isValidAnchor(anchor)) {
-      set({ error: "surface_region_unsupported: anchor is outside the reviewed SOMA tattoo domain" });
-      return;
-    }
-    const d = designs.find((x) => x.id === designId);
-    if (!d) return;
-    if (get().placements.length >= 100) { set({ error: "Project limit: 100 placements." }); return; }
-    const width = pending?.widthMm && d.embedded ? Math.min(maxWidthMm(d.default_size_mm), Math.max(MIN_WIDTH_MM, pending.widthMm)) : null;
-    const size = width && d.embedded ? artSizeMm(d.embedded, width) : d.default_size_mm;
-    const p = annotate({ id: newPlacementId(), design_id: d.id, anchor, rotation_rad: uprightAt(anchor), size_mm: [...size], mirror: false }, pending, atlas, d);
-    const refusal = placementGeometryRefusal(body, p);
-    if (refusal) {
-      set({ error: refusal });
-      return;
-    }
-    set((s) => ({ editBefore: s.placements, placements: [...s.placements, p], placing: null, pending: null, intentRevision: s.intentRevision + 1, hover: null, selected: p.id, toast: p.language ? `“${p.language.sentence}”` : null, error: null,
-      cameraCommand: { revision: (s.cameraCommand?.revision ?? 0) + 1, preset: "selection" } }));
-  },
+  placeAt: (designId, anchor, pending) => set((s) => admitPlacement(s, designId, anchor, pending, (design) => {
+    const width = pending?.widthMm && design.embedded
+      ? Math.min(maxWidthMm(design.default_size_mm), Math.max(MIN_WIDTH_MM, pending.widthMm))
+      : null;
+    const size = width && design.embedded ? artSizeMm(design.embedded, width) : design.default_size_mm;
+    return { rotation_rad: uprightAt(anchor), size_mm: [size[0], size[1]] };
+  }, true)),
   startPlacing: (placing) => set((s) => {
     if (s.editBefore) return { error: "Accept or cancel the current edit before adding another tattoo." };
     const d = s.designs.find((x) => x.id === placing);
@@ -467,27 +595,14 @@ export const useStore = create<State>((set, get) => ({
   }),
   cancelPlacing: () => { if (get().editBefore) get().discard(); else set({ placing: null, hover: null }); },
   setHover: (hover) => set({ hover }),
-  commit: (anchor) => {
-    if (get().editBefore) { set({ error: "Accept or cancel the current edit before adding another tattoo." }); return; }
-    const { body, placing, designs, atlas, pending } = get();
-    if (!placing) return;
-    if (!atlas?.isValidAnchor(anchor)) {
-      set({ error: "surface_region_unsupported: anchor is outside the reviewed SOMA tattoo domain" });
-      return;
-    }
-    const d = designs.find((x) => x.id === placing);
-    if (!d) return;
-    const { draft } = get();
-    if (get().placements.length >= 100) { set({ error: "Project limit: 100 placements." }); return; }
-    const p = annotate({ id: newPlacementId(), design_id: d.id, anchor, rotation_rad: wrap(draft.rotation_rad + uprightAt(anchor)), size_mm: [...draft.size_mm], mirror: false }, pending, atlas, d);
-    const refusal = placementGeometryRefusal(body, p);
-    if (refusal) {
-      set({ error: refusal });
-      return;
-    }
-    set((s) => ({ editBefore: s.placements, placements: [...s.placements, p], placing: null, pending: null, intentRevision: s.intentRevision + 1, hover: null, selected: p.id, error: null,
-      cameraCommand: { revision: (s.cameraCommand?.revision ?? 0) + 1, preset: "selection" } }));
-  },
+  commit: (anchor) => set((s) => {
+    if (s.editBefore) return { error: "Accept or cancel the current edit before adding another tattoo." };
+    if (!s.placing) return s;
+    return admitPlacement(s, s.placing, anchor, s.pending, () => ({
+      rotation_rad: wrap(s.draft.rotation_rad + uprightAt(anchor)),
+      size_mm: [s.draft.size_mm[0], s.draft.size_mm[1]],
+    }), false);
+  }),
   select: (selected) => set((s) => {
     if (selected === s.selected) return {};
     if (s.editBefore) return { error: "Accept or cancel the current edit before selecting another tattoo." };
@@ -547,26 +662,14 @@ export const useStore = create<State>((set, get) => ({
     return { placements: s.editBefore ?? s.placements, editBefore: null, selected: null, error: null, toast: "Edit cancelled" };
   }),
   setToast: (toast) => set({ toast }),
-  nudgeRotation: (rad) => set((s) => {
-    if (s.placing) return { draft: { ...s.draft, rotation_rad: wrap(s.draft.rotation_rad + rad) } };
-    if (!s.selected) return {};
-    const current = s.placements.find((placement) => placement.id === s.selected);
-    if (!current) return {};
-    const next = { ...current, rotation_rad: wrap(current.rotation_rad + rad) };
-    const refusal = placementGeometryRefusal(s.body, next);
-    if (refusal) return { error: refusal };
-    return { placements: s.placements.map((placement) => (placement.id === current.id ? next : placement)), error: null };
-  }),
-  nudgeSize: (factor) => set((s) => {
-    if (s.placing) return { draft: { ...s.draft, size_mm: scaled(s.draft.size_mm, factor) } };
-    if (!s.selected) return {};
-    const current = s.placements.find((placement) => placement.id === s.selected);
-    if (!current) return {};
-    const next = { ...current, size_mm: scaled(current.size_mm, factor) };
-    const refusal = placementGeometryRefusal(s.body, next);
-    if (refusal) return { error: refusal };
-    return { placements: s.placements.map((placement) => (placement.id === current.id ? next : placement)), error: null };
-  }),
+  nudgeRotation: (rad) => set((s) => nudgePlacement(s, (target) => ({
+    rotation_rad: wrap(target.rotation_rad + rad),
+    size_mm: target.size_mm,
+  }))),
+  nudgeSize: (factor) => set((s) => nudgePlacement(s, (target) => ({
+    rotation_rad: target.rotation_rad,
+    size_mm: scaled(target.size_mm, factor),
+  }))),
   toFile: () => {
     if (get().editBefore || get().placing) { set({ error: "Accept or cancel pending edits before exporting." }); return null; }
     const refusal = historyRefusal(get(), get().placements);
@@ -617,85 +720,46 @@ export const useStore = create<State>((set, get) => ({
   loadFile: (raw) => {
     if (get().editBefore) throw new Error("Accept or cancel pending edits before importing.");
     validatePlacementFile(raw);
-    const available = new Set([...get().designs.filter(d => d.embedded).map(d => d.id), ...Object.keys(raw.designs ?? {})]);
-    for (const placement of raw.placements) if (!available.has(placement.design_id)) throw new Error(`art_unavailable: ${placement.design_id} is not in this file or the collection. Import its art, then place it again.`);
-    const { body } = get();
-    if (!body) throw new Error("body_not_ready: wait for the canonical SOMA surface before loading placements");
-    if (
-      raw.body.model_spec_id !== body.spec.id
-      || raw.body.model_spec_sha256 !== body.spec.modelSpecSha256
-      || raw.body.identity_sha256 !== body.spec.identitySha256
-      || raw.body.topology_sha256 !== body.topologySha256
-      || raw.body.rest_surface_sha256 !== body.surfaceSha256
-      || raw.body.asset_path !== body.spec.path
-      || raw.body.asset_sha256 !== body.assetSha256
-    ) {
-      throw new Error("placement file body binding differs from the loaded SOMA surface — anchors would not line up");
-    }
-    const { atlas } = get();
-    // What an older lexicon or resolver called a place is out of date, not false: the anchor is the record, so its
-    // words are made again below, and only a current resolution is held to the atlas.
-    const outdated = (placement: Placement) => Boolean(placement.site && placement.site.lexicon !== INKLANG_VERSION)
-      || Boolean(placement.language?.resolution && placement.language.resolution.resolver.version !== RESOLVER_VERSION);
-    if (atlas) {
-      for (const placement of raw.placements) {
-        if (!atlas.isValidAnchor(placement.anchor)) throw new Error(`placement ${placement.id} has an invalid or unlabeled anchor`);
-        const resolution = placement.language?.resolution;
-        if (resolution && !outdated(placement)) {
-          const actual = atlas.describe(placement.anchor);
-          const sameBarycentric = resolution.anchor?.barycentric.every(
-            (value, index) => Math.abs(value - placement.anchor.barycentric[index]) <= 1e-9,
-          );
-          const sameRegionUv = resolution.actual?.region_uv.every(
-            (value, index) => Math.abs(value - (actual?.region_uv?.[index] ?? Number.NaN)) <= 1e-6,
-          );
-          if (
-            resolution.status !== "resolved"
-            || resolution.body.model_spec_id !== raw.body.model_spec_id
-            || resolution.body.model_spec_sha256 !== raw.body.model_spec_sha256
-            || resolution.body.identity_sha256 !== raw.body.identity_sha256
-            || resolution.body.topology_sha256 !== raw.body.topology_sha256
-            || resolution.body.rest_surface_sha256 !== raw.body.rest_surface_sha256
-            || resolution.body.asset_sha256 !== raw.body.asset_sha256
-            || resolution.anchor?.face !== placement.anchor.face
-            || !sameBarycentric
-            || !actual
-            || resolution.actual?.site_id !== actual.id
-            || resolution.actual?.laterality !== actual.laterality
-            || resolution.actual?.aspect !== actual.aspect
-            || resolution.actual?.level !== actual.level
-            || !sameRegionUv
-            || placement.site?.id !== actual.id
-            || placement.site?.laterality !== actual.laterality
-          ) throw new Error(`placement ${placement.id} has inconsistent InkLang resolution provenance`);
-        }
+    const { body, atlas, designs } = get();
+    const available = new Set([...designs.filter((d) => d.embedded).map((d) => d.id), ...Object.keys(raw.designs ?? {})]);
+    for (const placement of raw.placements) {
+      if (!available.has(placement.design_id)) {
+        throw new Error(`art_unavailable: ${placement.design_id} is not in this file or the collection. Import its art, then place it again.`);
       }
     }
+    if (!body) throw new Error("body_not_ready: wait for the canonical SOMA surface before loading placements");
+    if (!bodyBindingMatches(raw.body, body)) {
+      throw new Error("placement file body binding differs from the loaded SOMA surface — anchors would not line up");
+    }
+    if (atlas) assertAtlasProvenance(atlas, raw);
     for (const placement of raw.placements) {
       const refusal = placementGeometryRefusal(body, placement);
       if (refusal) throw new Error(`placement ${placement.id} refused: ${refusal}`);
     }
-    // An ID alone is not collection provenance: an entry identical to one already held stays that entry;
-    // the rest show their image at once, and their ink-only thumbnail once it is decoded.
-    const held = (id: string, e: EmbeddedDesign) => get().designs.find(d => d.id === id && d.embedded?.content_sha256 === e.content_sha256);
-    const fromFile: DesignMeta[] = Object.entries(raw.designs ?? {}).filter(([id, e]) => !held(id, e))
-      .map(([id, e]) => ({ id, name: e.name, path: `data:${e.image.media_type};base64,${e.image.data_base64}`, default_size_mm: artSizeMm(e), embedded: e }));
-    const restored: DesignMeta[] = Object.entries(raw.designs ?? {}).map(([id, e]) => held(id, e) ?? fromFile.find(d => d.id === id)!);
+    const { restored, fromFile } = restoreFileDesigns(raw.designs, designs);
     void Promise.all(fromFile.map(refreezeDesign))
-      .then(fresh => set(s => ({ designs: s.designs.map(d => fresh.find(f => f.id === d.id && f.embedded?.content_sha256 === d.embedded?.content_sha256) ?? d) })))
-      .catch(error => console.warn("[inkmap] thumbnail:", error));
+      .then((fresh) => set((s) => ({
+        designs: s.designs.map((d) => fresh.find((f) => f.id === d.id && f.embedded?.content_sha256 === d.embedded?.content_sha256) ?? d),
+      })))
+      .catch((error) => console.warn("[inkmap] thumbnail:", error));
     set((s) => ({
       // Restoring used collection entries must not change the library's order.
-      designs: [...s.designs.map(d => restored.find(r => r.id === d.id) ?? d),
-        ...restored.filter(r => !s.designs.some(d => d.id === r.id))],
-      past: [...s.past, s.placements].slice(-50), future: [], editBefore: null,
+      designs: [
+        ...s.designs.map((d) => restored.find((r) => r.id === d.id) ?? d),
+        ...restored.filter((r) => !s.designs.some((d) => d.id === r.id)),
+      ],
+      past: [...s.past, s.placements].slice(-50),
+      future: [],
+      editBefore: null,
       placements: structuredClone(raw.placements).map((placement) => {
-        if (!outdated(placement)) return placement;
+        if (!isOutdatedPlacement(placement)) return placement;
         const { site: _site, language: _language, ...kept } = placement;
         return annotate(kept, null, atlas, restored.find((d) => d.id === placement.design_id));
       }),
-      selected: null, placing: null, hover: null, error: null,
-      projectEpoch: s.projectEpoch + 1,
+      selected: null,
+      placing: null,
+      hover: null,
+      error: null,
     }));
   },
   loadShowcaseSlide: (slide) => {
@@ -718,8 +782,6 @@ export const useStore = create<State>((set, get) => ({
         placing: null,
         hover: null,
         pending: null,
-        intentRevision: s.intentRevision + 1,
-        projectEpoch: s.projectEpoch + 1,
         error: null,
         showcaseSlide: slide,
         showcaseFocus: false,

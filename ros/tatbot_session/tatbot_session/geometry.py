@@ -58,6 +58,28 @@ def other_copies_m(support_json: str) -> list[float]:
         return []
 
 
+def sheets_in_view(support_json: str) -> list[np.ndarray] | None:
+    """Where each sheet of the print stood, in the world (m), on a turn the bridge had no page among them
+    (tatbot_bridge.page.held); None from a bridge that does not say."""
+    try:
+        seen = json.loads(support_json or "{}").get("in_view_m")
+        return None if seen is None else [np.asarray(xyz, float).reshape(3) for xyz in seen]
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def lone_sheet(turns: list[list[np.ndarray]], count: int, same_m: float) -> np.ndarray | None:
+    """The one sheet the newest `count` turns that read any each read alone, all within same_m of the newest (its centre
+    there); None with fewer such turns, one that read several, or one that read it elsewhere. A turn that read none is
+    no other sheet: round a bottle the overhead read the print in one frame of three to five (2026-11-22), and three
+    turns in a row never all read it."""
+    newest = [turn for turn in turns if len(turn)][-count:]
+    if len(newest) < count or any(len(turn) != 1 for turn in newest):
+        return None
+    at = newest[-1][0]
+    return at if all(np.linalg.norm(turn[0] - at) <= same_m for turn in newest) else None
+
+
 def marks_median(readings) -> dict:
     """Each marker's corners, each the median over the readings (page_marks) that saw it."""
     seen = {}
@@ -67,23 +89,30 @@ def marks_median(readings) -> dict:
     return {i: np.median(c, axis=0) for i, c in seen.items()}
 
 
-def marks_moved(ref: dict, now: dict, printed: dict, up=None) -> tuple[float, float, np.ndarray, float, float, int] | None:
-    """(slide m, turn rad, the move, rise m, bend m, markers) of a print between two readings of its markers (page_marks), on the skin
-    in print metres: each common marker's corners now carried onto the print by the affine that takes its own corners
-    at `ref` onto its printed square (`printed`: id -> (4, 2) page metres), so the skin's slope toward the camera there,
-    curved or flat, scales that marker's move and no surface is fitted; then the rigid fit of where they were to where
-    they are (curved.rigid_fit: the move, 3 x 3 in print metres), its slide at the markers read. The rise: the median
-    corner's move in 3-D (its ray times its range) along `up`, the page's normal in the overhead's frame, else the
-    corners' range less (0 for a reading kept without ranges). A sheet lifted L reads ~0.7 L of slide across the rays,
-    and a 15 mm slide changes the ranges 4-6.5 mm on the rig's oblique view: the rise along the normal tells them
-    apart. The bend: the farthest marker's centre off that rigid move (nan under three markers), a skin that changed
-    shape. Markers: how many it shares with `ref`. None below two common markers: one stray decode is no reading."""
+def marks_moved(ref: dict, now: dict, printed: dict, up=None) -> tuple | None:
+    """(slide m, turn rad, the move, rise m, bend m, markers, plane, slope) of a print between two readings of its
+    markers (page_marks), on the skin in print metres: each common marker's corners now carried onto the print by the
+    affine that takes its own corners at `ref` onto its printed square (`printed`: id -> (4, 2) page metres), so the
+    skin's slope toward the camera there, curved or flat, scales that marker's move and no surface is fitted; then the
+    rigid fit of where they were to where they are (curved.rigid_fit: the move, 3 x 3 in print metres), its slide at
+    the markers read. The rise: the median corner's move in 3-D (its ray times its range) along `up`, the page's normal
+    in the overhead's frame, else the corners' range less (0 for a reading kept without ranges). A sheet lifted L reads
+    ~0.7 L of slide across the rays, and a 15 mm slide changes the ranges 4-6.5 mm on the rig's oblique view: the rise
+    along the normal tells them apart. The bend: the farthest marker's centre off that rigid move (nan under three
+    markers), a skin that changed shape. Markers: how many it shares with `ref`. The plane: (rise at the print's
+    origin, its slope along x, along y), the corners' rises fitted over where they were on the print, when three
+    markers or more with ranges span TILT_SPAN_M both ways (a sheet tilted under the overhead: one median rise read a
+    pad tilted ~17 deg as +7.9 mm, and its carry put the skin 4.9 mm off the field, 2026-11-18); else None. The slope:
+    (gx, gy) along the print axes, from `plane` when present else along each principal axis of the corners spanning
+    TILT_AXIS_M (_rise_slope), so markers across one line still read an out-of-plane tilt whose median rise cancels
+    to 0; None under TILT_MARKERS markers with ranges. None below two common markers: one stray decode is no
+    reading."""
     from tatbot_session.curved import moved_by, rigid_fit
 
     common = sorted(set(ref) & set(now) & set(printed))
     if len(common) < 2:
         return None
-    was, is_, rise = [], [], []
+    was, is_, rise, at = [], [], [], []
     for i in common:
         a = np.c_[ref[i][:, :2], np.ones(4)]
         m = np.linalg.lstsq(a, np.asarray(printed[i], float), rcond=None)[0]
@@ -91,11 +120,116 @@ def marks_moved(ref: dict, now: dict, printed: dict, up=None) -> tuple[float, fl
         is_.append(np.c_[now[i][:, :2], np.ones(4)] @ m)
         if min(ref[i].shape[1], now[i].shape[1]) > 2:
             rise += list((corners_3d(now[i]) - corners_3d(ref[i])) @ up if up is not None else ref[i][:, 2] - now[i][:, 2])
+            at.append(was[-1])
+    pts, rises = (np.concatenate(at) if at else np.zeros((0, 2))), np.asarray(rise, float)
+    plane = _rise_plane(pts, rises) if len(at) >= 3 else None
+    slope = (plane[1], plane[2]) if plane is not None else _rise_slope(pts, rises) if len(at) >= TILT_MARKERS else None
     was, is_ = np.concatenate(was), np.concatenate(is_)
     fit, c = rigid_fit(was, is_, 0.010), was.mean(axis=0)
     bend = np.linalg.norm((moved_by(fit, was) - is_).reshape(-1, 4, 2).mean(axis=1), axis=1).max() if len(common) > 2 else np.nan
     return (float(np.linalg.norm(fit[:2, :2] @ c + fit[:2, 2] - c)), float(np.arctan2(fit[1, 0], fit[0, 0])), fit,
-            float(np.median(rise)) if rise else 0.0, float(bend), len(common))
+            float(np.median(rise)) if rise else 0.0, float(bend), len(common), plane, slope)
+
+
+TILT_SPAN_M = 0.010   # the markers' corners spread at least this far both ways on the print to read a tilt
+TILT_AXIS_M = 0.019   # a principal axis of the markers' corners must span this far to read a slope along it
+# A slope is read from this many markers or more: a mini print's two 20 mm anchors, 88 mm apart, read the still sheet
+# tilted 2.9 deg (median), 5.3 (p90) and 9.1 at most by their corner ranges, and their median of five passed
+# MOVED_RAD's 5 deg four times in one hover run; three markers read 1.4 deg (median) and 4.8 at most (2026-11-21).
+TILT_MARKERS = 3
+MOVE_PLANE = 6        # marks_moved's plane, by its place in the reading
+MOVE_SLOPE = 7        # marks_moved's normal slope (gx, gy), by its place in the reading
+
+
+def level_page(page: np.ndarray, pivot=None) -> np.ndarray:
+    """`page` turned level: its normal the base's z, its turn about that axis kept (its x projected onto the base's
+    horizontal; its y's when x stands upright), about `pivot` (a point in the base that keeps its place in the page's
+    coordinates; else the page's origin). The overhead's tilt of a page from under TILT_MARKERS markers is noise: round
+    a bottle two 12 px markers read 35 deg one set-up and 20 deg the other way the next (2026-11-22)."""
+    page = np.asarray(page, float)
+    z = np.array([0.0, 0.0, 1.0])
+    x = page[:3, 0] - page[2, 0] * z
+    if np.linalg.norm(x) < 1e-9:
+        x = np.cross(page[:3, 1] - page[2, 1] * z, z)
+    x /= np.linalg.norm(x)
+    out = np.eye(4)
+    out[:3, :3] = np.c_[x, np.cross(z, x), z]
+    p = page[:3, 3] if pivot is None else np.asarray(pivot, float)
+    local = np.linalg.inv(page) @ np.r_[p, 1.0]
+    out[:3, 3] = p - out[:3, :3] @ local[:3]
+    return out
+
+
+def tilt_deg(page: np.ndarray) -> float:
+    """The angle (deg) of `page`'s normal from the base's z."""
+    return float(np.degrees(np.arccos(np.clip(np.asarray(page, float)[2, 2], -1.0, 1.0))))
+
+
+def _rise_plane(at: np.ndarray, rise: np.ndarray) -> tuple[float, float, float] | None:
+    """(rise at the print's origin, slope along x, along y): the least-squares plane of corner rises over where the
+    corners were on the print (marks_moved), or None when they span under TILT_SPAN_M either way."""
+    if np.min(np.ptp(at, axis=0)) < TILT_SPAN_M:
+        return None
+    coef = np.linalg.lstsq(np.c_[np.ones(len(at)), at], rise, rcond=None)[0]
+    return float(coef[0]), float(coef[1]), float(coef[2])
+
+
+def _rise_slope(at: np.ndarray, rise: np.ndarray) -> tuple[float, float]:
+    """(slope along x, along y) of corner rises over `at` (N, 2) along each principal axis spanning TILT_AXIS_M;
+    0 along any narrower axis so depth noise across one narrow marker never reads as a tilt."""
+    if len(at) < 4:
+        return 0.0, 0.0
+    xy, z = at - at.mean(axis=0), rise - rise.mean()
+    _, _, vt = np.linalg.svd(xy, full_matrices=False)
+    slope = np.zeros(2)
+    for axis in vt:
+        u = xy @ axis
+        if float(np.ptp(u)) >= TILT_AXIS_M and float(u @ u) > 1e-12:
+            slope += float((u @ z) / (u @ u)) * axis
+    return float(slope[0]), float(slope[1])
+
+
+def move_slope(move) -> tuple[float, float]:
+    """Normal slope (gx, gy) of a marks_moved reading, or (0.0, 0.0) without one."""
+    if len(move) > MOVE_SLOPE and move[MOVE_SLOPE] is not None:
+        return float(move[MOVE_SLOPE][0]), float(move[MOVE_SLOPE][1])
+    if len(move) > MOVE_PLANE and move[MOVE_PLANE] is not None:
+        return float(move[MOVE_PLANE][1]), float(move[MOVE_PLANE][2])
+    return 0.0, 0.0
+
+
+def tilt_rad(slope: tuple[float, float]) -> float:
+    """Out-of-plane tilt angle (rad) of a normal slope (gx, gy)."""
+    return float(np.arctan(np.hypot(slope[0], slope[1])))
+
+
+def median_slope(moves) -> tuple[float, float]:
+    """Component-wise median normal slope (gx, gy) over marks_moved readings; (0.0, 0.0) with none."""
+    if not moves:
+        return 0.0, 0.0
+    slopes = [move_slope(m) for m in moves]
+    return float(np.median([s[0] for s in slopes])), float(np.median([s[1] for s in slopes]))
+
+
+def median_tilt(moves) -> tuple[float, float, float] | None:
+    """The median of marks_moved readings' planes (rise at the origin, slopes), three readings with one at least;
+    else None."""
+    planes = [m[MOVE_PLANE] for m in moves if len(m) > MOVE_PLANE and m[MOVE_PLANE] is not None]
+    return None if len(planes) < 3 else tuple(float(v) for v in np.median(np.asarray(planes, float), axis=0))
+
+
+def tilt_matrix(gx: float, gy: float) -> np.ndarray:
+    """4 x 4: the least rotation about the origin that stands the plane z = 0 on z = gx x + gy y (its normal onto
+    (-gx, -gy, 1))."""
+    n = np.array([-gx, -gy, 1.0]) / np.sqrt(gx * gx + gy * gy + 1.0)
+    axis = np.cross([0.0, 0.0, 1.0], n)
+    s, c, out = float(np.linalg.norm(axis)), float(n[2]), np.eye(4)
+    if s < 1e-12:
+        return out
+    k = axis / s
+    kx = np.array([[0.0, -k[2], k[1]], [k[2], 0.0, -k[0]], [-k[1], k[0], 0.0]])
+    out[:3, :3] = np.eye(3) + s * kx + (1.0 - c) * kx @ kx
+    return out
 
 
 def marks_extended(ref: dict, readings, printed: dict, up=None, slide_m: float = 0.001, turn_rad: float = 0.0175,
@@ -113,7 +247,8 @@ def marks_extended(ref: dict, readings, printed: dict, up=None, slide_m: float =
         for reading in readings:
             new = (set(reading) & set(printed)) - set(out)
             if new and (mv := marks_moved(out, reading, printed, up)) is not None and (
-                    mv[0] <= slide_m and abs(mv[1]) <= turn_rad and abs(mv[3]) <= rise_m):
+                    mv[0] <= slide_m and abs(mv[1]) <= turn_rad and abs(mv[3]) <= rise_m
+                    and tilt_rad(move_slope(mv)) <= turn_rad):
                 for i in new:
                     more.setdefault(i, []).append(reading[i])
         if not more:
@@ -130,10 +265,12 @@ def marks_extended(ref: dict, readings, printed: dict, up=None, slide_m: float =
 # its holds, or one whose follow a print turned round the arm would put roll_m under the skin (ArmExecutor._rolled).
 # Replayed with the page following before each stroke (it lags the sheet up to follow_m), 3.5 mm held 10 s fired on no
 # still silicone, the left forearm or 31 references of a lively right one (3 mm on 3 of them); a 5 mm step fires in
-# 11-20 s. Every stop was doubled (2026-10-20): off_m, bend_m, total_*, roll_m twice those. Not rise_m, depth: a
-# hover whose gauge reads no skin has no other bound, and the 3RL's needles reach 4 mm from a tube 5 mm over the field.
+# 11-20 s. Every stop was doubled (2026-10-20): off_m, bend_m, total_*, roll_m twice those; bend_m and roll_m again
+# (2026-11-18), where a forearm's curve and the overhead's own 2 mm sigma set it up afresh, 4-6 min each, for moves
+# a follow and the hovers' rides carry. Not rise_m, depth: a
+# hover whose gauge reads no skin has no other bound, and the 3RL then had 4 mm of reach at a nominal tube height of 5 mm.
 WATCH = {"follow_s": 20.0, "follow_m": 0.001, "follow_rad": 0.0175, "gate_s": 10.0, "hold_s": 10.0, "off_m": 0.007,
-         "rise_m": 0.0025, "bend_m": 0.003, "total_m": 0.020, "total_rad": 0.10, "roll_m": 0.001}
+         "rise_m": 0.0025, "bend_m": 0.006, "total_m": 0.020, "total_rad": 0.10, "roll_m": 0.003}
 
 
 def window(timed: list, span: float, least: int = 3) -> list:
@@ -169,21 +306,25 @@ def sheet_watch(timed: list, points, followed, total, cfg=WATCH) -> tuple[str | 
     move the page has followed, 3 x 3: a move that lasts stays off the page until it is set up again, however long
     ago it came), past rise_m or bend_m; ("pending", why) while it has not held that long; else (None, ""): one that
     went back is no move. A gap holds the state: a gate_s window under three readings decides nothing."""
-    now = median_move(window(timed, cfg["follow_s"]))
+    recent = window(timed, cfg["follow_s"])
+    now = median_move(recent)
     if now is not None:
         far, turn = apart(now[0], np.eye(3), points), float(np.arctan2(now[0][1, 0], now[0][0, 0]))
-        if far > total[0] or abs(turn) > total[1]:
-            return "fire", f"{far * 1e3:.1f} mm, {np.degrees(turn):+.1f} deg from its setup"
+        tilt = tilt_rad(median_slope(recent))
+        if far > total[0] or abs(turn) > total[1] or tilt > total[1]:
+            tilted = f", tilted {np.degrees(tilt):.1f} deg" if tilt > total[1] else ""
+            return "fire", f"{far * 1e3:.1f} mm, {np.degrees(turn):+.1f} deg{tilted} from its setup"
     since, why = None, ""
     for k in range(len(timed) - 1, -1, -1):   # back from the newest reading while the move stays
         t = timed[k][0]
-        gate = [m for tt, m in timed[:k + 1] if tt >= t - cfg["gate_s"]]
-        if len(gate) < 3:
+        gate_moves = [m for tt, m in timed[:k + 1] if tt >= t - cfg["gate_s"]]
+        if len(gate_moves) < 3:
             continue
-        gate = median_move(gate)
+        gate, gtilt = median_move(gate_moves), tilt_rad(median_slope(gate_moves))
         off = apart(gate[0], followed, points)
         found = ", ".join(text for text, past in ((f"{off * 1e3:.1f} mm off the page", off > cfg["off_m"]),
                                                   (f"{gate[1] * 1e3:+.1f} mm along its normal", abs(gate[1]) > cfg["rise_m"]),
+                                                  (f"tilted {np.degrees(gtilt):.1f} deg", gtilt > total[1]),
                                                   (f"bent {gate[2] * 1e3:.1f} mm", gate[2] > cfg["bend_m"])) if past)
         if not found:
             break
@@ -367,9 +508,18 @@ def arc_at(traj, index: int, tip_measured=None) -> float:
     return float(arc[drawn][-1])
 
 
+def stroke_points(op: dict) -> np.ndarray:
+    """(N, 2) polyline points (m); closes a closed stroke by returning to its first point (as tatbot_motion draws it)."""
+    raw = np.asarray(op["points_m"], float)
+    pts = raw[:, :2] if raw.ndim == 2 else raw.reshape(-1, 2)
+    if op.get("closed") and len(pts) > 1 and float(np.linalg.norm(pts[0] - pts[-1])) > 1e-9:
+        return np.vstack([pts, pts[:1]])
+    return pts
+
+
 def stroke_length(points_m, closed: bool = False) -> float:
     """Polyline length (m); a closed stroke returns to its first point (as tatbot_motion draws it)."""
-    return timelaw.polyline_length(np.vstack([points_m, points_m[:1]]) if closed and len(points_m) > 1 else points_m)
+    return timelaw.polyline_length(stroke_points({"points_m": points_m, "closed": closed}))
 
 
 def pose_moved(q_latched, q_now, kin) -> tuple[float, float]:

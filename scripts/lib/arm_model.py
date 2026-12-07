@@ -1,10 +1,10 @@
 """The arm a stack drives, as data.
 
 config/arm-models/<model>.yaml describes one kind of arm: its joints in controller order, each one's kind
-(revolute or prismatic) and role (base, shoulder, elbow, wrist, carriage), and the poses and ranges the stack
+(revolute) and role (base, shoulder, elbow, wrist), and the poses and ranges the stack
 moves it by. config/arms.json names the model of each physical arm. Every joint index the drawing stack and the
-scripts use comes from an ArmModel: which joints are the arm's revolute chain, which one is the WXAI's tool
-carriage, if any, which are the wrist, and which zero offsets kinematic calibration may fit. No other code
+scripts use comes from an ArmModel: which joints are the arm's revolute chain,
+which are the wrist, and which zero offsets kinematic calibration may fit. No other code
 names a joint by its number.
 
 Stdlib only, as tool_spec is for the tool datasheets, and in the same YAML subset: the ROS stack
@@ -22,15 +22,15 @@ from tool_spec import parse_simple_yaml
 
 FORMAT = "tatbot.arm-model"
 VERSION = 1
-KINDS = ("revolute", "prismatic")
-ROLES = ("base", "shoulder", "elbow", "wrist", "carriage")
-CONTROLLERS = ("trossen", "xarm")   # the make of its controller: which SDK tatbot_hardware drives it with
+KINDS = ("revolute",)
+ROLES = ("base", "shoulder", "elbow", "wrist")
+CONTROLLERS = ("xarm",)   # the make of its controller: which SDK tatbot_hardware drives it with
 
 
 @dataclass(frozen=True)
 class Joint:
     name: str
-    kind: str   # KINDS: radians or metres
+    kind: str   # KINDS (radians)
     role: str   # ROLES
 
 
@@ -75,22 +75,13 @@ class ArmModel:
 
     @property
     def arm(self) -> tuple[int, ...]:
-        """The revolute chain that places the tool: every joint but a carriage."""
-        return tuple(i for i, joint in enumerate(self.joints) if joint.role != "carriage")
+        """The revolute chain that places the tool: all controlled joints."""
+        return tuple(range(self.n))
 
     @property
-    def arm_index(self) -> slice | list[int]:
-        """The revolute chain as a numpy index: a slice when its joints are contiguous, which numpy takes as a view
-        and so computes exactly as a literal `[:6]` does, else a list."""
-        chain = self.arm
-        if chain == tuple(range(chain[0], chain[-1] + 1)):
-            return slice(chain[0], chain[-1] + 1)
-        return list(chain)
-
-    @property
-    def carriage(self) -> int | None:
-        """The WXAI's tool carriage (prismatic, metres), or None for an arm without one."""
-        return next((i for i, joint in enumerate(self.joints) if joint.role == "carriage"), None)
+    def arm_index(self) -> slice:
+        """The revolute chain as a numpy slice."""
+        return slice(0, self.n)
 
     @property
     def wrist(self) -> tuple[int, ...]:
@@ -116,10 +107,6 @@ def parse(document: dict, source: str = "arm model") -> ArmModel:
     for joint in joints:
         if joint.kind not in KINDS or joint.role not in ROLES:
             raise ValueError(f"{source}: joint {joint.name}: kind {joint.kind!r} or role {joint.role!r} unknown")
-        if (joint.role == "carriage") != (joint.kind == "prismatic"):
-            raise ValueError(f"{source}: joint {joint.name}: only the carriage is prismatic")
-    if sum(j.role == "carriage" for j in joints) > 1:
-        raise ValueError(f"{source}: more than one carriage")
     model = ArmModel(
         id=str(document["id"]),
         urdf=str(document["urdf"]),
@@ -131,7 +118,7 @@ def parse(document: dict, source: str = "arm model") -> ArmModel:
         calibrated_offsets=tuple(int(i) for i in document["calibrated_offsets"]),
         command_delay_s=float(document["command_delay_s"]),
         wrist_spheres=tuple((str(link), float(radius)) for link, radius in document["wrist_spheres"]),
-        posture=_posture(document.get("posture")),
+        posture=_posture(document.get("posture"), document["rest"]),
         fake_plant=None if document.get("fake_plant") is None else FakePlant(
             float(document["fake_plant"]["delay_s"]), float(document["fake_plant"]["lag_s"])),
         collision_sensitivity=None if document.get("collision_sensitivity") is None else
@@ -150,10 +137,11 @@ def _check_controller(model: ArmModel, source: str) -> None:
         raise ValueError(f"{source}: collision_sensitivity runs 0 (off) to 5")
 
 
-def _posture(section: dict | None) -> Posture | None:
+def _posture(section: dict | None, rest) -> Posture | None:
+    """The self-motion's preference; its target is the rest pose unless the model states another."""
     if section is None:
         return None
-    return Posture(float(section["gain_s"]), tuple(float(v) for v in section["target"]),
+    return Posture(float(section["gain_s"]), tuple(float(v) for v in section.get("target", rest)),
                    tuple(float(v) for v in section["weights"]), float(section["max_rad_s"]))
 
 

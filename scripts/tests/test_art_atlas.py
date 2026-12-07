@@ -3,7 +3,7 @@ import json
 
 import numpy as np
 from PIL import Image
-from tatbot_art.atlas import descriptor, graph
+from tatbot_art.atlas import descriptor, graph, islands
 from tatbot_art.inks import load_catalog
 from tatbot_art.loop import SEPARATION, TEMPLATES, ballots, parents_for, propose, votes_by_design
 from tatbot_art.pyramid import on_disk, promotions, stars, study_docs, tiers
@@ -79,6 +79,42 @@ def _image(path, colour, block):
     return path
 
 
+def test_map_measures_an_exif_rotated_photo_as_it_appears(tmp_path):
+    stored = Image.new("RGB", (64, 32), "white")
+    stored.paste("red", (0, 0, 24, 32))
+    exif = stored.getexif()
+    exif[0x0112] = 6  # display the stored pixels rotated 90 degrees clockwise
+    photo = tmp_path / "photo.jpg"
+    stored.save(photo, exif=exif)
+    upright = tmp_path / "upright.png"
+    with Image.open(photo) as decoded:
+        decoded.transpose(Image.Transpose.ROTATE_270).save(upright, exif=b"")
+
+    np.testing.assert_array_equal(descriptor(photo), descriptor(upright))
+
+
+def test_two_distinct_base_designs_get_separate_map_positions():
+    wall = {"a": _doc("linocut", "fox", RED), "b": _doc("geometric", "moth", SKY)}
+    looks = {"a": np.zeros(4), "b": np.ones(4)}
+    mapped = graph(wall, looks, SEPARATION, {}, "now")
+    first, second = mapped["xy"]
+    assert first != second
+
+
+def test_identical_base_designs_share_a_position_within_their_island():
+    wall = {str(i): _doc("linocut", "fox", RED) for i in range(5)}
+    mapped = graph(wall, dict.fromkeys(wall, np.zeros(4)), SEPARATION, {}, "now")
+    assert len(set(mapped["cluster"])) == 1
+    assert len(set(map(tuple, mapped["xy"]))) == 1
+
+
+def test_two_identical_designs_in_one_island_stay_together_on_a_larger_map():
+    distances = np.array([[0, 0, 1], [0, 0, 1], [1, 1, 0]])
+    first, duplicate, other = islands(distances, np.array([0, 0, 1]))
+    np.testing.assert_array_equal(first, duplicate)
+    assert not np.array_equal(first, other)
+
+
 def test_the_map_places_lookalikes_together_and_keeps_studies_out_of_the_neighbours(tmp_path):
     red_a = descriptor(_image(tmp_path / "a.jpg", (220, 40, 30), np.s_[10:50, 10:50]))
     red_b = descriptor(_image(tmp_path / "b.jpg", (230, 50, 40), np.s_[12:52, 12:52]))
@@ -144,6 +180,8 @@ def test_promotion_counts_what_the_corpus_already_acquired(tmp_path):
 def test_a_starred_sketch_is_drawn_so_its_bundle_stops_waiting():
     votes = {"u": {"v": {"t2": 1}, "s": {"t2": 1}}}
     assert [(w["id"], w["kind"]) for w in promotions(_wall(), votes, ["packed", "contour"], budget=10)] == [("t2", "draw")]
+    star_only = {"u": {"v": {}, "s": {"t2": 1}}}
+    assert [(w["id"], w["kind"]) for w in promotions(_wall(), star_only, ["packed", "contour"], budget=10)] == [("t2", "draw")]
 
 
 def test_stencil_preview_keeps_the_recorded_size_offset_and_underlying_print():
@@ -206,3 +244,36 @@ def test_wall_stencil_asset_cannot_be_reused_at_a_different_scale(tmp_path, monk
 
     report["canvas_mm"] = [20, 30]
     assert wall_previews.stencil_for(separation, report, assets, None)["url"] is None
+
+
+def test_promotions_skips_studies_with_no_other_fills_to_run():
+    wall = _wall()
+    votes = {"u": {"t1": 2}}
+    assert promotions(wall, votes, fills=["packed"], budget=10) == []
+    assert promotions(wall, votes, fills=["packed"], budget=0) == []
+
+
+def test_star_only_vote_documents_without_v_do_not_crash_ballots():
+    """A vote document carrying stars without a `v` dict must read as empty ballots, not pass `s` to int()."""
+    star_only = {"u1": {"s": {"t2": 1}, "at": "x"}, "u2": {"v": None, "s": {"s2": 1}}}
+    assert ballots(star_only) == {"u1": {}, "u2": {}}
+    assert votes_by_design(star_only) == {}
+    assert [(w["id"], w["kind"]) for w in promotions(_wall(), star_only, ["packed", "contour"], budget=10)] == [
+        ("t2", "draw"), ("s2", "draw")]
+
+
+def test_islands_separates_coincident_cluster_centres():
+    """When two islands start at the exact same MDS centre, gap is zero and push=(need-dist)*gap/dist stayed zero."""
+    xy = islands(np.zeros((5, 5)), np.arange(5))
+    pair_dists = [float(np.linalg.norm(xy[i] - xy[j])) for i in range(5) for j in range(i + 1, 5)]
+    assert min(pair_dists) > 0.1
+
+
+def test_gene_distance_is_zero_when_identical_designs_have_empty_inks():
+    """Empty ink sets fell through `(len(ia | ib) or 1)` to palette distance 1.0, giving a non-zero self-distance."""
+    from tatbot_art.atlas import distances, gene_distance
+
+    doc = _doc("american-traditional", "a koi fish", [])
+    assert gene_distance(doc, doc, SEPARATION) == 0.0
+    d = distances(["a", "b"], {"a": doc, "b": doc}, {"a": np.zeros(4), "b": np.zeros(4)}, SEPARATION)
+    np.testing.assert_allclose(d, np.zeros((2, 2)))

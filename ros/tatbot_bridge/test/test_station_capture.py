@@ -50,24 +50,60 @@ def test_capture_decodes_the_identified_new_aligned_pair():
     c, calls = camera([packet()])
     value = c.capture(after)
     assert value['stamp_ns'] >= after and value['image'].shape == (3, 4, 3)
-    assert 'original_packet' not in value
     np.testing.assert_allclose(value['depth_m'], .1)
     assert calls[0][0] == capture.OVERHEAD_TOPIC
     assert json.loads(calls[0][1]['payload'])['after_ns'] == after
-
-
-def test_retained_packet_is_the_exact_owner_reply_before_decoding():
-    raw = packet()
-    c, _ = camera([raw])
-    shot = c.capture(time.time_ns()-1_000_000_000, retain_original=True)
-    assert shot['original_packet'] == raw
-    assert shot['image'].tobytes() != raw
 
 
 def test_old_exposure_is_skipped_until_the_owner_supplies_a_new_pair():
     after = time.time_ns()-1_000_000_000
     c, calls = camera([packet(stamp=after-1), packet(stamp=after+1)])
     assert c.capture(after)['stamp_ns'] == after+1 and len(calls) == 2
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    start_ns, elapsed = time.time_ns(), 0.0
+
+    def advance(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    clock = SimpleNamespace(monotonic=lambda: elapsed, time_ns=lambda: start_ns + round(elapsed * 1e9), sleep=advance)
+    monkeypatch.setattr(capture, 'time', clock)
+    return clock
+
+
+def test_fresh_pair_is_available_after_a_long_wrist_capture(clock):
+    hold = clock.time_ns()
+    clock.sleep(4.0)
+    stamp = clock.time_ns() - 100_000_000
+    c, _ = camera([packet(stamp=stamp)])
+    reply = c.session.get
+
+    def owner(topic, **kwargs):
+        window = json.loads(kwargs['payload'])
+        if clock.time_ns() - window['after_ns'] > 3_000_000_000:
+            return [SimpleNamespace(err=SimpleNamespace(payload=SimpleNamespace(to_bytes=lambda: b'expired window')))]
+        if window['after_ns'] <= stamp <= window['before_ns']:
+            return reply(topic, **kwargs)
+        return []
+
+    c.session.get = owner
+    assert c.capture(hold)['stamp_ns'] == stamp
+
+
+def test_unanswered_queries_finish_within_the_capture_timeout(clock):
+    c, _ = camera([])
+
+    def unanswered(topic, *, payload, timeout):
+        clock.sleep(timeout)
+        return []
+
+    c.session.get = unanswered
+    with pytest.raises(RuntimeError, match='no reply'):
+        c.capture(clock.time_ns() - 100_000_000, timeout_s=3.0)
+    assert clock.monotonic() == pytest.approx(3.0)
 
 
 @pytest.mark.parametrize('settings,match', [({'owner': 'foreign-owner'}, 'not the owner'),

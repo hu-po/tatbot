@@ -13,7 +13,7 @@
   },
   "tool": {
     "registry": "config/tools",
-    "mount": "left-finger-carriage",
-    "contact_axis": "carriage"
+    "mount": "tool_mount",
+    "contact_axis": "tool_z"
   }
 }

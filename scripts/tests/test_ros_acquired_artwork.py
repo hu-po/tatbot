@@ -14,18 +14,21 @@ REPO = Path(__file__).resolve().parents[2]
 
 def test_bundled_native_acquisition_keeps_source_recipe_pen_and_traversal(tmp_path):
     from tatbot_contracts.ros_program import validate_for_execution
-    source = REPO/'config/sim2/acquired/dbv3-orbit/artwork.json'
+    source = REPO/'config/sim2/acquired/mini-triskele/artwork.json'
     art = json.loads(source.read_text())
     result = tatbot_ink.compile(source, repo=REPO)
     validate_for_execution(result)
     assert result['preparation']['adapter'] == 'dbv3-paths-to-ros/2'
-    paths = [(layer['id'], layer['ink_id'], path) for layer in art['program']['layers'] for path in layer['elements']]
+    dropped = {(dot['layer'], dot['path']) for dot in result['preparation']['dropped_dots']}
+    assert not dropped   # its two strokes are drawn whole
+    paths = [(layer['id'], layer['ink_id'], path) for layer in art['program']['layers'] for path in layer['elements']
+             if (layer['id'], path['id']) not in dropped]
     ops = [op for op in result['ops'] if op['op'] == 'stroke']
     assert len(ops) == len(paths)
     for op, (layer, pen, path) in zip(ops, paths, strict=True):
         assert op['src']['artwork_sha256'] == art['content_sha256']
         assert (op['src']['layer'], op['src']['path'], op['src']['pen']) == (layer, path['id'], pen)
-        expected = np.asarray(path['points_m']) - [.015, .015]
+        expected = np.asarray(path['points_m']) - [.0075, .0074]
         if path['closed'] and not np.array_equal(expected[0], expected[-1]):
             expected = np.vstack([expected, expected[0]])
         np.testing.assert_allclose(op['points_m'], expected, atol=1e-9)

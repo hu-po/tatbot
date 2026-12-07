@@ -5,12 +5,13 @@
 
 XARM_ROS2_CHECKOUT is a clone of xArm-Developer/xarm_ros2 at PIN (its jazzy branch on 2026-10-20). xacro (ROS 2
 Jazzy) expands its xarm_device.urdf.xacro for a 1305-series xArm 7 under the prefix `xarm/`, and the result is put in
-the stack's shape, as urdf/tatbot.urdf is for the WXAI:
+the stack's shape:
 
-- `xarm/base_link` (UFACTORY's `link_base`) hangs from `root` on `xarm/mount_joint`, at the WXAI follower's nominal
-  mount until the merged rig places it; an arm registration places it on the rig.
-- `xarm/link1`..`xarm/link7` and `xarm/joint1`..`xarm/joint7` keep UFACTORY's limits and inertials, and this arm's own
-  kinematics: config/xarm-kinematics.yaml, its factory calibration as its control box reports it, in place of the
+- `xarm/base_link` (UFACTORY's `link_base`) hangs from `root` on `xarm/mount_joint`, at the nominal rig
+  mount; an arm registration places it on the rig.
+- The joints keep the tighter of the limited xacro and the XS1305 hardware manual's joint ranges, with R7's cable
+  window on joint7. The links keep UFACTORY's inertials and this arm's own kinematics from
+  config/xarm-kinematics.yaml, its factory calibration as its control box reports it, in place of the
   model's nominal ones (xarm_ros2's `kinematics_suffix`). The model's 1305 meshes are copied to
   urdf/meshes/xarm7_1305/ (collision OBJ, visual STL) and named relative to urdf/.
 - `xarm/tool_mount` is the nominal end effector, R7 (a printed mount): the pen on link 7's axis, its
@@ -21,16 +22,16 @@ the stack's shape, as urdf/tatbot.urdf is for the WXAI:
   Its visuals are what the arm carries for the merged rig: R7's wrist adapter and pen cradle
   (urdf/meshes/ee/r7/) with the dual-D405 bracket in place of R7's D435i bracket, holding R7's re-posed fiducial cube
   (urdf/meshes/ee/xarm-dual-d405-v5/, its part poses in provenance.json there). R7's camera cable and bracket keep
-  `xarm/joint7` to -80..+85 deg, its limits here, so every planner keeps to them.
-- Both wrist D405s ride link 7 in the bracket's carriers, each chained as the WXAI's are (`xarm/realsense2_*`, the
-  session camera, and `xarm/realsense1_*`, by their vision.toml names): their case, camera link and colour and depth
-  optical frames. Each case is its own collision, the stock mesh as on the WXAI, and its camera link carries the
-  camera's body as a box and a cylinder where the cable leaves the case (camera_collision). The bracket's boxes and
+  `xarm/joint7` to -108..+108 deg, its limits here, so every planner keeps to them.
+- Both wrist D405s ride link 7 in the bracket's carriers (`xarm/realsense2_*` and `xarm/realsense1_*`, by their
+  vision.toml names): their case, camera link and colour and depth optical frames. Each case is its own collision
+  mesh, and its camera link carries the camera's body as a box and a cylinder where the cable leaves the case
+  (camera_collision). The bracket's boxes and
   the cables' cylinders are COLLISION_MARGIN_M larger each way than what they enclose; a case and a body are as CAD
   has them.
 - UFACTORY's world link, `link_eef`, ros2_control, transmissions and Gazebo plugins go: the stack adds its own.
 
-The fitted tool's block is scripts/gen_tool_urdf.py's, as for the WXAI: run it after this. The fiducial blocks
+The fitted tool's block is scripts/gen_tool_urdf.py's: run it after this. The fiducial blocks
 scripts/vision/export_wrist_tags.py writes (the cube's tags) carry over from the URDF this replaces.
 """
 from __future__ import annotations
@@ -52,7 +53,7 @@ import stl_extent  # noqa: E402
 from urdf_wrist_blocks import urdf_blocks  # noqa: E402
 
 OUT = REPO / "urdf" / "xarm7.urdf"
-MESHES = Path("meshes") / "xarm7_1305"   # relative to urdf/, as tatbot.urdf names its meshes
+MESHES = Path("meshes") / "xarm7_1305"   # relative to urdf/
 PIN = "d837f2e17f7f36043103b367fca3af8172626245"
 PREFIX = "xarm/"
 # The xacro reads the model from an argument in a serial's format: XS = xArm 7, 1305 = its series. This is a model
@@ -61,33 +62,40 @@ PREFIX = "xarm/"
 MODEL_CODE = "XS1305" + "00D00000"
 KINEMATICS = REPO / "config" / "xarm-kinematics.yaml"
 KINEMATICS_SUFFIX = "tatbot"   # names it in the package the xacro reads: config/kinematics/user/xarm7_kinematics_<it>.yaml
-MOUNT_FROM = "right/mount_joint"   # urdf/tatbot.urdf's WXAI follower mount: the xArm's nominal place on the rig
+MOUNT_ORIGIN = {"rpy": "0 0 0", "xyz": "0 -0.2675 0"}   # nominal mount in the rig frame
 TOOL_MOUNT_Z_M = 0.1683 - 0.073    # R7: tube end from the flange, less the 3RL datasheet's protrusion
 CORE_RADIUS_M = 0.040              # R7's core envelope: its 72 mm wrist adapter and the pen's cradle within
-JOINT7_WINDOW_RAD = (-1.3962634, 1.4835299)   # R7's cable and bracket, -80..+85 deg (2026-11-04)
+# The limited xacro exceeds the XS1305 manual on joints 2, 4 and 6.
+# https://docs.xarm.ufactory.cc/0.preface.html
+JOINT_WINDOWS_RAD = {
+    f"{PREFIX}joint2": (math.radians(-117), math.radians(116)),
+    f"{PREFIX}joint4": (math.radians(-6), math.radians(225)),
+    f"{PREFIX}joint6": (math.radians(-97), math.radians(180)),
+    f"{PREFIX}joint7": (-1.8849556, 1.8849556),   # the dual-D405 cables, +-108 deg (the owner, 2026-11-23; R7's -80..+85 before)
+}
 R7_MESHES = Path("meshes") / "ee" / "r7"   # relative to urdf/: R7's printed parts in its CAD frame (mm)
 DUAL_D405 = Path("meshes") / "ee" / "xarm-dual-d405-v5"   # the bracket carrying both D405s, and its part poses
 R7_RETAINED = ("wrist-adapter", "pen-bracket", "pen-cap")   # R7's parts the dual-D405 bracket keeps
 LINK7_FROM_CAD = ((1, 0, 0), (0, 0, 1), (0, -1, 0))   # rows: CAD X, Y, Z -> link 7 X, -Z, Y about the flange centre
 R7_RGBA = "0.13 0.36 0.78 1"        # R7's printed parts and its cube, printed blue
 BRACKET_RGBA = "0.93 0.93 0.91 1"   # the dual-D405 bracket, printed white
-CAMERA_RGBA = "0.12 0.12 0.13 1"    # the D405 cases and bodies, as on the WXAI
-# Inside a Trossen D405 case (urdf/meshes/wxai/camera_mount_d405.stl), the camera body's mesh, as urdf/tatbot.urdf
-# chains it on the WXAI follower: case -> bottom screw frame -> camera link -> its visual.
+CAMERA_RGBA = "0.12 0.12 0.13 1"    # the D405 cases and bodies
+# Inside the stock D405 case (urdf/meshes/wxai/camera_mount_d405.stl): case -> bottom screw frame -> camera link -> visual.
 CASE_TO_SCREW = ((0.02927207801, 0.0, 0.03824951197), (0.0, 0.3490658503988659, 0.0))
 SCREW_TO_CAMERA = ((0.01085, 0.009, 0.021), (0.0, 0.0, 0.0))
 CAMERA_TO_BODY = ((0.0038, -0.009, 0.0), (1.5707963267948966, 0.0, 1.5707963267948966))
 OPTICAL = ((0.0, 0.0, 0.0), (-math.pi / 2, 0.0, -math.pi / 2))   # a camera frame -> its optical frame (z forward)
 # The D405 in each of the bracket's carrier poses, by its frames' prefix (xarm/<prefix>_color_optical_frame, ...),
-# the camera's vision.toml name: RealSense 2 (wrist_2, the session's) rides carrier 1 and RealSense 1 (wrist_1)
-# carrier 2. Placed so, each camera's depth lay level on the surface under the arm, 7 and 12 mm over the overhead's
+# the camera's vision.toml name: RealSense 2 (wrist_2) rides carrier 1 and RealSense 1 (wrist_1) carrier 2.
+# Placed so, each camera's depth lay level on the surface under the arm, 7 and 12 mm over the overhead's
 # reading of it through the xArm's registration; swapped, both put it 250 mm up (2026-11-08).
+# page.locate.camera selects the session camera.
 CAMERA_CARRIERS = ("realsense2", "realsense1")
 # What the bracket's boxes and the cables' cylinders reach past what they enclose: the bracket is a print whose datums
 # are nominal and which moves a camera about 1 mm with the arm's turn, and no cable is measured. The cases get none:
-# they are stock parts, their hulls exact, and a box 5 mm past one refused every dip the arm has made (the session
-# camera's case passes 16 mm from the palette camera's envelope, which the station's own 10 mm margin allows). The
-# hand-eye of 2026-11-11 put the session camera 0.7 mm and the other 4.5 mm from its CAD pose.
+# they are stock parts. In the replayed dips, realsense2's case hull cleared the palette camera's envelope by about
+# 16 mm. A bounding box padded by 5 mm violated the station's 10 mm margin in those same dips. The hand-eye of
+# 2026-11-11 put realsense2 (wrist_2) 0.7 mm and realsense1 (wrist_1) 4.5 mm from their CAD poses.
 COLLISION_MARGIN_M = 0.005
 BRACKET_SLABS = 6                  # the bracket's boxes, along link 7's x: 20 mm of its 120 mm reach each
 # The USB-C cable leaves each case at its connector shroud, the case's reach past the camera on the camera link's +y,
@@ -135,15 +143,20 @@ def _rename(name: str) -> str:
 
 
 def _joint(joint: ET.Element, dropped: set) -> bool:
-    """A UFACTORY joint put in the stack's shape (its links renamed, joint7 limited to R7's window); False when it
-    touches a dropped link and goes."""
+    """Rename retained links and intersect the xacro limits with the arm and wrist windows."""
     if {joint.find(end).get("link") for end in ("parent", "child")} & dropped:
         return False
     for end in ("parent", "child"):
         joint.find(end).set("link", _rename(joint.find(end).get("link")))
-    if joint.get("name") == f"{PREFIX}joint7":
-        joint.find("limit").set("lower", repr(JOINT7_WINDOW_RAD[0]))
-        joint.find("limit").set("upper", repr(JOINT7_WINDOW_RAD[1]))
+    window = JOINT_WINDOWS_RAD.get(joint.get("name"))
+    if window is not None:
+        limit = joint.find("limit")
+        lower = max(float(limit.attrib["lower"]), window[0])
+        upper = min(float(limit.attrib["upper"]), window[1])
+        if not lower < upper:
+            raise ValueError(f"{joint.get('name')} has no travel within {window}")
+        limit.set("lower", repr(lower))
+        limit.set("upper", repr(upper))
     return True
 
 
@@ -229,8 +242,8 @@ def bracket_collision(end_effector: ET.Element) -> None:
 
 
 def camera_collision(case: ET.Element, camera: ET.Element) -> None:
-    """A D405's collision, the same for each: its Trossen case's mesh on the case link, as urdf/tatbot.urdf has the
-    WXAI's (the collision scene takes its convex hull); on the camera link the body's mesh as a box, and a cylinder
+    """A D405's collision, the same for each: its stock case's mesh on the case link (the collision scene takes its
+    convex hull); on the camera link the body's mesh as a box, and a cylinder
     CABLE_RADIUS_M about the cable for CABLE_REACH_M out of the case's connector shroud, along +y from the middle of
     the shroud's end face."""
     mesh = Path("meshes") / "wxai" / "camera_mount_d405.stl"
@@ -271,7 +284,7 @@ def end_effector_parts() -> list[tuple[str, Path, list, str, str]]:
 
 
 def wrist_cameras(robot: ET.Element) -> None:
-    """Each D405 the bracket carries, chained as urdf/tatbot.urdf chains the WXAI's: its stock Trossen case on link 7
+    """Each D405 the bracket carries: its stock D405 case on link 7
     at its carrier pose (CAMERA_CARRIERS), the bottom screw frame, the camera link with the body's visual, and its
     colour and depth frames with their optical frames. CAD's poses, nominal until the cameras are calibrated. The
     case and the camera link carry the collision (camera_collision)."""
@@ -359,9 +372,7 @@ def main() -> int:
                           check=True).stdout.strip()
     if head != PIN:
         sys.exit(f"{checkout} is at {head[:12]}, not {PIN[:12]}: check out the pinned commit")
-    tatbot = ET.parse(REPO / "urdf" / "tatbot.urdf").getroot()
-    mount_origin = next(j for j in tatbot.findall("joint") if j.get("name") == MOUNT_FROM).find("origin").attrib
-    robot, meshes = shape(expand(checkout), dict(mount_origin), checkout)
+    robot, meshes = shape(expand(checkout), MOUNT_ORIGIN, checkout)
     ET.indent(robot, space="  ")
     text = HEADER + ET.tostring(robot, encoding="unicode") + "\n"
     kept = urdf_blocks(OUT.read_text()) if OUT.exists() else ""

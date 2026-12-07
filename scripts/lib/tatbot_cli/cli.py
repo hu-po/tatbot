@@ -25,11 +25,10 @@ from tatbot_cli import (
     rig,
 )
 from tatbot_cli.audience import visible as is_visible
-from tatbot_cli.metadata import operation_effects, output_capability, requirements
+from tatbot_cli.metadata import operation_effects, operation_metadata, output_capability
 from tatbot_cli.registry import (
     GLOBAL_ORDER,
     MOTION_TIERS,
-    NOUN_SUMMARY,
     OFFLINE,
     PREFER_LOCAL,
     TIER_MEANING,
@@ -38,13 +37,14 @@ from tatbot_cli.registry import (
     Plan,
     Verb,
     all_verbs,
+    noun_summary,
     nouns,
     repo_root,
     verbs_of,
 )
 
 GLOBAL_HELP = """\
-global flags (anywhere before `--`; `--flag value` or `--flag=value`):
+global flags (before `--`; valued flags accept `--flag value` or `--flag=value`):
   --json            machine-readable output; refusals are one JSON line on stderr
   --dry-run         resolve node, tool and gates, print the exact command, exec nothing
   --on <node>       run this command on another node over ssh (config/nodes.json);
@@ -54,12 +54,14 @@ global flags (anywhere before `--`; `--flag value` or `--flag=value`):
   --explain         print the verb's tier, gates, invariants and docs, then exit
   --help-all        help including advanced, compatibility, internal and
                     experimental commands (nothing is hidden from the schema)
-  -q / -v           quieter / louder
+  -q                suppress routing and tool-selection notices
+  -v                accepted globally without extra CLI output
+                    In a backend remainder, -q and -v go to the backend.
   --version         before the noun only
 
 exit codes:
   0 ok   1 tool failed   2 usage   3 safety gate refused   4 wrong node
-  5 hardware unreachable   6 busy (arm held, training lock, SWEEP_PAUSE)
+  5 hardware unreachable   6 busy
 """
 
 
@@ -73,7 +75,7 @@ def _root_usage(out=sys.stdout, show_all: bool = False) -> None:
             if not any(v.group == group for v in verbs_of(n)):
                 continue
             tiers = sorted({v.tier for v in verbs_of(n)}, key=lambda t: list(TIER_MEANING).index(t))
-            print(f"  {n:<11} {NOUN_SUMMARY.get(n, ''):<52} [{', '.join(tiers)}]", file=out)
+            print(f"  {n:<11} {noun_summary(n):<52} [{', '.join(tiers)}]", file=out)
             if not show_all:
                 hidden += sum(1 for v in verbs_of(n) if not is_visible(v))
                 continue
@@ -83,7 +85,7 @@ def _root_usage(out=sys.stdout, show_all: bool = False) -> None:
                 mark = "" if v.audience == "primary" else f"  ({v.audience})"
                 print(f"      {v.verb or '(bare)':<24} {v.summary[:60]}{mark}", file=out)
         print(file=out)
-    print("Examples: tatbot status; tatbot teleop start; tatbot ros status; tatbot logs last rollout", file=out)
+    print("Examples: tatbot status; tatbot ros status; tatbot logs last ros-draw", file=out)
     print(file=out)
     print(GLOBAL_HELP, file=out)
     if hidden:
@@ -99,18 +101,28 @@ VALUED_GLOBALS = {"--on": "on", "--ee-tool": "ee_tool"}
 # passthrough: there every unrecognized single-dash flag belongs to the backend,
 # and short flags collide far more often than the long global spellings do.
 SWITCH_GLOBALS = {"-q": "quiet", "-v": "verbose"}
+_LEADING_FLAGS = {"-h": "help", "--help": "help", "--help-all": "help", "--version": "version", **SWITCH_GLOBALS}
 
 
-def _set_valued(g: dict, key: str, value: str) -> None:
-    """Record a valued global once. Repeating it is fine; disagreeing is not."""
-    if not value:
-        raise UsageError(f"{key} needs a value")
+def _set_bare(g: dict, token: str) -> None:
+    g[BARE_GLOBALS[token]] = True
+    _JSON_OUTPUT.set(g["json"])
+
+
+def _take_valued(g: dict, key: str, equal: str, value: str, tokens: list[str], idx: int) -> int:
+    """Read a valued global from `tokens[idx]` (inline `=value` or the next token) and return the new index."""
+    if not equal and idx + 1 < len(tokens) and not tokens[idx + 1].startswith("-"):
+        idx += 1
+        value = tokens[idx]
     dest = VALUED_GLOBALS[key]
     previous = g[dest]
-    if previous is not None and previous != value:
-        raise UsageError(f"conflicting {key} values: '{previous}' and '{value}' "
-                         f"(state {key} once)")
-    g[dest] = value
+    if not value:
+        g.setdefault("error", f"{key} needs a value")
+    elif previous is not None and previous != value:
+        g.setdefault("error", f"conflicting {key} values: '{previous}' and '{value}' (state {key} once)")
+    else:
+        g[dest] = value
+    return idx
 
 
 def _global_tokens(g: dict) -> tuple[list[str], list[str]]:
@@ -138,46 +150,49 @@ class Parser(argparse.ArgumentParser):
         raise UsageError(f"{self.prog}: {message}")
 
 
-def parse_globals(argv: list[str]) -> tuple[dict, str | None, list[str]]:
-    """Split an argv into globals, the command, and the backend tail.
-
-    Globals may appear anywhere before the first ``--``: before the noun,
-    between noun and verb, or after the verb, spelled ``--flag value`` or
-    ``--flag=value``. Placement is resolved against the real parser tree, never
-    by searching the raw string, so a filename that happens to equal a node
-    name, a tool id, or an option spelling stays an operand of the command that
-    declared it. Everything after the first ``--`` is the backend's, in order.
-    """
-    g = {"json": False, "dry_run": False, "on": None, "ee_tool": None, "explain": False,
-         "quiet": False, "verbose": False, "no_hop": False, "help": False, "help_all": False,
-         "version": False}
+def _scan_leading_globals(argv: list[str], g: dict) -> tuple[str | None, list[str]]:
+    """Consume global flags before the noun; return (noun, remaining argv)."""
     i = 0
-    noun = None
     while i < len(argv):
         token = argv[i]
         key, equal, value = token.partition("=")
         if token in BARE_GLOBALS:
-            g[BARE_GLOBALS[token]] = True
-            _JSON_OUTPUT.set(g["json"])
-        elif token in ("-h", "--help", "--help-all", "--version", "-q", "-v"):
-            g[{"-h": "help", "--help": "help", "--version": "version",
-               "-q": "quiet", "-v": "verbose", "--help-all": "help"}[token]] = True
+            _set_bare(g, token)
+        elif token in _LEADING_FLAGS:
+            g[_LEADING_FLAGS[token]] = True
             g["help_all"] = g["help_all"] or token == "--help-all"
         elif key in VALUED_GLOBALS:
-            if not equal:
-                if i + 1 >= len(argv) or argv[i + 1].startswith("-"):
-                    raise UsageError(f"{key} needs a value")
-                i += 1
-                value = argv[i]
-            _set_valued(g, key, value)
+            i = _take_valued(g, key, equal, value, argv, i)
         elif token.startswith("-"):
-            raise UsageError(f"unknown global flag {token} (`tatbot --help` lists them)")
+            g.setdefault("error", f"unknown global flag {token} (`tatbot --help` lists them)")
+            if token == "--":
+                break
         else:
-            noun = token
-            break
+            return token, list(argv[i + 1:])
         i += 1
-    rest = list(argv[i + 1:]) if noun else []
-    head, tail = split_dashdash(rest)
+    return None, []
+
+
+def _consume_trailing_global(g: dict, token: str, head: list[str], j: int,
+                             remainder: bool) -> int | None:
+    """If `head[j]` is a trailing global flag, record it and return the index consumed; else None."""
+    key, equal, value = token.partition("=")
+    if key in VALUED_GLOBALS:
+        return _take_valued(g, key, equal, value, head, j)
+    if token in BARE_GLOBALS:
+        _set_bare(g, token)
+        return j
+    if token == "--help-all":
+        g["help"] = g["help_all"] = True
+        return j
+    if token in SWITCH_GLOBALS and not remainder:
+        g[SWITCH_GLOBALS[token]] = True
+        return j
+    return None
+
+
+def _scan_command_tokens(head: list[str], noun: str | None, g: dict) -> list[str]:
+    """Walk `noun`'s parser over `head` to separate trailing globals from command tokens."""
     kept: list[str] = []
     ownership_error = None
     # Walk the parser tree without executing handlers. A command-owned option
@@ -187,44 +202,56 @@ def parse_globals(argv: list[str]) -> tuple[dict, str | None, list[str]]:
     j = 0
     while j < len(head):
         token = head[j]
-        key, equal, value = token.partition("=")
+        key, equal, _ = token.partition("=")
         action = parser._option_string_actions.get(key) if parser else None
         if action is not None:
             kept.append(token)
-            operands, error = ([], None) if equal else _option_operands(action, key, head, j + 1)
+            operands, error = ([], None) if equal else _option_operands(parser, action, key, head, j + 1)
             kept += operands
             j += 1 + len(operands)
             ownership_error = error or ownership_error
             continue
-        if key in VALUED_GLOBALS:
-            if not equal:
-                if j + 1 >= len(head) or head[j + 1].startswith("-"):
-                    raise UsageError(f"{key} needs a value")
-                j += 1
-                value = head[j]
-            _set_valued(g, key, value)
-        elif token in BARE_GLOBALS:
-            g[BARE_GLOBALS[token]] = True
-            _JSON_OUTPUT.set(g["json"])
-        elif token == "--help-all":
-            g["help"] = g["help_all"] = True
-        elif token in SWITCH_GLOBALS and not remainder:
-            g[SWITCH_GLOBALS[token]] = True
-        else:
-            kept.append(token)
-            chosen = _subcommand(parser, token)
-            if chosen is not parser:
-                parser, remainder = chosen, _is_remainder_passthrough(chosen)
+        consumed = _consume_trailing_global(g, token, head, j, remainder)
+        if consumed is not None:
+            j = consumed + 1
+            continue
+        kept.append(token)
+        chosen = _subcommand(parser, token)
+        if chosen is not parser:
+            parser, remainder = chosen, _is_remainder_passthrough(chosen)
         j += 1
     if ownership_error and not g["explain"] and not g["help"] and not {"-h", "--help"}.intersection(head):
-        raise UsageError(ownership_error)
+        g.setdefault("error", ownership_error)
+    return kept
+
+
+def parse_globals(argv: list[str]) -> tuple[dict, str | None, list[str]]:
+    """Split an argv into globals, the command, and the backend tail.
+
+    Globals may appear anywhere before the first ``--``: before the noun,
+    between noun and verb, or after the verb, spelled ``--flag value`` or
+    ``--flag=value``. Placement is resolved against the real parser tree, never
+    by searching the raw string, so a filename that happens to equal a node
+    name, a tool id, or an option spelling stays an operand of the command that
+    declared it. A backend remainder also keeps ``-q`` and ``-v``.
+    Everything after the first ``--`` is the backend's, in order.
+    """
+    g = {"json": False, "dry_run": False, "on": None, "ee_tool": None, "explain": False,
+         "quiet": False, "verbose": False, "no_hop": False, "help": False, "help_all": False,
+         "version": False}
+    noun, rest = _scan_leading_globals(argv, g)
+    head, tail = split_dashdash(rest)
+    kept = _scan_command_tokens(head, noun, g)
+    # Token ownership determines the output mode even for an earlier parse error.
+    if "error" in g:
+        raise UsageError(g["error"])
     globals_, routing = _global_tokens(g)
     g["invocation"] = Invocation(globals_, ([noun] if noun else []) + kept, tail,
                                  routing_tokens=routing, has_passthrough="--" in rest)
     return g, noun, kept + (["--", *tail] if "--" in rest else [])
 
 
-def _option_operands(action: argparse.Action, key: str, head: list[str],
+def _option_operands(parser: argparse.ArgumentParser, action: argparse.Action, key: str, head: list[str],
                      j: int) -> tuple[list[str], str | None]:
     """The operands a declared option takes from head[j:], and the ownership
     error when it is short of them. argparse reports a missing or invalid value
@@ -238,8 +265,14 @@ def _option_operands(action: argparse.Action, key: str, head: list[str],
     if count not in ("?", "*", "+"):
         return [], None
     taken = []
-    while j + len(taken) < len(head) and not head[j + len(taken)].startswith("-"):
-        taken.append(head[j + len(taken)])
+    while j + len(taken) < len(head):
+        token = head[j + len(taken)]
+        # argparse treats negative numbers as operands only on parsers without numeric flags.
+        if token.startswith("-") and (
+            parser._has_negative_number_optionals or not parser._negative_number_matcher.match(token)
+        ):
+            break
+        taken.append(token)
         if count == "?":
             break
     return taken, (f"{key} needs a value before the next option" if count == "+" and not taken else None)
@@ -260,13 +293,17 @@ def _is_remainder_passthrough(parser) -> bool:
     return bool(v is not None and v.args is None and v.passthrough)
 
 
-def _usage_error(msg: str) -> int:
+def _cli_error(code: int, msg: str) -> int:
     if _JSON_OUTPUT.get():
-        print(json.dumps({"schema": "tatbot.cli-error/1", "code": EXIT_USAGE,
-                          "status": EXIT_NAMES[EXIT_USAGE], "reason": msg}), file=sys.stderr)
+        print(json.dumps({"schema": "tatbot.cli-error/1", "code": code,
+                          "status": EXIT_NAMES[code], "reason": msg}), file=sys.stderr)
     else:
         print(f"tatbot: {msg}", file=sys.stderr)
-    return EXIT_USAGE
+    return code
+
+
+def _usage_error(msg: str) -> int:
+    return _cli_error(EXIT_USAGE, msg)
 
 
 def split_dashdash(args: list[str]) -> tuple[list[str], list[str]]:
@@ -278,7 +315,7 @@ def split_dashdash(args: list[str]) -> tuple[list[str], list[str]]:
 
 # --- noun parser ---------------------------------------------------------------
 
-def _attach(parser: argparse.ArgumentParser, entries: list[tuple[list[str], Verb]], prog: str,
+def _attach(parser: argparse.ArgumentParser, entries: list[tuple[list[str], Verb]],
             show_all: bool = False) -> None:
     """Build (possibly nested) subparsers from verb names split on spaces.
 
@@ -287,8 +324,9 @@ def _attach(parser: argparse.ArgumentParser, entries: list[tuple[list[str], Verb
     its sub-verbs are optional. Subparser defaults win over the parent's, so a
     named sub-verb still resolves to itself.
 
-    A command outside this help level is SUPPRESSed, never omitted: it still
-    parses, still runs, and still appears in the schema and the full reference.
+    A command outside this help level gets no help entry rather than being
+    removed: it still parses, still runs, and still appears in the schema and
+    the full reference.
     """
     leaves = [v for toks, v in entries if not toks]
     deeper = [(toks, v) for toks, v in entries if toks]
@@ -316,20 +354,18 @@ def _attach(parser: argparse.ArgumentParser, entries: list[tuple[list[str], Verb
         options = {} if not shown else {"help": summary}
         p = sub.add_parser(tok, description=summary,
                            formatter_class=argparse.RawDescriptionHelpFormatter, **options)
-        _attach(p, group, f"{prog} {tok}", show_all)
+        _attach(p, group, show_all)
 
 
 def suggest_noun(token: str) -> str | None:
     """The closest command, named but never run.
 
-    A mistyped noun is often a verb of another one (`sweep`, `adopt`), so the
+    A mistyped noun is often a verb of another one (`sweep`, `draw`), so the
     whole tree is searched, not just the first level.
     """
     import difflib
-    # An exact verb token beats a fuzzy noun: someone typing `sweep` means
-    # `work sweep`, not `serve`.
-    owners = sorted({v.name for v in all_verbs()
-                     if token in v.verb.split() and is_visible(v, show_all=True)})
+    # An exact verb token beats a fuzzy noun match.
+    owners = sorted({v.name for v in all_verbs() if token in v.verb.split()})
     if owners:
         return " (did you mean: " + ", ".join(f"tatbot {name}" for name in owners[:2]) + "?)"
     close = difflib.get_close_matches(token, list(nouns()), n=2, cutoff=0.7)
@@ -363,11 +399,11 @@ def build_noun_parser(noun: str, *, show_all: bool = False) -> argparse.Argument
     # A pure passthrough noun (logs, check) forwards --help to the tool it wraps.
     pure = len(vs) == 1 and vs[0].verb == "" and vs[0].args is None and vs[0].passthrough
     parser = Parser(
-        prog=f"tatbot {noun}", description=NOUN_SUMMARY.get(noun, ""), add_help=not pure,
+        prog=f"tatbot {noun}", description=noun_summary(noun), add_help=not pure,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="args after `--` pass through untouched to the underlying tool")
     entries = [(v.verb.split() if v.verb else [], v) for v in vs]
-    _attach(parser, entries, f"tatbot {noun}", show_all)
+    _attach(parser, entries, show_all)
     hidden = sum(1 for v in vs if not is_visible(v, show_all=show_all))
     if hidden:
         parser.epilog = (f"{hidden} more command(s) here: `tatbot {noun} --help-all` "
@@ -399,10 +435,6 @@ def refuse(ctx: Ctx, code: int, gate: str, reason: str, fix: str | None = None) 
     return code
 
 
-def normalize(res: Plan | list[str]) -> Plan:
-    return res if isinstance(res, Plan) else Plan(argv=list(res))
-
-
 def _home_relative(arg: str) -> str:
     """A path under this node's HOME travels as `~/...` so it resolves under the remote HOME
     (every node keeps its checkout and logs at the same HOME-relative paths; the shell expanded ~
@@ -417,25 +449,24 @@ def _home_relative(arg: str) -> str:
 
 
 def print_plan(ctx: Ctx, v: Verb, plan: Plan, *, hop_to: str | None = None,
-               launch_id: str | None = None, ns=None, passthrough=()) -> None:
+               ns=None, passthrough=()) -> None:
     role = v.required_role(ns)
-    role_note = ""
-    if role:
-        ok = role in nodes.roles_of(nodes.load(ctx.repo), ctx.node)
-        role_note = f" (needs role {role}: {'ok' if ok else 'MISSING'})"
     if ctx.json:
         print(json.dumps({
             "schema": "tatbot.cli-plan/2", "kind": plan.kind,
-            "effects": operation_effects(v, ns, passthrough, plan=plan, remote=bool(hop_to)),
-            "requirements": requirements(v, ns, passthrough, plan=plan, remote=bool(hop_to)),
+            **operation_metadata(v, role, ns, passthrough, plan=plan, remote=bool(hop_to)),
             "passthrough": list(passthrough),
             "invocation": ctx.invocation.command_tokens if ctx.invocation else ctx.argv,
             "dry_run": True, "verb": v.name, "tier": v.tier, "node": ctx.node, "hop": hop_to,
             "role": role, "argv": plan.argv, "cwd": str(plan.cwd) if plan.cwd else None,
             "env": plan.env, "gates": list(v.gates), "wraps": list(v.wraps), "notes": plan.notes,
-            "busy": gates.busy_reasons(), "launch_id": launch_id, "tool": tool_selection(ctx, v, hop_to),
+            "launch_id": None, "tool": tool_selection(ctx, v, hop_to),
         }))
         return
+    role_note = ""
+    if role:
+        ok = role in nodes.roles_of(nodes.load(ctx.repo), ctx.node)
+        role_note = f" (needs role {role}: {'ok' if ok else 'MISSING'})"
     target = f"→ {', '.join(v.wraps)}" if v.wraps else "(native)"
     print(f"tatbot {v.name} [{v.tier}] {target}   dry run: nothing executed")
     print(f"  node   {ctx.node}{role_note}" + (f" → hop to {hop_to}" if hop_to else ""))
@@ -450,10 +481,6 @@ def print_plan(ctx: Ctx, v: Verb, plan: Plan, *, hop_to: str | None = None,
         print(f"  env    {k}={val}")
     for g in v.gates:
         print(f"  gate   {g}")
-    for b in gates.busy_reasons():
-        print(f"  busy   {b}")
-    if launch_id:
-        print(f"  launch {launch_id}  (example; a fresh id is minted at exec, ledgered + audited by arm_gate)")
     print(f"  exec   {shlex.join(plan.argv)}" if plan.kind == "exec" else f"  native {v.name}")
     for n in plan.notes:
         print(f"  note   {n}")
@@ -466,9 +493,6 @@ def tool_selection(ctx: Ctx, v: Verb, hop_to: str | None = None) -> dict | None:
     instead of sending this node's default as if the operator had chosen it, and
     instead of claiming to have checked anything over there.
     """
-    # A verb whose tool requirement is per-invocation (a calibration whose arm
-    # phases need one, a camera-only capture that does not) resolves it in its
-    # own prepare hook. Report whatever was actually selected, however it was.
     if not v.needs_tool and not ctx.ee_tool:
         return None
     deferred = bool(hop_to) and not ctx.ee_tool
@@ -484,13 +508,13 @@ def print_explain(ctx: Ctx, v: Verb) -> None:
              else [v.role_for.describe] if v.role_for else ["any node"])
     if ctx.json:
         print(json.dumps({
-            "schema": "tatbot.cli-explain/2", "effects": operation_effects(v), "requirements": requirements(v),
+            "schema": "tatbot.cli-explain/2", **operation_metadata(v, v.role),
             "output": v.output,
             "audience": v.audience, "disposition": v.disposition,
             "verb": v.name, "tier": v.tier, "tier_meaning": TIER_MEANING[v.tier],
             "summary": v.summary, "role": v.role, "role_from": v.role_for.describe if v.role_for else None,
             "nodes": where, "gates": list(v.gates),
-            "needs_tool": v.needs_tool, "launch_id": v.launch_id, "passthrough": v.passthrough,
+            "needs_tool": v.needs_tool, "launch_id": False, "passthrough": v.passthrough,
             "wraps": list(v.wraps), "doc": v.doc, "invariants": list(v.invariants),
             "example": f"tatbot {v.name} {shlex.join(v.example)}".strip(),
         }, indent=2))
@@ -502,9 +526,6 @@ def print_explain(ctx: Ctx, v: Verb) -> None:
                                                "  (a role resolved from the operands)" if v.role_for else ""))
     for g in v.gates:
         print(f"  gate       {g}")
-    if v.launch_id:
-        print("  launch id  automatic: minted on the arm node right before exec (also over --on), written to "
-              "/tmp/tatbot-arm-token, ledgered + audited by arm_gate (pid chain, SSH origin)")
     if v.passthrough:
         print(f"  after --   passes through to {v.passthrough}")
     if v.wraps:
@@ -575,16 +596,15 @@ def routing_notice(ctx: Ctx, v: Verb, hop_to: str | None, tool_source: str | Non
 
 
 
-def _admit(ctx: Ctx, v: Verb, ns: argparse.Namespace) -> tuple[str | None, int | None]:
+def _admit(ctx: Ctx, v: Verb, ns: argparse.Namespace, passthrough: list[str]) -> tuple[str | None, int | None]:
     """What the operator asked for, checked against the command's own
     declarations before anything is routed: an impossible selection must not
-    cost an ssh, and a question ("which phases?") must be answered here. Then
+    cost an ssh, and a question ("which capabilities?") must be answered here. Then
     the role this invocation needs — declared, or resolved from its operands
-    (`vision capture --arm`: the arm's wrist camera owner in the vision
-    registry). Returns (role, exit code to stop with)."""
+    (the xArm wrist camera owner for `vision capture`). Returns (role, exit code to stop with)."""
     if v.validate:
         try:
-            stop = v.validate(ctx, v, ns)
+            stop = v.validate(ctx, ns, passthrough)
         except UsageError as error:
             return None, _usage_error(str(error))
         if stop is not None:
@@ -659,12 +679,6 @@ def _state_tool_across_hop(ctx: Ctx, v: Verb, remote_argv: list[str]) -> list[st
 def _hop(ctx: Ctx, v: Verb, ns: argparse.Namespace, passthrough: list[str], nmap: dict,
          role: str | None, resolved: bool) -> int:
     """Re-run this invocation on ctx.on over ssh: plan it, or exec it."""
-    # Autonomous motion hops too. The hop is `ssh -t`; the launch id is minted on
-    # the arm node right before exec and ledgered + audited by its arm_gate; what
-    # moves is the keyboard, not the e-stop operator, who stays at the rig.
-    if v.autonomous(ns) and v.launch_id and not ctx.quiet and not ctx.dry_run and not ctx.json:
-        print(f"tatbot: autonomous motion over --on {ctx.on}: the launch id is minted there right before "
-              "exec; the e-stop operator stays at the rig", file=sys.stderr)
     if "checkout" in nmap[ctx.on] and nmap[ctx.on]["checkout"] is None:
         return refuse(ctx, EXIT_USAGE, "node", f"{ctx.on} has no git checkout to run in",
                       nmap[ctx.on].get("note"))
@@ -727,7 +741,7 @@ def _motion_gates(ctx: Ctx, passthrough: list[str]) -> tuple[dict, int | None]:
     import tatbot_profile
     try:
         profile = tatbot_profile.load(ctx.repo)
-        perrs = tatbot_profile.hardware_errors(profile)
+        perrs = tatbot_profile.hardware_errors(ctx.repo, profile)
         pwhy = (f"profile '{profile['name']}' cannot drive hardware: "
                 + "; ".join(perrs)) if perrs else None
     except tatbot_profile.ProfileError as e:
@@ -756,26 +770,11 @@ def _local_role(ctx: Ctx, v: Verb, nmap: dict, role: str | None) -> int | None:
                   f"[{', '.join(nodes.roles_of(nmap, ctx.node)) or 'no roles'}]", hint)
 
 
-def _prepare(ctx: Ctx, v: Verb, ns: argparse.Namespace) -> int | None:
-    if not v.prepare:
-        return None
-    try:
-        v.prepare(ctx, v, ns)
-    except UsageError as error:
-        # An impossible selection is the operator's typing, not a gate.
-        return _usage_error(str(error))
-    except (ValueError, KeyError, OSError) as error:
-        return refuse(ctx, EXIT_GATE_REFUSED, v.noun, str(error))
-    return None
-
-
 def _gate(ctx: Ctx, v: Verb, ns: argparse.Namespace, passthrough: list[str],
           role: str | None) -> tuple[dict, int | None]:
-    """Gates the CLI can decide itself, in order; the launcher re-checks every
-    one of them. Returns (profile environment, exit code to stop with)."""
-    stop = _prepare(ctx, v, ns)
-    if stop is None:
-        stop = _rig_gate(ctx, v, ns, passthrough, role)
+    """Gates the CLI enforces itself, in order. Returns (profile environment,
+    exit code to stop with)."""
+    stop = _rig_gate(ctx, v, ns, passthrough, role)
     if stop is not None:
         return {}, stop
     profile_env = {}
@@ -787,12 +786,9 @@ def _gate(ctx: Ctx, v: Verb, ns: argparse.Namespace, passthrough: list[str],
         tool, source, err = gates.resolve_tool(ctx.repo, ctx.ee_tool)
         if err:
             return {}, refuse(ctx, EXIT_GATE_REFUSED, "ee_tool", err, gates.FLAG_HINT)
-        # A read-only prepare hook may already have bound an authoritative
-        # identity (a saved session's recorded tool); keep whose it was.
-        ctx.ee_tool, ctx.tool_source = tool, ctx.tool_source or source
-    err = gates.tag_error(getattr(ns, "tag", None))
-    if err:
-        return {}, refuse(ctx, EXIT_USAGE, "tag", err)
+        ctx.ee_tool, ctx.tool_source = tool, source
+    elif ctx.ee_tool:
+        ctx.tool_source = "flag"
     if ctx.json and not ctx.dry_run and output_capability(v, ns, passthrough) == "text":
         return {}, refuse(ctx, EXIT_USAGE, "output",
                           f"{v.name} executes a text-only tool; JSON execution is unsupported",
@@ -800,12 +796,48 @@ def _gate(ctx: Ctx, v: Verb, ns: argparse.Namespace, passthrough: list[str],
     return profile_env, None
 
 
+def _execute(ctx: Ctx, v: Verb, ns: argparse.Namespace, passthrough: list[str],
+             profile_env: dict) -> int:
+    """Build the verb's execution plan, enrich its environment, and run or print it."""
+    def _run_native() -> int:
+        res = v.run(ctx, ns, passthrough)
+        return res if isinstance(res, int) else EXIT_OK
+
+    res = (Plan(argv=[], kind="native", action=_run_native)
+           if v.native else _call_native(ctx, v.name, lambda: v.run(ctx, ns, passthrough)))
+    if isinstance(res, int):
+        return res
+    plan = res
+    plan.env.update(profile_env)
+    plan.env.setdefault("TATBOT_VIA_CLI", "1")
+    # Propagate the canonical config/nodes.json identity to wrapped tools.
+    # A host whose hostname differs from its node name cannot safely
+    # reconstruct its canonical name from hostname alone.
+    plan.env.setdefault("TATBOT_NODE", ctx.node)
+    if ctx.ee_tool:
+        plan.env.setdefault("TATBOT_EE_TOOL", ctx.ee_tool)
+    if ctx.dry_run:
+        print_plan(ctx, v, plan, ns=ns, passthrough=passthrough)
+        return EXIT_OK
+    if plan.kind == "native":
+        return _call_native(ctx, v.name, plan.action)
+    env = dict(os.environ)
+    env.update(plan.env)
+    if plan.cwd:
+        os.chdir(plan.cwd)
+    try:
+        os.execvpe(plan.argv[0], plan.argv, env)
+    except FileNotFoundError:
+        return refuse(ctx, EXIT_USAGE, "exec", f"not found: {plan.argv[0]}",
+                      "build it first (e.g. cd rust && cargo build --release --features rerun) or check the path")
+
+
 def dispatch(ctx: Ctx, v: Verb, ns: argparse.Namespace, passthrough: list[str]) -> int:
     if ctx.explain:
         print_explain(ctx, v)
         return EXIT_OK
 
-    role, stop = _admit(ctx, v, ns)
+    role, stop = _admit(ctx, v, ns, passthrough)
     if stop is not None:
         return stop
     nmap = nodes.load(ctx.repo)
@@ -822,53 +854,7 @@ def dispatch(ctx: Ctx, v: Verb, ns: argparse.Namespace, passthrough: list[str]) 
         return stop
     if ctx.tool_source and ctx.tool_source != "flag":
         routing_notice(ctx, v, None, gates.TOOL_SOURCES[ctx.tool_source])
-
-    def _run_native() -> int:
-        res = v.run(ctx, ns, passthrough)
-        return res if isinstance(res, int) else EXIT_OK
-
-    res = (Plan(argv=[], kind="native", action=_run_native)
-           if v.native else _call_handler(ctx, v, ns, passthrough))
-    if isinstance(res, int):
-        return res
-    plan = normalize(res)
-    plan.env.update(getattr(ns, "job_env", {}))
-    plan.env.update(profile_env)
-    plan.env.setdefault("TATBOT_VIA_CLI", "1")
-    # Propagate the canonical config/nodes.json identity to wrapped tools.
-    # A host whose hostname differs from its node name cannot safely
-    # reconstruct it from hostname alone, and training profiles are keyed by
-    # the canonical node name.
-    plan.env.setdefault("TATBOT_NODE", ctx.node)
-    if ctx.ee_tool:
-        plan.env.setdefault("TATBOT_EE_TOOL", ctx.ee_tool)
-    # The launch id: minted here, on the node that execs, right before the exec.
-    # The launcher's arm_gate reads it from the token file, ledgers and audits it.
-    launch_id = gates.mint_launch_id() if v.launch_id else None
-    if ctx.dry_run:
-        print_plan(ctx, v, plan, launch_id=launch_id, ns=ns, passthrough=passthrough)
-        return EXIT_OK
-    if plan.kind == "native":
-        return _call_native(ctx, v.name, plan.action)
-    if launch_id:
-        gates.write_launch_id(launch_id)
-        if ctx.json:
-            print(json.dumps({"launch_id": launch_id}), flush=True)
-        elif not ctx.quiet:
-            print(f"tatbot: launch id {launch_id}", flush=True)
-    env = dict(os.environ)
-    env.update(plan.env)
-    if plan.cwd:
-        os.chdir(plan.cwd)
-    try:
-        os.execvpe(plan.argv[0], plan.argv, env)
-    except FileNotFoundError:
-        return refuse(ctx, EXIT_USAGE, "exec", f"not found: {plan.argv[0]}",
-                      "build it first (scripts/check builds cpp/rust) or check the path")
-
-
-def _call_handler(ctx, v, ns, passthrough):
-    return _call_native(ctx, v.name, lambda: v.run(ctx, ns, passthrough))
+    return _execute(ctx, v, ns, passthrough, profile_env)
 
 
 def _call_native(ctx, name, action):
@@ -906,24 +892,16 @@ def main(argv: list[str]) -> int:
     except UsageError as exc:
         return _usage_error(str(exc))
     except (OSError, ValueError) as exc:
-        code = EXIT_BUSY if isinstance(exc, BlockingIOError) else EXIT_USAGE
-        if _JSON_OUTPUT.get():
-            print(json.dumps({"schema": "tatbot.cli-error/1", "code": code,
-                              "status": EXIT_NAMES[code], "reason": str(exc)}), file=sys.stderr)
-        else:
-            print(f"tatbot: {exc}", file=sys.stderr)
-        return code
+        return _cli_error(EXIT_BUSY if isinstance(exc, BlockingIOError) else EXIT_USAGE, str(exc))
     finally:
         _JSON_OUTPUT.reset(token)
 
 
-def _main(argv: list[str]) -> int:
-    try:
-        g, noun, rest = parse_globals(argv)
-    except SystemExit as e:
-        return int(e.code or 0)
+def _root_command(g: dict, noun: str | None) -> int | None:
+    """Handle invocations that do not reach a known noun (--version, bare root, unknown noun)."""
     if g["version"]:
-        print(json.dumps({"schema": "tatbot.version/1", "version": __version__}) if g["json"] else f"tatbot {__version__}")
+        print(json.dumps({"schema": "tatbot.version/1", "version": __version__})
+              if g["json"] else f"tatbot {__version__}")
         return EXIT_OK
     if noun is None:
         if g["json"] and not g["help"]:
@@ -933,8 +911,40 @@ def _main(argv: list[str]) -> int:
     if noun not in nouns():
         return _usage_error(f"unknown command '{noun}'" + (suggest_noun(noun) or "")
                             + " — `tatbot --help` lists them")
-    ctx = Ctx(repo=repo_root(), node=nodes.this_node(nodes.load(repo_root())), json=g["json"], dry_run=g["dry_run"], on=g["on"],
-              ee_tool=g["ee_tool"], explain=g["explain"], quiet=g["quiet"], verbose=g["verbose"],
+    return None
+
+
+def _parse_and_dispatch(ctx: Ctx, noun: str, own: list[str], passthrough: list[str],
+                        *, show_all: bool, help_requested: bool) -> int:
+    """Parse a noun's verb and operands, check unknown/passthrough rules, and dispatch."""
+    if help_requested:
+        own = [*own, "--help"]
+    parser = build_noun_parser(noun, show_all=show_all)
+    try:
+        ns, unknown = parser.parse_known_args(own)
+    except SystemExit as e:
+        return EXIT_OK if e.code == 0 else EXIT_USAGE
+    v: Verb | None = getattr(ns, "_verb", None)
+    if v is None:
+        return _usage_error(f"tatbot {noun}: which one?" + missing_verb_help(noun))
+    if unknown and not (v.args is None and v.passthrough and v.tier not in MOTION_TIERS):
+        return refuse(ctx, EXIT_USAGE, "args",
+                      f"tatbot {v.name}: unknown argument(s) {' '.join(unknown)} — this {v.tier} verb forwards "
+                      "only the flags it declares",
+                      f"`tatbot {v.name} --help` lists them; {v.passthrough or 'launcher'} flags go after `--`")
+    if passthrough and not v.passthrough:
+        raise UsageError(f"tatbot {v.name}: this command has no passthrough arguments")
+    return dispatch(ctx, v, ns, unknown + passthrough)
+
+
+def _main(argv: list[str]) -> int:
+    g, noun, rest = parse_globals(argv)
+    stop = _root_command(g, noun)
+    if stop is not None:
+        return stop
+    repo = repo_root()
+    ctx = Ctx(repo=repo, node=nodes.this_node(nodes.load(repo)), json=g["json"], dry_run=g["dry_run"],
+              on=g["on"], ee_tool=g["ee_tool"], explain=g["explain"], quiet=g["quiet"], verbose=g["verbose"],
               no_hop=g["no_hop"], argv=list(argv), invocation=g["invocation"])
     own, passthrough = split_dashdash(rest)
     if g["explain"]:
@@ -944,24 +954,5 @@ def _main(argv: list[str]) -> int:
             return _usage_error(f"tatbot {noun}: which verb? (`tatbot {noun} --help`)")
         print_explain(ctx, v)
         return EXIT_OK
-    if g["help"]:
-        own = own + ["--help"]
-    parser = build_noun_parser(noun, show_all=g["help_all"])
-    try:
-        ns, unknown = parser.parse_known_args(own)
-    except SystemExit as e:
-        return EXIT_OK if e.code == 0 else EXIT_USAGE
-    v: Verb | None = getattr(ns, "_verb", None)
-    if v is None:
-        return _usage_error(f"tatbot {noun}: which one?" + missing_verb_help(noun))
-    if unknown and not (v.args is None and v.passthrough and v.tier not in MOTION_TIERS):
-        # A hardware verb forwards nothing it does not know: a mistyped flag used to
-        # ride through to the launcher and reach the executor after the arm gate had
-        # ledgered the launch id. Launcher/executor flags go after an explicit `--`.
-        return refuse(ctx, EXIT_USAGE, "args",
-                      f"tatbot {v.name}: unknown argument(s) {' '.join(unknown)} — this {v.tier} verb forwards "
-                      "only the flags it declares",
-                      f"`tatbot {v.name} --help` lists them; {v.passthrough or 'launcher'} flags go after `--`")
-    if passthrough and not v.passthrough:
-        raise UsageError(f"tatbot {v.name}: this command has no passthrough arguments")
-    return dispatch(ctx, v, ns, unknown + passthrough)
+    return _parse_and_dispatch(ctx, noun, own, passthrough,
+                               show_all=g["help_all"], help_requested=g["help"])

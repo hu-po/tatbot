@@ -9,9 +9,10 @@ install(DIRECTORY urdf DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)
-  ament_add_pytest_test(test_description test/test_description.py
-    ENV TATBOT_REPO=${CMAKE_CURRENT_SOURCE_DIR}/../..)
-  ament_add_pytest_test(test_names_parity test/test_names_parity.py)
+  foreach(test_name IN ITEMS test_description test_names_parity test_transforms)
+    ament_add_pytest_test(${test_name} test/${test_name}.py
+      ENV TATBOT_REPO=${CMAKE_CURRENT_SOURCE_DIR}/../..)
+  endforeach()
 endif()
 
 ament_package()

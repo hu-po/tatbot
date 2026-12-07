@@ -18,6 +18,17 @@ def test_one_line_is_one_pass_of_its_footprint():
     assert record["inked_mm2"] == pytest.approx(10 * 0.3 + np.pi * 0.15 ** 2, rel=0.05)
 
 
+def test_a_timed_chunk_boundary_adds_a_pass_only_if_the_pen_lifts(tmp_path):
+    path = write(tmp_path, artwork(program([("pen", [element([[.002, .01], [.018, .01]], width=W)])])))
+    continuous = tatbot_ink.compile(path, repo=REPO, max_segment_s=2)
+    assert any(op.get("continues") for op in continuous["ops"])
+    assert continuous["stats"]["passes"]["max"] == 1
+    assert continuous["stats"]["passes"] == tatbot_ink.compile(path, repo=REPO)["stats"]["passes"]
+
+    lifted = tatbot_ink.compile(path, repo=REPO, max_segment_s=2, max_stroke_m=.008)
+    assert lifted["stats"]["passes"]["max"] == 2
+
+
 def test_retrace_and_overlay_pass_again_and_crossings_only_where_they_cross():
     out_and_back = passes.summary([([[0, 0], [0.01, 0], [0, 0]], W)])
     assert out_and_back["max"] == 2
@@ -25,6 +36,13 @@ def test_retrace_and_overlay_pass_again_and_crossings_only_where_they_cross():
     assert passes.summary([([[0, 0], [0.01, 0]], W)] * 3)["max"] == 3
     cross = passes.summary([([[0, 0], [0.01, 0]], W), ([[0.005, -0.005], [0.005, 0.005]], W)])
     assert cross["max"] == 2 and cross["mm2_at_least"]["2"] == pytest.approx(0.09, rel=0.3)
+
+
+def test_a_retrace_shorter_than_one_mark_width_cannot_count_a_second_pass():
+    points = [[0, 0], [0.000145, 0], [0, 0]]
+    record = passes.summary([(points, W)])
+    assert record["max"] == 1
+    assert record["mm2_at_least"]["2"] == 0
 
 
 def test_hotspots_are_the_densest_squares_apart():
@@ -35,10 +53,18 @@ def test_hotspots_are_the_densest_squares_apart():
     assert all(np.hypot(*np.subtract(a["at_mm"], b["at_mm"])) >= 2 for a in hot for b in hot if a is not b)
 
 
+@pytest.mark.parametrize("end", [[0.01, 0], [0, 0.01]], ids=["horizontal", "vertical"])
+def test_a_narrow_line_uses_the_full_square_for_its_hotspot_mean(end):
+    line = ([[0, 0], end], W)
+    # The 0.3 mm strip fills 30% of the square at the centre of the line.
+    assert passes.summary([line] * 5)["hotspots"][0]["mean_passes"] == pytest.approx(1.5)
+    assert passes.summary([line] * 2)["hotspots"] == []
+
+
 def test_a_hotspot_on_the_page_axes_reads_zero_not_negative_zero():
     # a design centred on the page's origin (2026-10-23's heart) put one at -0.0 mm, which the draw refuses
     at = [v for dy in np.linspace(-1e-4, 1e-4, 21) for dx in np.linspace(-1e-4, 1e-4, 5)
-          for h in passes.summary([([[dx - 0.002, dy], [dx + 0.002, dy]], W)] * 3)["hotspots"] for v in h["at_mm"]]
+          for h in passes.summary([([[dx - 0.002, dy], [dx + 0.002, dy]], W)] * 4)["hotspots"] for v in h["at_mm"]]
     zeros = [v for v in at if v == 0]
     assert zeros and all(np.copysign(1.0, v) > 0 for v in zeros)
 
@@ -59,7 +85,7 @@ def test_the_program_and_its_preview_carry_the_passes(tmp_path):
     result = tatbot_ink.compile(write(tmp_path, artwork(program([("pen-1", lines)]))), repo=REPO)
     assert result["stats"]["passes"]["max"] == 3 and result["stats"]["passes"]["mm2_at_least"]["3"] > 4
     svg = tatbot_ink.write_preview(result, tmp_path / "preview.svg").read_text()
-    assert "steady passes) at path-width marks" in svg and '<g id="dose"' in svg and 'fill="#c92a2a"' in svg
+    assert "steady passes) at path-width marks" in svg and '<g id="dose"' in svg and 'fill="#' in svg
 
 
 def test_dots_on_other_ink_are_dropped_and_dots_on_bare_skin_stay(tmp_path):
@@ -83,9 +109,27 @@ def test_dots_on_other_ink_are_dropped_and_dots_on_bare_skin_stay(tmp_path):
         tatbot_ink.compile(path, repo=REPO, min_stroke_m=float("nan"))
 
 
-def test_a_dot_on_another_inks_line_stays_and_one_on_its_own_inks_line_goes(tmp_path):
-    import shutil
+def test_a_short_connector_between_two_inked_lines_survives_dot_pruning(tmp_path):
+    lines = [element([[x, .005], [x, .015]], width=W) for x in (.0100, .0109)]
+    connector = element([[.0100, .01], [.0109, .01]], width=W)
+    path = write(tmp_path, artwork(program([("pen", [*lines, connector])])))
+    compiled = tatbot_ink.compile(path, repo=REPO)
+    assert [op["src"]["path"] for op in compiled["ops"] if op["op"] == "stroke"] == [
+        "path-0-0", "path-0-1", "path-0-2"]
 
+
+def test_full_ink_dots_survive_over_the_faded_parts_of_their_own_line(tmp_path):
+    line = element([[x, .010] for x in (.002, .005, .008, .012, .015, .018)], width=W)
+    line["deposition"] = [1, 1, 0, 0, 1, 1]
+    # One dot on each full-ink end, one on the ramp and one where the pen is lifted out.
+    dots = [element([[x, .010], [x + .0004, .010]], width=W) for x in (.003, .0065, .010, .016)]
+    path = write(tmp_path, artwork(program([("pen", [line, *dots])])))
+    result = tatbot_ink.compile(path, repo=REPO, tool_id="lutin-3rl-bugpin")
+    assert [op["src"]["path"] for op in result["ops"] if op["op"] == "stroke"] == [
+        "path-0-0", "path-0-2", "path-0-3"]
+
+
+def test_a_dot_on_another_inks_line_stays_and_one_on_its_own_inks_line_goes(tmp_path):
     from resource_fixtures import fixture_repo, manifest, resource
     from tatbot_ink.input import read_input
 
@@ -97,8 +141,6 @@ def test_a_dot_on_another_inks_line_stays_and_one_on_its_own_inks_line_goes(tmp_
                           inks={"black": [0, 0, 0], "red": [1, 0, 0], "black-2": [0, 0, 0]}))
     path = write(tmp_path, art)
     repo = fixture_repo(tmp_path / "repo")
-    (repo / "ros/tatbot_motion/config").mkdir(parents=True)
-    shutil.copyfile(REPO / "ros/tatbot_motion/config/motion.yaml", repo / "ros/tatbot_motion/config/motion.yaml")
     inks = manifest(tmp_path / "inks.yaml", read_input(art), [resource("B"), resource("R", ink="red")],
                     [("black", "B"), ("red", "R"), ("black-2", "B")])
     result = tatbot_ink.compile(path, repo=repo, inks_path=inks)

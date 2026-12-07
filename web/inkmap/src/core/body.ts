@@ -188,4 +188,19 @@ export function applyBodyRotation(skin: Skin, xyzw: [number, number, number, num
   skin.bbox = skin.geometry.boundingBox!.clone();
 }
 
+/** Build a face-colored overlay sharing the body mesh's position and normal buffers. */
+export function buildSkinOverlay(skin: THREE.BufferGeometry, colors: Float32Array): THREE.BufferGeometry {
+  return new THREE.BufferGeometry()
+    .setAttribute("position", skin.getAttribute("position"))
+    .setAttribute("normal", skin.getAttribute("normal"))
+    .setAttribute("color", new THREE.BufferAttribute(colors, 3));
+}
+
+/** Release a skin overlay's GPU buffers without deleting attributes borrowed from the body mesh. */
+export function disposeSkinOverlay(geometry: THREE.BufferGeometry): void {
+  geometry.deleteAttribute("position");
+  geometry.deleteAttribute("normal");
+  geometry.dispose();
+}
+
 export { sha256Hex } from "./sha256.ts";

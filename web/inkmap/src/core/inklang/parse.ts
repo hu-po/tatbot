@@ -1,17 +1,13 @@
 import { asIssue, InkLangError } from "./errors.ts";
 import {
-  ASPECT_WORDS,
+  DEFAULT_LEXICON,
   exactSiteHit,
   findSiteSuffix,
-  INKLANG_VERSION,
   isZone,
-  LATERALITY_WORDS,
-  LEVEL_WORDS,
   normalizeWords,
-  SITES,
+  type InkLangLexicon,
   validateSitePhrase,
   wordKey,
-  ZONES,
 } from "./lexicon.ts";
 import { realizePlacement } from "./realize.ts";
 import {
@@ -60,44 +56,42 @@ function findMarker(tokens: string[]): Marker | null {
     [["in", "front", "of"], "in_front"],
     [["between"], "between"],
   ];
-  let best: Marker | null = null;
-  for (const [pattern, kind] of patterns) {
-    for (let index = tokens.length - pattern.length; index >= 0; index--) {
+  for (let index = tokens.length - 1; index >= 0; index--) {
+    for (const [pattern, kind] of patterns) {
       if (pattern.every((word, offset) => tokens[index + offset] === word)) {
         const article = ["the", "my", "your"].includes(tokens[index + pattern.length]) ? 1 : 0;
-        if (!best || index > best.at) best = { kind, at: index, len: pattern.length + article };
-        break;
+        return { kind, at: index, len: pattern.length + article };
       }
     }
   }
-  return best;
+  return null;
 }
 
-function parseSiteWords(input: string[]): SitePhrase {
+function parseSiteWords(input: string[], lexicon: InkLangLexicon = DEFAULT_LEXICON): SitePhrase {
   const words = input.filter(word => word !== "my" && word !== "your");
   const tokens = words[0] === "the" ? words.slice(1) : words;
   if (tokens.length === 0) fail("INKLANG_UNKNOWN_SITE", "empty site phrase", "site.id");
   let laterality: Laterality | null = null;
   let first = 0;
-  const leadingLaterality = LATERALITY_WORDS.get(tokens[first]);
+  const leadingLaterality = lexicon.lateralityWords.get(tokens[first]);
   if (leadingLaterality) {
     laterality = leadingLaterality;
     first++;
   }
   // A side can sit inside a compound, as in "the back of the left arm".
-  const inside = tokens.findIndex((token, index) => index > 0 && LATERALITY_WORDS.has(token));
+  const inside = tokens.findIndex((token, index) => index > 0 && lexicon.lateralityWords.has(token));
   if (inside > 0) {
     const [before, after] = [tokens.slice(0, inside), tokens.slice(inside + 1)];
-    const compound = exactSiteHit([...before, ...after]) ?? exactSiteHit([...before, "the", ...after]);
+    const compound = exactSiteHit([...before, ...after], lexicon) ?? exactSiteHit([...before, "the", ...after], lexicon);
     if (compound) {
-      const site: SitePhrase = { id: compound.id, laterality: LATERALITY_WORDS.get(tokens[inside])!, aspect: compound.aspect, level: compound.level };
-      validateSitePhrase(site);
+      const site: SitePhrase = { id: compound.id, laterality: lexicon.lateralityWords.get(tokens[inside])!, aspect: compound.aspect, level: compound.level };
+      validateSitePhrase(site, lexicon);
       return site;
     }
   }
-  let match = findSiteSuffix(tokens, first);
+  let match = findSiteSuffix(tokens, first, lexicon);
   if (!match && first > 0) {
-    const exact = exactSiteHit(tokens);
+    const exact = exactSiteHit(tokens, lexicon);
     if (exact) {
       match = { hit: exact, start: 0 };
       laterality = null;
@@ -112,7 +106,7 @@ function parseSiteWords(input: string[]): SitePhrase {
   for (let index = first; index < match.start; index++) {
     const token = tokens[index];
     if (token === "of" || token === "the") continue;
-    const otherLaterality = LATERALITY_WORDS.get(token);
+    const otherLaterality = lexicon.lateralityWords.get(token);
     if (otherLaterality) {
       if (laterality !== null && laterality !== otherLaterality) {
         fail(
@@ -124,7 +118,7 @@ function parseSiteWords(input: string[]): SitePhrase {
       laterality = otherLaterality;
       continue;
     }
-    const otherLevel = LEVEL_WORDS.get(token);
+    const otherLevel = lexicon.levelWords.get(token);
     if (otherLevel) {
       if (level !== null && level !== otherLevel) {
         fail("INKLANG_INVALID_LEVEL", `conflicting levels "${level}" and "${otherLevel}"`, "site.level");
@@ -132,7 +126,7 @@ function parseSiteWords(input: string[]): SitePhrase {
       level = otherLevel;
       continue;
     }
-    const otherAspect = ASPECT_WORDS.get(token);
+    const otherAspect = lexicon.aspectWords.get(token);
     if (!otherAspect) {
       fail("INKLANG_PARSE_SYNTAX", `"${token}" is not an aspect or level word`, "site");
     }
@@ -142,7 +136,7 @@ function parseSiteWords(input: string[]): SitePhrase {
     aspect = otherAspect;
   }
   const site: SitePhrase = { id: match.hit.id, laterality, aspect, level };
-  validateSitePhrase(site);
+  validateSitePhrase(site, lexicon);
   return site;
 }
 
@@ -168,7 +162,7 @@ function relationMeasure(tokens: string[], marker: Marker): { length: number; of
   return { length: 0, offset: 0.05, render: "" };
 }
 
-export function parseMarkedPlacement(tokens: string[]): MarkedPlacement {
+export function parseMarkedPlacement(tokens: string[], lexicon: InkLangLexicon = DEFAULT_LEXICON): MarkedPlacement {
   const marker = findMarker(tokens);
   if (!marker) {
     fail(
@@ -192,17 +186,17 @@ export function parseMarkedPlacement(tokens: string[]): MarkedPlacement {
   if (right.length === 0) fail("INKLANG_UNKNOWN_SITE", `no site after "${marker.kind}"`, "site.id");
   let site: SitePhrase;
   if (marker.kind === "on") {
-    site = parseSiteWords(right);
+    site = parseSiteWords(right, lexicon);
   } else if (
     marker.kind === "behind"
     && measure.length === 0
     && (() => {
-      const lateralityOffset = LATERALITY_WORDS.has(right[0]) ? 1 : 0;
-      return exactSiteHit(["behind", "the", ...right.slice(lateralityOffset)]) !== null;
+      const lateralityOffset = lexicon.lateralityWords.has(right[0]) ? 1 : 0;
+      return exactSiteHit(["behind", "the", ...right.slice(lateralityOffset)], lexicon) !== null;
     })()
   ) {
-    const laterality = LATERALITY_WORDS.get(right[0]) ?? null;
-    const hit = exactSiteHit(["behind", "the", ...right.slice(laterality ? 1 : 0)])!;
+    const laterality = lexicon.lateralityWords.get(right[0]) ?? null;
+    const hit = exactSiteHit(["behind", "the", ...right.slice(laterality ? 1 : 0)], lexicon)!;
     site = { id: hit.id, laterality, aspect: hit.aspect, level: hit.level };
   } else if (marker.kind === "between") {
     let conjunction = -1;
@@ -213,19 +207,19 @@ export function parseMarkedPlacement(tokens: string[]): MarkedPlacement {
       }
     }
     if (conjunction > 0) {
-      const firstSite = parseSiteWords(right.slice(0, conjunction));
+      const firstSite = parseSiteWords(right.slice(0, conjunction), lexicon);
       const secondWords = right[conjunction + 1] === "the"
         ? right.slice(conjunction + 2)
         : right.slice(conjunction + 1);
-      const secondSite = parseSiteWords(secondWords);
+      const secondSite = parseSiteWords(secondWords, lexicon);
       site = {
         ...firstSite,
         relation: { kind: "between", other: { id: secondSite.id, laterality: secondSite.laterality } },
       };
     } else {
       const singular = [...right.slice(0, -1), right.at(-1)!.replace(/s$/, "")];
-      const firstSite = parseSiteWords(singular);
-      if (SITES[firstSite.id]?.laterality !== "sided") {
+      const firstSite = parseSiteWords(singular, lexicon);
+      if (lexicon.sites[firstSite.id]?.laterality !== "sided") {
         fail(
           "INKLANG_INVALID_RELATION",
           `"between the ${right.join(" ")}" needs two sites or a sided site`,
@@ -239,22 +233,22 @@ export function parseMarkedPlacement(tokens: string[]): MarkedPlacement {
       };
     }
   } else {
-    const base = parseSiteWords(right);
+    const base = parseSiteWords(right, lexicon);
     site = {
       ...base,
       relation: { kind: marker.kind, offset_m: measure.offset, render: measure.render },
     };
   }
-  validateSitePhrase(site);
+  validateSitePhrase(site, lexicon);
   return { site, leftEnd: marker.at - measure.length };
 }
 
-export function parsePlacementStrict(description: string): SitePhrase {
+export function parsePlacementStrict(description: string, lexicon: InkLangLexicon = DEFAULT_LEXICON): SitePhrase {
   const tokens = normalizeWords(description);
   if (tokens.length === 0) fail("INKLANG_PARSE_SYNTAX", "placement description is empty");
   const marker = findMarker(tokens);
-  if (!marker) return parseSiteWords(tokens);
-  const parsed = parseMarkedPlacement(tokens);
+  if (!marker) return parseSiteWords(tokens, lexicon);
+  const parsed = parseMarkedPlacement(tokens, lexicon);
   if (parsed.leftEnd !== 0) {
     fail(
       "INKLANG_PARSE_SYNTAX",
@@ -264,22 +258,42 @@ export function parsePlacementStrict(description: string): SitePhrase {
   return parsed.site;
 }
 
-export function intentFromSite(description: string, site: SitePhrase): InkLangIntent {
-  validateSitePhrase(site);
+export function intentFromSite(
+  description: string,
+  site: SitePhrase,
+  lexicon: InkLangLexicon = DEFAULT_LEXICON,
+): InkLangIntent {
+  validateSitePhrase(site, lexicon);
   const ambiguities: InkLangIntent["ambiguities"] = [];
   const issues: InkLangIntent["issues"] = [];
-  const spec = SITES[site.id] ?? ZONES[site.id];
-  if (spec.laterality === "sided" && site.laterality === null) {
-    ambiguities.push({ field: "laterality", candidates: ["left", "right"] });
+  const spec = lexicon.sites[site.id] ?? lexicon.zones[site.id];
+  const other = site.relation?.kind === "between" ? site.relation.other : undefined;
+  const firstNeedsSide = spec.laterality === "sided" && site.laterality === null;
+  const otherNeedsSide = other?.laterality === null && lexicon.sites[other.id]?.laterality === "sided";
+  if (firstNeedsSide || otherNeedsSide) {
+    const sides = ["left", "right"];
+    const candidates = firstNeedsSide && otherNeedsSide
+      ? sides.flatMap(first => sides.map(second => `${first}:${second}`))
+      : sides;
+    ambiguities.push({ field: "laterality", candidates });
+  }
+  if (firstNeedsSide) {
     issues.push({
       code: "INKLANG_AMBIGUOUS_LATERALITY",
       message: `${site.id} requires a left or right choice`,
       field: "site.laterality",
     });
   }
-  if (isZone(site.id) && ZONES[site.id].members.length > 1) {
-    const members = ZONES[site.id].members.flatMap((member) => {
-      const memberSpec = SITES[member];
+  if (otherNeedsSide) {
+    issues.push({
+      code: "INKLANG_AMBIGUOUS_LATERALITY",
+      message: `${other.id} requires a left or right choice`,
+      field: "site.relation.other.laterality",
+    });
+  }
+  if (isZone(site.id, lexicon) && lexicon.zones[site.id].members.length > 1) {
+    const members = lexicon.zones[site.id].members.flatMap((member) => {
+      const memberSpec = lexicon.sites[member];
       if (memberSpec.laterality === "sided" && site.laterality === null) {
         return [`left:${member}`, `right:${member}`];
       }
@@ -292,7 +306,7 @@ export function intentFromSite(description: string, site: SitePhrase): InkLangIn
       field: "site.id",
     });
   }
-  if (site.relation?.kind === "beside" && site.laterality === null) {
+  if (site.relation?.kind === "beside" && (site.laterality === null || site.laterality === "center")) {
     ambiguities.push({ field: "relative_direction", candidates: ["left", "right"] });
     issues.push({
       code: "INKLANG_AMBIGUOUS_RELATION",
@@ -302,9 +316,9 @@ export function intentFromSite(description: string, site: SitePhrase): InkLangIn
   }
   return {
     intent_schema_version: INTENT_SCHEMA_VERSION,
-    inklang_version: INKLANG_VERSION,
+    inklang_version: lexicon.version,
     description,
-    canonical_phrase: realizePlacement(site),
+    canonical_phrase: realizePlacement(site, lexicon),
     site,
     ambiguities,
     unknown_terms: [],
@@ -312,14 +326,14 @@ export function intentFromSite(description: string, site: SitePhrase): InkLangIn
   };
 }
 
-export function parsePlacement(description: string): InkLangIntent {
+export function parsePlacement(description: string, lexicon: InkLangLexicon = DEFAULT_LEXICON): InkLangIntent {
   try {
-    return intentFromSite(description, parsePlacementStrict(description));
+    return intentFromSite(description, parsePlacementStrict(description, lexicon), lexicon);
   } catch (error) {
     const issue = asIssue(error);
     return {
       intent_schema_version: INTENT_SCHEMA_VERSION,
-      inklang_version: INKLANG_VERSION,
+      inklang_version: lexicon.version,
       description,
       canonical_phrase: null,
       site: null,

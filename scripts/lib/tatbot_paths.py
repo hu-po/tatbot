@@ -7,14 +7,14 @@ here, with ONE precedence order, most explicit first:
 
     1. CLI flag           (the caller passes it in; never guessed here)
     2. TATBOT_* env var
-    3. user config        ~/.config/tatbot/  (XDG_CONFIG_HOME honored)
+    3. user config        ~/.config/tatbot/
     4. repo config        <repo>/config/
-    5. XDG default        state/data dirs under the XDG base-dir spec
+    5. XDG default        the state dir under the XDG base-dir spec
 
 `~/tatbot-logs` is the private rig's convention, supplied by its repo config
 layer (config/runlog.json) — it is deliberately NOT a default in this file.
 
-STDLIB ONLY, ON PURPOSE — same contract as tatbot_runlog.py: four disjoint
+STDLIB ONLY, ON PURPOSE — same contract as tatbot_runlog.py: disjoint
 interpreters load this by path and none can install packages into the others.
 """
 
@@ -25,10 +25,10 @@ import sys
 from pathlib import Path
 
 # The script tree's import roots, relative to the checkout. Modules under
-# scripts/ import each other by bare name (`import arm_kinematics`), so every
+# scripts/ import each other by bare name (`import tool_spec`), so every
 # root has to be on sys.path; no two roots share a module name, so the order
 # only decides which shadows a same-named third-party package (none do today).
-SCRIPT_ROOTS = ("scripts/lib", "scripts", "scripts/vision", "scripts/train", "scripts/eval")
+SCRIPT_ROOTS = ("scripts/lib", "scripts", "scripts/vision")
 # The ROS drawing stack's packages the drawing is planned with: what `tatbot ros compile` runs offline,
 # importing the planner the robot draws with. tatbot_session is here
 # for its pure modules (ready, geometry); its executor and nodes import ROS.
@@ -55,7 +55,7 @@ def bootstrap(root: Path | None = None) -> Path:
     entry script, the `tatbot` CLI, or scripts/tests/conftest.py). The roots
     settle once per process: a later call without ``root`` is a no-op that
     returns the root already chosen, so an entry script imported as a library
-    (capture_geometry by another tool, say) cannot re-front its own checkout over
+    (vision_capture by another tool, say) cannot re-front its own checkout over
     the one the process picked. An explicit ``root`` always wins and re-fronts.
     """
     global _ROOT
@@ -92,25 +92,9 @@ def repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-def config_dir() -> Path:
-    """Repo configuration; TATBOT_CONFIG_DIR overrides for tests/profiles."""
-    env = os.environ.get("TATBOT_CONFIG_DIR")
-    if env:
-        p = Path(env).expanduser().resolve()
-        if not p.is_dir():
-            raise PathConfigError(f"TATBOT_CONFIG_DIR={env} does not exist")
-        return p
-    return repo_root() / "config"
-
-
 def state_root() -> Path:
     """Default writable state root (XDG state dir); created on demand."""
     return _xdg("XDG_STATE_HOME", ".local/state") / "tatbot"
-
-
-def data_root() -> Path:
-    """Default writable data root (XDG data dir); created on demand."""
-    return _xdg("XDG_DATA_HOME", ".local/share") / "tatbot"
 
 
 def log_root(configured: str | None = None) -> Path:
@@ -126,24 +110,3 @@ def log_root(configured: str | None = None) -> Path:
     if configured:
         return Path(configured).expanduser()
     return state_root() / "logs"
-
-
-def output_dir(cli_value: str | os.PathLike | None, *, purpose: str,
-               env: str | None = None, default: Path | None = None) -> Path:
-    """An output root a tool writes into. Explicit beats implicit:
-
-    CLI value > `env` var (when named) > `default` (when the tool has a safe
-    one, e.g. under data_root()). With none of those, this raises with a
-    message naming the flag — a tool must never silently write to the
-    current directory or /tmp.
-    """
-    if cli_value:
-        return Path(cli_value).expanduser()
-    if env:
-        v = os.environ.get(env)
-        if v:
-            return Path(v).expanduser()
-    if default is not None:
-        return default
-    hint = f" or {env}" if env else ""
-    raise PathConfigError(f"no output directory for {purpose}: pass the flag{hint}")

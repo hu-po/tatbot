@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import * as THREE from "three";
 import { computeSmoothNormals, type Anchor } from "../src/core/anchor.ts";
-import { overlaps, overlapShare } from "../src/core/overlap.ts";
+import { OVERLAP_NOTICE_SHARE, overlappingPlacements, overlaps, overlapShare } from "../src/core/overlap.ts";
 import type { Placement } from "../src/core/schema.ts";
 
 /** A flat sheet facing -y, 400 mm square, in faces 20 mm across. */
@@ -55,4 +55,13 @@ test("touching rectangles are no notice, a real overlap names the pair", () => {
   const [pair] = overlaps(g, [a, over]);
   assert.deepEqual([pair.a.id, pair.b.id], ["a", "c"]);
   assert.ok(pair.share > 0.6 && pair.share < 0.85);
+});
+
+test("a large selected design covering a smaller one is still flagged as overlapping", () => {
+  const g = sheet();
+  const big = placed("big", at(g, 1, 1), [100, 100]);
+  const small = placed("small", at(g, 1, 1), [15, 15]);
+  assert.ok(overlapShare(g, big, small) < OVERLAP_NOTICE_SHARE, "the small tattoo occupies under 3% of the large one");
+  assert.deepEqual(overlappingPlacements(g, big, [big, small]).map((p) => p.id), ["small"]);
+  assert.deepEqual(overlappingPlacements(g, small, [big, small]).map((p) => p.id), ["big"]);
 });

@@ -1,14 +1,12 @@
-# Motion tuning; SI units.
-# Sources: config/motion_constants.json, the retired scripts/lib/pen_path.py (proven on hardware; "pen_path X"
-# below names its constant) and cpp/teleop/square_probe.cpp (CLIK). Each value is a starting point to be
-# re-measured on the bench.
+# Motion tuning owned by ros/tatbot_motion; SI units.
+# Each value is a starting point to be re-measured on the bench.
 format: tatbot-motion
 version: 1
 
-control_rate_hz: 400              # the planner integrates the CLIK at the controller rate (motion_constants period_s)
+control_rate_hz: 400              # the planner integrates the CLIK at the controller rate (2.5 ms tick)
 knot_rate_hz: 100                 # FollowJointTrajectory knots (50-100 Hz)
 
-joint_speed:                      # CLIK caps; a plan over them is slowed down, never sent (motion_constants planner.*)
+joint_speed:                      # CLIK joint-speed caps; a plan over them is slowed down, never sent
   pen_down_rad_s: 0.375
   pen_up_rad_s: 1.0
 tip_speed:
@@ -17,18 +15,18 @@ tip_speed:
   draw_default_m_s: 0.0035
 
 approach:
-  standoff_m: 0.010               # pen-up height above the stroke start/end (motion_constants orbit.no_scan_lift_mm)
+  standoff_m: 0.010               # pen-up height above the stroke start/end (the retired orbit's no-scan lift)
   withdraw_m: 0.030               # a stack restarted with a pen away from rest (no page known) pulls it out this far along
-                                  # its axis before landing: the controller idles on a lost connection, and in the ~10 s
-                                  # before the restart the WXAI tip sagged 9-13 mm down and 12-17 mm aside (2026-10-08)
+                                  # its axis before landing: a controller idled on a lost connection can sag before restart
   descend_m_s: 0.030              # the descent's cap above its last final_m. pen_path's 10 mm/s (DESCENT_SPEED_M_S) was
                                   # never reached: from the 10 mm standoff the pen-up budget below held it to 5.5 mm/s
-  final_m: 0.005                  # the last 5 mm of the descent... The running needles of a needle cartridge first
-                                  # meet the skin inside it: the 3RL's reach it (trim + skin error - 1) mm over the
-                                  # stop (ride 5.0 mm, reach 4.0), 4.7 mm at the deepest trim the keys take
-                                  # (page.surface.rigid.trim_stop_m, 3.3 mm) over skin 2.4 mm higher than gauged:
+  final_m: 0.0075                 # the last 7.5 mm of the descent... The running needles of a needle cartridge first
+                                  # meet the skin inside it: the 3RL's reach it (trim + skin error + 2.3) mm over the
+                                  # stop (ride 1.7 mm, reach 4.0), 7.2 mm at the deepest the keys take (trim -2.5 mm,
+                                  # page.surface.rigid.trim_stop_m, 5 mm and trim 0 until the owner asked for 1-2 mm
+                                  # more on a 5RL, 2026-11-20) over skin 2.4 mm higher than gauged:
                                   # the 1 mm the gauge reads low (pen.ride), the surface field's 0.9 mm
-                                  # (page.surface.max_loo_m) and half a millimetre of one reading's scatter. At 3 mm
+                                  # (the surface check's limit, deleted 2026-11-19) and half a millimetre of one reading's scatter. At 3 mm
                                   # (2026-11-12, with the faster pen-up legs) a stroke planned with its trim already in
                                   # met that skin at 9.9 mm/s, and at the owner's -2.5 mm at 5.4. pen_path's value
                                   # (FINAL_DESCENT_M)
@@ -52,18 +50,16 @@ draw:
                                   # last millimetre; by the dose model 0.5 s puts ~1.9 times. Drawn in ink on the rig 2026-11-13
   short_ease_fraction: 0.45       # a short stroke's ease is at most this fraction of length / speed (pen_path)
   min_ease_s: 0.05                # the shortest ease (pen_path MIN_STROKE_EASE_S); a dot dwells twice this
-  ends: stop                      # stop | fly. stop: the pen comes down on the stroke's first point, eases from rest
-                                  # along it, eases to rest and lifts, the machine running throughout: by the dose
-                                  # model (tatbot_motion.dose) the first and last millimetre of a long stroke take
-                                  # ~1.9 times the middle's pokes and the descent ~54 on one spot (2026-11-10, at a
-                                  # 2.0 s ease and ~4 times: a dark dot at every stroke end). fly: the eases happen
-                                  # in the air and the pen comes down and leaves moving (the `fly` block). Not yet
-                                  # drawn on the rig
+  ends: fly                       # stop | fly. fly: the eases happen in the air and the pen comes down and leaves
+                                  # moving (the `fly` block), eliminating the dark stop/start dots (~2x pokes/mm in
+                                  # stop mode; validated on silicone and forearm). stop: the pen comes down on the
+                                  # stroke's first point, eases from rest along it, eases to rest and lifts.
   fly:                            # draw.ends: fly (tatbot_motion.plan.flying_law)
     band_m: 0.0015                # the needles can mark while the pen is within this of its pen-down path: the 3RL's
                                   # mark fades out over 0.7 mm of lift from a -1.75 mm trim (its fade_lift_mm), and the
                                   # 2026-11-10 runs drew at -2.5 mm, 0.75 mm deeper
-    clear_m: 0.0005               # the pen starts and stops moving sideways this far over that band
+    clear_m: 0.0015               # the pen starts and stops moving sideways this far over that band (3.0 mm total over
+                                  # the pen-down path so longer-reach cartridges never drag whiskers during the ease)
     glide_m: 0.003                # along the stroke's line, the distance over which it comes down from there (a quintic
                                   # of distance, level at both ends): at 3.5 mm/s 0.86 s, the pen 4.4 mm/s down and
                                   # 16 mm/s2 at most, between the pen-up legs' 10 and a gauge hop's 40 mm/s2
@@ -83,13 +79,14 @@ pen:                              # pen-down path relative to the touch-derived 
                                   # the arm and EE mount give ~1.5 N/mm; -1 mm drew in the air (bench 2026-09-26)
     settle_s: 1.0                 # the dwell at touchdown before drawing (pen_path DESCENT_SETTLE_S)
   ride:                           # the machine running (stack.yaml machine): the tip meets the paper within its stroke
-    fraction: 1.25                # the 3RL: its tube's end 5.0 mm over the skin the wrist gauge measures, of its 4.0 mm
-                                  # stroke (operator, 2026-10-20: at 0.75, 3.0 mm, they lifted it with Fn+W on nearly
-                                  # every run and never pressed deeper; on a silicone ink run they lifted the full
-                                  # +2.0 mm trim and called that the right height). By the datasheet the needles stop
-                                  # 1.0 mm short there, yet it inks: the gauge reads the skin about that much low (an
-                                  # open wrist-camera calibration question). Was 0.75 after a 2026-10-05 ride ladder.
-                                  # Tune on ink, not FK. The ballpoint, retired 2026-11-02, rode 1.057 on paper.
+    fraction: 0.425               # the xArm: a needle cartridge's tube's end 1.7 mm over the skin the wrist gauge
+                                  # measures, of a 4.0 mm stroke, its needles 2.3 mm past it by the datasheet (reach
+                                  # 4.0). Every xArm draw from 2026-11-10 to 11-17, on the 3RL, 5RL and 7RL, was
+                                  # keyed down to the trim cap at -3.3 (ros-draw 04b6, 401f, d0fb): this is that
+                                  # depth, so a run starts where they all ended and the keys only lift. Whether the
+                                  # 3.3 mm is the ride or the gauge reading the skin low on this arm is unmeasured
+                                  # (one needle touch, machine off, against the gauge would say).
+                                  # Tune on ink, not FK.
     settle_s: 0.0                 # a running tip that dwells dots the page
   trim:                           # the operator's height trim over that path, kept per cartridge (its tool, so
                                   # through a rinse to the next colour) for the run
@@ -99,20 +96,29 @@ pen:                              # pen-down path relative to the touch-derived 
                                   # steps were too fine to see a correction take (2026-11-02)
     limit_m: 0.004                # the trim stays within +-this. At 2 mm (2026-10-04) a forearm tattoo
                                   # pressed Fn+S 141 times at -2 mm where the wrist read the skin up to 4.06 mm under
-                                  # the field (2026-10-20). At -4 mm the 3RL's tube rides 1.0 mm over the skin the
-                                  # gauge measures and its needles reach 3.0 mm past it by the datasheet (ride 5.0,
-                                  # reach 4.0). The first-order map to joints is within 53 um of its target at 4 mm
+                                  # the field (2026-10-20). Deeper than 0 the trim cap holds it
+                                  # (page.surface.rigid.trim_stop_m); at +4 mm the 3RL's needles stop 1.7 mm short of
+                                  # the gauged skin (ride 1.7, reach 4.0). The first-order map to joints is within 53 um of its target at 4 mm
                                   # (13 at 2) on that forearm's drawing poses
     speed_m_s: 0.002              # a change's peak speed along the depth axis (the final descent runs 3 mm/s)...
     min_s: 0.2                    # ...and its shortest ramp
     lead_s: 0.1                   # a change mid-goal starts this far ahead of now: the replacement goal reaches
                                   # the controller before the trajectories part
     hold:                         # the depth hold (ros/README.md 4.4): before a needle cartridge's first dip the pen
-                                  # goes to its first stroke's start, the machine running and no ink on it, and waits
-                                  # there while Fn+S and Fn+W trim it; Fn+E takes the depth, and the run dips and draws
+                                  # goes to places on its strokes, the machine running and no ink on it, and waits at
+                                  # each while Fn+S and Fn+W trim it; Fn+E takes each depth, and the run dips and draws
       substrates: [human_skin]    # the programs that hold (their `substrate`); [] holds none
-      start_m: 0.001              # the trim a cartridge with none yet holds at first: at 0 the 3RL's needles stop
-                                  # 1.0 mm short of the gauged skin by its datasheet (ride 5.0 mm, reach 4.0)
+      start_m: 0.004              # the trim a cartridge with none yet holds at first: its needles 1.7 mm short of the
+                                  # gauged skin by its datasheet (ride 1.7 mm, reach 4.0); at 0 they are 2.3 mm past
+      samples: 7                  # the places it holds at (curved.depth_points): the drawing's centre, its outer limits,
+                                  # then between them, all on its lines; the strokes ride the depths taken there between
+                                  # them (owner, 2026-11-17: a 50 mm triskele over a forearm's 4 mm of relief). 1: the
+                                  # first stroke's start alone, as from 2026-11-11
+      lead_m: 0.001               # a sample after the first starts this far over the depths held before it (their
+                                  # median): four presses of Fn+S back to it, not sixteen from start_m
+      draw_offset_m: 0.0          # optional shift (m, negative = deeper) applied to the taken depth when moving
+                                  # strokes begin; stationary dry samples feel deeper (~400 pokes/spot) than moving
+                                  # strokes (~14 pokes/mm at 3.5 mm/s)
       window_s: 60.0              # one hold goal's length; a hold nobody took goes on in another
 
 corners:
@@ -131,7 +137,6 @@ corners:
   s_curve_s: 0.2                  # S-curve time constant (RETIME_RAMP_S)
   touchdown_m_s2: 0.003           # the last final_m into the page and the first lift_first_m out of it
                                   # (RETIME_TOUCHDOWN_ACCEL_M_S2)
-  end_ease: quintic
   blend_radius_m: 0.0             # a pen-down corner cut by an arc of this radius, never more than half the width the
                                   # stroke was generated at (tatbot_motion.plan.blend_corners). 0: the sharp corner,
                                   # which a 90 deg turn slows to 1.7 mm/s at 3.5 mm/s. Not yet drawn on the rig
@@ -144,20 +149,19 @@ machine:                          # the tattoo machine, for the dose model (tatb
                                   # or off, so the line cannot be read as P17 was: in the 2026-11-10 black run's bag a
                                   # line at 51.3-51.8 Hz stands 6-12 times over the floor with the machine on (1-2
                                   # off); the red run's is not separable from the comb
-  battery_v: 6.0
 
-touch:                            # motion_constants touchoff.*
+touch:                            # the touch descent
   fast_m_s: 0.010                 # to slow_above_m above the prior
   slow_above_m: 0.010             # slow throughout descent from start_above_m; unloaded baseline needs separate validation
   slow_m_s: 0.0002                # slow: more force and fiducial samples through contact (operator, 2026-09-26)
-  wiggle_amplitude_m: 0.0         # across the direction, faded in and out over a quarter period. 0: on the
-                                  # WXAI follower's compliant mat a pressed, wiggling tip slipped sideways and
-                                  # dragged the mat (bench 2026-09-26); the wiggle also put +-0.3 mm into the lag
+  wiggle_amplitude_m: 0.0         # across the direction, faded in and out over a quarter period. 0: on a
+                                  # compliant mat a pressed, wiggling tip slips sideways and drags the mat;
+                                  # the wiggle also puts +-0.3 mm into the lag
   wiggle_hz: 0.5
   search_m: 0.025                 # the slow cover without a prior
   max_travel_m: 0.025             # the whole guarded leg is planned before each touch (~7 s of CLIK at 40 mm);
                                   # the touches needed 12-17 mm from their start (bench 2026-09-27)
-  settle_s: 0.5                   # touchoff.settle_s: hold at the start before the descent
+  settle_s: 0.5                   # hold at the start before the descent
   give_n_m: 1500.0                # the arm's and EE mount's give at the tip: 0.5 -> 31 N over 20 mm (bench 2026-09-26)
   start_above_m: 0.010             # each touch starts this far above the prior page (last touched, else camera)
   confirm_back_m: 0.003           # after a trip, the next descent starts this far over the lowest: the guard's torque
@@ -191,9 +195,12 @@ probe:                            # touches on the station probe's ball (Touch G
 collision:                        # the arm keeps off itself (tatbot_motion.collision.Guard; ros/README.md section 8).
                                   # The unsafe state: the arm folding onto itself
   self_m: 0.010                   # the least planned gap between two of one arm's own bodies (Scene.self_pairs,
-                                  # the wrist tag cube among them), no bubbles. 2026-09-30: an inspection view folded
-                                  # the WXAI's cube 11 mm into link_2 in the model; the arm met itself there
+                                  # the wrist tag cube among them), no bubbles.
   step_rad: 0.010                 # a planned way is checked wherever a joint has moved this far (7 mm at full reach)
+
+safety:                           # plan-time backstops checked by tatbot_motion.plan before motion is dispatched
+  max_depth_below_surface_m: 0.005  # refuse any planned stroke/dot whose tip goes deeper than 5 mm below the page or
+                                    # surface; covers press (-2 mm) and ride + trim_stop while catching corrupt paths
 
 # Dip entry/withdrawal values belong to the measured ink.ros_profiles record
 # frozen by preparation. No generic dip values qualify an unmeasured tool/cap.
@@ -206,22 +213,11 @@ dispatch_drift:                   # re-plan when the measured pose drifted this 
   start_tolerance_m: 0.001        # a continuing stroke joins its start pen-down within this (pen_path START_TOLERANCE_M)
 resume_reapproach_m: 0.0005       # an aborted stroke re-approaches when the tip is this far off its path
 
-carriage:                         # config/motion_constants.json carriage_ik / planner.*carriage*
-  ik: false                       # the carriage stays out of the solve; true = the paper A/B
-  bias_m: 0.002                   # pen-up travel brings the carriage here
-  window_m: [0.0005, 0.0035]      # the drawing window when ik is true
-  max_m_s: 0.001
-  max_m_s2: 0.02
-  travel_m_s: 0.010               # carriage speed while travel restores the bias (new; the trip retract runs 53 mm/s)
-
-clik:                             # cpp/teleop square_probe.cpp damped least squares (motion_constants planner.*)
+clik:                             # damped-least-squares CLIK gains and error caps
   damping: 0.02
   position_gain_s: 4.0
   orientation_gain_s: 2.0
-  carriage_weight: 2.0
-  carriage_center_gain_s: 2.0
   joint_limit_margin_rad: 0.0333
   max_model_error_m: 0.0015       # a plan whose tip trails its reference farther is an error (max_model_error_draw_m)
-  max_orientation_error_rad: 0.005  # ...or whose tool axis lags farther (motion_constants planner.max_orientation_error_rad)
+  max_orientation_error_rad: 0.005  # ...or whose tool axis lags farther
   slowdown_tries: 5
-  model_error_cap_m: 0.0001       # parity with path_plan_check: FK tip agreement (test_clik_parity)

@@ -1,7 +1,7 @@
 ---
 summary: How to contribute technical and artistic work to Tatbot
 tags: [contributing, workflow]
-updated: 2026-08-31
+updated: 2026-11-23
 audience: [dev, artist, contributor]
 ---
 
@@ -31,7 +31,7 @@ behavior, test command, and any remaining uncertainty in the change description.
 
 ## Art and data
 
-Artists can contribute licensed source artwork (raster or SVG) and placement
+Artists can contribute licensed source artwork (PNG or JPEG) and placement
 examples using the public [design format](design-format.md). Do not commit personal data, private
 recordings, credentials, or consent records.
 

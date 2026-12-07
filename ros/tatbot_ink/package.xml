@@ -3,7 +3,7 @@
 <package format="3">
   <name>tatbot_ink</name>
   <version>0.1.0</version>
-  <description>Acquired DBV3 paths -> tatbot program (rigid placement, exact inks, timed chunks, preview). Pure Python, no ROS import.</description>
+  <description>Acquired Artwork/2 paths -> tatbot program (rigid placement, exact inks, timed chunks, preview). Pure Python, no ROS import.</description>
   <maintainer email="hello@tatbot.ai">hu-po</maintainer>
   <license>MIT</license>
 

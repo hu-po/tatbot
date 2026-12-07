@@ -1,0 +1,170 @@
+# Ink catalog — one entry per pigment tatbot can be loaded with.
+#
+# Identity only: an ink's id, its name, its colours, how thick it is and how a
+# prompt names it. What is IN a cap right now is config/palette_load.yaml; how
+# much is left in a bottle is config/inventory.yaml. Colours are what the
+# renderer and the prompt use; a bottle's real hue on skin is not something a
+# datasheet can promise.
+#
+# `viscosity` is lining, color or opaque: it chooses a cap size, and an opaque
+# ink covers what it is drawn over in a render.
+#
+# An optional `appearance:` JSON array records what the ink looks like, each
+# entry {"srgb", "source", "substrate", "date"}. `source` is, weakest first: nominal (the
+# `rgb` above), vendor-photo, photo (uncalibrated), swatch (a measured card).
+# `tatbot art` takes the strongest for the substrate (`any` matches all) and
+# labels every render with the weakest it used; `rgb` stays the display colour.
+
+#
+# An optional `mix:` JSON map makes an entry a cap mix: {"ink_id": parts by volume} of catalogued inks, stirred in the
+# cap before a run. It is loaded, dipped and separated as any ink. Its `rgb` is a guess from its parts until a
+# drawn swatch is measured into `appearance`.
+
+schema_version: 1
+
+nighthawk_black:
+  display_name: Nighthawk Black
+  rgb: [0, 0, 0]
+  viscosity: lining
+  prompt_phrase: "with black ink"
+
+kuro_sumi_black:
+  display_name: Kuro Sumi Black Outlining
+  rgb: [8, 8, 10]
+  viscosity: lining
+  prompt_phrase: "with black ink"
+
+true_blue:
+  display_name: True Blue
+  rgb: [0, 0, 255]
+  viscosity: color
+  prompt_phrase: "with blue ink"
+
+bright_red:
+  display_name: Bright Red
+  rgb: [255, 0, 0]
+  viscosity: color
+  prompt_phrase: "with red ink"
+  # vendor-photo: the median of the bottle's ink in the vendor's product photo, not ink on skin.
+  appearance: [{"srgb": [250, 80, 50], "source": "vendor-photo", "substrate": "any", "date": "2026-10-30"}]
+
+lime_green:
+  display_name: Lime Green
+  rgb: [50, 205, 50]
+  viscosity: color
+  prompt_phrase: "with green ink"
+  # vendor-photo: the median of the bottle's ink in the vendor's product photo, not ink on skin.
+  appearance: [{"srgb": [160, 238, 81], "source": "vendor-photo", "substrate": "any", "date": "2026-10-30"}]
+
+fuchsia:
+  display_name: Fuchsia
+  rgb: [255, 0, 255]
+  viscosity: color
+  prompt_phrase: "with magenta ink"
+
+snow_white:
+  display_name: Snow White
+  rgb: [255, 255, 255]
+  viscosity: opaque
+  prompt_phrase: "with white ink"
+  # vendor-photo: the median of the bottle's ink in the vendor's product photo, not ink on skin.
+  appearance: [{"srgb": [255, 255, 255], "source": "vendor-photo", "substrate": "any", "date": "2026-10-30"}]
+
+# From here to `brown`, `rgb` is the bottle's colour in the vendor's product
+# photo, the same observation its `appearance` row records.
+rose_pink:
+  display_name: Rose Pink
+  rgb: [253, 71, 139]
+  viscosity: color
+  prompt_phrase: "with hot pink ink"
+  appearance: [{"srgb": [253, 71, 139], "source": "vendor-photo", "substrate": "any", "date": "2026-10-30"}]
+
+bright_orange:
+  display_name: Bright Orange
+  rgb: [254, 148, 64]
+  viscosity: color
+  prompt_phrase: "with orange ink"
+  appearance: [{"srgb": [254, 148, 64], "source": "vendor-photo", "substrate": "any", "date": "2026-10-30"}]
+
+golden_yellow:
+  display_name: Golden Yellow
+  rgb: [253, 201, 73]
+  viscosity: color
+  prompt_phrase: "with golden yellow ink"
+  appearance: [{"srgb": [253, 201, 73], "source": "vendor-photo", "substrate": "any", "date": "2026-10-30"}]
+
+lemon_yellow:
+  display_name: Lemon Yellow
+  rgb: [254, 253, 96]
+  viscosity: color
+  prompt_phrase: "with lemon yellow ink"
+  appearance: [{"srgb": [254, 253, 96], "source": "vendor-photo", "substrate": "any", "date": "2026-10-30"}]
+
+silver:
+  display_name: Silver
+  rgb: [215, 215, 216]
+  viscosity: opaque
+  prompt_phrase: "with silver-grey ink"
+  appearance: [{"srgb": [215, 215, 216], "source": "vendor-photo", "substrate": "any", "date": "2026-10-30"}]
+
+light_green:
+  display_name: Light Green
+  rgb: [59, 149, 96]
+  viscosity: color
+  prompt_phrase: "with mid green ink"
+  appearance: [{"srgb": [59, 149, 96], "source": "vendor-photo", "substrate": "any", "date": "2026-10-30"}]
+
+blue_sky:
+  display_name: Blue Sky
+  rgb: [121, 199, 251]
+  viscosity: color
+  prompt_phrase: "with sky blue ink"
+  appearance: [{"srgb": [121, 199, 251], "source": "vendor-photo", "substrate": "any", "date": "2026-10-30"}]
+
+light_purple:
+  display_name: Light Purple
+  rgb: [106, 81, 159]
+  viscosity: color
+  prompt_phrase: "with violet ink"
+  appearance: [{"srgb": [106, 81, 159], "source": "vendor-photo", "substrate": "any", "date": "2026-10-30"}]
+
+brown:
+  display_name: Brown
+  rgb: [131, 77, 65]
+  viscosity: color
+  prompt_phrase: "with brown ink"
+  appearance: [{"srgb": [131, 77, 65], "source": "vendor-photo", "substrate": "any", "date": "2026-10-30"}]
+
+true_black:
+  display_name: True Black
+  rgb: [60, 60, 63]
+  viscosity: color
+  prompt_phrase: "with black ink"
+  # no appearance row: its colour is nominal
+
+# Cap mixes for the Great Wave and Starry Night on the big stencil (2026-11-14): one palette for both.
+mix_navy:
+  display_name: "Navy (2 Blue Sky : 1 True Black)"
+  rgb: [80, 99, 112]
+  vendor: null
+  product: "cap mix"
+  bottle_ml: null
+  viscosity: color
+  prompt_phrase: "with slate navy ink"
+  mix: {"blue_sky": 2, "true_black": 1}
+
+mix_indigo:
+  display_name: "Indigo (1 Blue Sky : 1 Light Purple)"
+  rgb: [113, 128, 200]
+  vendor: null
+  product: "cap mix"
+  bottle_ml: null
+  viscosity: color
+  prompt_phrase: "with indigo blue ink"
+  mix: {"blue_sky": 1, "light_purple": 1}
+
+water:
+  display_name: Water
+  rgb: [170, 210, 235]
+  viscosity: null
+  prompt_phrase: "with water"

@@ -42,7 +42,7 @@ class Shading:
     floor: float = 0.05              # tone under this draws nothing
     rise_mm: float = 4.0             # deposition rises from 0 to 1 over at least this much path
     join_mm: float | None = None     # a pendulum joins runs whose ends are this close; None: 3 mm or two pitches
-    tol_mm: float = 0.02             # simplification: points within this of the line kept (deposition 0.02 counts as it)
+    tol_mm: float = 0.02             # simplification: points within this of the line are dropped (deposition 0.02 counts as it)
 
 
 def tone_from_image(path, width_mm: float, px_per_mm: float) -> np.ndarray:
@@ -51,6 +51,9 @@ def tone_from_image(path, width_mm: float, px_per_mm: float) -> np.ndarray:
 
     from .image import on_paper
 
+    for flag, value in (("--width-mm", width_mm), ("--px-per-mm", px_per_mm)):
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{flag} must be finite and positive")
     with Image.open(path) as im:
         grey = on_paper(im).convert("L")
         w = max(1, int(round(width_mm * px_per_mm)))
@@ -72,7 +75,9 @@ def _sampler(tone: np.ndarray, px_per_mm: float):
 def descent_angle(tone: np.ndarray, floor: float = 0.05) -> float:
     """The direction (deg, y up) from dark to light: against the tone's mean gradient inside where it inks (its
     hard edges eroded away, or they would outweigh the fade); 0 when flat."""
-    g_rows, g_cols = np.gradient(gaussian_filter(tone, 1.0))
+    smooth = gaussian_filter(tone, 1.0)
+    g_rows = np.gradient(smooth, axis=0) if smooth.shape[0] > 1 else np.zeros_like(smooth)
+    g_cols = np.gradient(smooth, axis=1) if smooth.shape[1] > 1 else np.zeros_like(smooth)
     inked = binary_erosion(tone >= floor, iterations=3)
     if not inked.any():
         inked = tone >= floor
@@ -101,7 +106,7 @@ def runs(tone: np.ndarray, px_per_mm: float, s: Shading, angle_deg: float) -> li
                 if (len(chunk) - 1) * s.step_mm >= MIN_RUN_MM:
                     found.append((pts[chunk], np.clip(value[chunk], 0.0, 1.0)))
         lines.append(found)
-    return [line for line in lines if line]
+    return lines
 
 
 def start_in(pts: np.ndarray, dep: np.ndarray, rise_mm: float) -> tuple[np.ndarray, np.ndarray]:
@@ -125,6 +130,8 @@ def limit_rise(pts: np.ndarray, dep: np.ndarray, rise_mm: float) -> np.ndarray:
 
 def simplify(pts: np.ndarray, dep: np.ndarray, tol_mm: float) -> tuple[np.ndarray, np.ndarray]:
     """Douglas-Peucker over (x, y, deposition), deposition scaled so 0.02 of it weighs as tol_mm."""
+    if tol_mm <= 0 or len(pts) < 3:
+        return pts.copy(), dep.copy()
     xyz = np.column_stack([pts, dep * (tol_mm / 0.02)])
     keep = np.zeros(len(xyz), bool)
     keep[[0, -1]] = True
@@ -152,41 +159,54 @@ def whips(lines) -> list[tuple[np.ndarray, np.ndarray]]:
     return [_darker_first(pts, dep) for line in lines for pts, dep in line]
 
 
+def _nearest_run(candidates: list[tuple[np.ndarray, np.ndarray]], end: np.ndarray,
+                 join_mm: float) -> tuple[int, bool] | None:
+    """Index and orientation (True to reverse) of the run with an end nearest `end` within `join_mm`."""
+    best: tuple[float, int, bool] | None = None
+    for i, (pts, _dep) in enumerate(candidates):
+        for flip in (False, True):
+            start = pts[-1] if flip else pts[0]
+            gap = float(np.linalg.norm(start - end))
+            if gap <= join_mm and (best is None or gap < best[0]):
+                best = (gap, i, flip)
+    return None if best is None else (best[1], best[2])
+
+
+def _chain_pendulum(pool: list[list[tuple[np.ndarray, np.ndarray]]], start_line: int,
+                    at, s: Shading) -> tuple[np.ndarray, np.ndarray]:
+    """Trace one zigzag chain forward from the first remaining run on `start_line`, consuming joined runs."""
+    pts, dep = _darker_first(*pool[start_line].pop(0))
+    parts_p, parts_d = [pts], [dep]
+    for next_line in pool[start_line + 1:]:
+        end, end_dep = parts_p[-1][-1], parts_d[-1][-1]
+        hit = _nearest_run(next_line, end, s.join_mm)
+        if hit is None:
+            break
+        i, flip = hit
+        next_pts, next_dep = next_line[i]
+        if flip:
+            next_pts, next_dep = next_pts[::-1], next_dep[::-1]
+        light = max(end_dep, next_dep[0]) <= 2 * s.floor
+        if not light and at(((end + next_pts[0]) / 2)[None])[0] < s.floor:
+            break
+        next_line.pop(i)
+        if light:
+            parts_d[-1] = np.r_[parts_d[-1][:-1], 0.0]
+            next_dep = np.r_[0.0, next_dep[1:]]
+        parts_p.append(next_pts)
+        parts_d.append(next_dep)
+    return np.vstack(parts_p), np.concatenate(parts_d)
+
+
 def pendulums(lines, at, s: Shading) -> list[tuple[np.ndarray, np.ndarray]]:
     """Runs chained line by line into zigzags: each next run is the one on the following line with an end within
     join_mm of the chain's end, entered from that end. A join at the light end is lifted out (both ends 0); one
     through untoned paper (a notch between two dark ends) is refused and starts a new chain."""
     pool = [list(line) for line in lines]
     chains = []
-    for k in range(len(pool)):
-        while pool[k]:
-            pts, dep = _darker_first(*pool[k].pop(0))
-            parts_p, parts_d, line = [pts], [dep], k
-            while line + 1 < len(pool):
-                end, end_dep = parts_p[-1][-1], parts_d[-1][-1]
-                best = None
-                for i, (p, _dep) in enumerate(pool[line + 1]):
-                    for flip in (False, True):
-                        start = p[-1] if flip else p[0]
-                        gap = float(np.linalg.norm(start - end))
-                        if gap <= s.join_mm and (best is None or gap < best[0]):
-                            best = (gap, i, flip)
-                if best is None:
-                    break
-                _, i, flip = best
-                p, q = pool[line + 1][i]
-                p, q = (p[::-1], q[::-1]) if flip else (p, q)
-                light = max(end_dep, q[0]) <= 2 * s.floor
-                if not light and at(((end + p[0]) / 2)[None])[0] < s.floor:
-                    break
-                pool[line + 1].pop(i)
-                if light:
-                    parts_d[-1] = np.r_[parts_d[-1][:-1], 0.0]
-                    q = np.r_[0.0, q[1:]]
-                parts_p.append(p)
-                parts_d.append(q)
-                line += 1
-            chains.append((np.vstack(parts_p), np.concatenate(parts_d)))
+    for k, line in enumerate(pool):
+        while line:
+            chains.append(_chain_pendulum(pool, k, at, s))
     return chains
 
 
@@ -199,15 +219,34 @@ def stroke_angle(descent_deg: float, cartridge) -> float:
     return (angle + 180.0) % 360.0 - 180.0
 
 
+def _validate_shading(s: Shading) -> None:
+    if s.technique not in TECHNIQUES:
+        raise ValueError(f"technique must be one of {', '.join(TECHNIQUES)}")
+    if not math.isfinite(s.floor) or not 0 < s.floor <= 1:
+        raise ValueError("floor must be finite and in (0, 1]")
+    if not math.isfinite(s.step_mm) or s.step_mm <= 0:
+        raise ValueError("step_mm must be finite and above 0 mm")
+    if not math.isfinite(s.rise_mm) or s.rise_mm <= 0:
+        raise ValueError("rise_mm must be finite and above 0 mm")
+    if not math.isfinite(s.tol_mm) or s.tol_mm < 0:
+        raise ValueError("tol_mm must be finite and nonnegative")
+    if s.angle_deg is not None and not math.isfinite(s.angle_deg):
+        raise ValueError("angle_deg must be finite")
+    if s.join_mm is not None and (not math.isfinite(s.join_mm) or s.join_mm < 0):
+        raise ValueError("join_mm must be finite and nonnegative")
+
+
 def generate(tone: np.ndarray, px_per_mm: float, s: Shading, cartridge) -> tuple[list[dict], dict]:
     """The strokes (page mm: points and deposition) a `cartridge` (tatbot_art.cartridge.Cartridge) draws, and a
     summary of how they were made: the angle, the tone's descent and the mark at that angle."""
-    if s.technique not in TECHNIQUES:
-        raise ValueError(f"technique must be one of {', '.join(TECHNIQUES)}")
+    _validate_shading(s)
     descent = descent_angle(tone, s.floor)
     angle = stroke_angle(descent, cartridge) if s.angle_deg is None else float(s.angle_deg)
-    pitch = s.pitch_mm or cartridge.swath_mm(angle)
-    s = replace(s, pitch_mm=pitch, join_mm=s.join_mm or max(3.0, 2.0 * pitch))
+    pitch = cartridge.swath_mm(angle) if s.pitch_mm is None else s.pitch_mm
+    if not math.isfinite(pitch) or pitch <= 0:
+        raise ValueError("pitch_mm must be finite and above 0 mm")
+    join = max(3.0, 2.0 * pitch) if s.join_mm is None else s.join_mm
+    s = replace(s, pitch_mm=pitch, join_mm=join)
     lines = runs(tone, px_per_mm, s, angle)
     raw = whips(lines) if s.technique == "whip" else pendulums(lines, _sampler(tone, px_per_mm), s)
     strokes = []
@@ -225,9 +264,7 @@ def artwork(strokes: list[dict], size_mm: tuple[float, float], ink_id: str, info
     """The strokes as an acquired artwork `tatbot ros compile` places and draws (tatbot.inkmap-artwork/2): canvas
     metres from its lower left, y up, each path at the mark's width with its deposition per point. Its recipe digest
     binds the settings and mark that made it (generate's `info`) to the tone image's bytes (`source_sha256`)."""
-    from tatbot_contracts.artwork import freeze_artwork
-    from tatbot_contracts.canonical import canonical_digest
-    from tatbot_contracts.paths import freeze_program
+    from .freeze import freeze_paths
 
     w, h = size_mm
 
@@ -240,11 +277,8 @@ def artwork(strokes: list[dict], size_mm: tuple[float, float], ink_id: str, info
                  "points_m": [canvas(x, y) for x, y in st["points_mm"]]} for k, st in enumerate(strokes)]
     geometry = {"canvas_m": {"width": w / 1000.0, "height": h / 1000.0}, "inks": [{"id": ink_id, "color_srgb": [0, 0, 0]}],
                 "layers": [{"id": "shade", "ink_id": ink_id, "elements": elements}], "negative_space_masks": []}
-    program, _ = freeze_program(geometry, source_sha256=source_sha256, name=name, adapter=ADAPTER)
-    source = {"kind": "imported", "identifier": identifier, "license": None, "attribution": None, "generation": None}
-    recipe = canonical_digest({"adapter": ADAPTER, "source_sha256": source_sha256, "shading": info})
-    return freeze_artwork(program, name=name, source=source,
-                          conversion={"adapter": ADAPTER, "recipe_sha256": recipe, "chord_error_m": info["tol_mm"] / 1000.0})
+    return freeze_paths(geometry, {"shading": info}, name=name, identifier=identifier, adapter=ADAPTER,
+                        source_sha256=source_sha256, tol_mm=info["tol_mm"])
 
 
 def preview_program(strokes: list[dict], size_mm: tuple[float, float], ink_id: str, mark: dict) -> dict:

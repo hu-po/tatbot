@@ -36,6 +36,18 @@ def _corners(length: float) -> list[np.ndarray]:
     return [ell, zig, *ends]
 
 
+WAVE_STEP_MM = 0.25   # a wave's points this far apart along its line
+
+
+def _wave(lines: int, length: float, pitch: float, amplitude: float, wavelength: float) -> list[np.ndarray]:
+    """`lines` strokes along x, `pitch` apart, each a whole number of sine swings so it starts and ends on its line."""
+    swings = max(1, int(round(length / wavelength)))
+    x = np.linspace(-length / 2, length / 2, int(round(length / WAVE_STEP_MM)) + 1)
+    y = amplitude * np.sin(2 * np.pi * swings * (x + length / 2) / length)
+    centres = (np.arange(lines)[::-1] - (lines - 1) / 2) * pitch
+    return [np.stack([x, y + c], axis=1) for c in centres]
+
+
 def strokes(technique: str, settings: dict) -> list[Stroke]:
     """The technique's strokes about the origin, turned, before placing; passes repeat each stroke in place."""
     s = resolve(technique, settings)
@@ -44,6 +56,8 @@ def strokes(technique: str, settings: dict) -> list[Stroke]:
     elif technique == "solid":
         lines = _parallel(max(1, int(round(s["length_mm"] / s["pitch_mm"])) + 1), s["length_mm"], s["pitch_mm"],
                           serpentine=True)
+    elif technique == "wave":
+        lines = _wave(int(s["lines"]), s["length_mm"], s["pitch_mm"], s["amplitude_mm"], s["wavelength_mm"])
     else:
         lines = _corners(s["length_mm"])
     turn = np.radians(s["angle_deg"])

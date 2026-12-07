@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tatbot-mcp"
+version = "0.1.0"
+description = "Standalone modern MCP server, swappable robot/sim2 backends, and agent-agnostic evaluation harness for Tatbot"
+authors = [{ name = "Hugo Ponte" }]
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = [
+    "eclipse-zenoh>=1.10.0,<1.11.0",
+    "httpx>=0.28.1",
+    "mcp>=2.3.0,<3.0.0",
+    "pydantic>=2.10.0",
+    "PyYAML>=6.0.2",
+    "uvicorn>=0.34.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.25.0",
+]
+
+[project.scripts]
+tatbot-mcp = "tatbot_mcp.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tatbot_mcp*"]
+
+[tool.setuptools.package-data]
+tatbot_mcp = ["ui/*.html"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

@@ -1,26 +1,18 @@
 #!/usr/bin/env python3
 """Wrist D405 captures without an executor (`tatbot vision capture`).
 
-Each capture is capture-<k>.npz (per-pixel median depth of >= 8 frames per
+Each capture is capture-<k>.npz (per-pixel median depth of 8 to 255 frames per
 camera, the depth intrinsics, the depth unit, one colour frame, the joints it
 was asked to stamp) followed by capture-<k>.done. docs/surface-formats.md
 "Wrist captures" is the contract; the keys written here are exactly the ones
 listed there.
 
-    vision_capture.py once <dir> --arm xarm --k 1 --joints j1..j7 --carriage 0
-                                                # --arm names the physical arm whose wrist
-                                                # cameras answer (never a default);
-                                                # the arm's registry roles must be ones this
-                                                # checkout retains geometry for (ROLES)
+    vision_capture.py once <dir> --k 1 --joints j1..j7
     vision_capture.py once ... --fake          # tilted-plane synthetic depth
 
-Runs in the LeRobot venv (numpy, pyrealsense2, lerobot) because that is the
-interpreter that owns the configured D405s on the camera host; `--fake` needs
-only numpy. The cameras
-are opened through LeRobot's RealSenseCamera, including its 0.1 mm depth-unit
-trap (scripts/il_patch_lerobot.py patch 6; the retired depth_probe.py found it): `units_m_<role>` is the metres per
-raw unit of what this process actually stored, patch-aware, so a reader never
-has to guess.
+Direct capture runs in the wrist camera owner's system Python. It stores the
+D405's native Z16 samples and their measured metres per unit from the active
+depth sensor. Synthetic capture needs only numpy.
 
 This process never touches the arm.
 """
@@ -30,7 +22,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
-import logging
 import os
 import sys
 import time
@@ -41,6 +32,7 @@ import numpy as np
 
 DEPTH_W, DEPTH_H, DEPTH_FPS = 640, 480, 30
 MIN_FRAMES = 8
+MAX_FRAMES = 255  # valid_<role> stores the number of samples in a uint8.
 D405_UNITS_M = 0.0001
 D405_RANGE_M = (0.07, 0.5)
 REPO = Path(__file__).resolve().parent.parent
@@ -53,34 +45,26 @@ import arm_model  # noqa: E402
 import wrist_claim  # noqa: E402
 from wrist_cameras import capture_roles, optical_frames  # noqa: E402
 
-# Current capture roles are a view of the camera registry, not a fixed list of
-# arm colours or wrist mount names.
-ROLES = tuple(role for roles in capture_roles(REPO).values() for role in roles)
-
-# One deprecation warning per camera per read drowns the capture lines.
-logging.getLogger("lerobot.cameras.realsense.camera_realsense").setLevel(logging.ERROR)
+ARM = "xarm"
 
 
-def registry_cameras(arm: str) -> dict[str, str]:
-    """role -> serial of `arm`'s wrist cameras from the visiond sensor registry
-    (never serials in code); the arm is the program's, never a default."""
+def registry_cameras() -> dict[str, str]:
+    """Map the xArm's locally owned wrist camera roles to serials."""
     from tatbot_cli import nodes
     from wrist_cameras import for_arm
 
     try:
-        cams = for_arm(REPO, arm, nodes.this_node(nodes.load(REPO)))
+        cams = for_arm(REPO, ARM, nodes.this_node(nodes.load(REPO)))
     except (OSError, ValueError, KeyError) as e:
         sys.exit(f"vision_capture: wrist ownership refused: {e}")
     roles = {c.get("role"): c["serial"] for c in cams if c.get("role")}
     try:
-        retained = optical_frames(REPO, arm=arm, stream='depth')
+        retained = optical_frames(REPO, arm=ARM, stream='depth')
     except (OSError, ValueError) as error:
-        sys.exit(f'vision_capture: {arm}-arm camera roles lack retained wrist geometry: {error}')
+        sys.exit(f'vision_capture: {ARM} camera roles lack retained wrist geometry: {error}')
     if not roles or not set(roles).issubset(retained):
-        sys.exit(f'vision_capture: {arm}-arm camera roles lack retained wrist geometry '
+        sys.exit(f'vision_capture: {ARM} camera roles lack retained wrist geometry '
                  f'(registry {sorted(roles)}; retained {list(retained)})')
-    # A camera assigned to the other physical arm cannot borrow this arm's
-    # extrinsic. Capture only the remaining manifested, locally owned views.
     return {r: roles[r] for r in retained if r in roles}
 
 
@@ -93,51 +77,42 @@ def valid_mask(raw: np.ndarray) -> np.ndarray:
 
 
 class RealSense:
-    """One D405 through LeRobot's RealSenseCamera, depth on, 640x480@30."""
+    """One serial-bound D405 supplying native depth and RGB from the same frameset."""
 
     def __init__(self, role: str, serial: str):
-        from lerobot.cameras.realsense.camera_realsense import RealSenseCamera
-        from lerobot.cameras.realsense.configuration_realsense import RealSenseCameraConfig
-
-        self.role, self.serial = role, serial
-        cfg = RealSenseCameraConfig(serial, fps=DEPTH_FPS, width=DEPTH_W, height=DEPTH_H, use_depth=True)
-        self.cam = RealSenseCamera(cfg)
-        self.cam.connect()
-        # Priming read: a patched install stamps its unit marker on the first
-        # frame, and the unit must be decided after that (the patch-6 trap).
-        self.cam.read_depth()
-        self.units_m = self._units_m()
-        self.intrinsics = self._intrinsics()
-
-    def _units_m(self) -> float:
-        if getattr(self.cam, "_tatbot_mm_per_unit", None) is not None:
-            return 0.001  # il_patch_lerobot patch 6: read_depth() already returns millimetres
-        try:
-            sensor = self.cam.rs_profile.get_device().first_depth_sensor()
-            return float(sensor.get_depth_scale())
-        except Exception:  # noqa: BLE001
-            return D405_UNITS_M
-
-    def _intrinsics(self) -> np.ndarray:
         import pyrealsense2 as rs
 
-        i = self.cam.rs_profile.get_stream(rs.stream.depth).as_video_stream_profile().get_intrinsics()
-        return np.array([i.fx, i.fy, i.ppx, i.ppy, i.width, i.height], dtype=np.float64)
+        self.role, self.serial = role, serial
+        cfg = rs.config()
+        cfg.enable_device(serial)
+        cfg.enable_stream(rs.stream.depth, DEPTH_W, DEPTH_H, rs.format.z16, DEPTH_FPS)
+        cfg.enable_stream(rs.stream.color, DEPTH_W, DEPTH_H, rs.format.rgb8, DEPTH_FPS)
+        self.pipe = rs.pipeline()
+        profile = self.pipe.start(cfg)
+        try:
+            self.units_m = float(profile.get_device().first_depth_sensor().get_depth_scale())
+            if not np.isfinite(self.units_m) or self.units_m <= 0:
+                raise ValueError(f"{role}: invalid device depth scale {self.units_m}")
+            i = profile.get_stream(rs.stream.depth).as_video_stream_profile().get_intrinsics()
+            self.intrinsics = np.array([i.fx, i.fy, i.ppx, i.ppy, i.width, i.height], dtype=np.float64)
+            for _ in range(DEPTH_FPS):  # one second for auto-exposure before the retained burst
+                self.pipe.wait_for_frames()
+        except BaseException:
+            self.pipe.stop()
+            raise
+        self.color_frame = None
 
     def read_depth(self) -> np.ndarray:
-        return np.squeeze(np.asarray(self.cam.read_depth())).astype(np.uint16)
+        frames = self.pipe.wait_for_frames()
+        self.color_frame = frames.get_color_frame()
+        return np.asanyarray(frames.get_depth_frame().get_data()).copy()
 
     def read_color(self) -> np.ndarray | None:
-        try:
-            return np.asarray(self.cam.read()).astype(np.uint8)
-        except Exception:  # noqa: BLE001
-            return None
+        return np.asanyarray(self.color_frame.get_data()).copy() if self.color_frame else None
 
     def close(self) -> None:
-        disconnect = getattr(self.cam, "disconnect", None)
-        if disconnect:
-            with contextlib.suppress(Exception):
-                disconnect()
+        self.color_frame = None
+        self.pipe.stop()
 
 
 # The synthetic plane's tilt per role: the xArm's two carriers look at it from either side.
@@ -175,23 +150,26 @@ class FakeCamera:
         pass
 
 
-def open_cameras(fake: bool, from_owner: bool, arm: str) -> list:
-    """The named arm's wrist cameras: the owner's stream, the synthetic pair
-    for that arm's roles, or the devices themselves. The arm is never a default."""
+def open_cameras(fake: bool, from_owner: bool) -> list:
+    """Open the xArm's registered cameras or the selected synthetic or owner feed."""
     if fake and from_owner:
         raise ValueError('fake and owner capture are mutually exclusive')
-    configured = capture_roles(REPO)
-    if arm not in configured:
-        raise ValueError(f'capture arm {arm!r} is not configured')
-    if not configured[arm]:
-        raise ValueError(f'{arm}: no wrist camera is configured')
+    roles = capture_roles(REPO).get(ARM)
+    if not roles:
+        raise ValueError(f'{ARM}: no wrist camera is configured')
     if from_owner:
         from capture_owner import OwnerCameras
-        cams = OwnerCameras(registry_cameras(arm), repo=REPO)
+        cams = OwnerCameras(registry_cameras(), repo=REPO)
     elif fake:
-        cams = [FakeCamera(r, seed=i) for i, r in enumerate(configured[arm])]
+        cams = [FakeCamera(r, seed=i) for i, r in enumerate(roles)]
     else:
-        cams = [RealSense(r, s) for r, s in registry_cameras(arm).items()]
+        cams = []
+        with contextlib.ExitStack() as opening:
+            for role, serial in registry_cameras().items():
+                cam = RealSense(role, serial)
+                opening.callback(cam.close)
+                cams.append(cam)
+            opening.pop_all()  # all cameras opened; the caller owns them now
     for c in cams:
         fx, fy, ppx, ppy, w, h = c.intrinsics
         print(f"vision_capture: {c.role} ({c.serial}) depth {int(w)}x{int(h)} fx {fx:.1f} fy {fy:.1f} "
@@ -239,45 +217,55 @@ def _camera_arrays(cam, frames: int, arrays: dict) -> str:
     return f"{cam.role} valid {100 * good.mean():5.1f}% median {med_mm:6.1f} mm{flag}"
 
 
-def _write_wrist_window(cams, path: Path) -> None:
+def _wrist_window(cams) -> dict[str, int] | None:
     """The intersection of the selected wrist intervals, not their union."""
     timestamps = [[r['metadata']['timestamps'].get('normalized_unix_ns') for r in cam.records]
                   for cam in cams]
-    if not all(all(type(t) is int and t > 0 for t in row) for row in timestamps):
-        return
+    if not timestamps or not all(row and all(type(t) is int and t > 0 for t in row) for row in timestamps):
+        return None
     window = {'after_ns': max(min(row) for row in timestamps),
               'before_ns': min(max(row) for row in timestamps)}
     if window['after_ns'] > window['before_ns']:
         raise ValueError('wrist capture windows do not overlap')
-    path.write_text(json.dumps(window)+'\n')
+    return window
 
 
-def capture(cams: list, out_dir: Path, k: int, joints, carriage_m: float, t_wall: float,
+def _check_frame_count(frames: int) -> None:
+    if not MIN_FRAMES <= frames <= MAX_FRAMES:
+        raise ValueError(f"--frames must be between {MIN_FRAMES} and {MAX_FRAMES}")
+
+
+def capture(cams: list, out_dir: Path, k: int, joints, t_wall: float,
             frames: int = MIN_FRAMES) -> Path:
+    _check_frame_count(frames)
     if hasattr(cams, "begin_capture"):
         cams.begin_capture(frames)
     arrays: dict[str, np.ndarray] = {
         "camera_roles": np.array(json.dumps([cam.role for cam in cams])),
         "joints": np.asarray(joints, dtype=np.float64).reshape(-1),   # the arm's, in its model's order
-        "carriage_m": np.float64(carriage_m),
         "k": np.int64(k),
         "t_wall": np.float64(t_wall),
     }
     report = []
     for cam in cams:
         report.append(_camera_arrays(cam, frames, arrays))
+    window = _wrist_window(cams) if hasattr(cams, 'begin_capture') else None
 
     out_dir.mkdir(parents=True, exist_ok=True)
     final = out_dir / f"capture-{k}.npz"
+    sidecar = out_dir / f"capture-{k}.window.json"
+    done = out_dir / f"capture-{k}.done"
     tmp = out_dir / f".capture-{k}.tmp.npz"
     with open(tmp, "wb") as fh:  # a file object keeps numpy from appending a second .npz
         np.savez_compressed(fh, **arrays)
         fh.flush()
         os.fsync(fh.fileno())
+    done.unlink(missing_ok=True)  # an earlier capture at this index must not vouch for this one
+    sidecar.unlink(missing_ok=True)
     os.replace(tmp, final)
-    if hasattr(cams, 'begin_capture'):
-        _write_wrist_window(cams, out_dir / f'capture-{k}.window.json')
-    (out_dir / f"capture-{k}.done").touch()
+    if window is not None:
+        sidecar.write_text(json.dumps(window) + "\n")
+    done.touch()
     print(f"capture {k}: " + " | ".join(report), flush=True)
     return final
 
@@ -290,32 +278,28 @@ def main(argv=None) -> int:
     o.add_argument("--k", type=int, default=1)
     o.add_argument("--joints", type=float, nargs="+", metavar="J",
                    help="the arm's joint readings, rad, in its model's order (config/arm-models; default zeros)")
-    o.add_argument("--carriage", type=float, default=0.002, help="carriage reading, metres")
-    o.add_argument("--arm", choices=tuple(capture_roles(REPO)), required=True,
-                   help="the physical arm whose wrist cameras answer (never a default)")
     source = o.add_mutually_exclusive_group()
     source.add_argument("--fake", action="store_true", help="synthetic tilted-plane depth; no cameras opened")
     source.add_argument("--from-owner", action="store_true", help="subscribe to the existing D405 owner; never open a camera")
-    o.add_argument("--frames", type=int, default=MIN_FRAMES, help=f"frames per camera per capture (>= {MIN_FRAMES})")
+    o.add_argument("--frames", type=int, default=MIN_FRAMES,
+                   help=f"frames per camera per capture ({MIN_FRAMES} to {MAX_FRAMES})")
     a = ap.parse_args(argv)
-    if a.frames < MIN_FRAMES:
-        ap.error(f"--frames must be >= {MIN_FRAMES} (docs/surface-formats.md)")
-    count = len(arm_model.for_arm(a.arm, REPO).arm)   # the WXAI's six, the xArm's seven
+    try:
+        _check_frame_count(a.frames)
+    except ValueError as error:
+        ap.error(str(error))
+    count = len(arm_model.for_arm(ARM, REPO).arm)
     joints = a.joints or [0.0] * count
     if len(joints) != count:
-        ap.error(f"--joints takes the {a.arm} arm's {count} joints, not {len(joints)}")
+        ap.error(f"--joints takes the {ARM}'s {count} joints, not {len(joints)}")
     # the devices themselves: claimed first, so the drawing stack's idle viewer feed lets go of them (wrist_claim)
-    claim = None if a.fake or a.from_owner else wrist_claim.Claim()
-    try:
-        cams = open_cameras(a.fake, a.from_owner, a.arm)
-        try:
-            path = capture(cams, a.dir, a.k, joints, a.carriage, time.time(), a.frames)
-        finally:
-            for c in cams:
-                c.close()
-    finally:
-        if claim is not None:
-            claim.release()
+    with contextlib.ExitStack() as stack:
+        if not (a.fake or a.from_owner):
+            stack.callback(wrist_claim.Claim().release)
+        cams = open_cameras(a.fake, a.from_owner)
+        for cam in cams:
+            stack.callback(cam.close)
+        path = capture(cams, a.dir, a.k, joints, time.time(), a.frames)
     print(f"wrote {path}")
     return 0
 

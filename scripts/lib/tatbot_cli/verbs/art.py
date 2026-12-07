@@ -17,6 +17,7 @@ def _swatch_args(p):
     p.add_argument("--inks", required=True, help="comma-separated catalogue ink ids: the palette load")
     p.add_argument("--substrate", default="silicone", choices=SUBSTRATES)
     p.add_argument("--width-mm", default="0.6", help="deposited line width")
+    p.add_argument("--min-delta-e", help="CIEDE2000 below which two recipes are one colour (default 2)")
     p.add_argument("--out", required=True, help="output directory for swatches.png and swatches.json")
 
 
@@ -30,13 +31,15 @@ def _swatch_args(p):
       invariants=("Colours come from config/inks.yaml; the report names the weakest evidence used.",
                   "No robot, camera or network access beyond provisioning the pinned interpreter."))
 def art_swatch(ctx, ns, rest):
+    optional = ["--min-delta-e", ns.min_delta_e] if ns.min_delta_e is not None else []
     return sh(ctx, SCRIPT, "swatch", "--inks", ns.inks, "--substrate", ns.substrate, "--width-mm", ns.width_mm,
-              "--out", ns.out, *rest)
+              "--out", ns.out, *optional, *rest)
 
 
 def _render_args(p):
     p.add_argument("program", help="a tatbot-program from `tatbot ros compile`")
     p.add_argument("--substrate", default="silicone", choices=SUBSTRATES)
+    p.add_argument("--width-mm", help="deposited line width where the tool has no measured one")
     p.add_argument("--spread-mm", default="0", help="ink spread blur for skin; larger previews ageing")
     p.add_argument("--out", required=True, help="output directory for render.png and render.json")
 
@@ -52,8 +55,9 @@ def _render_args(p):
       invariants=("A prediction labelled with its weakest ink evidence, not the compile preview.",
                   "Minutes fill missing compiler costs with historical dip gaps and rinse/swap allowances."))
 def art_render(ctx, ns, rest):
+    optional = ["--width-mm", ns.width_mm] if ns.width_mm is not None else []
     return sh(ctx, SCRIPT, "render", ns.program, "--substrate", ns.substrate, "--spread-mm", ns.spread_mm,
-              "--out", ns.out, *rest)
+              "--out", ns.out, *optional, *rest)
 
 
 def _profile_args(p):
@@ -71,7 +75,7 @@ def _profile_args(p):
                                  "python/tatbot_art/src/tatbot_art/timing.py"), doc="docs/art.md",
       example=("/tmp/out/program.json", "--out", "/tmp/time-profile"),
       invariants=("Uses the program's recorded compiler estimate; no motion planning or rig access.",
-                  "Fixed allowances fill missing workflow costs once; initial and same-tool/ink selections are free.",
+                  "Fixed allowances fill missing workflow costs once; initial (without rinse_first) and same-tool/ink selections are free.",
                   "The report separates compiler estimates, historical gaps and user-supplied allowances."))
 def art_profile(ctx, ns, rest):
     flags = [s for k in ("dip", "rinse", "swap") if getattr(ns, f"{k}_s") is not None
@@ -85,8 +89,8 @@ def _separate_args(p):
     p.add_argument("--inks", help="comma-separated catalogue ink ids, at most five (with --brief: the art's own)")
     p.add_argument("--width-mm", help="drawn width; the height follows the image (with --brief: the placed one)")
     p.add_argument("--fit", action="store_true",
-                   help="instead of --width-mm, the widest the page holds: --stencil's print at --at, else the "
-                        "nominal; on a print with markers, the widest that also keeps its marker budget")
+                   help="fit the canvas to the page at --at (the --stencil print or the nominal page), "
+                        "stepping down in width if needed to keep the print's marker budget")
     p.add_argument("--allow-marker-loss", action="store_true",
                    help="draw over the print's markers past the marker budget (a sheet fixed on its mount); with "
                         "--fit, keep the widest the page holds")
@@ -95,7 +99,8 @@ def _separate_args(p):
     p.add_argument("--style", choices=("flash", "geometric", "linocut"),
                    help="default flash, or the art's own with --brief")
     p.add_argument("--out", required=True, help="output directory")
-    p.add_argument("--app", help="activated DBV3 Premium 1.6.22; without it the jobs are only planned")
+    p.add_argument("--app", help="activated DBV3 Premium 1.6.22 to acquire DBV3 layers. Omit to plan "
+                                 "those jobs or to build a design made entirely of offset layers")
     p.add_argument("--substrate", default="silicone", choices=SUBSTRATES)
     p.add_argument("--no-mixes", action="store_true", help="single-ink tints only")
     p.add_argument("--fill", default="packed",
@@ -125,19 +130,22 @@ def _separate_args(p):
                "--out", "/tmp/sep", "--app", "/opt/drawingbotv3"),
       invariants=("DBV3 makes every path but the offset fill's (tatbot_art.offset); the separation writes their sources.",
                   "With --brief the width is the one placed in Inkmap; the crop must match the brief's art_px.",
-                  "With --fit the width is the widest whose canvas the page holds; the design is never turned.",
+                  "With --fit the design keeps its orientation and steps down from the page-fit width for "
+                  "the print's marker budget unless --allow-marker-loss is set.",
                   "A design that cannot fit its page is refused before DBV3 runs.",
                   "The inks file is a draft: its caps are assumed, not read from the palette."))
 def art_separate(ctx, ns, rest):
     args = ["separate", *([ns.image] if ns.image else []), "--out", ns.out, "--substrate", ns.substrate,
             "--fill", ns.fill]
-    for name in ("inks", "width_mm", "brief", "placement", "style", "app", "stencil", "tone", "overlap_mm"):
-        if value := getattr(ns, name):
+    for name in ("inks", "width_mm", "brief", "placement", "style", "app", "stencil", "tone"):
+        if (value := getattr(ns, name)) is not None:
             args += [f"--{name.replace('_', '-')}", value]
     for name in ("tool", "pitch_mm"):
         for value in getattr(ns, name) or []:
             args += [f"--{name.replace('_', '-')}", value]
-    if ns.at:
+    if ns.overlap_mm is not None:
+        args += [f"--overlap-mm={ns.overlap_mm}"]
+    if ns.at is not None:
         args += [f"--at={ns.at}"]
     for flag in ("no_mixes", "fit", "allow_marker_loss"):
         if getattr(ns, flag):
@@ -166,7 +174,7 @@ def _tiles_args(p):
       example=("--plan", "/tmp/corpus/flow/prompts-r6.json", "--corpus", "/tmp/corpus", "--stencil",
                "/tmp/stencil-forearm18", "--out", "/tmp/corpus/tiles-r6.json", "--app", "/opt/drawingbotv3"),
       invariants=("Only a round proposed with --tile, on a print of that tile: no design is fitted down to one.",
-                  "Each design is `tatbot art separate --fit --stencil`: the widest it fits, compiled at the centre.",
+                  "Each design uses `tatbot art separate --fit --stencil` at the print's centre.",
                   "One design that fails does not stop the rest; the index lists it and the command exits nonzero.",
                   "Writes files only; drawing stays an explicit tatbot ros draw."))
 def art_tiles(ctx, ns, rest):
@@ -219,6 +227,8 @@ def _shade_args(p):
     p.add_argument("--tool", default="lutin-3rl-bugpin", help="the cartridge's datasheet id: its mark's width")
     p.add_argument("--row-deg", help="a magnum's needle row on the page, CCW from +x (default: along the print's x)")
     p.add_argument("--pitch-mm", help="between neighbouring strokes (default: the mark's width)")
+    p.add_argument("--floor", help="tone under this draws nothing (default 0.05)")
+    p.add_argument("--rise-mm", help="shortest path for deposition to rise from 0 to 1 (default 4)")
     p.add_argument("--ink", default="true_black", help="catalogue ink id the render draws with")
     p.add_argument("--substrate", default="silicone", choices=SUBSTRATES)
     p.add_argument("--out", required=True,
@@ -226,7 +236,7 @@ def _shade_args(p):
 
 
 @verb(noun="art", verb="shade", tier=OFFLINE, visibility="public", audience="advanced",
-      disposition="designs whip or pendulum shading and judges it before the robot can draw deposition",
+      disposition="designs whip or pendulum shading with per-point deposition, previews it and writes artwork for tatbot ros compile",
       effects=("read_files", "write_files", "start_process", "network"),
       summary="a tone image as whip strokes or pendulum zigzags whose deposition fades with the tone, rendered",
       args=_shade_args, wraps=(*WRAPS, "python/tatbot_art/src/tatbot_art/shade.py",
@@ -239,10 +249,31 @@ def _shade_args(p):
                   "fade_lift_mm; preview-program.json only previews and times the strokes.",
                   "Deposition never rises along a stroke faster than 1 per --rise-mm (default 4 mm)."))
 def art_shade(ctx, ns, rest):
-    optional = [arg for name in ("angle_deg", "row_deg", "pitch_mm") if getattr(ns, name) is not None
-                for arg in (f"--{name.replace('_', '-')}", getattr(ns, name))]
-    return sh(ctx, SCRIPT, "shade", ns.image, "--width-mm", ns.width_mm, "--technique", ns.technique,
+    optional = [f"--{name.replace('_', '-')}={getattr(ns, name)}"
+                for name in ("angle_deg", "row_deg") if getattr(ns, name) is not None]
+    optional += [arg for name in ("pitch_mm", "floor", "rise_mm") if getattr(ns, name) is not None
+                 for arg in (f"--{name.replace('_', '-')}", getattr(ns, name))]
+    return sh(ctx, SCRIPT, "shade", ns.image, f"--width-mm={ns.width_mm}", "--technique", ns.technique,
               "--tool", ns.tool, "--ink", ns.ink, "--substrate", ns.substrate, "--out", ns.out, *optional, *rest)
+
+
+def _palette_args(p):
+    p.add_argument("images", nargs="+", help="flat-colour source images, one piece each")
+    p.add_argument("--width-mm", required=True, help="drawn width of every piece")
+    p.add_argument("--out", required=True, help="output directory for palette.json")
+
+
+@verb(noun="art", verb="palette", tier=OFFLINE, visibility="public", audience="advanced",
+      disposition="chooses the inks to load before separating, and which ink to order next",
+      effects=("read_files", "write_files", "start_process", "network"),
+      summary="the inks to load per piece and for the collection, lightest first, with the mixes that earn "
+              "their place and what each hue the catalogue lacks would be worth",
+      args=_palette_args, wraps=(*WRAPS, "python/tatbot_art/src/tatbot_art/palette.py",
+                                 "python/tatbot_art/src/tatbot_art/gamut.py"), doc="docs/art.md",
+      example=("/tmp/wave.png", "/tmp/starry.png", "--width-mm", "100", "--out", "/tmp/palette"),
+      invariants=("Minutes are predicted from coverage to rank loads; `tatbot art render` times a compiled program.",))
+def art_palette(ctx, ns, rest):
+    return sh(ctx, SCRIPT, "palette", *ns.images, "--width-mm", ns.width_mm, "--out", ns.out, *rest)
 
 
 def _wall_args(p):
@@ -258,7 +289,9 @@ def _wall_args(p):
       disposition="turns a round of generated designs into the voting wall's documents",
       effects=("read_files", "write_files", "start_process", "network"),
       summary="a round's designs as voting-wall documents: genes, views, minutes and fidelity",
-      args=_wall_args, wraps=(*WRAPS, "python/tatbot_art/src/tatbot_art/loop.py"), doc="docs/art.md",
+      args=_wall_args, wraps=(*WRAPS, "python/tatbot_art/src/tatbot_art/loop.py",
+                              "python/tatbot_art/src/tatbot_art/pyramid.py",
+                              "python/tatbot_art/src/tatbot_art/wall_previews.py"), doc="docs/art.md",
       example=("--round", "1", "--plan", "/tmp/corpus/flow/prompts.json", "--corpus", "/tmp/corpus", "--assets",
                "/tmp/corpus/wall/assets.json", "--out", "/tmp/r1-designs.json"))
 def art_wall(ctx, ns, rest):
@@ -321,9 +354,9 @@ def _promote_args(p):
 
 
 @verb(noun="art", verb="promote", tier=OFFLINE, visibility="public", audience="advanced",
-      disposition="spends DBV3 time only where votes earned it: kept sketches drawn, kept drawings fill-studied",
+      disposition="spends DBV3 time only where votes earned it: kept or starred sketches drawn, kept drawings fill-studied",
       effects=("read_files", "write_files", "start_process", "network"),
-      summary="the design pyramid's next pass: draw kept sketches, study kept drawings in every fill",
+      summary="the design pyramid's next pass: draw kept or starred sketches, study kept drawings in every fill",
       args=_promote_args, wraps=(*WRAPS, "python/tatbot_art/src/tatbot_art/pyramid.py",
                                  "python/tatbot_art/src/tatbot_art/pipeline.py"), doc="docs/art.md",
       example=("--designs", "/tmp/designs.json", "--votes", "/tmp/votes.json", "--corpus", "/tmp/corpus", "--out",

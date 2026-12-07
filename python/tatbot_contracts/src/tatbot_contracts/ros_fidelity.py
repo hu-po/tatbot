@@ -1,4 +1,4 @@
-"""Slot-isolated, two-sided ink fidelity after independent printed-border registration."""
+"""Clear-area, two-sided ink fidelity after independent printed-border registration."""
 from __future__ import annotations
 
 import hashlib
@@ -12,7 +12,7 @@ PAPER_CLOSE_M = .005    # local paper estimate: wider than the 0.5 mm ballpoint 
                         # 3.7 mm smear; metrics on the real views held within 0.01 for 3-6 mm
 INK_RATIO = .85         # ink is darker than this share of the local paper: paper 2 mm clear of every line
                         # read >= 0.90 at its 1st percentile, ink centrelines 0.54-0.79 at their median
-SHADE_RATIO = .65       # a local paper estimate darker than this share of the slot's white is shadow or a
+SHADE_RATIO = .65       # a local paper estimate darker than this share of the clear area's white is shadow or a
                         # smear wider than PAPER_CLOSE_M; the two cannot be told apart, so the view is refused
 TOLERANCE_M = .0005     # ink within this of the plan is on it: one native wrist pixel at the aim distance
                         # (0.18 m / fx 651 = 0.28 mm) plus the per-view border registration sigma (<= 0.24 mm)
@@ -27,15 +27,15 @@ def identity():
             for p in (Path(__file__), Path(inspect.__file__))}}
 
 
-def _registered(image, border, centre, extent, ppm):
+def _registered(image, border, centre, extent, ppm, gx, gy):
     import cv2
-    from tatbot_session.inspect import page_grid, to_image_px
+    from tatbot_session.inspect import to_image_px
 
     scale = np.asarray(border['scale'], float)
     angle = border['theta_rad']
-    transform = np.array([[scale[0], -angle], [angle, scale[1]]])
+    cos_a, sin_a = np.cos(angle), np.sin(angle)
+    transform = np.array([[scale[0] * cos_a, -scale[0] * sin_a], [scale[1] * sin_a, scale[1] * cos_a]])
     shift = np.array([border['tx_m'], border['ty_m']]) + np.asarray(centre)*(1-scale)
-    gx, gy = page_grid(extent, ppm)
     raw = (np.c_[gx.ravel(), gy.ravel()]-shift) @ np.linalg.inv(transform).T
     uv = to_image_px(raw, extent, ppm) - .5
     return cv2.remap(image, uv[:, 0].reshape(gx.shape).astype(np.float32),
@@ -55,7 +55,7 @@ def _observed(image, roi, ppm):
         return None, 'slot is outside the observed image'
     if valid.sum() < .95*roi.sum():
         return None, 'slot not fully observed'
-    # Ink is judged against the paper around it, so the arm's shadow across a slot is not ink.
+    # Ink is judged against the paper around it, so the arm's shadow across the clear area is not ink.
     size = int(round(PAPER_CLOSE_M*1000*ppm)) | 1
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
     paper = cv2.GaussianBlur(cv2.morphologyEx(gray, cv2.MORPH_CLOSE, kernel).astype(np.float32), (0, 0), size/4)
@@ -94,7 +94,7 @@ def _expected(program, shape, extent, ppm):
 
 
 def _align(expected, ink, radius, tolerance):
-    """The shift of the plan onto the slot's ink by normalised correlation, so a wide dark region does not
+    """The shift of the plan onto the clear area's ink by normalised correlation, so a wide dark region does not
     outscore the drawing's shape. Ambiguous when near-equal peaks lie farther apart than the metrics'
     tolerance (a straight line along itself); a spread within it cannot change them."""
     import cv2
@@ -114,7 +114,7 @@ def _align(expected, ink, radius, tolerance):
 def _metrics(expected, center, ink, ppm, overlap, *, alignment=None):
     import cv2
 
-    radius = max(1, round(ALIGN_RADIUS_M*1000*ppm))  # only this slot's ink enters the search
+    radius = max(1, round(ALIGN_RADIUS_M*1000*ppm))  # only the clear area's ink enters the search
     tolerance = TOLERANCE_M*1000*ppm
     dx, dy, ambiguous = _align(expected, ink, radius, tolerance) if alignment is None else alignment
     transform = np.float32([[1, 0, dx], [0, 1, dy]])
@@ -126,7 +126,7 @@ def _metrics(expected, center, ink, ppm, overlap, *, alignment=None):
     union, intersection = (aligned | ink).sum(), (aligned & ink).sum()
     spill = ink & (to_plan > tolerance)
     widths = 2*cv2.distanceTransform(ink.astype(np.uint8), cv2.DIST_L2, 5)[samples & ink]/ppm
-    # Planned pixels the shift carries out of the slot count as missing: ink outside a slot is not scored.
+    # Planned pixels the shift carries out of the clear area count as missing: ink outside it is not scored.
     missing = max(0, int(expected.sum()) - int((aligned & (to_ink <= tolerance)).sum())) / max(1, expected.sum())
     found = bool(ink.any() and not ambiguous and max(abs(dx), abs(dy)) < radius and intersection/max(1, union) >= .2)
     return {'alignment_found': found, 'alignment_ambiguous': ambiguous,
@@ -151,7 +151,7 @@ def _resources(program, shape, extent, ppm, bounds, ink, aggregate):
     shift = (round(dx*1000*ppm), round(-dy*1000*ppm), aggregate['alignment_ambiguous'])
     matrix = np.float32([[1, 0, shift[0]], [0, 1, shift[1]]])
     size = (ink.shape[1], ink.shape[0])
-    masks, centers, distances, overlaps, identifiers = [], [], [], [], []
+    footprints, distances = [], []
     for resource in program['resources']:
         ops = [op for op in program['ops'] if op.get('resource_id') == resource['id']]
         expected, center, overlap = _expected({**program, 'ops': ops}, shape, extent, ppm)
@@ -159,24 +159,21 @@ def _resources(program, shape, extent, ppm, bounds, ink, aggregate):
             continue
         mask = expected[bounds]
         aligned = cv2.warpAffine(mask.astype(np.uint8), matrix, size).astype(bool)
-        masks.append(mask)
-        centers.append(center[bounds])
+        footprints.append((resource['id'], mask, center[bounds], overlap))
         distances.append(cv2.distanceTransform((~aligned).astype(np.uint8), cv2.DIST_L2, 5))
-        overlaps.append(overlap)
-        identifiers.append(resource['id'])
     if not distances:
         return {}
     distances = np.asarray(distances)
     nearest = distances.min(axis=0)
     unique = (np.abs(distances-nearest) <= .01).sum(axis=0) == 1
     output = {}
-    for index, resource_id in enumerate(identifiers):
-        region = unique & (np.abs(distances[index]-nearest) <= .01)
-        aligned = cv2.warpAffine(masks[index].astype(np.uint8), matrix, size).astype(bool)
+    for (resource_id, mask, center, overlap), distance in zip(footprints, distances, strict=True):
+        region = unique & (np.abs(distance-nearest) <= .01)
+        aligned = distance == 0
         coverage = float((aligned & region).sum()/max(1, aligned.sum()))
         output[resource_id] = {'attribution': 'geometric proximity; pigment unresolved',
             'unique_footprint_fraction': coverage, 'color_accuracy': None,
-            'metrics': _metrics(masks[index], centers[index], ink & region, ppm, overlaps[index], alignment=shift) if coverage == 1 else None,
+            'metrics': _metrics(mask, center, ink & region, ppm, overlap, alignment=shift) if coverage == 1 else None,
             'reason': None if coverage == 1 else 'overlapping footprints cannot be assigned without pigment evidence'}
     return output
 
@@ -189,11 +186,10 @@ def measure(image, program, border, centre, extent, ppm):
     registration = [*border['scale'], border['theta_rad'], border['tx_m'], border['ty_m'], *border['sigma'][:2]]
     if not np.all(np.isfinite(registration)) or min(border['scale']) <= 0:
         return {'valid': False, 'reason': 'printed-border registration is degenerate'}
-    image = _registered(image, border, centre, extent, ppm)
-    at = np.zeros(2)
-    half = np.asarray(program['page']['clear_m'])/2
     gx, gy = page_grid(extent, ppm)
-    roi = (np.abs(gx-at[0]) <= half[0]) & (np.abs(gy-at[1]) <= half[1])
+    image = _registered(image, border, centre, extent, ppm, gx, gy)
+    half = np.asarray(program['page']['clear_m'])/2
+    roi = (np.abs(gx) <= half[0]) & (np.abs(gy) <= half[1])
     ink, reason = _observed(image, roi, ppm)
     if reason:
         return {'valid': False, 'reason': reason}

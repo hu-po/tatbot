@@ -20,8 +20,8 @@ Here it is durable the moment it exists:
            retry loop, and deletes the agent branch. No cherry-picks: SHAs match.
 - `park`   pushes whatever exists (a wip commit if needed) with a stated reason.
 - `sweep`  (hourly timer) autosaves idle dirty worktrees as wip commits, pushes
-           anything unpushed, fast-forwards the mirror (unless it is pinned: a
-           deploy checkout advanced by hand), prunes merged branches
+           anything unpushed, fast-forwards the mirror, prunes merged branches,
+           deploys the station's agent harness on the station when it is idle,
            and reports what is stale.
 - `hook`   the Claude Code SessionStart and Stop hooks, and the git hooks: a
            session cannot end with unlanded, unparked work.
@@ -33,6 +33,7 @@ Everything is stdlib and runs from a bare clone. Exit codes follow the CLI:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import datetime as dt
 import getpass
 import hashlib
@@ -52,7 +53,7 @@ SCHEMA = "tatbot.work/1"
 BRANCH_PREFIX = "agent"
 AUTOSAVE_AFTER_MIN = 30
 STALE_AFTER_H = 24
-IDLE_PRUNE_AFTER_H = 24
+IDLE_PRUNE_AFTER_H = 1
 MIRROR_RESCUE_AFTER_H = 24
 STOP_BLOCK_LIMIT = 3
 LAND_RETRIES = 5
@@ -92,12 +93,6 @@ def mirror_of(path: Path) -> Path:
     return common.parent if common.name == ".git" else common
 
 
-def pinned(mirror: Path) -> bool:
-    """A deploy checkout that moves only when someone advances it to a landed sha
-    (the station's): the sweeper still serves its worktrees but never pulls it."""
-    return out(mirror, "config", "--bool", "tatbot.pinned", check=False) == "true"
-
-
 def is_main_worktree(path: Path) -> bool:
     git_dir = out(path, "rev-parse", "--path-format=absolute", "--git-dir")
     common = out(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
@@ -119,6 +114,66 @@ def this_node() -> str:
         return tatbot_nodes.this_node(tatbot_nodes.load(Path(__file__).resolve().parents[2]))
     except Exception:  # noqa: BLE001 - a bare clone has no node map; the hostname still names the branch
         return os.uname().nodename.split(".")[0]
+
+
+def holds_role(mirror: Path, role: str) -> bool:
+    try:
+        nmap = tatbot_nodes.load(mirror)
+        return role in tatbot_nodes.roles_of(nmap, tatbot_nodes.this_node(nmap))
+    except Exception:  # noqa: BLE001 - a bare clone has no node map, so it holds no role
+        return False
+
+
+# Other repositories an agent reads for context beside this one follow their main on every node: the
+# `__context_checkouts__` stanza of config/nodes.json lists them. The script takes them as name, URL pairs (`-`:
+# never clone) and prints a line a checkout: its name, then its new head or why it was left (`busy`: off main
+# or holding edits, which are somebody's work).
+CONTEXT_SYNC = r"""
+while [ $# -ge 2 ]; do
+    repo=$1 url=$2 d="$HOME/$1"; shift 2
+    if [ ! -d "$d/.git" ]; then
+        if [ "$url" != - ] && git clone -q "$url" "$d"; then echo "$repo cloned"; else echo "$repo missing"; fi
+        continue
+    fi
+    git -C "$d" fetch -q origin || { echo "$repo fetch-failed"; continue; }
+    if [ "$(git -C "$d" branch --show-current)" != main ] || [ -n "$(git -C "$d" status --porcelain)" ]; then echo "$repo busy"; continue; fi
+    if git -C "$d" merge -q --ff-only origin/main; then echo "$repo $(git -C "$d" rev-parse --short HEAD)"; else echo "$repo diverged"; fi
+done
+"""
+
+
+def sync_context(mirror: Path) -> dict | None:
+    """Fast-forward the context checkouts on every node that holds a role, from the agent node's sweep. Most
+    nodes run no sweeper of their own, and one such checkout was 574 commits behind on 2026-11-22."""
+    listed = tatbot_nodes.context_checkouts(mirror)
+    if not listed:
+        return None
+    pairs = " ".join(f"{name} {url or '-'}" for name, url in listed.items())
+    nmap = tatbot_nodes.load(mirror)
+    me = tatbot_nodes.this_node(nmap)
+
+    def sync(node: str) -> str:
+        script = ["bash", "-c", f"bash -s -- {pairs}"]
+        argv = script if node == me else ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+                                          tatbot_nodes.ssh_target(nmap, node), f"bash -s -- {pairs}"]
+        try:
+            r = subprocess.run(argv, input=CONTEXT_SYNC, capture_output=True, text=True, timeout=180, check=False)
+        except subprocess.TimeoutExpired:
+            return "timed out"
+        return ", ".join(r.stdout.strip().splitlines()) or f"unreachable: {r.stderr.strip()[-120:]}"
+
+    nodes = [n for n in nmap if tatbot_nodes.roles_of(nmap, n) and (n == me or tatbot_nodes.ssh_target(nmap, n))]
+    with concurrent.futures.ThreadPoolExecutor(max(1, len(nodes))) as pool:
+        return {"action": "sync_context", "nodes": dict(zip(nodes, pool.map(sync, nodes), strict=True))}
+
+
+def deploy_station(mirror: Path) -> dict:
+    """The station's agent harness follows main like its checkout: scripts/station_deploy.sh --auto deploys it
+    when station/ changed and nobody is using the station (exit 6 when it is in use)."""
+    r = subprocess.run(["bash", str(mirror / "scripts" / "station_deploy.sh"), "--auto"],
+                       capture_output=True, text=True, timeout=600, check=False)
+    said = (r.stdout + r.stderr).strip().splitlines()
+    return {"action": "deploy_station", "ok": r.returncode == 0, "exit": r.returncode, "said": said[-1] if said else ""}
 
 
 def utc() -> str:
@@ -648,12 +703,14 @@ def cmd_sweep(a) -> int:
                 ok = git(mirror, "push", "--quiet", "origin", "--delete", r["branch"], check=False, timeout=60).returncode == 0
                 actions.append({"action": "prune_merged_remote", "branch": r["branch"], "ok": ok})
         _rescue_mirror(mirror, a, actions)
-        if pinned(mirror):
-            actions.append({"action": "fast_forward_mirror", "skipped": "pinned (tatbot.pinned)"})
-        elif not porcelain(mirror) and is_main_worktree(mirror):
+        if not porcelain(mirror) and is_main_worktree(mirror):
             r = git(mirror, "pull", "--quiet", "--ff-only", "origin", "main", check=False, timeout=120)
             actions.append({"action": "fast_forward_mirror", "ok": r.returncode == 0,
                             "head": out(mirror, "rev-parse", "--short", "HEAD")})
+        if holds_role(mirror, "station"):
+            actions.append(deploy_station(mirror))
+        if holds_role(mirror, "agent") and (synced := sync_context(mirror)):
+            actions.append(synced)
         s = summary(mirror)
         s["actions"] = actions
         run.event("sweep.done", actions=actions, unlanded=s["unlanded"], stale_remote=s["stale_remote"])
@@ -676,9 +733,6 @@ def cmd_init(a) -> int:
     done = []
     git(mirror, "config", "tatbot.mirror", "true")
     done.append("mirror marked (tatbot.mirror=true): commits there are refused by the pre-commit hook")
-    if a.pinned:
-        git(mirror, "config", "tatbot.pinned", "true")
-        done.append("mirror pinned (tatbot.pinned=true): the sweeper never fast-forwards it; advance it by hand")
     if out(mirror, "config", "core.hooksPath", check=False) != "scripts/githooks":
         git(mirror, "config", "core.hooksPath", "scripts/githooks")
         done.append("hooks armed (core.hooksPath=scripts/githooks)")
@@ -845,7 +899,6 @@ def main(argv: list[str] | None = None) -> int:
     s.set_defaults(fn=cmd_sweep)
     s = sub.add_parser("init")
     s.add_argument("--no-timer", action="store_true")
-    s.add_argument("--pinned", action="store_true")
     s.set_defaults(fn=cmd_init)
     s = sub.add_parser("hook")
     s.add_argument("event", choices=("stop", "session-start", "post-commit", "pre-commit-guard"))

@@ -1,7 +1,7 @@
 ---
 summary: Inkmap places tattoo source art on an MHR/SOMA body and exports a brief for the art pipeline
 tags: [web, design, preview]
-updated: 2026-11-02
+updated: 2026-11-23
 audience: [artist, dev, contributor]
 ---
 
@@ -28,6 +28,30 @@ omits a required side, names a multi-site zone, or leaves a relative direction
 open, Inkmap shows concrete candidates and waits for a choice. A manual click
 is the inverse input mode: the atlas describes and validates the chosen anchor
 through the same contract.
+
+On the palms-down SOMA rest mesh, the knuckle band follows the four registered
+metacarpophalangeal joints from index to little finger. The palm ends on the
+underside of that joint line. The shoulder cap tapers along the outer upper
+arm to the skin over the deltoid insertion. These landmarks come from the
+BodyParts3D registration.
+
+To rebuild the atlas and its placement examples, run these commands from the
+repository root with Node.js 22.12 or later.
+
+```bash
+npm ci --prefix web/inkmap
+node --experimental-strip-types web/inkmap/tools/build_atlas.ts
+node --experimental-strip-types web/inkmap/tools/build_inklang_corpus.ts
+```
+
+When `mhr-soma-v1.regions.json` changes, rebuild the body anatomy asset in
+`web/inkmap/public/bodies/anatomy/` from the same repository root.
+
+```bash
+uv run --no-project --python 3.12 --with numpy --with scipy python scripts/build_body_anatomy.py --fetch
+```
+
+If you already have the BodyParts3D archive, replace `--fetch` with `--archive PATH_TO_ZIP`.
 
 ## Develop
 
@@ -58,7 +82,9 @@ Preparation runs the full Inkmap typecheck/unit/build/development-browser/
 production-browser suite, then copies the complete static bundle outside the
 repository. Its manifest hashes every bundle file plus the source revision,
 schemas, body/design assets, build inputs, runtime endpoint, and
-disable-consumer rollback. The release-gates file is recorded as a snapshot
+disable-consumer rollback. Bound source paths are relative to the checkout and
+must resolve to existing files inside it, including the nested anatomy assets.
+The release-gates file is recorded as a snapshot
 digest, not a bound input, because approval edits that file by design. It
 remains `prepared_not_authorized`; it neither edits approvals nor deploys.
 An approval binds the packet by writing the manifest's `content_sha256` into
@@ -69,10 +95,10 @@ checkout before it reads credentials, so a packet whose bundle, schemas, or
 body assets no longer match the source cannot be uploaded:
 `tatbot inkmap deploy --artifact-dir /tmp/inkmap-release`.
 
-### The editor
+## The editor
 
 The editor is canvas-first: the body fills the stage, and one contextual panel beside it — a dock on desktop, a stacked tray
-on touch screens narrower than 768 px; a desktop window dragged narrow keeps
+on touch screens up to 768 px; a desktop window dragged narrow keeps
 its dock — shows only the step at hand:
 
 - **Choose** — the library (six recent or curated thumbnails, **Browse all**,
@@ -88,7 +114,7 @@ its dock — shows only the step at hand:
   tattoo is the same state; Cancel restores its accepted values exactly and
   one Accept is one undo step. **Draw earlier** and **Draw later** set the
   order, and **Download source image** returns the art's own bytes.
-- **Ready** — the placement list, **Add artwork**, **Export brief**.
+- **Ready** — the placement list, **Add artwork**, **Export brief**, **Placement card**.
 
 **Adjust** also says what the chosen size means downstream ([below](#fit-and-cost)).
 
@@ -106,8 +132,8 @@ design's original file; **Placement card (HTML)**; **Mockup image (JPEG)**, the
 current view of the body; **Project backup (JSON)**; and, under *Advanced*, the
 v7 **placement file** and loading one. A refusal is reported beside the action
 that produced it, in the stage's one message region and in the menu. **View**
-holds the camera presets, pose, skin tone, atlas, grid, neutral light and the
-quality overlay; Undo/Redo and Fit/Focus stay in the bar. **New project**
+holds **Inspect simulated stroke**, the camera presets, pose, skin tone, atlas,
+neutral light and the quality overlay; Undo/Redo and Fit/Focus stay in the bar. **New project**
 under File replaces the current project with an empty one after a confirmation
 that names what it holds; the library, pose and skin tone stay.
 
@@ -122,14 +148,8 @@ its button.
 
 ### Source art
 
-A design is a `tatbot.inkmap-art/1` record ([design format](design-format.md#source-art)):
-the image bytes, their digest and pixel size, `art_px` (the rectangle the art
-occupies), where it came from and on what licence, and optionally the inks and
-style it was drawn for. `art_px` follows the art pipeline's own rule: the box
-around every pixel that is not paper (light and neutral, CIELAB L\* above 85 and
-chroma under 12), padded by 3% of the longer side. Inkmap draws that crop with
-the paper made transparent, so the skin shows through where the separation
-leaves no ink, and the placed width is the crop's width.
+The width you set on the body applies to the [source art crop](design-format.md#source-art)
+(`art_px`). Inkmap shows the crop with the paper transparent so the skin shows through.
 
 Inkmap and the art pipeline read an image alike, or the art a person approves is
 not the art drawn: transparency lies over white paper, and a photo stands as its
@@ -142,8 +162,7 @@ is three designs kept from the art wall, generated with Google Flow:
 names its JPEG, digest, size, `art_px` (computed by the art pipeline) and the
 inks its separation used. They are not dedicated to the public domain
 ([LICENSE.txt](../web/inkmap/public/designs/LICENSE.txt)). The same designs
-supply the five-pose showcase. The former DBV3 defaults, `dbv3-orbit`,
-`dbv3-sprout` and `dbv3-ridges`, are simulator fixtures in
+supply the five-pose showcase. The former DBV3 defaults `dbv3-sprout` and `dbv3-ridges` are simulator fixtures in
 `config/sim2/acquired/`.
 
 **Import art** takes PNG and JPEG files, several at once. A JSON file with the
@@ -189,10 +208,41 @@ design its page cannot hold.
   flagged 4 that drew, so it is a warning.
 - **Overlaps.** Other designs whose art rectangles share this one's skin, here and in the placement list. Each
   design is its own separation and stencil, so two on the same skin are two sessions drawn over each other.
+  The panel refreshes after edits settle and lists a neighbour when at least 3% of either rectangle overlaps.
 - **Inks.** What the art pipeline will load: the art record's `palette`. Imported art starts with the catalogue inks
   nearest its colours, at most five; change them here. The list is `config/inkmap/inks.json`: every catalogue ink's id,
   name and colour, which a test holds to `config/inks.yaml`. It is what could be loaded, not what is. The lining blacks
-  are offered but never suggested, or one black design would suggest three blacks.
+  (so one black design does not suggest three blacks) and cap mixes are offered but never suggested.
+
+### Tissue prior for a placement
+
+In **Adjust → Tissue prior**, each SOMA face clipped by the artwork rectangle counts
+once, including faces under transparent parts of the image. The panel reports backing
+class shares, and the minimum and median of the available inward bone rays and of the
+nearest-bone distances separately. Each distance lists its own sample count. A
+missing ray can have a nearest-bone distance even on a low-confidence face.
+
+Corridor membership is the field's authored cutaneous-nerve confidence bit. The panel
+counts faces flagged for either bone/registration or corridor uncertainty once, with
+both counts alongside. Shares use all covered faces as their denominator and show
+counts alongside percentages, including shares below 1%. Missing
+nerve coverage, unknown backing and wholly unmapped tissue are identified separately.
+
+**Show backing on body** colors the posed reference surface by backing class and
+outlines the perimeter of the nerve corridors under the artwork. Opening the panel
+loads the shared field on demand. Closing it or collapsing the mobile tray clears the overlay. Its authority is
+**prior_only, not a measurement of this person**. The placement can be accepted
+and exported independently of the field. The field derives from BodyParts3D, © The
+Database Center for Life Science, licensed under CC Attribution 4.0 International.
+
+### Simulated stroke inspection
+
+Open **View → Inspect simulated stroke** and select the scenario folder from a
+body batch run. Inkmap overlays intended and deposited SOMA faces, marks
+anchor fallback, and measures each strike’s separation from recorded ink in
+the reference pose. Tissue support is **prior_only**. Open
+`web/inkmap/tests/fixtures/stroke-episode` to inspect seven recorded strikes
+on a synthetic finger.
 
 ### The robot render
 
@@ -203,9 +253,10 @@ muted colour and whatever a size lost. The strokes do not exist until DBV3 makes
 tatbot art separate --brief inkmap-brief.json --out sep --app /opt/drawingbotv3
 ```
 
-That writes `sep/inkmap-render.json` (a numbered folder each for several placements). **Load render**, in the Adjust
-panel or under File, shows it on the body in place of the art, and the panel gives the pipeline's minutes, dips and
-lost inks in place of the estimate, whether or not the render is showing. The placement card prints it too.
+That writes `sep/inkmap-render.json` (a numbered folder each for several placements). **Load render** in the Adjust
+panel (or **Load robot render…** under File) shows it on the body in place of the art, and the panel gives the pipeline's
+minutes, dips, rinses and lost inks in place of the estimate, whether or not the render is showing. The placement card prints it too.
+Inkmap checks the render schema, the record and image digests, and the PNG dimensions before showing those figures.
 
 - It is a picture, never strokes: the program's predicted ink over white, at the design's canvas.
 - Ink filters what lies under it, so the picture multiplies the lit skin. One render serves any skin tone, and what
@@ -233,25 +284,26 @@ size with a 50 mm bar to check the print against. A design past the page is show
 
 The distances lie along the skin, straight in the rest surface unfolded about the design, to landmarks a tape can
 start from, such as the tip of the elbow and the top of the shoulder. The turn is measured from the design's real
-direction on the surface to the top of the shoulder on an arm, the hip on a leg and the head elsewhere. Both are on
+direction on the surface to the top of the shoulder on an arm, the hip on a leg and the head on the torso; head and
+neck sites omit the landmark and turn guide. Both are on
 one nominal body: a starting point to measure against the person. The card takes the selected stencil tile, and
 refuses pending edits as the brief does.
 
 ### The tattoo brief
 
-**Export brief** writes `tatbot.inkmap-brief/1`
-([design format](design-format.md#tattoo-brief)): every accepted placement in
-drawing order, each with its art id, `width_mm`, height, rotation, mirror,
-anchor, site and sentence, and the art records it uses, byte for byte. It
-refuses pending edits. `tatbot art separate --brief brief.json --out DIR`
-separates one placement's image at its width, with the inks and style the art
-records when the command names none.
+Accept or cancel pending edits, then choose **Export brief** to save the
+[tattoo brief](design-format.md#tattoo-brief) in drawing order. Run
+`tatbot art separate --brief inkmap-brief.json --out DIR` to separate the designs at
+their placed widths. See [separating an Inkmap brief](art.md#from-an-inkmap-brief)
+for placement selection, ink and style overrides, and output folders.
 
 ### Projects, editing, and recovery
 
 The editor autosaves the current project in this browser's IndexedDB, including
 art, placements, pose, skin tone, camera, pending edits and up to 50 undo
-steps. The saved/saving/failed indicator describes local storage, not a cloud
+steps. An idle placement commit or a placement ignored because its design is
+missing leaves the autosave timer alone. The saved/saving/failed indicator
+describes local storage, not a cloud
 backup. **Project backup** downloads a portable `tatbot.inkmap-project/5`
 recovery copy; **Open project** restores it. Storage failures leave the
 in-memory project available for download and explicit retry, announced beside
@@ -287,7 +339,9 @@ editable. The brief and the **placement file** refuse pending edits and contain
 only accepted placements. Project recovery files may intentionally contain
 pending edits.
 
-Selecting a tattoo frames its surface site. Drag the tattoo itself to move its
+Placing a tattoo frames its surface site; selecting an existing one leaves the
+camera where it is so a drag starts in place, and **Focus** frames it. Drag the
+tattoo itself to move its
 canonical anchor; the yellow on-body ruler and adjacent handles resize or
 rotate it. Camera orbiting is disabled for the duration of those gestures so a
 single drag has one meaning. The same size/rotation operations remain available
@@ -338,42 +392,10 @@ status` is the health probe from any node (`--space` for the hosted one); and
 `tatbot inkgen deploy` publishes `web/inkgen` to its Space. A downloaded
 image is art Inkmap can import; the editor does not call the service itself.
 
-Inkgen is also a small product of its own: its page draws tattoo artwork from
-a subject, with a random seed by default (zero is a seed like any other, and
-the seed that was used is shown), keeps the last image while another draws,
-and offers **New variation** (the same subject, a seed nobody chose),
-**Download PNG** and the generation metadata as a file. The same seed
-reproduces the same image on that generator; a different GPU or runtime is not
-promised identical pixels.
-
-### Optional image providers
-
-Inkgen's source-image page and `/api/generate` also support fal, Google Gemini
-and OpenAI. Inkgen remains the no-key default. A provider and model picker
-exposes a masked key field only for cloud providers; it clears on provider
-change, **Clear key**, refresh, and every 15 minutes. The key passes through
-the generator backend to that provider. It is not saved in projects, downloads,
-logs, browser storage, or shared environment variables; Gradio run history is
-disabled. Hosted requests always require the visitor's key and never fall back
-to deployment credentials or another provider.
-
-For a local installation, copy the public `.env.example` to a private,
-git-ignored `.env` and fill only `FAL_KEY`, `GEMINI_API_KEY` or `OPENAI_API_KEY`
-as needed. The backend loads literal assignments; process environment wins.
-`INKGEN_PROVIDER=inkgen` remains the default. An explicit local cloud default
-uses API-only dependencies and skips loading the local model. Configuration
-belongs on the execution owner. Server-backed Space deployments use Hugging Face
-Secrets; static frontend configuration must not contain credentials.
-
-HTTP clients choose `provider` and send their key in `X-Provider-Key`. Local
-Inkgen keeps its existing request/result and reproducible batch contracts.
-Cloud results use `tatbot.inkgen-result/2`, with provider/model, actual dimensions,
-request parameters, available numeric usage, hashes and exact original output
-alongside the PNG preview. Seeds and immutable revisions can be unavailable.
-There is no automatic retry or paid-provider fallback. See
-`web/inkgen/README.md` for models, key handling and
-response details. This is text-to-image generation; acquisition and placement
-keep their existing boundaries.
+Inkgen is also a small product of its own, with optional fal, Google Gemini
+and OpenAI providers. Its page, providers, key handling, local configuration
+and response format are in `web/inkgen/README.md`, which is also the Space's
+landing page.
 
 ### Serving policy
 
@@ -396,10 +418,12 @@ policy and one inference gate (`web/inkgen/serving.py`, stdlib, model-free):
   copied, so `/api/health` keeps answering while the engine draws (it reports
   `inference_in_flight`, `inference_waiting` and the idle hold) and the
   ZeroGPU wrapper still finds the Gradio request it schedules against.
-- A request naming a **model or revision these weights are not** is refused
-  (400) before the line: the reply's `model`/`model_revision` are what drew
-  the image, never a caller's wish. Switching models is a restart with
-  `INKGEN_MODEL`, not a per-request surprise.
+- For the Inkgen provider, a model mismatch returns 400 before queueing.
+  A loaded engine or one with a known revision also checks the requested
+  revision there. On an API-only startup with an unresolved revision, the
+  first Inkgen render request takes the gate and attempts to resolve the
+  revision. A pin it cannot confirm returns 400 before quota is charged.
+  To switch the local model, restart with `INKGEN_MODEL`.
 
 `INKGEN_FAKE_ENGINE=1` serves all of this without weights (`fake_engine.py`,
 a deterministic PNG per seed): the adapter tests in `web/inkgen/tests/` drive
@@ -413,8 +437,10 @@ countdown. Health probes read that countdown, they never extend it, and a
 generation still running when the timer expires finishes first. On the Hub the
 Space owns the lifecycle and the timer is off. Starting one goes through the
 same idempotent `ctl -- start`, so a stale pidfile after an idle stop is normal
-rather than a crash. On a node with the role, `tatbot status` shows whether
-one is running and how long until it stops itself.
+rather than a crash. On a node with the role, `tatbot status` shows the
+running generator's idle countdown. A refused connection means no generator
+is listening on the default port. A timeout, HTTP error or invalid health reply leaves the
+`inkgen` observation `unknown` and the report incomplete.
 
 Which generator answers is an explicit choice, never a search. There are four
 kinds — the managed **fleet** worker (the only one anything here starts), an
@@ -440,18 +466,25 @@ copy with this repository off `sys.path` entirely, hashes everything into a
 `tatbot.inkgen-release-candidate/1` manifest, and stops. A payload that only
 imports inside the checkout is not a Space, and this is where that is decided.
 
+With `--artifact-dir`, the deploy checks that the directory contains only regular
+files, that its contents match the manifest inventory and hashes, and that the
+manifest digest and build stamp agree with the prepared metadata.
+
 A failed `hf upload` fails the deploy: nothing pipes its exit status away.
 `/api/health` reports the payload's build stamp and the script waits for
 *that* stamp — a healthy previous revision is a failure, not a pass.
 
 ### Batch generation
 
-`web/inkgen/batch.py` runs — or resumes — one image generation job. Interrupting
-it is safe: rerun the same command. A request's identity comes from its
-content — `<subject-slug>-<nth occurrence>`, and a seed derived from that key —
-so inserting, reordering or sharding a job leaves every existing request where
-it was. Cache keys bind the resolved model revision and every generation
-setting. Resume verifies retained bytes against the ledger and regenerates
+`web/inkgen/batch.py` runs one image generation job. To resume after an
+interruption, rerun the same command. Each item key combines the subject
+slug and its occurrence count. The job seed and item key determine the image seed.
+The frozen job also records output order, so reordering distinct subjects
+requires a new job directory even when their image seeds stay the same.
+Each raster cache key includes the requested subject, style, seed and
+generation settings, including the model revision frozen for the job.
+For an HTTP batch, set `INKGEN_MODEL_REVISION` on the client to pin that
+revision. Resume verifies retained bytes against the ledger and regenerates
 what does not match as a new counted attempt. One worker holds the job; a
 second gets a busy refusal. The results are source images: Inkmap places
 them, and the art pipeline separates them for the robot.
@@ -463,19 +496,14 @@ configuration involved, which is what the Space payload needs:
 python web/inkgen/batch.py run ./job --subject "a swallow" --count 4 --api http://127.0.0.1:8600
 ```
 
-Acquired DBV3 artwork (`tatbot art separate`, [DrawingBot V3](drawingbot.md))
+Acquired DBV3 artwork (`tatbot art separate`, DrawingBot V3)
 is drawn without a browser: `tatbot ros compile artwork.json` and
 `tatbot ros draw` on the ROS 2 stack (`ros/README.md`, section 4).
 
 ## Placement record
 
-The placement schema is PlacementFile v7 at
-`config/inkmap/placement.schema.json`. A record binds the fixed model spec,
-identity, topology, rest surface, and browser asset to the source art, exact
-anchor, physical size, rotation, mirror state, original placement request,
-normalized intent, and resolution provenance. Older placement versions, which
-carried stroke artwork, have no reader or migration path. See
-[design format](design-format.md).
+Under **File → Advanced**, save or load a [v7 placement file](design-format.md#placement)
+to exchange the source art and its anchors on the reference body.
 
 Preview geometry is a design aid, not a claim that a physical tool can safely
 reach the same surface.
@@ -483,14 +511,15 @@ reach the same surface.
 ## Named body poses
 
 The only checked-in body is generated by the pinned MHR-through-SOMA provider
-on SOMA's indexed mid topology. Standing neutral is the editor default and the
+on SOMA's indexed mid topology. Standing neutral (arms hanging at the sides) is
+the editor default; the palms-down T-pose in the GLB is the canonical
 rest-surface reference. The tattoo-session pose set is supine on a bed, prone on a bed,
 reclined with the legs on the chair rest, and reclined with either arm lowered
 onto an armrest. The
 pose control bakes the pose into the geometry used for display, raycasts, and
 decals. The editor's pose picker, in the body panel and under View, offers
 standing, reclined seated and reclined with either arm supported, the session pose
-for an arm tattoo; the other session poses stay in the catalog for
+for an arm tattoo; supine, prone and `left-fist-reference` stay in the catalog for
 the showcase and offline consumers, and a project that already holds one keeps it.
 Skin tone sits beside the pose picker. No support prop is drawn. InkLang resolution and region
 charts remain tied to the canonical rest surface. Placement anchors name that
@@ -513,3 +542,46 @@ insufficient girth refuses instead of projecting through the far side.
 independently checks all named poses against the generated cache. These
 numerical gates complement, rather than replace, browser review of every pose,
 site, support, and retained showcase.
+
+### Replay a body observation locally
+
+Place artwork on the body, then choose **View → Replay body pose…**. Open a
+prepared JSON file and play or scrub its exposures. The viewer uses the current
+project's artwork, size, mirror, rest face and barycentric anchor. Select a
+placement to focus the camera on its first supported anchor. The camera stays
+in observer world coordinates as the limb moves.
+
+From the repository root, prepare a short synthetic left forearm turn with
+the following command. For a matching design, use **File → Advanced → Load
+placement file…** with `config/inkmap/examples/forearm-placement-v7.json`.
+
+```bash
+scripts/tatbot inkmap replay-prepare --demo --output /tmp/forearm-demo.json
+```
+
+For an authorized local excerpt, replace `--demo` with `--input /path/to/bodies.jsonl`
+from one observer, and choose a new private output path. Set `--frame-ms` to its sampling interval
+(default 100 ms). A sample expires at that interval or earlier for skipped
+sequence numbers. Lost exposures and time gaps clear the mesh. Scrubbing
+selects individual exposures and gaps. Separate registration changes and
+observer restarts into individual excerpts. Files up to 64 MiB open in memory.
+Keep both the recording and its derived geometry on the recording owner's
+machine, outside shared, served or version-controlled directories.
+
+The Python surface reader supplies supported limb triangles and the roll
+source per segment. V1 uses named transverse landmarks. V2 uses the start
+joint's model rotation aligned to the observed endpoints. The replay keeps
+nominal SOMA geometry only where that reader has support. The patch diagram
+marks unsupported chart faces in orange, including when the anchor itself is
+lost. Green faces have a model estimate from the observed joints. The envelopes
+carry joint visibility only. Skin visibility, occlusion and material-point
+error on a person remain unknown on those faces.
+
+Beside the coverage diagram, **Tissue prior** reads the shared rest-body anatomy
+field (`prior_only, not a measurement of this person`) for the canonical SOMA
+faces supported in the current exposure. The prior belongs to the rest body and
+does not move with the pose: it is a label on faces, with skin visibility
+unknown. Unsupported patch faces are reported separately as **Unknown** and
+never enter any tissue share; backing, bone-depth, nerve-corridor, confidence
+and unmapped-tissue shares sum over supported faces only. Sample gaps and lost
+frames clear the tissue prior readout.

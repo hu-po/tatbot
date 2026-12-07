@@ -60,7 +60,7 @@ def measurement(tracker, job, capture, camera, name, op):
     receipts = [f['received_monotonic_s'] for f in frames if 'received_monotonic_s' in f]
     # Real camera receipt and WallClock share host monotonic. ROS/device clocks are not converted.
     received = max(receipts) if receipts and trace.domain == 'host_monotonic' else None
-    role = tracker.views[camera - 1]['role'] if camera else 'session'
+    role = job.get('camera_role') or (tracker.views[camera - 1]['role'] if camera else 'session')
     identity = trace.emit('measurement', arm=tracker.ex.arm, camera=camera, camera_role=role, reading=name, op=op,
                           frames=frames, frame_receipt_t_s=received,
                           oldest_frame_receipt_t_s=min(receipts) if received is not None else None,
@@ -71,13 +71,13 @@ def measurement(tracker, job, capture, camera, name, op):
 
 
 @_diagnostic
-def applied(tracker, row, camera):
+def applied(tracker, row, camera, *, watch_only: bool = False):
     context = row.pop(pipeline.INFO, None)
     trace = getattr(tracker.ex, 'pipeline_trace', None)
     if trace is None or context is None:
         return
     verdict = row.get('field')
-    taken = bool(row.get('accepted') and verdict in ('added', 'moved'))
+    taken = bool(not watch_only and row.get('accepted') and verdict in ('added', 'moved'))
     trace.emit('measurement_applied', arm=tracker.ex.arm, measurement=context['measurement'],
                camera=camera, applied=taken, verdict=verdict, worker=context)
     if taken:

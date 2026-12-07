@@ -10,9 +10,7 @@ import pytest
 from rgbd_geometry import (
     camera_rays,
     color_depth_m,
-    deproject_aligned,
     deproject_pixels,
-    optics_drift,
     paired_alignment,
     require_calibrated_model,
 )
@@ -105,9 +103,10 @@ def test_camera_rays_match_the_sdk_table_for_both_brown_conrady_models(model):
 
 def test_alignment_recovers_known_color_plane_with_native_axis_rotation_and_translation():
     intr, model, raw, truth = metric_fixture()
-    result = deproject_aligned(raw, .0001, intr, model, (.03, 2.))
-    np.testing.assert_allclose(result, truth.reshape(-1, 3), atol=.000065, rtol=0)
     rays = camera_rays(json.dumps(intr, sort_keys=True))
+    z = color_depth_m(raw.astype(float)*.0001, rays, model, intr)
+    result = (rays*z[:, :, None]).reshape(-1, 3)
+    np.testing.assert_allclose(result, truth.reshape(-1, 3), atol=.000065, rtol=0)
     wrong = rays*raw[:, :, None]*.0001
     assert np.max(np.linalg.norm(wrong-truth, axis=2)) > .02
     # Every reconstructed point must also satisfy the measured native Z.
@@ -118,9 +117,7 @@ def test_alignment_recovers_known_color_plane_with_native_axis_rotation_and_tran
 
 def test_alignment_does_not_create_measurements_from_holes_or_invalid_samples():
     intr, model, raw, _ = metric_fixture(32, 32)
-    raw[0, :3] = [0, 65535, 1]
-    points = deproject_aligned(raw, .0001, intr, model, (.03, 2.))
-    assert len(points) == raw.size-3
+    raw[0, 0] = 0
     rays = camera_rays(json.dumps(intr, sort_keys=True))
     depth = raw.astype(float)*.0001
     depth[1, :3] = [np.nan, np.inf, -1]
@@ -149,11 +146,9 @@ def test_missing_or_inconsistent_alignment_is_refused(change):
         paired_alignment({'alignment_calibration': first}, {'alignment_calibration': changed}, intr)
 
 
-def test_bound_optics_report_thermal_drift_without_refusing_the_camera():
+def test_bound_optics_bind_a_thermally_drifted_camera():
     live, camera = d555_live(), d555_bound()
     require_calibrated_model(live, camera, 'overhead-d555')
-    drift = optics_drift(live, camera['intrinsics'])
-    assert 5e-4 < drift < 6e-4
     corners = np.array([[0, 0], [639, 0], [0, 359], [639, 359]], float)
     def rays(fx, fy, ppx, ppy):
         return np.column_stack(((corners[:, 0]-ppx)/fx, (corners[:, 1]-ppy)/fy, np.ones(4)))
@@ -205,8 +200,7 @@ def rgbd_fixture():
             'color_metadata': color, 'depth_metadata': depth, 'timestamp_ns': 1_000_000_000}
 
 
-def test_tracker_and_both_scan_paths_measure_the_same_color_frame_points():
-    import capture_geometry
+def test_rgbd_frame_recovers_known_color_frame_points():
     from rgbd_geometry import rgbd_frame
     intr, model, raw, truth = metric_fixture()
     frame = rgbd_fixture()
@@ -217,19 +211,4 @@ def test_tracker_and_both_scan_paths_measure_the_same_color_frame_points():
     rgbd, warnings = rgbd_frame(frame)
     assert not warnings
     tracked = (rgbd['rays']*rgbd['depth_m'][:, :, None]).reshape(-1, 3)
-    owner = capture_geometry._deproject_owner(raw, .0001, json.dumps(
-        {'intrinsics': intr, 'units_m': .0001, 'alignment_calibration': model}))
-    saved = {'intrinsics': {'width': 640, 'height': 480, 'fx': 450., 'fy': 450., 'cx': 319.5, 'cy': 239.5},
-             'distortion': {'model': 'none', 'coefficients': []}}
-    overhead = capture_geometry._deproject_overhead(raw, .0001, saved,
-        frame['color_metadata'], frame['depth_metadata'])
-    np.testing.assert_array_equal(tracked, owner)
-    np.testing.assert_array_equal(overhead, owner)
-    np.testing.assert_allclose(owner, truth.reshape(-1, 3), atol=.000065, rtol=0)
-    # Rays use the owner's active intrinsics even when the bound model drifts.
-    saved['intrinsics']['fx'] += .2
-    np.testing.assert_array_equal(capture_geometry._deproject_overhead(
-        raw, .0001, saved, frame['color_metadata'], frame['depth_metadata']), owner)
-    saved['intrinsics']['fy'] += 10
-    np.testing.assert_array_equal(capture_geometry._deproject_overhead(
-        raw, .0001, saved, frame['color_metadata'], frame['depth_metadata']), owner)
+    np.testing.assert_allclose(tracked, truth.reshape(-1, 3), atol=.000065, rtol=0)

@@ -179,6 +179,9 @@ def test_completed_pair_software_identity_ignores_process_and_inode_but_not_code
     assert runtime.software_digest(original) != runtime.software_digest(restarted)
     with pytest.raises(ValueError, match='missing code identity'):
         runtime.software_digest({'schema': 'tatbot.ros-runtime/2', 'controller': {'complete': True}})
+    # The marker decoder is code: another OpenCV is another software, and a record from before it was stated keeps its digest.
+    assert runtime.software_digest({**original, 'opencv': '4.6.0'}) != runtime.software_digest({**original, 'opencv': '5.0.0'})
+    assert runtime.software_digest({**original, 'opencv': None}) == runtime.software_digest(original)
 
 
 
@@ -189,7 +192,7 @@ def test_launch_inputs_exclude_evidence_paths_but_keep_geometry_and_controller_s
     first = runtime.configuration_digest(stack, template.format(path='/run-one'), b'gain: 1')
     moved = {**stack, 'flight_path': '/run-two', 'controller_process_file': '/run-two/controller.json',
              'config_path': '/loaded-stack', 'runtime_record': '/test-tmp/runtime.json', 'runtime_configuration_sha256': 'old',
-             'runtime_workspace_sha256': 'a'*64, 'service_refresh_id': 'b'*64}
+             'runtime_workspace_sha256': 'a'*64}
     assert first == runtime.configuration_digest(moved, template.format(path='/run-two'), b'gain: 1')
     assert first != runtime.configuration_digest(stack, template.format(path='/run-one'), b'gain: 2')
     assert first != runtime.configuration_digest(stack, template.format(path='/run-one').replace('>2<', '>3<'), b'gain: 1')
@@ -232,3 +235,25 @@ def test_a_ros_owners_fitted_cartridge_is_in_the_launched_workspace_digest(tmp_p
 
     with pytest.raises(ValueError, match='workspace changed'):
         runtime.workspace_description(repo, fit)
+
+
+def test_workspace_description_refuses_cartridge_added_or_removed_during_render(tmp_path):
+    repo, calib = tmp_path/'repo', tmp_path/'calib'
+    (repo/'config').mkdir(parents=True)
+    calib.mkdir()
+    (repo/'config/workspace.yaml').write_bytes(b'xarm: {}\n')
+    cartridge = calib/'cartridge-xarm.json'
+
+    def add_cartridge():
+        cartridge.write_text('{"tool_id": "a"}')
+        return '<robot/>'
+
+    with pytest.raises(ValueError, match='workspace changed'):
+        runtime.workspace_description(repo, add_cartridge)
+
+    def remove_cartridge():
+        cartridge.unlink()
+        return '<robot/>'
+
+    with pytest.raises(ValueError, match='workspace changed'):
+        runtime.workspace_description(repo, remove_cartridge)

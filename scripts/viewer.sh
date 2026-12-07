@@ -7,7 +7,7 @@
 #   stop      here: close this node's window; on the server node: also the server
 #   status    fleet reachability / local server / window / version / web viewer URL
 #   reset     on the rerun-server node: send the fixed blueprint again; every window drops its own edits
-#   view F    stream a recorded .rrd/.wxtl (or a teleop run dir) into the fleet viewer
+#   view F    stream a recorded .rrd into the fleet viewer
 #   install   on the rerun-server node: enable tatbot-viewer@ and its tatbot-sysmon@ (sudo)
 #   station-install  on the station: enable its tatbot-sysmon@ (sudo)
 #   serve     run the server in the foreground (what tatbot-viewer@ execs)
@@ -124,33 +124,8 @@ case "$cmd" in
     "$VISIOND" send-blueprint --connect "$proxy" --recording-id live-cameras
     ;;
   view)
-    [ "$#" -ge 1 ] || { echo "usage: tatbot viewer view <file.rrd|file.wxtl|teleop-run-dir>" >&2; exit 2; }
+    [ "$#" -ge 1 ] || { echo "usage: tatbot viewer view <file.rrd>" >&2; exit 2; }
     target="${1/#\~/$HOME}"; shift   # a quoted ~ from an ssh hop
-    if [ -d "$target" ]; then
-      # A teleop run dir (runlog: meta.json, console.log) holds no log itself;
-      # the flight log is the .wxtl written beside it when the run started.
-      found="$(python3 - "$target" <<'PY'
-import json, sys
-from datetime import datetime, timezone
-from pathlib import Path
-d = Path(sys.argv[1])
-inside = sorted(d.glob("**/*.wxtl"))
-if inside:
-    print(inside[-1]); sys.exit(0)
-meta = d / "meta.json"
-if meta.is_file():
-    m = json.loads(meta.read_text())
-    t0 = datetime.fromisoformat(m["started_at"].replace("Z", "+00:00")).timestamp()
-    t1 = t0 + float(m.get("duration_s") or 0) + 120
-    hits = [p for p in d.parent.glob("*.wxtl") if t0 - 5 <= p.stat().st_mtime <= t1]
-    if hits:
-        print(min(hits, key=lambda p: p.stat().st_mtime)); sys.exit(0)
-sys.exit(1)
-PY
-)" || { echo "no .wxtl in or beside $target (a run dir's log is the .wxtl written next to it)" >&2; exit 2; }
-      target="$found"
-      echo "=== run dir -> $target"
-    fi
     [ -f "$target" ] || { echo "not a file: $target" >&2; exit 2; }
     proxy="$(rerun_session::fleet_proxy)"
     if rerun_session::is_server_node || [ -z "$SERVER" ]; then rerun_session::start_server; proxy="rerun+http://127.0.0.1:$RERUN_PORT/proxy"; fi
@@ -161,13 +136,6 @@ PY
     # A stamped workflow id: the viewer lists it as "Replay <file> HH:MM".
     rid="replay-$(basename "${target%.*}")-$(date -u +%Y%m%dT%H%M%SZ)"
     case "$target" in
-      *.wxtl)
-        VISIOND="${VISIOND:-$REPO/rust/target/release/tatbot-visiond}"
-        [ -x "$VISIOND" ] || { echo "needs $VISIOND (cargo build --release --features rerun)" >&2; exit 1; }
-        echo "=== replaying $target -> $proxy (recording $rid)"
-        exec "$VISIOND" replay-rerun --teleop-log "$target" --urdf "$REPO/urdf/tatbot.urdf" \
-          --teleop-leader "${TELEOP_LEADER:-left}" --connect "$proxy" --recording-id "$rid" "$@"
-        ;;
       *.rrd)
         echo "=== forwarding data-only $target -> $proxy (recording $rid)"
         export PATH="$HOME/.local/bin:$PATH"
@@ -192,7 +160,7 @@ print("forwarded", path)
 PY
         )
         ;;
-      *) echo "unsupported file type: $target (.rrd, .wxtl, or a run dir)" >&2; exit 2 ;;
+      *) echo "unsupported file type: $target (.rrd only)" >&2; exit 2 ;;
     esac
     ;;
   install)
@@ -245,7 +213,9 @@ PY
       echo "a Rerun server already listens on :$RERUN_PORT" >&2; exit 1
     fi
     mapfile -t serve < <(serve_args)
-    exec "$RERUN_BIN" "${serve[@]}" --bind 127.0.0.1 --port "$RERUN_PORT" --server-memory-limit "$SERVER_MEMORY_LIMIT"
+    # shellcheck source=scripts/lib/nodes.sh
+    declare -F tatbot_nodes::listen >/dev/null || source "$REPO/scripts/lib/nodes.sh"
+    exec "$RERUN_BIN" "${serve[@]}" --bind "$(tatbot_nodes::listen)" --port "$RERUN_PORT" --server-memory-limit "$SERVER_MEMORY_LIMIT"
     ;;
   -h|--help|help) usage ;;
   *) echo "unknown viewer command: $cmd" >&2; usage >&2; exit 2 ;;

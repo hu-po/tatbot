@@ -1,9 +1,11 @@
 """Where a node dials the fleet viewer hub: its direct cable while that is live, else the rig address."""
 from __future__ import annotations
 
+import json
 import os
 import socket
 import subprocess
+import sys
 from pathlib import Path
 
 from tatbot_cli import viewer_path as vp
@@ -13,7 +15,7 @@ REPO = Path(__file__).resolve().parents[2]
 # RFC 5737 ranges: the rig LAN on 192.0.2.0/24, the hub's cable to the station on 198.51.100.0/30.
 NMAP = {
     "hub": {"lan": "192.0.2.30", "roles": ["ros", "rerun-server"], "links": {"station": "198.51.100.2"}},
-    "station": {"lan": "192.0.2.204", "roles": ["train", "station"]},
+    "station": {"lan": "192.0.2.204", "roles": ["station"]},
     "arm-host": {"lan": "192.0.2.20", "roles": ["arm"]},
 }
 CABLE, RIG = "198.51.100.2", "192.0.2.30"
@@ -87,6 +89,12 @@ def test_hub_clients_say_which_path_each_peer_rides():
     assert vp.clients("", ADDRS, NMAP, "hub") == []
 
 
+def test_hub_clients_counts_ipv6_loopback_as_own_node():
+    """A local connection over IPv6 loopback [::1] belongs to this node, not a remote peer."""
+    ss = "0      0      [::1]:9876    [::1]:54321\n"
+    assert vp.clients(ss, ADDRS, NMAP, "hub") == ["1 from this node"]
+
+
 def test_the_probe_is_a_plain_tcp_connect():
     with socket.socket() as server:
         server.bind(("127.0.0.1", 0))
@@ -96,13 +104,25 @@ def test_the_probe_is_a_plain_tcp_connect():
     assert not vp.answers("127.0.0.1", port)  # closed again
 
 
-def test_the_shell_helper_reports_a_path_for_any_node():
-    # Whatever this machine's routes, the launcher gets an address and a path, or nothing without a hub.
-    env = {**os.environ, "PYTHONPATH": str(REPO / "scripts/lib"), "TATBOT_NODE": "arm-host-that-is-not-listed"}
-    r = subprocess.run(["python3", "-m", "tatbot_cli.viewer_path", "endpoint"], capture_output=True, text=True,
-                       env=env, timeout=30, check=False)
-    assert r.returncode == 0, r.stderr
-    assert r.stdout == "" or len(r.stdout.rstrip("\n").split("\t")) == 2
-    bad = subprocess.run(["python3", "-m", "tatbot_cli.viewer_path", "nope"], capture_output=True, text=True,
-                         env=env, timeout=30, check=False)
+def test_the_shell_helper_reports_a_path_for_any_node(tmp_path):
+    config = tmp_path / "config"
+    config.mkdir()
+    # No ip executable: the path description is independent of this machine's routes.
+    env = {**os.environ, "PYTHONPATH": str(REPO / "scripts/lib"), "TATBOT_REPO": str(tmp_path),
+           "TATBOT_NODE": "unlisted", "PATH": str(tmp_path)}
+
+    def invoke(command):
+        return subprocess.run([sys.executable, "-m", "tatbot_cli.viewer_path", command],
+                              capture_output=True, text=True, env=env, timeout=30, check=False)
+
+    no_hub = invoke("endpoint")
+    assert no_hub.returncode == 0, no_hub.stderr
+    assert no_hub.stdout == ""
+
+    (config / "nodes.json").write_text(json.dumps(NMAP))
+    with_hub = invoke("endpoint")
+    assert with_hub.returncode == 0, with_hub.stderr
+    assert with_hub.stdout == f"{RIG}\trig LAN\n"
+
+    bad = invoke("nope")
     assert bad.returncode == 2 and "usage:" in bad.stderr

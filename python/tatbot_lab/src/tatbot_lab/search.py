@@ -10,17 +10,20 @@ settings would land, and batches of trials aimed at what is not yet known.
   Under MIN_FIT read trials there is none.
 - A batch mixes three kinds of trial. Novelty: settings the surrogate puts in a bin no trial holds, or, before
   there is a surrogate, settings far from every trial. Quality: a near neighbour of a weak elite. Surprise: an A/A
-  repeat of the read trial the surrogate, fitted without it, predicted worst, once MIN_SURPRISE trials are read.
+  repeat of a read trial (not already in a live A/A repeat) that the surrogate, fitted without it, predicted more
+  than SURPRISE_Z sds off, once MIN_SURPRISE trials are read.
 
 Each distinct depth trim and speed is a run of its own, one page set-up, so a batch holds at most `max_runs` of
-them, snapped to TRIM_STEP_MM and SPEED_STEP_MM_S; past that, its trials take the nearest run already in it. Where
-the runs are all the study lets vary and every one is picked, the rest of the batch repeats its own picks, for
-their noise floor.
+them. Quality and novelty picks snap to TRIM_STEP_MM and SPEED_STEP_MM_S, and once `max_runs` runs are chosen they
+take the nearest run already in the batch; surprises keep the repeated trial's exact trim and speed and wait when
+they would need a new run past `max_runs`. Where the runs are all the study lets vary and every one is picked, the
+rest of the batch repeats its own picks, for their noise floor.
 """
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from math import ceil, floor
 
 import numpy as np
 from tatbot_contracts import lab
@@ -35,8 +38,8 @@ LENGTH_SCALES = (0.15, 0.3, 0.5, 0.8, 1.2)   # in units of a setting's bounds
 NOISES = (0.01, 0.05, 0.15, 0.4)     # of the axis's variance
 SURPRISE_Z = 3.0                     # a trial is surprising past this many predicted sds
 STEP = 0.08                          # a quality pick's step from its elite, in units of the bounds
-TRIM_STEP_MM, SPEED_STEP_MM_S = 0.25, 0.5
-RUN_SETTINGS = {"trim_mm": TRIM_STEP_MM, "speed_mm_s": SPEED_STEP_MM_S}
+TRIM_STEP_MM, SPEED_STEP_MM_S, VOLTS_STEP_V = 0.25, 0.5, 0.5
+RUN_SETTINGS = {"trim_mm": TRIM_STEP_MM, "speed_mm_s": SPEED_STEP_MM_S, space.VOLTS: VOLTS_STEP_V}
 
 
 @dataclass(frozen=True)
@@ -82,6 +85,7 @@ AXES: dict[str, tuple[Axis, Axis]] = {
     "solid": (DARKNESS, Axis("speckle", (0.02, 0.05, 0.1, 0.2), _speckle)),
     "whip": (DARKNESS, Axis("fade", (1.5, 3.0, 6.0, 12.0), lambda m: (m.get("along") or {}).get("first_over_last"))),
     "corners": (DARKNESS, Axis("ends", (1.2, 1.6, 2.4), lambda m: m.get("ends_over_middles"))),
+    "wave": (DARKNESS, Axis("gaps", (0.02, 0.05, 0.1, 0.25), lambda m: (m.get("gaps") or {}).get("share"))),
 }
 
 
@@ -96,14 +100,26 @@ def descriptors(trial: dict) -> tuple[float | None, float | None]:
 
 
 def quality(trial: dict) -> tuple[float, float]:
-    """Higher is better: the least speckle about the strokes (no blowout, clean edges), then the fastest."""
-    return -(_speckle(trial.get("metrics") or {}) or 0.0), float(trial["settings"]["speed_mm_s"])
+    """Higher is better: the least speckle about the strokes (no blowout, clean edges), then the fastest. A ring that
+    read nothing (its share None) counts as all speckle: it shows no clean edge."""
+    share = _speckle(trial.get("metrics") or {})
+    return -(1.0 if share is None else share), float(trial["settings"]["speed_mm_s"])
+
+
+def _is_live(trial: dict) -> bool:
+    return trial.get("status") not in ("failed", "dropped")
+
+
+def _is_read(trial: dict) -> bool:
+    return bool(trial.get("metrics")) and trial.get("status", "read") == "read"
 
 
 def archive(group: list[dict]) -> dict[tuple[int, int], dict]:
     """(darkness bin, second bin) -> the elite trial among the group's read trials."""
     out: dict[tuple[int, int], dict] = {}
     for trial in group:
+        if not _is_read(trial):
+            continue
         bins = tuple(axis.bin(v) for axis, v in zip(AXES[trial["technique"]], descriptors(trial), strict=True))
         if None in bins:
             continue
@@ -164,59 +180,77 @@ class Surrogate:
         return np.array([m[0] for m, _ in out]), np.array([sd[0] for _, sd in out])
 
 
+def _search_bounds(name: str, lo: float, hi: float) -> tuple[float, float]:
+    if lab.SETTINGS[name] is int:
+        low, high = max(1, ceil(lo)), floor(hi)
+        if low > high:
+            raise ValueError(f"{name} bounds [{lo:g}, {hi:g}] contain no positive whole number")
+        return low, high
+    return float(lo), float(hi)
+
+
 @dataclass
 class Space:
-    """The settings a study lets one technique's search move, each scaled to [0, 1] by its bounds, and those it
-    holds (bounds with low equal to high)."""
+    """The settings a study lets one technique's search move, each scaled to [0, 1] by its effective bounds (narrowed
+    to positive integers for int settings), those it holds fixed (effective low equals high), and any cartridge
+    datasheet dip defaults needed to resolve omitted dip settings."""
     names: list[str]
     low: np.ndarray
     high: np.ndarray
     held: dict[str, float]
+    defaults: dict[str, float] = field(default_factory=dict)
 
     @classmethod
-    def of(cls, study: dict, technique: str) -> Space:
-        uses = {*space.TECHNIQUES[technique], *space.REQUIRED, *space.DIP}
-        bounds = {n: (float(lo), float(hi)) for n, (lo, hi) in study["bounds"].items() if n in uses}
+    def of(cls, study: dict, technique: str, *, cartridge: str | None = None, ink: str | None = None) -> Space:
+        uses = {*space.TECHNIQUES[technique], *space.REQUIRED, space.VOLTS, *space.DIP}
+        bounds = {n: _search_bounds(n, lo, hi) for n, (lo, hi) in study["bounds"].items() if n in uses}
         if missing := [n for n in space.REQUIRED if n not in bounds]:
             raise ValueError(f"the search moves within the study's bounds, and it bounds no {', '.join(missing)}")
+        variable_dip = any(n in space.DIP and hi > lo for n, (lo, hi) in bounds.items())
+        inherited_drain = "dip_drain_above_rim_mm" in bounds and "dip_drain_s" not in bounds
+        defaults = space.dip_defaults(cartridge, ink) if cartridge and ink and (variable_dip or inherited_drain) else {}
+        max_drain = bounds["dip_drain_s"][1] if "dip_drain_s" in bounds else defaults.get("dip_drain_s")
+        if max_drain == 0:
+            bounds.pop("dip_drain_above_rim_mm", None)
         names = sorted(n for n, (lo, hi) in bounds.items() if hi > lo)
         return cls(names, np.array([bounds[n][0] for n in names]), np.array([bounds[n][1] for n in names]),
-                   {n: lo for n, (lo, hi) in bounds.items() if hi <= lo})
+                   {n: lo for n, (lo, hi) in bounds.items() if hi <= lo}, defaults)
 
     def unit(self, settings: dict, technique: str) -> np.ndarray:
-        full = space.resolve(technique, settings)
+        full = {**self.defaults, **space.resolve(technique, settings)}
+        if missing := [n for n in self.names if n not in full]:
+            raise ValueError(f"trial settings omit {', '.join(missing)} and no cartridge defaults were loaded")
         return np.clip((np.array([float(full[n]) for n in self.names]) - self.low) / (self.high - self.low), 0, 1)
 
     def settings(self, x: np.ndarray) -> dict:
         out = dict(self.held)
         for name, lo, hi, v in zip(self.names, self.low, self.high, x, strict=True):
             value = float(lo) + float(v) * float(hi - lo)
-            out[name] = int(round(value)) if lab.SETTINGS[name] is int else round(value, 3)
+            out[name] = int(round(value)) if lab.SETTINGS[name] is int else min(float(hi), max(float(lo), round(value, 3)))
+        if out.get("dip_drain_s") == 0:
+            out.pop("dip_drain_above_rim_mm", None)
         return out
 
     def snap(self, x: np.ndarray) -> np.ndarray:
-        """`x` with its run settings on their steps, inside the bounds."""
+        """Place run settings on their steps and stroke counts on whole numbers before scoring the candidate."""
         x = np.array(x, float)
-        for name, step in RUN_SETTINGS.items():
-            if name in self.names:
-                i = self.names.index(name)
+        for i, name in enumerate(self.names):
+            step = 1 if lab.SETTINGS[name] is int else RUN_SETTINGS.get(name)
+            if step is not None:
                 value = np.clip(round((self.low[i] + x[i] * (self.high[i] - self.low[i])) / step) * step,
                                 self.low[i], self.high[i])
                 x[i] = (value - self.low[i]) / (self.high[i] - self.low[i])
         return x
 
-    def run_of(self, x: np.ndarray) -> tuple[float, ...]:
-        return tuple(round(float(x[self.names.index(n)]), 6) for n in RUN_SETTINGS if n in self.names)
+    def run_names(self) -> list[str]:
+        """The run settings this study's trials state: depth and speed, and the voltage where it bounds it."""
+        return [n for n in RUN_SETTINGS if n in self.names or n in self.held]
 
-    def onto(self, x: np.ndarray, runs: list[tuple[float, ...]]) -> np.ndarray:
-        """`x` moved onto the nearest of `runs` (unit run settings)."""
-        idx = [self.names.index(n) for n in RUN_SETTINGS if n in self.names]
-        if not idx or not runs:
-            return x
-        best = min(runs, key=lambda r: float(np.linalg.norm(np.asarray(r) - x[idx])))
-        x = np.array(x, float)
-        x[idx] = best
-        return x
+    def run_indices(self) -> list[int]:
+        return [self.names.index(n) for n in RUN_SETTINGS if n in self.names]
+
+    def run_coords(self, x: np.ndarray) -> tuple[float, ...]:
+        return tuple(float(x[i]) for i in self.run_indices())
 
 
 @dataclass
@@ -224,33 +258,45 @@ class Batch:
     """A batch being chosen: its picks so far, the runs they need and the empty bins they aim at."""
     space: Space
     max_runs: int
-    runs: list[tuple[float, ...]]
+    runs: dict[tuple[float, ...], tuple[float, ...]]  # exact trim and speed -> unit coordinates
     points: list[np.ndarray]
     proposals: list[dict]
     aimed: set[tuple[int, int]]
 
+    def nearest_run(self, x: np.ndarray) -> tuple[float, ...]:
+        point = self.space.run_coords(x)
+        return min(self.runs, key=lambda run: sum((a - b) ** 2 for a, b in zip(self.runs[run], point, strict=True)))
+
     def place(self, x: np.ndarray) -> np.ndarray:
         x = self.space.snap(x)
-        if self.space.run_of(x) not in self.runs and len(self.runs) >= self.max_runs:
-            x = self.space.onto(x, self.runs)
+        if len(self.runs) >= self.max_runs:
+            x[self.space.run_indices()] = self.runs[self.nearest_run(x)]
         return x
 
+    def settings(self, x: np.ndarray) -> dict:
+        settings = self.space.settings(x)
+        if len(self.runs) >= self.max_runs:
+            # A surprise repeats the saved trial verbatim. Its run may have more precision than the search grid.
+            settings.update(zip(self.space.run_names(), self.nearest_run(x), strict=True))
+        return settings
+
     def add(self, x: np.ndarray, proposal: dict) -> None:
-        if (run := self.space.run_of(x)) not in self.runs:
-            self.runs.append(run)
+        run = tuple(proposal["settings"][name] for name in self.space.run_names())
+        self.runs.setdefault(run, self.space.run_coords(x))
         self.points.append(np.asarray(x, float))
         self.proposals.append(proposal)
 
 
 def _surrogates(sp: Space, group: list[dict], technique: str) -> list[tuple[Surrogate, list[dict]] | None]:
     out = []
-    for k, _ in enumerate(AXES[technique]):
-        read = [t for t in group if descriptors(t)[k] is not None]
-        if len(read) < MIN_FIT:
+    for axis in AXES[technique]:
+        pairs = [(t, v) for t in group if (v := axis.value(t.get("metrics"))) is not None]
+        if len(pairs) < MIN_FIT:
             out.append(None)
             continue
+        read = [t for t, _ in pairs]
         x = np.stack([sp.unit(t["settings"], technique) for t in read])
-        out.append((Surrogate(x, np.array([descriptors(t)[k] for t in read])), read))
+        out.append((Surrogate(x, np.array([v for _, v in pairs])), read))
     return out
 
 
@@ -259,17 +305,17 @@ def _proposal(technique: str, cartridge: str, ink: str, settings: dict, why: str
             **({"repeat_of": repeat_of} if repeat_of else {})}
 
 
-def _surprises(models, technique: str) -> list[tuple[float, dict, str]]:
+def _surprises(models, technique: str, skip: set[str] | frozenset[str] = frozenset()) -> list[tuple[float, dict, str]]:
     """(|z|, trial, why) for each read trial its held-out prediction missed by more than SURPRISE_Z sds."""
     out: dict[str, tuple[float, dict, str]] = {}
     for axis, model in zip(AXES[technique], models, strict=True):
-        if model is None:
+        if model is None or len(model[1]) < MIN_SURPRISE:
             continue
         surrogate, read = model
         mean, sd = surrogate.held_out()
-        if len(read) < MIN_SURPRISE:
-            continue
         for trial, m, s, y in zip(read, mean, sd, surrogate.observed(), strict=True):
+            if trial["id"] in skip:
+                continue
             z = abs(y - m) / s
             if z > SURPRISE_Z and z > out.get(trial["id"], (0.0,))[0]:
                 out[trial["id"]] = (z, trial, f"surprise: {axis.name} read {y:.3g}, the other trials predict "
@@ -281,9 +327,22 @@ def _weak_elites(elites: dict) -> list[tuple[tuple[int, int], dict]]:
     """Elites whose speckle is above the archive's median elite's, the worst first."""
     if len(elites) < 2:
         return []
-    shares = {bins: _speckle(t.get("metrics") or {}) or 0.0 for bins, t in elites.items()}
-    median = float(np.median(list(shares.values())))
-    return sorted(((b, elites[b]) for b in elites if shares[b] > median), key=lambda item: -shares[item[0]])
+    scores = {bins: quality(t)[0] for bins, t in elites.items()}
+    median = float(np.median(list(scores.values())))
+    return [(b, elites[b]) for b in sorted(scores, key=scores.get) if scores[b] < median]
+
+
+def _quality_pick(batch: Batch, bins: tuple[int, int], elite: dict, technique: str,
+                  rng: np.random.Generator) -> tuple[np.ndarray, str]:
+    """A near neighbour of a weak elite, placed on the batch's runs, and why it was chosen."""
+    sp = batch.space
+    step = rng.normal(0.0, STEP, len(sp.names))
+    x = batch.place(np.clip(sp.unit(elite["settings"], technique) + step, 0, 1))
+    cells = " x ".join(axis.label(b) for axis, b in zip(AXES[technique], bins, strict=True))
+    share = _speckle(elite["metrics"])
+    speckle = "unmeasured" if share is None else f"{share:.3g}"
+    why = f"quality: {elite['id']} holds {cells} with speckle {speckle}; a neighbour may hold it cleaner"
+    return x, why
 
 
 def _novelty(batch: Batch, models, elites: dict, technique: str,
@@ -310,35 +369,49 @@ def _novelty(batch: Batch, models, elites: dict, technique: str,
     return cands[k], f"novelty: as far as it gets from every trial so far (too few read for a model, {MIN_FIT} needed)", None
 
 
+def _add_surprises(out: Batch, models, technique: str, cartridge: str, ink: str, repeated: set[str],
+                   quota: int, limit: int) -> None:
+    added = 0
+    for _, trial, why in _surprises(models, technique, repeated):
+        if added >= quota or len(out.proposals) >= limit:
+            break
+        x = out.space.unit(trial["settings"], technique)
+        run = tuple(trial["settings"][name] for name in out.space.run_names())
+        if len(out.runs) >= out.max_runs and run not in out.runs:
+            continue
+        out.add(x, _proposal(technique, cartridge, ink, dict(trial["settings"]), why, repeat_of=trial["id"]))
+        added += 1
+
+
 def batch(study: dict, trials: dict, technique: str, cartridge: str, ink: str, n: int, *, seed: int = 0,
           max_runs: int = 3) -> list[dict]:
     """`n` proposals for one archive (propose.add writes them): surprises first, then weak elites' neighbours, the
     rest novelty, in at most `max_runs` runs of depth and speed."""
     if technique not in AXES:
         raise ValueError(f"technique {technique!r} has no descriptors; it is one of {', '.join(AXES)}")
-    sp, rng = Space.of(study, technique), np.random.default_rng(seed)
-    group = members(trials, technique, cartridge, ink)
-    read = [t for t in group if t.get("metrics")]
+    if n < 1:
+        raise ValueError(f"batch size must be at least 1, got {n}")
+    if max_runs < 1:
+        raise ValueError(f"max_runs must be at least 1, got {max_runs}")
+    sp, rng = Space.of(study, technique, cartridge=cartridge, ink=ink), np.random.default_rng(seed)
+    live = [t for t in members(trials, technique, cartridge, ink) if _is_live(t)]
+    read = [t for t in live if _is_read(t)]
     models = _surrogates(sp, read, technique)
     elites = archive(read)
-    out = Batch(sp, max_runs, [], [sp.unit(t["settings"], technique) for t in group], [], set())
-    repeats = _surprises(models, technique)[:max(1, n // 5) if n >= 3 else 0]
-    for _, trial, why in repeats:
-        x = sp.unit(trial["settings"], technique)
-        out.add(x, _proposal(technique, cartridge, ink, dict(trial["settings"]), why, repeat_of=trial["id"]))
-    for bins, elite in _weak_elites(elites)[:max(1, n // 5) if n >= 3 else 0]:
+    out = Batch(sp, max_runs, {}, [sp.unit(t["settings"], technique) for t in live], [], set())
+    quota = max(1, n // 5) if n >= 3 else 0
+    repeated = {tid for t in live if t.get("repeat_of") for tid in (t["id"], t["repeat_of"])}
+    _add_surprises(out, models, technique, cartridge, ink, repeated, quota, n)
+    for bins, elite in _weak_elites(elites)[:quota]:
         if len(out.proposals) >= n:
             break
-        x = out.place(np.clip(sp.unit(elite["settings"], technique) + rng.normal(0.0, STEP, len(sp.names)), 0, 1))
-        cells = " x ".join(axis.label(b) for axis, b in zip(AXES[technique], bins, strict=True))
-        out.add(x, _proposal(technique, cartridge, ink, sp.settings(x),
-                             f"quality: {elite['id']} holds {cells} with speckle {_speckle(elite['metrics']) or 0:.3g}; "
-                             "a neighbour may hold it cleaner"))
+        x, why = _quality_pick(out, bins, elite, technique, rng)
+        out.add(x, _proposal(technique, cartridge, ink, out.settings(x), why))
     while len(out.proposals) < n:
         x, why, aim = _novelty(out, models, elites, technique, rng)
         if (k := _same_pick(out, x)) is not None:   # nothing new left inside the runs: repeat a pick instead
             why = f"repeat of this batch's pick {k + 1}: its runs hold nothing else new, so it measures the floor"
-        out.add(x, _proposal(technique, cartridge, ink, sp.settings(x), why))
+        out.add(x, _proposal(technique, cartridge, ink, out.settings(x), why))
         if aim is not None:
             out.aimed.add(aim)
     return out.proposals
@@ -346,18 +419,19 @@ def batch(study: dict, trials: dict, technique: str, cartridge: str, ink: str, n
 
 def _same_pick(batch: Batch, x: np.ndarray) -> int | None:
     """The batch's earlier pick at these very settings, if any."""
-    return next((k for k, p in enumerate(batch.proposals) if p["settings"] == batch.space.settings(x)), None)
+    return next((k for k, p in enumerate(batch.proposals) if p["settings"] == batch.settings(x)), None)
 
 
 def grid(group: list[dict]) -> dict:
     """The archive as a table: each bin's elite id and descriptors, for `tatbot lab map`."""
     technique = group[0]["technique"]
-    elites = archive([t for t in group if t.get("metrics")])
+    read = [t for t in group if _is_read(t)]
+    elites = archive(read)
     rows, cols = AXES[technique]
     return {"technique": technique, "cartridge": group[0]["cartridge"]["type"], "ink": group[0]["inks"][0],
             "axes": [rows.name, cols.name], "rows": [rows.label(k) for k in range(len(rows.edges) + 1)],
             "cols": [cols.label(k) for k in range(len(cols.edges) + 1)],
-            "read": sum(1 for t in group if t.get("metrics")), "trials": len(group),
+            "read": len(read), "trials": len(group),
             "elites": {f"{a},{b}": {"trial": t["id"], "descriptors": list(descriptors(t)), "quality": list(quality(t))}
                        for (a, b), t in sorted(elites.items())},
             "bins": (len(rows.edges) + 1) * (len(cols.edges) + 1)}

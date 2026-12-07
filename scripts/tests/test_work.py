@@ -214,17 +214,20 @@ def test_sweep_autosaves_idle_edits_pushes_and_fast_forwards_the_mirror(fleet, t
     assert git(path, "status", "--porcelain").stdout == ""
 
 
-def test_sweep_never_fast_forwards_a_pinned_mirror(fleet, tmp_path):
-    r, payload = fleet.run("init", "--no-timer", "--pinned")
-    assert r.returncode == 0 and any("mirror pinned" in d for d in payload["done"])
+@pytest.mark.parametrize("node, deploys", [("stn", True), ("box", False)])
+def test_sweep_deploys_the_station_harness_only_on_the_station(fleet, tmp_path, node, deploys):
     other = fleet.other_clone(tmp_path)
-    commit_file(other, "upstream.txt")
+    (other / "config").mkdir()
+    commit_file(other, "config/nodes.json", json.dumps({"stn": {"roles": ["station"]}, "box": {"roles": ["ci"]}}))
+    (other / "scripts").mkdir()
+    commit_file(other, "scripts/station_deploy.sh", 'echo "station: deployed $*"\n')
     git(other, "push", "-q", "origin", "main")
+    fleet.env["TATBOT_NODE"] = node
     r, report = fleet.run("sweep")
     assert r.returncode == 0, r.stderr
-    assert {"action": "fast_forward_mirror", "skipped": "pinned (tatbot.pinned)"} in report["actions"]
-    assert not (fleet.mirror / "upstream.txt").exists(), "a pinned checkout moves only by hand"
-
+    deployed = [a for a in report["actions"] if a["action"] == "deploy_station"]
+    assert deployed == ([{"action": "deploy_station", "ok": True, "exit": 0, "said": "station: deployed --auto"}]
+                        if deploys else [])
 
 def test_sweep_prunes_only_landed_idle_worktrees_and_merged_remote_branches(fleet, tmp_path):
     path, branch = fleet.start("done")
@@ -331,3 +334,29 @@ def test_this_node_maps_a_hostname_alias(monkeypatch):
     monkeypatch.setattr(socket, "gethostname", lambda: "lab-trainer")
     monkeypatch.setattr(tatbot_work.tatbot_nodes, "load", lambda repo: {"trainer": {"hostname": "lab-trainer"}})
     assert tatbot_work.this_node() == "trainer"
+
+
+def test_context_sync_follows_main_and_leaves_a_checkout_that_holds_work(tmp_path):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("tatbot_work", REPO / "scripts/lib/tatbot_work.py")
+    work = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(work)
+    home = tmp_path / "home"
+    for name in ("public", "notes"):
+        origin = tmp_path / f"{name}.git"
+        git(tmp_path, "init", "-q", "--bare", "-b", "main", str(origin))
+        git(tmp_path, "clone", "-q", str(origin), str(home / name))
+        commit_file(home / name, "first.txt")
+        git(home / name, "push", "-q", "origin", "HEAD:main")
+        upstream = tmp_path / f"{name}-upstream"
+        git(tmp_path, "clone", "-q", str(origin), str(upstream))
+        commit_file(upstream, "later.txt")
+        git(upstream, "push", "-q", "origin", "HEAD:main")
+    (home / "notes" / "draft.md").write_text("somebody's note\n")
+    argv = ["bash", "-s", "--", "public", "-", "notes", "-", "absent", "-", "fresh", str(tmp_path / "public.git")]
+    r = subprocess.run(argv, input=work.CONTEXT_SYNC, capture_output=True, text=True, env=os.environ | {"HOME": str(home)})
+    public, notes, absent, fresh = r.stdout.splitlines()
+    assert public == "public " + git(home / "public", "rev-parse", "--short", "origin/main").stdout.strip()
+    assert (home / "public" / "later.txt").exists()
+    assert notes == "notes busy" and not (home / "notes" / "later.txt").exists()
+    assert absent == "absent missing" and fresh == "fresh cloned" and (home / "fresh" / "later.txt").exists()

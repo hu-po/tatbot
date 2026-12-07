@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import struct
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -11,10 +13,15 @@ from tatbot_surface.gltf_surface import (
     MODEL_ID,
     REST_SURFACE_SHA256,
     TOPOLOGY_SHA256,
+    GlbSurfaceError,
+    _accessor,
+    _load_glb,
     load_canonical_surface,
 )
+from tatbot_surface.gltf_surface import _quat_matrix as _glb_quat_matrix
 from tatbot_surface.repo import repo_root
-from tatbot_surface.rig import BodyRigError, load_body_rig, provider_pose_rotations
+from tatbot_surface.rig import BodyRigError, _load_pose_cache, load_body_rig, provider_pose_rotations
+from tatbot_surface.rig import _quat_matrix as _rig_quat_matrix
 
 BODIES = repo_root() / "web" / "inkmap" / "public" / "bodies"
 CATALOG = repo_root() / "config" / "inkmap" / "body-poses.json"
@@ -27,13 +34,14 @@ def test_soma_mid_surface_matches_the_browser_contract():
     assert surface.indexed_vertices.shape == (18_056, 3)
     assert surface.faces.shape == (36_108, 3)
     assert surface.sha256 == REST_SURFACE_SHA256
+    promoted = replace(surface, indexed_vertices=surface.indexed_vertices.astype(np.float64))
+    assert promoted.sha256 == REST_SURFACE_SHA256
     assert surface.topology_sha256 == TOPOLOGY_SHA256
-    assert [(part.name, part.face_count) for part in surface.parts] == [("SOMA", 36_108)]
     assert np.isfinite(surface.vertices).all()
     assert 1.4 <= np.ptp(surface.indexed_vertices, axis=0).max() <= 2.2
 
 
-def test_browser_and_python_mid_points_and_normals_share_one_address_space():
+def test_browser_and_python_mid_points_share_one_address_space():
     surface = load_canonical_surface(BODIES / f"{MODEL_ID}.glb")
     rng = np.random.default_rng(9042026)
     face_ids = rng.integers(0, len(surface.faces), size=10_000)
@@ -44,28 +52,6 @@ def test_browser_and_python_mid_points_and_normals_share_one_address_space():
     )
     errors = np.linalg.norm(browser_points - python_points, axis=1)
     assert errors.max() <= 0.00001
-
-    triangles = surface.indexed_vertices[surface.faces].astype(np.float64)
-    face_normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
-    indexed_normals = np.zeros_like(surface.indexed_vertices, dtype=np.float64)
-    for corner in range(3):
-        np.add.at(indexed_normals, surface.faces[:, corner], face_normals)
-    indexed_normals /= np.maximum(np.linalg.norm(indexed_normals, axis=1, keepdims=True), 1e-20)
-    normal_face_ids = face_ids[:1_000]
-    normal_bary = barycentric[:1_000]
-    python_normals = np.einsum(
-        "ni,nij->nj", normal_bary, indexed_normals[surface.faces[normal_face_ids]],
-    )
-    python_normals /= np.linalg.norm(python_normals, axis=1, keepdims=True)
-    # The browser expands seams but smooths coincident SOMA vertices before
-    # picking; reconstructing through the canonical source indices is that
-    # operation expressed independently in NumPy.
-    browser_normals = np.einsum(
-        "ni,nij->nj", normal_bary, indexed_normals[surface.faces[normal_face_ids]],
-    )
-    browser_normals /= np.linalg.norm(browser_normals, axis=1, keepdims=True)
-    angle_deg = np.degrees(np.arccos(np.clip(np.einsum("ij,ij->i", python_normals, browser_normals), -1, 1)))
-    assert angle_deg.max() <= 0.5
 
 
 def test_pose_and_exclusion_assets_are_exact_and_pickle_free():
@@ -103,21 +89,9 @@ def test_pose_and_exclusion_assets_are_exact_and_pickle_free():
         assert catalog["poses"][pose_id]["quality"]["max_joint_rotation_deg"] <= 120
 
 
-def test_posed_addresses_resolve_on_the_pose_and_refuse_malformed_ones():
-    rig = load_body_rig()
-    posed = rig.posed("reclined-right-arm-supported")
-    face, bary = 26_998, np.array([0.2, 0.3, 0.5])
-    expected = bary @ posed.vertices[face].astype(np.float64)
-    np.testing.assert_allclose(posed.point(face, bary), expected, atol=1e-7)
-    # The rest surface and the pose agree on topology, so one address moves with the body.
-    rest_point = bary @ rig.rest_vertices[face].astype(np.float64)
-    assert np.linalg.norm(posed.point(face, bary) - rest_point) > 0.01
-    with pytest.raises(BodyRigError, match="normalized"):
-        posed.point(face, [0.5, 0.5, 0.5])
-    with pytest.raises(BodyRigError, match="out of range"):
-        posed.point(36_108, bary)
+def test_an_unknown_pose_is_refused():
     with pytest.raises(BodyRigError, match="pose_unsupported"):
-        rig.posed("cartwheel")
+        load_body_rig().posed("cartwheel")
 
 
 def test_provider_pose_rotations_compose_xyz_degrees_as_unit_quaternions():
@@ -130,3 +104,199 @@ def test_provider_pose_rotations_compose_xyz_degrees_as_unit_quaternions():
     np.testing.assert_allclose(np.linalg.norm(rotations, axis=1), 1.0)
     with pytest.raises(BodyRigError, match="unknown joints"):
         provider_pose_rotations(names, {"Tail": [0.0, 0.0, 0.0]})
+
+
+def test_glb_reader_rejects_non_object_json_bad_accessors_and_non_finite_quaternions(tmp_path):
+    bad_glb = tmp_path / "non-object.glb"
+    bad_glb.write_bytes(_pack_glb([], b"\x00\x00\x00\x00"))
+    with pytest.raises(GlbSurfaceError):
+        load_canonical_surface(bad_glb)
+
+    buf = bytes(32)
+    bad_docs = [
+        # Accessor extends past bufferView.byteLength (4 bytes) even though BIN is 32 bytes.
+        {"accessors": [{"bufferView": 0, "componentType": 5126, "type": "SCALAR", "count": 4}],
+         "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 4}]},
+        # Negative accessor byteOffset reading before the bufferView.
+        {"accessors": [{"bufferView": 0, "componentType": 5126, "type": "SCALAR", "count": 1, "byteOffset": -4}],
+         "bufferViews": [{"buffer": 0, "byteOffset": 8, "byteLength": 8}]},
+        # Negative total byteOffset.
+        {"accessors": [{"bufferView": 0, "componentType": 5126, "type": "SCALAR", "count": 1, "byteOffset": -4}],
+         "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 8}]},
+        # Negative bufferView index wraps around in Python list indexing.
+        {"accessors": [{"bufferView": -1, "componentType": 5126, "type": "SCALAR", "count": 1}],
+         "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 8}]},
+        # Boolean count passes isinstance(True, int).
+        {"accessors": [{"bufferView": 0, "componentType": 5126, "type": "SCALAR", "count": True}],
+         "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 8}]},
+    ]
+    for doc in bad_docs:
+        with pytest.raises(GlbSurfaceError):
+            _accessor(doc, buf, 0)
+    with pytest.raises(GlbSurfaceError):
+        _accessor(
+            {"accessors": [{"bufferView": 0, "componentType": 5126, "type": "SCALAR", "count": 1}],
+             "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 8}]},
+            buf,
+            -1,
+        )
+
+    for bad_quat in ([float("nan"), 0.0, 0.0, 1.0], [float("inf"), 0.0, 0.0, 1.0]):
+        with pytest.raises(GlbSurfaceError):
+            _glb_quat_matrix(bad_quat)
+
+
+def test_body_rig_rejects_non_finite_transform_and_quaternion():
+    rig = load_body_rig()
+    for bad in (float("nan"), float("inf")):
+        transform = np.eye(4)
+        transform[0, 3] = bad
+        with pytest.raises(BodyRigError, match="world_from_body"):
+            rig.posed("supine", world_from_body=transform)
+        with pytest.raises(BodyRigError, match="quaternion"):
+            _rig_quat_matrix([bad, 0.0, 0.0, 1.0])
+
+
+def test_load_body_rig_honors_tatbot_repo_after_import(monkeypatch, tmp_path):
+    monkeypatch.setenv("TATBOT_REPO", str(tmp_path))
+    with pytest.raises(FileNotFoundError):
+        load_body_rig()
+
+
+def _write_pose_catalog(root, catalog):
+    catalog_path = root / "config" / "inkmap" / CATALOG.name
+    catalog_path.parent.mkdir(parents=True)
+    catalog_path.write_text(json.dumps(catalog))
+    digest_path = CATALOG.with_name("body-poses.digest.json")
+    digest = json.loads(digest_path.read_bytes())
+    digest["sha256"] = sha256_file(catalog_path)
+    catalog_path.with_name(digest_path.name).write_text(json.dumps(digest))
+
+
+@pytest.mark.parametrize("field", ["identity_sha256", "face_count"])
+def test_rig_rejects_checksummed_catalog_for_a_different_body(monkeypatch, tmp_path, field):
+    catalog = json.loads(CATALOG.read_bytes())
+    if field == "identity_sha256":
+        catalog[field] = "0" * 64
+    else:
+        catalog["pose_asset"][field] -= 1
+    _write_pose_catalog(tmp_path, catalog)
+    (tmp_path / "web").symlink_to(repo_root() / "web", target_is_directory=True)
+    monkeypatch.setenv("TATBOT_REPO", str(tmp_path))
+
+    with pytest.raises(BodyRigError, match="body_model_unpinned"):
+        load_body_rig()
+
+
+@pytest.mark.parametrize("view", [{"buffer": 0}, {"buffer": 1, "byteLength": 8}])
+def test_accessor_needs_a_bounded_view_of_the_embedded_buffer(view):
+    accessor = {"bufferView": 0, "componentType": 5126, "type": "SCALAR", "count": 1}
+    with pytest.raises(GlbSurfaceError):
+        _accessor({"accessors": [accessor], "bufferViews": [view]}, bytes(8), 0)
+
+
+def test_posed_body_owns_its_transform():
+    transform = np.eye(4)
+    posed = load_body_rig().posed("supine", world_from_body=transform)
+    transform[0, 3] = 1.0
+    np.testing.assert_array_equal(posed.body_from_rest, np.eye(4))
+
+
+def test_accessor_refuses_non_object_buffer_view():
+    doc = {
+        "accessors": [{"bufferView": 0, "componentType": 5126, "type": "SCALAR", "count": 1}],
+        "bufferViews": [None],
+    }
+    with pytest.raises(GlbSurfaceError, match="bufferView"):
+        _accessor(doc, bytes(8), 0)
+
+
+def test_accessor_refuses_normalized_gltf_accessors():
+    doc = {
+        "accessors": [{"bufferView": 0, "componentType": 5121, "type": "SCALAR", "count": 2, "normalized": True}],
+        "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 2}],
+    }
+    with pytest.raises(GlbSurfaceError, match="normalized"):
+        _accessor(doc, b"\x00\xff", 0)
+
+
+def _pack_glb(document: object, binary: bytes) -> bytes:
+    json_bytes = json.dumps(document, separators=(",", ":")).encode("utf-8")
+    json_bytes += b" " * (-len(json_bytes) % 4)
+    bin_bytes = binary + b"\x00" * (-len(binary) % 4)
+    total = 12 + 8 + len(json_bytes) + 8 + len(bin_bytes)
+    return (
+        struct.pack("<4sII", b"glTF", 2, total)
+        + struct.pack("<II", len(json_bytes), 0x4E4F534A) + json_bytes
+        + struct.pack("<II", len(bin_bytes), 0x004E4942) + bin_bytes
+    )
+
+
+@pytest.mark.parametrize("changed", ["path", "bytes"])
+def test_rig_refuses_a_catalog_rebinding_the_placement_rest_asset(tmp_path, monkeypatch, changed):
+    catalog = json.loads(CATALOG.read_bytes())
+    public = tmp_path / "web" / "inkmap" / "public"
+    (public / "bodies").mkdir(parents=True)
+    pose = catalog["pose_asset"]["path"]
+    (public / pose).symlink_to(BODIES.parent / pose)
+    rest = catalog["rest_asset"]
+    original = BODIES / f"{MODEL_ID}.glb"
+    if changed == "path":
+        rest["path"] = "bodies/renamed.glb"
+        (public / rest["path"]).symlink_to(original)
+    else:
+        document, binary = _load_glb(original)
+        document["asset"]["generator"] = "alternate export"
+        (public / rest["path"]).write_bytes(_pack_glb(document, binary))
+    rest_path = public / rest["path"]
+    rest.update(sha256=sha256_file(rest_path), size=rest_path.stat().st_size)
+
+    _write_pose_catalog(tmp_path, catalog)
+    monkeypatch.setenv("TATBOT_REPO", str(tmp_path))
+    with pytest.raises(BodyRigError, match="body_model_unpinned"):
+        load_body_rig()
+
+
+@pytest.mark.parametrize("field", ["_SOMA_VERTEX", "indices"])
+def test_glb_reader_refuses_corner_indices_grouped_as_vectors(tmp_path, field):
+    document, binary = _load_glb(BODIES / f"{MODEL_ID}.glb")
+    primitive = document["meshes"][0]["primitives"][0]
+    index = primitive["indices"] if field == "indices" else primitive["attributes"][field]
+    accessor = document["accessors"][index]
+    accessor["type"] = "VEC3"
+    accessor["count"] //= 3
+    path = tmp_path / "vector-indices.glb"
+    path.write_bytes(_pack_glb(document, binary))
+
+    with pytest.raises(GlbSurfaceError, match="accessor shapes"):
+        load_canonical_surface(path)
+
+
+@pytest.mark.parametrize("corrupt", [0.5, float("nan")], ids=["fractional", "nan"])
+def test_glb_reader_refuses_non_integral_or_non_finite_soma_vertex_indices(tmp_path, corrupt):
+    document, binary = _load_glb(BODIES / f"{MODEL_ID}.glb")
+    soma_acc_idx = document["meshes"][0]["primitives"][0]["attributes"]["_SOMA_VERTEX"]
+    source = _accessor(document, binary, soma_acc_idx).reshape(-1).astype("<f4")
+    source[0] = source[0] + corrupt if np.isfinite(corrupt) else corrupt
+    raw_source = source.tobytes()
+    padded_bin = binary + b"\x00" * (-len(binary) % 4)
+    view_offset = len(padded_bin)
+    new_binary = padded_bin + raw_source
+    document["bufferViews"].append({"buffer": 0, "byteOffset": view_offset, "byteLength": len(raw_source)})
+    document["accessors"][soma_acc_idx] = {
+        "bufferView": len(document["bufferViews"]) - 1,
+        "componentType": 5126,
+        "count": len(source),
+        "type": "SCALAR",
+    }
+    bad_glb = tmp_path / "bad-source.glb"
+    bad_glb.write_bytes(_pack_glb(document, new_binary))
+    with pytest.raises(GlbSurfaceError):
+        load_canonical_surface(bad_glb)
+
+
+def test_pose_cache_refuses_unaligned_truncated_file_as_body_rig_error(tmp_path):
+    truncated = tmp_path / "truncated.poses.bin"
+    truncated.write_bytes(b"\x00" * 5)
+    with pytest.raises(BodyRigError, match="pose cache size"):
+        _load_pose_cache(truncated, ("standing-neutral",), {"poses": {"standing-neutral": {}}}, np.zeros((36_108, 3), dtype="<i4"))

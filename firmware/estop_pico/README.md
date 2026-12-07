@@ -12,7 +12,7 @@ EST1 <sequence> <state>\n
 
 `state=1` means released/healthy; `state=0` means stopped. Consumers must
 debounce frames, time out a silent stream, and fail closed on malformed data.
-Keep the protocol constants synchronized with the C++ and Python readers.
+Keep the protocol constants synchronized with the C++, Rust and Python readers.
 
 The 100 Hz scheduler uses integer `time.monotonic_ns()` deadlines. Absolute
 floating-point uptime loses interval precision on CircuitPython boards and

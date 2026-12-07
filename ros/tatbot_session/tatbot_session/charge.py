@@ -1,10 +1,12 @@
 """A dipping cartridge's charge while it draws (ros/README.md 6). Pure Python, no ROS.
 
-A dip charges the cartridge for the datasheet's `mm_per_dip` (the program resource's `dip`) times the operator's dip
-scale for that resource, which the numpad's + (a dip at once, and every later one a step sooner) and - (a step later)
-move from 1; each change is a `dip_scale` ledger row, and a resume starts each resource at its last one. Until + or -
-is pressed for a resource in a run its dips are the program's (a bench program may draw past mm_per_dip on purpose, to
-find where a line fades). After, the executor counts the line drawn since the last dip against that budget:
+A dip charges the cartridge for the resource's `dip.mm_per_dip` times its dip scale, initially 1.
+On the station keyboard, Fn+E (`dip`) requests a dip at the next safe point while drawing.
+It steps the scale down toward its minimum. Fn+Q (`fewer_dips`) steps it up toward its maximum.
+In a depth hold Fn+E takes the depth and leaves the budget alone.
+The ledger records accepted dip keys as `+` and `-` in `dip_scale` rows. A resume restores the last scale
+for each resource. Until a resource has a scale row, its dips follow the program (a bench program may draw
+past mm_per_dip to find where a line fades). Afterward the executor counts the line drawn since the last dip:
 - a stroke the charge left cannot finish dips first, unless the charge is full; one that starts a source path
   commits to the whole path, every section of it, as the compiler weighs a path;
 - a stroke longer than a full charge stops where the charge runs out and dips there;

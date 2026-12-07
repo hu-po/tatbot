@@ -1,0 +1,28 @@
+# The first matching rule supplies every tracker mode. Omitted match fields
+# accept any value. Candidate trackers fuse only with exact catalogue evidence;
+# baseline fused trackers keep their printed-run coverage on measured surfaces
+# and contacts (never probe or stencil "none").
+schema_version: 1
+rules:
+  - name: constellation_scalp
+    match: {surface: silicon_skin, site: scalp, stencil: "none"}
+    modes:
+      wrist_tags: "off"
+      overhead_tags: "off"
+      skin_dense: "off"
+      tattoo_ink_dense: "off"
+      skin_sift: "off"
+      body_pose: shadow
+      head_pose: shadow
+      constellation: fused
+  - name: default
+    match: {}
+    modes:
+      wrist_tags: fused
+      overhead_tags: fused
+      skin_dense: "off"
+      tattoo_ink_dense: "off"
+      skin_sift: "off"
+      body_pose: shadow
+      head_pose: shadow
+      constellation: shadow

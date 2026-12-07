@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from tatbot_session.arm import ArmIO
+from tatbot_session.ports import Phase
 
 
 class Handle:
@@ -27,13 +28,14 @@ class Handle:
 def controller():
     io = ArmIO.__new__(ArmIO)
     sent, asked = [], []
-    io.arm, io.safety, io.last_command, io.goals = 'right', {}, np.ones(7), None
+    io.arm, io.safety, io.goals = 'xarm', {}, None
+    io.joint_names, io.measured = [f"xarm/joint{i}" for i in range(1, 8)], lambda: np.zeros(7)
     io.goal = lambda traj, first=0: traj
     io.clearance = lambda arm, q: asked.append(q) or None
     io.jtc = SimpleNamespace(wait_for_server=lambda **kwargs: True,
                              send_goal_async=lambda goal: sent.append(Future()) or sent[-1])
     io.node = SimpleNamespace(get_logger=lambda: SimpleNamespace(warning=lambda text: None))
-    traj = SimpleNamespace(t=np.array([.0, .001]), q=np.zeros((2, 7)))
+    traj = SimpleNamespace(t=np.array([.0, .001]), q=np.zeros((2, 7)), phase=np.full(2, Phase.PHASE_DRAW))
     return SimpleNamespace(io=io, sent=sent, asked=asked, traj=traj)
 
 
@@ -67,6 +69,22 @@ def test_stop_before_acceptance_cancels_the_late_accepted_goal(controller):
     thread.join(3.)
     assert not thread.is_alive() and result[0][0] == 'cancelled'
     assert accepted(r).cancels == 1
+
+
+@pytest.mark.parametrize("off, sent", [(0.015, True), (0.05, False)])
+def test_a_goal_that_starts_away_from_where_the_arm_stands_is_not_sent(controller, off, sent):
+    """JTC splines from the measured state to a goal's first knot 50 ms in: a view's goal planned before another
+    client sent the arm to rest swung two joints 0.5-0.6 rad in ~60 ms (2026-11-19). A goal whose start stands past
+    START_OFF_RAD from the measured arm joints is not sent; within it, it is."""
+    r = controller
+    r.traj.q[:, 1] += off
+    thread, result = run(r, should_stop=lambda: bool(r.sent))
+    thread.join(3.)
+    assert not thread.is_alive() and bool(r.sent) == sent
+    if sent:
+        assert result[0][0] == "cancelled" and accepted(r).cancels == 1
+    else:
+        assert result[0][0] == "failed" and "starts 0.050 rad from where xarm/joint2 stands" in result[0][2]
 
 
 @pytest.mark.parametrize("callback", ["on_tick", "should_stop"])
@@ -125,8 +143,8 @@ def test_a_clearance_refusal_uses_the_real_arm_entry_point(controller, monkeypat
     r.io.node.get_logger = lambda: SimpleNamespace(warning=warned.append)
     monkeypatch.setattr(r.io, "_run", lambda *a: ("ok", 1, "done"))
     r.io.clearance = lambda arm, q: f"{arm} {len(q)} rows too near"
-    assert r.io.execute(r.traj) == ("failed", 0, "right 2 rows too near")
-    assert warned == ["right 2 rows too near"] and servers == r.sent == []
+    assert r.io.execute(r.traj) == ("failed", 0, "xarm 2 rows too near")
+    assert warned == ["xarm 2 rows too near"] and servers == r.sent == []
     r.io.clearance = lambda arm, q: None
     assert r.io.execute(r.traj) == ("ok", 1, "done")
 
@@ -146,7 +164,7 @@ def test_every_safety_command_carries_the_guard_level_asked_last():
     at once by a land request was overwritten and the guard stayed armed into the next wake (2026-10-23)."""
     io = ArmIO.__new__(ArmIO)
     published = []
-    io.arm = 'right'
+    io.arm = 'xarm'
     io.node = SimpleNamespace(get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(to_msg=lambda: None)))
     io.gpio = SimpleNamespace(publish=published.append)
 

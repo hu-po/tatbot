@@ -20,7 +20,9 @@ only.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass
+from itertools import combinations
 
 import cv2
 import numpy as np
@@ -38,7 +40,7 @@ class Offset:
     inset_mm: float | None = None   # the outer pass from the region's edge; None: half a pitch
     tol_mm: float = 0.05            # simplification: points within this of the line are dropped
     smooth_mm: float = 0.25         # each pixel path averaged over this either side of a point
-    min_mm: float = 1.0             # shorter paths are dots, which tatbot ros compile drops beside a line
+    min_mm: float = 1.0             # shorter open paths are dots, which tatbot ros compile drops beside a line
     sliver_mm2: float = 0.3         # an uncovered patch smaller than this is left to the ink's spread
 
 
@@ -75,13 +77,20 @@ def _branches(skel: np.ndarray) -> np.ndarray:
 STEPS = sorted(NEIGHBOURS, key=lambda d: abs(d[0]) + abs(d[1]))
 
 
+def _neighbours(p, on: set) -> list[tuple]:
+    """Skeleton neighbours of `p` in `STEPS` order, skipping corner-cutting diagonals."""
+    r, c = p
+    return [q for dy, dx in STEPS if (q := (r + dy, c + dx)) in on
+            and not (dy and dx and ((r + dy, c) in on or (r, c + dx) in on))]
+
+
 def _ahead(cur, prev, on: set, nodes: set, visited: set):
     """The next pixel from `cur`: a node one step away first (it ends the walk), else an unwalked pixel."""
-    near = [(cur[0] + dy, cur[1] + dx) for dy, dx in STEPS]
+    near = _neighbours(cur, on)
     for q in near:
         if q in nodes and q != prev:
             return q
-    return next((q for q in near if q in on and q not in visited and q not in nodes), None)
+    return next((q for q in near if q not in visited and q not in nodes), None)
 
 
 def _walk(start, first, on: set, nodes: set, visited: set) -> list:
@@ -104,16 +113,27 @@ def _segments(skel: np.ndarray, branches: np.ndarray) -> list[np.ndarray]:
     visited: set[tuple] = set()
     out = [np.array([node]) for node in nodes if branches[node] == 0]
     for node in sorted(nodes):
-        for dy, dx in STEPS:
-            q = (node[0] + dy, node[1] + dx)
-            if q in on and q not in visited and q not in nodes:
+        for q in _neighbours(node, on):
+            if q in nodes:
+                if node < q:
+                    out.append(np.array([node, q]))
+            elif q not in visited:
                 out.append(np.array(_walk(node, q, on, nodes, visited)))
-    for p in sorted(on - nodes - visited):   # loops: no node on them; each closes on its first pixel
+    for p in sorted(on - nodes - visited):   # what no walk from a node reached
         if p not in visited:
-            visited.add(p)
-            path = _walk(p, _ahead(p, None, on, nodes, visited), on, nodes, visited)
-            out.append(np.array(path + [p] if len(path) > 2 else path))
+            out.append(np.array(_unreached(p, on, nodes, visited)))
     return out
+
+
+def _unreached(p, on: set, nodes: set, visited: set) -> list:
+    """The line through `p`, which no walk from a node reached: a loop, closed on its first pixel, or a stretch a
+    walk stopped short of at a node beside it, walked both ways from `p` and left open."""
+    visited.add(p)
+    path = _walk(p, _ahead(p, None, on, nodes, visited), on, nodes, visited)
+    if len(path) > 2 and tuple(path[-1]) in _neighbours(p, on):
+        return path + [p]
+    back = _walk(p, _ahead(p, None, on, nodes, visited), on, nodes, visited)
+    return back[:0:-1] + path
 
 
 def _length(path: np.ndarray) -> float:
@@ -128,19 +148,27 @@ def _heading(path: np.ndarray, at_start: bool, reach: int = 6) -> np.ndarray:
     return v / n if n else v
 
 
-def _links(segs: list[np.ndarray], free) -> dict[tuple[int, int], tuple[int, int]]:
-    """Each segment end (k, 0 at its start or 1 at its end) at a junction, paired with the end there it continues
-    straightest into, where they turn less than 60 degrees."""
+def _junction_ends(segs: list[np.ndarray], free) -> dict[tuple, list[tuple[int, int]]]:
+    """Group open segment ends `(seg_index, 0|1)` by the junction pixel they meet at."""
     at: dict[tuple, list[tuple[int, int]]] = {}
     for k, s in enumerate(segs):
         if not np.array_equal(s[0], s[-1]):
             for e, p in ((0, s[0]), (1, s[-1])):
                 if not free(p):
                     at.setdefault(tuple(p), []).append((k, e))
+    return at
+
+
+def _links(segs: list[np.ndarray], free) -> dict[tuple[int, int], tuple[int, int]]:
+    """Each segment end (k, 0 at its start or 1 at its end) at a junction, paired with the end there it continues
+    straightest into, where they turn less than 60 degrees."""
     link: dict[tuple[int, int], tuple[int, int]] = {}
-    for touching in at.values():
-        pairs = sorted(((-float(_heading(segs[a], ea == 0) @ _heading(segs[b], eb == 0)), (a, ea), (b, eb))
-                        for i, (a, ea) in enumerate(touching) for b, eb in touching[i + 1:] if a != b), reverse=True)
+    for touching in _junction_ends(segs, free).values():
+        pairs = sorted(
+            ((-float(_heading(segs[a], ea == 0) @ _heading(segs[b], eb == 0)), (a, ea), (b, eb))
+             for (a, ea), (b, eb) in combinations(touching, 2) if a != b),
+            reverse=True,
+        )
         for straight, x, y in pairs:   # straight: 1 when they continue straight on through the junction
             if straight > 0.5 and x not in link and y not in link:
                 link[x], link[y] = y, x
@@ -189,7 +217,8 @@ def _rings(mask: np.ndarray) -> list[tuple[np.ndarray, bool]]:
 def _simplify(path: np.ndarray, closed: bool, tol_px: float, smooth_px: int) -> np.ndarray:
     """The pixel path averaged over `smooth_px` pixels, which takes out a skeleton's and a contour's one-pixel
     staircase (its ends stay put), then simplified to within `tol_px`."""
-    pts = path.astype(float)
+    pts = path[:-1] if closed and len(path) > 1 and np.array_equal(path[0], path[-1]) else path
+    pts = pts.astype(float)
     if len(pts) > 2 * smooth_px + 1 and smooth_px > 0:
         k = np.ones(2 * smooth_px + 1) / (2 * smooth_px + 1)
         if closed:
@@ -213,8 +242,28 @@ def raster(paths: list[dict], shape: tuple[int, int], px_per_mm: float, width_mm
         pts = np.rint(pts * 16).astype(np.int32).reshape(-1, 1, 2)
         cv2.polylines(img, [pts], p["closed"], 1, thickness=thick, lineType=cv2.LINE_8, shift=4)
         for x, y in (pts[0, 0], pts[-1, 0]):
-            cv2.circle(img, (int(x), int(y)), thick // 2, 1, -1, shift=4)
+            cv2.circle(img, (int(x), int(y)), (thick // 2) << 4, 1, -1, shift=4)
     return img.astype(bool)
+
+
+def _entry_distance(path: dict, at: np.ndarray) -> float:
+    """Distance from `at` to the nearest entry point of `path` (any vertex if closed, either end if open)."""
+    pts = path["points_mm"]
+    if path["closed"]:
+        return float(np.linalg.norm(pts - at, axis=1).min())
+    return min(float(np.linalg.norm(pts[0] - at)), float(np.linalg.norm(pts[-1] - at)))
+
+
+def _orient_nearest(path: dict, at: np.ndarray) -> np.ndarray:
+    """Roll a closed path to start at its vertex nearest `at`, or reverse an open path if its far end is nearer."""
+    pts = path["points_mm"]
+    if path["closed"]:
+        start = int(np.argmin(np.linalg.norm(pts - at, axis=1)))
+        ring = pts[:-1] if np.array_equal(pts[0], pts[-1]) else pts
+        return np.roll(ring, -start, axis=0)
+    if np.linalg.norm(pts[0] - at) <= np.linalg.norm(pts[-1] - at):
+        return pts
+    return pts[::-1]
 
 
 def _order(paths: list[dict]) -> list[dict]:
@@ -222,79 +271,87 @@ def _order(paths: list[dict]) -> list[dict]:
     last path's end, so travel between them stays short."""
     left, out, at = list(paths), [], np.zeros(2)
     while left:
-        best = None
-        for k, p in enumerate(left):
-            pts = p["points_mm"]
-            if p["closed"]:
-                i = int(np.argmin(np.linalg.norm(pts - at, axis=1)))
-                d, how = float(np.linalg.norm(pts[i] - at)), i
-            else:
-                d0, d1 = float(np.linalg.norm(pts[0] - at)), float(np.linalg.norm(pts[-1] - at))
-                d, how = (d0, None) if d0 <= d1 else (d1, -1)
-            if best is None or d < best[0]:
-                best = (d, k, how)
-        _, k, how = best
+        k = min(range(len(left)), key=lambda idx: _entry_distance(left[idx], at))
         p = left.pop(k)
-        pts = p["points_mm"]
-        if p["closed"]:
-            pts = np.roll(pts[:-1] if np.array_equal(pts[0], pts[-1]) else pts, -how, axis=0)
-        elif how == -1:
-            pts = pts[::-1]
+        pts = _orient_nearest(p, at)
         out.append({**p, "points_mm": pts})
         at = pts[0] if p["closed"] else pts[-1]
     return out
 
 
-def generate(region: np.ndarray, px_per_mm: float, s: Offset) -> tuple[list[dict], dict]:
-    """The passes over `region` (bool, row 0 at the top, `px_per_mm`): paths {points_mm, closed, kind} in canvas mm
-    from the lower left, y up, and a summary of how they were made and what they cover."""
-    if s.pitch_mm <= 0:
-        raise ValueError("an offset fill needs a pitch above 0 mm")
+def _validated_inset(s: Offset) -> float:
+    if not math.isfinite(s.pitch_mm) or s.pitch_mm <= 0:
+        raise ValueError("an offset fill needs a finite pitch above 0 mm")
     inset = s.pitch_mm / 2 if s.inset_mm is None else s.inset_mm
-    h = region.shape[0]
-    d = ndi.distance_transform_edt(np.pad(region, 1))[1:-1, 1:-1] / px_per_mm   # mm to the region's edge
-    half = _disk(max(1, round(s.pitch_mm * px_per_mm / 2)))
-    spur_px = s.pitch_mm * px_per_mm
+    if not math.isfinite(inset) or inset < 0:
+        raise ValueError("an offset fill needs a finite, nonnegative inset")
+    for name, value in (("tol_mm", s.tol_mm), ("min_mm", s.min_mm)):
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"an offset fill needs a finite, nonnegative {name}")
+    return inset
+
+
+def _to_mm(found: list[tuple[np.ndarray, bool]], kind: str, height_px: int,
+           px_per_mm: float, s: Offset) -> list[dict]:
+    """Smooth, simplify, and convert pixel paths to canvas mm (y up from lower left), dropping degenerate ones."""
     tol_px = s.tol_mm * px_per_mm
+    smooth_px = round(s.smooth_mm * px_per_mm)
+    out = []
+    for pix, closed in found:
+        pts = _simplify(pix, closed, tol_px, smooth_px)
+        mm = np.column_stack([(pts[:, 1] + 0.5) / px_per_mm, (height_px - pts[:, 0] - 0.5) / px_per_mm])
+        # A ring keeps three points or it is no ring: a hole a few pixels across, where two lobes of a level
+        # close, smooths to a point or two.
+        if len(mm) > 2 if closed else len(mm) > 1 and _length(mm) >= s.min_mm:
+            out.append({"points_mm": mm, "closed": bool(closed), "kind": kind})
+    return out
 
-    def to_mm(found, kind):
-        out = []
-        for pix, closed in found:
-            pts = _simplify(pix, closed, tol_px, round(s.smooth_mm * px_per_mm))
-            mm = np.column_stack([(pts[:, 1] + 0.5) / px_per_mm, (h - pts[:, 0] - 0.5) / px_per_mm])
-            if closed or _length(mm) >= s.min_mm:
-                out.append({"points_mm": mm, "closed": bool(closed and len(mm) > 2), "kind": kind})
-        return out
 
-    def uncovered(paths):
-        """The region the paths' marks leave bare, past one-pixel fringes along its edge and specks. A strip two
-        pixels across stays: the paper left between two passes down a band just over two marks wide shows."""
-        bare = ndi.binary_opening(region & ~raster(paths, region.shape, px_per_mm, s.pitch_mm),
-                                  structure=np.ones((2, 2), bool))
-        labels, n = ndi.label(bare)
-        if not n:
-            return bare
-        sizes = ndi.sum(bare, labels, index=np.arange(1, n + 1)) / px_per_mm ** 2
-        return np.isin(labels, 1 + np.flatnonzero(sizes >= s.sliver_mm2))
+def _uncovered(region: np.ndarray, paths: list[dict], px_per_mm: float, s: Offset) -> np.ndarray:
+    """The region the paths' marks leave bare, past one-pixel fringes along its edge and specks. A strip two
+    pixels across stays: the paper left between two passes down a band just over two marks wide shows."""
+    bare = ndi.binary_opening(region & ~raster(paths, region.shape, px_per_mm, s.pitch_mm),
+                              structure=np.ones((2, 2), bool))
+    labels, n = ndi.label(bare)
+    if not n:
+        return bare
+    sizes = ndi.sum(bare, labels, index=np.arange(1, n + 1)) / px_per_mm ** 2
+    return np.isin(labels, 1 + np.flatnonzero(sizes >= s.sliver_mm2))
 
-    paths, level = [], inset
-    while (inner := d >= level).any():   # each level's ring, where what it encloses is a pitch or more across
-        paths += to_mm(_rings(ndi.binary_opening(inner, structure=half)), "ring")
-        level += s.pitch_mm
-    if (bare := uncovered(paths)).any():   # a band too narrow for a ring: its middle, from the whole region's skeleton
-        paths += to_mm(_skeleton_paths(region, spur_px, keep=ndi.binary_dilation(bare, structure=_disk(1))), "middle")
-    if (bare := uncovered(paths)).any():   # what is left, such as the core between two rings: its own skeleton
-        paths += to_mm(_skeleton_paths(bare, spur_px), "gap")
-    paths = _order(paths)
+
+def _summary(region: np.ndarray, paths: list[dict], px_per_mm: float, s: Offset, inset: float) -> dict:
+    """Measure coverage, line length, and pass counts for the generated offset fill."""
     covered = raster(paths, region.shape, px_per_mm, s.pitch_mm)
     area = float(region.sum()) / px_per_mm ** 2
     line = sum(_length(np.vstack([p["points_mm"], p["points_mm"][:1]]) if p["closed"] else p["points_mm"]) for p in paths)
     kinds = {k: sum(1 for p in paths if p["kind"] == k) for k in ("ring", "middle", "gap")}
-    return paths, {**asdict(s), "inset_mm": round(inset, 4), "paths": len(paths), "by_kind": kinds,
-                   "line_mm": round(line, 1), "area_mm2": round(area, 1),
-                   "line_per_mm2": round(line / area, 3) if area else None,
-                   "covered": round(float((covered & region).sum() / max(1, region.sum())), 4),
-                   "outside_mm2": round(float((covered & ~region).sum()) / px_per_mm ** 2, 1)}
+    return {**asdict(s), "inset_mm": round(inset, 4), "paths": len(paths), "by_kind": kinds,
+            "line_mm": round(line, 1), "area_mm2": round(area, 1),
+            "line_per_mm2": round(line / area, 3) if area else None,
+            "covered": round(float((covered & region).sum() / max(1, region.sum())), 4),
+            "outside_mm2": round(float((covered & ~region).sum()) / px_per_mm ** 2, 1)}
+
+
+def generate(region: np.ndarray, px_per_mm: float, s: Offset) -> tuple[list[dict], dict]:
+    """The passes over `region` (bool, row 0 at the top, `px_per_mm`): paths {points_mm, closed, kind} in canvas mm
+    from the lower left, y up, and a summary of how they were made and what they cover."""
+    inset = _validated_inset(s)
+    region = np.asarray(region, bool)
+    h = region.shape[0]
+    d = ndi.distance_transform_edt(np.pad(region, 1))[1:-1, 1:-1] / px_per_mm   # mm to the region's edge
+    half = _disk(max(1, round(s.pitch_mm * px_per_mm / 2)))
+    spur_px = s.pitch_mm * px_per_mm
+    paths, level = [], inset
+    while (inner := region & (d >= level)).any():   # each level's ring, where what it encloses is a pitch or more across
+        paths += _to_mm(_rings(ndi.binary_opening(inner, structure=half)), "ring", h, px_per_mm, s)
+        level += s.pitch_mm
+    if (bare := _uncovered(region, paths, px_per_mm, s)).any():   # a band too narrow for a ring: its middle, from the whole region's skeleton
+        middle = _skeleton_paths(region, spur_px, keep=ndi.binary_dilation(bare, structure=_disk(1)))
+        paths += _to_mm(middle, "middle", h, px_per_mm, s)
+    if (bare := _uncovered(region, paths, px_per_mm, s)).any():   # what is left, such as the core between two rings: its own skeleton
+        paths += _to_mm(_skeleton_paths(bare, spur_px), "gap", h, px_per_mm, s)
+    paths = _order(paths)
+    return paths, _summary(region, paths, px_per_mm, s, inset)
 
 
 def artwork(paths: list[dict], size_mm: tuple[float, float], pen_id: str, colour_srgb, info: dict, *, name: str,
@@ -303,9 +360,7 @@ def artwork(paths: list[dict], size_mm: tuple[float, float], pen_id: str, colour
     metres from its lower left, y up, each path a pitch wide. Its recipe digest binds the settings (generate's
     `info`) to the region source's bytes (`source_sha256`). `pen_id` names the layer's ink as a DBV3 pen would, so
     a tatbot-inks/3 binding finds it the same way."""
-    from tatbot_contracts.artwork import freeze_artwork
-    from tatbot_contracts.canonical import canonical_digest
-    from tatbot_contracts.paths import freeze_program
+    from .freeze import freeze_paths
 
     w, h = size_mm
 
@@ -319,12 +374,9 @@ def artwork(paths: list[dict], size_mm: tuple[float, float], pen_id: str, colour
     rgb = [round(min(max(float(c), 0.0), 1.0), 6) for c in colour_srgb]
     geometry = {"canvas_m": {"width": w / 1000.0, "height": h / 1000.0}, "inks": [{"id": pen_id, "color_srgb": rgb}],
                 "layers": [{"id": "offset", "ink_id": pen_id, "elements": elements}], "negative_space_masks": []}
-    program, _ = freeze_program(geometry, source_sha256=source_sha256, name=name, adapter=ADAPTER)
-    source = {"kind": "imported", "identifier": identifier, "license": None, "attribution": None, "generation": None}
     settings = {k: v for k, v in info.items() if k in Offset.__dataclass_fields__}
-    recipe = canonical_digest({"adapter": ADAPTER, "source_sha256": source_sha256, "offset": settings})
-    conversion = {"adapter": ADAPTER, "recipe_sha256": recipe, "chord_error_m": float(info["tol_mm"]) / 1000.0}
-    return freeze_artwork(program, name=name, source=source, conversion=conversion)
+    return freeze_paths(geometry, {"offset": settings}, name=name, identifier=identifier, adapter=ADAPTER,
+                        source_sha256=source_sha256, tol_mm=info["tol_mm"])
 
 
 def mark_mm(tool_id: str) -> float:

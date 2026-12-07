@@ -19,7 +19,6 @@ enum LatchReason : int {
   kLatchNone = 0,
   kLatchEstop = 1,
   kLatchEstopStale = 2,
-  kLatchCarriageContact = 3,
   kLatchStall = 4,
   kLatchOverVelocity = 5,
   kLatchGuardTipLag = 6,

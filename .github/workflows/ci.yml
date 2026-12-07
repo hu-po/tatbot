@@ -44,12 +44,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
-      - name: plugin tests
-        run: |
-          if [ -f python/lerobot_robot_tatbot/pyproject.toml ]; then
-            uv run --locked --project python/lerobot_robot_tatbot --with pytest --with pytest-timeout \
-              pytest -q --timeout=120 python/lerobot_robot_tatbot/tests/
-          fi
       - name: script suite
         run: |
           if [ -f scripts/tests/requirements.txt ]; then
@@ -74,21 +68,6 @@ jobs:
             cd rust
             cargo clippy --locked --features rerun -- -D warnings
             cargo test --locked --features rerun
-          fi
-
-  cpp:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: teleop
-        run: |
-          if [ -f cpp/teleop/CMakeLists.txt ]; then
-            cmake -B cpp/teleop/build -S cpp/teleop
-            cmake --build cpp/teleop/build -j"$(nproc)"
-            ctest --test-dir cpp/teleop/build --output-on-failure
           fi
 
   web:

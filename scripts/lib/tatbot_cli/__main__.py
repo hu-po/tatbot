@@ -11,7 +11,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from tatbot_paths import bootstrap  # noqa: E402
 
-bootstrap()  # every script root, once: verbs import lib/vision/train modules by bare name
+bootstrap()  # every script root (scripts/lib, scripts, scripts/vision), once: verbs import them by bare name
 from tatbot_cli.cli import main  # noqa: E402
 
 if __name__ == "__main__":

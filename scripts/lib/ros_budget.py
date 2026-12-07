@@ -15,9 +15,9 @@ from pathlib import Path
 
 MAX_INTERFACES = 8
 MAX_LAUNCH_FILES = 3
-# Which joint is which comes from the arm's model (scripts/lib/arm_model.py), never from its number. These idioms of
-# the WXAI's layout (the revolute chain as [:6], the carriage at 6, joint names by number) would run on the xArm's
-# seven revolute joints without an error and misread them. A line indexing anything else says so with NOT_JOINTS.
+# Which joint is which comes from the arm's model (scripts/lib/arm_model.py), never from its number. These hardcoded
+# six-joint / carriage idioms would run on the xArm's seven revolute joints without an error and misread them. A line
+# indexing anything else says so with NOT_JOINTS.
 JOINT_INDEX = re.compile(r"\[:6\]|\[:, *:6\]|\[6\]|\bkCarriage\b|\bkWristRoll\b|\bfor [a-z]\w* in range\([67]\)|joint_\{|"
                          r"/joint_\d|left_carriage_joint")
 NOT_JOINTS = "arm-model: not joints"

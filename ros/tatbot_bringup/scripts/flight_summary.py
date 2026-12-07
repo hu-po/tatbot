@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The bench M0 numbers from a driver flight ring (<run>/<arm>-flight.bin, ros/README.md "Flight log").
 
-    python3 flight_summary.py RUN_DIR [--arm ARM] [--no-tip]
+    python3 flight_summary.py RUN_DIR [--no-tip] [--since S] [--until S]
 
 RUN_DIR is a ros-stack run (`tatbot ros logs last --workflow ros-stack`). Prints one JSON line:
   records, seconds         what the ring holds
@@ -9,8 +9,6 @@ RUN_DIR is a ros-stack run (`tatbot ros logs last --workflow ros-stack`). Prints
   rt_period_max_ms         the driver's own read-to-read maximum
   latches                  each latch: reason, e-stop state and frame age at the latch, the fastest
                            joint in the 50 ms before, and how long until every joint read < 5 mrad/s
-  carriage_effort_n        the carriage's external effort while the arm rests (running, unlatched,
-                           every joint < 0.01 rad/s): median, p5, p95 (the contact cap is 20 N above it)
   tip_lag_mm               signed lag of the measured tip behind the command along the commanded tcp +z
                            (toward the paper) while running unlatched: p50, p99, max (the guard trips
                            at 0.8 mm held 0.15 s). Needs tatbot_motion and $TATBOT_REPO; --no-tip skips it.
@@ -20,7 +18,7 @@ RUN_DIR is a ros-stack run (`tatbot ros logs last --workflow ros-stack`). Prints
                            larger it is in the 0.3 s after a joint reverses, and the seconds measured.
                            --since/--until (Unix s, version 2 rings) narrow it to one draw or wave.
 Both compare each measurement with the command it answers, the arm model's command_delay_s before it, as the
-driver's guards do: the same instant on the WXAI, 85 ms earlier on the xArm.
+driver's guards do: 95 ms earlier on the xArm.
 """
 from __future__ import annotations
 
@@ -42,7 +40,7 @@ DTYPES = {
 }
 DTYPE = DTYPES[2]
 RUNNING = 1
-ENCODER_RAD = 2 * np.pi / 16471   # one count of a WXAI arm joint's reported position (2026-10-13 draw)
+ENCODER_RAD = 2 * np.pi / 16471   # nominal encoder resolution reference for quantization checks
 
 
 def header(path: Path) -> dict:
@@ -67,8 +65,7 @@ def read(path: Path) -> np.ndarray:
 
 
 def summarize(r: np.ndarray, model, kin=None) -> dict:
-    """The ring's numbers, its columns read by the arm's model (scripts/lib/arm_model.py): the revolute chain's speed,
-    the carriage's effort when the arm has one."""
+    """The ring's numbers, its columns read by the arm's model (scripts/lib/arm_model.py): the revolute chain's speed."""
     t = r["t"] - r["t"][0] if len(r) else r["t"]
     gaps = np.diff(t) * 1000 if len(t) > 1 else np.zeros(1)
     out = {"records": int(len(r)), "seconds": round(float(t[-1]) if len(t) else 0.0, 1),
@@ -83,10 +80,6 @@ def summarize(r: np.ndarray, model, kin=None) -> dict:
                                "qd_max_before": round(float(before.max()) if len(before) else 0.0, 4),
                                "still_after_ms": round(float(t[still[0]] - t[i]) * 1000, 1) if len(still) else None})
     running = (r["phase"] == RUNNING) & (r["latched"] == 0)
-    rest = running & (np.abs(r["qd"]).max(axis=1) < 0.01) if len(r) else running
-    if rest.any() and model.carriage is not None:
-        e = r["effort"][rest, model.carriage]
-        out["carriage_effort_n"] = {k: round(float(np.percentile(e, p)), 2) for k, p in (("median", 50), ("p5", 5), ("p95", 95))}
     if kin is not None and running.any():
         out.update(_tip(answered(r, model.command_delay_s), kin, model))
     return out
@@ -166,11 +159,10 @@ def tracking(r: np.ndarray, kin, model, step: int = 4, min_mm_s: float = 1.0, ma
 
 
 def main(argv=None) -> int:
-    from tatbot_description import drawing_arm
 
     parser = argparse.ArgumentParser(prog="flight_summary.py", description=__doc__.split("\n")[0])
     parser.add_argument("run_dir")
-    parser.add_argument("--arm", default=drawing_arm())
+    parser.set_defaults(arm="xarm")
     parser.add_argument("--no-tip", action="store_true")
     parser.add_argument("--since", type=float, help="Unix s: only records from then")
     parser.add_argument("--until", type=float, help="Unix s: only records until then")

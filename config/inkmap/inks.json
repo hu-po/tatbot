@@ -17,6 +17,8 @@
     {"id": "true_blue", "name": "True Blue", "rgb": [0, 0, 255]},
     {"id": "light_purple", "name": "Light Purple", "rgb": [106, 81, 159]},
     {"id": "silver", "name": "Silver", "rgb": [215, 215, 216]},
-    {"id": "snow_white", "name": "Snow White", "rgb": [255, 255, 255]}
+    {"id": "snow_white", "name": "Snow White", "rgb": [255, 255, 255]},
+    {"id": "mix_navy", "name": "Navy (2 Blue Sky : 1 True Black)", "rgb": [80, 99, 112], "suggest": false},
+    {"id": "mix_indigo", "name": "Indigo (1 Blue Sky : 1 Light Purple)", "rgb": [113, 128, 200], "suggest": false}
   ]
 }

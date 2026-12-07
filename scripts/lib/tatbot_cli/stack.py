@@ -13,30 +13,32 @@ STACK_YAML = "ros/tatbot_bringup/config/stack.yaml"
 STACK_KEYS = {("estop", "source"): "estop", ("estop", "relay_gpio"): "relay_gpio", ("page", "source"): "page",
               ("page", "pattern_id"): "pattern_id", ("probe", "relay_gpio"): "probe_gpio",
               ("probe", "touched"): "probe_touched", ("keypad", "port"): "keypad_port",
-              ("keypad", "from_addr"): "keypad_from"}
+              ("keypad", "from_addr"): "keypad_from", ("page", "camera"): "session_camera"}
 
 
 def stack_defaults(repo: Path = REPO) -> dict:
-    """hardware, arms, STACK_KEYS and machine.* from this checkout's stack.yaml (the one deploy sends). A line reader,
-    so the backend stays stdlib."""
+    """hardware, arms, STACK_KEYS and direct scalar machine.* keys from this checkout's stack.yaml (the one deploy
+    sends). A line reader, so the backend stays stdlib."""
     out, block = {}, None
     for line in (repo / STACK_YAML).read_text().splitlines():
         body = line.split("#", 1)[0].rstrip()
-        key, _, value = body.strip().partition(":")
-        value = value.strip().strip('"')
         if not body.strip():
             continue
-        if not body.startswith(" "):
+        indent = len(body) - len(body.lstrip(" "))
+        key, _, raw_value = body.strip().partition(":")
+        value = raw_value.strip().strip('"')
+        if indent == 0:
             block = key
             if key in ("hardware", "arms"):
                 out[key] = value.strip("[]").replace(" ", "")
         elif block == "machine":
-            out[f"machine_{key}"] = value
+            if indent == 2 and raw_value.strip():
+                out[f"machine_{key}"] = value
         elif (block, key) in STACK_KEYS:
             out[STACK_KEYS[block, key]] = value
     return out
 
 
 def drawing_arm(repo: Path = REPO) -> str:
-    """The arm that draws, which a verb given no --arm drives: the first of stack.yaml `arms`."""
+    """The drawing arm in stack.yaml: the first entry of `arms`."""
     return stack_defaults(repo)["arms"].split(",")[0]

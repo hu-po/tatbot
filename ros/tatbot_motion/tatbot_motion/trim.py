@@ -40,9 +40,8 @@ class Trim:
         return hd
 
     def to(self, t0: float, target_m: float, cfg: dict, by_s: float | None = None) -> Trim:
-        """Then, from t0, a ramp to target_m no faster than motion.yaml pen.trim speed_m_s nor shorter than min_s. With
-        `by_s` it is over by then, faster than speed_m_s if it must be: the pen is in the air until then (slow_from_s),
-        and speed_m_s is a key press's on the skin."""
+        """Ramp from the trim at t0 to target_m using pen.trim.speed_m_s as the normal peak speed.
+        A finish time by_s can shorten the ramp and increase its peak speed. The ramp always lasts at least min_s."""
         a = float(self.value(t0))
         span = tl.QUINTIC_PEAK * abs(target_m - a) / float(cfg["speed_m_s"])
         if by_s is not None:
@@ -55,7 +54,7 @@ def slow_from_s(traj, final_m: float) -> float | None:
     `final_m` (motion.yaml approach.final_m) of where the pen comes down, along the depth axis there. None for a plan
     that comes down nowhere (joined pen-down to the stroke before, or a hold that is already down).
 
-    A trim eased in from a hover (ArmExecutor.trimmed) is over by then. Eased at a key press's 2 mm/s, a -2.5 mm trim
+    ArmExecutor.trimmed uses this time as the trim ramp's requested finish. Eased at a key press's 2 mm/s, a -2.5 mm trim
     took 2.3 s of a 2.4 s descent, and the pen went through its 3 mm/s stretch at 5 mm/s on every stroke of a
     rehearsal; one deeper than -2.9 mm was still easing in when the stroke began (2026-11-12)."""
     down = np.flatnonzero(np.asarray(traj.phase) == PHASE_DESCEND)
@@ -87,4 +86,4 @@ def dwell(traj, start: int, index: int, span_s: float, dt: float):
     return dataclasses.replace(
         traj, t=np.r_[traj.t[start:index + 1] - traj.t[start], traj.t[index] - traj.t[start] + dt * np.arange(1, held + 1)],
         q=traj.q[rows], qd=qd, tip=traj.tip[rows], arc_m=traj.arc_m[rows], phase=traj.phase[rows], axis=traj.axis[rows],
-        dq_dh=traj.dq_dh[rows])
+        dq_dh=traj.dq_dh[rows], info={k: v for k, v in traj.info.items() if k != "finish_knot"})

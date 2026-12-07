@@ -8,15 +8,18 @@ ending at the loaded TCP, the end that takes ink (a needle cartridge's tube end)
 A dip, as the tool's datasheet `dip:` block says (the program carries it per resource):
 - approach: lift off the page to the standoff, rise until the tool clears the station's top, cross to over the cap
   turning to the dip's attitude on the way, and come down its axis to `hover_m` over the rim;
-- descend the axis until the tool's end stands `above_ink_m` over the cap's declared ink level;
+- descend the axis until the tool's end stands `above_ink_m` over the cap's declared ink level (capped at
+  RIM_UNDER_M under the rim for a nearly full cap);
 - dwell `dwell_s` there (the machine running, its needles pulling ink into the tube);
 - drain, when the dip has a `drain_s`: rise the axis until the tool's end stands `drain_above_rim_m` over the rim
   and hold there `drain_s`, the machine still running, so the load the needles cannot hold falls into the cap;
 - retract the axis to the hover, and return the way it came to the page standoff it left.
 
-The tool keeps `wall_margin_m` from the bore wherever it is inside the cap: the margin is what the station
-touch, the arm's tracking and the cap's seat may be off by together. Every control tick of every phase is checked
-before knot resampling, and again as it runs (check_tick).
+check_tick checks each planned control tick before knot resampling and each measured pose the session polls.
+Going in (`hover`, `descend`, `dwell`), it checks the TCP's distance off axis below the hover, using the
+bore clearance at the planned dwell after reserving `wall_margin_m`. It allows at most OVERSHOOT_M below
+the dwell. Leaving (`drain_rise`, `drain`, `retract`, `cap_exit`), the cap check keeps only the TCP's
+FLOOR_CLEAR_M above the inner floor, so an off-axis tool can withdraw. Station collision checks still apply.
 """
 from __future__ import annotations
 
@@ -87,32 +90,48 @@ class Cap:
         return self.base_from_cap[:3, 2]
 
 
-def read_cap(repo, slot, base_from_palette) -> Cap:
-    """A configured slot: its URDF support frame placed by base_from_palette, its bore from its outside dimensions
-    less the wall (config/palette.yaml)."""
+# What a slot stands on (config/palette.yaml `station:`, the palette unless said): its URDF and that URDF's root.
+STATIONS = {'palette': ('urdf/palette.urdf', 'palette_root'), 'rinse': ('urdf/rinse.urdf', 'rinse_root')}
+
+
+def station_of(palette: dict, slot: str) -> str:
+    """The station a configured slot stands on: 'palette', or 'rinse' for the cup in the rinse holder."""
+    item = palette['slots'].get(slot)
+    if not isinstance(item, dict) or item.get('station', 'palette') not in STATIONS:
+        raise ValueError('dip requires a canonical cap slot')
+    return item.get('station', 'palette')
+
+
+def read_cap(repo, slot, base_from_station) -> Cap:
+    """A configured slot: its URDF support frame placed by its station's pose in the arm base (the palette's, or the
+    rinse holder's for a slot that stands there), its bore from its outside dimensions less the wall
+    (config/palette.yaml), the whole cap raised by its size's `seat_m`: how far its bottom stands over its pocket's
+    floor when it does not seat fully."""
     import yaml
 
     palette = yaml.safe_load((repo / 'config/palette.yaml').read_bytes())
-    item = palette['slots'].get(slot)
-    if not isinstance(item, dict):
-        raise ValueError('dip requires a canonical cap slot')
-    size = palette['sizes'][item['size']]
+    urdf, root = STATIONS[station_of(palette, slot)]
+    size = palette['sizes'][palette['slots'][slot]['size']]
     diameter, height, wall = (_positive(size[key]) for key in ('diameter_m', 'height_m', 'wall_m'))
     if height <= wall or diameter <= 2 * wall:
         raise ValueError('cap wall/base thickness leaves no usable bore')
-    joints = [joint for joint in ET.fromstring((repo / 'urdf/palette.urdf').read_bytes()).iter('joint')
+    joints = [joint for joint in ET.fromstring((repo / urdf).read_bytes()).iter('joint')
               if joint.find('child') is not None and joint.find('child').get('link') == slot]
-    return Cap(slot, _pose(base_from_palette) @ cap_support_frame(joints), wall, height, diameter / 2 - wall)
+    seat = float(size.get('seat_m', 0.0))
+    if not math.isfinite(seat) or seat < 0:
+        raise ValueError('a cap size\'s seat_m is how far the cap stands over its pocket floor, metres, not negative')
+    return Cap(slot, _pose(base_from_station) @ cap_support_frame(joints, root), wall + seat, height + seat,
+               diameter / 2 - wall)
 
 
-def cap_support_frame(joints):
-    """One fixed support directly on palette_root, shared by bore and obstacle geometry."""
+def cap_support_frame(joints, root='palette_root'):
+    """One fixed support directly on its station's root, shared by bore and obstacle geometry."""
     if len(joints) != 1:
         raise ValueError('cap requires exactly one URDF support joint')
     joint = joints[0]
     parent, origin = joint.find('parent'), joint.find('origin')
-    if joint.get('type') != 'fixed' or parent is None or parent.get('link') != 'palette_root' or origin is None:
-        raise ValueError('cap support must be fixed directly to palette_root')
+    if joint.get('type') != 'fixed' or parent is None or parent.get('link') != root or origin is None:
+        raise ValueError(f'cap support must be fixed directly to {root}')
     return _pose(rpy_matrix([float(v) for v in origin.get('xyz', '0 0 0').split()],
                             [float(v) for v in origin.get('rpy', '0 0 0').split()]))
 
@@ -188,6 +207,12 @@ class Dip:
         self.drain_s = drain_s(settings)
 
     @property
+    def least_level_m(self) -> float:
+        """The lowest ink level this tool dips at in this cap: under it the constructor refuses the dip, its end or
+        its running needles within FLOOR_CLEAR_M of the cap's floor (10 um over that limit, clear of its rounding)."""
+        return max((self.reach_m or 0.0) - self.settings['above_ink_m'], 0.0) + FLOOR_CLEAR_M + 1e-5
+
+    @property
     def drain_height_m(self) -> float:
         """Where a draining dip holds after its dwell: the tool's end this high over the cap's support."""
         return self.cap.rim_m + self.settings['drain_above_rim_m']
@@ -209,7 +234,7 @@ class Dip:
         return float(p[2]), float(np.hypot(p[0], p[1]))
 
     def in_cap(self, pose) -> bool:
-        """The tool's end under the rim and over the bore: in the cap, or entering it."""
+        """The tool's end under the hover (rim_m + hover_m - 0.1 mm) and over the bore: in the cap, or entering it."""
         height, off = self.local(pose)
         return height < self.cap.rim_m + self.settings['hover_m'] - 1e-4 and off < self.cap.bore_radius_m
 
@@ -217,7 +242,7 @@ class Dip:
 def check_tick(dip: Dip, stage: str, pose, station_top_m: float) -> None:
     """ValueError when a planned or measured tick leaves its stage's envelope: over the station's top while it
     crosses; inside the cap over its floor, and going in on its axis and no deeper than the dwell and OVERSHOOT_M.
-    Leaving (drain, retract, cap_exit) starts wherever the tool is and only rises."""
+    Leaving (drain_rise, drain, retract, cap_exit) starts wherever the tool is and only checks floor clearance."""
     if stage in ('align', 'transit', 'over_page') and \
             dip.tool.lowest(pose) < station_top_m + STATION_CLEAR_M - 1e-6:
         raise ValueError(f"dip {stage}: the tool comes within {STATION_CLEAR_M * 1000:.0f} mm of the station's top")
@@ -301,7 +326,7 @@ def safe_height(dip: Dip, station_top_m: float, motion) -> float:
 
 
 def plan_approach(dip: Dip, *, q_seed, kin, motion, base_from_page, station_top_m, check, via_xy=None):
-    """From the page to the cap's hover: lift to the standoff, rise, turn, cross, come down the cap's axis; with
+    """From the page to the cap's hover: lift to the standoff, rise, cross turning to the dip's attitude, come down the cap's axis; with
     `via_xy` (page metres), first along the standoff to over that page point. The trajectory's info carries
     return_tcp, the page standoff the return comes back to (the via point's, with one)."""
     page, seed = _pose(base_from_page), kin.fk(q_seed)

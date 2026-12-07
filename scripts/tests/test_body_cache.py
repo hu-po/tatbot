@@ -15,7 +15,6 @@ from tatbot_contracts.body import (  # noqa: E402
     REVIEWED_LOW_VERTEX_MAP_SHA256,
     REVIEWED_MIRROR_MAP_SHA256,
     REVIEWED_REST_SURFACE_SHA256,
-    REVIEWED_SPEC_SHA256,
     REVIEWED_TOPOLOGY_SHA256,
     REVIEWED_UV_SHA256,
     BodyCacheError,
@@ -28,9 +27,6 @@ from tatbot_contracts.body import (  # noqa: E402
 )
 from tatbot_contracts.body import (  # noqa: E402
     load_spec as _load_spec,
-)
-from tatbot_contracts.body import (  # noqa: E402
-    public_refusal_code as _public_refusal_code,
 )
 from tatbot_contracts.body import (  # noqa: E402
     write_audit_report as _write_audit_report,
@@ -190,12 +186,6 @@ def test_bootstrap_and_airgapped_hash_only_second_audit(tmp_path):
     assert before == after
 
 
-def test_tracked_model_spec_has_a_matching_cross_language_digest():
-    spec, digest = _load_spec(REPO / "config" / "body-models" / "mhr-soma-v1.json")
-    assert spec["content_sha256"] == digest
-    assert digest == REVIEWED_SPEC_SHA256
-
-
 def test_tracked_model_spec_names_a_fully_hash_pinned_software_lock_outside_its_identity():
     """The lock leaves the spec's digest (2026-10-24) so a security refresh does not rehash the body model;
     it stays exact and hash-pinned, and scripts/deps_audit.py audits it."""
@@ -254,6 +244,19 @@ def test_bootstrap_refuses_path_escape_and_symlinked_cache_ancestor(tmp_path):
     assert caught.value.code == "symlink"
     assert not (real_parent / "nested").exists()
 
+    existing_empty = real_parent / "empty-cache"
+    existing_empty.mkdir()
+    with pytest.raises(BodyCacheError) as caught:
+        _bootstrap(spec, source, linked_parent / "empty-cache")
+    assert caught.value.code == "symlink"
+    assert existing_empty.is_dir()
+
+    dangling = tmp_path / "dangling-cache"
+    dangling.symlink_to(tmp_path / "does-not-exist")
+    with pytest.raises(BodyCacheError) as caught:
+        _bootstrap(spec, source, dangling)
+    assert caught.value.code == "symlink"
+
 
 def test_bootstrap_refuses_cache_inside_repository_before_mutation(tmp_path):
     source, asset = _source(tmp_path)
@@ -266,6 +269,22 @@ def test_bootstrap_refuses_cache_inside_repository_before_mutation(tmp_path):
     with pytest.raises(BodyCacheError) as caught:
         _bootstrap(spec, source, cache)
     assert caught.value.code == "cache_inside_repository"
+    assert not cache.exists()
+
+
+def test_bootstrap_refuses_denied_asset_before_copying(tmp_path):
+    source = tmp_path / "source"
+    asset = source / "SMPL" / "data.bin"
+    asset.parent.mkdir(parents=True)
+    asset.write_bytes(b"excluded model family")
+    spec = tmp_path / "spec.json"
+    _write_spec(spec, asset)
+    _mutate_spec(spec, lambda value: value["assets"][0].update(path="SMPL/data.bin"))
+    cache = tmp_path / "cache"
+
+    with pytest.raises(BodyCacheError) as caught:
+        _bootstrap(spec, source, cache)
+    assert caught.value.code == "denied_path"
     assert not cache.exists()
 
 
@@ -390,29 +409,6 @@ def test_model_spec_uses_domain_refusals_for_geometry_identity(tmp_path, mutate,
     assert caught.value.code == code
 
 
-@pytest.mark.parametrize(
-    ("cause", "public"),
-    [
-        ("mutable_revision", "body_model_unpinned"),
-        ("invalid_json", "body_model_unpinned"),
-        ("missing_source", "body_asset_missing"),
-        ("missing_asset", "body_asset_missing"),
-        ("digest_mismatch", "body_asset_hash_mismatch"),
-        ("path_escape", "body_asset_path_denied"),
-        ("mutable_cache", "body_asset_path_denied"),
-        ("evidence_inside_cache", "body_asset_path_denied"),
-        ("evidence_inside_repository", "body_asset_path_denied"),
-        ("cache_inside_repository", "body_asset_path_denied"),
-        ("evidence_exists", "body_asset_path_denied"),
-        ("body_topology_mismatch", "body_topology_mismatch"),
-        ("body_rest_surface_mismatch", "body_rest_surface_mismatch"),
-        ("body_units_or_axes_invalid", "body_units_or_axes_invalid"),
-    ],
-)
-def test_public_refusal_taxonomy(cause, public):
-    assert _public_refusal_code(cause) == public
-
-
 def test_cli_missing_cache_refusal_includes_stable_code_and_input_hash(capsys, tmp_path):
     spec = REPO / "config" / "body-models" / "mhr-soma-v1.json"
     ctx = SimpleNamespace(json=True, dry_run=False)
@@ -484,3 +480,45 @@ def test_audit_evidence_is_exclusive_read_only_and_outside_cache(tmp_path):
         _write_audit_report(payload, inside_repository, cache)
     assert caught.value.code == "evidence_inside_repository"
     assert not inside_repository.exists()
+
+
+def test_a_failed_audit_write_can_be_retried_in_the_same_directory(tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    output = tmp_path / "evidence"
+    payload = {"status": "pass"}
+
+    def failed_sync(fd):
+        raise OSError("could not sync evidence")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("os.fsync", failed_sync)
+        with pytest.raises(BodyCacheError, match="could not sync evidence") as caught:
+            _write_audit_report(payload, output, cache)
+    assert caught.value.code == "evidence_write_failed"
+    assert not (output / "audit.json").exists()
+    report = _write_audit_report(payload, output, cache)
+    assert report.read_bytes() == _canonical(payload) + b"\n"
+
+
+def test_body_bootstrap_reads_source_dir_env_at_execution_not_import(tmp_path, monkeypatch, capsys):
+    """TATBOT_BODY_SOURCE_DIR must not leak into schema defaults or stay frozen at import time."""
+    from cli_runner import tatbot
+    from tatbot_cli import cli
+
+    leaked = str(tmp_path / "env-source")
+    proc = tatbot("schema", "--json", env={"TATBOT_BODY_SOURCE_DIR": leaked})
+    assert proc.returncode == 0, proc.stderr
+    verbs = json.loads(proc.stdout)["verbs"]
+    bootstrap_verb = next(v for v in verbs if v["name"] == "body bootstrap")
+    source_arg = next(a for a in bootstrap_verb["arguments"] if a["name"] == "source_dir")
+    assert source_arg["default"] is None
+
+    source, asset = _source(tmp_path)
+    spec = tmp_path / "spec.json"
+    cache = tmp_path / "cache"
+    _write_spec(spec, asset)
+    monkeypatch.setenv("TATBOT_BODY_SOURCE_DIR", str(source))
+    assert cli.main(["--json", "body", "bootstrap", "--spec", str(spec), "--cache-dir", str(cache)]) == 2
+    payload = json.loads(capsys.readouterr().err)
+    assert payload["cause_code"] == "body_model_unpinned"

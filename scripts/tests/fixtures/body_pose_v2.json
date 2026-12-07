@@ -1,0 +1,28 @@
+{
+  "schema": "tatbot.body-pose/2",
+  "producer": {"node": "example", "pid": 1, "sha": "test", "run_id": "test"},
+  "stamp": {"mono_ns": 0, "wall_ns": 123456789, "basis": "normalized_unix_ns"},
+  "seq": 7,
+  "payload": {
+    "body_id": "overhead",
+    "frame": "world",
+    "source": "measured",
+    "skeleton": "soma77",
+    "joint_names": ["RightToeEnd", "RightToeBase", "RightFoot", "RightShin", "RightLeg", "LeftToeEnd", "LeftToeBase", "LeftFoot", "LeftShin", "LeftLeg", "RightHandPinkyEnd", "RightHandPinky4", "RightHandPinky3", "RightHandPinky2", "RightHandPinky1", "RightHandRingEnd", "RightHandRing4", "RightHandRing3", "RightHandRing2", "RightHandRing1", "RightHandMiddleEnd", "RightHandMiddle4", "RightHandMiddle3", "RightHandMiddle2", "RightHandMiddle1", "RightHandIndexEnd", "RightHandIndex4", "RightHandIndex3", "RightHandIndex2", "RightHandIndex1", "RightHandThumbEnd", "RightHandThumb3", "RightHandThumb2", "RightHandThumb1", "RightHand", "RightForeArm", "RightArm", "RightShoulder", "LeftHandPinkyEnd", "LeftHandPinky4", "LeftHandPinky3", "LeftHandPinky2", "LeftHandPinky1", "LeftHandRingEnd", "LeftHandRing4", "LeftHandRing3", "LeftHandRing2", "LeftHandRing1", "LeftHandMiddleEnd", "LeftHandMiddle4", "LeftHandMiddle3", "LeftHandMiddle2", "LeftHandMiddle1", "LeftHandIndexEnd", "LeftHandIndex4", "LeftHandIndex3", "LeftHandIndex2", "LeftHandIndex1", "LeftHandThumbEnd", "LeftHandThumb3", "LeftHandThumb2", "LeftHandThumb1", "LeftHand", "LeftForeArm", "LeftArm", "LeftShoulder", "RightEye", "LeftEye", "Jaw", "HeadEnd", "Head", "Neck2", "Neck1", "Chest", "Spine2", "Spine1", "Hips"],
+    "parents": [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+    "joints_m": [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0.0130848, -0.4167135, 0.3115242], [0.0130848, -0.4167134, 0.5619309], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]],
+    "pixels": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0]],
+    "visible": [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, true, true, false, false, false, false, false, false, false, false, false, false, false, false, false],
+    "visible_count": 2,
+    "on_arm_count": 0,
+    "scale": 1.0,
+    "reason": null,
+    "camera": "overhead_depth_color",
+    "calibration_id": "fixture",
+    "model": "gem-x-v1",
+    "observer_epoch": "1-2",
+    "motion_authority": false,
+    "world_from_camera_xyzw": [0, 0.7071067811865476, 0, 0.7071067811865476],
+    "joint_rotations_camera_xyzw": [null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, [0, 0, 1, 0], [0.7071067811865476, 0, 0, 0.7071067811865476], null, null, null, null, null, null, null, null, null, null, null, null, null]
+  }
+}

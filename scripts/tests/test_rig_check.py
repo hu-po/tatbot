@@ -16,7 +16,7 @@ NMAP = {
     "ros": {"ssh": "u@ros", "lan": "192.0.2.5", "off": True, "roles": ["ros", "overhead-depth"],
             "services": [{"unit": "tatbot-visiond-d555.service"}],
             "hardware": [{"name": "numpad", "dev": "/dev/tatbot-keypad"}]},
-    "station": {"ssh": "u@st", "off": True, "roles": ["train"],
+    "station": {"ssh": "u@st", "off": True, "roles": ["station"],
                 "hardware": [{"name": "touchscreen", "usb": "28E9:028A", "part": "station"},
                              {"name": "model", "user_unit": "tatbot-qwen.service", "part": "station"}]},
     "desk": {"ssh": "u@desk", "roles": ["operator"]},
@@ -36,31 +36,31 @@ def test_every_usb_wrist_camera_is_expected_on_its_owner(tmp_path):
     vision = tmp_path / "rust/visiond/config/vision.toml"
     vision.parent.mkdir(parents=True)
     vision.write_text('''[[cameras.realsense]]
-name = "test-left"
-serial = "left-serial"
-arm = "left"
-owner_role = "train"
+name = "test-station"
+serial = "station-serial"
+arm = "test-arm"
+owner_role = "station"
 
 [[cameras.realsense]]
-name = "test-right"
-serial = "right-serial"
-arm = "right"
+name = "test-ros"
+serial = "ros-serial"
+arm = "xarm"
 owner_role = "ros"
 
 [[cameras.realsense]]
 name = "network-camera"
 serial = "network-serial"
-arm = "right"
+arm = "xarm"
 owner_role = "ros"
 transport = "dds"
 ''')
     cams = rig_check.realsense_cameras(vision.read_text())
-    assert {c["name"] for c in cams} == {"test-left", "test-right"}
+    assert {c["name"] for c in cams} == {"test-station", "test-ros"}
     stack = tmp_path / "ros/tatbot_bringup/config/stack.yaml"
     stack.parent.mkdir(parents=True)
-    stack.write_text("arms: [right]\n")
+    stack.write_text("arms: [xarm]\n")
     exps = rig_check.expectations(tmp_path, NMAP)
-    for owner, arm, part in (("station", "left", "station"), ("ros", "right", "pink drawing")):
+    for owner, arm, part in (("station", "test-arm", "station"), ("ros", "xarm", "pink drawing")):
         wrists = [u for u in exps[owner]["usb"] if u["id"] == rig_check.D405_USB_ID]
         assert len(wrists) == 1 and wrists[0]["name"] == f"{arm} wrist D405" and wrists[0]["part"] == part
     deployed = REPO / "rust/visiond/config/vision.toml"
@@ -71,18 +71,17 @@ transport = "dds"
 
 def test_the_ros_node_must_reach_the_controller_of_the_arm_stack_yaml_draws_with(tmp_path):
     """The drawing arm is stack.yaml's, its controller's address the profile field config/arms.json names for it."""
-    profile = json.loads((REPO / "config/profiles/tatbot.json").read_text())["driver"]
-    arms = json.loads((REPO / "config/arms.json").read_text())["arms"]
-    for arm in ("xarm", "right"):
-        for path in ("config/arms.json", "config/profiles/tatbot.json", "config/nodes.json"):
-            (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
-            (tmp_path / path).write_text((REPO / path).read_text())
-        stack = tmp_path / "ros/tatbot_bringup/config/stack.yaml"
-        stack.parent.mkdir(parents=True, exist_ok=True)
-        stack.write_text(f"arms: [{arm}]\n")
-        peers = {p["name"]: p for p in rig_check.expectations(tmp_path, NMAP)["ros"]["peers"]}
-        peer = peers[f"{arm} arm controller"]
-        assert peer["address"] == profile[arms[arm]["profile_ip_field"]] and peer["part"] == "pink drawing"
+    profiles = tmp_path / "config/profiles"
+    profiles.mkdir(parents=True)
+    (profiles / "tatbot.json").write_text(json.dumps({"driver": {"test_controller": "192.0.2.100"}}))
+    (profiles.parent / "arms.json").write_text(json.dumps(
+        {"arms": {"test-arm": {"profile_ip_field": "test_controller"}}}))
+    stack = tmp_path / "ros/tatbot_bringup/config/stack.yaml"
+    stack.parent.mkdir(parents=True)
+    stack.write_text("arms: [test-arm]\n")
+    peers = {p["name"]: p for p in rig_check.expectations(tmp_path, NMAP)["ros"]["peers"]}
+    peer = peers["test-arm arm controller"]
+    assert peer["address"] == "192.0.2.100" and peer["part"] == "pink drawing"
     assert rig_check._drawing_arm(REPO)["id"] == "xarm"
 
 
@@ -91,7 +90,9 @@ def _facts(**over):
             "ifaces": {"eth0": {"ipv4": ["192.0.2.5"], "speed": 1000, "carrier": True, "mtu": 9000}},
             "nm_profiles": [], "usb": [], "devs": {"/dev/tatbot-keypad": True},
             "units": {"tatbot-visiond-d555.service": {"active": "active", "restarts": 1}},
-            "user_units": {}, "pings": {}}
+            "user_units": {}, "pings": {},
+            "xarm_reports": {"real-time": {"frame_bytes": 784, "mode": 0, "state": 4},
+                             "normal": {"frame_bytes": 145, "error_code": 0, "warn_code": 0}}}
     return {**base, **over}
 
 
@@ -125,12 +126,21 @@ def test_slow_link_unsynced_clock_and_dead_peer_link_warn():
     facts = _facts(ntp_synced=False, unix=1010.0,
                    ifaces={"eth0": {"ipv4": ["192.0.2.5"], "speed": 100, "carrier": True, "mtu": 9000},
                            "sfp0": {"ipv4": [], "speed": None, "carrier": False, "mtu": 1400}},
-                   nm_profiles=[{"name": "direct", "iface": "sfp0"}])
+                   nm_profiles=[{"name": "direct", "iface": "sfp0", "active": False}])
     results = rig_check.judge("ros", exp, facts, local_unix=1000.0)
     assert _status(results, "100 Mb/s") == ["warn"]
     assert _status(results, "NTP") == ["warn"]
     assert _status(results, "+10.0 s") == ["warn"]
     assert _status(results, "direct: sfp0 has no link") == ["warn"]
+
+
+def test_only_the_active_profile_gets_credit_for_a_connected_interface():
+    exp = rig_check.expectations(REPO, NMAP)["ros"]
+    profiles = [{"name": "old-static", "iface": "eth0", "active": False},
+                {"name": "current-static", "iface": "eth0", "active": True}]
+    results = rig_check.judge("ros", exp, _facts(nm_profiles=profiles))
+    assert not _status(results, "old-static")
+    assert _status(results, "current-static: eth0 1000 Mb/s") == ["ok"]
 
 
 def test_missing_devices_inactive_units_small_mtu_and_silent_peers_fail():
@@ -210,8 +220,6 @@ def test_every_display_piece_in_the_fleet_map_is_part_station():
     exps = rig_check.expectations(REPO, nmap)
     display = [(n, u) for n, e in exps.items() for k in ("units", "user_units") for u in e[k]
                if any(word in u["unit"] for word in ("viewer", "sysmon", "cockpit"))]
-    if not display:
-        return  # a public clone describes no fleet
     assert all(u["part"] == "station" for _, u in display), display
     assert all("@.service" not in u["unit"] for _, u in display)
     names = {u["unit"].split("@")[0].removesuffix(".service") for _, u in display}

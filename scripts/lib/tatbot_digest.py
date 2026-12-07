@@ -1,12 +1,4 @@
-"""One sha256 for files and bytes, so a manifest's hashes mean one thing everywhere.
-
-Twelve modules under scripts/ each carried an identical one-line file digest
-and four more an identical bytes digest; which copy a module hashed with was an
-accident of its import list. Stdlib only, Python >= 3.10, like the rest of
-scripts/lib (`hashlib.file_digest` is 3.11). The python/ packages share
-tatbot_contracts.digest; scripts/ cannot import that package from a
-launcher-run script, so this is its twin.
-"""
+"""File SHA-256 for scripts that run without tatbot_contracts on their import path."""
 
 from __future__ import annotations
 
@@ -23,8 +15,3 @@ def sha256_file(path) -> str:
         for block in iter(lambda: stream.read(_CHUNK), b""):
             digest.update(block)
     return digest.hexdigest()
-
-
-def sha256_bytes(data: bytes) -> str:
-    """Hex sha256 of bytes already in memory."""
-    return hashlib.sha256(data).hexdigest()

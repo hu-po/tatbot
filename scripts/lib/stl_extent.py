@@ -48,9 +48,11 @@ def slabs(mesh, axis: int, count: int) -> list[Bounds]:
     triangle is cut at the slab's faces, so a slab's bounds hold all of the surface that lies in it."""
     low, high = (bound[axis] for bound in bounds([p for triangle in mesh for p in triangle]))
     out = []
-    for k in range(count):
-        lo, hi = low + (high - low) * k / count, low + (high - low) * (k + 1) / count
+    lo = low
+    for k in range(1, count + 1):
+        hi = high if k == count else low + (high - low) * k / count
         inside = [p for triangle in mesh for p in _cut(_cut(list(triangle), axis, lo, True), axis, hi, False)]
         if inside:
             out.append(bounds(inside))
+        lo = hi
     return out

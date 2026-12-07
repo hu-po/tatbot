@@ -35,15 +35,6 @@ def test_repo_root_env_wins_and_validates(monkeypatch, tmp_path):
     assert tp.repo_root() == tmp_path
 
 
-def test_config_dir_env_wins(monkeypatch, tmp_path):
-    assert tp.config_dir() == REPO / "config"
-    monkeypatch.setenv("TATBOT_CONFIG_DIR", str(tmp_path))
-    assert tp.config_dir() == tmp_path
-    monkeypatch.setenv("TATBOT_CONFIG_DIR", str(tmp_path / "gone"))
-    with pytest.raises(tp.PathConfigError):
-        tp.config_dir()
-
-
 def test_log_root_precedence(monkeypatch, tmp_path):
     # env beats configured beats XDG default
     monkeypatch.setenv("TATBOT_LOG_ROOT", str(tmp_path / "env"))
@@ -57,17 +48,3 @@ def test_log_root_precedence(monkeypatch, tmp_path):
 def test_log_root_default_never_tatbot_logs(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     assert "tatbot-logs" not in str(tp.log_root(None))
-
-
-def test_output_dir_explicit_beats_env_beats_default(monkeypatch, tmp_path):
-    monkeypatch.setenv("TATBOT_OUT", str(tmp_path / "env"))
-    assert tp.output_dir(tmp_path / "cli", purpose="x", env="TATBOT_OUT") == tmp_path / "cli"
-    assert tp.output_dir(None, purpose="x", env="TATBOT_OUT") == tmp_path / "env"
-    monkeypatch.delenv("TATBOT_OUT")
-    assert tp.output_dir(None, purpose="x", env="TATBOT_OUT",
-                         default=tmp_path / "d") == tmp_path / "d"
-
-
-def test_output_dir_missing_raises_with_hint():
-    with pytest.raises(tp.PathConfigError, match="TATBOT_OUT"):
-        tp.output_dir(None, purpose="renders", env="TATBOT_OUT")

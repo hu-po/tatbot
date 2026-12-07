@@ -92,7 +92,7 @@ export function imageDimensions(bytes: Uint8Array, mediaType: ArtMediaType): [nu
   }
   if (bytes[0] !== 0xff || bytes[1] !== 0xd8) fail("$.image", "not a JPEG");
   for (let i = 2; i + 9 < bytes.length;) {
-    if (bytes[i] !== 0xff) { i++; continue; }
+    if (bytes[i] !== 0xff || bytes[i + 1] === 0xff) { i++; continue; }
     const marker = bytes[i + 1];
     if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { i += 2; continue; }
     const length = view.getUint16(i + 2);
@@ -109,6 +109,7 @@ export function jpegOrientation(bytes: Uint8Array): number {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   try {
     for (let i = 2; bytes[i] === 0xff && bytes[i + 1] !== 0xda;) {
+      if (bytes[i + 1] === 0xff) { i++; continue; }
       if (bytes[i + 1] === 0xe1 && String.fromCharCode(...bytes.subarray(i + 4, i + 10)) === "Exif\0\0") {
         const tiff = i + 10, little = view.getUint16(tiff) === 0x4949;
         const entries = tiff + view.getUint32(tiff + 4, little);

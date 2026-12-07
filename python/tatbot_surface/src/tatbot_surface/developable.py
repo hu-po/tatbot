@@ -50,20 +50,38 @@ class Developable:
         self.ray_at_angle = PchipInterpolator(arc(sample) - arc(0), sample, extrapolate=False)
 
     def rays(self, x):
+        x = np.asarray(x, dtype=float)
         z, slope = self.profile(x), self.profile_slope(x)
         rays = np.stack((x, np.full_like(x, -self.apex), z), axis=-1)
         # Cross product of the ray and its lateral derivative gives the upward normal.
         cross = np.stack((-self.apex * slope, z - x * slope, np.full_like(x, self.apex)), axis=-1)
         return rays, cross
 
-    def wrap(self, flat, offset=0):
-        """Points and outward normals of flat sheet points ``(..., 2)``. ``offset`` is measured outward
-        from the printed backing: half a thickness is the sheet's mid-surface, a whole one its outer face."""
+    def _section(self, flat):
         across, along = np.moveaxis(np.asarray(flat, float) @ self.rotation.T, -1, 0)
         lateral, longitudinal = across - self.crest, self.apex - along
         radius = np.hypot(lateral, longitudinal)
         section_x = self.ray_at_angle(np.arctan2(lateral, longitudinal))
-        rays, cross = self.rays(section_x)
+        return radius, section_x
+
+    def curvature(self, flat, offset=0):
+        """Signed nonzero principal curvature at the requested face (convex positive, inverse length units; m⁻¹ when ``unit=1e-3``).
+
+        For the cone X(t,x) = apex + t*r(x), trace of the shape operator in the outward-normal
+        convention is -apex * profile''(x) * |r|² / (t * |r × dr/dx|³). The other curvature is zero.
+        A parallel face at normal distance h from the mid-surface has curvature k/(1+h*k).
+        """
+        radius, x = self._section(flat)
+        rays, cross = self.rays(x)
+        ray_length = np.linalg.norm(rays, axis=-1)
+        k = -self.apex * self.profile(x, 2) * (ray_length / np.linalg.norm(cross, axis=-1))**3 / radius
+        return k / (1 + (np.asarray(offset, dtype=float) - self.thickness / 2) * k)
+
+    def wrap(self, flat, offset=0):
+        """Points and outward normals of flat sheet points ``(..., 2)``. ``offset`` is measured outward
+        from the printed backing: half a thickness is the sheet's mid-surface, a whole one its outer face."""
+        radius, x = self._section(flat)
+        rays, cross = self.rays(x)
         normals = cross / np.linalg.norm(cross, axis=-1, keepdims=True)
         apex = np.array([self.crest, self.apex, self.height + self.thickness / 2])
         points = apex + rays * (radius[..., None] / np.linalg.norm(rays, axis=-1, keepdims=True))

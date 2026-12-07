@@ -1,4 +1,4 @@
-"""DBV3 preparation preserves acquired traversal, physical meaning and executor contracts."""
+"""Artwork/2 preparation preserves acquired traversal, physical meaning and executor contracts."""
 from __future__ import annotations
 
 import copy
@@ -19,11 +19,24 @@ def line_art(*, width=.0005, closed=False):
     return artwork(program([("pen-1", [element([[.002, .01], [.018, .01]], width=width, closed=closed)])]))
 
 
+def test_a_plain_print_compiles_without_opencv_when_marker_counts_are_enforced(tmp_path, monkeypatch):
+    import sys
+
+    from tatbot_ink import markers
+
+    (tmp_path / "tracking.json").write_text(json.dumps({
+        "pattern_id": "stencil-plain", "page_mm": [83, 127], "clear_center_uv": [0.2, 0.2, 0.8, 0.8]}))
+    enforced = {**markers.settings(REPO), "enforce": True}
+    monkeypatch.setattr(markers, "settings", lambda repo: enforced)
+    monkeypatch.setitem(sys.modules, "cv2", None)
+    result = tatbot_ink.compile(write(tmp_path, line_art()), repo=REPO, stencil=tmp_path)
+    assert "markers" not in result["stats"]
+    assert not any(note.startswith("marker budget") for note in result["stats"]["notes"])
+
+
 def test_a_fading_path_keeps_its_deposition_cut_by_arc(tmp_path):
     """A whip (deposition 1 to 0 over its last 6 mm) keeps its deposition through every chunk, continuous at each
     cut, drawn only by a tool whose datasheet records its fade lift; a path at full ink carries none."""
-    import shutil
-
     import yaml
     from resource_fixtures import fixture_repo, save
     from tatbot_motion.timelaw import arc_lengths
@@ -33,8 +46,6 @@ def test_a_fading_path_keeps_its_deposition_cut_by_arc(tmp_path):
     repo = fixture_repo(tmp_path / "repo")
     save(repo / "config/tools/fading.yaml", {**yaml.safe_load((repo / "config/tools/refill.yaml").read_text()),
                                              "fade_lift_mm": .8})
-    (repo / "ros/tatbot_motion/config").mkdir(parents=True)
-    shutil.copyfile(REPO / "ros/tatbot_motion/config/motion.yaml", repo / "ros/tatbot_motion/config/motion.yaml")
     whip = dict(element([[.002, .01], [.012, .01], [.018, .01]]), deposition=[1., 1., 0.])
     path = write(tmp_path, artwork(program([("pen-1", [whip])])))
     with pytest.raises(CompileError, match="fade_lift_mm"):
@@ -117,15 +128,10 @@ def test_multicolour_requires_exact_bindings_and_keeps_colour_sequence(tmp_path)
     path = write(tmp_path, art)
     with pytest.raises(CompileError, match="explicit"):
         tatbot_ink.compile(path, repo=REPO)
-    import shutil
-
     from resource_fixtures import fixture_repo, manifest, resource
     from tatbot_ink.input import read_input
 
     repo = fixture_repo(tmp_path/'repo')
-    motion = repo/'ros/tatbot_motion/config/motion.yaml'
-    motion.parent.mkdir(parents=True)
-    shutil.copyfile(REPO/'ros/tatbot_motion/config/motion.yaml', motion)
     inkfile = manifest(tmp_path/'inks.yaml', read_input(art),
                        [resource('B'), resource('R', ink='red')], [('black', 'B'), ('red', 'R')])
     result = tatbot_ink.compile(path, repo=repo, inks_path=inkfile)
@@ -185,27 +191,24 @@ def test_at_moves_the_acquired_artwork_rigidly_and_only_artwork_compiles(tmp_pat
 
 
 def test_generation_width_is_not_a_measurement_or_a_geometry_edit(tmp_path, monkeypatch):
-    import shutil
-
     import tatbot_ink.program as adapter
-    from resource_fixtures import fixture_repo
+    from resource_fixtures import fixture_repo, save
 
     repo = fixture_repo(tmp_path/'repo')   # its refill records a measured 0.5 mm line; no shipped datasheet does
-    (repo/'ros/tatbot_motion/config').mkdir(parents=True)
-    shutil.copyfile(REPO/'ros/tatbot_motion/config/motion.yaml', repo/'ros/tatbot_motion/config/motion.yaml')
     path = write(tmp_path, line_art(width=.0003))
     result = tatbot_ink.compile(path, repo=repo, tool_id="refill")
     assert result["resources"][0]["tool"]["line_width_status"] == "measured"
     assert result["resources"][0]["tool"]["line_width_m"] == .0005
     assert result["preparation"]["generation_widths_m"] == [.0003]
     assert result["stats"]["notes"]
+    save(repo / 'config/tools/probe.yaml', {'substrate': 'flat', 'ink': {'mode': 'none'}})
     motion = copy.deepcopy(load_motion())
     motion['pen']['mode'] = 'ride'
     monkeypatch.setattr(adapter, 'load_motion', lambda *args: copy.deepcopy(motion))
     with pytest.raises(CompileError, match='riding tool stroke_mm'):
-        tatbot_ink.compile(path, repo=REPO, tool_id='picosecond-laser-pen')
+        tatbot_ink.compile(path, repo=repo, tool_id='probe')
     motion['pen']['mode'] = 'press'
-    prop = tatbot_ink.compile(path, repo=REPO, tool_id='picosecond-laser-pen')
+    prop = tatbot_ink.compile(path, repo=repo, tool_id='probe')
     assert prop["resources"][0]["tool"]["line_width_status"] == "unknown" and prop["resources"][0]["tool"]["line_width_m"] is None
     assert prop["ops"][1]["points_m"] == result["ops"][1]["points_m"]
     assert 'generation width' in tatbot_ink.write_preview(prop, tmp_path/'preview.svg').read_text()
@@ -220,26 +223,28 @@ def test_cli_prepares_native_artwork(tmp_path, capsys):
     assert (tmp_path/'out/preview.svg').is_file()
 
 
-def test_unmeasured_profile_and_dipping_are_explicit(tmp_path):
+def test_unmeasured_and_invalid_tool_profiles(tmp_path):
     from tatbot_ink.tools import load_tool
 
     tools = tmp_path / "config/tools"
     tools.mkdir(parents=True)
     sheet = tools / "cartridge.yaml"
     sheet.write_text("line: {width_mm: 0.35, status: assumed}\nink: {mode: cartridge}\n")
-    profile = load_tool(tmp_path, "right", "cartridge")
+    profile = load_tool(tmp_path, "xarm", "cartridge")
     assert profile["line_width_status"] == "assumed" and profile["line_width_m"] == .00035
     sheet.write_text("ink: {mode: cartridge}\n")
-    profile = load_tool(tmp_path, "right", "cartridge")
+    profile = load_tool(tmp_path, "xarm", "cartridge")
     assert profile["line_width_status"] == "unknown" and profile["line_width_m"] is None
-    sheet.write_text("ink: {mode: dip}\n")
-    with pytest.raises(CompileError, match="explicit resource naming its cap"):
-        load_tool(tmp_path, "right", "cartridge")
+    sheet.write_text("ink: {mode: bogus}\n")
+    with pytest.raises(CompileError, match="unsupported tool ink.mode"):
+        load_tool(tmp_path, "xarm", "cartridge")
+    for bad in ("0", "-0.5", "true", '"bad"', ".inf", ".nan"):
+        sheet.write_text(f"ink: {{mode: cartridge}}\nfade_lift_mm: {bad}\n")
+        with pytest.raises(CompileError, match="fade_lift_mm"):
+            load_tool(tmp_path, "xarm", "cartridge")
 
 
 def test_both_round_needle_groupings_publish_qualified_dips_and_resource_pen_modes(tmp_path):
-    import shutil
-
     from resource_fixtures import fixture_repo, manifest, resource
     from tatbot_contracts.ros_program import validate_for_execution
     from tatbot_ink.input import read_input
@@ -247,9 +252,6 @@ def test_both_round_needle_groupings_publish_qualified_dips_and_resource_pen_mod
     art = artwork(program([('outline', [element([[.002, .005], [.018, .005]])]),
                            ('shade', [element([[.002, .015], [.018, .015]])])]))
     repo = fixture_repo(tmp_path/'repo')
-    motion = repo/'ros/tatbot_motion/config/motion.yaml'
-    motion.parent.mkdir(parents=True)
-    shutil.copyfile(REPO/'ros/tatbot_motion/config/motion.yaml', motion)
     bindings = manifest(tmp_path/'resources.yaml', read_input(art),
                         [resource('outline', tool='round-3'), resource('shade', tool='round-5', mode='ride')],
                         [('outline', 'outline'), ('shade', 'shade')], substrate='practice')
@@ -260,3 +262,55 @@ def test_both_round_needle_groupings_publish_qualified_dips_and_resource_pen_mod
     assert result['stats']['time_estimate']['total_s'] is None
     assert all(op['slot'] == next(row['slot'] for row in result['resources'] if row['id'] == op['resource_id'])
                for op in result['ops'] if op['op'] == 'dip')
+
+
+def test_an_unusable_design_path_is_refused_before_the_repository_is_resolved(monkeypatch):
+    from tatbot_ink import program as compiler
+
+    def unreachable(*args):
+        raise AssertionError("repo_root ran before the design path was checked")
+    monkeypatch.setattr(compiler, "repo_root", unreachable)
+    with pytest.raises(TypeError):
+        tatbot_ink.compile(None)
+
+
+def test_compile_with_site_or_constellation_emits_constellation_program_and_skips_marker_budget(tmp_path, monkeypatch):
+    import sys
+
+    from tatbot_contracts.ros_program import validate_for_execution
+    from tatbot_ink import markers
+
+    enforced = {**markers.settings(REPO), "enforce": True}
+    monkeypatch.setattr(markers, "settings", lambda repo: enforced)
+    monkeypatch.setitem(sys.modules, "cv2", None)
+
+    art_path = write(tmp_path, line_art())
+    by_site = tatbot_ink.compile(art_path, repo=REPO, site="forearm")
+    validate_for_execution(by_site)
+    assert by_site["page"]["kind"] == "constellation"
+    assert by_site["page"]["constellation"] == {"profile": "forearm_medium"}
+    assert by_site["placement"] == {"site": "forearm"}
+    assert "markers" not in by_site["stats"]
+
+    ref = {
+        "corners_base": {"414": [[0.0, 0.0, 0.0], [0.012, 0.0, 0.0], [0.012, 0.012, 0.0], [0.0, 0.012, 0.0]]},
+        "overhead_bias": {},
+    }
+    payload = {"frame": np.eye(4).tolist(), "reference": ref, "profile": "scalp_rigid", "site": "scalp"}
+    ref_path = tmp_path / "constellation.json"
+    ref_path.write_text(json.dumps(payload))
+
+    out_dir = tmp_path / "cli_out"
+    assert main(["compile", str(art_path), "--constellation", str(ref_path), "--repo", str(REPO), "-o", str(out_dir)]) == 0
+    compiled = json.loads((out_dir / "program.json").read_text())
+    validate_for_execution(compiled)
+    assert compiled["page"]["kind"] == "constellation"
+    assert compiled["page"]["constellation"]["profile"] == "scalp_rigid"
+    assert compiled["page"]["constellation"]["reference"] == ref
+    assert compiled["placement"] == {"site": "scalp"}
+    assert (out_dir / "preview.svg").is_file()
+
+    with pytest.raises(CompileError, match="cannot be combined"):
+        tatbot_ink.compile(art_path, repo=REPO, stencil=tmp_path, site="scalp")
+    with pytest.raises(CompileError, match="cannot be combined"):
+        tatbot_ink.compile(art_path, repo=REPO, stencil=tmp_path, constellation=ref_path)

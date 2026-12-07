@@ -55,50 +55,6 @@ def test_fit_turn_finds_the_cameras_turn_from_several_setups():
     assert np.allclose(found, square, atol=0.004)
 
 
-def test_check_points_are_the_corner_edges_midpoints_whatever_the_holds_order():
-    holds = [[0.0, 0.0], [-0.01, -0.02], [0.01, -0.02], [0.01, 0.02], [-0.01, 0.02]]
-    mids = curved.check_points(holds)
-    assert sorted(map(tuple, np.round(mids, 4))) == sorted([(0.0, -0.02), (0.01, 0.0), (0.0, 0.02), (-0.01, 0.0)])
-    assert len(curved.check_points(holds[1:4])) == 3
-
-
-def test_a_large_drawing_gets_a_grid_of_holds_within_reach_of_every_point():
-    """10-13: a 75 mm filler stood 37 mm from the corners and centre; reach is 20 mm."""
-    program = {"ops": [{"op": "stroke", "points_m": [[-0.0375, -0.0375], [0.0375, 0.0375]]},
-                       {"op": "stroke", "points_m": [[-0.0375, 0.0375], [0.0375, -0.0375], [0.0, 0.0375]]}]}
-    holds = curved.layout(program, [0.090, 0.134], reach_m=0.020)
-    assert np.allclose(holds[0], [0.0, 0.0]) and len(holds) == 17
-    assert curved.coverage(program, holds, 0.020) <= 0.020
-
-
-def test_holds_that_read_nothing_get_replacements_away_from_their_places_until_every_point_is_within_reach():
-    """2026-10-24: three of a design's 25 holds read nothing at any of their three places, and one left its
-    lettering 23.7 mm from every hold that did. Replacements stand clear of every failed place and bring the drawing
-    back within reach; a drawing within reach gets none."""
-    xs = np.arange(-0.0375, 0.0375 + 1e-9, 0.001)   # a 75 mm filler: rows 5 mm apart, a point every millimetre
-    program = {"ops": [{"op": "stroke", "points_m": np.c_[xs, np.full(len(xs), y)].tolist()}
-                       for y in np.arange(-0.0375, 0.0375 + 1e-9, 0.005)]}
-    holds = curved.layout(program, [0.090, 0.134], reach_m=0.020)
-    assert curved.refill(program, holds, [], 0.020, [0.090, 0.134]) is None
-    lost = int(np.argmin(np.linalg.norm(holds - [0.0125, 0.0125], axis=1)))
-    failed = [holds[lost] + [step, 0.0] for step in (0.0, 0.004, -0.004)]
-    read = [h for k, h in enumerate(holds) if k != lost]
-    assert curved.coverage(program, read, 0.020) > 0.020
-    added = []
-    while (xy := curved.refill(program, read + added, failed, 0.020, [0.090, 0.134])) is not None:
-        assert np.min(np.linalg.norm(np.asarray(failed) - xy, axis=1)) >= curved.REFILL_AVOID_M
-        added.append(xy)
-        assert len(added) <= 3
-    assert added and curved.coverage(program, read + added, 0.020) <= 0.020 - curved.REFILL_MARGIN_M
-
-
-def test_layout_holds_the_centre_first():
-    program = {"ops": [{"op": "stroke", "points_m": [[-0.01, -0.015], [0.01, 0.015]]}]}
-    holds = curved.layout(program, [0.043, 0.088])
-    assert np.allclose(holds[0], [0.0, 0.0]) and len(holds) == 5
-    assert pytest.approx(np.abs(holds[1:]).max(axis=0).tolist()) == [0.01, 0.015]
-
-
 def _forearm(radius=0.04, half=0.03):
     """A forearm measured out to `half` either side of its crest, and a flat page."""
     from tatbot_motion.surface import HeightField, PageSurface, fit_height
@@ -129,6 +85,32 @@ def test_page_to_pixel_puts_print_points_on_the_skin_and_none_where_it_faces_awa
     assert not np.isfinite(ins.page_to_pixel(side + [0.012, 0.0], np.eye(4), camera, k, dist, forearm)).all()
 
 
+def test_grid_to_pixel_cache_matches_page_to_pixel_and_tracks_surface():
+    from tatbot_session import inspect as ins
+
+    forearm, _ = _forearm(half=0.035)
+    k, dist = np.array([[600.0, 0, 320], [0, 600.0, 240], [0, 0, 1]]), np.zeros(5)
+    extent = (-0.02, -0.02, 0.02, 0.02)
+    gx, gy = ins.page_grid(extent, 1.0)
+    page = np.c_[gx.ravel(), gy.ravel()]
+    for dx in (0.0, 0.012):
+        cam = np.eye(4)
+        cam[:3, :3] = np.diag([1.0, -1.0, -1.0])
+        cam[:3, 3] = [dx, -0.005, 0.16]
+        expected = ins.page_to_pixel(page, np.eye(4), cam, k, dist, forearm)
+        shape, got_page, got_uv = ins._grid_to_pixel(extent, 1.0, np.eye(4), cam, k, dist, forearm)
+        assert shape == gx.shape
+        np.testing.assert_array_equal(got_page, page)
+        np.testing.assert_array_equal(got_uv, expected)
+    # Ridden wraps PageSurface with an extra normal offset and must not reuse the plain surface's cache.
+    ridden = curved.Ridden(forearm, np.array([[0.0, 0.0]]), np.array([0.005]))
+    cam = np.eye(4)
+    cam[:3, :3] = np.diag([1.0, -1.0, -1.0])
+    cam[:3, 3] = [0.0, 0.0, 0.16]
+    _, _, ridden_uv = ins._grid_to_pixel(extent, 1.0, np.eye(4), cam, k, dist, ridden)
+    np.testing.assert_array_equal(ridden_uv, ins.page_to_pixel(page, np.eye(4), cam, k, dist, ridden))
+
+
 def test_foot_gives_the_print_point_and_height_a_point_was_lifted_from():
     forearm, _ = _forearm()
     uv = np.array([[0.011, -0.007]])
@@ -138,50 +120,7 @@ def test_foot_gives_the_print_point_and_height_a_point_was_lifted_from():
     assert np.allclose(normal, forearm.lift(uv)[1][0], atol=1e-3)
 
 
-# --- the rigid follow of a curved page (curved.RigidWatch, rigid_fit, ambiguity) ---------------------------------
-
-
-def _moved(surface, slide=(0.0, 0.0), turn_deg=0.0):
-    """The skin moved rigidly in its own page plane (a forearm slid along the rest, turned about the page normal)."""
-    m = np.eye(3)
-    c, s = np.cos(np.radians(turn_deg)), np.sin(np.radians(turn_deg))
-    m[:2, :2], m[:2, 2] = [[c, -s], [s, c]], slide
-    return surface.moved(surface.base @ curved.in_plane(m)), m
-
-
-def _reading(surface, skin, xy):
-    """The watch's reading with the pen 10 mm along the page's normal over plane point xy: the print point under it
-    on the skin as it is (act) and as the holds left it (exp), in uv and on the plane."""
-    tcp = surface.lift(surface.chart.to_chart([xy]), offset_m=0.010)[0][0]
-    act_uv, exp_uv = skin.foot(tcp)[0], surface.foot(tcp)[0]
-    act_xy, exp_xy = surface.chart.to_plane([act_uv, exp_uv])
-    return act_xy, exp_xy, act_uv, exp_uv
-
-
-def test_a_reading_within_follow_is_the_stencil_staying_and_one_past_it_waits_for_a_second():
-    forearm, _ = _forearm(0.035)
-    watch = curved.RigidWatch()
-    still, _ = _moved(forearm, (0.0005, -0.0008))                        # the readings' scatter: under follow_m
-    assert watch.add(*_reading(forearm, still, [0.0, 0.0])) == "added" and not watch.confirmed
-    slid, m = _moved(forearm, (0.0, 0.003))                             # 3 mm along the arm
-    assert watch.add(*_reading(forearm, slid, [0.004, -0.010])) == "held"
-    assert watch.add(*_reading(forearm, slid, [0.005, -0.009])) == "held"   # the same place again: no second view
-    assert watch.add(*_reading(forearm, still, [0.0, 0.010])) == "added" and not watch.held   # it stayed after all
-    assert watch.add(*_reading(forearm, slid, [0.004, -0.010])) == "held"
-    assert watch.add(*_reading(forearm, slid, [-0.006, 0.008])) == "moved" and watch.confirmed
-    plane, on_print = watch.step()
-    assert np.allclose(plane[:2, 2], [0.0, 0.003], atol=1.5e-4) and np.allclose(plane[:2, :2], np.eye(2), atol=0.02)
-    assert np.allclose(on_print[:2, 2], [0.0, 0.003], atol=1.5e-4)
-
-
-def test_two_readings_that_disagree_on_one_move_confirm_nothing():
-    """A misread past follow_m and a real move elsewhere: no one rigid move takes both."""
-    forearm, _ = _forearm(0.035)
-    watch = curved.RigidWatch()
-    left, _ = _moved(forearm, (-0.003, 0.0))
-    right, _ = _moved(forearm, (0.0, 0.004))
-    assert watch.add(*_reading(forearm, left, [0.0, -0.010])) == "held"
-    assert watch.add(*_reading(forearm, right, [0.0, 0.010])) == "held" and watch.step()[0].tolist() == np.eye(3).tolist()
+# --- rigid fit and skin-depth defaults (curved.rigid_fit, curved.RIGID) ------------------------------------------
 
 
 def test_a_turned_stencil_is_fitted_with_its_turn_once_the_readings_spread():
@@ -194,44 +133,9 @@ def test_a_turned_stencil_is_fitted_with_its_turn_once_the_readings_spread():
     assert np.allclose(near[:2, :2], np.eye(2))
 
 
-def test_the_rigid_follow_puts_every_print_point_on_the_moved_skin_and_stretches_no_stroke():
-    """The skin slid 2.5 mm along the arm and turned 2 deg on its rest: two readings confirm it, and the page surface
-    moved by the watch's step lifts a 24 mm stroke round the curve onto the moved skin, every point at its print mm,
-    its length on the skin unchanged (the per-stroke field's correction, 2026-10-08, stretched one 5 mm)."""
-    forearm, _ = _forearm(0.035)
-    skin, truth = _moved(forearm, (0.0006, 0.0025), turn_deg=2.0)
-    watch = curved.RigidWatch()
-    for xy in ([-0.010, -0.012], [0.010, 0.012]):
-        watch.add(*_reading(forearm, skin, xy))
-    assert watch.confirmed
-    plane, _ = watch.step()
-    followed = forearm.moved(forearm.base @ curved.in_plane(plane))
-    stroke = np.c_[np.linspace(-0.012, 0.012, 49), np.full(49, 0.004)]   # across the curve, in print mm
-    drawn, want = followed.lift(stroke)[0], skin.lift(stroke)[0]
-    assert np.max(np.linalg.norm(drawn - want, axis=1)) < 2e-4
-    length = lambda p: float(np.sum(np.linalg.norm(np.diff(p, axis=0), axis=1)))   # noqa: E731
-    assert length(drawn) == pytest.approx(length(forearm.lift(stroke)[0]), rel=1e-9)
-    turn = np.degrees(np.arctan2(plane[1, 0], plane[0, 0]))
-    assert turn == pytest.approx(2.0, abs=0.2) and np.allclose(plane[:2, 2], truth[:2, 2], atol=3e-4)
-
-
-def test_a_move_along_the_arm_is_unambiguous_and_one_across_a_strong_curve_is_not():
-    """A forearm turned about its own axis moves the print round the curve and keeps its shape; a slid one carries
-    the shape. The print reads the two alike: along the axis (or on a flat page) they agree, across a 30 mm radius
-    a 1.5 mm move puts a 30 mm design's flanks a millimetre apart."""
-    forearm, flat = _forearm(0.030)
-    uv = np.stack(np.meshgrid(np.linspace(-0.015, 0.015, 7), np.linspace(-0.015, 0.015, 7)), -1).reshape(-1, 2)
-    along, across = np.eye(3), np.eye(3)
-    along[1, 2], across[0, 2] = 0.003, 0.0015
-    assert curved.ambiguity(forearm, along, along, uv)[0] < 1e-4
-    assert curved.ambiguity(flat, across, across, uv)[0] < 1e-9
-    apart, tilt = curved.ambiguity(forearm, across, across, uv)
-    assert apart > 0.0005 and tilt > 0.02
-
-
 def test_rigid_defaults_and_overrides():
-    cfg = curved.config({"page": {"surface": {"rigid": {"follow_m": 0.003}}}})
-    assert cfg["rigid"]["follow_m"] == 0.003 and cfg["rigid"]["max_m"] == curved.RIGID["max_m"]
+    cfg = curved.config({"page": {"surface": {"rigid": {"skin_m": 0.003}}}})
+    assert cfg["rigid"]["skin_m"] == 0.003 and cfg["rigid"]["skin_stop_m"] == curved.RIGID["skin_stop_m"]
 
 
 # --- a human forearm's curve under a small design (the field, its holds, the check gate) ---------------------------
@@ -273,21 +177,18 @@ def _hold(h, xy, rng, bias=0.0):
     (0.030, 0.0, 0.0, 90.0, 0.0006)])   # the camera looking across the arm: the far flank grazing (turn the arm)
 def test_five_holds_carry_a_forearms_curve_under_a_30_mm_design(radius, taper, tilt_deg, axis_deg, within):
     """A human forearm (30-60 mm radius, tapering 3%/cm, its axis tilted along the arm, turned on its rest) under a
-    30 x 30 mm design on a 40 x 60 mm print: the drawing's corners and centre (curved.layout) cover it within the
-    reach, the field from their skin lies within 0.35 mm of it with each hold 0.2 mm off at random (0.6 with
-    the camera looking across the arm), and check holds at the edges' midpoints read it well inside the 0.9 mm gate
-    (stack.yaml max_loo_m). Noise-free the field is within 0.1 mm in every case: the holds are not the limit."""
+    30 x 30 mm design on a 40 x 60 mm print: from holds at the drawing's corners and centre (inside the print's clear
+    centre) the field lies within 0.35 mm of it with each hold 0.2 mm off at random (0.6 with the camera looking across
+    the arm), and readings at the edges' midpoints read it within 0.6 mm by their skin (ring_miss). Noise-free the
+    field is within 0.1 mm in every case: the holds are not the limit."""
     h, rng = _arm(radius, taper, tilt_deg, axis_deg), np.random.default_rng(7)
-    program = {"ops": [{"op": "stroke", "id": "s", "points_m": [[-0.015, -0.015], [0.015, -0.015], [0.015, 0.015],
-                                                                 [-0.015, 0.015]]}]}
-    holds = curved.layout(program, [0.034, 0.054])
-    assert len(holds) == 5 and curved.coverage(program, holds, 0.020) < 0.020
+    holds = np.array([[0.0, 0.0], [-0.012, -0.015], [0.012, -0.015], [0.012, 0.015], [-0.012, 0.015]])
     reads = [_hold(h, xy, rng, bias=rng.normal(0.0, 0.0002)) for xy in holds]
     field, report = curved.fit(np.eye(4), reads, bounds=(0.018, 0.028))
     grid = np.stack(np.meshgrid(np.linspace(-0.015, 0.015, 31), np.linspace(-0.015, 0.015, 31)), -1).reshape(-1, 2)
     assert np.max(np.abs(field(grid) - h(grid))) < within
-    for xy in curved.check_points(holds):
-        check = _hold(h, xy, rng)
+    for xy in [(0.0, -0.015), (0.012, 0.0), (0.0, 0.015), (-0.012, 0.0)]:
+        check = _hold(h, np.asarray(xy), rng)
         assert abs(curved.ring_miss(np.eye(4), field, check["patch"], check["point"])) < 0.0006
 
 
@@ -302,8 +203,7 @@ def test_the_relief_is_reported_along_the_strokes_not_over_the_forearms_flanks_t
                       [0.0, -0.0065], [-0.007, 0.002]])
     t = np.linspace(0.0, 1.0, 20)[:, None]
     points = np.concatenate([a + t * (b - a) for a, b in zip(heart[:-1], heart[1:], strict=True)])
-    program = {"ops": [{"op": "stroke", "id": "s", "points_m": points.tolist()}]}
-    holds = curved.layout(program, [0.034, 0.054])
+    holds = np.array([[0.0, 0.0], [-0.007, -0.0065], [0.007, -0.0065], [0.007, 0.0065], [-0.007, 0.0065]])
     reads = [_hold(h, xy, rng, bias=rng.normal(0.0, 0.0002)) for xy in holds]
     field, report = curved.fit(np.eye(4), reads, bounds=(0.018, 0.028), drawing=points)
     gauged = [r["point"][2] for r in reads]
@@ -315,18 +215,6 @@ def test_the_relief_is_reported_along_the_strokes_not_over_the_forearms_flanks_t
     _, alone = curved.fit(np.eye(4), reads, bounds=(0.018, 0.028))
     assert alone["relief_m"] == alone["relief_extent_m"] == pytest.approx(report["relief_extent_m"])
     assert alone["drawing_m"] is None
-
-
-def test_a_small_print_keeps_its_holds_its_own_inset_inside_the_clear_centre():
-    """A 30 x 30 mm drawing on the 45 x 63 mm forearm print (clear centre 32 x 50 mm): 5 mm inside that centre held
-    its corner holds 4 mm inside the drawing's corners; the print's own 2.5 mm (page.inset_m) holds them 1.5 mm in."""
-    program = {"ops": [{"op": "stroke", "points_m": [[-0.015, -0.015], [0.015, 0.015]]},
-                       {"op": "stroke", "points_m": [[-0.015, 0.015], [0.015, -0.015]]}]}
-    stock = curved.layout(program, [0.032, 0.050])
-    small = curved.layout(program, [0.032, 0.050], inset_m=0.0025)
-    assert pytest.approx(np.abs(stock[1:]).max(axis=0).tolist()) == [0.011, 0.015]
-    assert pytest.approx(np.abs(small[1:]).max(axis=0).tolist()) == [0.0135, 0.015]
-    assert curved.coverage(program, small, 0.020) < curved.coverage(program, stock, 0.020)
 
 
 def test_a_checks_skin_is_turned_by_the_camera_tilt_the_fit_took_out_of_the_holds():
@@ -388,7 +276,7 @@ def test_a_stroke_rides_its_skin_rising_freely_and_going_under_its_plan_at_most_
     uv = np.c_[rng.uniform(-0.010, 0.010, 4000), rng.uniform(-0.002, 0.006, 4000)]
     read = curved.skin_along(surface, _tilted(surface, uv, skin_of, rng), path, rigid["profile_near_m"])
     assert np.isfinite(read).all() and np.allclose(read, skin_of(path), atol=0.0003)
-    part, ride = curved.ride_profile(read, arc, 0.0, 0.0, rigid)
+    part, ride = curved.ride_profile(read, arc, 0.0, rigid)
     assert np.nanmax(np.abs(part)) < rigid["profile_setup_m"]
     assert ride.min() == pytest.approx(-rigid["profile_lower_m"], abs=1e-9)
     assert ride[-1] == pytest.approx(tilt_m, abs=0.0004)                      # the rise followed
@@ -408,7 +296,7 @@ def test_where_the_hover_read_no_skin_the_stroke_rides_as_before_and_never_lower
                              rigid["profile_near_m"])
     seen = np.isfinite(read)
     assert seen[:8].all() and not seen[-10:].any()
-    part, ride = curved.ride_profile(read, arc, 0.0003, 0.0, rigid)
+    part, ride = curved.ride_profile(read, arc, 0.0003, rigid)
     assert ride[:4] == pytest.approx(np.full(4, -0.0008), abs=0.0002) and np.all(ride[~seen] >= 0.0003 - 1e-12)
     assert np.all(np.abs(np.diff(ride)) <= rigid["profile_slope"] * np.diff(arc) + 1e-9)
     assert not np.isfinite(curved.skin_along(surface, np.zeros((0, 3)), path, 0.002)).any()
@@ -432,46 +320,221 @@ def test_a_ridden_surface_lifts_its_strokes_points_by_the_nearest_path_points_ri
     assert np.allclose(np.sum((moved[0] - plain[0]) * plain[1], axis=1), extra)
 
 
-def test_the_turned_checks_lift_runs_along_the_drawing_between_them_held_beyond_and_never_deeper():
-    """On a skin round a bottle the hovers turned as the strokes read it 1.4-1.8 mm over the holds' field at one end of
-    the drawing and 0.0 at the other (2026-10-24): two turned checks' readings run linearly between them along the
-    line through them, held at either end; one runs to 0 at its mirror through the centre; a reading under the field
-    lifts nothing."""
-    at, read = [[0.0, 0.021], [0.0, -0.021]], [0.0015, 0.0]
-    uv = np.array([[0.0, 0.030], [0.004, 0.021], [0.0, 0.0], [0.0, -0.021], [0.0, -0.040]])
-    assert curved.turned_lift(at, read, uv) == pytest.approx([0.0015, 0.0015, 0.00075, 0.0, 0.0])
-    assert curved.turned_lift(at[:1], read[:1], [[0.0, 0.021], [0.0, 0.0], [0.0, -0.021]]) == pytest.approx(
-        [0.0015, 0.00075, 0.0])
-    assert curved.turned_lift(at, [-0.001, 0.001], [[0.0, 0.021], [0.0, -0.021]]) == pytest.approx([0.0, 0.001])
-    assert curved.turned_lift([], [], [[0.0, 0.0]]) == pytest.approx([0.0])
+def test_depth_samples_stand_on_the_resources_own_lines_and_their_lift_is_never_deeper_than_the_deepest():
+    """depth_points: the place nearest the drawing's centre first, then the farthest from those chosen, only on the
+    resource's strokes that start their own pen-down; depth_lift: each sample's lift at it, between theirs elsewhere."""
+    ring = [[0.02 * np.cos(a), 0.02 * np.sin(a)] for a in np.linspace(0.0, 2 * np.pi, 73)]
+    ops = [{"op": "stroke", "id": "s0", "resource_id": "black", "points_m": ring},
+           {"op": "stroke", "id": "s1", "resource_id": "black", "points_m": [[-0.004, 0.0], [0.004, 0.0]]},
+           {"op": "stroke", "id": "s2", "resource_id": "black", "continues": True, "points_m": [[0.0, 0.01], [0.0, 0.012]]},
+           {"op": "stroke", "id": "s3", "resource_id": "red", "points_m": [[0.0, -0.04], [0.0, -0.05]]}]
+    places = curved.depth_points({"ops": ops}, "black", 5)
+    assert [(i, round(arc, 3)) for i, arc, _ in places[:1]] == [(1, 0.004)]   # the centre, on s1
+    assert {i for i, *_ in places} == {0, 1} and len({tuple(np.round(xy, 4)) for *_, xy in places}) == 5
+    assert all(abs(np.linalg.norm(xy) - 0.02) < 1e-3 for i, _, xy in places if i == 0)   # the outer limits, on the ring
+    assert [p[:2] for p in curved.depth_points({"ops": ops}, "black", 1)] == [places[0][:2]]
+    assert curved.depth_points({"ops": ops}, "blue", 3) == []
+    assert all(np.linalg.norm(a[2] - b[2]) >= curved.DEPTH_APART_M for a in places for b in places if a is not b)
+    # a 9 mm spiral is held once; a line twice DEPTH_APART_M long at its middle and its start (its last DEPTH_EDGE_M
+    # holds none, so its end stands under DEPTH_APART_M from the middle)
+    turns = np.linspace(0.0, 3 * np.pi, 120)
+    spiral = np.c_[0.0005 * turns * np.cos(turns), 0.0005 * turns * np.sin(turns)].tolist()
+    assert len(curved.depth_points({"ops": [{"op": "stroke", "resource_id": "black", "points_m": spiral}]},
+                                   "black", 7)) == 1
+    line = [[-curved.DEPTH_APART_M, 0.0], [curved.DEPTH_APART_M, 0.0]]
+    assert len(curved.depth_points({"ops": [{"op": "stroke", "resource_id": "black", "points_m": line}]},
+                                   "black", 7)) == 2
+    at, lift = np.array([[0.0, 0.0], [0.02, 0.0], [-0.02, 0.0]]), np.array([0.0, 0.001, 0.0005])
+    assert curved.depth_lift(at, lift, at) == pytest.approx(lift, abs=1e-6)
+    between = curved.depth_lift(at, lift, np.random.default_rng(0).uniform(-0.03, 0.03, (200, 2)))
+    assert between.min() >= 0.0 and between.max() <= 0.001
 
 
-def test_a_turned_surface_lifts_the_strokes_by_the_turned_checks_and_answers_the_rest_as_the_field():
-    """curved.Turned: what the planners draw on lifts each print point by the turned checks' lift along the normal,
-    under a stroke's own ride (Ridden over it adds); its pose and a point's height over it are the field's."""
+def test_skin_tilt_measures_out_of_plane_tilt_inside_extent_and_ignores_edge_extrapolation():
+    """curved.skin_tilt: 0 deg on a still curved surface, ~8 deg when the skin rolls 8 deg (even with median gap ~0),
+    and unaffected by points outside the field's fitted extent dropping off a curved mount's edge."""
     surface = _heart_surface()
-    turned = curved.Turned(surface, [[0.0, 0.01], [0.0, -0.01]], [0.001, 0.0])
-    uv = np.array([[0.0, 0.01], [0.002, 0.0], [0.0, -0.01]])
-    (p0, n0), (p1, n1) = surface.lift(uv, 0.002), turned.lift(uv, 0.002)
-    assert np.allclose(n0, n1) and np.allclose(np.sum((p1 - p0) * n0, axis=1), [0.001, 0.0005, 0.0])
-    assert turned.height_over(p0[0])[0] == pytest.approx(surface.height_over(p0[0])[0])
-    ridden = curved.Ridden(turned, uv, np.array([0.0002, 0.0, 0.0]))
-    assert np.allclose(np.sum((ridden.lift(uv, 0.002)[0] - p0) * n0, axis=1), [0.0012, 0.0005, 0.0])
-    moved, plain = turned.moved(np.eye(4)).lift(uv), surface.moved(np.eye(4)).lift(uv)
-    assert np.allclose(np.sum((moved[0] - plain[0]) * plain[1], axis=1), [0.001, 0.0005, 0.0])
-    from tatbot_motion.surface import PageSurface
-    assert curved.Turned(PageSurface(np.eye(4)), [[0.0, 0.0]], [-0.001]).flat
-    assert not curved.Turned(PageSurface(np.eye(4)), [[0.0, 0.0]], [0.001]).flat
+    rng = np.random.default_rng(11)
+    uv = np.c_[rng.uniform(-0.015, 0.015, 300), rng.uniform(-0.015, 0.015, 300)]
+    still, normals = surface.lift(uv)
+    assert np.degrees(curved.skin_tilt(surface, still)) < 0.2
+    # Points outside the field's [-0.02, 0.02] page-plane extent dropping 8 mm do not bias the tilt inside the extent.
+    edge_xy = np.c_[rng.uniform(0.022, 0.030, 80), rng.uniform(-0.010, 0.010, 80)]
+    edge_local = np.c_[edge_xy, surface.height(edge_xy) - 0.008]
+    edge_base = (np.c_[edge_local, np.ones(len(edge_local))] @ surface.base.T)[:, :3]
+    with_edge = np.vstack([still, edge_base])
+    assert np.degrees(curved.skin_tilt(surface, with_edge)) < 0.2
+    # Roll the skin 8 deg about the page's x axis (y = 0): median gap stays ~0, tilt reads ~8 deg.
+    rolled = (np.c_[still, np.ones(len(still))] @ np.linalg.inv(surface.base).T)[:, :3]
+    rolled = rolled @ _rot([1.0, 0.0, 0.0], 8.0).T
+    rolled_base = (np.c_[rolled, np.ones(len(rolled))] @ surface.base.T)[:, :3]
+    assert abs(curved.skin_gap(surface, rolled_base)) < 0.0005
+    assert np.degrees(curved.skin_tilt(surface, rolled_base)) == pytest.approx(8.0, abs=0.4)
+    assert curved.skin_tilt(object(), still) is None
 
 
-def test_a_strokes_ride_takes_out_what_the_pen_rides_by_already_at_each_point():
-    """ride_profile's rise: the surface check's one number, or the turned checks' lift at each path point; the skin's
-    part is the reading less it there."""
-    rigid = curved.RIGID
-    arc = np.linspace(0.0, 0.014, 15)
-    read = np.full(15, 0.0015)
-    one, _ = curved.ride_profile(read, arc, 0.0, 0.0005, rigid)
-    each, ride = curved.ride_profile(read, arc, 0.0, np.linspace(0.0, 0.0015, 15), rigid)
-    assert one == pytest.approx(np.full(15, 0.001))
-    assert each[0] == pytest.approx(0.0015, abs=1e-6) and each[-1] == pytest.approx(0.0, abs=1e-6)
-    assert np.all(np.diff(each) < 0) and np.all(ride >= -rigid["profile_lower_m"] - 1e-12)
+def test_depth_points_samples_closing_segment_of_closed_stroke():
+    """depth_points includes the closing edge of a closed stroke when choosing spread depth-hold places."""
+    # 40 mm square, closed=True: closing edge runs from (0, 0.04) back to (0, 0) at arc 0.12..0.16 m
+    square = {"op": "stroke", "resource_id": "black", "closed": True,
+              "points_m": [[0.0, 0.0], [0.04, 0.0], [0.04, 0.04], [0.0, 0.04]]}
+    places = curved.depth_points({"ops": [square]}, "black", 16)
+    assert any(arc > 0.12 + 1e-6 for _, arc, _ in places)
+
+
+def test_skin_gap_requires_fifty_points_over_the_fitted_field():
+    from tatbot_motion.surface import HeightField, PageSurface
+
+    field = HeightField((-.010, -.010, .010, .010), np.full((4, 4), .004))
+    surface = PageSurface(np.eye(4), field)
+    y = np.linspace(-.009, .009, 200)
+    outside = np.column_stack([np.full_like(y, .018), y, np.full_like(y, .004)])
+    inside = outside[:50].copy()
+    inside[:, 0] = .009
+    assert curved.skin_gap(surface, outside) is None
+    assert curved.skin_gap(surface, np.vstack([inside[:49], outside])) is None
+    assert curved.skin_gap(surface, np.vstack([inside, outside])) == pytest.approx(0., abs=1e-9)
+    inside[:, 2] -= .028
+    assert curved.skin_gap(surface, np.vstack([inside, outside])) == pytest.approx(-.028)
+
+
+def test_stopped_gaps_keep_whole_ring_and_fitted_support_separate():
+    from tatbot_motion.surface import HeightField, PageSurface
+
+    surface = PageSurface(np.eye(4), HeightField((-.01, -.01, .01, .01), np.full((4, 4), .004)))
+    points = np.zeros((301, 3))
+    points[:, 2] = .004
+    points[49:, 0] = .018
+    assert curved.stopped_gaps(surface, points) == (None, pytest.approx(.004))
+    points[49, 0] = 0.
+    assert curved.stopped_gaps(surface, points) == pytest.approx((0., .004))
+    assert curved.stopped_gaps(surface, points[:50]) == (pytest.approx(0.), None)
+    assert curved.stopped_gaps(surface, points[:49]) == (None, None)
+    assert curved.skin_gap(surface, points) == pytest.approx(0.)  # the moving reader
+
+
+def _tilted_holds(h, hold_xy, true_tilt, rng, noise: float = 0.0002, biases=None):
+    """Curved holds whose patches carry a mounting turn (-true_tilt) about each hold's tip."""
+    holds = []
+    for k, (hx, hy) in enumerate(hold_xy):
+        hz = float(h([[hx, hy]])[0])
+        bias = 0.0 if biases is None else float(biases[k])
+        tip = np.array([hx, hy, hz + 0.010])
+        g = rng.uniform(-0.025, 0.025, (1500, 2)) + [hx, hy]
+        r = np.linalg.norm(g - [hx, hy], axis=1)
+        g = g[(r > 0.006) & (r < 0.025)][:400]
+        p = np.c_[g, h(g) + rng.normal(0.0, noise, len(g)) + bias]
+        holds.append({"xy": [hx, hy], "point": np.array([hx, hy, hz + bias]),
+                      "patch": curved._turned(p, tip, -np.asarray(true_tilt, float)), "tip": tip})
+    return holds
+
+
+@pytest.mark.parametrize("angle_deg, n_holds", [(0.0, 2), (30.0, 2), (45.0, 2), (90.0, 2), (127.0, 3)])
+def test_camera_tilt_regularizes_collinear_holds_at_arbitrary_orientation(angle_deg, n_holds):
+    """On 2 or N collinear holds at any XY orientation, camera_tilt pins the rank-deficient tilt component along
+    the hold line near zero instead of absorbing the skin's slope, while accurately recovering the orthogonal axis."""
+    h = _arm(0.045, tilt_deg=10.0)
+    true_tilt = np.array([-0.014, -0.008])
+    th = np.radians(angle_deg)
+    u = np.array([np.cos(th), np.sin(th)])
+    v = np.array([-np.sin(th), np.cos(th)])
+    offsets = np.linspace(-0.014, 0.014, n_holds)
+    hold_xy = [(s * u).tolist() for s in offsets]
+    holds = _tilted_holds(h, hold_xy, true_tilt, np.random.default_rng(7))
+    field, report = curved.fit(np.eye(4), holds, turned=False)
+    tilt = np.asarray(report["camera_tilt_rad"], float)
+    assert abs(float(tilt @ u)) < 5e-5
+    assert float(tilt @ v) == pytest.approx(float(true_tilt @ v), abs=0.0015)
+    # On the 0-deg 10-deg-tilted forearm, preventing slope leakage into w_x avoids the ~0.8 mm unregularized error.
+    if angle_deg == 0.0:
+        grid = np.stack(np.meshgrid(np.linspace(-0.015, 0.015, 11), np.linspace(-0.015, 0.015, 11)), -1).reshape(-1, 2)
+        assert float(np.max(np.abs(field(grid) - h(grid)))) < 0.00050
+        assert float(np.percentile(np.abs(field(grid) - h(grid)), 90)) < 0.00035
+
+
+def _run_camera_tilt(h, hold_xy, true_tilt, *, spread_m=curved.TILT_SPREAD_M, biases=None):
+    holds = _tilted_holds(h, hold_xy, true_tilt, np.random.default_rng(7), biases=biases)
+    pts = [np.asarray([r["point"]]) for r in holds]
+    patches = [r["patch"] for r in holds]
+    tips = [r["tip"] for r in holds]
+    return curved.camera_tilt(pts, patches, tips, spread_m=spread_m)
+
+
+def test_camera_tilt_near_collinear_and_coincident_holds():
+    """Near-collinear holds suppress 1/span blow-up and release smoothly toward TILT_SPREAD_M; coincident holds
+    yield zero tilt."""
+    h = _arm(0.045, tilt_deg=10.0)
+    true_tilt = np.array([-0.014, -0.003])
+
+    # Near-collinear 0.3 mm perpendicular jitter with realistic 0.1 mm hold bias: unregularized blows up (>100 mrad),
+    # while regularized stays cleanly damped near zero and preserves the well-spread y tilt.
+    near_xy = [(-0.015, 0.010), (0.015, 0.010), (0.0, 0.0097)]
+    biases = [0.0, 0.0, 0.0001]
+    t_unreg = _run_camera_tilt(h, near_xy, true_tilt, spread_m=0.0, biases=biases)
+    t_near = _run_camera_tilt(h, near_xy, true_tilt, biases=biases)
+    assert abs(t_unreg[0] - true_tilt[0]) > 0.100
+    assert abs(t_near[0]) < 0.002 and t_near[1] == pytest.approx(true_tilt[1], abs=0.0015)
+
+    # Smooth release across the transition zone (0.3 mm -> 2.5 mm -> >= 4.0 mm) without bias.
+    t_low = _run_camera_tilt(h, [(-0.015, 0.010), (0.015, 0.010), (0.0, 0.0097)], true_tilt)
+    t_mid = _run_camera_tilt(h, [(-0.015, 0.010), (0.015, 0.010), (0.0, 0.0075)], true_tilt)
+    assert abs(t_low[0]) < abs(t_mid[0]) < abs(true_tilt[0])
+
+    # Coincident holds (zero span on both axes): both tilt components pinned near zero.
+    t_same = _run_camera_tilt(h, [(0.0, 0.0), (0.0, 0.0)], true_tilt)
+    assert np.allclose(t_same, [0.0, 0.0], atol=1e-5)
+
+
+def test_camera_tilt_preserves_well_conditioned_2d_holds_exact():
+    """Well-conditioned 2D holds (both principal tip spans >= TILT_SPREAD_M) match unregularized camera_tilt
+    and curved.fit bit-for-bit."""
+    h = _arm(0.045, tilt_deg=10.0)
+    true_tilt = np.array([-0.014, -0.003])
+    for holds_2d in (
+        [(-0.015, 0.010), (0.015, 0.010), (0.0, 0.0055)],                     # 4.5 mm minor span (> 4 mm)
+        [(-0.014, -0.014), (0.014, -0.014), (0.014, 0.014), (-0.014, 0.014)], # 28 x 28 mm corners
+    ):
+        np.testing.assert_array_equal(
+            _run_camera_tilt(h, holds_2d, true_tilt),
+            _run_camera_tilt(h, holds_2d, true_tilt, spread_m=0.0),
+        )
+
+
+def test_wide_body_flank_hold_rescues_1d_chord_shadow_and_recovers_both_tilt_axes():
+    """With a 33 mm wide-body blind hole (33..43 mm visible annulus) and chorded tip-point outliers on two
+    collinear holds along y = +22.2 mm, the stroke's centre sits in both holds' blind holes and w_x is
+    unobservable; adding one off-line flanking hold 38 mm away at (0, -15.8 mm) fills the shadowed line with
+    direct patch points, recovers both camera_tilt axes, and cuts stroke height error cleanly."""
+    def h(xy):
+        xy = np.atleast_2d(xy)
+        x, y = xy[:, 0], xy[:, 1]
+        return (np.sqrt(np.maximum(0.060 ** 2 - x ** 2, 0.0)) - 0.060
+                + 0.0025 * np.exp(-((x / 0.012) ** 2) - (((y - 0.0222) / 0.012) ** 2)))
+
+    true_tilt = np.array([-0.012, 0.015])
+    rng = np.random.default_rng(7)
+
+    def wide_hold(hx, hy, chord_bias):
+        hz = float(h([[hx, hy]])[0])
+        tip = np.array([hx, hy, hz + 0.018])
+        g = rng.uniform(-0.044, 0.044, (12000, 2)) + [hx, hy]
+        r = np.hypot(g[:, 0] - hx, g[:, 1] - hy)
+        g = g[(r > 0.033) & (r < 0.043) & (np.abs(g[:, 0]) < 0.030) & (np.abs(g[:, 1]) < 0.040)][:1500]
+        p = np.c_[g, h(g) + rng.normal(0.0, 0.0002, len(g))]
+        return {"xy": [hx, hy], "point": np.array([hx, hy, hz + chord_bias]),
+                "patch": curved._turned(p, tip, -true_tilt), "tip": tip}
+
+    h_far = wide_hold(0.0182, 0.0222, -0.0025)
+    h_start = wide_hold(-0.0182, 0.0222, +0.0025)
+    h_flank = wide_hold(0.0, 0.0222 - 0.038, -0.0020)
+
+    stroke = np.c_[np.linspace(-0.0182, 0.0182, 13), np.full(13, 0.0222)]
+    f_two, r_two = curved.fit(np.eye(4), [h_far, h_start], turned=False, drawing=stroke)
+    f_three, r_three = curved.fit(np.eye(4), [h_far, h_flank, h_start], turned=False, drawing=stroke)
+
+    err_two = float(np.max(np.abs(f_two(stroke) - h(stroke))))
+    err_three = float(np.max(np.abs(f_three(stroke) - h(stroke))))
+    assert err_two > 0.0012 and abs(float(r_two["camera_tilt_rad"][0])) < 5e-4
+    assert err_three < 0.00030 and err_three < 0.20 * err_two
+    assert np.allclose(r_three["camera_tilt_rad"], true_tilt, atol=0.002)
+

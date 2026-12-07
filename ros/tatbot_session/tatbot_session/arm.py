@@ -15,7 +15,7 @@ from control_msgs.action import FollowJointTrajectory
 from control_msgs.msg import DynamicInterfaceGroupValues, InterfaceValue
 from rclpy.action import ActionClient
 from rclpy.duration import Duration as RosDuration
-from tatbot_description import names
+from tatbot_description import arm_model, names
 from trajectory_msgs.msg import JointTrajectoryPoint
 
 from tatbot_session import ports, timing
@@ -23,7 +23,7 @@ from tatbot_session.ports import WALL, SafetyReadings, execute, goal_points, goa
 
 LATCH_TEXT = {
     names.LATCH_NONE: "none", names.LATCH_ESTOP: "estop", names.LATCH_ESTOP_STALE: "estop_stale",
-    names.LATCH_CARRIAGE_CONTACT: "carriage_contact", names.LATCH_STALL: "stall",
+    names.LATCH_STALL: "stall",
     names.LATCH_OVER_VELOCITY: "over_velocity", names.LATCH_GUARD_TIP_LAG: "guard_tip_lag",
     names.LATCH_GUARD_PROBE: "guard_probe", names.LATCH_CONTROLLER_ERROR: "controller_error",
     names.LATCH_DEACTIVATED: "deactivated", names.LATCH_STEP_REFUSED: "step_refused",
@@ -79,8 +79,7 @@ class ArmIO(SafetyReadings):
         self._ee_recording: list | None = None
         self.ee_samples: list = []
         self.safety: dict[str, float] = {}
-        self.safety_time = 0.0
-        self.last_command: np.ndarray | None = None
+        self.active_start_s = None   # accepted goal start on the session clock, shared by trim replacements
         self.active = None   # the trajectory JTC runs or ran last: a replacement's, after a pen trim mid-goal
         self._request = int(self.clock.utc())
         self._on_change = on_safety_change
@@ -131,7 +130,7 @@ class ArmIO(SafetyReadings):
         values = msg.interface_values[msg.interface_groups.index(group)]
         state = dict(zip(values.interface_names, values.values, strict=False))
         with self._cv:
-            before, self.safety, self.safety_time = self.safety, state, self.clock.now()
+            before, self.safety = self.safety, state
             self._cv.notify_all()
         if self._on_change is not None and any(before.get(k) != state.get(k) for k in CHANGES):
             self._on_change(self.arm, before, state)
@@ -208,10 +207,6 @@ class ArmIO(SafetyReadings):
 
     def land(self, budget_s: float, on_text=None) -> tuple[bool, str]:
         """land = N, then wait for the driver's verified landing (landed = 1)."""
-        # The driver commands the landing, and a woken arm holds where it rests: the last goal's carriage seeded the
-        # first goal after a wake 2 mm off the landed one, a step JTC took in 10 ms and the driver latched as
-        # over_velocity (fake driver, 2026-10-04).
-        self.last_command = None
         acked, _ = self._requested("land", "land_ack", 2.0)
         if not acked:
             return False, "the driver did not acknowledge land (mock hardware has no landing)"
@@ -305,9 +300,28 @@ class ArmIO(SafetyReadings):
         return execute(self, traj, lambda: self._run(traj, watch_latch, on_tick, should_stop, poll, retarget),
                        self.node.get_logger().warning)
 
+    # A goal starts where the arm stands: JTC splines from the measured state to its first knot sent, START_BRIDGE_S
+    # in, so a goal planned from a pose the arm has since left is a snap there. A second `client inspect` sent the arm
+    # to rest while the draw's own inspect chose its view, and that view's goal, planned before, swung joint 2 by 0.52
+    # rad and joint 7 by 0.62 rad in ~60 ms, 2.9 rad/s measured (ros-stack flight ring, 2026-11-19 14:54:53). Goals
+    # seed from the measured pose, within ~5 mrad of it at rest; one past START_OFF_RAD on an arm
+    # joint (0.4 rad/s over START_BRIDGE_S, a travel's speed) is not sent, and the arm holds.
+    START_OFF_RAD = 0.02
+
+    def _start_off(self, traj) -> str | None:
+        """Why `traj` is not sent from here: its first knot past START_OFF_RAD from the measured arm joints; else None."""
+        index = arm_model.for_arm(self.arm).arm_index
+        off = np.abs(np.asarray(traj.q[0], float)[index] - self.measured()[index])
+        if off.max() <= self.START_OFF_RAD:
+            return None
+        joint = np.asarray(self.joint_names)[index][int(off.argmax())]
+        return (f"the goal starts {off.max():.3f} rad from where {joint} stands (over {self.START_OFF_RAD} rad): it "
+                "was planned from a pose the arm has left; not sent, the arm holds")
+
     def _run(self, traj, watch_latch: bool, on_tick, should_stop, poll: float, retarget=None):
         self._timing_goal = None
-        self.last_command = None  # unless it completes, JTC holds the measured pose: seed from measured
+        if (off := self._start_off(traj)) is not None:
+            return "failed", 0, off
         if not self.jtc.wait_for_server(timeout_sec=5.0):
             return "failed", 0, f"{names.follow_joint_trajectory(self.arm)} is not available"
         stamp, start = (self.node.get_clock().now() + RosDuration(seconds=ports.STAMP_AHEAD_S),
@@ -317,7 +331,8 @@ class ArmIO(SafetyReadings):
         while not done.wait(poll):
             try:   # the caller's on_tick, retarget and should_stop: one that raises must not leave its goal running
                 if 't0' in box:
-                    elapsed = self.clock.now() - box["t0"]
+                    self.active_start_s = box["t0"]
+                    elapsed = self.clock.now() - self.active_start_s
                     index = min(int(np.searchsorted(traj.t, elapsed)), len(traj.t) - 1)
                     if on_tick:
                         on_tick(index)
@@ -352,5 +367,4 @@ class ArmIO(SafetyReadings):
         code = result.result.error_code
         if code != FollowJointTrajectory.Result.SUCCESSFUL or result.status != GoalStatus.STATUS_SUCCEEDED:
             return "failed", index, f"JTC error {code}: {result.result.error_string}"
-        self.last_command = np.asarray(traj.q[-1]).copy()
         return "ok", len(traj.t) - 1, "done"

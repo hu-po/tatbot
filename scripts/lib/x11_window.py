@@ -4,11 +4,13 @@
 What `tatbot viewer open` runs once it has started the window: rerun 0.36 has
 neither flag. It sends the EWMH `_NET_WM_STATE` request that `wmctrl -b add`
 sends (the station has no wmctrl, and its xdotool predates `windowstate`), so it
-types no key and needs no focus. With --keep-focus it then hands the focus back
-to the window that held it when this started (`_NET_ACTIVE_WINDOW`, asked as a
-pager), so the station's demo page opens behind the agent terminal and the
-operator alt-tabs to it. Idempotent: a window already in the state is not asked
-again. Display only. Stdlib (ctypes on libX11).
+types no key and needs no focus. With --take-focus it then brings the window to
+the front (`_NET_ACTIVE_WINDOW`, asked as a pager), so the station's demo page
+opens over the agent terminal and the operator alt-tabs to the agent. With
+--keep-focus it hands the focus back to the window that held it when this
+started instead: a window reopened on an operator's desktop stays behind what
+they are doing. Idempotent: a window already in the state, or already in front,
+is not asked again. Display only. Stdlib (ctypes on libX11).
 
 Exit 0 once the window is in the state (or there is no X display to ask),
 1 when no such window is managed within --wait seconds or the state never shows.
@@ -158,7 +160,9 @@ def took_focus(x: Display, window: int, wait_s: float = 1.0) -> bool:
     return True
 
 
-def run(x: Display, wm_class: str, state: str, keep_focus: bool, wait_s: float) -> int:
+def run(x: Display, wm_class: str, state: str, focus: str | None, wait_s: float) -> int:
+    """Put the window in `state`; `focus` is "take" (bring it to the front), "keep" (give the focus
+    back to the window that held it) or None (leave the focus where the window manager put it)."""
     before = x.active()
     window = find(x, wm_class, wait_s)
     if window is None:
@@ -168,10 +172,15 @@ def run(x: Display, wm_class: str, state: str, keep_focus: bool, wait_s: float) 
     if changed is None:
         print(f"x11_window: the window manager did not make {wm_class} {state}", file=sys.stderr)
         return 1
+    if focus == "take":
+        # The WM may leave a window that maps from a background unit behind the focused one.
+        if not took_focus(x, window):
+            x.ask(window, "_NET_ACTIVE_WINDOW", PAGER)
     # Becoming fullscreen can raise a window, and the WM may focus a window that just mapped
     # (one that restored its own fullscreen too): the window that had the focus when this
     # started gets it back, raised, as a pager would ask.
-    if keep_focus and before not in (0, window) and before in x.clients() and (changed or took_focus(x, window)):
+    elif focus == "keep" and before not in (0, window) and before in x.clients() and (
+            changed or took_focus(x, window)):
         x.ask(before, "_NET_ACTIVE_WINDOW", PAGER)
     return 0
 
@@ -180,15 +189,18 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("wm_class", help="the window's WM_CLASS instance or class (rerun's is `rerun`)")
     ap.add_argument("state", choices=sorted(STATES))
-    ap.add_argument("--keep-focus", action="store_true",
-                    help="hand the focus back to the window that held it when this started")
+    focus = ap.add_mutually_exclusive_group()
+    focus.add_argument("--take-focus", dest="focus", action="store_const", const="take",
+                       help="bring the window to the front")
+    focus.add_argument("--keep-focus", dest="focus", action="store_const", const="keep",
+                       help="hand the focus back to the window that held it when this started")
     ap.add_argument("--wait", type=float, default=20.0, help="seconds to wait for the window to map (default 20)")
     args = ap.parse_args(argv)
     x = Display.open()
     if x is None:
         return 0  # no X display here (a Wayland session, a headless node): nothing to ask
     try:
-        return run(x, args.wm_class, args.state, args.keep_focus, args.wait)
+        return run(x, args.wm_class, args.state, args.focus, args.wait)
     finally:
         x.close()
 

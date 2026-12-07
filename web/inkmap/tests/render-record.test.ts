@@ -40,3 +40,8 @@ test("a render shows only for the art, width and mirror it was made for", async 
   const wider = { ...fixture, width_mm: 60 };
   assert.equal(renderAtOtherWidth([fixture, wider], art, 50, false), wider, "the nearest other width");
 });
+
+test("a valid digest cannot admit a render with unreadable lost inks", async () => {
+  const render = await resealed((r) => Object.assign(r, { lost_inks: "red" }));
+  await assert.rejects(validateRender(render), /lost_inks/);
+});

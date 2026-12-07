@@ -120,7 +120,7 @@ def clients(ss_text: str, addr_text: str, nmap: dict, node: str) -> list[str]:
             continue
         local, peer = _host(cols[-2]), _host(cols[-1])
         dev = mine.get(local, local)
-        if peer in mine or peer.startswith("127."):
+        if peer in mine or peer.startswith("127.") or peer == "::1":
             own += 1
         elif local in cables:
             seen[f"{peer} over the direct link to the {cables[local]} ({dev})"] += 1

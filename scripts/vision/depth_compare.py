@@ -18,6 +18,21 @@ bootstrap()
 from depth_quality import filter_depth  # noqa: E402
 
 
+def _absolute_error(depth, valid, units_m, truth_m):
+    expected = np.asarray(truth_m, float)
+    if expected.shape != depth.shape:
+        raise ValueError('truth dimensions differ from capture')
+    supported = valid & np.isfinite(expected) & (expected > 0)
+    error_m = depth[supported] * units_m - expected[supported]
+    if not error_m.size:
+        return {'samples': 0, 'signed_bias_mm': None, 'p95_mm': None}
+    return {
+        'samples': int(error_m.size),
+        'signed_bias_mm': float(np.median(error_m)) * 1e3,
+        'p95_mm': float(np.percentile(np.abs(error_m), 95)) * 1e3,
+    }
+
+
 def compare(capture, candidates, truth=None):
     if not isinstance(candidates, list) or not 1 <= len(candidates) <= 32:
         raise ValueError('comparison requires 1..32 filter candidates')
@@ -36,20 +51,18 @@ def compare(capture, candidates, truth=None):
                 depth, report = filter_depth(data[f'depth_{role}'], units,
                     data[f'valid_{role}'], len(raw), data[f'temporal_mad_m_{role}'], options=options)
                 valid = depth > 0
-                item = {'role': role, 'options': options, 'quality': report,
-                        'filter_s': time.monotonic()-started,
-                        'temporal_mad_p95_mm': float(np.percentile(data[f'temporal_mad_m_{role}'][valid], 95))*1e3
-                        if valid.any() else None, 'absolute_error': None}
+                filter_s = time.monotonic() - started
+                temporal_mad_p95_mm = None
+                if valid.any():
+                    temporal_mad = data[f'temporal_mad_m_{role}'][valid]
+                    temporal_mad_p95_mm = float(np.percentile(temporal_mad, 95)) * 1e3
+                absolute_error = None
                 if truth is not None:
-                    expected = np.asarray(truth[f'depth_m_{role}'], float)
-                    if expected.shape != depth.shape:
-                        raise ValueError('truth dimensions differ from capture')
-                    supported = valid & np.isfinite(expected) & (expected > 0)
-                    error = depth[supported]*units-expected[supported]
-                    item['absolute_error'] = {'samples': int(len(error)),
-                        'signed_bias_mm': float(np.median(error))*1e3 if len(error) else None,
-                        'p95_mm': float(np.percentile(np.abs(error), 95))*1e3 if len(error) else None}
-                results.append(item)
+                    absolute_error = _absolute_error(depth, valid, units, truth[f'depth_m_{role}'])
+                results.append({
+                    'role': role, 'options': options, 'quality': report, 'filter_s': filter_s,
+                    'temporal_mad_p95_mm': temporal_mad_p95_mm, 'absolute_error': absolute_error,
+                })
     if not results:
         raise ValueError('capture has no replayable wrist burst')
     return {'schema': 'tatbot.depth-comparison/1', 'capture_sha256': hashlib.sha256(Path(capture).read_bytes()).hexdigest(),

@@ -3,6 +3,8 @@ owner's config/palette_load.yaml (which deploy leaves alone). A dip reads the le
 estimates a volume or moves the arm.
 
     load M1=nighthawk_black --level-mm M1=6   # an ink cap, its ink this high over the cap's inner floor
+    load CUP=water                            # the rinse cup filled to its holder's tag: its standard level
+    load CUP=water --level-mm CUP=12          # the rinse cup filled otherwise: a level the water stands over
     load L1=none S1=absent S2=unknown         # an empty cap, no cap, contents not known
 """
 from __future__ import annotations
@@ -18,7 +20,9 @@ import ink_spec
 
 def alias(slot: str) -> str:
     """A cap's short name: its size's initial and its number (inkcap_large_1 -> L1, inkcap_small_10 -> S10), as the
-    scene labels it."""
+    scene labels it. The rinse cup, off the palette, is CUP."""
+    if not slot.startswith('inkcap_'):
+        return slot.rsplit('_', 1)[-1].upper()
     name = slot.removeprefix('inkcap_')
     return f"{name[0].upper()}{name.rsplit('_', 1)[-1]}"
 
@@ -57,9 +61,10 @@ def declare(repo, values, levels):
         ink_id = None if ink in ('unknown', 'absent', 'none') else ink
         level = None
         if ink_id is not None:
-            if ink_id not in inks or slot not in measured:
+            standard = palette[slot].size.standard_level_m   # the rinse cup's, filled to its holder's tag
+            if ink_id not in inks or (slot not in measured and standard is None):
                 raise ValueError(f'{slot}: an ink cap needs a catalog ink and its --level-mm {slot}=HEIGHT')
-            level = float(measured[slot]) / 1000
+            level = float(measured[slot]) / 1000 if slot in measured else standard
             if not math.isfinite(level) or not 0 < level < palette[slot].size.depth_m:
                 raise ValueError(f'{slot}: the level is the ink\'s height over the inner floor, under the rim')
         elif slot in measured:

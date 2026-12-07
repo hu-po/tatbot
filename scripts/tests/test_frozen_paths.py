@@ -108,7 +108,14 @@ def test_frozen_artwork_binds_geometry_source_and_acquisition():
     record = freeze_artwork(program, name='frozen', source={
         'kind': 'fixture', 'identifier': 'unit-test', 'license': None, 'attribution': None, 'generation': None},
         conversion={'adapter': 'dbv3-batik-paths/1', 'recipe_sha256': 'b'*64, 'chord_error_m': .000005})
-    assert validate_path_artwork(record) == record
+    checked = validate_path_artwork(record)
+    assert checked == record and checked is not record
+
+    unnamed = copy.deepcopy(record)
+    unnamed['name'] = ''
+    unnamed['content_sha256'] = canonical_digest(unnamed)
+    with pytest.raises(ValueError, match='bounded nonempty text'):
+        validate_path_artwork(unnamed)
     assert 'original_svg' not in record
     stale = copy.deepcopy(record)
     stale['program']['layers'][0]['elements'][0]['points_m'].reverse()
@@ -120,3 +127,16 @@ def test_frozen_artwork_binds_geometry_source_and_acquisition():
     stale['content_sha256'] = canonical_digest(stale)
     with pytest.raises(ValueError, match='different source bytes'):
         validate_path_artwork(stale)
+
+
+@pytest.mark.parametrize('malformed', [
+    {'conversion': None},
+    {'conversion': 'bad'},
+    {'conversion': {'adapter': 'dbv3-batik-paths/1', 'recipe_sha256': 'b'*64}, 'program': None},
+    {'conversion': {'adapter': 'dbv3-batik-paths/1', 'recipe_sha256': 'b'*64}, 'program': {'provenance': None}},
+])
+def test_require_acquired_artwork_refuses_null_nested_objects_with_value_error(malformed):
+    from tatbot_contracts.artwork import require_acquired_artwork
+
+    with pytest.raises(ValueError, match='Acquired DBV3 artwork'):
+        require_acquired_artwork(malformed)

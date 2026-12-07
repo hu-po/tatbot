@@ -9,7 +9,7 @@ import { findDesignForMotif, useStore } from "../store.ts";
  *
  * Either order works: a location first waits for artwork, artwork first
  * (`placing`) lands on the location the moment it resolves. */
-export function SentenceBar({ compact = false }: { compact?: boolean }) {
+export function SentenceBar() {
   const atlas = useStore((s) => s.atlas);
   const designs = useStore((s) => s.designs);
   const pending = useStore((s) => s.pending);
@@ -74,7 +74,7 @@ export function SentenceBar({ compact = false }: { compact?: boolean }) {
   };
 
   return (
-    <section className={compact ? "sentence compact" : "sentence"} aria-label="Describe a location">
+    <section className="sentence" aria-label="Describe a location">
       <div className="genrow">
         <input
           type="text" value={text} maxLength={160} aria-label="Describe a location"
@@ -91,7 +91,7 @@ export function SentenceBar({ compact = false }: { compact?: boolean }) {
           {pending.resolution.status === "needs_choice" && (
             <div className="candidates" aria-label="Choose a concrete InkLang location">
               {pending.resolution.candidates.map((candidate, index) => (
-                <button type="button" key={`${candidate.site_id}:${candidate.laterality}:${candidate.anchor.face}`} onClick={() => choosePending(index)}>
+                <button type="button" key={`${candidate.label}:${candidate.anchor.face}`} onClick={() => choosePending(index)}>
                   {candidate.label}
                 </button>
               ))}

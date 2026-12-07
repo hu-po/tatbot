@@ -28,7 +28,7 @@ def install_sensing(stack):
     from tatbot_session.executor import ArmExecutor
     from test_sim_gauge import cylinder
 
-    sensor = sim.TruthGauge(*cylinder(drawrun.fixed_page(stack, "right")[0], step_m=0.002)[:2])
+    sensor = sim.TruthGauge(*cylinder(drawrun.fixed_page(stack, "xarm")[0], step_m=0.002)[:2])
     sensor.wrist = "real"   # include camera locate as well as the simulator gauge's real ray casts
     gauge.sensing = lambda stack, ex: sensor
     ArmExecutor.wrist_camera = lambda self, serial: Camera()

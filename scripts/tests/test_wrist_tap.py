@@ -28,8 +28,10 @@ from frame_set_wire import unpack
 from tatbot_session import inspect as ins
 
 REPO = Path(__file__).resolve().parents[2]
-# The arm whose wrist carries the session camera (vision.toml's wrist_2), which a tap with no fixture opens.
-ARM = next(c['arm'] for c in wrist_cameras.registry(REPO) if c['role'] == 'wrist_2')
+pytest.importorskip('yaml')   # ins.session_role() loads stack.yaml at collection time
+# The arm whose wrist carries the session camera (stack.yaml page.locate.camera's role), which a tap with no fixture
+# opens.
+ARM = next(c['arm'] for c in wrist_cameras.registry(REPO) if c['role'] == ins.session_role())
 OPENCV_JPEG = wrist_tap.encode_jpeg
 UNITS = float(np.float32(0.0001))     # what get_depth_scale() returns on the D405
 
@@ -398,9 +400,9 @@ def test_a_message_carries_the_contract_metadata_at_the_d405_size(rig, aligned, 
     assert color_optics['fx'] == 600.0 and (color_optics['width'], color_optics['height']) == (1280, 720)
     assert depth_optics['fx'] == (600.0 if aligned else 400.0)
     assert depth_optics['schema'] == 'tatbot.camera-intrinsics/1' and depth_optics['distortion_model'] == 'BrownConrady'
-    assert color_meta['attributes']['ros_frame'] == f'{ARM}/realsense_color_optical_frame'
-    assert depth_meta['attributes']['ros_frame'] == (f'{ARM}/realsense_color_optical_frame' if aligned
-                                                     else f'{ARM}/realsense_depth_optical_frame')
+    assert color_meta['attributes']['ros_frame'] == f'{ARM}/realsense1_color_optical_frame'
+    assert depth_meta['attributes']['ros_frame'] == (f'{ARM}/realsense1_color_optical_frame' if aligned
+                                                     else f'{ARM}/realsense1_depth_optical_frame')
     assert depth_meta['attributes'].get('aligned_to') == (f'{name}_color' if aligned else None)
     assert depth_meta['attributes']['depth_units_m'] == '0.0001' and 'depth_units_m' not in color_meta['attributes']
     assert color_meta['profile']['format'] == 'bgr8' and depth_meta['profile']['format'] == 'z16'
@@ -419,30 +421,33 @@ name = "upper"
 serial = "upper-serial"
 role = "wrist_2"
 group = "d405"
-arm = "right"
+arm = "xarm"
 owner_role = "ros"
-optical_frame = "right/realsense_color_optical_frame"
-depth_optical_frame = "right/realsense_depth_optical_frame"
+optical_frame = "xarm/realsense1_color_optical_frame"
+depth_optical_frame = "xarm/realsense1_depth_optical_frame"
 
 [[cameras.realsense]]
 name = "lower"
 serial = "lower-serial"
 role = "wrist_1"
 group = "d405"
-arm = "right"
+arm = "xarm"
 owner_role = "ros"
-optical_frame = "right/realsense_lower_color_optical_frame"
-depth_optical_frame = "right/realsense_lower_depth_optical_frame"
+optical_frame = "xarm/realsense2_color_optical_frame"
+depth_optical_frame = "xarm/realsense2_depth_optical_frame"
 """
 PREVIEW = {'enabled': True, 'poll': False, 'preview': {'cameras': ['wrist_1'], 'width': 32, 'height': 24, 'fps': 15}}
 
 
 @pytest.fixture
 def two_wrists(monkeypatch, tmp_path):
-    """The rig's registry since 2026-10-23, the upper camera stack.yaml's: the stub's devices by these serials."""
+    """The rig's registry since 2026-10-23, the stub's devices by these serials, with the upper camera (wrist_2) the
+    session's and PREVIEW opening the lower beside it. These tests hold how a preview opens beside the session camera,
+    not which camera stack.yaml page.locate.camera makes the session's (wrist_1 since 2026-11-18)."""
     path = tmp_path / 'vision.toml'
     path.write_text(TWO_WRISTS)
     monkeypatch.setattr(wrist_cameras, 'registry_path', lambda _repo: path)
+    monkeypatch.setattr(ins, 'session_role', lambda: 'wrist_2')
 
 
 def own_guards(rig, monkeypatch):
@@ -457,19 +462,19 @@ def own_guards(rig, monkeypatch):
 def test_each_camera_publishes_as_the_vision_toml_camera_of_its_serial(rig, two_wrists):
     bus, logs = Bus(), []
     lower = ins.WristCamera('lower-serial', width=64, height=48, depth=True, tap=wrist_tap.factory(
-        {'enabled': True}, repo=REPO, arm='right', open_bus=lambda: bus, log=logs.append,
-        frames=('right/realsense_lower_color_optical_frame', 'right/realsense_lower_depth_optical_frame')))
+        {'enabled': True}, repo=REPO, arm='xarm', open_bus=lambda: bus, log=logs.append,
+        frames=('xarm/realsense2_color_optical_frame', 'xarm/realsense2_depth_optical_frame')))
     lower.grab_both(1)
     assert wait_for(lambda: bus.sent)
     lower.close()
     assert [key for key, _ in bus.declared] == ['tatbot/vision/d405/lower']
     frames = unpack(bus.sent[0])[1]
-    assert frames['lower_color'][0]['attributes']['ros_frame'] == 'right/realsense_lower_color_optical_frame'
+    assert frames['lower_color'][0]['attributes']['ros_frame'] == 'xarm/realsense2_color_optical_frame'
     assert frames['lower_depth'][0]['attributes']['device_serial'] == 'lower-serial' and logs == []
 
-    stranger = camera(bus, logs, arm='right')        # stack.yaml's role, now on a device vision.toml lacks
+    stranger = camera(bus, logs, arm='xarm')        # stack.yaml's role, now on a device vision.toml lacks
     stranger.serial = 'stranger'
-    stranger.tap = wrist_tap.factory({'enabled': True}, repo=REPO, arm='right', open_bus=lambda: bus,
+    stranger.tap = wrist_tap.factory({'enabled': True}, repo=REPO, arm='xarm', open_bus=lambda: bus,
                                      log=logs.append, frames=(ins.CAMERA_FRAME, ins.DEPTH_FRAME))(stranger)
     assert wait_for(lambda: logs) and 'no wrist camera of serial stranger' in logs[-1]
     stranger.close()
@@ -479,7 +484,7 @@ def test_a_preview_opens_beside_the_session_camera_polled_and_closes_with_it(rig
     own_guards(rig, monkeypatch)
     monkeypatch.setattr(wrist_tap, 'POLL_S', 0.001)
     bus, logs = Bus(), []
-    shared = {'repo': REPO, 'arm': 'right', 'open_bus': lambda: bus, 'log': logs.append}
+    shared = {'repo': REPO, 'arm': 'xarm', 'open_bus': lambda: bus, 'log': logs.append}
     tap = wrist_tap.factory(PREVIEW, frames=(ins.CAMERA_FRAME, ins.DEPTH_FRAME), **shared)
     preview = wrist_tap.previews(PREVIEW, open_camera=functools.partial(ins.WristCamera, depth=True), **shared)
     cam = ins.WristCamera(width=64, height=48, depth=True, tap=tap, preview=preview)
@@ -498,16 +503,16 @@ def test_a_preview_opens_beside_the_session_camera_polled_and_closes_with_it(rig
         (name, (meta, _, _)), = [(n, f) for n, f in unpack(blob)[1].items() if n.endswith('_color')]
         upper = name == 'upper_color'
         assert meta['attributes']['tap_source'] == ('grab' if upper else 'poll')
-        assert meta['attributes']['ros_frame'] == ('right/realsense_color_optical_frame' if upper
-                                                   else 'right/realsense_lower_color_optical_frame')
+        assert meta['attributes']['ros_frame'] == ('xarm/realsense1_color_optical_frame' if upper
+                                                   else 'xarm/realsense2_color_optical_frame')
         assert (meta['profile']['width'], meta['profile']['height']) == ((64, 48) if upper else (32, 24))
     assert all(pipe.guard.overlaps == [] for pipe in rig.pipelines)
     assert rig.pipelines[0].guard.calls['poll_for_frames'] == 0 and logs == []   # the session's camera is never polled
 
 
 def test_a_preview_still_opening_at_close_is_closed_once_open_and_one_not_mounted_is_logged(two_wrists):
-    assert wrist_tap.previews(None, repo=REPO, arm='right', open_camera=None, open_bus=None) is None
-    assert wrist_tap.previews({**PREVIEW, 'enabled': False}, repo=REPO, arm='right', open_camera=None,
+    assert wrist_tap.previews(None, repo=REPO, arm='xarm', open_camera=None, open_bus=None) is None
+    assert wrist_tap.previews({**PREVIEW, 'enabled': False}, repo=REPO, arm='xarm', open_camera=None,
                               open_bus=None) is None
     entered, gate, opened, logs = threading.Event(), threading.Event(), [], []
 
@@ -520,7 +525,7 @@ def test_a_preview_still_opening_at_close_is_closed_once_open_and_one_not_mounte
 
     config = {'enabled': True, 'preview': {'cameras': ['wrist_probe', 'wrist_1', 'wrist_2'],
                                            'width': 32, 'height': 24, 'fps': 15}}
-    preview = wrist_tap.previews(config, repo=REPO, arm='right', open_camera=open_camera, open_bus=None,
+    preview = wrist_tap.previews(config, repo=REPO, arm='xarm', open_camera=open_camera, open_bus=None,
                                  log=logs.append)()
     assert entered.wait(5) and 'preview wrist_probe not opened' in logs[0]
     preview.close()                                  # wrist_1 is still opening
@@ -557,7 +562,7 @@ def test_a_preview_whose_link_carries_no_such_stream_opens_at_a_size_any_link_do
     own_guards(rig, monkeypatch)
     rig.refuses = lambda size, fps: size == (32, 24)
     logs = []
-    shared = {'repo': REPO, 'arm': 'right', 'open_bus': lambda: Bus(), 'log': logs.append}
+    shared = {'repo': REPO, 'arm': 'xarm', 'open_bus': lambda: Bus(), 'log': logs.append}
     preview = wrist_tap.previews(PREVIEW, open_camera=functools.partial(ins.WristCamera, depth=True), **shared)()
     assert wait_for(lambda: len(preview.cameras) == 1)
     (lower,) = preview.cameras
@@ -639,6 +644,8 @@ def test_showing_markers_is_display_only():
     cam = types.SimpleNamespace(tap=tap)
     rows = [{'fit': 'markers', 'ids': [7], 'accepted': True, 'shown': FOUND},
             {'fit': None, 'print_sol': {'ids': [4, 9], 'accepted': False}, 'shown': FOUND},
+            {'fit': False, 'accepted': False, 'error': 'constellation mode',
+             'constellation_seen': [4, 7], 'shown': FOUND},
             {'fit': None, 'error': 'no marker of the print seen', 'shown': {}}]
     for k, row in enumerate(rows):
         future = concurrent.futures.Future()
@@ -647,5 +654,7 @@ def test_showing_markers_is_display_only():
     failed = concurrent.futures.Future()
     failed.add_done_callback(wrist_tap.when_read(cam, 9, (720, 1280, 3), 'failed'))
     failed.set_exception(RuntimeError('worker died'))
-    assert [(r['frame_ns'], r['reading'], r['accepted']) for r in got] == [(100, 's0', True), (101, 's1', False)]
-    assert [[m['fit'] for m in r['markers']] for r in got] == [[False, True, False], [True, False, True]]
+    assert [(r['frame_ns'], r['reading'], r['accepted']) for r in got] == [
+        (100, 's0', True), (101, 's1', False), (102, 's2', True)]
+    assert [[m['fit'] for m in r['markers']] for r in got] == [
+        [False, True, False], [True, False, True], [True, True, False]]

@@ -21,7 +21,7 @@ try {
   const ready = () => page.waitForFunction(() => { const s = window.__inkmap?.getState(); return s?.body && s.atlas && s.projectReady && s.designs.length >= 3; }, null, { timeout: 120_000 });
   const state = (fn, arg) => page.evaluate(fn, arg);
   await page.goto(url); await ready();
-  assert.deepEqual(await state(() => window.__inkmap.getState().designs.filter(d => d.library !== false).map(d => d.id)), ["swallow-poppies", "sun-and-moon", "snake-and-dagger"]);
+  assert.deepEqual(await state(() => window.__inkmap.getState().designs.map(d => d.id)), ["swallow-poppies", "sun-and-moon", "snake-and-dagger"]);
   assert.deepEqual(await state(() => window.__inkmap.getState().designs.map(d => d.embedded.schema)), Array(3).fill("tatbot.inkmap-art/1"));
 
   // Inkmap's crop of each stock image is the art pipeline's art_box (the manifest's art_px, from Python).

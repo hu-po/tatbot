@@ -21,6 +21,34 @@ def tag_dictionary(family: str):
     return cv2.aruco.getPredefinedDictionary(dictionaries[family])
 
 
+def subset_dictionary(family: str, allowed_ids: set[int] | frozenset[int]):
+    """(dictionary, id_lut) restricted to `allowed_ids` while preserving `maxCorrectionBits`.
+
+    Matching candidate quads against only the allowed codes avoids scanning all 587 entries of
+    DICT_APRILTAG_36H11. Each quad decodes to an allowed ID identically to the full dictionary
+    (for every AprilTag family, 2 * maxCorrectionBits < min_hamming_distance, so Hamming balls of
+    distinct codes are disjoint; OpenCV < 5 sets maxCorrectionBits to 0). At the detector level under
+    OpenCV 5, the subset detector can read more genuine allowed markers than the full dictionary
+    because OpenCV groups close/nested contours and a contour decoded as a foreign code no longer
+    uses up or suppresses its group. Returns `(base_dictionary, None)` when `allowed_ids` is empty
+    or covers the full dictionary.
+    """
+    base = tag_dictionary(family)
+    total = int(base.bytesList.shape[0])
+    valid_ids = sorted({int(i) for i in allowed_ids if 0 <= int(i) < total})
+    if not valid_ids or len(valid_ids) >= total:
+        return base, None
+    sub_bytes = base.bytesList[valid_ids].copy()
+    if hasattr(cv2.aruco, "ArucoDetector"):
+        sub = cv2.aruco.Dictionary(sub_bytes, base.markerSize, base.maxCorrectionBits)
+    else:
+        # OpenCV 4.6 segfaults on cv2.aruco.Dictionary(bytesList, ...); create + assign is safe.
+        sub = cv2.aruco.Dictionary_create(0, base.markerSize)
+        sub.bytesList = sub_bytes
+        sub.maxCorrectionBits = base.maxCorrectionBits
+    return sub, np.asarray(valid_ids, dtype=np.int32)
+
+
 def _detector_parameters():
     # OpenCV 4.7 made the detector an object; the distribution's 4.6 (the ROS
     # node's system Python) has only the functional API.
@@ -42,10 +70,113 @@ class _FunctionalDetector:
         self.params = params
 
 
-def _marker_detector(dictionary, params):
-    if hasattr(cv2.aruco, "ArucoDetector"):
-        return cv2.aruco.ArucoDetector(dictionary, params)
-    return _FunctionalDetector(dictionary, params)
+class _SubsetDetector:
+    """Remap subset-dictionary marker indices back to their original family tag IDs."""
+
+    def __init__(self, detector, id_lut: np.ndarray):
+        self.detector, self.id_lut = detector, id_lut
+
+    def detectMarkers(self, gray):  # noqa: N802 -- OpenCV's name
+        corners, ids, rejected = self.detector.detectMarkers(gray)
+        if ids is not None:
+            ids = self.id_lut[ids.astype(np.intp)]
+        return corners, ids, rejected
+
+    def setDetectorParameters(self, params):  # noqa: N802 -- OpenCV's name
+        self.detector.setDetectorParameters(params)
+
+
+def _marker_detector(dictionary, params, id_lut: np.ndarray | None = None):
+    det = (cv2.aruco.ArucoDetector(dictionary, params) if hasattr(cv2.aruco, "ArucoDetector")
+           else _FunctionalDetector(dictionary, params))
+    return det if id_lut is None else _SubsetDetector(det, id_lut)
+
+
+_EDGE_ALONG = np.linspace(0.15, 0.85, 12, dtype=np.float64)
+_EDGE_OFFSETS = np.arange(-1.5, 1.5 + 1e-9, 0.25, dtype=np.float64)
+
+
+def _sample_edges(gray: np.ndarray, points: np.ndarray) -> np.ndarray:
+    """OpenCV's INTER_LINEAR interpolation and border handling, across all quads in one remap."""
+    mx = np.ascontiguousarray(points[..., 0].reshape(len(points), -1), dtype=np.float32)
+    my = np.ascontiguousarray(points[..., 1].reshape(len(points), -1), dtype=np.float32)
+    return cv2.remap(gray, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).reshape(points.shape[:-1])
+
+
+def _refine_pass_batch(
+    gray: np.ndarray,
+    quads: np.ndarray,
+    along: np.ndarray,
+    offsets: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """One vectorized edge-refinement pass across `(M, 4, 2)` quads."""
+    nxt = np.roll(quads, -1, axis=1)
+    edges = nxt - quads
+    lengths = np.linalg.norm(edges, axis=2)
+    ok = np.all(lengths >= 1e-6, axis=1)
+    safe_len = np.where(lengths >= 1e-6, lengths, 1.0)
+    normals = np.stack((edges[..., 1], -edges[..., 0]), axis=-1) / safe_len[..., None]
+    centre = quads.mean(axis=1, keepdims=True)
+    mid_out = 0.5 * (quads + nxt) - centre
+    signs = np.sign(np.einsum("mij,mij->mi", normals, mid_out))
+    normals *= np.where(signs == 0.0, 1.0, signs)[..., None]
+
+    base = quads[:, :, None, :] + along[None, None, :, None] * edges[:, :, None, :]
+    pts = base[:, :, :, None, :] + offsets[None, None, None, :, None] * normals[:, :, None, None, :]
+    n_exp = normals[:, :, None, None, :]
+    step = _sample_edges(gray, pts + n_exp) - _sample_edges(gray, pts - n_exp)
+    weight = np.where(step > 0.0, step * step, 0.0)
+    total = weight.sum(axis=3)
+    seen = total > 0.0
+    ok &= np.all(seen.sum(axis=2) >= 4, axis=1)
+    shift = np.where(seen, (weight @ offsets) / np.where(seen, total, 1.0), 0.0)
+    edge_pts = base + shift[..., None] * normals[:, :, None, :]
+
+    w_seen = seen.astype(np.float64)
+    cnt = np.maximum(w_seen.sum(axis=2, keepdims=True), 1.0)
+    mean = (edge_pts * w_seen[..., None]).sum(axis=2) / cnt
+    d = (edge_pts - mean[:, :, None, :]) * w_seen[..., None]
+    dirs = np.linalg.svd(d, full_matrices=False)[2][:, :, 0, :]
+
+    p, u = np.roll(mean, 1, axis=1), np.roll(dirs, 1, axis=1)
+    r, v = mean, dirs
+    sys_m = np.stack((u, -v), axis=-1)
+    det = sys_m[..., 0, 0] * sys_m[..., 1, 1] - sys_m[..., 0, 1] * sys_m[..., 1, 0]
+    ok &= np.all(np.abs(det) >= 1e-6, axis=1)
+    safe_sys = np.where((np.abs(det) >= 1e-6)[..., None, None], sys_m, np.eye(2))
+    t = np.linalg.solve(safe_sys, (r - p)[..., None])[..., 0, 0]
+    return p + t[..., None] * u, ok
+
+
+def refine_edges_batch(
+    gray: np.ndarray,
+    quads: np.ndarray,
+    *,
+    reach_px: float = 1.5,
+    passes: int = 3,
+    max_shift_px: float = 3.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Batch vectorized `refine_edges` over `(M, 4, 2)` quads on one float32 image."""
+    start = np.asarray(quads, dtype=np.float64).reshape(-1, 4, 2)
+    m = len(start)
+    if m == 0:
+        return start.copy(), np.zeros(0, dtype=bool)
+    gray = np.ascontiguousarray(gray, dtype=np.float32)
+    cur = start.copy()
+    valid = np.ones(m, dtype=bool)
+    offsets = _EDGE_OFFSETS if reach_px == 1.5 else np.arange(-reach_px, reach_px + 1e-9, 0.25)
+    for _ in range(passes):
+        if not np.any(valid):
+            break
+        nxt, ok = _refine_pass_batch(gray, cur[valid], _EDGE_ALONG, offsets)
+        idx = np.flatnonzero(valid)
+        valid[idx[~ok]] = False
+        cur[idx[ok]] = nxt[ok]
+    if np.any(valid):
+        shift = np.max(np.linalg.norm(cur[valid] - start[valid], axis=2), axis=1)
+        idx = np.flatnonzero(valid)
+        valid[idx[shift > max_shift_px]] = False
+    return cur, valid
 
 
 def refine_edges(gray: np.ndarray, corners, *, reach_px: float = 1.5, passes: int = 3,
@@ -55,42 +186,9 @@ def refine_edges(gray: np.ndarray, corners, *, reach_px: float = 1.5, passes: in
     and the light margin outside is located on the side's normal: the centroid of the squared intensity step
     taken 1 px either side, over +-reach_px, sampled bilinearly (the AprilTag detector's refine_edges). A line
     through those points is the side; adjacent sides meet at the corners; repeated from the new corners."""
-    image = np.ascontiguousarray(gray, dtype=np.float32)
-    start = normalize_corners(corners)
-    quad = start.copy()
-    offsets = np.arange(-reach_px, reach_px + 1e-9, 0.25)
-    along = np.linspace(0.15, 0.85, 12)          # clear of the corners, where the next side's edge blurs in
-
-    def sample(points):
-        return cv2.remap(image, np.ascontiguousarray(points[..., 0], np.float32),
-                         np.ascontiguousarray(points[..., 1], np.float32), cv2.INTER_LINEAR,
-                         borderMode=cv2.BORDER_REPLICATE)
-
-    for _ in range(passes):
-        centre, lines = quad.mean(axis=0), []
-        for a, b in zip(quad, np.roll(quad, -1, axis=0), strict=True):
-            normal = np.array([b[1] - a[1], a[0] - b[0]]) / np.linalg.norm(b - a)
-            normal *= np.sign(normal @ ((a + b) / 2.0 - centre))           # outward
-            base = a + np.outer(along, b - a)
-            points = base[:, None, :] + offsets[None, :, None] * normal
-            step = sample(points + normal) - sample(points - normal)       # light outside, dark inside
-            weight = np.where(step > 0.0, step * step, 0.0)
-            total = weight.sum(axis=1)
-            seen = total > 0.0
-            if np.count_nonzero(seen) < 4:
-                return None
-            edge = base[seen] + ((weight[seen] @ offsets) / total[seen])[:, None] * normal
-            mean = edge.mean(axis=0)
-            lines.append((mean, np.linalg.svd(edge - mean)[2][0]))
-        for i in range(4):           # corner i joins side i - 1 (from corner i - 1) and side i (to corner i + 1)
-            (p, u), (r, v) = lines[i - 1], lines[i]
-            system = np.column_stack([u, -v])
-            if abs(np.linalg.det(system)) < 1e-6:
-                return None
-            quad[i] = p + np.linalg.solve(system, r - p)[0] * u
-    if float(np.max(np.linalg.norm(quad - start, axis=1))) > max_shift_px:
-        return None
-    return quad
+    refined, valid = refine_edges_batch(gray, normalize_corners(corners)[None], reach_px=reach_px, passes=passes,
+                                        max_shift_px=max_shift_px)
+    return refined[0] if valid[0] else None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -114,9 +212,11 @@ class DetectorConfig:
     # How corner_refinement refines: "subpix" (cornerSubPix) or "edges" (refine_edges on the contour pass's
     # quads). On the D555's 23 px wrist tags OpenCV 4.6's subpix leaves 89% of corner coordinates on whole
     # pixels; over synthetic tags of 20-26 px with known corners it is off by 0.82 px median, more than no
-    # refinement (0.54), and the edge fit by 0.11, unbiased, finding every tag. OpenCV's AprilTag refinement is
-    # not offered: its corners sit +0.44 px off in x and y on 4.6 and 5.0, and on 4.6 it misses 30% of such
-    # tags (2026-09-29).
+    # refinement (0.54), and the edge fit by 0.11, unbiased, finding every tag. On OpenCV 5.0.0.93 (2026-11-22),
+    # recorded D555 series with roughly 23-40 px tags left up to 14.3% of subpix coordinates on whole pixels; on
+    # synthetic 20-26 px tags median / p95 corner error was 0.50 / 1.23 px for subpix and 0.09 / 0.23 px for
+    # edges, and at 38-42 px the medians were 0.30 and 0.02 px. OpenCV's AprilTag refinement is not offered: its corners sit +0.44 to +0.45 px off in
+    # x and y on 4.6 and 5.0, and on 4.6 it misses 30% of such tags (2026-09-29, 2026-11-22).
     refinement: str = "subpix"
     # The share of each code cell's margin left out when its bit is read (OpenCV's default 0.13). On the D555's 23
     # px roof tag, about 3 px a cell, a lamp over the palette bloomed the white cells into the black ones and 0.13
@@ -156,7 +256,7 @@ class FiducialDetector:
         self.config = config or DetectorConfig()
         self.keep_best_per_id = keep_best_per_id
         if ids_by_family is None:
-            family = family or load_inventory().target("wrist").family
+            family = family or load_inventory().family
             ids_by_family = {family: self.allowed_ids}
         params = _detector_parameters()
         methods = {"subpix": cv2.aruco.CORNER_REFINE_SUBPIX, "edges": cv2.aruco.CORNER_REFINE_NONE}
@@ -177,10 +277,11 @@ class FiducialDetector:
         if self.config.threshold_constant is not None:
             params.adaptiveThreshConstant = self.config.threshold_constant
         self.params = params
-        self.detectors = [
-            (name, _marker_detector(tag_dictionary(name), params), ids & self.allowed_ids)
-            for name, ids in ids_by_family.items()
-        ]
+        self.detectors = []
+        for name, ids in ids_by_family.items():
+            allowed = ids & self.allowed_ids
+            dictionary, id_lut = subset_dictionary(name, allowed)
+            self.detectors.append((name, _marker_detector(dictionary, params, id_lut), allowed))
 
     @classmethod
     def from_inventory(cls, inventory, config=None, target=None, *, include_spares=False):
@@ -191,12 +292,15 @@ class FiducialDetector:
         """The candidates with their corners fitted to the tag's edges under refinement "edges", dropping one
         whose edges do not fit (no corner to trust there; with `skin`, its contour's corners kept); else as
         detected."""
-        if not self.fit_edges:
+        if not self.fit_edges or not candidates:
             return candidates
-        fitted = ((family, refine_edges(gray, corners), corners, tag_id) for family, corners, tag_id in candidates)
+        quads = np.stack([normalize_corners(corners) for _, corners, _ in candidates], axis=0)
+        refined, ok = refine_edges_batch(gray, quads)
         if self.config.skin:
-            return [(family, corners if fit is None else fit, tag_id) for family, fit, corners, tag_id in fitted]
-        return [(family, fit, tag_id) for family, fit, _, tag_id in fitted if fit is not None]
+            return [(family, refined[i] if ok[i] else corners, tag_id)
+                    for i, (family, corners, tag_id) in enumerate(candidates)]
+        return [(family, refined[i], tag_id)
+                for i, (family, _, tag_id) in enumerate(candidates) if ok[i]]
 
     def _image(self, frame: np.ndarray, roi_xyxy) -> tuple[np.ndarray, np.ndarray]:
         """(the grey image detected in: roi_xyxy cut from the frame and resized by `scale`, the cut's offset)."""

@@ -12,10 +12,10 @@
 # extension (operator, 2026-10-05), so the tube's end rides
 # needle_reach_mm - 0.25 * stroke_mm over the skin.
 #
-# Fitted on the pink arm 2026-10-04. The tip across its axis is the probe
-# calibration's (tatbot ros calib run); its length is the ballpoint's seat,
-# which the operator judges the same (2026-09-08). Drawing heights come from
-# the wrist gauge, which measures the tube's end over the surface directly.
+# The tip across its axis is the probe calibration's (tatbot ros calib run);
+# its length is the ballpoint's seat, which the operator judges the same
+# (2026-09-08). Drawing heights come from the wrist gauge, which measures the
+# tube's end over the surface directly.
 schema_version: 2
 tool_id: lutin-3rl-bugpin
 kind: rotary_pen
@@ -78,7 +78,6 @@ fade_lift_mm: 0.7
 # gauged surface in 0.5 mm steps with the machine running, the operator judged
 # the 3.0 mm rung the right depth and stopped the ladder past 1.5 mm; with the
 # needles meeting the skin in the last 25% of the stroke, that is 3.0 + 1.0.
-# Neither the arm's joint nor carriage efforts resolved the contact.
 # 2026-10-07, black on a half-skin: every rung inked, from the tube's end 4.0 mm
 # over the gauged skin (needles just reaching it, a line ~0.5 mm wide by eye) to
 # 2.5 mm (1.5 mm in, ~1 mm wide); there the needles went through the skin to the
@@ -106,19 +105,26 @@ seat_tolerance_deg: 15.0
 # strokes pull ink up into the tube (operator, 2026-10-04). Nothing presses the
 # tube into the ink.
 dip:
-  above_ink_m: 0.0005      # the tube's end this far over the declared ink level while the machine runs
-  dwell_s: 1.5             # the machine running over the ink
+  above_ink_m: 0.0015      # keep the plastic tube end 1.5 mm clear of the declared ink level so only the stroking
+                           # needles enter the ink (0.0 mm submerged the tube nozzle on 2026-11-30)
+  dwell_s: 2.0             # the machine running over the ink: every needle cartridge 2 s since the owner asked
+                           # for longer dips on all of them (2026-11-20; this one was 1.5 s and the 5RL's 0.5 s
+                           # turned the machine on for half a second in M4)
   hover_m: 0.008           # the tube's end this far over the rim before it goes down and after it comes up
   speed_m_s: 0.010         # along the cap's axis, down and up
   wall_margin_m: 0.0015    # the tool's outside keeps this from the bore's wall, beyond the station's uncertainty
   mm_per_dip: 120.0        # line per dip until a bench measurement (dip, draw until it fades) replaces it; 3x the
                            # first guess (40), which dipped well before the line faded (operator, 2026-10-06)
+  uptake_ul: 10.0          # what one dip takes out of the cap, which lowers the cap's declared level for the next
+                           # (tatbot_session.cap took). An estimate, unmeasured
   mm_per_dip_by_ink:       # {ink_id: mm}: measured per ink on this tool's substrate
     # one dip, then 20 mm lines at the 3.0 mm ride on a half-skin: lines inked to 260 mm and none from 280 mm
     # (2026-10-07, three ~2.5 min page set-ups between them); three quarters of the fade keeps every line solid.
     # On a forearm one dip carried the 184 mm heart and the operator asked for dips sooner (2026-10-23): skin
     # takes more than silicone, so 130 mm until a fade block on skin measures it.
     nighthawk_black: 130.0
+    # Real human skin absorbs more ink than silicone; 115-118 mm dips faded on the outer calf (2026-11-30).
+    kuro_sumi_black: 85.0
     # The colour series' red drew faint at 120 mm on the silicone tile (2026-10-25): twice as often, and
     # its blue alike, until a fade block measures them.
     bright_red: 60.0

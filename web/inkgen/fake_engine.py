@@ -3,8 +3,9 @@
 For the adapter tests and for driving the page or a browser suite without a
 GPU (`INKGEN_FAKE_ENGINE=1 python app.py`). It answers every identity
 question the real engine does — the mismatch refusal included — and draws a
-tiny deterministic PNG whose pixels follow the seed, so two requests with
-different seeds give different bytes and one request repeated gives the same.
+tiny deterministic PNG whose pixels follow the seed modulo 1600, so two
+requests whose seeds differ by less than that give different bytes and one
+request repeated gives the same.
 
 Stdlib only: the PNG is written by hand, so this file needs neither Pillow nor
 torch. It is never the producer of anything a project keeps.
@@ -17,7 +18,7 @@ import time
 import zlib
 from collections.abc import Callable
 
-from contracts import PRODUCER, PRODUCER_VERSION, GenerationRequest, GenerationSettings, RequestError
+from contracts import GenerationRequest, GenerationSettings, RequestError
 from engine import check_request
 
 __all__ = ["FakeEngine", "FakeImage", "png_bytes"]
@@ -71,20 +72,12 @@ class FakeEngine:
     def loaded(self) -> bool:
         return self._loaded
 
-    def identity(self) -> dict:
-        return {"model": self.settings.model, "model_revision": self.settings.model_revision,
-                "settings": self.settings.as_json(), "device": self.device, "loaded": self.loaded,
-                "producer": PRODUCER, "producer_version": PRODUCER_VERSION}
-
-    def pin(self, *, required: bool = False) -> str | None:
+    def pin(self) -> str | None:
         return self.settings.model_revision
 
     def load(self):
         self._loaded = True
         return self
-
-    def close(self) -> None:
-        self._loaded = False
 
     def check_request(self, request: GenerationRequest) -> None:
         check_request(self.settings, request)

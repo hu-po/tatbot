@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
+from itertools import combinations
 from pathlib import Path
 
 import numpy as np
@@ -18,6 +19,7 @@ from scipy.cluster.hierarchy import fcluster, linkage
 from scipy.spatial.distance import squareform
 
 from .color import from_8bit, oklab
+from .image import on_paper
 
 THUMB = 12        # OKLab thumbnail side, cells
 HUES = 12         # hue histogram bins, plus one for ink with no chroma
@@ -29,7 +31,7 @@ GENE_PARTS = {"style": 2.0, "subject": 1.5, "palette": 1.5, "fill": 0.5}
 def descriptor(image: Path) -> np.ndarray:
     """What a design looks like: a coarse OKLab picture and where its colour sits on the hue wheel."""
     with Image.open(image) as im:
-        rgb = im.convert("RGB")
+        rgb = on_paper(im)
         small = np.asarray(rgb.resize((THUMB, THUMB), Image.Resampling.BOX))
         mid = np.asarray(rgb.resize((64, 64), Image.Resampling.BOX))
     thumb = oklab(from_8bit(small)).reshape(-1)
@@ -54,66 +56,74 @@ def gene_distance(a: dict, b: dict, family: dict[str, str]) -> float:
     style = 0.0 if ga.get("style") == gb.get("style") else (
         0.5 if family.get(ga.get("style")) and family.get(ga.get("style")) == family.get(gb.get("style")) else 1.0)
     ia, ib = _inks(a), _inks(b)
-    palette = 1.0 - len(ia & ib) / (len(ia | ib) or 1)
+    palette = 0.0 if ia == ib else 1.0 - len(ia & ib) / len(ia | ib)
     parts = {"style": style, "subject": float(ga.get("subject") != gb.get("subject")), "palette": palette,
              "fill": float(ga.get("fill") != gb.get("fill"))}
     return sum(GENE_PARTS[k] * v for k, v in parts.items()) / sum(GENE_PARTS.values())
 
 
 def distances(ids: list[str], docs: dict[str, dict], looks: dict[str, np.ndarray], family: dict[str, str]) -> np.ndarray:
-    """Gene and visual distance blended; the visual part scaled so its 95th percentile is 1."""
-    n = len(ids)
-    genes = np.array([[gene_distance(docs[a], docs[b], family) for b in ids] for a in ids]) if n else np.zeros((0, 0))
-    vecs = np.stack([looks[i] for i in ids]) if n else np.zeros((0, 1))
-    seen = np.sqrt(((vecs[:, None, :] - vecs[None, :, :]) ** 2).sum(-1))
-    off = seen[~np.eye(n, dtype=bool)]
-    scale = float(np.percentile(off, 95)) if off.size else 1.0
-    return GENE_WEIGHT * genes + (1 - GENE_WEIGHT) * np.clip(seen / (scale or 1.0), 0, 1)
+    """Blend each pair once, scaling by the 95th percentile of all off-diagonal visual distances."""
+    if len(ids) < 2:
+        return np.zeros((len(ids), len(ids)))
+    genes = np.array([gene_distance(docs[a], docs[b], family) for a, b in combinations(ids, 2)])
+    vecs = np.stack([looks[i] for i in ids])
+    seen = np.concatenate([np.linalg.norm(vecs[i + 1:] - v, axis=1) for i, v in enumerate(vecs[:-1])])
+    scale = float(np.percentile(np.repeat(seen, 2), 95)) or 1.0
+    return squareform(GENE_WEIGHT * genes + (1 - GENE_WEIGHT) * np.clip(seen / scale, 0, 1))
 
 
 def mds(d: np.ndarray) -> np.ndarray:
     """Classical MDS to two dimensions, scaled into [-1, 1]."""
     n = len(d)
-    if n < 3:
+    if n < 2:
         return np.zeros((n, 2))
     j = np.eye(n) - 1.0 / n
     b = -0.5 * j @ (d ** 2) @ j
     vals, vecs = np.linalg.eigh(b)
     top = np.argsort(vals)[::-1][:2]
-    xy = vecs[:, top] * np.sqrt(np.maximum(vals[top], 1e-9))
+    xy = vecs[:, top] * np.sqrt(np.maximum(vals[top], 0.0))
     return xy / (np.abs(xy).max() or 1.0)
 
 
+def _separate_islands(centres: np.ndarray, radii: np.ndarray, rounds: int) -> None:
+    """Move overlapping island centres apart in place, moving the larger island less."""
+    for _ in range(rounds):
+        moved = False
+        for i, j in combinations(range(len(centres)), 2):
+            gap = centres[j] - centres[i]
+            distance = float(np.hypot(*gap))
+            combined_radius = radii[i] + radii[j]
+            min_distance = combined_radius + 0.05
+            if distance < min_distance:
+                if distance > 1e-9:
+                    direction = gap / distance
+                else:
+                    angle = i + j + 1
+                    direction = np.array([math.cos(angle), math.sin(angle)])
+                push = (min_distance - distance) * direction
+                centres[i] -= push * (radii[j] / combined_radius)
+                centres[j] += push * (radii[i] / combined_radius)
+                moved = True
+        if not moved:
+            break
+
+
 def islands(d: np.ndarray, cl: np.ndarray, spread: float = 0.055, rounds: int = 200) -> np.ndarray:
-    """Two-level layout: each neighbourhood an island placed by MDS of the mean distance between
-    neighbourhoods, its designs laid out inside it by their own MDS, islands pushed apart until none overlap."""
+    """Place neighbourhoods by mean inter-cluster distance, then lay out designs within each island."""
     k = int(cl.max()) + 1 if len(cl) else 0
     if k < 2:
         return mds(d)
     members = [np.flatnonzero(cl == c) for c in range(k)]
     between = np.array([[d[np.ix_(a, b)].mean() if i != j else 0.0 for j, b in enumerate(members)]
                         for i, a in enumerate(members)])
-    centre = mds(between) if k > 2 else np.array([[-0.5, 0.0], [0.5, 0.0]])
-    size = np.array([spread * math.sqrt(len(m)) + 0.04 for m in members])
-    for _ in range(rounds):  # separate overlapping islands, larger ones moving less
-        moved = False
-        for i in range(k):
-            for j in range(i + 1, k):
-                gap = centre[j] - centre[i]
-                dist = float(np.hypot(*gap)) or 1e-6
-                need = size[i] + size[j] + 0.05
-                if dist < need:
-                    push = (need - dist) * gap / dist
-                    wi, wj = size[j] / (size[i] + size[j]), size[i] / (size[i] + size[j])
-                    centre[i] -= push * wi
-                    centre[j] += push * wj
-                    moved = True
-        if not moved:
-            break
+    centres = mds(between) if k > 2 else np.array([[-0.5, 0.0], [0.5, 0.0]])
+    radii = np.array([spread * math.sqrt(len(m)) + 0.04 for m in members])
+    _separate_islands(centres, radii, rounds)
     xy = np.zeros((len(d), 2))
     for c, m in enumerate(members):
-        local = mds(d[np.ix_(m, m)]) if len(m) > 2 else np.array([[-0.5, 0.0], [0.5, 0.0]])[:len(m)]
-        xy[m] = centre[c] + local * size[c]
+        local = mds(d[np.ix_(m, m)])
+        xy[m] = centres[c] + local * radii[c]
     return xy / (np.abs(xy).max() or 1.0)
 
 
@@ -137,13 +147,12 @@ def graph(docs: dict[str, dict], looks: dict[str, np.ndarray], family: dict[str,
     neighbour slots and does not sway a neighbourhood's label.
     """
     base = sorted(i for i in docs if i in looks and not docs[i].get("study_of"))
-    variants = sorted(i for i in docs if i in looks and docs[i].get("study_of") in base)
     d = distances(base, docs, looks, family)
     cl = clusters(d)
     xy = islands(d, cl)
     at = {i: k for k, i in enumerate(base)}
     ring: dict[str, list[str]] = {}
-    for v in variants:
+    for v in sorted(i for i in docs if i in looks and docs[i].get("study_of") in at):
         ring.setdefault(docs[v]["study_of"], []).append(v)
     ids, pos, group = list(base), [list(p) for p in xy], [int(c) for c in cl]
     for src, vs in ring.items():
@@ -162,7 +171,7 @@ def graph(docs: dict[str, dict], looks: dict[str, np.ndarray], family: dict[str,
         styles = Counter(docs[m]["genes"]["style"] for m in members).most_common(2)
         label = styles[0][0] if styles[0][1] * 2 > len(members) or len(styles) == 1 else f"{styles[0][0]} / {styles[1][0]}"
         groups.append({"label": label, "size": len(members), "score": sum(totals.get(m, 0) for m in members)})
-    # `cluster` and the pairs in `near` index into `ids`, which keeps the document small.
+    # `cluster` indexes into `clusters` (parallel to `ids`), and the pairs in `near` index into `ids`.
     return {"schema": "tatbot.art-map/1", "made": made, "ids": ids,
             "xy": [[round(float(x), 4), round(float(y), 4)] for x, y in pos], "cluster": group,
             "clusters": groups, "near": [[int(a), int(b), round(float(1 - d[a, b]), 3)] for a, b in sorted(edges)]}

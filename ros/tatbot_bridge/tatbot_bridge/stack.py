@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import yaml
+from tatbot_description import registration_path as registration_path
 from tatbot_description import repo_root
 
 
@@ -23,7 +24,10 @@ def stack_path(config: str = "", *, repo=None, fallback=True) -> Path:
 
 
 def load(config: str = "", **location) -> dict:
-    return yaml.safe_load(stack_path(config, **location).read_text())
+    path = stack_path(config, **location)
+    stack = yaml.safe_load(path.read_text())
+    stack.setdefault("config_path", str(path.resolve()))
+    return stack
 
 
 def arms(value, stack: dict) -> list[str]:
@@ -60,8 +64,10 @@ def bus_endpoint() -> str:
 
 
 def string_parameters(node, keys) -> dict:
-    """Declare `keys` as ROS parameters of any type (a launch or `-p k:=20` may pass a number or a list)
-    and return them as strings; '' (unset) means the stack.yaml value."""
+    """Declare dynamically typed ROS parameters and return their values as strings.
+
+    Unset values become '' and lists or tuples become comma-separated strings. Callers choose the defaults.
+    """
     from rcl_interfaces.msg import ParameterDescriptor
 
     out = {}
@@ -69,11 +75,6 @@ def string_parameters(node, keys) -> dict:
         value = node.declare_parameter(key, "", ParameterDescriptor(dynamic_typing=True)).value
         out[key] = ",".join(map(str, value)) if isinstance(value, (list, tuple)) else ("" if value is None else str(value))
     return out
-
-
-def registration_path(stack: dict, arm: str) -> Path | None:
-    value = (stack.get("registration") or {}).get(arm)
-    return Path(value).expanduser() if value else None
 
 
 def world_from_arm_base(stack: dict, arm: str):
@@ -87,23 +88,80 @@ def world_from_arm_base(stack: dict, arm: str):
     return np.asarray(registration(path), float)
 
 
-def page_chooser(stack: dict, registrations: dict):
-    """A page.PageChooser starting where the page last stood: the newer of the last accepted touches and the bridge's
-    last choice of a sheet, over these arms (arm -> world_from_arm_base or None)."""
+def page_chooser(stack: dict, registrations: dict, pattern_id: str = ""):
+    """Start at this print's newest touch or sheet choice across the registered arms."""
     from tatbot_bridge import page
 
-    root, found = log_root(), []
-    for arm, matrix in registrations.items():
-        for path, chosen in ((root / f"page-touched-{arm}.json", False), (chosen_path(arm), True)):
-            place = page.page_place(path, matrix)
-            if place is not None:
-                found.append((path.stat().st_mtime, chosen, place))
-    _, chosen, place = max(found, key=lambda f: f[0]) if found else (0.0, False, None)
-    return page.PageChooser(stack["page"]["copies"], place=place, chosen=chosen)
+    pattern_id = pattern_id or stack["page"].get("pattern_id", "")
+    files = [(arm, matrix, live, chosen) for arm, matrix in registrations.items() if matrix is not None
+             for live, chosen in ((touched_path(arm), False), (chosen_path(arm), True))]
+    other_print, found = False, []
+    for arm, matrix, live, chosen in files:
+        own = print_path(live, pattern_id)
+        for path in (live, own) if own else (live,):
+            record = page.read_place(path)
+            if record is None or record.arm not in ("", arm):
+                continue
+            if pattern_id and record.pattern_id != pattern_id:
+                other_print = other_print or path == live   # a record of no known print counts as another's
+            elif (place := record.place(matrix)) is not None:
+                found.append(((record.mtime_ns, chosen, path != live), place))
+    if pattern_id and not found:
+        other_print = other_print or any(_keeps_another_print(live, arm, pattern_id) for arm, _, live, _ in files)
+    (_, chosen, _), place = max(found, key=lambda item: item[0], default=((0, False, False), None))
+    return page.PageChooser(stack["page"]["copies"], place=place, chosen=chosen, other_print=other_print)
+
+
+def _keeps_another_print(live, arm: str, pattern_id: str) -> bool:
+    from tatbot_bridge.page import read_place
+
+    for path in live.parent.glob(f"{live.stem}-*{live.suffix}"):
+        record = read_place(path)
+        if record and record.arm in ("", arm) and record.pattern_id != pattern_id \
+                and path == print_path(live, record.pattern_id):
+            return True
+    return False
+
+
+def keep_places(arms) -> list[str]:
+    """Keep whole touch and choice records under their print IDs. Return any write failures."""
+    import os
+
+    from tatbot_bridge.page import read_place
+
+    failed = []
+    for path in (p for arm in arms for p in (touched_path(arm), chosen_path(arm))):
+        record = read_place(path)
+        kept = print_path(path, record.pattern_id) if record else None
+        if kept is None:
+            continue
+        part = kept.with_name(kept.name + ".part")
+        try:
+            previous = read_place(kept)
+            if previous and previous.pattern_id == record.pattern_id and previous.mtime_ns >= record.mtime_ns:
+                continue
+            part.write_bytes(record.data)
+            os.utime(part, ns=(record.mtime_ns, record.mtime_ns))
+            os.replace(part, kept)
+        except OSError as error:
+            failed.append(f"{path.name}: {error}")
+    return failed
+
+
+def print_path(path, pattern_id: str):
+    """One print's own copy of a record of the page's place (keep_places); None for an id no file can be named by."""
+    import re
+
+    return path.with_name(f"{path.stem}-{pattern_id}{path.suffix}") if re.fullmatch(r"[A-Za-z0-9_-]+", pattern_id) else None
+
+
+def touched_path(arm: str):
+    """The session's record of where the last accepted touches found the page in <arm>'s base."""
+    return log_root() / f"page-touched-{arm}.json"
 
 
 def chosen_path(arm: str):
-    """The bridge's record of the sheet last chosen as the page in <arm>'s base (page.page_place reads it)."""
+    """The bridge's record of the sheet last chosen as the page in <arm>'s base."""
     return log_root() / f"page-chosen-{arm}.json"
 
 
@@ -121,4 +179,14 @@ def open_bus(endpoint: str):
     for key, value in settings:
         config.insert_json5(key, json.dumps(value))
     return zenoh.open(config)
+
+
+def body_mode(stack: dict) -> str:
+    """stack.yaml page.body.mode: "log" carries the body observer's turns on the page message for the session's log,
+    "shorten" also lets it end a run's wait for a still sheet (tatbot_session.body), "off" (or none)
+    subscribes to nothing."""
+    mode = str(((stack.get("page") or {}).get("body") or {}).get("mode", "off"))
+    if mode not in ("off", "log", "shorten"):
+        raise ValueError(f"page.body.mode {mode!r}: off, log or shorten")
+    return mode
 

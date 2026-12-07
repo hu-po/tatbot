@@ -11,7 +11,7 @@ MIN_SEGMENT_S = 0.25
 FEEDFORWARD_WINDOW_TICKS = 21  # symmetric box over the central-difference velocity (52 ms at 400 Hz)
 KNOT_STEP_M = 5e-6             # arc-length knot spacing the speed ramps are integrated on (pen down)
 PEN_UP_KNOT_STEP_M = 10e-6
-MAX_TICKS = 250_000            # config/motion_constants.json planner.max_ticks
+MAX_TICKS = 250_000            # maximum tick count for one planned path (625 s at 400 Hz)
 
 
 @dataclass(frozen=True)
@@ -57,9 +57,9 @@ def resample_polyline_by_arclength(poly: np.ndarray, s: np.ndarray):
 def trim_polyline(poly: np.ndarray, from_s: float) -> np.ndarray:
     """The part of a polyline from arc length `from_s` on (its first row is the point at from_s)."""
     poly = np.asarray(poly, float)
-    cum = arc_lengths(poly)
-    if from_s <= 0.0:
+    if from_s <= 0.0 or len(poly) <= 1:
         return poly
+    cum = arc_lengths(poly)
     start, _ = resample_polyline_by_arclength(poly, np.array([from_s]))
     return np.concatenate([start, poly[cum > from_s + 1e-12]])
 
@@ -82,16 +82,23 @@ def rotation_angle(rotation: np.ndarray) -> float:
 
 def rotation_log(rotation: np.ndarray) -> tuple[np.ndarray, float]:
     """(unit axis, angle) of a rotation; the axis is arbitrary at angle 0."""
-    angle = rotation_angle(rotation)
+    skew = np.array([rotation[2, 1] - rotation[1, 2], rotation[0, 2] - rotation[2, 0],
+                     rotation[1, 0] - rotation[0, 1]])
+    cos = (float(np.trace(rotation)) - 1.0) * 0.5
+    angle = math.atan2(0.5 * np.linalg.norm(skew), cos)
     if angle < 1e-12:
         return np.array([1.0, 0.0, 0.0]), 0.0
     if math.pi - angle < 1e-6:
-        sym = rotation + np.eye(3)
-        col = int(np.argmax(np.linalg.norm(sym, axis=0)))
-        return sym[:, col] / np.linalg.norm(sym[:, col]), angle
-    axis = np.array([rotation[2, 1] - rotation[1, 2], rotation[0, 2] - rotation[2, 0],
-                     rotation[1, 0] - rotation[0, 1]]) / (2.0 * math.sin(angle))
-    return axis, angle
+        # The symmetric part minus cos(angle) I is (1 - cos(angle)) axis axisᵀ.
+        # Its strongest column gives the axis even at pi. The skew part gives the turn direction.
+        col = int(np.argmax(rotation.diagonal()))
+        axis = 0.5 * (rotation[:, col] + rotation[col, :])
+        axis[col] -= cos
+        if angle < math.pi and axis @ skew < 0.0:
+            axis = -axis
+    else:
+        axis = skew
+    return axis / np.linalg.norm(axis), angle
 
 
 def align_rotation(a, b) -> np.ndarray:
@@ -141,38 +148,9 @@ def time_law(path_length_m: float, duration_s: float, ease_s: float, period_s: f
              ease_out_s: float | None = None):
     """Quintic ease-in / cruise / ease-out over arc length: (t, s, sdot), t = k*period for k = 1..ticks. The ease-out
     lasts `ease_out_s` when given (a stroke whose two ends are eased differently), else `ease_s` like the ease-in."""
-    if ease_out_s is not None and ease_out_s != ease_s:
-        return _time_law_uneven(path_length_m, duration_s, ease_s, float(ease_out_s), period_s)
-    if not (math.isfinite(duration_s) and duration_s > 0.0 and math.isfinite(ease_s) and ease_s > 0.0
-            and ease_s * 2.0 < duration_s and math.isfinite(period_s) and period_s > 0.0):
-        raise ValueError("time law needs 0 < 2*ease < duration and a positive period")
-    if not (math.isfinite(path_length_m) and path_length_m > 0.0):
-        raise ValueError("path length must be positive")
-    ticks = int(math.ceil(duration_s / period_s))
-    if ticks > MAX_TICKS:
-        raise ValueError(f"{ticks} ticks is outside the planner's range")
-    cruise = path_length_m / (duration_s - ease_s)
-    t = np.minimum(duration_s, np.arange(1, ticks + 1, dtype=float) * period_s)
-    s = np.empty(ticks)
-    sdot = np.empty(ticks)
-    head = t < ease_s
-    u = t[head] / ease_s
-    s[head] = cruise * ease_s * _distance_blend(u)
-    sdot[head] = cruise * _quintic(u)
-    body = ~head & (t <= duration_s - ease_s)
-    s[body] = 0.5 * cruise * ease_s + cruise * (t[body] - ease_s)
-    sdot[body] = cruise
-    tail = t > duration_s - ease_s
-    u = (duration_s - t[tail]) / ease_s
-    s[tail] = path_length_m - cruise * ease_s * _distance_blend(u)
-    sdot[tail] = cruise * _quintic(u)
-    return t, np.clip(s, 0.0, path_length_m), sdot
-
-
-def _time_law_uneven(path_length_m: float, duration_s: float, ease_in_s: float, ease_out_s: float, period_s: float):
-    """time_law with an ease-in and an ease-out of different lengths: each covers half its cruise distance."""
-    if not (math.isfinite(duration_s) and math.isfinite(ease_in_s) and math.isfinite(ease_out_s)
-            and ease_in_s > 0.0 and ease_out_s > 0.0 and ease_in_s + ease_out_s < duration_s
+    ease_out = ease_s if ease_out_s is None else float(ease_out_s)
+    if not (math.isfinite(duration_s) and math.isfinite(ease_s) and math.isfinite(ease_out)
+            and ease_s > 0.0 and ease_out > 0.0 and ease_s + ease_out < duration_s
             and math.isfinite(period_s) and period_s > 0.0):
         raise ValueError("time law needs positive eases that sum to less than the duration, and a positive period")
     if not (math.isfinite(path_length_m) and path_length_m > 0.0):
@@ -180,20 +158,20 @@ def _time_law_uneven(path_length_m: float, duration_s: float, ease_in_s: float, 
     ticks = int(math.ceil(duration_s / period_s))
     if ticks > MAX_TICKS:
         raise ValueError(f"{ticks} ticks is outside the planner's range")
-    cruise = path_length_m / (duration_s - 0.5 * (ease_in_s + ease_out_s))
+    cruise = path_length_m / (duration_s - 0.5 * (ease_s + ease_out))
     t = np.minimum(duration_s, np.arange(1, ticks + 1, dtype=float) * period_s)
     s = np.empty(ticks)
     sdot = np.empty(ticks)
-    head = t < ease_in_s
-    u = t[head] / ease_in_s
-    s[head] = cruise * ease_in_s * _distance_blend(u)
+    head = t < ease_s
+    u = t[head] / ease_s
+    s[head] = cruise * ease_s * _distance_blend(u)
     sdot[head] = cruise * _quintic(u)
-    body = ~head & (t <= duration_s - ease_out_s)
-    s[body] = 0.5 * cruise * ease_in_s + cruise * (t[body] - ease_in_s)
+    body = ~head & (t <= duration_s - ease_out)
+    s[body] = 0.5 * cruise * ease_s + cruise * (t[body] - ease_s)
     sdot[body] = cruise
-    tail = t > duration_s - ease_out_s
-    u = (duration_s - t[tail]) / ease_out_s
-    s[tail] = path_length_m - cruise * ease_out_s * _distance_blend(u)
+    tail = t > duration_s - ease_out
+    u = (duration_s - t[tail]) / ease_out
+    s[tail] = path_length_m - cruise * ease_out * _distance_blend(u)
     sdot[tail] = cruise * _quintic(u)
     return t, np.clip(s, 0.0, path_length_m), sdot
 
@@ -268,30 +246,71 @@ def _refine_knots(arc: np.ndarray, values: np.ndarray, max_step: float, fill: fl
     return np.concatenate(pieces_s), np.concatenate(pieces_v)
 
 
+def _cruise_steps(ds, caps, accel, jerk) -> np.ndarray:
+    """Per interval: True where a knot at its cap, its ramp base at that cap too, provably stays at the
+    next cap in `_ramp_pass` — the next cap is equal and finite, the plain ramp reaches it (computed with
+    the pass's own operations, so exactly) and any S-curve bound lies above it (a positive finite jerk)."""
+    here, after = caps[:-1], caps[1:]
+    with np.errstate(invalid="ignore", over="ignore"):
+        reach = np.sqrt(here * here + 2.0 * accel * ds)
+    steady = (after == here) & np.isfinite(here) & (reach >= here)
+    if jerk is not None:
+        steady &= (ds <= 0.0) | ((jerk > 0.0) & np.isfinite(jerk))
+    return steady
+
+
 def _ramp_pass(arc, caps, accel, jerk, v_start):
-    """Forward pass: the fastest speed at each knot reachable from the one before, S-curved by `jerk`."""
-    v = np.asarray(caps, float).copy()
+    """Forward pass: the fastest speed at each knot reachable from the one before, S-curved by `jerk`.
+
+    A knot that sits at its cap with its base there carries over unchanged through a run of
+    `_cruise_steps`, so the loop jumps such runs; every other interval takes the scalar step."""
+    caps = np.asarray(caps, float)
+    cap = caps.tolist()
+    v = list(cap)
     if v_start is not None:
         v[0] = min(v[0], float(v_start))
+    n = len(v)
+    arc = np.asarray(arc, float)
+    ds_all = arc[1:] - arc[:-1]
+    accel = np.asarray(accel, float)
+    stops = np.flatnonzero(~_cruise_steps(ds_all, caps, accel, jerk))
+    # the first interval at or after i that is not a cruise step (i itself when it is not)
+    jump = np.append(stops, n - 1)[np.searchsorted(stops, np.arange(n - 1))].tolist()
+    step, acc = ds_all.tolist(), accel.tolist()
+    jerks = None if jerk is None else np.asarray(jerk, float).tolist()
     base = v[0]
-    for i in range(len(arc) - 1):
-        ds = arc[i + 1] - arc[i]
-        a = float(accel[i])
+    i = 0
+    while i < n - 1:
+        if jump[i] != i and v[i] == cap[i] and base == v[i]:
+            i = jump[i]
+            base = v[i]
+            continue
+        ds = step[i]
+        a = acc[i]
         reach = math.sqrt(v[i] * v[i] + 2.0 * a * ds)
-        if jerk is not None and ds > 0.0:
-            j = float(jerk[i])
+        if jerks is not None and ds > 0.0:
+            j = jerks[i]
             room = v[i] - base
             if room <= 0.0:
-                reach = min(reach, base + 0.5 * j * (6.0 * ds / j) ** (2.0 / 3.0))
+                reach = min(reach, base + _s_curve_lift(ds, j))
             else:
                 reach = min(reach, math.sqrt(v[i] * v[i] + 2.0 * min(a, math.sqrt(2.0 * j * room)) * ds))
-            gap = caps[i + 1] - v[i]
+            gap = cap[i + 1] - v[i]
             if gap > 0.0:
                 reach = min(reach, math.sqrt(v[i] * v[i] + 2.0 * math.sqrt(2.0 * j * gap) * ds))
         v[i + 1] = min(v[i + 1], reach)
-        if v[i + 1] >= caps[i + 1] - 1e-15:
+        if v[i + 1] >= cap[i + 1] - 1e-15:
             base = v[i + 1]
-    return v
+        i += 1
+    return np.array(v, float)
+
+
+def _s_curve_lift(ds: float, j: float) -> float:
+    """The speed a jerk-limited start from rest gains over `ds`. A jerk that is not positive keeps
+    NumPy's scalar inf/nan semantics, where plain floats would raise."""
+    if j > 0.0:
+        return 0.5 * j * (6.0 * ds / j) ** (2.0 / 3.0)
+    return float(0.5 * j * (np.float64(6.0 * ds) / j) ** (2.0 / 3.0))
 
 
 def accel_limited_speeds(arc, caps, accel, v_start=None, v_end=None, jerk=None) -> np.ndarray:
@@ -307,13 +326,26 @@ def accel_limited_speeds(arc, caps, accel, v_start=None, v_end=None, jerk=None) 
     return np.minimum(forward, backward)
 
 
-def rotation_rates(rotations: np.ndarray, arc: np.ndarray) -> np.ndarray:
-    """Rotation-vector rate (rad/m, 3-vector) of each knot interval, small-angle (pen_path)."""
+def rotation_rates(rotations: np.ndarray, arc: np.ndarray, rotation_arc=None) -> np.ndarray:
+    """Small-angle tool-frame rotation rate (rad/m) on each knot interval. When rotations are at
+    path vertices, the ramp knots subdivide those chords and inherit the rate of their chord.
+    Repeated vertices take the next moving chord's rate, or the last one at the end."""
+    arc = np.asarray(arc, float)
+    vertices = arc if rotation_arc is None else np.asarray(rotation_arc, float)
+    ds = np.diff(vertices)
+    moving = ds > 0.0
+    if not moving.any():
+        return np.zeros((len(arc) - 1, 3))
     r = np.asarray(rotations, float)
-    step = np.einsum("nji,njk->nik", r[:-1], r[1:])   # R_i^T R_{i+1}, in the tool frame
+    step = np.einsum("nji,njk->nik", r[:-1][moving], r[1:][moving])   # R_i^T R_{i+1}, in the tool frame
     vector = 0.5 * np.stack([step[:, 2, 1] - step[:, 1, 2], step[:, 0, 2] - step[:, 2, 0],
                              step[:, 1, 0] - step[:, 0, 1]], axis=1)
-    return vector / np.maximum(np.diff(np.asarray(arc, float)), 1e-300)[:, None]
+    rates = vector / ds[moving, None]
+    if rotation_arc is None and moving.all():
+        return rates
+    mids = 0.5 * (arc[:-1] + arc[1:])
+    chord = np.searchsorted(vertices[:-1][moving], mids, side="right") - 1
+    return rates[np.clip(chord, 0, len(rates) - 1)]
 
 
 def rotary_speed_limits(arc, rates, cruise: float, alpha: float, window_s: float, iterations: int = 40):
@@ -335,19 +367,26 @@ def rotary_speed_limits(arc, rates, cruise: float, alpha: float, window_s: float
 
 
 def budgeted_speed_profile(knots, caps, accel, retime: Retime, v_start=None, v_end=None, *,
-                           rotations=None, cruise=None):
+                           rotations=None, cruise=None, rotation_arc=None, omega_max=None):
     """Speeds at `knots` under the caps and the linear budget, with S-curve ramps. With the knot
     `rotations`, the rotary budget `retime.angular_accel_rad_s2` also caps the speed where the angular
-    velocity would change too fast and holds the ramps to alpha / k, k the turn in rad per metre. A ramp
+    velocity would change too fast and holds the ramps to alpha / k, k the turn in rad per metre.
+    A positive omega_max caps both ends of each interval at omega_max / k. A ramp
     cut short by the opposite pass (a triangle) is flattened to a plateau at its peak so both S-curves
     decay into it."""
     caps = np.asarray(caps, float).copy()
     accel = np.broadcast_to(np.asarray(accel, float), (len(knots) - 1,)).copy()
     alpha = retime.angular_accel_rad_s2
-    if rotations is not None and alpha > 0.0 and len(knots) > 2:
-        rates = rotation_rates(rotations, knots)
-        caps = np.minimum(caps, rotary_speed_limits(knots, rates, cruise, alpha, retime.window_s))
-        accel = np.minimum(accel, alpha / np.maximum(np.linalg.norm(rates, axis=1), 1e-9))
+    if rotations is not None:
+        rates = rotation_rates(rotations, knots, rotation_arc)
+        turn_per_m = np.maximum(np.linalg.norm(rates, axis=1), 1e-9)
+        if omega_max is not None and omega_max > 0.0:
+            interval_caps = omega_max / turn_per_m
+            caps[:-1] = np.minimum(caps[:-1], interval_caps)
+            caps[1:] = np.minimum(caps[1:], interval_caps)
+        if alpha > 0.0 and len(knots) > 2:
+            caps = np.minimum(caps, rotary_speed_limits(knots, rates, cruise, alpha, retime.window_s))
+            accel = np.minimum(accel, alpha / turn_per_m)
     jerk = accel / retime.ramp_s
     speeds = accel_limited_speeds(knots, caps, accel, v_start=v_start, v_end=v_end, jerk=jerk)
     for _ in range(8):
@@ -384,37 +423,56 @@ def hermite_arclength(t_knots, s_knots, v_knots, t):
 
 
 def corner_time_law(poly: np.ndarray, cruise: float, ease_s: float, period_s: float, retime: Retime,
-                    ease_out_s: float | None = None):
+                    ease_out_s: float | None = None, *, rotations=None, omega_max=None):
     """The stroke law (quintic ease / cruise / ease over arc length) dilated at corners; `ease_out_s` as time_law's.
 
     Returns (t, s, sdot, info) at t = k*period like `time_law`. Where the polyline turns, the speed is held
     to `corner_speed_limits` with ramps at `retime.corner_accel_m_s2`; elsewhere the plain law comes back
-    unchanged. Every s lies on the same polyline; `info["added_s"]` is what the corners cost."""
+    unchanged. Optional rotations at the polyline vertices also limit the feed through a turn of the pen.
+    Every s lies on the same polyline; `info["added_s"]` is the total time added by retiming."""
     poly = np.asarray(poly, float)
     arc, turn = polyline_turn_angles(poly)
     length = float(arc[-1])
-    if ease_out_s is None or ease_out_s == ease_s:
-        duration = max(length / cruise + ease_s, 2.0 * ease_s + period_s)
-    else:
-        duration = max(length / cruise + 0.5 * (ease_s + ease_out_s), ease_s + ease_out_s + period_s)
+    ease_out = ease_s if ease_out_s is None else float(ease_out_s)
+    duration = max(length / cruise + 0.5 * (ease_s + ease_out), ease_s + ease_out + period_s)
     t, s, sdot = time_law(length, duration, ease_s, period_s, ease_out_s)
     info = {"duration_s": float(t[-1]), "added_s": 0.0, "limited_vertices": 0}
     caps = corner_speed_limits(arc, turn, cruise, retime.corner_accel_m_s2, retime.window_s)
     knots, knot_caps = _refine_knots(arc, caps, KNOT_STEP_M, cruise)
-    knot_speed = budgeted_speed_profile(knots, knot_caps, retime.corner_accel_m_s2, retime)
+    knot_speed = budgeted_speed_profile(knots, knot_caps, retime.corner_accel_m_s2, retime, rotations=rotations,
+                                        rotation_arc=arc, cruise=cruise, omega_max=omega_max)
     if not (knot_speed < cruise * (1.0 - 1e-9)).any():
         return t, s, sdot, info
-    # Dilate the plain law: dt' = (cruise / v_limit(s)) dt on the union of its tick positions and the
-    # ramp knots; where no corner reaches, the plain ticks come back unchanged.
+    # Dilate the plain law on the union of its tick positions and the speed ramp knots.
     s_plain = np.concatenate([[0.0], s])
     t_plain = np.concatenate([[0.0], t])
     grid = np.unique(np.concatenate([s_plain, np.clip(knots, 0.0, length)]))
     grid = grid[np.concatenate([[True], np.diff(grid) > 1e-9])]
+    if grid[-1] < length:
+        if len(grid) == 1 or length - grid[-1] > 1e-9:
+            grid = np.append(grid, length)
+        else:
+            grid[-1] = length
+    if rotations is not None:
+        # Keep both ends of every tool turn, even if its chord is shorter than the grid tolerance.
+        grid = np.union1d(grid, arc)
     t_grid = np.interp(grid, s_plain, t_plain)
-    dilation = cruise / np.interp(grid, knots, knot_speed)
-    t_dilated = np.concatenate([[0.0], np.cumsum(np.diff(t_grid) * 0.5 * (dilation[:-1] + dilation[1:]))])
+    v_grid = np.interp(grid, knots, knot_speed)
+    if rotations is not None:
+        # Time the ramp at its mean endpoint speed. Add only its delay over cruise
+        # so a short turn inside an end ease does not multiply the easing time.
+        ds_grid = np.diff(grid)
+        dt_lim = 2.0 * ds_grid / np.maximum(v_grid[:-1] + v_grid[1:], 1e-300)
+        dt_step = np.diff(t_grid) + np.maximum(0.0, dt_lim - ds_grid / cruise)
+    else:
+        dilation = cruise / v_grid
+        dt_step = np.diff(t_grid) * 0.5 * (dilation[:-1] + dilation[1:])
+    t_dilated = np.concatenate([[0.0], np.cumsum(dt_step)])
     secant = np.diff(grid) / np.maximum(np.diff(t_dilated), 1e-300)
     v_dilated = np.concatenate([[0.0], 0.5 * (secant[:-1] + secant[1:]), [0.0]])
+    if rotations is not None:
+        # A fast neighbouring ramp must not pull the Hermite tangent above the turn's local cap.
+        v_dilated = np.minimum(v_dilated, v_grid)
     total = float(t_dilated[-1])
     ticks = int(math.ceil(total / period_s - 1e-9))
     if ticks > MAX_TICKS:
@@ -423,7 +481,8 @@ def corner_time_law(poly: np.ndarray, cruise: float, ease_s: float, period_s: fl
     s_new, sdot_new = hermite_arclength(t_dilated, grid, v_dilated, t_new)
     s_new = np.clip(np.maximum.accumulate(s_new), 0.0, length)
     s_new[-1] = length
-    info.update(duration_s=total, added_s=total - float(t[-1]), limited_vertices=int((caps < cruise).sum()))
+    vertex_limits = caps if rotations is None else np.interp(arc, knots, knot_speed)
+    info.update(duration_s=total, added_s=total - float(t[-1]), limited_vertices=int((vertex_limits < cruise).sum()))
     return t_new, s_new, np.clip(sdot_new, 0.0, cruise), info
 
 
@@ -475,8 +534,9 @@ def pen_up_leg(points, r_from, r_to, speed_caps, retime: Retime, period_s: float
 
     `speed_caps` (M-1) bound each chord; corners get the `corner_speed_limits` cap for the pen-up budget;
     the profile accelerates, cruises and decelerates at `retime.pen_up_accel_m_s2` (S-curved, under the
-    rotary budget of `budgeted_speed_profile`) except
-    within `retime.final_m` of a gentle end, where the touchdown budget applies. The rotation slerps
+    rotary budget of `budgeted_speed_profile`), except within `retime.final_m` of a `gentle_start` or
+    `gentle_end` where the touchdown budget applies (blending into the pen-up budget over the next
+    `retime.final_m`). The rotation slerps
     r_from -> r_to over the first chord as a quintic of distance and holds r_to after it; `omega_max`
     bounds that chord's speed. Returns (p, R, chord index per row); every row is a point of the polyline."""
     points = np.asarray(points, float)

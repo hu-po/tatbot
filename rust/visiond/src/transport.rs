@@ -8,11 +8,8 @@
 
 use std::{
     fs,
-    io::{self, Read, Write},
-    os::unix::{
-        fs::FileTypeExt,
-        net::{UnixListener, UnixStream},
-    },
+    io::{self, Read},
+    os::unix::{fs::FileTypeExt, net::UnixStream},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -22,12 +19,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{FrameMetadata, FrameRecord, PixelFormat, RecordedPayload, SynchronizedFrameSet};
 
-fn transport_wall_ns() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos()
-}
+mod publisher;
+pub use publisher::{UnixFramePublisher, UnixFrameSink, UnixFrameSinkStats};
 
 const WIRE_MAGIC: &str = "tatbot-vision-frame-set";
 const WIRE_VERSION: u32 = 1;
@@ -91,155 +84,19 @@ pub struct ReceivedFrameSet {
 }
 
 #[derive(Debug)]
-pub struct UnixFramePublisher {
-    _lease: crate::ownership::CameraLease,
-    listener: UnixListener,
-    path: PathBuf,
-    clients: Vec<UnixStream>,
-}
-
-impl UnixFramePublisher {
-    pub fn bind(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
-        let mut lock_path = path.as_os_str().to_owned();
-        lock_path.push(".lock");
-        let lease = crate::ownership::CameraLease::acquire(Path::new(&lock_path))?;
-        if let Ok(metadata) = fs::symlink_metadata(&path) {
-            if !metadata.file_type().is_socket() {
-                anyhow::bail!(
-                    "transport path {} exists and is not a socket",
-                    path.display()
-                );
-            }
-            // Never replace a socket that still has a live owner. A failed
-            // permission check is not evidence of a stale owner either.
-            match UnixStream::connect(&path) {
-                Ok(_) => anyhow::bail!(
-                    "transport socket {} already has a live owner",
-                    path.display()
-                ),
-                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {}
-                Err(error) => return Err(error).context("checking existing transport owner"),
-            }
-            fs::remove_file(&path)
-                .with_context(|| format!("removing stale transport socket {}", path.display()))?;
-        }
-        let listener = UnixListener::bind(&path)
-            .with_context(|| format!("binding transport socket {}", path.display()))?;
-        listener
-            .set_nonblocking(true)
-            .context("setting transport listener nonblocking")?;
-        Ok(Self {
-            _lease: lease,
-            listener,
-            path,
-            clients: Vec::new(),
-        })
-    }
-
-    pub fn client_count(&self) -> usize {
-        self.clients.len()
-    }
-
-    pub fn poll_accept(&mut self) -> Result<usize> {
-        let mut accepted = 0;
-        loop {
-            match self.listener.accept() {
-                Ok((stream, _)) => {
-                    stream
-                        .set_write_timeout(Some(Duration::from_millis(20)))
-                        .context("setting transport client write timeout")?;
-                    self.clients.push(stream);
-                    accepted += 1;
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) => return Err(error).context("accepting transport client"),
-            }
-        }
-        Ok(accepted)
-    }
-
-    /// Publish one set. Returns the number of clients that accepted the full
-    /// message; slow or disconnected clients are removed.
-    pub fn publish(&mut self, set: &SynchronizedFrameSet) -> Result<usize> {
-        anyhow::ensure!(
-            set.frames.len() <= MAX_FRAMES,
-            "frame count exceeds transport limit"
-        );
-        self.poll_accept()?;
-        let publish_unix_ns = transport_wall_ns();
-        let mut headers = Vec::with_capacity(set.frames.len());
-        let mut payloads = Vec::with_capacity(set.frames.len());
-        for frame in set.frames.values() {
-            let (payload, descriptor) = payload_parts(&frame.payload);
-            if payload.len() > MAX_PAYLOAD_BYTES {
-                anyhow::bail!("frame payload exceeds transport limit");
-            }
-            let mut metadata = frame.metadata.clone();
-            metadata.attributes.insert(
-                "transport_publish_unix_ns".into(),
-                publish_unix_ns.to_string(),
-            );
-            headers.push(WireFrameHeader {
-                metadata,
-                payload: descriptor,
-            });
-            payloads.push(payload);
-        }
-        let header = WireFrameSetHeader {
-            magic: WIRE_MAGIC.into(),
-            version: WIRE_VERSION,
-            sequence: set.sequence,
-            timestamp_basis: set.timestamp_basis.clone(),
-            timestamp_ns: set.timestamp_ns,
-            maximum_skew_ns: set.maximum_skew_ns,
-            frames: headers,
-            envelope: None,
-        };
-        let header_bytes = serde_json::to_vec(&header)?;
-        if header_bytes.len() > MAX_HEADER_BYTES {
-            anyhow::bail!("frame-set header exceeds transport limit");
-        }
-        let mut message = Vec::with_capacity(4 + header_bytes.len());
-        message.extend_from_slice(&(header_bytes.len() as u32).to_be_bytes());
-        message.extend_from_slice(&header_bytes);
-
-        let mut delivered = 0;
-        self.clients.retain_mut(|client| {
-            let result = (|| -> Result<()> {
-                client.write_all(&message)?;
-                for payload in &payloads {
-                    client.write_all(payload)?;
-                }
-                Ok(())
-            })();
-            if result.is_ok() {
-                delivered += 1;
-                true
-            } else {
-                false
-            }
-        });
-        Ok(delivered)
-    }
-}
-
-impl Drop for UnixFramePublisher {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-#[derive(Debug)]
 pub struct UnixFrameClient {
     stream: UnixStream,
+    path: PathBuf,
 }
 
 impl UnixFrameClient {
     pub fn connect(path: impl AsRef<Path>) -> Result<Self> {
         let stream = UnixStream::connect(path.as_ref())
             .with_context(|| format!("connecting transport socket {}", path.as_ref().display()))?;
-        Ok(Self { stream })
+        Ok(Self {
+            stream,
+            path: path.as_ref().to_path_buf(),
+        })
     }
 
     /// Connect, tolerating an owner that has been started but has not bound
@@ -262,7 +119,12 @@ impl UnixFrameClient {
                 );
             }
             let error = match UnixStream::connect(path) {
-                Ok(stream) => return Ok(Self { stream }),
+                Ok(stream) => {
+                    return Ok(Self {
+                        stream,
+                        path: path.to_path_buf(),
+                    });
+                }
                 Err(error) => error,
             };
             let unbound = matches!(
@@ -286,6 +148,39 @@ impl UnixFrameClient {
             std::thread::sleep(backoff.min(remaining));
             backoff = (backoff * 2).min(CONNECT_BACKOFF_MAX);
         }
+    }
+
+    /// Whether a `recv`/`recv_if_ready` error is the owner ending this
+    /// reader's stream -- closed or reset, possibly within a packet, or
+    /// stalled within one past the read timeout -- rather than a protocol
+    /// fault. The owner disconnects a reader that falls its write window
+    /// behind instead of stalling capture (the module's header), so a busy
+    /// host drops a reader now and then; `reconnect` is the answer to this.
+    pub fn dropped(error: &anyhow::Error) -> bool {
+        error.downcast_ref::<io::Error>().is_some_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::TimedOut
+                    | io::ErrorKind::WouldBlock
+            )
+        })
+    }
+
+    /// Connect to the same owner again after it `dropped` this reader,
+    /// keeping the read timeout. A new connection starts on a packet
+    /// boundary, so the framing a cut packet lost comes back with it; an
+    /// owner that does not take the reader back within `CONNECT_WINDOW` is
+    /// an error, as at the first connect.
+    pub fn reconnect(&mut self) -> Result<()> {
+        let timeout = self.stream.read_timeout()?;
+        let fresh = Self::connect_within(&self.path, CONNECT_WINDOW)?;
+        fresh.stream.set_read_timeout(timeout)?;
+        self.stream = fresh.stream;
+        Ok(())
     }
 
     pub fn set_read_timeout(&self, timeout: Duration) -> Result<()> {
@@ -321,7 +216,7 @@ impl UnixFrameClient {
     }
 }
 
-fn read_frame_set(stream: &mut impl Read) -> Result<ReceivedFrameSet> {
+fn read_frame_set_header(stream: &mut impl Read) -> Result<WireFrameSetHeader> {
     let mut length_bytes = [0_u8; 4];
     stream.read_exact(&mut length_bytes)?;
     let header_length = u32::from_be_bytes(length_bytes) as usize;
@@ -349,12 +244,14 @@ fn read_frame_set(stream: &mut impl Read) -> Result<ReceivedFrameSet> {
         total <= MAX_PAYLOAD_BYTES,
         "frame set exceeds transport limit"
     );
+    Ok(header)
+}
+
+fn read_frame_set(stream: &mut impl Read) -> Result<ReceivedFrameSet> {
+    let header = read_frame_set_header(stream)?;
     let mut frames = Vec::with_capacity(header.frames.len());
     for wire_frame in header.frames {
         let payload_bytes = wire_payload_size(&wire_frame.payload);
-        if payload_bytes > MAX_PAYLOAD_BYTES {
-            anyhow::bail!("frame payload exceeds transport limit");
-        }
         let mut bytes = vec![0_u8; payload_bytes];
         stream.read_exact(&mut bytes)?;
         frames.push(FrameRecord {
@@ -377,12 +274,27 @@ pub fn encode_frame_set(
     set: &SynchronizedFrameSet,
     envelope: Option<serde_json::Value>,
 ) -> Result<Vec<u8>> {
+    let (mut packet, payloads) = frame_set_parts(set, envelope, None)?;
+    packet.reserve(payloads.iter().map(|bytes| bytes.len()).sum());
+    for bytes in payloads {
+        packet.extend_from_slice(bytes);
+    }
+    Ok(packet)
+}
+
+// The small length-prefixed header owns its metadata. Payloads borrow the set
+// so fan-out can send one prepared packet without copying its RGB-D images.
+fn frame_set_parts<'a>(
+    set: &'a SynchronizedFrameSet,
+    envelope: Option<serde_json::Value>,
+    publish_unix_ns: Option<&str>,
+) -> Result<(Vec<u8>, Vec<&'a [u8]>)> {
     anyhow::ensure!(
         set.frames.len() <= MAX_FRAMES,
         "frame count exceeds transport limit"
     );
-    let mut frames = Vec::new();
-    let mut payloads = Vec::new();
+    let mut frames = Vec::with_capacity(set.frames.len());
+    let mut payloads = Vec::with_capacity(set.frames.len());
     let mut total = 0_usize;
     for frame in set.frames.values() {
         let (bytes, payload) = payload_parts(&frame.payload);
@@ -393,10 +305,13 @@ pub fn encode_frame_set(
             total <= MAX_PAYLOAD_BYTES,
             "frame set exceeds transport limit"
         );
-        frames.push(WireFrameHeader {
-            metadata: frame.metadata.clone(),
-            payload,
-        });
+        let mut metadata = frame.metadata.clone();
+        if let Some(stamp) = publish_unix_ns {
+            metadata
+                .attributes
+                .insert("transport_publish_unix_ns".into(), stamp.into());
+        }
+        frames.push(WireFrameHeader { metadata, payload });
         payloads.push(bytes);
     }
     let header = serde_json::to_vec(&WireFrameSetHeader {
@@ -413,13 +328,10 @@ pub fn encode_frame_set(
         header.len() <= MAX_HEADER_BYTES,
         "header exceeds transport limit"
     );
-    let mut out = Vec::with_capacity(4 + header.len() + total);
-    out.extend_from_slice(&(header.len() as u32).to_be_bytes());
-    out.extend_from_slice(&header);
-    for bytes in payloads {
-        out.extend_from_slice(bytes);
-    }
-    Ok(out)
+    let mut prefix = Vec::with_capacity(4 + header.len());
+    prefix.extend_from_slice(&(header.len() as u32).to_be_bytes());
+    prefix.extend_from_slice(&header);
+    Ok((prefix, payloads))
 }
 
 pub fn decode_frame_set(bytes: &[u8]) -> Result<ReceivedFrameSet> {
@@ -525,7 +437,7 @@ const PYTHON_WIRE_GOLDEN_JSON: &str = include_str!(concat!(
 mod tests {
     use super::*;
     use crate::{FrameTimestamps, SensorKind, StreamProfile, TimestampDomain};
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, io::Write, os::unix::net::UnixListener};
 
     fn sha256_hex(bytes: &[u8]) -> String {
         use sha2::{Digest, Sha256};
@@ -772,6 +684,52 @@ mod tests {
     }
 
     #[test]
+    fn a_reader_the_owner_drops_within_a_packet_reconnects_onto_a_whole_set() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("frames.sock");
+        let owner = UnixListener::bind(&socket).unwrap();
+        let wire = PYTHON_WIRE_GOLDEN.to_vec();
+        let sent = wire.clone();
+        let server = std::thread::spawn(move || {
+            // The owner cuts the first reader off mid-packet, as a missed
+            // write window does, then serves the reconnected one whole.
+            let (mut first, _) = owner.accept().unwrap();
+            first.write_all(&sent[..sent.len() / 2]).unwrap();
+            drop(first);
+            let (mut second, _) = owner.accept().unwrap();
+            second.write_all(&sent).unwrap();
+            second
+        });
+
+        let mut client = UnixFrameClient::connect_within(&socket, CONNECT_WINDOW).unwrap();
+        client.set_read_timeout(Duration::from_secs(2)).unwrap();
+        let error = client.recv_if_ready().unwrap_err();
+        assert!(UnixFrameClient::dropped(&error), "{error:#}");
+        client.reconnect().unwrap();
+        let set = loop {
+            if let Some(set) = client.recv_if_ready().unwrap() {
+                break set;
+            }
+        };
+        assert_eq!(set.sequence, 3);
+        assert_eq!(
+            client.stream.read_timeout().unwrap(),
+            Some(Duration::from_secs(2))
+        );
+        drop(server.join().unwrap());
+    }
+
+    #[test]
+    fn a_protocol_fault_is_not_a_drop() {
+        let mut garbage = 8_u32.to_be_bytes().to_vec();
+        garbage.extend_from_slice(b"not json");
+        let error = read_frame_set(&mut garbage.as_slice()).unwrap_err();
+        assert!(!UnixFrameClient::dropped(&error), "{error:#}");
+        let cut = read_frame_set(&mut &PYTHON_WIRE_GOLDEN[..10]).unwrap_err();
+        assert!(UnixFrameClient::dropped(&cut), "{cut:#}");
+    }
+
+    #[test]
     fn client_retry_is_bounded_when_no_owner_appears() {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("frames.sock");
@@ -924,7 +882,10 @@ mod tests {
     #[test]
     fn idle_timeout_preserves_framing_but_partial_packet_and_eof_fail() {
         let (stream, mut sender) = UnixStream::pair().unwrap();
-        let mut client = UnixFrameClient { stream };
+        let mut client = UnixFrameClient {
+            stream,
+            path: PathBuf::new(),
+        };
         client.set_read_timeout(Duration::from_millis(20)).unwrap();
         assert!(client.recv_if_ready().unwrap().is_none());
         let set = SynchronizedFrameSet {
@@ -939,12 +900,17 @@ mod tests {
             .unwrap();
         assert_eq!(client.recv_if_ready().unwrap().unwrap().sequence, 42);
         drop(sender);
-        assert!(client.recv_if_ready().is_err());
+        let eof = client.recv_if_ready().unwrap_err();
+        assert!(UnixFrameClient::dropped(&eof), "{eof:#}");
 
         let (stream, mut sender) = UnixStream::pair().unwrap();
-        let mut client = UnixFrameClient { stream };
+        let mut client = UnixFrameClient {
+            stream,
+            path: PathBuf::new(),
+        };
         client.set_read_timeout(Duration::from_millis(20)).unwrap();
         sender.write_all(&[0]).unwrap();
-        assert!(client.recv_if_ready().is_err());
+        let stalled = client.recv_if_ready().unwrap_err();
+        assert!(UnixFrameClient::dropped(&stalled), "{stalled:#}");
     }
 }

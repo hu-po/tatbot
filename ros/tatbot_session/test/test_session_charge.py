@@ -17,12 +17,12 @@ def test_plus_shortens_and_minus_lengthens_the_line_per_dip_a_step_within_the_ra
 
 
 def test_a_resume_starts_each_resource_at_its_last_scale_on_its_own_arm():
-    rows = [{"event": "dip_scale", "arm": "right", "resource": "liner", "scale": 0.9},
-            {"event": "pen_trim", "arm": "right", "resource": "liner", "trim_m": 0.0001},
+    rows = [{"event": "dip_scale", "arm": "xarm", "resource": "liner", "scale": 0.9},
+            {"event": "pen_trim", "arm": "xarm", "resource": "liner", "trim_m": 0.0001},
             {"event": "dip_scale", "arm": "left", "resource": "liner", "scale": 1.5},
-            {"event": "dip_scale", "arm": "right", "resource": "liner", "scale": 0.8},
-            {"event": "dip_scale", "arm": "right", "resource": "mag", "scale": 1.2}]
-    assert charge.scales(rows, "right") == {"liner": 0.8, "mag": 1.2}
+            {"event": "dip_scale", "arm": "xarm", "resource": "liner", "scale": 0.8},
+            {"event": "dip_scale", "arm": "xarm", "resource": "mag", "scale": 1.2}]
+    assert charge.scales(rows, "xarm") == {"liner": 0.8, "mag": 1.2}
     assert charge.budget_m({"dip": {"mm_per_dip": 200.0}}, 0.8) == pytest.approx(0.16)
     assert charge.budget_m({"dip": None}) is None
 

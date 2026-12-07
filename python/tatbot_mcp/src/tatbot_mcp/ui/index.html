@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+<title>Tatbot Operator</title>
+<style>
+  :root {
+    --bg: #0c0f14; --panel: #151a22; --border: #283140; --text: #f3f5f9;
+    --muted: #9aa4b5; --ok: #22c55e; --warn: #f59e0b; --err: #ef4444; --accent: #3b82f6;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; font-family: system-ui, -apple-system, sans-serif;
+    background: var(--bg); color: var(--text); font-size: 18px;
+  }
+  body { display: flex; flex-direction: column; overflow: hidden; }
+  header {
+    padding: 16px 18px; background: var(--panel); border-bottom: 1px solid var(--border);
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px; justify-content: space-between;
+  }
+  .brand { font-weight: 800; font-size: 1.35rem; letter-spacing: 0.08em; }
+  .pills { display: flex; flex-wrap: wrap; gap: 8px; font-size: 0.85rem; }
+  .pill { padding: 5px 12px; border-radius: 999px; background: #202736; border: 1px solid var(--border); }
+  .pill.ok { border-color: var(--ok); color: var(--ok); }
+  .pill.warn { border-color: var(--warn); color: var(--warn); }
+  .pill.err { border-color: var(--err); color: var(--err); }
+  #blockers {
+    background: #231d11; border-bottom: 1px solid #4a3a18; color: #fcd34d;
+    padding: 8px 18px; font-size: 0.88rem;
+  }
+  #blockers:empty { display: none; }
+  main { flex: 1; overflow-y: auto; padding: 18px; display: flex; flex-direction: column; gap: 14px; }
+  .msg { max-width: 92%; padding: 14px 16px; border-radius: 16px; line-height: 1.48; white-space: pre-wrap; word-break: break-word; }
+  .msg.user { align-self: flex-end; background: var(--accent); color: #fff; }
+  .msg.bot { align-self: flex-start; background: var(--panel); border: 1px solid var(--border); }
+  .msg.thinking { color: var(--muted); font-style: italic; }
+  .msg.notice { align-self: center; background: #2a2112; border: 1px solid var(--warn); color: #fde68a; max-width: 96%; }
+  .tools { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 6px; font-size: 0.78rem; color: var(--muted); }
+  .tool-tag { padding: 3px 9px; border-radius: 7px; background: #0d1118; border: 1px solid var(--border); }
+  .preview { margin-top: 12px; max-width: 360px; width: 100%; border-radius: 12px; background: #fff; padding: 8px; display: block; }
+  .chips { padding: 10px 18px 4px; display: flex; flex-wrap: wrap; gap: 10px; background: var(--bg); }
+  .chip {
+    background: var(--panel); color: var(--text); border: 1px solid var(--border);
+    padding: 12px 16px; border-radius: 999px; font-size: 0.92rem; cursor: pointer;
+  }
+  .chip:active { background: #222a38; }
+  form {
+    padding: 14px 18px; background: var(--panel); border-top: 1px solid var(--border);
+    display: flex; gap: 10px;
+  }
+  input[type=text] {
+    flex: 1; padding: 16px; border-radius: 12px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--text); font-size: 1rem;
+  }
+  button.primary {
+    padding: 16px 26px; border-radius: 12px; border: none; background: var(--accent);
+    color: #fff; font-weight: 700; font-size: 1rem; cursor: pointer; min-width: 104px;
+  }
+  button.primary:disabled { opacity: 0.55; cursor: wait; }
+  button.ghost {
+    padding: 9px 14px; border-radius: 10px; border: 1px solid var(--border);
+    background: transparent; color: var(--muted); font-size: 0.88rem; cursor: pointer;
+  }
+  button.stop-btn {
+    padding: 9px 16px; border-radius: 10px; border: none;
+    background: var(--err); color: #fff; font-weight: 800; font-size: 0.92rem; cursor: pointer;
+    display: none;
+  }
+  button.stop-btn.visible { display: inline-block; }
+  #modal-backdrop {
+    position: fixed; inset: 0; background: rgba(0, 0, 0, 0.82);
+    display: none; align-items: center; justify-content: center; padding: 24px; z-index: 50;
+  }
+  #modal-backdrop.open { display: flex; }
+  .modal {
+    width: 100%; max-width: 560px; background: var(--panel); border: 2px solid var(--warn);
+    border-radius: 18px; padding: 26px; display: flex; flex-direction: column; gap: 20px;
+  }
+  .modal h2 { margin: 0; font-size: 1.35rem; color: var(--warn); }
+  .modal-client { font-size: 0.88rem; color: var(--muted); }
+  #modal-msg { font-size: 1.08rem; line-height: 1.45; }
+  .modal-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .btn-allow { background: var(--ok); color: #052e16; border: none; padding: 22px; border-radius: 14px; font-size: 1.2rem; font-weight: 800; cursor: pointer; }
+  .btn-deny { background: var(--err); color: #fff; border: none; padding: 22px; border-radius: 14px; font-size: 1.2rem; font-weight: 800; cursor: pointer; }
+</style>
+</head>
+<body>
+  <header>
+    <div class="brand">TATBOT</div>
+    <div class="pills" id="status-pills"><span class="pill">connecting…</span></div>
+    <div style="display:flex;gap:8px;align-items:center;">
+      <button class="stop-btn" id="stop-btn" type="button">STOP</button>
+      <button class="ghost" id="reset-btn" type="button">New chat</button>
+    </div>
+  </header>
+  <div id="blockers"></div>
+  <main id="chat">
+    <div class="msg bot">Hi — ask what Tatbot can draw, describe a new design, or check the robot's status.</div>
+  </main>
+  <div class="chips">
+    <button class="chip" type="button" data-q="What can you draw?">What can you draw?</button>
+    <button class="chip" type="button" data-q="Is everything working?">Check robot</button>
+    <button class="chip" type="button" data-q="Take an overhead camera snapshot.">Camera</button>
+    <button class="chip" type="button" data-q="What inks are in the palette?">Palette</button>
+    <button class="chip" type="button" data-q="Stop the drawing.">Stop / Land</button>
+  </div>
+  <form id="chat-form">
+    <input id="chat-input" type="text" placeholder="Ask Tatbot…" autocomplete="off" />
+    <button class="primary" id="send-btn" type="submit">Send</button>
+  </form>
+
+  <div id="modal-backdrop">
+    <div class="modal">
+      <h2>Operator Confirmation Required</h2>
+      <div class="modal-client" id="modal-client"></div>
+      <div id="modal-msg"></div>
+      <div class="modal-actions">
+        <button class="btn-deny" id="deny-btn" type="button">DENY</button>
+        <button class="btn-allow" id="allow-btn" type="button">ALLOW</button>
+      </div>
+    </div>
+  </div>
+
+<script>
+const chat = document.getElementById("chat");
+const form = document.getElementById("chat-form");
+const input = document.getElementById("chat-input");
+const sendBtn = document.getElementById("send-btn");
+const pills = document.getElementById("status-pills");
+const blockersEl = document.getElementById("blockers");
+const stopBtn = document.getElementById("stop-btn");
+const modal = document.getElementById("modal-backdrop");
+const modalClient = document.getElementById("modal-client");
+const modalMsg = document.getElementById("modal-msg");
+let activeApprovalId = null;
+let lastModel = "";
+
+function addMsg(role, text, toolCalls = [], previewDesign = null, snapshotUrl = null) {
+  const el = document.createElement("div");
+  el.className = "msg " + role;
+  el.textContent = text;
+  if (toolCalls.length) {
+    const row = document.createElement("div");
+    row.className = "tools";
+    for (const tc of toolCalls) {
+      const tag = document.createElement("span");
+      tag.className = "tool-tag";
+      tag.textContent = `${tc.tool}: ${tc.ok ? "ok" : tc.status || "err"}`;
+      row.appendChild(tag);
+    }
+    el.appendChild(row);
+  }
+  if (previewDesign) {
+    const img = document.createElement("img");
+    img.className = "preview";
+    img.src = `/api/preview/${encodeURIComponent(previewDesign)}?t=${Date.now()}`;
+    img.onerror = () => img.remove();
+    el.appendChild(img);
+  }
+  if (snapshotUrl) {
+    const snap = document.createElement("img");
+    snap.className = "preview";
+    snap.src = snapshotUrl;
+    snap.onerror = () => snap.remove();
+    el.appendChild(snap);
+  }
+  chat.appendChild(el);
+  chat.scrollTop = chat.scrollHeight;
+  return el;
+}
+
+function renderState(data) {
+  if (data.model) lastModel = data.model;
+  const live = data.live;
+  if (!live) {
+    pills.innerHTML = `<span class="pill err">MCP offline</span>`;
+    blockersEl.textContent = "";
+    return;
+  }
+  const arm = live.arm || {};
+  const list = [];
+  list.push(`<span class="pill ${arm.ready_to_draw ? "ok" : "warn"}">${arm.ready_to_draw ? "READY" : "BLOCKED"}</span>`);
+  if (live.rig_asleep) list.push(`<span class="pill warn">rig: asleep</span>`);
+  list.push(`<span class="pill ${arm.estop_ok ? "ok" : "err"}">e-stop: ${arm.estop_ok ? "ok" : "STOP"}</span>`);
+  list.push(`<span class="pill">${arm.landed ? "landed" : "awake"}</span>`);
+  list.push(`<span class="pill">${live.backend}/${live.profile}</span>`);
+  if (lastModel) list.push(`<span class="pill">${lastModel}</span>`);
+  const draw = live.active_draw || {};
+  const drawActive = draw.status === "running" || draw.status === "held";
+  stopBtn.classList.toggle("visible", drawActive);
+  if (drawActive) list.push(`<span class="pill warn">drawing ${draw.ops_done || 0}/${draw.ops_total || "?"}</span>`);
+  const cal = live.active_calibrate || {};
+  if (cal.status === "running") list.push(`<span class="pill warn">calibrating: ${cal.step || "active"}</span>`);
+  pills.innerHTML = list.join("");
+  const blockers = Array.isArray(arm.blockers) ? arm.blockers : [];
+  if (!live.reachable) blockersEl.textContent = `Hardware unreachable: ${live.unreachable_reason || "ros offline"}`;
+  else if (blockers.length) blockersEl.textContent = `Not ready: ${blockers.join(" · ")}`;
+  else blockersEl.textContent = "";
+  for (const evt of data.events || []) addMsg("notice", `robot: ${evt.message}`);
+}
+
+function showApproval(pending) {
+  if (!pending || !pending.length) {
+    activeApprovalId = null;
+    modal.classList.remove("open");
+    return;
+  }
+  const item = pending[0];
+  activeApprovalId = item.id;
+  modalClient.textContent = item.client ? `Requested by: ${item.client}` : "";
+  modalMsg.textContent = item.message;
+  modal.classList.add("open");
+}
+
+async function pollState() {
+  try {
+    const r = await fetch("/api/state");
+    const data = await r.json();
+    renderState(data);
+    showApproval(data.pending_approvals || []);
+  } catch {}
+}
+
+async function pollApprovals() {
+  try {
+    const r = await fetch("/api/approvals");
+    const data = await r.json();
+    showApproval(data.pending || []);
+  } catch {}
+}
+
+async function decide(approve) {
+  if (!activeApprovalId) return;
+  const id = activeApprovalId;
+  modal.classList.remove("open");
+  activeApprovalId = null;
+  await fetch(`/api/approvals/${id}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ approve }),
+  });
+}
+
+document.getElementById("allow-btn").onclick = () => decide(true);
+document.getElementById("deny-btn").onclick = () => decide(false);
+stopBtn.onclick = async () => {
+  stopBtn.disabled = true;
+  try {
+    const r = await fetch("/api/stop", { method: "POST" });
+    const data = await r.json();
+    addMsg("notice", `operator stop: ${data.message || data.status || "sent"}`);
+  } catch (err) {
+    addMsg("notice", `stop failed: ${err}`);
+  } finally {
+    stopBtn.disabled = false;
+    pollState();
+  }
+};
+document.getElementById("reset-btn").onclick = async () => {
+  await fetch("/api/reset", { method: "POST" });
+  chat.innerHTML = `<div class="msg bot">Started a fresh chat. How can Tatbot help?</div>`;
+};
+for (const btn of document.querySelectorAll(".chip")) {
+  btn.onclick = () => { input.value = btn.dataset.q; form.requestSubmit(); };
+}
+
+form.onsubmit = async (e) => {
+  e.preventDefault();
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = "";
+  addMsg("user", text);
+  const pendingEl = addMsg("bot thinking", "Thinking…");
+  sendBtn.disabled = true;
+  try {
+    const r = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: text }),
+    });
+    const data = await r.json();
+    pendingEl.remove();
+    if (data.error) addMsg("bot", `Error: ${data.error}`);
+    else {
+      addMsg("bot", data.reply || "(no reply)", data.tool_calls || [], data.preview_design, data.snapshot_url);
+      if (data.live) renderState({ live: data.live, events: [] });
+    }
+  } catch (err) {
+    pendingEl.remove();
+    addMsg("bot", `Request failed: ${err}`);
+  } finally {
+    sendBtn.disabled = false;
+    pollState();
+  }
+};
+
+pollState();
+setInterval(pollState, 4000);
+setInterval(pollApprovals, 400);
+</script>
+</body>
+</html>

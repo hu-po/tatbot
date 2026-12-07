@@ -77,26 +77,6 @@
       "content_sha256": "aa432dfbc971a323a313e749b91ff0651f9272914d74cc8c8f433a5677e45b55",
       "path": "current-samples.manifest.json",
       "schema": "tatbot.draw-samples-manifest/1"
-    },
-    {
-      "content_sha256": "c723fb3325017ced150b968ff3f7a53da6ccb6b1f1f27cebe5906b1a21fa323b",
-      "path": "tissue-patch.json",
-      "schema": "tatbot.tissue-patch/1"
-    },
-    {
-      "content_sha256": "3f547e60cfe1c3211e199b27ee483a46d6dc4e383151f8890689c3f4007940b2",
-      "path": "anatomy-registration.json",
-      "schema": "tatbot.anatomy-registration/1"
-    },
-    {
-      "content_sha256": "a6a81e646a1b2c656fb68b521118e697f59aa530d488872ab7a77d2bd58a40dc",
-      "path": "force-displacement-calibration.json",
-      "schema": "tatbot.force-displacement-calibration/1"
-    },
-    {
-      "content_sha256": "bac4114b0b7adcf730836f12f432beefe6c461343c5506a59e5a06e974be2a85",
-      "path": "anatomy-source-manifest.json",
-      "schema": "tatbot.anatomy-source-manifest/1"
     }
   ],
   "model_spec_sha256": "234a951c4e534b5ec7826907eaf2ee86d1d287f62e26e530b85e1dff5d44bd1d",

@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from pathlib import Path
 from typing import Any
 
 MAX_SAFE_INTEGER = 2**53 - 1
@@ -29,6 +28,12 @@ def _reject_constant(value: str) -> None:
     raise ContractError("non_finite", "$", value)
 
 
+def _parse_int(text: str) -> int | float:
+    """An integer literal as a browser reads it: `-0` is negative zero, not the int 0, so the number walk refuses it."""
+
+    return -0.0 if text == "-0" else int(text)
+
+
 def _pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
@@ -45,6 +50,7 @@ def parse_json(data: str | bytes) -> Any:
         value = json.loads(
             data,
             parse_constant=_reject_constant,
+            parse_int=_parse_int,
             object_pairs_hook=_pairs,
         )
     except ContractError:
@@ -60,7 +66,7 @@ def _walk_unicode(value: Any, path: str = "$") -> None:
     if isinstance(value, str):
         if any(0xD800 <= ord(char) <= 0xDFFF for char in value):
             raise ContractError("invalid_json", path, "lone Unicode surrogate")
-    elif isinstance(value, list):
+    elif isinstance(value, (list, tuple)):
         for index, item in enumerate(value):
             _walk_unicode(item, f"{path}[{index}]")
     elif isinstance(value, dict):
@@ -77,7 +83,7 @@ def _walk_numbers(value: Any, path: str = "$", *, canonical: bool = True) -> Non
     parser reads back, so it is refused for every caller. The safe-integer bound
     and the negative-zero rule are canonicality -- they keep two equal documents
     from hashing differently, and keep a value from changing as it passes through
-    a browser. Those apply to digest material only (`canonical=True`); an artifact
+    a browser. Both `parse_json` and `canonical_bytes` enforce them. An artifact
     written for a person to read may legitimately hold -0.0 or a nanosecond
     timestamp, both of which exceed what a digest will accept.
     """
@@ -90,7 +96,7 @@ def _walk_numbers(value: Any, path: str = "$", *, canonical: bool = True) -> Non
             raise ContractError("non_finite", path, repr(value))
         if canonical and value == 0.0 and math.copysign(1.0, value) < 0:
             raise ContractError("negative_zero", path, "-0 is not canonical")
-    elif isinstance(value, list):
+    elif isinstance(value, list) or (not canonical and isinstance(value, tuple)):
         for index, item in enumerate(value):
             _walk_numbers(item, f"{path}[{index}]", canonical=canonical)
     elif isinstance(value, dict):
@@ -106,32 +112,17 @@ def _canonical_float(value: float) -> str:
     if value < 0:
         return f"-{_canonical_float(-value)}"
 
-    rendered = str(value)
-    exponent = 0
-    exponent_text = ""
-    if "e" in rendered:
-        rendered, raw_exponent = rendered.split("e", maxsplit=1)
-        exponent = int(raw_exponent)
-        exponent_text = f"e{exponent:+d}"
+    mantissa, _, exponent_text = str(value).partition("e")
+    mantissa = mantissa.removesuffix(".0")
+    if not exponent_text:
+        return mantissa
 
-    first, dot, last = rendered.partition(".")
-    if last == "0":
-        dot = ""
-        last = ""
-
+    exponent = int(exponent_text)
     if 0 < exponent < 21:
-        first += last
-        last = ""
-        dot = ""
-        exponent_text = ""
-        first += "0" * max(0, exponent - len(first) + 1)
-    elif -7 < exponent < 0:
-        last = ("0" * (-exponent - 1)) + first + last
-        first = "0"
-        dot = "."
-        exponent_text = ""
-
-    return f"{first}{dot}{last}{exponent_text}"
+        return mantissa.replace(".", "").ljust(exponent + 1, "0")
+    if -7 < exponent < 0:
+        return "0." + "0" * (-exponent - 1) + mantissa.replace(".", "")
+    return f"{mantissa}e{exponent:+d}"
 
 
 def _canonical_text(value: Any, path: str = "$") -> str:
@@ -183,12 +174,11 @@ def canonical_digest(value: Any) -> str:
 
 
 def indented_bytes(value: Any) -> bytes:
-    """Readable JSON for an artifact a person opens, under the canonical guards.
+    """Readable JSON for an artifact a person opens.
 
     `canonical_bytes` is digest material: compact, and the exact bytes a hash is
-    taken over. This is the other half -- indented and key-sorted so a diff is
-    legible -- and it exists so a written artifact cannot dodge the checks a
-    digested one gets. Nine evidence and audit generators each carried their own
+    taken over. This output is indented and key-sorted so a diff is
+    legible. Nine evidence and audit generators each carried their own
     copy of this line, and a plain `json.dumps` emits `NaN` and `Infinity`, which
     no strict JSON parser will read back; an empty sample set is enough to
     produce one. Here a non-finite number is refused.
@@ -205,14 +195,3 @@ def indented_bytes(value: Any) -> bytes:
     _walk_numbers(value, canonical=False)
     _walk_unicode(value)
     return json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False).encode() + b"\n"
-
-
-def write_json(path: Path | str, value: Any) -> None:
-    """Write `indented_bytes(value)` to `path`.
-
-    Nine generators defined this identically. It is two lines, but it is the line
-    that decides an artifact's bytes, and keeping it in one place is what makes
-    the guard above unskippable rather than a thing each new script re-derives.
-    """
-
-    Path(path).write_bytes(indented_bytes(value))

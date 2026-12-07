@@ -11,6 +11,11 @@ const browser = await chromium.launch({ channel: "chrome", headless: true, args:
 const ready = page => page.waitForFunction(() => { const s = window.__inkmap?.getState(); return s?.body && s.atlas && s.projectReady && s.designs.length; }, null, { timeout: 120_000 });
 const percentile = (values, q) => [...values].sort((a, b) => a - b)[Math.min(values.length - 1, Math.floor(values.length * q))];
 
+const report = { schema: "tatbot.inkmap-editor-report/1", checked_at: new Date().toISOString(), url };
+function writeReport(result) {
+  writeFileSync(join(out, "report.json"), JSON.stringify({ ...report, ...result }, null, 2) + "\n");
+}
+
 try {
   const context = await browser.newContext({ viewport: { width: 1400, height: 1000 } });
   const page = await context.newPage();
@@ -69,22 +74,34 @@ try {
   assert.notDeepEqual(afterMove, beforeMove, "dragging the selected tattoo did not move its surface anchor");
   assert.equal(await page.evaluate(() => window.__inkmap.getState().surfaceInteraction), null);
 
-  const previewTimes = await page.evaluate(async () => {
+  const samples = await page.evaluate(async () => {
     const samples = [];
     for (let index = 0; index < 24; index++) {
       const start = performance.now();
       window.__inkmap.getState().nudgeRotation(index % 2 ? -0.002 : 0.002);
-      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      samples.push(performance.now() - start);
+      const dispatched = performance.now();
+      let firstFrame;
+      await new Promise(resolve => requestAnimationFrame(() => {
+        firstFrame = performance.now();
+        requestAnimationFrame(resolve);
+      }));
+      const end = performance.now();
+      samples.push({ total: end - start, dispatch: dispatched - start, first: firstFrame - dispatched, second: end - firstFrame });
     }
     return samples;
   });
-  const inputP95Ms = percentile(previewTimes, 0.95);
+  const p95 = field => percentile(samples.map(sample => sample[field]), 0.95);
+  const inputP95Ms = p95("total");
   // 100 ms is the interactive budget on the workstation `scripts/check` runs
   // on. A hosted CI runner rasterises with SwiftShader on shared vCPUs and has
   // measured 400 ms for the same build that measures 45 ms here, so a
   // workflow may name its own budget; the number is always on the record.
   const budgetMs = Number(process.env.INKMAP_E2E_LATENCY_BUDGET_MS ?? 100);
+  report.performance = {
+    input_to_preview_samples: samples.length, input_to_preview_p95_ms: inputP95Ms, target_ms: budgetMs,
+    dispatch_p95_ms: p95("dispatch"), dispatch_to_first_raf_p95_ms: p95("first"), first_to_second_raf_p95_ms: p95("second"),
+    renderer: "Chrome headless SwiftShader",
+  };
   console.log(`input-to-preview p95 ${inputP95Ms.toFixed(2)} ms (budget ${budgetMs} ms)`);
   assert.ok(inputP95Ms <= budgetMs, `input-to-preview p95 ${inputP95Ms.toFixed(2)} ms exceeds ${budgetMs} ms`);
   await page.screenshot({ path: join(out, "desktop-quality-handles.png") });
@@ -118,13 +135,15 @@ try {
   await touch.close();
 
   assert.deepEqual(errors, []);
-  writeFileSync(join(out, "report.json"), JSON.stringify({
-    schema: "tatbot.inkmap-editor-report/1", checked_at: new Date().toISOString(), url,
-    performance: { input_to_preview_samples: previewTimes.length, input_to_preview_p95_ms: inputP95Ms, target_ms: 100, renderer: "Chrome headless SwiftShader" },
+  writeReport({
     checks: ["camera presets", "selected-site focus", "quality overlay", "metric ruler", "direct surface drag", "rotation and size handles", "touch placement", "touch accept with body visible", "390 px overflow", "menu escape and focus return"],
     result: "pass",
-  }, null, 2) + "\n");
+  });
   console.log(`PASS editor interaction and performance ${out}`);
+} catch (error) {
+  writeReport({ result: "fail", error: error.message });
+  console.error(`Editor failure evidence saved to ${out}`);
+  throw error;
 } finally {
   await browser.close();
 }

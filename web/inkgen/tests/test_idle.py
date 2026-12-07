@@ -23,13 +23,14 @@ def timer(timeout_s: int = 900, *, clock: Clock | None = None) -> tuple[IdleStop
                     stop=lambda: stops.append(1)), clock, stops
 
 
-def test_default_is_fifteen_minutes_and_zero_gpu_disables_it():
+def test_default_is_fifteen_minutes_and_hosted_disables_it():
     assert idle_stop_seconds({}) == DEFAULT_IDLE_STOP_S == 900
     assert idle_stop_seconds({"INKGEN_IDLE_STOP_S": "120"}) == 120
     assert idle_stop_seconds({"INKGEN_IDLE_STOP_S": " 0 "}) == 0
     assert idle_stop_seconds({"INKGEN_IDLE_STOP_S": ""}) == DEFAULT_IDLE_STOP_S
     # The Space owns the lifecycle on the Hub, whatever the environment says.
-    assert idle_stop_seconds({"INKGEN_IDLE_STOP_S": "120"}, zero_gpu=True) == 0
+    assert idle_stop_seconds({}, hosted=True) == 0
+    assert idle_stop_seconds({"INKGEN_IDLE_STOP_S": "120"}, hosted=True) == 0
 
 
 @pytest.mark.parametrize("value", ["-1", "later", "9.5"])
@@ -49,7 +50,8 @@ def test_stops_only_after_the_whole_timeout_with_no_work():
 def test_work_restarts_the_countdown():
     idle, clock, stops = timer(900)
     clock.advance(800)
-    idle.touch()
+    with idle.hold():
+        pass
     clock.advance(800)
     assert idle.check() is False and stops == []
     clock.advance(100)
@@ -61,7 +63,7 @@ def test_a_request_in_flight_is_never_cut_in_half():
     with idle.hold():
         clock.advance(600)  # a render slower than the whole timeout
         assert idle.check() is False and stops == []
-        assert idle.remaining_s() == 60
+        assert idle.state()["idle_stop_in_s"] == 60
     assert idle.check() is False  # leaving the hold counts as work
     clock.advance(60)
     assert idle.check() is True
@@ -73,7 +75,7 @@ def test_disabled_timer_never_stops_and_starts_no_thread():
     clock.advance(10_000)
     assert idle.check() is False and stops == []
     assert idle.start() is None
-    assert idle.remaining_s() is None
+    assert idle.state()["idle_stop_in_s"] is None
     assert idle.state()["idle_stop_s"] is None
 
 
@@ -89,12 +91,38 @@ def test_health_fields_report_the_last_request_and_the_countdown():
     idle, clock, _ = timer(900)
     assert idle.state()["last_request_unix"] is None  # nothing has been generated yet
     assert idle.state()["idle_stop_in_s"] == 900
-    idle.touch()
+    with idle.hold():
+        assert idle.state()["requests_in_flight"] == 1
     clock.advance(300)
     state = idle.state()
     assert state["last_request_unix"] == 1_700_001_000
     assert state["idle_stop_in_s"] == 600
     assert state["idle_stop_s"] == 900
     assert state["requests_in_flight"] == 0
-    with idle.hold():
-        assert idle.state()["requests_in_flight"] == 1
+
+
+def test_check_does_not_fire_if_work_arrives_between_expiry_read_and_fire():
+    idle, clock, stops = timer(60)
+    clock.advance(60)
+    real_lock = idle._lock
+    releases = 0
+
+    class InterleaveOnGap:
+        def __enter__(self):
+            real_lock.acquire()
+            return self
+
+        def __exit__(self, *exc):
+            nonlocal releases
+            releases += 1
+            fired = idle._fired
+            real_lock.release()
+            # If check() releases the lock after reading expiry but before setting
+            # _fired, another thread can record fresh work in that gap.
+            if releases == 2 and not fired:
+                with idle.hold():
+                    pass
+
+    idle._lock = InterleaveOnGap()
+    fired = idle.check()
+    assert releases == 1 or (fired is False and stops == [])

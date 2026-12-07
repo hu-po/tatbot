@@ -1,6 +1,7 @@
 /** Presentation state only: whether the tray is open, which popover is up.
  *  Nothing here is placement truth — that stays in `store.ts`, and the
  *  editor's contextual mode is *derived* from it. */
+import type { AnatomyField } from "./core/anatomy.ts";
 import { create } from "zustand";
 import { DEFAULT_TILE_ID, STENCIL_TILES } from "./core/tiles.ts";
 
@@ -27,6 +28,8 @@ export interface UiState {
   notice: { action: string; message: string; advice?: boolean } | null;
   /** The stencil tile a design is judged against and outlined with. */
   tile: string;
+  tissueOverlay: AnatomyField | null;
+  setTissueOverlay: (field: AnatomyField | null) => void;
   setChoosing: (choosing: boolean) => void;
   setBrowsingAll: (browsing: boolean) => void;
   setTray: (tray: Tray) => void;
@@ -42,6 +45,8 @@ export const useUi = create<UiState>((set) => ({
   popover: null,
   notice: null,
   tile: loadTile(),
+  tissueOverlay: null,
+  setTissueOverlay: (tissueOverlay) => set({ tissueOverlay }),
   setChoosing: (choosing) => set({ choosing, browsingAll: false }),
   setBrowsingAll: (browsingAll) => set({ browsingAll }),
   setTray: (tray) => set({ tray }),

@@ -1,5 +1,6 @@
 """Exercise provider wire formats, result bytes and error redaction without paid calls."""
 import base64
+import http.client
 import io
 import json
 import urllib.error
@@ -105,10 +106,51 @@ def test_fal_queue_and_download_never_forward_credentials_to_image_host(monkeypa
 
 
 @pytest.mark.parametrize("url", ["http://queue.fal.run/a", "https://attacker.test/a", "https://queue.fal.run:8443/a",
-                                  "https://key@queue.fal.run/a", "https://queue.fal.run.attacker.test/a"])
+                                  "https://queue.fal.run:0/a", "https://queue.fal.run:bad/a",
+                                  "https://key@queue.fal.run/a", "https://@queue.fal.run/a",
+                                  "https://queue.fal.run.attacker.test/a", "https://queue.fal.run/a\r\nX: 1",
+                                  "https://queue.fal.run/\u2603.png", "https://queue.fal.run/a\x85b.png"])
 def test_provider_urls_are_restricted(url):
     with pytest.raises(provider_http.ProviderError):
         provider_http.checked_url(url, ("queue.fal.run",))
+
+
+@pytest.mark.parametrize("host", [".fal.media", "cdn..fal.media"])
+def test_empty_subdomain_label_is_refused(host):
+    with pytest.raises(provider_http.ProviderError):
+        provider_http.checked_url(f"https://{host}/output.png", ("fal.media",), subdomains=True)
+
+
+def test_incomplete_upstream_read_is_reported_as_provider_error(monkeypatch):
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, _limit):
+            raise http.client.IncompleteRead(b"partial-secret", expected=64)
+
+    class Opener:
+        def open(self, request, timeout):
+            return Response()
+
+    monkeypatch.setattr(provider_http.urllib.request, "build_opener", lambda *args: Opener())
+    with pytest.raises(provider_http.ProviderError) as error:
+        provider_http.request("GET", "https://v3.fal.media/output.png", {})
+    assert error.value.status == 504
+    assert "partial-secret" not in str(error.value)
+
+
+@pytest.mark.parametrize("payload", [
+    {"provider": ["openai"], "subject": "a moth"},
+    {"provider": "openai", "subject": "a moth", "model": False},
+    {"provider": "openai", "subject": "a moth", "model": []},
+])
+def test_non_text_provider_or_model_is_refused_as_request_error(payload):
+    with pytest.raises(RequestError):
+        providers.normalize_remote(payload)
 
 
 @pytest.mark.parametrize("status", [401, 402, 429])
@@ -157,3 +199,42 @@ def test_preview_preserves_transparent_negative_space():
     png, _, _ = providers._image(buffer.getvalue())
     with image.open(io.BytesIO(png)) as decoded:
         assert decoded.mode == "RGBA" and decoded.getpixel((0, 0))[3] == 0
+
+
+@pytest.mark.parametrize("corrupt", [
+    pytest.param(lambda data: data[:-12], id="missing-iend"),
+    pytest.param(lambda data: data[:-20], id="truncated-idat"),
+    pytest.param(lambda data: data[:-13] + bytes([data[-13] ^ 0xFF]) + data[-12:], id="bad-idat-crc"),
+])
+def test_truncated_or_corrupt_crc_png_is_refused(corrupt):
+    image = pytest.importorskip("PIL.Image")
+    buffer = io.BytesIO()
+    image.new("RGB", (64, 64), (12, 34, 56)).save(buffer, format="PNG")
+    with pytest.raises(provider_http.ProviderError, match="unreadable image"):
+        providers._image(corrupt(buffer.getvalue()))
+
+
+def test_upstream_http_error_closes_response_body(monkeypatch):
+    body = io.BytesIO(b"upstream detail")
+
+    class Opener:
+        def open(self, request, timeout):
+            raise urllib.error.HTTPError(request.full_url, 401, "Unauthorized", {}, body)
+
+    monkeypatch.setattr(provider_http.urllib.request, "build_opener", lambda *args: Opener())
+    with pytest.raises(provider_http.ProviderError) as error:
+        provider_http.request("POST", "https://api.openai.com/v1/images/generations", {}, {})
+    assert error.value.status == 401
+    assert body.closed
+
+
+def test_usage_drops_non_finite_counters_so_metadata_stays_json_compliant():
+    pytest.importorskip("PIL")
+    raw = (
+        '{"data": [{"b64_json": "' + ENCODED + '"}], '
+        '"usage": {"input_tokens": 4, "output_tokens": NaN, "total_tokens": Infinity}}'
+    ).encode()
+    request = providers.normalize_remote({"provider": "openai", "subject": "a moth"})
+    result = providers.generate(request, KEY, send=lambda *args, **kwargs: raw)
+    assert result.metadata["usage"] == {"input_tokens": 4}
+    json.dumps(result.metadata, allow_nan=False)

@@ -1,0 +1,24 @@
+NOTICE — Derived Per-Face Body Anatomy Asset
+============================================
+
+Asset files: mhr-soma-v1.anatomy.bin, mhr-soma-v1.anatomy.json
+Payload SHA-256: 67bb336ebb1026fc78039fa53e6707cb519cf4d2d61a2c83b87bf78639baaef9
+Authority: prior_only (starting-settings and measurement prior; never a motion limit)
+
+Upstream Attribution
+--------------------
+Credit: BodyParts3D, © The Database Center for Life Science licensed under CC Attribution 4.0 International
+Source: BodyParts3D 4.0 (isa_BP3D_4.0_obj_99)
+URL: https://dbarchive.biosciencedbc.jp/data/bodyparts3d/LATEST/isa_BP3D_4.0_obj_99.zip
+Archive SHA-256: 40665852c49f218326590e204db91064a1ecfc3c6f8cbd7bbbcaac62c7cd409e
+Element files used: 499 (individual SHA-256 digests recorded in manifest)
+License: CC-BY-4.0 (https://dbarchive.biosciencedbc.jp/en/bodyparts3d/lic.html)
+License verified: 2026-11-22
+
+Cutaneous Nerve Corridors (Authored Prior)
+------------------------------------------
+Origin: Authored surface-anatomy prior, NOT a measurement and NOT derived from any third-party nerve mesh.
+Corridors (12 bilateral): dorsal cutaneous branch of ulnar nerve, palmar cutaneous branch of median nerve, saphenous nerve, superficial branch of radial nerve, superficial fibular nerve, sural nerve.
+Anchors: Registered BodyParts3D 4.0 (CC BY 4.0) bone landmarks; no Share-Alike or third-party nerve geometry.
+References: Gray's Anatomy (42nd ed., Sec. 6 Ch. 50-51, Sec. 9 Ch. 78-79); Moore's Clinically Oriented Anatomy (9th ed., Ch. 3 & Ch. 7).
+Confidence: Independent of bone low_confidence (encoded in bit 15 of dist_to_cutaneous_nerve_01mm); faces inside any corridor's stated tapered half-width set cutaneous_nerve_low_confidence.

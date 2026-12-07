@@ -13,7 +13,6 @@ import sys
 
 from tatbot_cli.verbs import (  # noqa: F401
     body,
-    calib,
     core,
     deploy,
     drawingbot,
@@ -21,10 +20,7 @@ from tatbot_cli.verbs import (  # noqa: F401
     ink,
     live,
     rig,
-    rollout,
     ros,
-    teleop,
-    train,
     viewer,
     vision,
     web,

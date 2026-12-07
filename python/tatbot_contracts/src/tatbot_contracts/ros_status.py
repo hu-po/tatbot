@@ -92,14 +92,15 @@ def phase_item(run, feedback, now_s):
 def trim_item(run, trim, now_s):
     """The operator's pen trim of the cartridge on the arm (Fn+W up, Fn+S deeper) and its limit, yellow at it; yellow
     too with the trim the stroke takes when that holds the keys back (a needle cartridge's, by the skin read). While
-    its depth hold waits (the needle running dry at the first stroke's start), yellow: the depth the keys set, and that
-    Fn+E takes it, or where the skin read holds it."""
+    its depth hold waits (the needle running dry on a stroke), yellow: the depth the keys set, which sample of how many
+    when it holds at several, and that Fn+E takes it, or where the skin read holds it."""
     if run is None or _ended(run, now_s) or trim is None:
         return "trim -", OFF
     mm, limit = trim["m"] * 1000, trim.get("limit_m")
     if trim.get("hold"):
         held = trim.get("used_m", trim["m"]) * 1000 > mm + 0.005
-        return f"depth {mm:+.2f} " + (f"held {trim['used_m'] * 1000:+.2f} mm" if held else "· Fn+E takes"), WARN
+        of = "{}/{} ".format(*trim["sample"]) if trim.get("sample") else ""
+        return f"depth {of}{mm:+.2f} " + (f"held {trim['used_m'] * 1000:+.2f} mm" if held else "· Fn+E takes"), WARN
     if trim.get("used_m", trim["m"]) * 1000 > mm + 0.005:
         return f"trim {mm:+.1f} · held {trim['used_m'] * 1000:+.2f} mm", WARN
     if limit is None:
@@ -196,9 +197,10 @@ def items(now_s: float, *, run: dict | None = None, feedback: dict | None = None
     """{item: (text, state)} in board order. run {id, t (newest ledger row), index (next op; None when finished), total,
     done, started_s, ended_s, status}; feedback {t, index, total, phase (a name), arc_m}; safety {t, estop_source,
     estop_ok, estop_age_s, probe_triggered, latched, latch (a name), machine_powered, machine_reply_age_s}; ink {ink,
-    slot}; trim {m, limit_m (None unknown), used_m (the trim the stroke takes, m by default), hold (its depth hold waits)}; wrist {t (the frame's
-    stamp), latest (placed by the newest tf, none at its stamp)}; palette_s: the station fix's measured time; caps:
-    ros_scene.caps' (state, brief), which the ink item lists outside an ink op."""
+    slot}; trim {m, limit_m (None unknown), used_m (the trim the stroke takes, m by default), hold (its depth hold
+    waits), sample (its number, how many)}; wrist {t (the frame's stamp), latest (placed by the newest tf, none at
+    its stamp)}; palette_s: the station fix's measured time; caps:
+    ros_scene.caps' (state, brief, alias, fill), which the ink item lists outside an ink op."""
     return {"run": run_item(run, feedback, now_s), "op": op_item(run, feedback, now_s),
             "phase": phase_item(run, feedback, now_s), "trim": trim_item(run, trim, now_s),
             "ink": ink_item(run, ink, palette_s, now_s, caps), "estop": estop_item(safety, now_s),

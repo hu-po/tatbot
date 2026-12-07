@@ -1,0 +1,9 @@
+# The station light, a Logitech Litra Glow, switched and dimmed over USB by
+# scripts/lib/tatbot_light_driver.py (`tatbot light`). It is a generic HID device, so the
+# kernel needs no driver; this rule lets the plugdev group open it without root.
+#
+# Install on the node the light's USB cable is on:
+#   sudo cp config/udev/99-tatbot-litra.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+# then check:  tatbot light status station
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c900", MODE="0660", GROUP="plugdev"

@@ -1,25 +1,24 @@
 #!/usr/bin/env python3
 """Run logging for every tatbot workflow — the writer, the index, and the CLI.
 
-    scripts/tatbot-logs last rollout          # what happened most recently
+    scripts/tatbot-logs last ros-draw         # what happened most recently
     scripts/tatbot-logs show <run-id>         # one run, resolved to its node
     scripts/tatbot-logs tail <run-id> -f      # follow a live run
 
-Every workflow writes one directory per run under the log root, holding the
-full console output (more than the terminal showed), structured events, and
-enough metadata to answer "what code, what versions, what hardware" months
-later. Runs stay on the node that produced them; the CLI does the ssh.
+Each run directory holds structured events and metadata about the code,
+versions and hardware used. Shell launchers tee stdout and stderr to
+console.log during capture. The Python logging handler writes to debug.log
+when attached to a shell run and to console.log when Python owns the run.
+The CLI can read runs on the node that produced them over SSH.
 
 The log root resolves TATBOT_LOG_ROOT > "log_root" in the runlog config
 layers > the XDG state dir (~/.local/state/tatbot/logs). The private rig
 sets "~/tatbot-logs" in its config/runlog.json; a fresh public clone with a
 clean environment lands in XDG state and never touches ~/tatbot-logs.
 
-STDLIB ONLY, ON PURPOSE. Four disjoint interpreters have to use this — the uv
-plugin venv, ~/.venvs/tatbot-vision, bare system python3 with system cv2 for
-scripts/vision/, and the training node's ~/il-train/.venv — and none can install into
-the others. A single dependency-free file located by path is the only thing
-that works in all four. Keep it that way.
+STDLIB ONLY, ON PURPOSE. The sim uv environment, the ROS stack and bare system
+Python all use this module. A dependency-free file located by path works in
+each environment.
 
 Every entry point degrades to a no-op on failure: a broken logger must never
 stop a run that moves the arm.
@@ -50,14 +49,14 @@ SCHEMA_VERSION = 1
 # fails when a run writes a file this block does not name.
 # <log-root>/<workflow>/<run-id>/      (log root: see module docstring)
 #   meta.json     run identity: git sha, versions, hardware, argv, exit code
-#   console.log   byte-for-byte what the terminal showed
-#   debug.log     Python DEBUG records (only when a shell owns console.log)
+#   console.log   shell stdout/stderr during capture, or Python logging records
+#   debug.log     attached Python logger's output when a shell owns console.log
 #   run.jsonl     structured events, append-only
 #   KEEP          optional operator marker: this run is never pruned
 #   ADOPTED       written by `adopt`: this run was moved in from another log
 #                 root (a sim lane's); its retention is "adopted"'s
 #   ...           workflow artifacts: flight-*.csv, analysis.json,
-#                 teleop.wxtl, poe/, rs/, session.rrd
+#                 rs/, session.rrd
 #
 # <log-root>/index.jsonl               one row per run state transition
 # <log-root>/<workflow>/latest         symlink to the newest run
@@ -65,17 +64,12 @@ SCHEMA_VERSION = 1
 # <log-root>/.remote/<node>/           runs fetched from another node
 # END LAYOUT
 
-# run-id: <UTC>-<node>-<short>. UTC so lexicographic sort is chronological
-# sort, which is what lets "newest run" be one rule instead of the three
-# different ls/find hacks this replaced. The node is embedded so a run id is
-# self-locating: an agent on one node can resolve a run from another.
-RUN_ID_RE = re.compile(r"^\d{8}T\d{6}Z-[a-z0-9][a-z0-9_.-]*-[0-9a-f]{4}$")
+# run-id: <UTC>-<node>-<short>. The prefix records the launch to the second.
+# The node is embedded so an agent on one node can resolve a run from another.
+RUN_ID_RE = re.compile(r"^\d{8}T\d{6}Z-([a-z0-9][a-z0-9_.-]*)-[0-9a-f]{4}$")
 RUN_ID_FMT = "%Y%m%dT%H%M%SZ"
 
 BANNER_TOKEN = "tatbot-run"
-# AGENTS.md tells agents to grep for this; scripts/tests/test_runlog.py pins it.
-BANNER_RE = re.compile(
-    r"^=== tatbot-run (start|end|child) (?P<run_id>\S+)(?P<rest> .*)? ===$")
 
 DEFAULT_CONFIG = {
     "schema_version": 1,
@@ -102,7 +96,6 @@ DEFAULT_CONFIG = {
     },
 }
 
-logger = logging.getLogger("tatbot.runlog")
 _CURRENT: "RunLog | None" = None
 
 
@@ -141,7 +134,7 @@ def _run(cmd, cwd=None, timeout=5) -> str | None:
     try:
         out = subprocess.run(cmd, cwd=cwd, timeout=timeout, check=False,
                              capture_output=True, text=True)
-        return out.stdout.strip() if out.returncode == 0 else None
+        return out.stdout.removesuffix("\n") if out.returncode == 0 else None
     except Exception:
         return None
 
@@ -157,7 +150,7 @@ def _repo_root(start: Path | None = None) -> Path | None:
         )
         if ci_layout:
             return parent
-        # Session releases and the viewer overlay are git archives. Their
+        # Fleet releases and the viewer overlay are git archives. Their
         # checked-in retention policy must resolve exactly as in a checkout;
         # requiring .git silently sends services to a different log index.
         archive_layout = (
@@ -173,7 +166,7 @@ def _repo_root(start: Path | None = None) -> Path | None:
 
 
 def load_config() -> dict:
-    """Repo policy, then per-node overrides. Deep-merged, failure-tolerant."""
+    """Apply repo policy, then per-node overrides, merging individual workflow fields."""
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
     repo = _repo_root()
     for path in (
@@ -203,7 +196,7 @@ def _fleet_module():
     """tatbot_cli.nodes — the `--on` hop's reading of config/nodes.json — or None.
 
     tatbot_cli is stdlib-only and sits next to this file, so the import costs
-    nothing this file's four interpreters lack; it is deferred and guarded
+    nothing this file's interpreters lack; it is deferred and guarded
     because the writer entry points must never depend on it."""
     try:
         from tatbot_cli import nodes
@@ -275,12 +268,13 @@ ENV_ALLOW = ("DISPLAY", "CUDA_VISIBLE_DEVICES", "VIRTUAL_ENV", "HF_HOME",
 # are TATBOT_CAMERA_PASSWORD_CAMERA{N}, which contains _PASSWORD_ mid-string).
 _ENV_SECRET_SUBSTRINGS = ("_PASSWORD", "_TOKEN", "_SECRET", "_KEY", "_CREDENTIALS")
 
-# Versions worth having when a run misbehaves. trossen-arm is first for a
-# reason: on 2026-08-21 a stale checkout served rollouts on 1.8.8, the version
-# whose own commit message records it wedging the follower controller twice in
-# one minute, and nothing in the run said so.
-VERSION_PKGS = ("trossen-arm", "lerobot", "lerobot_robot_trossen",
-                "lerobot_robot_tatbot", "torch", "numpy", "transformers")
+
+def _is_secret_env(name: str) -> bool:
+    return any(sub in name for sub in _ENV_SECRET_SUBSTRINGS)
+
+
+# Versions for the numerical and model runtimes used by Python workflows.
+VERSION_PKGS = ("torch", "numpy", "transformers")
 
 
 def _git_meta(repo: Path | None) -> dict:
@@ -317,7 +311,7 @@ def _pkg_versions() -> dict:
         return out
     for name in VERSION_PKGS:
         # A package simply not installed in this interpreter is the norm, not
-        # an error: the four environments carry different subsets.
+        # an error: each environment carries a different subset.
         with contextlib.suppress(Exception):
             out[name] = md.version(name)
     return out
@@ -327,7 +321,7 @@ def collect_meta(workflow: str, argv: list[str] | None = None,
                  extra: dict | None = None) -> dict:
     """Identity of this run. Budgeted, individually failure-tolerant, and it
     NEVER opens a hardware connection — the arm driver is exclusive (AGENTS.md),
-    so driver/firmware versions are filled in later by the plugin that already
+    so driver/firmware versions are filled in later by the caller that already
     holds the connection."""
     now = _utcnow()
     repo = _repo_root()
@@ -358,7 +352,7 @@ def collect_meta(workflow: str, argv: list[str] | None = None,
         "keep": False,
     }
     meta["env"].update({k: v for k, v in os.environ.items()
-                        if k.startswith("TATBOT_") and not any(s in k for s in _ENV_SECRET_SUBSTRINGS)})
+                        if k.startswith("TATBOT_") and not _is_secret_env(k)})
     with contextlib.suppress(Exception):
         meta["node"]["kernel"] = os.uname().release
     with contextlib.suppress(Exception):
@@ -369,7 +363,7 @@ def collect_meta(workflow: str, argv: list[str] | None = None,
             if isinstance(extra.get("env"), dict):
                 extra = dict(extra)
                 extra["env"] = {k: v for k, v in extra["env"].items()
-                                if not any(s in k for s in _ENV_SECRET_SUBSTRINGS)}
+                                if not _is_secret_env(k)}
         except Exception:
             pass
         _deep_update(meta, extra)
@@ -450,18 +444,13 @@ _NOISY = ("urllib3", "PIL", "matplotlib", "numba", "asyncio", "fsspec",
 class _RunFileHandler(logging.FileHandler):
     """A file handler that survives logging.basicConfig(force=True).
 
-    lerobot reconfigures the root logger when imported — tune.py has carried a
-    comment about that since it silently swallowed every INFO line. The worse
-    variant is force=True, which removes AND CLOSES the existing root handlers;
-    a closed FileHandler raises ValueError on the next record and the run's file
-    log ends there. So close() detaches instead, and only finalize() really
-    closes.
+    Forced reconfiguration removes and closes the existing root handlers.
+    Keep the run file open across reconfiguration and close it at finalize().
     """
 
-    _tatbot_runlog = True
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, path: Path, console_level: int):
+        super().__init__(path, encoding="utf-8")
+        self.console_level = console_level
         self._final = False
 
     def close(self) -> None:
@@ -473,22 +462,23 @@ class _RunFileHandler(logging.FileHandler):
         with contextlib.suppress(Exception):
             self.close()
 
+    def _tatbot_attach_to_root(self) -> None:
+        if self._final:
+            return
+        root = logging.getLogger()
+        root.addHandler(self)
+        # DEBUG has to reach the file while the terminal keeps its own threshold.
+        root.setLevel(min(root.level or logging.WARNING, self.level))
+        for other in root.handlers:
+            if (other is not self
+                    and not hasattr(other, "_tatbot_attach_to_root")
+                    and other.level < self.console_level):
+                other.setLevel(self.console_level)
+        for name in _NOISY:
+            logging.getLogger(name).setLevel(max(logging.INFO, self.level))
 
-def _ensure_attached(handler: _RunFileHandler, console_level: int) -> None:
-    root = logging.getLogger()
-    if handler not in root.handlers:
-        root.addHandler(handler)
-    # DEBUG has to reach the file, so the root threshold drops — but the
-    # terminal keeps its own level, otherwise every run turns into a firehose.
-    root.setLevel(min(root.level or logging.WARNING, handler.level))
-    for other in root.handlers:
-        if other is not handler and other.level < console_level:
-            other.setLevel(console_level)
-    for name in _NOISY:
-        logging.getLogger(name).setLevel(max(logging.INFO, handler.level))
 
-
-def _patch_reconfigurers(handler: _RunFileHandler, console_level: int) -> None:
+def _patch_reconfigurers() -> None:
     for mod, name in ((logging, "basicConfig"),
                       (logging.config, "dictConfig"),
                       (logging.config, "fileConfig")):
@@ -497,11 +487,15 @@ def _patch_reconfigurers(handler: _RunFileHandler, console_level: int) -> None:
             continue
 
         def wrapper(*args, _orig=orig, **kwargs):
+            # Runlog can be loaded by path in the same process as an imported copy.
+            restore = [h._tatbot_attach_to_root for h in logging.getLogger().handlers
+                       if hasattr(h, "_tatbot_attach_to_root")]
             try:
                 return _orig(*args, **kwargs)
             finally:
-                with contextlib.suppress(Exception):
-                    _ensure_attached(handler, console_level)
+                for attach in restore:
+                    with contextlib.suppress(Exception):
+                        attach()
 
         setattr(wrapper, "_tatbot_wrapped", True)  # noqa: B010
         setattr(mod, name, wrapper)
@@ -515,12 +509,13 @@ class RunLog:
     """One run's directory. Every method is failure-tolerant by contract."""
 
     def __init__(self, run_dir: Path, workflow: str, run_id: str,
-                 owns_console: bool = True):
+                 owns_console: bool = True, *, root: Path | None = None):
         self.dir = run_dir
         self.workflow = workflow
         self.run_id = run_id
         self.started_at = time.time()
         self.owns_console = owns_console
+        self._root = Path(root).expanduser() if root is not None else None
         self._seq = 0
         self._handler: _RunFileHandler | None = None
         self._final = False
@@ -539,6 +534,19 @@ class RunLog:
         except Exception:
             return {}
 
+    @contextlib.contextmanager
+    def _locked_meta(self):
+        """Serialize metadata edits on the run directory: replacing meta.json changes its inode."""
+        fd = os.open(self.dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            yield self.read_meta()
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
     # -- structured events ------------------------------------------------
     def event(self, kind: str, **fields) -> None:
         try:
@@ -548,15 +556,14 @@ class RunLog:
             row.update(fields)
             _append_line(self.dir / "run.jsonl", row)
             if kind in ("warn", "error", "estop", "overforce"):
-                self._bump(kind if kind != "warn" else "warn")
+                self._bump(kind)
             if self._handler is not None:
-                _ensure_attached(self._handler, logging.INFO)
+                self._handler._tatbot_attach_to_root()
         except Exception:
             pass
 
     def _bump(self, counter: str) -> None:
-        with contextlib.suppress(Exception):
-            meta = self.read_meta()
+        with contextlib.suppress(Exception), self._locked_meta() as meta:
             counters = meta.setdefault("counters", {})
             counters[counter] = counters.get(counter, 0) + 1
             _atomic_write_json(self.meta_path, meta)
@@ -568,37 +575,43 @@ class RunLog:
             if p.is_file():
                 entry["bytes"] = p.stat().st_size
             entry.update(fields)
-            meta = self.read_meta()
-            meta.setdefault("artifacts", []).append(entry)
-            _atomic_write_json(self.meta_path, meta)
+            with self._locked_meta() as meta:
+                meta.setdefault("artifacts", []).append(entry)
+                _atomic_write_json(self.meta_path, meta)
             self.event("artifact", **entry)
         return p
 
     def update(self, **fields) -> None:
-        with contextlib.suppress(Exception):
-            meta = self.read_meta()
+        with contextlib.suppress(Exception), self._locked_meta() as meta:
             _deep_update(meta, fields)
+            _atomic_write_json(self.meta_path, meta)
+
+    def set_field(self, key: str, value: Any) -> None:
+        """Atomically replace top-level ``meta[key]``, or remove it when ``value is None``."""
+        with contextlib.suppress(Exception), self._locked_meta() as meta:
+            if value is None:
+                meta.pop(key, None)
+            else:
+                meta[key] = value
             _atomic_write_json(self.meta_path, meta)
 
     # -- logging ----------------------------------------------------------
     def attach_logging(self, console_level=logging.INFO,
                        file_level=logging.DEBUG) -> None:
-        """Send DEBUG-and-below to a file while the terminal keeps its level.
+        """Write records at file_level and above (DEBUG by default).
 
-        When a shell already tees the terminal into console.log, writing there
-        from Python too would duplicate every line from two independently
-        buffered writers, interleaved. So the shell-owned case gets debug.log
-        and console.log stays exactly what the terminal showed.
+        Use debug.log when the shell owns console.log so the two writers
+        cannot interleave their output in the same file.
         """
         try:
             name = "console.log" if self.owns_console else "debug.log"
-            handler = _RunFileHandler(self.dir / name, encoding="utf-8")
+            handler = _RunFileHandler(self.dir / name, console_level)
             handler.setLevel(file_level)
             handler.setFormatter(logging.Formatter(
                 "%(asctime)s %(levelname)-7s %(name)s [%(filename)s:%(lineno)d] %(message)s"))
             self._handler = handler
-            _ensure_attached(handler, console_level)
-            _patch_reconfigurers(handler, console_level)
+            handler._tatbot_attach_to_root()
+            _patch_reconfigurers()
             if self.owns_console and not any(
                     isinstance(h, logging.StreamHandler)
                     and not isinstance(h, logging.FileHandler)
@@ -611,15 +624,22 @@ class RunLog:
             print(f"runlog: file logging unavailable: {exc}", file=sys.stderr)
 
     # -- lifecycle --------------------------------------------------------
+    def _record_console_counters(self, meta: dict) -> None:
+        console = self.dir / "console.log"
+        if not console.is_file():
+            return
+        counters = meta.setdefault("counters", {})
+        counters["console_bytes"] = console.stat().st_size
+        # Native C++ workflows cannot attach the Python logger. Their
+        # deterministic transition line still makes the run-level
+        # counter useful; Python workflows emit structured events and
+        # therefore already have a nonzero counter here.
+        if not counters.get("estop"):
+            with contextlib.suppress(Exception), console.open(errors="replace") as stream:
+                counters["estop"] = sum(line.startswith("E-STOP:") for line in stream)
+
     def finalize(self, exit_code: int = 0, status: str | None = None) -> None:
         if self._final:
-            return
-        # Shell cleanup and an SSH-disconnect watchdog may race to close the
-        # same run. A terminal record is immutable: do not append another
-        # run.end or overwrite the original exit status from a new process.
-        persisted = self.read_meta()
-        if persisted.get("status") not in (None, "running"):
-            self._final = True
             return
         self._final = True
         try:
@@ -628,24 +648,17 @@ class RunLog:
             if status is None:
                 status = {0: "ok", 130: "interrupted", 124: "timeout"}.get(
                     exit_code, "fail")
-            meta = self.read_meta()
-            meta.update({"status": status, "exit_code": exit_code,
-                         "ended_at": _iso(ended), "duration_s": duration})
-            console = self.dir / "console.log"
-            if console.is_file():
-                counters = meta.setdefault("counters", {})
-                counters["console_bytes"] = console.stat().st_size
-                # Native C++ workflows cannot attach the Python logger. Their
-                # deterministic transition line still makes the run-level
-                # counter useful; Python workflows emit structured events and
-                # therefore already have a nonzero counter here.
-                if not counters.get("estop"):
-                    with contextlib.suppress(Exception), console.open(errors="replace") as stream:
-                        counters["estop"] = sum(line.startswith("E-STOP:") for line in stream)
-            _atomic_write_json(self.meta_path, meta)
+            with self._locked_meta() as meta:
+                if meta.get("status") not in (None, "running"):
+                    return
+                meta.update({"status": status, "exit_code": exit_code,
+                             "ended_at": _iso(ended), "duration_s": duration})
+                meta.pop("ci_wait", None)
+                self._record_console_counters(meta)
+                _atomic_write_json(self.meta_path, meta)
             self.event("run.end", status=status, exit_code=exit_code,
                        duration_s=duration)
-            index_append(self, meta, terminal=True)
+            index_append(self, meta, terminal=True, root=self._root or self.dir.absolute().parent.parent)
         except Exception:
             pass
         finally:
@@ -676,12 +689,12 @@ def index_path(cfg: dict | None = None) -> Path:
 
 
 def index_append(run: "RunLog", meta: dict, terminal: bool = False,
-                 cfg: dict | None = None) -> None:
-    """One row per state transition; readers take the last row per run_id.
+                 cfg: dict | None = None, *, root: Path | None = None) -> None:
+    """Append a transition. Readers merge rows by run_id so fields from the
+    start row, including started_at, survive finalization and compaction.
 
     Append-only is what makes this safe for concurrent workflows and honest
-    about crashed ones: a 'running' row with no terminal row is evidence, where
-    today a hard kill leaves none at all.
+    about crashed ones: a 'running' row with no terminal row is evidence.
     """
     row = {
         "schema_version": SCHEMA_VERSION,
@@ -705,37 +718,62 @@ def index_append(run: "RunLog", meta: dict, terminal: bool = False,
                     "git": meta.get("git", {}).get("short"),
                     "dirty": meta.get("git", {}).get("dirty"),
                     "key": meta.get("key", {})})
+    target = (Path(root).expanduser() / "index.jsonl" if root is not None else
+              run._root / "index.jsonl" if getattr(run, "_root", None) is not None else
+              index_path(cfg))
     with contextlib.suppress(Exception):
-        _append_line(index_path(cfg), row)
+        _append_line(target, row)
 
 
-def index_rows(cfg: dict | None = None, limit: int | None = None, *, strict: bool = False) -> list[dict]:
-    path = index_path(cfg)
+def _index_row(line: str) -> dict:
+    row = json.loads(line)
+    if not isinstance(row, dict) or not isinstance(row.get("run_id"), str) or not row["run_id"]:
+        raise ValueError("expected a row with a nonempty run_id")
+    return row
+
+
+def _read_index_lines(path: Path, *, strict: bool) -> list[str]:
     if not strict and not path.is_file():
         return []
     try:
-        lines = path.read_text(errors="replace").splitlines()
+        with path.open(encoding="utf-8", errors="strict" if strict else "replace") as stream:
+            return stream.readlines()
     except FileNotFoundError:
         return []
     except Exception:
         if strict:
             raise
         return []
+
+
+def index_rows(cfg: dict | None = None, limit: int | None = None, *, strict: bool = False) -> list[dict]:
+    lines = _read_index_lines(index_path(cfg), strict=strict)
     if limit:
         lines = lines[-limit * 4:]
     rows = []
     for line in lines:
-        line = line.strip()
-        if line:
+        if not line.strip():
+            continue
+        try:
+            rows.append(_index_row(line))
+        except ValueError:
             if strict:
-                row = json.loads(line)
-                if not isinstance(row, dict) or not row.get("run_id"):
-                    raise ValueError(f"invalid run-index row in {path}")
-                rows.append(row)
-                continue
-            with contextlib.suppress(Exception):
-                rows.append(json.loads(line))
+                raise
     return rows
+
+
+def _run_order(row: dict) -> tuple[datetime, str]:
+    run_id = row["run_id"]
+    # Reindexed legacy artifacts have their file modification time in ended_at.
+    stamp = row.get("ended_at" if row.get("schema") == "legacy" else "started_at")
+    if isinstance(stamp, str):
+        with contextlib.suppress(ValueError):
+            start = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            return start.replace(tzinfo=start.tzinfo or timezone.utc), run_id
+    with contextlib.suppress(ValueError):
+        start = datetime.strptime(run_id.partition("-")[0], RUN_ID_FMT)
+        return start.replace(tzinfo=timezone.utc), run_id
+    return datetime.min.replace(tzinfo=timezone.utc), run_id
 
 
 def index_runs(cfg: dict | None = None, workflow: str | None = None, *, strict: bool = False) -> list[dict]:
@@ -749,8 +787,43 @@ def index_runs(cfg: dict | None = None, workflow: str | None = None, *, strict: 
     runs = list(merged.values())
     if workflow:
         runs = [r for r in runs if r.get("workflow", "").startswith(workflow)]
-    runs.sort(key=lambda r: r.get("run_id", ""))
+    runs.sort(key=_run_order)
     return runs
+
+
+_BOOT_TIME_CACHE: float | None = None
+
+
+def _boot_time() -> float | None:
+    """Host boot epoch (UTC seconds) from /proc/stat btime, cached per process."""
+    global _BOOT_TIME_CACHE
+    if _BOOT_TIME_CACHE is not None:
+        return _BOOT_TIME_CACHE
+    try:
+        for line in Path("/proc/stat").read_text(encoding="utf-8").splitlines():
+            if line.startswith("btime "):
+                _BOOT_TIME_CACHE = float(line.split()[1])
+                return _BOOT_TIME_CACHE
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _started_before_boot(row: dict) -> bool:
+    """True when a row's started_at timestamp precedes this host's last boot (with 60s clock-skew grace)."""
+    stamp = row.get("started_at")
+    if not isinstance(stamp, str):
+        return False
+    boot = _boot_time()
+    if boot is None:
+        return False
+    try:
+        started = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=timezone.utc)
+    return started.timestamp() < boot - 60.0
 
 
 def _pid_alive(pid, *, strict: bool = False) -> bool:
@@ -768,7 +841,7 @@ def _pid_alive(pid, *, strict: bool = False) -> bool:
 
 
 def resolve_status(row: dict, *, node: str | None = None, strict: bool = False) -> str:
-    """A 'running' row only means running if it is this host and the pid lives."""
+    """A 'running' row only means running if it is this host, started since boot, and the pid lives."""
     status = row.get("status") or "unknown"
     if status != "running":
         return status
@@ -776,7 +849,51 @@ def resolve_status(row: dict, *, node: str | None = None, strict: bool = False) 
         return "pruned"
     if row.get("node") != (node or _node()):
         return "running (elsewhere)"
+    if _started_before_boot(row):
+        return "crashed (no finalize)"
     return "running" if _pid_alive(row.get("pid"), strict=strict) else "crashed (no finalize)"
+
+
+def meta_status(meta: dict | None, *, node: str | None = None) -> str:
+    """Resolve liveness status from a run's ``meta.json`` dict."""
+    if not isinstance(meta, dict):
+        return "unknown"
+    node_info = meta.get("node") if isinstance(meta.get("node"), dict) else {}
+    return resolve_status({
+        "status": meta.get("status"),
+        "node": node_info.get("hostname"),
+        "pid": node_info.get("pid"),
+        "started_at": meta.get("started_at"),
+    }, node=node)
+
+
+def live_ci_wait(meta: dict | None, *, now: float | None = None) -> dict | None:
+    """Enrich a live run's recorded ``ci_wait`` with live ``elapsed_s``, or None when idle."""
+    wait = meta.get("ci_wait") if isinstance(meta, dict) else None
+    if not isinstance(wait, dict):
+        return None
+    out = dict(wait)
+    since = wait.get("since")
+    if isinstance(since, (int, float)) and not isinstance(since, bool):
+        current = time.time() if now is None else now
+        out["elapsed_s"] = round(max(0.0, current - float(since)), 1)
+    return out
+
+
+def format_ci_wait(wait: dict) -> str:
+    """Concise single-line summary of a live yield state, e.g. ``yielding to CI jetson-cuda (42.5s; unit ...)``."""
+    label = str(wait.get("label") or "yielding")
+    timing = []
+    elapsed = wait.get("elapsed_s")
+    if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool):
+        timing.append(f"{elapsed:.1f}s")
+    if wait.get("draining"):
+        timing.append("draining")
+    parts = [", ".join(timing)] if timing else []
+    units = wait.get("units") or []
+    if wait.get("suite") and units:
+        parts.append(f"unit {', '.join(units)}")
+    return f"{label} ({'; '.join(parts)})" if parts else label
 
 
 # --------------------------------------------------------------------------
@@ -801,14 +918,7 @@ def _age_days(meta: dict) -> float:
     return 0.0
 
 
-def why_not_deletable(run_dir: Path, root: Path, workflow: str,
-                      cfg: dict) -> str | None:
-    """None if this directory may be deleted, else the reason it may not.
-
-    This function is the only thing standing between the pruner and every log
-    on the box, so it refuses on anything it does not positively recognise —
-    including an unreadable meta.json.
-    """
+def _path_not_deletable(run_dir: Path, root: Path, workflow: str) -> str | None:
     if run_dir.is_symlink():
         return "symlink"
     if not run_dir.is_dir():
@@ -821,7 +931,10 @@ def why_not_deletable(run_dir: Path, root: Path, workflow: str,
         return "the current run"
     if (run_dir / "KEEP").exists():
         return "KEEP marker"
-    meta = _read_meta(run_dir)
+    return None
+
+
+def _meta_not_deletable(meta: dict | None, cfg: dict) -> str | None:
     if meta is None:
         return "meta.json unreadable"
     if meta.get("keep"):
@@ -830,10 +943,23 @@ def why_not_deletable(run_dir: Path, root: Path, workflow: str,
         same_host = meta.get("node", {}).get("hostname") == _node()
         if same_host and _pid_alive(meta.get("node", {}).get("pid")):
             return "still running here"
-        hours = (_age_days(meta) * 24)
-        if hours < cfg.get("stale_running_hours", 24):
+        if _age_days(meta) * 24 < cfg.get("stale_running_hours", 24):
             return "recently started"
     return None
+
+
+def why_not_deletable(run_dir: Path, root: Path, workflow: str,
+                      cfg: dict) -> str | None:
+    """None if this directory may be deleted, else the reason it may not.
+
+    This function is the only thing standing between the pruner and every log
+    on the box, so it refuses on anything it does not positively recognise —
+    including an unreadable meta.json.
+    """
+    reason = _path_not_deletable(run_dir, root, workflow)
+    if reason:
+        return reason
+    return _meta_not_deletable(_read_meta(run_dir), cfg)
 
 
 def _kept_by_count(candidates: list[Path], adopted: set[str], policies: dict[bool, dict]) -> set[str]:
@@ -843,21 +969,42 @@ def _kept_by_count(candidates: list[Path], adopted: set[str], policies: dict[boo
     protected: set[str] = set()
     for is_adopted, policy in policies.items():
         group = [p for p in candidates if (p.name in adopted) == is_adopted]
-        if policy.get("enabled") is False:
+        if policy.get("enabled") is False or policy.get("media_only"):
             protected.update(p.name for p in group)
         elif policy.get("keep_runs"):
             protected.update(p.name for p in group[-int(policy["keep_runs"]):])
     return protected
 
 
+def _safe_media_pattern(pattern: str) -> bool:
+    """True when `pattern` is a non-empty relative glob without `..` segments."""
+    p = Path(pattern)
+    return bool(p.parts) and not p.is_absolute() and ".." not in p.parts
+
+
+def _inside_run(run_dir: Path, path: Path) -> bool:
+    """True when `path` is a strict descendant of `run_dir` with no `..` steps or symlinked parents."""
+    try:
+        rel = path.relative_to(run_dir)
+    except ValueError:
+        return False
+    return (bool(rel.parts) and ".." not in rel.parts
+            and not any((run_dir / p).is_symlink() for p in rel.parents))
+
+
 def _strip_media(run_dir: Path, workflow: str, policy: dict, meta: dict, dry_run: bool,
                  verbose: bool) -> dict | None:
     """Delete one run's `media` paths and keep the rest of it. The marker goes in last, so a crash
     part way leaves the remainder for the next prune and never claims a strip that did not finish."""
-    paths = [path for pattern in policy.get("media", ()) for path in run_dir.glob(pattern)]
+    # A glob can descend through a linked chunk or scenario, or step out with `..`. Never unlink through it.
+    matches = dict.fromkeys(
+        path for pattern in policy.get("media", ()) if _safe_media_pattern(pattern)
+        for path in run_dir.glob(pattern) if _inside_run(run_dir, path))
+    # A selected directory already covers every match beneath it.
+    paths = [path for path in matches if matches.keys().isdisjoint(path.parents)]
     if not paths:
         return None
-    size = sum(_dir_size(path) if path.is_dir() else path.lstat().st_size for path in paths)
+    size = sum(_dir_size(path) if path.is_dir() and not path.is_symlink() else path.lstat().st_size for path in paths)
     entry = {"run_id": run_dir.name, "workflow": workflow, "bytes": size,
              "status": meta.get("status"), "ended_at": meta.get("ended_at")}
     if dry_run:
@@ -882,7 +1029,7 @@ def _strip_media(run_dir: Path, workflow: str, policy: dict, meta: dict, dry_run
 
 
 def _remove_run(run_dir: Path, workflow: str, meta: dict | None, cfg: dict, dry_run: bool,
-                verbose: bool) -> dict | None:
+                verbose: bool, *, index: Path | None = None) -> dict | None:
     """Delete one whole run, leaving its index row and a copy of its meta.json."""
     size = _dir_size(run_dir)
     entry = {"run_id": run_dir.name, "workflow": workflow, "bytes": size,
@@ -896,16 +1043,15 @@ def _remove_run(run_dir: Path, workflow: str, meta: dict | None, cfg: dict, dry_
     # Record first, delete second: a crash mid-rmtree then leaves a
     # half-empty directory the next prune finishes, with the record already
     # durable. An empty dir with no index row would read as "no logs".
-    with contextlib.suppress(Exception):
+    try:
         pruned_dir = run_dir.parent / ".pruned"
         pruned_dir.mkdir(parents=True, exist_ok=True)
         if meta is not None:
             _atomic_write_json(pruned_dir / f"{run_dir.name}.meta.json", meta)
-        _append_line(index_path(cfg), {
+        _append_line(index or index_path(cfg), {
             "schema_version": SCHEMA_VERSION, "run_id": run_dir.name,
             "workflow": workflow, "node": _node(), "status": "pruned",
             "pruned_at": _iso(), "data_present": False, "bytes_freed": size})
-    try:
         shutil.rmtree(run_dir)
     except Exception as exc:
         print(f"prune: failed to remove {run_dir}: {exc}", file=sys.stderr)
@@ -918,27 +1064,65 @@ def _remove_run(run_dir: Path, workflow: str, meta: dict | None, cfg: dict, dry_
     return entry
 
 
+def _media_retention_days(policy: dict, meta: dict) -> float:
+    days = float(policy["media_days"])
+    if not policy.get("media_only"):
+        return days
+    status = meta.get("status")
+    if status not in ("ok", "fail", "timeout", "interrupted") or not meta.get("ended_at"):
+        return 0
+    summary = meta.get("summary")
+    if status != "ok" or (isinstance(summary, dict) and summary.get("complete") is False):
+        failed_days = policy.get("failed_media_days")
+        return max(days, float(failed_days)) if failed_days else 0
+    return days
+
+
+def _strip_if_aged(run_dir: Path, root: Path, workflow: str, policy: dict, cfg: dict,
+                   dry_run: bool, verbose: bool) -> dict | None:
+    if _path_not_deletable(run_dir, root, workflow):
+        return None
+    with contextlib.ExitStack() as stack:
+        # Serialize metadata replacement with other pruners and attached writers. A campaign can also resume.
+        mode = (fcntl.LOCK_SH if dry_run else fcntl.LOCK_EX) | fcntl.LOCK_NB
+        try:
+            if lock_name := policy.get("media_lock"):
+                lock = stack.enter_context((run_dir / lock_name).open("rb"))
+                fcntl.flock(lock, mode)
+            directory = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, directory)
+            fcntl.flock(directory, mode)
+        except (FileNotFoundError, BlockingIOError):
+            return None
+        meta = _read_meta(run_dir)
+        if _meta_not_deletable(meta, cfg):
+            return None
+        days = _media_retention_days(policy, meta)
+        if not days or _age_days(meta) < days:
+            return None
+        return _strip_media(run_dir, workflow, policy, meta, dry_run, verbose)
+
+
 def _strip_aged_media(runs: list[Path], root: Path, workflow: str, policy: dict, cfg: dict, deadline: float,
-                      dry_run: bool, verbose: bool) -> list[dict]:
-    """Strip every run past `media_days` and outside the newest `media_keep_runs`."""
-    media_days = policy.get("media_days")
-    if not media_days:
+                      dry_run: bool, verbose: bool, references: set[str]) -> list[dict]:
+    """Strip unpinned media past its age window and outside the newest media_keep_runs."""
+    if policy.get("enabled") is False or not policy.get("media_days"):
         return []
     stripped = []
     for run_dir in runs[:-int(policy.get("media_keep_runs", 0)) or None]:
         if time.time() > deadline:
             break
-        meta = _read_meta(run_dir)
-        if meta is None or _age_days(meta) < float(media_days) or why_not_deletable(run_dir, root, workflow, cfg):
+        if run_dir.name in references:
             continue
-        entry = _strip_media(run_dir, workflow, policy, meta, dry_run, verbose)
+        entry = _strip_if_aged(run_dir, root, workflow, policy, cfg, dry_run, verbose)
         if entry:
             stripped.append(entry)
     return stripped
 
 
 def prune(workflow: str, cfg: dict | None = None, dry_run: bool = True,
-          budget_s: float | None = None, verbose: bool = True) -> list[dict]:
+          budget_s: float | None = None, verbose: bool = True,
+          *, root: Path | None = None, references: set[str] | None = None) -> list[dict]:
     """Delete the oldest runs of one workflow past its retention policy.
 
     `media_days` takes a run's heavy `media` paths long before keep_days takes the run, so the small
@@ -951,7 +1135,7 @@ def prune(workflow: str, cfg: dict | None = None, dry_run: bool = True,
     workflow's own runs: a sim lane's ros-draw runs never push a real one out."""
     cfg = cfg or load_config()
     removed: list[dict] = []
-    root = log_root(cfg)
+    root = Path(root).expanduser() if root is not None else log_root(cfg)
     wf_dir = root / workflow
     if not wf_dir.is_dir():
         return removed
@@ -962,7 +1146,12 @@ def prune(workflow: str, cfg: dict | None = None, dry_run: bool = True,
                         if p.is_dir() and RUN_ID_RE.match(p.name))
     adopted = {p.name for p in candidates if (p / ADOPTED).is_file()}
     policies = {False: retention_for(workflow, cfg), True: retention_for(ADOPTED_POLICY, cfg)}
-    protected = _kept_by_count(candidates, adopted, policies)
+    # Starts never contact another node for citations. Only an explicit prune supplies a fresh snapshot.
+    if policies[False].get("reference_reader") and references is None:
+        policies[False] = {**policies[False], "enabled": False}
+    references = references or set()
+    cited = {p.name for p in candidates if p.name in references or p.name[-4:] in references}
+    protected = _kept_by_count(candidates, adopted, policies) | cited
 
     for run_dir in candidates:
         if time.time() > deadline:
@@ -979,11 +1168,13 @@ def prune(workflow: str, cfg: dict | None = None, dry_run: bool = True,
         reason = why_not_deletable(run_dir, root, workflow, cfg)
         if reason:
             continue
-        entry = _remove_run(run_dir, workflow, meta, cfg, dry_run, verbose)
+        entry = _remove_run(run_dir, workflow, meta, cfg, dry_run, verbose,
+                            index=root / "index.jsonl")
         if entry:
             removed.append(entry)
-    own = [p for p in candidates if p.name not in adopted | {entry["run_id"] for entry in removed}]
-    return removed + _strip_aged_media(own, root, workflow, policies[False], cfg, deadline, dry_run, verbose)
+    excluded = adopted | {entry["run_id"] for entry in removed}
+    own = [p for p in candidates if p.name not in excluded]
+    return removed + _strip_aged_media(own, root, workflow, policies[False], cfg, deadline, dry_run, verbose, cited)
 
 
 ADOPTED = "ADOPTED"
@@ -994,13 +1185,46 @@ ADOPTED_POLICY = "adopted"
 def _rows_by_run(index: Path) -> dict[str, dict]:
     """Another log root's index, one merged row per run (as index_runs does)."""
     merged: dict[str, dict] = {}
-    with contextlib.suppress(OSError):
-        for line in index.read_text(errors="replace").splitlines():
-            with contextlib.suppress(ValueError):
-                row = json.loads(line)
-                if isinstance(row, dict) and row.get("run_id"):
-                    merged.setdefault(row["run_id"], {}).update(row)
+    for line in _read_index_lines(index, strict=False):
+        with contextlib.suppress(ValueError):
+            row = _index_row(line)
+            merged.setdefault(row["run_id"], {}).update(row)
     return merged
+
+
+def _adopted_index_row(run_dir: Path, dest: Path, workflow: str, meta: dict,
+                       source_row: dict) -> dict:
+    node = meta.get("node", {})
+    row = {
+        "schema_version": SCHEMA_VERSION, "run_id": run_dir.name, "workflow": workflow,
+        "node": node.get("hostname", _node()), "started_at": meta.get("started_at"),
+        "git": meta.get("git", {}).get("short"), "dirty": meta.get("git", {}).get("dirty"),
+        "key": meta.get("key", {}), "exit_code": meta.get("exit_code"), "ended_at": meta.get("ended_at"),
+        "duration_s": meta.get("duration_s"), "counters": meta.get("counters", {}),
+        "summary": meta.get("summary"),
+        **source_row,
+        "status": meta.get("status"), "dir": str(dest), "adopted_from": str(run_dir), "t": _iso(),
+    }
+    row.pop("pid", None)   # the lane container's, meaningless here
+    return row
+
+
+def _move_adopted_run(run_dir: Path, dest: Path, workflow: str, meta: dict,
+                      source: Path, source_row: dict, cfg: dict) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(run_dir), str(dest))
+    _atomic_write_json(dest / ADOPTED, {"from": str(run_dir), "at": _iso(), "policy": ADOPTED_POLICY})
+    row = _adopted_index_row(run_dir, dest, workflow, meta, source_row)
+    _append_line(index_path(cfg), row)
+    _append_line(source / "index.jsonl", {
+        "schema_version": SCHEMA_VERSION, "run_id": run_dir.name,
+        "workflow": workflow, "status": meta.get("status"),
+        "dir": str(dest), "adopted_to": str(dest), "t": _iso(),
+    })
+    latest = dest.parent / "latest"
+    with contextlib.suppress(OSError):
+        if not latest.is_symlink() or os.readlink(latest) < dest.name:
+            _update_latest(dest.parent, dest)
 
 
 def adopt(source: Path, cfg: dict | None = None, *, dry_run: bool = False) -> dict:
@@ -1037,29 +1261,9 @@ def adopt(source: Path, cfg: dict | None = None, *, dry_run: bool = False) -> di
                 continue
             entry.update(bytes=_dir_size(run_dir), dir=str(dest))
             out["adopted"].append(entry)
-            if dry_run:
-                continue
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(run_dir), str(dest))
-            _atomic_write_json(dest / ADOPTED, {"from": str(run_dir), "at": _iso(), "policy": ADOPTED_POLICY})
-            node = meta.get("node", {})
-            row = {"schema_version": SCHEMA_VERSION, "run_id": run_dir.name, "workflow": wf_dir.name,
-                   "node": node.get("hostname", _node()), "started_at": meta.get("started_at"),
-                   "git": meta.get("git", {}).get("short"), "dirty": meta.get("git", {}).get("dirty"),
-                   "key": meta.get("key", {}), "exit_code": meta.get("exit_code"), "ended_at": meta.get("ended_at"),
-                   "duration_s": meta.get("duration_s"), "counters": meta.get("counters", {}),
-                   "summary": meta.get("summary"),
-                   **rows.get(run_dir.name, {}),
-                   "status": meta.get("status"), "dir": str(dest), "adopted_from": str(run_dir), "t": _iso()}
-            row.pop("pid", None)   # the lane container's, meaningless here
-            _append_line(index_path(cfg), row)
-            _append_line(source / "index.jsonl", {"schema_version": SCHEMA_VERSION, "run_id": run_dir.name,
-                                                  "workflow": wf_dir.name, "status": meta.get("status"),
-                                                  "dir": str(dest), "adopted_to": str(dest), "t": _iso()})
-            latest = dest.parent / "latest"
-            with contextlib.suppress(OSError):
-                if not latest.is_symlink() or os.readlink(latest) < dest.name:
-                    _update_latest(dest.parent, dest)
+            if not dry_run:
+                _move_adopted_run(run_dir, dest, wf_dir.name, meta, source,
+                                  rows.get(run_dir.name, {}), cfg)
     out["bytes_after"] = out["bytes_before"] - sum(e["bytes"] for e in out["adopted"]) if dry_run else \
         _dir_size(source)
     return out
@@ -1068,10 +1272,12 @@ def adopt(source: Path, cfg: dict | None = None, *, dry_run: bool = False) -> di
 def _dir_size(path: Path) -> int:
     total = 0
     with contextlib.suppress(Exception):
-        for root_dir, _dirs, files in os.walk(path):
-            for name in files:
+        for root_dir, dirs, files in os.walk(path):
+            parent = Path(root_dir)
+            # os.walk lists links to directories in dirs, even when it does not follow them.
+            for name in files + [name for name in dirs if (parent / name).is_symlink()]:
                 with contextlib.suppress(OSError):
-                    total += (Path(root_dir) / name).stat().st_size
+                    total += (parent / name).lstat().st_size
     return total
 
 
@@ -1112,21 +1318,21 @@ def init(workflow: str, *, meta: dict | None = None,
     """Create a run directory and become the current run."""
     global _CURRENT
     cfg = load_config()
-    base = Path(root).expanduser() if root else log_root(cfg)
+    base = Path(root).expanduser() if root is not None else log_root(cfg)
     run_id = _mint_run_id()
     run_dir = base / workflow / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
 
     if owns_console is None:
         owns_console = os.environ.get("TATBOT_RUN_CONSOLE") != "shell"
-    run = RunLog(run_dir, workflow, run_id, owns_console=owns_console)
+    run = RunLog(run_dir, workflow, run_id, owns_console=owns_console, root=base)
 
     payload = collect_meta(workflow, argv=argv, extra=meta)
     payload["run_id"] = run_id
     payload["retention"] = retention_for(workflow, cfg)
     _atomic_write_json(run.meta_path, payload)
     run.event("run.start", workflow=workflow, argv=payload["cmd"]["argv"])
-    index_append(run, payload, terminal=False, cfg=cfg)
+    index_append(run, payload, terminal=False)
     _update_latest(base / workflow, run_dir)
 
     if attach_logging:
@@ -1134,12 +1340,26 @@ def init(workflow: str, *, meta: dict | None = None,
     if emit_banner:
         _emit(banner("start", run_id, f"pid={payload['node']['pid']} log={run_dir}"))
     if prune_first:
-        # Before any hardware connection, and synchronous on purpose: the
-        # deletions then land in THIS run's console.log where an agent will
-        # find them, and no orphaned rm -rf outlives a killed run.
+        # Prune synchronously before connecting hardware so no background deletion outlives the run.
+        # The shell launcher starts tee after begin returns, so prune notices go to stderr.
         with contextlib.suppress(Exception):
-            prune(workflow, cfg=cfg, dry_run=False, verbose=True)
+            prune(workflow, cfg=cfg, dry_run=False, verbose=True, root=base)
     _CURRENT = run
+    return run
+
+
+def _join_run(path: Path, *, workflow: str | None = None, run_id: str | None = None,
+              owns_console: bool = True) -> RunLog:
+    """Open a writer on the existing run's timeline."""
+    run = RunLog(path, workflow or path.parent.name, run_id or path.name, owns_console=owns_console)
+    meta = run.read_meta()
+    started = meta.get("started_at") if isinstance(meta, dict) else None
+    if isinstance(started, str):
+        with contextlib.suppress(ValueError, OverflowError, OSError):
+            dt = datetime.fromisoformat(started.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            run.started_at = dt.timestamp()
     return run
 
 
@@ -1148,9 +1368,8 @@ def attach(run_dir=None, *, attach_logging: bool = True,
            file_level: int = logging.DEBUG) -> RunLog | None:
     """Join a run a parent process already created. None if there is none.
 
-    Absence is a NORMAL condition — a bench test, a hand-run lerobot-record, a
-    vision script run directly. Callers must keep working when this returns
-    None.
+    Bench tests and directly invoked scripts can run without a parent log.
+    Callers must keep working when this returns None.
     """
     global _CURRENT
     if _CURRENT is not None:
@@ -1161,10 +1380,9 @@ def attach(run_dir=None, *, attach_logging: bool = True,
     path = Path(target).expanduser()
     if not path.is_dir():
         return None
-    run_id = os.environ.get("TATBOT_RUN_ID") or path.name
-    workflow = os.environ.get("TATBOT_RUN_WORKFLOW") or path.parent.name
-    owns_console = os.environ.get("TATBOT_RUN_CONSOLE") != "shell"
-    run = RunLog(path, workflow, run_id, owns_console=owns_console)
+    run = _join_run(path, run_id=os.environ.get("TATBOT_RUN_ID"),
+                    workflow=os.environ.get("TATBOT_RUN_WORKFLOW"),
+                    owns_console=os.environ.get("TATBOT_RUN_CONSOLE") != "shell")
     if attach_logging:
         run.attach_logging(console_level=console_level, file_level=file_level)
     _CURRENT = run
@@ -1195,11 +1413,11 @@ SSH = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
 
 HELP = """tatbot-logs — find and read the full log of any tatbot run.
 
-  tatbot-logs last rollout              the most recent run of a workflow
-  tatbot-logs show <run-id>             one run: meta, errors, console tail
+  tatbot-logs last ros-draw             the most recent run of a workflow
+  tatbot-logs show <run-id>             one run: meta, files, console tail
   tatbot-logs tail <run-id> -f          follow a run that is still going
   tatbot-logs list [workflow]           recent runs, newest last
-  tatbot-logs fetch <run-id>            copy a remote run here (skips media)
+  tatbot-logs fetch <run-id> [--all]    copy a remote run here, including ROS bags by default
   tatbot-logs count ros-draw            how many launches the index holds (reconcile before/after)
 
 A run id carries its node, so it is self-locating:
@@ -1208,13 +1426,14 @@ A run id carries its node, so it is self-locating:
   └ UTC start        └ node └ unique
 
   tatbot-logs show 20260821T164233Z-<node>-a3f1  # ssh's to that node by itself
-  tatbot-logs list --all-nodes                   # sweep every known node
+  tatbot-logs list --all-nodes                   # skip retired nodes by default
 
 Runs live in <log root>/<workflow>/<run-id>/ on the node that produced them
-(`root` prints the log root). console.log holds more than the terminal showed.
-`list` shows which workflows this node holds runs for.
+(`root` prints the log root). For a shell run, `tail <run-id>` reads captured
+stdout/stderr. Use `tail <run-id> --file debug.log` for attached Python logs.
+`list` prints recent runs (newest last); `du` lists disk use per workflow.
 
-Other commands: du, prune [--yes], adopt <root>, reindex [--legacy], compact,
+Other commands: du, prune [--yes], adopt <root>, reindex --legacy, compact,
 selftest. `adopt <root>` moves another log root's finished runs (a sim lane's,
 which `tatbot ros down` adopts by itself) here and indexes them.
 `count <workflow> --expect N --before M` exits 1 unless exactly N launches were
@@ -1224,7 +1443,7 @@ uncommanded (the 2026-08-24 lesson).
 
 
 def _node_of(run_id: str) -> str | None:
-    m = re.match(r"^\d{8}T\d{6}Z-([a-z0-9][a-z0-9_.-]*)-[0-9a-f]{4}$", run_id)
+    m = RUN_ID_RE.match(run_id)
     return m.group(1) if m else None
 
 
@@ -1248,7 +1467,7 @@ def _remote_argv(node: str, args: list[str], nmap: dict | None = None) -> list[s
 
 
 def _remote(node: str, args: list[str]) -> tuple[int, str]:
-    """Run this same CLI on another node; fall back to reading its index."""
+    """Run this same CLI on another node over ssh."""
     try:
         cmd = _remote_argv(node, args)
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
@@ -1350,51 +1569,66 @@ def _cmd_last(args) -> int:
     return _show_run(run_id, tail=args.tail)
 
 
-def _find_local(run_id: str) -> Path | None:
-    root = log_root()
-    if not root.is_dir():
-        return None
-    for wf_dir in root.iterdir():
-        if not wf_dir.is_dir():
-            continue
-        exact = wf_dir / run_id
-        if exact.is_dir():
-            return exact
-        for cand in wf_dir.glob(f"{run_id}*"):
-            if cand.is_dir() and RUN_ID_RE.match(cand.name):
-                return cand
-    remote = root / ".remote"
-    if remote.is_dir():
-        for cand in remote.glob(f"*/*/{run_id}*"):
+def _find_in_workflow(wf_dir: Path, run_id: str) -> Path | None:
+    exact = wf_dir / run_id
+    if exact.is_dir():
+        return exact
+    for cand in wf_dir.glob(f"{run_id}*"):
+        if cand.is_dir() and RUN_ID_RE.match(cand.name):
+            return cand
+    return None
+
+
+def _find_fetched(remote: Path, run_id: str) -> Path | None:
+    for pattern in (f"*/{run_id}*", f"*/*/{run_id}*"):
+        for cand in remote.glob(pattern):
             if cand.is_dir():
                 return cand
     return None
 
 
+def _find_local(run_id: str) -> Path | None:
+    root = log_root()
+    if not root.is_dir():
+        return None
+    for wf_dir in root.iterdir():
+        if wf_dir.is_dir():
+            found = _find_in_workflow(wf_dir, run_id)
+            if found is not None:
+                return found
+    return _find_fetched(root / ".remote", run_id)
+
+
+def _show_missing_run(run_id: str, tail: int) -> int:
+    row = next((r for r in index_runs() if r.get("run_id") == run_id), None)
+    if row and row.get("status") == "pruned":
+        print(f"{run_id}: pruned {row.get('pruned_at')} — data deleted by "
+              f"retention, record kept")
+        meta = (log_root() / row.get("workflow", "") / ".pruned"
+                / f"{run_id}.meta.json")
+        if meta.is_file():
+            print(meta.read_text())
+        return 0
+    node = _node_of(run_id)
+    if node and node != _node():
+        code, out = _remote(node, ["show", run_id, "--tail", str(tail)])
+        print(out.rstrip())
+        return code
+    print(f"{run_id}: not found on {_node()}", file=sys.stderr)
+    return 1
+
+
 def _show_run(run_id: str, tail: int = 40) -> int:
     run_dir = _find_local(run_id)
     if run_dir is None:
-        node = _node_of(run_id)
-        if node and node != _node():
-            code, out = _remote(node, ["show", run_id, "--tail", str(tail)])
-            print(out.rstrip())
-            return code
-        row = next((r for r in index_runs() if r.get("run_id") == run_id), None)
-        if row and row.get("status") == "pruned":
-            print(f"{run_id}: pruned {row.get('pruned_at')} — data deleted by "
-                  f"retention, record kept")
-            meta = (log_root() / row.get("workflow", "") / ".pruned"
-                    / f"{run_id}.meta.json")
-            if meta.is_file():
-                print(meta.read_text())
-            return 0
-        print(f"{run_id}: not found on {_node()}", file=sys.stderr)
-        return 1
+        return _show_missing_run(run_id, tail)
     meta = _read_meta(run_dir) or {}
     print(f"run     {run_dir.name}")
     print(f"dir     {run_dir}")
     print(f"status  {meta.get('status')} exit={meta.get('exit_code')} "
           f"duration={meta.get('duration_s')}s")
+    if meta_status(meta) == "running" and (wait := live_ci_wait(meta)) is not None:
+        print(f"wait    {format_ci_wait(wait)}")
     git = meta.get("git", {})
     print(f"git     {git.get('short')} {git.get('branch')} "
           f"dirty={git.get('dirty')} behind={git.get('behind')}")
@@ -1442,8 +1676,6 @@ def _cmd_fetch(args) -> int:
         return 1
     dest = log_root() / ".remote" / node
     dest.mkdir(parents=True, exist_ok=True)
-    # Media is excluded by default: a vision run is tens of GB and an agent
-    # wants meta/console/events, not frames. --all opts in.
     excludes = [] if args.all else [
         "--exclude=poe/", "--exclude=rs/", "--exclude=*.rrd", "--exclude=*.z16",
         "--exclude=*.jpg", "--exclude=*.png", "--exclude=*.mp4"]
@@ -1454,7 +1686,8 @@ def _cmd_fetch(args) -> int:
     code, out = _remote(node, ["root"])
     root = out.strip().splitlines()[-1] if code == 0 and out.strip() else "~/tatbot-logs"
     src = f"{target}:{root}/*/{args.run_id}*/"
-    cmd = (["rsync", "-a", "--partial", "--info=progress2"] + excludes
+    cmd = (["rsync", "-a", "--partial", "--info=progress2"]
+           + (fleet.copy_cap(nmap, node) if fleet is not None and node in nmap else []) + excludes
            + ["-e", " ".join(SSH[:1] + SSH[2:])]
            + [src, str(dest / args.run_id) + "/"])
     print(" ".join(cmd))
@@ -1505,18 +1738,45 @@ def _cmd_du(args) -> int:
     return 0
 
 
+def _prune_references(cfg: dict, workflows: list[str]) -> dict[str, set[str]]:
+    """Get each configured reader's snapshot before making any pruning decisions."""
+    readers = {}
+    for wf in workflows:
+        policy = retention_for(wf, cfg)
+        reader = policy.get("reference_reader")
+        if not reader or reader in readers or policy.get("enabled") is False or not (log_root(cfg) / wf).is_dir():
+            continue
+        repo = _repo_root()
+        if repo is None:
+            raise ValueError(f"cannot locate the repository for {reader}")
+        result = subprocess.run([sys.executable, str(repo / reader)], cwd=repo, capture_output=True,
+                                text=True, check=True, timeout=20)
+        ids = json.loads(result.stdout)
+        if not isinstance(ids, list) or not all(isinstance(i, str) and (RUN_ID_RE.fullmatch(i) or
+                                                re.fullmatch(r"[0-9a-f]{4}", i)) for i in ids):
+            raise ValueError(f"{reader}: expected an array of run IDs or four-hex suffixes")
+        readers[reader] = set(ids)
+    return readers
+
+
 def _cmd_prune(args) -> int:
     cfg = load_config()
     workflows = ([args.workflow] if args.workflow
                  else sorted(p.name for p in log_root(cfg).iterdir() if p.is_dir()))
     if not args.yes:
         print("dry run — nothing will be deleted. Add --yes to execute.\n")
+    try:
+        readers = _prune_references(cfg, workflows)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"prune: could not read retention references: {exc}", file=sys.stderr)
+        return 1
     freed = 0
     for wf in workflows:
         if wf.startswith("."):
             continue
         for entry in prune(wf, cfg=cfg, dry_run=not args.yes,
-                           budget_s=args.budget, verbose=True):
+                           budget_s=args.budget, verbose=True,
+                           references=readers.get(retention_for(wf, cfg).get("reference_reader"))):
             freed += entry["bytes"]
     print(f"\n{'freed' if args.yes else 'would free'} {_human(freed)}")
     return 0
@@ -1578,7 +1838,11 @@ def _cmd_compact(args) -> int:
     path = index_path(cfg)
     path.parent.mkdir(parents=True, exist_ok=True)
     with _flocked(path, os.O_RDONLY | os.O_CREAT):
-        runs = index_runs(cfg)
+        try:
+            runs = index_runs(cfg, strict=True)
+        except (OSError, ValueError) as exc:
+            print(f"compact: cannot read {path}: {exc}", file=sys.stderr)
+            return 1
         tmp = path.with_suffix(".jsonl.tmp")
         tmp.write_text("".join(json.dumps(r, default=str) + "\n" for r in runs))
         os.replace(tmp, path)
@@ -1630,14 +1894,7 @@ def _cmd_begin(args) -> int:
 
 def _cmd_end(args) -> int:
     path = Path(args.dir)
-    run = RunLog(path, path.parent.name, path.name)
-    meta = _read_meta(path) or {}
-    started = meta.get("started_at")
-    if started:
-        with contextlib.suppress(Exception):
-            dt = datetime.strptime(started[:19], "%Y-%m-%dT%H:%M:%S").replace(
-                tzinfo=timezone.utc)
-            run.started_at = time.time() - (_utcnow() - dt).total_seconds()
+    run = _join_run(path)
     run.finalize(args.exit_code)
     meta = _read_meta(path) or {}
     _emit(banner("end", path.name,
@@ -1646,25 +1903,12 @@ def _cmd_end(args) -> int:
     return 0
 
 
-def _cmd_event(args) -> int:
-    path = Path(args.dir)
-    run = RunLog(path, path.parent.name, path.name)
-    fields = {}
-    for pair in args.fields or []:
-        key, _, val = pair.partition("=")
-        fields[key] = val
-    run.event(args.kind, **fields)
-    return 0
-
-
 def _cmd_artifact(args) -> int:
-    path = Path(args.dir)
-    run = RunLog(path, path.parent.name, path.name)
-    run.artifact(args.path)
+    _join_run(Path(args.dir)).artifact(args.path)
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def _build_parser():
     import argparse
     parser = argparse.ArgumentParser(
         prog="tatbot-logs", description=HELP,
@@ -1704,13 +1948,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--file", default="console.log")
     p.set_defaults(func=_cmd_tail)
 
-    p = sub.add_parser("fetch", help="copy a remote run here (skips media)")
+    p = sub.add_parser("fetch", help="copy a remote run here using path exclusions by default")
     p.add_argument("run_id")
     p.add_argument("--node")
-    p.add_argument("--all", action="store_true")
+    p.add_argument("--all", action="store_true",
+                   help="include poe/ and rs/ directories and files matching *.rrd, *.z16, *.jpg, *.png or *.mp4")
     p.set_defaults(func=_cmd_fetch)
 
-    p = sub.add_parser("count", help="launch count of a workflow (its `running` index rows)")
+    p = sub.add_parser("count", help="count distinct runs with a recorded start for this exact workflow")
     p.add_argument("workflow")
     p.add_argument("--expect", type=int, default=None,
                    help="with --before: exit 1 unless exactly this many launches were added")
@@ -1732,7 +1977,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=_cmd_adopt)
 
-    p = sub.add_parser("reindex", help="index pre-runlog files for visibility")
+    p = sub.add_parser("reindex", help="index pre-runlog files for visibility (requires --legacy)")
     p.add_argument("--legacy", action="store_true")
     p.set_defaults(func=_cmd_reindex)
 
@@ -1755,18 +2000,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--exit-code", type=int, default=0)
     p.set_defaults(func=_cmd_end)
 
-    p = sub.add_parser("event")
-    p.add_argument("--dir", required=True)
-    p.add_argument("--kind", required=True)
-    p.add_argument("fields", nargs="*")
-    p.set_defaults(func=_cmd_event)
-
     p = sub.add_parser("artifact")
     p.add_argument("--dir", required=True)
     p.add_argument("--path", required=True)
     p.set_defaults(func=_cmd_artifact)
 
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
     if not getattr(args, "cmd", None):
         print(HELP)
         return 0

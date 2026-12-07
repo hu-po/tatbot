@@ -1,14 +1,30 @@
-"""Measured-depth admission and source-balanced fusion evidence. No motion API."""
+"""Measured-depth admission filtering. No motion API."""
 from __future__ import annotations
 
 import numpy as np
+
+
+def _edge_pixels(raw, valid, units, limit_m):
+    """Mark both pixels of each valid horizontal or vertical pair over the depth limit."""
+    depth_counts = raw.astype(np.int32)
+    edges = np.zeros_like(valid)
+
+    between_rows = valid[:-1] & valid[1:] & (np.abs(np.diff(depth_counts, axis=0)) * units > limit_m)
+    edges[:-1] |= between_rows
+    edges[1:] |= between_rows
+
+    between_columns = valid[:, :-1] & valid[:, 1:] & (np.abs(np.diff(depth_counts, axis=1)) * units > limit_m)
+    edges[:, :-1] |= between_columns
+    edges[:, 1:] |= between_columns
+    return edges
 
 
 def filter_depth(depth, units, support=None, frames=None, temporal_mad=None, *, options=None):
     """Reject unreliable measurements; never fill or persist missing pixels.
 
     Defaults are conservative software filters, not physical accuracy claims.
-    Legacy captures without temporal evidence retain an explicit unknown count.
+    Legacy captures without temporal evidence record temporal_evidence: False
+    and leave the low_support and unstable counts at 0.
     """
     opts = {} if options is None else options
     if not isinstance(opts, dict) or set(opts)-{
@@ -32,7 +48,7 @@ def filter_depth(depth, units, support=None, frames=None, temporal_mad=None, *, 
                 or frames is None or not 1 <= frames <= 255
                 or np.any(support < 0) or np.any(support > frames)):
             raise ValueError('invalid temporal support evidence')
-        keep = support >= int(np.ceil(frames*fraction))
+        keep = support/frames >= fraction
         counts['low_support'] = int((valid & ~keep).sum())
         valid &= keep
     if temporal_mad is not None:
@@ -42,28 +58,17 @@ def filter_depth(depth, units, support=None, frames=None, temporal_mad=None, *, 
         keep = mad <= temporal_limit
         counts['unstable'] = int((valid & ~keep).sum())
         valid &= keep
-    # Reject both sides of measured discontinuities, never wrap image borders.
-    z = raw.astype(float)*units
-    discontinuity = np.zeros_like(valid)
-    for axis in (0, 1):
-        lo, hi = [slice(None)]*2, [slice(None)]*2
-        lo[axis], hi[axis] = slice(None, -1), slice(1, None)
-        lo, hi = tuple(lo), tuple(hi)
-        jump = valid[lo] & valid[hi] & (np.abs(z[lo]-z[hi]) > edge)
-        discontinuity[lo] |= jump
-        discontinuity[hi] |= jump
-    counts['edge'] = int((valid & discontinuity).sum())
+    discontinuity = _edge_pixels(raw, valid, units, edge)
+    counts['edge'] = int(discontinuity.sum())
     valid &= ~discontinuity
-    neighbors = np.zeros_like(raw, dtype=np.uint8)
-    padded_z = np.pad(z, 1, constant_values=np.nan)
-    padded_valid = np.pad(valid, 1)
-    radius = np.maximum(edge, z*.01)
-    for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-        other = padded_z[1+dy:1+dy+raw.shape[0], 1+dx:1+dx+raw.shape[1]]
-        seen = padded_valid[1+dy:1+dy+raw.shape[0], 1+dx:1+dx+raw.shape[1]]
-        neighbors += seen & (np.abs(other-z) <= radius)
-    counts['isolated'] = int((valid & (neighbors == 0)).sum())
-    valid &= neighbors > 0
+    # Every surviving adjacent pair already passed the depth-step test.
+    has_neighbor = np.zeros_like(valid)
+    has_neighbor[:-1] |= valid[1:]
+    has_neighbor[1:] |= valid[:-1]
+    has_neighbor[:, :-1] |= valid[:, 1:]
+    has_neighbor[:, 1:] |= valid[:, :-1]
+    counts['isolated'] = int((valid & ~has_neighbor).sum())
+    valid &= has_neighbor
     return np.where(valid, raw, 0).astype(np.uint16), {
         'pixels': int(raw.size), 'accepted': int(valid.sum()), 'rejected': counts,
         'temporal_evidence': support is not None and temporal_mad is not None,

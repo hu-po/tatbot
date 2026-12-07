@@ -21,31 +21,37 @@ def flying(motion, **fly):
     return {**motion, "draw": {**motion["draw"], "ends": "fly", "fly": {**motion["draw"]["fly"], **fly}}}
 
 
+def stopping(motion):
+    return {**motion, "draw": {**motion["draw"], "ends": "stop"}}
+
+
 def test_the_rate_is_the_recorded_one_and_a_stroke_takes_rate_times_time(motion):
-    assert dose.rate_hz(motion) == motion["machine"]["rate_hz"] == 51.0
-    d = dose.stroke(LINE, SPEED, motion)
-    t, _, _, _ = pl.drawing_time_law(np.array(LINE), SPEED, motion)
-    assert d.pokes.sum() == pytest.approx(51.0 * len(t) / motion["control_rate_hz"])
-    assert d.drawing_s == pytest.approx(len(t) / motion["control_rate_hz"])
+    stop = stopping(motion)
+    assert dose.rate_hz(stop) == stop["machine"]["rate_hz"] == 51.0
+    d = dose.stroke(LINE, SPEED, stop)
+    t, _, _, _ = pl.drawing_time_law(np.array(LINE), SPEED, stop)
+    assert d.pokes.sum() == pytest.approx(51.0 * len(t) / stop["control_rate_hz"])
+    assert d.drawing_s == pytest.approx(len(t) / stop["control_rate_hz"])
     assert d.steady_per_mm == pytest.approx(14.571, abs=1e-3)
-    assert dose.stroke(LINE, SPEED, motion, hz=79.0).pokes.sum() == pytest.approx(d.pokes.sum() * 79.0 / 51.0)
-    assert dose.stroke(LINE, SPEED / 2, motion).summary()["middle_per_mm"] == pytest.approx(2 * 14.571, abs=0.1)
+    assert dose.stroke(LINE, SPEED, stop, hz=79.0).pokes.sum() == pytest.approx(d.pokes.sum() * 79.0 / 51.0)
+    assert dose.stroke(LINE, SPEED / 2, stop).summary()["middle_per_mm"] == pytest.approx(2 * 14.571, abs=0.1)
 
 
 def test_a_stopping_stroke_dwells_at_its_ends_and_eases_over_its_first_millimetres(motion):
-    record = dose.stroke(LINE, SPEED, motion).summary()
+    stop = stopping(motion)
+    record = dose.stroke(LINE, SPEED, stop).summary()
     assert record["middle_per_mm"] == pytest.approx(14.6, abs=0.1)
     assert record["start_per_mm"] == pytest.approx(27.3, abs=1.0) and record["end_per_mm"] == pytest.approx(27.3, abs=1.0)
     # the last 1.5 mm of the descent and the first of the lift, at the touchdown budget: about a second each
-    down_s, up_s = dose.dwell_s(motion)
+    down_s, up_s = dose.dwell_s(stop)
     assert 0.95 < down_s < 1.15 and 0.95 < up_s < 1.15
     assert record["touchdown_pokes"] == pytest.approx(51.0 * down_s, abs=0.1)
     assert record["liftoff_pokes"] == pytest.approx(51.0 * up_s, abs=0.1)
-    settled = dose.stroke(LINE, SPEED, motion, settle_s=1.0)
+    settled = dose.stroke(LINE, SPEED, stop, settle_s=1.0)
     assert settled.touchdown == pytest.approx(51.0 * (down_s + 1.0))
     # a 6.8 mm stroke is eased over its first and last 0.9 mm: a quarter more than the steady dose along it, and
     # with its dwells over twice the steady dose end to end
-    short = dose.stroke([[0.0, 0.0], [0.0068, 0.0]], SPEED, motion)
+    short = dose.stroke([[0.0, 0.0], [0.0068, 0.0]], SPEED, stop)
     assert short.pokes.sum() / (6.8 * short.steady_per_mm) == pytest.approx(1.26, abs=0.02)
     assert short.total / (6.8 * short.steady_per_mm) > 2.0
 
@@ -88,7 +94,7 @@ def test_flying_ends_take_the_steady_dose_within_five_per_cent(motion):
 
 def test_the_flying_law_reaches_the_draw_speed_before_the_band_and_the_path_inside_the_stroke(motion):
     fly = pl.stroke_ends(flying(motion))
-    assert pl.stroke_ends(motion) is None and fly.height_m == pytest.approx(0.002)
+    assert pl.stroke_ends(stopping(motion)) is None and fly.height_m == pytest.approx(0.003)
     dt = 1.0 / motion["control_rate_hz"]
     for points in (LINE, [[0.0, 0.0], [0.003, 0.0]], ELL):
         length = tl.polyline_length(np.array(points))
@@ -160,8 +166,8 @@ def test_motion_yaml_refuses_a_bad_ends_block(tmp_path, motion):
         path.write_text(yaml.safe_dump({**motion, "draw": {**motion["draw"], **draw}}))
         return tm.load_motion(path)
 
-    assert load()["draw"]["ends"] == "stop"
-    assert load(ends="fly")["draw"]["ends"] == "fly"
+    assert load()["draw"]["ends"] == "fly"
+    assert load(ends="stop")["draw"]["ends"] == "stop"
     with pytest.raises(ValueError, match="draw.ends"):
         load(ends="whip")
     with pytest.raises(ValueError, match="draw.fly"):

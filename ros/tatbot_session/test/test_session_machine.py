@@ -93,6 +93,30 @@ def test_the_switch_runs_the_machine_only_while_asked_and_released_and_never_res
     assert machine.reply(switch)[1] >= 0.3   # the newest reply is the one before the silence, and it ages
 
 
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_off_settles_the_outstanding_request_without_restarting_it(monkeypatch, confirmed):
+    # Drive the receiver directly so off falls on either side of the reply for this command.
+    monkeypatch.setattr(machine.PiSwitch, "_run", lambda self: None)
+    switch = machine.PiSwitch("127.0.0.1", 0, 0.001)
+    try:
+        switch._seq = 10
+        reply = switch.request(True)
+        switch._take(b"MCS1 10 1 1 1")
+        switch._take(b"MCS1 11 1 0 1")
+        assert not reply.done()
+        switch._seq = 11
+        if confirmed:
+            switch._take(b"MCS1 11 1 1 1")
+        switch.set(False)
+        switch._take(b"MCS1 11 1 1 1")   # a delayed reply for the superseded command
+        assert reply.result(timeout=0) is confirmed and not switch.on
+        assert not switch.is_off()
+        switch._take(b"MCS1 12 0 0 1")
+        assert switch.is_off()
+    finally:
+        switch.close()
+
+
 def test_the_stack_names_the_switch():
     assert machine.from_stack({"machine": {"switch": "none"}}) is None
     assert machine.from_stack({}) is None
@@ -109,7 +133,7 @@ def test_the_stack_names_the_switch():
 @pytest.mark.parametrize('condition', ['off', 'asked-on', 'reported-on', 'powered', 'old-sequence', 'stale', 'missing'])
 def test_service_off_evidence_requires_a_fresh_reply_to_the_current_off_command(condition):
     switch = object.__new__(machine.PiSwitch)
-    switch._cv = threading.Condition()
+    switch._lock = threading.RLock()
     switch.period_s, switch._since = 0.02, 5
     switch.on = condition == 'asked-on'
     switch.answer = None if condition == 'missing' else machine.Answer(

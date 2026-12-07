@@ -1,6 +1,7 @@
 """Proposed trials into runs: cells on the sheet, one program per run, and the manifest the readers measure by.
 
-A run is what one `tatbot ros draw` draws: one cartridge, one depth trim, one speed (tatbot_lab.space). Runs go
+A run is what one `tatbot ros draw` draws: one cartridge, one depth trim, one speed and, in a study that varies it,
+one supply voltage (tatbot_lab.space). Runs go
 cartridge by cartridge in the study's order, and within a cartridge from the lightest ink to the darkest, so black
 comes last (2026-11-05: a 30 s rinse does not clear a heavy black run). Cells, one on each of the print's grid markers,
 are taken in its fill order (tatbot_lab.tile), skipping those this sheet has already spent; trials that find no cell
@@ -25,6 +26,7 @@ import numpy as np
 from tatbot_contracts import lab
 from tatbot_contracts.artwork import freeze_artwork
 from tatbot_contracts.canonical import canonical_digest
+from tatbot_contracts.dip import RINSE_SLOT
 from tatbot_contracts.paths import freeze_program
 
 from tatbot_lab import patterns, space, store, tile
@@ -36,7 +38,7 @@ LIVE = ("planned", "drawn", "read")
 
 @dataclass
 class Run:
-    key: tuple             # (cartridge, trim_mm, speed_mm_s)
+    key: tuple             # (cartridge, trim_mm, speed_mm_s, machine_v or None)
     trials: list[dict]
     cells: list[tile.Cell]
 
@@ -79,7 +81,7 @@ def runs(study: dict, proposed: list[dict], order: list[tile.Cell], catalog: dic
 
     def darkest(key):
         return min(lightness(catalog, t["inks"][0]) for t in groups[key])
-    keys = sorted(groups, key=lambda k: (rank[k[0]], -darkest(k), -k[1], k[2]))
+    keys = sorted(groups, key=lambda k: (rank[k[0]], -darkest(k), -k[1], k[2], k[3] or 0.0))
     free, out, left = list(order), [], []
     for key in keys:
         members = sorted(groups[key], key=lambda t: (-lightness(catalog, t["inks"][0]), t["id"]))
@@ -117,13 +119,13 @@ def _artwork(items: list[tuple[dict, tile.Cell]], tile_mm, catalog: dict, name: 
 
 
 def _inks_file(study: dict, cartridge: str, trials: list[dict], artwork: dict) -> str:
-    """One resource a trial: its ink in the study's cap, rinsed into in the water cap, its own dip values set."""
+    """One resource a trial: its ink in the study's cap, rinsed in the rinse cup, its own dip values set."""
     lines = ["format: tatbot-inks", "version: 3", "substrate: silicon_skin", "resources:"]
     for t in trials:
         ink = t["inks"][0]
         lines += [f"- id: {t['id']}", f"  tool_id: {cartridge}", f"  ink_id: {ink}", "  pen_mode: ride",
                   f"  slot: {study['palette'][ink]}", "  activation:", "    method: rinse",
-                  f"    slot: {study['palette']['water']}", "    ink_id: water"]
+                  f"    slot: {RINSE_SLOT}", "    ink_id: water"]
         if dip := space.dip_override(t["settings"]):
             lines += ["  dip:", *(f"    {key}: {value!r}" for key, value in dip.items())]
     lines.append("bindings:")
@@ -156,19 +158,20 @@ def write_run(study: dict, run: Run, p: tile.Print, sheet: str, plan_id: str, in
                        for t, cell in zip(run.trials, run.cells, strict=True)]}
     lab.cells(cells)
     (directory / "cells.json").write_text(json.dumps(cells, indent=1) + "\n")
-    cartridge, trim, speed = run.key
+    cartridge, trim, speed, volts = run.key
     return {"run": run_id, "program_sha256": canonical_digest(program), "cartridge": cartridge, "trim_mm": trim,
-            "speed_mm_s": speed, "inks": inks,
+            "speed_mm_s": speed, **({} if volts is None else {space.VOLTS: volts}), "inks": inks,
             "trials": [t["id"] for t in run.trials], "cells": [c.id for c in run.cells],
             "program": str(directory / "program" / "program.json"), "est_s": stats.get("est_s"),
-            "dips": stats.get("dips"), "draw": f"tatbot ros draw {directory / 'program' / 'program.json'} "
-                                             f"--arm {study['arm']} --trim-mm={trim:g}"}
+            "dips": stats.get("dips"),
+            "draw": ("" if volts is None else f"tatbot ros supply on --volts {volts:g} && ")
+            + f"tatbot ros draw {directory / 'program' / 'program.json'} --trim-mm={trim:g}"}
 
 
 def dips_mm(program: dict, cells: list[tile.Cell]) -> dict[str, list[float]]:
     """Where the compiled program dips, per cell: the millimetres of that cell's strokes drawn before each dip that
-    comes before one of them. The compiler dips every mm_per_dip of the cartridge's datasheet, so a cell longer than
-    that is drawn in several dip cycles, which its reading takes apart."""
+    comes before one of them. The compiler dips every mm_per_dip of the trial's resource (its override or the
+    cartridge's datasheet), so a cell longer than that is drawn in several dip cycles, which its reading takes apart."""
     drawn = {c.id: 0.0 for c in cells}
     out: dict[str, list[float]] = {c.id: [] for c in cells}
     pending = False

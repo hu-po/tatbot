@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -23,6 +24,23 @@ WEIGHT_MM = 25.0     # a marker's weight in the cell's homography falls as exp(-
 GROSS_PX = 25.0      # a marker the fit misses by more than this, on average over its corners, is a bad read
 ECC_PAD_MM = 40.0    # skin about the cell the after frame is aligned on: 2026-11-05's ~150 px at the rest view
 SHEET_PAD_MM = 15.0  # a chosen sheet's region reaches this far past its print: the tracker reads a page mm off
+
+
+def load_pairs(before: Path, after: Path, instrument: str) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Load a pair for every frame name of this instrument seen on either side of a capture."""
+    names = {p.name for directory in (before, after) for p in directory.iterdir()
+             if p.suffix.lower() in (".png", ".jpg", ".jpeg") and (p.name == "overhead.png") == (instrument == "overhead")
+             and p.is_file()}
+    if not names:
+        raise ValueError(f"no {instrument} frames in {before} or {after}")
+
+    def load_frame(path: Path) -> np.ndarray:
+        image = cv2.imread(str(path))
+        if image is None:
+            raise ValueError(f"missing or unreadable {instrument} frame: {path}")
+        return image
+
+    return [(load_frame(before / name), load_frame(after / name)) for name in sorted(names)]
 
 
 @dataclass(frozen=True)
@@ -165,7 +183,44 @@ def rectify(image: np.ndarray, h: np.ndarray, frame: Frame) -> tuple[np.ndarray,
 
 
 class UnplacedError(ValueError):
-    """A view whose before frame does not see enough of the print about a cell to place it."""
+    """A view that cannot place or align a cell onto its raster (too few markers, unusable alignment window,
+    non-converging ECC alignment, or raster outside the aligned frames)."""
+
+
+def _align_frames(before: np.ndarray, after: np.ndarray, page_to_before: np.ndarray,
+                  changed_mm) -> tuple[np.ndarray, float]:
+    """Map before-image pixels to after-image pixels by ECC on unchanged skin. Return the homography and correlation."""
+    before_gray = cv2.cvtColor(before, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    after_gray = cv2.cvtColor(after, cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+    def project_box(x0, y0, x1, y1):
+        corners = np.array([(x0, y0), (x1, y0), (x1, y1), (x0, y1)], float)
+        return cv2.perspectiveTransform(corners[None], page_to_before)[0]
+
+    bx0, by0, bx1, by1 = changed_mm[0]
+    outline = project_box(bx0 - ECC_PAD_MM, by0 - ECC_PAD_MM, bx1 + ECC_PAD_MM, by1 + ECC_PAD_MM)
+    x0, y0 = np.maximum(np.floor(outline.min(axis=0)).astype(int), 0)
+    x1, y1 = np.minimum(np.ceil(outline.max(axis=0)).astype(int), [before.shape[1], before.shape[0]])
+    mask = np.full(before_gray.shape, 255, np.uint8)
+    for box in changed_mm:
+        cv2.fillPoly(mask, [project_box(*box).astype(np.int32)], 0)
+    if x1 <= x0 or y1 <= y0:
+        raise UnplacedError("the cell's alignment window lies outside the frame")
+    window = np.s_[y0:y1, x0:x1]
+    if not mask[window].any():
+        raise UnplacedError("the alignment window has no unchanged pixels")
+    warp = np.eye(3, dtype=np.float32)
+    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_COUNT, 300, 1e-6)
+    try:
+        ecc, warp = cv2.findTransformECC(before_gray[window], after_gray[window], warp, cv2.MOTION_HOMOGRAPHY,
+                                         criteria, mask[window], 5)
+    except cv2.error as error:
+        if error.code != cv2.Error.StsNoConv:
+            raise
+        raise UnplacedError(f"after-frame ECC alignment did not converge: {error}") from error
+    window_to_image = np.array([[1, 0, x0], [0, 1, y0], [0, 0, 1]], float)
+    before_to_after = window_to_image @ warp.astype(float) @ np.linalg.inv(window_to_image)
+    return before_to_after, float(ecc)
 
 
 def pair(before: np.ndarray, after: np.ndarray, t, frame: Frame, centre_mm, changed_mm, instrument: str = "wrist",
@@ -177,30 +232,16 @@ def pair(before: np.ndarray, after: np.ndarray, t, frame: Frame, centre_mm, chan
     same; registering the after frame by its own markers cost a red block 4x its floor). `changed_mm` lists every
     box (x0, y0, x1, y1, page mm) drawn between the two frames, this cell's first and then its run's others: ECC
     aligns on the skin about the cell that did not change."""
-    h, near = homography(markers(before, t, instrument, roi), t, centre_mm)
-    if h is None:
+    page_to_before, near = homography(markers(before, t, instrument, roi), t, centre_mm)
+    if page_to_before is None:
         raise UnplacedError(f"the before frame reads fewer than {MIN_MARKERS} markers within {RADIUS_MM:g} mm of the cell")
-    ga = cv2.cvtColor(before, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    gb = cv2.cvtColor(after, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    bx0, by0, bx1, by1 = changed_mm[0]   # the cell itself: the window is it and ECC_PAD_MM of skin about it
-    window = np.array([[[bx0 - ECC_PAD_MM, by0 - ECC_PAD_MM]], [[bx1 + ECC_PAD_MM, by0 - ECC_PAD_MM]],
-                       [[bx1 + ECC_PAD_MM, by1 + ECC_PAD_MM]], [[bx0 - ECC_PAD_MM, by1 + ECC_PAD_MM]]], float)
-    outline = cv2.perspectiveTransform(window, h).reshape(-1, 2)
-    x0, y0 = np.maximum(np.floor(outline.min(axis=0)).astype(int), 0)
-    x1, y1 = np.minimum(np.ceil(outline.max(axis=0)).astype(int), [before.shape[1], before.shape[0]])
-    mask = np.full(ga.shape, 255, np.uint8)
-    for bx0, by0, bx1, by1 in changed_mm:
-        quad = cv2.perspectiveTransform(np.array([[[bx0, by0]], [[bx1, by0]], [[bx1, by1]], [[bx0, by1]]], float), h)
-        cv2.fillPoly(mask, [quad.reshape(-1, 2).astype(np.int32)], 0)
-    warp = np.eye(3, dtype=np.float32)
-    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_COUNT, 300, 1e-6)
-    ecc, warp = cv2.findTransformECC(ga[y0:y1, x0:x1], gb[y0:y1, x0:x1], warp, cv2.MOTION_HOMOGRAPHY, criteria,
-                                     mask[y0:y1, x0:x1], 5)
-    shift = np.array([[1, 0, x0], [0, 1, y0], [0, 0, 1]], float)
-    to_after = shift @ warp.astype(float) @ np.linalg.inv(shift)   # before image px -> after image px
-    raster_a, valid_a = rectify(before, h, frame)
-    raster_b, valid_b = rectify(after, to_after @ h, frame)
-    return {"before": raster_a, "after": raster_b, "valid": valid_a & valid_b, "ecc": float(ecc), "markers": near}
+    before_to_after, ecc = _align_frames(before, after, page_to_before, changed_mm)
+    raster_a, valid_a = rectify(before, page_to_before, frame)
+    raster_b, valid_b = rectify(after, before_to_after @ page_to_before, frame)
+    valid = valid_a & valid_b
+    if not valid.any():
+        raise UnplacedError("the cell's raster lies outside the aligned frames")
+    return {"before": raster_a, "after": raster_b, "valid": valid, "ecc": ecc, "markers": near}
 
 
 def fuse(pairs: list[dict]) -> dict:

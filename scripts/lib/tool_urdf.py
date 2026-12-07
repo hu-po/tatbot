@@ -1,9 +1,6 @@
-"""Each drawing arm's fitted tool in its model's URDF (urdf/tatbot.urdf, urdf/xarm7.urdf), where FK sees it.
+"""Each drawing arm's fitted tool in its model's URDF (urdf/xarm7.urdf), where FK sees it.
 
-The real rig's model used to stop at an empty ``<arm>/ee_gripper_link`` while
-the tool hung 60 mm past it, unmodelled; everything downstream carried the
-tool's length itself. Since 2026-08-30 the tool sits in a mount on the left
-finger carriage — ``<arm>/tool_mount``, a hand-placed link in the URDF whose
+The tool sits in ``<arm>/tool_mount`` — a fixed link on the arm's flange whose
 origin is the bore face and whose +z is the bore axis — and a marked block at
 the end of the URDF hangs the datasheet's body off it:
 
@@ -11,13 +8,9 @@ the end of the URDF hangs the datasheet's body off it:
   <arm>/tattoo_needle   the TCP, at the MEASURED tip when a touch-off in the
                         mount frame exists, else at the datasheet's nominal
 
-Because the mount is downstream of ``left_carriage_joint``, the needle's FK
-now depends on the carriage reading — which is the point: opening the
-carriage retracts the pen, and the model says so.
-
 The block is purely additive — existing links, joints and their transforms are
 untouched, so no existing FK answer changes. scripts/gen_tool_urdf.py writes
-it into the URDFs in git from config/workspace.yaml; the robot description
+it into the URDF in git from config/workspace.yaml; the robot description
 renders it again from the workspace as the ROS owner reads it (`rendered`), so
 the cartridge fitted there and its tip are modelled without a commit.
 """
@@ -72,7 +65,7 @@ def render_block(arm: str, spec, tip_offset, measured: bool,
         [f"       NOMINAL: no touch-off in {spec.mount_frame(arm)} yet, so the needle",
          f"       sits at the datasheet's {reach * 1000:.0f} mm along the bore axis. FK",
          "       answers about the tip are good to the datasheet, not to a measurement.",
-         "       Run the tip phase."])
+         "       Measure its tip with tatbot ros calib sweep."])
     lines = [
         BEGIN,
         f"  <!-- {spec.display_name} ({spec.tool_id}), datasheet "
@@ -146,8 +139,7 @@ def mount_links(text: str) -> set[str]:
 
 
 def drawing_arms(repo: Path, workspace: dict) -> dict[Path, list[str]]:
-    """{a model's URDF: its arms with a tool fitted}, for every configured arm its model's URDF carries (its base link
-    there: the left, the teleop leader alone, is not modelled), every such URDF listed."""
+    """Map each configured model's URDF to the arms it contains that have a fitted tool."""
     out: dict[Path, list[str]] = {}
     for arm, physical in arm_registry.load(repo).items():
         path = Path(repo) / arm_model.for_arm(arm, repo).urdf
@@ -191,7 +183,7 @@ def build(repo: Path, path: Path, fitted: list[str], workspace: dict) -> str:
         spec, at, measured = tip(repo, arm, workspace)
         if spec.mount_frame(arm) not in links:
             raise ValueError(f"{arm}: {spec.tool_id} mounts on {spec.mount_frame(arm)}, which {path.name} does not "
-                             "define — add the mount link (hand-placed, see the 2026-08-30 block).")
+                             "define — configure the mount link in the arm model and run scripts/gen_arm_urdf.py.")
         blocks.append(render_block(arm, spec, at, measured, workspace))
     if not blocks:
         return text
@@ -202,6 +194,12 @@ def build(repo: Path, path: Path, fitted: list[str], workspace: dict) -> str:
 def rendered(repo: Path, path: Path) -> str:
     """The model's URDF with each of its arms' tools as the workspace reads here (tool_spec.read_workspace): the
     committed file, byte for byte, in a checkout whose URDF is current; the fitted cartridge's on its ROS owner."""
+    repo = Path(repo).expanduser()
+    path = Path(path).expanduser().resolve()
     workspace = tool_spec.read_workspace(repo)
-    fitted = drawing_arms(repo, workspace).get(Path(path), [])
-    return build(repo, Path(path), fitted, workspace)
+    links = mount_links(path.read_text())
+    fitted = [arm for arm, physical in arm_registry.load(repo).items()
+              if f"{physical.urdf_prefix}/base_link" in links
+              and (workspace.get(physical.workspace_section) or {}).get("tool_id")
+              and (repo / arm_model.for_arm(arm, repo).urdf).resolve() == path]
+    return build(repo, path, fitted, workspace)

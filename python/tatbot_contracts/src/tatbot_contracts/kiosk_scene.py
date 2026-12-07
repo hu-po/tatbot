@@ -1,0 +1,229 @@
+"""Pure-data kiosk 3D telemetry payloads shared by ``ros/tatbot_rerun`` and ``tatbot_mcp``.
+
+Schema: ``tatbot.kiosk-scene/1`` (display only; zero ROS, Rerun, or motion authority).
+Publishes tiny JSON snapshots (~1-15 KB) on ``tatbot/display/kiosk/{plan,frame}`` so the
+portrait touchscreen renders live skin curvature, EE tip pose, recent/upcoming trajectory,
+and Z-offset trim without pulling Rerun's gRPC buffer or raw depth clouds.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import numpy as np
+
+from tatbot_contracts import ros_scene as scene
+
+SCHEMA = "tatbot.kiosk-scene/1"
+PLAN_TOPIC = "tatbot/display/kiosk/plan"
+FRAME_TOPIC = "tatbot/display/kiosk/frame"
+
+
+def sample_page_grid(
+    size_m: list[float] | tuple[float, float],
+    clear_m: list[float] | tuple[float, float],
+    surface: Any = None,
+    *,
+    nx: int = 21,
+    ny: int = 21,
+) -> dict[str, Any]:
+    """Sample the active flat or curved ``PageSurface`` onto a regular page-local height grid."""
+    w, h = float(size_m[0]), float(size_m[1])
+    cw, ch = float(clear_m[0]), float(clear_m[1])
+    xs = np.linspace(-w / 2.0, w / 2.0, nx)
+    ys = np.linspace(-h / 2.0, h / 2.0, ny)
+    gx, gy = np.meshgrid(xs, ys)
+    pts_2d = np.column_stack([gx.ravel(), gy.ravel()])
+    pts_3d = scene.page_local(pts_2d, surface, chart=False, within_fit=True)
+    heights = [round(float(z), 6) for z in pts_3d[:, 2]]
+    return {
+        "width_m": round(w, 5),
+        "height_m": round(h, 5),
+        "clear_width_m": round(cw, 5),
+        "clear_height_m": round(ch, 5),
+        "radius_m": 0.0,
+        "grid_nx": nx,
+        "grid_ny": ny,
+        "heights_m": heights,
+    }
+
+
+def _stroke_entries(run: Any) -> list[dict[str, Any]]:
+    if run is None or not getattr(run, "planned", None):
+        return []
+    entries: list[dict[str, Any]] = []
+    for op_id, pts in run.planned.items():
+        on_page = run.on_page(pts)
+        # Decimate dense polylines slightly so plan JSON stays compact (<20 KB).
+        step = max(1, len(on_page) // 64)
+        sampled = on_page[::step]
+        if len(on_page) > 1 and not np.array_equal(sampled[-1], on_page[-1]):
+            sampled = np.vstack([sampled, on_page[-1:]])
+        rgb = list(run.colour(op_id)) if hasattr(run, "colour") else [210, 224, 240]
+        entries.append({
+            "op_id": str(op_id),
+            "kind": "stroke",
+            "ink_id": "pass",
+            "rgb": [int(c) for c in rgb[:3]],
+            "closed": False,
+            "points_m": [[round(float(x), 5), round(float(y), 5)] for x, y in sampled],
+        })
+    return entries
+
+
+def build_plan_message(
+    *,
+    version: int,
+    run: Any,
+    drawing: bool,
+    size_m: list[float] | tuple[float, float],
+    clear_m: list[float] | tuple[float, float],
+    surface: Any = None,
+    world_from_page: np.ndarray | None = None,
+    pattern_id: str | None = None,
+    fiducials_nominal: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build a ``tatbot/display/kiosk/plan`` snapshot from ``RerunBridge`` state."""
+    run_id = run.run_dir.name if (run is not None and getattr(run, "run_dir", None)) else "idle"
+    design = str(getattr(run, "design", "") or run_id)
+    wfp = [[round(float(v), 6) for v in row] for row in world_from_page.tolist()] if world_from_page is not None else None
+    return {
+        "schema": SCHEMA,
+        "version": int(version),
+        "source": "live",
+        "run_id": run_id,
+        "design": design,
+        "pattern_id": pattern_id,
+        "world_from_page": wfp,
+        "page": sample_page_grid(size_m, clear_m, surface),
+        "strokes": _stroke_entries(run) if drawing else [],
+        "fiducials_nominal": list(fiducials_nominal or []),
+    }
+
+
+def _tcp_in_page(
+    world_from_tcp: np.ndarray | None,
+    world_from_page: np.ndarray | None,
+    surface: Any,
+    phase: str,
+    prev_pos: list[float] | None,
+    dt_s: float,
+) -> dict[str, Any] | None:
+    if world_from_tcp is None or world_from_page is None:
+        return None
+    page_from_world = np.linalg.inv(np.asarray(world_from_page, float))
+    page_from_tcp = page_from_world @ np.asarray(world_from_tcp, float)
+    pos = page_from_tcp[:3, 3]
+    # Tool approach shaft points opposite the needle's +Z tip direction (or upward +Z fallback).
+    axis = -page_from_tcp[:3, 2]
+    norm = float(np.linalg.norm(axis))
+    normal = (axis / norm) if norm > 1e-6 else np.array([0.0, 0.0, 1.0])
+    if normal[2] < 0.0:
+        normal = -normal
+    surf_z = float(scene.page_local([[pos[0], pos[1]]], surface, chart=False, within_fit=True)[0, 2])
+    depth_mm = (surf_z - float(pos[2])) * 1000.0
+    speed_mms = 0.0
+    if prev_pos is not None and dt_s > 1e-3:
+        dist = math.dist((float(pos[0]), float(pos[1]), float(pos[2])), (prev_pos[0], prev_pos[1], prev_pos[2]))
+        speed_mms = round(dist * 1000.0 / dt_s, 1)
+    contact = phase in ("DRAW", "DEPTH_HOLD") or (phase != "IDLE" and depth_mm >= -0.15)
+    return {
+        "pos_m": [round(float(pos[0]), 5), round(float(pos[1]), 5), round(float(pos[2]), 5)],
+        "surface_z_m": round(surf_z, 5),
+        "normal": [round(float(normal[0]), 4), round(float(normal[1]), 4), round(float(normal[2]), 4)],
+        "contact": bool(contact),
+        "depth_mm": round(depth_mm, 2),
+        "speed_mms": speed_mms,
+    }
+
+
+def _stroke_index_and_done(run: Any, feedback: dict[str, Any] | None) -> tuple[int, int, str, list[str]]:
+    if run is None or not getattr(run, "planned", None):
+        return 0, 0, "", []
+    op_ids = list(run.planned.keys())
+    done_ops = [str(op) for op in getattr(run, "lines", {}) if op in run.planned]
+    active_op = ""
+    if feedback and feedback.get("op_id") in run.planned:
+        active_op = str(feedback["op_id"])
+    elif len(done_ops) < len(op_ids):
+        active_op = op_ids[len(done_ops)]
+    elif op_ids:
+        active_op = op_ids[-1]
+    op_index = op_ids.index(active_op) if active_op in op_ids else 0
+    return op_index, len(op_ids), active_op, done_ops
+
+
+def build_frame_message(
+    *,
+    now_s: float,
+    plan_version: int,
+    run: Any,
+    drawing: bool,
+    feedback: dict[str, Any] | None,
+    safety: dict[str, Any] | None,
+    trim: dict[str, Any] | None,
+    world_from_tcp: np.ndarray | None,
+    world_from_page: np.ndarray | None,
+    surface: Any,
+    trail: list[list[float]],
+    prev_tcp: list[float] | None = None,
+    dt_s: float = 0.066,
+) -> dict[str, Any]:
+    """Build a ``tatbot/display/kiosk/frame`` telemetry frame in page-local coordinates."""
+    raw_phase = str((feedback or {}).get("phase") or ("DRAW" if drawing else "IDLE"))
+    is_hold = bool((trim or {}).get("hold"))
+    if is_hold:
+        phase = "DEPTH_HOLD"
+    elif (safety or {}).get("latched"):
+        phase = "LATCHED"
+    elif not drawing:
+        phase = "IDLE"
+    else:
+        phase = raw_phase
+
+    op_index, op_total, active_op_id, done_ops = _stroke_index_and_done(run, feedback) if drawing else (0, 0, "", [])
+    tcp = _tcp_in_page(world_from_tcp, world_from_page, surface, phase, prev_tcp, dt_s)
+    trim_m = float((trim or {}).get("m") or 0.0)
+    used_m = float((trim or {}).get("used_m") if (trim and trim.get("used_m") is not None) else trim_m)
+    limit_m = float((trim or {}).get("limit_m") or 0.004)
+    held_clamp = used_m > trim_m + 5e-6
+    sample = list(trim["sample"]) if (trim and trim.get("sample")) else None
+    wfp = [[round(float(v), 6) for v in row] for row in world_from_page.tolist()] if world_from_page is not None else None
+    can_adjust = drawing or is_hold or phase == "PAUSED"
+
+    return {
+        "schema": SCHEMA,
+        "plan_version": int(plan_version),
+        "source": "live",
+        "sim_mode": "depth_hold" if is_hold else ("paused" if phase == "PAUSED" else ("drawing" if drawing else "idle")),
+        "t_s": round(float(now_s), 3),
+        "phase": phase,
+        "op_index": op_index,
+        "op_total": op_total,
+        "active_op_id": active_op_id,
+        "active_ink": "pass",
+        "arc_m": round(float((feedback or {}).get("arc_m") or 0.0), 5),
+        "done_ops": done_ops,
+        "world_from_page": wfp,
+        "tcp": tcp,
+        "trail": trail[-80:],
+        "trim": {
+            "m": round(trim_m, 6),
+            "used_m": round(used_m, 6),
+            "limit_m": round(limit_m, 6),
+            "held": held_clamp,
+            "hold": is_hold,
+            "sample": sample,
+            "dip_scale": 1.0,
+            "note": "",
+        },
+        "controls": {
+            "active": can_adjust,
+            "can_trim": can_adjust,
+            "can_dip": drawing or is_hold,
+            "can_continue": phase in ("PAUSED", "DEPTH_HOLD"),
+            "can_reset": can_adjust and abs(trim_m) > 1e-6,
+        },
+        "safety": safety,
+    }

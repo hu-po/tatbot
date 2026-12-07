@@ -1,29 +1,29 @@
 """What the ROS stack's Rerun bridge (ros/tatbot_rerun) shows of a drawing run, as plain data.
 
-A run's state comes from its files alone (program.json and ledger.jsonl, tailed by byte offset), so a bridge started
-mid-draw, or one replaying a bag, rebuilds the same scene:
+The bridge loads program.json when it follows a run and tails ledger.jsonl by byte offset. During replay it applies
+ledger rows as the replay clock reaches them.
   strokes   planned: the program's stroke ops; done: the ledger's done/aborted rows' measured `line` (a partial stroke
             too), over the planned ghost; current: Draw feedback in PHASE_DRAW, the planned stroke cut at arc_m. Never
             from op_sent/op_done events: op_sent fires before a dip, op_done for tool changes too. All three are kept
-            in the print's frame: a measured line plus its stroke's sent `correction_m` (stencil tracking drew the
-            stroke there to follow a print that moved, so the ink sits on the print where the design has it), and on
-            the page in use less the newest stroke's correction (DrawState.shift), where the print is now
-  placement tf world -> <arm>/base_link and the newest page row's `used`; tf world -> page/<pattern> only before the
-            first page row (the touches correct it by millimetres). A page.surface.mode fitted page lifts points onto
+            in the print's frame: a measured line through its stroke's sent `print_from_page` (stencil tracking drew
+            the stroke there to follow a print that slid and turned, so the ink sits on the print where the design has
+            it), and on the page in use by the newest stroke's (DrawState.on_page), where the print is now
+  placement while drawing, compose tf world -> <arm>/base_link with the latest ledger page's `used` pose if present.
+            Otherwise use tf world -> page/<pattern> for the pattern named by `/tatbot/page`.
+            A page.surface.mode fitted page lifts points onto
             its height field (tatbot_motion.surface.PageSurface); the page's own grid and edges hold the field's edge
-            height past its extent, where the polynomial is an extrapolation
+            height past its extent, where the spline extrapolates along its edge plane
   design    the print's millimetres oriented like drawn.svg (ros_drawn: x right, the print's top up the image); unlike
             drawn.svg, whose lines are on the page each stroke used, a corrected stroke's line here is on the print,
             whose installed stencil.png lies faintly under the strokes, cut to the design's frame
-  palette   the station touch over the newest station fix, the run's own or a ros-station run's, whichever is newer
-            (tatbot_motion.station.touched_palette), cap rims from config/palette.yaml, each cap's state (loaded and
-            available to dip, empty, unknown, no cap) and level from the deployed config/palette_load.yaml, dips
-            counted from the ledger; never the simulator's ink volume model. Each cap carries a mark over its rim, and
-            the loaded ones a row of their own in a label column laid out for the Demo eye, the rest grouped. The
-            print takes the arm's colour, and its tag is drawn as the tag (its textured quad)
+  palette   the newest eligible station fix, from the draw run or a ros-station run, corrected by the station touch
+            when usable. Cap rims use the support frames in urdf/palette.urdf and dimensions in config/palette.yaml.
+            Cap states and levels come from the deployed config/palette_load.yaml. The ledger supplies dip counts.
+            Each cap carries a mark over its rim. The label column gives each loaded or highlighted cap its own
+            row and groups the rest. The print takes the arm's colour and its tag uses a textured quad.
   robot     the URDF's visuals, per link; the wrist tags' quads stand out of their carrier's faces
-numpy; no ROS and no rerun. tatbot_description (its transforms), tatbot_motion and scripts/lib's ink_spec are imported
-lazily by the functions that need them, from the bridge's own path.
+numpy; no ROS and no rerun. PyYAML, tatbot_description (its transforms), tatbot_motion and scripts/lib's ink_spec are
+imported lazily by the functions that need them, from the bridge's own path.
 """
 from __future__ import annotations
 
@@ -44,12 +44,17 @@ CURRENT_RGB = (255, 60, 60)
 PAGE_RGB, LOST_RGB = (40, 160, 220), (160, 160, 160)
 STENCIL_RGBA = (150, 120, 220, 40)   # the print's black under the design map: a transfer's violet, faint (Rerun blends
                                      # in linear light, so 40 reads as a mid violet) under a lifted black ink line
+CONSTELLATION_DESIGN_RGBA = (255, 200, 40, 180)   # nearby constellation stickers on the design map
+CONSTELLATION_REF_RGBA = (255, 200, 40, 90)       # muted 3D anchored constellation reference stickers in Scene
 NEXT_RGB = (0, 220, 255)             # the next dip's cap and its label (a cap's own ink colour can be near black)
 # A cap by its state (caps), in the status board's colours (ros_status.RGB): loaded and available to dip green, empty
 # or no cap grey, unknown yellow. Never its ink's colour: black ink would not read on the dark palette.
 CAP_RGB = {"loaded": (0x2E, 0xCC, 0x71), "empty": (0x7F, 0x8C, 0x8D), "absent": (0x7F, 0x8C, 0x8D),
            "unknown": (0xF1, 0xC4, 0x0F)}
-ARM_MATERIAL = "black"               # the arm links' URDF material, which the palette (a black print, no colour) takes too
+# A cap's plastic and the rinse cup's, drawn clear so the ink or water inside shows through (RGBA).
+CAP_BODY_RGBA = (235, 232, 222, 90)
+CUP_BODY_RGBA = (200, 225, 240, 70)
+ARM_MATERIAL = "xarm/Black"          # the palette and rinse holder share this material from the robot URDF
 TAG_LIFT_M = 0.003                   # a tag's quad out of its face: the right arm's measured wrist tags lie up to 2.4 mm
                                      # inside its nominal printed carrier (2026-10-19), which hid all but a sliver of them
 
@@ -76,15 +81,22 @@ def rectangle(width_m: float, height_m: float, per_side: int = 1) -> np.ndarray:
     return np.vstack([a + share * (b - a) for a, b in zip(corners[:-1], corners[1:], strict=True)] + [corners[-1:]])
 
 
+def closed_polyline(points, closed: bool = False) -> np.ndarray:
+    """(N, 2) polyline vertices, appending the first vertex when `closed` and not already repeated."""
+    pts = np.asarray(points, float).reshape(-1, 2)
+    if closed and len(pts) > 1 and not np.array_equal(pts[-1], pts[0]):
+        return np.vstack([pts, pts[:1]])
+    return pts
+
+
 def cut(points, arc_m: float, closed: bool = False) -> np.ndarray:
     """The polyline's first arc_m metres (a closed stroke runs back to its start), (M, 2)."""
-    pts = np.asarray(points, float).reshape(-1, 2)
-    if closed and len(pts) > 1:
-        pts = np.vstack([pts, pts[:1]])
+    pts = closed_polyline(points, closed)
     run = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))]
+    arc_m = max(float(arc_m), 0.0)
     if arc_m >= run[-1]:
         return pts
-    k = int(np.searchsorted(run, max(arc_m, 0.0), side="right"))
+    k = int(np.searchsorted(run, arc_m, side="right"))
     share = (arc_m - run[k - 1]) / max(run[k] - run[k - 1], 1e-12)
     return np.vstack([pts[:k], pts[k - 1] + share * (pts[k] - pts[k - 1])])
 
@@ -119,28 +131,88 @@ def within(frame, point) -> bool:
     return bool(np.all(np.asarray(point, float).reshape(2) >= lo) and np.all(np.asarray(point, float).reshape(2) <= hi))
 
 
+def constellation_stickers_page(reference: dict | None, base_from_page) -> dict[int, np.ndarray]:
+    """Transform constellation reference `corners_base` ({id_str: 4x3}) into page metres via `base_from_page`.
+    Returns a dict sorted by numeric tag id (`int -> (4, 3)`), or `{}` when inputs are missing or malformed."""
+    if not isinstance(reference, dict) or base_from_page is None:
+        return {}
+    corners_base = reference.get("corners_base")
+    if not isinstance(corners_base, dict) or not corners_base:
+        return {}
+    try:
+        mat = np.asarray(base_from_page, float)
+        if mat.shape != (4, 4) or not np.all(np.isfinite(mat)):
+            return {}
+        page_from_base = np.linalg.inv(mat)
+    except (ValueError, np.linalg.LinAlgError):
+        return {}
+    parsed: list[tuple[int, np.ndarray]] = []
+    for key, raw in corners_base.items():
+        try:
+            mid = int(key)
+            pts = np.asarray(raw, float)
+        except (TypeError, ValueError):
+            continue
+        if pts.shape != (4, 3) or not np.all(np.isfinite(pts)):
+            continue
+        parsed.append((mid, transform(page_from_base, pts)))
+    parsed.sort(key=lambda item: item[0])
+    return dict(parsed)
+
+
+def constellation_design_stickers(reference: dict | None, base_from_page, size_m, frame,
+                                  pad_mm: float = 15.0) -> list[dict]:
+    """Constellation stickers in design-map mm, medium-framed to `frame` expanded by `pad_mm` on each side.
+    Stickers whose centre lies outside the expanded box are omitted so far stickers never force the Design
+    view to zoom out. Returns `[{"id": str(mid), "quad": (5, 2), "center": (2,)}, ...]`."""
+    if frame is None or size_m is None:
+        return []
+    stickers_page = constellation_stickers_page(reference, base_from_page)
+    if not stickers_page:
+        return []
+    arr = np.asarray(frame, float)[:4]
+    lo, hi = arr.min(0) - float(pad_mm), arr.max(0) + float(pad_mm)
+    out: list[dict] = []
+    for mid, pts_page in stickers_page.items():
+        pts_mm = design_mm(pts_page[:, :2], size_m)
+        center = pts_mm.mean(axis=0)
+        if np.all(center >= lo) and np.all(center <= hi):
+            out.append({
+                "id": str(mid),
+                "quad": np.vstack([pts_mm, pts_mm[:1]]),
+                "center": center,
+            })
+    return out
+
+
 def stencil_underlay(gray, page_mm, size_m, frame, max_px: int = 640, rgba=STENCIL_RGBA) -> dict | None:
     """The print under the design map: its stencil.png (greyscale, spanning page_mm) cut to design_frame's rectangle,
     so the Design view still fits the frame, block-averaged to at most max_px a side, its ink `rgba` with alpha by
     darkness and its paper clear. {rgba (H, W, 4) uint8, translation, scale}: a Transform3D putting the image's pixel
     corners in design-map mm. None without a frame or where the frame misses the print."""
-    if frame is None:
+    if any(value is None for value in (frame, gray, page_mm, size_m)):
         return None
     gray = np.asarray(gray, float)
-    mm_per_px = np.asarray(page_mm, float) / gray.shape[1::-1]
+    if gray.ndim != 2 or 0 in gray.shape:
+        return None
+    image_wh = gray.shape[1::-1]
+    mm_per_px = np.asarray(page_mm, float) / image_wh
     origin = design_mm([[-page_mm[0] / 2000.0, page_mm[1] / 2000.0]], size_m)[0]   # the print's top left
     lo, hi = np.asarray(frame)[:4].min(0), np.asarray(frame)[:4].max(0)
-    (x0, y0), (x1, y1) = (np.clip(f((v - origin) / mm_per_px), 0, gray.shape[1::-1]).astype(int)
-                          for f, v in ((np.ceil, lo), (np.floor, hi)))
-    k = max(1, -(-max(x1 - x0, y1 - y0) // max_px))
-    x1, y1 = x0 + (x1 - x0) // k * k, y0 + (y1 - y0) // k * k   # whole blocks, inside the frame
+    x0, y0 = np.clip(np.ceil((lo - origin) / mm_per_px), 0, image_wh).astype(int)
+    x1, y1 = np.clip(np.floor((hi - origin) / mm_per_px), 0, image_wh).astype(int)
+    block_px = max(1, -(-max(x1 - x0, y1 - y0) // max_px))
+    x1 = x0 + (x1 - x0) // block_px * block_px   # whole blocks, inside the frame
+    y1 = y0 + (y1 - y0) // block_px * block_px
     if x1 <= x0 or y1 <= y0:
         return None
-    block = gray[y0:y1, x0:x1].reshape((y1 - y0) // k, k, (x1 - x0) // k, k).mean(axis=(1, 3))
+    block = gray[y0:y1, x0:x1].reshape((y1 - y0) // block_px, block_px, (x1 - x0) // block_px, block_px).mean(
+        axis=(1, 3))
     out = np.empty(block.shape + (4,), np.uint8)
-    out[..., :3], out[..., 3] = rgba[:3], np.round((1.0 - block / 255.0) * rgba[3])
+    out[..., :3] = rgba[:3]
+    out[..., 3] = np.round((1.0 - block / 255.0) * rgba[3])
     return {"rgba": out, "translation": [*(origin + np.array([x0, y0]) * mm_per_px), 0.0],
-            "scale": [*(mm_per_px * k), 1.0]}
+            "scale": [*(mm_per_px * block_px), 1.0]}
 
 
 class TipPath:
@@ -199,33 +271,66 @@ class LedgerTail:
 def stamp_s(text) -> float | None:
     """Seconds since the epoch of a run id's or a fix's leading UTC stamp (20261018T173448Z...) or of an ISO-8601 UTC
     time (meta.json's started_at), else None."""
-    for form, size in (("%Y%m%dT%H%M%SZ", 16), ("%Y-%m-%dT%H:%M:%S", 19)):
-        try:
-            return dt.datetime.strptime(str(text)[:size], form).replace(tzinfo=dt.timezone.utc).timestamp()
-        except ValueError:
-            continue
-    return None
+    text = str(text)
+    try:
+        if text[10:11] == "T":
+            stamp = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+        else:
+            stamp = dt.datetime.strptime(text[:16], "%Y%m%dT%H%M%SZ")
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=dt.timezone.utc)
+    return stamp.timestamp()
 
 
-def newest_run(workflow_dir, now_s: float | None = None) -> Path | None:
+def newest_run(workflow_dir, now_s: float | None = None, *, containing: str | None = None) -> Path | None:
     """The newest run directory of a workflow (run ids lead with their UTC stamp), or None; with now_s, the newest
     one started by then (a bag replayed on its own clock never meets a later run)."""
-    runs = sorted(p for p in Path(workflow_dir).glob("*T*Z-*") if p.is_dir() and not p.is_symlink()
-                  and (now_s is None or (stamp_s(p.name) or 0.0) <= now_s))
-    return runs[-1] if runs else None
+    for run in sorted(Path(workflow_dir).glob("*T*Z-*"), reverse=True):
+        stamp = stamp_s(run.name)
+        if (not run.is_symlink() and run.is_dir() and stamp is not None and (now_s is None or stamp <= now_s)
+                and (containing is None or (run / containing).is_file())):
+            return run
+    return None
 
 
 def palette_fix_path(log_root, run_dir=None, now_s: float | None = None) -> Path | None:
     """The newest station fix by its UTC stamp: a draw run's own (<run>/station/<op>-<stamp>/station.json, one per dip)
-    or the newest ros-station run's (<stamp>-<node>-<n>/station.json), so a station measured after a draw wins; with
-    now_s, only fixes made by then."""
+    or the newest ros-station run containing station.json; with now_s, only directory stamps at or before it."""
     own = Path(run_dir).glob("station/*/station.json") if run_dir else ()
-    fixes = [(path.parent.name.rsplit("-", 1)[-1], path) for path in own]
-    run = newest_run(Path(log_root) / "ros-station", now_s)
-    if run is not None and (run / "station.json").is_file():
+    fixes = [(path.parent.name.rsplit("-", 1)[-1], path) for path in own if path.is_file()]
+    run = newest_run(Path(log_root) / "ros-station", now_s, containing="station.json")
+    if run is not None:
         fixes.append((run.name.split("-", 1)[0], run / "station.json"))
-    fixes = [fix for fix in fixes if now_s is None or (stamp_s(fix[0]) or 0.0) <= now_s]
-    return max(fixes, key=lambda fix: fix[0])[1] if fixes else None
+    eligible = [(text, path) for text, path in fixes
+                if (stamp := stamp_s(text)) is not None and (now_s is None or stamp <= now_s)]
+    return max(eligible, key=lambda fix: (fix[0], fix[1].parent.name))[1] if eligible else None
+
+
+PAGE_ON_PRINT = np.c_[np.eye(2), np.zeros(2)]   # a print_from_page with no correction
+
+
+def mapped(print_from_page, points) -> np.ndarray:
+    """Points (N, 2) through a 2 x 3 print_from_page."""
+    m = np.asarray(print_from_page, float)
+    return np.asarray(points, float).reshape(-1, 2) @ m[:, :2].T + m[:, 2]
+
+
+def sent_print_from_page(row: dict) -> np.ndarray:
+    """A stroke's sent row's print_from_page (2 x 3: the page in use's points on the print, the tracked sheet's slide
+    and turn in it); from a run that logged its mean correction alone, that shift; no correction, none. A turned
+    sheet's strokes drawn by the shift alone lay askew on the design map (2026-11-14)."""
+    if row.get("print_from_page") is not None:
+        return np.asarray(row["print_from_page"], float).reshape(2, 3)
+    return np.c_[np.eye(2), np.asarray(row.get("correction_m") or (0.0, 0.0), float)]
+
+
+def _file_stamp(path) -> tuple[int, int, int]:
+    """What says a file changed: its mtime alone misses a rewrite within one kernel clock tick (milliseconds on
+    some kernels), so its size and inode (an atomic replace) count too."""
+    st = path.stat()
+    return st.st_mtime_ns, st.st_size, st.st_ino
 
 
 class DrawState:
@@ -234,22 +339,26 @@ class DrawState:
 
     def __init__(self, run_dir, program: dict, arm: str):
         self.run_dir, self.arm = Path(run_dir), arm
+        self.page_kind = (program.get("page") or {}).get("kind")
+        self.page_constellation = (program.get("page") or {}).get("constellation") or None
         self.ops = program.get("ops", [])
+        self.rinse_first = program.get("rinse_first", False)
         self.by_id = {op["id"]: op for op in self.ops}
         self.resources = {r["id"]: r for r in program.get("resources", [])}
-        self.planned = {op["id"]: np.asarray(op["points_m"], float).reshape(-1, 2) for op in self.ops
+        self.planned = {op["id"]: closed_polyline(op["points_m"], bool(op.get("closed"))) for op in self.ops
                         if op.get("op") == "stroke" and len(op.get("points_m") or []) > 1}
         self.tail = LedgerTail(self.run_dir / "ledger.jsonl")
         self.rows: list[dict] = []
         self.pending: list[dict] = []
         self.lines: dict[str, list] = {}   # op id -> its measured lines (N, 2), in the print's frame
-        self.corrections: dict[str, np.ndarray] = {}   # stroke op id -> its newest sent row's correction_m
-        self.shift = np.zeros(2)   # the newest stroke's correction: the page in use has print point p at p - shift
+        self.on_print_by: dict[str, np.ndarray] = {}   # stroke op id -> its newest sent row's print_from_page
+        self.print_from_page = PAGE_ON_PRINT   # the newest stroke's: where the page in use's points are on the print
         self.page: dict | None = None
         self.dips: Counter = Counter()
         self.trims: dict[str, float] = {}   # cartridge (tool id) -> its pen trim (m), the newest pen_trim row's
-        self.trim_cap: tuple = (None, None)   # (op, m): the newest sent row's trim_cap_m, its deepest trim
+        self.trim_cap: tuple = (None, None)   # (op, m): the newest sent or holding depth_hold row's trim_cap_m, its deepest trim
         self.holding: str | None = None       # the cartridge whose depth hold waits for the keys (depth_hold rows)
+        self.hold_sample: tuple | None = None  # ...at its sample (number, how many) when it holds at more than one
         self.t: float | None = None
         self.meta: dict = {}
         self.meta_stamp = self.motion_stamp = self.trim_limit_m = None
@@ -260,7 +369,7 @@ class DrawState:
         if not path.is_file():
             return None
         program = json.loads(path.read_text())
-        return cls(run_dir, program, program.get("arm") or "right")
+        return cls(run_dir, program, program["arm"])
 
     def poll(self, now_s: float | None = None) -> set[str]:
         """Apply the rows due by now_s (None: all); the layers they change (design, planned, done, page, palette)."""
@@ -276,7 +385,7 @@ class DrawState:
     def _read_meta(self) -> None:
         """meta.json (the run log's status and start, its end once finalized), read again when it changes."""
         try:
-            stamp = (self.run_dir / "meta.json").stat().st_mtime_ns
+            stamp = _file_stamp(self.run_dir / "meta.json")
             if stamp != self.meta_stamp:
                 self.meta, self.meta_stamp = json.loads((self.run_dir / "meta.json").read_text()), stamp
         except (OSError, ValueError):
@@ -306,41 +415,48 @@ class DrawState:
         self.t = float(row.get("t", self.t or 0.0))
         event = row.get("event")
         if event == "page" and row.get("page"):
-            self.page, self.shift = row["page"], np.zeros(2)   # set up again: the page in use is on the print
+            self.page, self.print_from_page = row["page"], PAGE_ON_PRINT   # set up again: the page in use is on the print
             return {"page", "planned", "done"}
         if event in ("pen_trim", "depth_hold"):
             return self._trim_row(row)
         if event == "sent":
-            self.trim_cap = (row.get("op"), row.get("trim_cap_m"))
-            if row.get("op") in self.planned:
-                c = self.corrections[row["op"]] = np.asarray(row.get("correction_m") or (0.0, 0.0), float)
-                if not np.array_equal(c, self.shift):
-                    self.shift = c
-                    return {"planned", "done"}
+            return self._sent_row(row)
         if event == "dip_phase" and row.get("phase") == "dwell" and row.get("status") == "ok":
             self.dips[row.get("slot")] += 1
             return {"palette"}
         if event in ("done", "aborted") and row.get("line"):
-            line = np.asarray(row["line"], float).reshape(-1, 2) + self.corrections.get(row["op"], np.zeros(2))
+            line = mapped(self.on_print_by.get(row["op"], PAGE_ON_PRINT), row["line"])
             self.lines.setdefault(row["op"], []).append(line)
             return {"done", "design"}
         return set()
 
+    def _sent_row(self, row: dict) -> set[str]:
+        """A sent row: its trim cap, and for planned strokes the print_from_page it drew under."""
+        self.trim_cap = (row.get("op"), row.get("trim_cap_m"))
+        if row.get("op") not in self.planned:
+            return set()
+        m = self.on_print_by[row["op"]] = sent_print_from_page(row)
+        if np.array_equal(m, self.print_from_page):
+            return set()
+        self.print_from_page = m
+        return {"planned", "done"}
+
     def _trim_row(self, row: dict) -> set[str]:
         """A pen_trim row: its cartridge's trim. A depth_hold row: the cartridge whose depth hold waits for the keys
-        (`holding`; none once taken or left), and the cap that hold takes them at."""
+        (`holding`; none once sampled, taken or left), the cap that hold takes them at, and its sample of how many."""
         if row["event"] == "pen_trim":
             self.trims[row.get("cartridge") or self._cartridge(row.get("resource"))] = float(row.get("trim_m", 0.0))
             return set()
         self.holding = row.get("cartridge") if row.get("state") == "holding" else None
         if self.holding:
             self.trim_cap = (row.get("op"), row.get("trim_cap_m"))
+        self.hold_sample = (row["sample"], row["samples"]) if self.holding and row.get("samples", 1) > 1 else None
         return set()
 
     @property
     def pattern_id(self) -> str | None:
         """The print the run draws on (its run log's arms.<arm>.pattern_id); None before meta.json says."""
-        return ((self.meta.get("arms") or {}).get(self.arm) or {}).get("pattern_id")
+        return ((self.meta.get("arms") or {}).get(self.arm) or {}).get("pattern_id") or None
 
     def colour(self, op_id: str) -> tuple[int, int, int]:
         """The stroke's ink colour, lifted (black ink reads on a dark view)."""
@@ -362,43 +478,78 @@ class DrawState:
         resource = self.resources.get(resource_id)
         return cartridge(resource) if resource else resource_id
 
-    def trim(self, index: int | None) -> dict | None:
-        """{m, limit_m, used_m, hold} of the op at index's resource (ros_status.trim_item): its pen trim (0 before its first
-        pen_trim row), motion.yaml's pen.trim limit_m as the run directory holds it (each draw goal writes it; None
-        unread), and the trim that op takes once sent: a needle cartridge's no deeper than its sent row's trim_cap_m
-        (the skin read along it), or None. hold: its cartridge's depth hold waits for the keys (a depth_hold row)."""
-        if index is None or not 0 <= index < len(self.ops):
-            return None
+    def _read_trim_limit(self) -> None:
+        """motion.yaml's pen.trim.limit_m as the run directory holds it, read again when it changes."""
         import yaml
+
         path = self.run_dir / "motion.yaml"
         try:
-            stamp = path.stat().st_mtime_ns
+            stamp = _file_stamp(path)
             if stamp != self.motion_stamp:
                 self.trim_limit_m = float(yaml.safe_load(path.read_text())["pen"]["trim"]["limit_m"])
                 self.motion_stamp = stamp
         except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
             pass
-        op, cart = self.ops[index], self._cartridge(self.ops[index].get("resource_id"))
-        m, cap = self.trims.get(cart, 0.0), self.trim_cap[1] if self.trim_cap[0] == op.get("id") else None
-        return {"m": m, "limit_m": self.trim_limit_m, "used_m": m if cap is None else max(m, float(cap)),
-                "hold": self.holding == cart}
+
+    def trim(self, index: int | None) -> dict | None:
+        """{m, limit_m, used_m, hold} (plus `sample` on a multi-sample hold) of the op at index's resource
+        (ros_status.trim_item), or None when index is out of range: its pen trim (0 before its first pen_trim row),
+        motion.yaml's pen.trim limit_m as the run directory holds it (each draw goal writes it; None unread), and the
+        trim that op takes (m, or capped at its sent/held row's trim_cap_m, the skin read along it). hold: its
+        cartridge's depth hold waits for the keys (a depth_hold row), at the cap of the stroke it holds on, whichever
+        op that is; sample: (its number, how many) for a hold at several."""
+        if index is None or not 0 <= index < len(self.ops):
+            return None
+        self._read_trim_limit()
+        op = self.ops[index]
+        cart = self._cartridge(op.get("resource_id"))
+        hold = self.holding == cart
+        m = self.trims.get(cart, 0.0)
+        cap = self.trim_cap[1] if hold or self.trim_cap[0] == op.get("id") else None
+        result = {"m": m, "limit_m": self.trim_limit_m, "used_m": m if cap is None else max(m, float(cap)),
+                  "hold": hold}
+        if hold and self.hold_sample:
+            result["sample"] = self.hold_sample
+        return result
 
     def dip_slot(self, index: int | None) -> str | None:
-        """The slot of the dip at or after op `index`, the one the palette highlights."""
+        """The next dip's cap or rinse slot, including an initial rinse when the program requests one."""
         if index is None:
             return None
-        return next((op.get("slot") for op in self.ops[index:] if op.get("op") == "dip"), None)
+        for i in range(index, len(self.ops)):
+            op = self.ops[i]
+            if op.get("op") == "dip":
+                return op.get("slot")
+            if op.get("op") == "tool_change" and (slot := self._rinse_slot(i)):
+                return slot
+        return None
+
+    def _rinse_slot(self, index: int) -> str | None:
+        op = self.ops[index]
+        resource = self.resources.get(op.get("resource_id")) or {}
+        activation = resource.get("activation") or {}
+        if activation.get("method") != "rinse":
+            return None
+        if op.get("initial"):
+            return activation.get("slot") if self.rinse_first else None
+        previous = self.resources.get(self.ops[index - 1].get("resource_id")) if index else None
+        if previous and cartridge(previous) == cartridge(resource) and previous.get("ink_id") == resource.get("ink_id"):
+            return None
+        return activation.get("slot")
 
     def current(self, op_id: str, arc_m: float) -> np.ndarray | None:
         """The stroke the pen is drawing, cut at arc_m, in the print's frame (on_page puts it where the pen is)."""
-        op = self.by_id.get(op_id)
-        if op_id not in self.planned or op is None:
-            return None
-        return cut(self.planned[op_id], arc_m, bool(op.get("closed")))
+        points = self.planned.get(op_id)
+        return None if points is None else cut(points, arc_m)
 
     def on_page(self, points) -> np.ndarray:
-        """Print-frame points on the page in use: less the newest stroke's correction, where the print is now."""
-        return np.asarray(points, float).reshape(-1, 2) - self.shift
+        """Print-frame points on the page in use, where the print is now: the newest stroke's correction undone."""
+        m = self.print_from_page
+        return (np.asarray(points, float).reshape(-1, 2) - m[:, 2]) @ np.linalg.inv(m[:, :2]).T
+
+    def on_print(self, points) -> np.ndarray:
+        """Points of the page in use (the tip, measured there) on the print, by the newest stroke's correction."""
+        return mapped(self.print_from_page, points)
 
 
 # --- placement ------------------------------------------------------------------------------------------------------
@@ -415,8 +566,8 @@ def page_surface(page: dict | None, fitted: bool):
 def page_local(points, surface=None, *, chart: bool = True, within_fit: bool = False) -> np.ndarray:
     """(N, 3) page-frame points of print (u, v) points (chart) or base-plane (x, y) points (a measured line): the
     plane's z = 0, or on a curved surface its height there (PageSurface.lift without the base). within_fit: past the
-    field's extent the height of its nearest edge, not the polynomial's extrapolation (centimetres off at a print's
-    corners); a stroke keeps the lift the arm follows."""
+    field's extent the height of its nearest edge, not the spline's tangent-plane extrapolation; a stroke keeps the
+    lift the arm follows."""
     pts = np.asarray(points, float).reshape(-1, 2)
     if surface is None:
         return np.column_stack([pts, np.zeros(len(pts))])
@@ -472,6 +623,21 @@ def mesh_asset(path) -> tuple[bytes, str | None]:
     rest = data[20 + size:]
     head = data[:8] + struct.pack("<I", 20 + len(text) + len(rest)) + struct.pack("<I", len(text)) + b"JSON"
     return head + text + rest, "model/gltf-binary"
+
+
+def visuals_digest(meshes, cylinders) -> str:
+    """A digest of what a set of visuals puts on screen: `meshes` as (visual, bytes, media type), `cylinders` as
+    `cylinders()` gives them. Two sets with one digest draw the same, so a viewer holding the first needs no second."""
+    import hashlib
+
+    digest = hashlib.sha256()
+    for v, contents, media in meshes:
+        digest.update(json.dumps([v["link"], v["name"], media, np.asarray(v["link_from_visual"], float).round(9).tolist(),
+                                  np.asarray(v["scale"], float).tolist(),
+                                  None if v["rgba"] is None else np.asarray(v["rgba"], float).tolist()]).encode())
+        digest.update(hashlib.sha256(contents).digest())
+    digest.update(json.dumps(cylinders, sort_keys=True, default=lambda x: np.asarray(x, float).round(9).tolist()).encode())
+    return digest.hexdigest()
 
 
 def mesh_path(uri: str, base_dir, packages=None) -> Path | None:
@@ -531,8 +697,12 @@ def _visual(link: str, k: int, visual, materials: dict, base_dir, packages) -> d
     geometry = visual.find("geometry")
     shape = geometry[0] if geometry is not None and len(geometry) else None
     origin = visual.find("origin")
-    pose = rpy_matrix(*([float(v) for v in (origin.get(key) or "0 0 0").split()] for key in ("xyz", "rpy"))) \
-        if origin is not None else np.eye(4)
+    if origin is None:
+        pose = np.eye(4)
+    else:
+        xyz = [float(v) for v in (origin.get("xyz") or "0 0 0").split()]
+        rpy = [float(v) for v in (origin.get("rpy") or "0 0 0").split()]
+        pose = rpy_matrix(xyz, rpy)
     out = {"link": link, "name": f"visual_{k}", "link_from_visual": pose, "rgba": _visual_rgba(visual, materials)}
     if shape is not None and shape.tag == "mesh":
         path = mesh_path(shape.get("filename", ""), base_dir, packages)
@@ -578,6 +748,14 @@ def cylinders(visuals) -> dict[str, dict]:
 
 
 # --- the palette ----------------------------------------------------------------------------------------------------
+def _tagged_visuals(repo: Path, robot_urdf, urdf: Path, target_name: str, link: str, tag_pose) -> list[dict]:
+    target = json.loads((repo / "config" / "fiducials.json").read_text())["targets"][target_name]
+    path = repo / "urdf" / tag_asset(target["family"], target["ids"][0], target["edge_m"])
+    tag = {"link": link, "name": f"tag_{target['ids'][0]}", "kind": "mesh", "rgba": None, "path": path,
+           "scale": [1.0, 1.0, 1.0], "link_from_visual": _out_of_face(tag_pose)}
+    return urdf_visuals(urdf, rgba=material_rgba(robot_urdf)) + ([tag] if path.is_file() else [])
+
+
 def palette_visuals(repo, robot_urdf) -> list[dict]:
     """The palette's visuals in palette_root, as urdf_visuals gives them: its URDF's print in the arm's colour (robot_urdf's
     ARM_MATERIAL), then the palette tag's quad (fiducials.json's palette target; the seat holds its first id) at the
@@ -586,17 +764,14 @@ def palette_visuals(repo, robot_urdf) -> list[dict]:
 
     repo = Path(repo)
     urdf = repo / "urdf" / "palette.urdf"
-    target = json.loads((repo / "config" / "fiducials.json").read_text())["targets"]["palette"]
-    path = repo / "urdf" / tag_asset(target["family"], target["ids"][0], target["edge_m"])
-    tag = {"link": "palette_root", "name": f"tag_{target['ids'][0]}", "kind": "mesh", "rgba": None, "path": path,
-           "scale": [1.0, 1.0, 1.0], "link_from_visual": _out_of_face(station.palette_from_tag(urdf))}
-    return urdf_visuals(urdf, rgba=material_rgba(robot_urdf)) + ([tag] if path.is_file() else [])
+    return _tagged_visuals(repo, robot_urdf, urdf, "palette", "palette_root", station.palette_from_tag(urdf))
 
 
 def palette_pose(repo, arm: str, fix_path, touch_path=None) -> dict:
-    """{base_from_palette, measured_s, how}: the station touch carried over the fix (touched_palette with the touch's own
-    tool and tcp), else the fix alone, saying why."""
-    from tatbot_motion import station
+    """{base_from_palette, base_from_rinse, measured_s, how}: the station touch carried over the fix (touched_palette
+    with the touch's own tool and tcp), else the fix alone, saying why; and the rinse holder as the same fix placed it,
+    carried with the palette (tatbot_motion.rinse), None when that fix did not place it."""
+    from tatbot_motion import rinse, station
 
     fix = station.StationFix.from_dict(json.loads(Path(fix_path).read_text()))
     urdf = Path(repo) / "urdf" / "palette.urdf"
@@ -607,7 +782,8 @@ def palette_pose(repo, arm: str, fix_path, touch_path=None) -> dict:
         how = "touched"
     except (station.StaleStationError, ValueError, KeyError, OSError) as why:
         pose, how = np.asarray(fix.base_from_palette, float), f"fix only: {why}"
-    return {"base_from_palette": pose, "measured_s": station.parse_utc(fix.measured_utc), "how": how}
+    return {"base_from_palette": pose, "base_from_rinse": None if fix.rinse is None else rinse.carried(fix, pose),
+            "measured_s": station.parse_utc(fix.measured_utc), "how": how}
 
 
 def _cap_state(load, inks: dict) -> tuple[str, str]:
@@ -635,10 +811,10 @@ def _cap(slot: str, rim, radius: float, size: dict, load, inks: dict, dips: int)
     loaded = state == "loaded"
     wall, outside = float(size.get("wall_m", 0.0005)), float(size["height_m"])
     height = outside if state != "absent" else 0.0
-    rim = np.asarray(rim, float) + [0.0, 0.0, outside - height]   # no cap: where its rim would stand, for the ring
     level = float(load.level_lower_bound_m) if loaded else None
-    alias = slot.removeprefix("inkcap_")
-    alias = f"{alias[0].upper()}{alias.rsplit('_', 1)[-1]}"   # inkcap_large_1 -> L1, as `tatbot ros palette load` takes
+    trimmed = slot.removeprefix("inkcap_")
+    prefix = trimmed[0] if trimmed != slot else ""
+    alias = f"{prefix}{trimmed.rsplit('_', 1)[-1]}".upper()   # inkcap_large_1 -> L1, rinse_cup -> CUP
     took = f" · {dips} dip{'' if dips == 1 else 's'}" if dips else ""
     fill = None if level is None else min(level / (outside - wall), 1.0)
     if loaded:
@@ -666,7 +842,7 @@ def caps(repo, base_from_palette, dips: Counter) -> list[dict]:
     load = ink_spec.load_palette_load(repo)
     inks = ink_spec.load_inks(repo)
     sizes = yaml.safe_load((repo / "config" / "palette.yaml").read_text())
-    rims = station.inkcap_rims(repo / "urdf" / "palette.urdf", repo / "config" / "palette.yaml", load=load,
+    rims = station.inkcap_rims(repo / "urdf" / "palette.urdf", repo / "config" / "palette.yaml",
                                base_from_palette=base_from_palette)
     return [_cap(slot, rim, radius, sizes["sizes"][sizes["slots"][slot]["size"]], load.get(slot), inks, dips[slot])
             for slot, rim, radius in rims]
@@ -677,11 +853,12 @@ def caps(repo, base_from_palette, dips: Counter) -> list[dict]:
 DEMO_VIEW = {"eye": (0.44, 0.68, 0.60), "look_at": (0.24, 0.10, 0.15), "fov_y_deg": 55.0, "pane_px": (860.0, 642.0)}
 # The caps' labels, laid out in the Demo eye's pixels as the station draws a label (1.35 px/pt: Xft.dpi 144 times the
 # viewer's zoom 0.9): Rerun centres a label's box on its point, the box's top `top_px` under it, `box_px` high, its text
-# `em_px` an em (label_px) and `pad_px` a side. At the Scene's scale six caps fit in about 60 px, so labels on the caps
-# pile up: they stand in a column `gap_px` left of the caps instead, centred on one line, rows `pitch_px` apart (half
-# again a box), so they stay apart and off the caps while a touch turns the eye up to 30° or tilts it 15° at the same
-# zoom; `tatbot viewer reset` brings the eye back. Each cap's mark stands `lift_m` over its rim, clear of the D555
-# cloud, which lies on the caps' tops; the column stands `toward_eye_m` nearer the eye, so its leaders clear it too.
+# `em_px` an em (label_px) and `pad_px` a side. At the Scene's scale the palette's seventeen caps sit only millimetres
+# apart, so labels on the caps pile up: they stand in a column `gap_px` left of the caps instead, centred on one line,
+# rows `pitch_px` apart (half again a box), so they stay apart and off the caps while a touch turns the eye up to 30°
+# or tilts it 15° at the same zoom; `tatbot viewer reset` brings the eye back. Each cap's mark stands `lift_m` over its
+# rim, clear of the D555 cloud, which lies on the caps' tops; the column stands `toward_eye_m` nearer the eye, so its
+# leaders clear it too.
 CAP_LABELS = {"lift_m": 0.02, "toward_eye_m": 0.06, "em_px": 17.0, "pad_px": 6.0, "top_px": 1.5, "box_px": 30.0,
               "gap_px": 48.0, "pitch_px": 48.0, "end_px": 6.0, "stub_px": 12.0, "margin_px": 8.0}
 CAP_FOOTNOTE = "≥ level as recorded at load"
@@ -713,11 +890,19 @@ def from_screen(pixels, depth, view=DEMO_VIEW) -> np.ndarray:
     return eye + np.column_stack([xy, np.full(len(xy), depth)]) @ axes
 
 
+def _char_em(ch: str) -> float:
+    if ch in " .,'·!ijlrtfI1":
+        return 0.3
+    if ch in "mwMW%":
+        return 0.85
+    if ch.isupper() or ch.isdigit() or ch == "≥":
+        return 0.63
+    return 0.55
+
+
 def label_px(text: str, layout=CAP_LABELS) -> float:
     """A label's box width on the station, pixels, from its characters' widths in the viewer's font (Inter), in ems."""
-    em = sum(0.3 if ch in " .,'·!ijlrtfI1" else 0.85 if ch in "mwMW%" else 0.63 if ch.isupper() or ch.isdigit()
-             or ch == "≥" else 0.55 for ch in text)
-    return em * layout["em_px"] + 2 * layout["pad_px"]
+    return sum(_char_em(ch) for ch in text) * layout["em_px"] + 2 * layout["pad_px"]
 
 
 def label_column(marks, led, rest, footnote: str | None, view=DEMO_VIEW, layout=CAP_LABELS):
@@ -727,36 +912,85 @@ def label_column(marks, led, rest, footnote: str | None, view=DEMO_VIEW, layout=
     them; rest: texts with no cap, then the footnote, under them (the least needed rows are the first a moved eye
     loses past the pane's foot, near which the palette sits). Rows stand `pitch_px` apart, the column moved into the
     pane; the labels centred on one line (a label's width does not move its row when the eye turns), the widest
-    `gap_px` left of the leftmost mark; a leader runs from its mark to `stub_px` right of the widest label, then level
-    to `end_px` from its own label's edge, never through a label."""
+    `gap_px` left of the leftmost mark; a leader runs from its mark to `end_px + stub_px` right of the widest label,
+    then level to `end_px` from its own label's edge, never through a label. Layouts without leaders can omit those
+    two dimensions."""
     pixels, depth = to_screen(marks, view)
     led = sorted(led, key=lambda row: pixels[row[1], 1])
     rows = led + [(text, None) for text in rest] + [(footnote, None)] * bool(footnote and led)
     centred = len(led) or len(rows)   # the led rows on their marks, else every row on every mark
-    y = pixels[[k for _, k in led] or slice(None), 1].mean() + (np.arange(len(rows)) - (centred - 1) / 2) * layout[
-        "pitch_px"]
-    inside = layout["box_px"] / 2 + layout["margin_px"]
-    y += max(min(0.0, view["pane_px"][1] - inside - y.max()), inside - y.min())   # into the pane, the top first
+    anchor_indices = [k for _, k in led] or slice(None)
+    y = pixels[anchor_indices, 1].mean() + (np.arange(len(rows)) - (centred - 1) / 2) * layout["pitch_px"]
+    margin = layout["box_px"] / 2 + layout["margin_px"]
+    shift_up = min(0.0, view["pane_px"][1] - margin - y.max())
+    shift_down = margin - y.min()
+    y += max(shift_up, shift_down)   # into the pane, the top first
     widths = np.array([label_px(text, layout) for text, _ in rows])
-    edge, near = pixels[:, 0].min() - layout["gap_px"], depth.mean() - layout["toward_eye_m"]
-    points = from_screen(np.column_stack([np.full(len(rows), edge - widths.max() / 2),
-                                          y - layout["top_px"] - layout["box_px"] / 2]), near, view)
-    ends = [[edge + layout["end_px"] + layout["stub_px"], edge - (widths.max() - width) / 2 + layout["end_px"]]
-            for width in widths[:len(led)]]
-    return rows, points, {k: from_screen(np.column_stack([ends[n], [y[n]] * 2]), near, view)
-                          for n, (_, k) in enumerate(led)}
+    right_edge = pixels[:, 0].min() - layout["gap_px"]
+    near_depth = depth.mean() - layout["toward_eye_m"]
+    max_width = widths.max()
+    label_xy = np.column_stack([np.full(len(rows), right_edge - max_width / 2),
+                                y - layout["top_px"] - layout["box_px"] / 2])
+    points = from_screen(label_xy, near_depth, view)
+    leaders = {}
+    for n, (_, k) in enumerate(led):
+        elbow_x = right_edge + layout["end_px"] + layout["stub_px"]
+        end_x = right_edge - (max_width - widths[n]) / 2 + layout["end_px"]
+        leaders[k] = from_screen(np.column_stack([[elbow_x, end_x], [y[n]] * 2]), near_depth, view)
+    return rows, points, leaders
 
 
-def _rows(caps: list[dict], highlight: str | None) -> tuple[list, dict[str, str]]:
-    """(led: (text, cap index) per cap loaded or next; rest: {text: state} per group of the other caps by what their
-    labels say, in slot order)."""
-    led = [(("next dip: " if c["slot"] == highlight else "") + c["text"], k) for k, c in enumerate(caps)
-           if c["state"] == "loaded" or c["slot"] == highlight]
+def _cap_label_rows(caps: list[dict], highlight: str | None) -> tuple[list, dict[str, str]]:
+    """Individual (label, cap index) pairs and grouped labels mapped to their display state, in slot order."""
+    individual = []
     groups: dict[str, list[dict]] = {}
-    for c in caps:
-        if c["state"] != "loaded" and c["slot"] != highlight:
-            groups.setdefault(c["text"].removeprefix(c["alias"] + " "), []).append(c)
-    return led, {" ".join(c["alias"] for c in group) + f" {said}": group[0]["state"] for said, group in groups.items()}
+    for index, cap in enumerate(caps):
+        if cap["slot"] == highlight:
+            individual.append(("next dip: " + cap["text"], index))
+        elif cap["state"] == "loaded":
+            individual.append((cap["text"], index))
+        else:
+            description = cap["text"].removeprefix(cap["alias"] + " ")
+            groups.setdefault(description, []).append(cap)
+
+    grouped = {}
+    for description, group in groups.items():
+        aliases = " ".join(cap["alias"] for cap in group)
+        grouped[f"{aliases} {description}"] = group[0]["state"]
+    return individual, grouped
+
+
+def _cap_rgb(cap: dict, highlight: str | None) -> tuple[int, int, int]:
+    return NEXT_RGB if cap["slot"] == highlight else CAP_RGB[cap["state"]]
+
+
+def _mark_radius(cap: dict, highlight: str | None) -> float:
+    return MARK_RADII["next" if cap["slot"] == highlight else cap["state"]]
+
+
+def _bodies(caps: list[dict], rgba) -> tuple[str, dict]:
+    """Caps as clear solids, outside dimensions; an empty batch clears what an earlier log drew."""
+    return ("Cylinders3D", {
+        "centers": [c["rim"] - [0.0, 0.0, c["height"] / 2] for c in caps], "radii": [c["radius"] for c in caps],
+        "lengths": [c["height"] for c in caps], "colors": [rgba for _ in caps], "fill_mode": "solid"})
+
+
+def _cap_rings(caps: list[dict], highlight: str | None, *, idle_radius: float) -> tuple[str, dict]:
+    """Wireframe rings around each cap's outside (flat ring where an absent cap's rim would sit)."""
+    return ("Cylinders3D", {
+        "centers": [c["rim"] - [0.0, 0.0, c["height"] / 2] for c in caps],
+        "radii": [c["radius"] + 0.0005 for c in caps], "lengths": [max(c["height"], 0.0002) for c in caps],
+        "colors": [_cap_rgb(c, highlight) for c in caps], "fill_mode": "majorwireframe",
+        "line_radii": [-1.5 if c["slot"] == highlight else -1.0 if c["state"] == "loaded" else idle_radius
+                       for c in caps]})
+
+
+def _liquid_columns(caps: list[dict]) -> tuple[str, dict]:
+    """Each loaded cap's ink or water as a solid column from its inner floor up to its recorded level."""
+    loaded = [c for c in caps if c["state"] == "loaded"]
+    return ("Cylinders3D", {
+        "centers": [c["floor"] + [0.0, 0.0, c["level"] / 2] for c in loaded], "lengths": [c["level"] for c in loaded],
+        "radii": [c["inner_radius"] for c in loaded], "colors": [c["rgb"] for c in loaded], "fill_mode": "solid"})
 
 
 def palette_layers(caps: list[dict], base_from_palette, highlight: str | None = None) -> dict[str, tuple[str, dict]]:
@@ -764,40 +998,76 @@ def palette_layers(caps: list[dict], base_from_palette, highlight: str | None = 
     widths in UI points, so they hold at the scene's scale):
       caps    a ring round each cap's outside, full height: loaded bold, the current or next dip's slot bolder in
               NEXT_RGB; no cap a flat ring where its rim would be
+      bodies  each cap that is there as a clear solid (CAP_BODY_RGBA), so it reads as a cap whatever its state
       ink     each loaded cap's ink as a solid column from its inner floor up to the level recorded at load
       marks   each cap's mark `lift_m` over its rim (the ring and ink can hide under the D555 cloud; this cannot)
       labels  in a column (label_column): each loaded or next cap's own row (alias, ink, level, fill, the run's dips),
               the others grouped by what they say (`M1 S1 S2 M2 L2 empty`), then CAP_FOOTNOTE
       leaders each cap's stem from its rim to its mark, and on from a loaded or next cap's mark to its row"""
-    def rgb(cap):
-        return NEXT_RGB if cap["slot"] == highlight else CAP_RGB[cap["state"]]
-
     pose = np.asarray(base_from_palette, float)
     marks = [c["rim"] + [0.0, 0.0, CAP_LABELS["lift_m"]] for c in caps]
-    led, rest = _rows(caps, highlight)
+    led, rest = _cap_label_rows(caps, highlight)
     rows, points, leaders = label_column(transform(pose, marks), led, list(rest), CAP_FOOTNOTE)
     to_palette = np.linalg.inv(pose)
-    loaded = [c for c in caps if c["state"] == "loaded"]
     return {
-        "caps": ("Cylinders3D", {
-            "centers": [c["rim"] - [0.0, 0.0, c["height"] / 2] for c in caps],
-            "radii": [c["radius"] + 0.0005 for c in caps], "lengths": [max(c["height"], 0.0002) for c in caps],
-            "colors": [rgb(c) for c in caps], "fill_mode": "majorwireframe",
-            "line_radii": [-1.5 if c["slot"] == highlight else -1.0 if c["state"] == "loaded" else -0.6 for c in caps]}),
-        "ink": ("Cylinders3D", {
-            "centers": [c["floor"] + [0.0, 0.0, c["level"] / 2] for c in loaded], "lengths": [c["level"] for c in loaded],
-            "radii": [c["inner_radius"] for c in loaded], "colors": [c["rgb"] for c in loaded], "fill_mode": "solid"}),
+        "bodies": _bodies([c for c in caps if c["height"] > 0], CAP_BODY_RGBA),
+        "caps": _cap_rings(caps, highlight, idle_radius=-0.6),
+        "ink": _liquid_columns(caps),
         "marks": ("Points3D", {
-            "positions": marks, "colors": [rgb(c) for c in caps],
-            "radii": [MARK_RADII["next" if c["slot"] == highlight else c["state"]] for c in caps]}),
+            "positions": marks, "colors": [_cap_rgb(c, highlight) for c in caps],
+            "radii": [_mark_radius(c, highlight) for c in caps]}),
         "labels": ("Points3D", {
             "positions": transform(to_palette, points), "radii": -0.5, "labels": [text for text, _ in rows],
-            "colors": [rgb(caps[k]) if k is not None else CAP_RGB[rest.get(text, "empty")] for text, k in rows],
+            "colors": [_cap_rgb(caps[k], highlight) if k is not None else CAP_RGB[rest.get(text, "empty")]
+                       for text, k in rows],
             "show_labels": True}),
         "leaders": ("LineStrips3D", {
             "strips": [[c["rim"], mark, *transform(to_palette, leaders[k])] if k in leaders else [c["rim"], mark]
                        for k, (c, mark) in enumerate(zip(caps, marks, strict=True))],
-            "radii": -0.75, "colors": [(*rgb(c), 160) for c in caps]}),
+            "radii": -0.75, "colors": [(*_cap_rgb(c, highlight), 160) for c in caps]}),
+    }
+
+
+# --- the rinse holder -----------------------------------------------------------------------------------------------
+def rinse_visuals(repo, robot_urdf) -> list[dict]:
+    """The rinse holder's visuals in rinse_root, as palette_visuals gives the palette's: its print in the arm's
+    colour, then its tag's quad (fiducials.json's rinse target) at the URDF's rinse_tag."""
+    from tatbot_motion import rinse
+
+    repo = Path(repo)
+    urdf = repo / rinse.URDF
+    return _tagged_visuals(repo, robot_urdf, urdf, "rinse", "rinse_root", rinse.frame(urdf, "rinse_tag"))
+
+
+def rinse_cup(repo, dips: Counter) -> dict:
+    """The rinse cup in rinse_root, as `caps` gives each of the palette's: its water by the owner's palette load."""
+    import ink_spec
+    import yaml
+    from tatbot_motion import rinse
+
+    repo = Path(repo)
+    sizes = yaml.safe_load((repo / "config" / "palette.yaml").read_text())
+    size = sizes["sizes"][sizes["slots"][rinse.SLOT]["size"]]
+    rim = rinse.frame(repo / rinse.URDF, rinse.SLOT) @ [0.0, 0.0, float(size["height_m"]), 1.0]
+    return _cap(rinse.SLOT, rim[:3], float(size["diameter_m"]) / 2, size, ink_spec.load_palette_load(repo).get(rinse.SLOT),
+                ink_spec.load_inks(repo), dips[rinse.SLOT])
+
+
+def rinse_layers(cup: dict, highlight: str | None = None) -> dict[str, tuple[str, dict]]:
+    """{entity under the rinse holder: (rerun archetype, its arguments)}, in rinse_root: the cup's ring, its clear body
+    (CUP_BODY_RGBA; none when the cup is declared gone) and its water as palette_layers draws a cap's (NEXT_RGB when
+    the next thing the tool goes into is the cup), and its label on a mark over the rim. The holder stands alone, so
+    its one label needs no column."""
+    rgb = _cap_rgb(cup, highlight)
+    mark = cup["rim"] + [0.0, 0.0, CAP_LABELS["lift_m"]]
+    text = ("next: " if cup["slot"] == highlight else "") + cup["text"]
+    return {
+        "body": _bodies([cup] if cup["height"] > 0 else [], CUP_BODY_RGBA),
+        "cup": _cap_rings([cup], highlight, idle_radius=-1.0),
+        "water": _liquid_columns([cup]),
+        "label": ("Points3D", {"positions": [mark], "radii": _mark_radius(cup, highlight),
+                               "labels": [text], "colors": [rgb], "show_labels": True}),
+        "leader": ("LineStrips3D", {"strips": [[cup["rim"], mark]], "radii": -0.75, "colors": [(*rgb, 160)]}),
     }
 
 
@@ -808,7 +1078,7 @@ WRIST_RANGE_M = (0.07, 0.50)   # the D405's working range: nearer is noise, fart
 def wrist_depth(frames: dict, max_width: int = 320, range_m=WRIST_RANGE_M) -> dict | None:
     """The depth stream of one wrist-tap frame set (frame_set_wire.unpack's frames; '<camera>_depth'), every n-th pixel
     to at most max_width, a pixel outside range_m set to 0 (invalid, not drawn): {stamp_ns, ros_frame, depth (H, W) raw
-    units, focal, principal (scaled to it), meter}."""
+    units, focal, principal (scaled to it), meter, source_size (width, height), step}."""
     name = next((key for key in frames if key.endswith("_depth")), None)
     if name is None:
         return None
@@ -816,12 +1086,15 @@ def wrist_depth(frames: dict, max_width: int = 320, range_m=WRIST_RANGE_M) -> di
     attributes, width, height = metadata["attributes"], int(payload["width"]), int(payload["height"])
     step = max(1, -(-width // max_width))
     k = json.loads(attributes["intrinsics"])
-    scale, units = width / float(k.get("width") or width) / step, float(attributes["depth_units_m"])
+    scale = width / float(k.get("width") or width)
+    units = float(attributes["depth_units_m"])
     depth = np.frombuffer(data, "<u2").reshape(height, width)[::step, ::step].copy()
     depth[(depth < range_m[0] / units) | (depth > range_m[1] / units)] = 0
+    # RealSense centres pixel zero at 0, Rerun at 0.5. Slicing keeps source pixels 0, step, 2*step, ...
+    principal = [((k[key] + 0.5) * scale - 0.5) / step + 0.5 for key in ("ppx", "ppy")]
     return {"stamp_ns": int(metadata["timestamps"]["normalized_unix_ns"]), "ros_frame": attributes["ros_frame"],
-            "depth": depth, "focal": [k["fx"] * scale, k["fy"] * scale],
-            "principal": [k["ppx"] * scale, k["ppy"] * scale], "meter": 1.0 / units}
+            "depth": depth, "focal": [k["fx"] * scale / step, k["fy"] * scale / step],
+            "principal": principal, "meter": 1.0 / units, "source_size": (width, height), "step": step}
 
 
 # The wrist cloud's look beside the overhead one (rust/visiond/src/depth_cloud.rs, keep in step): measured RGB with a
@@ -843,29 +1116,46 @@ def wrist_cloud(frames: dict, decode=None, max_width: int = 320, range_m=WRIST_R
     if frame is None:
         return None
     depth = frame["depth"]
-    height, width = depth.shape
     stride = max(1, int(np.ceil(np.sqrt(np.count_nonzero(depth) / style["max_points"]))))
     ys, xs = np.nonzero(depth[::stride, ::stride])
     ys, xs = ys[:style["max_points"]] * stride, xs[:style["max_points"]] * stride   # a lumpy plane can still overshoot
     z = depth[ys, xs].astype(np.float64) / frame["meter"]
     (fx, fy), (px, py) = frame["focal"], frame["principal"]
     points = np.stack([(xs + 0.5 - px) / fx * z, (ys + 0.5 - py) / fy * z, z], axis=1).astype(np.float32)
+    colors = _wrist_colors(frames, decode, xs, ys, frame, style)
+    bands = _wrist_bands(points, colors, z, stride, frame["focal"], style)
+    return {**frame, "points": points, "colors": colors, "bands": bands}
+
+
+def _wrist_colors(frames: dict, decode, xs: np.ndarray, ys: np.ndarray, frame: dict, style: dict) -> np.ndarray:
+    """Sample the tap's RGB at each retained depth pixel and blend with the wrist cloud's tint."""
     tint = np.asarray(style["tint"], np.float64)
     rgb = _wrist_rgb(frames, decode)
     if rgb is None:
-        measured = np.broadcast_to(tint, (len(z), 3))
+        measured = np.broadcast_to(tint, (len(xs), 3))
     else:
         ch, cw = rgb.shape[:2]
-        cx = np.minimum(((xs + 0.5) * cw / width).astype(int), cw - 1)
-        cy = np.minimum(((ys + 0.5) * ch / height).astype(int), ch - 1)
+        width, height = frame["source_size"]
+        cx = ((xs * frame["step"] + 0.5) * cw / width).astype(int)
+        cy = ((ys * frame["step"] + 0.5) * ch / height).astype(int)
         measured = rgb[cy, cx].astype(np.float64)
     share = float(style["tint_share"])
-    colors = np.round(measured * (1.0 - share) + tint * share).astype(np.uint8)
-    band, gap_per_m = int(style["band"]), stride * 2.0 / (fx + fy)
-    radius = [float(style["radius_share"] * gap_per_m * z[i * band:(i + 1) * band].mean()) if i * band < len(z) else 0.0
-              for i in range(-(-int(style["max_points"]) // band))]
-    bands = [(points[i * band:(i + 1) * band], colors[i * band:(i + 1) * band], r) for i, r in enumerate(radius)]
-    return {**frame, "points": points, "colors": colors, "bands": bands}
+    return np.round(measured * (1.0 - share) + tint * share).astype(np.uint8)
+
+
+def _wrist_bands(points: np.ndarray, colors: np.ndarray, z: np.ndarray, stride: int, focal: list[float],
+                 style: dict) -> list[tuple[np.ndarray, np.ndarray, float]]:
+    """Split the cloud into fixed-count streaming bands, each with a point radius from its mean range."""
+    fx, fy = focal
+    band = int(style["band"])
+    gap_per_m = stride * 2.0 / (fx + fy)
+    band_count = -(-int(style["max_points"]) // band)
+    bands = []
+    for i in range(band_count):
+        start, stop = i * band, (i + 1) * band
+        radius = float(style["radius_share"] * gap_per_m * z[start:stop].mean()) if start < len(z) else 0.0
+        bands.append((points[start:stop], colors[start:stop], radius))
+    return bands
 
 
 def _wrist_rgb(frames: dict, decode):

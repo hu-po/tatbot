@@ -16,26 +16,6 @@
     }
   },
   "targets": {
-    "wrist": {
-      "family": "apriltag_36h11",
-      "role": "rigid_ee",
-      "ids": [
-        1,
-        2,
-        3,
-        4
-      ],
-      "edge_m": 0.056,
-      "layout": "config/examples/wrist_tags_measured.json",
-      "parent_frame": "right/gripper_left",
-      "minimum_acquisition_ids": 2,
-      "minimum_calibration_observations": 12,
-      "minimum_calibration_poses_per_id": 3,
-      "max_calibration_corner_px": 15.0,
-      "max_calibration_residual_mm": 15.0,
-      "max_calibration_parent_distance_mm": 200.0,
-      "ambiguity_group": "phase_separated_calibration_ids"
-    },
     "palette": {
       "family": "apriltag_36h11",
       "role": "world_anchor",
@@ -48,6 +28,27 @@
   },
   "printing": {
     "spare_ids": []
+  },
+  "constellation": {
+    "family": "apriltag_36h11",
+    "id_ranges": [
+      [
+        100,
+        586
+      ]
+    ],
+    "excluded_ids": [
+      0,
+      1,
+      4,
+      5,
+      30
+    ],
+    "edge_sizes_m": [
+      0.012,
+      0.020
+    ],
+    "default_edge_m": 0.012
   },
   "//": "Synthetic fiducial inventory example. Detector policy fields are generic; tag ids/sizes are placeholders \u2014 print your own tags and record them here."
 }

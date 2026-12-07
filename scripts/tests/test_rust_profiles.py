@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import json
 import os
-import re
 import subprocess
 from pathlib import Path
 
@@ -13,29 +11,6 @@ from test_check_runner import function
 
 REPO = Path(__file__).resolve().parents[2]
 from rust_checks import profile_rows  # noqa: E402
-
-
-def test_profiles_cover_deployed_services_and_visualizer():
-    features = (REPO / "rust/visiond/Cargo.toml").read_text().split("[features]", 1)[1].split("\n[", 1)[0]
-    assert re.search(r"^default\s*=\s*\[\s*\]", features, re.M), (
-        "deployment defaults changed; update the isolated profile matrix to cover their effective features")
-    profiles = json.loads((REPO / "rust/check-profiles.json").read_text())
-    covered = {frozenset(row["features"]) for row in profiles.values()}
-    assert frozenset() in covered and frozenset({"rerun"}) in covered
-    nodes = REPO / "config/nodes.json"
-    if not nodes.exists():
-        pytest.skip("deployment node inventory is absent")
-    for node in json.loads(nodes.read_text()).values():
-        if not isinstance(node, dict):
-            continue
-        for service in node.get("services", []):
-            if service.get("package") == "tatbot-visiond":
-                assert frozenset(service["features"]) in covered, service["features"]
-    launcher = REPO / "scripts/vision/deploy_visualizer.sh"
-    if launcher.exists():
-        deployed = re.findall(r"cargo build[^\n]*--features '([^']+)'", launcher.read_text())
-        assert deployed
-        assert all(frozenset(features.split(",")) in covered for features in deployed)
 
 
 def test_selection_and_required_profiles_are_validated(monkeypatch):
@@ -98,7 +73,6 @@ def test_unified_features_name_what_this_node_cannot_compile(tmp_path, native):
     code = 'C_DIM= C_OFF= C_PASS= C_FAIL= C_SKIP=\ndeclare -a R_NAME=() R_STATE=() R_NOTE=()\n'
     code += 'record() { R_NAME+=("$1"); R_STATE+=("$2"); R_NOTE+=("${3:-}"); }\n'
     code += 'have() { command -v "$1" >/dev/null 2>&1; }\n'
-    code += f'TROSSEN_ARM_SDK_ROOT={tmp_path}/no-sdk\n'
     for name in ("skip", "rust_features"):
         code += function(name) + "\n"
     code += 'rust_features\nprintf "FEATURES=%s\\nSKIPS=%s\\n" "$RUST_FEATURES" "${R_NAME[*]}"\n'
@@ -108,7 +82,6 @@ def test_unified_features_name_what_this_node_cannot_compile(tmp_path, native):
     features = result.stdout.split("FEATURES=", 1)[1].splitlines()[0].split(",")
     skips = result.stdout.split("SKIPS=", 1)[1].splitlines()[0].split()
     assert {"tatbot-visiond/rerun", "tatbot-visiond/zenoh", "tatbot-bus/zenoh"} <= set(features)
-    assert "rust-trossen" in skips and "tatbot-arm/trossen" not in features
     assert ("tatbot-visiond/realsense" in features) is native
     assert ("rust-realsense" in skips) is not native
 

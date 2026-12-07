@@ -85,6 +85,77 @@ def test_a_lone_misread_is_held_and_a_second_view_that_agrees_moves_the_sheet():
     assert np.linalg.norm(f.predict([[0.0, 0.0]])[0][0] - residual(np.zeros(2), jump)) < 1e-3
 
 
+@pytest.mark.parametrize("slide, markers", [(0.006, 2), (0.008, 21)])
+def test_a_slide_over_the_stroke_stop_distance_holds_on_its_first_moving_frame(slide, markers):
+    f = strokes(held(PageFilter(stroke_stop_m=0.005)))
+    u = np.zeros(2)
+    before = f.predict([u])[0]
+    assert f.add(101.0, u, arm(u) + [0, slide], rms=0.00045, markers=markers, moving=True) == "held"
+    assert f.jump() > 0.005
+    np.testing.assert_allclose(f.predict([u])[0], before)
+
+
+@pytest.mark.parametrize("stop_m, min_markers, markers, rms", [
+    (0.0, 1, 6, 0.0002), (0.007, 1, 6, 0.0002), (0.005, 1, 1, 0.0002),
+    (0.005, 3, 2, 0.0002), (0.005, 1, 6, 0.0015),
+])
+def test_an_ineligible_moving_frame_still_uses_the_original_gate(stop_m, min_markers, markers, rms):
+    f = strokes(held(PageFilter(stroke_stop_m=stop_m, move_markers=min_markers)))
+    u = np.zeros(2)
+    assert f.add(101, u, arm(u) + [0.006, 0], rms=rms, markers=markers, moving=True) == "added"
+    assert f.add(102, u, arm(u) + [0.020, 0], rms=rms, markers=markers, moving=True) == "held"
+
+
+def test_moving_scatter_and_a_sparse_flank_offset_leave_no_held_jump():
+    f = strokes(held(PageFilter(stroke_stop_m=0.005)))
+    for k, noise in enumerate(np.random.default_rng(7).normal(0, 0.00035, (503, 2))):
+        u = np.asarray(GAUGE[k % len(GAUGE)])
+        assert f.add(101 + k * 0.5, u, arm(u) + noise, rms=0.0002, markers=7, moving=True) == "added"
+    for k, u in enumerate(GAUGE[:2]):
+        assert f.add(353 + k * 0.5, u, arm(u) + [0.004, 0], rms=0.0002, markers=2, moving=True) == "added"
+    assert f.jump() == 0
+
+
+def test_an_isolated_moving_fit_far_from_the_holds_keeps_its_moving_variance():
+    # Two local holds place the offset near the start. The gradient out to the flank is still poorly known.
+    f = PageFilter(stroke_stop_m=0.005)
+    for k, u in enumerate(([0, 0], [0.001, 0])):
+        f.add(k, u, [0, 0], rms=0.0002, markers=6)
+    flank = [0, 0.020]
+    assert f.add(5, flank, [0.007, -0.0095], rms=0.0002, markers=3, moving=True) == "added"
+    assert f.jump() == 0
+
+
+def test_readings_by_fewer_than_move_markers_never_move_the_sheet():
+    """2026-11-15: a silicone print with a warped marker read 10 mm displaced wherever that marker was all the wrist
+    saw; two such readings agreed and the page followed back and forth under a still skin. With move_markers 3 they
+    are no evidence of a move, however many agree, while readings by three markers or more still move it."""
+    f = strokes(held(PageFilter(move_markers=3)))
+    u, v, jump = np.array([0.003, 0.003]), np.array([-0.004, 0.003]), slid(0.010, 0.0)
+    before = f.predict([u])[0][0]
+    for k, at in enumerate((u, v, u + 0.006, v - 0.006, u, v)):
+        assert f.add(110.0 + k, at, residual(at, jump), rms=0.0008, markers=1 + k % 2) == "held"
+    assert f.held is None and np.allclose(f.predict([u])[0][0], before)
+    assert f.add(120.0, u, residual(u, jump), rms=0.0008, markers=3) == "held"
+    assert f.add(121.0, v, residual(v, jump), rms=0.0008, markers=4) == "moved"
+
+
+def test_readings_past_move_rms_m_never_move_the_sheet_and_still_track_a_still_one():
+    """The stencil's fit takes readings up to 1.6 mm corner rms (32fd8a219); past the gate only one within move_rms_m
+    (1.4 mm, the fit's cap before) decides a move: a 5-marker reading at 1.45 mm taken mid-shove had the page follow
+    a sheet turned 5 deg short (sim2 xarm-mount-shove). Within the gate it is taken as any other."""
+    f = strokes(held(PageFilter()))
+    u, v, jump = np.array([0.003, 0.003]), np.array([-0.004, 0.003]), slid(0.010, 0.0)
+    before = f.predict([u])[0][0]
+    for k, at in enumerate((u, v, u + 0.006, v - 0.006)):
+        assert f.add(110.0 + k, at, residual(at, jump), rms=0.0015, markers=5) == "held"
+    assert f.held is None and np.allclose(f.predict([u])[0][0], before)
+    assert f.jump(112.5) > 0.009 and f.jump(113.0) == 0.0   # no partner, yet the stroke under it stops
+    assert f.add(120.0, u, residual(u, jump), rms=0.0013, markers=5) == "held"
+    assert f.add(121.0, v, residual(v, jump), rms=0.0013, markers=5) == "moved"
+    assert f.add(130.0, u, residual(u, jump), rms=0.0015, markers=5) == "added"
+
+
 @pytest.mark.parametrize("moving", [False, True])
 def test_readings_that_keep_pulling_one_way_move_the_sheet_and_a_stray_one_does_not(moving):
     """A bicep moved 6.5 mm while its stroke drew (2026-10-24): each reading, on one marker, weighs little, so the filter
@@ -102,6 +173,53 @@ def test_readings_that_keep_pulling_one_way_move_the_sheet_and_a_stray_one_does_
     for k in range(1, PageFilter().wrist_n):
         v = np.array([0.001 * k, 0.0])
         assert g.add(110.0 + 0.5 * k, v, arm(v), rms=0.0006, markers=1, moving=moving) == "added"
+
+
+# The owner's forearm, ros-draw run 6ba5 (2026-11-19): gauge-0, s0002's hover, its 23 readings while it drew and its
+# lift, each (TCP on the page, residual, mm; rms mm; markers); then s0003's two hovers.
+FOREARM = [([-2.75, -5.24], [-2.72, 1.59], 1.27, 11), ([-1.31, -4.80], [-2.66, 1.53], 1.16, 10),
+           *[(u, r, 1.2, 9) for u, r in [([-1.31, -4.79], [-2.03, 1.49]), ([-1.14, -4.83], [-2.71, 1.59]),
+                                         ([-1.12, -4.87], [-2.75, 1.67]), ([-1.11, -4.89], [-2.83, 1.74]),
+                                         ([-1.11, -4.88], [-2.25, 1.55]), ([-1.12, -4.88], [-2.82, 1.60]),
+                                         ([-1.11, -4.87], [-2.78, 1.69]), ([-2.02, -4.91], [-2.94, 1.79]),
+                                         ([-2.71, -3.51], [-2.93, 1.76]), ([-1.59, -2.32], [-3.09, 1.72]),
+                                         ([0.06, -2.61], [-3.15, 1.75]), ([0.85, -4.18], [-3.24, 1.90]),
+                                         ([0.57, -5.61], [-3.08, 1.76]), ([-0.73, -6.73], [-2.84, 1.68]),
+                                         ([-2.36, -6.80], [-2.93, 1.75]), ([-3.81, -5.91], [-3.02, 1.87]),
+                                         ([-4.59, -4.36], [-2.99, 1.58]), ([-4.33, -2.46], [-3.10, 1.78]),
+                                         ([-3.30, -1.22], [-3.15, 1.50]), ([-1.91, -0.40], [-3.22, 1.74]),
+                                         ([-0.22, -0.41], [-2.58, 1.62]), ([1.39, -1.07], [-3.84, 2.07]),
+                                         ([2.73, -1.91], [-3.25, 1.82])]],
+           ([3.16, -2.24], [-2.12, 1.38], 1.49, 12)]
+HOVER1 = ([7.37, -4.68], [-2.12 - 51.29, 1.38 + 68.29], 1.62, 7)   # "print -51.3 +68.3 mm off the page by 7 markers"
+HOVER2 = ([3.46, -2.01], [15.77, -6.93], 0.78, 9)                   # +18.65 -8.55 mm from the plan
+
+
+def forearm(f, *rows, t0=0.0):
+    """The run's readings into f (the drawing's while it drew), then `rows` at s0003's hover: their verdicts."""
+    for k, (u, r, rms, n) in enumerate(FOREARM):
+        f.add(t0 + 0.5 * k, np.array(u) / 1e3, np.array(r) / 1e3, k > 0, rms=rms / 1e3, markers=n,
+              moving=2 <= k < len(FOREARM) - 1)
+    return [f.add(t0 + 20.0 + k, np.array(u) / 1e3, np.array(r) / 1e3, rms=rms / 1e3, markers=n)
+            for k, (u, r, rms, n) in enumerate(rows)]
+
+
+def test_a_lone_far_reading_after_still_ones_is_no_pull_and_two_that_agree_move_the_sheet():
+    """s0003's hover on the owner's forearm (ros-draw run 6ba5, 2026-11-19): its first read no skin and the print 85 mm
+    from where its second read it 17 mm off. The second, after s0002's still readings, made their mean a pull, and the
+    arm stopped on one reading. Now a lone far one is held; two far ones agree only as one rigid move; a pull's
+    readings agree with each other."""
+    assert forearm(PageFilter(), HOVER2) == ["held"]                       # was 'moved': a pull of one
+    assert forearm(PageFilter(), HOVER1, HOVER2) == ["held", "held"]      # a misread's (muted), then a lone far one
+    sure = (HOVER1[0], HOVER1[1], 0.78, 9)                                 # had the misread been a sure fit
+    assert forearm(PageFilter(), sure, HOVER2) == ["held", "held"]       # 85 mm apart: no second agreed
+    f = PageFilter()
+    again = ([HOVER2[0][0] - 5.0, HOVER2[0][1] + 3.0], [15.6, -6.8], 0.9, 8)   # the same move from 5.8 mm along
+    assert forearm(f, HOVER2, again) == ["held", "moved"]
+    assert np.linalg.norm(f.predict([np.array(HOVER2[0]) / 1e3])[0][0] - np.array(HOVER2[1]) / 1e3) < 1e-3
+    g = PageFilter()                                                        # wrist_n readings of one move: a pull
+    assert forearm(g, *[([HOVER2[0][0] + 0.8 * k, HOVER2[0][1]], [15.77, -6.93], 0.78, 9) for k in range(4)])[-1] \
+        == "moved"
 
 
 def test_a_reading_while_its_stroke_draws_weighs_moving_m_more_and_is_no_stops():
@@ -212,23 +330,6 @@ def test_the_tracker_feeds_the_overheads_marker_moves_and_snapshots_on_the_page_
     assert np.linalg.norm(snap.predict([[0.0, 0.0]])[0][0] - residual(np.zeros(2), move)) < 5e-4
 
 
-def test_the_tracker_corrects_by_the_filter_with_the_stacks_keys(tmp_path):
-    """The filter is the tracker's one estimator (track.Field removed 2026-10-24), built with page.track.filter's keys
-    about the drawing's centre; stack.yaml names no other."""
-    from pathlib import Path
-
-    import yaml
-
-    stack = Path(__file__).resolve().parents[2] / "tatbot_bringup/config/stack.yaml"
-    track = yaml.safe_load(stack.read_text())["page"]["track"]
-    assert "filter" in track and not {"estimator", "field"} & set(track)
-    ex = SimpleNamespace(stack={}, _curved=lambda: False, run_dir=tmp_path, overhead_at=5.0)
-    cal = {"tip_cam_m": [0.0, 0.0, 0.15]}
-    tracker = Tracker(ex, None, None, cal, {"mode": "correct", "filter": {"hold_m": 0.001}}, centre=(0.002, -0.001))
-    assert isinstance(tracker.field, PageFilter) and tracker._fed == 5.0
-    assert tracker.field.hold == 0.001 and np.allclose(tracker.field.c, [0.002, -0.001])
-
-
 def test_a_second_camera_reads_its_own_offset_and_steadies_the_first():
     """A further wrist camera (D405-1, its mount the URDF's until measured) reads the residual 2 mm off: the
     filter learns that offset where both cameras read and keeps the session camera's estimate on the truth, its sigma
@@ -243,62 +344,6 @@ def test_a_second_camera_reads_its_own_offset_and_steadies_the_first():
     for u in ([0.0, 0.0], [0.004, -0.003]):
         assert np.linalg.norm(two.predict([u])[0][0] - arm(u)) < 3e-4
     assert two.predict([[0.0, 0.0]])[1][0] < one.predict([[0.0, 0.0]])[1][0]
-
-
-def test_the_filters_views_are_read_beside_the_session_camera_with_their_own_calibration(tmp_path, monkeypatch):
-    """page.track.cameras: the filter reads D405-1 at every stop beside the session's camera, through the
-    camera the session's preview has open, its gauge calibration carried from the session camera's through the URDF;
-    a view's reading feeds the filter alone (no stroke end, no skin), and a stop's verdict is the best of its views'."""
-    import wrist_cameras
-    from tatbot_session import gauge
-
-    monkeypatch.setattr(gauge, "CALIB", tmp_path)
-    monkeypatch.setattr(wrist_cameras, "mounted_for_arm", lambda repo, arm: [
-        {"role": "wrist_2", "serial": "111"}, {"role": "wrist_1", "serial": "222"}])
-    monkeypatch.setattr(wrist_cameras, "optical_frames", lambda repo, arm, stream: {
-        "wrist_2": "right/realsense_color_optical_frame", "wrist_1": "right/realsense_lower_color_optical_frame"})
-    upper, lower = np.eye(4), np.diag([1.0, -1.0, -1.0, 1.0])   # the lower mount rolled pi, as the URDF has it
-    upper[:3, 3] = lower[:3, 3] = [0.1, 0.0, 0.3]
-    poses = {"right/realsense_color_optical_frame": upper, "right/realsense_lower_color_optical_frame": lower}
-    cam = SimpleNamespace(grab_both=lambda n, fresh=False: ([np.zeros((4, 4, 3), np.uint8)], []),
-                          raw_depth=[np.zeros((4, 4), np.uint16)], depth_metadata={"m": 1}, stamp_ns=None)
-    seen = SimpleNamespace(**vars(cam), serial="222")
-    seen.stamp_ns = 77                                 # its tap published the frame it grabbed
-    cam.preview = SimpleNamespace(cameras=[seen])
-    ex = SimpleNamespace(stack={}, _curved=lambda: False, run_dir=tmp_path, overhead_at=0.0, repo=tmp_path, arm="right",
-                         io=SimpleNamespace(q=np.zeros(7)), kin=SimpleNamespace(frame=lambda q, f: poses[f]))
-    cal = {"tip_cam_m": [0.0, 0.01, 0.15], "cone_end_cam_m": [0.0, 0.01, 0.14], "axis_cam": [0.0, 0.0, 1.0],
-           "normal_cam": [0.0, 0.0, -1.0], "source": "measured"}
-    tracker = Tracker(ex, cam, None, cal, {"mode": "correct", "cameras": ["wrist_1"]})
-    view = tracker.views[0]
-    assert view["serial"] == "222" and tracker.field.n == 16   # + the stop's error and the view's offset
-    assert np.allclose(view["cal"]["tip_cam_m"], [0.0, -0.01, -0.15]) and np.allclose(view["cal"]["axis_cam"], [0, 0, -1])
-    submitted, marked = [], []
-    monkeypatch.setattr(tracker, "_submit", lambda name, *a, camera=0, **kw: submitted.append((name, camera))
-                        or marked.append((kw.get("stamp_ns"), kw.get("shown"))))
-    tracker._grab("s0002-hover", "s0002", np.zeros(2))
-    assert submitted == [("s0002-hover", 0), ("s0002-hover-wrist_1", 1)]
-    assert marked[1] == (77, seen)                     # its markers go to its own pane, at its frame's stamp
-    cam.preview.cameras = []                                             # the preview not open yet: the view waits
-    submitted.clear()
-    tracker._grab("s0003-hover", "s0003", np.zeros(2))
-    assert submitted == [("s0003-hover", 0)]
-    taken = []
-    monkeypatch.setattr(tracker, "_sample", lambda *a: taken.append(a[-1]) or "added")
-    tracker.cam, tracker.ends, tracker.pending, tracker.print_held, tracker.printed = cam, [], [], [], []
-    tracker.ex = SimpleNamespace(**vars(ex), event=lambda kind, text, op_id="": None)
-    row = {"fit": "markers", "tip_m": [0.001, 0.0, 0.011], "inliers": 5, "rms_m": 0.0008, "accepted": True,
-           "skin_base": [[0.0, 0.0, 0.0]]}
-    u = np.zeros(2)
-    assert tracker._log("s0002-wrist_1", "s0002", u, u, 1.0, dict(row), camera=1) == "added"
-    assert taken == [1] and tracker.ends == [] and tracker.skin is None
-    logged = json.loads((tmp_path / "track.jsonl").read_text().splitlines()[-1])
-    assert logged["camera"] == "wrist_1"
-    future = lambda: SimpleNamespace(done=lambda: True, result=lambda: {})   # noqa: E731
-    verdicts = iter([None, "added"])
-    monkeypatch.setattr(tracker, "_log", lambda *a, **k: next(verdicts))
-    tracker.pending = [("s", "", None, u, 0.0, None, None, 0, future()), ("s-l", "", None, u, 0.0, None, None, 1, future())]
-    assert tracker.drain(wait=True, best=True) == "added"
 
 
 def test_a_stops_second_camera_does_not_count_that_stop_twice():
@@ -364,8 +409,7 @@ def test_a_stroke_is_read_while_it_draws_every_stroke_s_for_the_filter_alone(tmp
 
 def test_a_large_move_two_readings_agree_on_is_taken_whole():
     """The sheet's covariance opens to the jump the two agree on: at open_m alone a 30 mm move was taken 23 mm (sim2
-    xarm-mount-shove, 2026-11-12). A small one opens as before. (Early in a draw: after four checked readings one
-    such jump already reads as a pull.)"""
+    xarm-mount-shove, 2026-11-12). A small one opens as before."""
     f = held(PageFilter())
     jump = slid(0.030, 0.006)
     u, v = np.array([0.003, 0.003]), np.array([-0.004, 0.003])
@@ -407,8 +451,8 @@ def test_a_held_jump_is_said_by_its_size_and_time_and_the_sheets_move_as_a_page_
 
 
 def test_a_retracked_page_starts_its_sheet_again_and_keeps_the_arm_and_the_cameras():
-    """ArmExecutor._retrack carries the page onto the moved sheet: the sheet and the overhead's error start again, the
-    sheet within the carry's error; the arm's part (a 7 mm tool offset learned) and the further camera's offset stand.
+    """A carry (ArmExecutor._locate_carried) puts the page onto the moved sheet: the sheet and the overhead's error
+    start again, the sheet within the carry's error; the arm's part (a 7 mm tool offset learned) and the further camera's offset stand.
     A reading 3 mm off the carried page is then taken nearly whole, where a set-up's sheet would hold it at the gate."""
     f = PageFilter(cameras=2)
     f.x[:3], f.x[3:5], f.x[9:12], f.x[14:16] = [0.03, -0.02, 0.05], [0.007, 0.0], [0.001, 0.0, 0.0], [-0.0045, 0.0018]
@@ -425,3 +469,44 @@ def test_a_retracked_page_starts_its_sheet_again_and_keeps_the_arm_and_the_camer
     assert held.add(1.0, [0.0, 0.0], r, rms=0.0005, markers=3) == "held"
     assert f.add(1.0, [0.0, 0.0], r, rms=0.0005, markers=3) == "added"
     assert np.allclose(f.predict([[0.0, 0.0]])[0][0], r, atol=0.0004)
+
+
+def test_a_far_carry_s_own_error_lets_the_hover_s_reading_place_the_sheet():
+    """A tilted mini stencil carried 67.5 mm stood 12.6 mm off at the hover (2026-11-18): past the gate of a 3 mm
+    carry error the reading is held, and the page was set up afresh; within the carry's own error (15% of it) it is
+    taken, the sheet moving to it."""
+    for sheet_m, verdict in ((0.003, "held"), (0.15 * 0.0675, "added")):
+        f = PageFilter(arm_prior_m=0.0005, grad_prior=0.01)
+        f.to(0.0)
+        f.retracked(sheet_m, 0.05)
+        assert f.add(1.0, [0.0, 0.0], [0.0065, -0.0108], rms=0.00104, markers=6) == verdict
+    assert np.allclose(f.x[:2], [-0.0065, 0.0108], atol=0.0005)
+
+
+def test_overhead_move_agreement_wraps_yaw_across_pi():
+    """Consecutive overhead move readings straddling +/-pi rad agree within move_rad and must open sheet covariance."""
+    f = held(PageFilter())
+    turns = [np.pi - 0.01, -np.pi + 0.01, np.pi - 0.01, -np.pi + 0.01]
+    for k, turn in enumerate(turns):
+        f.overhead(10.0 + k, slid(0.020, 0.0, turn), 6)
+    assert f.far == []
+    assert np.linalg.norm(f.x[:2] - [0.020, 0.0]) < 2e-3
+    yaw_err = abs((f.x[2] - np.pi + np.pi) % (2 * np.pi) - np.pi)
+    assert yaw_err < 0.05
+
+
+def test_between_ties_anchored_sheet_state_across_motion():
+    """PageFilter.between(t0, t1, move, cov) carries a sheet from an anchored t0 to t1 without feeding absolute pose."""
+    f = strokes(held(PageFilter()))
+    f.anchor(100.0)
+    move = slid(0.004, -0.002, 0.03)
+    cov = np.diag([0.0002 ** 2, 0.0002 ** 2, 0.002 ** 2])
+    f.between(100.0, 160.0, move, cov)
+    u = np.array([0.005, -0.003])
+    assert np.linalg.norm(f.predict([u])[0][0] - residual(u, move)) < 6e-4
+    with pytest.raises(KeyError):
+        f.between(101.0, 160.0, move, cov)
+    with pytest.raises(ValueError):
+        f.between(100.0, 90.0, move, cov)
+    f.retracked(0.003, 0.05)
+    assert f.n == f._base_n

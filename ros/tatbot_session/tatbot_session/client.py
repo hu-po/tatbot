@@ -1,19 +1,23 @@
 """`ros2 run tatbot_session client <verb> ...`: what `tatbot ros draw|touch|decide|status` run on the arm node.
 
-    client draw PROGRAM [--arm ARM] [--from-op ID] [--run-id ID]     # PROGRAM may be '' with --run-id
-    client touch [--arm ARM]                                         # three page touches, the plane
+    client draw PROGRAM [--from-op ID] [--run-id ID]     # PROGRAM may be '' with --run-id
+    client touch                                         # set up the page and return its plane
       draw and touch: [--sheet-at=X,Y]   the page is the sheet nearest this point, mm in <arm>/base_link
-    client jog --joint N --delta D [--arm ARM] [--speed RAD_S]       # one joint from its measured position
-    client decide ARM continue|land|skip|redraw
-    client land [--arm ARM]                                          # --arm: the drawing arm (stack.yaml arms)
-    client wake --arm ARM                                            # a landed arm back, the other untouched
-    client cancel                                                    # every draw/touch goal; the arm holds
+    client jog --joint N --delta D [--speed RAD_S]       # one joint from its measured position
+    client inspect [--run ID] [--frames N] [--poses N]   # photograph a finished drawing with the wrist D405
+    client views --out DIR [--points='X,Y;...'] [--overhead-pages PRINT] [--overhead] [--no-wrist]
+    client decide continue|land|skip|redraw
+    client land
+    client wake                                          # wake a landed arm back from idle
+    client cancel                                        # every draw/touch goal; the arm holds
     client status [--json]
 
 Events print as they arrive; decisions go through `client decide` from another shell. Exit 0 when the
 goal succeeded, 1 otherwise. With a keypad in stack.yaml, a draw that lands for a cartridge swap waits for its
-enter (Fn+Enter), wakes the arm and resumes the run; Ctrl-C there leaves the run to resume by hand. A cancelled draw, by Ctrl-C
-before then or `client cancel`, does not wait: it too is resumed by hand.
+enter (Fn+Enter), the new cartridge in the mount, and exits EXIT_SWAPPED with the swap written beside PROGRAM
+(<stem>.swap.json): a cartridge nothing measured is not drawn with, so `tatbot ros draw` records the fit, calibrates the
+swap and resumes the run. Ctrl-C there leaves the run to resume by hand. A cancelled draw, by Ctrl-C before then or
+`client cancel`, does not wait: it too is resumed by hand.
 
 Ctrl-C, SIGTERM and SIGHUP (a dropped ssh) during a draw or touch cancel its goal and wait for the arm to
 hold. rclpy's own SIGINT handler is off: it shut the context down before the cancel could be sent, so the
@@ -36,7 +40,7 @@ from action_msgs.msg import GoalStatus
 from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
-from tatbot_description import drawing_arm, names
+from tatbot_description import names
 from tatbot_interfaces.action import Draw, Land, Touch
 from tatbot_interfaces.msg import Event, Page, SafetyState
 from tatbot_interfaces.srv import Decide
@@ -49,7 +53,9 @@ PHASES = {v: k[6:].lower() for k, v in vars(Draw.Feedback).items() if k.startswi
 DECISIONS = {"continue": Decide.Request.CONTINUE, "land": Decide.Request.LAND, "skip": Decide.Request.SKIP,
              "redraw": Decide.Request.REDRAW}
 WAKE_S = 0.2   # the longest a signal waits for its handler
-SHEET_WAIT_S = 30.0   # --sheet-at: how long the overhead may take to measure the chosen sheet
+EXIT_SWAPPED = 10   # a draw stopped at a cartridge swap whose new cartridge is in (tatbot_cli.tatbot_ros.DRAW_SWAPPED)
+SHEET_WAIT_S = 120.0  # --sheet-at: how long the overhead may take to measure the chosen sheet (a small print it reads
+                      # by two markers went unread for 47 s with the arm landed, 2026-11-25)
 
 
 def _print_event(msg: Event) -> None:
@@ -165,9 +171,6 @@ def _choose_sheet(node: Node, arm: str, at: str) -> bool:
     from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
     from rcl_interfaces.srv import SetParameters
 
-    if not arm:
-        print("--sheet-at needs --arm: the point is in that arm's base", file=sys.stderr)
-        return False
     seen = []
     sub = node.create_subscription(Page, names.PAGE_TOPIC, seen.append, 10)
     value = ParameterValue(type=ParameterType.PARAMETER_STRING, string_value=f"{arm},{at}")
@@ -214,27 +217,33 @@ def _draw(node: Node, args) -> int:
             print(f"{time.strftime('%H:%M:%S')} [{fb.arm}] {fb.index + 1}/{fb.total} {fb.op_id} "
                   f"{PHASES.get(fb.phase, fb.phase)}", flush=True)
 
-    while True:
-        ok, result, cancelled = _run_goal(node, Draw, names.DRAW_ACTION, goal, feedback)
-        if result is not None:
-            print(json.dumps({"ok": ok, "done": result.done, "skipped": result.skipped,
-                              "uncertain": list(result.uncertain), "run_id": result.run_id, "run_dir": result.run_dir,
-                              "message": result.message}))
-        swap = None if ok or cancelled or result is None else _swap(result.run_dir)
-        if swap is None:
-            return 0 if ok else 1
-        arm, text = swap
-        print(f"{time.strftime('%H:%M:%S')} [{arm}] {text}: fit it, then press Fn+Enter on the station keyboard to resume "
-              f"(Ctrl-C leaves it to: tatbot ros draw <program> --arm {arm} --resume {result.run_id})", flush=True)
-        if not _enter(node, arm) or _wake(node, argparse.Namespace(arm=arm)) != 0:
-            return 1
-        goal = Draw.Goal(program_json="", arms=[arm], from_op="", run_id=result.run_id)
+    ok, result, cancelled = _run_goal(node, Draw, names.DRAW_ACTION, goal, feedback)
+    if result is not None:
+        print(json.dumps({"ok": ok, "done": result.done, "skipped": result.skipped,
+                          "uncertain": list(result.uncertain), "run_id": result.run_id, "run_dir": result.run_dir,
+                          "message": result.message}))
+    swap = None if ok or cancelled or result is None else _swap(result.run_dir)
+    if swap is None:
+        return 0 if ok else 1
+    by_hand = (f"tatbot ros cartridge fit {swap['tool']}, tatbot ros calib cartridge, then tatbot ros draw <program> "
+               f"--resume {result.run_id}")
+    print(f"{time.strftime('%H:%M:%S')} [{swap['arm']}] cartridge swap {swap['op']} ({swap['resource_id']}): fit the "
+          f"{swap['tool']}, then press Fn+Enter on the station keyboard (Ctrl-C leaves it to: {by_hand})", flush=True)
+    if not _enter(node, swap["arm"]):
+        return 1
+    swap["run_id"] = result.run_id
+    if args.program:
+        Path(args.program).with_suffix(".swap.json").write_text(json.dumps(swap) + "\n")
+    print(json.dumps({"swapped": swap, "next": by_hand}), flush=True)
+    return EXIT_SWAPPED
 
 
-def _swap(run_dir: str) -> tuple[str, str] | None:
-    """(arm, what to fit) when the run stopped at a cartridge swap the keypad can answer: its next op a tool change
-    left `sent` (the arm landed for it) while stack.yaml runs a keypad, which serves the arm the stack drives, the
-    program's; else None."""
+def _swap(run_dir: str) -> dict | None:
+    """The cartridge swap the run stopped at, when the keypad can answer it: its next op a tool change to a cartridge
+    fitted by hand left `sent` (the arm landed for it) while stack.yaml runs a keypad, which serves the arm the stack
+    drives, the program's. A rinse left `sent` is no swap: something cut it short and a resume rinses again (the
+    executor's `_rinses`). A controller trip in the rinse cup once asked for the very cartridge in the mount and held
+    the arm there for the keypad (2026-11-21). {arm, op, resource_id, tool}; else None."""
     keypad = config.load_stack().get("keypad") or {}
     run = Path(run_dir or "")
     if not keypad.get("port") or not (run / "program.json").is_file():
@@ -244,7 +253,11 @@ def _swap(run_dir: str) -> tuple[str, str] | None:
     index = ledger_mod.next_index(ops, rows, arm)
     if index is None or ops[index]["op"] != "tool_change" or ledger_mod.op_status(rows, arm, ops[index]["id"]) != "sent":
         return None
-    return arm, f"cartridge swap {ops[index]['id']} ({ops[index]['resource_id']})"
+    op = ops[index]
+    resource = next(r for r in program["resources"] if r["id"] == op["resource_id"])
+    if (resource.get("activation") or {}).get("method") == "rinse":
+        return None
+    return {"arm": arm, "op": op["id"], "resource_id": op["resource_id"], "tool": resource["tool"]["id"]}
 
 
 def _enter(node: Node, arm: str) -> bool:
@@ -266,7 +279,7 @@ def _enter(node: Node, arm: str) -> bool:
 
 
 def _touch_goal(args) -> Touch.Goal:
-    """Three page touches, or with --start one touch along --direction (--probe: on the station probe)."""
+    """Page set-up, or with --start a single touch or move along --direction (--probe uses the station probe)."""
     if args.start is None:
         return Touch.Goal(mode=Touch.Goal.MODE_PAGE, arm=args.arm)
     guard = Touch.Goal.GUARD_PROBE if args.probe else (0 if args.move else Touch.Goal.GUARD_TIP_LAG)
@@ -408,10 +421,8 @@ def _goal_running(node: Node, arm: str) -> bool:
 def _inspect_self_gap(arm: str):
     """How far `arm` at joints q stands from itself (tatbot_motion.collision.Guard.self_gap), or None, said on stderr,
     when no registration places it. The inspection's moves go through this process's ArmIO, not the session's guarded
-    goals, so its view choice checks each view and its joint way against the arm itself (inspect.path_clear). This
-    process reads the installed stack.yaml, whose `arms` is the WXAI's, not the launch's, so the guard is built for
-    the arm the inspection drives (2026-11-10: the xArm's look at the chicano TATBOT found no rest of its own,
-    KeyError 'xarm')."""
+    goals, so its view choice checks each view and its joint way against the arm itself (inspect.path_clear). Build
+    the guard for the arm the inspection drives rather than assuming stack.yaml's default `arms`."""
     from tatbot_description import repo_root
     from tatbot_motion import load_motion
     from tatbot_motion.collision import Guard
@@ -425,7 +436,7 @@ def _inspect_self_gap(arm: str):
     return lambda q: guard.self_gap(arm, q)
 
 
-def _inspect_views(io, kin, cam, used, centre, extent, frame, out_dir, args):
+def _inspect_views(io, kin, cam, used, centre, extent, frame, out_dir, args, skin=None):
     """Visit the inspect poses: aim, move, settle, grab and rectify. Returns (views, poses), or (None, [])
     when a move does not finish."""
     import cv2
@@ -450,7 +461,7 @@ def _inspect_views(io, kin, cam, used, centre, extent, frame, out_dir, args):
             continue
         q_t, view = aimed
         best = best or view
-        traj = joint_move(kin.joint_names, q, q_t, max_rad_s=args.speed, max_m_s=0.002, rate_hz=100.0, kin=kin)
+        traj = joint_move(kin.joint_names, q, q_t, max_rad_s=args.speed, rate_hz=100.0, kin=kin)
         status, _, text = io.execute(traj)
         if status != "ok":
             print(f"pose {n}: {status} {text}", file=sys.stderr)
@@ -462,7 +473,8 @@ def _inspect_views(io, kin, cam, used, centre, extent, frame, out_dir, args):
         rectified = []
         for j, img in enumerate(images):
             cv2.imwrite(str(out_dir / f"pose{n}-{j}.png"), img)
-            rectified.append(ins.rectify(img, used, base_from_cam, cam.k, cam.dist, extent, args.px_per_mm))
+            rectified.append(ins.rectify(img, used, base_from_cam, cam.k, cam.dist, extent, args.px_per_mm,
+                                         surface=skin))   # a curved page: onto its skin, in the print's mm
         # One page image per pose: the mount pose is CAD, so views from other directions do not overlay
         # to the millimetre (40 deg views disagreed by several mm, bench 2026-09-26).
         views.append(ins.median_stack(rectified))
@@ -484,10 +496,7 @@ def _rest(io, kin, args) -> None:
         return
     q = io.measured()
     rest = np.array(kin.arm_model.rest, float)
-    if kin.carriage is not None:
-        rest[kin.carriage] = q[kin.carriage]
-    status, _, text = io.execute(joint_move(kin.joint_names, q, rest, max_rad_s=args.speed, max_m_s=0.002,
-                                            rate_hz=100.0, kin=kin))
+    status, _, text = io.execute(joint_move(kin.joint_names, q, rest, max_rad_s=args.speed, rate_hz=100.0, kin=kin))
     print(f"{time.strftime('%H:%M:%S')} [{args.arm}] rest: {status} {text}".rstrip(), flush=True)
 
 
@@ -519,20 +528,24 @@ def _closeup_hold(io, kin, cam, used, xy, heading, cal, window, motion, cfg, arg
     import numpy as np
     from tatbot_motion import plan_lift, to_knots
 
-    from tatbot_session import closeup, gauge, geometry
+    from tatbot_session import closeup, curved, gauge, geometry
     from tatbot_session import inspect as ins
     from tatbot_session.ready import joint_move, solve_ik_seeded
 
     normal = used[:3, 2]
     hover, approach = float(cfg.get("closeup_hover_m", 0.012)), float(cfg.get("closeup_approach_m", 0.040))
-    above = geometry.tool_down_pose(used, xy, hover + approach, heading)
+    # On a curved page the hover is the skin's, never under the plane's: a 30 mm drawing on a 40 mm forearm spans
+    # 2.9 mm of sag and the holds' plane stands ~2 mm under the crest. Raised only: lowered toward the skin, a field
+    # one hold extrapolated (1.5-1.8 mm off 10-15 mm from it) needs a rig hold first.
+    stand = hover if skin is None else max(hover, curved.over_field(skin, used, xy, hover))
+    above = geometry.tool_down_pose(used, xy, stand + approach, heading)
     q = io.measured()
     over = solve_ik_seeded(kin, above, q)
     if not ins.wrist_in_range(kin, over):
         wrist = np.round(over[list(kin.arm_model.wrist)], 2).tolist()
         raise RuntimeError(f"close-up hold {n}: the wrist would stand at {wrist} rad, "
                            f"outside {kin.arm_model.wrist_range_rad}: is the run's page right?")
-    moves = [lambda: joint_move(kin.joint_names, q, over, max_rad_s=args.speed, max_m_s=0.002, rate_hz=100.0, kin=kin),
+    moves = [lambda: joint_move(kin.joint_names, q, over, max_rad_s=args.speed, rate_hz=100.0, kin=kin),
              lambda: to_knots(plan_lift(q_seed=io.measured(), direction=-normal, distance_m=approach, kin=kin,
                                         motion=motion), 100.0)]
     for make in moves:
@@ -587,7 +600,7 @@ def _closeup(io, kin, used, page, program, clear_m, out_dir, motion, args) -> di
     import cv2
     import numpy as np
 
-    from tatbot_session import closeup, config, gauge
+    from tatbot_session import closeup, config, curved, gauge
     from tatbot_session import inspect as ins
 
     cfg = (config.load_stack().get("page") or {}).get("inspect") or {}
@@ -597,16 +610,12 @@ def _closeup(io, kin, used, page, program, clear_m, out_dir, motion, args) -> di
         print(f"{time.strftime('%H:%M:%S')} [{args.arm}] close-up: {why}", flush=True)
         return None
     cal = json.loads(path.read_text())
-    skin = None
-    if (page.get("surface") or {}).get("field"):   # a curved page: its field over the page in use
-        from tatbot_motion.surface import HeightField, PageSurface
-
-        skin = PageSurface(used, HeightField.from_dict(page["surface"]["field"]))
+    skin = curved.page_skin(page, used)   # a curved page: its field over the page in use
     rows = page.get("gauge") or page.get("touches") or []
     heading = np.array(rows[0]["tcp"], float) if rows else kin.fk(io.measured())   # the drawing's own heading
     window = closeup.extent(program)
     _inspect_lift(io, kin, io.measured(), used, motion, args)
-    cam = ins.WristCamera(serial=args.serial, depth=True)
+    cam = ins.open_wrist_camera(args.serial, depth=True)
     try:
         views = [v for n, xy in enumerate(closeup.holds(program, float(cfg.get("closeup_step_m", 0.012))))
                  if (v := _closeup_hold(io, kin, cam, used, xy, heading, cal, window, motion, cfg, args, out_dir, n,
@@ -647,7 +656,7 @@ def _inspect(node: Node, args) -> int:
     from tatbot_description import repo_root, robot_description
     from tatbot_motion import Kinematics, load_motion
 
-    from tatbot_session import config
+    from tatbot_session import config, curved
     from tatbot_session import inspect as ins
     from tatbot_session.arm import ArmIO
 
@@ -696,11 +705,14 @@ def _inspect(node: Node, args) -> int:
             stationary(node, io, kin, page, out_dir, args)
             return 0
         _inspect_lift(io, kin, q, used, motion, args)
-        cam = ins.WristCamera(serial=args.serial)
+        cam = ins.open_wrist_camera(args.serial)
         strokes = [p for op in program["ops"] if op.get("op") == "stroke" for p in op["points_m"]]
         centre = (np.min(strokes, axis=0) + np.max(strokes, axis=0)) / 2 if strokes else np.zeros(2)
         extent = ins.page_extent(size)
-        views, poses = _inspect_views(io, kin, cam, used, centre, extent, frame, out_dir, args)
+        # A curved page's far views go onto its skin (curved.page_skin), as the close-up's do: on its plane, 3 mm of
+        # relief seen 20-50 deg off the normal moved the ink 1.1-3.6 mm against an ink gate of 3 mm.
+        views, poses = _inspect_views(io, kin, cam, used, centre, extent, frame, out_dir, args,
+                                      skin=curved.page_skin(page, used))
         if views:   # none reachable (a design on the arm's own side of the page): the close-up still looks
             gate = stack_page.get("inspect") or {}
             # the views aim at the design's centre: the ink's shift is measured there
@@ -805,8 +817,8 @@ def _views_overhead(args, out_dir, write) -> dict:
 
 def _views(node: Node, args) -> int:
     """The lab's views (tatbot_session.views): with --overhead the overhead D555 first, then (unless --no-wrist)
-    every wrist D405 of the arm photographing each page point from a close-up hold over it, or with no points where
-    the arm stands; frames and views.json into --out."""
+    every wrist D405 photographs the targets from _views_page. With no targets it captures the current pose.
+    Frames and views.json go into --out."""
     import cv2
     import numpy as np
 
@@ -884,7 +896,7 @@ def _views_wrist(node: Node, args, aim: dict, out_dir, write, meta) -> int:
         over = (views.plan(kin, aims, views.heading(aim["page"], kin.fk(io.measured())), io.measured(),
                            height_m=hover + approach) if aims else [])
         for camera in wrist_cameras.mounted_for_arm(repo_root(None), args.arm):
-            cameras[camera["role"]] = ins.WristCamera(serial=camera["serial"])
+            cameras[camera["role"]] = ins.open_wrist_camera(camera["serial"], depth=args.depth)
         if not cameras:
             print(f"{args.arm}: carries no wrist camera (vision.toml)", file=sys.stderr)
             return 2
@@ -928,7 +940,7 @@ def _jog(node: Node, args) -> int:
 
     joints = arm_model.for_arm(args.arm).n
     if not 0 <= args.joint < joints:
-        print(f"--joint is 0-{joints - 1}, in controller order (rad; the WXAI's carriage, 6, in m)", file=sys.stderr)
+        print(f"--joint is 0-{joints - 1}, in controller order (rad)", file=sys.stderr)
         return 2
     if _goal_running(node, args.arm):
         print(f"{args.arm}: a trajectory goal is running (a draw or touch); jog after it ends", file=sys.stderr)
@@ -946,7 +958,7 @@ def _jog(node: Node, args) -> int:
         io.wait(lambda: bool(io.safety), timeout=2.0)
         q1 = q0.copy()
         q1[args.joint] += args.delta
-        traj = joint_move(kin.joint_names, q0, q1, max_rad_s=args.speed or 0.02, max_m_s=args.speed or 0.002,
+        traj = joint_move(kin.joint_names, q0, q1, max_rad_s=args.speed or 0.02,
                           rate_hz=100.0, kin=kin)
         tip_mm = float(np.linalg.norm(kin.fk(q1)[:3, 3] - kin.fk(q0)[:3, 3]) * 1000)
         print(f"{time.strftime('%H:%M:%S')} [{args.arm}] jog {kin.joint_names[args.joint]} {args.delta:+.4f} over "
@@ -979,12 +991,19 @@ def _decide(node: Node, args) -> int:
     return 0 if response.accepted else 1
 
 
+# /tatbot/safety carries every arm on each 20 Hz tick (node._publish_safety): this long after the first message
+# holds them all. A fixed 2 s wait made every probe, wake and ready step 2 s slower (2026-11-18).
+STATUS_SETTLE_S = 0.25
+
+
 def _status(node: Node, args) -> int:
     states: dict[str, SafetyState] = {}
     node.create_subscription(SafetyState, names.SAFETY_TOPIC, lambda m: states.__setitem__(m.arm, m), 10)
     deadline = time.monotonic() + 2.0
     while time.monotonic() < deadline:
-        rclpy.spin_once(node, timeout_sec=0.1)
+        rclpy.spin_once(node, timeout_sec=0.05)
+        if states:
+            deadline = min(deadline, time.monotonic() + STATUS_SETTLE_S)
     rows = {arm: {"estop_source": s.estop_source, "estop_ok": s.estop_ok, "estop_age_s": round(s.estop_age_s, 3),
                   "latched": s.latched, "latch_reason": LATCH_TEXT.get(s.latch_reason, s.latch_reason),
                   "guard_mode": s.guard_mode, "probe_triggered": s.probe_triggered, "landing": s.landing,
@@ -1010,12 +1029,12 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="verb", required=True)
     p = sub.add_parser("draw")
     p.add_argument("program")
-    p.add_argument("--arm", default="")
+    p.set_defaults(arm="xarm")
     p.add_argument("--from-op", default="")
     p.add_argument("--run-id", default="")
     p.add_argument("--sheet-at", dest="sheet_at", default="", help=SHEET_AT)
     p = sub.add_parser("touch")
-    p.add_argument("--arm", default=drawing_arm())
+    p.set_defaults(arm="xarm")
     p.add_argument("--sheet-at", dest="sheet_at", default="", help=SHEET_AT)
     p.add_argument("--start", type=float, nargs=3, metavar=("X", "Y", "Z"),
                    help="one touch from this tcp position in <arm>/base_link (m), at the tool's measured orientation")
@@ -1030,7 +1049,7 @@ def main(argv=None) -> int:
     p.add_argument("--max-travel", dest="max_travel", type=float, default=0.0, help="m (0: motion.yaml)")
     p = sub.add_parser("inspect")
     p.add_argument("--depth-only", action="store_true", help="capture native depth at the current held pose; no motion")
-    p.add_argument("--arm", default=drawing_arm())
+    p.set_defaults(arm="xarm")
     p.add_argument("--run", default="", help="a ros-draw run id (default: the newest)")
     p.add_argument("--logs", default="~/tatbot-logs/ros-draw")
     p.add_argument("--serial", default="", help="the wrist D405 (default: stack.yaml page.locate.camera's)")
@@ -1047,11 +1066,13 @@ def main(argv=None) -> int:
     p.add_argument("--no-closeup", dest="closeup", action="store_false",
                    help="skip the close-up ink holds (page.inspect.closeup) after the far views")
     p = sub.add_parser("views")
-    p.add_argument("--arm", default=drawing_arm())
+    p.set_defaults(arm="xarm")
     p.add_argument("--out", required=True, help="where the frames and views.json go; its name labels the views")
-    p.add_argument("--points", default="", help="page points x,y;x,y in mm to hold over (none: the view where the arm "
-                                                "stands, no motion)")
-    p.add_argument("--run", default="", help="the ros-draw or ros-touch run whose page to aim by (default the newest)")
+    p.add_argument("--points", default="", help="wrist targets in page mm, e.g. '--points=-10,0;10,0'. "
+                                                "Omit for sheet centres with --overhead-pages or one view from the "
+                                                "current pose without it")
+    p.add_argument("--run", default="", help="the ros-draw or ros-touch run whose page to aim by "
+                                             "(default the newest finished page set-up)")
     p.add_argument("--logs", default="~/tatbot-logs", help="the log root holding ros-draw and ros-touch")
     p.add_argument("--frames", type=int, default=9)
     p.add_argument("--settle", type=float, default=0.8)
@@ -1064,18 +1085,21 @@ def main(argv=None) -> int:
     p.add_argument("--overhead-pages", default="", help="aim by the overhead tracker instead of a set-up: every sheet "
                                                         "of this print it reads (pattern id or its leading hex)")
     p.add_argument("--seconds", type=float, default=5.0, help="how long to wait for the tracker's sample")
-    p.add_argument("--sheet-at", dest="sheet_at", default="", help="with --overhead-pages: " + SHEET_AT)
+    p.add_argument("--sheet-at", dest="sheet_at", default="", help="with --overhead-pages, select the sheet nearest "
+                                                                  "x,y in <arm>/base_link (mm) for this capture")
     p.add_argument("--no-wrist", dest="wrist", action="store_false", help="no wrist views: the arm is not used")
+    p.add_argument("--depth", action="store_true", help="each wrist view's depth too, beside its frame as the tracker "
+                                                       "keeps a hover's (vNN-role.npz)")
     p = sub.add_parser("jog")
-    p.add_argument("--arm", default=drawing_arm())
-    p.add_argument("--joint", type=int, required=True, help="a joint in controller order: rad (the WXAI's 6, its carriage, m)")
-    p.add_argument("--delta", type=float, required=True, help="rad, or m for the carriage")
-    p.add_argument("--speed", type=float, default=None, help="peak speed: rad/s (default 0.02), or m/s for the carriage (0.002)")
+    p.set_defaults(arm="xarm")
+    p.add_argument("--joint", type=int, required=True, help="a joint in controller order: rad")
+    p.add_argument("--delta", type=float, required=True, help="rad")
+    p.add_argument("--speed", type=float, default=None, help="peak speed: rad/s (default 0.02)")
     p = sub.add_parser("decide")
-    p.add_argument("arm")
+    p.set_defaults(arm="xarm")
     p.add_argument("decision", choices=sorted(DECISIONS))
-    sub.add_parser("land").add_argument("--arm", default="")
-    sub.add_parser("wake").add_argument("--arm", required=True)
+    sub.add_parser("land").set_defaults(arm="xarm")
+    sub.add_parser("wake").set_defaults(arm="xarm")
     sub.add_parser("cancel")
     sub.add_parser("status").add_argument("--json", action="store_true")
     args = parser.parse_args(rclpy.utilities.remove_ros_args(sys.argv if argv is None else argv)[1:])

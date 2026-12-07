@@ -6,7 +6,7 @@ import { useUi } from "../ui.ts";
 import { exportArtImage, exportBrief, exportCard, exportMockup, exportPlacementFile, exportProjectBackup, importRenders, loadPlacementFile, openProject } from "../exports.ts";
 import { Menu } from "./Menu.tsx";
 
-export function TopBar({ mobile }: { mobile: boolean }) {
+export function TopBar({ mobile, onReplay }: { mobile: boolean; onReplay: () => void }) {
   const ready = useStore((s) => s.projectReady);
   const canUndo = useStore((s) => Boolean(s.editBefore || s.past.length));
   const canRedo = useStore((s) => !s.editBefore && Boolean(s.future.length));
@@ -25,7 +25,7 @@ export function TopBar({ mobile }: { mobile: boolean }) {
         <button type="button" onClick={() => requestCamera("reset")} aria-label="Reset camera" title="Fit the whole body">{mobile ? "Fit" : "Fit body"}</button>
         {!mobile && <button type="button" disabled={!selected} onClick={() => requestCamera("selection")} title="Bring the camera to the selected tattoo">Focus</button>}
       </div>
-      <ViewMenu />
+      <ViewMenu onReplay={onReplay} />
       <span className="grow" />
       <span role="status" className={`save-status ${status}`} data-testid="save-status">
         {status === "saved" ? "Saved locally" : status === "saving" ? "Saving…" : status === "loading" ? "Loading…" : "Local save failed"}
@@ -88,7 +88,8 @@ function FileMenu() {
   );
 }
 
-function ViewMenu() {
+function ViewMenu({ onReplay }: { onReplay: () => void }) {
+  const ready = useStore(s => !!s.body && s.projectReady);
   const atlas = useStore((state) => state.atlas);
   const showAtlas = useStore((state) => state.showAtlas);
   const toggleAtlas = useStore((state) => state.toggleAtlas);
@@ -99,6 +100,8 @@ function ViewMenu() {
   const toggleNeutralLight = useStore((state) => state.toggleNeutralLight);
   return (
     <Menu name="view" label="View" align="end">
+      <button className="menu-item" type="button" disabled={!ready} data-closes onClick={onReplay}>Replay body pose…</button>
+      <a className="menu-item" href="?stroke-episode">Inspect simulated stroke</a>
       <div className="menu-section">
         <span className="menu-label">Camera</span>
         <div className="camera-presets" role="group" aria-label="Camera views">

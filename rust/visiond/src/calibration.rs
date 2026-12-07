@@ -152,11 +152,6 @@ impl CalibrationBundle {
             .cameras
             .get(sensor_name)
             .ok_or_else(|| format!("no calibration for sensor {sensor_name}"))?;
-        let geometry_matches = camera.profile.stream == profile.stream
-            && camera.profile.width == profile.width
-            && camera.profile.height == profile.height
-            && camera.profile.fps_num == profile.fps_num
-            && camera.profile.fps_den == profile.fps_den;
         // A decoded frame keeps the encoded stream's exact optical geometry.
         // Treat H264 -> decoded color/luma as the same calibrated profile while keeping
         // all stream, dimension and frame-rate checks strict.
@@ -168,7 +163,7 @@ impl CalibrationBundle {
                     PixelFormat::Bgr8 | PixelFormat::Rgb8 | PixelFormat::Y8
                 )
             );
-        if !geometry_matches || !format_matches {
+        if !camera.profile.same_geometry_and_rate(profile) || !format_matches {
             return Err(format!(
                 "calibration profile mismatch for {sensor_name}: calibrated {}:{}x{}@{}/{} {:?}, active {}:{}x{}@{}/{} {:?}",
                 camera.profile.stream,
@@ -349,5 +344,24 @@ mod tests {
         decoded.format = PixelFormat::Bgr8;
         decoded.width /= 2;
         assert!(bundle.camera("camera1", &decoded).is_err());
+    }
+
+    #[test]
+    fn calibration_matches_equivalent_frame_rates_exactly() {
+        let mut bundle = bundle();
+        let calibrated = &mut bundle.cameras.get_mut("camera1").unwrap().profile;
+        calibrated.fps_num = 60;
+        calibrated.fps_den = 2;
+        let mut active = calibrated.clone();
+        active.fps_num = 30;
+        active.fps_den = 1;
+        bundle.camera("camera1", &active).unwrap();
+
+        active.fps_num = 30_000;
+        active.fps_den = 1001;
+        assert!(bundle.camera("camera1", &active).is_err());
+        active.fps_num = 0;
+        active.fps_den = 0;
+        assert!(bundle.camera("camera1", &active).is_err());
     }
 }

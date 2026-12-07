@@ -3,8 +3,8 @@
 
 Probes each demo-case host once over ssh (the node running it through its own
 shell), in parallel, and judges what it finds against tatbot_cli.rig_check.
-Read-only: it pings, lists devices and reads unit state; it starts, stops and
-opens nothing, so it never touches an arm or a camera stream. Stdlib only.
+It pings, lists devices, reads unit state and samples the xArm report sockets
+without sending controller commands. Stdlib only.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ from tatbot_cli import EXIT_HW_UNREACHABLE, EXIT_OK, nodes, rig_check  # noqa: E
 
 # Runs on the probed host with the expectation as argv[1]; prints one JSON object.
 PROBE = r"""
-import glob, json, os, shutil, subprocess, sys, time
+import glob, ipaddress, json, os, shutil, socket, subprocess, sys, time
 exp = json.loads(sys.argv[1])
 def sh(*a):
     try:
@@ -62,13 +62,14 @@ for name in os.listdir("/sys/class/net"):
     f["mtu"] = int(mtu) if mtu and mtu.isdigit() else None
 facts["ifaces"] = ifaces
 profiles = []
-for line in sh("nmcli", "-t", "-f", "NAME,AUTOCONNECT", "con", "show").splitlines():
-    name, _, auto = line.rpartition(":")
+for line in sh("nmcli", "-t", "-f", "UUID,AUTOCONNECT,ACTIVE", "con", "show").splitlines():
+    uuid, auto, active = line.split(":")
     if auto != "yes":
         continue
-    got = sh("nmcli", "-g", "connection.interface-name,ipv4.method", "con", "show", name.replace("\\:", ":")).splitlines()
-    if len(got) >= 2 and got[0] and got[1] == "manual":
-        profiles.append({"name": name, "iface": got[0]})
+    got = sh("nmcli", "--escape", "no", "-g", "connection.id,connection.interface-name,ipv4.method",
+             "con", "show", "uuid", uuid).splitlines()
+    if len(got) == 3 and got[1] and got[2] == "manual":
+        profiles.append({"name": got[0], "iface": got[1], "active": active == "yes"})
 facts["nm_profiles"] = profiles
 usb = []
 for d in glob.glob("/sys/bus/usb/devices/*"):
@@ -96,6 +97,44 @@ pings = {}
 for a in exp["peers"]:
     pings[a] = any(subprocess.run(["ping", "-c1", "-W1", a], capture_output=True).returncode == 0 for _ in range(2))
 facts["pings"] = pings
+
+def read_exact(sock, count, deadline):
+    data = bytearray()
+    while len(data) < count:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("report deadline expired")
+        sock.settimeout(left)
+        chunk = sock.recv(count - len(data))
+        if not chunk:
+            raise EOFError("stream closed before a complete frame")
+        data.extend(chunk)
+    return data
+
+def xarm_report(address, name, port):
+    # Match tatbot_hardware/xarm_report.cpp: the length includes its four-byte header.
+    deadline = time.monotonic() + 1.0
+    stage = "connect"
+    try:
+        ip = str(ipaddress.IPv4Address(str(address).strip()))
+        with socket.create_connection((ip, port), timeout=1.0) as sock:
+            stage = "read"
+            header = read_exact(sock, 4, deadline)
+            size = int.from_bytes(header, "big")
+            minimum = 256 if name == "real-time" else 132  # backend decoder minima
+            if not minimum <= size <= 4096:
+                raise ValueError(f"invalid frame length {size}")
+            frame = header + read_exact(sock, size - 4, deadline)
+            if name == "real-time":
+                return {"frame_bytes": size, "mode": frame[12] >> 4, "state": frame[12] & 15}
+            return {"frame_bytes": size, "error_code": frame[89], "warn_code": frame[90]}
+    except (OSError, EOFError, ValueError) as exc:
+        return {"problem": f"{stage} failed: {exc}"}
+
+if exp.get("xarm_address"):
+    facts["xarm_reports"] = {name: xarm_report(exp["xarm_address"], name, port)
+                             for name, port in exp["xarm_ports"].items()}
+
 if exp.get("estop_gpio"):   # the e-stop line, 20 reads over 2 s: "lo" released, "hi" pressed or open
     pin = exp["estop_gpio"].replace("GPIO", "")
     levels = []
@@ -114,6 +153,7 @@ def probe(remote: Remote, exp: dict) -> tuple[dict | None, str | None, float]:
     """(facts, error, local time at reply) for one node."""
     want = {"devs": [d["path"] for d in exp["devs"]], "units": [u["unit"] for u in exp["units"]],
             "user_units": [u["unit"] for u in exp["user_units"]], "peers": [p["address"] for p in exp["peers"]],
+            "xarm_address": exp.get("xarm_address"), "xarm_ports": rig_check.XARM_REPORT_PORTS,
             "estop_gpio": (exp.get("estop_gpio") or {}).get("line")}
     if not remote.reachable(timeout=6):
         return None, None, time.time()

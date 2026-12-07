@@ -3,7 +3,7 @@
 
 New calibration (the target names the physical arm's tag set):
 
-    python scripts/vision/export_wrist_tags.py SESSION/robot_world.json --write --target wrist
+    python scripts/vision/export_wrist_tags.py SESSION/robot_world.json --write --target xarm_cube
 
 Repository consistency, every target that declares a layout:
 
@@ -322,10 +322,6 @@ def atomic_write(path: Path, text: str) -> None:
     os.replace(temporary, path)
 
 
-def serialized(record: dict) -> str:
-    return json.dumps(record, indent=2) + "\n"
-
-
 def check(layout_path: Path, urdf_path: Path, inventory, target: str = DEFAULT_TARGET) -> None:
     raw = layout_path.read_bytes()
     record = json.loads(raw)
@@ -365,7 +361,7 @@ def main() -> int:
     parser.add_argument("robot_world", nargs="?", type=Path)
     parser.add_argument("--inventory", type=Path, default=REPO / "config" / "fiducials.json")
     parser.add_argument("--target", default=DEFAULT_TARGET,
-                        help="fiducial target (physical arm's tag set); default: the right arm's `wrist`")
+                        help="fiducial target (physical arm's tag set); default: `xarm_cube`")
     parser.add_argument("--layout", type=Path, default=None,
                         help="layout file (default: the target's declared layout)")
     parser.add_argument("--urdf", type=Path, default=None, help="URDF (default: the target's arm's)")
@@ -403,17 +399,15 @@ def main() -> int:
     else:
         parser.error("provide robot_world, --refresh-existing, or --check")
 
-    layout_text = serialized(record)
+    layout_text = json.dumps(record, indent=2) + "\n"
     layout_sha256 = hashlib.sha256(layout_text.encode()).hexdigest()
     family = inventory.target(target).family
-    urdf_text = replace_urdf_block(
-        args.urdf.read_text(),
-        render_urdf_block(record, layout_sha256, target, family),
-        target,
-    )
-    print(json.dumps(record, indent=2))
+    urdf_text = args.urdf.read_text()
+    block = render_urdf_block(record, layout_sha256, target, family)
+    urdf_text = replace_urdf_block(urdf_text, block, target)
+    print(layout_text, end="")
     print(f"\nURDF generated {target} block:\n")
-    print(render_urdf_block(record, layout_sha256, target, family), end="")
+    print(block, end="")
     if not (args.write or args.refresh_existing):
         print("\ndry run — pass --write to update the layout and URDF")
         return 0

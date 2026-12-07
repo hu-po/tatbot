@@ -1,0 +1,30 @@
+{
+  "schema": "tatbot.pose-model-spec/1",
+  "name": "mediapipe-face-v1",
+  "purpose": "the head observer's model (scripts/vision/head_observer.py): MediaPipe FaceLandmarker float16 bundle, one overhead RGB crop to 468 2D face landmarks lifted onto aligned D555 depth",
+  "sources": {
+    "mediapipe_face_landmarker": {
+      "url": "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+      "license": "Apache-2.0"
+    }
+  },
+  "python": {
+    "version": "3.12",
+    "requirements": "scripts/vision/requirements-head.txt"
+  },
+  "entries": {
+    "face_landmarker": "face_landmarker.task"
+  },
+  "files": [
+    {
+      "path": "face_landmarker.task",
+      "size": 3758596,
+      "sha256": "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff",
+      "source": "mediapipe_face_landmarker"
+    }
+  ],
+  "security": {
+    "automatic_download": false,
+    "note": "install only bytes matching this sha256 (`head_observer.py --audit <directory>`)"
+  }
+}

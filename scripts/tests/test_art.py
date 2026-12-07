@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from tatbot_art import acquire, cli
 from tatbot_art.acquire import canvas_program
-from tatbot_art.color import delta_e00, from_8bit, oklab, oklab_to_srgb
+from tatbot_art.color import delta_e00, from_8bit, oklab
 from tatbot_art.gamut import achievable, mix
 from tatbot_art.inks import InkLook, load_catalog, look
 from tatbot_art.raster import add_stroke
@@ -26,10 +26,10 @@ def test_ciede2000_matches_published_pairs(lab1, lab2, expected):
     assert float(delta_e00(lab1, lab2)) == pytest.approx(expected, abs=1e-4)
 
 
-def test_oklab_round_trips_and_white_is_neutral():
-    rgb = np.array([[0.1, 0.5, 0.9], [1.0, 0.0, 0.0]])
-    assert np.allclose(oklab_to_srgb(oklab(rgb)), rgb, atol=1e-6)
-    assert np.allclose(oklab([1.0, 1.0, 1.0]), [1.0, 0.0, 0.0], atol=1e-6)
+def test_oklab_matches_published_primaries_and_white():
+    expected = np.array([[0.627955, 0.224863, 0.125846], [0.866440, -0.233888, 0.179498],
+                         [0.452014, -0.032457, -0.311528], [1.0, 0.0, 0.0]])
+    assert np.allclose(oklab([[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 1]]), expected, atol=1e-5)
 
 
 def test_look_takes_the_strongest_source_for_the_substrate():
@@ -204,7 +204,102 @@ def test_cli_swatch_and_render_write_their_outputs(tmp_path):
 
 
 def test_a_refused_tone_wedge_reports_dbv3s_reason(tmp_path, monkeypatch, capsys):
+    pytest.importorskip("PIL")
     refused = subprocess.CompletedProcess([], 3, stdout="drawingbot: no drawable paths\n", stderr="")
     monkeypatch.setattr(acquire.subprocess, "run", lambda *a, **k: refused)
     assert cli.main(["tone", "--app", "/nonexistent", "--out", str(tmp_path)]) == 1
     assert "drawingbot: no drawable paths" in capsys.readouterr().err
+
+
+def test_closed_paths_include_their_closing_edge_in_line_length_canvas_and_render(tmp_path):
+    """A closed path whose last point does not repeat its first (as offset.artwork writes) must still count and draw
+    its closing segment in line_mm, canvas_program and render_program."""
+    rect = [[0.005, 0.005], [0.025, 0.005], [0.025, 0.015], [0.005, 0.015]]  # 20 x 10 mm: 60 mm closed, 50 mm open
+    art = tmp_path / "ring.json"
+    art.write_text(json.dumps({"program": {"layers": [{"elements": [
+        {"points_m": rect, "closed": True, "width_m": 0.0006}]}]}}))
+    assert acquire.line_mm(art) == pytest.approx(60.0)
+    lay = type("Layer", (), {"ink_id": "true_black"})()
+    prog = canvas_program([(lay, art)], (30.0, 20.0))
+    assert prog["ops"][0]["closed"] is True
+    rendered = render_program(prog, {"true_black": {"rgb": [0, 0, 0]}}, "paper", px_per_mm=10.0, fade=False)
+    assert rendered.report["inks"]["true_black"]["contact_mm"] == pytest.approx(60.0)
+    assert rendered.coverage["true_black"][100, 50] > 0.9   # midpoint of the closing edge, x = 5 mm, y = 10 mm
+    prog["ops"][0]["deposition"] = [0.6, 0.6, 0.6, 0.6]
+    ramped = render_program(prog, {"true_black": {"rgb": [0, 0, 0]}}, "paper", px_per_mm=10.0, fade=False)
+    assert ramped.report["inks"]["true_black"]["partial_mm"] == pytest.approx(60.0)
+    assert ramped.coverage["true_black"][100, 50] == pytest.approx(0.6, abs=0.05)
+
+
+def test_render_keeps_turns_after_a_repeated_vertex():
+    from tatbot_art.render import _turns_mm
+
+    pts = np.array([[0.0, 0.0], [10.0, 0.0], [10.0, 0.0], [10.0, 10.0]])
+    assert _turns_mm(pts).tolist() == pytest.approx([10.0])
+
+
+def test_stroke_coverage_handles_edge_grazing_thin_and_short_narrow_polylines():
+    """Three-point strokes whose disc hits no pixel centre inside the canvas must not crash _returns, and a short
+    narrow straight polyline must stay one pass rather than multiplying passes per sample."""
+    from tatbot_art.raster import _returns, stroke_coverage
+
+    grazing = stroke_coverage((20, 20), [[-2.7, 5.0], [-2.7, 10.0], [-2.7, 15.0]], 6.0)
+    assert grazing is not None and grazing[1].max() == pytest.approx(0.3)
+    thin = stroke_coverage((20, 20), [[2.0, 5.0], [5.0, 5.0], [8.0, 5.0]], 0.5)
+    assert thin is not None and thin[1].max() > 0.0
+    short = np.array([[5.45, 5.5], [5.5, 5.5], [5.55, 5.5]])
+    assert _returns(short, 0.4, (4, 7, 4, 7)).max() == 1
+
+
+@pytest.mark.parametrize("silver_first", [False, True], ids=["red-first", "silver-first"])
+def test_achievable_and_separate_score_opaque_overlaps_in_drawing_order(silver_first):
+    from tatbot_art.separate import separate
+    from tatbot_art.tone import load as load_tone
+
+    red = _look("bright_red", [250, 80, 50])
+    silver = _look("silver", [215, 215, 216], opaque=True)
+    looks = [silver, red] if silver_first else [red, silver]
+    overlap = mix((1.0, 1.0, 1.0), [(silver, 1.0), (red, 1.0)])
+    img = np.ones((40, 40, 3))
+    img[10:30, 10:30] = overlap
+    sep = separate(img, looks, style="linocut", tone=load_tone(), px_per_mm=10.0, line_width_mm=0.6)
+    label = sep.labels[20, 20]
+    assert label >= 0
+    recipe = sep.swatches[label]
+    assert [(lay.ink_id, lay.coverage) for lay in recipe.layers] == [("silver", 1.0), ("bright_red", 1.0)]
+    assert recipe.hex == "#d34229"
+    np.testing.assert_allclose(sep.target, img)
+
+
+def test_equal_rgb_sum_keeps_load_order_angles_in_recipe_and_drawing_layers():
+    from tatbot_art.separate import separate
+    from tatbot_art.tone import load as load_tone
+
+    blue = _look("blue", [0, 0, 255])
+    green = _look("green", [0, 255, 0])
+    overlap = mix((1.0, 1.0, 1.0), [(blue, 1 / 3), (green, 2 / 3)])
+    img = np.full((40, 40, 3), overlap)
+    sep = separate(img, [blue, green], style="linocut", tone=load_tone(), px_per_mm=10.0, line_width_mm=0.6)
+    recipe = sep.swatches[sep.labels[20, 20]]
+    expected = {"blue": 45.0, "green": -45.0}
+    assert {lay.ink_id: lay.angle_deg for lay in sep.layers if lay.fill == "hatch"} == expected
+    assert {lay.ink_id: lay.angle_deg for lay in recipe.layers} == expected
+
+
+def test_equal_cost_translucent_singles_keep_first_loaded_black_at_shared_tints():
+    from tatbot_art.separate import candidates
+
+    catalog = load_catalog()
+    looks = [look(catalog, ink) for ink in ("nighthawk_black", "kuro_sumi_black")]
+    singles = candidates(looks, width_mm=0.6, mixes=False)
+    for coverage in (1 / 3, 1.0):
+        assert [sw.layers[0].ink_id for sw in singles if sw.layers[0].coverage == coverage] == ["nighthawk_black"]
+
+
+def test_render_empty_program_keeps_the_page_shape():
+    from tatbot_art.render import SUBSTRATES
+
+    empty = {"page": {"size_m": [0.05, 0.03]}, "resources": [], "ops": []}
+    rendered = render_program(empty, {}, "paper", px_per_mm=10.0)
+    assert rendered.srgb.shape == (300, 500, 3)
+    np.testing.assert_allclose(rendered.srgb[0, 0], from_8bit(SUBSTRATES["paper"]), atol=1e-6)

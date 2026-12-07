@@ -113,9 +113,7 @@ class Decoder:
     layers: list[dict] = field(default_factory=list)
     inks: list[dict] = field(default_factory=list)
     widths: list[dict] = field(default_factory=list)
-    path_count: int = 0
     node_count: int = 0
-    pen_groups: int = 0
     seen_groups: set[str] = field(default_factory=set)
 
     def walk(self, node: ET.Element, *, depth=0, matrix=IDENTITY, style=None, pen=None) -> None:
@@ -126,7 +124,6 @@ class Decoder:
         transform = _compose(matrix, _matrix(node.get("transform")))
         paint = _style(style or {}, node)
         if tag == "g" and depth == 1:
-            self.pen_groups += 1
             group = node.get("id", "")
             if not group:
                 raise ValueError("native top-level pen group requires its name")
@@ -138,7 +135,7 @@ class Decoder:
                     raise ValueError("native export group has no enabled readback pen")
                 pen = (self.pens[group]["id"], group)
             else:
-                pen = (f"pen-{self.pen_groups}", group)
+                pen = (f"pen-{len(self.seen_groups)}", group)
         if tag == "path":
             self.path(node, transform, paint, pen)
         for child in node:
@@ -147,35 +144,38 @@ class Decoder:
     def path(self, node: ET.Element, matrix: tuple, style: dict, pen: tuple | None) -> None:
         if pen is None:
             raise ValueError("native path has no pen group")
+        ink_id, group = pen
         rgb, display_m = _paint(style, matrix)
-        generation_width_m = self._pen(pen, rgb, display_m)
-        self.widths[-1]["native_path_id"] = node.get("id")
-        self.path_count += 1
+        generation_width_m = self._register_pen(ink_id, group, rgb, display_m)
+        path_number = len(self.widths) + 1
+        self.widths.append({
+            "path": path_number, "pen_id": ink_id, "pen_name": group,
+            "export_width_m": display_m, "generation_width_m": generation_width_m,
+            "native_path_id": node.get("id"),
+        })
         paths = decode_path(node.get("d", ""), lambda p: self.metric(p, matrix), self.tolerance, self.budget)
-        if not self.layers or self.layers[-1]["ink_id"] != pen[0]:
-            self.layers.append({"id": f"layer-{len(self.layers) + 1}", "ink_id": pen[0], "elements": []})
+        if not self.layers or self.layers[-1]["ink_id"] != ink_id:
+            self.layers.append({"id": f"layer-{len(self.layers) + 1}", "ink_id": ink_id, "elements": []})
         for index, path in enumerate(paths):
             self._bounds(path["points_m"])
-            self.layers[-1]["elements"].append({"id": f"path-{self.path_count}-{index + 1}",
+            self.layers[-1]["elements"].append({"id": f"path-{path_number}-{index + 1}",
                 "kind": "path", "fill": False, "width_m": generation_width_m, "deposition": 1., **path})
 
-    def _pen(self, pen: tuple, rgb: list[float], width: float) -> float:
-        ink = {"id": pen[0], "color_srgb": rgb}
-        held = next((item for item in self.inks if item["id"] == pen[0]), None)
+    def _register_pen(self, ink_id: str, group: str, rgb: list[float], display_m: float) -> float:
+        ink = {"id": ink_id, "color_srgb": rgb}
+        held = next((item for item in self.inks if item["id"] == ink_id), None)
         if held is not None and held != ink:
             raise ValueError("native pen group changes stroke color")
         if held is None:
             self.inks.append(ink)
         generation_width_m = self.pen_width_m
         if self.pens is not None:
-            expected = self.pens[pen[1]]
+            expected = self.pens[group]
             generation_width_m = expected["generation_width_m"]
             if any(abs(a - b/255) > 1e-8 for a, b in zip(rgb, expected["rgba"][:3], strict=True)):
                 raise ValueError("native stroke color differs from pen readback")
-        if not math.isclose(width, generation_width_m, rel_tol=.01, abs_tol=1e-7):
+        if not math.isclose(display_m, generation_width_m, rel_tol=.01, abs_tol=1e-7):
             raise ValueError("native pen display width differs from recorded generation width")
-        self.widths.append({"path": self.path_count + 1, "pen_id": pen[0], "pen_name": pen[1],
-                            "export_width_m": width, "generation_width_m": generation_width_m})
         return generation_width_m
 
     def metric(self, point: tuple, matrix: tuple) -> tuple:
@@ -211,7 +211,7 @@ def decode_export(svg: str, *, chord_error_m: float, pen_width_m: float, max_poi
         raise ValueError("native export has no drawable paths")
     geometry = {"canvas_m": {"width": size[0], "height": size[1]}, "inks": decoder.inks,
                 "layers": decoder.layers, "negative_space_masks": []}
-    audit = {"adapter": ADAPTER, "chord_error_m": chord_error_m, "raw_path_count": decoder.path_count,
+    audit = {"adapter": ADAPTER, "chord_error_m": chord_error_m, "raw_path_count": len(decoder.widths),
              "decoded_points": max_points - decoder.budget.remaining, "pen_widths": decoder.widths,
              "export_width_relative_tolerance": .01}
     if table is not None:

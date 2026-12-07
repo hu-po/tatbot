@@ -2,7 +2,7 @@
 
 One process, three homes: a Hugging Face ZeroGPU Space (Gradio SDK, `python
 app.py`), a GPU node in the fleet (`tatbot inkgen serve`), or any machine with
-a CPU and patience. The frontend only needs the base URL.
+a CPU and patience. HTTP callers only need the base URL.
 
     POST /api/generate  {"subject": "...", "seed": 123?, "style": "..."?, "turnstile": "..."?}
                         -> {"png_base64", "seed", "prompt", "seconds", "model", "model_revision",
@@ -36,8 +36,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
-import hashlib
-import io
 import json
 import os
 import tempfile
@@ -61,7 +59,7 @@ except ImportError:  # pragma: no cover - local runs
         GPU = gpu  # the real package spells it this way
     spaces = _Spaces()  # type: ignore[assignment]
 
-# Stdlib-only, model-free, so all of these are testable without a GPU or this module.
+# Model-free at import, so all of these are testable without a GPU or this module.
 import providers  # noqa: E402
 from configuration import default_provider, provider_key, server_environment  # noqa: E402
 from contracts import (  # noqa: E402
@@ -70,11 +68,8 @@ from contracts import (  # noqa: E402
     GenerationSettings,
     RequestError,
     normalize_request,
-    normalize_seed,
-    result_document,
-    tattoo_prompt,
 )
-from engine import Engine, EngineError  # noqa: E402
+from engine import Engine, EngineError, png_result, zero_gpu_active  # noqa: E402
 from idle import IdleStop, idle_stop_seconds  # noqa: E402
 from provider_http import ProviderError  # noqa: E402
 from serving import AdmissionPolicy, InferenceGate, RefusalError  # noqa: E402
@@ -82,16 +77,13 @@ from serving import AdmissionPolicy, InferenceGate, RefusalError  # noqa: E402
 CONFIG = server_environment(__file__)
 DEFAULT_PROVIDER = default_provider(CONFIG)
 SETTINGS = GenerationSettings.from_env(CONFIG)
-GPU_SECONDS_PER_CALL = int(CONFIG.get("INKGEN_GPU_SECONDS", "12"))
-ZERO_GPU = bool(os.environ.get("SPACE_ID")) and "spaces" in globals() and not isinstance(spaces, type)
-# Visitor quotas exist to protect the owner's shared ZeroGPU allowance from
-# strangers. They are a property of *how this process is served*, not of the
-# request: a private worker a batch was pointed at owns its own job limits and
-# must not inherit a six-per-minute public cap, or a 24-image job dies at
-# image seven with HTTP 429. Off the Hub the caps default to off; any deploy
-# that wants them states the numbers explicitly.
+GPU_SECONDS_PER_CALL = int((CONFIG.get("INKGEN_GPU_SECONDS") or "").strip() or "12")
+# Hosting on a Space and ZeroGPU activation are separate: the Hub owns the
+# lifecycle (no idle watchdog) and visitor quotas on every Space, while ZeroGPU
+# device emulation follows the pinned `spaces` SDK (`SPACES_ZERO_GPU`).
 PUBLIC_SERVICE = bool(os.environ.get("SPACE_ID"))
-FAKE_ENGINE = bool(CONFIG.get("INKGEN_FAKE_ENGINE"))
+ZERO_GPU = zero_gpu_active()
+FAKE_ENGINE = (CONFIG.get("INKGEN_FAKE_ENGINE") or "").strip().lower() not in ("", "0", "false", "no", "off")
 TURNSTILE_SECRET = os.environ.get("TURNSTILE_SECRET", "")
 EXAMPLE_SUBJECTS = ["a swallow carrying a rose", "a dagger through a heart", "a lunar moth"]
 
@@ -114,7 +106,13 @@ def _build_id() -> str:
 BUILD = _build_id()
 BOOT = time.time()
 
-IDLE = IdleStop(idle_stop_seconds(CONFIG, zero_gpu=ZERO_GPU))
+IDLE = IdleStop(idle_stop_seconds(CONFIG, hosted=PUBLIC_SERVICE))
+# Visitor quotas exist to protect the owner's shared ZeroGPU allowance from
+# strangers. They are a property of *how this process is served*, not of the
+# request: a private worker a batch was pointed at owns its own job limits and
+# must not inherit a six-per-minute public cap, or a 24-image job dies at
+# image seven with HTTP 429. Off the Hub the caps default to off; any deploy
+# that wants them states the numbers explicitly.
 ADMISSION = AdmissionPolicy.from_env(public=PUBLIC_SERVICE, env=CONFIG)
 GATE = InferenceGate.from_env(CONFIG)
 
@@ -133,10 +131,7 @@ ENGINE = _engine()
 # rather than failing the service: the public page is not a reproducible batch.
 if DEFAULT_PROVIDER == "inkgen" or ZERO_GPU:
     ENGINE.pin()
-MODEL = ENGINE.settings.model
 DEVICE = ENGINE.device
-SIZE = ENGINE.settings.width
-STEPS = ENGINE.settings.steps
 
 # ---- model (placed on cuda at import: ZeroGPU emulates CUDA here and optimises
 # the later transfer, so this stays an import-time load and not a lazy one).
@@ -149,8 +144,9 @@ def render(request):
     return ENGINE.render(request)
 
 
-def _cost_s() -> float:
-    return float(GPU_SECONDS_PER_CALL if DEVICE == "cuda" else 0)
+def _check_local_request(request: GenerationRequest) -> None:
+    if ENGINE.loaded or ENGINE.settings.model_revision is not None or request.settings.model != ENGINE.settings.model:
+        ENGINE.check_request(request)
 
 
 def serve(request: GenerationRequest, ip: str) -> tuple[bytes, dict]:
@@ -160,24 +156,18 @@ def serve(request: GenerationRequest, ip: str) -> tuple[bytes, dict]:
     quota never touches the GPU and one refused for a full line is never
     charged. Work in flight holds the idle timer open.
     """
-    ENGINE.check_request(request)
+    _check_local_request(request)
     t0 = time.time()
     with GATE.acquire():
         if not ENGINE.loaded:
             ENGINE.pin()
+        ENGINE.check_request(request)
+        if request.settings.model_revision is None and ENGINE.settings.model_revision:
             request = request.pinned(ENGINE.settings.model_revision)
-        ADMISSION.admit(ip, _cost_s())
+        ADMISSION.admit(ip, float(GPU_SECONDS_PER_CALL if DEVICE == "cuda" else 0))
         with IDLE.hold():  # a render slower than the idle timeout is never cut in half
             image = render(request)
-    buffer = io.BytesIO()
-    image.save(buffer, format="PNG")
-    png = buffer.getvalue()
-    # `seconds` stays wall-clock at this boundary (queueing included) and the
-    # older keys keep their exact meaning, so an existing client reads this
-    # reply unchanged and a new one gets the settings that were actually used.
-    meta = result_document(request, png_sha256=hashlib.sha256(png).hexdigest(),
-                           seconds=time.time() - t0, device=DEVICE)
-    return png, meta
+    return png_result(image, request, started=t0, device=DEVICE)
 
 
 def prepare_request(payload: dict, supplied_key: str | None = None):
@@ -186,7 +176,7 @@ def prepare_request(payload: dict, supplied_key: str | None = None):
     if provider == "inkgen":
         local = {name: value for name, value in payload.items() if name != "provider"}
         request = normalize_request(local, defaults=ENGINE.settings)
-        ENGINE.check_request(request)
+        _check_local_request(request)
         return request, ""
     request = providers.normalize_remote({**payload, "provider": provider})
     key = provider_key(provider, supplied_key, public=PUBLIC_SERVICE, env=CONFIG)
@@ -204,20 +194,31 @@ def serve_requested(request, key: str, ip: str):
     return result.png, result.metadata, result.original
 
 
-def _client_ip(req: Request) -> str:
-    xff = req.headers.get("x-forwarded-for", "")
-    return (xff.split(",")[0].strip() if xff else None) or (req.client.host if req.client else "?")
+def _visitor_ip(request: Request | gr.Request | None, default: str = "?") -> str:
+    """Visitor address from a FastAPI or Gradio request, so both share one quota."""
+    headers = getattr(request, "headers", None)
+    forwarded = headers.get("x-forwarded-for", "") if hasattr(headers, "get") else ""
+    first = forwarded.split(",")[0].strip() if forwarded else ""
+    client = getattr(request, "client", None)
+    return first or getattr(client, "host", None) or default
 
 
-async def _verify_turnstile(token: str | None, ip: str) -> None:
+async def _verify_turnstile(token: object, ip: str) -> None:
     if not TURNSTILE_SECRET:
         return
-    if not token:
+    if not isinstance(token, str) or not token.strip():
         raise HTTPException(400, "missing turnstile token")
-    async with httpx.AsyncClient(timeout=10) as c:
-        r = await c.post("https://challenges.cloudflare.com/turnstile/v0/siteverify",
-                         data={"secret": TURNSTILE_SECRET, "response": token, "remoteip": ip})
-    if not r.json().get("success"):
+    try:
+        async with httpx.AsyncClient(timeout=10) as c:
+            r = await c.post("https://challenges.cloudflare.com/turnstile/v0/siteverify",
+                             data={"secret": TURNSTILE_SECRET, "response": token, "remoteip": ip})
+            r.raise_for_status()
+            body = r.json()
+    except (httpx.HTTPError, ValueError):
+        raise HTTPException(503, "turnstile verification unavailable") from None
+    if not isinstance(body, dict) or not isinstance(body.get("success"), bool):
+        raise HTTPException(503, "turnstile verification unavailable")
+    if not body["success"]:
         raise HTTPException(403, "turnstile verification failed")
 
 
@@ -251,7 +252,8 @@ def health_document() -> dict:
     # A health probe is not use: it reports the idle countdown, never extends it.
     # Build and model identity are here so a deployment can be verified against
     # the revision that was uploaded; no private topology or credential is.
-    return {"ok": True, "model": ENGINE.settings.model, "device": DEVICE, "zero_gpu": ZERO_GPU, "steps": STEPS, "size": SIZE,
+    return {"ok": True, "model": ENGINE.settings.model, "device": DEVICE, "zero_gpu": ZERO_GPU,
+            "steps": ENGINE.settings.steps, "size": ENGINE.settings.width,
             "default_provider": DEFAULT_PROVIDER, "providers": ["inkgen", *providers.MODELS],
             "turnstile": bool(TURNSTILE_SECRET), "public_service": PUBLIC_SERVICE, "fake_engine": FAKE_ENGINE,
             **ADMISSION.describe(), **GATE.state(),
@@ -272,7 +274,7 @@ async def generate(req: Request):
         if not isinstance(body, dict):
             raise RequestError("request must be a JSON object")
         request, key = prepare_request(body, req.headers.get("x-provider-key"))
-        ip = _client_ip(req)
+        ip = _visitor_ip(req)
         await _verify_turnstile(body.get("turnstile"), ip)
     except HTTPException as exc:
         return _json({"error": exc.detail}, exc.status_code)
@@ -306,8 +308,10 @@ _downloads: list[Path] = []
 def _keep_download(name: str, data: bytes, keep: int = 24) -> str:
     """Write one downloadable file; the oldest are released past `keep`."""
     path = DOWNLOADS / name
-    path.write_bytes(data)
     with _downloads_lock:
+        path.write_bytes(data)
+        with contextlib.suppress(ValueError):
+            _downloads.remove(path)
         _downloads.append(path)
         while len(_downloads) > keep:
             old = _downloads.pop(0)
@@ -316,23 +320,11 @@ def _keep_download(name: str, data: bytes, keep: int = 24) -> str:
     return str(path)
 
 
-def _page_ip(request: gr.Request | None) -> str:
-    """The page visitor's address, the way the API sees it, for the same quota."""
-    if request is None:
-        return "page"
-    headers = getattr(request, "headers", None)
-    forwarded = headers.get("x-forwarded-for", "") if headers is not None and hasattr(headers, "get") else ""
-    if forwarded:
-        return forwarded.split(",")[0].strip() or "page"
-    client = getattr(request, "client", None)
-    return getattr(client, "host", None) or "page"
-
-
-def _status_text(doc: dict | None = None) -> str:
+def _status_text() -> str:
     """One line a person can act on, from evidence the service actually has."""
-    doc = doc or health_document()
+    doc = health_document()
     where = "a stand-in engine (no model)" if doc["fake_engine"] else f"{doc['model']} on {doc['device']}"
-    parts = [f"Ready — {where}" if doc["loaded"] else "Ready — cloud providers available; Inkgen loads when selected"]
+    parts = [f"Ready — {where}" if doc["loaded"] else "Ready for cloud requests · Inkgen weights unloaded"]
     if doc["budget_s"]:
         parts.append(f"daily GPU budget {doc['budget_spent_s']:.0f}/{doc['budget_s']} s")
     if doc["inference_in_flight"]:
@@ -345,17 +337,14 @@ def _status_text(doc: dict | None = None) -> str:
 def page_generate(subject: str, random_seed: bool, seed: float | None, request: gr.Request | None = None,
                   provider: str = "inkgen", model: str | None = None, api_key: str = ""):
     """The page's one action; the same admission and gate as the API."""
-    # Same normalization as the API, so the page and the programmatic path
-    # cannot disagree about what a subject, a style or seed zero mean. A
-    # random seed is chosen once and reported; zero is a seed like any other.
     try:
         payload = {"subject": subject or "", "provider": provider}
         if model:
             payload["model"] = model
         if provider in ("inkgen", "fal"):
-            payload["seed"] = None if random_seed or seed is None else normalize_seed(seed)
+            payload["seed"] = None if random_seed else seed
         normalized, key = prepare_request(payload, api_key)
-        png, meta, original = serve_requested(normalized, key, _page_ip(request))
+        png, meta, original = serve_requested(normalized, key, _visitor_ip(request, "page"))
     except RefusalError as exc:
         wait = f" Try again in about {exc.retry_after_s} s." if exc.retry_after_s else ""
         raise gr.Error(f"{exc.detail}.{wait}") from None
@@ -381,7 +370,7 @@ def page_result(png: bytes, meta: dict, original: bytes):
 
 def page_variation(subject: str, request: gr.Request | None = None,
                    provider: str = "inkgen", model: str | None = None, api_key: str = ""):
-    """The same subject, a seed nobody chose: that is what makes it a variation."""
+    """Submit the current subject again, with a random seed for Inkgen or fal."""
     return page_generate(subject, True, None, request, provider, model, api_key)
 
 
@@ -397,11 +386,11 @@ with gr.Blocks(title="Inkgen — tattoo artwork") as demo:
     gr.Markdown(
         "# Inkgen\n"
         "**Inkgen draws tattoo artwork from a few words.** Type a subject and get black tattoo-flash "
-        "linework on white. Inkgen is the default and needs no API key. Cloud providers use your own key and account.")
+        "linework on white.")
     with gr.Row():
         provider = gr.Dropdown(label="Provider", choices=[(label, name) for name, label in providers.LABELS.items()],
                                value=DEFAULT_PROVIDER)
-        initial_models = [MODEL] if DEFAULT_PROVIDER == "inkgen" else list(providers.MODELS[DEFAULT_PROVIDER])
+        initial_models = [ENGINE.settings.model] if DEFAULT_PROVIDER == "inkgen" else list(providers.MODELS[DEFAULT_PROVIDER])
         model = gr.Dropdown(label="Model", choices=initial_models, value=initial_models[0],
                            interactive=DEFAULT_PROVIDER != "inkgen")
     with gr.Row():
@@ -409,7 +398,8 @@ with gr.Blocks(title="Inkgen — tattoo artwork") as demo:
                             visible=DEFAULT_PROVIDER != "inkgen", html_attributes={"autocomplete": "off"},
                             info="Sent to this generator backend and the selected provider. Never saved to projects or downloads. "
                                  "Cleared when you switch provider, refresh, or every 15 minutes."
-                                 + ("" if PUBLIC_SERVICE else " Leave blank to use this provider's local environment key."))
+                                 + (" On this Space, enter your own key." if PUBLIC_SERVICE else
+                                    " A blank field uses the operator's key if configured and can bill their account."))
         clear_key = gr.Button("Clear key", visible=DEFAULT_PROVIDER != "inkgen", scale=0)
     clear_key.click(lambda: "", outputs=[api_key], queue=False, api_visibility="private")
     key_timer = gr.Timer(900)
@@ -422,7 +412,7 @@ with gr.Blocks(title="Inkgen — tattoo artwork") as demo:
     with gr.Row(visible=DEFAULT_PROVIDER in ("inkgen", "fal")) as seed_controls:
         random_seed = gr.Checkbox(label="Random seed (default)", value=True, scale=1)
         seed = gr.Number(label="Seed", value=0, precision=0, minimum=0, visible=False, scale=1,
-                         info="Zero is a seed. The seed that was used is shown under the result.")
+                         info="Zero is valid. The result shows the seed when available.")
     random_seed.change(lambda random: gr.Number(visible=not random), inputs=[random_seed], outputs=[seed])
     provider.change(provider_controls, inputs=[provider], outputs=[model, api_key, clear_key, seed_controls],
                     queue=False, api_visibility="private")
@@ -438,18 +428,20 @@ with gr.Blocks(title="Inkgen — tattoo artwork") as demo:
     with gr.Row():
         status = gr.Markdown(_status_text())
         check_button = gr.Button("Check service", size="sm", scale=0)
-    check_button.click(lambda: _status_text(), outputs=[status])
+    check_button.click(_status_text, outputs=[status])
     with gr.Accordion("Details of the last generation", open=False):
         details = gr.JSON(label="Generation metadata", value=None)
     with gr.Accordion("API", open=False):
-        gr.Markdown("```\nPOST /api/generate   {\"subject\": \"a swallow carrying a rose\", \"seed\": 42}   "
+        gr.Markdown("```\nPOST /api/generate   {\"provider\": \"inkgen\", \"subject\": \"a swallow carrying a rose\", \"seed\": 42}   "
                     "→ {png_base64, seed, prompt, model, model_revision, settings, request_sha256, png_sha256, seconds}\n"
                     "GET  /api/health\n```\n"
                     "Past the per-address and daily limits the service answers 429/503 with `retry_after_s` "
-                    "rather than spending anything. A model or revision other than the loaded one is refused (400).")
-        gr.Markdown("Cloud generation: add `provider` (`fal`, `gemini`, `openai`) and optionally `model`. "
+                    "rather than spending anything. Inkgen returns 400 if the requested model or revision differs "
+                    "from the loaded weights.")
+        gr.Markdown("For cloud generation, set `provider` to `fal`, `gemini` or `openai` and optionally set `model`. "
+                    "Omit `seed` for Gemini and OpenAI. "
                     "Send your key in the `X-Provider-Key` header. Cloud results use `tatbot.inkgen-result/2` "
-                    "and include original source bytes as `source_base64`. Hosted requests always require your key.")
+                    "and include original source bytes as `source_base64`. On the Space, cloud requests require your own key.")
     outputs = [result, caption, details, png_download, meta_download, variation_button, status, original_download]
     inputs = [subject, random_seed, seed, provider, model, api_key]
     generate_button.click(page_generate, inputs=inputs, outputs=outputs, api_visibility="private")
@@ -463,12 +455,12 @@ if __name__ == "__main__":
     # with ZeroGPU on the Hub; locally it is just a server. Our API routes go in FRONT of
     # Gradio's routes so its catch-all does not swallow /api/*.
     port = int(CONFIG.get("INKGEN_PORT") or os.environ.get("GRADIO_SERVER_PORT") or "7860")
-    # Bind localhost by default (plan Phase 6: no unexpected network
-    # listener); a Space must serve its container interface, and a deploy
-    # that wants LAN exposure states INKGEN_HOST explicitly.
+    # Bind localhost by default (no unexpected network listener); a Space must
+    # serve its container interface, and a deploy that wants LAN exposure
+    # states INKGEN_HOST explicitly.
     host = CONFIG.get("INKGEN_HOST") or (
         "0.0.0.0" if os.environ.get("SPACE_ID") else "127.0.0.1")
-    # The page takes no file, so Gradio's generic upload route takes none either.
+    # The page takes no file, so cap Gradio's generic upload route at 1 KB.
     gradio_app, _local, _share = demo.launch(server_name=host, server_port=port,
                                              prevent_thread_lock=True, ssr_mode=False,
                                              run_history=False, enable_monitoring=False,
@@ -477,9 +469,9 @@ if __name__ == "__main__":
         gradio_app.router.routes.insert(0, route)
     IDLE.start()
     idle_note = f"idle stop {IDLE.timeout_s} s" if IDLE.enabled else "no idle stop"
-    print(f"inkgen: API on http://{host}:{port}/api/generate (model={MODEL}, device={DEVICE}, "
+    print(f"inkgen: API on http://{host}:{port}/api/generate (model={ENGINE.settings.model}, device={DEVICE}, "
           f"zero_gpu={ZERO_GPU}, fake_engine={FAKE_ENGINE}, {idle_note})", flush=True)
     demo.block_thread()
 
 
-__all__ = ["ENGINE", "demo", "router", "serve", "tattoo_prompt"]
+__all__ = ["ENGINE", "demo", "router", "serve"]

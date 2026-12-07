@@ -6,32 +6,31 @@ else — it does not know how to draw (that is `engine.py`), and it does not kno
 what an artwork is (the caller supplies a converter). Stdlib only, so it runs on
 the Space payload, on a fleet worker, and in a test with no GPU anywhere.
 
-Three separate things live under one job root, and conflating them is the bug
-this layout exists to prevent:
+The standalone command writes these files under the job root.
 
     .job/request.json   the frozen request manifest — what was asked for, once
     .job/ledger.json    the mutable ledger — where each item actually got to
     .job/raw/           retained model output, keyed by request digest
-    <root>/*.svg|png    the accepted artwork library, published atomically
-    <root>/manifest.json only written when the whole job succeeded
+    *.png, *.json       accepted source images and their metadata
 
-A raw cache is not a library. A completed item is not an accepted artwork. A
-23-of-24 job is not a success — `manifest.json` appears only when every item
-was accepted, and an explicitly chosen subset is `selection.json`, a different
-document with the rejected and failed counts written into it.
+`run` exits 0 when every requested slot has an accepted image, including
+slots filled by a replacement.
 """
 from __future__ import annotations
 
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import time
 import uuid
-from collections.abc import Callable, Iterable, Sequence
+from collections import Counter
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from contracts import (
     PRODUCER,
@@ -41,12 +40,12 @@ from contracts import (
     GenerationSettings,
     RequestError,
     canonical_digest,
-    canonical_json,
+    normalize_style,
+    normalize_subject,
 )
 
 JOB_SCHEMA = "tatbot.inkgen-job/1"
 LEDGER_SCHEMA = "tatbot.inkgen-job-ledger/1"
-SELECTION_SCHEMA = "tatbot.inkgen-selection/1"
 
 MAX_ITEMS = 10_000
 MAX_ERROR_CHARS = 400
@@ -58,7 +57,7 @@ DEFAULT_MAX_ATTEMPTS = 3
 # accepted -> converted, validated and published into the library
 # duplicate-> byte-identical to an earlier accepted item; kept, not published twice
 # refused  -> the output was not usable as artwork, and retrying it will not help
-# failed   -> attempts exhausted against a transport or engine error
+# failed   -> attempts exhausted against a transport, engine or retryable conversion error
 TERMINAL = {"accepted", "duplicate", "refused", "failed"}
 STATES = {"pending", "running", "generated", *TERMINAL}
 
@@ -115,16 +114,17 @@ def plan_items(subjects: Sequence[str], count: int, *, seed: int,
                style: str | None = None) -> list[JobItem]:
     """Turn a subject pool and a count into stable, content-derived items.
 
-    A key is `<subject-slug>-<nth time this subject appears>`, so inserting or
-    reordering another subject leaves every existing item's key — and therefore
-    its seed and its request digest — exactly where it was.
+    Keys count occurrences of each slug in the planned items. Subjects that
+    share a slug share its counter. The job seed and item key determine the
+    image seed, and the ordinal records the requested output order.
     """
-    clean = [" ".join(value.split()) for value in subjects if value.strip()]
-    if not clean:
+    pool = [value for value in subjects if value.strip()]
+    if not pool:
         raise RequestError("at least one non-empty subject is required")
     if not 0 < count <= MAX_ITEMS:
         raise RequestError(f"count must be 1-{MAX_ITEMS}, got {count}")
-    style = " ".join(style.split()) if style else None
+    clean = [normalize_subject(value) for value in pool[:count]]
+    style = normalize_style(style)
     occurrences: dict[str, int] = {}
     items = []
     for ordinal in range(count):
@@ -148,12 +148,11 @@ def freeze_request(items: Sequence[JobItem], *, settings: GenerationSettings, se
     if len(set(keys)) != len(keys):
         raise RequestError("job item keys must be unique")
     if not 0 <= replacement_budget <= max(8, len(items)):
-        raise RequestError("replacement budget must be between 0 and the job size")
+        raise RequestError("replacement budget must be between 0 and the job size or 8, whichever is larger")
     document = {"schema": JOB_SCHEMA, "label": label, "seed": int(seed), "backend": backend,
                 "settings": settings.as_json(), "replacement_budget": int(replacement_budget),
                 "producer": PRODUCER, "producer_version": PRODUCER_VERSION,
-                # Sorted by key, so two callers who listed the same work in a
-                # different order freeze the same job and share its identity.
+                # Sort by key for hashing. Each item retains its output ordinal.
                 "items": [item.as_json() for item in sorted(items, key=lambda i: i.key)]}
     document["job_id"] = canonical_digest(document)
     return document
@@ -201,11 +200,15 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
     """Publish a file only once it is complete; a reader never sees a half one."""
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    with open(temporary, "wb") as handle:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
-    temporary.replace(path)
+    try:
+        with open(temporary, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def _atomic_write_json(path: Path, document: object) -> None:
@@ -217,12 +220,52 @@ def _digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _file_matches(path: Path, expected_sha256: str) -> bool:
+    return path.is_file() and _digest(path.read_bytes()) == expected_sha256
+
+
+def _valid_seconds(value: object) -> bool:
+    return type(value) in (int, float) and 0 <= value < math.inf
+
+
+def _restore_raster(raw: Path, meta_path: Path, entry: LedgerEntry,
+                    request: GenerationRequest) -> tuple[bytes, dict] | None:
+    try:
+        png = raw.read_bytes()
+        meta = json.loads(meta_path.read_text())
+    except (FileNotFoundError, ValueError):
+        return None
+    if not isinstance(meta, dict) or meta.get("png_sha256") != _digest(png):
+        return None
+    if entry.png_sha256 is None:
+        # An interruption can leave both files on disk before the ledger records their digest.
+        if meta.get("key") != entry.key or meta.get("request") != request.as_json():
+            return None
+        seconds = meta.get("seconds")
+        if seconds is not None:
+            if not _valid_seconds(seconds):
+                return None
+            entry.seconds = round(seconds, 3)
+        entry.png_sha256 = meta["png_sha256"]
+    elif meta["png_sha256"] != entry.png_sha256:
+        return None
+    return png, meta
+
+
+def _legacy_blank_style_match(existing: dict, request: dict) -> bool:
+    """True when `existing` is the same frozen job created before blank `--style` normalized to None."""
+    items = existing.get("items")
+    if not isinstance(items, list) or not any(isinstance(item, dict) and item.get("style") == "" for item in items):
+        return False
+    normalized = {key: value for key, value in existing.items() if key != "job_id"}
+    normalized["items"] = [{**item, "style": None} if item.get("style") == "" else item for item in items]
+    return canonical_digest(normalized) == request.get("job_id")
+
+
 class Job:
     """One worker's exclusive handle on one job directory."""
 
     def __init__(self, root: Path, request: dict) -> None:
-        self._run_attempts: dict[str, int] = {}
-        self._conversion_key: str | None = None
         self.root = Path(root)
         self.request = request
         self.settings = GenerationSettings(**request["settings"])
@@ -243,9 +286,8 @@ class Job:
     def ledger_path(self) -> Path:
         return self.job_dir / "ledger.json"
 
-    @property
-    def manifest_path(self) -> Path:
-        return self.root / "manifest.json"
+    def _raw_path(self, entry: LedgerEntry, suffix: str) -> Path:
+        return self.raw_dir / f"{entry.request_sha256}{suffix}"
 
     # ---- opening ---------------------------------------------------------
     @classmethod
@@ -253,40 +295,35 @@ class Job:
         """Create or resume a job, refusing to resume a different one here."""
         root = Path(root)
         job = cls(root, request)
-        job.job_dir.mkdir(parents=True, exist_ok=True)
-        job.raw_dir.mkdir(parents=True, exist_ok=True)
         frozen = job.job_dir / "request.json"
-        if frozen.is_file():
-            existing = json.loads(frozen.read_text())
-            if existing.get("job_id") != request.get("job_id"):
-                raise BatchError(
-                    f"{root} holds job {existing.get('job_id', '?')[:12]} and this is "
-                    f"{request.get('job_id', '?')[:12]}; resume the original or choose a new directory")
-            job.request = existing
-            job.settings = GenerationSettings(**existing["settings"])
-            job.items = {item["key"]: JobItem.from_json(item) for item in existing["items"]}
-        else:
-            if job.manifest_path.exists():
+        if not frozen.is_file():
+            if (job.root / "manifest.json").exists():
                 raise BatchError(f"{root} already holds a completed artwork library")
-            _atomic_write_json(frozen, request)
-        return job
+            job.raw_dir.mkdir(parents=True, exist_ok=True)
+            with job._writer_lock():
+                if not frozen.is_file():
+                    if (job.root / "manifest.json").exists():
+                        raise BatchError(f"{root} already holds a completed artwork library")
+                    _atomic_write_json(frozen, request)
+                    return job
+        existing = load_job(root)
+        if existing.get("job_id") != request.get("job_id") and not _legacy_blank_style_match(existing, request):
+            raise BatchError(
+                f"{root} holds job {existing.get('job_id', '?')[:12]} and this is "
+                f"{request.get('job_id', '?')[:12]}; resume the original or choose a new directory")
+        return cls(root, existing)
 
     @classmethod
     def peek(cls, root: Path) -> Job:
         """The job as its ledger last recorded it: no lock, no reconciliation, nothing written."""
         root = Path(root)
         job = cls(root, load_job(root))
-        if job.ledger_path.is_file():
-            document = json.loads(job.ledger_path.read_text())
-            if document.get("schema") != LEDGER_SCHEMA or document.get("job_id") != job.request["job_id"]:
-                raise BatchError("ledger belongs to a different job")
-            job.entries = {row["key"]: LedgerEntry.from_json(row) for row in document["items"]}
+        job._read_ledger()
         for key, item in job.items.items():
             job.entries.setdefault(key, LedgerEntry(key=key, request_sha256=item.request(job.settings).digest))
         return job
 
-    def acquire(self) -> Job:
-        """One writer. A second gets a refusal, not a corrupted ledger."""
+    def _writer_lock(self):
         self.job_dir.mkdir(parents=True, exist_ok=True)
         handle = (self.job_dir / "lock").open("a")
         try:
@@ -294,8 +331,16 @@ class Job:
         except OSError as exc:
             handle.close()
             raise JobBusyError(f"another worker owns {self.root}; wait for it or use a different job") from exc
-        self._lock_handle = handle
-        self._load_ledger()
+        return handle
+
+    def acquire(self) -> Job:
+        """One writer. A second gets a refusal, not a corrupted ledger."""
+        self._lock_handle = self._writer_lock()
+        try:
+            self._resume()
+        except BaseException:
+            self.release()
+            raise
         return self
 
     def release(self) -> None:
@@ -311,12 +356,21 @@ class Job:
         self.release()
 
     # ---- ledger ----------------------------------------------------------
-    def _load_ledger(self) -> None:
-        if self.ledger_path.is_file():
-            document = json.loads(self.ledger_path.read_text())
-            if document.get("schema") != LEDGER_SCHEMA or document.get("job_id") != self.request["job_id"]:
-                raise BatchError("ledger belongs to a different job")
-            self.entries = {row["key"]: LedgerEntry.from_json(row) for row in document["items"]}
+    def _read_ledger(self) -> None:
+        if not self.ledger_path.is_file():
+            return
+        document = json.loads(self.ledger_path.read_text())
+        if document.get("schema") != LEDGER_SCHEMA or document.get("job_id") != self.request["job_id"]:
+            raise BatchError("ledger belongs to a different job")
+        self.entries = {row["key"]: LedgerEntry.from_json(row) for row in document["items"]}
+        # Replacement candidates live only in the ledger.
+        for key in self.entries:
+            origin, marker, _ = key.partition("#r")
+            if marker and key not in self.items and origin in self.items:
+                self.items[key] = self._replacement(self.items[origin], key)
+
+    def _resume(self) -> None:
+        self._read_ledger()
         for key, item in self.items.items():
             digest = item.request(self.settings).digest
             entry = self.entries.get(key)
@@ -336,31 +390,45 @@ class Job:
         the ledger says are never silently accepted: the item goes back to
         pending and its next attempt is a new attempt, counted.
         """
+        self._resume_unfilled_slots()
         for entry in self.entries.values():
             if entry.state == "running":
                 entry.state = "pending"  # its worker is gone; the attempt still counted
-            if entry.state == "failed":
-                # Opening the job again is the operator deciding to try again.
-                # `refused` is not promoted: identical words on identical weights
-                # with an identical seed will draw the identical unusable picture.
-                entry.state = "pending"
-            if entry.state in {"generated", "accepted"} and entry.png_sha256:
-                raw = self.raw_dir / f"{entry.request_sha256}.png"
-                if not raw.is_file() or _digest(raw.read_bytes()) != entry.png_sha256:
-                    self._invalidate(entry, "retained raster is missing or corrupt")
-                    continue
+            if (entry.state in {"pending", "generated", "accepted"} and entry.png_sha256
+                    and not _file_matches(self._raw_path(entry, ".png"), entry.png_sha256)):
+                self._invalidate(entry, "retained raster is missing or corrupt")
+                continue
             if entry.state == "accepted":
                 for name, expected in entry.artifacts.items():
-                    path = self.root / name
-                    if not path.is_file() or _digest(path.read_bytes()) != expected:
+                    if not _file_matches(self.root / name, expected):
                         self._invalidate(entry, f"published artifact {name} is missing or corrupt")
                         break
+
+    def _resume_unfilled_slots(self) -> None:
+        """Recover a terminal candidate's outstanding replacement. With the
+        replacement budget spent, reopening retries the newest failed candidate."""
+        slots: dict[str, list[str]] = {}
+        for key, item in self.items.items():
+            slots.setdefault(item.replaces or key, []).append(key)
+        for origin, keys in slots.items():
+            states = {self.entries[key].state for key in keys}
+            if "accepted" in states or not states <= TERMINAL:
+                continue
+            newest_first = sorted(keys, key=lambda key: 0 if key == origin else int(key.rpartition("#r")[2]),
+                                  reverse=True)
+            newest = newest_first[0]
+            if self._mint_replacement(self.items[newest], self.entries[newest]):
+                continue
+            for key in newest_first:
+                if self.entries[key].state == "failed":
+                    self.entries[key].state = "pending"
+                    break
 
     def _invalidate(self, entry: LedgerEntry, reason: str) -> None:
         for name in entry.artifacts:
             (self.root / name).unlink(missing_ok=True)
-        (self.raw_dir / f"{entry.request_sha256}.png").unlink(missing_ok=True)
-        (self.raw_dir / f"{entry.request_sha256}.json").unlink(missing_ok=True)
+        self._raw_path(entry, ".png").unlink(missing_ok=True)
+        self._raw_path(entry, ".json").unlink(missing_ok=True)
         entry.state = "pending"
         entry.error = reason[:MAX_ERROR_CHARS]
         entry.png_sha256 = None
@@ -373,10 +441,12 @@ class Job:
             "items": [self.entries[key].as_json() for key in sorted(self.entries)]})
 
     # ---- the work --------------------------------------------------------
+    def _ordered_keys(self) -> list[str]:
+        return sorted(self.items, key=lambda k: (self.items[k].ordinal, k))
+
     def pending_keys(self) -> list[str]:
-        """Work still to do, in frozen-manifest order so progress is legible."""
-        return [key for key in sorted(self.items, key=lambda k: (self.items[k].ordinal, k))
-                if self.entries[key].state not in TERMINAL]
+        """Work still to do, in output order."""
+        return [key for key in self._ordered_keys() if self.entries[key].state not in TERMINAL]
 
     def counts(self) -> dict[str, int]:
         tally = dict.fromkeys(sorted(STATES), 0)
@@ -385,15 +455,13 @@ class Job:
         return tally
 
     def accepted_keys(self) -> list[str]:
-        return [key for key in sorted(self.items, key=lambda k: (self.items[k].ordinal, k))
-                if self.entries[key].state == "accepted"]
+        return [key for key in self._ordered_keys() if self.entries[key].state == "accepted"]
 
     def run(self, *, generate: Callable[[GenerationRequest], tuple[bytes, dict]],
             convert: Callable[[bytes, dict, JobItem], dict],
             conversion_key: str | None = None,
             max_attempts: int = DEFAULT_MAX_ATTEMPTS,
-            stop: Callable[[], bool] | None = None,
-            on_event: Callable[[str, JobItem, LedgerEntry], None] | None = None) -> dict:
+            stop: Callable[[], bool] | None = None) -> dict:
         """Work the pending items until they are done, or until asked to stop.
 
         `generate` gets a normalized request and returns (png, metadata).
@@ -409,11 +477,10 @@ class Job:
         """
         if self._lock_handle is None:
             raise BatchError("run() needs the job lock; use `with Job.open(...) as job:`")
+        if isinstance(max_attempts, bool) or max_attempts < 1:
+            raise RequestError(f"max_attempts must be at least 1, got {max_attempts}")
         cancelled = False
-        # The attempt budget bounds this run. `entry.attempts` keeps accumulating
-        # across resumes because it is what the report is about, but it must not
-        # make a resumed job refuse to start.
-        self._run_attempts: dict[str, int] = {}
+        attempts_this_run: Counter[str] = Counter()
         self._reconvert(conversion_key)
         while True:
             pending = self.pending_keys()
@@ -424,14 +491,13 @@ class Job:
                 break
             key = pending[0]
             item, entry = self.items[key], self.entries[key]
-            if self._run_attempts.get(key, 0) >= max_attempts:
+            if attempts_this_run[key] >= max_attempts:
                 entry.state = "failed"
                 entry.error = (entry.error or "attempts exhausted")[:MAX_ERROR_CHARS]
                 self._save_ledger()
-                self._mint_replacement(item, entry)
-                continue
-            self._conversion_key = conversion_key
-            self._work_one(item, entry, generate=generate, convert=convert, on_event=on_event)
+            else:
+                attempts_this_run[key] += 1
+                self._work_one(item, entry, generate=generate, convert=convert, conversion_key=conversion_key)
             if entry.state in {"refused", "failed", "duplicate"}:
                 self._mint_replacement(item, entry)
         return {**self.status(), "cancelled": cancelled}
@@ -440,73 +506,89 @@ class Job:
         """Drop published artifacts whose conversion no longer describes them."""
         if conversion_key is None:
             return
-        changed = False
+        previous: list[tuple[LedgerEntry, dict[str, str], str | None, str]] = []
+        stale: list[str] = []
         for entry in self.entries.values():
             if entry.state != "accepted" or entry.conversion_key == conversion_key:
                 continue
-            for name in entry.artifacts:
-                (self.root / name).unlink(missing_ok=True)
+            previous.append((entry, entry.artifacts, entry.conversion_sha256, entry.state))
+            stale.extend(entry.artifacts)
             entry.artifacts = {}
             entry.conversion_sha256 = None
             # The raster stays: only the tracing has to happen again.
             entry.state = "generated" if entry.png_sha256 else "pending"
-            changed = True
-        if changed:
+        if not previous:
+            return
+        try:
             self._save_ledger()
+        except BaseException:
+            for entry, artifacts, conversion_sha256, state in previous:
+                entry.artifacts = artifacts
+                entry.conversion_sha256 = conversion_sha256
+                entry.state = state
+            raise
+        for name in stale:
+            (self.root / name).unlink(missing_ok=True)
 
-    def _work_one(self, item: JobItem, entry: LedgerEntry, *, generate, convert, on_event) -> None:
+    def _ensure_raster(self, item: JobItem, entry: LedgerEntry,
+                       generate: Callable[[GenerationRequest], tuple[bytes, dict]]) -> tuple[bytes, dict]:
+        """Return retained PNG bytes and metadata, generating and persisting them when absent."""
+        raw = self._raw_path(entry, ".png")
+        meta_path = self._raw_path(entry, ".json")
         request = item.request(self.settings)
+        if entry.attempts > 1 or entry.png_sha256 is not None:
+            cached = _restore_raster(raw, meta_path, entry, request)
+            if cached is not None:
+                return cached
+        # The raster is persisted before anything is traced, so a
+        # conversion failure never costs another GPU request.
+        started = time.monotonic()
+        png, meta = generate(request)
+        if not isinstance(png, bytes) or not png:
+            raise BatchError("generator returned no image bytes")
+        if not isinstance(meta, dict):
+            raise BatchError("generator metadata must be a JSON object")
+        digest = _digest(png)
+        if meta.get("png_sha256") not in (None, digest):
+            raise BatchError("generator reported a digest that differs from its own bytes")
+        seconds = meta.get("seconds")
+        if seconds is None:
+            seconds = time.monotonic() - started
+        elif not _valid_seconds(seconds):
+            raise BatchError(f"generator reported invalid seconds: {seconds!r}")
+        seconds = round(seconds, 3)
+        _atomic_write_bytes(raw, png)
+        _atomic_write_json(meta_path, {**meta, "png_sha256": digest, "key": item.key, "seconds": seconds,
+                                       "request": request.as_json()})
+        entry.png_sha256 = digest
+        entry.seconds = seconds
+        entry.state = "generated"
+        entry.error = None
+        self._save_ledger()
+        return raw.read_bytes(), json.loads(meta_path.read_text())
+
+    def _work_one(self, item: JobItem, entry: LedgerEntry, *, generate, convert,
+                  conversion_key: str | None = None) -> None:
         entry.state = "running"
         entry.attempts += 1
-        self._run_attempts[item.key] = self._run_attempts.get(item.key, 0) + 1
         self._save_ledger()
-        raw = self.raw_dir / f"{entry.request_sha256}.png"
         try:
-            if entry.png_sha256 is None or not raw.is_file():
-                # The raster is persisted before anything is traced, so a
-                # conversion failure never costs another GPU request.
-                started = time.monotonic()
-                png, meta = generate(request)
-                if not isinstance(png, bytes) or not png:
-                    raise BatchError("generator returned no image bytes")
-                digest = _digest(png)
-                if meta.get("png_sha256") not in (None, digest):
-                    raise BatchError("generator reported a digest that differs from its own bytes")
-                _atomic_write_bytes(raw, png)
-                _atomic_write_json(raw.with_suffix(".json"),
-                                   {**meta, "png_sha256": digest, "key": item.key,
-                                    "request": request.as_json()})
-                entry.png_sha256 = digest
-                entry.seconds = round(meta.get("seconds") or (time.monotonic() - started), 3)
-                entry.state = "generated"
-                entry.error = None
-                self._save_ledger()
-                self._emit(on_event, "generated", item, entry)
-            png = raw.read_bytes()
-            meta = json.loads(raw.with_suffix(".json").read_text())
+            png, meta = self._ensure_raster(item, entry, generate)
             duplicate = self._first_accepted_with(entry.png_sha256, exclude=item.key)
             if duplicate is not None:
                 # Both requests are kept; only one artwork enters the library.
                 entry.state, entry.duplicate_of, entry.error = "duplicate", duplicate, None
                 self._save_ledger()
-                self._emit(on_event, "duplicate", item, entry)
                 return
             result = convert(png, meta, item)
-            self._publish(item, entry, result, conversion_key=self._conversion_key)
-            self._emit(on_event, "accepted", item, entry)
+            self._publish(entry, result, conversion_key=conversion_key)
         except ConversionRefusedError as exc:
             entry.state, entry.error = "refused", str(exc)[:MAX_ERROR_CHARS]
             self._save_ledger()
-            self._emit(on_event, "refused", item, entry)
         except Exception as exc:  # noqa: BLE001 - one retryable failure, recorded
             entry.error = f"{type(exc).__name__}: {exc}"[:MAX_ERROR_CHARS]
             entry.state = "generated" if entry.png_sha256 else "pending"
             self._save_ledger()
-            self._emit(on_event, "error", item, entry)
-
-    def _emit(self, on_event, kind: str, item: JobItem, entry: LedgerEntry) -> None:
-        if on_event is not None:
-            on_event(kind, item, entry)
 
     def _first_accepted_with(self, png_sha256: str | None, *, exclude: str) -> str | None:
         if not png_sha256:
@@ -516,35 +598,38 @@ class Job:
                 return key
         return None
 
-    def _publish(self, item: JobItem, entry: LedgerEntry, result: dict,
+    def _publish(self, entry: LedgerEntry, result: dict,
                  *, conversion_key: str | None = None) -> None:
         """Write the converted artifacts, then mark the item accepted."""
         artifacts = result.get("artifacts") or {}
         if not artifacts:
             raise BatchError("converter published no artifacts")
+        conversion_sha256 = canonical_digest(result.get("record") or {})
+        previous = (entry.artifacts, entry.conversion_sha256, entry.conversion_key,
+                    entry.state, entry.error, entry.duplicate_of)
         written: dict[str, str] = {}
         try:
             for name, data in artifacts.items():
-                if Path(name).name != name or name.startswith("."):
+                if not isinstance(name, str) or not name or Path(name).name != name or name.startswith("."):
                     raise BatchError(f"artifact name must be a plain basename, got {name!r}")
                 payload = data.encode() if isinstance(data, str) else bytes(data)
                 _atomic_write_bytes(self.root / name, payload)
                 written[name] = _digest(payload)
+            entry.artifacts = written
+            entry.conversion_sha256 = conversion_sha256
+            entry.conversion_key = conversion_key
+            entry.state = "accepted"
+            entry.error = None
+            entry.duplicate_of = None
+            self._save_ledger()
         except BaseException:
+            (entry.artifacts, entry.conversion_sha256, entry.conversion_key,
+             entry.state, entry.error, entry.duplicate_of) = previous
             for name in written:
                 (self.root / name).unlink(missing_ok=True)
             raise
-        record = result.get("record") or {}
-        _atomic_write_json(self.raw_dir / f"{entry.request_sha256}.record.json", record)
-        entry.artifacts = written
-        entry.conversion_sha256 = canonical_digest(record)
-        entry.conversion_key = conversion_key
-        entry.state = "accepted"
-        entry.error = None
-        entry.duplicate_of = None
-        self._save_ledger()
 
-    def _mint_replacement(self, item: JobItem, entry: LedgerEntry) -> None:
+    def _mint_replacement(self, item: JobItem, entry: LedgerEntry) -> bool:
         """Spend a unit of the retry budget on a fresh candidate for one slot.
 
         A replacement is a different seed for the same intent — not an extra
@@ -552,20 +637,23 @@ class Job:
         library keeps the order the job was asked for.
         """
         budget = int(self.request.get("replacement_budget", 0))
-        used = sum(1 for value in self.items.values() if value.replaces)
+        used = len(self.items) - len(self.request["items"])
         if used >= budget:
-            return
+            return False
         origin = item.replaces or item.key
         key = f"{origin}#r{used + 1}"
         if key in self.items:
-            return
-        seed = _derive_seed(int(self.request["seed"]), key)
-        fresh = JobItem(key=key, subject=item.subject, seed=seed, ordinal=item.ordinal,
-                        style=item.style, replaces=origin)
+            return False
+        fresh = self._replacement(self.items[origin], key)
         self.items[key] = fresh
         self.entries[key] = LedgerEntry(key=key, request_sha256=fresh.request(self.settings).digest)
         entry.replaced_by = key
         self._save_ledger()
+        return True
+
+    def _replacement(self, origin: JobItem, key: str) -> JobItem:
+        return JobItem(key=key, subject=origin.subject, seed=_derive_seed(int(self.request["seed"]), key),
+                       ordinal=origin.ordinal, style=origin.style, replaces=origin.key)
 
     # ---- reporting and finalization --------------------------------------
     def status(self) -> dict:
@@ -582,15 +670,6 @@ class Job:
         accepted = {self.items[key].replaces or key for key in self.accepted_keys()}
         return accepted >= {item["key"] for item in self.request["items"]}
 
-    def library(self) -> list[dict]:
-        """The accepted records, in the order the job asked for them."""
-        rows = []
-        for key in self.accepted_keys():
-            item, entry = self.items[key], self.entries[key]
-            record = json.loads((self.raw_dir / f"{entry.request_sha256}.record.json").read_text())
-            rows.append({"key": key, "ordinal": item.ordinal, **record})
-        return rows
-
     def report(self) -> dict:
         """Requested, accepted, refused, failed, duplicate — never one number."""
         counts = self.counts()
@@ -601,14 +680,6 @@ class Job:
                 "attempts": sum(entry.attempts for entry in self.entries.values()),
                 "generation_seconds": round(sum(entry.seconds or 0 for entry in self.entries.values()), 3)}
 
-    def finalize_selection(self, *, reason: str) -> dict:
-        """Publish an explicitly chosen subset — never as a completion manifest."""
-        document = {"schema": SELECTION_SCHEMA, "job_id": self.request["job_id"],
-                    "reason": reason, "complete": self.is_complete(), **self.report(),
-                    "accepted_keys": self.accepted_keys()}
-        _atomic_write_json(self.root / "selection.json", document)
-        return document
-
 
 def load_job(root: Path) -> dict:
     """The frozen request of an existing job, for resume and for reporting."""
@@ -618,15 +689,10 @@ def load_job(root: Path) -> dict:
     document = json.loads(path.read_text())
     if document.get("schema") != JOB_SCHEMA:
         raise BatchError(f"{path} is not a {JOB_SCHEMA}")
+    contents = {key: value for key, value in document.items() if key != "job_id"}
+    if document.get("job_id") != canonical_digest(contents):
+        raise BatchError(f"{path} does not match its frozen job ID")
     return document
-
-
-def shard(items: Iterable[JobItem], *, index: int, of: int) -> list[JobItem]:
-    """Split work across workers without changing any item's identity."""
-    if not 0 <= index < of or of < 1:
-        raise RequestError(f"shard {index} of {of} is not a valid split")
-    ordered = sorted(items, key=lambda item: item.key)
-    return [item for position, item in enumerate(ordered) if position % of == index]
 
 
 def replan(request: dict, *, settings: GenerationSettings) -> dict:
@@ -638,9 +704,8 @@ def replan(request: dict, *, settings: GenerationSettings) -> dict:
                           label=str(request.get("label", "")))
 
 
-__all__ = ["JOB_SCHEMA", "SELECTION_SCHEMA", "BatchError", "ConversionRefusedError", "Job", "JobBusyError",
-           "JobItem", "LedgerEntry", "canonical_json", "freeze_request", "load_job", "plan_items",
-           "replan", "shard"]
+__all__ = ["JOB_SCHEMA", "BatchError", "ConversionRefusedError", "Job", "JobBusyError",
+           "JobItem", "LedgerEntry", "freeze_request", "load_job", "plan_items", "replan"]
 
 
 # ---- standalone entry point -------------------------------------------------
@@ -659,18 +724,39 @@ def _local_generator():
     from engine import Engine
 
     engine = Engine()
-    engine.pin(required=False)
+    engine.pin()
     return engine
 
 
+def _http_error(error) -> BatchError:
+    """Decode a refusal body and wait out a bounded retry_after_s before the next attempt."""
+    try:
+        detail = json.loads(error.read(1 << 20))
+    except ValueError:
+        detail = {}
+    finally:
+        error.close()
+    if not isinstance(detail, dict):
+        detail = {}
+    wait = detail.get("retry_after_s")
+    if (isinstance(wait, (int, float)) and not isinstance(wait, bool)
+            and (isinstance(wait, int) or math.isfinite(wait)) and wait > 0):
+        time.sleep(float(min(wait, 600.0)))
+    return BatchError(f"HTTP {error.code}: {detail.get('error') or error.reason}")
+
+
 def _http_generator(url: str, timeout_s: float):
+    import base64
     import urllib.error
     import urllib.request
 
-    def generate(request: GenerationRequest) -> tuple[bytes, dict]:
-        import base64
+    timeout_s = _validated_timeout_s(timeout_s)
 
-        body = json.dumps({"subject": request.subject, "seed": request.seed,
+    def generate(request: GenerationRequest) -> tuple[bytes, dict]:
+        # The job's own settings, so the endpoint draws what the job's ledger records, or refuses (a model or
+        # revision it does not hold); left out, it drew at its own defaults.
+        settings = {k: v for k, v in request.settings.as_json().items() if v is not None}
+        body = json.dumps({"provider": "inkgen", "subject": request.subject, "seed": request.seed, **settings,
                            **({"style": request.style} if request.style else {})}).encode()
         post = urllib.request.Request(url.rstrip("/") + "/api/generate", data=body,
                                       headers={"Content-Type": "application/json"}, method="POST")
@@ -678,24 +764,15 @@ def _http_generator(url: str, timeout_s: float):
             with urllib.request.urlopen(post, timeout=timeout_s) as response:  # noqa: S310
                 reply = json.loads(response.read(64 << 20))
         except urllib.error.HTTPError as error:
-            # Every refusal is an error status with a JSON body: say why, and wait out a
-            # rate limit's retry_after_s (bounded) before the next attempt is spent.
-            try:
-                body = json.loads(error.read(1 << 20))
-            except ValueError:
-                body = {}
-            wait = body.get("retry_after_s")
-            if isinstance(wait, (int, float)) and wait > 0:
-                time.sleep(min(float(wait), 600.0))
-            raise BatchError(f"HTTP {error.code}: {body.get('error') or error.reason}") from error
+            raise _http_error(error) from error
         return base64.b64decode(reply["png_base64"], validate=True), {
             "seed": int(reply.get("seed", request.seed)), "prompt": reply.get("prompt"),
             "model": reply.get("model"), "model_revision": reply.get("model_revision"),
-            "seconds": reply.get("seconds")}
+            "png_sha256": reply.get("png_sha256"), "seconds": reply.get("seconds")}
     return generate
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def _build_parser():
     import argparse
 
     parser = argparse.ArgumentParser(prog="inkgen-batch", description=__doc__.split("\n")[0])
@@ -714,26 +791,55 @@ def main(argv: Sequence[str] | None = None) -> int:
             p.add_argument("--max-attempts", type=int, default=DEFAULT_MAX_ATTEMPTS)
     status = sub.add_parser("status", help="read an existing job's ledger; contacts nothing")
     status.add_argument("root", type=Path)
-    args = parser.parse_args(argv)
+    return parser
+
+
+def _validated_api(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    url = raw.strip()
+    try:
+        endpoint = urlsplit(url)
+        _ = endpoint.port  # urlsplit checks an explicit port only when read.
+    except ValueError:
+        raise RequestError("--api has an invalid host or port") from None
+    if endpoint.scheme not in ("http", "https") or not endpoint.hostname:
+        raise RequestError("--api must be an absolute HTTP or HTTPS URL with a host")
+    return url
+
+
+def _validated_timeout_s(raw: float) -> float:
+    if isinstance(raw, bool) or not math.isfinite(raw) or raw <= 0:
+        raise RequestError(f"timeout_s must be a finite positive number, got {raw}")
+    return float(raw)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
 
     if args.command == "status":
-        # Opening the job would reconcile it (failed back to pending) and rewrite the ledger.
+        # Acquiring the job would reconcile it (failed back to pending) and rewrite the ledger.
         print(json.dumps(Job.peek(args.root).report(), indent=2, sort_keys=True))
         return 0
 
+    api = _validated_api(getattr(args, "api", None))
+    if args.command == "run":
+        if args.max_attempts < 1:
+            raise RequestError(f"max_attempts must be at least 1, got {args.max_attempts}")
+        _validated_timeout_s(args.timeout_s)
     settings = GenerationSettings.from_env()
     items = plan_items(args.subject, args.count, seed=args.seed, style=args.style)
     request = freeze_request(items, settings=settings, seed=args.seed,
-                             backend="local" if getattr(args, "api", None) is None else "endpoint",
+                             backend="local" if api is None else "endpoint",
                              replacement_budget=args.replacement_budget)
     if args.command == "plan":
-        Job.open(args.root, request)
-        print(json.dumps({"job_id": request["job_id"], "root": str(args.root),
-                          "items": len(request["items"])}, indent=2))
+        job = Job.open(args.root, request)
+        print(json.dumps({"job_id": job.request["job_id"], "root": str(job.root),
+                          "items": len(job.items)}, indent=2))
         return 0
 
-    if args.api:
-        generate = _http_generator(args.api, args.timeout_s)
+    if api is not None:
+        generate = _http_generator(api, args.timeout_s)
     else:
         engine = _local_generator()
         request = replan(request, settings=engine.settings)

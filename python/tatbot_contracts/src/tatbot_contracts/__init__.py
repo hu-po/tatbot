@@ -1,1 +1,1 @@
-"""Shared stdlib contracts; no runtime imports or automatic downloads."""
+"""Shared Tatbot contracts; core modules are stdlib-only with no automatic downloads (`ros_scene` and `ros_fidelity` require NumPy)."""

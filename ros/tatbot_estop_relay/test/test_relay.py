@@ -341,12 +341,6 @@ def test_a_normally_open_probe_reads_touched_while_its_line_is_low(receiver):
         thread.join(2)
 
 
-def test_service_unit_template():
-    unit = (SCRIPT.parent / "tatbot-estop-relay.service.in").read_text()
-    for token in ("@USER@", "@DIR@", "@ARGS@", "Restart=always"):
-        assert token in unit
-
-
 def test_machine_gate_needs_a_fresh_command_and_a_fresh_released_estop_and_never_restarts_by_itself():
     gate = relay.MachineGate(timeout_s=0.2)
     assert gate.command(b"MCH1 1 1\n", 0.0) == 1 and not gate.powered(0.0)   # no e-stop frame yet

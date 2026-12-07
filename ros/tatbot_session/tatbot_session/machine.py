@@ -14,11 +14,23 @@ import select
 import socket
 import threading
 import time
+from concurrent.futures import Future
 from dataclasses import dataclass
 
 from tatbot_session.ports import WALL
 
 ESTOP_PRESSED, ESTOP_RELEASED, ESTOP_SILENT = 0, 1, 2   # MCS1's e-stop field (the relay's)
+
+
+def blocked(io) -> str | None:
+    """The arm reading that prevents machine power, captured for the interrupted phase."""
+    if io.latched:
+        return io.latch_text()
+    if io.flag("controller_error"):
+        return "controller_error"
+    if not io.estop_ok:
+        return "e-stop pressed or silent"
+    return None
 
 
 def require_off(switch, powered, timeout_s, activity):
@@ -52,9 +64,10 @@ class PiSwitch:
         self.dest, self.period_s = (addr, int(port)), float(period_s)
         self.on = False
         self.answer: Answer | None = None
+        self._pending: Future | None = None
         self._seq = 0      # the last frame sent
         self._since = 1    # a wait counts only answers to frames from this one on
-        self._cv = threading.Condition()
+        self._lock = threading.RLock()
         self._stop = threading.Event()
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._sock.bind(("", 0))
@@ -64,7 +77,7 @@ class PiSwitch:
     def _run(self) -> None:
         due = time.monotonic()
         while not self._stop.is_set():
-            with self._cv:
+            with self._lock:
                 self._seq += 1
                 frame = b"MCH1 %d %d\n" % (self._seq, self.on)
             with contextlib.suppress(OSError):
@@ -78,29 +91,44 @@ class PiSwitch:
     def _take(self, data: bytes) -> None:
         tag, seq, on, powered, estop = data.split()
         if tag == b"MCS1":
-            with self._cv:
+            with self._lock:
                 self.answer = Answer(int(seq), on == b"1", powered == b"1", int(estop), time.monotonic())
-                self._cv.notify_all()
+                self._acknowledge()
 
     def _fresh(self) -> Answer | None:
         answer = self.answer
         return answer if answer is not None and time.monotonic() - answer.at <= 3 * self.period_s else None
 
     def set(self, on: bool) -> None:
-        with self._cv:
+        with self._lock:
             if bool(on) != self.on:
+                if self._pending is not None:
+                    self._pending.set_result(False)
+                    self._pending = None
                 self.on, self._since = bool(on), self._seq + 1
 
+    def _acknowledge(self) -> None:
+        answer = self._fresh()
+        if (self._pending is not None and answer is not None and answer.seq >= self._since
+                and answer.on == self.on and answer.powered == self.on):
+            self._pending.set_result(True)
+            self._pending = None
+
+    def request(self, on: bool) -> Future:
+        """Issue the command once. Its result is true on acknowledgement, false if superseded."""
+        with self._lock:
+            self.set(on)
+            if self._pending is None:
+                self._pending = Future()
+            reply = self._pending
+            self._acknowledge()
+            return reply
+
     def wait(self, on: bool, timeout_s: float) -> bool:
-        """Ask for `on`; True once the Pi reports the machine so, answering a frame sent since."""
-        self.set(on)
-
-        def done():
-            answer = self._fresh()
-            return answer is not None and answer.seq >= self._since and answer.powered == bool(on)
-
-        with self._cv:
-            return self._cv.wait_for(done, timeout_s)
+        try:
+            return self.request(on).result(timeout_s)
+        except TimeoutError:
+            return False
 
     def why_off(self) -> str:
         """Why the machine is not running, from the newest answer."""
@@ -115,7 +143,7 @@ class PiSwitch:
 
     def is_off(self) -> bool:
         """Only a fresh reply to the current off command establishes service power off."""
-        with self._cv:
+        with self._lock:
             answer = self._fresh()
             return (not self.on and answer is not None and answer.seq >= self._since
                     and not answer.on and not answer.powered)
@@ -155,6 +183,12 @@ class SimSwitch:
         if self._dest is not None:
             with contextlib.suppress(OSError):
                 self._sock.sendto(b"machine %d %d %d" % (self.on, self._seq, t_ns), self._dest)
+
+    def request(self, on: bool) -> Future:
+        self.set(on)
+        reply = Future()
+        reply.set_result(True)
+        return reply
 
     def wait(self, on: bool, timeout_s: float) -> bool:
         self.set(on)

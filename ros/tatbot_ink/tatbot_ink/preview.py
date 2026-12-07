@@ -7,9 +7,9 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 import numpy as np
-from tatbot_motion import load_motion
 
 from tatbot_ink import dose, passes
+from tatbot_ink.program import _program_motion
 
 HEAT_BLOCK_M = 0.0005     # the shading's squares, under the strokes: the most dosed cell in each
 HEAT = ("#f59f00", "#e8590c", "#c92a2a")   # the pokes of 3, 4, and 5 or more steady passes
@@ -20,10 +20,10 @@ def _xy(point) -> str:
     return f"{point[0] * 1000:.3f},{-point[1] * 1000:.3f}"
 
 
-def _heat(program: dict) -> list[str]:
+def _heat(program: dict, repo) -> list[str]:
     if "dose" not in program["stats"]:   # a program directly authored without one (a calibration shape)
         return []
-    _, counts, origin, cell = dose.grid(program, load_motion()) or (None, np.zeros((0, 0)), 0, 1)
+    _, counts, origin, cell = dose.grid(program, _program_motion(repo)) or (None, np.zeros((0, 0)), 0, 1)
     counts = np.floor(counts + 1e-9).astype(int)
     b = max(1, round(HEAT_BLOCK_M / cell))
     counts = np.pad(counts, ((0, -counts.shape[0] % b), (0, -counts.shape[1] % b)))
@@ -34,7 +34,7 @@ def _heat(program: dict) -> list[str]:
         for row, col in np.argwhere(blocks >= 3)), "</g>"]
 
 
-def preview_svg(program: dict) -> str:
+def preview_svg(program: dict, *, repo: str | Path | None = None) -> str:
     width, height = (v * 1000 for v in program["page"]["size_m"])
     clear_w, clear_h = (v * 1000 for v in program["page"]["clear_m"])
     resources = {resource['id']: resource for resource in program['resources']}
@@ -55,7 +55,7 @@ def preview_svg(program: dict) -> str:
            f'<text x="{-width / 2 + 1:g}" y="{-height / 2 - 1:g}" font-size="1.8">{escape(dosed)}</text>',
            f'<rect x="{-width / 2:g}" y="{-height / 2:g}" width="{width:g}" height="{height:g}" fill="#fff" stroke="#999" stroke-width="0.3"/>',
            f'<rect x="{-clear_w / 2:g}" y="{-clear_h / 2:g}" width="{clear_w:g}" height="{clear_h:g}" fill="none" '
-           f'stroke="#9ebde6" stroke-width="0.25" stroke-dasharray="1.5 1"/>', *_heat(program)]
+           f'stroke="#9ebde6" stroke-width="0.25" stroke-dasharray="1.5 1"/>', *_heat(program, repo)]
     region = (program.get("preparation") or {}).get("keep_region")
     if region:   # the polygon the design was kept inside (tatbot_ink.place.keep_region)
         out.append(f'<polygon id="keep-region" points="{" ".join(_xy(p) for p in region["polygon_m"])}" fill="none" '
@@ -85,8 +85,8 @@ def preview_svg(program: dict) -> str:
     return "\n".join(out) + "\n"
 
 
-def write_preview(program: dict, path: str | Path) -> Path:
+def write_preview(program: dict, path: str | Path, *, repo: str | Path | None = None) -> Path:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(preview_svg(program))
+    path.write_text(preview_svg(program, repo=repo))
     return path

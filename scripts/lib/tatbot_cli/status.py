@@ -16,7 +16,9 @@ import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
-from tatbot_cli import gates, locks, nodes
+import tatbot_profile
+
+from tatbot_cli import nodes
 
 SCHEMA = "tatbot.status/2"
 STATES = {"ok", "failed", "unknown", "not_applicable"}
@@ -31,7 +33,7 @@ def _cpu_counters(proc=Path('/proc')):
     return sum(values), values[3] + values[4]
 
 
-def _resources(repo, timeout_s, *, proc=Path('/proc'), sleeper=time.sleep):
+def _cpu_usage(timeout_s, proc, sleeper):
     if timeout_s < .2:
         raise TimeoutError('insufficient time for a CPU sample')
     before = _cpu_counters(proc)
@@ -42,6 +44,11 @@ def _resources(repo, timeout_s, *, proc=Path('/proc'), sleeper=time.sleep):
     total, idle = after[0] - before[0], after[1] - before[1]
     if total <= 0 or idle < 0 or idle > total:
         raise ValueError('CPU counters reset or did not advance')
+    return {'busy_percent': round(100 * (total - idle) / total, 2),
+            'denominator': 'all host CPU capacity', 'sample_s': round(interval, 3)}
+
+
+def _memory_usage(proc):
     memory = {}
     for line in (proc / 'meminfo').read_text().splitlines():
         name, value = line.split(':', 1)
@@ -49,6 +56,11 @@ def _resources(repo, timeout_s, *, proc=Path('/proc'), sleeper=time.sleep):
             memory[name] = int(value.split()[0]) * 1024
     if not 0 <= memory['MemAvailable'] <= memory['MemTotal'] or memory['MemTotal'] == 0:
         raise ValueError('invalid memory counters')
+    return {'total_bytes': memory['MemTotal'], 'available_bytes': memory['MemAvailable'],
+            'used_bytes': memory['MemTotal'] - memory['MemAvailable']}
+
+
+def _disk_usage(repo):
     import tatbot_runlog
     disks = []
     for path in dict.fromkeys((Path(repo), tatbot_runlog.log_root())):
@@ -59,10 +71,54 @@ def _resources(repo, timeout_s, *, proc=Path('/proc'), sleeper=time.sleep):
         usage = shutil.disk_usage(existing)
         disks.append({'path': str(path), 'sampled_path': str(existing),
                       'total_bytes': usage.total, 'used_bytes': usage.used, 'free_bytes': usage.free})
-    return {'cpu': {'busy_percent': round(100 * (total - idle) / total, 2),
-                    'denominator': 'all host CPU capacity', 'sample_s': round(interval, 3)},
-            'memory': {'total_bytes': memory['MemTotal'], 'available_bytes': memory['MemAvailable'],
-                       'used_bytes': memory['MemTotal'] - memory['MemAvailable']}, 'disks': disks}
+    return disks
+
+
+def _resources(repo, timeout_s, *, proc=Path('/proc'), sleeper=time.sleep):
+    return {'cpu': _cpu_usage(timeout_s, proc, sleeper),
+            'memory': _memory_usage(proc),
+            'disks': _disk_usage(repo)}
+
+
+def _systemctl(scope: str, deadline: float, runner, *args: str) -> str:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError('service collection deadline expired')
+    reply = runner(['systemctl', '--' + scope, *args], capture_output=True, text=True, timeout=remaining)
+    if reply.returncode:
+        raise ValueError(reply.stderr.strip()[:300] or f'systemctl exit {reply.returncode}')
+    return reply.stdout
+
+
+def _parse_systemd_show(output: str, units: list[str]) -> list[dict]:
+    expected = set(units)
+    values = []
+    for block in output.strip().split('\n\n'):
+        fields = dict(line.split('=', 1) for line in block.splitlines() if '=' in line)
+        if fields.get('Id') not in expected:
+            raise ValueError('service observation identity missing')
+        values.append({'unit': fields['Id'], 'load': fields.get('LoadState', 'unknown'),
+                       'active': fields.get('ActiveState', 'unknown'),
+                       'sub': fields.get('SubState', 'unknown'),
+                       'restarts': int(fields['NRestarts']) if fields.get('NRestarts') else None})
+    if {row['unit'] for row in values} != expected:
+        raise ValueError('service observations incomplete')
+    return values
+
+
+def _systemd_scope(scope: str, deadline: float, runner) -> dict:
+    listed = json.loads(_systemctl(scope, deadline, runner, 'list-units', '--all', '--no-pager',
+                                   '--output=json', 'tatbot*.service'))
+    units = sorted({row['unit'] for row in listed})
+    if any(not re.fullmatch(r'tatbot[-\w@.]+\.service', unit) for unit in units):
+        raise ValueError('unexpected service unit identity')
+    values = []
+    if units:
+        properties = _systemctl(scope, deadline, runner, 'show', '--no-pager',
+                                '--property=Id,LoadState,ActiveState,SubState,NRestarts', *units)
+        values = _parse_systemd_show(properties, units)
+    return {'status': 'ok', 'services': values,
+            'coverage': 'loaded tatbot services; absence does not establish expected service readiness'}
 
 
 def _systemd_services(timeout_s, *, runner=subprocess.run):
@@ -70,34 +126,7 @@ def _systemd_services(timeout_s, *, runner=subprocess.run):
     result = {}
     for scope in ('system', 'user'):
         try:
-            def run(*args, scope=scope):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError('service collection deadline expired')
-                reply = runner(['systemctl', '--' + scope, *args], capture_output=True,
-                               text=True, timeout=remaining)
-                if reply.returncode:
-                    raise ValueError(reply.stderr.strip()[:300] or f'systemctl exit {reply.returncode}')
-                return reply.stdout
-            listed = json.loads(run('list-units', '--all', '--no-pager', '--output=json', 'tatbot*.service'))
-            units = sorted({row['unit'] for row in listed})
-            if any(not re.fullmatch(r'tatbot[-\w@.]+\.service', unit) for unit in units):
-                raise ValueError('unexpected service unit identity')
-            values = []
-            if units:
-                properties = run('show', '--no-pager', '--property=Id,LoadState,ActiveState,SubState,NRestarts', *units)
-                for block in properties.strip().split('\n\n'):
-                    fields = dict(line.split('=', 1) for line in block.splitlines() if '=' in line)
-                    if fields.get('Id') not in units:
-                        raise ValueError('service observation identity missing')
-                    values.append({'unit': fields['Id'], 'load': fields.get('LoadState', 'unknown'),
-                                   'active': fields.get('ActiveState', 'unknown'),
-                                   'sub': fields.get('SubState', 'unknown'),
-                                   'restarts': int(fields['NRestarts']) if fields.get('NRestarts') else None})
-                if {row['unit'] for row in values} != set(units):
-                    raise ValueError('service observations incomplete')
-            result[scope] = {'status': 'ok', 'services': values,
-                             'coverage': 'loaded tatbot services; absence does not establish expected service readiness'}
+            result[scope] = _systemd_scope(scope, deadline, runner)
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
             result[scope] = {'status': 'unknown', 'services': None, 'reason': str(exc)}
     return result
@@ -117,7 +146,7 @@ def _exists(path: Path) -> bool:
 
 def _estop_relay(device: str, nmap: dict) -> str:
     """The relay a `udp://[HOST]:PORT?from=SOURCE` e-stop reads: SOURCE's IPv4 address, or the `lan` of the
-    node carrying the role SOURCE names (rust/tatbot-arm reads it the same way)."""
+    node carrying the role SOURCE names."""
     source = (urllib.parse.parse_qs(urllib.parse.urlsplit(device).query).get("from") or [""])[0]
     try:
         return str(ipaddress.IPv4Address(source))
@@ -128,61 +157,76 @@ def _estop_relay(device: str, nmap: dict) -> str:
         return str(ipaddress.IPv4Address(lan))
 
 
-def _estop_snapshot_path(status_path: Path | None) -> Path:
-    if status_path is not None:
-        return Path(status_path).expanduser()
-    override = os.environ.get("TATBOT_ESTOP_STATUS")
-    if override:
-        return Path(override).expanduser()
-    # A normal login and a desktop/SSH terminal may disagree about XDG.
-    # Discover the same user's monitor without opening its serial device.
-    runtime = os.environ.get("XDG_RUNTIME_DIR")
-    fallback = Path("/tmp") / f"tatbot-{os.getuid()}"
-    roots = [Path(runtime) if runtime else fallback, Path('/run/user') / str(os.getuid()), fallback]
-    paths = list(dict.fromkeys(root / 'tatbot/estop-status.json' for root in roots))
-    present = [path for path in paths if _exists(path)]
-    if len(present) > 1:
-        raise ValueError('multiple e-stop status snapshots found; identify the intended monitor explicitly')
-    return present[0] if present else paths[0]
+_ESTOP_SOURCES = {0: "none", 1: "serial", 2: "udp"}
 
 
-def _estop_status(device: str, *, status_path: Path | None = None) -> dict | None:
-    path = _estop_snapshot_path(status_path)
-    payload = _read_json(path)
-    if payload is None:
-        raise ValueError("no active e-stop monitor has published a status snapshot")
-    if payload.get("schema") != "tatbot.estop-status/1":
-        raise ValueError(f"unsupported e-stop status schema in {path}")
-    if payload.get("device") != device:
-        raise ValueError("e-stop status belongs to a different device")
-    pid = payload.get("pid")
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
-        raise ValueError("e-stop status has invalid pid")
+def _ros_status(repo: Path, node: str, timeout_s: float, *, runner=None) -> dict:
+    """Query the local ROS stack through the same client `tatbot ros status` uses (never SSH)."""
+    from tatbot_cli import stack, tatbot_ros
+
+    root = tatbot_ros.home_relative(os.environ.get("TATBOT_ROS_ROOT", "~/tatbot-ros"))
+    domain = os.environ.get("TATBOT_ROS_DOMAIN", "0")
+    port = os.environ.get("TATBOT_ROS_PORT", "7450")
+    arm = stack.drawing_arm(repo) if (repo / stack.STACK_YAML).is_file() else stack.drawing_arm()
+    target = tatbot_ros.Target(node, root=root, domain=domain, port=port, local=True)
+    return tatbot_ros.read_status(target, arm=arm, timeout_s=min(10.0, max(0.001, timeout_s)), runner=runner)
+
+
+def _estop_fields(row: dict, arm: str) -> dict:
+    """Validate and extract e-stop fields from one arm's SafetyState dict."""
+    source_id = row.get("estop_source")
+    if isinstance(source_id, bool) or source_id not in _ESTOP_SOURCES:
+        raise ValueError(f"invalid estop_source {source_id!r}")
+    estop_ok = row.get("estop_ok")
+    latched = row.get("latched")
+    if not isinstance(estop_ok, bool) or not isinstance(latched, bool):
+        raise ValueError("estop_ok and latched must be booleans")
+    age_s = row.get("estop_age_s")
+    if isinstance(age_s, bool) or not isinstance(age_s, (int, float)) or not math.isfinite(age_s):
+        raise ValueError(f"invalid estop_age_s {age_s!r}")
+    source = _ESTOP_SOURCES[source_id]
+    latch_reason = str(row.get("latch_reason") or "none")
+    return {"arm": arm, "source": source, "heard": source != "none" and age_s >= 0,
+            "estop_ok": estop_ok, "estop_age_s": round(float(age_s), 3),
+            "latched": latched, "latch_reason": latch_reason}
+
+
+def _classify_estop(fields: dict) -> tuple[str, dict, str | None]:
+    """Classify validated SafetyState e-stop fields into (status, value, reason). Never ok without a live reader."""
+    if not fields["estop_ok"]:
+        reason = (f"e-stop not ok; arm latched ({fields['latch_reason']})" if fields["latched"]
+                  else "no e-stop frame heard" if not fields["heard"]
+                  else f"e-stop not ok (age {fields['estop_age_s']:.3f} s)")
+        return "failed", {**fields, "state": "stopped"}, reason
+    if fields["latched"]:
+        return "failed", {**fields, "state": "latched"}, f"arm latched ({fields['latch_reason']})"
+    if fields["source"] == "none":
+        return "unknown", {**fields, "state": "none"}, "stack runs with estop=none: e-stop unknown"
+    if not fields["heard"]:
+        return "unknown", {**fields, "state": "unknown"}, "no e-stop frame heard yet"
+    return "ok", {**fields, "state": "ok"}, None
+
+
+def _estop_from_ros_status(report: dict, arm: str | None = None) -> tuple[str, dict | None, str | None]:
+    """Interpret a `tatbot ros status --json` report for the drawing arm's `estop_heartbeat` row."""
+    if not isinstance(report, dict):
+        return "unknown", None, "no stack: e-stop unknown"
+    stack = report.get("stack")
+    if not isinstance(stack, dict):
+        return "unknown", None, "no stack: e-stop unknown"
+    if "error" in stack:
+        detail = str(stack["error"]).strip()[:120]
+        return "unknown", None, f"no stack: e-stop unknown ({detail})" if detail else "no stack: e-stop unknown"
+    safety = stack.get("safety")
+    target_arm = arm or report.get("arm")
+    if not isinstance(safety, dict) or not target_arm or not isinstance(safety.get(target_arm), dict):
+        suffix = f" (no SafetyState for {target_arm})" if target_arm else " (no SafetyState)"
+        return "unknown", None, f"no stack: e-stop unknown{suffix}"
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError as exc:
-        raise ValueError("e-stop status producer is no longer running") from exc
-    updated = payload.get("updated_unix")
-    if not isinstance(updated, (int, float)) or isinstance(updated, bool) or not math.isfinite(updated):
-        raise ValueError("e-stop status has invalid update time")
-    age_s = time.time() - updated
-    if age_s < -2 or age_s > 1:
-        raise ValueError(f"e-stop status is stale ({age_s:.1f} s old)")
-    state = payload.get("state")
-    engaged = payload.get("engaged")
-    if state not in {"ok", "pressed", "fault"} or engaged is not (state != "ok"):
-        raise ValueError("e-stop status state and engaged flag disagree")
-    heartbeat_age = payload.get("heartbeat_age_ms")
-    sequence = payload.get("last_sequence")
-    if state == "ok" and (
-        not isinstance(heartbeat_age, (int, float)) or isinstance(heartbeat_age, bool)
-        or not math.isfinite(heartbeat_age) or not 0 <= heartbeat_age < 100
-        or not isinstance(sequence, int) or isinstance(sequence, bool) or sequence < 0
-    ):
-        raise ValueError("healthy e-stop status lacks a valid heartbeat")
-    return {"state": state, "engaged": engaged, "heartbeat_age_ms": heartbeat_age,
-            "last_sequence": payload.get("last_sequence"), "producer_pid": pid,
-            "snapshot_age_ms": round(max(0.0, age_s) * 1000, 1), "path": str(path)}
+        fields = _estop_fields(safety[target_arm], target_arm)
+    except ValueError as exc:
+        return "unknown", None, f"no stack: e-stop unknown ({exc})"
+    return _classify_estop(fields)
 
 
 def _read_json(path: Path) -> dict | None:
@@ -209,12 +253,13 @@ def _git(repo: Path, timeout_s: float) -> dict:
     # deployment receipt without inventing a Git cleanliness observation.
     if not (repo / ".git").exists():
         manifest = _read_json(repo / ".tatbot-deploy.json")
-        if manifest is not None:
-            sha = manifest.get("source_commit")
-            if not isinstance(sha, str) or re.fullmatch(r"[0-9a-f]{40}", sha) is None:
-                raise ValueError("deployment manifest has invalid source_commit")
-            return {"sha": sha[:7], "dirty": None, "source": "deployment_manifest",
-                    "source_commit": sha, "content_verified": False}
+        if manifest is None:
+            raise ValueError(f"no Git checkout or deployment receipt at {repo}")
+        sha = manifest.get("source_commit")
+        if not isinstance(sha, str) or re.fullmatch(r"[0-9a-f]{40}", sha) is None:
+            raise ValueError("deployment manifest has invalid source_commit")
+        return {"sha": sha[:7], "dirty": None, "source": "deployment_manifest",
+                "source_commit": sha, "content_verified": False}
     start = time.monotonic()
     def run(*args):
         remaining = timeout_s - (time.monotonic() - start)
@@ -227,36 +272,26 @@ def _git(repo: Path, timeout_s: float) -> dict:
 
 
 def _tool(repo: Path) -> dict[str, str] | None:
-    """The fitted tool each arm's workspace section records, keyed by arm; on a ROS owner, the cartridge fitted
-    there (cartridge_fit) over it.
+    """The fitted tool recorded for each arm, including the local cartridge record."""
+    import tool_spec
 
-    One section per arm (`right:`, `left:`); a bare first-match regex used to
-    answer for whichever section came first, which is wrong the moment a
-    second arm carries a tool."""
-    import cartridge_fit
-
-    path = repo / "config/workspace.yaml"
-    try:
-        text = path.read_text()
-    except FileNotFoundError:
+    path = repo / tool_spec.WORKSPACE_RELPATH
+    if not _exists(path):
         return None
-    tools: dict[str, str] = {}
-    section = None
-    for line in text.splitlines():
-        top = re.match(r"^([A-Za-z_][A-Za-z0-9_]*):\s*(#.*)?$", line)
-        if top:
-            section = top.group(1)
-            continue
-        m = re.match(r"^\s+tool_id:\s*(\S+)", line)
-        if m and section:
-            tools[section] = m.group(1)
+    tools = {arm: section["tool_id"] for arm, section in tool_spec.read_workspace(repo).items()
+             if isinstance(section, dict) and isinstance(section.get("tool_id"), str) and section["tool_id"]}
     if not tools:
         raise ValueError(f"no tool_id in {path}")
-    for arm in tools:
-        record = cartridge_fit.load(repo, arm)
-        if record:
-            tools[arm] = record["tool_id"]
     return tools
+
+
+def _live_run_wait(rl, row: dict) -> dict | None:
+    """Enriched live CI yield state from a running local run's meta.json, or None."""
+    workflow, run_id = row.get("workflow"), row.get("run_id")
+    if not isinstance(workflow, str) or not isinstance(run_id, str):
+        return None
+    meta = rl._read_meta(rl.log_root() / workflow / run_id)
+    return rl.live_ci_wait(meta)
 
 
 def _runs(node: str) -> list[dict]:
@@ -265,20 +300,20 @@ def _runs(node: str) -> list[dict]:
     for row in rl.index_runs(strict=True):
         status = rl.resolve_status(row, node=node, strict=True)
         if status.startswith("running"):
-            out.append({"run_id": row["run_id"], "workflow": row.get("workflow"), "status": status})
+            entry = {"run_id": row["run_id"], "workflow": row.get("workflow"), "status": status}
+            if status == "running" and (wait := _live_run_wait(rl, row)) is not None:
+                entry["phase"] = "yielding"
+                entry["ci_wait"] = wait
+                entry["detail"] = rl.format_ci_wait(wait)
+            out.append(entry)
     return out
 
 
-def _unlanded_work(repo: Path) -> dict | None:
+def _unlanded_work(repo: Path) -> dict:
     """Worktrees on this node holding work that is not on origin/main (docs/work.md)."""
-    try:
-        import tatbot_work
-    except ImportError:
-        return None
-    try:
-        s = tatbot_work.summary(tatbot_work.mirror_of(repo))
-    except (RuntimeError, OSError, subprocess.SubprocessError):
-        return None
+    import tatbot_work
+
+    s = tatbot_work.summary(tatbot_work.mirror_of(repo))
     return {"unlanded": s["unlanded"], "parked": s["parked"], "stale_remote": s["stale_remote"],
             "oldest_unlanded_hours": s["oldest_unlanded_hours"], "mirror_clean": s["mirror"]["clean"]}
 
@@ -292,31 +327,13 @@ def _rig_power() -> dict | None:
             "run_id": state.get("run_id"), "nodes": sorted(state.get("nodes", {}))}
 
 
-def _serve() -> dict | None:
-    root = Path(os.environ.get("TATBOT_SERVE_ROOT", "~/il-serve")).expanduser()
-    path = root / "current-server.json"
-    payload = _read_json(path)
-    if payload is None:
-        return None
-    pid = payload.get("pid")
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
-        raise ValueError(f"invalid pid in {path}")
-    try:
-        os.kill(pid, 0)
-        alive = True
-    except ProcessLookupError:
-        alive = False
-    return {"state_file": str(path), "pid": pid, "alive": alive,
-            "policy": payload.get("policy") or payload.get("policy_path"),
-            "port": payload.get("port"), "policy_type": payload.get("policy_type")}
-
-
 def _inkgen(timeout_s: float = 2.0) -> dict | None:
     """Is a design generator up on this node, and how long until it stops itself?
 
     A stopped generator is a negative fact, not a failed collection: it is meant
     to come and go, and `tatbot inkgen ctl -- start` starts one when it is needed.
     """
+    import http.client
     import urllib.error
     import urllib.request
 
@@ -326,8 +343,14 @@ def _inkgen(timeout_s: float = 2.0) -> dict | None:
         with urllib.request.urlopen(f"http://127.0.0.1:{INKGEN_PORT}/api/health",  # noqa: S310
                                     timeout=max(0.001, timeout_s)) as response:
             document = json.loads(response.read(1 << 20))
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, ValueError, OSError):
-        return None
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, ConnectionRefusedError):
+            return None
+        raise
+    except http.client.HTTPException as exc:
+        raise ValueError(f"invalid Inkgen HTTP response: {exc}") from exc
+    if not isinstance(document, dict) or document.get("ok") is not True:
+        raise ValueError("Inkgen health response is missing ok: true")
     return {"running": True, "model": document.get("model"), "device": document.get("device"),
             "idle_stop_s": document.get("idle_stop_s"), "idle_stop_in_s": document.get("idle_stop_in_s"),
             "last_request_unix": document.get("last_request_unix"),
@@ -380,21 +403,16 @@ class _Observer:
             reason = reason or "not owned by this node's configured roles"
         elif probe is None:
             state = "unknown"
-            self.complete = self.complete and informational
         elif time.monotonic() >= self.deadline:
             state, value, reason = "unknown", None, "collection deadline expired"
-            self.complete = self.complete and informational
         else:
             try:
                 value = probe()
                 if boolean and value is False:
                     state = "failed"
-            except (OSError, ValueError, TypeError, KeyError, ImportError, subprocess.SubprocessError) as exc:
+            except (OSError, ValueError, TypeError, KeyError, ImportError, RuntimeError, subprocess.SubprocessError) as exc:
                 state, value, reason = "unknown", None, f"{type(exc).__name__}: {exc}"
-                self.complete = self.complete and informational
-        self.observations[name] = {"node": self.node, "vantage_node": self.node, "checked_at": _utc(),
-                                   "status": state, "value": value, "reason": reason,
-                                   "required": applicable and not informational}
+        self.record(name, state, value, reason=reason, applicable=applicable, informational=informational)
         return value
 
     def failed(self, name: str, reason: str | None = None) -> None:
@@ -402,11 +420,66 @@ class _Observer:
         if reason is not None:
             self.observations[name]["reason"] = reason
 
+    def record(self, name: str, status: str, value=None, *, reason: str | None = None,
+               applicable: bool = True, informational: bool = False) -> None:
+        required = applicable and not informational
+        if status == "unknown" and required:
+            self.complete = False
+        self.observations[name] = {"node": self.node, "vantage_node": self.node, "checked_at": _utc(),
+                                   "status": status, "value": value, "reason": reason, "required": required}
+
+
+def _observe_ros_estop(observe: _Observer, repo: Path, node: str, roles: list[str], deadline: float) -> None:
+    """Populate `estop_heartbeat` from the local ROS stack's SafetyState for the drawing arm."""
+    from tatbot_cli import tatbot_ros
+
+    if "ros" not in roles:
+        observe("estop_heartbeat", applicable=False, informational=True)
+        return
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        observe.record("estop_heartbeat", "unknown", None, reason="collection deadline expired", informational=True)
+        return
+    try:
+        report = _ros_status(repo, node, remaining)
+        state, value, reason = _estop_from_ros_status(report)
+    except (tatbot_ros.VerbError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
+        detail = str(exc).strip()[:160]
+        reason = f"no stack: e-stop unknown ({detail})" if detail else "no stack: e-stop unknown"
+        state, value = "unknown", None
+    observe.record("estop_heartbeat", state, value, reason=reason, informational=True)
+
+
+def _observe_gpu_lease(observe: _Observer, nmap: dict, node: str, deadline: float) -> None:
+    """Populate `gpu_lease` for nodes with a `gpu` record, surfacing host GPU faults clearly."""
+    gpu, gpu_reason = _gpu_record(nmap, node)
+    if gpu is None:
+        observe("gpu_lease", applicable=False, reason=gpu_reason)
+        return
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        observe.record("gpu_lease", "unknown", None, reason="collection deadline expired")
+        return
+    try:
+        import gpu_lease
+    except ImportError as exc:
+        observe.record("gpu_lease", "unknown", None, reason=f"{type(exc).__name__}: {exc}")
+        return
+    try:
+        value = _gpu_lease(gpu, min(5.0, max(0.001, remaining)))
+    except gpu_lease.MemoryUnreadableError as exc:
+        detail = str(exc).strip()
+        reason = f"host GPU unavailable: {detail}" if detail else "host GPU unavailable"
+        observe.record("gpu_lease", "unknown", None, reason=reason)
+        return
+    except (OSError, ValueError, TypeError, KeyError, ImportError, RuntimeError, subprocess.SubprocessError) as exc:
+        observe.record("gpu_lease", "unknown", None, reason=f"{type(exc).__name__}: {exc}")
+        return
+    observe.record("gpu_lease", "ok", value, reason=gpu_reason)
+
 
 def collect(repo: Path, *, cams: bool = False, timeout_s: float = 15.0, service_discovery: bool = True) -> dict:
     """Local only. Unknown collection failures make complete false; negative facts do not."""
-    import tatbot_profile
-
     nmap = nodes.load(repo)
     node = nodes.this_node(nmap)
     roles = nodes.roles_of(nmap, node)
@@ -423,41 +496,30 @@ def collect(repo: Path, *, cams: bool = False, timeout_s: float = 15.0, service_
     observe("repo", lambda: _git(repo, max(0.001, deadline - time.monotonic())))
     observe("host_resources", lambda: _resources(repo, deadline - time.monotonic()), informational=True)
     observe("systemd_services", lambda: _systemd_services(deadline - time.monotonic()), informational=True)
-    for label, field in (("leader (left)", "leader_ip"), ("follower (right)", "follower_ip")):
-        ip = driver.get(field)
-        observe(f"arms.{label}", (lambda ip=ip: _ping(ip, min(1.5, deadline - time.monotonic()))) if ip else None,
-                applicable="arm" in roles, boolean=True, reason=None if ip else "controller address not configured")
+    ip = driver.get("xarm_ip")
+    observe("arms.xarm", (lambda: _ping(ip, min(1.5, deadline - time.monotonic()))) if ip else None,
+            applicable="ros" in roles, boolean=True, reason=None if ip else "controller address not configured")
     estop = driver.get("estop_device")
     # A serial e-stop is present when its device node is; the palette relay's (udp://) when the relay answers.
     present = (lambda: _ping(_estop_relay(estop, nmap), min(1.5, deadline - time.monotonic()))) \
         if estop and estop.startswith("udp://") else (lambda: _exists(Path(estop)))
     observe("estop_device", present if estop else None,
             applicable="estop" in roles, boolean=True, reason=None if estop else "device path not configured")
-    heartbeat = observe("estop_heartbeat", (lambda: _estop_status(estop)) if estop else None,
-                        applicable="estop" in roles, informational=True,
-                        reason=None if estop else "device path not configured")
-    if heartbeat and heartbeat["state"] != "ok":
-        observe.failed("estop_heartbeat")
-    observe("arm_connection_ready", applicable="arm" in roles, informational=True,
+    _observe_ros_estop(observe, repo, node, roles, deadline)
+    observe("arm_connection_ready", applicable="ros" in roles, informational=True,
             reason="not probed: ping does not establish driver readiness; status never opens an arm connection")
-    observe("fitted_tool_last_touchoff", lambda: _tool(repo), reason="last touch-off record, not physical tool verification")
+    observe("fitted_tool_last_touchoff", lambda: _tool(repo),
+            reason="config/workspace.yaml record (overlaid by fitted-cartridge record on a ROS owner), not physical tool verification")
     observe("runs_running", lambda: _runs(node))
-    observe("unlanded_work", lambda: _unlanded_work(repo), informational=True,
-            reason="worktrees with uncommitted or unpushed-to-main changes (tatbot work status)")
+    checkout = (repo / ".git").exists()
+    observe("unlanded_work", lambda: _unlanded_work(repo), applicable=checkout, informational=True,
+            reason="worktrees with uncommitted or unpushed-to-main changes (tatbot work status)"
+            if checkout else "this installation has no Git checkout")
     rig_state = observe("rig_power", _rig_power, informational=True,
                         reason="the `tatbot rig sleep` marker on this node; absent means never slept here")
     if rig_state and rig_state.get("state") == "asleep":
         observe.failed("rig_power", "asleep: hardware verbs refuse until `tatbot rig wake`")
-    root = gates.train_root()
-    observe("training_lock", lambda: locks.held(root / ".tatbot-training.lock"), applicable="train" in roles,
-            reason="point-in-time advisory-lock ownership; the launcher acquires its own lock")
-    observe("sweep_pause", lambda: _exists(root / "SWEEP_PAUSE"), applicable="train" in roles)
-    gpu, gpu_reason = _gpu_record(nmap, node)
-    observe("gpu_lease", lambda: _gpu_lease(gpu, min(5.0, max(0.001, deadline - time.monotonic()))),
-            applicable=gpu is not None, reason=gpu_reason)
-    server = observe("policy_server", _serve, applicable="serve" in roles)
-    if server and not server["alive"]:
-        observe.failed("policy_server")
+    _observe_gpu_lease(observe, nmap, node, deadline)
     observe("inkgen", lambda: _inkgen(min(2.0, max(0.001, deadline - time.monotonic()))),
             applicable="inkgen" in roles,
             reason="the generator is started on demand and stops itself when idle; absent is normal")
@@ -489,7 +551,26 @@ def legacy(report: dict) -> dict:
     return out
 
 
-def _validate_remote(payload, node):
+def _checked_at(value) -> datetime:
+    if not isinstance(value, str):
+        raise ValueError("checked_at timestamp must be a string")
+    stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if stamp.tzinfo is None:
+        raise ValueError("checked_at timestamp lacks timezone")
+    return stamp
+
+
+def _validate_observation(obs, node: str) -> None:
+    if not isinstance(obs, dict) or obs.get("node") != node or obs.get("status") not in STATES:
+        raise ValueError("invalid observation identity/state")
+    _checked_at(obs.get("checked_at"))
+    if ("value" not in obs or "reason" not in obs
+            or not isinstance(obs.get("required"), bool) or obs.get("vantage_node") != node):
+        raise ValueError("invalid observation value/reason/required/vantage")
+
+
+def _validate_remote(payload, node) -> datetime:
+    """Validate the collector's report and return its timestamp for the clock offset."""
     if isinstance(payload, dict) and "schema" not in payload and "node" in payload:
         raise ValueError("remote CLI returned legacy status; update the idle node's CLI to "
                          "status schema 2, then retry (status does not deploy or sync)")
@@ -499,21 +580,69 @@ def _validate_remote(payload, node):
         raise ValueError("collector identity/completion mismatch")
     if payload.get("vantage_node") != node or not isinstance(payload.get("roles"), list):
         raise ValueError("collector vantage/roles missing")
-    stamp = datetime.fromisoformat(payload["checked_at"].replace("Z", "+00:00"))
-    if stamp.tzinfo is None:
-        raise ValueError("collector timestamp lacks timezone")
+    remote_time = _checked_at(payload.get("checked_at"))
     if not isinstance(payload.get("observations"), dict) or not payload["observations"]:
         raise ValueError("collector returned no observations")
     for obs in payload["observations"].values():
-        if not isinstance(obs, dict) or obs.get("node") != node or obs.get("status") not in STATES:
-            raise ValueError("invalid observation identity/state")
-        stamp = datetime.fromisoformat(obs["checked_at"].replace("Z", "+00:00"))
-        if (stamp.tzinfo is None or "value" not in obs or "reason" not in obs
-                or not isinstance(obs.get("required"), bool) or obs.get("vantage_node") != node):
-            raise ValueError("observation lacks timestamp timezone/value/reason")
+        _validate_observation(obs, node)
     if payload["complete"] and any(o["required"] and o["status"] == "unknown" for o in payload["observations"].values()):
         raise ValueError("complete report contains required unknown observations")
+    return remote_time
+
+
+def _probe_fleet_services(repo: Path, nmap: dict, here: str, timeout_s: float) -> dict:
+    try:
+        return {'status': 'ok', 'value': _fleet_services(repo, nmap, min(2.0, timeout_s)),
+                'vantage_node': here, 'checked_at': _utc(), 'reason': None}
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
+        return {'status': 'unknown', 'value': None, 'vantage_node': here,
+                'checked_at': _utc(), 'reason': str(exc)}
+
+
+def _run_node_collector(repo: Path, nmap: dict, node: str, here: str, *, cams: bool,
+                        deadline: float, runner) -> dict:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("fleet collection deadline expired")
+    args = ["--json", "status", "--schema-version", "2", "--timeout-s", str(remaining),
+            "--no-service-discovery"]
+    if cams:
+        args.append("--cams")
+    cmd = ([sys.executable, str(repo / "scripts/lib/tatbot_cli"), *args] if node == here else
+           nodes.hop_argv(nmap, node, args, tty=False, sync=False))
+    reply = runner(cmd, capture_output=True, text=True, timeout=remaining)
+    if reply.returncode not in (0, 1):
+        raise ValueError(f"collector exit {reply.returncode}: {reply.stderr.strip()[:300]}")
+    payload = json.loads(reply.stdout)
+    remote_time = _validate_remote(payload, node)
+    if (reply.returncode == 0) != payload["complete"]:
+        raise ValueError("collector exit code disagrees with completeness")
+    payload["transport"] = {
+        "vantage_node": here, "received_at": _utc(), "status": "ok",
+        "reported_clock_offset_s": round(remote_time.timestamp() - time.time(), 3),
+    }
     return payload
+
+
+def _collect_node(repo: Path, nmap: dict, node: str, here: str, *, cams: bool,
+                  deadline: float, runner) -> dict:
+    checked = _utc()
+    if node != here and "checkout" in nmap[node] and nmap[node]["checkout"] is None:
+        return {"node": node, "vantage_node": here, "checked_at": checked,
+                "status": "not_applicable", "reason": "no configured checkout", "complete": True}
+    if node != here and not nodes.roles_of(nmap, node):
+        # A node with no roles is retired from the fleet: nothing runs there
+        # and no verb routes to it, so it is not probed. It is typically off,
+        # and an ssh that waits out the whole deadline would make every
+        # fleet status slow and incomplete for a host nobody depends on.
+        return {"node": node, "vantage_node": here, "checked_at": checked, "roles": [],
+                "status": "retired", "reason": "no roles in config/nodes.json: not collected", "complete": True}
+    try:
+        return _run_node_collector(repo, nmap, node, here, cams=cams, deadline=deadline, runner=runner)
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
+        return {"node": node, "vantage_node": here, "checked_at": _utc(), "status": "unknown",
+                "reason": f"{type(exc).__name__}: {exc}", "complete": False,
+                "roles": nodes.roles_of(nmap, node)}
 
 
 def collect_fleet(repo: Path, *, cams: bool = False, timeout_s: float = 15.0, runner=subprocess.run) -> dict:
@@ -522,53 +651,17 @@ def collect_fleet(repo: Path, *, cams: bool = False, timeout_s: float = 15.0, ru
     here = nodes.this_node(nmap)
     targets = sorted(set(nmap) | {here})
     deadline = time.monotonic() + timeout_s
-    try:
-        services = {'status': 'ok', 'value': _fleet_services(repo, nmap, min(2.0, timeout_s)),
-                    'vantage_node': here, 'checked_at': _utc(), 'reason': None}
-    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
-        services = {'status': 'unknown', 'value': None, 'vantage_node': here,
-                    'checked_at': _utc(), 'reason': str(exc)}
-    def one(node):
-        checked = _utc()
-        if node != here and "checkout" in nmap[node] and nmap[node]["checkout"] is None:
-            return {"node": node, "vantage_node": here, "checked_at": checked,
-                    "status": "not_applicable", "reason": "no configured checkout", "complete": True}
-        if node != here and not nodes.roles_of(nmap, node):
-            # A node with no roles is retired from the fleet: nothing runs there
-            # and no verb routes to it, so it is not probed. It is typically off,
-            # and an ssh that waits out the whole deadline would make every
-            # fleet status slow and incomplete for a host nobody depends on.
-            return {"node": node, "vantage_node": here, "checked_at": checked, "roles": [],
-                    "status": "retired", "reason": "no roles in config/nodes.json: not collected", "complete": True}
-        try:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("fleet collection deadline expired")
-            args = ["--json", "status", "--schema-version", "2", "--timeout-s", str(remaining),
-                    "--no-service-discovery"]
-            if cams:
-                args.append("--cams")
-            cmd = ([sys.executable, str(repo / "scripts/lib/tatbot_cli"), *args] if node == here else
-                   nodes.hop_argv(nmap, node, args, tty=False, sync=False))
-            reply = runner(cmd, capture_output=True, text=True, timeout=remaining)
-            if reply.returncode not in (0, 1):
-                raise ValueError(f"collector exit {reply.returncode}: {reply.stderr.strip()[:300]}")
-            payload = _validate_remote(json.loads(reply.stdout), node)
-            if (reply.returncode == 0) != payload["complete"]:
-                raise ValueError("collector exit code disagrees with completeness")
-            payload["transport"] = {"vantage_node": here, "received_at": _utc(), "status": "ok"}
-            remote_time = datetime.fromisoformat(payload["checked_at"].replace("Z", "+00:00"))
-            payload["transport"]["reported_clock_offset_s"] = round(remote_time.timestamp() - time.time(), 3)
-            return payload
-        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
-            return {"node": node, "vantage_node": here, "checked_at": _utc(), "status": "unknown",
-                    "reason": f"{type(exc).__name__}: {exc}", "complete": False,
-                    "roles": nodes.roles_of(nmap, node)}
+    services = _probe_fleet_services(repo, nmap, here, timeout_s)
     # subprocess.run kills/reaps timed-out local children. Queued work checks the
     # same deadline before spawning. Context shutdown therefore waits only for
     # bounded cleanup, not another per-node timeout period.
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        results = dict(zip(targets, pool.map(one, targets), strict=True))
+        results = dict(zip(
+            targets,
+            pool.map(lambda node: _collect_node(repo, nmap, node, here, cams=cams, deadline=deadline, runner=runner),
+                     targets),
+            strict=True,
+        ))
     return {"schema": SCHEMA, "schema_version": 2, "scope": "fleet", "node": here,
             "vantage_node": here, "checked_at": _utc(), "timeout_s": timeout_s,
             "complete": all(r["complete"] for r in results.values()), "nodes": results,
@@ -583,11 +676,13 @@ def render(report: dict) -> str:
                 lines.extend("  " + row for row in render(result).splitlines())
             else:
                 lines.append(f"  {node}: {result['status']} — {result['reason']}")
+        observations = {"fleet_services": report["fleet_services"]}
     else:
-        for name, obs in report["observations"].items():
-            value = json.dumps(obs["value"], ensure_ascii=False, sort_keys=True)
-            lines.append(f"  {name:<28} {obs['status']:<14} {value}")
-            if obs["reason"]:
-                lines.append(f"    {obs['reason']}")
+        observations = report["observations"]
+    for name, obs in observations.items():
+        value = json.dumps(obs["value"], ensure_ascii=False, sort_keys=True)
+        lines.append(f"  {name:<28} {obs['status']:<14} {value}")
+        if obs["reason"]:
+            lines.append(f"    {obs['reason']}")
     lines.append("  collection " + ("complete" if report["complete"] else "incomplete (see unknown observations)"))
     return "\n".join(lines)

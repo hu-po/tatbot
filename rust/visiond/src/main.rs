@@ -1,8 +1,5 @@
 use std::path::PathBuf;
 
-#[cfg(feature = "rerun")]
-use std::net::UdpSocket;
-
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 #[cfg(any(feature = "rerun", feature = "fiducials"))]
@@ -23,7 +20,7 @@ use tatbot_visiond::FrameSynchronizer;
 use tatbot_visiond::UnixFramePublisher;
 use tracing_subscriber::EnvFilter;
 #[cfg(feature = "realsense")]
-use tatbot_visiond::frame_ops::{BoundedStrings, bounded_capture_event_channel};
+use tatbot_visiond::frame_ops::BoundedStrings;
 #[cfg(feature = "rerun")]
 use tatbot_visiond::frame_ops::decimate_replay_rows;
 #[cfg(feature = "rerun")]
@@ -51,16 +48,10 @@ use std::{
     feature = "fiducials"
 ))]
 use std::collections::BTreeMap;
-#[cfg(feature = "rerun")]
-use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(any(feature = "realsense", feature = "rerun"))]
 use std::{thread, time::Duration};
 
-#[cfg(any(
-    feature = "realsense",
-    feature = "rerun",
-    feature = "fiducials"
-))]
+#[cfg(any(feature = "realsense", feature = "fiducials"))]
 use std::time::Instant;
 
 use anyhow::Context;
@@ -70,8 +61,6 @@ use tatbot_visiond::EvidenceRecorder;
 
 #[cfg(feature = "realsense")]
 use tatbot_visiond::realsense_backend::RealsenseCapture;
-#[cfg(feature = "realsense")]
-use tatbot_visiond::time::{RawClockProbeFrame, RawDeviceClockProbe, RawDeviceClockRead, RAW_DEVICE_CLOCK_SAMPLE_SCHEMA};
 
 #[cfg(all(feature = "rerun", feature = "realsense"))]
 use tatbot_visiond::RerunSink;
@@ -85,7 +74,7 @@ use tatbot_visiond::{
     WristLayout,
 };
 #[cfg(feature = "rerun")]
-use tatbot_visiond::{LiveTeleopTick, RerunViewer, TeleopSetup};
+use tatbot_visiond::RerunViewer;
 
 #[derive(Debug, Parser)]
 #[command(name = "tatbot-visiond", about = "Tatbot 2.0 vision capture service")]
@@ -94,7 +83,8 @@ struct Cli {
     #[cfg(feature = "zenoh")]
     #[arg(long, global = true)]
     zenoh: bool,
-    /// Subscribe to the persistent camera owner instead of opening hardware.
+    /// For capture-realsense-all, subscribe to this camera-owner socket instead
+    /// of opening hardware (defaults to /tmp/tatbot-d405-frames.sock without --zenoh).
     #[cfg(feature = "zenoh")]
     #[arg(long, global = true)]
     subscribe_socket: Option<PathBuf>,
@@ -121,13 +111,13 @@ enum Command {
         connect: Option<String>,
         #[arg(long)]
         recording_id: String,
-        /// Overall cap on every bus key, Hz; each stream's own rate is beneath it.
+        /// Maximum display rate per camera or tracking pose key, in Hz.
         #[arg(long, default_value_t = 5.0)]
         max_fps: f64,
         /// The overhead D555's colour, Hz: a 640x360 JPEG, ~52 KB a frame.
         #[arg(long, default_value_t = tatbot_visiond::frame_bus::CockpitRates::DEFAULT.overhead_color_hz)]
         overhead_color_hz: f64,
-        /// The overhead D555's depth cloud, Hz: 320x180 RVL, ~17 KB a frame.
+        /// The overhead D555's depth, Hz: 320x180 RVL (~17 KB) plus its 4-band RGB cloud.
         #[arg(long, default_value_t = tatbot_visiond::frame_bus::CockpitRates::DEFAULT.overhead_depth_hz)]
         overhead_depth_hz: f64,
         /// Each wrist tap's colour, Hz (640x360 JPEG); its depth is not shown
@@ -146,8 +136,9 @@ enum Command {
         /// Robot-world registration for world-frame tracking overlays.
         #[arg(long)]
         robot_world: Option<PathBuf>,
-        /// Draw trackd's and stencild's poses as published, at identity in
-        /// the bus's camera world (the ROS `world`), where the Demo tab shows them.
+        /// Draw trackd's, stencild's and posed's world-frame overlays as
+        /// published, at identity in the bus's camera world (the ROS `world`),
+        /// where the Demo tab shows them.
         #[arg(long, conflicts_with_all = ["robot_world", "calibration"])]
         camera_world: bool,
         /// Also write what is shown to this .rrd file (an offline capture).
@@ -157,9 +148,10 @@ enum Command {
         /// floor and the room do not fill the scene; 0 shows all of it.
         #[arg(long, value_name = "METRES", default_value_t = tatbot_visiond::frame_bus::OVERHEAD_DEPTH_MAX_M)]
         overhead_depth_max_m: f64,
-        /// Outline the palette's tag (this fiducial inventory's `palette`
-        /// target) on the overhead colour, read by the cockpit itself once a
-        /// second; needs a build with the fiducials feature.
+        /// Outline the palette's, the rinse holder's and the xArm cube's tags
+        /// (this fiducial inventory's targets) on the overhead colour, read by
+        /// the cockpit itself once a second; needs a build with the fiducials
+        /// feature.
         #[arg(long, value_name = "INVENTORY")]
         fiducials: Option<PathBuf>,
     },
@@ -190,7 +182,7 @@ enum Command {
         calibration: PathBuf,
         #[arg(long)]
         output: PathBuf,
-        /// Restrict to one configured target (e.g. wrist); default is all mounted ids.
+        /// Restrict to one configured target (e.g. xarm_cube); default is all mounted ids.
         #[arg(long)]
         target: Option<String>,
         #[arg(long)]
@@ -227,7 +219,6 @@ enum Command {
     #[cfg(feature = "rerun")]
     ReplayRerun {
         /// Evidence roots containing synchronized_frames.jsonl and sensor directories.
-        /// Optional when --teleop-log is given.
         #[arg(value_name = "RECORDING_ROOT")]
         recording_roots: Vec<PathBuf>,
         /// Reconstruction dataset containing pointclouds/ and metadata/.
@@ -242,22 +233,12 @@ enum Command {
         /// URDF link the calibration world frame is anchored to.
         #[arg(long, default_value = "")]
         calibration_anchor: String,
-        /// robot-world JSON from `tatbot ros calib apply`: places the calibration
-        /// frame by the MEASURED world_from_base, overriding the anchor guess.
+        /// Robot-world registration JSON (key `world_from_base`): places the
+        /// calibration frame by the MEASURED world-from-URDF-root, overriding
+        /// the anchor guess.
         #[arg(long, value_name = "JSON")]
         robot_world: Option<PathBuf>,
-        /// A wxai_teleop flight log (.wxtl) to replay: animates the URDF's arm
-        /// and logs teleop timing/tracking time series.
-        #[arg(long, value_name = "WXTL")]
-        teleop_log: Option<PathBuf>,
-        /// Which arm the teleop leader drove ("left" or "right").
-        #[arg(long, default_value = "left")]
-        teleop_leader: String,
-        /// Rate at which animated link transforms are logged; scalar series
-        /// keep the full recorded tick rate.
-        #[arg(long, default_value_t = 60.0)]
-        teleop_fps: f64,
-        /// Write an .rrd file instead of spawning the local viewer.
+        /// Write an .rrd file (one of --output, --spawn, or --connect is required).
         #[arg(long)]
         output: Option<PathBuf>,
         /// Spawn/connect to a local `rerun` viewer.
@@ -279,15 +260,16 @@ enum Command {
         /// Per evidence source visualization rate. 0 retains every set.
         #[arg(long, default_value_t = 0.0)]
         max_fps: f64,
-        /// Uniform color-image scale for the visualization derivative.
+        /// Uniform video-frame scale (BGR/RGB/YUYV/Y8; depth stays unscaled)
+        /// for the visualization derivative.
         #[arg(long, default_value_t = 1.0)]
         image_scale: f64,
         #[arg(long, default_value_t = 85)]
         jpeg_quality: u8,
     },
-    /// Install the fixed display blueprint in a running viewer and exit.
-    /// Only the rerun-server bootstrap uses this command
-    /// (`docs/vision.md`).
+    /// Install the fixed display blueprint in a running viewer (or write it
+    /// with `--output`) and exit. Used by the rerun-server bootstrap and
+    /// `tatbot viewer reset` (`docs/vision.md`).
     #[cfg(feature = "rerun")]
     SendBlueprint {
         /// The viewer's gRPC proxy, e.g. rerun+http://127.0.0.1:9876/proxy.
@@ -311,42 +293,6 @@ enum Command {
         output: PathBuf,
         #[arg(long)]
         recording_id: String,
-    },
-    /// Bridge decimated, nonblocking wxai_teleop UDP telemetry into Rerun.
-    /// This process never opens an arm connection or participates in control.
-    #[cfg(feature = "rerun")]
-    StreamTeleop {
-        // Localhost by default: receiving joint state from
-        // another node is an explicit deployment decision (--bind 0.0.0.0:9878).
-        #[arg(long, default_value = "127.0.0.1:9878")]
-        bind: String,
-        #[arg(long)]
-        connect: Option<String>,
-        /// Save a standalone live joint recording instead of connecting.
-        #[arg(long, value_name = "RRD")]
-        output: Option<PathBuf>,
-        #[arg(long)]
-        recording_id: String,
-        #[arg(long, value_name = "URDF")]
-        urdf: PathBuf,
-        /// Draw calibrated camera frustums and align their world frame.
-        #[arg(long, value_name = "BUNDLE")]
-        calibration: Option<PathBuf>,
-        #[arg(long, default_value = "")]
-        calibration_anchor: String,
-        /// Measured robot/world alignment, preferred over the URDF anchor.
-        #[arg(long, value_name = "JSON")]
-        robot_world: Option<PathBuf>,
-        #[arg(long, default_value = "left")]
-        leader_prefix: String,
-        #[arg(long, default_value = "right")]
-        follower_prefix: String,
-        /// Stop after this duration; 0 runs until interrupted.
-        #[arg(long, default_value_t = 0)]
-        duration_seconds: u64,
-        /// Report missing telemetry at this age; 0 disables the warning.
-        #[arg(long, default_value_t = 3.0)]
-        idle_timeout_seconds: f64,
     },
     /// Capture one live RealSense device into the evidence format.
     #[cfg(feature = "realsense")]
@@ -416,8 +362,8 @@ enum Command {
         #[cfg(feature = "rerun")]
         #[arg(long, default_value_t = 1.0)]
         rerun_image_scale: f64,
-        /// Share this Rerun recording with other producers (stream-teleop)
-        /// so everything lands in one viewer.
+        /// Share this Rerun recording with other producers so everything lands
+        /// in one viewer.
         #[cfg(feature = "rerun")]
         #[arg(long)]
         rerun_recording_id: Option<String>,
@@ -499,6 +445,10 @@ fn main() -> Result<()> {
             _ => anyhow::bail!("--zenoh requires capture-realsense-all"),
         };
         anyhow::ensure!(!cli.bus_connect.is_empty(), "--bus-connect required");
+        anyhow::ensure!(
+            group != "overhead-depth" || cli.subscribe_socket.is_none(),
+            "only the camera owner may publish overhead captures"
+        );
         Some(tatbot_visiond::frame_bus::FramePublisher::open(
             &cli.bus_connect,
             tatbot_bus::Producer::this_process(
@@ -620,15 +570,13 @@ fn main() -> Result<()> {
             );
         }
         Command::AnalyzeSync { reference, other } => {
-            let reference_entries = read_recording_entries(&reference)?;
-            let other_entries = read_recording_entries(&other)?;
-            let reference_metadata: Vec<_> = reference_entries
-                .iter()
-                .map(|entry| entry.metadata.clone())
+            let reference_metadata: Vec<_> = read_recording_entries(&reference)?
+                .into_iter()
+                .map(|entry| entry.metadata)
                 .collect();
-            let other_metadata: Vec<_> = other_entries
-                .iter()
-                .map(|entry| entry.metadata.clone())
+            let other_metadata: Vec<_> = read_recording_entries(&other)?
+                .into_iter()
+                .map(|entry| entry.metadata)
                 .collect();
             let report = pairwise_sync_report(&reference_metadata, &other_metadata)
                 .map_err(anyhow::Error::msg)?;
@@ -667,17 +615,11 @@ fn main() -> Result<()> {
                 let detections = detector.detect_set(&calibration, &set)?;
                 let detection_latency_ms = started.elapsed().as_secs_f64() * 1000.0;
                 detection_count += detections.len();
-                let batch = FiducialDetectionBatch::new(
+                let batch = FiducialDetectionBatch::offline(
                     &set,
                     &inventory.inventory_hash,
                     &calibration.bundle_id,
-                    0.0,
                     detection_latency_ms,
-                    0.0,
-                    detection_latency_ms,
-                    0,
-                    detection_latency_ms,
-                    "offline_processing_only",
                     detections,
                 );
                 serde_json::to_writer(&mut writer, &batch)?;
@@ -799,9 +741,6 @@ fn main() -> Result<()> {
             calibration,
             calibration_anchor,
             robot_world,
-            teleop_log,
-            teleop_leader,
-            teleop_fps,
             output,
             spawn,
             connect,
@@ -833,29 +772,9 @@ fn main() -> Result<()> {
             if jpeg_quality == 0 || jpeg_quality > 100 {
                 anyhow::bail!("--jpeg-quality must be between 1 and 100");
             }
-            if recording_roots.is_empty() && teleop_log.is_none() && calibration.is_none() {
-                anyhow::bail!(
-                    "provide at least one RECORDING_ROOT, --teleop-log, or --calibration"
-                );
+            if recording_roots.is_empty() && calibration.is_none() {
+                anyhow::bail!("provide at least one RECORDING_ROOT or --calibration");
             }
-            let follower_prefix = match teleop_leader.as_str() {
-                "left" => "right",
-                "right" => "left",
-                other => anyhow::bail!("--teleop-leader must be 'left' or 'right', got {other}"),
-            };
-            if !(teleop_fps.is_finite() && teleop_fps > 0.0) {
-                anyhow::bail!("--teleop-fps must be finite and positive");
-            }
-            let teleop = teleop_log
-                .map(|path| -> Result<TeleopSetup> {
-                    Ok(TeleopSetup {
-                        log: tatbot_visiond::TeleopLog::read_file(path)?,
-                        leader_prefix: teleop_leader.clone(),
-                        follower_prefix: follower_prefix.to_owned(),
-                        transform_fps: teleop_fps,
-                    })
-                })
-                .transpose()?;
             let sources = recording_roots
                 .into_iter()
                 .map(ReplaySource::load)
@@ -884,11 +803,7 @@ fn main() -> Result<()> {
                     .as_ref()
                     .map(|bundle| bundle.bundle_id.as_str()),
             )?;
-            viewer.log_scene(
-                reconstruction_dir.as_deref(),
-                urdf.as_deref(),
-                teleop.as_ref(),
-            )?;
+            viewer.log_scene(reconstruction_dir.as_deref(), urdf.as_deref())?;
             if let Some(bundle) = &calibration_bundle {
                 viewer.log_calibration(
                     bundle,
@@ -896,19 +811,6 @@ fn main() -> Result<()> {
                     Some(calibration_anchor.as_str()),
                     robot_world.as_deref(),
                 )?;
-            }
-            if let Some(setup) = &teleop {
-                println!(
-                    "replayed {} teleop ticks ({} joints, {:.1} s) into Rerun",
-                    setup.log.ticks.len(),
-                    setup.log.num_joints,
-                    setup
-                        .log
-                        .ticks
-                        .last()
-                        .map(|tick| tick.t_wake)
-                        .unwrap_or(0.0)
-                );
             }
             let mut replay_rows = Vec::new();
             for (source_index, source) in sources.iter().enumerate() {
@@ -921,12 +823,10 @@ fn main() -> Result<()> {
             });
             let input_rows = replay_rows.len();
             decimate_replay_rows(&mut replay_rows, sources.len(), max_fps);
-            if replay_rows.is_empty() && teleop.is_none() && calibration.is_none() {
+            if replay_rows.is_empty() && calibration.is_none() {
                 anyhow::bail!("the supplied recording roots contain no synchronized sets");
             }
-            if replay_rows.is_empty()
-                && teleop.as_ref().is_none_or(|setup| setup.log.ticks.is_empty())
-            {
+            if replay_rows.is_empty() {
                 viewer.log_static_review_timestamp()?;
             }
 
@@ -1013,148 +913,6 @@ fn main() -> Result<()> {
                 stats.dropped_blueprint_messages
             );
         }
-        #[cfg(feature = "rerun")]
-        Command::StreamTeleop {
-            bind,
-            connect,
-            output,
-            recording_id,
-            urdf,
-            calibration,
-            calibration_anchor,
-            robot_world,
-            leader_prefix,
-            follower_prefix,
-            duration_seconds,
-            idle_timeout_seconds,
-        } => {
-            if !idle_timeout_seconds.is_finite() || idle_timeout_seconds < 0.0 {
-                anyhow::bail!("--idle-timeout-seconds must be finite and non-negative");
-            }
-            if connect.is_some() == output.is_some() {
-                anyhow::bail!("choose exactly one of --connect or --output");
-            }
-            let socket = UdpSocket::bind(&bind)
-                .with_context(|| format!("binding live teleop telemetry at {bind}"))?;
-            socket.set_read_timeout(Some(Duration::from_millis(250)))?;
-            let viewer = if let Some(url) = connect {
-                RerunViewer::connect(&url, Some(recording_id.as_str()))?
-            } else {
-                RerunViewer::save(output.expect("output precondition checked"))?
-            };
-            let calibration_bundle = calibration
-                .as_deref()
-                .map(CalibrationBundle::load)
-                .transpose()?;
-            viewer.log_session_metadata(
-                "live_teleop",
-                Some(recording_id.as_str()),
-                Some(&urdf),
-                calibration_bundle
-                    .as_ref()
-                    .map(|bundle| bundle.bundle_id.as_str()),
-            )?;
-            let scene = viewer.prepare_live_teleop(&urdf, &leader_prefix, &follower_prefix)?;
-            if let Some(bundle) = &calibration_bundle {
-                viewer.log_calibration(
-                    bundle,
-                    Some(&urdf),
-                    Some(calibration_anchor.as_str()),
-                    robot_world.as_deref(),
-                )?;
-            }
-            viewer.log_status(format!(
-                "live teleop: waiting for UDP joint state on {bind}"
-            ))?;
-
-            let started = Instant::now();
-            let deadline =
-                (duration_seconds > 0).then(|| started + Duration::from_secs(duration_seconds));
-            let idle_timeout = Duration::from_secs_f64(idle_timeout_seconds);
-            let mut buffer = vec![0_u8; 64 * 1024];
-            let mut last_packet: Option<Instant> = None;
-            let mut last_sequence: Option<u64> = None;
-            let mut last_status = Instant::now();
-            let mut idle_reported = false;
-            let mut received = 0_u64;
-            let mut dropped_out_of_order = 0_u64;
-            let mut malformed = 0_u64;
-            loop {
-                if deadline.is_some_and(|value| Instant::now() >= value) {
-                    break;
-                }
-                match socket.recv_from(&mut buffer) {
-                    Ok((size, source)) => {
-                        let tick = match LiveTeleopTick::parse(&buffer[..size]) {
-                            Ok(tick) => tick,
-                            Err(error) => {
-                                malformed = malformed.saturating_add(1);
-                                if last_status.elapsed() >= Duration::from_secs(1) {
-                                    viewer.log_status(format!(
-                                        "live teleop: rejected malformed packet from {source}: {error}"
-                                    ))?;
-                                    last_status = Instant::now();
-                                }
-                                continue;
-                            }
-                        };
-                        if last_sequence.is_some_and(|sequence| tick.sequence <= sequence) {
-                            dropped_out_of_order = dropped_out_of_order.saturating_add(1);
-                            continue;
-                        }
-                        if let Err(error) = viewer.log_live_teleop_tick(&scene, &tick) {
-                            malformed = malformed.saturating_add(1);
-                            if last_status.elapsed() >= Duration::from_secs(1) {
-                                viewer.log_status(format!(
-                                    "live teleop: rejected incompatible joint state: {error}"
-                                ))?;
-                                last_status = Instant::now();
-                            }
-                            continue;
-                        }
-                        last_sequence = Some(tick.sequence);
-                        last_packet = Some(Instant::now());
-                        received = received.saturating_add(1);
-                        idle_reported = false;
-                        if last_status.elapsed() >= Duration::from_secs(1) {
-                            let source_age = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_secs_f64()
-                                - tick.timestamp_ns as f64 / 1e9;
-                            viewer.log_status(format!(
-                                "live teleop: receiving from {source}; packet {received}; source age {:.3}s",
-                                source_age.max(0.0)
-                            ))?;
-                            last_status = Instant::now();
-                        }
-                    }
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) =>
-                    {
-                        let idle = last_packet.map_or(started.elapsed(), |seen| seen.elapsed());
-                        if idle_timeout_seconds > 0.0 && idle >= idle_timeout && !idle_reported {
-                            viewer.log_status(format!(
-                                "live teleop: no joint state for {:.1}s; model held at last pose",
-                                idle.as_secs_f64()
-                            ))?;
-                            idle_reported = true;
-                        }
-                    }
-                    Err(error) => return Err(error).context("receiving live teleop telemetry"),
-                }
-            }
-            viewer.log_status(format!(
-                "live teleop stopped: received={received} dropped_out_of_order={dropped_out_of_order} malformed={malformed}"
-            ))?;
-            viewer.finish()?;
-            println!("live_teleop_received={received} ");
-            println!("live_teleop_dropped_out_of_order={dropped_out_of_order}");
-            println!("live_teleop_malformed={malformed}");
-        }
         #[cfg(feature = "realsense")]
         Command::CaptureRealsense {
             config,
@@ -1173,10 +931,8 @@ fn main() -> Result<()> {
             let camera = config
                 .cameras
                 .realsense
-                .iter()
-                .find(|camera| camera.name == sensor)
-                .cloned()
-                .with_context(|| format!("unknown RealSense sensor {sensor}"))?;
+                .pop()
+                .expect("select_realsense selected one camera");
             let output_root = output.unwrap_or_else(|| PathBuf::from(&config.session.record_root));
             let mut color_recorder =
                 EvidenceRecorder::create(&output_root, &format!("{}_color", camera.name))?;
@@ -1250,20 +1006,14 @@ fn main() -> Result<()> {
                 anyhow::bail!("--rerun-image-scale must be in (0, 1]");
             }
             #[cfg(feature = "rerun")]
+            let rerun_min_interval = rerun_log_interval(rerun_max_fps)?;
+            #[cfg(feature = "rerun")]
             let rerun_viewer = open_rerun_viewer(
                 rerun_output,
                 rerun_spawn,
                 rerun_connect,
                 rerun_recording_id.as_deref(),
             )?;
-            anyhow::ensure!(
-                !config.cameras.realsense.is_empty(),
-                "capture-realsense-all selected no RealSense cameras{}",
-                group
-                    .as_deref()
-                    .map(|value| format!(" in group {value}"))
-                    .unwrap_or_default()
-            );
             if no_record && output.is_some() {
                 anyhow::bail!("--no-record and --output are mutually exclusive");
             }
@@ -1279,9 +1029,6 @@ fn main() -> Result<()> {
             }
             #[cfg(feature = "rerun")]
             let rerun_sink = rerun_viewer.map(RerunSink::new);
-            #[cfg(feature = "rerun")]
-            let rerun_min_interval =
-                (rerun_max_fps > 0.0).then(|| Duration::from_secs_f64(1.0 / rerun_max_fps));
             #[cfg(feature = "rerun")]
             let mut rerun_last_logged: Option<Instant> = None;
             let output_root = output.unwrap_or_else(|| PathBuf::from(&config.session.record_root));
@@ -1311,7 +1058,7 @@ fn main() -> Result<()> {
             // RealsenseCapture emits one color and one depth event per camera
             // frameset. Retain at most one complete synchronized set here;
             // blocking send then stops workers from requesting another large
-            // frameset while recording, socket delivery, or Rerun is behind.
+            // frameset while recording or visualization processing is behind.
             // FrameSynchronizer owns its separate bounded per-sensor queues.
             let worker_queue_capacity = sensor_names.len().max(1);
             let tolerance_ns = (config.sync.max_pairwise_skew_ms * 1_000_000.0) as u128;
@@ -1330,21 +1077,18 @@ fn main() -> Result<()> {
                         .with_context(|| format!("opening {}", sync_index_path.display()))?,
                 ))
             };
-            let mut publisher = socket.as_ref().map(UnixFramePublisher::bind).transpose()?;
+            let mut socket_sink = socket
+                .as_ref()
+                .map(|path| UnixFramePublisher::bind(path)?.into_sink())
+                .transpose()?;
             // Readiness is the bind, so a caller that starts this service
             // gets a connectable socket back rather than a process that has
             // merely been exec'd.
             tatbot_visiond::systemd::notify_socket_ready(socket.as_deref());
             let deadline = (duration_seconds > 0)
                 .then(|| Instant::now() + Duration::from_secs(duration_seconds));
-            let (sender, receiver) = bounded_capture_event_channel(worker_queue_capacity);
+            let (sender, receiver) = mpsc::sync_channel(worker_queue_capacity);
             let mut workers = Vec::new();
-            #[cfg(feature = "zenoh")]
-            let fresh_requests = frame_publisher
-                .as_ref()
-                .and_then(tatbot_visiond::frame_bus::FramePublisher::fresh_generation);
-            #[cfg(not(feature = "zenoh"))]
-            let fresh_requests: Option<std::sync::Arc<std::sync::atomic::AtomicU64>> = None;
             // Bumped by the supervisor on a frame timeout; every device worker
             // answers a bump it has not seen with one hardware reset.
             let reset_requests = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1357,11 +1101,6 @@ fn main() -> Result<()> {
             let source_socket: Option<PathBuf> = None;
             let subscriber_only = source_socket.is_some();
             let mut owner_failure: Option<String> = None;
-            #[cfg(feature = "zenoh")]
-            anyhow::ensure!(
-                !subscriber_only || fresh_requests.is_none(),
-                "overhead SDK queue drain requires the camera owner, not a socket subscriber"
-            );
             if let Some(path) = source_socket {
                 let mut client = tatbot_visiond::UnixFrameClient::connect(path)?;
                 client.set_read_timeout(Duration::from_secs(2))?;
@@ -1400,7 +1139,6 @@ fn main() -> Result<()> {
                 for camera in config.cameras.realsense.clone() {
                     let sender = sender.clone();
                     let reset_requests = reset_requests.clone();
-                    let fresh_requests = fresh_requests.clone();
                     workers.push(thread::spawn(move || {
                         let sensor = camera.name.clone();
                         let mut capture: Option<RealsenseCapture> = None;
@@ -1409,9 +1147,6 @@ fn main() -> Result<()> {
                         let mut recent_errors = BoundedStrings::new(16);
                         let mut empty_results = 0_u64;
                         let mut resets_seen = 0_u64;
-                        let mut fresh_seen = 0_u64;
-                        let mut fresh_flush = None;
-                        let mut raw_pending: Option<(u64, Instant, RawDeviceClockRead)> = None;
                         while deadline.is_none_or(|d| Instant::now() < d) {
                             let requested =
                                 reset_requests.load(std::sync::atomic::Ordering::Acquire);
@@ -1421,15 +1156,12 @@ fn main() -> Result<()> {
                                 // lease), put it through a hardware reset and
                                 // report what this worker had seen; the next
                                 // turn reopens it as after any transport
-                                // failure, retrying while the USB device
+                                // failure, retrying while the USB or DDS device
                                 // re-enumerates.
                                 resets_seen = requested;
                                 if let Some(mut value) = capture.take() {
                                     value.stop();
                                 }
-                                fresh_seen = 0;
-                                fresh_flush = None;
-                                raw_pending = None;
                                 let last_error = recent_errors.values.back().cloned();
                                 let outcome =
                                     tatbot_visiond::realsense_backend::hardware_reset(&camera)
@@ -1467,36 +1199,6 @@ fn main() -> Result<()> {
                                     }
                                 }
                             }
-                            let generation = fresh_requests
-                                .as_ref()
-                                .map(|requests| requests.load(std::sync::atomic::Ordering::Acquire))
-                                .unwrap_or(0);
-                            if generation > fresh_seen {
-                                match capture
-                                    .as_mut()
-                                    .expect("RealSense capture initialized")
-                                    .drain_ready_frames()
-                                {
-                                    Ok(discarded) => {
-                                        fresh_seen = generation;
-                                        fresh_flush = Some((generation, discarded));
-                                        raw_pending = Some((
-                                            generation,
-                                            Instant::now(),
-                                            capture.as_ref().expect("RealSense capture initialized").raw_clock_read(),
-                                        ));
-                                    }
-                                    Err(error) => {
-                                        recent_errors.push(error.to_string());
-                                        let _ = sender.send(RealsenseWorkerEvent::Error {
-                                            sensor: sensor.clone(),
-                                            message: format!("fresh SDK queue drain: {error}"),
-                                        });
-                                        thread::sleep(Duration::from_millis(250));
-                                        continue;
-                                    }
-                                }
-                            }
                             let result = capture
                                 .as_mut()
                                 .expect("RealSense capture initialized")
@@ -1504,54 +1206,7 @@ fn main() -> Result<()> {
                             match result {
                                 Ok(Some(frames)) => {
                                     empty_results = 0;
-                                    let raw_probe = raw_pending.take().map(|(generation, started, before)| {
-                                        let after = capture.as_ref().expect("RealSense capture initialized")
-                                            .raw_clock_read();
-                                        let capture_epoch = frames.first()
-                                            .and_then(|frame| frame.metadata.attributes.get("capture_epoch"))
-                                            .cloned().unwrap_or_default();
-                                        let probe_frames = frames.iter().map(|frame| {
-                                            let attrs = &frame.metadata.attributes;
-                                            (frame.metadata.sensor_name.clone(), RawClockProbeFrame {
-                                                device_frame_number: attrs.get("frame_number").cloned(),
-                                                sensor_timestamp_us: attrs.get("sensor_timestamp_us").cloned(),
-                                                actual_exposure_us: attrs.get("actual_exposure_us").cloned(),
-                                            })
-                                        }).collect();
-                                        RawDeviceClockProbe {
-                                            schema: RAW_DEVICE_CLOCK_SAMPLE_SCHEMA.into(),
-                                            sdk_version: RealsenseCapture::raw_clock_sdk_version()
-                                                .map(str::to_owned),
-                                            generation,
-                                            capture_epoch,
-                                            frames: probe_frames,
-                                            owner_pair_monotonic_elapsed_ns:
-                                                u64::try_from(started.elapsed().as_nanos())
-                                                    .unwrap_or(u64::MAX),
-                                            before,
-                                            after,
-                                        }
-                                    });
-                                    let raw_probe = raw_probe.map(|probe| {
-                                        serde_json::to_string(&probe)
-                                            .expect("raw clock probe serialization")
-                                    });
-                                    for mut frame in frames {
-                                        if let Some((generation, discarded)) = fresh_flush {
-                                            frame.metadata.attributes.insert(
-                                                "sdk_queue_flush_generation".into(),
-                                                generation.to_string(),
-                                            );
-                                            frame.metadata.attributes.insert(
-                                                "sdk_queue_flush_discarded".into(),
-                                                discarded.to_string(),
-                                            );
-                                        }
-                                        if let Some(probe) = raw_probe.as_ref() {
-                                            frame.metadata.attributes.insert(
-                                                "raw_device_clock_probe".into(), probe.clone(),
-                                            );
-                                        }
+                                    for frame in frames {
                                         if sender.send(RealsenseWorkerEvent::Frame(frame)).is_err()
                                         {
                                             return;
@@ -1583,9 +1238,6 @@ fn main() -> Result<()> {
                                     if let Some(mut value) = capture.take() {
                                         value.stop();
                                     }
-                                    fresh_seen = 0;
-                                    fresh_flush = None;
-                                    raw_pending = None;
                                     thread::sleep(Duration::from_millis(250));
                                 }
                             }
@@ -1609,10 +1261,8 @@ fn main() -> Result<()> {
 
             let expected = config.cameras.realsense.len();
             let mut finished = 0;
+            // The count is the next evidence sequence, including after a worker reconnects.
             let mut frame_counts = BTreeMap::<String, u64>::new();
-            // A capture object is recreated after a transport failure. Keep
-            // evidence sequences outside it so reconnects cannot reuse names.
-            let mut evidence_sequences = BTreeMap::<String, u64>::new();
             let mut errors = BoundedStrings::new(64);
             let mut health = BTreeMap::new();
             let mut synchronized_sets = 0_u64;
@@ -1628,12 +1278,11 @@ fn main() -> Result<()> {
                     Ok(RealsenseWorkerEvent::Frame(frame)) => {
                         let mut frame = frame;
                         stamp_calibration(&mut frame, calibration.as_ref())?;
-                        let sensor = frame.metadata.sensor_name.clone();
-                        let sequence = evidence_sequences.entry(sensor.clone()).or_default();
-                        frame.metadata.sequence = *sequence;
-                        *sequence = sequence.saturating_add(1);
-                        *frame_counts.entry(sensor.clone()).or_default() += 1;
-                        if let Some(recorder) = recorders.get_mut(&sensor) {
+                        let sensor = &frame.metadata.sensor_name;
+                        let count = frame_counts.entry(sensor.clone()).or_default();
+                        frame.metadata.sequence = *count;
+                        *count = count.saturating_add(1);
+                        if let Some(recorder) = recorders.get_mut(sensor) {
                             recorder.write(&frame)?;
                         } else if !no_record {
                             anyhow::bail!("no recorder for {sensor}");
@@ -1646,8 +1295,8 @@ fn main() -> Result<()> {
                             if let Some(publisher) = &frame_publisher {
                                 publisher.submit_shared(set.clone())?;
                             }
-                            if let Some(publisher) = publisher.as_mut() {
-                                publisher.publish(&set)?;
+                            if let Some(sink) = socket_sink.as_mut() {
+                                sink.submit(set.clone())?;
                             }
                             if let Some(sync_index) = sync_index.as_mut() {
                                 let frame_sequences = set
@@ -1825,8 +1474,10 @@ fn main() -> Result<()> {
                 "synchronizer_dropped_unmatched={}",
                 synchronizer.dropped_unmatched()
             );
-            if let Some(publisher) = publisher.as_ref() {
-                println!("transport_clients={}", publisher.client_count());
+            if let Some(sink) = socket_sink {
+                let stats = sink.finish()?;
+                println!("transport_clients={}", stats.clients);
+                println!("transport_socket={}", serde_json::to_string(&stats)?);
             }
             println!("manifests={}", serde_json::to_string(&manifests)?);
             anyhow::ensure!(
@@ -1860,8 +1511,7 @@ fn open_rerun_viewer(
         return Ok(Some(tatbot_visiond::RerunViewer::spawn()?));
     }
     if let Some(url) = connect {
-        // Remote live view: JPEG-encode color so five decoded streams fit on
-        // the LAN (raw substream BGR alone would be ~100 MB/s).
+        // Remote live view: JPEG-encode color so raw video streams fit on the LAN.
         let mut viewer = tatbot_visiond::RerunViewer::connect(&url, recording_id)?;
         viewer.set_jpeg_quality(Some(80));
         return Ok(Some(viewer));
@@ -1995,27 +1645,13 @@ struct FiducialDetectionBatch {
 
 #[cfg(feature = "fiducials")]
 impl FiducialDetectionBatch {
-    #[allow(clippy::too_many_arguments)] // Retains the existing detection log schema.
-    fn new(
+    fn offline(
         set: &SynchronizedFrameSet,
         inventory_hash: &str,
         calibration_id: &str,
-        queue_latency_ms: f64,
         detection_latency_ms: f64,
-        image_prep_latency_ms: f64,
-        apriltag_latency_ms: f64,
-        roi_camera_count: usize,
-        latency_ms: f64,
-        latency_basis: &str,
         detections: Vec<FiducialDetection>,
     ) -> Self {
-        let mut grouped = BTreeMap::<String, Vec<FiducialDetection>>::new();
-        for detection in detections {
-            grouped
-                .entry(detection.camera.clone())
-                .or_default()
-                .push(detection);
-        }
         Self {
             schema_version: 1,
             sequence: set.sequence,
@@ -2023,15 +1659,15 @@ impl FiducialDetectionBatch {
             maximum_skew_ns: set.maximum_skew_ns,
             inventory_hash: inventory_hash.to_owned(),
             calibration_id: calibration_id.to_owned(),
-            queue_latency_ms,
+            queue_latency_ms: 0.0,
             detection_latency_ms,
-            image_prep_latency_ms,
-            apriltag_latency_ms,
-            roi_camera_count,
-            processing_latency_ms: (latency_ms - queue_latency_ms).max(0.0),
-            latency_basis: latency_basis.to_owned(),
-            latency_ms,
-            detections: grouped,
+            image_prep_latency_ms: 0.0,
+            apriltag_latency_ms: detection_latency_ms,
+            roi_camera_count: 0,
+            processing_latency_ms: detection_latency_ms.max(0.0),
+            latency_basis: "offline_processing_only".into(),
+            latency_ms: detection_latency_ms,
+            detections: tatbot_visiond::fiducials::group_detections(detections),
         }
     }
 }
@@ -2120,10 +1756,37 @@ impl FrameTimeoutPolicy {
     }
 }
 
+#[cfg(any(test, all(feature = "realsense", feature = "rerun")))]
+fn rerun_log_interval(max_fps: f64) -> Result<Option<std::time::Duration>> {
+    if !max_fps.is_finite() || max_fps < 0.0 {
+        anyhow::bail!("--rerun-max-fps must be finite and non-negative");
+    }
+    if max_fps == 0.0 {
+        return Ok(None);
+    }
+    std::time::Duration::try_from_secs_f64(1.0 / max_fps)
+        .context("--rerun-max-fps is too small to represent a logging interval")
+        .map(Some)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{FrameTimeoutAction, FrameTimeoutPolicy, REALSENSE_FRAME_TIMEOUT};
+    use super::{
+        FrameTimeoutAction, FrameTimeoutPolicy, REALSENSE_FRAME_TIMEOUT, rerun_log_interval,
+    };
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn rerun_log_interval_rejects_invalid_and_overflowing_rates() {
+        assert_eq!(rerun_log_interval(0.0).unwrap(), None);
+        assert_eq!(
+            rerun_log_interval(4.0).unwrap(),
+            Some(Duration::from_millis(250))
+        );
+        for bad in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e-30] {
+            assert!(rerun_log_interval(bad).is_err(), "accepted rate {bad}");
+        }
+    }
 
     #[test]
     fn realsense_frame_timeout_resets_once_then_exits() {

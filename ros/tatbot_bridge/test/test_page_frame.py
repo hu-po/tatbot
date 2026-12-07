@@ -6,7 +6,7 @@ PAGE_MM = np.array([100.0, 150.0])
 
 
 def target_point(u, v):
-    """stencil_pose.py object points: ((uv - 0.5) * page_mm, 0) in metres; u right, v down the image."""
+    """stencild target points (stencil_observer.page_corners): ((uv - 0.5) * page_m, 0); u right, v down the image."""
     x, y = (np.array([u, v]) - 0.5) * PAGE_MM / 1000
     return np.array([x, y, 0.0, 1.0])
 
@@ -50,8 +50,8 @@ def rigid(rng):
 
 
 def test_registration_crossing_matches_the_session_chain():
-    """base_from_page = inv(world_from_arm_base) @ world_from_target @ TARGET_FROM_PAGE, the frozen session's
-    `arm_base = inv(world_from_arm_base) @ world_from_target` with the page frame's axes."""
+    """base_from_page = inv(world_from_arm_base) @ world_from_target @ TARGET_FROM_PAGE, crossing
+    world_from_target into the arm's base with the page frame's axes."""
     rng = np.random.default_rng(7)
     for _ in range(20):
         wfb, wft = rigid(rng), rigid(rng)

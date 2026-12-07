@@ -559,7 +559,7 @@ dialog::backdrop { background: #1d1615b3; }
   }
 
   const TIER_HELP = [
-    "Keep a sketch to request its robot paths.",
+    "Keep or shortlist a sketch to request its robot paths.",
     "Keep a design with robot paths to request fill studies.",
     "Compare fills and shortlist favourites for the rig.",
     "Shortlisted designs for the rig.",
@@ -611,7 +611,7 @@ dialog::backdrop { background: #1d1615b3; }
     });
   }
 
-  // The atlas supplies positions, neighbours and lineage. Build the SVG only when its source changes.
+  // The atlas supplies positions, clusters and neighbours; lineage comes from each design's parents. Build the SVG only when its source changes.
   function neighbourhood(designId) {
     const map = state.map;
     const design = state.byId.get(designId);

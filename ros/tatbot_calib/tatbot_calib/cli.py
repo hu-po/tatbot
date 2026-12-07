@@ -1,4 +1,4 @@
-"""`station fix` measures the palette in an arm's frame using the shared roof-tag producer.
+"""`station fix` measures the palette in an arm's frame using the shared palette-tag producer.
 Retain capture/fix evidence, optionally compare an earlier fix, and report measurement/transport failures."""
 from __future__ import annotations
 
@@ -7,8 +7,9 @@ import json
 import sys
 from pathlib import Path
 
+import numpy as np
 from tatbot_bridge import capture, stack
-from tatbot_bridge.station import DARK_GRAY, UnmeasuredError, _stretched, _TagView, observe  # noqa: F401
+from tatbot_bridge.station import UnmeasuredError, observe
 
 WORKFLOW = "ros-station"
 
@@ -24,7 +25,17 @@ def _earlier(value: str, runs: Path):
     path = Path(value).expanduser()
     if not path.is_file():
         path = runs / value / "station.json"
-    return StationFix.from_dict(json.loads(path.read_text()))
+    try:
+        record = json.loads(path.read_text())
+        if not isinstance(record, dict) or not isinstance(record.get("source"), str):
+            raise ValueError("expected a station fix with a source")
+        fix = StationFix.from_dict(record)
+        for field, shape in ((fix.ball, (3,)), (fix.base_from_palette, (4, 4))):
+            if field.shape != shape or not np.isfinite(field).all():
+                raise ValueError(f"expected finite station geometry of shape {shape}")
+    except (OSError, KeyError, TypeError, ValueError, OverflowError) as error:
+        raise ValueError(f"cannot compare earlier station fix at {path}: {error}") from error
+    return fix
 
 
 def measure(repo: Path, arm: str, shots: int, run_dir: Path):
@@ -41,21 +52,27 @@ def fix(args) -> int:
     import tatbot_runlog
 
     run = tatbot_runlog.init(WORKFLOW, meta={"arm": args.arm, "source": "overhead_tag"}, attach_logging=False,
-                             argv=["tatbot_calib", "station", "fix", "--arm", args.arm])
-    out, code = {"ok": False, "run_dir": str(run.dir)}, 0
+                             argv=["tatbot_calib", "station", "fix"])
+    out, code = {"ok": False, "run_dir": str(run.dir)}, 1
     try:
         found = measure(repo, args.arm, args.shots, run.dir)
-        out.update(ok=True, station=found.as_dict())
+        out["station"] = found.as_dict()
         if args.against:
             moved = station.station_moved(_earlier(args.against, run.dir.parent), found)
             out.update(against=moved, ok=not moved["moved"])
             code = 1 if moved["moved"] else 0
+        else:
+            out["ok"] = True
+            code = 0
     except (UnmeasuredError, ValueError) as error:
-        out["message"], code = str(error), 3
-    except RuntimeError as error:   # the D555's owner did not answer (register.Camera)
-        out["message"], code = str(error), 5
-    run.update(outcome="ok" if code == 0 else "fail")
-    run.finalize(code, status="ok" if code == 0 else "fail")
+        out.update(ok=False, message=str(error))
+        code = 3
+    except RuntimeError as error:   # e.g. capture.Camera timed out or rejected a D555 frame set
+        out.update(ok=False, message=str(error))
+        code = 5
+    finally:
+        run.update(outcome="ok" if code == 0 else "fail")
+        run.finalize(code, status="ok" if code == 0 else "fail")
     print(json.dumps(out))
     return code
 
@@ -64,8 +81,10 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="tatbot_calib station")
     sub = parser.add_subparsers(dest="verb", required=True)
     p = sub.add_parser("fix", help="the station in an arm's frame, measured now by the overhead D555")
-    p.add_argument("--arm", required=True)
-    p.add_argument("--shots", type=int, default=8, help="D555 captures averaged into the fix")
+    p.set_defaults(arm="xarm")
+    p.add_argument("--shots", type=int, default=8,
+                   help="initial D555 capture count (default 8, at least 2). The fix tries up to three times this "
+                        "many captures to obtain max(2, shots // 2) usable palette poses")
     p.add_argument("--against", default="", help="an earlier station.json or ros-station run id to compare with")
     args = parser.parse_args(argv)
     return fix(args)

@@ -11,7 +11,7 @@
 # with under 0.05 rad of progress, README section 8); the arm lags about 70 ms while tracking and sags
 # 1-2 mrad at rest (README section 1), so a settle tolerance would only refuse good strokes. A goal
 # succeeds when its time ends and the session plans the next op from the measured joints.
-# Command limits are the controller's own (config/trossen goldens); controller_manager's
+# Command limits are the xArm controller’s own; controller_manager's
 # enforce_command_limits stays at its Jazzy default, false.
 controller_manager:
   ros__parameters:

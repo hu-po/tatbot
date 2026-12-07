@@ -18,6 +18,16 @@ def test_one_of_eight_and_temporally_unstable_pixels_are_not_measurements():
     assert raw[2, 2] == 1000
 
 
+def test_support_exactly_at_the_fraction_is_kept():
+    # 100 * 0.55 is 55.00000000000001 in floating point; 55 of 100 frames still meet a 0.55 fraction
+    raw = np.full((3, 3), 1000, np.uint16)
+    support = np.full_like(raw, 100)
+    support[1, 1] = 55
+    depth, report = filter_depth(raw, .0001, support, 100, np.zeros((3, 3)), options={'min_support_fraction': .55})
+    assert depth[1, 1] == 1000
+    assert report['rejected']['low_support'] == 0
+
+
 def test_depth_discontinuity_does_not_get_smoothed_into_a_false_surface():
     raw = np.full((7, 7), 1000, np.uint16)
     raw[:, 4:] = 2000
@@ -25,6 +35,15 @@ def test_depth_discontinuity_does_not_get_smoothed_into_a_false_surface():
     assert not depth[:, 3:5].any()
     assert depth[3, 1] == 1000 and depth[3, 6] == 2000
     assert report['rejected']['edge'] == 14
+
+
+def test_edge_cutoff_depends_on_the_depth_step_and_not_the_starting_depth():
+    raw = np.array([[500, 550], [0, 0], [1050, 1000], [0, 0], [1000, 1051]], dtype=np.uint16)
+    depth, report = filter_depth(raw, .0001)
+    expected = raw.copy()
+    expected[-1] = 0
+    np.testing.assert_array_equal(depth, expected)
+    assert report['rejected']['edge'] == 2
 
 
 def test_comparison_keeps_ground_truth_separate_from_stability(tmp_path):

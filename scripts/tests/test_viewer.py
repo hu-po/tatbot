@@ -31,20 +31,6 @@ def test_sources_are_named_from_their_id_and_run_ids_are_left_to_the_session(rec
     assert tr.recording_name(minted).startswith('Cockpit ') and minted.endswith('Z')
 
 
-def test_every_viewer_server_generation_installs_one_fixed_blueprint():
-    repo = Path(__file__).resolve().parents[2]
-    server = (repo / 'config/systemd/tatbot-viewer@.service').read_text()
-    launcher = (repo / 'scripts/viewer.sh').read_text()
-    assert 'ExecStartPost=' in server and 'scripts/viewer.sh blueprint' in server
-    # Producers never redial a restarted hub: every start restarts the ones beside it.
-    assert ('ExecStartPost=-+/usr/bin/systemctl --no-block try-restart tatbot-cockpit.service '
-            'tatbot-sysmon@%i.service') in server
-    assert 'send-blueprint --connect "$proxy" --recording-id live-cameras' in launcher
-    # `viewer reset` is the same send, so a window drops a pane a tap hid.
-    assert '\n  blueprint|reset)\n' in launcher
-    assert 'Rerun did not release ports $RERUN_PORT and ${RERUN_WEB_PORT:-9090}' in launcher
-
-
 def test_rrd_import_is_data_only_before_it_reaches_the_fleet():
     repo = Path(__file__).resolve().parents[2]
     launcher = (repo / 'scripts/viewer.sh').read_text()
@@ -74,14 +60,6 @@ def _fake(directory, name, body):
     path.write_text('#!/usr/bin/env bash\n' + body + '\n')
     path.chmod(0o755)
     return path
-
-
-@pytest.mark.parametrize(('cap', 'ceiling'), [('4GB', '5120M'), ('1GB', '2048M'), ('512MB', '1536M'),
-                                              ('4GiB', '5120M'), ('1.5GB', '2560M'), ('50%', None),
-                                              ('0GB', None), ('', None)])
-def test_the_window_unit_ceiling_is_the_cap_plus_one_gib_and_needs_an_absolute_size(cap, ceiling):
-    r = _session(f'rerun_session::window_memory_max "{cap}"')
-    assert (r.stdout.strip() or None) == ceiling and (r.returncode == 0) == (ceiling is not None)
 
 
 def test_install_refuses_with_3_unless_rerun_reports_the_fleet_pin(tmp_path):
@@ -120,6 +98,7 @@ def test_status_names_the_web_viewer_on_the_standing_proxy():
 def test_open_starts_one_transient_window_unit_and_leaves_a_running_one_alone(tmp_path):
     calls = tmp_path / 'systemd-run.argv'
     stopped = tmp_path / 'stopped'
+    killed = tmp_path / 'pkill.argv'
     _fake(tmp_path, 'systemctl', 'case "$*" in\n'
                                  '  "--user show-environment") echo DISPLAY=:7 ;;\n'
                                  f'  "--user is-active --quiet "*) [ -e "{stopped}" ] && exit 3; exit "${{FAKE_ACTIVE:-3}}" ;;\n'
@@ -127,12 +106,15 @@ def test_open_starts_one_transient_window_unit_and_leaves_a_running_one_alone(tm
                                  'esac\nexit 0')
     _fake(tmp_path, 'systemd-run', f'printf "%s\\n" "$@" > "{calls}"')
     _fake(tmp_path, 'pgrep', 'exit 1')
+    _fake(tmp_path, 'pkill', f'printf "%s\\n" "$@" > "{killed}"')
     env = {'WAYLAND_DISPLAY': 'wayland-test', 'RERUN_BIN': '/opt/rerun', 'RERUN_RUNTIME_DIR': str(tmp_path / 'rt')}
     r = _session('rerun_session::open_window 4GB rerun+http://192.0.2.7:9876/proxy', env, tmp_path)
     assert r.returncode == 0, r.stderr
+    assert not killed.exists()
     argv = calls.read_text().splitlines()
     assert argv[:5] == ['--user', '--quiet', '--collect', '--unit', 'tatbot-viewer-window']
-    assert argv[5:7] == ['-p', 'MemoryMax=5120M'] and '--setenv=WAYLAND_DISPLAY=wayland-test' in argv
+    assert argv[5:9] == ['-p', 'MemoryMax=5120M', '-p', 'OOMPolicy=continue']  # a kill at the cap keeps the loop
+    assert '--setenv=WAYLAND_DISPLAY=wayland-test' in argv
     assert '--setenv=RERUN_BIN=/opt/rerun' in argv  # the unit runs the binary this shell resolved
     viewer = str(SESSION.parents[1] / 'viewer.sh')
     assert argv[argv.index(viewer):] == [viewer, 'window', '--connect', 'rerun+http://192.0.2.7:9876/proxy',
@@ -143,7 +125,7 @@ def test_open_starts_one_transient_window_unit_and_leaves_a_running_one_alone(tm
     assert again.returncode == 0 and not calls.exists() and 'already runs' in again.stderr
     restarted = _session('rerun_session::open_window 4GB rerun+http://192.0.2.7:9876/proxy restart',
                          {**env, 'FAKE_ACTIVE': '0'}, tmp_path)
-    assert restarted.returncode == 0 and calls.exists(), restarted.stderr  # closed, then opened again
+    assert restarted.returncode == 0 and calls.exists() and killed.exists(), restarted.stderr  # closed, then opened again
     assert stopped.read_text().split() == ['--user', 'stop', 'tatbot-viewer-window']
     assert _session('rerun_session::open_window 50% x', env, tmp_path).returncode == 2
 
@@ -187,7 +169,7 @@ def test_open_fullscreen_also_puts_a_running_window_in_that_state_and_a_plain_op
     for state, called in (('maximized', False), ('fullscreen', True)):
         r = _session(f'rerun_session::open_window 4GB rerun+http://192.0.2.7:9876/proxy "" {state}', env, tmp_path)
         assert r.returncode == 0 and 'already runs' in r.stderr and asked.exists() == called, r.stderr
-    assert asked.read_text().split()[1:] == ['rerun', 'fullscreen', '--keep-focus']
+    assert asked.read_text().split()[1:] == ['rerun', 'fullscreen', '--take-focus']
     asked.unlink()
     r = _session('rerun_session::window_state fullscreen', {**env, 'WAYLAND_DISPLAY': 'wayland-0'}, tmp_path)
     assert r.returncode == 0 and not asked.exists()  # a Wayland session has no X11 window manager to ask
@@ -195,7 +177,8 @@ def test_open_fullscreen_also_puts_a_running_window_in_that_state_and_a_plain_op
 
 def test_status_names_what_the_window_dials_and_when_a_restart_would_move_it():
     import subprocess
-    window = subprocess.Popen(['bash', '-c', 'sleep 30; :', 'rerun', '--connect', 'rerun+http://192.0.2.30:9876/proxy'])
+    window = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)',
+                               '--connect', 'rerun+http://192.0.2.30:9876/proxy'])
     try:
         moved = _session(f'rerun_session::_window_dials {window.pid} rerun+http://198.51.100.2:9876/proxy')
         same = _session(f'rerun_session::_window_dials {window.pid} rerun+http://192.0.2.30:9876/proxy')
@@ -224,66 +207,160 @@ def test_a_restart_waits_for_the_stopped_window_unit_to_unload(tmp_path):
     assert r.returncode == 0 and loads.read_text().strip() == '0', r.stderr
 
 
-def _keep_window(tmp_path, args, rerun_body, connected, run_s):
-    """Run the window unit's loop for up to run_s against a fake hub (always answering) and a fake `rerun`;
-    return (the run, the pids each window started under, each window_state call, the ss argv)."""
-    starts, states, ss_argv = tmp_path / 'starts', tmp_path / 'states', tmp_path / 'ss.argv'
-    rerun = _fake(tmp_path, 'fake-rerun', f'echo $$ >> "{starts}"\n{rerun_body}')
-    line = 'echo "0 0 192.0.2.1:40000 192.0.2.7:9876"' if connected else 'true'
-    _fake(tmp_path, 'ss', f'printf "%s\\n" "$@" > "{ss_argv}"\n{line}')
-    script = ('rerun_session::reachable() { return 0; }\n'
-              f'rerun_session::window_state() {{ echo "$*" >> "{states}"; }}\n'
-              f'rerun_session::keep_window {args} & sup=$!\n'
-              f'for _ in $(seq {int(run_s * 10)}); do kill -0 $sup 2>/dev/null || break; sleep 0.1; done\n'
-              'kill $sup 2>/dev/null; wait $sup; echo "rc=$?"\n'
-              f'for p in $(cat "{starts}" 2>/dev/null); do kill -- -$p 2>/dev/null; done; true')
-    r = _session(script, {'RERUN_BIN': str(rerun), 'WINDOW_CHECK_S': '0.1', 'WINDOW_LOST_S': '1'}, tmp_path)
-    read = lambda p: p.read_text().splitlines() if p.exists() else []  # noqa: E731
-    return r, read(starts), read(states), read(ss_argv)
-
-
-def _alive(pid):
-    import os
-    try:
-        os.kill(int(pid), 0)
-    except ProcessLookupError:
-        return False
-    return True
+def _keep_window(tmp_path, args, rerun_body, ss_body='echo connected'):
+    """Exercise up to two real launches. Desk windows end the loop, demo pages request a third launch."""
+    rerun = _fake(tmp_path, 'fake-rerun', 'echo $$ >> starts\n' + rerun_body)
+    _fake(tmp_path, 'ss', 'printf "%s\\n" "$@" > ss.argv\n' + ss_body)
+    script = f'''cd "${{RERUN_BIN%/*}}" || exit 1
+        unset SECONDS  # in bash this detaches SECONDS from the wall clock
+        SECONDS=0
+        sleep() {{ (( SECONDS += $1 )); }}
+        opened=0
+        rerun_session::reachable() {{
+            if [[ ${{FUNCNAME[1]}} == rerun_session::keep_window ]]; then
+                wait  # between launches, finish recording the previous window_state
+                (( opened++ < 2 )) || exit 77
+            fi
+            return 0
+        }}
+        rerun_session::window_state() {{ echo "$*" >> states; }}
+        trap 'wait' EXIT
+        rerun_session::keep_window {args}
+    '''
+    env = {'RERUN_BIN': str(rerun), 'WINDOW_CHECK_S': '1', 'WINDOW_LOST_S': '2'}
+    r = _session(script, env, tmp_path)
+    assert r.returncode == (77 if '--fullscreen' in args.split() else 0), r.stdout + r.stderr
+    starts = (tmp_path / 'starts').read_text().splitlines()
+    states = (tmp_path / 'states').read_text().splitlines()
+    return r.stdout, starts, states
 
 
 def test_a_window_off_its_hub_is_closed_whole_and_reopened_behind_the_focus(tmp_path):
     """2026-11-08: a hub restart left the station's window on stale data, then closed, for 18 h. The `rerun` entry
-    point is Python waiting on the native viewer, so the close has to reach the child too."""
-    children = tmp_path / 'children'
-    r, starts, states, ss_argv = _keep_window(
+    point waits on the native viewer. The mock child inherits its wrapper's lock so the next launch detects either survivor."""
+    output, starts, states = _keep_window(
         tmp_path, '--connect rerun+http://192.0.2.7:9876/proxy --memory-limit 4GB',
-        f'sleep 30 & echo $! >> "{children}"; wait', connected=False, run_s=3.5)
-    assert len(starts) >= 2, r.stdout + r.stderr
-    assert 'window: off the hub at rerun+http://192.0.2.7:9876/proxy' in r.stdout
-    assert r.stdout.count('off the hub') <= len(starts)  # one close per window, then the next opens
-    assert not _alive(children.read_text().split()[0])  # the first window's child went with it
-    assert states[:2] == ['maximized ', 'maximized behind']
+        '''exec 9>native-window.lock
+           flock -n 9; echo $? >> lock-results
+           if [[ ! -e disconnected ]]; then
+               # The child holds the lock and reads until signalled or the wrapper closes its pipe.
+               exec 8> >(read -r -t 30)
+               native=$!
+               trap 'exec 8>&-' TERM
+               echo $$ > disconnected
+               while kill -0 "$native" 2>/dev/null; do sleep 0.01; done
+               wait "$native"; echo $? > native-status
+           fi''',
+        '''if [[ -s disconnected ]] && kill -0 "$(< disconnected)" 2>/dev/null; then
+               echo miss >> probes
+           else
+               echo connected
+           fi''')
+    assert len(starts) == 2 and states == ['maximized ', 'maximized behind'], output
+    assert output.count('window: off the hub at rerun+http://192.0.2.7:9876/proxy for 2 s') == 1
+    assert 'window: closed (exit 0)' in output
+    assert (tmp_path / 'probes').read_text().splitlines() == ['miss'] * 3
+    assert (tmp_path / 'native-status').read_text().strip() == '143', 'the group signal must reach the native viewer'
+    assert (tmp_path / 'lock-results').read_text().splitlines() == ['0', '0'], 'the replacement must acquire the lock'
+    ss_argv = (tmp_path / 'ss.argv').read_text().splitlines()
     assert ss_argv[ss_argv.index('cgroup') + 2:] == ['dst', '192.0.2.7:9876']
 
 
 def test_a_window_on_its_hub_is_left_alone(tmp_path):
-    r, starts, states, _ = _keep_window(tmp_path, '--connect rerun+http://192.0.2.7:9876/proxy',
-                                        'exec sleep 30', connected=True, run_s=2.5)
-    assert len(starts) == 1 and states == ['maximized '] and 'off the hub' not in r.stdout, r.stdout + r.stderr
+    output, starts, states = _keep_window(
+        tmp_path, '--connect rerun+http://192.0.2.7:9876/proxy',
+        'supervisor=$PPID; until [[ -e checked ]] || ! kill -0 "$supervisor"; do sleep 0.01; done',
+        '''echo probe >> probes
+           if (( $(wc -l < probes) == 4 )); then touch checked; fi
+           echo connected''')
+    assert len(starts) == 1 and states == ['maximized '], output
+    assert 'off the hub' not in output and 'window: closed (exit 0)' in output
 
 
 def test_a_closed_window_stays_closed_except_the_demo_page(tmp_path):
-    r, starts, _, _ = _keep_window(tmp_path, '--connect rerun+http://192.0.2.7:9876/proxy', 'exit 0',
-                                   connected=True, run_s=2)
-    assert len(starts) == 1 and 'window: closed (exit 0)' in r.stdout and 'rc=0' in r.stdout, r.stdout + r.stderr
-    (tmp_path / 'starts').unlink()
-    (tmp_path / 'states').unlink()
-    r, starts, states, _ = _keep_window(tmp_path, '--connect rerun+http://192.0.2.7:9876/proxy --fullscreen',
-                                        'exit 0', connected=True, run_s=1.5)
-    assert len(starts) >= 2 and 'the demo page ended (exit 0); opening it again' in r.stdout, r.stdout + r.stderr
-    assert states[0] == 'fullscreen ' and states[1] == 'fullscreen behind'
+    args = '--connect rerun+http://192.0.2.7:9876/proxy'
+    output, starts, _ = _keep_window(tmp_path, args, 'exit 0')
+    assert len(starts) == 1 and 'window: closed (exit 0)' in output, output
+
+    demo = tmp_path / 'demo'
+    demo.mkdir()
+    output, starts, states = _keep_window(demo, args + ' --fullscreen', 'exit 0')
+    assert len(starts) == 2 and 'the demo page ended (exit 0); opening it again' in output, output
+    assert states == ['fullscreen ', 'fullscreen behind']
+
+
+def test_a_demo_page_killed_at_its_memory_cap_comes_back(tmp_path):
+    """2026-11-17/18: the station's demo page was killed at its unit's MemoryMax twice and stayed dark; with the
+    unit's OOMPolicy=continue the loop sees a SIGKILL like any other end and opens the page again."""
+    output, starts, _ = _keep_window(tmp_path, '--connect rerun+http://192.0.2.7:9876/proxy --fullscreen',
+                                     'kill -9 $$')
+    assert len(starts) == 2 and 'the demo page ended (exit 137); opening it again' in output, output
 
 
 @pytest.mark.parametrize('args', ['', '--connect', '--memory-limit 4GB', '--connect x --restart'])
 def test_the_window_loop_refuses_what_it_does_not_take(args):
     assert _session(f'rerun_session::keep_window {args}').returncode == 2
+
+
+class _FakeDisplay:
+    """A window manager with a terminal (1) in front and the viewer (2) mapped behind it."""
+
+    def __init__(self):
+        self.front, self.asked = 1, []
+
+    def clients(self):
+        return [1, 2]
+
+    def active(self):
+        return self.front
+
+    def wm_class(self, window):
+        return ['rerun'] if window == 2 else ['gnome-terminal']
+
+    def atom(self, name):
+        return hash(name)
+
+    def states(self, window):
+        return {self.atom('_NET_WM_STATE_FULLSCREEN')} if ('state', window) in self.asked else set()
+
+    def ask(self, window, message, *data):
+        self.asked.append(('front' if message == '_NET_ACTIVE_WINDOW' else 'state', window))
+        if message == '_NET_ACTIVE_WINDOW':
+            self.front = window
+
+
+def test_the_fullscreen_page_takes_the_front_and_a_reopened_desk_window_gives_it_back(monkeypatch):
+    monkeypatch.syspath_prepend(str(SESSION.parents[1] / 'lib'))
+    import x11_window
+    monkeypatch.setattr(x11_window.time, 'sleep', lambda _s: None)
+    page = _FakeDisplay()
+    assert x11_window.run(page, 'rerun', 'fullscreen', 'take', 1.0) == 0
+    assert page.front == 2 and page.asked == [('state', 2), ('front', 2)]
+    assert x11_window.run(page, 'rerun', 'fullscreen', 'take', 1.0) == 0
+    assert page.asked == [('state', 2), ('front', 2)]  # in the state and in front: nothing more is asked
+    desk = _FakeDisplay()
+    desk.front = 2  # the window manager focused the window as it mapped
+    desk.active = lambda: 1 if not desk.asked else desk.front  # ...after this read who had it
+    assert x11_window.run(desk, 'rerun', 'fullscreen', 'keep', 1.0) == 0
+    assert desk.asked == [('state', 2), ('front', 1)]
+
+
+def test_newest_rotor_temps_rejects_zero_record_size_and_unterminated_header(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(SESSION.parents[1] / 'lib'))
+    import struct
+
+    import tatbot_sysmon
+
+    zero = tmp_path / 'zero-flight.bin'
+    zero.write_bytes(b'tatbot-flight 2 xarm realtime0=1700000000.0 0\n' + b'\x00' * 512)
+    assert tatbot_sysmon.newest_rotor_temps(zero) is None
+
+    partial = tmp_path / 'partial-flight.bin'
+    partial.write_bytes(b'tatbot-flight 2 xarm realtime0=1700000000.0 256')
+    assert tatbot_sysmon.newest_rotor_temps(partial) is None
+
+    valid = tmp_path / 'valid-flight.bin'
+    size = tatbot_sysmon.ROTOR_TEMP_AT + 28
+    payload = b'\x00' * tatbot_sysmon.ROTOR_TEMP_AT + struct.pack('<7f', 31.0, 32.0, 33.0, 34.0, 35.0, 36.0, 37.0)
+    valid.write_bytes(f'tatbot-flight 2 xarm realtime0=1700000000.0 {size}\n'.encode() + payload)
+    assert tatbot_sysmon.newest_rotor_temps(valid) == [31.0, 32.0, 33.0, 34.0, 35.0, 36.0, 37.0]

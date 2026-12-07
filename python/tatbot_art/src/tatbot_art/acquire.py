@@ -1,27 +1,27 @@
 """From separated layers to a program: DBV3 jobs, acquisition, a tatbot-inks/3 draft and the compile.
 
-Every path comes from DrawingBotV3 (`tatbot drawingbot generate`); compile is `tatbot ros compile`. The
-inks file binds each ink to an assumed cap, water in a large one and the rest by how much line each
-draws. It is a draft: the cap that really holds each ink is the palette's to say when the piece is
+DBV3 paths come from DrawingBotV3 (`tatbot drawingbot generate`); compile is `tatbot ros compile`. The
+inks file binds each ink to an assumed cap by how much line each draws, and every rinse to the rinse
+cup. It is a draft: the cap that really holds each ink is the palette's to say when the piece is
 prepared for a run.
 """
 from __future__ import annotations
 
-import copy
-import hashlib
 import json
+import math
 import re
 import subprocess
 from pathlib import Path
 
 import numpy as np
 import yaml
+from tatbot_contracts.digest import sha256_file
+from tatbot_contracts.dip import RINSE_SLOT
 
 from .png import write_png
 
 REPO = Path(__file__).resolve().parents[4]
 DEFAULTS = REPO / "scripts" / "lib" / "drawingbot" / "defaults"
-WATER_SLOT = "inkcap_large_1"
 INK_SLOTS = ("inkcap_large_2", "inkcap_medium_1", "inkcap_medium_2", "inkcap_small_1", "inkcap_small_2")
 FILLS = {  # fill -> (PFM, distribution); settings come from `settings`
     "hatch": ("Streamlines Flow Field", "Luminance weighted"),
@@ -83,27 +83,32 @@ def provenance(job_id: str, sidecar: dict | None, image_name: str) -> dict:
 
 
 def job_id(name: str, index: int, layer) -> str:
-    slug = re.sub(r"[^a-z0-9-]+", "-", f"{name}-{index:02d}-{layer.ink_id}-{layer.fill}".lower()).strip("-")
-    return slug[:100]
+    tail = re.sub(r"[^a-z0-9-]+", "-", f"{index:02d}-{layer.ink_id}-{layer.fill}".lower()).strip("-")
+    head = re.sub(r"[^a-z0-9-]+", "-", name.lower()).lstrip("-")
+    head = head[:max(0, 100 - len(tail) - 1)]
+    return f"{head}-{tail}" if head else tail[:100]
+
+
+def write_layer_job(path: Path, grey: np.ndarray, job: dict) -> Path:
+    """Write a layer's RGB source PNG and its job record, including any DBV3 provenance."""
+    png = path.parent / "input/source.png"
+    png.parent.mkdir(parents=True, exist_ok=True)
+    write_png(png, np.repeat(grey[..., None], 3, axis=2))
+    source = {"file": "input/source.png", "sha256": sha256_file(png), **job.get("source", {})}
+    path.write_text(json.dumps({**job, "source": source}, indent=1) + "\n")
+    return path.parent
 
 
 def write_job(root: Path, jid: str, layer, look, canvas_mm, width_mm: float, seed: int, source_meta: dict) -> Path:
-    d = root / jid
-    (d / "input").mkdir(parents=True, exist_ok=True)
-    png = write_png(d / "input" / "source.png", np.repeat(layer.source[..., None], 3, axis=2))
     pfm, distribution = (SOLID_FILLS[layer.fill.split(":", 1)[1]][:2] if layer.fill.startswith("solid:")
                          else FILLS[layer.fill])
     drawing_set = json.loads((DEFAULTS / "drawing-set.json").read_text())
     drawing_set.update({"distribution_type": distribution, "pens": [pen(look)]})
-    job = {"schema": "tatbot.dbv3-job/3", "id": jid,
-           "source": {"file": "input/source.png", "sha256": hashlib.sha256(png.read_bytes()).hexdigest(),
-                      "provenance": copy.deepcopy(source_meta)},
+    job = {"schema": "tatbot.dbv3-job/3", "id": jid, "source": {"provenance": {**source_meta, "identifier": jid}},
            "size_mm": [round(float(v), 3) for v in canvas_mm], "pen_width_mm": width_mm, "pfm": pfm,
            "settings": settings(layer.fill, layer.angle_deg, seed, width_mm), "drawing_set": drawing_set,
            "state": json.loads((DEFAULTS / "state.json").read_text())}
-    job["source"]["provenance"]["identifier"] = jid
-    (d / "job.json").write_text(json.dumps(job, indent=1) + "\n")
-    return d
+    return write_layer_job(root / jid / "job.json", layer.source, job)
 
 
 def generate(job_dir: Path, out: Path, app: Path) -> Path | None:
@@ -122,24 +127,23 @@ def generate(job_dir: Path, out: Path, app: Path) -> Path | None:
     return out / "artwork.json"
 
 
-def fitted_tool(arm: str | None = None) -> str:
-    """`arm`'s fitted tool; the drawing arm's (the first of stack.yaml arms), which `tatbot ros compile` compiles for."""
-    if arm is None:
-        from tatbot_description import drawing_arm
+def fitted_tool() -> str:
+    """The drawing arm's fitted tool (from stack.yaml arms), which `tatbot ros compile` compiles for."""
+    from tatbot_description import drawing_arm
 
-        arm = drawing_arm(REPO)
-    return yaml.safe_load((REPO / "config" / "workspace.yaml").read_text())[arm]["tool_id"]
+    return yaml.safe_load((REPO / "config" / "workspace.yaml").read_text())[drawing_arm(REPO)]["tool_id"]
 
 
 def inks_file(path: Path, layers_with_art, line_mm: dict[str, float], tool_id: str | dict[str, str],
               substrate: str = "silicon_skin") -> Path:
-    """A tatbot-inks/3 draft: water in a large cap, the inks drawing the most line in the next largest.
+    """A tatbot-inks/3 draft: the inks drawing the most line in the largest caps, rinses in the rinse cup.
 
-    `tool_id` is the one cartridge, or each ink's. An ink on the cartridge the ink drawn before it used is taken up by
-    a rinse; the first ink on another cartridge by a manual exchange, the arm landed while the operator swaps it."""
-    inks = sorted({lay.ink_id for lay, _ in layers_with_art}, key=lambda i: -line_mm.get(i, 0.0))
+    `tool_id` is the one cartridge, or each ink's. A single-cartridge load rinses every ink; with more than one
+    cartridge, an ink immediately following another on the same cartridge is a rinse and every other ink is a
+    manual exchange (the arm landed while the operator swaps it)."""
+    inks = sorted({lay.ink_id for lay, _ in layers_with_art}, key=lambda i: (-line_mm.get(i, 0.0), i))
     if len(inks) > len(INK_SLOTS):
-        raise ValueError(f"{len(inks)} inks need more caps than the palette's {len(INK_SLOTS)} beside water")
+        raise ValueError(f"{len(inks)} inks need more caps than the {len(INK_SLOTS)} a load takes")
     tool = tool_id.__getitem__ if isinstance(tool_id, dict) else (lambda _ink: tool_id)
     drawn = list(dict.fromkeys(lay.ink_id for lay, _ in layers_with_art))
     one_tool = len({tool(ink) for ink in drawn}) == 1
@@ -147,7 +151,7 @@ def inks_file(path: Path, layers_with_art, line_mm: dict[str, float], tool_id: s
     lines = ["format: tatbot-inks", "version: 3", f"substrate: {substrate}", "resources:"]
     for ink, slot in zip(inks, INK_SLOTS, strict=False):
         lines += [f"- id: {ink}", f"  tool_id: {tool(ink)}", f"  ink_id: {ink}", "  pen_mode: ride", f"  slot: {slot}"]
-        lines += (["  activation:", "    method: rinse", f"    slot: {WATER_SLOT}", "    ink_id: water"]
+        lines += (["  activation:", "    method: rinse", f"    slot: {RINSE_SLOT}", "    ink_id: water"]
                   if one_tool or ink in rinsed else ["  activation:", "    method: manual", "    action: exchange"])
     lines.append("bindings:")
     for lay, art in layers_with_art:
@@ -157,10 +161,29 @@ def inks_file(path: Path, layers_with_art, line_mm: dict[str, float], tool_id: s
     return path
 
 
+def _closed_points(el: dict) -> np.ndarray:
+    pts = np.asarray(el["points_m"], float)
+    if el.get("closed") and len(pts) > 1 and not np.array_equal(pts[0], pts[-1]):
+        return np.vstack([pts, pts[:1]])
+    return pts
+
+
 def line_mm(artwork: Path) -> float:
     program = json.loads(artwork.read_text())["program"]
-    return float(sum(np.linalg.norm(np.diff(np.asarray(el["points_m"]), axis=0), axis=1).sum()
+    return float(sum(np.linalg.norm(np.diff(_closed_points(el), axis=0), axis=1).sum()
                      for layer in program["layers"] for el in layer["elements"]) * 1000)
+
+
+def parse_at(at: str | tuple[float, float] | None) -> tuple[float, float]:
+    if at is None:
+        return (0.0, 0.0)
+    try:
+        x, y = map(float, at.split(",") if isinstance(at, str) else at)
+        if math.isfinite(x) and math.isfinite(y):
+            return x, y
+    except (TypeError, ValueError):
+        pass
+    raise ValueError(f"--at takes finite X,Y in page millimetres, got {at!r}")
 
 
 def _drawable(stencil: Path | None, at: str | None) -> tuple[np.ndarray, np.ndarray]:
@@ -169,8 +192,7 @@ def _drawable(stencil: Path | None, at: str | None) -> tuple[np.ndarray, np.ndar
     from tatbot_ink import place
 
     page = place.print_page(stencil, REPO) if stencil else place.stencil_page()
-    centre_mm = np.array([float(v) for v in at.split(",")]) if at else np.zeros(2)
-    return place.drawable_half(page) * 1000, centre_mm
+    return place.drawable_half(page) * 1000, np.array(parse_at(at))
 
 
 def page_room(stencil: Path | None = None, at: str | None = None) -> tuple[float, float]:
@@ -197,7 +219,9 @@ def compile_program(artworks: list[Path], inks: Path, out: Path, extra: list[str
                           "-o", str(out), *extra], capture_output=True, text=True)
     stats = next((json.loads(x) for x in reversed(run.stdout.splitlines()) if x.startswith("{")), None)
     if run.returncode or stats is None:
-        raise RuntimeError(f"tatbot ros compile failed: {(run.stderr or run.stdout).strip()[-600:]}")
+        lines = [x for x in f"{run.stderr}\n{run.stdout}".splitlines() if x.startswith("tatbot_ink compile:")]
+        detail = "\n".join(lines) if lines else (run.stderr or run.stdout).strip()[-600:]
+        raise RuntimeError(f"tatbot ros compile failed: {detail}")
     return stats
 
 
@@ -211,5 +235,6 @@ def canvas_program(layers_with_art, canvas_mm) -> dict:
             for el in layer["elements"]:
                 pts = (np.asarray(el["points_m"], float) - [w / 2000, h / 2000]).tolist()
                 ops.append({"op": "stroke", "resource_id": lay.ink_id, "points_m": pts,
+                            "closed": bool(el.get("closed", False)),
                             "generation_width_m": el.get("width_m"), "deposition": el.get("deposition", 1.0)})
     return {"page": {"size_m": [w / 1000, h / 1000]}, "resources": list(resources.values()), "ops": ops}

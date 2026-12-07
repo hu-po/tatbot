@@ -12,7 +12,7 @@ setup(
     zip_safe=True,
     maintainer="hu-po",
     maintainer_email="hello@tatbot.ai",
-    description="Acquired DBV3 paths -> tatbot program (rigid placement, exact inks, timed chunks, preview). Pure Python, no ROS import.",
+    description="Acquired Artwork/2 paths -> tatbot program (rigid placement, exact inks, timed chunks, preview). Pure Python, no ROS import.",
     license="MIT",
     tests_require=["pytest"],
     entry_points={"console_scripts": []},

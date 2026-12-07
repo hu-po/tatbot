@@ -1,29 +1,35 @@
-// Run in the Flow project tab (javascript_tool). Scrolls the virtualized grid, reads every batch's
-// prompt text and image URLs, fetches the originals with the page's session, and downloads ONE zip:
-// batches.json plus bNN-K.jpg files. Returns a summary. Selectors were current on 2026-11-06.
+// Run in the Flow project tab (javascript_tool). Scrolls the virtualized grid, reads every tile's
+// prompt (through its Reuse prompt button) and image URL, fetches the originals with the page's session, and downloads ONE zip:
+// batches.json plus bNN-K.jpg files. Returns a summary. Selectors were current on 2026-11-24.
 const T = new Uint32Array(256);
 for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; T[n] = c >>> 0; }
 const crc = u => { let c = 0xFFFFFFFF; for (let i = 0; i < u.length; i++) c = T[(c ^ u[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; };
-const seen = {};  // image path -> its batch's prompt; each image counted once however often it is seen
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const box = () => document.querySelector('[contenteditable="true"]');
+// A tile shows a 512 px preview, flow.google.com/asb/<id>=s512-rw (since 2026-11-24); =s0 is the original.
+const original = src => src.replace(/=s\d+(-rw)?$/, '=s0');
+// The preview host is the page's own and needs its session; a signed flow-content.google URL fails CORS with one.
+const credentials = src => new URL(src).origin === location.origin ? 'include' : 'omit';
+const seen = {};  // media id -> its prompt; each image counted once however often it is seen
 let order = 0;
-const grab = () => {
-  for (const b of document.querySelectorAll('div.batch-container')) {
-    const lines = (b.innerText || '').split('\n');
-    const prompt = lines.filter(s => s.length > 60).join(' ');
-    const created = lines.find(s => /^Created/.test(s)) || '';
-    for (const i of b.querySelectorAll('img')) {
-      if (i.naturalWidth <= 200) continue;
-      const id = new URL(i.src).pathname;  // the signature in the query changes between reads
-      if (!(id in seen)) seen[id] = { src: i.src, prompt, created, order: order++ };
-    }
+// A tile shows only a generated title. Its "Reuse prompt" button puts the prompt Flow received into the box.
+const grab = async () => {
+  for (const t of document.querySelectorAll('flow-grid-tile-container')) {
+    const i = t.querySelector('img[data-media-id]');
+    if (!i || i.naturalWidth <= 200 || i.dataset.mediaId in seen) continue;
+    const b = [...t.querySelectorAll('button')].find(b => /Reuse prompt/.test(b.innerText + b.getAttribute('aria-label')));
+    if (!b) continue;
+    b.click(); await sleep(700);
+    seen[i.dataset.mediaId] = { src: original(i.src), prompt: box().innerText.trim(), created: '', order: order++ };
   }
 };
 const sc = [...document.querySelectorAll('*')].find(e => e.scrollHeight > e.clientHeight + 500 && /auto|scroll/.test(getComputedStyle(e).overflowY));
-sc.scrollTop = 0; await new Promise(r => setTimeout(r, 800)); grab();
-for (let k = 0; k < 400 && sc.scrollTop + sc.clientHeight < sc.scrollHeight - 2; k++) {
-  sc.scrollTop += 350; await new Promise(r => setTimeout(r, 450)); grab();
+if (sc) { sc.scrollTop = 0; await sleep(800); }  // a grid that fits the window has no scroller
+await grab();
+for (let k = 0; sc && k < 400 && sc.scrollTop + sc.clientHeight < sc.scrollHeight - 2; k++) {
+  sc.scrollTop += 350; await sleep(450); await grab();
 }
-grab();
+box().focus(); document.execCommand('selectAll'); document.execCommand('delete');
 const enc = new TextEncoder(); const files = []; const meta = [];
 const groups = new Map();  // one entry per prompt, in the grid's order (newest first)
 for (const v of Object.values(seen).sort((a, b) => a.order - b.order)) {
@@ -35,7 +41,7 @@ const list = [...groups.values()];
 for (let i = 0; i < list.length; i++) {
   const names = [];
   for (let k = 0; k < list[i].imgs.length; k++) {
-    const r = await fetch(list[i].imgs[k], { credentials: 'omit' });  // signed: credentials fail its CORS check
+    const r = await fetch(list[i].imgs[k], { credentials: credentials(list[i].imgs[k]) });
     if (!r.ok) throw new Error(`image ${i}-${k}: ${r.status}`);
     const name = `b${String(i).padStart(2, '0')}-${k}.jpg`;
     files.push([name, new Uint8Array(await r.arrayBuffer())]); names.push({ file: name });

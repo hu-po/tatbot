@@ -8,14 +8,16 @@ tatbot_motion and tatbot_session.ready, matching executor motion.
 from __future__ import annotations
 
 import math
+from typing import NamedTuple
 
 import numpy as np
-from tatbot_motion.station import POST_RADIUS_M, Post, overhead_post  # noqa: F401 -- existing calibration API
+from tatbot_motion.collision import PALETTE_BODY_MARGIN_M
+from tatbot_motion.station import overhead_post  # noqa: F401 -- existing calibration API
 
 from tatbot_calib import halo
 
-# The wrist's bodies as spheres (wrist_bodies): each face of the wrist tag cube (tags of 47 mm on a cube about 40 mm
-# across), each wrist D405 with its case, and the wrist's links as its arm model states them (wrist_spheres).
+# The wrist's bodies as spheres (wrist_bodies): each face of the wrist tag cube (46 mm tags on a 72 mm cube),
+# each wrist D405 with its case, and the wrist's links as its arm model states them (wrist_spheres).
 TAG_RADIUS_M = 0.035
 CAMERA_RADIUS_M = 0.040
 CLEARANCE_M = 0.011          # a wrist body's surface keeps this far from the post's (15 mm until 2026-11-02: at the
@@ -53,10 +55,10 @@ def wrist_clearance(kin, q, bodies, posts) -> float:
 
 def planned_path(kin, motion: dict, q, target: np.ndarray, rate_hz: float = 100.0) -> np.ndarray:
     """The joints, row by row, along the way the executor plans to `target` under the probe guard: the joint move
-    over it from rest on the limits, then the Cartesian planner's travel through the clearance plane
-    (tatbot_session.ready.station_way, tatbot_motion.plan_travel). A touch's own leg past its start is not in it.
-    Raises ValueError (no joints over the start, or a joint move the executor refuses for dipping) or tatbot_motion's
-    PlanError (the planner refuses the travel)."""
+    over it when `q` starts within the CLIK margin of a revolute limit, then the Cartesian planner's travel through
+    the clearance plane (tatbot_session.ready.station_way, tatbot_motion.plan_travel). A touch's own leg past its
+    start is not in it. Raises ValueError (no joints over the start, or a joint move the executor refuses for
+    dipping) or tatbot_motion's PlanError (the planner refuses the travel)."""
     from tatbot_motion import plan_travel
     from tatbot_session import ready
 
@@ -108,48 +110,153 @@ def path_clearance(kin, rows, bodies, posts, every: int = 5) -> tuple[float, np.
     return gaps[worst], picked[worst]
 
 
-def _margin(kin, pose: np.ndarray, bodies, posts, station=None) -> float:
-    """The joint margin (rad) the arm keeps at `pose` from rest, or -1 when it has no IK there, its wrist comes
-    within CLEARANCE_M of a post, or `station` (joints -> bool) says its bodies are not clear of the station's
-    parts."""
+def _clearance(kin, rows, bodies, posts, station=None) -> float | None:
+    """The nearer, along rows of joints, of the wrist's gap to a post (path_clearance) and the arm's bodies' to the
+    station's parts as `station` reads it (rows of joints -> m); None where the wrist comes within CLEARANCE_M of a
+    post or the bodies within PALETTE_BODY_MARGIN_M of the station."""
+    post = path_clearance(kin, rows, bodies, posts)[0]
+    parts = math.inf if station is None else float(station(rows))
+    if post < CLEARANCE_M or parts < PALETTE_BODY_MARGIN_M:
+        return None
+    return min(post, parts)
+
+
+def _standing(kin, pose: np.ndarray, bodies, posts, station=None) -> tuple[float, float] | None:
+    """(the joint margin in rad, the clearance in m (_clearance)) the arm keeps at `pose` by IK from rest; None where
+    it has no IK there or _clearance refuses it."""
     from tatbot_session import ready
 
     try:
         q = ready.solve_ik_seeded(kin, pose, rest(kin))
     except ValueError:
-        return -1.0
-    if wrist_clearance(kin, q, bodies, posts) < CLEARANCE_M:
-        return -1.0
-    if station is not None and not station(q):
-        return -1.0
+        return None
+    clearance = _clearance(kin, [q], bodies, posts, station)
+    if clearance is None:
+        return None
     r = kin.revolute
-    return float(np.min(np.minimum(q[r] - np.asarray(kin.lower)[r], np.asarray(kin.upper)[r] - q[r])))
+    return float(np.min(np.minimum(q[r] - np.asarray(kin.lower)[r], np.asarray(kin.upper)[r] - q[r]))), clearance
 
 
-def choose_heading(kin, arm: str, ball: np.ndarray, attitudes, margin_rad: float, posts=(),
-                   station=None) -> tuple[float, list]:
-    """The base heading (degrees, every 15) whose attitudes the arm reaches over the ball from rest, keeping the
-    planner's joint margin and its wrist clear of the posts: S1 upright, then each S4 (yaw, tilt) about the heading.
-    The most of them, then the widest margin. Returns (the heading, the attitudes it cannot reach). The station
-    stands where the scene puts it (0.33 m out and to the arm's left on the demo table, 2026-09-29), so a fixed
-    heading can leave S1 itself out of reach, or turn the wrist into the camera's post. S1's views are chosen apart
-    from it (Calibration.probe_views)."""
-    wanted = [(0.0, 0.0)] + [tuple(a) for a in attitudes]
+def _margin(kin, pose: np.ndarray, bodies, posts, station=None) -> float:
+    """The joint margin (rad) the arm keeps at `pose` from rest (_standing), or -1 where it does not stand there."""
+    standing = _standing(kin, pose, bodies, posts, station)
+    return -1.0 if standing is None else standing[0]
+
+
+def approach_clearance(kin, motion: dict, ball: np.ndarray, heading_deg: float, bodies, posts,
+                       station=None) -> float | None:
+    """The clearance (_clearance, m) the way Calibration.approach takes from rest keeps: planned_path to the tool
+    upright APPROACH_OVER_M over the ball at this heading. None where the executor plans no way (2026-11-21: at -90
+    deg the touch's pose stood inside the joint margin, and every way to it from rest drove joint 7 into its guarded
+    limit) or _clearance refuses one."""
+    from tatbot_motion.clik import PlanError
+
+    over = halo.tool_pose(np.asarray(ball, float) + [0.0, 0.0, APPROACH_OVER_M], math.radians(heading_deg))
+    try:
+        rows = planned_path(kin, motion, rest(kin), over)
+    except (ValueError, PlanError):
+        return None
+    return _clearance(kin, rows, bodies, posts, station)
+
+
+DIP_HOVER_M = 0.008   # a dip's hover over the rim (a tool datasheet's `dip.hover_m`): the stretch the bodies are judged over
+
+
+def dips_cleared(kin, ball: np.ndarray, heading_deg: float, caps, clear) -> list[str]:
+    """The slots of `caps` (tatbot_motion.dip.Cap: the palette's and the rinse cup) a dip reaches at this base
+    heading with the arm's bodies clear of the station: the tool down each cap's axis, as a dip turns it, from its
+    hover to the rim, `clear` (rows of joints -> m: the bodies but the tool and its needle, which the cap's bore is
+    checked for) PALETTE_BODY_MARGIN_M at each height. A dip and a rinse go only at the touch's heading
+    (tatbot_session.cap), so a heading that fouls a cap leaves that cap undippable until the station is touched
+    again."""
+    from tatbot_motion import timelaw
+    from tatbot_session import ready
+
+    upright = halo.tool_pose(ball, math.radians(heading_deg), 0.0)
+    try:
+        over_ball = ready.solve_ik_seeded(kin, upright, rest(kin))
+    except ValueError:
+        return []
+    cleared = []
+    for cap in caps:
+        pose, q = np.eye(4), over_ball
+        pose[:3, :3] = timelaw.align_rotation(upright[:3, 2], -cap.axis) @ upright[:3, :3]
+        try:
+            for height in np.linspace(cap.rim_m + DIP_HOVER_M, cap.rim_m, 3):
+                pose[:3, 3] = (cap.base_from_cap @ [0.0, 0.0, height, 1.0])[:3]
+                q = ready.solve_ik_seeded(kin, pose, q)
+                if clear([q]) < PALETTE_BODY_MARGIN_M:
+                    break
+            else:
+                cleared.append(cap.slot)
+        except ValueError:
+            continue
+    return cleared
+
+
+HEADING_STEP_DEG = 7.5   # 15 until 2026-11-21: by the overhead post the wrist's clearance moved 10-15 mm a step
+
+
+class Heading(NamedTuple):
+    """choose_heading's pick."""
+    deg: float
+    unreached: list       # the attitudes (yaw, tilt) about it the arm does not reach
+    clearance_m: float    # the nearer of the wrist's gap to a post and the bodies' to the station, at S1 and on its way
+    margin_rad: float     # the least joint margin over S1 and the attitudes reached
+    dips: list            # the slots a dip at it clears the station over (dips_cleared)
+
+    def score(self) -> tuple:
+        return len(self.dips), -len(self.unreached), self.clearance_m, self.margin_rad
+
+
+def _bound(kin, ball, heading: float, attitudes, margin_rad: float, bodies, posts, station, caps) -> Heading | None:
+    """The heading as S1 stands at it (choose_heading), its clearance S1's alone: a bound on its score, which the
+    clearance of its way can only lower. None where S1 does not stand there."""
+    upright = _standing(kin, halo.tool_pose(ball, math.radians(heading)), bodies, posts, station)
+    if upright is None or upright[0] < margin_rad:
+        return None
+    margins, unreached = [upright[0]], []
+    for yaw, tilt in (tuple(a) for a in attitudes):
+        at = _standing(kin, halo.tool_pose(ball, math.radians(heading + yaw), math.radians(tilt)), bodies, posts,
+                       station)
+        if at is None or at[0] < margin_rad:
+            unreached.append((yaw, tilt))
+        else:
+            margins.append(at[0])
+    dips = dips_cleared(kin, ball, heading, caps, station) if caps and station is not None else []
+    return Heading(heading, unreached, upright[1], min(margins), dips)
+
+
+def choose_heading(kin, arm: str, motion: dict, ball: np.ndarray, attitudes, margin_rad: float, posts=(),
+                   station=None, caps=()) -> Heading:
+    """The base heading (degrees, every HEADING_STEP_DEG) for the station touch, and so for every dip and rinse after
+    it (tatbot_session.cap). A heading qualifies when S1 upright over the ball stands from rest with the planner's
+    joint margin and the executor plans the way there that Calibration.approach takes (approach_clearance), both
+    with the wrist CLEARANCE_M off the posts and the arm's bodies PALETTE_BODY_MARGIN_M off the station's parts as
+    `station` reads them (rows of joints -> m; tatbot_calib.program.station_scene's leaves the tool and its needle
+    out, as a dip does). Of those, the one that dips the most of `caps` clear of the station (dips_cleared: at heading
+    0 the xArm's session camera stood 2 mm into the palette camera's mount over eight caps, 2026-11-13); then the one
+    that reaches the most of `attitudes` (S4's (yaw, tilt) about it) as S1 is reached; then the widest clearance to
+    the posts and the station, over the ball and on the way there; then the widest joint margin. On 2026-11-21 the
+    margin came before the clearance and heading 0 was taken, the wrist 23 mm from the overhead post where -45 kept
+    103 mm; and on the first layout of that day -90 had been taken on its pose alone, every way to it from rest
+    driving joint 7 into its guarded limit. RuntimeError when no heading qualifies (on that first layout, the probe
+    125 mm from the post, none did)."""
     bodies = wrist_bodies(kin, arm) if posts else []
-    best = None
-    for heading in np.arange(-180.0, 180.0, 15.0):
-        reached, margins = [], []
-        for yaw, tilt in wanted:   # S1 upright first: a heading that misses it is no base
-            margin = _margin(kin, halo.tool_pose(ball, math.radians(heading + yaw), math.radians(tilt)), bodies,
-                             posts, station)
-            if margin >= margin_rad:
-                reached.append((yaw, tilt))
-                margins.append(margin)
-            elif (yaw, tilt) == (0.0, 0.0):
-                break
-        score = (len(reached), min(margins, default=0.0))
-        if (0.0, 0.0) in reached and (best is None or score > best[0]):
-            best = (score, float(heading), [a for a in wanted if a not in reached])
+    bounds = [bound for heading in np.arange(-180.0, 180.0, HEADING_STEP_DEG)
+              if (bound := _bound(kin, ball, float(heading), attitudes, margin_rad, bodies, posts, station,
+                                  caps)) is not None]
+    best = None   # the ways planned best bound first (about 2 s each), until no bound left beats the best found
+    for bound in sorted(bounds, key=Heading.score, reverse=True):
+        if best is not None and bound.score() <= best.score():
+            break
+        way = approach_clearance(kin, motion, ball, bound.deg, bodies, posts, station)
+        if way is None:
+            continue
+        found = bound._replace(clearance_m=min(bound.clearance_m, way))
+        if best is None or found.score() > best.score():
+            best = found
     if best is None:
-        raise RuntimeError(f"the arm reaches the station's ball at {np.round(ball, 4).tolist()} upright at no heading")
-    return best[1], best[2]
+        raise RuntimeError(f"the arm reaches the station's ball at {np.round(ball, 4).tolist()} upright, by a way the "
+                           "executor plans clear of the overhead post and the station, at no heading")
+    return best

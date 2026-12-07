@@ -1,4 +1,4 @@
-"""Linux process identity shared by runtime evidence and driver admission."""
+"""Linux process identity for ROS runtime evidence."""
 from pathlib import Path
 
 PROC = Path('/proc')

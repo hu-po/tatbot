@@ -1,0 +1,9 @@
+# The tattoo machine's supply, an ALIENTEK DP100, read and set over USB by
+# ros/tatbot_machine_supply/tatbot_dp100.py. It is a generic HID device, so the
+# kernel needs no driver; this rule lets the plugdev group open it without root.
+#
+# Install on the node the supply's front USB-A port is plugged into:
+#   sudo cp config/udev/99-tatbot-dp100.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+# then replug the supply and check:  tatbot ros supply status
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="2e3c", ATTRS{idProduct}=="af01", MODE="0660", GROUP="plugdev"

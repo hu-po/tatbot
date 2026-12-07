@@ -1,0 +1,36 @@
+{
+  "anchor": "body",
+  "golden_id": "finger-contact",
+  "pose_id": "reclined-right-arm-supported",
+  "placement": {
+    "anchor": {
+      "barycentric": [
+        0.3333333333333333,
+        0.3333333333333333,
+        0.3333333333333334
+      ],
+      "face": 31173
+    },
+    "design_id": "program-7d1ebf8cc30ad5e2",
+    "id": "finger-contact",
+    "mirror": false,
+    "rotation_rad": 0.0,
+    "size_mm": [
+      3.0,
+      0.4
+    ]
+  },
+  "identity": {
+    "backend": "mhr",
+    "params": {
+      "identity_sha256": "ed4b000260e5e5598ea00848b6f664a828a241e1791afa292e12b8db54d1a993"
+    },
+    "spec_id": "mhr-soma-v1",
+    "spec_sha256": "234a951c4e534b5ec7826907eaf2ee86d1d287f62e26e530b85e1dff5d44bd1d"
+  },
+  "kind": "scenario",
+  "design": {
+    "source": "program"
+  },
+  "content_sha256": "d7be614990a7c805a240c9a89d2795f6c3c977a4b2f1ad18e8690361c0ba5379"
+}

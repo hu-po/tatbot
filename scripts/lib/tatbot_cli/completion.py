@@ -10,36 +10,39 @@ from tatbot_cli.registry import all_verbs
 GLOBALS = ("--json", "--dry-run", "--explain", "--on", "--ee-tool", "--no-hop", "--help", "--version", "-q", "-v")
 
 
-def bash(repo):
-    children = defaultdict(list)
+def _option_tables(repo, verbs):
     flags = {"": list(GLOBALS)}
     arity = {"|" + flag: "1" if flag in ("--on", "--ee-tool") else "0" for flag in GLOBALS}
     choices = {"|--on": list(nodes.load(repo))}
-    deprecated = {}
-    for v in all_verbs():
-        parts = v.name.split()
+    for verb in verbs:
+        owned = []
+        deprecated = set()
+        for arg in verb.argument_spec.schema():
+            deprecated.update(arg["deprecated_options"])
+            for flag in arg["option_strings"]:
+                if flag in arg["deprecated_options"]:
+                    continue
+                owned.append(flag)
+                key = verb.name + "|" + flag
+                nargs = arg["nargs"]
+                arity[key] = "1" if nargs is None else str(nargs)
+                if arg["choices"] is not None:
+                    choices[key] = list(map(str, arg["choices"]))
+        globals_for_verb = (flag for flag in GLOBALS if flag not in deprecated)
+        flags[verb.name] = list(dict.fromkeys([*owned, *globals_for_verb]))
+    return flags, arity, choices
+
+
+def bash(repo):
+    verbs = all_verbs()
+    flags, arity, choices = _option_tables(repo, verbs)
+    children = defaultdict(list)
+    for verb in verbs:
+        parts = verb.name.split()
         for i, part in enumerate(parts):
             parent = " ".join(parts[:i])
             if part not in children[parent]:
                 children[parent].append(part)
-        flags[v.name] = []
-        deprecated[v.name] = set()
-        for arg in v.argument_spec.schema():
-            deprecated[v.name].update(arg["deprecated_options"])
-            for flag in arg["option_strings"]:
-                if flag in arg["deprecated_options"]:
-                    continue
-                flags[v.name].append(flag)
-                key = v.name + "|" + flag
-                nargs = arg["nargs"]
-                if nargs is None:
-                    nargs = 0 if arg["action"] in ("store_true", "store_false", "count", "store_const") else 1
-                arity[key] = str(nargs)
-                if arg["choices"] is not None:
-                    choices[key] = list(map(str, arg["choices"]))
-    for name in flags:
-        if name:
-            flags[name] = list(dict.fromkeys([*flags[name], *(flag for flag in GLOBALS if flag not in deprecated[name])]))
 
     def array(name, mapping):
         # A sentinel represents the empty command path: associative Bash keys
@@ -57,9 +60,27 @@ def bash(repo):
         array("children", children), array("flags", flags), array("arity", arity), array("choices", choices),
         r'''  local path='' token flag key next word cur="${COMP_WORDS[COMP_CWORD]}"
   local pending=0 pending_key='' i tail=0
+  local line="${COMP_LINE:0:COMP_POINT}" retained=''
+  line=${line#*"${COMP_WORDS[0]}"}
   COMPREPLY=()
   for ((i=1; i<COMP_CWORD; i++)); do
     token="${COMP_WORDS[i]}"
+    line=${line#*"$token"}
+    # Readline splits --flag=value at '=' by default. Join only adjacent words
+    # of that assignment and return just the part Readline will replace.
+    if [[ "$token" == --?* && "$line" == =* && "${COMP_WORDS[i+1]-}" == =* ]]; then
+      while (( i < COMP_CWORD )) && [[ -n "$line" && "$line" != [[:space:]]* ]]; do
+        i=$((i+1))
+        if (( i == COMP_CWORD )); then
+          cur="$token$line"
+          retained=${cur%"$2"}  # $2 is the text Readline will replace.
+          break 2
+        fi
+        word="${COMP_WORDS[i]}"
+        token+="$word"
+        line=${line#*"$word"}
+      done
+    fi
     if [[ "$token" == -- ]]; then tail=1; break; fi
     if [[ "$pending" != 0 ]]; then
       if [[ "$pending" =~ ^[0-9]+$ ]]; then
@@ -111,6 +132,7 @@ def bash(repo):
     while IFS= read -r word; do COMPREPLY+=("$prefix$word"); done < <(compgen -f -- "$cur")
     compopt -o filenames 2>/dev/null || true
   fi
+  if [[ -n "$retained" ]]; then COMPREPLY=("${COMPREPLY[@]#"$retained"}"); fi
 }
 complete -F _tatbot_complete tatbot
 ''',

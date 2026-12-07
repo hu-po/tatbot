@@ -4,7 +4,7 @@ emoji: 🖋️
 colorFrom: gray
 colorTo: pink
 sdk: gradio
-sdk_version: 6.30.0
+sdk_version: 6.32.0
 python_version: "3.12"
 app_file: app.py
 pinned: false
@@ -18,18 +18,19 @@ tattoo-flash linework on white, a source image for a DrawingBot V3
 acquisition. Model:
 [Z-Image-Turbo](https://huggingface.co/Tongyi-MAI/Z-Image-Turbo)
 (Apache-2.0), 8 steps, no guidance, on ZeroGPU. The page keeps the last image
-while another draws; a random seed is the default, zero is a seed, the seed
-used is shown, and **New variation** is the same subject with a new seed. The
-same seed reproduces the same image on this generator; a different GPU or
-runtime may not draw identical pixels.
+while another draws. **New variation** submits the current subject again.
+For Inkgen and fal, the app chooses a random seed by default and for every
+variation. To repeat an Inkgen image on the same runtime, turn off **Random
+seed** and enter the seed shown under the image. Keep the subject and settings
+the same. Zero is valid.
 
 ## Choose a provider
 
-**Inkgen** remains the default and requires no paid-provider key. The page also
-offers **fal**, **Google Gemini** and **OpenAI**, with a reviewed model picker.
+**Inkgen** requires no paid-provider key. The page also offers **fal**,
+**Google Gemini** and **OpenAI**, with a reviewed model picker.
 This interface generates one source image from a subject; image editing,
 reference-image uploads and arbitrary model endpoints are not part of this API.
-All source images still require DrawingBot V3 acquisition before Inkmap placement.
+Inkmap places source images as they are; the art pipeline makes their strokes with DrawingBot V3.
 
 For a cloud provider, paste the key itself into **Your provider API key**.
 The password field masks it on screen. The generator backend receives it and
@@ -41,9 +42,10 @@ change, **Clear key**, refresh, and every 15 minutes. An already submitted
 request keeps its credential until it finishes; clearing the field does not
 cancel or refund a paid request. The API does not automatically retry paid jobs.
 
-Hosted visitors always supply their own key, even when an operator has configured
-Space Secrets. A missing or refused key never falls back to an operator key or
-another provider. New variations on a cloud provider are additional paid requests.
+On a Hugging Face Space, visitors supply their own cloud key for each request,
+even when the operator has configured a provider key in Space Secrets. A
+missing or rejected key ends the request. New variations on a cloud provider
+are additional paid requests.
 
 Supported models:
 
@@ -53,8 +55,12 @@ Supported models:
 | Google Gemini | `gemini-3.1-flash-image`, `gemini-3-pro-image` |
 | OpenAI | `gpt-image-2.5-flare`, `gpt-image-2.5-sunburst` |
 
-fal requests one 1024 × 1024 PNG with a seed. OpenAI requests one 1024 × 1024
-PNG at medium quality. Gemini requests a square 1K JPEG through Interactions,
+fal requests one 1024 × 1024 PNG with a seed. Inkgen polls the fal queue
+after submission. If polling times out, check the request in fal's history
+before submitting again. The job can still finish and incur a charge.
+
+OpenAI requests one 1024 × 1024 PNG at medium quality.
+Gemini requests a square 1K JPEG through Interactions,
 with server-side interaction storage disabled; its original JPEG is retained
 alongside the PNG preview. Availability, billing and content
 rules belong to the selected provider and account. Seed and immutable model
@@ -70,37 +76,87 @@ literal assignments, including optional `export`; it does not execute shell
 commands or expand variables. A `.env` beside `app.py` is also supported.
 Process environment variables take precedence over both files.
 
-`INKGEN_PROVIDER=inkgen` is the default. A local operator may explicitly set
-`INKGEN_PROVIDER=fal`, `gemini` or `openai`; the service then skips loading local
-weights and the launcher installs `requirements.txt.api`, with no GPU libraries.
-To serve the local Inkgen model, use the normal `requirements.txt.local` install.
-The CLI resolves configuration on the serving node. The optional browser key
-overrides only that request's provider environment key.
+Off the Hub, `INKGEN_PROVIDER` on the serving node sets the page's initial
+selection and the provider used when an API request omits `provider`. It
+defaults to `inkgen`. With `fal`, `gemini` or `openai` as the default, the
+launcher uses `requirements.txt.api` and the service skips loading local model
+weights at startup. To serve the local Inkgen model, install
+`requirements.txt.local`.
 
-For a server-backed Hugging Face Space, configure deployment keys under
-**Settings → Secrets**. Environment variables are used directly and `.env` files
-are ignored on Spaces. Keys must never be placed in static frontend build
-variables: static Spaces expose configuration to browser JavaScript. Our public
-Space starts with Inkgen regardless of `INKGEN_PROVIDER` and never lends its
-deployment keys to visitors.
+On a Space, the backend reads its process environment, skips both `.env`
+files and always uses Inkgen as the default provider. Keep keys out of
+static frontend build variables, which are exposed to browser JavaScript.
 
-    POST /api/generate   {"subject": "a swallow carrying a rose", "seed": 42}
+    POST /api/generate   {"provider": "inkgen", "subject": "a swallow carrying a rose", "seed": 42}
                          → {png_base64, seed, prompt, model, model_revision, settings,
                             request_sha256, png_sha256, seconds}
     GET  /api/health
 
-Cloud requests add `provider` and optionally a model from the table above.
-Supply the credential in the **`X-Provider-Key` HTTP header**, never the URL or
-request JSON. `seed` is accepted for fal; omit it for Gemini and OpenAI.
+For a cloud request, set `provider` to `fal`, `gemini` or `openai` and
+optionally choose a model from the table above.
+Send a request-specific key in the **`X-Provider-Key` HTTP header**, never in
+the URL or request JSON. Off the
+Hub, leaving the header or the page's key field empty uses the selected
+provider's configured key, so the request can bill the operator's account.
+Inkgen trims surrounding whitespace and checks that the key fits
+in a Latin-1 HTTP header, contains no spaces or controls and is at most 512
+characters long. Invalid keys return 400 before admission. For fal,
+`parameters.seed` records the seed sent and the result's `seed` is the integer
+fal returned, or `null` if unavailable. Omit `seed` for Gemini and OpenAI.
 `style` remains an optional replacement for the default look. Diffusion settings
 such as `steps` and `guidance` belong to the local Inkgen request contract.
 
-Local Inkgen replies retain `tatbot.inkgen-result/1` and the deterministic batch
-workflow. Cloud replies use `tatbot.inkgen-result/2`: `provider`, `parameters`,
+Local Inkgen batches and the serving API use the same PNG encoder and report
+the SHA-256 of the returned PNG bytes in `tatbot.inkgen-result/1`.
+From this directory, `python batch.py status <job-dir>` shows the
+last saved counts even while a worker holds the job lock. Both `batch.py plan`
+and `batch.py run` check each requested subject (up to 120 characters) and the
+optional style (up to 160) after collapsing whitespace, before freezing the job.
+A planner or worker holds that lock while it freezes the first request in a
+directory. A competing creator gets a busy error during the write.
+`batch.py plan` prints the job ID from the frozen manifest, including when
+reopening an older job with a blank style. Subsequent runs must match the
+frozen request, including its backend, model revision and subject order.
+When reading an existing job, the worker verifies that the contents of
+`.job/request.json` still hash to the recorded job ID.
+`plan` freezes a local job. To plan and then run it locally on the same
+weights, export `INKGEN_MODEL_REVISION` with the model's 40-character commit ID
+for both commands. For an HTTP batch, start with `run --api URL` in a fresh
+job directory. Supply an absolute base URL such as `http://localhost:7860`.
+The worker checks the scheme, host and port before creating the job.
+Set `INKGEN_MODEL_REVISION` on the batch client to pin the
+endpoint requests. If omitted, the job manifest keeps a null revision even
+when the endpoint reports the revision it used.
+
+The worker refuses a completed artwork library that lacks a frozen request
+before creating its `.job` directory. A failed resume releases the lock
+so a repaired job can retry. When a conversion needs a cached raster, the
+worker checks the PNG bytes and the metadata sidecar's `png_sha256` against
+the ledger. If a run stops after saving an item's first PNG and sidecar but
+before recording the PNG digest in the ledger, resume verifies the sidecar's
+item key, frozen request and PNG digest and continues with conversion. A
+missing or mismatched pair costs one new generation on that attempt.
+An accepted image with intact published artifacts and PNG needs no private
+sidecar until it is reconverted.
+
+If a batch file write raises an error, the worker removes its temporary copy
+before retrying. A failed publication can reuse the retained raster. When
+reconversion drops published artifacts for a new conversion key, the ledger
+updates before old files are removed so an interrupted ledger write keeps both
+the published artifacts and the retained rasters.
+
+`batch.py run --max-attempts N` gives each candidate up to N attempts each
+time the command runs. The ledger counts attempts across runs.
+If a worker stops just after recording a refusal, a duplicate, or a final
+failed attempt, rerun the same batch command. Resume uses the remaining
+replacement budget, if any, to try a fresh seed for the unfilled slot.
+
+Cloud replies use `tatbot.inkgen-result/2`: `provider`, `parameters`,
 nullable `seed` and `model_revision`, numeric `usage` counters when available,
 actual image dimensions, request digest and byte hashes. Credentials never enter
-the request digest. `png_base64` is the PNG preview; `source_base64` retains the
-exact provider output, identified by `source_media_type` and `source_sha256`.
+the request digest. `source_base64` retains the exact provider output, identified
+by `source_media_type` and `source_sha256`. For a PNG source, `png_base64`
+reuses the validated source bytes. JPEG and WebP sources get a PNG preview.
 The page offers both PNG and original-source downloads plus the metadata file.
 Cloud results are not accepted as reproducible local batch evidence.
 
@@ -108,16 +164,50 @@ Provider interfaces: [fal](https://fal.ai/models/fal-ai/flux/schnell/api),
 [Gemini](https://aistudio.google.com/docs/image-generation),
 [OpenAI](https://developers.openai.com/api/docs/guides/image-generation).
 
-Limits: a few requests per minute per address, a daily per-address cap, and a
-daily GPU-seconds budget for the whole service, applied to the page and the
-API alike; past those it answers 429/503 with `retry_after_s` rather than
-spending anything. One image draws at a time, with a short line behind it; a
-caller past the line is answered *busy* at once. A request naming a model or
-revision other than the loaded one on a local Inkgen request is refused (400) — the reply's identity is
-what drew the image.
+The page and API share the same quotas. On the Space, each admitted request
+counts toward its address's minute and daily limits. Requests that use the
+Inkgen GPU also count toward the service's daily GPU-seconds budget. The API
+returns 429 when the address has reached a limit and 503 when the request
+would exceed the GPU budget. Both refusals include `retry_after_s`, rounded up to whole
+seconds. A daily charge expires exactly 24 hours after admission.
+With address limits enabled, the next admission check clears addresses whose
+last charge expired. With both address limits disabled, the process keeps
+no per-address history.
+Off the Hub these limits are off
+unless `INKGEN_PER_IP_PER_MIN`, `INKGEN_PER_IP_PER_DAY` or
+`INKGEN_DAILY_BUDGET_S` sets them. One image draws at a time. During a render,
+`/api/health` reports `inference_in_flight` as 1 and `inference_running_s` as elapsed
+seconds. When idle, it reports 0 and `null`. A caller past the queue limit gets *busy*
+at once. A local Inkgen request naming a different model or revision returns 400.
 
-The same program runs off the Hub on the fleet's GPU node — from any
-checkout: `tatbot inkgen ctl -- start|stop|status|logs` (the CLI hops to the
-node with the `inkgen` role and manages the background process there),
-`tatbot inkgen status` probes its health from any node, and `tatbot inkgen
-deploy` publishes this directory to the Space. Details: `docs/inkmap.md`.
+Each health probe reads the idle countdown, last completion time and number
+of active requests together. A probe leaves the countdown untouched.
+
+When `TURNSTILE_SECRET` is set, `POST /api/generate` requires a nonblank
+`turnstile` string. A missing or malformed token returns 400. A negative
+verification returns 403. A verifier outage or unreadable verdict returns
+503. Each response includes the JSON error and the API's CORS headers.
+
+Run the model-free suite, including the HTTP and Gradio adapters, from the
+repository root with the API dependencies:
+
+```sh
+uvx --with pytest --with-requirements web/inkgen/requirements.txt.api pytest -q web/inkgen/tests/
+```
+
+On a configured fleet, `tatbot inkgen ctl -- status` checks the background
+process on the node with the `inkgen` role. The same command accepts
+`start`, `stop` or `logs` in place of `status`. Use
+`tatbot inkgen status` to probe that service or `tatbot inkgen status --space`
+to probe the hosted generator. The private engineering checkout also provides
+`tatbot inkgen deploy` to publish the Space payload. See `docs/inkmap.md`.
+
+The Space and the local model worker share a PyTorch pin. Choose it from
+Hugging Face’s [supported ZeroGPU versions](https://huggingface.co/docs/hub/spaces-zerogpu#supported-versions).
+After a pin change, refresh an existing model worker from the checkout on the
+inkgen node before its next start. The launcher reuses any environment whose
+imports succeed.
+
+```sh
+uv pip install -p "${INKGEN_HOME:-$HOME/.cache/tatbot/inkgen}/venv/bin/python" -r web/inkgen/requirements.txt.local
+```

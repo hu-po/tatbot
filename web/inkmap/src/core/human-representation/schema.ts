@@ -249,6 +249,12 @@ function number(value: unknown, path: string): number {
   return value
 }
 
+function unitFraction(value: unknown, path: string): number {
+  const result = number(value, path)
+  if (result < 0 || result > 1) throw new ContractError("out_of_range", path, "expected [0,1]")
+  return result
+}
+
 function integer(value: unknown, path: string, maximum?: number): number {
   const result = number(value, path)
   if (!Number.isSafeInteger(result) || result < 0) {
@@ -325,6 +331,16 @@ function provenance(value: unknown, path: string): void {
   if (result.seed !== undefined) integer(result.seed, `${path}.seed`)
   if (result.checkpoint_sha256 !== undefined) sha(result.checkpoint_sha256, `${path}.checkpoint_sha256`)
   if (result.prompt !== undefined) string(result.prompt, `${path}.prompt`)
+}
+
+function review(value: unknown, path: string): void {
+  const result = object(value, path)
+  keys(result, path, ["status", "reviewer", "evidence_sha256"])
+  if (!["pending", "accepted", "rejected"].includes(string(result.status, `${path}.status`))) {
+    throw new ContractError("wrong_enum", `${path}.status`, String(result.status))
+  }
+  string(result.reviewer, `${path}.reviewer`)
+  sha(result.evidence_sha256, `${path}.evidence_sha256`)
 }
 
 export interface ReadOptions {
@@ -405,8 +421,7 @@ function curve(value: unknown, path: string, options: ReadOptions, envelope = fa
     const length = chartPoints.slice(1).reduce((sum, p, i) => sum + Math.hypot(p[0] - chartPoints[i][0], p[1] - chartPoints[i][1]), 0)
     if (!Number.isFinite(length) || Math.abs(length - Number(result.rest_surface_arc_length_m)) > 1e-9) throw new ContractError("wrong_length", `${path}.rest_surface_arc_length_m`, "differs from metric chart curve")
   }
-  const deposition = number(result.deposition, `${path}.deposition`)
-  if (deposition < 0 || deposition > 1) throw new ContractError("out_of_range", `${path}.deposition`, "expected [0,1]")
+  unitFraction(result.deposition, `${path}.deposition`)
   if (!["forward", "reverse"].includes(string(result.direction, `${path}.direction`))) {
     throw new ContractError("wrong_enum", `${path}.direction`, String(result.direction))
   }
@@ -459,13 +474,51 @@ function bodyState(result: JsonObject, path: string): void {
     }
   }
   matrix(result.tatbot_from_body, `${path}.tatbot_from_body`)
-  const confidence = number(result.confidence, `${path}.confidence`)
-  if (confidence < 0 || confidence > 1) throw new ContractError("out_of_range", `${path}.confidence`, "expected [0,1]")
+  unitFraction(result.confidence, `${path}.confidence`)
   if (boolean(result.correctives_enabled, `${path}.correctives_enabled`) !== true) {
     throw new ContractError("wrong_value", `${path}.correctives_enabled`, "canonical MHR/SOMA mode requires correctives")
   }
   sha(result.posed_surface_sha256, `${path}.posed_surface_sha256`)
   provenance(result.provenance, `${path}.provenance`)
+}
+
+function tattooElement(
+  value: unknown,
+  path: string,
+  width: number,
+  height: number,
+  elementIds: Set<string>,
+): void {
+  const element = object(value, path)
+  const common = ["id", "kind", "closed", "fill", "width_m", "deposition"]
+  keys(element, path, common, ["points_m", "control_points_m"])
+  const elementId = string(element.id, `${path}.id`)
+  if (elementIds.has(elementId)) throw new ContractError("duplicate_id", `${path}.id`, elementId)
+  elementIds.add(elementId)
+  const kind = string(element.kind, `${path}.kind`)
+  if (["path", "region", "dots", "stipple"].includes(kind)) {
+    keys(element, path, [...common, "points_m"])
+    const pointsPath = `${path}.points_m`
+    const points = array(element.points_m, pointsPath)
+    const minimum = kind === "region" ? 3 : kind === "path" ? 2 : 1
+    if (points.length < minimum) {
+      throw new ContractError("wrong_length", pointsPath, `${kind} requires at least ${minimum} point(s)`)
+    }
+    points.forEach((point, pointIndex) => canvasPoint(point, `${pointsPath}[${pointIndex}]`, width, height))
+  } else if (kind === "cubic_bezier") {
+    keys(element, path, [...common, "control_points_m"])
+    array(element.control_points_m, `${path}.control_points_m`, 4).forEach(
+      (point, pointIndex) => canvasPoint(point, `${path}.control_points_m[${pointIndex}]`, width, height),
+    )
+  } else {
+    throw new ContractError("unsupported_element", `${path}.kind`, kind)
+  }
+  boolean(element.closed, `${path}.closed`)
+  boolean(element.fill, `${path}.fill`)
+  if (number(element.width_m, `${path}.width_m`) <= 0) {
+    throw new ContractError("out_of_range", `${path}.width_m`, "must be positive")
+  }
+  unitFraction(element.deposition, `${path}.deposition`)
 }
 
 function tattoo(result: JsonObject, path: string): void {
@@ -506,38 +559,7 @@ function tattoo(result: JsonObject, path: string): void {
     const elements = array(layer.elements, elementsPath)
     if (!elements.length) throw new ContractError("wrong_length", elementsPath, "at least one element is required")
     elements.forEach((value, elementIndex) => {
-      const elementPath = `${elementsPath}[${elementIndex}]`
-      const element = object(value, elementPath)
-      const common = ["id","kind","closed","fill","width_m","deposition"]
-      keys(element, elementPath, common, ["points_m","control_points_m"])
-      const elementId = string(element.id, `${elementPath}.id`)
-      if (elementIds.has(elementId)) throw new ContractError("duplicate_id", `${elementPath}.id`, elementId)
-      elementIds.add(elementId)
-      const kind = string(element.kind, `${elementPath}.kind`)
-      if (["path","region","dots","stipple"].includes(kind)) {
-        keys(element, elementPath, [...common, "points_m"])
-        const pointsPath = `${elementPath}.points_m`
-        const points = array(element.points_m, pointsPath)
-        const minimum = kind === "region" ? 3 : kind === "path" ? 2 : 1
-        if (points.length < minimum) {
-          throw new ContractError("wrong_length", pointsPath, `${kind} requires at least ${minimum} point(s)`)
-        }
-        points.forEach((point, pointIndex) => canvasPoint(point, `${pointsPath}[${pointIndex}]`, width, height))
-      } else if (kind === "cubic_bezier") {
-        keys(element, elementPath, [...common, "control_points_m"])
-        array(element.control_points_m, `${elementPath}.control_points_m`, 4).forEach(
-          (point, pointIndex) => canvasPoint(point, `${elementPath}.control_points_m[${pointIndex}]`, width, height),
-        )
-      } else {
-        throw new ContractError("unsupported_element", `${elementPath}.kind`, kind)
-      }
-      boolean(element.closed, `${elementPath}.closed`)
-      boolean(element.fill, `${elementPath}.fill`)
-      if (number(element.width_m, `${elementPath}.width_m`) <= 0) {
-        throw new ContractError("out_of_range", `${elementPath}.width_m`, "must be positive")
-      }
-      const deposition = number(element.deposition, `${elementPath}.deposition`)
-      if (deposition < 0 || deposition > 1) throw new ContractError("out_of_range", `${elementPath}.deposition`, "expected [0,1]")
+      tattooElement(value, `${elementsPath}[${elementIndex}]`, width, height, elementIds)
     })
   })
   const maskIds = new Set<string>()
@@ -590,11 +612,7 @@ function targetPlacement(result: JsonObject, path: string, options: ReadOptions)
   const extent = [(c * scale[0] + s * scale[1]) / 2, (s * scale[0] + c * scale[1]) / 2]
   if (canvas.some((size, i) => Math.abs(anchor[i]) + extent[i] + margin > size / 2 + 1e-12)) throw new ContractError("placement_outside_domain", `${path}.target`, "rotated artwork canvas exceeds target margin")
   sha(result.tattoo_program_sha256, `${path}.tattoo_program_sha256`)
-  const review = object(result.review, `${path}.review`)
-  keys(review, `${path}.review`, ["status","reviewer","evidence_sha256"])
-  if (!["pending","accepted","rejected"].includes(string(review.status, `${path}.review.status`))) throw new ContractError("wrong_enum", `${path}.review.status`, String(review.status))
-  string(review.reviewer, `${path}.review.reviewer`)
-  sha(review.evidence_sha256, `${path}.review.evidence_sha256`)
+  review(result.review, `${path}.review`)
   provenance(result.provenance, `${path}.provenance`)
 }
 
@@ -634,14 +652,77 @@ function placement(result: JsonObject, path: string, options: ReadOptions): void
   if (number(domain.margin_m, `${path}.supported_domain.margin_m`) < 0) {
     throw new ContractError("out_of_range", `${path}.supported_domain.margin_m`, "must be nonnegative")
   }
-  const review = object(result.review, `${path}.review`)
-  keys(review, `${path}.review`, ["status","reviewer","evidence_sha256"])
-  if (!["pending", "accepted", "rejected"].includes(string(review.status, `${path}.review.status`))) {
-    throw new ContractError("wrong_enum", `${path}.review.status`, String(review.status))
-  }
-  string(review.reviewer, `${path}.review.reviewer`)
-  sha(review.evidence_sha256, `${path}.review.evidence_sha256`)
+  review(result.review, `${path}.review`)
   provenance(result.provenance, `${path}.provenance`)
+}
+
+function inkEvent(
+  raw: unknown,
+  path: string,
+  programPath: string,
+  program: JsonObject,
+  options: ReadOptions,
+): number {
+  const event = object(raw, path)
+  const kind = string(event.kind, `${path}.kind`)
+  if (kind === "stroke") {
+    keys(event, path, ["kind","curve","start_choice","allowed_tool_class","speed_m_s","orientation_tolerance_rad","contact_envelope_m","research_depth_band_m","ordering_rationale"])
+    curve(event.curve, `${path}.curve`, options, false, program.schema === "tatbot.ink-program/2")
+    for (const rawPoint of array(object(event.curve, programPath).coordinates, programPath)) {
+      const point = object(rawPoint, programPath)
+      if (point.target_sha256 !== undefined && point.target_sha256 !== program.surface_placement_sha256) {
+        throw new ContractError("wrong_target", `${path}.curve`, "curve differs from program placement")
+      }
+    }
+    const arcLength = number(
+      object(event.curve, `${path}.curve`).rest_surface_arc_length_m,
+      `${path}.curve.rest_surface_arc_length_m`,
+    )
+    if (!["start", "end"].includes(string(event.start_choice, `${path}.start_choice`))) {
+      throw new ContractError("wrong_enum", `${path}.start_choice`, String(event.start_choice))
+    }
+    string(event.allowed_tool_class, `${path}.allowed_tool_class`)
+    if (number(event.speed_m_s, `${path}.speed_m_s`) <= 0) {
+      throw new ContractError("out_of_range", `${path}.speed_m_s`, "must be positive")
+    }
+    if (number(event.orientation_tolerance_rad, `${path}.orientation_tolerance_rad`) < 0) {
+      throw new ContractError("out_of_range", `${path}.orientation_tolerance_rad`, "must be nonnegative")
+    }
+    orderedPair(event.contact_envelope_m, `${path}.contact_envelope_m`)
+    if (event.research_depth_band_m !== null) {
+      orderedPair(event.research_depth_band_m, `${path}.research_depth_band_m`)
+    }
+    string(event.ordering_rationale, `${path}.ordering_rationale`)
+    return arcLength
+  }
+  if (kind === "pen_transition") {
+    keys(event, path, ["kind", "state"])
+    if (!["lift", "approach", "contact_intent", "retract"].includes(string(event.state, `${path}.state`))) {
+      throw new ContractError("wrong_enum", `${path}.state`, String(event.state))
+    }
+    return 0
+  }
+  if (kind === "dip") {
+    keys(event, path, ["kind", "ink_id", "target_load", "trigger_reason", "dependency", "expected_load_after"])
+    string(event.ink_id, `${path}.ink_id`)
+    orderedPair(event.target_load, `${path}.target_load`, 0, 1)
+    string(event.trigger_reason, `${path}.trigger_reason`)
+    string(event.dependency, `${path}.dependency`)
+    unitFraction(event.expected_load_after, `${path}.expected_load_after`)
+    return 0
+  }
+  if (kind === "tool_change") {
+    keys(event, path, ["kind", "required_tool_class", "transition_intent"])
+    string(event.required_tool_class, `${path}.required_tool_class`)
+    string(event.transition_intent, `${path}.transition_intent`)
+    return 0
+  }
+  if (kind === "barrier") {
+    keys(event, path, ["kind", "intent"])
+    string(event.intent, `${path}.intent`)
+    return 0
+  }
+  throw new ContractError("wrong_enum", `${path}.kind`, kind)
 }
 
 function inkProgram(result: JsonObject, path: string, options: ReadOptions): void {
@@ -658,64 +739,13 @@ function inkProgram(result: JsonObject, path: string, options: ReadOptions): voi
     const state = object(result[name], `${path}.${name}`)
     keys(state, `${path}.${name}`, ["ink_id","load_fraction"])
     string(state.ink_id, `${path}.${name}.ink_id`)
-    const load = number(state.load_fraction, `${path}.${name}.load_fraction`)
-    if (load < 0 || load > 1) throw new ContractError("out_of_range", `${path}.${name}.load_fraction`, "expected [0,1]")
+    unitFraction(state.load_fraction, `${path}.${name}.load_fraction`)
   }
   const events = array(result.events, `${path}.events`)
   if (!events.length) throw new ContractError("wrong_length", `${path}.events`, "at least one event is required")
   let materialLength = 0
   events.forEach((raw, index) => {
-    const event = object(raw, `${path}.events[${index}]`)
-    const kind = string(event.kind, `${path}.events[${index}].kind`)
-    if (kind === "stroke") {
-      keys(event, `${path}.events[${index}]`, ["kind","curve","start_choice","allowed_tool_class","speed_m_s","orientation_tolerance_rad","contact_envelope_m","research_depth_band_m","ordering_rationale"])
-      curve(event.curve, `${path}.events[${index}].curve`, options, false, result.schema === "tatbot.ink-program/2")
-      for (const rawPoint of array(object(event.curve, path).coordinates, path)) {
-        const point = object(rawPoint, path)
-        if (point.target_sha256 !== undefined && point.target_sha256 !== result.surface_placement_sha256) throw new ContractError("wrong_target", `${path}.events[${index}].curve`, "curve differs from program placement")
-      }
-      materialLength += number(
-        object(event.curve, `${path}.events[${index}].curve`).rest_surface_arc_length_m,
-        `${path}.events[${index}].curve.rest_surface_arc_length_m`,
-      )
-      if (!["start", "end"].includes(string(event.start_choice, `${path}.events[${index}].start_choice`))) {
-        throw new ContractError("wrong_enum", `${path}.events[${index}].start_choice`, String(event.start_choice))
-      }
-      string(event.allowed_tool_class, `${path}.events[${index}].allowed_tool_class`)
-      if (number(event.speed_m_s, `${path}.events[${index}].speed_m_s`) <= 0) {
-        throw new ContractError("out_of_range", `${path}.events[${index}].speed_m_s`, "must be positive")
-      }
-      if (number(event.orientation_tolerance_rad, `${path}.events[${index}].orientation_tolerance_rad`) < 0) {
-        throw new ContractError("out_of_range", `${path}.events[${index}].orientation_tolerance_rad`, "must be nonnegative")
-      }
-      orderedPair(event.contact_envelope_m, `${path}.events[${index}].contact_envelope_m`)
-      if (event.research_depth_band_m !== null) {
-        orderedPair(event.research_depth_band_m, `${path}.events[${index}].research_depth_band_m`)
-      }
-      string(event.ordering_rationale, `${path}.events[${index}].ordering_rationale`)
-    } else if (kind === "pen_transition") {
-      keys(event, `${path}.events[${index}]`, ["kind","state"])
-      if (!["lift", "approach", "contact_intent", "retract"].includes(string(event.state, `${path}.events[${index}].state`))) {
-        throw new ContractError("wrong_enum", `${path}.events[${index}].state`, String(event.state))
-      }
-    } else if (kind === "dip") {
-      keys(event, `${path}.events[${index}]`, ["kind","ink_id","target_load","trigger_reason","dependency","expected_load_after"])
-      string(event.ink_id, `${path}.events[${index}].ink_id`)
-      orderedPair(event.target_load, `${path}.events[${index}].target_load`, 0, 1)
-      string(event.trigger_reason, `${path}.events[${index}].trigger_reason`)
-      string(event.dependency, `${path}.events[${index}].dependency`)
-      const expectedLoad = number(event.expected_load_after, `${path}.events[${index}].expected_load_after`)
-      if (expectedLoad < 0 || expectedLoad > 1) {
-        throw new ContractError("out_of_range", `${path}.events[${index}].expected_load_after`, "expected [0,1]")
-      }
-    } else if (kind === "tool_change") {
-      keys(event, `${path}.events[${index}]`, ["kind","required_tool_class","transition_intent"])
-      string(event.required_tool_class, `${path}.events[${index}].required_tool_class`)
-      string(event.transition_intent, `${path}.events[${index}].transition_intent`)
-    } else if (kind === "barrier") {
-      keys(event, `${path}.events[${index}]`, ["kind","intent"])
-      string(event.intent, `${path}.events[${index}].intent`)
-    } else throw new ContractError("wrong_enum", `${path}.events[${index}].kind`, kind)
+    materialLength += inkEvent(raw, `${path}.events[${index}]`, path, result, options)
   })
   const declaredLength = number(result.total_material_path_length_m, `${path}.total_material_path_length_m`)
   if (declaredLength < 0) {
@@ -758,8 +788,210 @@ function registration(result: JsonObject, path: string, options: ReadOptions): v
   if (!cells.length) throw new ContractError("wrong_length", `${path}.supported_cells`, "at least one required")
   cells.forEach((entry, index) => integer(entry, `${path}.supported_cells[${index}]`))
   numbers(result.covariance, `${path}.covariance`, 36)
-  const confidence = number(result.confidence, `${path}.confidence`)
-  if (confidence < 0 || confidence > 1) throw new ContractError("out_of_range", `${path}.confidence`, "expected [0,1]")
+  unitFraction(result.confidence, `${path}.confidence`)
+  provenance(result.provenance, `${path}.provenance`)
+}
+
+function checkToolBindings(toolClass: string, inkEvents: JsonObject[], programPath: string): void {
+  inkEvents.forEach((event, index) => {
+    let requiredClass: unknown
+    if (event.kind === "stroke") requiredClass = event.allowed_tool_class
+    else if (event.kind === "tool_change") requiredClass = event.required_tool_class
+    if (requiredClass !== undefined && requiredClass !== toolClass) {
+      throw new ContractError(
+        "execution_binding_mismatch",
+        `${programPath}.ink_program.events[${index}]`,
+        `requires tool class ${String(requiredClass)}; execution binds ${toolClass}`,
+      )
+    }
+  })
+}
+
+function executionPalette(
+  value: unknown,
+  palettePath: string,
+  inkProgramValue: JsonObject,
+  inkEvents: JsonObject[],
+  programPath: string,
+): void {
+  const palette = object(value, palettePath)
+  keys(palette, palettePath, ["snapshot_sha256", "load_state_sha256", "resolved_caps"])
+  sha(palette.snapshot_sha256, `${palettePath}.snapshot_sha256`)
+  sha(palette.load_state_sha256, `${palettePath}.load_state_sha256`)
+  const caps = array(palette.resolved_caps, `${palettePath}.resolved_caps`)
+  if (!caps.length) throw new ContractError("wrong_length", `${palettePath}.resolved_caps`, "at least one required")
+  const capInks = new Set<string>()
+  const capSlots = new Set<number>()
+  caps.forEach((raw, index) => {
+    const capPath = `${palettePath}.resolved_caps[${index}]`
+    const cap = object(raw, capPath)
+    keys(cap, capPath, ["ink_id", "slot", "robot_base_from_cap"])
+    const inkId = string(cap.ink_id, `${capPath}.ink_id`)
+    const slot = integer(cap.slot, `${capPath}.slot`)
+    if (capInks.has(inkId) || capSlots.has(slot)) {
+      throw new ContractError(
+        "execution_binding_mismatch",
+        capPath,
+        "ink IDs and cap slots must be unique",
+      )
+    }
+    capInks.add(inkId)
+    capSlots.add(slot)
+    matrix(cap.robot_base_from_cap, `${capPath}.robot_base_from_cap`)
+  })
+  const requiredInks = new Set<string>()
+  for (const name of ["initial_ink_state", "predicted_ink_state"]) {
+    const state = object(inkProgramValue[name], `${programPath}.ink_program.${name}`)
+    requiredInks.add(string(state.ink_id, `${programPath}.ink_program.${name}.ink_id`))
+  }
+  inkEvents.forEach((event, index) => {
+    if (event.kind === "dip") {
+      requiredInks.add(string(event.ink_id, `${programPath}.ink_program.events[${index}].ink_id`))
+    }
+  })
+  const missingInks = [...requiredInks].filter((inkId) => !capInks.has(inkId)).sort()
+  if (missingInks.length) {
+    throw new ContractError(
+      "execution_binding_mismatch",
+      `${palettePath}.resolved_caps`,
+      `missing ink IDs: ${missingInks.join(", ")}`,
+    )
+  }
+}
+
+function executionExactEvents(value: unknown, eventsPath: string, inkEvents: JsonObject[]): void {
+  const exactEvents = array(value, eventsPath)
+  if (!exactEvents.length) throw new ContractError("wrong_length", eventsPath, "at least one required")
+  const actualEventIndices: number[] = []
+  let previousStop = 0
+  exactEvents.forEach((raw, index) => {
+    const eventPath = `${eventsPath}[${index}]`
+    const event = object(raw, eventPath)
+    keys(event, eventPath, ["ink_event_index", "kind", "sample_range"])
+    const inkEventIndex = integer(event.ink_event_index, `${eventPath}.ink_event_index`)
+    const kind = string(event.kind, `${eventPath}.kind`)
+    if (inkEventIndex >= inkEvents.length || inkEvents[inkEventIndex].kind !== kind) {
+      throw new ContractError(
+        "execution_binding_mismatch",
+        eventPath,
+        "does not identify the same embedded ink event",
+      )
+    }
+    actualEventIndices.push(inkEventIndex)
+    const sampleRange = array(event.sample_range, `${eventPath}.sample_range`, 2).map(
+      (entry, rangeIndex) => integer(entry, `${eventPath}.sample_range[${rangeIndex}]`),
+    )
+    if (sampleRange[1] <= sampleRange[0]) {
+      throw new ContractError("out_of_range", `${eventPath}.sample_range`, "range must be nonempty")
+    }
+    if (index > 0 && sampleRange[0] < previousStop) {
+      throw new ContractError(
+        "trajectory_discontinuous",
+        `${eventPath}.sample_range`,
+        "sample ranges overlap or run backward",
+      )
+    }
+    previousStop = sampleRange[1]
+  })
+  const expectedEventIndices = inkEvents.flatMap((event, index) => event.kind === "stroke" ? [index] : [])
+  if (actualEventIndices.length !== expectedEventIndices.length ||
+      actualEventIndices.some((eventIndex, index) => eventIndex !== expectedEventIndices[index])) {
+    throw new ContractError(
+      "execution_binding_mismatch",
+      eventsPath,
+      "must map every stroke exactly once in ink-program order",
+    )
+  }
+}
+
+function executionProgram(result: JsonObject, path: string): void {
+  const inkProgramValue = object(result.ink_program, `${path}.ink_program`)
+  const bodyStateValue = object(result.body_state, `${path}.body_state`)
+  const registrationValue = object(result.surface_registration, `${path}.surface_registration`)
+  if (registrationValue.body_state_sha256 !== bodyStateValue.content_sha256) {
+    throw new ContractError(
+      "wrong_hash",
+      `${path}.surface_registration.body_state_sha256`,
+      "does not bind the embedded body state",
+    )
+  }
+  const measured = object(result.measured_surface, `${path}.measured_surface`)
+  keys(measured, `${path}.measured_surface`, ["schema", "path", "sha256"])
+  if (measured.schema !== "tatbot.surface/1") {
+    throw new ContractError("wrong_schema", `${path}.measured_surface.schema`, String(measured.schema))
+  }
+  string(measured.path, `${path}.measured_surface.path`)
+  const measuredDigest = sha(measured.sha256, `${path}.measured_surface.sha256`)
+  if (registrationValue.measured_surface_sha256 !== measuredDigest) {
+    throw new ContractError(
+      "wrong_hash",
+      `${path}.surface_registration.measured_surface_sha256`,
+      "does not bind the measured surface",
+    )
+  }
+
+  const tool = object(result.tool, `${path}.tool`)
+  keys(tool, `${path}.tool`, ["id", "datasheet_sha256", "class"])
+  string(tool.id, `${path}.tool.id`)
+  sha(tool.datasheet_sha256, `${path}.tool.datasheet_sha256`)
+  const toolClass = string(tool.class, `${path}.tool.class`)
+  const inkEvents = array(inkProgramValue.events, `${path}.ink_program.events`).map(
+    (event, index) => object(event, `${path}.ink_program.events[${index}]`),
+  )
+  checkToolBindings(toolClass, inkEvents, path)
+
+  const robot = object(result.robot, `${path}.robot`)
+  keys(robot, `${path}.robot`, ["id", "urdf_sha256"])
+  string(robot.id, `${path}.robot.id`)
+  sha(robot.urdf_sha256, `${path}.robot.urdf_sha256`)
+
+  const support = object(result.support, `${path}.support`)
+  keys(support, `${path}.support`, ["kind", "configuration_sha256"])
+  string(support.kind, `${path}.support.kind`)
+  sha(support.configuration_sha256, `${path}.support.configuration_sha256`)
+
+  executionPalette(result.palette, `${path}.palette`, inkProgramValue, inkEvents, path)
+
+  const calibration = object(result.calibration, `${path}.calibration`)
+  keys(calibration, `${path}.calibration`, ["sha256", "captured_utc"])
+  const calibrationDigest = sha(calibration.sha256, `${path}.calibration.sha256`)
+  utcTimestamp(calibration.captured_utc, `${path}.calibration.captured_utc`)
+  if (registrationValue.calibration_sha256 !== calibrationDigest) {
+    throw new ContractError(
+      "execution_binding_mismatch",
+      `${path}.surface_registration.calibration_sha256`,
+      "does not bind the execution calibration",
+    )
+  }
+
+  executionExactEvents(result.exact_events, `${path}.exact_events`, inkEvents)
+
+  const uncertainty = object(result.uncertainty, `${path}.uncertainty`)
+  keys(uncertainty, `${path}.uncertainty`, ["registration_sigma_m", "surface_sigma_m"])
+  if (number(uncertainty.registration_sigma_m, `${path}.uncertainty.registration_sigma_m`) < 0 ||
+      number(uncertainty.surface_sigma_m, `${path}.uncertainty.surface_sigma_m`) < 0) {
+    throw new ContractError("out_of_range", `${path}.uncertainty`, "uncertainty must be nonnegative")
+  }
+
+  const preflight = object(result.preflight, `${path}.preflight`)
+  keys(preflight, `${path}.preflight`, ["observed_cells_only", "max_surface_age_s", "policy_sha256"])
+  if (boolean(preflight.observed_cells_only, `${path}.preflight.observed_cells_only`) !== true) {
+    throw new ContractError("wrong_value", `${path}.preflight.observed_cells_only`, "must be true")
+  }
+  if (number(preflight.max_surface_age_s, `${path}.preflight.max_surface_age_s`) <= 0) {
+    throw new ContractError("out_of_range", `${path}.preflight.max_surface_age_s`, "must be positive")
+  }
+  sha(preflight.policy_sha256, `${path}.preflight.policy_sha256`)
+
+  const samples = object(result.samples_manifest, `${path}.samples_manifest`)
+  keys(samples, `${path}.samples_manifest`, ["schema", "path", "sha256", "sidecar_path", "sidecar_sha256"])
+  if (samples.schema !== "tatbot.draw-samples/1") {
+    throw new ContractError("wrong_schema", `${path}.samples_manifest.schema`, String(samples.schema))
+  }
+  string(samples.path, `${path}.samples_manifest.path`)
+  sha(samples.sha256, `${path}.samples_manifest.sha256`)
+  string(samples.sidecar_path, `${path}.samples_manifest.sidecar_path`)
+  sha(samples.sidecar_sha256, `${path}.samples_manifest.sidecar_sha256`)
   provenance(result.provenance, `${path}.provenance`)
 }
 
@@ -783,182 +1015,7 @@ async function nested(value: unknown, schema: HumanRepSchema, path: string, opti
     await nested(result.ink_program, "tatbot.ink-program/1", `${path}.ink_program`, options)
     await nested(result.body_state, "tatbot.body-state/1", `${path}.body_state`, options)
     await nested(result.surface_registration, "tatbot.surface-registration/1", `${path}.surface_registration`, options)
-    const inkProgramValue = object(result.ink_program, `${path}.ink_program`)
-    const bodyStateValue = object(result.body_state, `${path}.body_state`)
-    const registrationValue = object(result.surface_registration, `${path}.surface_registration`)
-    if (registrationValue.body_state_sha256 !== bodyStateValue.content_sha256) {
-      throw new ContractError(
-        "wrong_hash",
-        `${path}.surface_registration.body_state_sha256`,
-        "does not bind the embedded body state",
-      )
-    }
-    const measured = object(result.measured_surface, `${path}.measured_surface`)
-    keys(measured, `${path}.measured_surface`, ["schema","path","sha256"])
-    if (measured.schema !== "tatbot.surface/1") throw new ContractError("wrong_schema", `${path}.measured_surface.schema`, String(measured.schema))
-    string(measured.path, `${path}.measured_surface.path`)
-    const measuredDigest = sha(measured.sha256, `${path}.measured_surface.sha256`)
-    if (registrationValue.measured_surface_sha256 !== measuredDigest) {
-      throw new ContractError(
-        "wrong_hash",
-        `${path}.surface_registration.measured_surface_sha256`,
-        "does not bind the measured surface",
-      )
-    }
-
-    const tool = object(result.tool, `${path}.tool`)
-    keys(tool, `${path}.tool`, ["id","datasheet_sha256","class"])
-    string(tool.id, `${path}.tool.id`)
-    sha(tool.datasheet_sha256, `${path}.tool.datasheet_sha256`)
-    const toolClass = string(tool.class, `${path}.tool.class`)
-    const inkEvents = array(inkProgramValue.events, `${path}.ink_program.events`).map(
-      (event, index) => object(event, `${path}.ink_program.events[${index}]`),
-    )
-    inkEvents.forEach((inkEvent, index) => {
-      let requiredClass: unknown
-      if (inkEvent.kind === "stroke") requiredClass = inkEvent.allowed_tool_class
-      else if (inkEvent.kind === "tool_change") requiredClass = inkEvent.required_tool_class
-      if (requiredClass !== undefined && requiredClass !== toolClass) {
-        throw new ContractError(
-          "execution_binding_mismatch",
-          `${path}.ink_program.events[${index}]`,
-          `requires tool class ${String(requiredClass)}; execution binds ${toolClass}`,
-        )
-      }
-    })
-
-    const robot = object(result.robot, `${path}.robot`)
-    keys(robot, `${path}.robot`, ["id","urdf_sha256"])
-    string(robot.id, `${path}.robot.id`)
-    sha(robot.urdf_sha256, `${path}.robot.urdf_sha256`)
-
-    const support = object(result.support, `${path}.support`)
-    keys(support, `${path}.support`, ["kind","configuration_sha256"])
-    string(support.kind, `${path}.support.kind`)
-    sha(support.configuration_sha256, `${path}.support.configuration_sha256`)
-
-    const palette = object(result.palette, `${path}.palette`)
-    keys(palette, `${path}.palette`, ["snapshot_sha256","load_state_sha256","resolved_caps"])
-    sha(palette.snapshot_sha256, `${path}.palette.snapshot_sha256`)
-    sha(palette.load_state_sha256, `${path}.palette.load_state_sha256`)
-    const caps = array(palette.resolved_caps, `${path}.palette.resolved_caps`)
-    if (!caps.length) throw new ContractError("wrong_length", `${path}.palette.resolved_caps`, "at least one required")
-    const capInks = new Set<string>()
-    const capSlots = new Set<number>()
-    caps.forEach((raw, index) => {
-      const cap = object(raw, `${path}.palette.resolved_caps[${index}]`)
-      keys(cap, `${path}.palette.resolved_caps[${index}]`, ["ink_id","slot","robot_base_from_cap"])
-      const inkId = string(cap.ink_id, `${path}.palette.resolved_caps[${index}].ink_id`)
-      const slot = integer(cap.slot, `${path}.palette.resolved_caps[${index}].slot`)
-      if (capInks.has(inkId) || capSlots.has(slot)) {
-        throw new ContractError(
-          "execution_binding_mismatch",
-          `${path}.palette.resolved_caps[${index}]`,
-          "ink IDs and cap slots must be unique",
-        )
-      }
-      capInks.add(inkId)
-      capSlots.add(slot)
-      matrix(cap.robot_base_from_cap, `${path}.palette.resolved_caps[${index}].robot_base_from_cap`)
-    })
-    const requiredInks = new Set<string>()
-    for (const name of ["initial_ink_state", "predicted_ink_state"]) {
-      const state = object(inkProgramValue[name], `${path}.ink_program.${name}`)
-      requiredInks.add(string(state.ink_id, `${path}.ink_program.${name}.ink_id`))
-    }
-    inkEvents.forEach((inkEvent, index) => {
-      if (inkEvent.kind === "dip") {
-        requiredInks.add(string(inkEvent.ink_id, `${path}.ink_program.events[${index}].ink_id`))
-      }
-    })
-    const missingInks = [...requiredInks].filter((inkId) => !capInks.has(inkId)).sort()
-    if (missingInks.length) {
-      throw new ContractError(
-        "execution_binding_mismatch",
-        `${path}.palette.resolved_caps`,
-        `missing ink IDs: ${missingInks.join(", ")}`,
-      )
-    }
-
-    const calibration = object(result.calibration, `${path}.calibration`)
-    keys(calibration, `${path}.calibration`, ["sha256","captured_utc"])
-    const calibrationDigest = sha(calibration.sha256, `${path}.calibration.sha256`)
-    utcTimestamp(calibration.captured_utc, `${path}.calibration.captured_utc`)
-    if (registrationValue.calibration_sha256 !== calibrationDigest) {
-      throw new ContractError(
-        "execution_binding_mismatch",
-        `${path}.surface_registration.calibration_sha256`,
-        "does not bind the execution calibration",
-      )
-    }
-
-    const exactEvents = array(result.exact_events, `${path}.exact_events`)
-    if (!exactEvents.length) throw new ContractError("wrong_length", `${path}.exact_events`, "at least one required")
-    const actualEventIndices: number[] = []
-    let previousStop = 0
-    exactEvents.forEach((raw, index) => {
-      const event = object(raw, `${path}.exact_events[${index}]`)
-      keys(event, `${path}.exact_events[${index}]`, ["ink_event_index","kind","sample_range"])
-      const inkEventIndex = integer(event.ink_event_index, `${path}.exact_events[${index}].ink_event_index`)
-      const kind = string(event.kind, `${path}.exact_events[${index}].kind`)
-      if (inkEventIndex >= inkEvents.length || inkEvents[inkEventIndex].kind !== kind) {
-        throw new ContractError(
-          "execution_binding_mismatch",
-          `${path}.exact_events[${index}]`,
-          "does not identify the same embedded ink event",
-        )
-      }
-      actualEventIndices.push(inkEventIndex)
-      const sampleRange = array(event.sample_range, `${path}.exact_events[${index}].sample_range`, 2).map(
-        (entry, rangeIndex) => integer(entry, `${path}.exact_events[${index}].sample_range[${rangeIndex}]`),
-      )
-      if (sampleRange[1] <= sampleRange[0]) {
-        throw new ContractError("out_of_range", `${path}.exact_events[${index}].sample_range`, "range must be nonempty")
-      }
-      if (index > 0 && sampleRange[0] < previousStop) {
-        throw new ContractError(
-          "trajectory_discontinuous",
-          `${path}.exact_events[${index}].sample_range`,
-          "sample ranges overlap or run backward",
-        )
-      }
-      previousStop = sampleRange[1]
-    })
-    const expectedEventIndices = inkEvents.flatMap((inkEvent, index) => inkEvent.kind === "stroke" ? [index] : [])
-    if (actualEventIndices.length !== expectedEventIndices.length ||
-        actualEventIndices.some((eventIndex, index) => eventIndex !== expectedEventIndices[index])) {
-      throw new ContractError(
-        "execution_binding_mismatch",
-        `${path}.exact_events`,
-        "must map every stroke exactly once in ink-program order",
-      )
-    }
-
-    const uncertainty = object(result.uncertainty, `${path}.uncertainty`)
-    keys(uncertainty, `${path}.uncertainty`, ["registration_sigma_m","surface_sigma_m"])
-    if (number(uncertainty.registration_sigma_m, `${path}.uncertainty.registration_sigma_m`) < 0 ||
-        number(uncertainty.surface_sigma_m, `${path}.uncertainty.surface_sigma_m`) < 0) {
-      throw new ContractError("out_of_range", `${path}.uncertainty`, "uncertainty must be nonnegative")
-    }
-
-    const preflight = object(result.preflight, `${path}.preflight`)
-    keys(preflight, `${path}.preflight`, ["observed_cells_only","max_surface_age_s","policy_sha256"])
-    if (boolean(preflight.observed_cells_only, `${path}.preflight.observed_cells_only`) !== true) {
-      throw new ContractError("wrong_value", `${path}.preflight.observed_cells_only`, "must be true")
-    }
-    if (number(preflight.max_surface_age_s, `${path}.preflight.max_surface_age_s`) <= 0) {
-      throw new ContractError("out_of_range", `${path}.preflight.max_surface_age_s`, "must be positive")
-    }
-    sha(preflight.policy_sha256, `${path}.preflight.policy_sha256`)
-
-    const samples = object(result.samples_manifest, `${path}.samples_manifest`)
-    keys(samples, `${path}.samples_manifest`, ["schema","path","sha256","sidecar_path","sidecar_sha256"])
-    if (samples.schema !== "tatbot.draw-samples/1") throw new ContractError("wrong_schema", `${path}.samples_manifest.schema`, String(samples.schema))
-    string(samples.path, `${path}.samples_manifest.path`)
-    sha(samples.sha256, `${path}.samples_manifest.sha256`)
-    string(samples.sidecar_path, `${path}.samples_manifest.sidecar_path`)
-    sha(samples.sidecar_sha256, `${path}.samples_manifest.sidecar_sha256`)
-    provenance(result.provenance, `${path}.provenance`)
+    executionProgram(result, path)
   }
   const actual = await canonicalDigest(result)
   if (result.content_sha256 !== actual) {

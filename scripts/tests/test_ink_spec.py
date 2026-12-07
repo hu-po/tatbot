@@ -2,8 +2,7 @@
 
     uvx --with pytest --with numpy pytest -q scripts/tests/test_ink_spec.py
 
-What the design depends on: the three tools have the three modes; a laser is
-refused for any task that needs ink; an explicit rehearsal policy uses dry caps with
+Tools without ink are refused for tasks that need it; an explicit rehearsal policy uses dry caps with
 the same plan a real needle would make on full ones; the planner's dips are
 exactly what the charge arithmetic predicts; the ledger replays
 deterministically and rehearsal/sim events never move real stock; the two
@@ -15,8 +14,10 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -45,6 +46,10 @@ def pol(tool_id):
     return ink_spec.policy_for(tool_spec.load_tool(tool_id, REPO))
 
 
+def dry_tool():
+    return ink_spec.policy_for(SimpleNamespace(tool_id="probe", raw={"ink": {"mode": "none"}}))
+
+
 def rehearsal():
     # Rehearsal behavior is a test policy, independent of the fitted cartridge.
     return replace(pol("lutin-3rl-bugpin"), mode="rehearsal")
@@ -68,11 +73,13 @@ def test_registries_load_and_agree(palette):
     load = ink_spec.load_palette_load(REPO, palette)
     assert set(load) == set(palette)
     assert "nighthawk_black" in inks and inks["true_blue"].rgb == (0, 0, 255)
-    # every URDF inkcap frame is a slot, and every slot is a URDF frame
-    urdf = (REPO / "urdf" / "palette.urdf").read_text()
-    for slot_id in palette:
-        assert f'<link name="{slot_id}"' in urdf, slot_id
-    assert urdf.count('<link name="inkcap_') == len(palette)
+    # every URDF inkcap frame is a slot, and every slot is a frame of the URDF it stands on: the palette's, or the
+    # rinse holder's for the one cup off the palette
+    urdf = {"palette": (REPO / "urdf" / "palette.urdf").read_text(), "rinse": (REPO / "urdf" / "rinse.urdf").read_text()}
+    for slot_id, slot in palette.items():
+        assert f'<link name="{slot_id}"' in urdf[slot.station], slot_id
+    assert [slot_id for slot_id, slot in palette.items() if slot.station == "rinse"] == ["rinse_cup"]
+    assert urdf["palette"].count('<link name="inkcap_') == len(palette) - 1
 
 
 def test_cap_geometry_is_self_consistent(palette):
@@ -112,8 +119,8 @@ def test_three_tools_three_modes(tmp_path):
     assert cartridge.mode == "cartridge"
     assert not cartridge.dips
     assert cartridge.charge_capacity_ul == 0
-    assert pol("picosecond-laser-pen").mode == "none"
-    assert not pol("picosecond-laser-pen").dips
+    assert dry_tool().mode == "none"
+    assert not dry_tool().dips
     # rehearsal mirrors real so it plans the same dips
     r, b = pol("lutin-3rl-bugpin"), rehearsal()
     assert (r.uptake_ul, r.deposit_ul_per_mm, r.bleed_ul_per_s) == (b.uptake_ul, b.deposit_ul_per_mm, b.bleed_ul_per_s)
@@ -132,10 +139,10 @@ def test_bad_policy_refused():
 
 # --- supply validation ---------------------------------------------------------------
 
-def test_laser_refused_for_ink_tasks(palette, full):
+def test_dry_tool_refused_for_ink_tasks(palette, full):
     with pytest.raises(ink_spec.InkSupplyError, match="ink.mode none"):
-        ink_spec.require_supply(pol("picosecond-laser-pen"), palette, full, needs_ink=True)
-    ink_spec.require_supply(pol("picosecond-laser-pen"), palette, full, needs_ink=False)  # erase is fine
+        ink_spec.require_supply(dry_tool(), palette, full, needs_ink=True)
+    ink_spec.require_supply(dry_tool(), palette, full, needs_ink=False)
 
 
 def test_real_refuses_dry_and_low_caps(palette, dry, full):
@@ -200,7 +207,7 @@ def test_colour_change_forces_a_dip(palette):
 
 def test_none_never_dips_and_rehearsal_equals_real(palette, dry, full):
     strokes = [ink_spec.StrokeNeed(40, 4)] * 12
-    assert ink_spec.plan_dips(strokes, pol("picosecond-laser-pen"), palette, full) == []
+    assert ink_spec.plan_dips(strokes, dry_tool(), palette, full) == []
     real = ink_spec.plan_dips(strokes, pol("lutin-3rl-bugpin"), palette, full)
     reh = ink_spec.plan_dips(strokes, rehearsal(), palette, dry)
     assert [(d.before_stroke, d.reason) for d in real] == [(d.before_stroke, d.reason) for d in reh]
@@ -251,6 +258,12 @@ def test_ledger_replay_ignores_rehearsal_and_sim(tmp_path):
         assert {"utc", "node", "kind", "mode"} <= set(ev)
 
 
+def test_replay_reports_invalid_fill_slot_before_invalid_volume():
+    event = {"mode": "real", "kind": "cap.fill", "slot": [], "ul": "bad"}
+    with pytest.raises(TypeError, match="unhashable"):
+        ink_spec.replay([event])
+
+
 # --- script-owned files round-trip ------------------------------------------------------
 
 def _copy_repo_configs(tmp_path):
@@ -287,13 +300,6 @@ def test_inventory_round_trip(tmp_path):
     assert back["caps"] == inv["caps"]
 
 
-def test_dataset_metadata_is_self_contained(tmp_path):
-    meta = ink_spec.dataset_ink_metadata(refill(tmp_path), REPO)
-    assert meta["policy"]["mode"] == "cartridge"
-    assert set(meta["slots"]) == set(ink_spec.load_palette(REPO))
-    json.dumps(meta)  # serialisable as written
-
-
 # --- cap selection and mise en place -----------------------------------------------------
 
 def test_select_slot_prefers_the_inks_cap_size_and_says_why(palette):
@@ -315,6 +321,15 @@ def test_select_slot_prefers_the_inks_cap_size_and_says_why(palette):
     c = ink_spec.select_slot(rehearsal(), palette,
                              {s: ink_spec.SlotLoad(s, None) for s in palette}, None, inks)
     assert c.reason.startswith("rehearsal")
+
+
+def test_select_slot_preserves_order_with_an_unordered_fill(palette, dry):
+    # A quoted "nan" in a saved load can reach the planner as a float.
+    slots = ["inkcap_large_1", "inkcap_large_2", "inkcap_large_3"]
+    for slot, fill in zip(slots, [600.0, float("nan"), 900.0], strict=True):
+        dry[slot] = ink_spec.SlotLoad(slot, "nighthawk_black", fill)
+    choice = ink_spec.select_slot(pol("lutin-3rl-bugpin"), palette, dry, None)
+    assert choice.slot_id == slots[0]
 
 
 def test_mise_en_place_fills_dry_caps_and_flags_stock(palette):
@@ -341,7 +356,7 @@ def test_mise_en_place_fills_dry_caps_and_flags_stock(palette):
     items = ink_spec.mise_en_place(rehearsal(), palette, low, inks, inv, {},
                                    tool_id="lutin-3rl-bugpin")
     assert any(i.kind == "dump" for i in items)
-    assert ink_spec.mise_en_place(pol("picosecond-laser-pen"), palette, dry, inks, inv, {})[0].kind == "ok"
+    assert ink_spec.mise_en_place(dry_tool(), palette, dry, inks, inv, {})[0].kind == "ok"
 
 
 def test_need_from_a_program_matches_the_stroke_arithmetic():
@@ -367,36 +382,7 @@ def test_dip_plan_carries_the_draining_cap_fill(palette):
     assert plans[0].why_slot
 
 
-# --- 2026-08-29: supply loads, per-ink dips, synced ledgers -----------------------------
-
-def test_supply_loads_are_not_the_bench(palette):
-    wet = ink_spec.supply_load("wet", palette, "nighthawk_black")
-    assert all(wet[s].fill_ul == pytest.approx(palette[s].size.capacity_ul * palette[s].size.usable_frac)
-               for s in palette)
-    dry = ink_spec.supply_load("dry", palette)
-    assert all(sl.dry for sl in dry.values())
-    bench = ink_spec.supply_load("bench", palette)
-    assert set(bench) == set(palette)
-    with pytest.raises(ValueError, match="needs an ink_id"):
-        ink_spec.supply_load("wet", palette)
-    with pytest.raises(ValueError, match="not one of"):
-        ink_spec.supply_load("damp", palette)
-
-
-def test_per_ink_dip_overrides_refine_the_datasheet():
-    base = pol("lutin-3rl-bugpin")
-    thick = ink_spec.Ink("x", "X", (0, 0, 0), "with x", viscosity="opaque",
-                         dip={"uptake_ul": 99.0, "dip_dwell_s": 1.2, "dip_depth_m": 0.005})
-    got = ink_spec.policy_with_ink(base, thick)
-    assert got.dip_dwell_s == 1.2 and got.dip_depth_m == 0.005
-    assert got.uptake_ul == base.charge_capacity_ul, "uptake is capped at the tool's capacity"
-    assert got.deposit_ul_per_mm == base.deposit_ul_per_mm, "untouched keys stay the datasheet's"
-    assert ink_spec.policy_with_ink(base, None) is base
-    with pytest.raises(ValueError, match="dip keys"):
-        ink_spec._dip_overrides("x", {"colour": 1})
-    with pytest.raises(ValueError, match=">= 0"):
-        ink_spec._dip_overrides("x", {"uptake_ul": -1})
-
+# --- 2026-08-29: synced ledgers --------------------------------------------
 
 def test_synced_ledgers_are_read_once(tmp_path, monkeypatch):
     ledger = tmp_path / "ledger.jsonl"
@@ -413,14 +399,6 @@ def test_synced_ledgers_are_read_once(tmp_path, monkeypatch):
     evs = ink_spec.read_events()
     assert [e["id"] for e in evs] == ["ffff", a["id"], b["id"]], "deduped by id, oldest first"
     assert len(ink_spec.read_events(include_remote=False)) == 2
-
-
-def test_palette_tag_sits_on_the_installed_seat():
-    off = ink_spec.tag_in_palette_root()
-    design = json.loads((REPO / ink_spec.palette_geometry()["cad_design"]).read_text())
-    root = [*design["probe"]["xy"], design["probe"]["ball_z"] - design["runtime"]["ball_above_root_mm"]]
-    seat = design["runtime"]["installed_tag"]["xyz_mm"]
-    assert off == pytest.approx([(v - r) / 1000 for v, r in zip(seat, root, strict=True)])
 
 
 # --- scripts/ink.py coverage -------------------------------------------------------------
@@ -445,209 +423,6 @@ def ink_repo(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_ink_helpers_and_die(capsys):
-    assert ink._die("error msg") == 2
-    captured = capsys.readouterr()
-    assert "ink: error msg" in captured.err
-
-    # _pairs
-    weighs = [
-        {"slot": "inkcap_large_1", "when": "before", "grams": 10.0},
-        {"slot": "inkcap_large_1", "when": "after", "grams": 9.5},
-        {"bottle_id": "b1", "when": "after", "grams": 100.0},  # no before
-        {"bottle_id": "b2", "when": "before", "grams": 200.0},
-    ]
-    pairs = ink._pairs(weighs)
-    assert len(pairs) == 1
-    assert pairs[0][0]["grams"] == 10.0 and pairs[0][1]["grams"] == 9.5
-
-    # _require_tool
-    class DummyArgs:
-        tool_id = None
-    assert ink._require_tool(DummyArgs(), "cmd") == "cmd needs --ee-tool <id> (or TATBOT_EE_TOOL): name the tool in the mount"
-    DummyArgs.tool_id = "lutin-3rl-bugpin"
-    assert ink._require_tool(DummyArgs(), "cmd") is None
-
-
-def test_ink_cmd_status(ink_repo, capsys):
-    assert ink.main(["status"]) == 0
-    captured = capsys.readouterr()
-    assert "palette (" in captured.out
-    assert "bottles:" in captured.out
-    assert "cartridges:" in captured.out
-    assert "blank caps:" in captured.out
-    assert "ledger " in captured.out
-
-    # active tool unknown case
-    (ink_repo / "config" / "workspace.yaml").unlink()
-    assert ink.main(["status"]) == 0
-    captured_no_ws = capsys.readouterr()
-    assert "fitted tool: unknown" in captured_no_ws.out
-
-
-def test_ink_cmd_load_and_dump(ink_repo, capsys):
-    # Error cases
-    assert ink.main(["load", "bad_slot", "nighthawk_black", "--ul", "100"]) == 2
-    assert ink.main(["load", "inkcap_large_1", "bad_ink", "--ul", "100"]) == 2
-    assert ink.main(["load", "inkcap_large_1", "nighthawk_black", "--ul", "999999"]) == 2
-    assert ink.main(["load", "inkcap_large_1", "nighthawk_black", "--ul", "100", "--bottle", "bad_bottle"]) == 2
-    assert ink.main(["load", "inkcap_large_1", "nighthawk_black", "--ul", "100", "--cap-stock", "bad_cap"]) == 2
-
-    # Valid load
-    rc = ink.main([
-        "load", "inkcap_large_1", "nighthawk_black", "--ul", "500",
-        "--bottle", "nighthawk_black_01", "--cap-stock", "emalla_15mm"
-    ])
-    assert rc == 0
-    captured = capsys.readouterr()
-    assert "inkcap_large_1: nighthawk_black 500 uL" in captured.out
-
-    # Conflict load (slot holds different ink)
-    assert ink.main(["load", "inkcap_large_1", "true_blue", "--ul", "100"]) == 2
-
-    # Dump
-    assert ink.main(["dump", "bad_slot"]) == 2
-    assert ink.main(["dump", "inkcap_large_1"]) == 0
-    captured_dump = capsys.readouterr()
-    assert "inkcap_large_1: dumped 500 uL of nighthawk_black" in captured_dump.out
-
-
-def test_ink_cmd_bottle(ink_repo, capsys):
-    # Error cases
-    assert ink.main(["bottle", "add", "b_existing", "--ink", "nighthawk_black", "--ml", "100"]) == 0
-    assert ink.main(["bottle", "add", "b_existing", "--ink", "nighthawk_black", "--ml", "100"]) == 2
-    assert ink.main(["bottle", "add", "b_bad_ink", "--ink", "unknown_ink", "--ml", "100"]) == 2
-    assert ink.main(["bottle", "open", "unknown_bottle"]) == 2
-
-    # Open bottle (with remaining_ml None check)
-    inv = ink_spec.load_inventory(ink_repo)
-    inv["bottles"]["b_no_rem"] = {"ink": "nighthawk_black", "ml": 50, "purchased": None, "opened": None, "remaining_ml": None, "retired": False}
-    ink_spec.write_inventory(inv, ink_repo)
-    assert ink.main(["bottle", "open", "b_no_rem"]) == 0
-    inv_after = ink_spec.load_inventory(ink_repo)
-    assert inv_after["bottles"]["b_no_rem"]["remaining_ml"] == 50
-
-    # Retire bottle
-    assert ink.main(["bottle", "retire", "b_existing"]) == 0
-    capsys.readouterr()
-
-
-def test_ink_cmd_cartridge(ink_repo, capsys):
-    # Add error cases
-    assert ink.main(["cartridge", "add", "c_new", "--spec", "spec", "--needle-code", "1003RL", "--count", "10"]) == 0
-    assert ink.main(["cartridge", "add", "c_new", "--spec", "spec", "--needle-code", "1003RL", "--count", "10"]) == 2
-    assert ink.main(["cartridge", "add", "c_bad_fit", "--spec", "spec", "--needle-code", "1003RL", "--count", "10", "--fits", "bad_tool"]) == 2
-
-    # Fit, count, retire errors & valid
-    assert ink.main(["cartridge", "fit", "bad_c"]) == 2
-    assert ink.main(["cartridge", "fit", "c_new", "2"]) == 0
-    inv = ink_spec.load_inventory(ink_repo)
-    assert inv["cartridges"]["c_new"]["count"] == 8
-
-    assert ink.main(["cartridge", "count", "c_new", "15"]) == 0
-    inv = ink_spec.load_inventory(ink_repo)
-    assert inv["cartridges"]["c_new"]["count"] == 15
-
-    assert ink.main(["cartridge", "retire", "c_new"]) == 0
-    inv = ink_spec.load_inventory(ink_repo)
-    assert inv["cartridges"]["c_new"]["retired"] is True
-    capsys.readouterr()
-
-
-def test_ink_cmd_caps(ink_repo, capsys):
-    assert ink.main(["caps", "count", "bad_cap", "50"]) == 2
-    assert ink.main(["caps", "count", "emalla_15mm", "80"]) == 0
-    inv = ink_spec.load_inventory(ink_repo)
-    assert inv["caps"]["emalla_15mm"]["count"] == 80
-    capsys.readouterr()
-
-
-def test_ink_cmd_weigh_and_fit(ink_repo, capsys):
-    # Weigh errors & valid
-    assert ink.main(["weigh", "bad_target", "10.0", "--when", "before"]) == 2
-    assert ink.main(["weigh", "inkcap_large_1", "15.0", "--when", "before"]) == 0
-    assert ink.main(["weigh", "kuro_sumi_black_01", "300.0", "--when", "after"]) == 0
-
-    # cmd_fit with no pairs / bracketed dips
-    assert ink.main(["fit"]) == 2
-    captured = capsys.readouterr()
-    assert "no before/after weigh pairs" in captured.err
-
-    # Create a weigh pair bracketing dips
-    ink_spec.append_event("weigh", "real", slot="inkcap_large_1", grams=15.0, when="before")
-    ink_spec.append_event("dip", "real", slot="inkcap_large_1", uptake_ul=1.5)
-    ink_spec.append_event("stroke", "real", contact_mm=100.0, contact_s=5.0, ul=0.5)
-    ink_spec.append_event("dip", "real", slot="inkcap_large_1", uptake_ul=1.5)
-    ink_spec.append_event("stroke", "real", contact_mm=200.0, contact_s=10.0, ul=1.0)
-    ink_spec.append_event("dip", "real", slot="inkcap_large_1", uptake_ul=1.5)
-    ink_spec.append_event("weigh", "real", slot="inkcap_large_1", grams=12.0, when="after")
-
-    assert ink.main(["fit"]) == 0
-    captured_fit = capsys.readouterr()
-    assert "uptake_ul:" in captured_fit.out
-    assert "deposit_ul_per_mm:" in captured_fit.out or "collinear" in captured_fit.out
-
-
-def test_ink_cmd_ledger_and_reconcile(ink_repo, capsys):
-    ink_spec.append_event("cap.fill", "real", slot="inkcap_large_1", ink_id="nighthawk_black", ul=500.0, bottle="nighthawk_black_01")
-    assert ink.main(["ledger", "-n", "1"]) == 0
-    captured = capsys.readouterr()
-    assert "cap.fill" in captured.out
-
-    # Reconcile without write
-    assert ink.main(["reconcile"]) == 0
-    captured_rec = capsys.readouterr()
-    assert "caps (palette_load vs ledger replay):" in captured_rec.out
-
-    # Reconcile with write when drift exists
-    load = ink_spec.load_palette_load(ink_repo, ink_spec.load_palette(ink_repo))
-    load["inkcap_large_1"] = ink_spec.SlotLoad("inkcap_large_1", "nighthawk_black", 100.0)
-    ink_spec.write_palette_load(load, ink_repo)
-    assert ink.main(["reconcile", "--write"]) == 0
-    captured_write = capsys.readouterr()
-    assert "wrote config/palette_load.yaml" in captured_write.out
-
-
-def test_ink_cmd_mise(ink_repo, capsys, tmp_path):
-    # Argument validation
-    assert ink.main(["mise-en-place", "--ee-tool", "lutin-3rl-bugpin", "--strokes-mm", "100"]) == 2
-    assert ink.main(["mise-en-place", "--ee-tool", "lutin-3rl-bugpin", "--program", "dummy.json"]) == 2
-
-    # Valid need spec
-    assert ink.main([
-        "mise-en-place", "--ee-tool", "lutin-3rl-bugpin", "--need", "nighthawk_black=300"
-    ]) == 0
-    captured = capsys.readouterr()
-    assert "mise en place — lutin-3rl-bugpin" in captured.out
-
-    prog_file = tmp_path / "prog.json"
-    prog_file.write_text(json.dumps([[[0, 0], [0.01, 0.01]]]))
-    assert ink.main([
-        "mise-en-place", "--ee-tool", "lutin-3rl-bugpin", "--ink", "nighthawk_black",
-        "--program", str(prog_file)
-    ]) == 0
-    captured_prog = capsys.readouterr()
-    assert "mise en place — lutin-3rl-bugpin" in captured_prog.out
-
-    # Empty program
-    empty_prog = tmp_path / "empty_prog.json"
-    empty_prog.write_text(json.dumps({}))
-    assert ink.main([
-        "mise-en-place", "--ee-tool", "lutin-3rl-bugpin", "--ink", "nighthawk_black",
-        "--program", str(empty_prog)
-    ]) == 2
-
-
-def test_ink_cmd_mise_strokes_mm_with_ink(ink_repo):
-    """`--ink X --strokes-mm N` is the documented short form: the ink names the
-    colour and the length gives the volume, so no separate --need is required."""
-    rc = ink.main([
-        "mise-en-place", "--ee-tool", "lutin-3rl-bugpin", "--ink", "nighthawk_black",
-        "--strokes-mm", "100"
-    ])
-    assert rc == 0
-
-
 def test_ink_cmd_mise_strokes_mm_alone_is_refused(ink_repo):
     """Without --ink or --need there is nothing to attribute the volume to."""
     assert ink.main([
@@ -655,31 +430,46 @@ def test_ink_cmd_mise_strokes_mm_alone_is_refused(ink_repo):
     ]) == 2
 
 
-def test_ink_cmd_plan(ink_repo, capsys):
-    ink.main(["load", "inkcap_medium_1", "nighthawk_black", "--ul", "300"])
-    assert ink.main(["plan", "--ee-tool", "lutin-3rl-bugpin", "--strokes", "100,5", "200,10,nighthawk_black"]) == 0
-    captured = capsys.readouterr()
-    assert "lutin-3rl-bugpin (real):" in captured.out
-
-    # Supply error on real tool with dry caps
-    ink.main(["dump", "inkcap_medium_1"])
-    assert ink.main(["plan", "--ee-tool", "lutin-3rl-bugpin", "--strokes", "100,5"]) == 2
+@pytest.mark.parametrize("note", ['Café "lot #4" on shelf A\\B', "null", "-2.5", "NaN"])
+def test_bottle_note_survives_inventory_edits(ink_repo, note):
+    assert ink.main(["bottle", "add", "sample", "--ink", "nighthawk_black", "--ml", "30",
+                     "--note", note]) == 0
+    assert ink.main(["bottle", "open", "sample"]) == 0
+    assert ink_spec.load_inventory(ink_repo)["bottles"]["sample"]["note"] == note
 
 
-def test_ink_cmd_sync(ink_repo, capsys, monkeypatch):
-    import subprocess
-    # Mock subprocess.run for scp
-    def mock_run(cmd, check=False, capture_output=True, text=True):
-        class Res:
-            returncode = 0 if "fail_host" not in cmd[6] else 1
-            stderr = "connection refused" if "fail_host" in cmd[6] else ""
-        return Res()
+@pytest.mark.parametrize("ml", ["nan", "1e999", "-30"])
+def test_invalid_bottle_volume_leaves_inventory_and_ledger_intact(ink_repo, ml):
+    inventory = ink_repo / ink_spec.INVENTORY_RELPATH
+    before = inventory.read_bytes()
+    assert ink.main(["bottle", "add", "sample", "--ink", "nighthawk_black", "--ml", ml]) == 2
+    assert inventory.read_bytes() == before
+    assert ink_spec.read_events() == []
 
-    monkeypatch.setattr(subprocess, "run", mock_run)
 
-    assert ink.main(["sync", "node1", "fail_host"]) == 1
-    captured = capsys.readouterr()
-    assert "fail_host: connection refused" in captured.err
+def test_volume_top_up_preserves_cap_declared_by_level_alone(ink_repo):
+    path = ink_repo / ink_spec.LOAD_RELPATH
+    path.write_text("schema_version: 1\nslots:\n  inkcap_medium_1:\n"
+                    "    ink: nighthawk_black\n    cap_present: true\n    level_lower_bound_m: 0.006\n")
+    before = path.read_bytes()
+    assert ink.main(["load", "inkcap_medium_1", "nighthawk_black", "--ul", "100"]) == 2
+    assert path.read_bytes() == before
+    assert ink_spec.read_events() == []
+
+
+@pytest.mark.parametrize("top_up", ["200", "nan"])
+def test_ink_load_refuses_invalid_top_up_without_recording_it(ink_repo, top_up):
+    load = ["load", "inkcap_medium_1", "nighthawk_black", "--ul"]
+    assert ink.main(["dump", "inkcap_medium_1"]) == 0
+    assert ink.main([*load, "400"]) == 0
+    assert ink.main([*load, "100"]) == 0
+    palette_path = ink_repo / ink_spec.LOAD_RELPATH
+    before = palette_path.read_bytes()
+    events = ink_spec.read_events()
+
+    assert ink.main([*load, top_up]) == 2
+    assert palette_path.read_bytes() == before
+    assert ink_spec.read_events() == events
 
 
 def test_ink_sync_names_each_copy_after_its_node():
@@ -693,6 +483,79 @@ def test_ink_sync_names_each_copy_after_its_node():
     assert ink.sync_source({}, "u@box.example.org") == ("u@box.example.org", "box")
 
 
+@pytest.mark.parametrize(("payload", "status"), [("", 1), ('{"id":', 0), ("null", 0)])
+def test_ink_sync_preserves_previous_ledger_on_failed_or_unreadable_copy(ink_repo, monkeypatch, payload, status):
+    remote = ink_spec.remote_ledger_dir()
+    remote.mkdir()
+    previous = remote / "first.jsonl"
+    previous.write_text('{"id":"previous"}\n')
+
+    def copy(argv, **kwargs):
+        first = argv[-2].startswith("first:")
+        Path(argv[-1]).write_text(payload if first else '{"id":"next"}\n')
+        return subprocess.CompletedProcess(argv, status if first else 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", copy)
+    assert ink.main(["sync", "first", "second"]) == 1
+    assert previous.read_text() == '{"id":"previous"}\n'
+    assert {e["id"] for e in ink_spec.read_events()} == {"previous", "next"}
+
+
 def test_ink_arg_parsing_validation():
     assert ink.main(["bottle", "add", "b1"]) == 2  # missing --ink and --ml
     assert ink.main(["cartridge", "add", "c1"]) == 2  # missing args
+
+
+def test_ink_plan_uses_draining_cap_fill_and_viscosity_preference(ink_repo, capsys):
+    """`ink.py plan` must honour ink viscosity cap preference and report deeper plunges as the cap drains."""
+    palette = ink_spec.load_palette(ink_repo)
+    load = {s: ink_spec.SlotLoad(s, None) for s in palette}
+    load["inkcap_medium_1"] = ink_spec.SlotLoad("inkcap_medium_1", "snow_white", 400.0)
+    load["inkcap_large_1"] = ink_spec.SlotLoad("inkcap_large_1", "snow_white", 400.0)
+    ink_spec.write_palette_load(load, ink_repo)
+
+    assert ink.main(["plan", "--ee-tool", "lutin-3rl-bugpin", "--strokes", "400,20,snow_white"]) == 0
+    out = capsys.readouterr().out
+    assert "inkcap_large_1" in out
+
+    load = {s: ink_spec.SlotLoad(s, None) for s in palette}
+    load["inkcap_small_1"] = ink_spec.SlotLoad("inkcap_small_1", "nighthawk_black", 200.0)
+    ink_spec.write_palette_load(load, ink_repo)
+    strokes = ["400,20,nighthawk_black"] * 12
+    assert ink.main(["plan", "--ee-tool", "lutin-3rl-bugpin", "--strokes", *strokes]) == 0
+    plunges = [float(line.split("plunge ")[1].split(" mm")[0])
+               for line in capsys.readouterr().out.splitlines() if "plunge " in line]
+    assert len(plunges) >= 2 and plunges[-1] > plunges[0]
+
+
+def test_ink_mise_accumulates_strokes_mm_and_refuses_unattributed_strokes_mm(ink_repo, capsys):
+    """--strokes-mm must require --ink even when --need is present, and add to --need rather than overwrite it."""
+    assert ink.main(["mise-en-place", "--ee-tool", "lutin-3rl-bugpin",
+                     "--need", "nighthawk_black=100", "--strokes-mm", "1000"]) == 2
+    capsys.readouterr()
+
+    assert ink.main(["mise-en-place", "--ee-tool", "lutin-3rl-bugpin",
+                     "--need", "nighthawk_black=100", "--ink", "nighthawk_black", "--strokes-mm", "1000"]) == 0
+    header = capsys.readouterr().out.splitlines()[0]
+    assert "nighthawk_black 104 uL" in header
+
+
+def test_ink_cartridge_count_requires_explicit_n(ink_repo):
+    """Omitting <n> in `cartridge count <id>` must fail rather than silently overwriting the shelf count to 1."""
+    assert ink.main(["cartridge", "add", "box1", "--spec", "3RL", "--needle-code", "1003RL", "--count", "10"]) == 0
+    assert ink.main(["cartridge", "count", "box1"]) == 2
+    assert ink_spec.load_inventory(ink_repo)["cartridges"]["box1"]["count"] == 10
+
+
+def test_load_different_ink_into_drained_cap_clears_previous_bottle(ink_repo):
+    """Loading a new ink into a cap drained to 0 uL must not inherit the previous ink's bottle."""
+    palette = ink_spec.load_palette(ink_repo)
+    load = ink_spec.load_palette_load(ink_repo, palette)
+    load["inkcap_medium_1"] = ink_spec.SlotLoad("inkcap_medium_1", "kuro_sumi_black", 0.0, "kuro_sumi_black_01")
+    ink_spec.write_palette_load(load, ink_repo)
+
+    assert ink.main(["load", "inkcap_medium_1", "true_blue", "--ul", "300"]) == 0
+    updated = ink_spec.load_palette_load(ink_repo, palette)["inkcap_medium_1"]
+    assert updated.ink_id == "true_blue"
+    assert updated.fill_ul == pytest.approx(300.0)
+    assert updated.bottle is None

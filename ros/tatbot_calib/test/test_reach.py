@@ -1,6 +1,4 @@
-"""The arm at the demo station, with the WXAI's own kinematics: the base heading whose attitudes it reaches, and
-its wrist against the post the overhead D555 stands on. On 2026-09-29 the S1 view turned to +30 degrees put the wrist
-tag cube against that post (operator); the view at -30 touched nothing. The model says both."""
+"""Test xArm wrist clearance and calibration paths with synthetic station geometry."""
 from __future__ import annotations
 
 import math
@@ -13,33 +11,36 @@ from tatbot_description import arm_model
 
 tatbot_motion = pytest.importorskip("tatbot_motion")
 
-# The demo station before the post was moved (2026-09-29): the D555's fix of the ball, the D555's optical centre, both
-# in right/base_link, and the three S1 views (heading -30, turns 0/30/60) as the stack measured their joints.
 BALL = np.array([0.0951, 0.3117, 0.0760])
-CAMERA = np.array([0.0268, 0.3628, 0.7395])
-VIEWS = {-30.0: [1.5215, 0.9302, 0.6773, -0.5907, 0.329, 1.919, 0.002],
-         0.0: [0.9581, 0.9726, 0.701, -0.6136, -0.4187, 1.1095, 0.002],
-         30.0: [0.717, 1.4223, 1.0359, -0.9947, -0.7647, 0.2707, 0.002]}
-# After the post and the palette were moved and the arm was registered again (2026-09-29).
-MOVED_BALL, MOVED_CAMERA = np.array([0.1333, 0.3356, 0.0706]), np.array([-0.0133, 0.3522, 0.7265])
-# The arm where a free-air probe touch left it, 0.3 m out and 0.21 m up (2026-09-29).
-FREE_AIR = np.array([-0.0116, 0.0814, 0.1379, -0.0731, -0.0124, 1.5703, 0.0020])
+MOVED_BALL = np.array([0.1333, 0.3356, 0.0706])
+# 2026-11-21, the palettes and the overhead camera moved: the probe ball and the camera's optical centre in the base
+REARRANGED_BALL = np.array([0.6170, 0.0276, 0.0261])
+REARRANGED_CAMERA = [0.7732, 0.1899, 0.6115]
 
 
 @pytest.fixture(scope="module")
 def kin():
     from tatbot_description import robot_description
 
-    return tatbot_motion.Kinematics(robot_description(None, arms=("right",)), "right")
+    return tatbot_motion.Kinematics(robot_description(None, arms=("xarm",)), "xarm")
 
 
-def test_the_wrist_met_the_post_turned_to_30_degrees(kin):
-    post, bodies = reach.overhead_post(CAMERA), reach.wrist_bodies(kin, "right")
-    assert {name for name, _ in bodies} >= {"right/link_6", "right/realsense_link", "right/wrist_tag4",
-                                           "right/realsense_lower_link"}   # both wrist D405s
-    gaps = {turn: reach.wrist_clearance(kin, q, bodies, [post]) for turn, q in VIEWS.items()}
-    assert gaps[30.0] < -0.05 and gaps[30.0] < gaps[0.0] < gaps[-30.0]      # the cube on the post, deepest at +30
-    assert reach.wrist_clearance(kin, VIEWS[30.0], bodies, []) == math.inf  # no post, nothing to meet
+@pytest.fixture(scope="module")
+def motion():
+    return tatbot_motion.load_motion()
+
+
+def _post_at_camera(kin, q, offset_y=0.0):
+    camera = kin.frame(q, "xarm/realsense2_link")[:3, 3]
+    return reach.overhead_post([camera[0], camera[1] + offset_y, 0.75])
+
+
+def test_the_wrist_detects_a_post_at_the_second_camera(kin):
+    q = reach.rest(kin)
+    bodies = reach.wrist_bodies(kin, "xarm")
+    assert reach.wrist_clearance(kin, q, bodies, [_post_at_camera(kin, q)]) < 0.0
+    assert reach.wrist_clearance(kin, q, bodies, [_post_at_camera(kin, q, 0.50)]) >= reach.CLEARANCE_M
+    assert reach.wrist_clearance(kin, q, bodies, []) == math.inf
 
 
 def test_the_xarms_wrist_bodies_are_its_cube_its_cameras_and_its_models_links():
@@ -54,114 +55,78 @@ def test_the_xarms_wrist_bodies_are_its_cube_its_cameras_and_its_models_links():
 
 
 def test_the_wrist_is_checked_along_the_way_the_executor_plans(kin):
-    """reach.planned_path is the executor's way to a station goal: from rest, the joint move over it and the
-    planner's travel down. At the moved station the view turned to +30 degrees still takes the wrist into the post
-    and the others clear it. From where a free-air touch left the arm, 0.3 m out, the planner's crossing meets
-    joint_1's limit, as the executor's would (2026-09-29: a stepped IK stalled there 16.7 mm short and ended the
-    run before any motion). The lower wrist D405 under the wrist (2026-10-23) meets the post turned -30 degrees."""
     from tatbot_motion import load_motion
-    from tatbot_motion.clik import PlanError
 
-    motion = load_motion()
-    post, bodies = reach.overhead_post(MOVED_CAMERA), reach.wrist_bodies(kin, "right")
-    over = MOVED_BALL + [0.0, 0.0, 0.030]
-
-    def rows_at(turn):
-        return reach.planned_path(kin, motion, reach.rest(kin), halo.tool_pose(over, math.radians(turn)))
-    gaps = {}
-    for turn in (-30.0, -15.0, 0.0):
-        rows = reach.planned_path(kin, motion, reach.rest(kin), halo.tool_pose(over, math.radians(turn)))
-        assert np.allclose(rows[0], reach.rest(kin)) and np.linalg.norm(kin.fk(rows[-1])[:3, 3] - over) < 1e-3
-        gaps[turn] = reach.path_clearance(kin, rows, bodies, [post])[0]
-    assert min(gaps[-15.0], gaps[0.0]) >= reach.CLEARANCE_M, gaps
-    # -30 cleared it by 44 mm until the lower wrist D405 (2026-10-23), which it takes within 2.4 mm of the post
-    lower = [b for b in bodies if "lower" in b[0]]
-    assert gaps[-30.0] < reach.CLEARANCE_M and gaps[-30.0] == reach.path_clearance(kin, rows_at(-30.0), lower, [post])[0]
+    over = np.array([0.40, 0.12, 0.18])
+    rows = reach.planned_path(kin, load_motion(), reach.rest(kin), halo.tool_pose(over, 0.0))
+    assert np.allclose(rows[0], reach.rest(kin))
+    assert np.linalg.norm(kin.fk(rows[-1])[:3, 3] - over) < 1e-3
+    bodies = reach.wrist_bodies(kin, "xarm")
+    assert reach.path_clearance(kin, rows, bodies, [_post_at_camera(kin, rows[-1])])[0] < reach.CLEARANCE_M
+    assert reach.path_clearance(kin, rows, bodies, [_post_at_camera(kin, rows[-1], 0.50)])[0] >= reach.CLEARANCE_M
     assert reach.path_clearance(kin, rows, bodies, [])[0] == math.inf
-    # turned toward the post, +20 takes the wrist within 10 mm of it (+15 did through the 09-19 tag layout, whose cube
-    # stood ~10 mm off its seat; the seated one clears it by 15.9 mm); +30 from rest the executor refuses, the joint
-    # move over it dipping (ready.station_dip)
-    # (through the 3RL's tip; through the 1011RL's, adopted 2026-10-12 10 mm across, the joint move plans and its
-    # wrist meets the post instead)
-    for turn in (20.0, 30.0):
-        try:
-            rows = reach.planned_path(kin, motion, reach.rest(kin), halo.tool_pose(over, math.radians(turn)))
-        except ValueError as error:
-            assert "would take the tip down" in str(error)
-            continue
-        assert reach.path_clearance(kin, rows, bodies, [post])[0] < reach.CLEARANCE_M, turn
-    with pytest.raises(PlanError, match="joint_1"):
-        reach.planned_path(kin, motion, FREE_AIR, halo.tool_pose(over, 0.0))
 
 
 def test_a_goal_into_the_post_or_without_a_plan_is_not_sent(kin):
-    from types import SimpleNamespace
-
     from tatbot_description import repo_root
     from tatbot_motion import load_motion
 
-    joints = {"q": reach.rest(kin)}
-    rig = SimpleNamespace(joints=lambda: np.asarray(joints["q"], float))
-    cal = program.Calibration(rig, SimpleNamespace(dir=None), repo_root(None), "right",
+    q = reach.rest(kin)
+    rig = SimpleNamespace(joints=lambda: q)
+    cal = program.Calibration(rig, SimpleNamespace(dir=None), repo_root(None), "xarm",
                               halo.Halo(0.00135, 0.0004, 0.0007, 0.002), 0.0, kin)
-    cal.way_check("view 30", [halo.tool_pose(MOVED_BALL, math.radians(30.0))])   # no post, nothing to check
-    cal.posts, cal.bodies, cal.motion = [reach.overhead_post(MOVED_CAMERA)], reach.wrist_bodies(kin, "right"), load_motion()
-    view = {turn: halo.tool_pose(MOVED_BALL + [0.0, 0.0, 0.030], math.radians(turn)) for turn in (0.0, 20.0, 30.0)}
-    cal.way_check("view 0", [view[0.0]])
-    with pytest.raises(RuntimeError, match="view 20: the wrist would pass"):
-        cal.way_check("view 20", [view[20.0]])
-    with pytest.raises(RuntimeError, match="view 30: (no plan to it .*would take the tip down|the wrist would pass)"):
-        cal.way_check("view 30", [view[30.0]])
-    joints["q"] = FREE_AIR
-    with pytest.raises(RuntimeError, match="view 0: no plan to it"):
-        cal.way_check("view 0", [view[0.0]])
+    view = halo.tool_pose([0.40, 0.12, 0.18], 0.0)
+    cal.way_check("view", [view])
+    cal.bodies, cal.motion = reach.wrist_bodies(kin, "xarm"), load_motion()
+    last = reach.planned_path(kin, cal.motion, q, view)[-1]
+    cal.posts = [_post_at_camera(kin, last, 0.50)]
+    cal.way_check("view", [view])
+    cal.posts = [_post_at_camera(kin, last)]
+    with pytest.raises(RuntimeError, match="view: the wrist would pass"):
+        cal.way_check("view", [view])
+    with pytest.raises(RuntimeError, match="view: no plan to it"):
+        cal.way_check("view", [halo.tool_pose([1.4, 0.0, 0.2], 0.0)])
 
 
-def test_the_base_heading_reaches_the_attitudes_and_keeps_the_wrist_off_the_post(kin):
-    """Without the post the blue arm's 30 degrees would have put the third view and the +60 yaw out of reach: the
-    heading is chosen from the arm's reach. With the post, the chosen attitudes keep the wrist clear of it, and in
-    the moved layout S1 and at least two S4 attitudes remain (three through the 3RL's tip, before the 1011RL's
-    moved it 10 mm across on 2026-10-12)."""
+def test_the_base_heading_reaches_the_attitudes_and_keeps_the_wrist_off_the_post(kin, motion):
     from tatbot_session import ready
 
+    ball = np.array([0.40, 0.12, 0.15])
     attitudes = program._attitudes(program.DEFAULT_ATTITUDES)
-    heading, unreached = reach.choose_heading(kin, "right", BALL, program._attitudes("-30/0,30/0,60/0,0/15,0/-15"),
-                                              0.0333)
-    assert unreached == [] and -75.0 <= heading <= 0.0
-    post, bodies = reach.overhead_post(MOVED_CAMERA), reach.wrist_bodies(kin, "right")
-    heading, unreached = reach.choose_heading(kin, "right", MOVED_BALL, attitudes, 0.0333, [post])
+    post, bodies = reach.overhead_post([0.40, 0.60, 0.74]), reach.wrist_bodies(kin, "xarm")
+    heading, unreached = reach.choose_heading(kin, "xarm", motion, ball, attitudes, 0.0333, [post])[:2]
     kept = [a for a in attitudes if a not in unreached]
-    assert (0.0, 0.0) not in unreached and len(kept) >= 2
+    assert len(kept) >= 2 and all(a in attitudes for a in unreached)
     for yaw, tilt in kept:
-        q = ready.solve_ik_seeded(kin, halo.tool_pose(MOVED_BALL, math.radians(heading + yaw), math.radians(tilt)),
+        q = ready.solve_ik_seeded(kin, halo.tool_pose(ball, math.radians(heading + yaw), math.radians(tilt)),
                                   reach.rest(kin))
         assert reach.wrist_clearance(kin, q, bodies, [post]) >= reach.CLEARANCE_M, (heading, yaw, tilt)
     with pytest.raises(RuntimeError, match="no heading"):
-        reach.choose_heading(kin, "right", np.array([0.90, 0.50, 0.05]), attitudes, 0.0333)
+        reach.choose_heading(kin, "xarm", motion, np.array([0.90, 0.50, 0.05]), attitudes, 0.0333)
 
 
-
-def test_the_heading_keeps_the_arms_bodies_clear_of_the_station(kin):
+def test_the_heading_keeps_the_arms_bodies_clear_of_the_station(kin, motion):
     """A heading whose poses the station check refuses is not chosen: 2026-09-30, from heading 0 the blue gripper's
     pads cleared the roof tag's box by -5 mm, from +90 by 48."""
     attitudes = program._attitudes("0/15")
-    free, _ = reach.choose_heading(kin, "right", BALL, attitudes, 0.0333)
-    refused = []
+    free = reach.choose_heading(kin, "xarm", motion, BALL, attitudes, 0.0333).deg
 
-    def station(q):
-        heading = round(math.degrees(math.atan2(kin.fk(q)[1, 0], kin.fk(q)[0, 0])))
-        refused.append(heading)
-        return abs(heading - round(math.degrees(math.atan2(kin.fk(ready_q(kin, free))[1, 0],
-                                                            kin.fk(ready_q(kin, free))[0, 0])))) > 20
+    def station(rows):   # the bodies foul the station with the tool turned near the free choice
+        return 0.0 if turn(heading_of(kin, rows[-1]), free) < 20.0 else 1.0
 
-    chosen, _ = reach.choose_heading(kin, "right", BALL, attitudes, 0.0333, station=station)
-    assert refused and chosen != free
+    chosen = reach.choose_heading(kin, "xarm", motion, BALL, attitudes, 0.0333, station=station).deg
+    assert turn(chosen, free) >= 20.0
 
 
-def ready_q(kin, heading):
-    from tatbot_session import ready
+def turn(a: float, b: float) -> float:
+    """The angle (degrees, 0..180) between two headings."""
+    return abs((a - b + 180.0) % 360.0 - 180.0)
 
-    return ready.solve_ik_seeded(kin, halo.tool_pose(BALL, math.radians(heading)), reach.rest(kin))
+
+def heading_of(kin, q) -> float:
+    """The tool's heading (degrees) at joints q, as halo.tool_pose turns it."""
+    pose = kin.fk(np.asarray(q, float))
+    return math.degrees(math.atan2(pose[1, 0], pose[0, 0]))
 
 
 def test_holds_are_visited_nearest_first_among_those_still_wanted_and_the_pools_first_are_kept(monkeypatch):
@@ -173,8 +138,8 @@ def test_holds_are_visited_nearest_first_among_those_still_wanted_and_the_pools_
     monkeypatch.setattr(ready, "solve_ik_seeded", lambda kin, pose, q: np.asarray(pose, float))
     pool = [np.full(7, x) for x in (0.9, 0.1, 0.5, 0.2, 0.3)]
     at, kept, visits = {"q": np.zeros(7)}, [], []
-    wxai = SimpleNamespace(revolute=arm_model.load("trossen-wxai").arm_index)   # the turn is the revolute chain's
-    for i, pose in reach.nearest_first(wxai, lambda: at["q"], pool, lambda: 3 - len(kept)):
+    model = SimpleNamespace(revolute=arm_model.load("ufactory-xarm7").arm_index)   # the turn is the revolute chain's
+    for i, pose in reach.nearest_first(model, lambda: at["q"], pool, lambda: 3 - len(kept)):
         at["q"] = pose
         visits.append(i)
         if i != 1:   # the nearest fails
@@ -185,7 +150,7 @@ def test_holds_are_visited_nearest_first_among_those_still_wanted_and_the_pools_
 
 
 def test_a_hold_clear_of_the_stylus_goes_by_one_joint_move_and_one_near_it_by_the_stations_way(kin):
-    """Calibration.go_to on the WXAI follower at the moved station: a view 0.12 m over the ball sends Touch MODE_VIEW,
+    """Calibration.go_to on the xArm at a synthetic station: a view 0.12 m over the ball sends Touch MODE_VIEW,
     one joint move; a view whose move brings the tool within clearance_m of the stylus (a column about the ball to
     that far over its top) goes by the station's way, up, across and down, through way_check."""
     from types import SimpleNamespace
@@ -203,9 +168,9 @@ def test_a_hold_clear_of_the_stylus_goes_by_one_joint_move_and_one_near_it_by_th
         joints["q"] = ready.solve_ik_seeded(kin, pose, joints["q"])
 
     rig = SimpleNamespace(joints=lambda: np.asarray(joints["q"], float), goal=goal)
-    cal = program.Calibration(rig, SimpleNamespace(dir=None), repo_root(None), "right",
+    cal = program.Calibration(rig, SimpleNamespace(dir=None), repo_root(None), "xarm",
                               halo.Halo(0.00135, 0.0004, 0.0007, 0.002), 0.0, kin)
-    cal.motion, cal.bodies, cal.say = load_motion(), reach.wrist_bodies(kin, "right"), lambda text: None
+    cal.motion, cal.bodies, cal.say = load_motion(), reach.wrist_bodies(kin, "xarm"), lambda text: None
     cal.clearance_m = float(cal.motion["probe"]["clearance_m"])
     cal.ball_in_palette = station.ball_in_palette(repo_root(None) / "urdf" / "palette.urdf")
     cal.station_pose = np.eye(4)
@@ -224,3 +189,67 @@ def test_a_hold_clear_of_the_stylus_goes_by_one_joint_move_and_one_near_it_by_th
     assert sent == ["view", "move"] and checked == ["near"]
     cal.ball = None   # nothing places the stylus: always the station's way
     assert cal.view_way("high", high[0]) == "nothing places the station"
+
+
+def test_the_heading_is_one_a_dip_into_every_cap_clears_the_station_at(kin, motion):
+    """A dip goes only at the touch's heading, so the touch takes a heading whose dips clear the station: at
+    heading 0 the xArm's session camera stood 2 mm into the palette camera's mount over eight caps (2026-11-13),
+    and a heading 30 to 45 degrees off cleared all seventeen."""
+    from tatbot_motion import dip as cap_motion
+
+    free = reach.choose_heading(kin, "xarm", motion, BALL, [], 0.0333).deg
+    seat = np.eye(4)
+    seat[:3, 3] = BALL + [0.04, 0.0, -0.02]
+    caps = [cap_motion.Cap("inkcap_small_1", seat, 0.001, 0.012, 0.004)]
+
+    def station(rows):   # a body that fouls the station over the cap, at the heading the reach alone would take
+        q = rows[-1]
+        over_cap = np.linalg.norm(kin.fk(q)[:2, 3] - seat[:2, 3]) < 0.005
+        return 0.0 if over_cap and abs(heading_of(kin, q) - free) < 20.0 else 1.0
+
+    chosen = reach.choose_heading(kin, "xarm", motion, BALL, [], 0.0333, station=station, caps=caps)
+    assert reach.dips_cleared(kin, BALL, free, caps, station) == []
+    assert chosen.deg != free and chosen.dips == ["inkcap_small_1"]
+
+
+def test_a_heading_whose_way_from_rest_does_not_plan_is_not_chosen(kin, motion, monkeypatch):
+    """The touch's pose is not enough: on 2026-11-21 the arm stood over the ball at -90 deg inside the joint margin,
+    and every way there from rest drove joint 7 into its guarded limit. Here a planner that refuses the way at the
+    heading the poses alone pick stands in for that limit."""
+    from tatbot_motion.clik import PlanError
+
+    free = reach.choose_heading(kin, "xarm", motion, BALL, [], 0.0333).deg
+    planned, refused = reach.planned_path, []
+
+    def planner(kin, motion, q, target, rate_hz=100.0):
+        if turn(math.degrees(math.atan2(target[1, 0], target[0, 0])), free) < 1.0:
+            refused.append(target)
+            raise PlanError("joint xarm/joint7 reaches its guarded limit")
+        return planned(kin, motion, q, target, rate_hz)
+
+    monkeypatch.setattr(reach, "planned_path", planner)
+    assert reach._margin(kin, halo.tool_pose(BALL, math.radians(free)), [], []) >= 0.0333   # its pose stands
+    assert reach.approach_clearance(kin, motion, BALL, free, [], []) is None
+    chosen = reach.choose_heading(kin, "xarm", motion, BALL, [], 0.0333)
+    assert refused and turn(chosen.deg, free) >= reach.HEADING_STEP_DEG
+    assert reach.approach_clearance(kin, motion, BALL, chosen.deg, [], []) is not None
+
+
+def test_the_heading_keeps_the_widest_clearance_to_the_post_before_the_widest_joint_margin(kin, motion):
+    """2026-11-21, the rearranged rig: heading 0 kept the widest joint margin and cleared the overhead post, 23 mm
+    from the wrist, so it was chosen; -45 kept 103 mm. The clearance on the way and over the ball comes first."""
+    post, bodies = reach.overhead_post(REARRANGED_CAMERA), reach.wrist_bodies(kin, "xarm")
+    free = reach.choose_heading(kin, "xarm", motion, REARRANGED_BALL, [], 0.0333)
+    upright = reach._standing(kin, halo.tool_pose(REARRANGED_BALL, 0.0), bodies, [post])
+    way = reach.approach_clearance(kin, motion, REARRANGED_BALL, 0.0, bodies, [post])
+    assert upright is not None and upright[0] > 1.0 and way is not None   # 0 deg still qualifies, as near as it is
+    at_zero = min(upright[1], way)
+    assert at_zero < 0.040
+    chosen = reach.choose_heading(kin, "xarm", motion, REARRANGED_BALL, [], 0.0333, [post])
+    assert -75.0 <= chosen.deg <= -30.0 and chosen.clearance_m > at_zero + 0.050
+    assert chosen.margin_rad < free.margin_rad
+    # The best joint margin depends on the URDF. Compare both ways past the same post.
+    upright_free = reach._standing(kin, halo.tool_pose(REARRANGED_BALL, math.radians(free.deg)), bodies, [post])
+    way_free = reach.approach_clearance(kin, motion, REARRANGED_BALL, free.deg, bodies, [post])
+    assert upright_free is not None and way_free is not None
+    assert chosen.clearance_m > min(upright_free[1], way_free) + 0.050

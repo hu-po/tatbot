@@ -26,7 +26,7 @@ def setup(tmp_path):
 
 def bind(setup):
     repo, design, path = setup
-    return bind_resources(path, design, repo=repo, arm='right', speed_m_s=SPEED)
+    return bind_resources(path, design, repo=repo, arm='xarm', speed_m_s=SPEED)
 
 
 def test_binding_freezes_exact_pen_ink_tool_and_input_evidence(setup):
@@ -174,17 +174,18 @@ def test_wider_replacement_uses_its_own_bounds_without_moving_source_paths():
     assert strokes[1].generation_width_m == .0005
 
 
-RINSE = {'method': 'rinse', 'slot': 'inkcap_large_1', 'ink_id': 'water'}
+RINSE = {'method': 'rinse', 'slot': 'rinse_cup', 'ink_id': 'water'}
+DRAINS = {'drain_s': 10.0, 'drain_above_rim_m': 0.003}   # tatbot_contracts.dip.rinse_drain: the standard one
 
 
-def test_a_rinse_takes_the_cartridge_to_its_ink_in_a_cap_of_water(setup):
-    """A resource activated by a rinse names the cap and its liquid; the datasheet gives the rinse's dwell."""
+def test_a_rinse_takes_the_cartridge_to_its_ink_in_the_rinse_cup(setup):
+    """A resource activated by a rinse names the rinse cup and its liquid; the datasheet gives the rinse's dwell."""
     _, design, path = setup
     manifest(path, design, [resource('N', tool='round-3', mode='ride'),
                             resource('R', tool='round-3', mode='ride', ink='red', activation=RINSE)],
              [('black', 'N'), ('same-color', 'R')], substrate='practice')
     resources, _, _ = bind(setup)
-    assert resources[1]['activation'] == {**RINSE, 'dwell_s': 10.0, 'above_ink_m': 0.0}
+    assert resources[1]['activation'] == {**RINSE, 'dwell_s': 10.0, 'above_ink_m': 0.0, **DRAINS}   # every rinse drains
     assert resources[0]['activation'] == {'method': 'manual', 'action': 'exchange'}
 
 
@@ -198,7 +199,7 @@ def test_a_rinse_gives_the_new_inks_first_dip_the_datasheets_multiple_of_its_dwe
                             resource('R', tool='round-3', ink='red', mode='ride', activation=RINSE)],
              [('black', 'N'), ('same-color', 'R')], substrate='practice')
     resources, _, _ = bind(setup)
-    assert resources[1]['activation'] == {**RINSE, 'dwell_s': 10.0, 'above_ink_m': 0.0,
+    assert resources[1]['activation'] == {**RINSE, 'dwell_s': 10.0, 'above_ink_m': 0.0, **DRAINS,
                                           'first_dip_dwell_s': pytest.approx(2 * data['dip']['dwell_s'])}
     data['dip']['rinse_first_dip_dwell_x'] = 0.5
     save(sheet_path, data)
@@ -207,8 +208,8 @@ def test_a_rinse_gives_the_new_inks_first_dip_the_datasheets_multiple_of_its_dwe
 
 
 @pytest.mark.parametrize(('change', 'message'), [
-    ({'slot': 'inkcap_medium_1'}, 'other than its ink'),
-    ({'slot': 'inkcap_medium_2'}, 'other than its ink'),
+    ({'slot': 'inkcap_large_1'}, r'goes into the rinse cup \(rinse_cup\), not inkcap_large_1'),   # no palette cap
+    ({'slot': 'inkcap_medium_2'}, 'goes into the rinse cup'),
     ({'ink_id': 'tea'}, 'absent from config/inks.yaml'),
     ({'dwell_s': 3.0}, 'slot, ink_id'),
     ({'sheet': None}, 'rinse_dwell_s'),
@@ -302,6 +303,9 @@ def test_a_rinsed_resources_first_dip_holds_its_own_dwell_times_the_datasheets_m
     ({}, {}, 'any of mm_per_dip'),
     ({'mm_per_dip': 0}, {}, 'positive'),
     ({'dwell_s': -1}, {}, 'nonnegative'),
+    ({'drain_s': False}, {}, 'finite nonnegative'),
+    ({'drain_s': None}, {}, 'finite nonnegative'),
+    ({'drain_s': ''}, {}, 'finite nonnegative'),
     ({'mm_per_dip': 50}, {'slot': None, 'mode': 'hover'}, 'dry resources cannot declare dips'),
 ])
 def test_a_resource_dip_the_datasheet_cannot_take_is_refused(setup, dip, extra, message):
@@ -311,3 +315,19 @@ def test_a_resource_dip_the_datasheet_cannot_take_is_refused(setup, dip, extra, 
              substrate='practice')
     with pytest.raises(CompileError, match=message):
         bind(setup)
+
+
+def test_a_resource_dip_override_can_supply_fields_missing_for_its_ink_in_the_datasheet(setup):
+    """A resource override for mm_per_dip should apply before validating the datasheet's dip block, so an ink absent
+    from mm_per_dip_by_ink compiles when the resource supplies its own mm_per_dip."""
+    repo, design, path = setup
+    sheet_path = repo / 'config/tools/round-3.yaml'
+    sheet = yaml.safe_load(sheet_path.read_text())
+    del sheet['dip']['mm_per_dip']
+    sheet['dip']['mm_per_dip_by_ink'] = {'black': 10}
+    save(sheet_path, sheet)
+    manifest(path, design, [resource('B', tool='round-3', mode='ride'),
+                            resource('R', tool='round-3', ink='red', mode='ride', dip={'mm_per_dip': 25})],
+             [('black', 'B'), ('same-color', 'R')], substrate='practice')
+    resources, _, _ = bind(setup)
+    assert [row['dip']['mm_per_dip'] for row in resources] == [10, 25]

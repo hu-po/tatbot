@@ -3,7 +3,7 @@ export function downloadJson(value: unknown, filename: string): void {
   downloadText(JSON.stringify(value), filename, "application/json");
 }
 
-/** The same deferred release for any text artifact: SVG, JSON, a recovery copy. */
+/** The same deferred release for any text artifact: JSON, HTML, a recovery copy. */
 export function downloadText(text: string, filename: string, type: string): void {
   const url = URL.createObjectURL(new Blob([text], { type }));
   const link = document.createElement("a");

@@ -24,6 +24,18 @@ def validate_offsets(values, model):
     return list(map(float, values))
 
 
+def _origin_rpy(r):
+    """URDF angles of the corrected rotation, with zero yaw at gimbal lock."""
+    cos_pitch = math.hypot(r[0][0], r[1][0])
+    pitch = math.atan2(-r[2][0], cos_pitch)
+    yaw = math.atan2(r[1][0], r[0][0]) if cos_pitch > math.ulp(1.) else 0.
+    # Undo yaw. The second row of Ry(pitch) Rx(roll) is (0, cos(roll), -sin(roll))
+    # even at vertical pitch, where the third row loses the roll information.
+    sy, cy = math.sin(yaw), math.cos(yaw)
+    roll = math.atan2(sy*r[0][2] - cy*r[1][2], cy*r[1][1] - sy*r[0][1])
+    return roll, pitch, yaw
+
+
 def apply_origins(joints, prefix, offsets, model):
     """R_origin *= R_axis(offset) makes FK(raw q) equal nominal FK(q+offset).
 
@@ -49,9 +61,4 @@ def apply_origins(joints, prefix, offsets, model):
                     (t*x*z-s*y, t*y*z+s*x, t*z*z+c))
         old = _rpy_matrix(rpy)
         r = [[sum(old[a][k]*rotation[k][b] for k in range(3)) for b in range(3)] for a in range(3)]
-        pitch = math.asin(max(-1., min(1., -r[2][0])))
-        if abs(math.cos(pitch)) > 1e-9:
-            roll, yaw = math.atan2(r[2][1], r[2][2]), math.atan2(r[1][0], r[0][0])
-        else:
-            roll, yaw = math.atan2(-r[1][2], r[1][1]), 0.
-        origin.set('rpy', ' '.join(map(repr, (roll, pitch, yaw))))
+        origin.set('rpy', ' '.join(map(repr, _origin_rpy(r))))

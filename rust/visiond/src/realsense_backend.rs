@@ -1,11 +1,6 @@
 //! Intel RealSense capture backend.
 
-use std::{
-    collections::BTreeMap,
-    ffi::CString,
-    task::Poll,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, ffi::CString, time::Duration};
 
 use anyhow::{Context as _, Result, anyhow};
 use realsense_rust::{
@@ -23,10 +18,10 @@ use realsense_rust::{
 use crate::{
     FrameMetadata, FrameRecord, FrameTimestamps, PixelFormat, RecordedPayload, SensorKind,
     StreamProfile,
-    config::{RealSenseConfig, RealSenseTransport},
+    config::{RealSenseConfig, RealSenseTransport, realsense_fps},
     health::{HealthSnapshot, SensorHealth},
     sync::ClockOffsetEstimator,
-    time::{MonotonicClock, RawDeviceClockRead, TimestampDomain},
+    time::{MonotonicClock, TimestampDomain},
 };
 
 #[derive(Debug)]
@@ -46,10 +41,11 @@ pub struct RealsenseCapture {
     capture_epoch: String,
     effective_options: String,
     firmware: String,
-    /// Metres per raw Z16 unit, read from the depth sensor once. The D405
-    /// reports 0.0001 (0.1 mm), unlike the 0.001 of most D4xx; every consumer
-    /// of the recorded depth needs this to be metric, so it rides in the
-    /// frame attributes as `depth_units_m`.
+    /// Metres per raw Z16 unit: taken from `config.depth_units_m` when set,
+    /// else read once from the depth sensor's `DepthUnits` option or the first
+    /// depth frame. The D405 reports 0.0001 (0.1 mm), unlike the 0.001 of most
+    /// D4xx; every consumer of the recorded depth needs this to be metric, so
+    /// it rides in the frame attributes as `depth_units_m`.
     depth_units_m: Option<f32>,
     /// DDS can repeat a complete frameset with the same device timestamp.
     /// Suppress it before evidence, synchronization, and bus publication.
@@ -57,125 +53,10 @@ pub struct RealsenseCapture {
     last_depth_timestamp_ns: Option<i128>,
 }
 
-fn drain_ready_queue<T>(
-    mut poll: impl FnMut() -> Result<Poll<T>>,
-    clear_aligned: impl FnOnce() -> Result<()>,
-) -> Result<u64> {
-    let started = Instant::now();
-    for discarded in 0..64_u64 {
-        anyhow::ensure!(
-            started.elapsed() < Duration::from_millis(100),
-            "RealSense SDK queue did not drain within 100 ms"
-        );
-        let ready = poll()?;
-        anyhow::ensure!(
-            started.elapsed() < Duration::from_millis(100),
-            "RealSense SDK queue did not drain within 100 ms"
-        );
-        match ready {
-            Poll::Pending => {
-                clear_aligned()?;
-                return Ok(discarded);
-            }
-            Poll::Ready(_old_set) => {}
-        }
-    }
-    anyhow::bail!("RealSense SDK queue did not drain within 64 sets")
-}
-
 impl RealsenseCapture {
-    /// A diagnostic read of the existing pipeline device's raw counter. The
-    /// SDK call is only made for a requested overhead pair, not each frame.
-    pub fn raw_clock_read(&self) -> RawDeviceClockRead {
-        #[cfg(not(feature = "realsense-raw-clock"))]
-        {
-            RawDeviceClockRead {
-                status: "feature_disabled".into(),
-                owner_before_unix_ns: None,
-                owner_after_unix_ns: None,
-                owner_monotonic_elapsed_ns: None,
-                device_time_us: None,
-            }
-        }
-        #[cfg(feature = "realsense-raw-clock")]
-        {
-            fn now_ns() -> Option<u64> {
-                u64::try_from(
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .ok()?
-                        .as_nanos(),
-                )
-                .ok()
-            }
-            let before = now_ns();
-            let started = Instant::now();
-            let value = self
-                .pipeline
-                .as_ref()
-                .ok_or_else(|| "pipeline stopped".to_owned())
-                .and_then(|pipeline| pipeline.profile().device().raw_device_time_ms());
-            let elapsed = u64::try_from(started.elapsed().as_nanos()).ok();
-            let after = now_ns();
-            let (status, device_time_us) = match value {
-                Ok(ms) if before.is_some() && after.is_some() && elapsed.is_some() => {
-                    ("ok", Some((ms * 1000.0).round() as u64))
-                }
-                Ok(_) => ("read_failed", None),
-                Err(reason)
-                    if reason.to_ascii_lowercase().contains("unsupported")
-                        || reason.to_ascii_lowercase().contains("not supported") =>
-                {
-                    ("unsupported", None)
-                }
-                Err(_) => ("read_failed", None),
-            };
-            RawDeviceClockRead {
-                status: status.into(),
-                owner_before_unix_ns: before,
-                owner_after_unix_ns: after,
-                owner_monotonic_elapsed_ns: elapsed,
-                device_time_us,
-            }
-        }
-    }
-
-    pub fn raw_clock_sdk_version() -> Option<&'static str> {
-        #[cfg(feature = "realsense-raw-clock")]
-        {
-            Some(realsense_rust::RAW_DEVICE_CLOCK_SDK_VERSION)
-        }
-        #[cfg(not(feature = "realsense-raw-clock"))]
-        {
-            None
-        }
-    }
-
-    /// Empty every RGBD set currently ready in the SDK pipeline before a
-    /// request-bound set is delivered. Pending proves only that this host's
-    /// SDK queue was empty then; it cannot bound an in-flight device exposure.
-    pub fn drain_ready_frames(&mut self) -> Result<u64> {
-        let pipeline = self
-            .pipeline
-            .as_mut()
-            .ok_or_else(|| anyhow!("RealSense pipeline is stopped"))?;
-        // An earlier alignment wait may have timed out after queueing a
-        // frameset. Do not let that processing block deliver pre-barrier
-        // output after the pipeline queue was drained.
-        let align = &mut self.align;
-        let calibration = &mut self.alignment_calibration;
-        drain_ready_queue(
-            || pipeline.poll().context("polling RealSense SDK queue"),
-            || {
-                *align = Align::new(Rs2StreamKind::Color, 1)
-                    .context("recreating RealSense alignment after SDK queue drain")?;
-                *calibration = None;
-                Ok(())
-            },
-        )
-    }
-
     pub fn new(config: RealSenseConfig) -> Result<Self> {
+        let color_fps = realsense_fps(&config.color).map_err(anyhow::Error::msg)?;
+        let depth_fps = realsense_fps(&config.depth).map_err(anyhow::Error::msg)?;
         let lease = crate::ownership::CameraLease::camera(&format!("realsense:{}", config.serial))?;
         let align =
             Align::new(Rs2StreamKind::Color, 1).context("creating depth-to-color alignment")?;
@@ -195,7 +76,7 @@ impl RealsenseCapture {
                 config.color.width as usize,
                 config.color.height as usize,
                 to_rs_format(config.color.format)?,
-                (config.color.fps_num / config.color.fps_den) as usize,
+                color_fps,
             )
             .context("enabling RealSense color stream")?;
         stream_config
@@ -205,7 +86,7 @@ impl RealsenseCapture {
                 config.depth.width as usize,
                 config.depth.height as usize,
                 to_rs_format(config.depth.format)?,
-                (config.depth.fps_num / config.depth.fps_den) as usize,
+                depth_fps,
             )
             .context("enabling RealSense depth stream")?;
         let pipeline = inactive
@@ -524,7 +405,7 @@ impl RealsenseCapture {
         if source_domain == TimestampDomain::RealSenseHardware {
             flags.push("hardware_clock_host_normalized".to_string());
         }
-        if profile != *configured {
+        if !profile.same_geometry_and_rate(configured) || profile.format != configured.format {
             flags.push("active_profile_differs_from_config".to_string());
         }
         let mut attributes = BTreeMap::from([
@@ -624,12 +505,9 @@ impl Drop for RealsenseCapture {
     }
 }
 
-/// Force the device with this serial through a USB re-enumeration, the same
-/// `rs2_hardware_reset` a person issued by hand when the wrist owner sat in a
-/// USB wedge. The caller has already stopped and dropped its own pipeline:
-/// librealsense cannot reset a device it is streaming from, and the capture
-/// lease must be released before the device disappears. A device the host no
-/// longer enumerates is named, never reported as reset.
+/// Issue a hardware reset to the configured serial using its USB or DDS context.
+/// The caller first drops the capture pipeline and its lease. If the context
+/// cannot find the serial, return an error naming the missing device.
 pub fn hardware_reset(camera: &RealSenseConfig) -> Result<()> {
     let serial = camera.serial.as_str();
     let context = open_context(camera).context("opening the context for the reset")?;
@@ -1046,49 +924,5 @@ mod tests {
         assert!(timestamp_advances(Some(100), 101));
         assert!(!timestamp_advances(Some(100), 100));
         assert!(!timestamp_advances(Some(100), 99));
-    }
-
-    #[test]
-    fn sdk_queue_drain_requires_pending_and_propagates_poll_failure() {
-        let mut calls = 0;
-        let mut old_aligned_output = vec![42];
-        let drained = drain_ready_queue(
-            || {
-                calls += 1;
-                Ok(if calls <= 2 {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                })
-            },
-            || {
-                old_aligned_output.clear();
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(drained, 2);
-        assert_eq!(calls, 3);
-        assert!(
-            old_aligned_output.is_empty(),
-            "old aligned output survived the generation barrier"
-        );
-        let mut cleared_on_failure = false;
-        assert!(
-            drain_ready_queue::<()>(
-                || Ok(Poll::Ready(())),
-                || {
-                    cleared_on_failure = true;
-                    Ok(())
-                }
-            )
-            .is_err()
-        );
-        assert!(!cleared_on_failure);
-        assert!(drain_ready_queue::<()>(|| anyhow::bail!("SDK poll failed"), || Ok(())).is_err());
-        assert!(
-            drain_ready_queue::<()>(|| Ok(Poll::Pending), || anyhow::bail!("align reset failed"))
-                .is_err()
-        );
     }
 }

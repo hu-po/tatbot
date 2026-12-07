@@ -1,20 +1,17 @@
 """Preserve DBV3 geometry while handing it to Inkmap and the ROS compiler."""
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from tatbot_digest import sha256_file as digest  # noqa: F401 -- shared by DrawingBot callers
+
 REPO = Path(__file__).resolve().parents[3]
 SVG_NS = "http://www.w3.org/2000/svg"
 MAX_SVG_BYTES = 2_000_000
-
-
-def digest(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def write_json(path: Path, value: dict) -> None:

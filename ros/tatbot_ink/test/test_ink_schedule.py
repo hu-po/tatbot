@@ -18,7 +18,7 @@ def schedule(tmp_path, layers, resources, assignments, *, substrate='flat', max_
     doc = drawing(layers)
     repo = fixture_repo(tmp_path / 'repo')
     path = manifest(tmp_path / 'inks.yaml', doc, resources, assignments, substrate=substrate)
-    table, bindings, _ = bind_resources(path, doc, repo=repo, arm='right', speed_m_s=SPEED)
+    table, bindings, _ = bind_resources(path, doc, repo=repo, arm='xarm', speed_m_s=SPEED)
     widths = {key: next(r['tool']['line_width_m'] for r in table if r['id'] == identity)
               for key, identity in bindings.items()}
     strokes, _ = placed_strokes(doc, tool_widths=widths)
@@ -176,13 +176,26 @@ def test_line_per_dip_reports_what_each_dip_draws_against_what_it_carries(tmp_pa
     assert line_per_dip(dry, table) == {}
 
 
-def test_the_reds_dips_of_2026_11_10_drew_from_a_millimetre_to_a_full_load():
-    import json
-    from pathlib import Path
+def test_line_per_dip_counts_the_contacts_across_timed_chunks(tmp_path):
+    path = element([[.002, .002], [.010, .002]])
+    ops, table, _ = schedule(tmp_path, [('pen', [path])], [resource('N', tool='round-3')], [('pen', 'N')],
+                             substrate='practice', max_seconds=1, max_stroke_m=.004)
+    assert any(op.get('continues') for op in ops)
+    report = line_per_dip(ops, table)['N']
+    assert report['strokes_per_dip'] == 2
+    assert report['first_stroke_mm']['median'] == report['stroke_mm'] == 4
+    assert report['line_mm']['total'] == 8
 
-    pair = json.loads((Path(__file__).parent / 'fixtures/chicano_pair.json').read_text())
-    red = line_per_dip(pair['red']['ops'], pair['red']['resources'])['bright_red']
-    black = line_per_dip(pair['black']['ops'], pair['black']['resources'])['true_black']
-    assert (red['dips'], red['mm_per_dip'], red['stroke_mm'], red['under_half']) == (64, 60.0, 6.8, 8)
-    assert red['line_mm']['total'] == pytest.approx(2949.1, abs=0.5) and red['line_mm']['min'] < 2
-    assert (black['dips'], black['mm_per_dip'], black['under_half']) == (28, 120.0, 1)
+
+def test_physical_sections_replenishes_before_stroke_when_length_barely_exceeds_remaining():
+    sections, remaining = physical_sections(np.array([[0.0, 0.0], [0.005 + 5e-13, 0.0]]),
+                                            capacity_m=0.010, remaining_m=0.005)
+    assert len(sections) == 1 and sections[0][2] is True
+    assert remaining == pytest.approx(0.005 - 5e-13)
+
+    sections, remaining = physical_sections(np.array([[0.0, 0.0], [0.010, 0.0]]),
+                                            capacity_m=0.010, remaining_m=0.010 - 5e-13)
+    assert len(sections) == 1 and sections[0][2] is True
+    assert remaining == pytest.approx(0.0)
+
+

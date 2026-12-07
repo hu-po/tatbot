@@ -17,10 +17,11 @@ Two boundaries, kept apart on purpose:
 """
 from __future__ import annotations
 
+import math
 import os
 import threading
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
@@ -31,6 +32,7 @@ DEFAULT_PUBLIC_PER_IP_PER_DAY = 60
 DEFAULT_PUBLIC_DAILY_BUDGET_S = 1800
 DEFAULT_MAX_WAITING = 3
 DEFAULT_QUEUE_WAIT_S = 120.0
+_DAY_S = 24 * 60 * 60
 
 
 class RefusalError(Exception):
@@ -40,7 +42,7 @@ class RefusalError(Exception):
         super().__init__(detail)
         self.status = int(status)
         self.detail = detail
-        self.retry_after_s = None if retry_after_s is None else max(1, int(round(retry_after_s)))
+        self.retry_after_s = None if retry_after_s is None else max(1, math.ceil(retry_after_s))
 
 
 def quota(name: str, public_default: int, *, public: bool, env: dict[str, str] | os._Environ | None = None) -> int:
@@ -73,7 +75,7 @@ class AdmissionPolicy:
         self.daily_budget_s = int(daily_budget_s)
         self._clock = clock
         self._lock = threading.Lock()
-        self._per_ip: dict[str, deque[float]] = defaultdict(deque)
+        self._per_ip: OrderedDict[str, deque[float]] = OrderedDict()
         self._budget: deque[tuple[float, float]] = deque()  # (t, seconds)
 
     @classmethod
@@ -84,37 +86,60 @@ class AdmissionPolicy:
                    daily_budget_s=quota("INKGEN_DAILY_BUDGET_S", DEFAULT_PUBLIC_DAILY_BUDGET_S, public=public, env=env),
                    clock=clock)
 
-    @property
-    def enabled(self) -> bool:
-        return bool(self.per_ip_per_min or self.per_ip_per_day or self.daily_budget_s)
-
     def admit(self, ip: str, cost_s: float) -> None:
         """Charge one request to `ip`, or refuse it with the reason and a wait."""
-        now = self._clock()
         with self._lock:
-            q = self._per_ip[ip]
-            while q and now - q[0] > 86400:
-                q.popleft()
-            if self.per_ip_per_min:
-                recent = [t for t in q if now - t < 60]
-                if len(recent) >= self.per_ip_per_min:
-                    raise RefusalError(429, "slow down — a few per minute is plenty",
-                                       retry_after_s=60 - (now - recent[0]))
-            if self.per_ip_per_day and len(q) >= self.per_ip_per_day:
-                raise RefusalError(429, "daily limit for this address reached", retry_after_s=86400 - (now - q[0]))
-            while self._budget and now - self._budget[0][0] > 86400:
-                self._budget.popleft()
-            if self.daily_budget_s and sum(s for _, s in self._budget) + cost_s > self.daily_budget_s:
+            now = self._clock()
+            self._prune_expired_addresses(now)
+            self._check_address_limits(ip, now)
+            self._check_gpu_budget(cost_s, now)
+            if self.per_ip_per_min or self.per_ip_per_day:
+                if ip not in self._per_ip:
+                    self._per_ip[ip] = deque()
+                self._per_ip[ip].append(now)
+                self._per_ip.move_to_end(ip)
+            if cost_s > 0:
+                self._budget.append((now, cost_s))
+
+    def _prune_expired_addresses(self, now: float) -> None:
+        while self._per_ip:
+            admissions = next(iter(self._per_ip.values()))
+            if admissions and now - admissions[-1] < _DAY_S:
+                break
+            self._per_ip.popitem(last=False)
+
+    def _check_address_limits(self, ip: str, now: float) -> None:
+        admissions = self._per_ip.get(ip)
+        while admissions and now - admissions[0] >= _DAY_S:
+            admissions.popleft()
+        if not admissions:
+            return
+        refusal: tuple[float, str] | None = None
+        if self.per_ip_per_min:
+            recent = [t for t in admissions if now - t < 60]
+            if len(recent) >= self.per_ip_per_min:
+                refusal = (60 - (now - recent[0]), "slow down — a few per minute is plenty")
+        if self.per_ip_per_day and len(admissions) >= self.per_ip_per_day:
+            daily_wait = _DAY_S - (now - admissions[0])
+            if refusal is None or daily_wait >= refusal[0]:
+                refusal = (daily_wait, "daily limit for this address reached")
+        if refusal is not None:
+            raise RefusalError(429, refusal[1], retry_after_s=refusal[0])
+
+    def _check_gpu_budget(self, cost_s: float, now: float) -> None:
+        while self._budget and now - self._budget[0][0] >= _DAY_S:
+            self._budget.popleft()
+        if self.daily_budget_s and cost_s > 0:
+            spent_s = sum(seconds for _, seconds in self._budget)
+            if spent_s + cost_s > self.daily_budget_s:
                 oldest = self._budget[0][0] if self._budget else now
                 raise RefusalError(503, "the generator's daily budget is spent — try again tomorrow",
-                                   retry_after_s=max(60.0, 86400 - (now - oldest)))
-            q.append(now)
-            self._budget.append((now, cost_s))
+                                   retry_after_s=max(60.0, _DAY_S - (now - oldest)))
 
     def spent_s(self) -> float:
-        now = self._clock()
         with self._lock:
-            return sum(s for t, s in self._budget if now - t <= 86400)
+            now = self._clock()
+            return sum(s for t, s in self._budget if now - t < _DAY_S)
 
     def describe(self) -> dict[str, object]:
         """The health document's quota fields."""
@@ -134,15 +159,14 @@ class InferenceGate:
                  clock: Callable[[], float] = time.monotonic) -> None:
         if max_waiting < 0:
             raise ValueError(f"max_waiting must not be negative, got {max_waiting}")
-        if wait_s < 0:
-            raise ValueError(f"wait_s must not be negative, got {wait_s}")
+        if not math.isfinite(wait_s) or wait_s < 0:
+            raise ValueError(f"wait_s must be a finite non-negative number, got {wait_s}")
         self.max_waiting = int(max_waiting)
         self.wait_s = float(wait_s)
         self._clock = clock
         self._engine = threading.Lock()
         self._state = threading.Lock()
         self._waiting = 0
-        self._running = 0
         self._started: float | None = None
 
     @classmethod
@@ -154,33 +178,35 @@ class InferenceGate:
     @contextmanager
     def acquire(self) -> Iterator[None]:
         with self._state:
-            if self._waiting >= self.max_waiting:
-                raise RefusalError(503, "the generator is busy — try again in a moment", retry_after_s=self.wait_s / 4)
-            self._waiting += 1
-        try:
-            got = self._engine.acquire(timeout=self.wait_s)
-        finally:
-            with self._state:
-                self._waiting -= 1
+            # An idle engine takes its caller at once; only a caller who has to wait joins the line.
+            got = self._engine.acquire(blocking=False)
+            if not got:
+                if self._waiting >= self.max_waiting:
+                    raise RefusalError(503, "the generator is busy — try again in a moment",
+                                       retry_after_s=self.wait_s / 4)
+                self._waiting += 1
+        if not got:
+            try:
+                got = self._engine.acquire(timeout=self.wait_s)
+            finally:
+                with self._state:
+                    self._waiting -= 1
         if not got:
             raise RefusalError(503, "the generator is busy — try again in a moment", retry_after_s=self.wait_s / 4)
         with self._state:
-            self._running = 1
             self._started = self._clock()
         try:
             yield
         finally:
             with self._state:
-                self._running = 0
                 self._started = None
             self._engine.release()
 
     def state(self) -> dict[str, object]:
         """The health document's scheduling fields."""
         with self._state:
-            running = self._running
             started = self._started
             waiting = self._waiting
-        return {"inference_in_flight": running,
+        return {"inference_in_flight": int(started is not None),
                 "inference_running_s": round(self._clock() - started, 1) if started is not None else None,
                 "inference_waiting": waiting, "inference_max_waiting": self.max_waiting}

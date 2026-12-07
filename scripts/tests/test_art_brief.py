@@ -61,6 +61,19 @@ def test_generated_art_keeps_its_prompt_and_a_mirrored_placement_is_separated_mi
                     "generator": "flow-ui", "subject": "Ring"}
 
 
+def test_separating_stock_art_after_generated_art_drops_the_previous_prompt(tmp_path):
+    art = copy.deepcopy(EXAMPLE["designs"]["ring"])
+    art["source"] = {"kind": "generated", "identifier": None, "license": None, "attribution": None,
+                     "generation": {"prompt": "a ring of ink", "model": "test-model", "generator": "flow-ui"}}
+    out = tmp_path / "sep"
+    brief.source(_brief(tmp_path, art=_rehash(art)), None, out)
+    assert cli.main(["separate", "--brief", str(_brief(tmp_path)), "--out", str(out)]) == 0
+    report = json.loads((out / "separation.json").read_text())
+    assert report["generation"] is None
+    job = json.loads((out / "jobs" / report["layers"][0]["job"] / "job.json").read_text())
+    assert job["source"]["provenance"]["kind"] == "imported"
+
+
 def test_a_crop_that_disagrees_with_the_brief_is_refused(tmp_path):
     art = copy.deepcopy(EXAMPLE["designs"]["ring"])
     art["art_px"] = [0, 0, 64, 64]
@@ -79,6 +92,14 @@ def test_several_placements_need_one_named(tmp_path):
     assert brief.source(path, "b", tmp_path / "out")["width_mm"] == 41.5
 
 
+def test_batch_separation_refuses_a_brief_over_the_placement_limit(tmp_path):
+    place = json.loads(_brief(tmp_path).read_text())["placements"][0]
+    places = [{**place, "id": f"p-{n}"} for n in range(1, 102)]
+    assert brief.in_order(_brief(tmp_path, places=places[:100]))[-1] == ("p-100", "100-ring")
+    with pytest.raises(ValueError, match="100 placements"):
+        brief.in_order(_brief(tmp_path, places=places))
+
+
 def test_a_tampered_brief_is_refused(tmp_path):
     path = _brief(tmp_path)
     doc = json.loads(path.read_text())
@@ -86,6 +107,28 @@ def test_a_tampered_brief_is_refused(tmp_path):
     path.write_text(json.dumps(doc))
     with pytest.raises(ValueError, match="content digest"):
         brief.source(path, None, tmp_path / "out")
+
+
+@pytest.mark.parametrize("field,value", [("mirror", "false"), ("height_mm", 0), ("rotation_rad", True)])
+def test_separation_refuses_a_brief_with_invalid_placement_geometry(tmp_path, field, value):
+    path = _brief(tmp_path)
+    doc = json.loads(path.read_text())
+    doc["placements"][0][field] = value
+    path.write_text(json.dumps(_rehash(doc)))
+    with pytest.raises(ValueError, match=field):
+        brief.source(path, None, tmp_path / "out")
+
+
+@pytest.mark.parametrize("field", ["rotation_rad", "site"])
+def test_incomplete_placement_is_refused_before_writing_source_art(tmp_path, capsys, field):
+    path = _brief(tmp_path)
+    doc = json.loads(path.read_text())
+    del doc["placements"][0][field]
+    path.write_text(json.dumps(_rehash(doc)))
+    out = tmp_path / "out"
+    assert cli.main(["separate", "--brief", str(path), "--out", str(out)]) == 2
+    assert field in capsys.readouterr().err
+    assert not (out / "source").exists()
 
 
 def test_separate_plans_the_brief_at_its_width(tmp_path, capsys):
@@ -116,6 +159,15 @@ def test_a_brief_with_several_placements_separates_each_in_drawing_order(tmp_pat
     assert "2 of 2 placements separated" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("args, error", [
+    (["--width-mm", "40"], "Inkmap"), (["--fit"], "Inkmap"), (["some.png"], "Inkmap"),
+    (["--at="], "--at"), (["--at=nan,1"], "--at"), (["--overlap-mm=inf"], "--overlap-mm"),
+])
+def test_invalid_brief_arguments_fail_once_before_separating(tmp_path, capsys, args, error):
+    out = tmp_path / "sep"
+    assert cli.main(["separate", "--brief", str(_two_placements(tmp_path)), "--out", str(out), *args]) == 2
+    assert error in capsys.readouterr().err
+    assert not out.exists()
 
 
 def test_one_failing_placement_does_not_stop_the_rest(tmp_path, capsys, monkeypatch):
@@ -174,6 +226,11 @@ def test_the_page_check_reads_a_named_print_and_the_canvas_centre(tmp_path):
     assert not acquire.page_fit((45.5, 63), tmp_path)["fits"]
     assert acquire.page_fit((60, 60))["fits"]
     assert not acquire.page_fit((60, 60), at="20,0")["fits"]
+    for bad in ("", "10", "10,20,30", "nan,0", "0,inf"):
+        with pytest.raises(ValueError, match="--at"):
+            acquire.page_room(None, bad)
+        with pytest.raises(ValueError, match="--at"):
+            acquire.page_fit((20, 20), None, bad)
 
 
 def test_the_summary_names_an_ink_that_drew_nothing():
@@ -245,6 +302,39 @@ def test_a_stock_brief_is_the_collections_art_at_a_width():
     assert place["height_mm"] == round(45 * entry["art_px"][3] / entry["art_px"][2], 3)
 
 
+def _png(width, height):
+    stream = io.BytesIO()
+    Image.new("L", (width, height)).save(stream, "PNG")
+    return stream.getvalue()
+
+
+def test_stock_art_refuses_a_replacement_image_with_the_same_dimensions():
+    art = EXAMPLE["designs"]["ring"]
+    image = art["image"]
+    entry = {**art, "image": "designs/ring.png", "sha256": image["sha256"],
+             "width_px": image["width_px"], "height_px": image["height_px"]}
+    with pytest.raises(ValueError, match="digest"):
+        brief.stock_art(entry, _png(entry["width_px"], entry["height_px"]))
+
+
+@pytest.mark.parametrize("width,height", [(7, 8), (8, 16385)])
+def test_stock_art_refuses_image_dimensions_outside_the_inkmap_schema(width, height):
+    entry = {**EXAMPLE["designs"]["ring"], "image": "design.png", "art_px": [0, 0, width, height],
+             "width_px": width, "height_px": height}
+    with pytest.raises(ValueError, match="pixels"):
+        brief.stock_art(entry, _png(width, height))
+
+
+def test_render_allows_a_single_pixel_side_and_refuses_an_oversized_image():
+    from tatbot_contracts.art import make_render
+
+    fields = {"art_sha256": "a" * 64, "width_mm": 1, "height_mm": 1, "mirror": False, "minutes": 1,
+              "dips": 0, "rinses": 0, "lost_inks": [], "weakest_source": "vendor-photo"}
+    assert make_render(png=_png(16384, 1), **fields)["image"]["height_px"] == 1
+    with pytest.raises(ValueError, match="pixels"):
+        make_render(png=_png(16385, 1), **fields)
+
+
 def test_stock_renders_writes_each_width_and_lists_it_in_the_collection(tmp_path, monkeypatch):
     designs = tmp_path / "public" / "designs"
     designs.mkdir(parents=True)
@@ -285,3 +375,56 @@ def test_stock_renders_separate_with_the_catalogue_it_was_given(tmp_path, monkey
     assert real_main(["--catalog", str(catalog), "stock-renders", "--app", "/nonexistent", "--widths", "30",
                       "--designs", str(designs), "--out", str(tmp_path / "work")]) == 0
     assert seen[0][:2] == ["--catalog", str(catalog)]
+
+
+def test_art_contract_jpeg_fill_bytes_boolean_width_and_non_string_base64(tmp_path):
+    from tatbot_contracts.art import image_bytes, image_size, validate_brief
+
+    with_fill = b"\xff\xd8\xff\xff\xc0\x00\x0b\x08\x00\x20\x00\x10\x01\x01\x11\x00\xff\xd9"
+    assert image_size(with_fill, "image/jpeg") == (16, 32)
+    exact_end = b"\xff\xd8\xff\xc0\x00\x09\x08\x00\x20\x00\x10"
+    assert image_size(exact_end, "image/jpeg") == (16, 32)
+    bad_len = b"\xff\xd8\xff\xe0\x00\x01\xff\xc0\x00\x0b\x08\x00\x20\x00\x10\x01\x01\x11\x00\xff\xd9"
+    with pytest.raises(ValueError, match="JPEG"):
+        image_size(bad_len, "image/jpeg")
+
+    doc = json.loads(_brief(tmp_path).read_text())
+    doc["placements"][0]["width_mm"] = True
+    _rehash(doc)
+    with pytest.raises(ValueError, match="width_mm"):
+        validate_brief(doc)
+
+    with pytest.raises(ValueError, match="base64"):
+        image_bytes({"image": {"data_base64": None}})
+
+
+def test_validate_render_and_brief_reject_non_png_invalid_render_fields_and_malformed_containers(tmp_path):
+    from tatbot_contracts.art import validate_art_record, validate_brief, validate_render
+
+    render = json.loads((FIXTURES / "render.json").read_text())
+    jpeg = (FIXTURES / "art-exif6.jpg").read_bytes()
+    jpeg_render = copy.deepcopy(render)
+    jpeg_render["image"] = {"media_type": "image/jpeg", "sha256": hashlib.sha256(jpeg).hexdigest(),
+                            "width_px": 200, "height_px": 100, "data_base64": base64.b64encode(jpeg).decode()}
+    with pytest.raises(ValueError, match="PNG"):
+        validate_render(_rehash(jpeg_render))
+
+    for field, bad in (("width_mm", 0), ("height_mm", -1.0), ("mirror", "false"), ("minutes", -0.5),
+                       ("dips", -1), ("dips", True), ("rinses", 1.5), ("lost_inks", ["Bad-Ink"]),
+                       ("weakest_source", "   ")):
+        broken = _rehash({**render, field: bad})
+        with pytest.raises(ValueError, match=field):
+            validate_render(broken)
+
+    art = copy.deepcopy(EXAMPLE["designs"]["ring"])
+    art["image"]["width_px"] = float(art["image"]["width_px"])
+    with pytest.raises(ValueError, match="width_px|size"):
+        validate_art_record(_rehash(art))
+
+    base_brief = json.loads(_brief(tmp_path).read_text())
+    for mutate in (lambda d: d.update(name="   "), lambda d: d.update(art=[]),
+                   lambda d: d.update(placements=["bad"]), lambda d: d["placements"][0].pop("art_id")):
+        broken = copy.deepcopy(base_brief)
+        mutate(broken)
+        with pytest.raises(ValueError):
+            validate_brief(_rehash(broken))

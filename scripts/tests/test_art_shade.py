@@ -42,7 +42,7 @@ def _coverage(program):
     return render_program(program, {"black": {"rgb": [0, 0, 0]}}, "paper", PX_PER_MM, fade=False).coverage["black"]
 
 
-def test_each_cartridge_lays_its_own_mark():
+def test_each_cartridge_lays_its_own_mark(tmp_path):
     liner, magnum = cartridge.load("lutin-3rl-bugpin"), cartridge.load("lutin-9m-ex")
     widths = [liner.swath_mm(h) for h in range(0, 180, 10)]
     assert liner.kind == "round" and 0.5 < min(widths) < max(widths) < 0.6   # about the same whichever way
@@ -52,8 +52,11 @@ def test_each_cartridge_lays_its_own_mark():
     row = magnum.magnum()
     assert row["row_mm"] + row["thickness_mm"] == pytest.approx(magnum.swath_mm(90))
     assert cartridge.load("lutin-9m-ex", row_deg=30).swath_mm(120) == pytest.approx(magnum.swath_mm(90))
+    tools = tmp_path / "config/tools"
+    tools.mkdir(parents=True)
+    (tools / "probe.yaml").write_text("tip_detail: {kind: probe}\n")
     with pytest.raises(ValueError, match="lays no mark"):
-        cartridge.load("picosecond-laser-pen")
+        cartridge.load("probe", repo=tmp_path)
 
 
 def test_the_tone_gives_the_direction_from_dark_to_light():
@@ -140,6 +143,7 @@ def test_deposition_rises_no_faster_than_rise_mm_and_ramps_simplify():
 
 
 def test_cli_shade_writes_a_render_a_preview_program_and_a_report(tmp_path):
+    pytest.importorskip("PIL")
     image = tmp_path / "tone.png"
     write_png(image, to_8bit(np.repeat((1.0 - _block())[..., None], 3, axis=2)))
     out = tmp_path / "shade"
@@ -159,48 +163,36 @@ def test_cli_shade_writes_a_render_a_preview_program_and_a_report(tmp_path):
     assert json.loads((out / "preview-program.json").read_text())["resources"][0]["tool"]["magnum"]["row_mm"] > 2
 
 
-def _repo_with_a_fading_3rl(root, repo):
-    """The checkout, linked, with one more datasheet: the 3RL with a 0.8 mm fade lift. No shipped tool records one
-    yet; the ballpoint's paper ladder retired with it (2026-11-02), and a needle's on skin is unmeasured."""
-    (root / "config" / "tools").mkdir(parents=True)
-    for entry in repo.iterdir():
-        if entry.name not in ("config", ".git"):
-            (root / entry.name).symlink_to(entry)
-    for entry in (repo / "config").iterdir():
-        if entry.name != "tools":
-            (root / "config" / entry.name).symlink_to(entry)
-    for entry in (repo / "config" / "tools").iterdir():
-        (root / "config" / "tools" / entry.name).symlink_to(entry)
-    sheet = (repo / "config" / "tools" / "lutin-3rl-bugpin.yaml").read_text()
-    (root / "config" / "tools" / "fading-3rl.yaml").write_text(
-        sheet.replace("\nstroke_mm:", "\nfade_lift_mm: 0.8\nstroke_mm:", 1))
-    return root
-
-
 def test_a_shade_artwork_compiles_to_strokes_that_rise_as_they_fade(tmp_path):
     """`tatbot art shade` writes an acquired artwork (tatbot-art-shade/1) that `tatbot ros compile` turns into a
     program for a tool with a fade lift, whose points ride (1 - deposition) of it over the pen's path."""
     from pathlib import Path
 
+    pytest.importorskip("PIL")
     import tatbot_ink
+    import tool_spec
     from tatbot_motion.plan import page_points
 
     image = tmp_path / "tone.png"
     write_png(image, to_8bit(np.repeat((1.0 - _block())[..., None], 3, axis=2)))
     out = tmp_path / "shade"
     assert cli.main(["shade", str(image), "--width-mm", "40", "--out", str(out)]) == 0
-    repo = _repo_with_a_fading_3rl(tmp_path / "repo", Path(__file__).resolve().parents[2])
-    result = tatbot_ink.compile(out / "artwork.json", repo=repo, tool_id="fading-3rl")
+    repo = Path(__file__).resolve().parents[2]
+    expected_fade_m = tool_spec.load_tool("lutin-3rl-bugpin", repo).fade_lift_m
+    result = tatbot_ink.compile(out / "artwork.json", repo=repo, tool_id="lutin-3rl-bugpin")
+    fade_m = result["resources"][0]["tool"]["fade_lift_mm"] / 1000.0
+    assert expected_fade_m is not None and fade_m == pytest.approx(expected_fade_m)
     strokes = [op for op in result["ops"] if op["op"] == "stroke"]
     assert len(strokes) == json.loads((out / "shade.json").read_text())["strokes"]
     assert all("deposition" in op for op in strokes)
     whip = strokes[len(strokes) // 2]
-    heights = page_points(whip, np.eye(4), 0.0, 0.0008)[:, 2]
-    np.testing.assert_allclose(heights, 0.0008 * (1.0 - np.asarray(whip["deposition"])), atol=1e-12)
-    assert heights[0] < 1e-4 and heights[-1] > 0.0007   # in at its dark start, lifted out where the tone ends
+    heights = page_points(whip, np.eye(4), 0.0, fade_m)[:, 2]
+    np.testing.assert_allclose(heights, fade_m * (1.0 - np.asarray(whip["deposition"])), atol=1e-12)
+    assert heights[0] < 0.1 * fade_m and heights[-1] > 0.9 * fade_m   # in at its dark start, lifted out where the tone ends
 
 
 def test_a_turned_photo_is_shaded_upright_as_separate_reads_it(tmp_path):
+    pytest.importorskip("PIL")
     from PIL import Image
 
     stored = Image.new("L", (40, 20))
@@ -208,3 +200,115 @@ def test_a_turned_photo_is_shaded_upright_as_separate_reads_it(tmp_path):
     exif[0x0112] = 6   # stored on its side: shown turned 90 degrees, 20 wide and 40 tall
     stored.save(tmp_path / "photo.jpg", exif=exif)
     assert tone_from_image(tmp_path / "photo.jpg", 2.0, 10.0).shape == (40, 20)
+
+
+@pytest.mark.parametrize("join_mm, expected_strokes", [(None, 2), (0.0, 22)], ids=["default-join", "zero-join"])
+def test_pendulum_joins_within_shaded_patches_up_to_the_join_distance(join_mm, expected_strokes):
+    """Two shaded patches separated by blank paper (multiple empty scan lines) must stay separate pendulum chains
+    rather than joining across the gap when their faded ends lie within join_mm."""
+    tone = np.zeros((200, 400))
+    fade = np.linspace(1.0, 0.0, 300)[None]
+    tone[20:80, 50:350] = fade
+    tone[100:160, 50:350] = fade   # 2.0 mm blank gap: 3+ empty scan lines at 3RL pitch, still within 3 mm join_mm
+    settings = Shading(technique="pendulum", angle_deg=0.0, join_mm=join_mm)
+    strokes, info = generate(tone, PX_PER_MM, settings, cartridge.load("lutin-3rl-bugpin"))
+    assert info["runs"] == 22
+    assert len(strokes) == expected_strokes
+
+
+@pytest.mark.parametrize("kwargs", [{"pitch_mm": 0.0}, {"pitch_mm": -0.5}, {"rise_mm": 0.0}, {"rise_mm": -1.0}])
+def test_shade_refuses_non_positive_pitch_or_rise(kwargs):
+    tool = cartridge.load("lutin-3rl-bugpin")
+    with pytest.raises(ValueError, match="pitch_mm|rise_mm"):
+        generate(_block(), PX_PER_MM, Shading(**kwargs), tool)
+
+
+def test_simplify_with_zero_tolerance_keeps_interior_deposition_changes():
+    """Zero tol_mm previously scaled deposition by 0 and dropped every interior point on a straight stroke."""
+    pts = np.column_stack([np.linspace(0.0, 10.0, 11), np.zeros(11)])
+    dep = np.array([0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 0.5, 0.0, 0.0, 0.0])
+    kept_pts, kept_dep = simplify(pts, dep, 0.0)
+    assert len(kept_pts) == len(pts) and np.array_equal(kept_dep, dep)
+    with pytest.raises(ValueError, match="tol_mm"):
+        generate(_block(), PX_PER_MM, Shading(tol_mm=-0.1), cartridge.load("lutin-3rl-bugpin"))
+
+
+def test_zero_tolerance_ramps_freeze_as_acquired_artwork():
+    from tatbot_art.shade import artwork
+
+    strokes, info = generate(_block(), PX_PER_MM, Shading(tol_mm=0), cartridge.load("lutin-3rl-bugpin"))
+    saved = artwork(strokes, (40, 20), "black", info, name="ramp", source_sha256="0" * 64, identifier="ramp")
+    assert saved["conversion"]["chord_error_m"] == 1e-9
+    for element, stroke in zip(saved["program"]["layers"][0]["elements"], strokes, strict=True):
+        np.testing.assert_allclose(element["deposition"], stroke["deposition"], atol=0.00005)
+
+
+def test_descent_angle_and_generate_handle_one_pixel_strip_tone_arrays():
+    """tone_from_image clamps thin strips to 1 px; np.gradient crashed on 1-px axes even with angle_deg set."""
+    horiz = np.linspace(1.0, 0.0, 100)[None, :]
+    vert = np.linspace(1.0, 0.0, 100)[:, None]
+    assert descent_angle(horiz) == pytest.approx(0.0, abs=1.0)
+    assert descent_angle(vert) == pytest.approx(-90.0, abs=1.0)
+    assert descent_angle(np.ones((1, 1))) == 0.0
+    strokes, info = generate(horiz, PX_PER_MM, Shading(technique="whip"), cartridge.load("lutin-3rl-bugpin"))
+    assert isinstance(strokes, list) and info["angle_deg"] == pytest.approx(0.0, abs=1.0)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"floor": 0.0}, {"floor": -0.1}, {"floor": 1.1}, {"floor": float("nan")},
+    {"step_mm": 0.0}, {"step_mm": -0.25}, {"step_mm": float("nan")},
+    {"join_mm": -1.0}, {"join_mm": float("nan")},
+    {"angle_deg": float("nan")}, {"angle_deg": float("inf")},
+])
+def test_shade_refuses_invalid_floor_step_join_or_angle(kwargs):
+    """floor<=0 matched blank canvas pixels and emitted zero-deposition strokes that crashed artwork(); invalid step,
+    join or angle caused ZeroDivisionError, math domain error or ContractError."""
+    tool = cartridge.Cartridge("test-liner", "round", np.zeros((1, 2)), 0.5, "test")
+    with pytest.raises(ValueError, match="floor|step_mm|join_mm|angle_deg"):
+        generate(_block(), PX_PER_MM, Shading(technique="pendulum", **kwargs), tool)
+
+
+def test_cartridge_describe_keeps_exact_extrema_and_heading_bounds_at_rotated_row_deg():
+    """describe() sampled fixed 5-degree multiples from 0, missing rotated magnum extrema and reporting width_mm outside
+    [narrowest_mm, widest_mm]."""
+    row_deg = 2.5
+    angle = math.radians(row_deg)
+    axis = np.array([math.cos(angle), math.sin(angle)])
+    turned = cartridge.Cartridge("test-row", "magnum", np.array([-axis, axis]), 0.3, "test", row_deg)
+    across = turned.describe(turned.across_deg())
+    along = turned.describe(row_deg)
+    assert across["widest_mm"] == pytest.approx(2.3)
+    assert across["narrowest_mm"] == pytest.approx(0.3)
+    assert across["narrowest_mm"] <= across["width_mm"] <= across["widest_mm"]
+    assert along["narrowest_mm"] <= along["width_mm"] <= along["widest_mm"]
+
+
+@pytest.mark.parametrize("flags", [
+    [], ["--angle-deg=-1e-5"], ["--tool", "lutin-9m-ex", "--row-deg=-0.0"],
+    ["--tool", "lutin-9m-ex", "--row-deg=-90.001"],
+])
+def test_shade_freezes_a_heading_that_rounds_to_zero(tmp_path, flags):
+    tone = _block()
+    if not flags:  # A small change in tone puts the image's own descent just below zero degrees.
+        tone[30:32, 200:205] += 0.05
+    png = tmp_path / "tone.png"
+    write_png(png, to_8bit(np.repeat((1.0 - tone)[..., None], 3, axis=2)))
+    if not flags:
+        assert -0.005 < descent_angle(tone_from_image(png, 40.0, PX_PER_MM)) < 0
+    assert cli.main(["shade", str(png), "--width-mm", "40", "--out", str(tmp_path), *flags]) == 0
+    assert (tmp_path / "artwork.json").is_file()
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf", "-inf"])
+def test_magnum_refuses_non_finite_row(bad):
+    with pytest.raises(ValueError, match="--row-deg"):
+        cartridge.load("lutin-9m-ex", row_deg=float(bad))
+
+
+@pytest.mark.parametrize("flag", ["--width-mm", "--px-per-mm"])
+@pytest.mark.parametrize("bad", ["0", "-5", "nan", "inf"])
+def test_shade_refuses_invalid_image_size(tmp_path, capsys, flag, bad):
+    png = tmp_path / "tone.png"
+    write_png(png, np.zeros((20, 20, 3), np.uint8))
+    assert cli.main(["shade", str(png), "--width-mm", "20", f"{flag}={bad}", "--out", str(tmp_path)]) == 2
+    assert flag in capsys.readouterr().err

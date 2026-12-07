@@ -1,6 +1,7 @@
 """python/tatbot_art bundle: a drawn separation as its acquired layers, inks, program and render."""
 import hashlib
 import json
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,6 +11,7 @@ import yaml
 from tatbot_art import acquire, bundle
 from tatbot_art.inks import load_catalog
 from tatbot_contracts.artwork import freeze_artwork
+from tatbot_contracts.dip import RINSE_SLOT
 from tatbot_contracts.paths import freeze_program
 
 REPO = Path(__file__).resolve().parents[2]
@@ -62,12 +64,12 @@ def _separation(root: Path, did="gx-1", *, drawn=True, line=None) -> Path:
     return sep
 
 
-def _compile(artworks, inks, out, extra):
+def _compile(artworks, inks, out, extra, *, repo=REPO):
     """`tatbot ros compile` in process, with the arguments the bundle passes it."""
     out.mkdir(parents=True, exist_ok=True)
     stencil = extra[extra.index("--stencil") + 1] if "--stencil" in extra else None
     at_m = [float(v) / 1000 for a in extra if a.startswith("--at=") for v in a[5:].split(",")]
-    program = tatbot_ink.compile(list(artworks), repo=REPO, inks_path=inks, stencil=stencil, at_m=at_m)
+    program = tatbot_ink.compile(list(artworks), repo=repo, inks_path=inks, stencil=stencil, at_m=at_m)
     tatbot_ink.write_program(program, out / "program.json")
     return program["stats"]
 
@@ -77,6 +79,7 @@ def _strokes(program):
 
 
 def test_layers_take_each_jobs_own_acquisition_in_drawing_order(tmp_path):
+    pytest.importorskip("PIL")
     sep = _separation(tmp_path)
     lays = bundle.layers(sep)
     assert [lay["layer"] for lay in lays] == ["00-bright-red-solid", "01-true-black-solid"]
@@ -84,6 +87,7 @@ def test_layers_take_each_jobs_own_acquisition_in_drawing_order(tmp_path):
 
 
 def test_bundle_carries_each_layer_and_draws_what_the_separation_drew(tmp_path):
+    pytest.importorskip("PIL")
     sep = _separation(tmp_path)
     out = tmp_path / "out" / "gx-1"
     result = bundle.build(sep, out, load_catalog(), _compile)
@@ -104,6 +108,7 @@ def test_bundle_carries_each_layer_and_draws_what_the_separation_drew(tmp_path):
 
 
 def test_position_and_ink_substrate_reach_the_program(tmp_path):
+    pytest.importorskip("PIL")
     sep = _separation(tmp_path)
     out = tmp_path / "out"
     centred = bundle.build(sep, tmp_path / "centred", load_catalog(), _compile)
@@ -118,13 +123,72 @@ def test_position_and_ink_substrate_reach_the_program(tmp_path):
 
 
 def test_inks_that_bind_other_artwork_are_refused(tmp_path):
+    pytest.importorskip("PIL")
     sep = _separation(tmp_path)
     (sep / "inks.yaml").write_text((sep / "inks.yaml").read_text().replace("artwork_sha256: ", "artwork_sha256: 0", 1))
+    out = tmp_path / "out"
     with pytest.raises(ValueError, match="binds other artwork"):
-        bundle.build(sep, tmp_path / "out", load_catalog(), _compile)
+        bundle.build(sep, out, load_catalog(), _compile)
+    assert not out.exists()
+
+
+def test_rebundling_clears_stale_layers_program_files_and_previews(tmp_path):
+    """Re-bundling a re-separated design into the same output directory must not keep old layer JSONs or stale
+    program/preview files in the directory or in bundle.json's file digests."""
+    pytest.importorskip("PIL")
+    sep = _separation(tmp_path)
+    (sep / "target.png").write_bytes(b"old-target")
+    (sep / "drawn.png").write_bytes(b"old-drawn")
+    out = tmp_path / "out" / "gx-1"
+    bundle.build(sep, out, load_catalog(), _compile)
+    (out / "program" / "stale.svg").write_text("<svg/>")
+
+    # Replace the separation with one differently named layer and no target/drawn previews.
+    for stale in (sep / "target.png", sep / "drawn.png"):
+        stale.unlink()
+    job = sep / "jobs" / "gx-1-00-true-black-solid-offset"
+    job.mkdir(parents=True)
+    (job / "offset.json").write_text(json.dumps({"job": "offset"}) + "\n")
+    acq = sep / "acq" / f"{job.name}-{hashlib.sha256((job / 'offset.json').read_bytes()).hexdigest()[:8]}"
+    acq.mkdir(parents=True)
+    art = acq / "artwork.json"
+    art.write_text(json.dumps(_artwork("true-black", [0.24, 0.24, 0.25], [[(0.002, 0.002), (0.018, 0.022)]], 3)) + "\n")
+    acquire.inks_file(sep / "inks.yaml", [(SimpleNamespace(ink_id="true_black"), art)], {"true_black": 20.0},
+                      "lutin-3rl-bugpin")
+    report = json.loads((sep / "separation.json").read_text())
+    report["layers"] = [{"job": job.name, "ink": "true_black", "fill": "solid:offset", "angle_deg": 45.0, "area_mm2": 1.0}]
+    report["line_mm"] = {"true_black": 20}
+    (sep / "separation.json").write_text(json.dumps(report) + "\n")
+
+    rebuilt = bundle.build(sep, out, load_catalog(), _compile)
+    assert [p.name for p in sorted((out / "layers").iterdir())] == ["00-true-black-solid-offset.json"]
+    assert not (out / "program" / "stale.svg").exists()
+    assert not (out / "target.png").exists() and not (out / "drawn.png").exists()
+    assert sorted(rebuilt["files"]) == sorted(
+        ["inks.yaml", "layers/00-true-black-solid-offset.json", "program/program.json", "render.png"]
+    )
+
+
+@pytest.mark.parametrize("override", ["substrate", "caps"])
+def test_bundle_applies_overrides_to_flow_style_ink_drafts(tmp_path, ink_compile_repo, override):
+    pytest.importorskip("PIL")
+    sep = _separation(tmp_path)
+    inks = sep / "inks.yaml"
+    draft = yaml.safe_load(inks.read_text())
+    inks.write_text(yaml.safe_dump(draft, default_flow_style=True))
+    caps = {"bright_red": "inkcap_large_2", "true_black": "inkcap_medium_1"}
+    options = {"caps": caps} if override == "caps" else {"ink_substrate": "human_skin"}
+    out = tmp_path / "out"
+    bundle.build(sep, out, load_catalog(), partial(_compile, repo=ink_compile_repo), **options)
+    program = json.loads((out / "program" / "program.json").read_text())
+    if override == "caps":
+        assert {r["ink_id"]: r["slot"] for r in program["resources"]} == caps
+    else:
+        assert program["substrate"] == "human_skin"
 
 
 def test_run_bundles_drawn_designs_and_lists_sketches_as_waiting(tmp_path):
+    pytest.importorskip("PIL")
     _separation(tmp_path, "gx-1")
     _separation(tmp_path, "gx-2", drawn=False)
     index = bundle.run(["gx-1", "gx-2", "gx-3"], tmp_path, tmp_path / "out", load_catalog(), _compile, log=lambda _: None)
@@ -134,6 +198,7 @@ def test_run_bundles_drawn_designs_and_lists_sketches_as_waiting(tmp_path):
 
 
 def test_one_load_gives_every_design_the_same_caps_by_combined_line(tmp_path):
+    pytest.importorskip("PIL")
     _separation(tmp_path, "gx-1", line={"true_black": 30, "bright_red": 10})   # its own draft: black in the large cap
     _separation(tmp_path, "gx-2", line={"true_black": 5, "bright_red": 40})    # its own draft: red in the large cap
     _separation(tmp_path, "gx-3", drawn=False)
@@ -144,7 +209,7 @@ def test_one_load_gives_every_design_the_same_caps_by_combined_line(tmp_path):
         out = tmp_path / "out" / did
         draft = yaml.safe_load((out / "inks.yaml").read_text())
         assert {r["ink_id"]: r["slot"] for r in draft["resources"]} == index["load"]
-        assert {r["activation"]["slot"] for r in draft["resources"]} == {acquire.WATER_SLOT}
+        assert {r["activation"]["slot"] for r in draft["resources"]} == {RINSE_SLOT}
         program = json.loads((out / "program" / "program.json").read_text())
         mine = tatbot_ink.compile([lay["path"] for lay in bundle.layers(tmp_path / "separations" / did)], repo=REPO,
                                   inks_path=tmp_path / "separations" / did / "inks.yaml")
@@ -154,6 +219,7 @@ def test_one_load_gives_every_design_the_same_caps_by_combined_line(tmp_path):
 
 
 def test_poses_put_designs_at_their_own_places_on_one_page(tmp_path):
+    pytest.importorskip("PIL")
     _separation(tmp_path, "gx-1")
     _separation(tmp_path, "gx-2")
     index = bundle.run(["gx-1", "gx-2"], tmp_path, tmp_path / "out", load_catalog(), _compile,
@@ -180,3 +246,26 @@ def test_chosen_is_the_stars_and_with_kept_every_positive_total():
     votes = {"u1": {"v": {"a": 1, "b": -1, "c": 1}, "s": {"d": 1, "e": 0}}, "u2": {"v": {"c": -1}}}
     assert bundle.chosen(votes, kept=False) == ["d"]
     assert bundle.chosen(votes, kept=True) == ["a", "d"]
+
+
+def test_run_creates_output_dir_when_every_design_is_waiting(tmp_path):
+    _separation(tmp_path, "gx-1", drawn=False)
+    out = tmp_path / "fresh" / "bundles"
+    index = bundle.run(["gx-1", "gx-2"], tmp_path, out, load_catalog(), _compile, log=lambda _: None)
+    assert index["bundles"] == []
+    assert [w["id"] for w in index["waiting"]] == ["gx-1", "gx-2"]
+    assert json.loads((out / "bundles.json").read_text()) == index
+
+
+@pytest.mark.parametrize("bad", ["nan,0", "0,inf", "=10,20"])
+def test_bundle_poses_refuses_non_finite_coordinates_and_empty_design_id(bad):
+    from tatbot_art.cli import _bundle_poses
+
+    with pytest.raises(ValueError, match="--at"):
+        _bundle_poses([bad], ["gx-1"])
+
+
+def test_bundle_refuses_a_nonfinite_pose_before_copying_layers(tmp_path):
+    with pytest.raises(ValueError, match="--at"):
+        bundle.build(_separation(tmp_path), tmp_path / "out", load_catalog(), _compile, at_mm=(0.0, float("inf")))
+    assert not (tmp_path / "out").exists()

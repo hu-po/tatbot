@@ -1,13 +1,13 @@
 """The whole arm-node stack: robot_state_publisher, controller_manager at 400 Hz with one TatbotArm
-(or mock) system per arm, the controllers, tatbot_bridge, tatbot_session and optionally tatbot_rerun
-and a stack-wide MCAP.
+(or mock) system per arm, the controllers, tatbot_bridge, tatbot_session and optionally tatbot_keypad,
+tatbot_rerun, tatbot_arm_state and a stack-wide MCAP.
 
-Every argument defaults to stack.yaml (ros/tatbot_bringup/config/stack.yaml) when empty; `tatbot ros
-up` writes the ones the operator chose into ~/tatbot-ros/stack.env for the systemd unit. The launch
+Empty configuration overrides keep the values loaded from stack.yaml. `tatbot ros up` writes
+the operator's overrides into ~/tatbot-ros/stack.env for the systemd unit. The launch
 opens a `ros-stack` run (tatbot_runlog) and writes into it:
-  stack.yaml              the effective configuration (arguments applied, the page's size, clear centre and
-                          inner border edges from the installed print page.pattern_id names); every tatbot
-                          node reads it through its `stack` (or `config`) parameter
+  stack.yaml              the effective configuration (arguments applied, the page's size and clear centre
+                          from the installed print page.pattern_id names); every tatbot node reads it through
+                          its `stack` (or `config`) parameter
   robot_description.urdf  what robot_state_publisher and controller_manager got
   ros/                    ROS_LOG_DIR of every node
   flight rings            the driver's `flight_path` is the run directory
@@ -37,7 +37,15 @@ from launch.actions import (
 from launch.event_handlers import OnProcessExit, OnProcessStart, OnShutdown
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
-from tatbot_description import STACK_YAML, controllers, load_stack, names, repo_root, robot_description
+from tatbot_description import (
+    STACK_YAML,
+    controllers,
+    load_stack,
+    names,
+    registrations,
+    repo_root,
+    robot_description,
+)
 from tatbot_session.config import print_page
 from tatbot_session.runtime import (
     configuration_digest,
@@ -52,7 +60,6 @@ ARGUMENTS = {
     "config": ("", "stack.yaml path; '' = <repo>/ros/tatbot_bringup/config/stack.yaml"),
     "repo": ("", "repo checkout holding config/ and urdf/; '' = $TATBOT_REPO"),
     "runtime_record": ("", "where tatbot_session publishes its runtime identity; '' = <repo>/../runtime.json"),
-    "arms": ("", "comma-separated arms; '' = stack.yaml arms (xarm)"),
     "hardware": ("", "mock | fake | real | sim; '' = stack.yaml hardware"),
     "profile": ("", "config/profiles/<profile>.json for arm addresses; '' = stack.yaml profile"),
     "estop_source": ("", "none | serial | udp; '' = stack.yaml estop.source"),
@@ -63,14 +70,12 @@ ARGUMENTS = {
     "probe_relay_addr": ("", "the probe relay's source address; '' = stack.yaml probe.relay_addr"),
     "machine_addr": ("", "the machine relay's address; '' = stack.yaml machine.addr"),
     "keypad_from": ("", "the only address the keypad takes keys from; '' = stack.yaml keypad.from_addr"),
-    "page_source": ("", "stencil | fixed; '' = stack.yaml page.source"),
+    "page_source": ("", "stencil | fixed | constellation; '' = stack.yaml page.source"),
     "pattern_id": ("", "the installed print to draw on; '' = stack.yaml page.pattern_id"),
-    "page_surface": ("", "plane | fitted: a curved page from the gauge holds; '' = stack.yaml page.surface.mode"),
     "touch": ("", "true | false: page touches at run start; '' = stack.yaml touch.enabled"),
     "rerun": ("", "true | false: start tatbot_rerun; '' = stack.yaml rerun.enabled"),
     "record": ("", "true | false: stack-wide MCAP in the ros-stack run; '' = stack.yaml record"),
     "sim_endpoint": ("", "hardware sim: the sim server, tcp://host:port; '' = stack.yaml sim.endpoint"),
-    "tuning": ("", "a tatbot.yaml ros_tuning profile the arms connect with; '' = stack.yaml tuning (the role's own)"),
 }
 
 
@@ -84,17 +89,8 @@ def _bool(text: str) -> bool:
     return text.lower() in ("true", "1")
 
 
-def _one_of(*choices: str):
-    def parse(text: str) -> str:
-        if text not in choices:
-            raise ValueError(f"expected {' or '.join(choices)}, got {text!r}")
-        return text
-    return parse
-
-
 # launch argument -> (stack.yaml key path, parser)
 OVERRIDES = {
-    "arms": (("arms",), lambda text: [arm.strip() for arm in text.split(",") if arm.strip()]),
     "hardware": (("hardware",), str),
     "profile": (("profile",), str),
     "estop_source": (("estop", "source"), str),
@@ -107,12 +103,10 @@ OVERRIDES = {
     "keypad_from": (("keypad", "from_addr"), str),
     "page_source": (("page", "source"), str),
     "pattern_id": (("page", "pattern_id"), str),
-    "page_surface": (("page", "surface", "mode"), _one_of("plane", "fitted")),
     "touch": (("touch", "enabled"), _bool),
     "rerun": (("rerun", "enabled"), _bool),
     "record": (("record",), _bool),
     "sim_endpoint": (("sim", "endpoint"), str),
-    "tuning": (("tuning",), str),
 }
 
 
@@ -135,26 +129,11 @@ def effective_stack(args: dict) -> dict:
     return stack
 
 
-def registrations(stack: dict) -> dict:
-    """{arm: registration path} for the arms whose adopted registration file exists."""
-    found = {}
-    for arm in stack["arms"]:
-        path = (stack.get("registration") or {}).get(arm)
-        if path and Path(path).expanduser().is_file():
-            found[arm] = str(Path(path).expanduser())
-    return found
-
-
 def check_arms(stack: dict) -> tuple:
-    """The arms the stack drives, of names.ARMS: one alone while it runs a tattoo machine switch or the keypad, which
-    serve the one arm that draws."""
+    """Validate the configured ROS arm namespace."""
     arms = tuple(stack["arms"])
-    if not arms or not set(arms) <= set(names.ARMS):
-        raise ValueError(f"stack arms {list(arms)}: name one or more of {', '.join(names.ARMS)}")
-    if len(arms) > 1 and ((stack.get("machine") or {}).get("switch", "none") != "none"
-                          or (stack.get("keypad") or {}).get("port")):
-        raise ValueError(f"stack arms {list(arms)}: the one tattoo machine and keypad serve one drawing arm; drive one, "
-                         "or set machine.switch none and keypad.port 0")
+    if arms != names.ARMS:
+        raise ValueError("stack arms must be [xarm]")
     return arms
 
 
@@ -162,7 +141,7 @@ def check_placement(stack: dict, placed: dict) -> None:
     """A real arm drawing on the camera-tracked stencil needs its adopted registration: without it the
     base would hang at the nominal URDF mount while the page arrives in the camera's world."""
     missing = [arm for arm in stack["arms"] if arm not in placed]
-    if stack["hardware"] == "real" and stack["page"]["source"] == "stencil" and missing:
+    if stack["hardware"] == "real" and stack["page"]["source"] in ("stencil", "constellation") and missing:
         raise RuntimeError("no adopted registration for " + ", ".join(
             f"{arm} ({(stack.get('registration') or {}).get(arm) or 'registration.' + arm + ' unset'})"
             for arm in missing) + ": run `tatbot ros deploy`, or use page_source fixed")
@@ -173,7 +152,7 @@ def _open_run(repo: Path, stack: dict):
     import tatbot_runlog
 
     meta = {"hardware": stack["hardware"], "arms": stack["arms"], "estop_source": stack["estop"]["source"],
-            "page_source": stack["page"]["source"], "tuning": stack.get("tuning") or ""}
+            "page_source": stack["page"]["source"]}
     revision = repo / "REVISION"
     if revision.is_file():  # `tatbot ros deploy`: the sha, then dirty=0|1
         lines = revision.read_text().split()
@@ -203,21 +182,25 @@ def generate(context, *args, **kwargs):
 
 
 def _optional_nodes(stack: dict, node_params: list, repo: Path) -> list:
-    """The operator's drawing keys (stack.yaml keypad) and the Rerun bridge, when configured: the bridge alone
-    respawns (display only), and only where it finds the Rerun SDK."""
+    """The operator's drawing keys (stack.yaml keypad), the Rerun bridge and the arm state publisher, when
+    configured: the last two respawn (they describe the stack, nothing in it waits on them), the Rerun bridge only
+    where it finds the Rerun SDK."""
     keypad = stack.get("keypad") or {}
     env = _rerun(stack, repo)
     return ([Node(package="tatbot_session", executable="keypad", name=names.KEYPAD_NODE, output="both",
                   parameters=node_params)] if keypad.get("port") else []) + (
         [Node(package="tatbot_rerun", executable="rerun_bridge", name=names.RERUN_NODE, output="both",
-              parameters=node_params, respawn=True, respawn_delay=5.0, additional_env=env)] if env else [])
+              parameters=node_params, respawn=True, respawn_delay=5.0, additional_env=env)] if env else []) + (
+        [Node(package="tatbot_bridge", executable="arm_state", name=names.ARM_STATE_NODE, output="both",
+              parameters=node_params, respawn=True, respawn_delay=5.0)]
+        if (stack.get("arm_state") or {}).get("enabled") else [])
 
 
 def _rerun(stack: dict, repo: Path) -> dict | None:
     """The bridge's own PYTHONPATH: rerun-sdk from <stack root>/rerun-sdk, the isolated --no-deps install `tatbot ros
-    deploy` makes (never the user or system site, where its numpy 2 would shadow the apt numpy 1.26 the stack's cv2 is
-    built against), then the stack's own without scripts/lib, whose tatbot_rerun.py would shadow this package (the
-    bridge loads that helper by path); None (not started) when rerun is off or found nowhere."""
+    deploy` makes (never the user or system site, where its numpy 2 would shadow the apt numpy 1.26 that ROS
+    typesupport and scipy are built against), then the stack's own without scripts/lib, whose tatbot_rerun.py would
+    shadow this package (the bridge loads that helper by path); None (not started) when rerun is off or found nowhere."""
     if not stack["rerun"]["enabled"]:
         return None
     sdk = repo.parent / "rerun-sdk"

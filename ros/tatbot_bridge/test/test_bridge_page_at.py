@@ -30,9 +30,9 @@ def sample(*xs):
 @pytest.fixture
 def bridge(tmp_path, monkeypatch):
     monkeypatch.setattr(stack, "log_root", lambda: tmp_path)
-    monkeypatch.setattr(stack, "world_from_arm_base", lambda cfg, arm: at(0.0, 0.2) if arm == "right" else None)
+    monkeypatch.setattr(stack, "world_from_arm_base", lambda cfg, arm: at(0.0, 0.2) if arm == "xarm" else None)
     monkeypatch.setattr(stack, "open_bus", lambda endpoint: (_ for _ in ()).throw(OSError("no bus in a test")))
-    rclpy.init(args=["--ros-args", "-p", "page_source:=stencil", "-p", "arms:=right,left", "-p",
+    rclpy.init(args=["--ros-args", "-p", "page_source:=stencil", "-p", "arms:=xarm", "-p",
                      "bus_endpoint:=tcp/127.0.0.1:1"])
     node = bridge_node.Bridge()
     yield node
@@ -46,16 +46,16 @@ def choose(node, text):
 
 def test_a_choice_names_a_registered_arm_and_a_point(bridge):
     assert "not an arm" in choose(bridge, "left,400,-100").reason
-    assert not choose(bridge, "right,400").successful
+    assert not choose(bridge, "xarm,400").successful
     assert choose(bridge, "").successful and bridge.chooser.wanted is None   # '' chooses nothing
 
 
 def test_the_chosen_sheet_is_the_page_from_the_turn_it_is_read_and_a_restart_starts_there(bridge, tmp_path):
     assert bridge._page_of(sample(0.3, 0.5)) is None   # two sheets, none chosen yet
-    assert choose(bridge, "right,500,-190").successful   # the sheet at x 0.5 in the world, in right/base_link
+    assert choose(bridge, "xarm,500,-190").successful   # the sheet at x 0.5 in the world, in xarm/base_link
     chosen = bridge._page_of(sample(0.3, 0.5))
     assert np.allclose(page.centre(chosen), [0.5, 0.0, 0.0]) and chosen["support"]["other_copies_m"] == [0.2]
-    record = json.loads((tmp_path / "page-chosen-right.json").read_text())
-    assert record["arm"] == "right" and np.allclose(page.page_place(tmp_path / "page-chosen-right.json", at(0.0, 0.2)),
+    record = json.loads((tmp_path / "page-chosen-xarm.json").read_text())
+    assert record["arm"] == "xarm" and np.allclose(page.page_place(tmp_path / "page-chosen-xarm.json", at(0.0, 0.2)),
                                                     [0.5, 0.0, 0.0])
     assert np.allclose(stack.page_chooser(bridge.stack, bridge.registrations).place, [0.5, 0.0, 0.0])

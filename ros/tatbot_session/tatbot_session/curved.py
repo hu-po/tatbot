@@ -1,14 +1,17 @@
 """A curved page from the page setup's own measurements (page.surface.mode fitted; ros/README.md 4.3).
 
-The gauge holds already stand the pen over the drawing's corners and centre, and each reads the skin under the tip
-(gauge.measure curved: a quadric over the skin it sees) and keeps that skin (Frame.patch). Those patches, carried
+A stroke that lowers the pen gets a start hold unless it can share one within 20 mm. On an unplaced page, ArmExecutor._far_hold scans the
+XY vertices of the current and subsequent stroke ops. If the farthest lies more than 8 mm from the start being held,
+the executor holds that point first.
+Each hold reads the skin under the tip (gauge.measure with curved=True) and keeps the fitted patch (Frame.patch).
+Those patches, carried
 into the arm's base by the hold's pose and pinned at the tip (the camera's mounting moves them, the tip's place does
 not), are the surface's samples; the gauge's own points under the tips weigh most. tatbot_motion.surface fits the
 height field over the page set up through them. A flat page gives a flat field, which plans as the plane did.
 
 The wrist camera's mounting is turned a few degrees from its CAD pose, which turns every patch about its tip: it is
 calibrated once from curved setups (`ros2 run tatbot_session gauge turn RUN... --write`, fit_turn) into
-wrist-turn-<arm>.json and taken out of every hold's skin in the camera's frame (hold_patch); without that file each
+wrist-turn-<arm>-<role>.json (the session camera's) and taken out of every hold's skin in the camera's frame (hold_patch); without that file each
 setup fits it again (camera_tilt).
 
 Nothing here moves the arm.
@@ -20,8 +23,6 @@ from pathlib import Path
 
 import numpy as np
 
-from tatbot_session import geometry
-
 # The overhead's watch of a curved page (page.track's follow_* in its stead): the overhead's match of a print on a
 # raised surface scatters +-3-4 mm and +-5 deg pose to pose (the forearm, 2026-10-07; a flat sheet's, ~1 mm and whole
 # degrees), and the flat page's 5.7 deg set one page up again after a single stroke on a still forearm. It follows
@@ -29,18 +30,8 @@ from tatbot_session import geometry
 # 4.4 mm, and the swallow's last strokes went down that far off its first (2026-10-07); past 12 mm or 12 deg the
 # forearm moved, and is set up again.
 WATCH = {"follow_m": 0.012, "follow_rad": 0.21, "follow_max_m": 0.024, "follow_max_rad": 0.42}   # 2026-10-20: x2
-# The wrist camera's rigid follow of a curved page (page.surface.rigid, RigidWatch, ArmExecutor._rigid_follow): the
-# stencil read at hover stops and lifts against where the setup's holds read it, the whole surface moved with it.
-RIGID = {"enabled": True,
-         "follow_m": 0.002,       # a reading this far from the setup's is a move (one under it says the stencil stays)
-         "confirm_m": 0.0015,     # ... confirmed by a second reading, at least apart_m away, on one rigid move within this
-         "apart_m": 0.003,
-         "spread_m": 0.010,       # readings spread this far apart give the move's turn too; else a slide alone
-         "max_m": 0.010,          # the strokes moved farther than this since the holds: set up again (holds, field)
-         "max_rad": 0.175,        # ... or turned more than this (10 deg; each doubled with every stop, 2026-10-20)
-         "ambiguity_m": 0.001,    # a slid skin and a print turned round the arm read alike in print mm: past this
-         "ambiguity_rad": 0.10,   # apart (or their normals this far) the strokes would go down on a guess: set up again
-         "skin_m": 0.002,         # the hover's skin about the tip this far off the field (net of the pen's trim and
+# Hover skin-depth guards and ride profile settings on a fitted surface (page.surface.rigid, ArmExecutor._skin_watch).
+RIGID = {"skin_m": 0.002,         # the hover's skin about the tip this far off the field (net of the pen's trim and
          "skin_stop_m": 0.0025,   # rise): a warning; its skin's part this far over it (deeper) or skin_stop_under_m
          "skin_stop_under_m": 0.005,   # under it: set up again (ArmExecutor._skin_watch: keys its way never count)
          "hover_frames": 5,       # depth frames at a curved hover stop, pooled (gauge.pool)
@@ -60,27 +51,37 @@ RIGID = {"enabled": True,
                                      # the skin moved more than it drifts, and those points ride the fallback
 PATCH_POINTS = 1500       # each hold's surface points kept for the fit (a random subset, fixed seed)
 POINT_WEIGHT = 50.0       # a gauge point's weight against one patch point's
+TILT_SPREAD_M = 0.004     # hold-tip span along a principal axis below which its conjugate camera_tilt axis is
+                          # rank-deficient and ridge-regularized toward zero (at or above it: zero penalty)
 
 
 def config(stack: dict) -> dict:
-    """page.surface with its defaults; mode plane (the default) is the flat page every run used."""
-    cfg = dict(stack["page"].get("surface") or {})
-    cfg.setdefault("mode", "plane")
-    cfg.setdefault("max_loo_m", 0.0005)
-    cfg.setdefault("reach_m", 0.020)
-    cfg.setdefault("check", True)
+    """page.surface with its defaults; all wrist-sensed pages use mode 'fitted'."""
+    cfg = dict((stack.get("page") or {}).get("surface") or {})
+    mode = cfg.setdefault("mode", "fitted")
+    if mode != "fitted":
+        raise ValueError(f"page.surface.mode {mode!r} is not supported; all wrist-sensed pages use 'fitted'")
     cfg.setdefault("frames", 15)
     cfg.setdefault("pool", 1)
-    cfg.setdefault("track_correct", False)
-    cfg.setdefault("turn_pen", False)
-    cfg.setdefault("along_skin", False)
-    cfg.setdefault("turned_checks", 2)
+    if "turn_pen" in cfg:   # renamed 2026-11-17: a stack still carrying it would be quietly ignored
+        raise ValueError("page.surface.turn_pen is page.surface.pen_lean_deg now: 0 turns the pen to every "
+                         "normal (turn_pen true), 90 holds it square to the page (turn_pen false)")
+    cfg.setdefault("pen_lean_deg", 90.0)
+    cfg.setdefault("pen_lean_smooth_m", 0.0)
     cfg.setdefault("source_replan_m", 0.0003)
     cfg.setdefault("source_follow", "goal")
     for key, value in WATCH.items():
         cfg.setdefault(key, value)
     cfg["rigid"] = {**RIGID, **(cfg.get("rigid") or {})}
     return cfg
+
+
+def pen_lean(stack: dict):
+    """page.surface's PenLean: how far the strokes lean the pen off the page's square toward the skin's normal."""
+    from tatbot_motion import PenLean
+
+    cfg = config(stack)
+    return PenLean(float(cfg["pen_lean_deg"]), float(cfg["pen_lean_smooth_m"]))
 
 
 def in_plane(m) -> np.ndarray:
@@ -108,74 +109,6 @@ def moved_by(m, xy) -> np.ndarray:
     return np.asarray(xy, float).reshape(-1, 2) @ np.asarray(m, float)[:2, :2].T + np.asarray(m, float)[:2, 2]
 
 
-class RigidWatch:
-    """Whether the stencil on a curved page has moved, from the wrist camera's readings of the tip on the print at hover
-    stops and lifts. Each reading is a pair: where the pen's print point is (act), and where it would be had the stencil
-    stayed (exp: the TCP's print point plus the residual the setup's gauge holds read there, which carries the arm's
-    and the reading's own error at that place), both in print mm (uv) and on the page's base plane (xy).
-
-    A reading within follow_m of the setup's says the stencil stays, and clears any held. One past it is held until a
-    second, taken apart_m away at least (two frames from one place repeat one misread), agrees with it on one rigid
-    move within confirm_m: then 'moved', and `step` is that move. The follow it drives moves the whole page surface
-    rigidly with the skin (ArmExecutor._rigid_follow), never a stroke's points: the per-stroke field correction carried
-    a 20 mm stroke 5 mm past the holds on 2026-10-08, its affine part reading the print's 15-20% stretch across a curve
-    as a move."""
-
-    def __init__(self, follow_m=RIGID["follow_m"], confirm_m=RIGID["confirm_m"], apart_m=RIGID["apart_m"],
-                 spread_m=RIGID["spread_m"], **_):
-        self.follow, self.confirm, self.apart, self.spread = float(follow_m), float(confirm_m), float(apart_m), float(spread_m)
-        self.held: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []   # (act_xy, exp_xy, act_uv, exp_uv)
-        self.agreed = 0   # how many of the newest held readings agree on one move (0: no move confirmed)
-
-    def add(self, act_xy, exp_xy, act_uv, exp_uv) -> str:
-        """'added' (the stencil where the setup read it), 'held' (moved, not yet confirmed) or 'moved'."""
-        reading = tuple(np.asarray(v, float).reshape(2) for v in (act_xy, exp_xy, act_uv, exp_uv))
-        if np.linalg.norm(reading[1] - reading[0]) < self.follow:
-            self.clear()
-            return "added"
-        if self.held and np.linalg.norm(reading[0] - self.held[-1][0]) < self.apart:
-            return "moved" if self.agreed else "held"   # the same place again: no second view
-        self.held = [*self.held[-3:], reading]
-        self.agreed = max((n for n in range(2, len(self.held) + 1) if self._agree(self.held[-n:])), default=0)
-        return "moved" if self.agreed else "held"
-
-    def _agree(self, readings) -> bool:
-        act, exp = np.array([r[0] for r in readings]), np.array([r[1] for r in readings])
-        m = rigid_fit(act, exp, self.spread)
-        return bool(np.max(np.linalg.norm(moved_by(m, act) - exp, axis=1)) <= self.confirm)
-
-    @property
-    def confirmed(self) -> bool:
-        return self.agreed >= 2
-
-    def step(self) -> tuple[np.ndarray, np.ndarray]:
-        """(the move on the base plane, the same move in print mm), each a 3 x 3 taking act to exp, from the readings
-        that agree; the identity before a move is confirmed."""
-        if not self.confirmed:
-            return np.eye(3), np.eye(3)
-        use = self.held[-self.agreed:]
-        return tuple(rigid_fit([r[k] for r in use], [r[k + 1] for r in use], self.spread) for k in (0, 2))
-
-    def clear(self) -> None:
-        self.held, self.agreed = [], 0
-
-
-def ambiguity(surface, plane_step, print_step, uv) -> tuple[float, float]:
-    """How far apart two readings of one move put the print points uv (metres, and their normals in rad): the skin
-    carried by plane_step on the base plane with the print on it (what the rigid follow draws on), or the skin where it
-    was with the print slid over it by print_step in print mm. A forearm turned about its own axis (a roll) moves the
-    print round the curve while its shape stays: the print's reading is the same, and only the holds can tell them
-    apart. Along a cylinder's axis, or on a flat page, the two agree."""
-    from tatbot_motion.surface import PageSurface
-
-    uv = np.asarray(uv, float).reshape(-1, 2)
-    carried = PageSurface(np.asarray(surface.base, float) @ in_plane(plane_step), surface.height, surface.chart)
-    pb, nb = carried.lift(uv)
-    pa, na = surface.lift(moved_by(print_step, uv))
-    return (float(np.max(np.linalg.norm(pb - pa, axis=1))),
-            float(np.max(np.arccos(np.clip(np.sum(nb * na, axis=1), -1.0, 1.0)))))
-
-
 def disagree(read: dict) -> float:
     """How far a gauge reading's frames disagree: all of them; on a curved page (its record keeps each frame's
     height) the middle ones, the median's, a quarter of them (one at least) either end left out. On the forearm's
@@ -200,9 +133,10 @@ def rotation(vector) -> np.ndarray:
 
 
 def turn_path(arm: str) -> Path:
+    """The session camera's calibrated turn, named by its role as its gauge file is (gauge.calibration_path)."""
     from tatbot_session import gauge
 
-    return gauge.CALIB / f"wrist-turn-{arm}.json"
+    return gauge.camera_calibration("wrist-turn", arm)
 
 
 def load_turn(arm: str) -> np.ndarray | None:
@@ -326,30 +260,54 @@ def _gathered(points, patches) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return pts, weights, hold
 
 
-def camera_tilt(points, patches, tips, extent=None, reject_m: float = 0.0008, rounds: int = 4):
+def _tilt_penalty(tips, hold, weights, spread_m: float = TILT_SPREAD_M) -> np.ndarray | None:
+    """Quadratic ridge (2, 2) on camera_tilt along any rank-deficient hold-tip direction, or None when well-spread.
+
+    A tilt component along unit vector u shifts hold k's heights by (t_k - t_mean) . (J u) where J u is orthogonal to
+    u, so the hold-tip span along principal axis v_1 identifies tilt along v_0 (and v_0 identifies tilt along v_1).
+    When both principal spans reach `spread_m`, returns None for bit-exact unregularized solving; below `spread_m`,
+    adds a C^1-continuous ridge sum(weights) * (spread_m - span)^2 along the conjugate tilt axis."""
+    if spread_m <= 0.0:
+        return None
+    used = np.unique(hold)
+    w_sum = float(np.sum(weights))
+    if len(used) < 2 or w_sum <= 0.0:
+        return np.eye(2) * (max(w_sum, 1.0) * spread_m ** 2)
+    xy = np.asarray(tips, float)[used, :2]
+    centered = xy - xy.mean(axis=0)
+    _, _, vt = np.linalg.svd(centered, full_matrices=False)
+    spans = (float(np.ptp(centered @ vt[0])), float(np.ptp(centered @ vt[1])))
+    if spans[0] >= spread_m and spans[1] >= spread_m:
+        return None
+    penalty = np.zeros((2, 2))
+    for k in (0, 1):
+        span = spans[1 - k]
+        if span < spread_m:
+            penalty += (w_sum * (spread_m - span) ** 2) * np.outer(vt[k], vt[k])
+    return penalty
+
+
+def camera_tilt(points, patches, tips, extent=None, reject_m: float = 0.0008, rounds: int = 4,
+                spread_m: float = TILT_SPREAD_M):
     """The wrist camera's tilt (x, y rad, page frame) that brings the holds' skins together: each hold's patch is
     carried into the base by the camera's mounting and pinned at the tip, so a mounting turned by w turns every patch
     by w about its own tip, and two holds' skins then disagree where they overlap by w across their tips. Fitted with
     the height field, robustly (as fit_height): z + w_x dy - w_y dx = h(x, y), d from each point's tip. On the forearm
     (2026-10-07) the patches agreed on the skin's shape (radius 49-54 mm) and put its crest 3 mm off where the gauge
-    points under the tips put it: a 3.4-3.7 deg turn about page y."""
+    points under the tips put it: a 3.4-3.7 deg turn about page y. When holds lack 2D spread (< spread_m along a
+    principal axis, e.g. 2 or N collinear holds on a 1D program), the conjugate tilt axis is unidentifiable against
+    the spline's plane nullspace and is ridge-regularized toward zero (_tilt_penalty)."""
     from tatbot_motion.surface import fit_fields
 
     pts, weights, hold = _gathered(points, patches)
+    if len(np.unique(hold)) < 2:
+        return np.zeros(2)
     d = pts[:, :2] - np.asarray(tips)[hold, :2]
     if extent is None:
         extent = (*pts[:, :2].min(axis=0), *pts[:, :2].max(axis=0))
+    penalty = _tilt_penalty(tips, hold, weights, spread_m)
     return fit_fields(pts[:, 2], weights, [(np.arange(len(pts)), pts[:, :2], extent)], np.c_[-d[:, 1], d[:, 0]],
-                      groups=hold, reject_m=reject_m, rounds=rounds)[1]
-
-
-def _field(points, patches, extent, stiffness: float | None = None):
-    """The height field through holds' points and patches (page frame): fit_height, each hold held out in turn to
-    choose how stiff it is. Raises ValueError with too few points."""
-    from tatbot_motion.surface import fit_height
-
-    pts, weights, hold = _gathered(points, patches)
-    return fit_height(pts, weights, extent=extent, groups=hold, stiffness=stiffness)
+                      groups=hold, reject_m=reject_m, rounds=rounds, extra_penalty=penalty)[1]
 
 
 def fit(page: np.ndarray, holds: list[dict], extent=None, bounds=None, turned: bool = False, drawing=None):
@@ -360,34 +318,30 @@ def fit(page: np.ndarray, holds: list[dict], extent=None, bounds=None, turned: b
     The wrist camera's turn: with `turned` the patches were turned by its calibration (hold_patch), and the turn left
     in them is fitted and reported, never applied; else (no calibration) it is fitted and taken out of each hold's
     point and patch about its tip (camera_tilt). The report holds the turn, the field's stiffness (the bending
-    penalty the holds chose, tatbot_motion.surface), each hold's skin's rms off the field
-    and its leave-one-out residual (the field fitted without that hold, at its point: at a corner an
-    extrapolation, so it is reported, never refused on; the check holds between corners are the field's test).
+    penalty the holds chose, tatbot_motion.surface: each hold held out in turn), each hold's skin's rms off the field
+    and its leave-one-out residual (the field fitted without that hold, held_out, at its point: at a corner an
+    extrapolation, so it is reported, never refused on).
     `bounds` (half width, half height): skin points past the print are left out, the mat beyond a skin's edge among
     them. Its relief is along `drawing` ((N, 2) page points, the strokes'), else over the extent (relief_extent_m)."""
+    from tatbot_motion.surface import fit_height, held_out
+
     points = [_local(page, [h["point"]]) if h.get("point") is not None else np.zeros((0, 3)) for h in holds]
     patches = [_local(page, h["patch"]) if len(h["patch"]) else np.zeros((0, 3)) for h in holds]
     if bounds is not None:
         patches = [patch[(np.abs(patch[:, 0]) <= bounds[0]) & (np.abs(patch[:, 1]) <= bounds[1])] for patch in patches]
     tilt = np.zeros(2)
-    if all(h.get("tip") is not None for h in holds):
+    if len(holds) > 1 and all(h.get("tip") is not None for h in holds):   # one hold's skin turns with no other's
         tips = [_local(page, [h["tip"]])[0] for h in holds]
         tilt = camera_tilt(points, patches, tips, extent)
         if not turned:
             points = [_turned(p, t, tilt) for p, t in zip(points, tips, strict=True)]
             patches = [_turned(patch, t, tilt) for patch, t in zip(patches, tips, strict=True)]
-    field = _field(points, patches, extent)
-    loo = []
-    for k in range(len(holds)):
-        if not len(points[k]):
-            loo.append(float("nan"))
-            continue
-        try:
-            alone = _field([p for j, p in enumerate(points) if j != k],
-                           [patch for j, patch in enumerate(patches) if j != k], field.extent, field.stiffness)
-            loo.append(float(points[k][0, 2] - alone(points[k][0, :2])[0]))
-        except ValueError:
-            loo.append(float("nan"))
+    gathered = _gathered(points, patches)
+    field = fit_height(gathered[0], gathered[1], extent=extent,   # one hold's skin: its stiffness by points held out
+                       groups=gathered[2] if len(holds) > 1 else None)
+    alone = held_out(*gathered, field) if len(holds) > 1 else {}   # each hold's point as the rest of them put it
+    loo = [float(p[0, 2] - alone[k](p[0, :2])[0]) if len(p) and k in alone else float("nan")
+           for k, p in enumerate(points)]
     residual = [float(p[0, 2] - field(p[0, :2])[0]) if len(p) else float("nan") for p in points]
     patch_rms = [float(np.sqrt(np.mean((patch[:, 2] - field(patch[:, :2])) ** 2))) if len(patch) else float("nan")
                  for patch in patches]
@@ -396,13 +350,19 @@ def fit(page: np.ndarray, holds: list[dict], extent=None, bounds=None, turned: b
     heights = field(grid)
     along, gauged = None if drawing is None else field(drawing), [float(p[0, 2]) for p in points if len(p)]
     report = {"stiffness": field.stiffness, "points": int(sum(len(p) + len(q) for p, q in zip(points, patches, strict=True))),
-              "holds": len(holds), "gauged": int(sum(len(p) for p in points)), "residual_m": residual,
-              "loo_m": loo, "patch_rms_m": patch_rms, "relief_extent_m": float(np.ptp(heights)),
+              "holds": len(holds), "gauged": int(sum(len(p) for p in points)), "residual_m": _read(residual),
+              "loo_m": _read(loo), "patch_rms_m": _read(patch_rms), "relief_extent_m": float(np.ptp(heights)),
               "relief_m": float(np.ptp(heights if along is None else along)), "extent": list(field.extent),
               "drawing_m": None if along is None else [float(along.min()), float(along.max())],
               "gauged_m": gauged and [min(gauged), max(gauged)], "camera_tilt_rad": [float(v) for v in tilt],
               "turn": "calibrated" if turned else "fitted"}
     return field, report
+
+
+def _read(values) -> list:
+    """A report's per-hold numbers, None where a hold read none (no point, no leave-one-out with one hold, no skin
+    under the print): a page record is JSON a run's record contract takes, and NaN is no JSON number."""
+    return [float(v) if np.isfinite(v) else None for v in values]
 
 
 RING_M = (0.008, 0.020)   # a hold's own skin about the tip's foot that it reads the field by (ring_miss)
@@ -474,16 +434,15 @@ def lent_off(surface, own_base, lent_base, near_m: float) -> float | None:
     return float(np.nanmedian(diff)) if np.isfinite(diff).sum() >= 20 else None
 
 
-def ride_profile(read, arc, fallback: float, rise: float, rigid: dict) -> tuple[np.ndarray, np.ndarray]:
-    """(the skin's part over the field along a stroke's path, NaN unread: `read` (skin_along) less what the pen rides by
-    already (`rise`, at each point or one for all: the surface check's rise_m and the turned checks' lift, turned_lift),
-    at each point a robust line through the readings within profile_smooth_m of arc
+def ride_profile(read, arc, fallback: float, rigid: dict) -> tuple[np.ndarray, np.ndarray]:
+    """(the skin's part over the field along a stroke's path, NaN unread: `read` (skin_along) at each point, a robust
+    line through the readings within profile_smooth_m of arc
     (a median there read a ramp's ends short, the needle that much deeper); the offset the stroke rides at each point:
     that part, never more than profile_lower_m under its plan, and where unread `fallback`, the ride by the hovers'
     readings about the tip (never under the plan); then raised wherever it would change faster than profile_slope
     along the path, so no step goes into the skin)."""
     read, arc = np.asarray(read, float), np.asarray(arc, float)
-    seen, part, rise = np.isfinite(read), np.full(len(read), np.nan), np.broadcast_to(np.asarray(rise, float), read.shape)
+    seen, part = np.isfinite(read), np.full(len(read), np.nan)
     for k in np.flatnonzero(seen):   # a line through the readings about it, refitted without those 3 MADs off it
         w = seen & (np.abs(arc - arc[k]) <= float(rigid["profile_smooth_m"]))
         a, keep = np.c_[np.ones(w.sum()), arc[w] - arc[k]], np.ones(w.sum(), bool)
@@ -491,7 +450,7 @@ def ride_profile(read, arc, fallback: float, rise: float, rigid: dict) -> tuple[
             fit = np.linalg.lstsq(a[keep], read[w][keep], rcond=None)[0] if keep.sum() >= 3 else [np.median(read[w]), 0]
             r = read[w] - a @ fit
             keep = np.abs(r) <= max(3.0 * 1.4826 * float(np.median(np.abs(r))), 1e-4)
-        part[k] = float(fit[0]) - rise[k]
+        part[k] = float(fit[0])
     ride = np.where(seen, np.maximum(np.nan_to_num(part), -float(rigid["profile_lower_m"])), max(fallback, 0.0))
     slope = float(rigid["profile_slope"])
     for order in (range(1, len(ride)), range(len(ride) - 2, -1, -1)):
@@ -499,51 +458,6 @@ def ride_profile(read, arc, fallback: float, rise: float, rigid: dict) -> tuple[
             j = k - 1 if order.step == 1 else k + 1
             ride[k] = max(ride[k], ride[j] - slope * abs(arc[k] - arc[j]))
     return part, ride
-
-
-# The arm's error turns with its pose (a tool turned 8.6 deg further read a forearm ~1 mm higher, 2026-10-07): the
-# holds stand square to the page, the strokes turned to the skin (turn_pen), and on a silicone skin round a bottle
-# (~33 mm radius, 2026-10-24) every hover at the drawing's far end read the skin 1.4-1.8 mm over the holds' field, the
-# other end's 0.0, where the holds read the same skin on it. A turned check (ArmExecutor._turned_checks) reads the skin
-# at each end with the pen turned as the strokes will be; the strokes ride the lift they read, along the drawing.
-def turned_lift(at, read, uv) -> np.ndarray:
-    """(N,) how far the strokes ride over the field at print points uv by the turned checks' readings `read` (m over
-    the field) at `at` (K, 2): linear along the line through two of them, held at either end beyond; one, from it to
-    0 at its mirror through the page's centre; never under the field (never deeper)."""
-    at, read, uv = np.asarray(at, float).reshape(-1, 2), np.asarray(read, float), np.atleast_2d(np.asarray(uv, float))
-    if not len(at):
-        return np.zeros(len(uv))
-    if len(at) == 1:
-        at, read = np.r_[at, -at], np.r_[read, 0.0]
-    d = at[1] - at[0]
-    s = np.clip((uv - at[0]) @ d / max(float(d @ d), 1e-12), 0.0, 1.0)
-    return np.maximum(0.0, read[0] + s * (read[1] - read[0]))
-
-
-class Turned:
-    """A page surface the strokes ride turned_lift over (along its normal), on top of the pen's height: the arm's own
-    error at the strokes' pose the turned checks read. Everything else is the surface's own (the holds', the skin
-    watch's, the tracker's): only what the planners draw on lifts by it (ArmExecutor._on_surface)."""
-
-    def __init__(self, surface, at, read):
-        self.surface, self.at_xy, self.read = surface, np.asarray(at, float), np.asarray(read, float)
-
-    def __getattr__(self, name):
-        return getattr(self.surface, name)
-
-    @property
-    def flat(self) -> bool:
-        return self.surface.flat and not np.any(self.read > 0.0)
-
-    def at(self, uv) -> np.ndarray:
-        return turned_lift(self.at_xy, self.read, uv)
-
-    def lift(self, uv, offset_m: float = 0.0):
-        points, normals = self.surface.lift(uv, offset_m)
-        return points + self.at(uv)[:, None] * normals, normals
-
-    def moved(self, base_from_page):
-        return Turned(self.surface.moved(base_from_page), self.at_xy, self.read)
 
 
 class Ridden:
@@ -573,94 +487,163 @@ class Ridden:
         return Ridden(self.surface.moved(base_from_page), self.path, self.extra)
 
 
-def skin_gap(surface, points) -> float | None:
-    """How far skin points stand off `surface` along its normals, their median over at most 200 of them; None with
-    under 50. Places a curved page's skin by the skin a frame sees about the tip (gauge.ring), not by its point."""
+# The depth hold's samples (ArmExecutor.depth_hold, ros/README.md 4.4). The gauge reads the skin where the camera sees
+# it; how deep a running needle should go past that is the operator's to see, and it differs over a forearm (its
+# crest over the bone, its softer flank) and with the arm's own error at each pose, which no hover reads. So a person's
+# depth is taken at several places on the drawing's own lines (the dry needle's marks are inked over), and the strokes
+# between them ride the depths taken there. The camera's field stays the camera's: a depth folded into it would be read
+# back by every hover, check and ride as skin off the field.
+DEPTH_EDGE_M = 0.001   # a sample stands this far inside its stroke's end at least, so a plan from it draws on
+DEPTH_STEP_M = 0.001   # the places weighed along each stroke, this far apart
+DEPTH_NEAR_M = 0.0001  # a lift between samples weighs each by its distance squared, this much added (depth_lift)
+DEPTH_APART_M = 0.008  # a sample stands this far from every one before it: the 50 mm triskele's seven (hold.samples,
+                       # set for it 2026-11-17) stood 15.6-21.9 mm apart; on one 21 mm arm of a 14 mm triskele seven
+                       # stood 2-3 mm apart, seven dry needle marks a cartridge in a 9 mm spiral (2026-11-20)
+
+
+def depth_points(program: dict | None, resource_id: str, count: int) -> list[tuple[int, float, np.ndarray]]:
+    """Where a depth hold takes its samples, at most `count`: (op index, arc along the stroke, page xy) on the
+    resource's own strokes (none that continue another pen-down). The place nearest the centre of the resource's
+    drawing first, then each the farthest from every one chosen (the drawing's outer limits come first, then the places
+    between them) while it stands DEPTH_APART_M from them, and visited from the centre, nearest next. A drawing smaller
+    than that is held once. The same program gives the same places, so a resume takes those left."""
+    from tatbot_session import geometry
+
+    places, drawn = [], []
+    for index, op in enumerate((program or {}).get("ops", [])):
+        if op.get("op") != "stroke" or op.get("resource_id") != resource_id:
+            continue
+        pts = geometry.stroke_points(op)
+        drawn.append(pts)
+        if op.get("continues"):
+            continue
+        arc = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))]
+        for s in np.arange(0.0, arc[-1] - DEPTH_EDGE_M, DEPTH_STEP_M):
+            k = min(int(np.searchsorted(arc, s, side="right")) - 1, len(pts) - 2)
+            u = (s - arc[k]) / max(arc[k + 1] - arc[k], 1e-12)
+            places.append((index, float(s), pts[k] + u * (pts[k + 1] - pts[k])))
+    if not places or count < 1:
+        return []
+    xy, drawn = np.array([p[2] for p in places]), np.concatenate(drawn)
+    chosen = [int(np.argmin(np.linalg.norm(xy - (drawn.min(axis=0) + drawn.max(axis=0)) / 2, axis=1)))]
+    far = np.linalg.norm(xy - xy[chosen[0]], axis=1)
+    while len(chosen) < min(count, len(places)) and far.max() >= DEPTH_APART_M:
+        chosen.append(int(np.argmax(far)))
+        far = np.minimum(far, np.linalg.norm(xy - xy[chosen[-1]], axis=1))
+    tour, left = chosen[:1], chosen[1:]
+    while left:
+        left.sort(key=lambda j: float(np.linalg.norm(xy[j] - xy[tour[-1]])))
+        tour.append(left.pop(0))
+    return [places[j] for j in tour]
+
+
+def depth_lift(at, lift, uv) -> np.ndarray:
+    """(N,) how far the strokes ride over the cartridge's trim at print points uv by the depth samples' lifts `lift` (m,
+    over the deepest sample's) at `at` (K, 2): each sample weighed by its inverse distance squared, so the lift between
+    samples is between theirs and never under the deepest's (never deeper)."""
+    at, lift, uv = np.asarray(at, float).reshape(-1, 2), np.asarray(lift, float), np.atleast_2d(np.asarray(uv, float))
+    if not len(at):
+        return np.zeros(len(uv))
+    w = 1.0 / (np.sum((uv[:, None, :] - at[None, :, :]) ** 2, axis=2) + DEPTH_NEAR_M ** 2)
+    return np.maximum(0.0, (w @ lift) / w.sum(axis=1))
+
+
+class Sampled:
+    """A page surface the strokes ride depth_lift over (along its normal), on top of the pen's height: the depths the
+    operator took at the depth hold's samples, past the deepest of them (the cartridge's trim). Everything else is the
+    surface's own, so only what the planners draw on lifts by it (ArmExecutor._on_surface)."""
+
+    def __init__(self, surface, at, lift):
+        self.surface, self.at_xy, self.lifts = surface, np.asarray(at, float), np.asarray(lift, float)
+
+    def __getattr__(self, name):
+        return getattr(self.surface, name)
+
+    @property
+    def flat(self) -> bool:
+        return self.surface.flat and not np.any(self.lifts > 0.0)
+
+    def at(self, uv) -> np.ndarray:
+        return depth_lift(self.at_xy, self.lifts, uv)
+
+    def lift(self, uv, offset_m: float = 0.0):
+        points, normals = self.surface.lift(uv, offset_m)
+        return points + self.at(uv)[:, None] * normals, normals
+
+    def moved(self, base_from_page):
+        return Sampled(self.surface.moved(base_from_page), self.at_xy, self.lifts)
+
+
+def over_field(surface, frame: np.ndarray, xy, above: float) -> float:
+    """How far over `frame` (a page frame, its z the normal) at page point xy the tip stands `above` over `surface`
+    (a PageSurface) along the skin's normal there."""
+    stand = above
+    for _ in range(3):
+        gap, normal = surface.height_over(frame[:3, :3] @ [*xy, stand] + frame[:3, 3])
+        stand += (above - gap) / max(float(normal @ frame[:3, 2]), 0.5)
+    return stand
+
+
+def page_skin(page: dict, used: np.ndarray):
+    """A run's curved page as a PageSurface over the page in use (`used`): its gauge holds' field, recorded in its
+    page.json; None for a flat page."""
+    field = (page.get("surface") or {}).get("field")
+    if not field:
+        return None
+    from tatbot_motion.surface import HeightField, PageSurface
+
+    return PageSurface(np.asarray(used, float), HeightField.from_dict(field))
+
+
+def _fitted_skin(surface, points):
+    """Base points and page-plane coordinates supported by the fitted height field."""
     pts = np.asarray(points, float).reshape(-1, 3)
+    xy = _local(surface.base, pts)[:, :2]
+    extent = surface.height.extent
+    inside = np.all((xy >= extent[:2]) & (xy <= extent[2:]), axis=1)
+    return pts[inside], xy[inside]
+
+
+def _ring_gap(surface, pts) -> float | None:
     if len(pts) < 50:
         return None
     pts = pts[np.linspace(0, len(pts) - 1, min(200, len(pts))).astype(int)]
     return float(np.median(surface.heights_over(pts)))
 
 
-def _stroke_xy(program: dict | None) -> np.ndarray:   # every stroke point (page metres, n x 2)
-    pts = [np.asarray(op["points_m"], float).reshape(-1, 2) for op in (program or {}).get("ops", [])
-           if op.get("op") == "stroke"]
-    return np.concatenate(pts) if pts else np.zeros((0, 2))
+def skin_gap(surface, points) -> float | None:
+    """Median normal gap over the fitted part of a wrist ring, with at least 50 in-extent points."""
+    pts, _ = _fitted_skin(surface, points)
+    return _ring_gap(surface, pts)
 
 
-def _nearest(points, places) -> np.ndarray:   # each point's distance to the nearest place
-    return np.min(np.linalg.norm(points[:, None, :] - places[None, :, :], axis=2), axis=1)
+def stopped_gaps(surface, points) -> tuple[float | None, float | None]:
+    """Fitted gap and an independent whole-ring stop check on the same exposure.
+    When the entire ring is in extent, the fitted median already covers every point.
+    """
+    if surface is None or points is None:
+        return None, None
+    ring = np.asarray(points, float).reshape(-1, 3)
+    inside, _ = _fitted_skin(surface, ring)
+    fitted = _ring_gap(surface, inside)
+    whole = None if len(inside) == len(ring) else _ring_gap(surface, ring)
+    return fitted, whole
 
 
-def coverage(program: dict | None, holds_xy, reach_m: float) -> float:
-    """The farthest a stroke point lies from every hold (page metres): beyond the holds' patches the field is an
-    extrapolation."""
-    holds, allp = np.asarray(holds_xy, float).reshape(-1, 2), _stroke_xy(program)
-    return float(np.max(_nearest(allp, holds))) if len(allp) and len(holds) else 0.0
+def skin_tilt(surface, points) -> float | None:
+    """Out-of-plane tilt (rad) of skin `points` against `surface`, from a plane fitted to their heights over
+    `surface` inside the field's fitted extent; None without a field, under 50 points inside the extent, or a span
+    under geometry.TILT_SPAN_M. Staying inside the extent keeps points past a curved mount's edge from reading as
+    tilt."""
+    from tatbot_session import geometry
 
-
-def layout(program: dict | None, clear_m, centre=(0.0, 0.0), reach_m: float = 0.020, inset_m=None) -> np.ndarray:
-    """The holds of a curved page: the drawing's centre, then its box corners, inside the print's clear centre less
-    its inset (geometry.hold_box: the print's inset_m, else 5 mm), so that their patches cover the drawing. The
-    centre goes first: its skin gives the normals the corners are held along (ArmExecutor._first_skin). A drawing those five leave points of farther than `reach_m` from every
-    hold gets the centre then a grid over its box spaced so none is (a 75 mm filler: 4 x 4; the corners and centre
-    left it 37 mm from every hold and the draw refused, 2026-10-13)."""
-    allp = _stroke_xy(program)
-    hx, hy = geometry.hold_box(clear_m, inset_m)
-    if not len(allp):
-        lo, hi = np.array(centre) - 0.012, np.array(centre) + 0.012
-    else:
-        lo, hi = allp.min(axis=0), allp.max(axis=0)
-    mid = (lo + hi) / 2
-    holds = np.array([mid, [lo[0], lo[1]], [hi[0], lo[1]], [hi[0], hi[1]], [lo[0], hi[1]]])
-    if len(allp) and coverage(program, holds, reach_m) > reach_m:
-        n = [max(2, int(np.ceil(extent / (reach_m * np.sqrt(2)))) + 1) for extent in hi - lo]
-        grid = np.stack(np.meshgrid(np.linspace(lo[0], hi[0], n[0]), np.linspace(lo[1], hi[1], n[1])), -1)
-        grid = grid.reshape(-1, 2)
-        holds = np.vstack([mid, grid[np.linalg.norm(grid - mid, axis=1) > 1e-9]])
-    return np.clip(holds, [-hx, -hy], [hx, hy])
-
-
-REFILL_AVOID_M = 0.006    # a replacement hold keeps this far from every place a hold read nothing at
-REFILL_STEP_M = 0.003     # the replacement holds' candidate places, this far apart
-REFILL_MARGIN_M = 0.002   # their aim inside reach_m: the holds' shift (~1 mm) moves them before _fit_surface's check
-REFILL_POINTS = 2000      # the stroke points weighed for each (an even subset)
-
-
-def refill(program: dict | None, read_xy, failed_xy, reach_m: float, clear_m, inset_m=None) -> np.ndarray | None:
-    """The next hold for a curved page whose holds that read leave stroke points farther than reach_m (less
-    REFILL_MARGIN_M) from every one: the place in the hold box (geometry.hold_box), REFILL_AVOID_M from every place
-    a hold read nothing at, that brings the most of them within it (then the farthest nearest); None when none is
-    left out, or no place brings one nearer. 2026-10-24: three of a design's 25 holds read nothing at any of
-    their places, one left its lettering 23.7 mm from every hold, and the draw refused before a stroke; replayed,
-    two replacements covered it (the farthest point alone took six, three within 4 mm of each other)."""
-    holds, allp = np.asarray(read_xy, float).reshape(-1, 2), _stroke_xy(program)
-    near = _nearest(allp, holds) if len(allp) and len(holds) else np.zeros(0)
-    far = near > reach_m - REFILL_MARGIN_M
-    if not far.any():
+    if getattr(surface, "base", None) is None or getattr(surface, "height", None) is None:
         return None
-    keep = np.linspace(0, far.sum() - 1, min(REFILL_POINTS, int(far.sum()))).astype(int)
-    farp, fard = allp[far][keep], near[far][keep]
-    hx, hy = geometry.hold_box(clear_m, inset_m)
-    lo, hi = np.maximum(farp.min(axis=0) - reach_m, [-hx, -hy]), np.minimum(farp.max(axis=0) + reach_m, [hx, hy])
-    grid = np.stack(np.meshgrid(np.arange(lo[0], hi[0] + 1e-9, REFILL_STEP_M),
-                                np.arange(lo[1], hi[1] + 1e-9, REFILL_STEP_M)), -1).reshape(-1, 2)
-    failed = np.asarray(failed_xy, float).reshape(-1, 2)
-    grid = grid[_nearest(grid, failed) >= REFILL_AVOID_M] if len(failed) and len(grid) else grid
-    if not len(grid):
+    pts, xy = _fitted_skin(surface, points)
+    if len(pts) < 50:
         return None
-    dist = np.minimum(fard[None, :], np.linalg.norm(grid[:, None, :] - farp[None, :, :], axis=2))
-    covered, worst = (dist <= reach_m - REFILL_MARGIN_M).sum(axis=1), dist.max(axis=1)
-    best = int(np.lexsort((worst, -covered))[0])
-    return grid[best] if covered[best] or worst[best] < fard.max() - 1e-6 else None
-
-
-def check_points(holds_xy) -> np.ndarray:
-    """The midpoints of the corner holds' edges, in turn round them: where a check hold reads the skin the field
-    predicts. The corners are the four holds farthest from the holds' mean (with five, the centre is not one)."""
-    c = np.asarray(holds_xy, float).reshape(-1, 2)
-    if len(c) > 4:
-        c = c[np.argsort(np.linalg.norm(c - c.mean(axis=0), axis=1))[-4:]]
-    c = c[np.argsort(np.arctan2(*(c - c.mean(axis=0)).T[::-1]))]
-    return (c + np.roll(c, -1, axis=0)) / 2
+    if np.min(np.ptp(xy, axis=0)) < geometry.TILT_SPAN_M:
+        return None
+    h = surface.heights_over(pts)
+    coef = np.linalg.lstsq(np.c_[np.ones(len(xy)), xy], h, rcond=None)[0]
+    return float(np.arctan(np.hypot(coef[1], coef[2])))

@@ -27,7 +27,7 @@ def _program():
                 {"op": "stroke", "id": f"s{i}", "resource_id": rid,
                  "points_m": [[-.005, 0.], [.005, 0.]], "generation_width_m": .0005}]
     components = {"drawing": 30., "descent": 12., "settle": 3., "lift": 6., "travel": 9.}
-    return {"format": "tatbot-program", "version": 2, "arm": "right", "draw_speed_m_s": .0035,
+    return {"format": "tatbot-program", "version": 2, "arm": "xarm", "draw_speed_m_s": .0035,
             "page": {"kind": "stencil", "size_m": [.04, .06], "clear_m": [.04, .06]},
             "preparation": {"adapter": "dbv3-paths-to-ros/2"}, "resources": resources, "ops": ops,
             "stats": {"time_estimate": {"model": "tatbot-duration/2", "modeled_s": 60., "total_s": None,
@@ -125,3 +125,16 @@ def test_profile_never_overwrites_its_source(tmp_path):
     with pytest.raises(ValueError, match="overwrite"):
         profile.write(source, tmp_path)
     assert json.loads(source.read_text()) == _program()
+
+
+def test_rinse_first_charges_a_rinse_on_the_initial_tool_change():
+    """rinsed_first() sets rinse_first=True so the executor rinses on the initial tool_change; workflow() ignored it."""
+    from tatbot_contracts.ros_program import rinsed_first
+
+    program = rinsed_first(_program())
+    assert [s["kind"] for s in workflow(program)] == ["rinse", "dip", "selection", "dip", "rinse", "dip"]
+    report = profile.build(program)
+    t = report["time"]
+    assert (t["dips"], t["rinses"], t["swaps"], t["selections"]) == (3, 2, 0, 1)
+    assert t["estimated_s"] == 60 + 3 * 48 + 2 * 40
+    assert t == minutes(program)

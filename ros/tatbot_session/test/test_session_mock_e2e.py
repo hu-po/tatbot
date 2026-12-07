@@ -1,5 +1,5 @@
 """End to end on ros2_control mock hardware: compile a square -> Draw -> every op done in the ledger ->
-MCAP bag -> drawn.svg; unsupported legacy pauses refuse; a crash-left `sent` op waits for SKIP.
+MCAP bag -> drawn.svg; a crash-left `sent` op waits for SKIP.
 Mock hardware never latches, so the e-stop, touch and land paths run in test_session_fake_e2e."""
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ pytestmark = pytest.mark.skipif(not sg.ZENOHD.exists(), reason="needs ROS 2 Jazz
 def graph(tmp_path_factory):
     g = sg.Graph(tmp_path_factory.mktemp("mock_e2e"))
     stack = sg.base_stack(hardware="mock")
-    stack["page"]["fixed"]["right"]["xyz"][2] = 0.040   # synthetic raised skin, reachable looking straight down
+    stack["page"]["fixed"]["xarm"]["xyz"][2] = 0.040   # synthetic raised skin, reachable looking straight down
     stack["touch"]["enabled"] = True
     stack["sensing"] = {"wrist": "real"}   # fixture_session supplies the deterministic sensor port
     stack["page"].update(carry_max_s=0.0, track={"mode": "off"})
@@ -30,18 +30,18 @@ def graph(tmp_path_factory):
 
 
 def test_status_and_idle_decide(graph):
-    right = sg.last_json(graph.client("status", "--json").stdout)["safety"]["right"]
+    right = sg.last_json(graph.client("status", "--json").stdout)["safety"]["xarm"]
     assert right["estop_ok"] is True and right["latched"] is False and right["estop_source"] == 0
     # the graph's sim switch answers at once: off, with a fresh reply (a stack with no switch reports age -1)
     assert right["machine_off"] is True and right["machine_powered"] is False
     assert 0.0 <= right["machine_reply_age_s"] < 1.0
-    decide = sg.last_json(graph.client("decide", "right", "continue").stdout)
+    decide = sg.last_json(graph.client("decide", "continue").stdout)
     assert decide["accepted"] is False and "nothing waits" in decide["reason"]
 
 
 def test_draw_square_to_completion(graph):
     program = sg.square_program(graph.tmp, name="square")
-    proc = graph.client("draw", str(program), "--arm", "right", timeout=150)
+    proc = graph.client("draw", str(program), timeout=150)
     result = sg.last_json(proc.stdout)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     ops = json.loads(program.read_text())["ops"]
@@ -50,29 +50,29 @@ def test_draw_square_to_completion(graph):
     progress = [row for row in rows if row['event'] in ('sent', 'done')]
     assert progress[0]['event'] == 'done' and progress[0]['op'] == 't0000'
     assert [row['event'] for row in progress[1:]] == ['sent', 'done']*(len(ops)-1)
-    assert sum(row['event'] == 'page' for row in rows) == 1
+    # the set-up's page, then the one its stroke's hold placed (page.surface.holds stroke): no holds in the set-up
+    pages = [row for row in rows if row['event'] == 'page']
+    strokes = [op['id'] for op in ops if op['op'] == 'stroke']
+    assert len(pages) == 2 and 'op' not in pages[0] and pages[1]['op'] == strokes[0]
     run = Path(result["run_dir"])
     assert list((run / "bag").glob("*.mcap")) and (run / "bag" / "metadata.yaml").is_file()
     info = graph.run(["ros2", "bag", "info", str(run / "bag")], timeout=30).stdout
-    for topic in ("/joint_states", "/tatbot/events", "/tatbot/goals", "/right_arm_controller/controller_state"):
+    for topic in ("/joint_states", "/tatbot/events", "/tatbot/goals", "/xarm_arm_controller/controller_state"):
         assert topic in info, info
     svg = (run / "drawn.svg").read_text()
     assert 'id="drawn-s0001-0"' in svg and 'id="plan-s0001"' in svg
     meta = json.loads((run / "meta.json").read_text())
-    assert meta["status"] == "ok" and meta["hardware"] == "mock" and meta["arms"]["right"]["tool"]
+    assert meta["status"] == "ok" and meta["hardware"] == "mock" and meta["arms"]["xarm"]["tool"]
     page = json.loads((run / "page.json").read_text())
-    assert page["pattern_id"] == "fixed_right"
-    # the session camera alone (no further camera here) reads it from over the page centre at 50 and 100 mm
-    assert page["locate"]["wrist"]["poses"] == 2 and page["locate"]["fused"]
-    assert [view.get("over_m") for view in page["locate"]["views"]] == [0.05, 0.1]
-    assert all(view["fit"] for view in page["locate"]["views"])   # no top-down view after them
-    holds = [r for r in page["gauge"] if not r.get("check")]
-    assert len(holds) >= 5 and all(t["method"] == "wrist gauge" for t in page["touches"])
-    assert page["surface"]["check_m"] and max(map(abs, page["surface"]["check_m"])) <= 0.0009
-    import numpy as np
-
-    loo = np.asarray(page["surface"]["report"]["loo_m"], float)
-    assert np.isfinite(loo).sum() >= 3 and max(abs(loo[np.isfinite(loo)])) <= 0.0009
+    assert page["pattern_id"] == "fixed_xarm"
+    # a curved page takes no locate views: its stroke's own hold reads the print from 10 mm (the owner, 2026-11-19)
+    assert "locate" not in page
+    # On the 10 mm square the gauge steps down at the far corner, then samples both flanks and the start.
+    assert len(page["touches"]) == 4 and all(t["method"] == "wrist gauge" for t in page["touches"])
+    assert [g["touch"] for g in page["gauge"]] == [0, 0, 1, 2, 3]
+    assert page["gauge"][0]["height_m"] > page["gauge"][1]["height_m"]
+    report = page["surface"]["report"]
+    assert report["holds"] == 4 and abs(report["residual_m"][0]) <= 0.0009
     # the run records what drew it: the live stack's runtime, its loaded controller code, and the draw's timing
     identity, live = graph.runtime()
     assert live and meta['runtime'] == identity
@@ -85,6 +85,9 @@ def test_draw_square_to_completion(graph):
     drawn = timing.summarize(run / 'run.jsonl')
     assert drawn['complete'] and drawn['duration_s'] > 0
     assert len(drawn['attempts']) == 1 and meta['draw_timing'] == drawn
+    # the planner's slow-downs over the goal's plans (diagnostic): meta.json and one console line at its end
+    assert meta['plan_slowdowns']['plans'] > 0
+    assert 'plan slow-downs (diagnostic): ' in (run / 'console.log').read_text()
     from tatbot_contracts.ros_pipeline import report
 
     pipeline = report(run)
@@ -96,12 +99,6 @@ def test_draw_square_to_completion(graph):
     assert pipeline['metrics']['newest_source_receipt_age_at_draw_feedback_s']['p95_s'] is None
     assert pipeline['metrics'] == meta['pipeline_timing']['metrics']
     graph.last_run = result["run_id"]
-
-
-def test_legacy_pause_refuses_without_robot_operations(graph):
-    program = sg.square_program(graph.tmp, name='pause', sides=(.010, .006), pause=True)
-    proc = graph.client('draw', str(program))
-    assert proc.returncode != 0 and 'only tool_change, dip and stroke' in proc.stdout
 
 
 @pytest.mark.slow
@@ -119,12 +116,12 @@ def test_resume_crash_left_sent_waits_for_skip(graph):
     run_id, run_dir = result['run_id'], Path(result['run_dir'])
     op_id, last = (op['id'] for op in json.loads(program.read_text())['ops'] if op['op'] == 'stroke')
     with (run_dir / "ledger.jsonl").open("a") as stream:  # a crash right after `sent`
-        stream.write(json.dumps({"t": time.time(), "event": "sent", "arm": "right", "op": op_id, "index": 1,
+        stream.write(json.dumps({"t": time.time(), "event": "sent", "arm": "xarm", "op": op_id, "index": 1,
                                  "arc_m": 0.0}) + "\n")
     proc = graph.client_bg("draw", "", "--run-id", run_id, log="resume-client.log")
     try:
         assert graph.wait_for("resume-client.log", " uncertain "+op_id, 60)
-        assert sg.last_json(graph.client("decide", "right", "skip").stdout)["accepted"] is True
+        assert sg.last_json(graph.client("decide", "skip").stdout)["accepted"] is True
         assert proc.wait(timeout=60) == 0
     finally:
         graph.end(proc)

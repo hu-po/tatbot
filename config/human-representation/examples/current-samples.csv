@@ -1,6 +1,6 @@
 schema,tatbot.draw-samples/1
 kind,path
-frame,right/base_link
+frame,xarm/base_link
 period_s,0.0025
 tip_x_m,0
 tip_y_m,0

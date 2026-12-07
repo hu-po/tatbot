@@ -17,7 +17,7 @@ using namespace tatbot_hardware;
 namespace
 {
 constexpr double kDt = 0.0025;
-constexpr size_t kCarriage = 6;   // the WXAI's tool carriage, Config's default (config/arm-models/trossen-wxai.yaml)
+constexpr size_t kLastJoint = 6;
 
 size_t idx(std::string_view name)
 {
@@ -31,6 +31,13 @@ size_t idx(std::string_view name)
 // The tool points straight down (tcp +z = -base z), onto a page below.
 TipPose toy_fk(const Vec7 & q) {return {{0.3, 0.1 * q[0], 0.2 - 0.1 * q[1]}, {0.0, 0.0, -1.0}};}
 
+Config arm_config()
+{
+  Config c;
+  c.staged_positions = {0.0, -0.246998996, 0.0, 0.909002381, 0.0, 1.156437709, 0.0};
+  return c;
+}
+
 struct Rig
 {
   Config cfg;
@@ -43,7 +50,7 @@ struct Rig
   Output out;
   double t = 0;
 
-  explicit Rig(Config c = {}, FakeOptions o = {}, TipFk fk = {})
+  explicit Rig(Config c = arm_config(), FakeOptions o = {}, TipFk fk = {})
   : cfg(c), fake(o), core(c, std::move(fk))
   {
     fake.connect();
@@ -89,22 +96,22 @@ TEST(HwCore, FirstCommandAtMeasuredIsTrackedWithVelocityFeedForward)
   r.step(5);
   EXPECT_EQ(r.s("latched"), 0);
   r.cmd.qd[0] = 0.1;
-  r.cmd.qd[kCarriage] = 0.002;
+  r.cmd.qd[kLastJoint] = 0.002;
   for (int i = 0; i < 400; ++i) {
     r.cmd.q[0] += 0.1 * kDt;
-    r.cmd.q[kCarriage] += 0.002 * kDt;
+    r.cmd.q[kLastJoint] += 0.002 * kDt;
     r.step();
   }
   // The JTC velocity reaches the SDK unchanged as feed-forward.
   EXPECT_DOUBLE_EQ(r.fake.last_qd()[0], 0.1);
-  EXPECT_DOUBLE_EQ(r.fake.last_qd()[kCarriage], 0.002);
+  EXPECT_DOUBLE_EQ(r.fake.last_qd()[kLastJoint], 0.002);
   EXPECT_NEAR(r.fb.q[0], r.cmd.q[0], 1e-3);
   EXPECT_EQ(r.s("latched"), 0);
 }
 
 TEST(HwCore, ActivationRefusesAnEncoderTurnOutsideLimitsBeforeChangingPhase)
 {
-  Config c;
+  Config c = arm_config();
   c.lower[5] = -M_PI;
   c.upper[5] = M_PI;
   ArmCore core(c);
@@ -209,158 +216,18 @@ TEST(HwCore, UnlatchFollowsTheNoStepProtocol)
   EXPECT_EQ(r.s("unlatch_ack"), 2);
   EXPECT_EQ(r.s("latched"), 1);
   EXPECT_EQ(r.s("latch_reason"), names::kLatchStepRefused);
-  // The carriage has its own 5 mm limit.
-  r.cmd.q = r.core.hold_pose();
-  r.cmd.q[kCarriage] += 0.006;
-  r.cmd.unlatch = 3;
-  r.step();
-  EXPECT_EQ(r.s("latched"), 1);
   // The same id again is not a new request.
   r.cmd.q = r.core.hold_pose();
   r.step();
   EXPECT_EQ(r.s("latched"), 1);
   // A hold command at the latched pose is accepted, and commands are tracked again.
-  r.unlatch(4);
-  EXPECT_EQ(r.s("unlatch_ack"), 4);
+  r.unlatch(3);
+  EXPECT_EQ(r.s("unlatch_ack"), 3);
   EXPECT_EQ(r.s("latched"), 0);
   EXPECT_EQ(r.s("latch_reason"), names::kLatchNone);
   r.cmd.q[0] += 0.01;
   r.step(200);
   EXPECT_NEAR(r.fb.q[0], r.cmd.q[0], 1e-4);
-}
-
-TEST(HwCore, CarriageContactOverCapRetractsThenHolds)
-{
-  Rig r;
-  r.activate();
-  r.fake.set_effort(kCarriage, 3.0);
-  r.step(800);   // the rest baseline
-  const Vec7 arm = r.fb.q;
-  r.fake.set_effort(kCarriage, 24.0);   // 21 N over the baseline
-  r.step(39);
-  EXPECT_EQ(r.s("latched"), 0);
-  r.step();
-  EXPECT_EQ(r.s("latched"), 1);
-  EXPECT_EQ(r.s("latch_reason"), names::kLatchCarriageContact);
-  EXPECT_EQ(r.core.phase(), Phase::kRetracting);
-  r.step(static_cast<int>((0.6 + 0.2) / kDt));
-  EXPECT_EQ(r.core.phase(), Phase::kLatched);
-  EXPECT_NEAR(r.fb.q[kCarriage], 0.032, 5e-4);
-  for (size_t i = 0; i < kCarriage; ++i) {EXPECT_NEAR(r.fb.q[i], arm[i], 1e-6);}
-  // Commands stay ignored after the retract.
-  r.cmd.q[kCarriage] = 0.0;
-  r.step(40);
-  EXPECT_NEAR(r.out.q[kCarriage], 0.032, 1e-9);
-}
-
-TEST(HwCore, CarriageEffortIsNotJudgedWhileTheArmMovesFast)
-{
-  Rig r;
-  r.activate();
-  r.fake.set_effort(kCarriage, 3.0);
-  r.step(800);
-  r.fake.set_velocity_offset(1, 0.5);   // > 0.3 rad/s
-  r.fake.set_effort(kCarriage, 40.0);
-  r.step(200);
-  EXPECT_EQ(r.s("latched"), 0);
-}
-
-TEST(HwCore, HoldingTheTravelBiasIsNotContactButContactThereIs)
-{
-  Rig r;
-  r.activate();
-  r.fake.set_effort(kCarriage, -13.0);   // a carriage resting on its floor
-  r.step(800);                           // the rest baseline, arm still
-  r.fake.set_effort(kCarriage, 15.0);    // the lift's effort
-  for (int i = 0; i < 400; ++i) {r.cmd.q[kCarriage] += 0.002 * kDt; r.step();}   // 2 mm at 2 mm/s
-  r.fake.set_effort(kCarriage, 14.0);    // holding at the bias: 27 N off the floor baseline, steady
-  r.step(2000);
-  EXPECT_EQ(r.s("latched"), 0);
-  r.fake.set_effort(kCarriage, 39.0);    // 25 N over the hold with the target still: contact
-  r.step(39);
-  EXPECT_EQ(r.s("latched"), 0);
-  r.step();
-  EXPECT_EQ(r.s("latched"), 1);
-  EXPECT_EQ(r.s("latch_reason"), names::kLatchCarriageContact);
-}
-
-TEST(HwCore, TheNewBaselineIsTakenOnlyOnceTheTargetHasSettled)
-{
-  Rig r;
-  r.activate();
-  r.fake.set_effort(kCarriage, -13.0);
-  r.step(800);
-  r.fake.set_effort(kCarriage, 14.0);
-  for (int i = 0; i < 400; ++i) {r.cmd.q[kCarriage] += 0.002 * kDt; r.step();}
-  r.step(120 + 199);                     // settle, then one sample short of the new median
-  r.fake.set_effort(kCarriage, 60.0);
-  r.step(60);                            // its last sample is 60 N; the median is still the hold
-  EXPECT_EQ(r.s("latched"), 1);
-  EXPECT_EQ(r.s("latch_reason"), names::kLatchCarriageContact);
-}
-
-TEST(HwCore, ALiftsSlowQuinticStartIsAMoveNotContact)
-{
-  Rig r;
-  r.activate();
-  r.fake.set_effort(kCarriage, -5.6);    // resting under the travel bias, arm still
-  r.step(800);
-  const double q0 = r.cmd.q[kCarriage];
-  const int n = 800;                     // 2 mm in 2 s, quintic: the first ~120 ticks move under 1 um each
-  for (int i = 1; i <= n; ++i) {
-    const double s = static_cast<double>(i) / n;
-    r.cmd.q[kCarriage] = q0 + 0.002 * s * s * s * (10 - 15 * s + 6 * s * s);
-    if (i == 60) {r.fake.set_effort(kCarriage, 18.7);}   // the lift's effort, 24 N over the rest
-    r.step();
-  }
-  r.fake.set_effort(kCarriage, 14.0);    // holding the bias
-  r.step(2000);
-  EXPECT_EQ(r.s("latched"), 0);
-  r.fake.set_effort(kCarriage, 39.0);    // 25 N over the hold with the target still: contact
-  r.step(40);
-  EXPECT_EQ(r.s("latched"), 1);
-  EXPECT_EQ(r.s("latch_reason"), names::kLatchCarriageContact);
-}
-
-TEST(HwCore, ASubMicronTargetSpliceDoesNotRetakeTheBaseline)
-{
-  Rig r;
-  r.activate();
-  r.fake.set_effort(kCarriage, 3.0);
-  r.step(800);
-  for (int i = 0; i < 5; ++i) {r.cmd.q[kCarriage] += 1e-7; r.step();}   // a stroke-start splice: 0.5 um
-  r.fake.set_effort(kCarriage, 24.0);    // pressed 21 N over the baseline from before the splice
-  r.step(120 + 40);                      // the settle, then the trip ticks
-  EXPECT_EQ(r.s("latched"), 1);
-  EXPECT_EQ(r.s("latch_reason"), names::kLatchCarriageContact);
-}
-
-TEST(HwCore, CarriageDeflectionTripsDuringACommandedMove)
-{
-  Rig r;
-  r.activate();
-  r.cmd.q[kCarriage] = 0.003;
-  r.step(200);                  // the carriage opens to 3 mm
-  r.fake.set_frozen(true);      // pushed and held there while the target keeps closing it
-  int ticks = 0;
-  while (r.s("latched") == 0 && ticks < 800) {r.cmd.q[kCarriage] -= 0.005 * kDt; r.step(); ++ticks;}
-  EXPECT_EQ(r.s("latched"), 1);
-  EXPECT_NEAR(ticks, (0.002 / 0.005) / kDt + 40, 3);   // 2 mm behind, then the 40 trip ticks
-  EXPECT_EQ(r.s("latch_reason"), names::kLatchCarriageContact);
-}
-
-TEST(HwCore, CarriageDeflectionTripsWithoutABaseline)
-{
-  Rig r;
-  r.activate();
-  r.cmd.q[kCarriage] = 0.003;
-  r.step(200);                  // the carriage opens to 3 mm
-  r.fake.set_frozen(true);      // pushed and held there
-  r.cmd.q[kCarriage] = 0.0;     // 3 mm of deflection > 2 mm
-  r.step(39);
-  EXPECT_EQ(r.s("latched"), 0);
-  r.step();
-  EXPECT_EQ(r.s("latch_reason"), names::kLatchCarriageContact);
 }
 
 TEST(HwCore, TrackingStallHolds)
@@ -390,7 +257,7 @@ TEST(HwCore, MeasuredOverVelocityHolds)
   Rig c;
   c.activate();
   c.step(4);
-  c.fake.set_velocity_offset(kCarriage, 0.26);
+  c.fake.set_velocity_offset(kLastJoint, 3.1);
   c.step();
   EXPECT_EQ(c.s("latch_reason"), names::kLatchOverVelocity);
 }
@@ -526,33 +393,6 @@ TEST(HwCore, SnagGuardCountsEveryDirectionOnlyWhenArmed)
   }
 }
 
-TEST(HwCore, ACarriagePushedPastItsCapRetractsWithTheSnagGuardArmed)
-{
-  // The carriage carries the tool, so its deflection moves the tip too. With the snag guard's hold at the cap's 40
-  // ticks both trip on one tick, and the cap's retract wins; without the cap the snag guard holds on that tick.
-  const TipFk fk = [](const Vec7 & q) {
-      return TipPose{{0.3, 0.1 * q[0], 0.2 - 0.1 * q[1] - q[kCarriage]}, {0.0, 0.0, -1.0}};
-    };
-  for (const bool cap : {true, false}) {
-    Config c;
-    c.snag_hold_s = 38.5 * kDt;
-    if (!cap) {c.carriage_contact_deflect_m = 1.0;}
-    FakeOptions o;
-    o.fk = fk;
-    Rig r(c, o, fk);
-    r.activate();
-    r.cmd.guard_mode = names::kGuardSnag;
-    r.step(10);
-    r.fake.set_frozen(true);
-    r.cmd.q[kCarriage] -= 0.0025;   // the work holds the carriage 2.5 mm out
-    r.step(39);
-    EXPECT_EQ(r.s("latched"), 0) << cap;
-    r.step();
-    EXPECT_EQ(r.s("latch_reason"), cap ? names::kLatchCarriageContact : names::kLatchGuardSnag) << cap;
-    EXPECT_EQ(r.core.phase(), cap ? Phase::kRetracting : Phase::kLatched) << cap;
-  }
-}
-
 TEST(HwCore, SnagGuardRidesThroughTrackingAndShortPulls)
 {
   // Tracking at 20 mm/s (the pen-down cap) with its velocity fed forward, a 0.15 s pull that leaves the tip 3 mm behind
@@ -643,7 +483,7 @@ TEST(HwCore, LandingRunsStagedSleepVerifyThenIdles)
 {
   Rig r;
   r.activate();
-  for (int i = 0; i < 400; ++i) {r.cmd.q[1] += 0.25 * kDt; r.cmd.q[kCarriage] += 0.01 * kDt; r.step();}
+  for (int i = 0; i < 400; ++i) {r.cmd.q[1] += 0.25 * kDt; r.step();}
   r.press();
   r.step();
   r.release();
@@ -659,13 +499,33 @@ TEST(HwCore, LandingRunsStagedSleepVerifyThenIdles)
   EXPECT_EQ(r.s("landed"), 1);
   EXPECT_EQ(r.s("landing"), 0);
   EXPECT_TRUE(r.fake.idle());
-  expect_near(r.fb.q, Vec7{0, 0, 0, 0, 0, 1.5707963267948966, 0}, 1e-3);   // the staged pose, carriage at rest
+  expect_near(r.fb.q, r.cfg.staged_positions, 1e-3);
   // Landed: idle until it is woken; commands and unlatch do nothing.
   const int sent = r.fake.commands();
   r.unlatch(9);
   r.step(10);
   EXPECT_EQ(r.fake.commands(), sent);
   EXPECT_EQ(r.s("unlatch_ack"), 9);
+}
+
+TEST(HwCore, ALandingAtAPeakSpeedTakesItsDistanceAndSkipsALegThatMovesNothing)
+{
+  // The xArm landed a fixed 0.5 + 4 + 3 s, its sleep a 3 s wait at the staged pose
+  // (2026-11-18). At landing_peak_rad_s a leg lasts what its farthest joint needs, at least 1 s, never longer than
+  // its fixed duration; a leg that moves nothing is skipped.
+  Config c = arm_config();
+  c.landing_peak_rad_s = 0.7;
+  FakeOptions plant;
+  plant.start = c.staged_positions;
+  Rig r(c, plant);
+  r.activate();
+  for (int i = 0; i < 200; ++i) {r.cmd.q[1] += 0.25 * kDt; r.step();}   // a short way off the staged pose
+  r.cmd.land = 1;
+  r.step();
+  EXPECT_EQ(r.s("landing"), 1);
+  r.step(static_cast<int>(2.0 / kDt));   // the takeover, a 1 s leg (kLandingMinS), no sleep leg, the settle
+  EXPECT_EQ(r.s("landed"), 1);
+  expect_near(r.fb.q, r.cfg.staged_positions, 1e-3);
 }
 
 TEST(HwCore, ALandedArmWokenByAReactivationHoldsItsRestUntilACommandStartsThere)
@@ -729,18 +589,18 @@ TEST(HwCore, EstopDuringLandingHolds)
 
 TEST(HwCore, JointLimitsClampEverySentPosition)
 {
-  Config c;
+  Config c = arm_config();
   c.lower.fill(-2.0);
   c.upper.fill(2.0);
-  c.lower[kCarriage] = -0.006;
-  c.upper[kCarriage] = 0.040;
+  c.lower[kLastJoint] = -0.006;
+  c.upper[kLastJoint] = 0.040;
   Rig r(c);
   r.activate();
   r.cmd.q[0] = 0.04;
   r.step();
-  r.cmd.q[kCarriage] = 0.05;
+  r.cmd.q[kLastJoint] = 0.05;
   r.step();
-  EXPECT_LE(r.out.q[kCarriage], 0.040);
+  EXPECT_LE(r.out.q[kLastJoint], 0.040);
 }
 
 TEST(HwCore, TickCost)
@@ -774,8 +634,8 @@ TEST(HwCore, TipForceAlongToolRecoversAPointForce)
   for (size_t j = 0; j < 6; ++j) {
     for (size_t i = 0; i < 3; ++i) {tau[j] += a[i][j] * f[i];}
   }
-  EXPECT_NEAR(tip_force_along_tool(fk, kCarriage, Vec7{0.1, 0.2, 0.3, 0, 0, 0, 0}, tau), -2.0 * 0.6 - 3.0 * 0.8, 1e-6);
-  EXPECT_TRUE(std::isnan(tip_force_along_tool({}, kCarriage, Vec7{}, tau)));
+  EXPECT_NEAR(tip_force_along_tool(fk, Vec7{0.1, 0.2, 0.3, 0, 0, 0, 0}, tau), -2.0 * 0.6 - 3.0 * 0.8, 1e-6);
+  EXPECT_TRUE(std::isnan(tip_force_along_tool({}, Vec7{}, tau)));
 }
 
 TEST(HwCore, ContactGuardTripsOnFirstForceLongBeforeTheTipLags)
@@ -809,7 +669,7 @@ TEST(HwCore, ContactGuardJudgesTheRiseOverItsArmingBaseline)
   // A constant 6 N bias along the tool (gravity-compensation error) is the baseline; a 2 N rise
   // stays under the 2.5 N trip; a 3 N rise held 0.05 s trips. Contact force 0 turns it off.
   for (const double trip_n : {2.5, 0.0}) {
-    Config c;
+    Config c = arm_config();
     c.contact_force_n = trip_n;
     FakeOptions o;
     o.fk = toy_fk;
@@ -946,48 +806,16 @@ TEST(HwCore, JointsAtInterpolatesAndClampsToItsHistory)
   EXPECT_LT(a[0], late[0]);
 }
 
-TEST(HwCore, AnUnqualifiedCarriageIsScreenedByDeflectionAloneAndNeverRetracts)
+TEST(HwCore, LastWristJointUsesRadianLimits)
 {
-  Config c;
-  c.carriage_qualified = false;   // the leader's carriage (config/trossen/tatbot.yaml leader)
-  Rig r(c);
-  r.activate();
-  r.fake.set_effort(kCarriage, 3.0);
-  r.step(800);
-  r.fake.set_effort(kCarriage, 40.0);   // posture swings its effort: not judged
-  r.step(200);
-  EXPECT_EQ(r.s("latched"), 0);
-  r.cmd.q[kCarriage] = 0.003;
-  r.step(200);
-  r.fake.set_frozen(true);
-  r.cmd.q[kCarriage] = 0.0;             // 3 mm of deflection
-  r.step(40);
-  EXPECT_EQ(r.s("latch_reason"), names::kLatchCarriageContact);
-  EXPECT_EQ(r.core.phase(), Phase::kLatched);   // held where it is: no retract
-  EXPECT_NEAR(r.out.q[kCarriage], r.core.hold_pose()[kCarriage], 0);
-  EXPECT_LT(r.out.q[kCarriage], 0.01);
-}
-
-TEST(HwCore, AnArmWithoutACarriageJudgesEveryJointInRadiansAndHasNoCarriageCap)
-{
-  // An arm model with seven revolute joints and no carriage (the xArm's): joint 6 is a wrist joint.
-  Config c;
-  c.carriage.reset();
+  Config c = arm_config();
   FakeOptions o;
-  o.carriage.reset();
   Rig r(c, o);
   r.activate();
-  // 0.3 rad/s on joint 6 would be over a carriage's 0.25 m/s; a revolute joint runs it.
   for (int i = 0; i < 200; ++i) {r.cmd.q[6] += 0.3 * kDt; r.cmd.qd[6] = 0.3; r.step();}
   r.cmd.qd[6] = 0.0;
   EXPECT_EQ(r.s("latched"), 0);
-  // Its effort is no carriage's contact.
-  r.fake.set_effort(6, 3.0);
-  r.step(800);
-  r.fake.set_effort(6, 40.0);
-  r.step(200);
-  EXPECT_EQ(r.s("latched"), 0);
-  // A step on it is judged in radians: 0.04 rad passes the 0.05 rad limit, where a carriage's 40 mm would not.
+  // A step on it is judged in radians: 0.04 rad passes the 0.05 rad limit, like every other joint.
   r.press();
   r.step();
   r.release();
@@ -1009,7 +837,7 @@ TEST(HwCore, TheGuardsTakeTheControllersDelayOutBeforeJudgingLag)
   // A stiff arm that answers its command 85 ms late (the xArm's pure delay) while the tip descends at 20 mm/s: its
   // measured tip stands 1.7 mm short of this tick's command, over the 0.8 mm tip-lag trip, though nothing holds it.
   for (const double delay : {0.0, 0.085}) {
-    Config c;
+    Config c = arm_config();
     c.command_delay_s = delay;
     ArmCore core(c, toy_fk);
     Feedback fb;

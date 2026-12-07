@@ -1,0 +1,629 @@
+{
+  "schema": "tatbot.body-anatomy/1",
+  "authority": "prior_only",
+  "body": {
+    "model_spec_id": "mhr-soma-v1",
+    "model_spec_sha256": "234a951c4e534b5ec7826907eaf2ee86d1d287f62e26e530b85e1dff5d44bd1d",
+    "identity_sha256": "ed4b000260e5e5598ea00848b6f664a828a241e1791afa292e12b8db54d1a993",
+    "topology_sha256": "e0ca7ee25dc0b4c8d841bb2626e364bb88b7af7fae037e30854728842e320a18",
+    "rest_surface_sha256": "caa66dff9b3625771c8f4c35bfe59556d30acdc3800880106f98f0ce75c49a95",
+    "asset_sha256": "e0431426524852e6e9822b9fef8401537da8887796aed5521f1abfccb4a9a716"
+  },
+  "lod": {
+    "schema": "tatbot.surface-lod-anatomy/1",
+    "method": "rivara_longest_edge_bisection",
+    "region": "body",
+    "max_edge_m": 0.008,
+    "normals_mode": "smooth",
+    "base_vertex_count": 18056,
+    "base_vertices_sha256": "9ed120ee467fe823a8bc892513eb3a09a0de324230f30c2fcbb94a69c84e173b",
+    "vertex_count": 97294,
+    "face_count": 194584,
+    "mesh_path": "mhr-soma-v1.lod-8mm.lod.npz",
+    "mesh_sha256": "34381914ced0baf51b6720730c57e1bf694ae28740b9b27782e94599e4f3ee64",
+    "mesh_byte_length": 1152417
+  },
+  "payload": {
+    "path": "mhr-soma-v1.lod-8mm.anatomy.bin",
+    "sha256": "bdcb9ea3b70e4d76cbd0a93b6e84814966f76cb0282236911accb58bc96b3b8c",
+    "face_count": 194584,
+    "record_bytes": 10,
+    "byte_length": 1945840,
+    "endian": "little",
+    "layout": "<HHHBBH",
+    "unit_m": 0.0001,
+    "unit_mm": 0.1,
+    "sentinel": 65535,
+    "fields": [
+      {
+        "name": "depth_to_bone_ray_01mm",
+        "type": "uint16",
+        "unit": "0.1 mm",
+        "sentinel": 65535
+      },
+      {
+        "name": "dist_to_bone_3d_01mm",
+        "type": "uint16",
+        "unit": "0.1 mm",
+        "sentinel": 65535
+      },
+      {
+        "name": "dist_to_superficial_vein_01mm",
+        "type": "uint16",
+        "unit": "0.1 mm",
+        "sentinel": 65535
+      },
+      {
+        "name": "backing_class",
+        "type": "uint8",
+        "enum": [
+          "unmapped",
+          "bone",
+          "tendon",
+          "muscle",
+          "fat"
+        ]
+      },
+      {
+        "name": "flags",
+        "type": "uint8",
+        "bits": {
+          "mapped": 0,
+          "depth_to_bone_valid": 1,
+          "backing_class_valid": 2,
+          "superficial_vein_valid": 3,
+          "low_confidence": 4,
+          "bone_protrusion_clamped": 5,
+          "interosseous_gap": 6,
+          "cutaneous_nerve_valid": 7
+        }
+      },
+      {
+        "name": "dist_to_cutaneous_nerve_01mm",
+        "type": "uint16",
+        "unit": "0.1 mm",
+        "sentinel": 65535,
+        "distance_mask": 32767,
+        "low_confidence_bit": 15
+      }
+    ]
+  },
+  "sources": [
+    {
+      "id": "bodyparts3d-4.0",
+      "name": "BodyParts3D",
+      "version": "4.0 (isa_BP3D_4.0_obj_99)",
+      "url": "https://dbarchive.biosciencedbc.jp/data/bodyparts3d/LATEST/isa_BP3D_4.0_obj_99.zip",
+      "archive_filename": "isa_BP3D_4.0_obj_99.zip",
+      "archive_sha256": "40665852c49f218326590e204db91064a1ecfc3c6f8cbd7bbbcaac62c7cd409e",
+      "spdx_license": "CC-BY-4.0",
+      "license_url": "https://dbarchive.biosciencedbc.jp/en/bodyparts3d/lic.html",
+      "license_checked_date": "2026-11-22",
+      "attribution_required": true,
+      "credit": "BodyParts3D, © The Database Center for Life Science licensed under CC Attribution 4.0 International",
+      "element_count": 499,
+      "element_sha256s_in": "web/inkmap/public/bodies/anatomy/mhr-soma-v1.anatomy.json"
+    }
+  ],
+  "builder": {
+    "name": "scripts/build_body_lod.py",
+    "seed": 42,
+    "source_sha256": "eb6b2b1d1a875319cda767ad93266b1e365151f7edbd291c7abc89208d12c7a6",
+    "canonical_manifest_sha256": "ccbf4bf82c76254e54b045db962c91f6375933bab0e7d3d32bc7ce1fb336dd67",
+    "canonical_builder_source_sha256": "57281b3140bba6477ffe6dc5e3d75958ac506fe585c5a664a0198b4a46dd6699"
+  },
+  "validation": {
+    "segments": {
+      "upper_arm": {
+        "left": {
+          "median_mm": 9.88,
+          "max_mm": 14.74,
+          "low_confidence_threshold_mm": 10.92
+        },
+        "right": {
+          "median_mm": 7.72,
+          "max_mm": 15.35,
+          "low_confidence_threshold_mm": 8.59
+        }
+      },
+      "elbow": {
+        "left": {
+          "median_mm": 10.92,
+          "max_mm": 14.74,
+          "low_confidence_threshold_mm": 10.92
+        },
+        "right": {
+          "median_mm": 8.59,
+          "max_mm": 15.35,
+          "low_confidence_threshold_mm": 8.59
+        }
+      },
+      "forearm": {
+        "left": {
+          "median_mm": 5.31,
+          "max_mm": 15.22,
+          "low_confidence_threshold_mm": 7.39
+        },
+        "right": {
+          "median_mm": 6.8,
+          "max_mm": 15.97,
+          "low_confidence_threshold_mm": 8.47
+        }
+      },
+      "wrist": {
+        "left": {
+          "median_mm": 13.16,
+          "max_mm": 13.16,
+          "low_confidence_threshold_mm": 13.16
+        },
+        "right": {
+          "median_mm": 12.47,
+          "max_mm": 12.47,
+          "low_confidence_threshold_mm": 12.47
+        }
+      },
+      "hand": {
+        "left": {
+          "median_mm": 8.28,
+          "max_mm": 8.28,
+          "low_confidence_threshold_mm": 8.28
+        },
+        "right": {
+          "median_mm": 9.44,
+          "max_mm": 9.44,
+          "low_confidence_threshold_mm": 9.44
+        }
+      },
+      "knuckles": {
+        "left": {
+          "median_mm": 3.6,
+          "max_mm": 4.51,
+          "low_confidence_threshold_mm": 3.6
+        },
+        "right": {
+          "median_mm": 2.27,
+          "max_mm": 2.3,
+          "low_confidence_threshold_mm": 2.92
+        }
+      },
+      "digits": {
+        "left": {
+          "median_mm": 3.21,
+          "max_mm": 4.92,
+          "low_confidence_threshold_mm": 3.2
+        },
+        "right": {
+          "median_mm": 2.79,
+          "max_mm": 4.45,
+          "low_confidence_threshold_mm": 2.92
+        }
+      },
+      "thigh": {
+        "left": {
+          "median_mm": 3.81,
+          "max_mm": 5.74,
+          "low_confidence_threshold_mm": 3.82
+        },
+        "right": {
+          "median_mm": 3.96,
+          "max_mm": 5.79,
+          "low_confidence_threshold_mm": 4.0
+        }
+      },
+      "knee": {
+        "left": {
+          "median_mm": 3.96,
+          "max_mm": 6.32,
+          "low_confidence_threshold_mm": 3.96
+        },
+        "right": {
+          "median_mm": 4.0,
+          "max_mm": 6.12,
+          "low_confidence_threshold_mm": 4.0
+        }
+      },
+      "lower_leg": {
+        "left": {
+          "median_mm": 3.71,
+          "max_mm": 6.32,
+          "low_confidence_threshold_mm": 3.96
+        },
+        "right": {
+          "median_mm": 3.77,
+          "max_mm": 6.12,
+          "low_confidence_threshold_mm": 3.92
+        }
+      },
+      "ankle": {
+        "left": {
+          "median_mm": 2.5,
+          "max_mm": 5.28,
+          "low_confidence_threshold_mm": 2.64
+        },
+        "right": {
+          "median_mm": 2.33,
+          "max_mm": 4.99,
+          "low_confidence_threshold_mm": 2.7
+        }
+      },
+      "foot": {
+        "left": {
+          "median_mm": 2.21,
+          "max_mm": 6.11,
+          "low_confidence_threshold_mm": 2.61
+        },
+        "right": {
+          "median_mm": 2.54,
+          "max_mm": 5.96,
+          "low_confidence_threshold_mm": 3.0
+        }
+      },
+      "toes": {
+        "left": {
+          "median_mm": 5.72,
+          "max_mm": 8.04,
+          "low_confidence_threshold_mm": 5.31
+        },
+        "right": {
+          "median_mm": 5.31,
+          "max_mm": 6.59,
+          "low_confidence_threshold_mm": 4.56
+        }
+      },
+      "chest": {
+        "median_mm": 9.49,
+        "max_mm": 11.55,
+        "low_confidence_threshold_mm": 9.11
+      },
+      "ribs": {
+        "median_mm": 9.36,
+        "max_mm": 11.38,
+        "low_confidence_threshold_mm": 9.35
+      },
+      "upper_back": {
+        "median_mm": 2.5,
+        "max_mm": 2.83,
+        "low_confidence_threshold_mm": 2.55
+      },
+      "lower_back": {
+        "median_mm": 2.73,
+        "max_mm": 5.77,
+        "low_confidence_threshold_mm": 3.15
+      }
+    }
+  },
+  "cutaneous_nerves": {
+    "origin": "authored_surface_anatomy_prior",
+    "is_authored_prior": true,
+    "is_measurement": false,
+    "third_party_nerve_meshes": false,
+    "statement": "Authored prior, not a measurement: cutaneous nerve corridors are constructed from cited textbook surface anatomy anchored to bone landmarks already registered from BodyParts3D 4.0 (CC BY 4.0), with zero third-party nerve meshes or copied figures. Per-face nerve confidence is never better than any corridor's stated tapered half-width, which combines anatomical landmark spread, the interpolated segment registration threshold, and linear growth with corridor-graph arc distance from registered bone landmarks; any face inside a corridor's tapered half-width sets the independent cutaneous_nerve_low_confidence bit (bit 15 of dist_to_cutaneous_nerve_01mm), leaving bone/registration FLAG_LOW_CONFIDENCE unchanged.",
+    "covered_sites": {
+      "distal_arm": [
+        "forearm",
+        "wrist",
+        "hand",
+        "palm",
+        "knuckles",
+        "fingers",
+        "thumb"
+      ],
+      "lower_leg_and_foot": [
+        "knee",
+        "knee_ditch",
+        "calf",
+        "shin",
+        "achilles",
+        "ankle",
+        "heel",
+        "instep",
+        "foot_top",
+        "sole",
+        "toes"
+      ]
+    },
+    "corridors_geometry_in": "web/inkmap/public/bodies/anatomy/mhr-soma-v1.anatomy.json",
+    "corridors": [
+      {
+        "id": "left_radial_superficial",
+        "nerve": "superficial branch of radial nerve",
+        "latin_name": "Ramus superficialis nervi radialis",
+        "side": "left",
+        "region": "arm",
+        "citations": [
+          {
+            "work": "Gray's Anatomy: The Anatomical Basis of Clinical Practice",
+            "edition": "42nd ed.",
+            "editor": "Susan Standring",
+            "year": "2020",
+            "publisher": "Elsevier",
+            "section": "Section 6: Pectoral Girdle and Upper Limb, Chapter 50 (Elbow and forearm) and Chapter 51 (Wrist and hand)"
+          },
+          {
+            "work": "Moore's Clinically Oriented Anatomy",
+            "edition": "9th ed.",
+            "authors": "Arthur F. Dalley II, Anne M. R. Agur",
+            "year": "2023",
+            "publisher": "Wolters Kluwer",
+            "section": "Chapter 3: Upper Limb (Forearm, Wrist, and Hand — cutaneous nerves and surface anatomy)"
+          }
+        ]
+      },
+      {
+        "id": "left_ulnar_dorsal_cutaneous",
+        "nerve": "dorsal cutaneous branch of ulnar nerve",
+        "latin_name": "Ramus dorsalis nervi ulnaris",
+        "side": "left",
+        "region": "arm",
+        "citations": [
+          {
+            "work": "Gray's Anatomy: The Anatomical Basis of Clinical Practice",
+            "edition": "42nd ed.",
+            "editor": "Susan Standring",
+            "year": "2020",
+            "publisher": "Elsevier",
+            "section": "Section 6: Pectoral Girdle and Upper Limb, Chapter 50 (Elbow and forearm) and Chapter 51 (Wrist and hand)"
+          },
+          {
+            "work": "Moore's Clinically Oriented Anatomy",
+            "edition": "9th ed.",
+            "authors": "Arthur F. Dalley II, Anne M. R. Agur",
+            "year": "2023",
+            "publisher": "Wolters Kluwer",
+            "section": "Chapter 3: Upper Limb (Forearm, Wrist, and Hand — cutaneous nerves and surface anatomy)"
+          }
+        ]
+      },
+      {
+        "id": "left_median_palmar_cutaneous",
+        "nerve": "palmar cutaneous branch of median nerve",
+        "latin_name": "Ramus palmaris nervi mediani",
+        "side": "left",
+        "region": "arm",
+        "citations": [
+          {
+            "work": "Gray's Anatomy: The Anatomical Basis of Clinical Practice",
+            "edition": "42nd ed.",
+            "editor": "Susan Standring",
+            "year": "2020",
+            "publisher": "Elsevier",
+            "section": "Section 6: Pectoral Girdle and Upper Limb, Chapter 50 (Elbow and forearm) and Chapter 51 (Wrist and hand)"
+          },
+          {
+            "work": "Moore's Clinically Oriented Anatomy",
+            "edition": "9th ed.",
+            "authors": "Arthur F. Dalley II, Anne M. R. Agur",
+            "year": "2023",
+            "publisher": "Wolters Kluwer",
+            "section": "Chapter 3: Upper Limb (Forearm, Wrist, and Hand — cutaneous nerves and surface anatomy)"
+          }
+        ]
+      },
+      {
+        "id": "left_sural",
+        "nerve": "sural nerve",
+        "latin_name": "Nervus suralis",
+        "side": "left",
+        "region": "leg",
+        "citations": [
+          {
+            "work": "Gray's Anatomy: The Anatomical Basis of Clinical Practice",
+            "edition": "42nd ed.",
+            "editor": "Susan Standring",
+            "year": "2020",
+            "publisher": "Elsevier",
+            "section": "Section 9: Pelvic Girdle and Lower Limb, Chapter 78 (Knee and leg) and Chapter 79 (Ankle and foot)"
+          },
+          {
+            "work": "Moore's Clinically Oriented Anatomy",
+            "edition": "9th ed.",
+            "authors": "Arthur F. Dalley II, Anne M. R. Agur",
+            "year": "2023",
+            "publisher": "Wolters Kluwer",
+            "section": "Chapter 7: Lower Limb (Knee, Leg, Ankle, and Foot — cutaneous nerves and surface anatomy)"
+          }
+        ]
+      },
+      {
+        "id": "left_saphenous",
+        "nerve": "saphenous nerve",
+        "latin_name": "Nervus saphenus",
+        "side": "left",
+        "region": "leg",
+        "citations": [
+          {
+            "work": "Gray's Anatomy: The Anatomical Basis of Clinical Practice",
+            "edition": "42nd ed.",
+            "editor": "Susan Standring",
+            "year": "2020",
+            "publisher": "Elsevier",
+            "section": "Section 9: Pelvic Girdle and Lower Limb, Chapter 78 (Knee and leg) and Chapter 79 (Ankle and foot)"
+          },
+          {
+            "work": "Moore's Clinically Oriented Anatomy",
+            "edition": "9th ed.",
+            "authors": "Arthur F. Dalley II, Anne M. R. Agur",
+            "year": "2023",
+            "publisher": "Wolters Kluwer",
+            "section": "Chapter 7: Lower Limb (Knee, Leg, Ankle, and Foot — cutaneous nerves and surface anatomy)"
+          }
+        ]
+      },
+      {
+        "id": "left_superficial_fibular",
+        "nerve": "superficial fibular nerve",
+        "latin_name": "Nervus fibularis superficialis",
+        "side": "left",
+        "region": "leg",
+        "citations": [
+          {
+            "work": "Gray's Anatomy: The Anatomical Basis of Clinical Practice",
+            "edition": "42nd ed.",
+            "editor": "Susan Standring",
+            "year": "2020",
+            "publisher": "Elsevier",
+            "section": "Section 9: Pelvic Girdle and Lower Limb, Chapter 78 (Knee and leg) and Chapter 79 (Ankle and foot)"
+          },
+          {
+            "work": "Moore's Clinically Oriented Anatomy",
+            "edition": "9th ed.",
+            "authors": "Arthur F. Dalley II, Anne M. R. Agur",
+            "year": "2023",
+            "publisher": "Wolters Kluwer",
+            "section": "Chapter 7: Lower Limb (Knee, Leg, Ankle, and Foot — cutaneous nerves and surface anatomy)"
+          }
+        ]
+      },
+      {
+        "id": "right_radial_superficial",
+        "nerve": "superficial branch of radial nerve",
+        "latin_name": "Ramus superficialis nervi radialis",
+        "side": "right",
+        "region": "arm",
+        "citations": [
+          {
+            "work": "Gray's Anatomy: The Anatomical Basis of Clinical Practice",
+            "edition": "42nd ed.",
+            "editor": "Susan Standring",
+            "year": "2020",
+            "publisher": "Elsevier",
+            "section": "Section 6: Pectoral Girdle and Upper Limb, Chapter 50 (Elbow and forearm) and Chapter 51 (Wrist and hand)"
+          },
+          {
+            "work": "Moore's Clinically Oriented Anatomy",
+            "edition": "9th ed.",
+            "authors": "Arthur F. Dalley II, Anne M. R. Agur",
+            "year": "2023",
+            "publisher": "Wolters Kluwer",
+            "section": "Chapter 3: Upper Limb (Forearm, Wrist, and Hand — cutaneous nerves and surface anatomy)"
+          }
+        ]
+      },
+      {
+        "id": "right_ulnar_dorsal_cutaneous",
+        "nerve": "dorsal cutaneous branch of ulnar nerve",
+        "latin_name": "Ramus dorsalis nervi ulnaris",
+        "side": "right",
+        "region": "arm",
+        "citations": [
+          {
+            "work": "Gray's Anatomy: The Anatomical Basis of Clinical Practice",
+            "edition": "42nd ed.",
+            "editor": "Susan Standring",
+            "year": "2020",
+            "publisher": "Elsevier",
+            "section": "Section 6: Pectoral Girdle and Upper Limb, Chapter 50 (Elbow and forearm) and Chapter 51 (Wrist and hand)"
+          },
+          {
+            "work": "Moore's Clinically Oriented Anatomy",
+            "edition": "9th ed.",
+            "authors": "Arthur F. Dalley II, Anne M. R. Agur",
+            "year": "2023",
+            "publisher": "Wolters Kluwer",
+            "section": "Chapter 3: Upper Limb (Forearm, Wrist, and Hand — cutaneous nerves and surface anatomy)"
+          }
+        ]
+      },
+      {
+        "id": "right_median_palmar_cutaneous",
+        "nerve": "palmar cutaneous branch of median nerve",
+        "latin_name": "Ramus palmaris nervi mediani",
+        "side": "right",
+        "region": "arm",
+        "citations": [
+          {
+            "work": "Gray's Anatomy: The Anatomical Basis of Clinical Practice",
+            "edition": "42nd ed.",
+            "editor": "Susan Standring",
+            "year": "2020",
+            "publisher": "Elsevier",
+            "section": "Section 6: Pectoral Girdle and Upper Limb, Chapter 50 (Elbow and forearm) and Chapter 51 (Wrist and hand)"
+          },
+          {
+            "work": "Moore's Clinically Oriented Anatomy",
+            "edition": "9th ed.",
+            "authors": "Arthur F. Dalley II, Anne M. R. Agur",
+            "year": "2023",
+            "publisher": "Wolters Kluwer",
+            "section": "Chapter 3: Upper Limb (Forearm, Wrist, and Hand — cutaneous nerves and surface anatomy)"
+          }
+        ]
+      },
+      {
+        "id": "right_sural",
+        "nerve": "sural nerve",
+        "latin_name": "Nervus suralis",
+        "side": "right",
+        "region": "leg",
+        "citations": [
+          {
+            "work": "Gray's Anatomy: The Anatomical Basis of Clinical Practice",
+            "edition": "42nd ed.",
+            "editor": "Susan Standring",
+            "year": "2020",
+            "publisher": "Elsevier",
+            "section": "Section 9: Pelvic Girdle and Lower Limb, Chapter 78 (Knee and leg) and Chapter 79 (Ankle and foot)"
+          },
+          {
+            "work": "Moore's Clinically Oriented Anatomy",
+            "edition": "9th ed.",
+            "authors": "Arthur F. Dalley II, Anne M. R. Agur",
+            "year": "2023",
+            "publisher": "Wolters Kluwer",
+            "section": "Chapter 7: Lower Limb (Knee, Leg, Ankle, and Foot — cutaneous nerves and surface anatomy)"
+          }
+        ]
+      },
+      {
+        "id": "right_saphenous",
+        "nerve": "saphenous nerve",
+        "latin_name": "Nervus saphenus",
+        "side": "right",
+        "region": "leg",
+        "citations": [
+          {
+            "work": "Gray's Anatomy: The Anatomical Basis of Clinical Practice",
+            "edition": "42nd ed.",
+            "editor": "Susan Standring",
+            "year": "2020",
+            "publisher": "Elsevier",
+            "section": "Section 9: Pelvic Girdle and Lower Limb, Chapter 78 (Knee and leg) and Chapter 79 (Ankle and foot)"
+          },
+          {
+            "work": "Moore's Clinically Oriented Anatomy",
+            "edition": "9th ed.",
+            "authors": "Arthur F. Dalley II, Anne M. R. Agur",
+            "year": "2023",
+            "publisher": "Wolters Kluwer",
+            "section": "Chapter 7: Lower Limb (Knee, Leg, Ankle, and Foot — cutaneous nerves and surface anatomy)"
+          }
+        ]
+      },
+      {
+        "id": "right_superficial_fibular",
+        "nerve": "superficial fibular nerve",
+        "latin_name": "Nervus fibularis superficialis",
+        "side": "right",
+        "region": "leg",
+        "citations": [
+          {
+            "work": "Gray's Anatomy: The Anatomical Basis of Clinical Practice",
+            "edition": "42nd ed.",
+            "editor": "Susan Standring",
+            "year": "2020",
+            "publisher": "Elsevier",
+            "section": "Section 9: Pelvic Girdle and Lower Limb, Chapter 78 (Knee and leg) and Chapter 79 (Ankle and foot)"
+          },
+          {
+            "work": "Moore's Clinically Oriented Anatomy",
+            "edition": "9th ed.",
+            "authors": "Arthur F. Dalley II, Anne M. R. Agur",
+            "year": "2023",
+            "publisher": "Wolters Kluwer",
+            "section": "Chapter 7: Lower Limb (Knee, Leg, Ankle, and Foot — cutaneous nerves and surface anatomy)"
+          }
+        ]
+      }
+    ]
+  }
+}

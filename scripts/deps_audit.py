@@ -27,8 +27,8 @@ import tomllib
 REPO = Path(__file__).resolve().parents[1]
 ALLOW = REPO / "config" / "deps-audit-allow.tsv"
 OSV = "https://api.osv.dev/v1"
-TOML_LOCKS = (("crates.io", "rust/Cargo.lock"), ("PyPI", "python/lerobot_robot_tatbot/uv.lock"),
-              ("PyPI", "python/tatbot_sim2/uv.lock"))
+TOML_LOCKS = (("crates.io", "rust/Cargo.lock"), ("PyPI", "python/tatbot_sim2/uv.lock"),
+              ("PyPI", "scripts/lib/drawing_python.py.lock"))
 NPM_LOCKS = ("web/inkmap/package-lock.json",)
 PIN_GLOBS = ("docs/requirements.txt", "config/body-models/*.requirements.txt", "web/inkgen/requirements.txt*",
              "scripts/tests/requirements*.txt", "scripts/vision/requirements-*.txt")
@@ -115,7 +115,7 @@ def severity(record: dict) -> str:
 
 
 def informational(record: dict) -> str | None:
-    return next((a.get("database_specific", {}).get("informational") for a in record.get("affected", [])
+    return next((a.get("database_specific", {}).get("informational") for a in (record.get("affected") or ())
                  if (a.get("database_specific") or {}).get("informational")), None)
 
 
@@ -124,14 +124,16 @@ def judge(found: dict, records: dict, allowed: list[dict], today: datetime.date)
     rows = []
     for (ecosystem, name, version), entries in sorted(records.items()):
         for record in entries:
-            names = {record["id"], *record.get("aliases", [])}
-            match = next((a for a in allowed if a["id"] in names and a["package"] in (name, "*")), None)
+            names = {record["id"], *(record.get("aliases") or ())}
+            match = next((a for a in allowed
+                          if a["id"] in names and (a["package"] == "*" or norm(ecosystem, a["package"]) == name)), None)
             notice = informational(record)
             verdict = ("notice" if notice == "unmaintained" else
                        "finding" if match is None else "accepted" if today <= match["review_by"] else "expired")
+            summary_lines = (record.get("summary") or record.get("details") or "").splitlines()
             rows.append({"verdict": verdict, "ecosystem": ecosystem, "package": name, "version": version,
                          "id": record["id"], "severity": notice or severity(record),
-                         "summary": (record.get("summary") or record.get("details") or "").splitlines()[0][:100],
+                         "summary": summary_lines[0][:100] if summary_lines else "",
                          "files": sorted(found[(ecosystem, name, version)]),
                          "reason": match["reason"] if match else "", "review_by": str(match["review_by"]) if match else ""})
     return rows

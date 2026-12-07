@@ -6,17 +6,13 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
-#include <optional>
 #include <string>
-#include <vector>
 
 #include "tatbot_hardware/names.hpp"
 
 namespace tatbot_hardware
 {
 
-// The controller-order joint vector. Both arm models this stack drives have seven controlled joints; what each one
-// is comes from the arm's model (Config::carriage), never from its index.
 inline constexpr size_t kJoints = 7;
 using Vec7 = std::array<double, kJoints>;
 using Vec3 = std::array<double, 3>;
@@ -40,27 +36,11 @@ struct Feedback
 
 struct Config
 {
-  // The arm's model (config/arm-models, through the hardware parameters `carriage_joint` and `command_delay_s`); the
-  // defaults are the Trossen WXAI's. Its tool carriage, if it has one, is its one prismatic joint (m; every other
-  // joint rad), the joint the contact cap guards and a trip retracts.
-  std::optional<size_t> carriage = 6;
-  // The controller's pure delay from a command to the measurement that answers it: the stall, tip-lag and snag
-  // guards compare the measured joints with the command this long ago, so the delay is never read as lag. 0 on the
-  // WXAI, whose thresholds already absorb its ~70 ms tracking lag.
-  double command_delay_s = 0;
+  double command_delay_s = 0;   // supplied by the arm model
   // Safety numbers: stack.yaml safety.* (README section 8); defaults are the stack.yaml values.
-  double step_limit_rad = 0.05, step_limit_m = 0.005, feedback_warmup_s = 0.10;
+  double step_limit_rad = 0.05, feedback_warmup_s = 0.10;
   double stall_error_rad = 0.35, stall_time_s = 2.0, stall_progress_rad = 0.05;
-  double over_velocity_rad_s = 3.0, over_velocity_m_s = 0.25;
-  int carriage_baseline_samples = 800, carriage_trip_ticks = 40, carriage_settle_ticks = 120,
-    carriage_rebaseline_samples = 200;
-  double carriage_judge_below_rad_s = 0.3, carriage_retract_s = 0.6;
-  double carriage_contact_cap_n = 20.0, carriage_contact_deflect_m = 0.002;
-  double carriage_retract_m = 0.032;
-  // config/trossen/tatbot.yaml <role>.carriage_qualified. false (the leader's carriage: its effort
-  // swings 14-20 N with posture and no retract has been exercised on it): effort is not judged, only
-  // deflection, and a trip holds instead of retracting.
-  bool carriage_qualified = true;
+  double over_velocity_rad_s = 3.0;
   double tip_lag_trip_m = 0.0008, tip_lag_hold_s = 0.15, tip_lag_arm_after_s = 0.5;
   // The touch guard's contact trigger: the tip force along the tool axis from the joint torques,
   // over its mean in the first contact_baseline_s after arming (<= 0 turns it off).
@@ -68,10 +48,10 @@ struct Config
   // The snag guard: the measured tip farther than snag_off_m from the commanded one for snag_hold_s.
   double snag_off_m = 0.0015, snag_hold_s = 0.2;
   double landing_takeover_s = 0.5, landing_staged_s = 4.0, landing_sleep_s = 3.0;
-  double landing_verify_rad = 0.2, landing_verify_carriage_m = 0.0005, landing_budget_s = 45.0;
-  // The landing's rest pose (config/trossen/tatbot.yaml staged_positions): its staged sweep keeps the measured
-  // carriage, and the sleep that follows ends here.
-  Vec7 staged_positions{0, 0, 0, 0, 0, 1.5707963267948966, 0};
+  double landing_verify_rad = 0.2, landing_budget_s = 45.0;
+  // Peak speed for the minimum-jerk landing. Zero uses the fixed durations.
+  double landing_peak_rad_s = 0.0;
+  Vec7 staged_positions{};   // rest pose supplied by the arm model
   // Joint limits from the URDF; every sent position is clamped into them.
   Vec7 lower{}, upper{};
 };
@@ -100,7 +80,7 @@ struct ProbeStatus
   double rise_age_s = std::numeric_limits<double>::quiet_NaN();
 };
 
-enum class Phase { kInactive, kRunning, kLatched, kRetracting, kLanding, kLanded };
+enum class Phase { kInactive, kRunning, kLatched, kLanding = 4, kLanded };
 
 // A joint vector's last kSize samples (2.5 s at 400 Hz), and its value at a past time interpolated between them:
 // the newest for a later time, the oldest for an earlier one, NaN before the first sample.
@@ -123,24 +103,6 @@ struct Output
   bool idle_request = false;    // landed and verified: idle the motors, once (the adapter closes its session)
   bool reset_commands = false;  // set the command interfaces to the measured pose (unlatch)
   Vec7 q{}, qd{};               // position target and velocity feed-forward
-};
-
-// rust/tatbot-arm/src/contact.rs: 800-sample median rest baseline (not collected while the
-// carriage is commanded to move), slow drift below 25% of the cap, effort judged only below
-// 0.3 rad/s arm speed, deflection judged always, trip after 40 consecutive ticks.
-class ContactCap
-{
-public:
-  void configure(const Config & c);
-  bool observe(double effort_n, double position_m, double target_m, double arm_speed, bool aligning);
-
-private:
-  std::vector<double> samples_;
-  bool armed_ = false, rebasing_ = false, effort_ = true;
-  double baseline_ = 0, cap_ = 20, deflect_ = 0.002, judge_below_ = 0.3;
-  double last_target_ = std::numeric_limits<double>::quiet_NaN(), baseline_target_ = 0;
-  int need_ = 800, trip_ticks_ = 40, over_ = 0, settle_ticks_ = 120, since_moved_ = 0,
-    rebaseline_need_ = 200;
 };
 
 class ArmCore
@@ -180,13 +142,12 @@ private:
     bool controller_error, const ProbeStatus & probe);
   void latch(double now, const Feedback & fb, int reason);
   void start_landing(double now, const Feedback & fb);
+  double landing_leg(const Vec7 & a, const Vec7 & b, double fixed) const;
   // The command the measured joints answer at `now`: `target` itself, or what was sent command_delay_s before
   // (a hold, a retract or a landing as much as a tracked target).
   Vec7 answered(double now, const Vec7 & target) const;
   bool stalled(double now, const Vec7 & target, const Vec7 & q);
   bool guard_tripped(double now, const Vec7 & target, const Feedback & fb);
-  // The carriage contact cap (an arm without a carriage has none): true to latch and retract.
-  bool carriage_pushed(const Feedback & fb, const Vec7 & target, const Vec7 & ff);
   // The armed snag guard: true to stop, the needle held in the work (README section 8).
   bool snagged(double now, const Vec7 & target, const Feedback & fb);
   // The armed probe guard: true to stop. `fault` when it cannot protect (no fresh probe, or the probe
@@ -203,14 +164,13 @@ private:
 
   Config cfg_;
   TipFk fk_;
-  ContactCap cap_;
   Phase phase_ = Phase::kInactive;
   std::array<double, names::kSafetyState.size()> safety_{};
   Vec7 hold_{}, last_target_{};
   bool first_pending_ = true;
   double nonzero_since_ = -1;
   double last_unlatch_ = 0, last_land_ = 0;
-  // stall watchdog (rust/tatbot-arm tracking_watchdog.rs)
+  // stall watchdog
   double stall_since_ = -1;
   Vec7 stall_anchor_{};
   // touch guard: tip lag and contact force
@@ -223,18 +183,19 @@ private:
   bool probe_clear_ = false;
   // the measured joints, for the probe's edge time, and the positions sent, for the guards' delay
   History measured_, sent_;
-  // carriage retract and landing profiles
+  // landing profile
   double motion_t0_ = 0;
-  Vec7 from_{}, staged_{}, sleep_{};
+  Vec7 from_{}, staged_{};
+  double staged_dur_ = 0, sleep_dur_ = 0;   // this landing's legs (landing_peak_rad_s)
   bool idle_sent_ = false;
   std::string event_;
 };
 
 // The tip force along the tcp +z axis (toward the paper) that the revolute joints' external torques
 // imply for a point force at the tcp: tau = Jv^T f, so f = (Jv Jv^T)^-1 Jv tau, with Jv the
-// translational Jacobian over every joint but the carriage, by finite differences of fk. NaN without fk.
+// translational Jacobian by finite differences of fk. NaN without fk.
 double tip_force_along_tool(
-  const TipFk & fk, std::optional<size_t> carriage, const Vec7 & q, const Vec7 & tau);
+  const TipFk & fk, const Vec7 & q, const Vec7 & tau);
 
 // Minimum-jerk blend from a to b: position and velocity at time t of a move lasting duration.
 void min_jerk(const Vec7 & a, const Vec7 & b, double t, double duration, Vec7 & q, Vec7 & qd);

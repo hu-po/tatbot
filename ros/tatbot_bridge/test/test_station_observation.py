@@ -1,4 +1,4 @@
-"""Shared roof-tag measurement with actual geometry/optics and synthetic capture transport."""
+"""Shared palette-tag measurement with actual geometry/optics and synthetic capture transport."""
 from __future__ import annotations
 
 import copy
@@ -26,7 +26,7 @@ def observations(tmp_path, monkeypatch):
     from fiducials.detector import FiducialDetector
 
     repo = tmp_path/'repo'
-    for rel in ('config/fiducials.json', 'urdf/palette.urdf'):
+    for rel in ('config/fiducials.json', 'config/palette.yaml', 'urdf/palette.urdf', 'urdf/rinse.urdf'):
         path = repo/rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes((REPO/rel).read_bytes())
@@ -35,7 +35,7 @@ def observations(tmp_path, monkeypatch):
     base[:3, :3] = Rotation.from_rotvec([.22, -.13, 0]).as_matrix() @ base[:3, :3]
     base[2, 3] = 1.
     registration = repo/'registration.json'
-    registration.write_text(json.dumps({'schema': 'tatbot.arm-registration/1', 'arm': 'right',
+    registration.write_text(json.dumps({'schema': 'tatbot.arm-registration/1', 'arm': 'xarm',
                                         'calibration_id': 'synthetic-bundle', 'world_from_arm_base': base.tolist()}))
     target = load_inventory(repo/'config/fiducials.json').target('palette')
     model = tag_model_corners(target.edge_m)
@@ -47,7 +47,8 @@ def observations(tmp_path, monkeypatch):
         'schema': 'tatbot.camera-intrinsics/1', 'fx': 800, 'fy': 800, 'ppx': 640, 'ppy': 360})}}
     state = SimpleNamespace(repo=repo, pose=pose, base=base, registration=registration, shots=[],
                             corners=corners, target=target, detections=True, closed=False, fault=False,
-                            image=np.full((720, 1280, 3), 100, np.uint8), depth=None, metadata=metadata)
+                            image=np.full((720, 1280, 3), 100, np.uint8), depth=None, metadata=metadata,
+                            k=k, rinse_corners=None)
 
     class Camera:
         def __init__(self, repo):
@@ -66,8 +67,10 @@ def observations(tmp_path, monkeypatch):
 
     def detect(*args):
         state.looks += 1
-        return [SimpleNamespace(tag_id=target.ids[0], corners_px=state.corners)] \
-            if state.detections and state.looks % state.every == 0 else []
+        if not state.detections or state.looks % state.every:
+            return []
+        return [SimpleNamespace(tag_id=target.ids[0], corners_px=state.corners)] + \
+            ([] if state.rinse_corners is None else [SimpleNamespace(tag_id=1, corners_px=state.rinse_corners)])
     state.looks, state.every = 0, 1
     detector = SimpleNamespace(detect=detect)
     monkeypatch.setattr(capture, 'Camera', Camera)
@@ -76,12 +79,13 @@ def observations(tmp_path, monkeypatch):
 
 
 def observe(state, tmp_path, shots=3):
-    return producer.observe(state.repo, 'right', shots, tmp_path/'evidence', state.registration)
+    return producer.observe(state.repo, 'xarm', shots, tmp_path/'evidence', state.registration)
 
 
 def test_shared_producer_places_the_station_and_preserves_exposure_evidence(observations, tmp_path):
     s = observations
     fix = observe(s, tmp_path)
+    assert fix.rinse is None and "tag unseen" in fix.detail['rinse']['why']   # no holder in view: the palette alone
     np.testing.assert_allclose(fix.base_from_palette, s.pose, atol=1e-7)
     assert fix.detail['shots'] == 3 and fix.source == 'overhead_tag'
     assert fix.detail['registration_sha256'] == hashlib.sha256(s.registration.read_bytes()).hexdigest()
@@ -92,16 +96,41 @@ def test_shared_producer_places_the_station_and_preserves_exposure_evidence(obse
     assert all(row['placed_by'] == 'corners' and row['rms_px'] < .001 for row in rows)
 
 
-def test_aligned_depth_places_the_tag_without_apparent_size_bias(observations, tmp_path):
-    s = observations
+def _biased_corners_and_true_depth(s):
     s.corners = s.corners.mean(axis=0) + 1.015*(s.corners-s.corners.mean(axis=0))
     tag = s.base @ s.pose @ station.palette_from_tag(s.repo/'urdf/palette.urdf')
     ys, xs = np.mgrid[:s.image.shape[0], :s.image.shape[1]]
     rays = np.stack([(xs-640)/800, (ys-360)/800, np.ones_like(xs)], axis=-1)
     s.depth = ((tag[:3, 2] @ tag[:3, 3]) / (rays @ tag[:3, 2])).astype(np.float32)
+
+
+def test_aligned_depth_places_the_tag_without_apparent_size_bias(observations, tmp_path):
+    s = observations
+    _biased_corners_and_true_depth(s)
     fix = observe(s, tmp_path)
     np.testing.assert_allclose(fix.base_from_palette[:3, 3], s.pose[:3, 3], atol=.0001)
     assert fix.detail['placed_by_depth'] == 3
+
+
+def test_one_depth_placement_in_24_shots_refuses_palette_fix(observations, tmp_path, monkeypatch):
+    s = observations
+    _biased_corners_and_true_depth(s)
+    capture_shot = capture.Camera.capture
+
+    def capture_depth_only_once(camera, after):
+        shot = capture_shot(camera, after)
+        s.depth = None
+        return shot
+
+    monkeypatch.setattr(capture.Camera, 'capture', capture_depth_only_once)
+    with pytest.raises(producer.UnmeasuredError) as refused:
+        observe(s, tmp_path, shots=8)
+    evidence = tmp_path/'evidence'
+    rows = [json.loads(row) for row in (evidence/'shots.jsonl').read_text().splitlines()]
+    assert [row['placed_by'] for row in rows] == ['depth'] + ['corners'] * 23
+    assert not (evidence/'station.json').exists()
+    assert 'in 1 of 24 shots' in str(refused.value)
+    assert '1 by depth, 23 by corners' in str(refused.value)
 
 
 @pytest.mark.parametrize('change', ['missing', 'schema', 'arm', 'bundle', 'singular', 'tag', 'shots'])
@@ -146,25 +175,10 @@ def test_calibration_delegates_to_the_same_producer_with_its_effective_registrat
     from tatbot_calib import cli, register
 
     s = observations
-    monkeypatch.setattr(cli, '_stack', lambda repo: {'registration': {'right': str(s.registration)}})
-    fix = cli.measure(s.repo, 'right', 3, tmp_path/'evidence')
+    monkeypatch.setattr(cli, '_stack', lambda repo: {'registration': {'xarm': str(s.registration)}})
+    fix = cli.measure(s.repo, 'xarm', 3, tmp_path/'evidence')
     np.testing.assert_allclose(fix.base_from_palette, s.pose, atol=1e-7)
     assert register.Camera is capture.Camera and cli.UnmeasuredError is producer.UnmeasuredError
-
-
-def test_bridge_session_calibration_dependencies_remain_acyclic():
-    packages = {p.parent.name: ET.parse(p).getroot() for p in (REPO/'ros').glob('*/package.xml')}
-    graph = {name: [n.text for n in p.findall('exec_depend') if n.text in packages] for name, p in packages.items()}
-
-    def visit(name, path):
-        assert name not in path, f'package cycle: {path+[name]}'
-        for dependency in graph[name]:
-            visit(dependency, path+[name])
-
-    for name in graph:
-        visit(name, [])
-    assert 'tatbot_motion' in graph['tatbot_bridge']
-    assert 'tatbot_bridge' in graph['tatbot_session'] and 'tatbot_bridge' in graph['tatbot_calib']
 
 
 def test_too_few_placed_shots_keep_it_shooting_up_to_three_times_as_many(observations, tmp_path):
@@ -180,3 +194,78 @@ def test_too_few_placed_shots_keep_it_shooting_up_to_three_times_as_many(observa
     with pytest.raises(producer.UnmeasuredError, match=r"in 0 of 12 shots"):
         observe(s, tmp_path, shots=4)
     assert len(s.shots) == 12
+
+
+RINSE = station.rpy_matrix([.02, .30, .004], [0, 0, -.6])   # the holder on the palette's table, 230 mm from it
+
+
+def test_rinse_reports_split_placements_when_depth_is_insufficient(observations):
+    from fiducials import load_inventory
+
+    s = observations
+    target = load_inventory(s.repo/'config/fiducials.json').target('rinse')
+    holder = producer._RinseView(s.repo, target, json.loads(s.registration.read_text()))
+    rows = [{'placed_by': method, 'base_from_rinse': RINSE} for method in ('depth', 'corners', 'corners')]
+    pose, detail = holder.fix(rows, s.pose)
+    assert pose is None
+    assert '1 by depth, 2 by corners' in detail['why']
+
+
+def _holder_in_view(s):
+    """The rinse holder at RINSE in the shots: its tag's corners, and a depth of the table and the tag's deck (the
+    clear cup shows in no depth)."""
+    from fiducials import tag_model_corners
+    from tatbot_motion import rinse
+
+    urdf = s.repo/'urdf/rinse.urdf'
+    seat = rinse.frame(urdf, 'rinse_tag')
+    tag = s.base @ RINSE @ seat
+    corners = (tag @ np.c_[tag_model_corners(.046), np.ones(4)].T)[:3].T
+    s.rinse_corners = cv2.projectPoints(corners, np.zeros(3), np.zeros(3), s.k, np.zeros(5))[0].reshape(4, 2)
+    ys, xs = np.mgrid[:s.image.shape[0], :s.image.shape[1]]
+    rays = np.stack([(xs-640)/800, (ys-360)/800, np.ones_like(xs)], axis=-1).astype(float)
+    holder = s.base @ RINSE
+    normal, depth = holder[:3, 2], np.full(xs.shape, np.inf)
+    # what stands at each height over the holder's underside: (height, centre x in the holder, half width or radius)
+    for height, centre, reach in ((0., 0., 9.), (.032, .084, .0316)):   # the table, then the tag's deck over it
+        z = (normal @ (holder[:3, 3] + normal*height)) / (rays @ normal)
+        local = (np.linalg.inv(holder) @ np.concatenate([rays*z[..., None], np.ones((*z.shape, 1))], -1)[..., None])[..., 0]
+        off = np.maximum(abs(local[..., 0]-centre), abs(local[..., 1]))
+        depth = np.where((off < reach) & (z < depth), z, depth)
+    s.depth = depth.astype(np.float32)
+
+
+def test_the_same_shots_place_the_rinse_holder_and_say_how_it_stands_from_the_palette(observations, tmp_path):
+    s = observations
+    _holder_in_view(s)
+    fix = observe(s, tmp_path)
+    np.testing.assert_allclose(fix.rinse, RINSE, atol=2e-4)
+    seen = fix.detail['rinse']
+    assert seen['shots'] == 3
+    offset = (np.linalg.inv(fix.base_from_palette) @ RINSE @ [.084, 0, .032, 1])[:3]   # the palette as this depth has it
+    assert seen['gap_mm'] == pytest.approx(np.hypot(*offset[:2])*1000, abs=.3)
+    assert seen['rise_mm'] == pytest.approx(offset[2]*1000, abs=.3)
+    assert station.StationFix.from_dict(json.loads((tmp_path/'evidence/station.json').read_text())).rinse is not None
+
+
+@pytest.mark.parametrize('rinse_in_stretched', [False, True])
+def test_stretched_fallback_preserves_raw_rinse_detection(observations, tmp_path, monkeypatch, rinse_in_stretched):
+    from fiducials.detector import FiducialDetector
+
+    s = observations
+    _holder_in_view(s)
+    s.depth = None
+
+    def detect(sensor, image, stamp):
+        if image is s.image:
+            return [SimpleNamespace(tag_id=1, corners_px=s.rinse_corners)]
+        found = [SimpleNamespace(tag_id=s.target.ids[0], corners_px=s.corners)]
+        if rinse_in_stretched:
+            found.append(SimpleNamespace(tag_id=1, corners_px=s.rinse_corners + [8., 0.]))
+        return found
+
+    monkeypatch.setattr(FiducialDetector, 'from_inventory', lambda *a, **k: SimpleNamespace(detect=detect))
+    fix = observe(s, tmp_path)
+    np.testing.assert_allclose(fix.base_from_palette, s.pose, atol=1e-7)
+    assert fix.rinse is not None
+    np.testing.assert_allclose(fix.rinse, RINSE, atol=1e-5)

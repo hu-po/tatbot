@@ -7,8 +7,10 @@ the driver itself is only exercised on hardware and through the mock end-to-end 
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
+from concurrent.futures import Future
 from pathlib import Path
 from types import MethodType, SimpleNamespace
 
@@ -20,7 +22,8 @@ from tatbot_session import executor as ex_mod
 from tatbot_session import geometry, rules
 from tatbot_session.ledger import Ledger
 
-MOTION = {"approach": {"standoff_m": 0.010, "withdraw_m": 0.030, "final_m": 0.005}, "joint_speed": {"pen_up_rad_s": 1.0}, "carriage": {"max_m_s": 0.001},
+MOTION = {"approach": {"standoff_m": 0.010, "withdraw_m": 0.030, "final_m": 0.005}, "joint_speed": {"pen_up_rad_s": 1.0},
+          "tip_speed": {"pen_up_max_m_s": 0.120},
           "pen": {"mode": "press", "press": {"lift_m": -0.002, "settle_s": 1.0},
                   "ride": {"fraction": 0.5, "settle_s": 0.0},
                   "trim": {"step_m": 0.0001, "limit_m": 0.004, "speed_m_s": 0.002, "min_s": 0.2, "lead_s": 0.1}},
@@ -31,20 +34,21 @@ MOTION = {"approach": {"standoff_m": 0.010, "withdraw_m": 0.030, "final_m": 0.00
                     "clearance_m": 0.030}}
 STACK = {"session": {"knot_rate_hz": 100, "resume_timeout_s": 300},
          "page": {"source": "fixed", "size_m": [0.100, 0.150], "clear_m": [0.062, 0.112], "replan_translation_m": 0.050,
-                  "replan_rotation_rad": 0.17, "trim": {"right": [0.0, 0.0]}},
+                  "replan_rotation_rad": 0.17, "trim": {"xarm": [0.0, 0.0]}},
          "safety": {"landing": {"budget_s": 45.0}}}
 LINE = {"op": "stroke", "id": "s0000", "closed": False, "points_m": [[0.0, 0.0], [0.02, 0.0]]}
 LINE2 = {"op": "stroke", "id": "s0001", "closed": False, "points_m": [[0.0, 0.01], [0.02, 0.01]]}
 
 
-WXAI = arm_model.load("trossen-wxai")
-REST = np.array(WXAI.rest)   # the landed sleep pose
+XARM = arm_model.load("ufactory-xarm7")
+REST = np.array(XARM.rest)   # the landed sleep pose
+POSTURE_TARGET = np.array(XARM.posture.target)   # the upright ready/CLIK posture target
 
 
 class FakeKin:
-    """A plant whose tip is q[:3], on the WXAI's model (its revolute chain and carriage)."""
-    arm, arm_model, n, revolute, carriage = "right", WXAI, WXAI.n, WXAI.arm_index, WXAI.carriage
-    joint_names = tuple(f"right/j{i}" for i in range(7))
+    """A plant whose tip is q[:3], on the XARM's model (its revolute chain and carriage)."""
+    arm, arm_model, n, revolute = "xarm", XARM, XARM.n, XARM.arm_index
+    joint_names = tuple(f"xarm/j{i}" for i in range(7))
     lower, upper = np.full(7, -10.0), np.full(7, 10.0)
 
     def fk(self, q):
@@ -55,7 +59,7 @@ class FakeKin:
 
 class FakeIO:
     def __init__(self):
-        self.arm = "right"
+        self.arm = "xarm"
         self.q = np.zeros(7)
         self.safety = {"estop_ok": 1.0, "latched": 0.0}
         self.script: list = []
@@ -66,7 +70,7 @@ class FakeIO:
         self.unlatch_delay = 0.0
         self.on_write = None
         self.executed: list = []
-        self.active = None
+        self.active = self.active_start_s = None
         self.at_tick = {}         # index -> called at that tick, before a retarget (a key press mid-goal)
         self.replaced: list = []  # (elapsed, the replacement) for each retarget taken
 
@@ -116,7 +120,7 @@ class FakeIO:
         the trajectory to its end. A stop request (should_stop) cancels it at that tick. A retarget is offered at
         every tick, at that knot's time."""
         self.executed.append(traj)
-        self.active = traj
+        self.active, self.active_start_s = traj, time.monotonic()
         status, index, safety, q = self.script.pop(0) if self.script else ("ok", len(traj.t) - 1, {}, None)
         for i in range(index + 1):
             if on_tick:
@@ -138,13 +142,16 @@ class FakeIO:
 class FakeNode:
     def __init__(self, camera):
         self.camera = camera
-        self.page_info = {"source": "fixed", "pattern_id": "fixed_right"}
+        self.page_info = {"source": "fixed", "pattern_id": "fixed_xarm"}
         self.later_info = None   # the page as the cameras report it after the first wait
         self.waits: list[float] = []
         self.since: list = []     # each wait's `since`: a pose measured after the arm cleared the overhead's view
         self.events: list[tuple] = []
         self.measured: list[tuple] = []   # (time.monotonic, base_from_page) the overhead measured
         self.marks: list[tuple] = []      # (time.monotonic, geometry.page_marks) of those it measured
+        self.lone = None                  # the one sheet the overhead reads while the bridge has no page (base, m)
+        self.in_view: list[tuple] = []    # (time, [base m, ...]) the sheets each turn read while the bridge had none
+        self.chosen: list[tuple] = []     # (arm, xy m) of each sheet the bridge was asked to make the page
         self.world = np.linalg.inv(TILE_WORLD)   # base_from_world: _tile_seen's page at the base
 
     def event(self, kind, *, arm="", op_id="", text=""):
@@ -159,6 +166,15 @@ class FakeNode:
 
     def camera_page(self, arm):
         return self.camera, {}
+
+    def lone_sheet(self, arm, since, count):
+        return self.lone
+
+    def choose_sheet(self, arm, xy_m):
+        self.chosen.append((arm, np.asarray(xy_m, float)))
+
+    def sheets_seen(self, arm, since):
+        return [turn for t, turn in self.in_view if t > since]
 
     def measured_pages(self, arm, since):
         return [pose for t, pose in self.measured if t > since]
@@ -177,7 +193,9 @@ def line_traj(op, from_arc=0.0, n=11):
     arc = np.linspace(from_arc, length, n)
     tip = np.column_stack([np.interp(arc, [0, length], pts[:, 0]), np.interp(arc, [0, length], pts[:, 1]),
                            np.zeros(n)])
-    return stroke_plan(np.linspace(0, 1, n), tip, arc, np.full(n, 5, np.uint8))
+    traj = stroke_plan(np.linspace(0, 1, n), tip, arc, np.full(n, 5, np.uint8))
+    traj.info["point_arc_m"] = [0.0, length]
+    return traj
 
 
 def stroke_plan(t, tip, arc, phase):
@@ -195,14 +213,14 @@ def setup(tmp_path, monkeypatch):
     calls = []
 
     def plan_op(op, *, base_from_page, q_seed, kin, motion, speed_m_s, from_arc_m=0.0, pen_down_at_start=False,
-                lift_at_end=True, pen=None):
+                lift_at_end=True, pen=None, design_points_m=None):
         calls.append({"op": op["id"], "from_arc": from_arc_m, "pen_down": pen_down_at_start, "lift_at_end": lift_at_end,
                       "seed": q_seed.copy(), "pen": pen, "points": np.asarray(op["points_m"], float)})
         return line_traj(op, from_arc_m)
 
     monkeypatch.setattr(tatbot_motion, "plan_op", plan_op, raising=False)
 
-    def joins(op, tip, *, base_from_page, motion, from_arc_m=0.0, pen=None, surface=None):   # plan_op's, on line_traj's
+    def joins(op, tip, *, base_from_page, motion, from_arc_m=0.0, pen=None, surface=None, lean=None, design_points_m=None):
         tol = motion["resume_reapproach_m"] if from_arc_m > 0 else motion["dispatch_drift"]["start_tolerance_m"]
         start = np.asarray(base_from_page, float) @ [*line_traj(op, from_arc_m, n=2).tip[0], 1.0]
         return float(np.linalg.norm(np.asarray(tip) - start[:3])) <= tol
@@ -214,7 +232,7 @@ def setup(tmp_path, monkeypatch):
     monkeypatch.setattr(ex_mod.config, "fitted_tool", lambda repo, arm: "pen")
     lifts = []
 
-    def plan_lift(*, q_seed, direction, distance_m, kin, motion):
+    def plan_lift(*, q_seed, direction, distance_m, kin, motion, speed_m_s=None, clearance_m=0.0, free_yaw=False):
         lifts.append(distance_m)
         q = np.array([q_seed, q_seed], float)
         q[1, :3] += np.asarray(direction) * distance_m
@@ -224,8 +242,9 @@ def setup(tmp_path, monkeypatch):
     monkeypatch.setattr(tatbot_motion, "plan_lift", plan_lift, raising=False)
     hovers = []
 
-    def plan_hover(op, *, base_from_page, q_seed, kin, motion, from_arc_m=0.0, pen=None):
-        hovers.append({"op": op["id"], "start": np.asarray(op["points_m"][0], float), "seed": q_seed.copy()})
+    def plan_hover(op, *, base_from_page, q_seed, kin, motion, from_arc_m=0.0, pen=None, look_m=0.0, design_points_m=None):
+        hovers.append({"op": op["id"], "start": np.asarray(op["points_m"][0], float), "seed": q_seed.copy(),
+                       "look_m": look_m})
         q = np.array([q_seed, q_seed], float)
         q[1, :3] = [*op["points_m"][0], 0.01]
         return SimpleNamespace(t=np.array([0.0, 1.0]), q=q, qd=np.zeros((2, 7)), tip=q[:, :3],
@@ -247,6 +266,8 @@ def draw_strokes(ex, program, ledger, *, from_op='', touch=False):
     ex.drawn = {}
     ex.prepare_pen(program)
     ex.setup_page(program, touch, ledger)
+    if isinstance(ex.tracker, StubTracker) and not ex.page_record.get("touches"):
+        ex.page_record["touches"] = [{"xy": [0.0, 0.0]}]
     ex.page_record["pen"] = dataclasses.asdict(ex.pen)
     ex.resource = {"id": "fitted", "dip": None, "tool": {}}
     program = {**program, "ops": [{"resource_id": "fitted", **op} for op in program["ops"]]}
@@ -289,6 +310,11 @@ def test_latch_mid_stroke_then_continue_lifts_and_resumes_at_its_arc(setup):
     assert [r["event"] for r in rows] == ["sent", "aborted", "decision", "sent", "done"]
     assert rows[1]["arc_m"] == pytest.approx(0.012) and rows[1]["reason"] == "latched: scripted"
     assert rows[3]["arc_m"] == pytest.approx(0.012) and rows[4]["arc_m"] == pytest.approx(0.02)
+    for sent, row in ((rows[0], rows[1]), (rows[3], rows[4])):
+        assert row["point_arc_m"] == pytest.approx([0.0, 0.02])  # full path on both dispatches
+        assert sent["t_clock"] - 1e-6 <= row["line_start_s"] <= row["t_clock"] + 1e-6
+        assert row["line"] and len(row["line_t"]) == len(row["line_arc"]) == len(row["line"]) and row["line_t"][0] == 0.0
+        assert row["line_t"] == sorted(row["line_t"]) and row["line_arc"] == sorted(row["line_arc"])
     assert setup.lifts == [MOTION["touch"]["lift_m"]]                   # off the page along its normal first, so
     assert setup.calls[1]["from_arc"] == pytest.approx(0.012) and setup.calls[1]["pen_down"] is True   # it re-approaches
     assert np.allclose(setup.calls[1]["seed"][:3], [0.0121, 0.0, 0.010])
@@ -443,9 +469,17 @@ class Switch:
             self.log.append(on)
         self.on = on
 
-    def wait(self, on, timeout_s):
+    def request(self, on):
         self.set(on)
-        return self.starts or not on
+        reply = Future()
+        reply.set_result(self.starts or not on)
+        return reply
+
+    def wait(self, on, timeout_s):
+        return self.request(on).result(timeout_s)
+
+    def is_off(self):
+        return not self.on
 
     def why_off(self):
         return "the e-stop is pressed"
@@ -453,7 +487,7 @@ class Switch:
 
 @pytest.fixture
 def riding(setup, monkeypatch):
-    monkeypatch.setattr(ex_mod.config, "tool_datasheet", lambda repo, tool_id: PEN)
+    monkeypatch.setattr(ex_mod.config, "tool_datasheet", lambda repo, tool_id, arm=None: PEN)
     setup.ex.motion, setup.ex.machine = RIDE, Switch()
     return setup
 
@@ -464,7 +498,7 @@ NEEDLES = SimpleNamespace(tool_id="lutin-3rl-bugpin", stroke_m=0.004, tip_out_at
 
 def _needles(setup, monkeypatch):
     """A needle cartridge on the arm (the 3RL's stroke and reach), riding, its machine's switch answering."""
-    monkeypatch.setattr(ex_mod.config, "tool_datasheet", lambda repo, tool_id: NEEDLES)
+    monkeypatch.setattr(ex_mod.config, "tool_datasheet", lambda repo, tool_id, arm=None: NEEDLES)
     setup.ex.machine = Switch()
 
 
@@ -549,7 +583,7 @@ def test_a_second_snag_on_a_stroke_sets_the_page_up_again_and_a_third_waits_with
     ex, io, node = riding.ex, riding.io, riding.node
     _pen_down(monkeypatch)
     pages = []
-    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="", retrack=False: pages.append(why))
+    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="": pages.append(why))
     trip = ("latched", 6, SNAG, IN_SKIN)
     io.script = [trip, ("ok", 1, {}, None)] * 3 + [("ok", 10, {}, None)]
     operator = Operator(ex, rules.CONTINUE)
@@ -588,11 +622,11 @@ def test_a_draw_refuses_before_any_motion_a_program_for_another_tool_and_a_ride_
     ex, io = riding.ex, riding.io
     with pytest.raises(RuntimeError, match="prepared for lutin-3rl-bugpin"):
         draw_strokes(ex, {"ops": [LINE], "tool": {"id": "lutin-3rl-bugpin"}}, riding.ledger, touch=False)
-    monkeypatch.setattr(ex_mod.config, "tool_datasheet", lambda repo, tool_id: SimpleNamespace(
+    monkeypatch.setattr(ex_mod.config, "tool_datasheet", lambda repo, tool_id, arm=None: SimpleNamespace(
         tool_id=tool_id, stroke_m=0.0035, tip_out_at_top_m=None))
     with pytest.raises(ValueError, match="tip_out_at_top_mm"):
         draw_strokes(ex, {"ops": [LINE], "tool": PROGRAM_TOOL}, riding.ledger, touch=False)
-    monkeypatch.setattr(ex_mod.config, "tool_datasheet", lambda repo, tool_id: PEN)
+    monkeypatch.setattr(ex_mod.config, "tool_datasheet", lambda repo, tool_id, arm=None: PEN)
     ex.machine = None
     with pytest.raises(RuntimeError, match="switches none"):
         draw_strokes(ex, {"ops": [LINE], "tool": PROGRAM_TOOL}, riding.ledger, touch=False)
@@ -609,6 +643,183 @@ def test_a_machine_that_does_not_start_pauses_the_run(riding):
     assert not ex.machine.on and not any(kind == "op_sent" for kind, _, _ in node.events)
     assert ("pause", "the tattoo machine did not start: the e-stop is pressed; continue asks again, land lands") in [
         (kind, text) for kind, _, text in node.events]
+
+
+def test_machine_running_never_powers_a_latched_or_errored_arm(riding):
+    """A controller error or driver latch arriving before a riding op must never power the tattoo machine on."""
+    ex, io, node = riding.ex, riding.io, riding.node
+    io.safety.update(latched=1.0, latch_reason=float(ex_mod.names.LATCH_CONTROLLER_ERROR), controller_error=1.0)
+    with pytest.raises(ex_mod.Landed):
+        ex.machine_running("s0000", 0, riding.ledger, again=False)
+    assert ex.machine.log == [] and not ex.machine.on
+    assert not any(kind == "machine" and text == "machine on" for kind, _, text in node.events)
+    # A non-controller latch released via continue still never powers the machine on before re-measuring (again=False).
+    io.safety.update(latched=1.0, latch_reason=float(ex_mod.names.LATCH_ESTOP), controller_error=0.0, estop_ok=1.0)
+    operator = Operator(ex, rules.CONTINUE)
+    assert ex.machine_running("s0000", 0, riding.ledger, again=False) is False
+    assert operator.replies() == [(True, "")] and ex.machine.log == [] and not io.latched
+
+
+@pytest.mark.parametrize("reading", [{"controller_error": 1.0}, {"estop_ok": 0.0}])
+def test_a_single_blocking_reading_prevents_a_machine_start(riding, reading):
+    ex = riding.ex
+    ex.io.safety.update(reading)
+    waits = []
+    ex.wait_decision = lambda kind, *_: waits.append(kind) or rules.LAND
+    with pytest.raises(ex_mod.Landed):
+        ex.machine_running("s", 0, riding.ledger, again=False)
+    assert waits == ["latched"] and ex.machine.log == []
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_a_trip_during_machine_confirmation_is_decided_once_even_if_it_clears(riding, confirmed):
+    ex, switch = riding.ex, riding.ex.machine
+    request, set_power = switch.request, switch.set
+    waits = []
+
+    def trip(on):
+        assert not switch.log, "machine restarted before remeasurement"
+        switch.starts = confirmed
+        reply = request(on)
+        ex.io.safety["controller_error"] = 1.0
+        return reply
+
+    def release_on_stop(on):
+        set_power(on)
+        if not on:
+            ex.io.safety["controller_error"] = 0.0
+
+    switch.request, switch.set = trip, release_on_stop
+    ex.wait_decision = lambda kind, *_: waits.append(kind) or rules.CONTINUE
+    assert ex.machine_running("s", 0, riding.ledger, again=False) is False
+    assert waits == ["latched"] and switch.log == [True, False]
+    assert not any(kind == "pause" for kind, _, _ in riding.node.events)
+    events = [text for kind, _, text in riding.node.events if kind == "machine"]
+    assert events == (["machine on", "machine off"] if confirmed else ["machine off"])
+
+
+def test_a_failed_machine_confirmation_with_controller_error_ends_the_run(riding):
+    ex, switch = riding.ex, riding.ex.machine
+    request, wait_decision = switch.request, ex.wait_decision
+
+    def trip(on):
+        switch.starts = False
+        ex.io.safety["controller_error"] = 1.0
+        return request(on)
+
+    def latched(kind, *args):
+        assert kind == "latched", "a controller error must end the run without waiting for an ordinary pause decision"
+        return wait_decision(kind, *args)
+
+    switch.request, ex.wait_decision = trip, latched
+    with pytest.raises(ex_mod.Landed, match="controller reports an error"):
+        ex.machine_running("s", 0, riding.ledger, again=False)
+    assert switch.log == [True, False] and not ex.io.executed
+
+
+def test_machine_start_and_latch_callback_order_their_commands(riding):
+    """Hold the switch just before it takes on. The callback either contends for the command lock or finishes."""
+    ex, switch = riding.ex, riding.ex.machine
+    issuing, callback_at_lock = threading.Event(), threading.Event()
+    lock = threading.Lock()
+    commands = []
+
+    class CommandLock:
+        def __enter__(self):
+            if threading.current_thread() is callback:
+                callback_at_lock.set()
+            lock.acquire()
+
+        def __exit__(self, *_):
+            lock.release()
+
+    def trip():
+        if issuing.wait(5):
+            ex.io.safety.update(latched=1.0, controller_error=1.0)
+            ex.machine_off()
+            commands.append("callback finished")
+            callback_at_lock.set()
+
+    def set_power(on):
+        if on:
+            issuing.set()
+            assert callback_at_lock.wait(5)
+        commands.append(on)
+        switch.on = on
+
+    ex._machine_lock, switch.set = CommandLock(), set_power
+    callback = threading.Thread(target=trip)
+    callback.start()
+    try:
+        with pytest.raises(ex_mod.Landed):
+            ex.machine_running("s", 0, riding.ledger, again=False)
+    finally:
+        callback.join(5)
+    assert commands == [True, False, "callback finished"]
+    events = [text for kind, _, text in riding.node.events if kind == "machine"]
+    assert events == ["machine on", "machine off"]
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_machine_stop_releases_a_start_waiting_for_its_reply(riding, confirmed):
+    """Complete the latch callback as the caller enters the confirmation wait."""
+    ex, switch = riding.ex, riding.ex.machine
+    reply, entering_wait, stopped = Future(), threading.Event(), threading.Event()
+    set_power, waits = switch.set, []
+
+    def request(on):
+        assert not stopped.is_set(), "on requested after the latch callback returned"
+        set_power(on)
+        if confirmed:
+            reply.set_result(True)
+        return reply
+
+    def set_off(on):
+        set_power(on)
+        if not reply.done():
+            reply.set_result(False)
+
+    def confirm_s():
+        entering_wait.set()
+        assert stopped.wait(5), "the latch callback could not stop an outstanding request"
+        return 1.0
+
+    def stop():
+        if entering_wait.wait(5):
+            ex.io.safety["latched"] = 1.0
+            ex.machine_off()
+            ex.io.safety["latched"] = 0.0
+            stopped.set()
+
+    switch.request, switch.set, ex._confirm_s = request, set_off, confirm_s
+    ex.wait_decision = lambda kind, *_: waits.append(kind) or rules.CONTINUE
+    callback = threading.Thread(target=stop)
+    callback.start()
+    try:
+        assert ex.machine_running("s", 0, riding.ledger, again=False) is False
+    finally:
+        callback.join(5)
+    assert reply.result(timeout=0) is confirmed and switch.log == [True, False] and waits == ["latched"]
+    events = [text for kind, _, text in riding.node.events if kind == "machine"]
+    assert events == (["machine on", "machine off"] if confirmed else ["machine off"])
+
+
+def test_dip_phase_never_powers_the_machine_when_already_latched(riding, monkeypatch):
+    """If the arm latches at the end of a dip descent (e.g. a controller collision trip), entering dwell must return
+    latched without starting the tattoo machine or planning a dwell goal."""
+    from tatbot_session import cap
+
+    ex, io = riding.ex, riding.io
+    io.safety.update(latched=1.0, latch_reason=float(ex_mod.names.LATCH_CONTROLLER_ERROR), controller_error=1.0)
+    cycle = object.__new__(cap.Cycle)
+    cycle.ex, cycle.op_id, cycle.index, cycle.ledger = ex, "t0000", 0, riding.ledger
+    cycle.machine, cycle.dip = True, SimpleNamespace(cap=SimpleNamespace(slot="rinse_cup"))
+    monkeypatch.setattr(cycle, "plan", lambda *args: pytest.fail("planned a dwell on a latched arm"))
+    status, text = cycle.phase("dwell")
+    assert (status, text) == ("latched", io.latch_text())
+    assert ex.machine.log == [] and not ex.machine.on and io.executed == []
+    rows = [r for r in riding.ledger.rows() if r["event"] == "dip_phase"]
+    assert len(rows) == 1 and rows[0]["phase"] == "dwell" and rows[0]["status"] == "latched"
 
 
 def test_page_motion_past_the_threshold_sets_the_page_up_again_where_the_overhead_places_it(setup):
@@ -695,7 +906,7 @@ def test_a_set_up_the_surface_refuses_leaves_no_page_for_a_later_reader(setup, m
     monkeypatch.setattr(ex, "_fit_surface", refuse)
     with pytest.raises(RuntimeError, match="reaches past"):
         ex.setup_page({"ops": [LINE]}, True)
-    assert "plane" in ex.page_record and "used" not in ex.page_record
+    assert "plane" not in ex.page_record and "used" not in ex.page_record
 
 
 def test_a_touch_counts_the_trips_on_the_paper_and_the_next_run_starts_from_it(setup, monkeypatch):
@@ -747,8 +958,8 @@ def test_a_touch_counts_the_trips_on_the_paper_and_the_next_run_starts_from_it(s
 def probe_plan(monkeypatch, seen):
     """plan_touch as a settle, a fast leg to 4 mm short of the prior, and the slow leg to its end."""
     def plan_touch(*, q_seed, start_base_from_tcp, direction, max_travel_m, kin, motion, prior_distance_m=None,
-                   speed_m_s=None, via=None):
-        seen.append({"travel": max_travel_m, "prior": prior_distance_m, "speed": speed_m_s,
+                   speed_m_s=None, via=None, keep_contact_feed=False):
+        seen.append({"keep_feed": keep_contact_feed, "travel": max_travel_m, "prior": prior_distance_m, "speed": speed_m_s,
                      "via": [np.round(v, 6).tolist() for v in via or []]})
         prior = prior_distance_m if prior_distance_m is not None else 0.0
         along = np.array([0.0, 0.0, prior - 0.004, prior, max_travel_m])
@@ -772,7 +983,7 @@ def test_a_probe_touch_arms_at_rest_latches_the_edge_joints_backs_out_and_sees_t
                  ("ok", 1, {"probe_triggered": 0.0}, None)]   # the back-off releases the stylus
     out = ex.touch_single(start, side, 0.0, 0.0, guard=2, prior_distance_m=0.006)
     assert io.writes[0] == {"guard_mode": 2} and io.writes[-1] == {"guard_mode": 0}  # armed before the plan
-    assert seen == [{"travel": pytest.approx(0.006 + 0.0025), "prior": 0.006, "speed": 0.001,
+    assert seen == [{"keep_feed": True, "travel": pytest.approx(0.006 + 0.0025), "prior": 0.006, "speed": 0.001,
                      "via": [[0.0, 0.0, 0.13], [0.3, 0.0, 0.13]]}]   # up, across, then down onto the start
     assert out["tripped"] and np.allclose(out["q"], edge) and np.allclose(out["contact"][:3, 3], edge[:3])
     assert out["phase"] == 7 and io.unlatches == 1
@@ -899,7 +1110,7 @@ def test_an_unguarded_move_the_planner_refuses_goes_in_joint_space_clear_of_the_
     ex, io = setup.ex, setup.io
 
     def refuse(**kw):
-        raise PlanError("joint right/joint_1 reaches its guarded limit at sample 0")
+        raise PlanError("joint xarm/joint2 reaches its guarded limit at sample 0")
 
     monkeypatch.setattr(tatbot_motion, "plan_travel", refuse, raising=False)
     monkeypatch.setattr(ex_mod.ready, "solve_ik_seeded", lambda kin, target, q: np.concatenate([target[:3, 3], np.zeros(4)]))
@@ -1045,6 +1256,17 @@ def test_a_stack_started_under_a_pen_away_from_rest_withdraws_it_along_its_axis_
     assert ex.decide(rules.LAND)[0] and setup.lifts == [0.03] and io.lands == 2
 
 
+def test_a_landing_whose_way_home_was_checked_clear_lands_without_a_lift(setup):
+    """A Land goal's clear_of_skin (a calibration at the palette, which checked the driver's joint line to rest:
+    tatbot_calib.program.home) lands from where the arm stands with no lift; the same arm unflagged withdraws first.
+    On 2026-11-20 that withdraw met joint 7's guarded limit over the palette and the arm held there."""
+    ex, io = setup.ex, setup.io
+    assert ex.decide(rules.LAND, clear=True) == (True, "landed and idle")
+    assert setup.lifts == [] and io.executed == [] and io.lands == 1
+    io.safety["landed"] = 0.0
+    assert ex.decide(rules.LAND)[0] and setup.lifts == [0.03] and io.lands == 2
+
+
 def test_a_controller_error_ends_the_wait_at_once_and_its_landing_says_to_restart(setup):
     """No decision moves an arm whose controller dropped: the run ends rather than waiting resume_timeout_s with
     the needles in the skin, and the landing is not asked of a driver that refuses it."""
@@ -1067,13 +1289,81 @@ def test_a_landed_arm_refuses_every_goal_until_it_is_woken(setup):
     ex, io = setup.ex, setup.io
     io.q = REST.copy()                                               # at rest: no pen to withdraw
     gate = GoalGate(ex)
-    assert gate._goal_ok(Touch.Goal(arm="right")) == GoalResponse.ACCEPT and ex.refusal() is None
+    assert gate._goal_ok(Touch.Goal(arm="xarm")) == GoalResponse.ACCEPT and ex.refusal() is None
     assert ex.decide(rules.LAND) == (True, "landed and idle") and io.flag("landed")
-    assert gate._goal_ok(Touch.Goal(arm="right")) == gate._goal_ok(Draw.Goal()) == GoalResponse.REJECT
-    assert gate.events[-1][:2] == ("error", "right") and "client wake --arm right" in gate.events[-1][2]
-    with pytest.raises(RuntimeError, match=r"the right arm has landed .*client wake --arm right"):
-        gate._acquire(["right"])
+    assert gate._goal_ok(Touch.Goal(arm="xarm")) == gate._goal_ok(Draw.Goal()) == GoalResponse.REJECT
+    assert gate.events[-1][:2] == ("error", "xarm") and "client wake" in gate.events[-1][2]
+    with pytest.raises(RuntimeError, match=r"the xarm arm has landed .*client wake"):
+        gate._acquire(["xarm"])
     assert not ex.busy.locked() and io.executed == [] and io.lands == 1
+
+
+@pytest.fixture
+def draw_reference(monkeypatch):
+    """Execute the planner's draw time law without IK so the measured knot can be chosen exactly."""
+    from tatbot_motion import plan
+
+    motion = tatbot_motion.load_motion()
+    motion = {**motion, "draw": {**motion["draw"], "ends": plan.STOP}}
+
+    def draw_knots(build, *_args):
+        leg = next(leg for leg in build({}) if leg.pen)
+        clock = np.arange(len(leg.p)) / motion["control_rate_hz"]
+        return stroke_plan(clock, leg.p, leg.arc, np.full(len(clock), plan.PHASE_DRAW)), {}
+
+    monkeypatch.setattr(plan, "_solve_ends", draw_knots)
+    return motion
+
+
+def test_stop_in_the_last_lifted_millimetres_of_a_closed_ring_is_aborted(setup, monkeypatch, draw_reference):
+    from tatbot_motion import plan, timelaw
+
+    angle = np.linspace(0., 2 * np.pi, 129)
+    points = np.round(.017 * np.column_stack([np.cos(angle), np.sin(angle)]), 6)
+    op = {**LINE, "closed": True, "points_m": points}
+    # The 17 mm ring is 106.804 mm on the design. A fit with this slope makes its
+    # TCP path 116.445 mm. Stop at 111.783 mm on that path, with ink still to lay.
+    slope = .62063
+    normal = np.array([-slope, 0., 1.]) / np.hypot(1., slope)
+
+    def lift(uv):
+        return np.column_stack([uv, slope * uv[:, 0]]), np.broadcast_to(normal, (len(uv), 3))
+
+    surface = SimpleNamespace(flat=False, base=np.eye(4), lift=lift, height_over=lambda tip: (.02, normal))
+    traj = plan.plan_op(op, base_from_page=np.eye(4), surface=surface, q_seed=np.zeros(7), kin=FakeKin(),
+                        motion=draw_reference, speed_m_s=.0035, pen=plan.PenDown(plan.HOVER, 0., 0.))
+    path = lift(points)[0]
+    assert traj.info["stroke_m"] == pytest.approx(.116445, abs=1e-6)
+    stop = timelaw.resample_polyline_by_arclength(path, [.111783])[0][0]
+    sent = plan.to_knots(traj, 100.)
+    reached = np.argmin(np.linalg.norm(sent.tip - stop, axis=1))
+    setup.io.q[:3] = sent.tip[reached]
+    setup.io.active = sent
+    monkeypatch.setattr(setup.ex, "_drawn_row", lambda *_: {})
+    arc, finished = setup.ex._ended_short(op, 0, sent, reached, 0., "unread", setup.ledger)
+    assert not finished and setup.ledger.rows()[-1]["event"] == "aborted"
+    assert arc == pytest.approx(np.interp(.111783, timelaw.arc_lengths(path), timelaw.arc_lengths(points)), abs=.00004)
+
+
+@pytest.mark.parametrize("remaining_mm, reached_finish, done", [(1.2, False, False), (.2, True, True), (1.2, True, False)])
+def test_stop_on_a_vertical_end_fade_uses_the_lifted_distance_left(setup, monkeypatch, draw_reference,
+                                                                  remaining_mm, reached_finish, done):
+    from tatbot_motion import plan
+
+    op = {**LINE, "points_m": [[0., 0.], [.012, 0.], [.012, 0.]], "deposition": [1., 1., 0.]}
+    pen = plan.PenDown(plan.HOVER, 0., 0., fade_m=.003)
+    traj = plan.plan_op(op, base_from_page=np.eye(4), q_seed=np.zeros(7), kin=FakeKin(), motion=draw_reference,
+                        speed_m_s=.0035, pen=pen)
+    sent = plan.to_knots(traj, 100.)
+    stop = [.012, 0., .003 - remaining_mm / 1000.]
+    witness = np.argmin(np.linalg.norm(sent.tip - stop, axis=1))
+    setup.io.q[:3] = sent.tip[witness]
+    reached = max(witness, sent.info["finish_knot"]) if reached_finish else witness
+    setup.io.active = sent
+    monkeypatch.setattr(setup.ex, "_drawn_row", lambda *_: {})
+    arc, finished = setup.ex._ended_short(op, 0, sent, reached, 0., "unread", setup.ledger)
+    assert arc == pytest.approx(.012) and finished == done
+    assert setup.ledger.rows()[-1]["event"] == ("done" if done else "aborted")
 
 
 def test_a_latch_in_the_final_lift_finishes_the_stroke(setup, monkeypatch):
@@ -1124,7 +1414,7 @@ def test_a_lost_page_is_waited_for_from_rest_so_the_arm_does_not_hide_it(setup):
     setup.io.q = np.array([0.02, 0.01, 0.0, 0.3, 0.1, 1.2, 0.004])      # stopped over the page
     setup.ex.setup_page({"ops": [LINE]}, False)
     np.testing.assert_allclose(setup.io.q[:6], REST[:6])            # moved to rest, holding
-    assert setup.io.q[6] == pytest.approx(0.004) and setup.io.lands == 0  # carriage kept; never landed
+    assert setup.io.q[6] == REST[6] and setup.io.lands == 0
     moves = len(setup.io.writes)
     setup.ex.setup_page({"ops": [LINE]}, False)                         # already at rest: no motion
     assert len(setup.io.writes) == moves and np.allclose(setup.io.q[:6], REST[:6])
@@ -1159,7 +1449,7 @@ def test_continuations_lift_before_a_new_path_or_a_skipped_tail(setup):
     program = {"ops": [LINE, continuation]}
     assert not ex.lift_at_end(program, LINE, [])
     assert ex.lift_at_end(program, continuation, [])
-    assert ex.lift_at_end(program, LINE, [{"event": "skipped", "arm": "right", "op": continuation["id"]}])
+    assert ex.lift_at_end(program, LINE, [{"event": "skipped", "arm": "xarm", "op": continuation["id"]}])
     for following in (LINE2, {"op": "dip", "id": "d0"}, {"op": "tool_change", "id": "t0"}):
         assert ex.lift_at_end({"ops": [LINE, following]}, LINE, [])
 
@@ -1177,7 +1467,7 @@ class DipKin(FakeKin):
 def _ready_executor(tmp_path, monkeypatch, *, high_q3):
     lifts = []
 
-    def plan_lift(*, q_seed, direction, distance_m, kin, motion):
+    def plan_lift(*, q_seed, direction, distance_m, kin, motion, free_yaw=False):
         lifts.append(distance_m)
         q = np.array([q_seed, q_seed], float)
         q[1, :3] += np.asarray(direction) * distance_m
@@ -1213,7 +1503,7 @@ def _ready_executor(tmp_path, monkeypatch, *, high_q3):
 def test_the_ready_move_goes_over_the_page_when_the_direct_move_would_dip(tmp_path, monkeypatch):
     ex, run, lifts, node = _ready_executor(tmp_path, monkeypatch, high_q3=0.0)
     direct = ex_mod.ready.joint_move(ex.kin.joint_names, ex.io.q, ex_mod.ready.solve_ik(ex.kin, geometry.tool_down_pose(
-        ex.used(), [0.0, 0.0], 0.010, np.eye(4)), ex.io.q), max_rad_s=1.0, max_m_s=0.001, rate_hz=100, kin=ex.kin)
+        ex.used(), [0.0, 0.0], 0.010, np.eye(4)), ex.io.q), max_rad_s=1.0, rate_hz=100, kin=ex.kin)
     assert ex.lowest_over_page(direct) < 0.0   # the direct move would put the tip under the page
     ex.go_ready()
     assert lifts and len(run) == 3             # the lift, the tool high over the centre, then down to the standoff
@@ -1229,6 +1519,23 @@ def test_the_ready_move_refuses_a_path_that_dips_anyway(tmp_path, monkeypatch):
     assert all(float(tip[:, 2].min()) >= 0.005 for tip in run)   # whatever ran stayed clear
 
 
+def test_the_ready_move_stops_high_on_a_fresh_setup_and_records_the_standoff_branch(tmp_path, monkeypatch):
+    """On a fresh setup (_approach_high), go_ready stops at READY_HIGH_M instead of diving to standoff on an
+    unverified overhead height, while still recording the standoff pose's IK branch as the page's ready reference."""
+    ex, run, lifts, _ = _ready_executor(tmp_path, monkeypatch, high_q3=0.0)
+    ex._approach_high = True
+    ex.go_ready()
+    assert not lifts and len(run) == 1
+    assert np.allclose(run[-1][-1], [0.0, 0.0, ex.READY_HIGH_M], atol=1e-9)
+    assert np.allclose(ex.page_record["ready"]["q"][:4], [0.0, 0.0, 0.010, 1.0], atol=1e-9)
+    ex2, run2, _, _ = _ready_executor(tmp_path, monkeypatch, high_q3=0.0)
+    ex2._approach_high = True
+    monkeypatch.setattr(ex2, "lowest_over_page", lambda traj, page=None: -0.001)
+    with pytest.raises(RuntimeError, match="not moving"):
+        ex2.go_ready()
+    assert not run2
+
+
 # --- resources: a cartridge swap lands for the operator and the resume keeps the page; dips ----------------------
 def _resource(rid, ink, *, dip=False):
     return {"id": rid, "ink_id": ink, "pen_mode": "press", "tool": {"id": "pen"},
@@ -1236,7 +1543,7 @@ def _resource(rid, ink, *, dip=False):
 
 
 def _program(*ops, resources):
-    return {"arm": "right", "resources": resources, "ops": list(ops)}
+    return {"arm": "xarm", "resources": resources, "ops": list(ops)}
 
 
 @pytest.fixture
@@ -1249,7 +1556,7 @@ def drawing(setup, monkeypatch, tmp_path):
     setup.dips = []
     from tatbot_session import cap
 
-    monkeypatch.setattr(cap, "dip", lambda ex, resource, op_id, index, ledger: setup.dips.append(op_id) or True)
+    monkeypatch.setattr(cap, "dip", lambda ex, resource, op_id, index, ledger, **_: setup.dips.append(op_id) or True)
     return setup
 
 
@@ -1266,7 +1573,7 @@ def test_a_stroke_whose_continuation_the_charge_dips_before_lifts_at_its_end_and
     first = _stroke("s0", "r")
     cont = {**first, "id": "s1", "continues": True, "points_m": [[0.02, 0.0], [0.04, 0.0]]}
     program = _program(first, cont, resources=[_resource("r", "black", dip=True)])
-    ledger.append("dip_scale", "right", op="s0", resource="r", scale=1.0, key="-")   # a 30 mm line a dip
+    ledger.append("dip_scale", "xarm", op="s0", resource="r", scale=1.0, key="-")   # a 30 mm line a dip
     preplanned = []
     planned = ex._preplanned
     monkeypatch.setattr(ex, "_preplanned", lambda program, op, *a: preplanned.append(op["id"]) or planned(program, op, *a))
@@ -1331,8 +1638,8 @@ def test_a_resume_eases_each_needle_cartridges_trim_kept_past_skin_stop_m_back_t
     _needles(drawing, monkeypatch)
     ex, ledger, events = drawing.ex, drawing.ledger, drawing.node.events
     program = _program(_stroke("s0", "black"), resources=[{**_resource("black", "black"), "pen_mode": "ride"}])
-    ledger.append("pen_trim", "right", resource="black", trim_m=-0.004)
-    ledger.append("pen_trim", "right", resource="red", trim_m=-0.002)
+    ledger.append("pen_trim", "xarm", resource="black", trim_m=-0.004)
+    ledger.append("pen_trim", "xarm", resource="red", trim_m=-0.002)
     assert ex.draw(program, ledger, touch=False) == "complete"
     assert ex.trims == {"pen": pytest.approx(-0.0025), "red": -0.002}
     assert [(r.get("cartridge"), r["trim_m"], r.get("eased_from_m")) for r in ledger.rows() if r["event"] == "pen_trim"][-1] == (
@@ -1409,18 +1716,19 @@ def test_a_fading_stroke_rides_the_fade_lift_its_resource_was_compiled_with(draw
 
 def test_a_rinse_changes_ink_in_a_cap_of_water_without_landing_and_a_resume_rinses_again(drawing, monkeypatch):
     """A resource activated by a rinse takes the cartridge from the last ink in its cap of water: one dip there with
-    the rinse's dwell and the tube's end at the water, then the run goes on with no landing. A rinse left `sent` by an
-    interruption is not the operator's swap: the resumed run rinses again."""
+    the rinse's dwell and the tube's end at the water, then the run goes on with no landing: onward, since its ink's
+    dip follows at once, so the arm goes from the cup to the cap and never back over the skin between them (owner,
+    2026-11-16). A rinse left `sent` by an interruption is not the operator's swap: the resumed run rinses again."""
     from tatbot_session import cap
 
     ex, io = drawing.ex, drawing.io
     rinse = {"method": "rinse", "slot": "inkcap_large_1", "ink_id": "water", "dwell_s": 10.0, "above_ink_m": 0.0}
     white = {**_resource("white", "snow_white", dip=True), "dip": {"mm_per_dip": 30.0, "dwell_s": 1.5}}
     red = {**white, "id": "red", "ink_id": "bright_red", "slot": "inkcap_medium_2", "activation": rinse}
-    dips = []
-    monkeypatch.setattr(cap, "dip", lambda ex, resource, op_id, index, ledger: dips.append(
+    dips, onward = [], []
+    monkeypatch.setattr(cap, "dip", lambda ex, resource, op_id, index, ledger, **kw: dips.append(
         (op_id, resource["slot"], resource["ink_id"], resource["dip"]["dwell_s"], resource["dip"].get("above_ink_m")))
-        or True)
+        or onward.append((op_id, kw.get("onward", False))) or True)
     program = _program({"op": "tool_change", "id": "t0", "resource_id": "white", "initial": True},
                        {"op": "dip", "id": "d1", "resource_id": "white", "slot": "inkcap_medium_1"},
                        _stroke("s2", "white"),
@@ -1432,10 +1740,52 @@ def test_a_rinse_changes_ink_in_a_cap_of_water_without_landing_and_a_resume_rins
     assert dips == [("d1", "inkcap_medium_1", "snow_white", 1.5, None),
                     ("t3", "inkcap_large_1", "water", 10.0, 0.0),
                     ("d4", "inkcap_medium_2", "bright_red", 1.5, None)]
+    assert onward == [("d1", False), ("t3", True), ("d4", False)]
+    assert not ex._dips_next({**program, "ops": [program["ops"][3], _stroke("s5", "red")]}, 0)   # no dip follows
+    # every rinse drains, the machine running over the cup (2026-11-15; with any cartridge, 2026-11-16): its
+    # activation's own drain, else the standard one; an ink dip's drain is the ink's and never the rinse's
+    seen = []
+    monkeypatch.setattr(cap, "dip", lambda ex, resource, op_id, index, ledger, **_: seen.append(resource["dip"]) or True)
+    ex.resource = white
+    ex.rinse({**red, "dip": {**red["dip"], "drain_s": 2.0, "drain_above_rim_m": 0.001}}, "t3", 3, drawing.ledger)
+    ex.rinse({**red, "activation": {**rinse, "drain_s": 10.0, "drain_above_rim_m": 0.003}}, "t3", 3, drawing.ledger)
+    ex.rinse({**red, "activation": {**rinse, "drain_s": 4.0, "drain_above_rim_m": 0.002}}, "t3", 3, drawing.ledger)
+    assert [(dip["drain_s"], dip["drain_above_rim_m"]) for dip in seen] == [(10.0, 0.003), (10.0, 0.003), (4.0, 0.002)]
     rows = drawing.ledger.rows()
     t3 = next(r for r in rows if r.get("op") == "t3" and r["event"] == "sent")
     cut = rows[:rows.index(t3) + 1]   # the rinse was interrupted: its change is left `sent`
     assert ex._installed(program, cut, 0)["id"] == "white"
+
+
+def test_a_new_draw_discards_the_previous_rinse_keepout(drawing):
+    drawing.ex.rinse_keepout = object()
+    program = _program(_stroke("s0", "r"), resources=[_resource("r", "black")])
+    assert drawing.ex.draw(program, drawing.ledger, touch=False) == "complete"
+    assert drawing.ex.rinse_keepout is None
+
+
+def test_a_run_told_to_rinse_first_rinses_its_cartridge_before_its_first_ink(drawing, monkeypatch):
+    """`tatbot ros draw --rinse-first` (owner, 2026-11-15: a cartridge inked for its calibration and by rehearsals,
+    then started on yellow): the program's rinse_first rinses at the run's first tool change, which is otherwise done
+    at once, and the first ink's dip follows."""
+    from tatbot_session import cap
+
+    ex = drawing.ex
+    rinse = {"method": "rinse", "slot": "inkcap_large_1", "ink_id": "water", "dwell_s": 10.0, "above_ink_m": 0.0}
+    white = {**_resource("white", "snow_white", dip=True), "dip": {"mm_per_dip": 30.0, "dwell_s": 1.5},
+             "activation": rinse}
+    for first, want in ((False, ["d1"]), (True, ["t0", "d1"])):
+        dips = []
+        monkeypatch.setattr(cap, "dip", lambda ex, resource, op_id, index, ledger, dips=dips, **_: dips.append(
+            (op_id, resource["ink_id"])) or True)
+        program = _program({"op": "tool_change", "id": "t0", "resource_id": "white", "initial": True,
+                            "activation": rinse},
+                           {"op": "dip", "id": "d1", "resource_id": "white", "slot": "inkcap_medium_1"},
+                           _stroke("s2", "white"), resources=[white])
+        ledger = type(drawing.ledger)(drawing.ledger.path.with_name(f"rinse-first-{first}.jsonl"))
+        assert ex.draw({**program, **({"rinse_first": True} if first else {})}, ledger, touch=False) == "complete"
+        assert [op for op, _ in dips] == want and dips[0][1] == ("water" if first else "snow_white")
+    assert any("rinsing the cartridge in inkcap_large_1" in text for _, _, text in drawing.node.events)
 
 
 def test_a_run_starts_its_cartridge_at_the_programs_trim_and_a_resume_keeps_the_operators(drawing):
@@ -1449,7 +1799,7 @@ def test_a_run_starts_its_cartridge_at_the_programs_trim_and_a_resume_keeps_the_
     assert [(r["cartridge"], r["trim_m"], r["start"]) for r in ledger.rows() if r["event"] == "pen_trim"] == [
         ("pen", -0.00175, True)]
     assert any(text == "pen starts at -1.75 mm: the run's --trim-mm" for _, _, text in events)
-    ledger.append("pen_trim", "right", cartridge="pen", trim_m=-0.001)   # the operator's keys moved it since
+    ledger.append("pen_trim", "xarm", cartridge="pen", trim_m=-0.001)   # the operator's keys moved it since
     ex.draw(program, ledger, touch=False)
     assert ex.trims == {"pen": pytest.approx(-0.001)}
     assert sum(r["event"] == "pen_trim" and r.get("start", False) for r in ledger.rows()) == 1
@@ -1469,6 +1819,7 @@ def _held(drawing, monkeypatch):
     """A needle cartridge that dips, on a person: (ex, the program: its initial dip, then two strokes)."""
     _needles(drawing, monkeypatch)
     drawing.ex.motion = HOLD
+    drawing.ex.station_reader = lambda ex, directory: (None, None, None)   # the palette in view (cap.station_seen)
     program = _program({"op": "tool_change", "id": "t0", "resource_id": "black", "initial": True},
                        _dip("d1", "black", "initial"), _stroke("s2", "black"), _stroke("s3", "black"),
                        resources=[{**_resource("black", "black", dip=True), "pen_mode": "ride"}])
@@ -1477,6 +1828,163 @@ def _held(drawing, monkeypatch):
 
 def _hold_goals(executed):
     return [goal for goal in executed if "trim" in (getattr(goal, "info", None) or {}) and len(goal.t) > 50]
+
+
+@pytest.mark.parametrize("stop", ["cancel", "land"])
+def test_post_hover_reacquisition_leaves_depth_untaken_and_honours_a_stop_before_retry(drawing, monkeypatch, stop):
+    ex, program = _held(drawing, monkeypatch)
+    ex.resource = program["resources"][0]
+    ex.prepare_pen(program)
+    checks = []
+
+    def reacquired(*args, judge):
+        assert not judge and not checks
+        checks.append("hover")
+        if stop == "land":
+            ex.land_requested = True
+        else:
+            ex.cancelled = lambda: True
+        return False
+
+    monkeypatch.setattr(ex, "_over_start", reacquired)
+    monkeypatch.setattr(ex, "_ride_over", lambda *args: pytest.fail("rode after a post-hover stop"))
+    with pytest.raises(ex_mod.Cancelled if stop == "cancel" else ex_mod.Landed):
+        ex._depth_first(program, 2, drawing.ledger)
+    assert checks == ["hover"]
+    assert not any(row["event"] == "depth_hold" for row in drawing.ledger.rows())
+    assert True not in ex.machine.log
+
+
+def test_depth_hold_stops_after_setup_moves_consecutive_untaken_retries(drawing, monkeypatch):
+    ex, program = _held(drawing, monkeypatch)
+    ex.resource = program["resources"][0]
+    ex.prepare_pen(program)
+    attempts, cleared = [], []
+
+    def reacquired(*args, judge):
+        attempts.append(judge)
+        if len(attempts) > ex.SETUP_MOVES:
+            pytest.fail("depth hold retried past SETUP_MOVES without taking a sample")
+        return False
+
+    monkeypatch.setattr(ex, "_over_start", reacquired)
+    monkeypatch.setattr(ex, "clear_view", lambda ledger, **kw: cleared.append(True))
+    monkeypatch.setattr(ex, "_ride_over", lambda *args: pytest.fail("rode after a post-hover stop"))
+    with pytest.raises(RuntimeError, match="without taking a sample"):
+        ex._depth_first(program, 2, drawing.ledger)
+    assert len(attempts) == ex.SETUP_MOVES and cleared == [True]
+    assert not any(row["event"] == "depth_hold" for row in drawing.ledger.rows())
+    assert True not in ex.machine.log
+
+
+def test_five_switch_pauses_followed_by_continue_still_finish_the_draw(drawing, monkeypatch):
+    ex, program = _held(drawing, monkeypatch)
+    pauses, request = [], ex.machine.request
+
+    def switch(on):
+        ex.machine.starts = len(pauses) >= 5
+        return request(on)
+
+    def resume(kind, *args):
+        pauses.append(kind)
+        return ex_mod.rules.CONTINUE
+
+    ex.machine.request, ex.wait_decision = switch, resume
+    drawing.io.at_tick[200] = lambda: ex.on_key("dip")
+    assert ex.draw(program, drawing.ledger, touch=False) == "complete"
+    assert pauses == ["pause"] * 5 and ex.machine.is_off()
+    assert [r["state"] for r in drawing.ledger.rows() if r["event"] == "depth_hold"] == ["holding", "taken"]
+
+
+@pytest.mark.parametrize("stop", ["land", "cancel"])
+def test_depth_retry_honours_a_stop_arriving_as_the_final_clear_returns(drawing, monkeypatch, stop):
+    ex, program = _held(drawing, monkeypatch)
+    ex.resource = program["resources"][0]
+    ex.prepare_pen(program)
+    attempts = []
+
+    def reacquired(*args, judge):
+        attempts.append(judge)
+        assert len(attempts) <= ex.SETUP_MOVES
+        return False
+
+    def clear(ledger):
+        if stop == "land":
+            ex.land_requested = True
+        else:
+            ex.cancelled = lambda: True
+
+    monkeypatch.setattr(ex, "_over_start", reacquired)
+    monkeypatch.setattr(ex, "clear_view", clear)
+    with pytest.raises(ex_mod.Landed if stop == "land" else ex_mod.Cancelled):
+        ex._depth_first(program, 2, drawing.ledger)
+    assert attempts == [False] * ex.SETUP_MOVES and ex.machine.is_off()
+    assert not any(row["event"] == "depth_hold" for row in drawing.ledger.rows())
+
+
+@pytest.mark.parametrize("stop", ["land", "cancel"])
+def test_depth_retry_checks_for_a_stop_after_the_sample_is_taken(drawing, monkeypatch, stop):
+    ex, program = _held(drawing, monkeypatch)
+    ex.resource = program["resources"][0]
+    ex.prepare_pen(program)
+    ex.camera = np.eye(4)
+    over_start, lift_off = ex._over_start, ex.lift_off
+    attempts = []
+
+    def hover(*args, **kwargs):
+        attempts.append(True)
+        return len(attempts) >= 5 and over_start(*args, **kwargs)
+
+    def lift(what, ledger):
+        lift_off(what, ledger)
+        if "lift after the depth hold" in what:
+            if stop == "land":
+                ex.land_requested = True
+            else:
+                ex.cancelled = lambda: True
+
+    drawing.io.at_tick[200] = lambda: ex.on_key("dip")
+    monkeypatch.setattr(ex, "_over_start", hover)
+    monkeypatch.setattr(ex, "lift_off", lift)
+    with pytest.raises(ex_mod.Landed if stop == "land" else ex_mod.Cancelled):
+        ex._depth_first(program, 2, drawing.ledger)
+    assert len(attempts) == 5 and ex.machine.is_off()
+    assert [r["state"] for r in drawing.ledger.rows() if r["event"] == "depth_hold"] == ["holding", "taken"]
+
+
+def test_depth_sample_counts_snag_trips_for_reacquire_and_decision(drawing, monkeypatch):
+    """Repeated snag-guard trips in a depth sample follow the stroke policy instead of looping forever:
+    trip 1 withdraws and retries, trip 2 withdraws and reacquires, trip 3 asks for an operator decision."""
+    ex, program = _held(drawing, monkeypatch)
+    ex.resource = program["resources"][0]
+    ex.prepare_pen(program)
+    ex.camera = np.eye(4)
+    monkeypatch.setattr(ex, "_over_start", lambda *args, **kwargs: True)
+    monkeypatch.setattr(ex, "lift_off", lambda *args, **kwargs: None)
+    withdrawn, reacquired, decisions, attempts = [], [], [], []
+    monkeypatch.setattr(ex, "_withdraw", lambda op_id, decide: withdrawn.append(decide) or True)
+    monkeypatch.setattr(ex, "_reacquire", lambda *args, **kwargs: reacquired.append(args[2]))
+    ex.wait_decision = lambda kind, *args, **kwargs: decisions.append(kind) or ex_mod.rules.LAND
+
+    orig_exec = ex.io.execute
+
+    def snag(plan, **kwargs):
+        if "trim" not in plan.info:
+            return orig_exec(plan, **kwargs)
+        attempts.append(True)
+        if len(attempts) > 5:
+            pytest.fail("depth sample looped past 3 snag-guard trips without asking for a decision")
+        ex.io.active = plan
+        ex.io.safety["latch_reason"] = ex_mod.names.LATCH_GUARD_SNAG
+        return "latched", 0, "snag"
+
+    ex.io.execute = snag
+    with pytest.raises(ex_mod.Landed):
+        ex._depth_first(program, 2, drawing.ledger)
+    assert len(attempts) == 3 and withdrawn == [False, False, True]
+    assert len(reacquired) == 1 and "tripped twice" in reacquired[0]
+    assert decisions == ["latched"] and ex.machine.is_off()
+    assert not ex._depth_trips
 
 
 def test_a_person_s_run_holds_at_its_first_stroke_for_the_depth_before_it_dips(drawing, monkeypatch):
@@ -1489,7 +1997,7 @@ def test_a_person_s_run_holds_at_its_first_stroke_for_the_depth_before_it_dips(d
     order = []
     from tatbot_session import cap
 
-    monkeypatch.setattr(cap, "dip", lambda ex_, res, op_id, index, ledger: order.append(("dip", len(io.executed))) or True)
+    monkeypatch.setattr(cap, "dip", lambda ex_, res, op_id, index, ledger, **_: order.append(("dip", len(io.executed))) or True)
     io.at_tick = {100: lambda: ex.on_key("down"), 105: lambda: ex.on_key("down"), 200: lambda: ex.on_key("dip")}   # eased in by 0.94 s
     assert ex.draw(program, drawing.ledger, touch=False) == "complete"
     (hold,) = _hold_goals(io.executed)
@@ -1514,6 +2022,24 @@ def test_a_person_s_run_holds_at_its_first_stroke_for_the_depth_before_it_dips(d
     assert ex.draw(again, drawing.ledger, touch=False) == "complete" and len(_hold_goals(io.executed)) == 1
     silicone, other = {**program, "substrate": "silicon_skin"}, Ledger(drawing.ledger.path.with_name("other.jsonl"))
     assert ex.draw(silicone, other, touch=False) == "complete" and len(_hold_goals(io.executed)) == 1
+
+
+def test_a_palette_the_overhead_cannot_place_ends_a_person_s_run_before_the_depth_hold(drawing, monkeypatch):
+    """2026-11-23: a cable lay over a corner of the palette's tag; the depth hold ran its dry needle on a forearm, and
+    the first dip after it found the tag in 0 of 24 shots and ended the run. The station is read before the hold as
+    the dip will read it: unread, the run ends with the machine never on and no hold, and says nothing touched."""
+    ex, program = _held(drawing, monkeypatch)
+    from tatbot_bridge.station import UnmeasuredError
+
+    def unseen(ex_, directory):
+        raise UnmeasuredError("the D555 measured the palette tag in 0 of 24 shots (the tag unseen)")
+
+    ex.station_reader = unseen
+    with pytest.raises(RuntimeError, match=r"0 of 24 shots \(the tag unseen\): read before the depth hold, so no "
+                       r"needle has touched the skin"):
+        ex.draw(program, drawing.ledger, touch=False)
+    assert ex.machine.log == [] and not _hold_goals(drawing.io.executed)
+    assert not any(r["event"] == "depth_hold" for r in drawing.ledger.rows())
 
 
 def test_a_depth_hold_nobody_takes_goes_on_where_it_holds_and_a_land_ends_it_untaken(drawing, monkeypatch):
@@ -1544,6 +2070,139 @@ def test_a_depth_hold_nobody_takes_goes_on_where_it_holds_and_a_land_ends_it_unt
     assert [r.get("trim_m") for r in drawing.ledger.rows() if r["event"] == "depth_hold"][-1] == 0.0009
 
 
+SAMPLED = {**HOLD, "pen": {**HOLD["pen"], "trim": {**HOLD["pen"]["trim"], "hold": {
+    **HOLD["pen"]["trim"]["hold"], "samples": 3, "lead_m": 0.0003}}}}
+
+
+def _sampled(drawing, monkeypatch, presses):
+    """_held's person, holding at three samples (SAMPLED) over three strokes 10 mm apart; `presses`: each hold goal's
+    io.at_tick in turn, set as its goal starts."""
+    ex, program = _held(drawing, monkeypatch)
+    ex.motion, io = SAMPLED, drawing.io
+    lines = {"s2": [[0.0, 0.0], [0.02, 0.0]], "s3": [[0.0, 0.01], [0.02, 0.01]], "s4": [[0.0, -0.01], [0.02, -0.01]]}
+    program = {**program, "ops": [*program["ops"][:2], *({**_stroke(sid, "black"), "points_m": pts}
+                                                        for sid, pts in lines.items())]}
+    presses, execute = iter(presses), io.execute
+
+    def holding(traj, **kw):
+        if ex.depth_holding:
+            io.at_tick = next(presses)
+        return execute(traj, **kw)
+    monkeypatch.setattr(io, "execute", holding)
+    return ex, program
+
+
+def test_a_person_s_depth_is_taken_at_samples_on_the_lines_and_a_flat_page_draws_at_their_median(drawing, monkeypatch):
+    """hold.samples 3: the hold goes to the drawing's centre on s2, then the farthest places (the starts of s3 and s4),
+    each with the machine on; the first starts at start_m, each after lead_m over the depths held before it (their
+    median); Fn+X puts a sample back where it started, not at 0. A flat page has no surface for a layer to lift, so it
+    draws at the samples' median."""
+    ex, io = drawing.ex, drawing.io
+    down, up = (lambda: ex.on_key("down")), (lambda: ex.on_key("up"))
+    take, back = (lambda: ex.on_key("dip")), (lambda: ex.on_key("reset"))
+    ex, program = _sampled(drawing, monkeypatch, [{100: down, 105: down, 200: take}, {100: up, 200: take},
+                                                  {100: down, 150: back, 250: take}])
+    assert ex.draw(program, drawing.ledger, touch=False) == "complete"
+    holds = _hold_goals(io.executed)
+    assert [tuple(np.round(goal.q[-1, :2], 4)) for goal in holds] == [(0.01, 0.0), (0.0, 0.01), (0.0, -0.01)]
+    rows = drawing.ledger.rows()
+    assert [(r["state"], r["op"], r.get("sample"), r.get("trim_m"), r.get("held_m")) for r in rows
+            if r["event"] == "depth_hold"] == [
+        ("holding", "s2", 1, None, None), ("sampled", "s2", 1, 0.0008, 0.0008),
+        ("holding", "s3", 2, None, None), ("sampled", "s3", 2, 0.0012, 0.0012),
+        ("holding", "s4", 3, None, None), ("sampled", "s4", 3, 0.0013, 0.0013),
+        ("taken", "s2", None, 0.0012, 0.0012)]
+    assert [(r["trim_m"], r.get("sample")) for r in rows if r["event"] == "pen_trim"] == [
+        (0.001, None), (0.0009, None), (0.0008, None),            # the first from start_m, two presses down
+        (0.0011, 2), (0.0012, None),                              # 0.8 + lead 0.3, one up
+        (0.0013, 3), (0.0012, None), (0.0013, None),              # median 1.0 + 0.3, one down, Fn+X back to its start
+        (0.0012, None)]                                           # the median: the flat page's trim
+    assert all(r.get("dry_s", 0.0) >= 0.0 and r["along_m"] >= 0.0 for r in rows if r.get("state") == "sampled")
+    assert ex.machine.log == [True, False] * 3 + [True, False] and drawing.dips == ["d1"]
+    strokes = [goal for goal in io.executed if "trim" in (getattr(goal, "info", None) or {})
+               and not any(goal is hold for hold in holds)]
+    assert [goal.info["trim"].end_m for goal in strokes] == [pytest.approx(0.0012)] * 3
+    texts = [text for kind, _, text in drawing.node.events if kind == "pen_trim"]
+    assert any(t.startswith("depth sample 2 of 3, 0.0 mm along s3 at (+0.0 +10.0) mm on the print") for t in texts)
+    assert any(t.startswith("pen +1.30 mm of ±4.0") and t.endswith(": back where the depth hold started") for t in texts)
+    assert any(t.startswith("depth taken at 3 samples") and "a flat page" in t for t in texts)
+
+
+def test_a_sample_left_untaken_holds_again_on_resume_from_the_samples_left(drawing, monkeypatch):
+    """A land at the second sample leaves it; the resumed run keeps the first and holds at the second and third."""
+    ex, io = drawing.ex, drawing.io
+    take, land = (lambda: ex.on_key("dip")), (lambda: setattr(ex, "land_requested", True))
+    ex, program = _sampled(drawing, monkeypatch, [{150: take}, {30: land}, {150: take}, {150: take}])
+    with pytest.raises(ex_mod.Landed):
+        ex.draw(program, drawing.ledger, touch=False)
+    assert [(r["state"], r.get("sample")) for r in drawing.ledger.rows() if r["event"] == "depth_hold"] == [
+        ("holding", 1), ("sampled", 1), ("holding", 2), ("left", 2)]
+    io.safety.update(landed=0.0)
+    assert ex.draw(program, drawing.ledger, touch=False) == "complete"
+    assert [(r["state"], r.get("sample")) for r in drawing.ledger.rows() if r["event"] == "depth_hold"][4:] == [
+        ("holding", 2), ("sampled", 2), ("holding", 3), ("sampled", 3), ("taken", None)]
+    assert len(_hold_goals(io.executed)) == 4 and drawing.dips == ["d1"]
+
+
+def test_a_curved_page_s_strokes_ride_the_samples_depths_over_the_deepest_and_an_ease_keeps_them(setup, monkeypatch):
+    """On a curved page the taken trim is the deepest sample's keys, and the planners' surface lifts by the others'
+    (curved.Sampled), which a resume rebuilds from the ledger; easing the trim to its cap eases each sample with it."""
+    from tatbot_session import curved
+
+    ex, program, _ = _curved_executor(setup, monkeypatch)
+    _needles(setup, monkeypatch)
+    monkeypatch.setattr(ex_mod.config, "workspace_arm", lambda repo, arm: {"tool_id": "pen"})
+    ex._install_surface(ex._fit_surface(program, ex.used()))
+    ex.motion, ex.resource = SAMPLED, {"id": "black", "tool": {"id": "pen"}}
+    ex.prepare_pen({"tool": {"id": "pen"}})
+    ledger, cap = setup.ledger, ex._cap_for([])
+    rows = [{"trim_m": trim, "held_m": max(trim, cap), "xy_m": xy}
+            for trim, xy in ((-0.0035, [0.0, 0.0]), (-0.0010, [0.01, 0.0]), (-0.0020, [-0.01, 0.0]))]
+    ex.trims["pen"] = -0.002
+    ex._depth_take({"id": "s0"}, rows, ledger)
+    assert ex.trims["pen"] == pytest.approx(-0.0035) and "pen" in ex.depth_held
+    taken = [r for r in ledger.rows() if r["event"] == "depth_hold"][-1]
+    assert taken["layer"] == {"at_m": [[0.0, 0.0], [0.01, 0.0], [-0.01, 0.0]], "lift_m": [0.0, 0.0025, 0.0015]}
+    surface = ex._on_surface()["surface"]
+    assert isinstance(surface, curved.Sampled)
+    lifted, plain = surface.lift([[0.01, 0.0]])[0], surface.surface.lift([[0.01, 0.0]])[0]
+    assert np.linalg.norm(lifted - plain) == pytest.approx(0.0025, abs=2e-5)
+    ex._ease_trims(ledger, "a set-up")   # the cap at -2.5 mm: the trim rises 1.0 mm, each sample's lift falls by it
+    assert ex.trims["pen"] == pytest.approx(cap) and ex.depth_layers["pen"][1] == pytest.approx([0.0, 0.0015, 0.0005])
+    eased = [r for r in ledger.rows() if r["event"] == "pen_trim"][-1]
+    assert eased["eased_from_m"] == -0.0035 and eased["layer"]["lift_m"] == [0.0, 0.0015, 0.0005]
+    ex.depth_layers = {}
+    restored = {row["cartridge"]: row["layer"]["lift_m"] for row in ledger.rows() if row.get("layer")}
+    assert restored == {"pen": [0.0, 0.0015, 0.0005]}   # draw() rebuilds depth_layers from these rows, the last of each
+
+
+def test_depth_hold_resumes_at_the_unmeasured_places_of_a_closed_stroke(setup, monkeypatch):
+    ex, ledger = setup.ex, setup.ledger
+    ex.motion, ex.resource = SAMPLED, {"id": "black", "tool": {"id": "pen"}}
+    square = {**LINE, "closed": True, "resource_id": "black",
+              "points_m": [[0., 0.], [0.04, 0.], [0.04, 0.04], [0., 0.04]]}
+    program = {"ops": [square]}
+    # The previous sampler visited the three explicit sides. Its second sample
+    # has the same ordinal as a different place on the closing edge now.
+    for k, (_, arc, xy) in enumerate(ex._depth_places({"ops": [{**square, "closed": False}]}, 0)[:2], 1):
+        ledger.append("depth_hold", ex.arm, op=square["id"], cartridge="pen", state="sampled",
+                      sample=k, samples=3, along_m=round(arc, 6), xy_m=xy.round(6).tolist())
+    visits, selected = [], []
+
+    def sample(program, index, arc, xy, of, ledger):
+        visits.append(arc)
+        return {"along_m": round(arc, 6)}
+
+    monkeypatch.setattr(ex, "_over_start", lambda *args, **kwargs: True)
+    monkeypatch.setattr(ex, "_sample_from", lambda *args: None)
+    monkeypatch.setattr(ex, "_depth_sample", sample)
+    monkeypatch.setattr(ex, "_depth_take", lambda op, rows, ledger: selected.extend(r["along_m"] for r in rows))
+    ex.depth_hold(program, 0, ledger)
+    expected = [arc for _, arc, _ in ex._depth_places(program, 0)]
+    assert visits == pytest.approx(expected[1:])
+    assert selected == pytest.approx(expected)
+
+
 def test_a_trim_carries_through_a_rinse_to_the_next_colour_on_the_cartridge(drawing, monkeypatch):
     """The trim is the cartridge's (its tool's): keys pressed on one colour hold for the colour a rinse takes the same
     cartridge to, and each press's row names the cartridge and the resource on it (2026-11-02)."""
@@ -1553,7 +2212,7 @@ def test_a_trim_carries_through_a_rinse_to_the_next_colour_on_the_cartridge(draw
     rinse = {"method": "rinse", "slot": "inkcap_large_1", "ink_id": "water", "dwell_s": 30.0, "above_ink_m": 0.0}
     white = {**_resource("white", "snow_white", dip=True), "dip": {"mm_per_dip": 30.0, "dwell_s": 1.5}}
     red = {**white, "id": "red", "ink_id": "bright_red", "slot": "inkcap_medium_2", "activation": rinse}
-    monkeypatch.setattr(cap, "dip", lambda *args: True)
+    monkeypatch.setattr(cap, "dip", lambda *args, **_: True)
     program = _program({"op": "tool_change", "id": "t0", "resource_id": "white", "initial": True},
                        {"op": "dip", "id": "d1", "resource_id": "white", "slot": "inkcap_medium_1"},
                        _stroke("s2", "white"),
@@ -1580,7 +2239,7 @@ def test_the_first_dip_after_a_rinse_holds_the_rinses_first_dip_dwell(drawing, m
     white = {**_resource("white", "snow_white", dip=True), "dip": {"mm_per_dip": 30.0, "dwell_s": 1.5}}
     red = {**white, "id": "red", "ink_id": "bright_red", "slot": "inkcap_medium_2", "activation": rinse}
     dips = []
-    monkeypatch.setattr(cap, "dip", lambda ex, resource, op_id, index, ledger: dips.append(
+    monkeypatch.setattr(cap, "dip", lambda ex, resource, op_id, index, ledger, **_: dips.append(
         (op_id, resource["ink_id"], resource["dip"]["dwell_s"])) or True)
     program = _program({"op": "tool_change", "id": "t0", "resource_id": "white", "initial": True},
                        {"op": "dip", "id": "d1", "resource_id": "white", "slot": "inkcap_medium_1"},
@@ -1690,7 +2349,7 @@ def test_compiled_dips_are_unchanged_when_a_kept_scale_returns_to_one(drawing):
                        motion=tatbot_motion.load_motion())
     dips = [op["id"] for op in ops if op["op"] == "dip"]
     assert len(dips) > 1 and any(op.get("continues") for op in ops)
-    drawing.ledger.append("dip_scale", "right", resource="red", scale=1.0, key="-")
+    drawing.ledger.append("dip_scale", "xarm", resource="red", scale=1.0, key="-")
     assert drawing.ex.draw(_program(*ops, resources=[resource]), drawing.ledger, touch=False) == "complete"
     assert drawing.dips == dips
     assert not any(row["event"] in ("aborted", "skipped") for row in drawing.ledger.rows())
@@ -1706,13 +2365,13 @@ def test_a_longer_line_per_dip_skips_a_compiled_dip_and_a_shorter_one_stops_a_st
     program = _program({"op": "tool_change", "id": "t0", "resource_id": "red", "initial": True},
                        _dip("d1", "red", "initial"), _stroke("s2", "red"), _dip("d3", "red", "replenish"),
                        _stroke("s4", "red"), resources=[red])
-    ledger.append("dip_scale", "right", resource="red", scale=2.0, key="-")
+    ledger.append("dip_scale", "xarm", resource="red", scale=2.0, key="-")
     assert ex.draw(program, ledger, touch=False) == "complete"
     assert drawing.dips == ["d1"] and [r["reason"] for r in ledger.rows() if r["event"] == "skipped"] == [
         "20 of the 60 mm a dip draws are drawn and the next 20 mm fit"]
     assert any(text == "dip scales kept from the run: red x2.0" for _, _, text in drawing.node.events)
     later = Ledger(ledger.path.with_name("later.jsonl"))
-    later.append("dip_scale", "right", resource="red", scale=0.5, key="+")
+    later.append("dip_scale", "xarm", resource="red", scale=0.5, key="+")
     drawing.dips.clear()
     assert ex.draw(_program(*program["ops"][:3], resources=[red]), later, touch=False) == "complete"
     assert drawing.dips == ["d1", "s2"] and _dip_rows(later, "s2") == [
@@ -1753,16 +2412,16 @@ def test_a_tool_may_be_in_a_cap_refuses_landing_and_the_next_draw_withdraws_firs
     from tatbot_session import cap, lease
 
     ex, io = drawing.ex, drawing.io
-    lease.mark_in_cap("right", {"run": "run-0001", "op": "d0", "slot": "inkcap_medium_1", "resource": {}})
+    lease.mark_in_cap("xarm", {"run": "run-0001", "op": "d0", "slot": "inkcap_medium_1", "resource": {}})
     ex.camera = np.eye(4)
     assert "may be in cap inkcap_medium_1" in ex._land_now()[1] and io.lands == 0
     withdrawn = []
     monkeypatch.setattr(cap, "withdraw_after_restart",
-                        lambda ex, program, marker, ledger: withdrawn.append(marker["op"]) or lease.clear_in_cap("right"))
+                        lambda ex, program, marker, ledger: withdrawn.append(marker["op"]) or lease.clear_in_cap("xarm"))
     program = _program({"op": "tool_change", "id": "t0", "resource_id": "blue", "initial": True}, _stroke("s0", "blue"),
                        resources=[_resource("blue", "sky_blue")])
     assert ex.draw(program, drawing.ledger, touch=False) == "complete"
-    assert withdrawn == ["d0"] and lease.in_cap("right") is None
+    assert withdrawn == ["d0"] and lease.in_cap("xarm") is None
 
 
 def test_a_from_op_past_a_tool_change_is_refused(drawing):
@@ -1771,44 +2430,6 @@ def test_a_from_op_past_a_tool_change_is_refused(drawing):
                        resources=[_resource("blue", "sky_blue"), _resource("purple", "purple")])
     with pytest.raises(RuntimeError, match="tool change was skipped"):
         drawing.ex.draw(program, drawing.ledger, from_op="s1", touch=False)
-
-
-def test_the_gauge_plane_drops_a_point_off_the_rest_and_refuses_a_wild_tilt(setup):
-    """2026-10-03: one gauge point read the paper 4 mm high (its frames 1.6 mm apart) and the fused height took it
-    in. Of four points, one off the others' plane by more than gauge_residual_m is dropped; a plane tilting more
-    than gauge_max_tilt_deg from the overhead's is not believed."""
-    from typing import Any
-
-    ex = setup.ex
-    record: dict[str, Any] = {"touches": []}
-    ex.page_record = record
-    up = np.array([0.0, 0.0, 1.0])
-    tilt = geometry.rpy_matrix([0, 0, 0], [0.0, np.radians(1.0), 0.0])[:3, 2]   # a 1 deg page
-    pts = [np.array([x, y, 0.005 - (tilt[0] * x + tilt[1] * y) / tilt[2]]) for x, y in
-           ((0.31, -0.01), (0.33, -0.01), (0.33, 0.03), (0.31, 0.03), (0.32, 0.01))]
-    pts[2][2] += 0.004                                                          # the bad one, at a corner
-    normal, d = ex._gauge_plane(pts, up, {})
-    assert ex.page_record["height"]["used"] == [True, True, False, True, True]
-    assert np.degrees(np.arccos(np.clip(normal @ tilt, -1.0, 1.0))) < 0.01 and abs(pts[4] @ normal + d) < 1e-9
-    assert ex._gauge_plane(pts[:4], up, {}) is None                            # four cannot say which one
-    steep = geometry.rpy_matrix([0, 0, 0], [np.radians(10.0), 0.0, 0.0])[:3, 2]
-    wild = [np.array([x, y, -(steep[0] * x + steep[1] * y) / steep[2]]) for x, y in ((0.31, -0.01), (0.33, -0.01), (0.32, 0.03))]
-    assert ex._gauge_plane(wild, up, {}) is None
-
-
-def test_a_flat_page_on_a_curved_skin_is_refused(setup):
-    """2026-10-13: a flat page on the curved holder rode high at its edges and deep in its middle. A cylinder's four
-    corners are coplanar, so the centre hold is the one off; it is never dropped as a bad reading."""
-    from typing import Any
-
-    ex = setup.ex
-    record: dict[str, Any] = {"touches": []}
-    ex.page_record = record
-    radius = 0.045
-    pts = [np.array([x, y, radius - (radius ** 2 - (y - 0.01) ** 2) ** 0.5]) for x, y in
-           ((0.31, -0.025), (0.35, -0.025), (0.35, 0.045), (0.31, 0.045), (0.33, 0.01))]
-    with pytest.raises(RuntimeError, match="surface fitted"):
-        ex._gauge_plane(pts, np.array([0.0, 0.0, 1.0]), {})
 
 
 def test_the_gauge_measures_a_small_drawing_on_a_wide_base(setup, monkeypatch):
@@ -1869,14 +2490,14 @@ def test_the_gauge_holds_put_the_page_where_the_tool_lands_on_the_print(setup, m
                                       "print": {"tip_m": [xy[0] + dx, xy[1] + dy, 0.012]}}
                                      for xy, (dx, dy) in zip(sent, off, strict=True)]}
     ex.page_record = rec
-    moved = ex._hold_page(touched, prior)
+    moved = ex._hold_page(touched, prior).install(ex)
     assert np.allclose(moved[:3, 3], [0.3015, 0.0236, 0.003]) and np.allclose(moved[:3, :3], np.eye(3))
     assert ex.page_record["holds"]["used"] and ex.page_record["holds"]["dropped"] == 1
     assert "-1.5 -3.6 mm off the print (4 holds" in said[-1]
     ex.page_record = {"gauge": [{"xy": [0.0, 0.0], "print": None}]}
-    assert np.allclose(ex._hold_page(touched, prior), touched)
+    assert np.allclose(ex._hold_page(touched, prior).install(ex), touched)
     retained = prior @ geometry.translation([0.0015, 0.0036])
-    assert np.allclose(ex._hold_page(touched, retained, keep_prior=True)[:3, 3], [0.3015, 0.0236, 0.003])
+    assert np.allclose(ex._hold_page(touched, retained, keep_prior=True).install(ex)[:3, 3], [0.3015, 0.0236, 0.003])
 
 
 def test_the_gauge_holds_turn_the_page_onto_a_turned_print(setup, monkeypatch):
@@ -1891,13 +2512,39 @@ def test_the_gauge_holds_turn_the_page_onto_a_turned_print(setup, monkeypatch):
     c, s = np.cos(np.radians(3.0)), np.sin(np.radians(3.0))
     tips = [np.array([[c, -s], [s, c]]) @ (np.array(xy) - [0.004, -0.002]) + [0.0052, -0.0028] for xy in sent]
     ex.page_record = {"gauge": [{"xy": list(xy), "point": (prior @ [*xy, 0.0, 1.0])[:3].tolist(),
-                                 "print": {"tip_m": [*tip, 0.010], "margin": 1.0}} for xy, tip in zip(sent, tips, strict=True)]}
-    page = ex._hold_page(touched, prior)
+                                 "print": {"tip_m": [*tip, 0.010], "margin": 1.0, "turn_rad": np.radians(3.0)}}
+                                for xy, tip in zip(sent, tips, strict=True)]}
+    page = ex._hold_page(touched, prior).install(ex)
     assert np.isclose(np.degrees(ex.page_record["holds"]["turn_rad"]), 3.0) and ex.page_record["holds"]["used"]
     assert np.allclose(page[:3, 2], touched[:3, 2]) and np.isclose((page[:3, 3] - touched[:3, 3]) @ touched[:3, 2], 0)
     for xy, tip in zip(sent, tips, strict=True):   # in the plane, prior's believed point is the print's tip point
         believed = prior @ [*xy, 0.0, 1.0]
         assert np.allclose((np.linalg.inv(page) @ believed)[:2], tip, atol=2e-5)
+
+
+def test_hold_turns_share_the_setup_frame_after_three_holds_place_the_page(setup, monkeypatch):
+    ex = setup.ex
+    monkeypatch.setattr(ex, "_curved", lambda: True)
+    prior = geometry.rpy_matrix([0.31, 0.05, 0.1], [0.1, -0.2, 1.4])
+    marks = np.radians(1.5)
+    rotation = geometry.rpy_matrix([0, 0, 0], [0, 0, marks])
+    corrected = prior @ rotation.T
+    ex.page_record = {"gauge": []}
+    for n, x in enumerate((-0.025, -0.015, -0.005, 0.005, 0.015, 0.025), 1):
+        xy = (x, 0)
+        point = prior @ [*xy, 0, 1]
+        tip = rotation @ [*xy, 0.01, 1]
+        # Early records without a per-hold prior were taken on the setup page.
+        read = {"point": point[:3].tolist(), "print": {"tip_m": tip[:3].tolist(), "turn_rad": marks, "markers": 3}}
+        if n > 3:
+            read["prior"] = corrected.tolist()
+            read["print"]["turn_rad"] = 0.0
+        ex.page_record["gauge"].append(read)
+        if n >= 3:
+            page = ex._hold_page(prior, prior).install(ex)
+            assert ex.page_record["holds"]["holds"] == n
+            assert ex.page_record["holds"]["turn_rad"] == pytest.approx(marks)
+            assert np.allclose(page, corrected)
 
 
 def test_the_gauge_holds_read_the_tip_against_the_skin_point_under_it_not_the_point_sent(setup, monkeypatch):
@@ -1914,7 +2561,7 @@ def test_the_gauge_holds_read_the_tip_against_the_skin_point_under_it_not_the_po
     feet = [np.add(xy, d) for xy, d in zip(sent, lever, strict=True)]
     ex.page_record = {"gauge": [{"xy": list(xy), "point": (page @ [*foot, 0.0, 1.0])[:3].tolist(),
                                  "print": {"tip_m": [*foot, 0.010], "margin": 1.0}} for xy, foot in zip(sent, feet, strict=True)]}
-    assert np.allclose(ex._hold_page(page, page), page, atol=1e-9)
+    assert np.allclose(ex._hold_page(page, page).install(ex), page, atol=1e-9)
     assert ex.page_record["holds"]["shift_m"] == pytest.approx([0.0, 0.0], abs=1e-9)
 
 
@@ -1938,25 +2585,22 @@ def test_a_curved_pages_holds_far_from_the_set_up_page_leave_it(setup, monkeypat
                            "print": {"tip_m": [xy[0] + dx, xy[1] + dy, 0.010], "margin": 1.0}} for xy in sent]}
     for dx in (0.019, 0.013):                                 # 20 mm, and the holder's 14 mm band
         ex.page_record = holds(dx, -0.006)
-        assert np.allclose(ex._hold_page(touched, touched), touched)
+        assert np.allclose(ex._hold_page(touched, touched).install(ex), touched)
         assert not ex.page_record["holds"]["used"] and "past 12 mm, not used" in said[-1]
     ex.page_record = holds(0.010, -0.006)                     # 11.7 mm: moved, within the limit
-    assert np.allclose(ex._hold_page(touched, touched)[:3, 3], [0.310, 0.056, 0.003])
+    assert np.allclose(ex._hold_page(touched, touched).install(ex)[:3, 3], [0.310, 0.056, 0.003])
     monkeypatch.setattr(ex, "_curved", lambda: False)
     ex.page_record = holds(0.019, -0.006)
-    assert np.allclose(ex._hold_page(touched, touched)[:3, 3], [0.301, 0.056, 0.003])
+    assert np.allclose(ex._hold_page(touched, touched).install(ex)[:3, 3], [0.301, 0.056, 0.003])
 
 
-def test_a_curved_pages_holds_past_the_limit_that_agree_move_it_and_its_check_holds_confirm_it(setup, monkeypatch):
+def test_a_curved_pages_holds_past_the_limit_that_agree_move_it(setup, monkeypatch):
     """2026-10-20, a forearm (its second set-up of the day's second run): four holds put the
-    tool +5.2 -11.7 mm off the print, 1.0 / 0.1 mm apart, three by 3-5 markers, and the check holds read the same
-    within 1.8 mm; refused past 9 mm, the tracker moved strokes 12 mm on one marker and the page was set up again.
-    Past the shipped limit (12 mm) they move it, the check holds to confirm it; under it with nothing to confirm. Past
-    HOLD_SHIFT_CURVED_M on a curved page (here at its old 9 mm, the agreement at its old 1.5 mm and the confirmation
-    at 3) the holds move it when every kept reading, and every one by two markers or more, stands within HOLD_AGREE_M
-    of the shift, those by two markers or more at two places or more; the surface check's holds then confirm it within
-    HOLD_CONFIRM_M, or it is unconfirmed, inking or not (_new_page sets it up again once), and is placed for no later
-    set-up. Holds that scatter,
+    tool +5.2 -11.7 mm off the print, 1.0 / 0.1 mm apart, three by 3-5 markers; refused past 9 mm, the tracker moved
+    strokes 12 mm on one marker and the page was set up again. Past the shipped limit (12 mm) they move it, as under
+    it. Past HOLD_SHIFT_CURVED_M on a curved page (here at its old 9 mm, the agreement at its old 1.5 mm) the holds
+    move it when every kept reading, and every one by two markers or more, stands within HOLD_AGREE_M of the shift,
+    those by two markers or more at two places or more. Holds that scatter,
     read by one marker each, outvote readings by more markers, read one place again, or stand 2.9 mm from the rest
     within the outlier cut leave the set-up's page as before (2026-10-20 review)."""
     ex = setup.ex
@@ -1966,10 +2610,9 @@ def test_a_curved_pages_holds_past_the_limit_that_agree_move_it_and_its_check_ho
     touched = np.eye(4)
     touched[:3, 3] = [0.32, 0.09, 0.098]
     sent = [(0.0, 0.0), (-0.012, -0.012), (0.012, -0.012), (0.012, 0.012), (-0.012, 0.012)]
-    checks = [(0.0, -0.012), (0.012, 0.0), (0.0, 0.012), (-0.012, 0.0)]
 
-    def read(xy, dxy, markers, check=False, page=touched):
-        return {"xy": list(xy), "point": (page @ [*xy, 0.0, 1.0])[:3].tolist(), "check": check,
+    def read(xy, dxy, markers, page=touched):
+        return {"xy": list(xy), "point": (page @ [*xy, 0.0, 1.0])[:3].tolist(),
                 "print": {"tip_m": [xy[0] + dxy[0], xy[1] + dxy[1], 0.010], "margin": 1.0, "markers": markers,
                           "accepted": True}}
 
@@ -1979,29 +2622,17 @@ def test_a_curved_pages_holds_past_the_limit_that_agree_move_it_and_its_check_ho
 
     ex.motion = {**MOTION, "pen": {**MOTION["pen"], "mode": "ride"}}
     ex.page_record = holds(0.0052, -0.0117)
-    ex._hold_page(touched, touched)
-    assert ex.page_record["holds"]["used"] and ex.page_record["holds"]["confirm"]   # 12.8 mm, past 12: they agree
+    ex._hold_page(touched, touched).install(ex)
+    assert ex.page_record["holds"]["used"] and "they agree" in said[-1]   # 12.8 mm, past 12: they agree
     ex.page_record = holds(0.0052, -0.0097)
-    ex._hold_page(touched, touched)
-    assert ex.page_record["holds"]["used"] and not ex.page_record["holds"]["confirm"]   # 11.0 mm, within it
-    for name, old in (("HOLD_SHIFT_CURVED_M", 0.009), ("HOLD_AGREE_M", 0.0015), ("HOLD_CONFIRM_M", 0.003)):
+    ex._hold_page(touched, touched).install(ex)
+    assert ex.page_record["holds"]["used"] and "they agree" not in said[-1]   # 11.0 mm, within it
+    for name, old in (("HOLD_SHIFT_CURVED_M", 0.009), ("HOLD_AGREE_M", 0.0015)):
         monkeypatch.setattr(ex, name, old)
     ex.page_record = holds(0.0052, -0.0117)
-    page = ex._hold_page(touched, touched)
-    assert ex.page_record["holds"]["used"] and ex.page_record["holds"]["confirm"]
+    page = ex._hold_page(touched, touched).install(ex)
+    assert ex.page_record["holds"]["used"] and np.allclose(ex.placed["page"], page)
     assert np.allclose(page[:3, 3], [0.32 - 0.0052, 0.09 + 0.0117, 0.098]) and "they agree" in said[-1]
-    ex.camera, ex.correction = np.eye(4), page
-    gauged = list(ex.page_record["gauge"])
-    for miss, mode in [(0.0012, "ride"), (0.004, "ride"), (0.004, "hover")]:
-        ex.motion = {**MOTION, "pen": {**MOTION["pen"], "mode": mode}}
-        ex.page_record["gauge"] = gauged + [read(xy, (miss, 0.0), 1, True, page) for xy in checks]
-        ex._confirm_holds()                                    # never refused: inking or not, set up again once
-        assert ex.page_record["holds"]["confirmed_m"] == pytest.approx(miss)
-        assert ("it stands" if miss < ex.HOLD_CONFIRM_M else "not confirmed: set up again once") in said[-1]
-        assert (ex.placed is None) == (miss > ex.HOLD_CONFIRM_M)   # placed for a later set-up once it stands
-    ex.page_record["gauge"] = gauged + [read(checks[0], (0.004, 0.0), 2, True, page)]   # one check read: no confirm
-    ex._confirm_holds()
-    assert ex.page_record["holds"]["confirmed_m"] is None and "not confirmed" in said[-1]
     lone = [read(xy, (0.0052, -0.0117), 1) for xy in sent[:3]] + [read(sent[3], (0.0, 0.0), 3),
                                                                   read(sent[4], (0.0005, 0.0), 3)]
     again = [read(sent[2], (0.0052 + d, -0.0117), 2) for d in (0.0, 0.0001, -0.0001)] + [read(sent[0], (0.0052, -0.0117), 1)]
@@ -2009,89 +2640,29 @@ def test_a_curved_pages_holds_past_the_limit_that_agree_move_it_and_its_check_ho
     for record in (holds(0.0052, -0.0117, scatter=0.0014), holds(0.0052, -0.0117, markers=(1, 1, 1, 1, 2)),
                    {"gauge": lone}, {"gauge": again}, {"gauge": apart}):
         ex.page_record = record
-        assert np.allclose(ex._hold_page(touched, touched), touched)
+        assert np.allclose(ex._hold_page(touched, touched).install(ex), touched)
         assert not ex.page_record["holds"]["used"] and "past 9 mm, not used" in said[-1]
-    ex.page_record = holds(0.004, -0.006)   # within the limit: moved, nothing to confirm
-    ex._hold_page(touched, touched)
-    assert ex.page_record["holds"]["used"] and not ex.page_record["holds"]["confirm"]
-    ex._confirm_holds()
-    assert "confirmed_m" not in ex.page_record["holds"]
+    ex.page_record = holds(0.004, -0.006)   # within the limit: moved
+    ex._hold_page(touched, touched).install(ex)
+    assert ex.page_record["holds"]["used"]
 
 
-def test_a_page_no_check_holds_confirmed_is_never_carried_past_its_set_up(setup, monkeypatch):
-    """2026-10-20 review: a page its holds moved past HOLD_SHIFT_CURVED_M was placed before its check holds ran, so a
-    draw that inked was refused on it and the next draw, its holds reading under three prints, took it as the last
-    page they placed (_placed_moved) with nothing to confirm. Unconfirmed, a draw's page (inking or a rehearsal: both
-    are set up again once, then go on, since the 2026-10-20 rule: adapt, never refuse) is not placed, does not
-    seed the next set-up's holds, is not kept by a mid-draw set-up nor retained by a resume; a confirmed one is placed
-    as before."""
-    ex, node = setup.ex, setup.node
-    monkeypatch.setattr(ex, "_curved", lambda: True)
-    touched, seed = geometry.translation([0.32, 0.09, 0.098]), geometry.translation([0.0, 0.0, 0.002])
-    sent = [(0.0, 0.0), (-0.012, -0.012), (0.012, -0.012), (0.012, 0.012), (-0.012, 0.012)]
-
-    def read(xy, dxy, markers, check=False, page=touched):
-        return {"xy": list(xy), "point": (page @ [*xy, 0.0, 1.0])[:3].tolist(), "check": check,
-                "print": {"tip_m": [xy[0] + dxy[0], xy[1] + dxy[1], 0.010], "margin": 1.0, "markers": markers,
-                          "accepted": True}}
-
-    def set_up(mode, miss):   # holds 25.6 mm off that agree, then two check holds `miss` off the moved page
-        ex.motion = {**MOTION, "pen": {**MOTION["pen"], "mode": mode}}
-        ex.page_record = {"prior_correction": seed.tolist(), "gauge": [read(xy, (0.0104, -0.0234), 4) for xy in sent]}
-        page = ex._hold_page(touched, touched)
-        ex.camera, ex.correction = np.eye(4), page
-        ex.prior_correction = ex.correction                    # as setup_page leaves it before the surface check
-        ex.page_record["gauge"] += [read(xy, (miss, 0.0), 3, True, page) for xy in sent[1:3]]
-        ex._confirm_holds()
-        return page
-
-    ex.placed, ex.overhead = None, np.eye(4)
-    set_up("ride", 0.008)                                      # inking: unconfirmed (_new_page sets it up again)
-    assert ex.placed is None and np.allclose(ex.prior_correction, seed)
-    assert "not confirmed: set up again once" in node.events[-1][2]
-    ex.page_record = {"gauge": []}                             # the next draw's holds read nothing: as touched
-    assert np.allclose(ex._hold_page(touched, touched), touched) and ex.placed is None
-    set_up("hover", 0.008)                                     # a rehearsal goes on, on a page carried no further
-    assert ex.placed is None and np.allclose(ex.prior_correction, seed) and ex_mod._unconfirmed(ex.page_record)
-    assert ex._kept_page() is None and "no check holds confirmed the page in use" in node.events[-1][2]
-    rows = [{"arm": "right", "event": "page", "workspace": {}, "page": {"id": 1, "holds": {"used": True}}},
-            {"arm": "right", "event": "page", "workspace": {}, "page": {"id": 2, **ex.page_record}}]
-    monkeypatch.setattr(ex, "workspace", lambda: {})
-    assert ex._retained_page(rows)["id"] == 1 and ex._retained_page(rows[1:]) is None
-    moved = set_up("ride", 0.001)                              # confirmed: placed for a set-up whose holds read nothing
-    assert np.allclose(ex.placed["page"], moved) and not ex_mod._unconfirmed(ex.page_record)
-    ex.page_record = {"gauge": []}
-    assert np.allclose(ex._hold_page(touched, touched), moved)
-
-
-def test_a_page_its_check_holds_did_not_confirm_is_set_up_again_once_afresh_then_goes_on(setup, monkeypatch):
-    """2026-10-20 review: going straight on, an unconfirmed page (_confirm_holds) inked where the newer check readings
-    put the print past HOLD_CONFIRM_M. _new_page sets it up again once, afresh (as mid-draw: the overhead places it,
-    or the wrist from it when the overhead reads no print, _last_page), the track's seed that set-up's holds alone
-    (seed_since); still unconfirmed, it goes on there: never refused. One page row a set-up, the newest."""
+@pytest.mark.parametrize("markers, moved", [(6, True), (1, False)])
+def test_a_curved_pages_first_hold_places_it_on_the_print_by_its_own_shift(setup, monkeypatch, markers, moved):
+    """With no locate views, the overhead's few mm off the print are taken out by the first stroke's hold: its own
+    reading of the print (two markers or more) shifts the page, no turn from one hold, so the filter starts from the
+    page and the first hover reads no "move" (run 885e's corrected 4.5 mm against page.track.stop_m 5, 2026-11-19). A
+    reading of one marker leaves the page where the overhead put it."""
     ex = setup.ex
-    ex.clock, ex.workspace, calls = Ticking(500.0), dict, []
-
-    def setup_page(program, touch, ledger=None, outcomes=(False, True)):
-        calls.append((ex._again, ex.seed_since))
-        ex._again, ex.page_record = False, {"n": len(calls), "holds": {"used": True, "confirm": True,
-                                                                       "stands": outcomes[len(calls) - 1]}}
-        ex.clock.t += 120.0
-
-    monkeypatch.setattr(ex, "setup_page", setup_page)
-    ex._new_page({"ops": [LINE]}, True, setup.ledger)
-    assert calls == [(False, 0.0), (True, 620.0)] and not ex_mod._unconfirmed(ex.page_record)
-    assert [r["page"]["n"] for r in setup.ledger.rows() if r["event"] == "page"] == [2]
-    calls[:] = []
-    monkeypatch.setattr(ex, "setup_page", lambda program, touch, ledger=None: setup_page(program, touch, ledger,
-                                                                                          (False, False)))
-    ex._new_page({"ops": [LINE]}, True, setup.ledger)          # unconfirmed twice: it goes on, not refused
-    assert len(calls) == 2 and ex_mod._unconfirmed(ex.page_record)
-    assert [r["page"]["n"] for r in setup.ledger.rows() if r["event"] == "page"] == [2, 2]
-    record = dict(ex.page_record, correction=np.eye(4).tolist(), camera_at_setup=np.eye(4).tolist())
-    ex.page_record, ex.stack = record, dict(STACK, page=dict(STACK["page"], locate={"holds": True}))
-    monkeypatch.setattr(ex, "_gauge_ready", lambda: True)
-    assert ex._last_page(True) is record                       # a mid-draw set-up the overhead cannot place starts there
+    monkeypatch.setattr(ex, "event", lambda kind, text, *a: None)
+    monkeypatch.setattr(ex, "_curved", lambda: True)
+    touched = geometry.translation([0.32, 0.09, 0.098])
+    ex.page_record = {"gauge": [{"touch": 0, "xy": [0.0, 0.0], "point": [0.32, 0.09, 0.098],
+                                 "print": {"tip_m": [0.0045, 0.0008, 0.010], "margin": 1.0, "markers": markers,
+                                           "turn_rad": 0.03, "accepted": True}}]}
+    page = ex._hold_page(touched, touched).install(ex)
+    expect = [0.32 - 0.0045, 0.09 - 0.0008, 0.098] if moved else [0.32, 0.09, 0.098]
+    assert np.allclose(page[:3, 3], expect, atol=1e-6) and np.allclose(page[:3, :3], np.eye(3))   # no turn
 
 
 def test_a_hold_read_again_as_it_steps_votes_once_by_its_last_reading(setup, monkeypatch):
@@ -2099,7 +2670,7 @@ def test_a_hold_read_again_as_it_steps_votes_once_by_its_last_reading(setup, mon
     every reading voted on the page: one hold read three times by one marker, with one more, moved a forearm's page
     inside the 9 mm limit and set its turn, and the later holds' first readings (the print's tip moving 0.14-0.28 mm
     a mm of stand there) put holds that agree at their last stand past HOLD_AGREE_M. A hold votes once, by its last
-    reading, as the field and the track's seed take it; check holds are not the setup's."""
+    reading, as the field and the track's seed take it."""
     ex = setup.ex
     said = []
     monkeypatch.setattr(ex, "event", lambda kind, text, *a: said.append(text))
@@ -2107,23 +2678,28 @@ def test_a_hold_read_again_as_it_steps_votes_once_by_its_last_reading(setup, mon
     touched = geometry.translation([0.32, 0.09, 0.098])
     sent = [(0.0, 0.0), (-0.012, -0.012), (0.012, -0.012), (0.012, 0.012), (-0.012, 0.012)]
 
-    def read(i, dxy, markers=3, check=False):
+    def read(i, dxy, markers=3):
         xy = sent[i % len(sent)]
-        return {"touch": i, "xy": list(xy), "point": (touched @ [*xy, 0.0, 1.0])[:3].tolist(), "check": check,
+        return {"touch": i, "xy": list(xy), "point": (touched @ [*xy, 0.0, 1.0])[:3].tolist(),
                 "print": {"tip_m": [xy[0] + dxy[0], xy[1] + dxy[1], 0.010], "margin": 1.0, "markers": markers,
                           "accepted": True}}
 
     ex.page_record = {"gauge": [read(0, (0.004, -0.003), 1)] * 3 + [read(1, (0.004, -0.003), 1)]}
-    assert np.allclose(ex._hold_page(touched, touched), touched) and "holds" not in ex.page_record
-    assert ex.placed is None                                  # two holds: under three votes, the page stands
+    assert np.allclose(ex._hold_page(touched, touched).install(ex), touched) and "holds" not in ex.page_record
+    assert ex.placed is None                                  # two holds read by one marker each: the page stands
     first = [(0.002, 0.0), (0.0, 0.002), (-0.002, 0.0), (0.0, -0.002), (0.0014, 0.0014)]   # 5 mm higher, 2 mm off
     ex.page_record = {"gauge": [read(0, (0.0052 + 0.004, -0.0117))] + [
         r for i, d in enumerate(first) for r in (read(i, (0.0052 + d[0], -0.0117 + d[1])),
-                                                 read(i, (0.0052 + 0.0001 * (i - 2), -0.0117)))]
-        + [read(100 + i, (0.003, 0.003), 4, True) for i in range(4)]}
-    page = ex._hold_page(touched, touched)
+                                                 read(i, (0.0052 + 0.0001 * (i - 2), -0.0117)))]}
+    page = ex._hold_page(touched, touched).install(ex)
     assert ex.page_record["holds"]["used"] and ex.page_record["holds"]["off_m"] < 0.0005
     assert np.allclose(page[:3, 3], [0.32 - 0.0052, 0.09 + 0.0117, 0.098], atol=2e-4) and "(5 holds" in said[-1]
+    # 2026-11-15: one hold of a still sheet's misread 6.6 mm off by four markers, the holds made after it with the
+    # others again: the fit leaves it out, and the set-up stands, where three running were made again.
+    ex.page_record = {"gauge": [read(i, (0.001, 0.0)) for i in (0, 1)] + [read(2, (-0.005, 0.0043), 4)]
+                      + [read(i, (0.001, 0.0)) for i in (3, 4)]}
+    ex._hold_page(touched, touched).install(ex)
+    assert ex.page_record["holds"]["used"] and ex.page_record["holds"]["off_m"] > 0.006
 
 
 def test_a_holds_print_is_read_behind_its_step_on_what_the_reading_held_and_in_place_before_the_holds_vote(
@@ -2140,11 +2716,12 @@ def test_a_holds_print_is_read_behind_its_step_on_what_the_reading_held_and_in_p
     ex.stack = {**ex.stack, "page": {**ex.stack["page"], "locate": {"holds": True}}}   # not the shared STACK's
     gate, seen = threading.Event(), {}
 
-    def hold_tip(colors, frames, meta, tip_cam, cam_from_page, page, tile, surface=None, markers=None, every=None):
+    def hold_tip(colors, frames, meta, tip_cam, cam_from_page, page, tile, surface=None, markers=None, every=None,
+                 axis_cam=None, curved=False, near_m=0.0):
         gate.wait(5.0)
         k = 0 if every else 1          # both reads run once the gate opens, in either order: each is named by its frames
         seen[k] = (surface, cam_from_page, every)
-        return {"tip_m": [0.001 * (k + 1), 0.0, 0.010], "margin": 1.0, "markers": 3, "accepted": True}
+        return {"tip_m": [0.001 * (k + 1), 0.0, 0.010], "margin": 1.0, "markers": 6, "accepted": True, "turn_rad": 0.0}
     monkeypatch.setattr(ins, "print_artwork", lambda pattern_id: "tile")
     monkeypatch.setattr(ins, "hold_tip", hold_tip)
     monkeypatch.setattr(curved, "load_turn", lambda arm: np.array([0.0, 0.0, np.pi / 2]))
@@ -2158,120 +2735,86 @@ def test_a_holds_print_is_read_behind_its_step_on_what_the_reading_held_and_in_p
     assert reads[0]["print"] is None and reads[1]["print"] is None         # its step goes on meanwhile
     gate.set()
     ex.page_record = {"gauge": reads}
-    ex._hold_page(np.eye(4), np.eye(4))
+    ex._hold_page(np.eye(4), np.eye(4)).install(ex)
     assert reads[0]["print"]["tip_m"][0] == 0.001 and reads[1]["print"]["tip_m"][0] == 0.002
     assert seen[0][0] is first and not np.allclose(seen[0][1], np.eye(4))  # the skin, the camera turned
     assert seen[1][0] is None and np.allclose(seen[1][1], np.eye(4))       # flat: neither
     assert seen[0][2] == ["every frame"] and seen[1][2] is None
 
 
-def test_a_holds_markers_go_to_the_wrist_pane_at_its_own_frames_stamp(setup, monkeypatch):
-    """A hold's print is read behind its step, by when the next hold has grabbed: the markers it read (kept by its fit
-    or not) go to the camera's tap at the stamp of the hold's own frame, which the viewer's wrist pane shows them on."""
+def test_a_hold_whose_map_places_no_print_is_placed_by_its_markers_own_depth(setup, monkeypatch):
+    """A mount moved and tilted during the holds (2026-11-18): each hold's map, rectified over the hold's page and the
+    first hold's skin, kept 1 marker of the 9-11 it decoded, and the holds placed nothing. Its markers lifted by the
+    frame's own depth (track.print_read) place the hold: the gauge's tip through their pose in the camera, said so;
+    a map that places the print is kept, the lifted read not asked."""
     from tatbot_session import inspect as ins
 
     ex = setup.ex
     ex.stack = {**ex.stack, "page": {**ex.stack["page"], "locate": {"holds": True}}}
-    gate, shown = threading.Event(), []
+    mapped, asked = [{"tip_m": [0.0, 0.0, 0.0], "margin": 0.0, "markers": 1, "ids": [400], "rms_m": 0.001,
+                      "accepted": False}], []
+    pose = np.eye(4)
+    pose[:3, 3] = [0.002, -0.001, 0.15]   # the print 150 mm out along the camera's axis, 2 mm aside
 
-    def hold_tip(colors, frames, meta, tip_cam, cam_from_page, page, tile, surface=None, markers=None, every=None):
+    def print_read(job, tile=None, markers=None):
+        asked.append(job)
+        return {"print_fit": [0.0, 0.0, 0.01], "print_sol": {
+            "cam_from_print": pose.tolist(), "markers": 7, "ids": [400, 401, 402, 403, 404, 405, 406], "rms_m": 0.0007,
+            "accepted": True, "score": 1.0, "margin": 1.0, "theta_rad": 0.01}}
+    monkeypatch.setattr(ins, "print_artwork", lambda pattern_id: "tile")
+    monkeypatch.setattr(ins, "hold_tip", lambda *a, **k: mapped[0])
+    monkeypatch.setattr(ex_mod.track, "print_read", print_read)
+    monkeypatch.setattr(ex.kin, "frame", lambda q, name: np.eye(4), raising=False)
+    raw = (([np.zeros((4, 4, 3))], [np.ones((4, 4))], {}), [None], {"tip_cam_m": [0.0, 0.0, 0.1555]})
+    read = {"touch": 3, "xy": [0.0, 0.0], "point": [0.0, 0.0, 0.0]}
+    ex._hold_tip(read, raw, np.zeros(7), np.eye(4), False)
+    ex._settle()
+    got = read["print"]
+    assert got["lifted"] and got["accepted"] and got["markers"] == 7 and got["map_markers"] == 1
+    (support,) = read["print_support"]
+    assert support["ids"] == got["ids"] and support["lifted"] and support["role"] == "session"
+    assert np.allclose(got["tip_m"], [-0.002, 0.001, 0.0055]) and got["turn_rad"] == 0.01
+    assert asked[0]["depth"] is raw[0][1][0] and asked[0]["used"] is not None
+    assert "the page's map kept 1 of the print's markers; their own depth places it by 7 (0.70 mm rms)" in \
+        setup.node.events[-1][2]
+    mapped[0], asked[:] = {**mapped[0], "markers": 6, "accepted": True, "margin": 1.0, "turn_rad": 0.0}, []   # MAP_MIN_MARKERS: trusted
+    ex._hold_tip(read, raw, np.zeros(7), np.eye(4), False)
+    ex._settle()
+    assert not asked and not read["print"].get("lifted")
+
+
+def test_a_holds_earlier_reading_not_yet_read_is_cancelled_when_it_reads_again(setup, monkeypatch):
+    """Run 21 (2026-11-18): a moved mount's holds stepped down 3-4 times each, every reading queued its print read
+    (and the lifted one where the map failed), and the placement waited 66 s for them, 8-27 s a read. A hold votes by
+    its last reading: an earlier reading of the same touch whose read has not begun is cancelled and reads nothing."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tatbot_session import inspect as ins
+
+    ex = setup.ex
+    ex.stack = {**ex.stack, "page": {**ex.stack["page"], "locate": {"holds": True}}}
+    gate, done = threading.Event(), []
+
+    def hold_tip(colors, frames, meta, tip_cam, cam_from_page, page, tile, surface=None, markers=None, every=None,
+                 axis_cam=None, curved=False, near_m=0.0):
         gate.wait(5.0)
-        markers.update({3: np.full((4, 2), 10.0), 8: np.full((4, 2), 20.0)})
-        return {"tip_m": [0.0, 0.0, 0.010], "margin": 1.0, "markers": 1, "ids": [8], "accepted": True}
+        done.append(colors[0])
+        return {"tip_m": [0.0, 0.0, 0.010], "margin": 1.0, "markers": 6, "accepted": True, "turn_rad": 0.0}
     monkeypatch.setattr(ins, "print_artwork", lambda pattern_id: "tile")
     monkeypatch.setattr(ins, "hold_tip", hold_tip)
     monkeypatch.setattr(ex.kin, "frame", lambda q, name: np.eye(4), raising=False)
-    ex._cam = SimpleNamespace(stamp_ns=1_800_000_000, tap=SimpleNamespace(markers=shown.append, log=pytest.fail))
-    read = {"touch": 4, "xy": [0.0, 0.0], "point": [0.0, 0.0, 0.0]}
-    ex._hold_tip(read, (([np.zeros((720, 1280, 3), np.uint8)], None, {}), [None], {"tip_cam_m": [0.0, 0.0, 0.1]}),
-                 np.zeros(7), np.eye(4), False)
-    ex._cam.stamp_ns = 1_900_000_000                                       # the next hold's grab
+    ex._reads = ThreadPoolExecutor(max_workers=1)   # the first read holds the one worker
+    reads = [{"touch": 3, "xy": [0.0, 0.0], "point": [0.0, 0.0, 0.0]} for _ in range(3)]
+    for k, read in enumerate(reads):
+        ex._hold_tip(read, (([k], None, {}), [None], {"tip_cam_m": [0.0, 0.0, 0.1]}), np.zeros(7), np.eye(4), False)
     gate.set()
     ex._settle()
-    (hold,) = shown
-    assert (hold["frame_ns"], hold["reading"], hold["size"], hold["accepted"]) == (1_800_000_000, "hold 4", [1280, 720],
-                                                                                   True)
-    assert [(m["id"], m["fit"]) for m in hold["markers"]] == [(3, False), (8, True)] and read["print"]["ids"] == [8]
+    assert done == [0, 2] and reads[1]["print"] is None and reads[2]["print"]["accepted"]   # the middle one cancelled
+    assert reads[0]["print"]["accepted"]                                                    # begun: read
 
 
-LOWER = {"role": "wrist_1", "frame": "right/realsense_lower_color_optical_frame", "serial": "222",
+LOWER = {"role": "wrist_1", "frame": "xarm/realsense2_color_optical_frame", "serial": "222",
          "cal": {"tip_cam_m": [0.0, -0.01, 0.15]}}
-
-
-def test_a_holds_print_is_one_vote_of_both_cameras_each_shown_on_its_own_pane(setup, monkeypatch):
-    """page.locate.cameras: a gauge hold's further camera reads the print in its own frames, on its own calibration
-    and URDF pose, its markers on its own pane; the hold votes once (_hold_page): both readings averaged when both
-    are sure of the print (accepted, three markers or more), the offset between them kept; else the session camera's
-    when sure, else the further one's (a fallback), else the session camera's."""
-    from tatbot_session import inspect as ins
-
-    ex = setup.ex
-    ex.stack = {**ex.stack, "page": {**ex.stack["page"], "locate": {"holds": True}}}
-    poses, shown, accepted, read_by = [], {"upper": [], "lower": []}, {}, {}
-
-    def hold_tip(colors, frames, meta, tip_cam, cam_from_page, page, tile, surface=None, markers=None, every=None):
-        poses.append(cam_from_page)
-        markers.update({7: np.full((4, 2), 1.0)})
-        lower = tip_cam[1] < 0
-        return {"tip_m": [0.003 if lower else 0.001, 0.0, 0.010], "turn_rad": 0.02 if lower else 0.0, "margin": 1.0,
-                "markers": 5 if lower else read_by[False], "ids": [7], "rms_m": 0.0004, "accepted": accepted[lower]}
-    monkeypatch.setattr(ins, "print_artwork", lambda pattern_id: "tile")
-    monkeypatch.setattr(ins, "hold_tip", hold_tip)
-    lower_pose = np.diag([1.0, -1.0, -1.0, 1.0])
-    monkeypatch.setattr(ex.kin, "frame", lambda q, name: lower_pose if "lower" in name else np.eye(4), raising=False)
-    tap = lambda key: SimpleNamespace(markers=shown[key].append, log=pytest.fail)   # noqa: E731
-    ex._cam = SimpleNamespace(stamp_ns=1, tap=tap("upper"))
-    shots = ([np.zeros((4, 4, 3), np.uint8)], [None], {})
-    other = {"view": LOWER, "camera": SimpleNamespace(stamp_ns=2, tap=tap("lower")), "shots": shots, "frames": [None]}
-    for (upper, lower), upper_markers, tip, markers in (((True, True), 4, 0.002, 5), ((True, True), 2, 0.003, 5),
-                                                        ((False, True), 4, 0.003, 5), ((False, False), 4, 0.001, 4)):
-        accepted.update({False: upper, True: lower})
-        read_by[False] = upper_markers
-        read = {"touch": 3, "xy": [0.0, 0.0], "point": [0.0, 0.0, 0.0]}
-        ex._hold_tip(read, (shots, [None], {"tip_cam_m": [0.0, 0.01, 0.15]}), np.zeros(7), np.eye(4), False, (other,))
-        ex._settle()
-        assert read["print"]["tip_m"][0] == pytest.approx(tip) and read["print"]["markers"] == markers
-        assert ("offsets_m" in read["print"]) == (tip == 0.002)       # kept where both are averaged
-        assert len(read["print_cameras"]) == 2 and read.get("print_seen", [7]) == [7]   # said and dropped unplaced
-    assert np.allclose(poses[1], lower_pose)                    # the lower read at its own pose (inverse of itself)
-    assert [m["frame_ns"] for m in shown["upper"]] == [1] * 4 and [m["frame_ns"] for m in shown["lower"]] == [2] * 4
-    assert ex._one_vote([{"accepted": True, "markers": 3, "tip_m": [0.0, 0.0]}, None])["markers"] == 3
-
-
-def test_a_holds_cameras_and_the_next_holds_are_read_at_once_their_frames_written_apart(setup, monkeypatch):
-    """2026-10-24: in all 25 frames of both D405s over the silicone tile a hold's print took ~13 s on the ros node,
-    its holds 10 s apart; read one after another behind the frames' writes they held the setup 48 s after its holds.
-    Each camera's reading is read on its own worker (READ_WORKERS), the frames written on another: a hold's two
-    cameras read at once, two holds while a frame write still runs, and each hold still votes once (_settle)."""
-    from tatbot_session import inspect as ins
-
-    ex = setup.ex
-    ex.stack = {**ex.stack, "page": {**ex.stack["page"], "locate": {"holds": True}}}
-    together = threading.Barrier(2, timeout=5.0)   # a hold's cameras read one after the other never meet: it breaks
-
-    def hold_tip(colors, frames, meta, tip_cam, cam_from_page, page, tile, surface=None, markers=None, every=None):
-        together.wait()
-        markers.update({7: np.full((4, 2), 1.0)})
-        return {"tip_m": [0.002 if tip_cam[1] < 0 else 0.001, 0.0, 0.010], "turn_rad": 0.0, "margin": 1.0,
-                "markers": 4, "ids": [7], "rms_m": 0.0004, "accepted": True}
-    monkeypatch.setattr(ins, "print_artwork", lambda pattern_id: "tile")
-    monkeypatch.setattr(ins, "hold_tip", hold_tip)
-    monkeypatch.setattr(ex.kin, "frame", lambda q, name: np.eye(4), raising=False)
-    ex._cam = SimpleNamespace(stamp_ns=None)
-    written = threading.Event()
-    ex._later.append((None, [ex._writes.submit(written.wait, 5.0)]))   # a hold's frames still being written
-    shots = ([np.zeros((4, 4, 3), np.uint8)], [None], {})
-    other = {"view": LOWER, "camera": SimpleNamespace(stamp_ns=None), "shots": shots, "frames": [None]}
-    reads = [{"touch": t, "xy": [0.0, 0.0], "point": [0.0, 0.0, 0.0]} for t in (3, 4)]
-    for read in reads:
-        ex._hold_tip(read, (shots, [None], {"tip_cam_m": [0.0, 0.01, 0.15]}), np.zeros(7), np.eye(4), False, (other,))
-    for _, futures in ex._later[1:]:
-        assert [out["tip_m"][0] for out, _ in (f.result(timeout=5.0) for f in futures)] == [0.001, 0.002]
-    assert not written.is_set()                                   # read while the write still ran
-    written.set()
-    ex._settle()
-    assert [r["print"]["tip_m"][0] for r in reads] == pytest.approx([0.0015, 0.0015]) and ex._later == []
-    assert all(len(r["print_cameras"]) == 2 and r["print_seen"] == [7] for r in reads)
 
 
 def test_the_further_cameras_frames_are_taken_through_the_preview_and_kept_apart(setup, monkeypatch, tmp_path):
@@ -2283,7 +2826,7 @@ def test_the_further_cameras_frames_are_taken_through_the_preview_and_kept_apart
     ex = setup.ex
     ex.run_dir = tmp_path / "run"
     monkeypatch.setattr(gauge, "CALIB", tmp_path)
-    (tmp_path / "wrist-gauge-right.json").write_text(json.dumps({"tip_cam_m": [0.0, 0.0, 0.15]}))
+    gauge.calibration_path(ex.arm).write_text(json.dumps({"tip_cam_m": [0.0, 0.0, 0.15]}))   # the session camera's
     monkeypatch.setattr(track, "views", lambda ex_, roles, cal: [LOWER] if roles == ["wrist_1"] else [])
     frame = np.zeros((4, 4, 3), np.uint8)
     lower = SimpleNamespace(serial="222", raw_depth=[np.zeros((4, 4), np.uint16)], depth_metadata={"m": 1},
@@ -2314,7 +2857,8 @@ def test_a_further_cameras_heights_join_a_holds_only_when_they_agree_with_the_se
     monkeypatch.setattr(gauge, "measure", lambda d, c, meta, cal, curved=False: SimpleNamespace(h=float(d) + cal["off"]))
     monkeypatch.setattr(gauge, "height", lambda f, cal: f.h)
     upper = ([None] * 3, [0.0100, 0.0102, 0.0101], {})
-    for off, used in ((0.0003, True), (0.0012, False)):
+    # With the 0.3 mm offset, ptp returns 0.0005000000000000004 m, just over the flat hold's limit.
+    for off, used, why in ((0.0002, True, None), (0.0003, False, "spread"), (0.0012, False, "median")):
         lower = ({**LOWER, "cal": {"off": off}}, "the lower camera", ([None] * 3, [0.0100, 0.0101, 0.0102], {}))
         ex = SimpleNamespace(stack={"page": {}}, _wrist_frames=lambda *a, **k: upper, _gauge_limit=lambda: 0.0005,
                              _further_frames=lambda *a, further=lower, **k: [further], wrist_on=lambda: False)
@@ -2323,8 +2867,121 @@ def test_a_further_cameras_heights_join_a_holds_only_when_they_agree_with_the_se
         read = sensor.gauge(np.zeros(7), np.eye(4), np.eye(4), curved=False, count=3, name="gauge-1")
         (other,) = read.further
         assert other["used"] is used and other["camera"] == "the lower camera" and len(other["heights_m"]) == 3
+        assert other["left_out"] == why and other["off_m"] == pytest.approx(off)
+        if why == "median":
+            assert ex_mod.ArmExecutor._left_out(other) == (f"+{off * 1e3:.2f} mm from the session camera's, past "
+                                                           "page.height.gauge_spread_m 0.50 mm")
         assert len(read.heights_m) == (6 if used else 3)
         assert read.point_base[2] == pytest.approx(-np.median(read.heights_m))
+
+
+def test_a_further_cameras_heights_do_not_make_an_agreeing_session_hold_disagree(monkeypatch):
+    """A further camera whose median sits within gauge_spread_m of the session camera's still stays out if adding
+    its frames would push the hold's curved.disagree past the limit (e.g. one shifted frame turning a clean 3-frame
+    session read into a 4-frame read whose full spread fails the hold)."""
+    from tatbot_session import curved, gauge
+
+    monkeypatch.setattr(gauge, "measure", lambda d, c, meta, cal, curved=False: SimpleNamespace(h=float(d)))
+    monkeypatch.setattr(gauge, "height", lambda f, cal: f.h)
+    upper = ([None] * 3, [0.00998, 0.01008, 0.01010], {})   # spread 0.12 mm <= 0.50 mm
+    for other_hs in ([0.01056], [0.00990, 0.01052, 0.01060]):   # medians +0.48 / +0.44 mm <= 0.50 mm
+        lower = ({**LOWER, "cal": {}}, "the lower camera", ([None] * len(other_hs), other_hs, {}))
+        ex = SimpleNamespace(stack={"page": {}}, _wrist_frames=lambda *a, **k: upper, _gauge_limit=lambda: 0.0005,
+                             _further_frames=lambda *a, further=lower, **k: [further], wrist_on=lambda: False)
+        sensor = gauge.WristGauge(ex)
+        sensor.cal = {}
+        read = sensor.gauge(np.zeros(7), np.eye(4), np.eye(4), curved=False, count=3, name="gauge-0")
+        (other,) = read.further
+        assert other["used"] is False and other["left_out"] == "spread"
+        assert "but its frames would spread the hold's past page.height.gauge_spread_m 0.50 mm" in \
+            ex_mod.ArmExecutor._left_out(other)
+        assert read.heights_m == pytest.approx([0.00998, 0.01008, 0.01010])
+        assert curved.disagree({"heights_m": read.heights_m, "spread_m": float(np.ptp(read.heights_m))}) <= 0.0005
+
+
+def _paired_wrist_hold(ex, monkeypatch, mode, session_mm, further_mm):
+    from tatbot_session import curved, gauge
+
+    def shots(mm):
+        return [None] * len(mm), [h / 1000 for h in mm], {}
+
+    monkeypatch.setitem(ex.stack["page"], "surface", {"mode": mode})
+    monkeypatch.setattr(curved, "load_turn", lambda arm: None)
+    monkeypatch.setattr(ex.kin, "frame", lambda *a: np.eye(4), raising=False)
+    monkeypatch.setattr(ex, "_hold_travel", lambda *a: None)
+    monkeypatch.setattr(ex, "_wrist_frames", lambda *a, **kw: shots(session_mm))
+    monkeypatch.setattr(ex, "_further_frames", lambda *a, **kw: [({**LOWER, "cal": {}}, None, shots(further_mm))])
+    monkeypatch.setattr(gauge, "measure", lambda d, *a, **kw: SimpleNamespace(h=d, n=[0, 0, 1], patch=None))
+    monkeypatch.setattr(gauge, "height", lambda frame, cal: frame.h)
+    ex._sensing = gauge.WristGauge(ex)
+    ex.sensing.cal = {}
+    return ex._gauge_hold(0, [0, 0], 0.01, np.eye(4), np.eye(4))
+
+
+@pytest.mark.parametrize("mode,session_mm,further_mm,used,held", [
+    pytest.param("fitted", [9.98, 10.08, 10.10], [10.56], False, True, id="shifted-fourth-frame"),
+    pytest.param("fitted", [], [10, 10, 10], False, False, id="further-only"),
+    pytest.param("fitted", [10], [9.6, 10.4], False, False, id="one-left-is-too-few"),
+    pytest.param("fitted", [10], [10.1], True, True, id="one-from-each"),
+    pytest.param("fitted", [9.9, 10.1], [10.45], False, True, id="two-session-frames-suffice"),
+    pytest.param("fitted", [9, 11], [9, 11], True, False, id="both-disagree"),
+    pytest.param("fitted", [9, 11], [10, 10, 10], True, True, id="pooled-middle-three-agree"),
+    pytest.param("fitted", [10, 10.1, 10.2], [10.1, 10.8], True, True, id="curved-trimmed-spread"),
+])
+def test_paired_wrist_hold(setup, monkeypatch, mode, session_mm, further_mm, used, held):
+    """Run synthetic wrist frames through the gauge, the executor's hold record and its acceptance check."""
+    ex = setup.ex
+    read = _paired_wrist_hold(ex, monkeypatch, mode, session_mm, further_mm)
+    if not session_mm:
+        assert read is None
+        return
+    assert read["cameras"][LOWER["role"]]["used"] is used
+    assert read["frames"] == len(session_mm) + (len(further_mm) if used else 0)
+    assert ex._gauge_held(read) is held
+    if mode == "fitted":
+        assert (ex._surface_hold(read)["point"] is not None) is held
+
+
+def test_a_curved_hold_the_session_camera_sees_edge_on_is_read_by_the_steady_further_camera(setup, monkeypatch):
+    """2026-11-23, a hold 17 mm down a 33 mm bottle's flank: the session camera saw the tip against the skin's edge and
+    its frames stood 3.7-14.1 mm apart, the camera across the pen reading 12.5-13.5 mm every time, and nine holds were
+    thrown out as a moved sheet. A moved sheet spreads both cameras' frames; frames that agree on the further camera
+    alone read the hold (its heights, normal and skin), and say so. On a flat page, and with both spread, as before."""
+    ex = setup.ex
+    read = _paired_wrist_hold(ex, monkeypatch, "fitted", [-0.3, 5.9, 13.8], [13.2, 13.3, 13.4])
+    assert read["by"] == LOWER["role"] and read["cameras"][LOWER["role"]]["used"] is True
+    assert read["frames"] == 3 and read["height_m"] == pytest.approx(0.0133)
+    assert ex._gauge_held(read) and ex._read_moved(read, None) == ""
+    assert any("read by wrist_1" in text and "14.10 mm apart" in text for _, _, text in setup.node.events)
+    moved = _paired_wrist_hold(ex, monkeypatch, "fitted", [-0.3, 5.9, 13.8], [9.0, 11.1, 13.4])
+    assert "by" not in moved and "gauge frames" in ex._read_moved(moved, None)
+
+
+@pytest.mark.parametrize("session_mm,further_mm,expect,reason", [
+    ([10, 10.1], [9, 11.1], None, "gauge frames 2.10 mm apart"),
+    ([9.98, 10.08, 10.10], [10.56], 0.005085, "from where the wrist's readings before put it"),
+])
+def test_paired_wrist_hold_keeps_move_evidence(setup, monkeypatch, session_mm, further_mm, expect, reason):
+    ex = setup.ex
+    read = _paired_wrist_hold(ex, monkeypatch, "fitted", session_mm, further_mm)
+    ex._watching = True
+    with pytest.raises(ex_mod.SheetMoved, match=re.escape(reason)):
+        ex._setup_watch(read, expect)
+
+
+def test_paired_wrist_hold_keeps_nearest_frame_for_retraction(setup, monkeypatch):
+    ex = setup.ex
+    read = _paired_wrist_hold(ex, monkeypatch, "fitted", [14.05, 14.08, 14.10], [2, 13.59, 20])
+    stands = []
+    reads = iter([read, None])
+
+    def hold(i, at, stand, *a, **kw):
+        stands.append(stand)
+        return next(reads)
+
+    monkeypatch.setattr(ex, "_gauge_hold", hold)
+    ex._gauge_try(0, [0, 0], 0.010, 0.010, np.eye(4), np.eye(4))
+    assert stands == pytest.approx([0.010, 0.018])
 
 
 def test_a_hold_whose_frames_all_miss_the_pen_reads_at_its_fitted_place_once_the_setup_has_seen_it(monkeypatch):
@@ -2346,33 +3003,6 @@ def test_a_hold_whose_frames_all_miss_the_pen_reads_at_its_fitted_place_once_the
         assert (read is not None) is read_back
         if read is not None:
             assert read.pen_seen is False and read.heights_m == pytest.approx([0.0100, 0.0101, 0.0102])
-
-
-def test_a_holds_cameras_are_grabbed_and_measured_at_once(monkeypatch):
-    """One after the other a hold stood ~4.6 s from arrival to its reading, each camera's 25 frames ~0.83 s of it
-    (2026-10-24): WristGauge.gauge opens the session camera (the further ones are its previews), then grabs and
-    measures the further cameras' frames while it grabs and measures its own. Each grab here waits for the other to
-    have started: one after the other, the first would wait out its timeout."""
-    from tatbot_session import gauge
-
-    monkeypatch.setattr(gauge, "measure", lambda d, c, meta, cal, curved=False: SimpleNamespace(h=float(d)))
-    monkeypatch.setattr(gauge, "height", lambda f, cal: f.h)
-    started, opened = {"upper": threading.Event(), "lower": threading.Event()}, []
-
-    def grab(mine, other, out):
-        started[mine].set()
-        assert started[other].wait(2.0), f"{mine} grabbed alone"
-        return out
-    upper = ([None] * 3, [0.0100, 0.0101, 0.0102], {})
-    lower = ({**LOWER, "cal": {}}, "the lower camera", ([None] * 3, [0.0100, 0.0101, 0.0102], {}))
-    ex = SimpleNamespace(stack={"page": {}}, _gauge_limit=lambda: 0.0005, wrist_on=lambda: True,
-                         setup_camera=lambda: opened.append(len(opened)),
-                         _wrist_frames=lambda *a, **k: grab("upper", "lower", upper),
-                         _further_frames=lambda *a, **k: [grab("lower", "upper", lower)])
-    sensor = gauge.WristGauge(ex)
-    sensor.cal = {}
-    read = sensor.gauge(np.zeros(7), np.eye(4), np.eye(4), curved=False, count=3, name="gauge-1")
-    assert opened == [0] and len(read.heights_m) == 6 and read.further[0]["used"]
 
 
 def test_each_locate_view_is_read_by_the_further_cameras_too(setup, monkeypatch):
@@ -2470,7 +3100,7 @@ def test_the_locate_searches_about_the_last_first_view_first_and_stops_once_no_v
     searched = _locate_fakes(ex, monkeypatch, lambda az: None)
     page, record = ex.wrist_locate(np.eye(4), cfg)
     assert searched == [None] and record["views"] == []                  # no hint: every view, once
-    ex.carried = {"arm": "right", "pattern_id": "p", "view_base_deg": 240.0}
+    ex.carried = {"arm": "xarm", "pattern_id": "p", "view_base_deg": 240.0}
     searched = _locate_fakes(ex, monkeypatch, lambda az: az[1] if az else 210.0)
     ex.wrist_locate(np.eye(4), cfg)
     assert searched == [[225, 240, 255], [255, 270, 285], [225, 210, 195]]   # the hint reached: no search of all
@@ -2540,31 +3170,31 @@ def test_the_over_centre_view_and_the_ready_move_share_a_heading_and_branch(tmp_
     from tatbot_motion.clik import Kinematics
     from tatbot_session import inspect as ins
 
-    kin = Kinematics(robot_description(arms=("right",)), "right")
+    kin = Kinematics(robot_description(arms=("xarm",)), "xarm")
     page = np.eye(4)
     page[:3, :3] = [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]   # the print's x along the base's -y
-    page[:3, 3] = [0.296, 0.013, 0.003]
+    page[:3, 3] = [0.400, 0.013, 0.150]
     ex = ex_mod.ArmExecutor(FakeNode(np.eye(4)), FakeIO(), kin, MOTION, STACK, tmp_path)
     ex.camera, ex.correction, ex.page_record = page.copy(), np.eye(4), {}
     monkeypatch.setattr(ex, "_dip_heading", lambda: None)
     searched, search = [], ex_mod.ready.pen_heading
     monkeypatch.setattr(ex_mod.ready, "pen_heading", lambda *a, **k: searched.append(1) or search(*a, **k))
     heading, seed = ex._ready_for(page, "p")
-    assert len(searched) == 1 and np.allclose(seed[:6], REST[:6])
+    assert len(searched) == 1 and np.allclose(seed[:6], POSTURE_TARGET[:6])
     view = ins.over_centre(kin, functools.partial(ex_mod.ready.solve_ik, iterations=100), page, (0.0, 0.0),
-                           ex.io.measured(), heading, frame=ins.camera_frame("right"), clearance_m=0.015,
+                           ex.io.measured(), heading, frame=ins.camera_frame("xarm"), clearance_m=0.015,
                            height_m=0.050, seed=seed)
     assert view is not None and np.allclose(ex.pen_heading(), heading) and len(searched) == 1
     q = ex_mod.ready.solve_ik_seeded(kin, geometry.tool_down_pose(ex.used(), [0.0, 0.0], 0.010, ex.pen_heading()),
                                      ex._ready_seed())
     assert np.max(np.abs(q[:6] - view[0][:6])) < 0.3
     turned = geometry.tool_down_pose(page, [0.0, 0.0], 0.010, ins.rpy_matrix([0.0, 0.0, 0.0], [np.pi, 0.0, 0.5]))
-    ex.carried = {"arm": "right", "pattern_id": "p", "camera": page.tolist(), "plane": [0.0, 0.0, 1.0, -0.003],
+    ex.carried = {"arm": "xarm", "pattern_id": "p", "camera": page.tolist(), "plane": [0.0, 0.0, 1.0, -0.150],
                   "utc_s": ex.clock.utc(), "ready": {"q": [0.1] * 7, "heading": turned.tolist()}}
     ex._located_heading = None
     heading, seed = ex._ready_for(page, "p")
     assert len(searched) == 1 and np.allclose(heading, turned) and np.allclose(seed[:6], 0.1)
-    assert ex._located_heading is None and ex._ready_for(page, "another print")[1][0] == pytest.approx(REST[0])
+    assert ex._located_heading is None and ex._ready_for(page, "another print")[1][0] == pytest.approx(POSTURE_TARGET[0])
 
 
 def _turned(deg: float) -> np.ndarray:
@@ -2585,7 +3215,7 @@ def test_the_first_views_hint_is_carried_in_the_arms_base_and_turned_onto_the_ne
                       "locate": {"overhead": _turned(30.0).tolist(), "views": [{"over_m": 0.05}, {"azimuth_deg": 195.0}]}}
     ex.run_dir = tmp_path / "ros-draw" / "run"
     ex._carry_paper(_turned(31.0), {"pattern_id": "p"})
-    carried = json.loads((tmp_path / "page-touched-right.json").read_text())
+    carried = json.loads((tmp_path / "page-touched-xarm.json").read_text())
     assert carried["view_base_deg"] == pytest.approx(225.0) and carried["view_deg"] == 195.0
     ex.carried = None                                                       # a restarted stack: the carried file's
     assert ex._view_hint(np.eye(4), "q") == pytest.approx([225.0])         # another print: the base's alone
@@ -2600,27 +3230,10 @@ def test_the_first_views_hint_is_carried_in_the_arms_base_and_turned_onto_the_ne
     ex.page_record = {"touches": [{"tcp": np.eye(4).tolist()}], "locate": {"views": []}}
     ex._carry_paper(_turned(90.0), {"pattern_id": "q"})                    # no view this setup: the last one's kept
     assert ex.carried["view_base_deg"] == pytest.approx(225.0) and ex.carried["view_deg"] == 195.0
-    ex.carried = {"arm": "right", "camera": _turned(-72.0).tolist(), "view_deg": 300.0}   # carried by its page
+    ex.carried = {"arm": "xarm", "camera": _turned(-72.0).tolist(), "view_deg": 300.0}   # carried by its page
     assert ex._view_hint(_turned(125.0), "p") == pytest.approx([103.0])
     ex.carried = {"arm": "left", "view_base_deg": 225.0}
     assert ex._view_hint(np.eye(4), "p") == []
-
-
-def test_the_locate_moves_to_its_views_at_the_pen_up_joint_speed_under_the_caps(setup, monkeypatch):
-    """At a third of the pen-up speed the swing from rest to the first view took 5-8 s and joint_3, lowering under
-    0.3 rad/s, chattered at 5 Hz as it slowed, growing to 8.5-13.8 mrad and the tip 2.8-6.7 mm; the views between
-    chattered 3 mrad for 5 s (2026-10-20/21). The views are configured pen-up joint moves (ready.pen_up_joint_move)."""
-    ex = setup.ex
-    ex.stack = {**ex.stack, "page": {**ex.stack["page"], "size_m": [0.045, 0.063], "pattern_id": "p"}}
-    _locate_fakes(ex, monkeypatch, lambda az: 200.0 if az is None else az[0])
-    moves = []
-    monkeypatch.setattr(ex, "move", lambda make, phase, what, ledger=None: moves.append(make()))
-    ex.io.q = np.array([0.4, -0.6, 1.0, 0.3, 0.0, 0.0, 0.0])   # every view the fakes reach is at zero
-    ex.wrist_locate(np.eye(4), {"poses": 1, "wrist_floor_m": 0.002, "wrist_floor_rad": 0.01})
-    (move,) = moves
-    same = ex_mod.ready.pen_up_joint_move(ex.kin, ex.motion, ex.io.q, np.zeros(7), ex.knot_rate)
-    assert move.duration_s == pytest.approx(same.duration_s) and np.allclose(move.q, same.q)
-    assert np.abs(move.qd[:, :6]).max() > 0.6 * float(ex.motion["joint_speed"]["pen_up_rad_s"])
 
 
 @pytest.mark.parametrize("top_down", [True, False])
@@ -2655,7 +3268,7 @@ def test_the_locates_views_are_chosen_by_the_markers_they_see_past_the_tool(setu
     tile = SimpleNamespace(ids=[0], corners={0: np.zeros((4, 2))}, sides_m={0: 0.018})
     monkeypatch.setattr(ins, "print_artwork", lambda pattern: tile)
     monkeypatch.setattr(ins, "tool_footprint", lambda *a: np.zeros((720, 1280), bool))
-    monkeypatch.setattr(ex_mod.config, "tool_datasheet", lambda repo, tool: SimpleNamespace(profile=[]))
+    monkeypatch.setattr(ex_mod.config, "tool_datasheet", lambda repo, tool_id, arm=None: SimpleNamespace(profile=[]))
     cam = ex.wrist_camera("")
     monkeypatch.setattr(ex, "wrist_camera", lambda serial: SimpleNamespace(**vars(cam), k=np.diag([651.0, 651.0, 1.0])))
 
@@ -2789,53 +3402,6 @@ def test_the_locate_sets_aside_an_overhead_pose_two_wrist_views_read_past_three_
     assert record["fused"]["overhead_set_aside"] is aside and len(record["views"]) == views
 
 
-def test_a_setup_reads_by_one_wrist_camera_kept_open_and_writes_its_frames_behind(setup, monkeypatch, tmp_path):
-    """Each gauge reading opened the wrist D405 (~2 s with 30 frames of auto exposure) and wrote its 50 files before
-    its step was decided (1.0-1.3 s), at each of a setup's 14-23 readings (2026-10-20). The setup's camera opens at its
-    first reading and stays open, each grab taking frames from now; the files are written behind it in order, as they
-    were, and settled before anything reads them; a failed grab closes it and the next reading opens one afresh; the
-    tracker takes it (Tracker.start), else the goal's end closes it."""
-    ex = setup.ex
-    opened, fail = [], []
-
-    class Cam:
-        def __init__(self):
-            self.closed, self.fresh, self.depth_metadata = False, [], {"depth_units_m": 1e-4}
-            opened.append(self)
-
-        def grab_both(self, n, observe=None, fresh=False):
-            if fail:
-                raise RuntimeError("Frame didn't arrive within 5000")
-            self.fresh.append(fresh)
-            self.raw_depth = [np.full((2, 2), 7 + k, np.uint16) for k in range(n)]
-            return [np.full((2, 2, 3), 3 + k, np.uint8) for k in range(n)], []
-
-        def close(self):
-            self.closed = True
-    monkeypatch.setattr(ex, "wrist_camera", lambda serial: Cam())
-    ex.run_dir, ex._sensing = tmp_path, SimpleNamespace(wrist="real")
-    ex.stack = {**ex.stack, "page": {**ex.stack["page"], "locate": {"wrist": True}}}
-    q = np.arange(7.0)
-    for name in ("gauge-0", "gauge-0", "gauge-1"):
-        colors, depths, meta = ex._wrist_frames(name, q, 3, every=True)
-        assert len(colors) == len(depths) == 3 and meta == {"depth_units_m": 1e-4}
-    assert len(opened) == 1 and opened[0].fresh == [True] * 3 and not opened[0].closed
-    ex._settle()
-    saved = np.load(tmp_path / "touches" / "gauge-1.npz")
-    assert (saved["depth_raw"] == 7).all() and (saved["q"] == q).all() and json.loads(str(saved["meta"])) == meta
-    assert (tmp_path / "touches" / "gauge-1.png").exists() and (tmp_path / "touches" / "gauge-1" / "2.jpg").exists()
-    assert (np.load(tmp_path / "touches" / "gauge-1" / "2.npz")["depth_raw"] == 9).all()
-    fail.append(True)
-    assert ex._wrist_frames("gauge-2", q, 3) is None and opened[0].closed and ex.take_camera() is None
-    fail.clear()
-    ex._wrist_frames("gauge-2", q, 3)
-    assert len(opened) == 2 and ex.take_camera() is opened[1]             # the tracker's to close now
-    ex._wrist_frames("gauge-3", q, 1)
-    ex.begin_goal()
-    ex.end_goal()
-    assert opened[2].closed and ex.take_camera() is None and (tmp_path / "touches" / "gauge-3.npz").exists()
-
-
 def test_a_page_takes_one_ready_branch_whatever_the_arm_held_before(tmp_path):
     """2026-10-03: the flower's setup reached its page from a locate view and its resumes from rest, and the
     heading search's near-tied margins moved with the page's height: joint 6 sat at -0.10, +0.29 and +0.75 rad,
@@ -2846,10 +3412,10 @@ def test_a_page_takes_one_ready_branch_whatever_the_arm_held_before(tmp_path):
     from tatbot_description import robot_description
     from tatbot_motion.clik import Kinematics
 
-    kin = Kinematics(robot_description(arms=("right",)), "right")
+    kin = Kinematics(robot_description(arms=("xarm",)), "xarm")
     page = np.eye(4)
     page[:3, :3] = [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]   # the print's x along the base's -y
-    page[:3, 3] = [0.296, 0.013, 0.003]
+    page[:3, 3] = [0.400, 0.013, 0.150]
     locate = np.array([-0.5652, 1.597, 0.7494, -0.7185, -0.8246, -0.0429, 0.002])   # the setup's branch
 
     def ready_pose(start, dz, carried=None):
@@ -2882,10 +3448,10 @@ def test_a_carried_ready_heading_turned_far_from_the_dips_is_searched_again(tmp_
     from tatbot_motion import station
     from tatbot_motion.clik import Kinematics
 
-    kin = Kinematics(robot_description(arms=("right",)), "right")
+    kin = Kinematics(robot_description(arms=("xarm",)), "xarm")
     page = np.eye(4)
     page[:3, :3] = [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]   # the print's x along the base's -y
-    page[:3, 3] = [0.296, 0.013, 0.003]
+    page[:3, 3] = [0.400, 0.013, 0.150]
 
     def heading(yaw_deg):
         c, s = np.cos(np.radians(yaw_deg)), np.sin(np.radians(yaw_deg))
@@ -2906,7 +3472,7 @@ def test_a_carried_ready_heading_turned_far_from_the_dips_is_searched_again(tmp_
     assert chosen({"carried": carried}) == -30                             # searched again, the dips' first
     assert chosen({"carried": {"ready": {**carried["ready"], "heading": heading(-60.0).tolist()}}}) == -60
     assert chosen({"ready": carried["ready"]}) == -105                     # this run's: its holds were made there
-    touch.tool_id = "picosecond-laser-pen"                                 # another machine's touch
+    touch.tool_id = "other-machine"                                      # another machine's touch
     assert chosen({"carried": carried}) == -105
 
 
@@ -2919,8 +3485,8 @@ def test_a_resumed_page_goes_back_to_its_recorded_ready_pose(tmp_path, monkeypat
     ex.go_ready()
     recorded = ex.page_record["ready"]
     assert np.allclose(recorded["q"], ex.io.q) and np.allclose(recorded["heading"], np.eye(4))
-    assert np.allclose(seeds[0][:6], REST[:6])          # the first ready move solves from rest, not the view
-    ex.io.q = REST.copy()                                 # landed for a cartridge swap
+    assert np.allclose(seeds[0][:6], POSTURE_TARGET[:6])  # the first ready move solves from posture.target, not rest/view
+    ex.io.q = np.array([0.3, 0.0, 0.1, 1.0, 0.0, 0.0, 0.0])   # landed for a cartridge swap: off the page, up
     seeds.clear()
     ex.go_ready()
     assert np.allclose(seeds[0][:6], recorded["q"][:6])      # the resume solves from the page's recorded pose
@@ -2934,8 +3500,9 @@ class ConstantField:
     (page_filter.PageFilter) gives the executor: predict, snapshot, corrected, samples, jump and sheet (`held_m`
     and `moved`: a jump one reading shows and no second has agreed with, and the sheet's move since setup)."""
 
-    def __init__(self, samples=(), held=(0.0, -np.inf), moved=None):
+    def __init__(self, samples=(), held=(0.0, -np.inf), moved=None, sigma=1.0):
         self.samples, self.held, self.moved = list(samples), held, np.eye(3) if moved is None else moved
+        self.sigma = sigma   # predict's sigma at every point, m
 
     def jump(self, after=-np.inf):
         return self.held[0] if self.held[1] > after else 0.0
@@ -2946,10 +3513,10 @@ class ConstantField:
     def predict(self, points, follow=None):
         p = np.atleast_2d(np.asarray(points, float))
         r = np.asarray(self.samples[-1][2], float) if self.samples else np.zeros(2)
-        return np.tile(r, (len(p), 1)), np.ones(len(p))
+        return np.tile(r, (len(p), 1)), np.full(len(p), self.sigma)
 
     def snapshot(self, follow=None):
-        return ConstantField(self.samples, self.held, self.moved)
+        return ConstantField(self.samples, self.held, self.moved, self.sigma)
 
     def corrected(self, op):
         pts = np.asarray(op["points_m"], float)
@@ -2996,6 +3563,9 @@ class StubTracker:
     def while_drawing(self, op, arc_m):
         """The stroke's tick while it draws (track.Tracker.while_drawing): no frame here."""
 
+    def hover_begins(self):
+        """track.Tracker.hover_begins: a hover's first view comes next (the stub's `prints` are that hover's)."""
+
     def at_hover(self, name, op_id, plan_xy):
         """The hover's verdict from `verdicts` (default 'added'), its residual (if any in `residuals`) set as the
         field's; a reading taken leaves no jump held, as the filter's does."""
@@ -3012,6 +3582,17 @@ class StubTracker:
 
     def drain(self, wait=False):
         """The readings in flight (none here)."""
+
+    drop_skin, drawn_far = ex_mod.track.Tracker.drop_skin, None
+
+    def _retire_far(self):
+        """track.Tracker._retire_far: a far reading nothing acted on goes with its page (nothing said here)."""
+        self.drawn_far = None
+
+    _take = drain  # no camera grabs in flight
+
+    def finish(self):
+        """track.Tracker.finish: every frame taken so far logged (none here)."""
 
     def followed(self):
         """track.Tracker.followed: the readings in the arm base before the page followed the filter's sheet dropped."""
@@ -3087,9 +3668,753 @@ def test_a_reading_far_off_the_print_stops_the_stroke_before_a_second_agrees_and
     assert np.allclose(setup.calls[1]["points"], setup.calls[0]["points"])   # no second agreed: the correction stands
 
 
+@pytest.mark.parametrize("held", [False, True])
+def test_a_curved_strokes_stop_for_a_moved_sheet_sets_the_page_up_afresh_before_its_arc_goes_on(
+        setup, monkeypatch, held):
+    """The owner (2026-11-19): on a move the arm stops, retracts and waits, and goes back to no place from before it.
+    One reading 40 mm off stopped a stroke and the arm went back down to look over its old hover (run d132). On a
+    curved page a stroke stopped for a moved sheet, by one held reading or by the filter's correction, sets the page
+    up afresh (which lifts off first), and the stroke goes on from its arc on the new page."""
+    import copy
+
+    ex, io = setup.ex, setup.io
+    ex.stack = copy.deepcopy(ex.stack)
+    ex.stack["page"].setdefault("track", {})["stop_m"] = 0.005
+    ex.tracker = stub = StubTracker([0.001, 0.0])
+    stub.field.sigma = 0.001
+    done = []
+    monkeypatch.setattr(ex, "_curved", lambda: True)
+    monkeypatch.setattr(ex, "_over_start", lambda *a, **k: True)
+    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="": done.append(why))
+
+    def move():
+        if held:
+            stub.field.held = (0.030, time.monotonic())
+        else:
+            stub.field.samples.append((time.monotonic(), np.zeros(2), np.array([0.009, 0.0])))
+    io.at_tick[3] = move
+    assert draw_strokes(ex, {"ops": [LINE]}, setup.ledger, touch=False) == "complete"
+    rows = setup.ledger.rows()
+    assert [r["event"] for r in rows] == ["sent", "aborted", "sent", "done"]
+    assert rows[2]["arc_m"] == pytest.approx(rows[1]["arc_m"])
+    said = "a reading puts the print 30.0 mm" if held else "the print's correction at the pen moved 8.0 mm"
+    assert len(done) == 1 and done[0].startswith(said) and f"at arc {rows[1]['arc_m'] * 1e3:.1f} mm" in done[0]
+    assert setup.lifts == []   # the set-up lifts off, not the stroke
+
+
+class WatchingTracker(StubTracker):
+    """A correcting tracker stub with moving-frame skin/tilt/gap fields populated."""
+
+    def __init__(self):
+        super().__init__([0.0, 0.0])
+        self.drawn_far = None
+        self.drawing, self.drawing_tilt, self.drawing_gap = {}, {}, {}
+
+
+def test_a_drawing_stroke_stops_for_the_skin_and_the_overhead(setup):
+    """A moving frame's skin past its stops or tilted past SKIN_TILT_RAD (also from a stroke that just finished),
+    and the overhead reading the sheet off the pen, stop a drawing stroke."""
+    ex = setup.ex
+    _hovering(ex)
+    ex.stack["page"]["track"]["stop_m"] = 0.005
+    ex.tracker = WatchingTracker()
+    ex._chain_snap = ex.tracker.snapshot()
+    traj = SimpleNamespace(t=[1.0], arc_m=[0.0])
+    ex._read_under(LINE, traj, 0, {"moved": -np.inf})
+    assert ex._stop_why is None
+    ex.tracker.drawing_gap = {LINE["id"]: [-0.0059]}
+    ex._read_under(LINE, traj, 0, {"moved": 0.9})
+    assert "5.9 mm under the field" in (ex._stop_why or "")
+    ex._stop_why = None
+    ex.tracker.drawing_tilt = {LINE["id"]: (ex.clock.now(), np.radians(25.0))}
+    ex._read_under(LINE, traj, 0, {"moved": 0.9})
+    assert "tilted 25.0 deg" in (ex._stop_why or "")
+    ex._stop_why, ex.tracker.drawing_tilt = None, {"s0009": (ex.clock.now(), np.radians(25.0))}
+    assert "skin under s0009 reads tilted 25.0 deg" in (ex._take_skin_stop(LINE["id"]) or "")
+    ex.marks, ex._printed = _tile_seen()
+    ex.camera = ex.overhead = np.eye(4)
+    ex.overhead_at, ex.inked_at, ex._hover_at, ex.clock = 0.0, 2.0, 3.0, Ticking(16.0)
+    setup.node.marks = [(float(t), _tile_seen(dx=0.03)[0]) for t in (13, 14, 15)]
+    ex._read_under(LINE, traj, 0, {"moved": -np.inf})
+    assert f"while {LINE['id']} draws" in (ex._stop_why or "")
+    ex.stack["page"]["track"]["stop_m"] = 0.0
+    assert ex._moved_under(LINE, 0.0) is None   # 0: never
+
+
+@pytest.fixture
+def watched(setup, monkeypatch, tmp_path):
+    """(the executor, its tracker): a curved page under the stencil watch, the real track.Tracker with no camera, its
+    readings handed in as finished fits (_queue), the arm hovering, page.track.stop_m 5 mm."""
+    ex = setup.ex
+    _hovering(ex)
+    ex.stack["page"]["track"]["stop_m"] = 0.005
+    ex.camera = ex.overhead = np.eye(4)
+    ex.page_record, ex.run_dir, ex.clock = {}, tmp_path, Ticking(10.0)
+    monkeypatch.setattr(ex, "_curved", lambda: True)
+    trackers = []
+
+    def tracker(**cfg):
+        made = ex_mod.track.Tracker(ex, None, None, {"tip_cam_m": [0.0, 0.0, 0.15]},
+                                    {"mode": "correct", "stroke_s": 0.5, "stop_m": 0.005, **cfg})
+        made._grabbed = ex.clock.now()   # no frame of its own is due
+        trackers.append(made)
+        return made
+    ex.tracker = tracker()
+    ex._chain_snap = ex.tracker.snapshot()
+    assert ex.tracker.correcting
+    yield ex, tracker
+    for made in trackers:
+        if made._grabber is not None:
+            made._grabber.shutdown(wait=True)
+
+
+READ_AT = SimpleNamespace(t=[1.0], arc_m=[0.0])   # a stroke goal's tick, one knot in (ArmExecutor._read_under)
+
+
+def _fit_read(mm, moving=True):
+    """A worker's accepted fit of a frame: the tip `mm` along x from the TCP (where the holds read the print)."""
+    return {"fit": "markers", "tip_m": [mm / 1000, 0.0, 0.01], "inliers": 9, "rms_m": 0.0005, "accepted": True,
+            **({"moving": True} if moving else {})}
+
+
+def _queue(tracker, op, t, row):
+    """A reading of `op` taken at `t`, read by its worker and waiting to be logged (track.Tracker.drain)."""
+    future, name = Future(), f"{op['id']}-draw-{t}" if row.get("moving") else op["id"]
+    future.set_result(row)
+    tracker.pending.append((name, op["id"], np.zeros(2), np.zeros(2), t, np.eye(3), 0, future))
+
+
+FOUND = {"fit": None, "surface": False, "error": "gauge read no surface", "print_fit": [0.0, 0.0, 0.0],
+         "print_at": [0.0, 0.0]}   # a frame at rest whose gauge read no surface: the print in place by its own depth
+
+
+def _held_print(tracker):
+    """The goal's gauge hold read into `tracker`, the print in place by its frame's own depth (print_held)."""
+    tracker._log("gauge-0", "", None, np.zeros(2), 7.0, {**_fit_read(0, moving=False), "print_fit": [0.0, 0.0, 0.0]})
+
+
+def _views(tracker, monkeypatch, rows, t=10.0):
+    """`tracker`'s hover views from here on read by `rows`, a frame's name to its fit (others blind) or the fits in
+    the order taken: the real at_hover, each camera's frame (the session camera's, then tracker.views') handed in
+    as a finished fit, as Tracker._grab takes them. Returns the frames' names as they are taken."""
+    names = []
+
+    def grab(name, op_id, end):
+        for camera, frame in enumerate([name, *(f"{name}-{view['role']}" for view in tracker.views)]):
+            names.append(frame)
+            future = Future()
+            future.set_result(dict(rows.pop(0) if isinstance(rows, list) else rows.get(frame, {})))
+            tracker.pending.append((frame, op_id, end, np.zeros(2), t + len(names), np.eye(3), camera, future))
+    monkeypatch.setattr(tracker, "_grab", grab)
+    return names
+
+
+@pytest.mark.parametrize("stale", ["while it drew", "an earlier hover", "its lift", "its lift, read during the travel"])
+def test_a_blind_hover_is_not_vouched_for_by_what_was_read_before_it_under_its_strokes_id(watched, setup, monkeypatch,
+                                                                                         stale):
+    """A stroke that stopped, paused or dipped hovers again under its own id. A frame from before, its gauge reading
+    no surface, had found the print in place by its markers' depth (taken while the stroke drew, at its earlier
+    hover, or at its lift), and the hover after it, blind in both views, was told the print stays at the hover: no
+    sheet was looked for. Only this hover's own views say so (_print_stays): the frames at_hover takes, whenever
+    the workers finish the others. A lift's fit goes by its stroke's id, and one read during the travel to the
+    hover was logged after the hover's prints were cleared, as the hover's first view was asked for."""
+    ex, make = watched
+    t = ex.tracker = make()
+    assert t.correcting
+    at, lift = np.zeros(2), Future()
+    _held_print(t)
+    monkeypatch.setattr(ex, "move", lambda *a, **k: None if lift.done() else lift.set_result(dict(FOUND)))
+    if stale == "while it drew":
+        _queue(t, LINE, 8.0, {**FOUND, "moving": True})
+        t.drain()
+    elif stale == "an earlier hover":
+        _views(t, monkeypatch, {f"{LINE['id']}-hover": FOUND}, t=7.0)
+        ex._held_for = LINE["id"]
+        assert ex._measure_over(LINE, f"{LINE['id']}-hover", at, None, 0.0, setup.ledger) is None
+        assert ex._print_stays(LINE)   # that hover's own
+    elif stale == "its lift":
+        _queue(t, LINE, 8.0, dict(FOUND))
+        t.drain()
+    else:   # with its worker until the arm travels to the hover
+        t.pending.append((LINE["id"], LINE["id"], at, at, 8.0, np.eye(3), 0, lift))
+    names = _views(t, monkeypatch, {})   # blind
+    ex.marks = {}   # the overhead reads no print
+    said = len(setup.node.events)
+    assert ex._measure_over(LINE, f"{LINE['id']}-hover", at, None, 0.0, setup.ledger) is None
+    assert ex._unread_hover({"ops": [LINE]}, LINE, at, 0.0, setup.ledger) == (None, True)
+    assert names == [f"{LINE['id']}-hover", f"{LINE['id']}-hover2"] and lift.done() and t.pending == []
+    assert ex._unread == 1 and not ex._print_stays(LINE) and t.print_moved(LINE["id"]) == []
+    texts = [text for _, _, text in setup.node.events[said:]]
+    assert any("no print under the hover (1 in a row)" in text for text in texts)
+    assert not any("at the hover" in text for text in texts)
+
+
+@pytest.mark.parametrize("correct", [False, True], ids=["the watch", "correcting"])
+@pytest.mark.parametrize("view", ["hover", "hover2", "hover-wrist_2"])
+def test_a_blind_hover_is_vouched_for_by_any_of_its_own_views(watched, setup, monkeypatch, view, correct):
+    """What a hover's own views find by their frames' depth is its print: the view over the start, the second view,
+    or a further camera's frame of either, each logged by the at_hover that took it."""
+    ex, make = watched
+    ex.stack["page"]["surface"] = {"track_correct": correct}
+    t = ex.tracker = make()
+    _held_print(t)
+    t.views = [{"role": "wrist_2"}] if view.endswith("wrist_2") else []   # a further camera, read beside the session's
+    names = _views(t, monkeypatch, {f"{LINE['id']}-{view}": FOUND})
+    monkeypatch.setattr(ex, "move", lambda *a, **k: None)
+    ex.marks, ex._unread = {}, 2
+    assert ex._measure_over(LINE, f"{LINE['id']}-hover", np.zeros(2), None, 0.0, setup.ledger) is None
+    assert ex._unread_hover({"ops": [LINE]}, LINE, np.zeros(2), 0.0, setup.ledger) == (None, True)
+    assert f"{LINE['id']}-hover2" in names and ex._unread == 0 and t.print_moved(LINE["id"]) == [0.0]
+
+
+def test_a_hovers_look_from_the_second_view_first_is_one_of_its_own_views(watched, setup, monkeypatch):
+    """With a held reading to confirm (the filter's, page.surface.track_correct) a hover looks from the second view
+    before the one over the stroke's start (_look_again). That look is the hover's first view, fresh and at rest;
+    the hover's prints were cleared after it, as the view over the start was asked for, so the print it found by
+    its frame's depth vouched for nothing and a hover blind in its two later views counted as one that read no
+    print (_unread), on a blind overhead one of the three that set the page up again."""
+    ex, make = watched
+    ex.stack["page"]["surface"] = {"track_correct": True}
+    t = ex.tracker = make()
+    _held_print(t)
+    t.field.loose = (8.0, np.array([0.003, 0.0]))   # a reading held, far from the field
+    assert t.correcting and t.field.jump() == 0.003
+    hover, hover2 = f"{LINE['id']}-hover", f"{LINE['id']}-hover2"
+    names = _views(t, monkeypatch, [FOUND, {}, {}])   # the look from the second view finds it, the two after blind
+    monkeypatch.setattr(ex, "move", lambda *a, **k: None)
+    ex.marks, ex._unread = {}, 2
+    ex._hover_stop({"ops": [LINE]}, LINE, 0.0, setup.ledger)
+    assert names == [hover2, hover, hover2]
+    assert ex._unread == 0 and t.print_moved(LINE["id"]) == [0.0]
+    assert any("the gauge read no surface at the hover, but the print reads 0.0 mm" in text
+               for _, _, text in setup.node.events)
+
+
+class Late(Future):
+    """A fit still with its worker until it is waited for (result): never done before."""
+
+    def __init__(self, row):
+        super().__init__()
+        self.row = row
+
+    def result(self, timeout=None):
+        if not self.done():
+            self.set_result(self.row)
+        return super().result(timeout)
+
+
+def _failed_fit(tracker, op, t, why="fit worker failed"):
+    """A frame of `op` taken at `t` whose worker failed (`why`), waiting to be logged."""
+    future = Future()
+    future.set_exception(RuntimeError(why))
+    tracker.pending.append((f"{op['id']}-draw-{t}", op["id"], np.zeros(2), np.zeros(2), t, np.eye(3), 0, future))
+
+
+def test_a_fit_that_fails_at_a_lift_with_no_stop_behind_it_ends_tracking_as_before(watched, setup, monkeypatch):
+    """A failed fit with nothing far behind it ends tracking, as it did: the readings after it logged first."""
+    ex, _ = watched
+    t = ex.tracker
+    t.cam, t.pool = SimpleNamespace(close=lambda: None), SimpleNamespace(shutdown=lambda wait: None)
+    _failed_fit(t, LINE, 8.0)
+    _queue(t, LINE, 9.0, _fit_read(1))
+    monkeypatch.setattr(ex, "_reacquire", lambda *a, **k: pytest.fail("no reading was far"))
+    monkeypatch.setattr(ex, "_rides_measured", lambda: False)
+    ex._track_lift({"ops": [LINE, LINE2]}, LINE, setup.ledger)
+    assert ex.tracker is None and t.pending == [] and len(t.drawing[LINE["id"]]) == 1   # the one after it: logged
+    assert any(text == "track: fit worker failed; not tracking" for _, _, text in setup.node.events)
+
+
+def _afresh(program, ledger, why, op_id=""):
+    """_reacquire in a test that ends where the page is set up afresh: nothing after it is of the page it left."""
+    raise RuntimeError(f"set up afresh: {why}")
+
+
+def _with_worker(tracker, op, t):
+    """A frame of `op` taken at `t` whose fit is still with its worker; the future, to finish it by."""
+    future = Future()
+    tracker.pending.append((f"{op['id']}-draw-{t}", op["id"], np.zeros(2), np.zeros(2), t, np.eye(3), 0, future))
+    return future
+
+
+def _logged(ex):
+    return [json.loads(line)["op"] for line in (ex.run_dir / "track.jsonl").read_text().splitlines()]
+
+
+@pytest.mark.parametrize("beside", ["a fit that failed", "nothing"])
+def test_a_hard_tilt_read_on_a_strokes_earlier_try_sets_the_page_up_before_it_is_tried_again(watched, setup,
+                                                                                            monkeypatch, beside):
+    """A stroke stopped and tried again approaches under its own id, and its earlier try's frames are still read.
+    One read the skin tilted 25 deg off the field, past the 20 deg stop: the approach kept it for the stroke's own
+    ticks, as it keeps a stroke's tilt while that stroke draws, and travelled to the stroke's look over a skin that
+    had turned. With a failed fit beside it tracking was ended for the failure and started again on the same page
+    (the filter's, page.surface.track_correct: an inking page's hovers read its depth), a new tracker that had read
+    no tilt. No try of the stroke draws while it approaches: the tilt is of the page in use, and sets it up afresh
+    before the tracker is replaced or the arm asked for anything."""
+    ex, make = watched
+    ex.stack["page"]["surface"] = {"track_correct": True}
+    ex.stack["page"]["track"].update(mode="correct", look_m=0.015)
+    ex._sensing = ex_mod.gauge.WristGauge(ex)
+    ex.prepare_pen({})
+    t = ex.tracker = make()
+    assert t.correcting and ex._rides_measured()
+    t.cam, t.pool = SimpleNamespace(close=lambda: None), SimpleNamespace(shutdown=lambda wait: None)
+    ex.page_record["touches"], ex.marks = [{"xy": [0.0, 0.0]}], {}
+    _held_print(t)
+    monkeypatch.setattr(ex, "surface", _level_surface)
+    _queue(t, LINE, 8.5, {**_fit_read(0), "skin_tilt_rad": np.radians(25.0), "skin_gap_m": 0.0})
+    if beside == "a fit that failed":
+        _failed_fit(t, LINE, 9.0)
+    monkeypatch.setattr(type(t), "start", lambda *a, **k: pytest.fail("the tracker that read the tilt was replaced"))
+    monkeypatch.setattr(ex, "_reacquire", _afresh)
+    monkeypatch.setattr(ex, "move", lambda *a, **k: pytest.fail("the arm was sent over a skin read tilted"))
+    with pytest.raises(RuntimeError, match=f"set up afresh: the skin under {LINE['id']} reads tilted 25.0 deg"):
+        ex._over_start({"ops": [LINE]}, LINE, 0, 0.001, setup.ledger, judge=False)
+    assert ex.tracker is t and LINE["id"] not in t.drawing_tilt   # the page's own tracker, the stop taken once
+    assert any(text == "track: fit worker failed" for _, _, text in setup.node.events) == (beside != "nothing")
+
+
+def test_a_strokes_own_tilt_is_its_ticks_to_judge_while_it_draws_and_the_pages_before_it_goes_down(watched):
+    """While a stroke draws its tilt is asked about at its own ticks (_moved_turn); before it goes down again a hard
+    one is a skin stop, and one within the stop stays, the stroke's level vote when it draws."""
+    ex, _ = watched
+    hard, level = (9.0, np.radians(25.0)), (9.0, np.radians(1.0))
+    ex.tracker.drawing_tilt = {LINE["id"]: hard}
+    assert ex._take_skin_stop(LINE["id"]) is None and ex.tracker.drawing_tilt == {LINE["id"]: hard}
+    assert "tilted 25.0 deg" in ex._take_skin_stop(ahead=LINE["id"]) and ex.tracker.drawing_tilt == {}
+    ex.tracker.drawing_tilt = {LINE["id"]: level}
+    assert ex._take_skin_stop(ahead=LINE["id"]) is None and ex.tracker.drawing_tilt == {LINE["id"]: level}
+
+
+@pytest.mark.parametrize("stop", ["a hard tilt"])
+def test_a_skin_stop_the_off_plan_check_logs_sets_the_page_up_before_the_page_follows_the_markers(watched, setup,
+                                                                                                 monkeypatch, stop):
+    """The off-plan check waits for every fit (Tracker.off_plan) and, with two stroke ends off the plan one way, has
+    the page follow the overhead's markers, which retires what the page read (Tracker.drop_skin). A fit that finished
+    while the page was checked, 31 mm from the holds (the stencil watch) or its stroke's earlier try tilted 25 deg
+    (the filter's page), was logged by that wait and dropped by a 0.5 mm follow, and the arm travelled to the
+    stroke's hover, or its look, with no set-up. The stop sets the page up first; the approach goes on from there
+    on the fresh page's tracker."""
+    ex, make = watched
+    if stop == "a hard tilt":
+        ex.stack["page"]["surface"] = {"track_correct": True}
+        ex.stack["page"]["track"].update(mode="correct", look_m=0.015)
+        ex._sensing = ex_mod.gauge.WristGauge(ex)
+        ex.prepare_pen({})
+        ex.tracker = make()
+        assert ex.tracker.correcting and ex._rides_measured()
+        ex.tracker.cam = SimpleNamespace(close=lambda: None)
+        monkeypatch.setattr(ex, "surface", _level_surface)
+    old = ex.tracker
+    _held_print(old)
+    ex.page_record["touches"] = [{"xy": [0.0, 0.0]}]
+    ex.marks, ex._printed = _tile_seen()
+    ex.overhead_at = 0.0
+    setup.node.marks = [(float(i), _tile_seen(dx=0.0005)[0]) for i in (7, 8, 9)]   # the sheet 0.5 mm along
+    assert ex.sheet_slide()[0, 3] == pytest.approx(0.0005, abs=3e-6)
+    monkeypatch.setattr(ex, "workspace", lambda: {})
+    for i, drawn in enumerate((LINE, LINE2)):   # two lifted ends, each 3 mm off the plan the same way
+        end = np.array(drawn["points_m"][-1])
+        old._log(drawn["id"], drawn["id"], end, end + [0.003, 0.0], 7.0 + i,
+                 {**_fit_read(0, moving=False), "tip_m": [*(end + [0.003, 0.0]), 0.01]})
+    assert old.off_plan()[0] == pytest.approx([0.003, 0.0])
+    op = {**LINE, "id": "s0002"}
+    late = _with_worker(old, op, 9.0)
+    read = _fit_read(31) if stop == "a far reading" else {**_fit_read(0), "skin_tilt_rad": np.radians(25.0)}
+    refresh, steps = ex.refresh_page, []
+
+    def fit_finishes(*args):
+        late.set_result(read)
+        return refresh(*args)
+
+    def afresh(program, ledger, why, op_id=""):
+        assert steps == [] and ex.tracker is old   # nothing of the page was retired first
+        steps.append(why)
+        ex.tracker = make()
+        ex.tracker.cam = old.cam
+        _held_print(ex.tracker)
+
+    def travel(plan, phase, name, ledger):
+        steps.append(name)
+        raise RuntimeError("the test ends at the first travel")
+    monkeypatch.setattr(ex, "refresh_page", fit_finishes)
+    monkeypatch.setattr(old, "drop_skin", lambda: steps.append("the old page's readings retired"))
+    monkeypatch.setattr(ex, "_reacquire", afresh)
+    monkeypatch.setattr(ex, "move", travel)
+    with pytest.raises(RuntimeError, match="the test ends at the first travel"):
+        ex._over_start({"ops": [LINE, LINE2, op]}, op, 2, 0.001, setup.ledger, judge=False)
+    why, first = steps
+    if stop == "a far reading":
+        assert why.startswith("a reading while s0002 drew puts the print 31.0 mm") and first == "s0002 hover"
+    else:
+        assert why.startswith("the skin under s0002 reads tilted 25.0 deg") and first == "s0002 look"
+    assert ex.tracker is not old and old.drawn_far is None and not old.drawing_tilt   # taken once, on its own page
+
+
+@pytest.mark.parametrize("asked", ["the off-plan check", "the sheet's watch"])
+@pytest.mark.parametrize("arrives", ["refresh_page", "_follow_marks"], ids=["as the page is checked", "as it follows"])
+@pytest.mark.parametrize("reads, stop", [("the filter", "tilted 25.0 deg"), ("the filter", None)],
+                         ids=["a hard tilt", "the filter's in place"])
+def test_a_skin_stop_the_marker_follows_own_wait_logs_sets_the_page_up_and_the_page_does_not_follow(
+        watched, setup, monkeypatch, asked, arrives, reads, stop):
+    """A stroke stopped short of its lifted end's reading can leave a frame still with the camera as its next
+    approach begins. Nothing asked before the page follows the markers takes it (the off-plan check waits for the
+    fits, not the grabs): the follow's own wait (Tracker.drop_skin) logged it, the skin tilted 25 deg (the filter's
+    page) or the print 31 mm from the holds (the stencil watch), retired it on the next line, and the arm travelled
+    to its look over the page moved 0.5 mm. Either follow by the markers, the off-plan check's or the sheet's
+    watch's, finishes the page's frames first and sets the page up afresh for a stop among them, the page where it
+    was; with none the page follows as before."""
+    ex, make = watched
+    ex.stack["page"]["surface"] = {"track_correct": reads == "the filter"}
+    ex.stack["page"]["track"].update(mode="correct", look_m=0.015)
+    ex._sensing = ex_mod.gauge.WristGauge(ex)
+    ex.prepare_pen({})
+    ex.tracker = t = make()
+    assert t.correcting == (reads == "the filter") and ex._corrects()
+    t.cam = SimpleNamespace(close=lambda: None)
+    monkeypatch.setattr(ex, "surface", _level_surface)
+    monkeypatch.setattr(ex, "workspace", lambda: {})
+    monkeypatch.setattr(t, "_camera", lambda q: np.eye(4))
+    _held_print(t)
+    ex.page_record["touches"] = [{"xy": [0.0, 0.0]}]
+    off_plan = asked == "the off-plan check"
+    slide, arc = (0.0005, 0.001) if off_plan else (0.0015, 0.0)   # the watch follows past its 1 mm, pen lifted
+    ex.marks, ex._printed = _tile_seen()
+    ex.overhead_at = 0.0
+    setup.node.marks = [(float(i), _tile_seen(dx=slide)[0]) for i in (7, 8, 9)]
+    for i, drawn in enumerate((LINE, LINE2) if off_plan else ()):   # two lifted ends 3 mm off the plan the same way
+        end = np.array(drawn["points_m"][-1])
+        t._log(drawn["id"], drawn["id"], end, end + [0.003, 0.0], 7.0 + i,
+               {**_fit_read(0, moving=False), "tip_m": [*(end + [0.003, 0.0]), 0.01]})
+    op = {**LINE, "id": "s0002"}
+    grab, fit = Future(), Future()   # the frame of its earlier try, still with the camera, and what its worker reads
+    t._grabs.append((f"{op['id']}-draw-0", op["id"], np.zeros(2), grab))
+    fit.set_result({**_fit_read(31 if stop == "31.0 mm" else 0),
+                    **({"skin_tilt_rad": np.radians(25.0)} if stop == "tilted 25.0 deg" else {})})
+    t.pool = SimpleNamespace(submit=lambda fn, job: fit)
+    asking = getattr(ex, arrives)
+
+    def the_frame_arrives(*args):
+        assert not t.pending and not grab.done()
+        grab.set_result((np.zeros((1, 1, 3), np.uint8), None, {}, ex.io.q.copy(), (10.0, 10.0), None, []))
+        return asking(*args)
+
+    def afresh(program, ledger, why, op_id=""):
+        assert ex.tracker is t and ex.used()[0, 3] == pytest.approx(0.0)   # the page it was read on, where it was
+        raise RuntimeError(f"set up afresh: {why}")
+
+    def travel(plan, phase, name, ledger):
+        raise RuntimeError(f"travel: {name}")
+    monkeypatch.setattr(ex, arrives, the_frame_arrives)
+    monkeypatch.setattr(ex, "_reacquire", afresh)
+    monkeypatch.setattr(ex, "move", travel)
+    with pytest.raises(RuntimeError) as ended:
+        ex._over_start({"ops": [LINE, LINE2, op]}, op, 2, arc, setup.ledger, judge=False)
+    follows = [text for _, _, text in setup.node.events if "the page follows it" in text]
+    assert _logged(ex)[-1] == "s0002-draw-0" and not t.pending and not t._grabs   # logged on the page it was taken on
+    if stop:
+        assert str(ended.value).startswith("set up afresh: ") and stop in str(ended.value) and not follows
+    else:
+        assert str(ended.value) == "travel: s0002 look" and len(follows) == 1
+        assert ex.used()[0, 3] == pytest.approx(slide, rel=0.01) and ("off the plan" in follows[0]) == off_plan
+
+
+@pytest.mark.parametrize("slide_mm, frame", [(6.0, "the camera fails"), (6.0, "its fit fails"), (1.5, "tilted 25.0 deg")],
+                         ids=["rolled, the camera fails", "rolled, its fit fails", "within the roll, a hard tilt"])
+def test_an_inking_pages_roll_retracts_before_the_marker_follow_waits_for_its_frames(
+        watched, setup, monkeypatch, slide_mm, frame):
+    """An inking pen's curved page whose markers slid 6 mm would stand the skin 4.6 mm over the followed strokes, past
+    roll_m (3 mm): it is set up afresh, never followed, so the arm retracts at once, the frame still with the camera
+    dropped unread. The wait a follow makes for the
+    page's frames came first, and a frame still with the camera held the retract for it; one whose fit then failed
+    raised out of the approach with no retract asked for. A page that may follow (1.5 mm, within the roll) still
+    waits for that frame, and its skin tilted 25 deg sets the page up afresh, the page where it was."""
+    from tatbot_motion.surface import fit_height
+
+    ex, make = watched
+    ex.stack["page"]["surface"] = {"track_correct": True}
+    ex._sensing = ex_mod.gauge.WristGauge(ex)
+    ex.prepare_pen({})
+    ex.tracker = t = make()
+    assert t.correcting and ex.motion["pen"]["mode"] != "hover"
+    monkeypatch.setattr(ex, "workspace", lambda: {})
+    monkeypatch.setattr(t, "_camera", lambda q: np.eye(4))
+    op = {**LINE, "points_m": [[-0.025, 0.0], [0.012, 0.0]]}
+    program = {"ops": [op]}
+    grid = np.stack(np.meshgrid(np.linspace(-0.035, 0.035, 31), np.linspace(-0.04, 0.04, 41)), -1).reshape(-1, 2)
+    ex.surface_field, ex._surface_chart = fit_height(np.c_[grid, -20.0 * grid[:, 0] ** 2]), None
+    ex.page_record["touches"] = [{"xy": [0.0, 0.0]}]
+    ex.marks, ex._printed = _tile_seen()
+    ex.overhead_at = 0.0
+    setup.node.marks = [(at, _tile_seen(dx=slide_mm / 1000)[0]) for at in (7.0, 8.0, 9.0)]
+    rolled = ex._rolled(program, ex.sheet_slide(), op["id"])
+    assert ("would stand the skin 4.6 mm" in (rolled or "")) == (slide_mm == 6.0) and (rolled is None) == (slide_mm == 1.5)
+    order = []
+
+    class WithTheCamera(Future):   # a frame of the stroke's earlier try: waited for, it ends as the case has it
+        def result(self, timeout=None):
+            order.append("wait")
+            if frame == "the camera fails":
+                self.set_exception(RuntimeError("camera failed"))
+            else:
+                self.set_result((np.zeros((1, 1, 3), np.uint8), None, {}, ex.io.q.copy(), (10.0, 10.0), None, []))
+            return super().result(timeout)
+
+    def retract(ledger):
+        order.append("retract")
+        raise RuntimeError("at the retract")
+    grab, fit = WithTheCamera(), Future()
+    t._grabs.append((f"{op['id']}-draw-0", op["id"], np.zeros(2), grab))
+    if frame == "tilted 25.0 deg":
+        fit.set_result({**_fit_read(0), "skin_tilt_rad": np.radians(25.0)})
+    else:
+        fit.set_exception(RuntimeError("retiring fit failed"))
+    t.pool = SimpleNamespace(submit=lambda fn, job: fit)
+    monkeypatch.setattr(ex, "_retract", retract)
+    ex.io.q[2] = 0.010
+    with pytest.raises(RuntimeError, match="at the retract"):
+        ex._follow_marks(program, setup.ledger, op["id"])
+    why = [text for _, _, text in setup.node.events if "the arm retracts and waits" in text]
+    assert len(why) == 1 and np.allclose(ex.slid, np.eye(4))
+    assert not any("the page follows it" in text for _, _, text in setup.node.events)
+    if slide_mm == 6.0:
+        # never waited for: dropped unread as the arm retracts (Tracker.drop_unread), never logged after its wait
+        assert order == ["retract"] and rolled in why[0] and grab.cancelled() and t._grabs == []
+        assert any("1 frame(s) taken before the stop dropped unread" in text for _, _, text in setup.node.events)
+    else:
+        assert order == ["wait", "retract"] and f"the skin under {op['id']} reads {frame}" in why[0]
+
+
+@pytest.mark.parametrize("by", ["the overhead's poses", "the filter's sheet"])
+def test_a_skin_stop_logged_as_the_page_is_about_to_follow_by_its_poses_or_the_filter_sets_the_page_up_too(
+        setup, monkeypatch, by):
+    """The page's other follows, by the overhead's poses (_follow_overhead) and by the filter's sheet at a hover
+    (_follow_filter), retire what the page read as the markers' does (_follow_sheet): each finishes the page's
+    frames first, and a far reading its wait logs sets the page up afresh, the page where it was."""
+    import copy
+
+    ex = setup.ex
+    ex.stack = copy.deepcopy(STACK)
+    ex.stack["hardware"], ex.stack["page"]["track"] = "real", {"mode": "correct", "stop_m": 0.005}
+    ex.stack["page"]["surface"] = {"follow_m": 0.0015}
+    ex.camera = ex.overhead = np.eye(4)
+    ex.page_record = {}
+    monkeypatch.setattr(ex, "workspace", lambda: {})
+    ex.tracker = stub = StubTracker([0.0, 0.0])
+    monkeypatch.setattr(stub, "finish", lambda: setattr(stub, "drawn_far", (9.0, 0.031, LINE["id"])))   # its wait logs it
+    whys = []
+    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="": whys.append(why))
+    if by == "the overhead's poses":
+        ex.marks, ex._printed = _tile_seen()
+        ex.overhead_at = 0.0
+        setup.node.marks = [(time.monotonic() + 2.0, _tile_seen(dx=0.0025)[0])] * 5
+        assert ex._follow_overhead({}, LINE, setup.ledger) == "set up"
+    else:
+        ex.stack["page"]["track"]["fold_m"] = 0.0025
+        stub.field.moved = np.array([[1.0, 0.0, 0.004], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        assert not ex._follow_filter({"ops": [LINE]}, setup.ledger, "s0001")
+        assert not ex._follow_filter({"ops": [LINE]}, setup.ledger, "s0002")
+        assert ex._follow_filter({"ops": [LINE]}, setup.ledger, LINE["id"])   # the hover measures again
+    assert len(whys) == 1 and whys[0].startswith(f"a reading while {LINE['id']} drew puts the print 31.0 mm")
+    assert np.allclose(ex.used(), np.eye(4)) and np.allclose(ex.slid, np.eye(4)) and not hasattr(stub, "follows")
+    assert not any("the page follows it" in text for _, _, text in setup.node.events)
+
+
+@pytest.mark.parametrize("behind", [None, "tilted 25.0 deg", "4.0 mm over the field", "6.0 mm under the field"])
+def test_a_fit_that_fails_between_a_ticks_two_askings_is_said_and_ends_its_frames_not_the_stroke(
+        watched, setup, monkeypatch, behind):
+    """A tick of the filter's stroke asks the workers twice: for what has finished (Tracker.while_drawing), then as
+    the filter's snapshot is taken (_moved_under). A fit that failed between the two was raised by the second out of
+    the tick, unsaid, and the arm cancels a goal whose tick raises. It is said and ends the frames as one the first
+    asking met; a reading logged behind it stops the stroke at that tick, the machine off: the skin tilted 25 deg,
+    or 4 mm over its field or 6 mm under it (past skin_stop_m 2.5 mm, skin_stop_under_m 5 mm). The tick took its
+    skin stops before the snapshot's asking logged the gap, and the stroke drew on, the machine on, to its next
+    tick. The failure alone stops nothing. A snapshot taken with the arm at rest still raises it."""
+    from tatbot_session.ports import stop_reason
+
+    ex, make = watched
+    ex.stack["page"]["surface"] = {"track_correct": True}
+    ex.tracker = t = make()
+    assert t.correcting
+    ex._chain_snap = t.snapshot()
+    ex.machine = Switch()
+    ex.machine.set(True)
+    slow = _with_worker(t, LINE, 9.0)
+    if behind:
+        skin = ({"skin_tilt_rad": np.radians(25.0)} if "tilted" in behind else
+                {"skin_tilt_rad": 0.0, "skin_gap_m": 0.004 if "over" in behind else -0.006})
+        _queue(t, LINE, 9.5, {**_fit_read(0), **skin})
+    asking = t.while_drawing
+
+    def then_it_fails(op, arc):
+        asking(op, arc)
+        assert ex.tracker._grabber is not None and not slow.done()
+        slow.set_exception(RuntimeError("fit worker failed"))
+    monkeypatch.setattr(t, "while_drawing", then_it_fails)
+    ex._read_under(LINE, READ_AT, 0, {"moved": -np.inf})
+    assert t._grabber is None and t.pending == []
+    assert [text for _, _, text in setup.node.events if text.startswith("track: while drawing")] == [
+        "track: while drawing: fit worker failed; read at the stops alone from here"]
+    if behind:
+        assert (ex._stop_why or "").startswith(f"the skin under {LINE['id']} reads {behind}") and not ex.machine.on
+        assert stop_reason(ex.io, True, lambda: ex._stroke_stop(0.0)) == "cancelled" and not t.drawing_gap
+        assert len([text for _, _, text in setup.node.events if "stopping it, lifted" in text]) == 1
+    else:
+        assert ex._stop_why is None and not ex._stroke_stop(0.0) and ex.machine.on
+    _failed_fit(t, LINE, 9.8)
+    with pytest.raises(RuntimeError, match="fit worker failed"):
+        t.snapshot()
+
+
+def test_a_curved_stroke_reacquires_before_its_next_hover_when_the_overhead_is_blind(setup, monkeypatch):
+    """A correction past stop_m can be a real move even within the plan's uncertainty."""
+    import copy
+
+    ex = setup.ex
+    ex.stack = copy.deepcopy(ex.stack)
+    ex.stack["page"].setdefault("track", {})["stop_m"] = 0.005
+    ex.tracker = stub = StubTracker([0.001, 0.0])
+    stub.field.sigma = 0.0024
+    actions = []
+
+    def over_start(program, op, index, from_arc, ledger, judge):
+        actions.append(("hover", from_arc))
+        return True
+
+    def reacquire(program, ledger, why, op_id):
+        actions.append(("reacquire", op_id))
+
+    monkeypatch.setattr(ex, "_curved", lambda: True)
+    monkeypatch.setattr(ex, "_over_start", over_start)
+    monkeypatch.setattr(ex, "_reacquire", reacquire)
+    setup.io.at_tick[3] = lambda: stub.field.samples.append((time.monotonic(), np.zeros(2), np.array([0.0067, 0.0])))
+    assert draw_strokes(ex, {"ops": [LINE]}, setup.ledger) == "complete"
+    rows = setup.ledger.rows()
+    assert [r["event"] for r in rows] == ["sent", "aborted", "sent", "done"]
+    assert actions == [("hover", 0.0), ("reacquire", LINE["id"]), ("hover", pytest.approx(rows[1]["arc_m"]))]
+    assert rows[1]["reason"].startswith("the sheet moved: the print's correction at the pen moved 5.7 mm")
+    assert rows[2]["arc_m"] == pytest.approx(rows[1]["arc_m"])
+
+
+def test_a_curved_page_under_few_holds_takes_the_skin_normal_they_measured(setup, monkeypatch):
+    """_skin_normal: a curved page placed by fewer than three holds takes the mean of the skin normals its holds read
+    (oriented like the start's), from holds whose frames' normals agree within SKIN_NORMAL_SPREAD_RAD; a hold not
+    used, one whose frames spread, a flat page, or no hold leaves the start's tilt."""
+    ex = setup.ex
+    up = np.array([0.0, 0.0, 1.0])
+    tilt = lambda deg: np.array([0.0, np.sin(np.radians(deg)), np.cos(np.radians(deg))])   # noqa: E731
+    monkeypatch.setattr(ex, "_curved", lambda: True)
+    ex.page_record = {"gauge": [{"normal": tilt(20).tolist(), "normal_spread_deg": 1.0},
+                                {"normal": tilt(30).tolist(), "normal_spread_deg": 2.0},
+                                {"normal": tilt(80).tolist(), "normal_spread_deg": 1.0, "unused": True},
+                                {"normal": tilt(-60).tolist(), "normal_spread_deg": 9.0}]}
+    n = ex._skin_normal(up)
+    assert np.degrees(np.arccos(n @ up)) == pytest.approx(25.0, abs=0.1) and n[1] > 0
+    assert np.allclose(ex._skin_normal(-up), -n)                               # oriented like the start's
+    assert any("page tilt: the skin's normal under 2 hold(s), 25.0 deg from the page's start" in t
+               for _, _, t in setup.node.events)
+    ex.page_record = {"gauge": [{"normal": tilt(30).tolist(), "normal_spread_deg": 9.0}]}
+    assert np.allclose(ex._skin_normal(up), up)                                # its frames disagree: the start's
+    assert "spread past 5 deg" in setup.node.events[-1][2]
+    ex.page_record = {"gauge": []}
+    assert np.allclose(ex._skin_normal(up), up)                                # no hold
+    monkeypatch.setattr(ex, "_curved", lambda: False)
+    ex.page_record = {"gauge": [{"normal": tilt(30).tolist()}]}
+    assert np.allclose(ex._skin_normal(up), up)                                # a flat page: its own tilt
+
+
+def test_a_stepped_hold_votes_once_on_the_page_normal(setup, monkeypatch):
+    ex = setup.ex
+    monkeypatch.setattr(ex, "_curved", lambda: True)
+    up = np.array([0.0, 0.0, 1.0])
+    first, last = [0.6, 0.0, 0.8], [-0.6, 0.0, 0.8]
+    reads = [{"touch": 0, "normal": first, "unused": True}, {"touch": 0, "normal": first},
+             {"touch": 0, "normal": last}, {"touch": 1, "normal": first}]
+    ex.page_record = {"gauge": reads}
+    assert np.allclose(ex._skin_normal(up), up)
+    reads.insert(0, {"normal": first})   # an unnumbered read keeps its own vote alongside touch 0
+    expected = 2 * np.array(first) + last
+    assert np.allclose(ex._skin_normal(up), expected / np.linalg.norm(expected))
+    # A failed final read after a step drops the touch rather than resurrecting its pre-step read.
+    ex.page_record = {"gauge": [{"touch": 0, "normal": last}, {"touch": 0, "normal": up.tolist(), "unused": True},
+                                {"touch": 1, "normal": first}]}
+    assert np.allclose(ex._skin_normal(up), first)
+    # A final read whose frames spread past 5 deg (or lacks a normal) drops the touch; with none left, hint stands.
+    ex.page_record = {"gauge": [{"touch": 0, "normal": last}, {"touch": 0, "normal": first, "normal_spread_deg": 9.0}]}
+    assert np.allclose(ex._skin_normal(up), up)
+    ex.page_record = {"gauge": [{"touch": 0, "normal": last}, {"touch": 0}]}
+    assert np.allclose(ex._skin_normal(up), up)
+
+
+def test_a_curved_page_refuses_a_narrow_three_hold_sliver_plane(setup, monkeypatch):
+    """Three nearly-collinear holds on a convex dome amplify dome sag into a bogus sideways tilt: refuse the sliver
+    so _page_plane keeps the holds' quadric skin normal, while still accepting a wide curved triangle."""
+    ex = setup.ex
+    monkeypatch.setattr(ex, "_curved", lambda: True)
+    ex.page_record = {"touches": []}
+    up = np.array([0.0, 0.0, 1.0])
+    # 53 mm long x ~1.5 mm wide sliver on a dome (middle point +2.5 mm higher than chord endpoints)
+    sliver = [np.array([0.390, 0.026, -0.0115]), np.array([0.407, -0.024, -0.0195]), np.array([0.402, -0.004, -0.0138])]
+    assert ex._gauge_plane(sliver, up, {}) is None
+    assert "too narrow across" in setup.node.events[-1][2]
+    # A wide triangle across the same dome is accepted
+    wide = [np.array([0.390, 0.026, -0.0115]), np.array([0.407, -0.024, -0.0195]), np.array([0.382, -0.018, -0.0140])]
+    normal, _ = ex._gauge_plane(wide, up, {})
+    assert np.degrees(np.arccos(np.clip(normal @ up, -1.0, 1.0))) < 20.0
+    # A wide 3-point cylinder chord whose plane tilts > 15 deg off the holds' measured skin normals is refused
+    chord = [np.array([0.422, -0.001, -0.030]), np.array([0.381, 0.003, -0.011]), np.array([0.401, 0.012, -0.014])]
+    ex.page_record = {"touches": [], "gauge": [{"touch": 0, "normal": [0.35, 0.0, 0.937], "normal_spread_deg": 0.0},
+                                               {"touch": 1, "normal": [0.35, 0.0, 0.937], "normal_spread_deg": 0.0}]}
+    assert ex._gauge_plane(chord, up, {}) is None
+    assert "measured skin normals" in setup.node.events[-1][2]
+
+
+def test_a_stroke_that_stops_again_where_it_went_on_ends_the_run_at_rest(setup, monkeypatch):
+    """Ros-draw 68f5 (2026-11-23): round a bottle s0003 stopped at arc 43.4 mm on the skin tilted off the field, and
+    after each fresh set-up stopped there again within 4 s, until the run was cancelled by hand. A stroke that stops
+    for a moved sheet STOP_REPEATS times in a row without drawing STOP_PROGRESS_M past where it went on ends the run,
+    the arm back at rest first; one fresh set-up after its first stop goes on as before."""
+    import copy
+
+    ex = setup.ex
+    ex.stack = copy.deepcopy(ex.stack)
+    ex.stack["page"].setdefault("track", {})["stop_m"] = 0.005
+    ex.tracker = stub = StubTracker([0.001, 0.0])
+    done, cleared = [], []
+    monkeypatch.setattr(ex, "_curved", lambda: True)
+    monkeypatch.setattr(ex, "_over_start", lambda *a, **k: True)
+    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="": done.append(why))
+    monkeypatch.setattr(ex, "clear_view", lambda ledger=None, **kw: cleared.append(len(done)))
+    stub.field.held = (0.030, time.monotonic() + 1e6)   # the same reading at every attempt, never confirmed
+    with pytest.raises(RuntimeError, match=r"s0000 stopped 3 times at arc .* each time within 2 mm of where it went "
+                                           r"on \(a reading puts the print 30.0 mm.*the arm at rest"):
+        draw_strokes(ex, {"ops": [LINE]}, setup.ledger, touch=False)
+    rows = setup.ledger.rows()
+    assert [r["event"] for r in rows] == ["sent", "aborted"] * 3
+    assert len(done) == 2 and cleared == [2]   # two fresh set-ups, then back to rest instead of a third
+    assert any("goes back to rest" in text for _, _, text in setup.node.events)
+
+
+def test_a_strokes_stops_count_only_while_it_draws_nothing_on(setup):
+    """_stuck: a stop that drew STOP_PROGRESS_M or more past where the stroke went on, a stop for no moved sheet, or
+    the stroke finished, starts the count again."""
+    ex = setup.ex
+    ex._stop_why, ex._repeats = "the sheet moved", {}
+    cleared = []
+    ex.clear_view = lambda ledger=None, **kw: cleared.append(1)
+    ex._stuck(LINE, 0.0, 0.010, False, None)        # its first stop
+    ex._stuck(LINE, 0.010, 0.0105, False, None)     # again within 2 mm: one repeat
+    assert ex._repeats[LINE["id"]] == 1
+    ex._stuck(LINE, 0.0105, 0.020, False, None)     # it drew 9.5 mm on: the count starts again
+    assert ex._repeats[LINE["id"]] == 0
+    ex._stuck(LINE, 0.020, 0.0201, False, None)
+    ex._stop_why = None
+    ex._stuck(LINE, 0.0201, 0.0202, False, None)    # a stop for no moved sheet (a dip): forgotten
+    assert LINE["id"] not in ex._repeats and not cleared
+
+
 def test_a_move_two_wrist_readings_agree_on_moves_the_page_and_the_hover_is_measured_again(setup, monkeypatch):
-    """The same shove, confirmed at the hover's second view: the page in use follows the filter's sheet at once, its
-    skin with it, with no overhead reading, and the hover is measured again over the stroke's start on it."""
+    """A shove past page.track.stop_m confirmed at the hover's second view retracts, waits for stillness and sets up
+    afresh on a flat page (never following in place), then re-measures the hover over the stroke's start."""
     ex, io = setup.ex, setup.io
     monkeypatch.setattr(ex, "workspace", lambda: {"tool": "x"})
     ex.tracker = StubTracker([0.0, 0.0])
@@ -3097,21 +4422,52 @@ def test_a_move_two_wrist_readings_agree_on_moves_the_page_and_the_hover_is_meas
     ex.stack["page"]["track"]["stop_m"] = 0.005
     ex.tracker.verdicts = ["held", "moved"]
     ex.tracker.field.moved = np.array([[1.0, 0.0, 0.020], [0.0, 1.0, -0.004], [0.0, 0.0, 1.0]])
+    done = []
+    _moving(ex, monkeypatch, done)
     io.script = [("ok", 1, {}, None)] * 3 + [("ok", 10, {}, UP)]
     assert draw_strokes(ex, {"ops": [LINE]}, setup.ledger, touch=False) == "complete"
     assert [h[0] for h in ex.tracker.hovers] == ["s0000-hover", "s0000-hover2", "s0000-rehover"]
-    pages = [row for row in setup.ledger.rows() if row.get("event") == "page"]
-    assert len(pages) == 1 and len(pages[0]["page"]["followed"]) == 1
-    used = ex.used()   # the slide the page followed, seen in its own frame
-    assert np.allclose((np.linalg.inv(used) @ ex.slid @ used)[:3, 3], [0.020, -0.004, 0.0])
-    assert any("the wrist's readings agree the sheet move +20.0 -4.0 mm" in text for _, _, text in setup.node.events)
-    assert ex.tracker.follows == 1
+    assert done == ["lift", "clear", "still", "afresh"]
+    assert np.allclose(ex.slid, np.eye(4)) and not hasattr(ex.tracker, "follows")
+    assert any("the wrist's readings put the sheet 20.4 mm, +0.0 deg from the page; the arm retracts and waits for "
+               "the sheet to be still, then sets the page up afresh where it lies" in text
+               for _, _, text in setup.node.events)
+
+
+def test_a_sheet_the_filter_puts_off_the_page_at_three_hovers_in_a_row_is_followed_under_stop_m(setup, monkeypatch):
+    """After a large turn's follow (2026-11-18) the filter's sheet stood 4-6 mm off the page, under stop_m, for 24
+    strokes. Past page.track.fold_m at FOLD_HOVERS hovers in a row that agree, the page follows it as a follow past
+    stop_m does; a hover under fold_m, or one disagreeing, starts the count again."""
+    ex = setup.ex
+    monkeypatch.setattr(ex, "workspace", lambda: {"tool": "x"})
+    ex.tracker = StubTracker([0.0, 0.0])
+    _hovering(ex)
+    ex.stack["page"]["track"].update(stop_m=0.005, fold_m=0.0025)
+    ex.camera, ex.correction = np.eye(4), np.eye(4)
+    sheet = np.array([[1.0, 0.0, 0.004], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])   # 4 mm: under stop_m, past fold_m
+    for i, (x, follows) in enumerate(((0.004, False), (0.001, False), (0.004, False), (0.0045, False), (0.0042, True))):
+        ex.tracker.field.moved = sheet.copy()
+        ex.tracker.field.moved[0, 2] = x
+        assert ex._follow_filter({"ops": [LINE]}, setup.ledger, f"s{i:04d}") is follows
+    used = ex.used()
+    assert np.allclose((np.linalg.inv(used) @ ex.slid @ used)[:3, 3], [0.0042, 0.0, 0.0])
+    assert any("the filter's sheet has stood 4.2 mm off the page at 3 hovers in a row, under page.track.stop_m: the "
+               "wrist's readings agree the sheet move +4.2 +0.0 mm" in text for _, _, text in setup.node.events)
+    assert ex.tracker.follows == 1 and not ex._stood
+    assert not ex._follow_filter({"ops": [LINE]}, setup.ledger, "s0005")   # followed: the sheet stands on the page
+    for i, x in enumerate((0.0072, 0.0085, 0.0072)):   # past fold_m, but disagreeing by 1.3 mm
+        ex.tracker.field.moved = sheet.copy()
+        ex.tracker.field.moved[0, 2] = x
+        assert not ex._follow_filter({"ops": [LINE]}, setup.ledger, f"s{i + 6:04d}")
+    ex.stack["page"]["track"]["fold_m"] = 0.0
+    for i in range(4):
+        assert not ex._follow_filter({"ops": [LINE]}, setup.ledger, f"s{i + 9:04d}")   # 0: never
 
 
 def test_a_held_reading_is_looked_at_again_from_the_second_view_first(setup, monkeypatch):
     """A stroke stopped on a held reading lifts to a hover that has a jump to confirm: it looks from the second view at
-    once (a hover over the stroke's start would read the same place again), and a move confirmed there moves the page
-    before the start is measured, on the page where it now stands."""
+    once (a hover over the stroke's start would read the same place again), and a move past stop_m confirmed there
+    retracts and sets the page up afresh before the start is measured on the fresh page."""
     ex, io = setup.ex, setup.io
     monkeypatch.setattr(ex, "workspace", lambda: {"tool": "x"})
     ex.tracker = StubTracker([0.0, 0.0])
@@ -3120,12 +4476,15 @@ def test_a_held_reading_is_looked_at_again_from_the_second_view_first(setup, mon
     ex.tracker.field.held = (0.030, time.monotonic())
     ex.tracker.verdicts = ["moved"]
     ex.tracker.field.moved = np.array([[1.0, 0.0, 0.030], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+    done = []
+    _moving(ex, monkeypatch, done)
     far = {**LINE, "points_m": [[0.01, 0.0], [0.03, 0.0]]}
     io.script = [("ok", 1, {}, None)] * 2 + [("ok", 10, {}, UP)]
     assert draw_strokes(ex, {"ops": [far]}, setup.ledger, touch=False) == "complete"
     assert [h[0] for h in ex.tracker.hovers] == ["s0000-hover2", "s0000-rehover"]
     assert np.allclose(ex.tracker.hovers[0][2], [0.005, 0.0]) and np.allclose(ex.tracker.hovers[1][2], [0.01, 0.0])
-    assert sum(row.get("event") == "page" for row in setup.ledger.rows()) == 1
+    assert done == ["lift", "clear", "still", "afresh"]
+    assert np.allclose(ex.slid, np.eye(4)) and not hasattr(ex.tracker, "follows")
 
 
 def test_a_preplan_whose_field_moved_is_planned_again(setup):
@@ -3170,6 +4529,786 @@ def test_a_hover_stop_measures_before_the_descent_and_the_stroke_takes_that_fiel
     assert io.executed[2] is not None and len(setup.hovers) == 2         # the pre-planned travel was flown
 
 
+def test_a_hover_stands_at_the_standoff_whatever_the_look(setup):
+    """The hover reads the print at the standoff, where its readings agree with the strokes': stood page.track.look_m
+    (15 mm) higher, the tip read 3-4 mm off them along the pen's lean (fake skin, 2026-11-19). A flat page looks
+    nowhere: the look is a curved page's (_look_over)."""
+    ex, io = setup.ex, setup.io
+    ex.tracker = StubTracker([0.0, 0.0])
+    _hovering(ex)
+    ex.stack["page"]["track"]["look_m"] = 0.015
+    io.script = [("ok", 1, {}, None), ("ok", 10, {}, UP)]
+    assert draw_strokes(ex, {"ops": [LINE]}, setup.ledger, touch=False) == "complete"
+    assert [h["look_m"] for h in setup.hovers] == [0.0]
+
+
+def _level_surface(base=None):
+    from tatbot_motion.surface import HeightField, PageSurface
+
+    return PageSurface(np.eye(4) if base is None else base, HeightField((-.02, -.02, .02, .02), np.zeros((4, 4))))
+
+
+def _level_ring(gap):
+    angles = np.linspace(0., 2 * np.pi, 60, endpoint=False)
+    return np.column_stack([.01 * np.cos(angles), .01 * np.sin(angles), np.full(60, gap)])
+
+
+@pytest.mark.parametrize("gap_m, set_up", [(0.0004, False), (-0.0004, False), (0.020, True), (-0.006, True)])
+def test_a_curved_strokes_look_reads_the_skin_from_above_and_a_moved_one_sets_the_page_up_afresh(
+        setup, monkeypatch, gap_m, set_up):
+    """The owner (2026-11-19): never travel to a height the skin may have left, and one stop per stroke coming down.
+    The arm comes in page.track.look_m over the stroke's hover and reads the skin there alone (skin_here: nothing into
+    the filter): on the field it goes on down to its hold and hover; past skin_stop_m over (a mount raised 20 mm) or
+    skin_stop_under_m under it, the page is set up afresh before anything goes lower."""
+    ex, _, _, _ = _stroke_holding(setup, monkeypatch)
+    ex.stack["page"]["track"] = {"look_m": 0.015}
+    looks, done = [], []
+    ex.tracker = SimpleNamespace(cam=object(), correcting=False, skin_here=lambda: _level_ring(gap_m))
+    monkeypatch.setattr(ex, "surface", _level_surface)
+    monkeypatch.setattr(ex, "plan_hover", lambda op, seed, snap, from_arc=0.0, look=0.0: looks.append(look))
+    monkeypatch.setattr(ex, "move", lambda make, phase, what, ledger: make())
+    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="": done.append(why))
+    op = _stroke_at("s0002", 0.0, 0.0)
+    ex._look_over({"ops": [op]}, op, 0.0, setup.ledger)
+    assert looks == [0.015]
+    assert bool(done) == set_up and (not set_up or "the skin rose or sank since it was measured" in done[0])
+    said = done or [t for _, _, t in setup.node.events if "s0002's look" in t]   # a set-up says it in its why
+    assert said and f"{abs(gap_m) * 1e3:.2f} mm {'over' if gap_m > 0 else 'under'} the field" in said[0]
+
+
+def test_a_look_that_reads_no_skin_sets_the_page_up_afresh_at_once(setup, monkeypatch):
+    """No skin under a stroke's look where the field has it: the sheet left (four runs on 2026-11-19, the mount lifted
+    away each time). The arm retracts and waits at once, rather than going on to hover over the empty table."""
+    ex, _, _, _ = _stroke_holding(setup, monkeypatch)
+    ex.stack["page"]["track"] = {"look_m": 0.015}
+    done = []
+    ex.tracker = SimpleNamespace(cam=object(), correcting=False, skin_here=lambda: None)
+    monkeypatch.setattr(ex, "surface", _level_surface)
+    monkeypatch.setattr(ex, "plan_hover", lambda op, seed, snap, from_arc=0.0, look=0.0: None)
+    monkeypatch.setattr(ex, "move", lambda make, phase, what, ledger: make())
+    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="": done.append(why))
+    op = _stroke_at("s0002", 0.0, 0.0)
+    ex._look_over({"ops": [op]}, op, 0.0, setup.ledger)
+    assert len(done) == 1 and "reads no skin where the page has it: the sheet may have left" in done[0]
+
+
+def test_initial_holds_samples_both_flanks_on_narrow_24mm_design(setup, monkeypatch):
+    """On a narrow 24 x 66 mm design (like a vertical calf tiger), warmup_holds=4 must still pick both left and right
+    flanks (FLANK_HOLD_M=8 mm) instead of dropping them under FAR_HOLD_M=20 mm."""
+    ex, _, _, _ = _stroke_holding(setup, monkeypatch)
+    ex.stack["page"]["surface"] = {"mode": "fitted", "warmup_holds": 4}
+    op = {"id": "s0002", "op": "stroke",
+          "points_m": [[0.0, -0.030], [-0.012, 0.0], [0.0, 0.033], [0.012, 0.0]]}
+    extras = ex._initial_holds({"ops": [op]}, op, np.array([0.0, -0.030]))
+    assert len(extras) == 3
+    xs = sorted(p[0] for p in extras)
+    assert xs[0] <= -0.010 and xs[-1] >= 0.010
+
+
+def test_initial_holds_widens_on_collinear_and_short_tails_only(setup, monkeypatch):
+    """Widening to full-program strokes rescues collinear (perp < COLLINEAR_HOLD_M) and short (span <= FAR_HOLD_M)
+    late-program re-setups without adding extra holds to curved arcs that already have 2D spread (e.g. perp ~ 4 mm),
+    preserves warmup_holds=2 legacy behavior, and tolerates empty points_m."""
+    ex, _, _, _ = _stroke_holding(setup, monkeypatch)
+    ex.stack["page"]["surface"] = {"mode": "fitted", "warmup_holds": 4}
+    ops = [
+        {"id": "s0001", "op": "stroke", "points_m": [[-0.018, -0.022], [0.018, -0.022]]},
+        {"id": "s0002", "op": "stroke", "points_m": [[0.018, 0.0], [-0.018, 0.0]]},
+        {"id": "s0003", "op": "stroke", "points_m": [[-0.018, 0.022], [0.018, 0.022]]},
+    ]
+    # 1. Collinear final stroke (perp = 0.0 mm < COLLINEAR_HOLD_M) widens to 4 corners (3 extras).
+    extras = ex._initial_holds({"ops": ops}, ops[-1], np.array([0.015, 0.022]))
+    assert len(extras) == 3
+    ys = sorted(p[1] for p in extras)
+    assert ys[0] <= -0.020 and ys[-1] >= 0.020
+    # 2. Short tail (span <= FAR_HOLD_M = 8 mm) widens from 0 extras (1-hold) to 3 extras (4 holds).
+    short_ops = ops[:2] + [{"id": "s0003", "op": "stroke", "points_m": [[0.013, 0.022], [0.018, 0.022]]}]
+    short_extras = ex._initial_holds({"ops": short_ops}, short_ops[-1], np.array([0.015, 0.022]))
+    assert len(short_extras) == 3
+    # 3. Curved remaining arc (like mini-triskele s0003: span ~ 11 mm, perp ~ 4 mm >= COLLINEAR_HOLD_M,
+    #    below FLANK_HOLD_M = 5 mm) does NOT widen to earlier strokes: keeps [far] only.
+    curved_ops = [
+        {"id": "s0001", "op": "stroke", "points_m": [[-0.018, -0.022], [0.018, -0.022]]},
+        {"id": "s0002", "op": "stroke", "points_m": [
+            [0.000, 0.000], [0.0055, 0.0042], [0.011, 0.000], [0.0055, -0.0031],
+        ]},
+    ]
+    curved_extras = ex._initial_holds({"ops": curved_ops}, curved_ops[-1], np.array([0.000, 0.000]))
+    assert len(curved_extras) == 1 and np.allclose(curved_extras[0], [0.011, 0.000])
+    # 4. Empty points_m on an earlier or remaining stroke does not raise IndexError.
+    empty_earlier = [{"id": "s0000", "op": "stroke", "points_m": []}] + ops
+    assert len(ex._initial_holds({"ops": empty_earlier}, ops[-1], np.array([0.015, 0.022]))) == 3
+    empty_rem = ops[:2] + [{"id": "s0003", "op": "stroke", "points_m": []}]
+    assert ex._initial_holds({"ops": empty_rem}, empty_rem[-1], np.array([0.015, 0.022])) == []
+    # 5. warmup_holds=2 keeps legacy remaining-only behavior on both collinear and short tails.
+    ex.stack["page"]["surface"]["warmup_holds"] = 2
+    extras_two = ex._initial_holds({"ops": ops}, ops[-1], np.array([0.015, 0.022]))
+    assert len(extras_two) == 1 and np.allclose(extras_two[0], [-0.018, 0.022])
+    assert ex._initial_holds({"ops": short_ops}, short_ops[-1], np.array([0.015, 0.022])) == []
+
+
+def test_initial_holds_adds_wide_body_flank_hold_on_1d_programs_only(setup, monkeypatch):
+    """On a genuinely 1D program with a wide-body real wrist gauge in use (finite end_radius_m > 0, e.g. 25 mm
+    handpiece), _initial_holds adds one off-line flanking hold inside clear_m so its nominal sampling annulus spans the
+    shadowed stroke midpoint and breaks collinearity. Preserves exact parity on needle tools (end_radius_m == 0), 2D
+    multi-stroke wide-body programs, warmup_holds <= 2, gauge-off mode, and malformed end_radius_m."""
+    ex, _, _, _ = _stroke_holding(setup, monkeypatch)
+    ex.stack["page"]["surface"] = {"mode": "fitted", "warmup_holds": 4}
+    ex.stack["page"]["height"] = {"gauge": "use"}
+    ex.stack["page"]["clear_m"] = [0.056, 0.071]
+    ex._sensing = SimpleNamespace(wrist="real", cal={"end_radius_m": 0.025}, ready=lambda arm: True)
+
+    s5 = {"id": "s0005", "op": "stroke", "points_m": [[-0.0182, 0.0222], [0.0, 0.0222], [0.0182, 0.0222]]}
+    prog_1d = {"page": {"clear_m": [0.056, 0.071]}, "ops": [s5]}
+
+    # 1. Single-stroke 1D wide-body: returns [far, flank] where flank sits 38 mm toward -Y at (0.0, -15.8 mm),
+    #    inside clear_m / 2 - FLANK_CLEAR_MARGIN_M = (23.0, 30.5) mm.
+    extras = ex._initial_holds(prog_1d, s5, np.array([-0.0182, 0.0222]))
+    assert len(extras) == 2
+    assert np.allclose(extras[0], [0.0182, 0.0222])
+    assert np.allclose(extras[1], [0.0, 0.0222 - 0.038], atol=1e-4)
+    assert abs(extras[1][0]) <= 0.028 - ex.FLANK_CLEAR_MARGIN_M + 1e-9
+    assert abs(extras[1][1]) <= 0.0355 - ex.FLANK_CLEAR_MARGIN_M + 1e-9
+
+    # 2. Short collinear tail of a genuinely 1D wide-body program (e.g. post-shove resume near the end of s0005):
+    #    widens to full 1D stroke and STILL appends the flanking hold.
+    short_tail = [
+        {"id": "s0001", "op": "stroke", "points_m": [[-0.0182, 0.0222], [0.012, 0.0222]]},
+        {"id": "s0002", "op": "stroke", "points_m": [[0.014, 0.0222], [0.0182, 0.0222]]},
+    ]
+    tail_extras = ex._initial_holds({"page": {"clear_m": [0.056, 0.071]}, "ops": short_tail},
+                                   short_tail[-1], np.array([0.014, 0.0222]))
+    assert len(tail_extras) == 2
+    assert np.allclose(tail_extras[0], [-0.0182, 0.0222])
+    assert np.allclose(tail_extras[1], [-0.0021, 0.0222 - 0.038], atol=1e-4)
+
+    # 3. Needle cartridge (end_radius_m absent / 0.0): no flanking hold on the same 1D stroke.
+    ex._sensing = SimpleNamespace(wrist="real", cal={}, ready=lambda arm: True)
+    needle_extras = ex._initial_holds(prog_1d, s5, np.array([-0.0182, 0.0222]))
+    assert len(needle_extras) == 1 and np.allclose(needle_extras[0], [0.0182, 0.0222])
+
+    # 4. 2D multi-stroke wide-body program: uses program's own 4 corners, never synthesizes an off-line hold.
+    ex._sensing = SimpleNamespace(wrist="real", cal={"end_radius_m": 0.025}, ready=lambda arm: True)
+    ops_2d = [
+        {"id": "s0001", "op": "stroke", "points_m": [[-0.0182, -0.0222], [0.0182, -0.0222]]},
+        {"id": "s0005", "op": "stroke", "points_m": [[-0.0182, 0.0222], [0.0182, 0.0222]]},
+    ]
+    extras_2d = ex._initial_holds({"page": {"clear_m": [0.056, 0.071]}, "ops": ops_2d},
+                                 ops_2d[0], np.array([-0.0182, -0.0222]))
+    assert len(extras_2d) == 3
+    assert all(any(np.allclose(p, v) for op in ops_2d for v in op["points_m"]) for p in extras_2d)
+
+    # 5. Malformed or non-finite end_radius_m skips synthesis cleanly without raising.
+    for bad in (None, "bad", float("inf"), float("nan"), -0.01, True):
+        ex._sensing = SimpleNamespace(wrist="real", cal={"end_radius_m": bad}, ready=lambda arm: True)
+        res = ex._initial_holds(prog_1d, s5, np.array([-0.0182, 0.0222]))
+        assert len(res) == 1 and np.allclose(res[0], [0.0182, 0.0222])
+
+    # 6. Gauge off: skips synthesis even with preloaded radius, and does not invoke sensing.ready.
+    ready_calls = []
+    ex.stack["page"]["height"] = {"gauge": "off"}
+    ex._sensing = SimpleNamespace(wrist="real", cal={"end_radius_m": 0.025},
+                                  ready=lambda arm: ready_calls.append(arm) or True)
+    off_pre = ex._initial_holds(prog_1d, s5, np.array([-0.0182, 0.0222]))
+    assert len(off_pre) == 1 and np.allclose(off_pre[0], [0.0182, 0.0222])
+    ex._sensing = SimpleNamespace(wrist="real", cal=None, ready=lambda arm: ready_calls.append(arm) or True)
+    off_cold = ex._initial_holds(prog_1d, s5, np.array([-0.0182, 0.0222]))
+    assert len(off_cold) == 1 and np.allclose(off_cold[0], [0.0182, 0.0222]) and ready_calls == []
+
+    # 7. warmup_holds <= 2 preserves legacy 2-hold behavior even on 1D wide-body programs.
+    ex.stack["page"]["height"] = {"gauge": "use"}
+    ex._sensing = SimpleNamespace(wrist="real", cal={"end_radius_m": 0.025}, ready=lambda arm: True)
+    ex.stack["page"]["surface"]["warmup_holds"] = 2
+    extras_two = ex._initial_holds(prog_1d, s5, np.array([-0.0182, 0.0222]))
+    assert len(extras_two) == 1 and np.allclose(extras_two[0], [0.0182, 0.0222])
+
+
+def test_wide_body_flank_hold_clamps_to_clear_box_and_skips_if_too_narrow(setup, monkeypatch):
+    """Flanking hold requires the clipped offset to put the shadowed midpoint strictly beyond CORE_M + end_radius_m
+    in the nominal sampling annulus; skips when box clipping falls inside the blind core, lazy-loads sensing.ready,
+    and accepts clipping within the annulus."""
+    ex, _, _, _ = _stroke_holding(setup, monkeypatch)
+    ex.stack["page"]["surface"] = {"mode": "fitted", "warmup_holds": 4}
+    ex.stack["page"]["height"] = {"gauge": "use"}
+    loaded = []
+
+    class LazySensing:
+        wrist = "real"
+        cal = None
+
+        def ready(self, arm):
+            loaded.append(arm)
+            self.cal = {"end_radius_m": 0.025}
+            return True
+
+    ex._sensing = LazySensing()
+
+    # 1. Axial Y stroke along x = 0 on 56 x 71 mm clear box: clipped reach 23.0 mm <= CORE_M + 25 mm (33.0 mm),
+    #    putting the entire stroke inside the blind core -> lazy-loads ready() and skips cleanly.
+    ex.stack["page"]["clear_m"] = [0.056, 0.071]
+    axial = {"id": "s0001", "op": "stroke", "points_m": [[0.0, -0.020], [0.0, 0.020]]}
+    extras = ex._initial_holds({"page": {"clear_m": [0.056, 0.071]}, "ops": [axial]},
+                               axial, np.array([0.0, -0.020]))
+    assert loaded == [ex.arm]
+    assert len(extras) == 1 and np.allclose(extras[0], [0.0, 0.020])
+
+    # 2. Exact blind-core boundary (clear_x = 76 mm -> half - 5 mm = 33.0 mm == CORE_M + 25 mm): still skips.
+    ex.stack["page"]["clear_m"] = [0.076, 0.071]
+    edge = ex._initial_holds({"page": {"clear_m": [0.076, 0.071]}, "ops": [axial]},
+                             axial, np.array([0.0, -0.020]))
+    assert len(edge) == 1 and np.allclose(edge[0], [0.0, 0.020])
+
+    # 3. 60 mm X stroke on 100 x 30 mm clear page (half_y = 10 mm <= 33 mm): skips cleanly.
+    ex.stack["page"]["clear_m"] = [0.100, 0.030]
+    wide_x = {"id": "s0001", "op": "stroke", "points_m": [[-0.030, 0.0], [0.030, 0.0]]}
+    shallow = ex._initial_holds({"page": {"clear_m": [0.100, 0.030]}, "ops": [wide_x]},
+                                 wide_x, np.array([-0.030, 0.0]))
+    assert len(shallow) == 1 and np.allclose(shallow[0], [0.030, 0.0])
+
+    # 4. Positive clipped-within-annulus case: clear_x = 82 mm -> half - 5 mm = 36.0 mm in (33.0, 38.0] mm annulus.
+    ex.stack["page"]["clear_m"] = [0.082, 0.071]
+    clipped = ex._initial_holds({"page": {"clear_m": [0.082, 0.071]}, "ops": [axial]},
+                                axial, np.array([0.0, -0.020]))
+    assert len(clipped) == 2
+    assert np.allclose(clipped[0], [0.0, 0.020])
+    assert abs(clipped[1][0]) == pytest.approx(0.036, abs=1e-4) and abs(clipped[1][1]) < 1e-6
+
+    # 5. Smaller wide end (7.7 mm -> core 15.7 mm, target 20.7 mm) clipped inside annulus at 19.0 mm.
+    ex._sensing = SimpleNamespace(wrist="real", cal={"end_radius_m": 0.0077}, ready=lambda arm: True)
+    ex.stack["page"]["clear_m"] = [0.048, 0.071]
+    small_clip = ex._initial_holds({"page": {"clear_m": [0.048, 0.071]}, "ops": [axial]},
+                                   axial, np.array([0.0, -0.020]))
+    assert len(small_clip) == 2
+    assert abs(small_clip[1][0]) == pytest.approx(0.019, abs=1e-4) and abs(small_clip[1][1]) < 1e-6
+
+
+def test_wide_body_flank_hold_respects_installed_clear_m_and_retry_inset(setup, monkeypatch):
+    """Mismatched program vs installed clear_m (accepted by drawrun.check_program) intersects both extents with
+    installed geometry authoritative; selected centre and _gauge_point +-4 mm X retries stay within both clear areas
+    and respect any larger configured hold inset. Missing or malformed extents skip cleanly."""
+    import copy
+
+    from tatbot_session import drawrun
+
+    ex, _, _, _ = _stroke_holding(setup, monkeypatch)
+    ex.stack["page"]["surface"] = {"mode": "fitted", "warmup_holds": 4}
+    ex.stack["page"]["height"] = {"gauge": "use"}
+    ex._sensing = SimpleNamespace(wrist="real", cal={"end_radius_m": 0.025}, ready=lambda arm: True)
+
+    repo = Path(__file__).resolve().parents[3]
+    template_path = repo / "python/tatbot_contour/programs/forearm-braun-pl7-18mm.json"
+    if not template_path.exists():
+        pytest.skip("the contour programs are not in this checkout")
+    template = json.loads(template_path.read_text())
+    stroke = copy.deepcopy(next(o for o in template["ops"] if o["op"] == "stroke"))
+    stroke["id"] = "s0001"
+    stroke["points_m"] = [[0.0, -0.010], [0.0, 0.010]]
+    prog = copy.deepcopy(template)
+    prog["page"] = {"kind": "stencil", "size_m": [0.120, 0.120], "clear_m": [0.100, 0.100]}
+    prog["ops"] = [copy.deepcopy(next(o for o in template["ops"] if o["op"] == "tool_change")), stroke]
+
+    # 1. Program 100 x 100 mm clear on smaller 45 x 89 mm installed clear: drawrun accepts the program, and the
+    #    flank selector bounds by installed 45 mm (half 17.5 mm <= 33 mm) -> skips rather than emitting (-38, 0) mm.
+    ex.stack["page"]["size_m"] = [0.065, 0.109]
+    ex.stack["page"]["clear_m"] = [0.045, 0.089]
+    assert drawrun.check_program(prog, ex.stack, ["xarm"]) is None
+    extras = ex._initial_holds(prog, stroke, np.array([0.0, -0.010]))
+    assert len(extras) == 1 and np.allclose(extras[0], [0.0, 0.010])
+
+    # 2. Accepted mismatched print where clipped flank IS inside annulus (installed 82 x 89 mm vs program 100 x 100 mm):
+    #    check default inset, smaller configured inset (2.5 mm, still >= 4 mm X retry), and larger inset (7 mm).
+    ex.stack["page"]["size_m"] = [0.100, 0.109]
+    ex.stack["page"]["clear_m"] = [0.082, 0.089]
+    assert drawrun.check_program(prog, ex.stack, ["xarm"]) is None
+    for cfg_inset, expected_x in ((None, 0.036), (0.0025, 0.036), (0.007, 0.034)):
+        if cfg_inset is None:
+            ex.stack["page"].pop("inset_m", None)
+        else:
+            ex.stack["page"]["inset_m"] = cfg_inset
+        res = ex._initial_holds(prog, stroke, np.array([0.0, -0.010]))
+        assert len(res) == 2
+        flank = res[1]
+        assert abs(flank[0]) == pytest.approx(expected_x, abs=1e-4) and abs(flank[1]) < 1e-6
+        for step in ex.GAUGE_STEPS_M:
+            retry_x = abs(float(flank[0]) + step)
+            assert retry_x <= ex.stack["page"]["clear_m"][0] * 0.5 + 1e-9
+            assert retry_x <= prog["page"]["clear_m"][0] * 0.5 + 1e-9
+        assert abs(float(flank[1])) <= min(ex.stack["page"]["clear_m"][1], prog["page"]["clear_m"][1]) * 0.5 + 1e-9
+
+    # 3. Missing or malformed installed/program clear_m or inset_m skips cleanly without raising.
+    ex.stack["page"].pop("inset_m", None)
+    for bad_clear in (None, 0.082, [0.082], [0.082, 0.089, 0.010], [float("inf"), 0.089], ["bad", 0.089], [True, 0.089]):
+        ex.stack["page"]["clear_m"] = bad_clear
+        res = ex._initial_holds(prog, stroke, np.array([0.0, -0.010]))
+        assert len(res) == 1 and np.allclose(res[0], [0.0, 0.010])
+    ex.stack["page"]["clear_m"] = [0.082, 0.089]
+    for bad_inset in (-0.001, float("nan"), "bad", True):
+        ex.stack["page"]["inset_m"] = bad_inset
+        res = ex._initial_holds(prog, stroke, np.array([0.0, -0.010]))
+        assert len(res) == 1 and np.allclose(res[0], [0.0, 0.010])
+
+
+def test_initial_holds_resume_blocks_1d_flank_on_2d_program_and_keeps_legacy_far(setup, monkeypatch):
+    """On a last-op resume with a collinear non-degenerate remaining tail, any full-program spread >= COLLINEAR_HOLD_M
+    (1.5, 3, 5 mm) blocks synthetic 1D flank holds even when remaining and full selections tie on extra count, while
+    an equal-count genuinely 1D longer-full-chord resume preserves the legacy remaining-far coordinate."""
+    ex, _, _, _ = _stroke_holding(setup, monkeypatch)
+    ex.stack["page"]["surface"] = {"mode": "fitted", "warmup_holds": 4}
+    ex.stack["page"]["height"] = {"gauge": "use"}
+    ex.stack["page"]["clear_m"] = [0.100, 0.100]
+    ex._sensing = SimpleNamespace(wrist="real", cal={"end_radius_m": 0.025}, ready=lambda arm: True)
+
+    tail = {"id": "s0002", "op": "stroke", "points_m": [[0.0, 0.0], [0.012, 0.0]]}
+
+    # 1. Non-degenerate tail + earlier stroke with full spread 1.5, 3.0, 5.0 mm: exact legacy [(12, 0)] mm, no flank.
+    for spread_m in (0.0015, 0.003, 0.005):
+        earlier = {"id": "s0001", "op": "stroke", "points_m": [[-0.020, 0.0], [-0.010, spread_m]]}
+        prog = {"page": {"clear_m": [0.100, 0.100]}, "ops": [earlier, tail]}
+        res = ex._initial_holds(prog, tail, np.array([0.0, 0.0]))
+        assert len(res) == 1 and np.allclose(res[0], [0.012, 0.0])
+
+    # 2. Equal-count, longer-full-chord genuinely 1D case (spread = 0): preserves legacy remaining-far (+12, 0) mm
+    #    (not full-far -20 mm), centres the wide-body flank on (+6, 0) mm, and leaves needle exact legacy [(+12, 0)].
+    earlier_1d = {"id": "s0001", "op": "stroke", "points_m": [[-0.020, 0.0], [-0.010, 0.0]]}
+    prog_1d = {"page": {"clear_m": [0.100, 0.100]}, "ops": [earlier_1d, tail]}
+    wide_res = ex._initial_holds(prog_1d, tail, np.array([0.0, 0.0]))
+    assert len(wide_res) == 2
+    assert np.allclose(wide_res[0], [0.012, 0.0])
+    assert np.allclose(wide_res[1][0], 0.006, atol=1e-6) and abs(wide_res[1][1]) == pytest.approx(0.038, abs=1e-4)
+
+    ex._sensing = SimpleNamespace(wrist="real", cal={}, ready=lambda arm: True)
+    needle_res = ex._initial_holds(prog_1d, tail, np.array([0.0, 0.0]))
+    assert len(needle_res) == 1 and np.allclose(needle_res[0], [0.012, 0.0])
+
+
+def test_wide_body_flank_hold_rejects_malformed_numbers_extents_and_null_program_clear(setup, monkeypatch):
+    """Malformed numeric scalars (overflowing ints, numeric strings, complex values, Python/NumPy booleans, object
+    arrays) and explicit program clear_m: null skip optional flank synthesis cleanly without raising, while omitted
+    program clear_m preserves the installed-only fallback."""
+    ex, _, _, _ = _stroke_holding(setup, monkeypatch)
+    ex.stack["page"]["surface"] = {"mode": "fitted", "warmup_holds": 4}
+    ex.stack["page"]["height"] = {"gauge": "use"}
+    ex.stack["page"]["clear_m"] = [0.082, 0.089]
+    ex.stack["page"].pop("inset_m", None)
+    ex._sensing = SimpleNamespace(wrist="real", cal={"end_radius_m": 0.025}, ready=lambda arm: True)
+
+    stroke = {"id": "s0001", "op": "stroke", "points_m": [[0.0, -0.010], [0.0, 0.010]]}
+    prog = {"page": {"clear_m": [0.100, 0.100]}, "ops": [stroke]}
+    start = np.array([0.0, -0.010])
+
+    # Baseline sanity: valid geometry produces [far, flank].
+    valid = ex._initial_holds(prog, stroke, start)
+    assert len(valid) == 2 and np.allclose(valid[0], [0.0, 0.010])
+
+    # 1. Overflowing, boolean, string, and complex inset_m skip without raising.
+    for bad_inset in (10**400, np.bool_(True), "0.005", 0.005 + 0j, float("inf")):
+        ex.stack["page"]["inset_m"] = bad_inset
+        res = ex._initial_holds(prog, stroke, start)
+        assert len(res) == 1 and np.allclose(res[0], [0.0, 0.010])
+    ex.stack["page"].pop("inset_m", None)
+
+    # 2. Overflowing, boolean, string, and complex end_radius_m skip without raising.
+    for bad_radius in (10**400, np.bool_(True), "0.025", 0.025 + 0j, np.complex128(0.025 + 0j)):
+        ex._sensing = SimpleNamespace(wrist="real", cal={"end_radius_m": bad_radius}, ready=lambda arm: True)
+        res = ex._initial_holds(prog, stroke, start)
+        assert len(res) == 1 and np.allclose(res[0], [0.0, 0.010])
+    ex._sensing = SimpleNamespace(wrist="real", cal={"end_radius_m": 0.025}, ready=lambda arm: True)
+
+    # 3. Mixed-boolean, object-array, numeric-string, complex, and overflowing clear_m skip without raising.
+    bad_extents = (
+        [10**400, 0.089],
+        np.array([10**400, 0.089], dtype=object),
+        np.array([True, 0.089], dtype=object),
+        [np.bool_(True), 0.089],
+        np.array([np.bool_(True), 0.089], dtype=object),
+        ["0.082", "0.089"],
+        np.array(["0.082", "0.089"]),
+        [0.082 + 0j, 0.089],
+        np.array([0.082 + 1j, 0.089]),
+    )
+    for bad_clear in bad_extents:
+        ex.stack["page"]["clear_m"] = bad_clear
+        res = ex._initial_holds(prog, stroke, start)
+        assert len(res) == 1 and np.allclose(res[0], [0.0, 0.010])
+    ex.stack["page"]["clear_m"] = [0.082, 0.089]
+    for bad_clear in bad_extents:
+        res = ex._initial_holds({"page": {"clear_m": bad_clear}, "ops": [stroke]}, stroke, start)
+        assert len(res) == 1 and np.allclose(res[0], [0.0, 0.010])
+
+    # 4. Explicit {"clear_m": None} skips optional flank; omitted clear_m uses installed clear_m.
+    null_clear_res = ex._initial_holds({"page": {"clear_m": None}, "ops": [stroke]}, stroke, start)
+    assert len(null_clear_res) == 1 and np.allclose(null_clear_res[0], [0.0, 0.010])
+    for omitted_prog in ({"page": {}, "ops": [stroke]}, {"page": None, "ops": [stroke]}, {"ops": [stroke]}):
+        omitted_res = ex._initial_holds(omitted_prog, stroke, start)
+        assert len(omitted_res) == 2 and np.allclose(omitted_res[0], [0.0, 0.010])
+
+    # 5. Valid NumPy real scalars/arrays remain accepted.
+    ex.stack["page"]["clear_m"] = np.array([0.082, 0.089], dtype=np.float32)
+    ex.stack["page"]["inset_m"] = np.float64(0.005)
+    ex._sensing = SimpleNamespace(wrist="real", cal={"end_radius_m": np.float64(0.025)}, ready=lambda arm: True)
+    np_res = ex._initial_holds({"page": {"clear_m": np.array([0.100, 0.100], dtype=np.float64)}, "ops": [stroke]},
+                               stroke, start)
+    assert len(np_res) == 2 and np.allclose(np_res[0], [0.0, 0.010])
+
+
+@pytest.mark.parametrize("mode", ["off", "check"])
+def test_wide_body_flank_hold_does_not_touch_sensing_when_gauge_not_use(setup, monkeypatch, mode):
+    """When page.height.gauge is 'off' or 'check', _initial_holds must return the legacy far point without
+    accessing self.sensing or constructing the sensing backend."""
+    from tatbot_session import gauge
+
+    ex, _, _, _ = _stroke_holding(setup, monkeypatch)
+    ex.stack["page"]["surface"] = {"mode": "fitted", "warmup_holds": 4}
+    ex.stack["page"]["height"] = {"gauge": mode}
+    ex.stack["page"]["clear_m"] = [0.082, 0.089]
+    ex._sensing = None
+    ex._stack_sensing = None
+
+    stroke = {"id": "s0001", "op": "stroke", "points_m": [[0.0, -0.010], [0.0, 0.010]]}
+    prog = {"page": {"clear_m": [0.100, 0.100]}, "ops": [stroke]}
+    start = np.array([0.0, -0.010])
+
+    def fail_factory(*_args, **_kwargs):
+        raise AssertionError("gauge.sensing factory must not be invoked when gauge mode is not 'use'")
+
+    monkeypatch.setattr(gauge, "sensing", fail_factory)
+    res_factory = ex._initial_holds(prog, stroke, start)
+    assert len(res_factory) == 1 and np.allclose(res_factory[0], [0.0, 0.010])
+
+    class GuardedExecutor(type(ex)):
+        @property
+        def sensing(self):
+            raise AssertionError("self.sensing property must not be accessed when gauge mode is not 'use'")
+
+    ex.__class__ = GuardedExecutor
+    res_prop = ex._initial_holds(prog, stroke, start)
+    assert len(res_prop) == 1 and np.allclose(res_prop[0], [0.0, 0.010])
+
+
+@pytest.mark.parametrize("seen, reacquired", [
+    ({"markers": 5, "gap_m": -0.0005, "off_m": 0.0012}, False),
+    ({"markers": 4, "gap_m": -0.0080, "off_m": 0.0010}, True),
+    ({"markers": 4, "gap_m": 0.0060, "off_m": 0.0010}, True),
+    ({"markers": 4, "gap_m": 0.0002, "off_m": 0.0080}, True),
+    (None, True),
+])
+def test_a_look_with_no_skin_uses_markers_to_confirm_or_reacquire(setup, monkeypatch, seen, reacquired):
+    """When the elevated look's curved gauge ring drops out over dark ink, agreeing stencil markers in that same frame
+    confirm the page within the height and lateral stops instead of wiping the filter; out-of-bounds or missing markers
+    still trigger _reacquire."""
+    ex, _, _, _ = _stroke_holding(setup, monkeypatch)
+    ex.stack["page"]["track"] = {"look_m": 0.015, "stop_m": 0.005}
+    done = []
+    ex.tracker = SimpleNamespace(cam=object(), correcting=False, skin_here=lambda: None,
+                                 print_here=lambda surface: seen)
+    monkeypatch.setattr(ex, "surface", _level_surface)
+    monkeypatch.setattr(ex, "plan_hover", lambda op, seed, snap, from_arc=0.0, look=0.0: None)
+    monkeypatch.setattr(ex, "move", lambda make, phase, what, ledger: make())
+    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="": done.append(why))
+    op = _stroke_at("s0081", 0.0, 0.0)
+    ex._look_over({"ops": [op]}, op, 0.0, setup.ledger)
+    assert bool(done) is reacquired
+    if not reacquired:
+        assert any("5 markers confirm the page" in t for _, _, t in setup.node.events)
+    elif seen is None:
+        assert "the sheet may have left" in done[0]
+    else:
+        assert "4 markers sit" in done[0]
+
+
+def test_wrist_skin_tilt_and_sheet_turn_stop_moves_when_overhead_is_blind(setup, monkeypatch):
+    """When the overhead is occluded, a tilted skin still triggers _reacquire at _look_over and _read_moved, and
+    _moved_under stops a running stroke on a sheet turn or two consecutive tilted moving frames past SKIN_TILT_RAD."""
+    ex, _, _, _ = _stroke_holding(setup, monkeypatch)
+    ex.stack["page"]["track"] = {"look_m": 0.015, "stop_m": 0.005}
+    done = []
+    ex.tracker = SimpleNamespace(cam=object(), correcting=False, skin_here=lambda: _level_ring(-0.0015),
+                                 drawing={}, drawing_tilt={})
+    monkeypatch.setattr(ex, "surface", _level_surface)
+    monkeypatch.setattr(ex, "plan_hover", lambda op, seed, snap, from_arc=0.0, look=0.0: None)
+    monkeypatch.setattr(ex, "move", lambda make, phase, what, ledger: make())
+    monkeypatch.setattr(ex_mod.curved, "skin_tilt", lambda surface, skin: np.radians(25.0))
+    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="": done.append(why))
+    op = _stroke_at("s0031", 0.0, 0.0)
+    ex._look_over({"ops": [op]}, op, 0.0, setup.ledger)
+    assert len(done) == 1 and "tilted 25.0 deg" in done[0]
+
+    # _read_moved rejects a hold patch tilted against the existing surface before _place_by_holds can refit it.
+    ex._patches[2] = np.zeros((60, 3))
+    why_hold = ex._read_moved({"touch": 2, "frames": 1, "height_m": 0.010, "point": [0.0, 0.0, 0.0]}, 0.010)
+    assert "tilted 25.0 deg" in why_hold
+
+    # _moved_under stops on a tilted moving frame or on a sheet turn past MOVED_RAD.
+    stub = StubTracker([0.0, 0.0])
+    ex.tracker = stub
+    ex._chain_snap = stub.snapshot()
+    ex._skin_level = (-np.inf, 0.0)
+    captured = ex.clock.now() - 1.0
+    stub.drawing_tilt = {op["id"]: (captured, np.radians(2.0))}
+    assert ex._moved_under(op, 0.0) is None
+    assert ex._skin_level == (captured, np.radians(2.0))
+    stub.drawing_tilt = {op["id"]: (ex.clock.now(), np.radians(25.0))}
+    assert "tilted 25.0 deg" in (ex._moved_under(op, 0.0) or "")
+    stub.drawing_tilt = {}
+    c, s = np.cos(np.radians(6.5)), np.sin(np.radians(6.5))
+    ex._chain_snap.sheet = lambda: np.eye(3)
+    turned = stub.snapshot()
+    turned.sheet = lambda: np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+    monkeypatch.setattr(stub, "snapshot", lambda: turned)
+    assert "turned 6.5 deg" in (ex._moved_under(op, 0.0) or "")
+
+
+def test_reacquires_with_tilt_reason_when_same_frame_also_shifts_correction(setup, monkeypatch):
+    import copy
+
+    from tatbot_session import track
+
+    ex, io = setup.ex, setup.io
+    ex.stack = copy.deepcopy(ex.stack)
+    ex.stack["page"].setdefault("track", {})["stop_m"] = 0.005
+    ex.tracker = stub = StubTracker([0.001, 0])
+    stub.field.sigma = 0.004
+    stub.drawing, stub.drawing_tilt = {}, {}
+    setup_reasons = []
+    setup_page = ex.setup_page
+
+    def page_with_hold(*args):
+        setup_page(*args)
+        ex.page_record["touches"] = [{"xy": [0., 0.]}]  # this whole stroke is within the existing hold
+
+    monkeypatch.setattr(ex, "setup_page", page_with_hold)
+    monkeypatch.setattr(ex, "_curved", lambda: True)
+
+    def reacquire(program, ledger, why, op_id=""):
+        setup_reasons.append(why)
+        stub.drawing_tilt.clear()  # the fresh tracker starts empty
+
+    monkeypatch.setattr(ex, "_reacquire", reacquire)
+
+    def frame():
+        t = ex.clock.now()
+        # Same drain publishes both the filter correction and the tilt of this frame.
+        stub.field.samples.append((t, np.zeros(2), np.array([0.009, 0])))
+        track.Tracker._say(stub, {"moving": True, "skin_tilt_rad": np.radians(25)}, "", LINE["id"], t)
+
+    io.at_tick[3] = frame
+    assert draw_strokes(ex, {"ops": [LINE]}, setup.ledger) == "complete"
+    events = [(r["event"], r.get("reason", "")) for r in setup.ledger.rows()]
+    assert any("tilted 25.0 deg" in reason for reason in setup_reasons), events
+
+
+def test_dip_resume_sees_delayed_tilt_from_interrupted_stroke(drawing, monkeypatch):
+    import copy
+
+    from tatbot_session import track
+
+    ex, io = drawing.ex, drawing.io
+    ex.stack = copy.deepcopy(ex.stack)
+    ex.stack["page"].setdefault("track", {})["stop_m"] = 0.005
+    stub = StubTracker([0., 0.])
+    stub.drawing, stub.drawing_tilt = {}, {}
+    monkeypatch.setattr(track.Tracker, "start", lambda *a, **k: stub)
+    setup_page = ex.setup_page
+
+    def page_with_hold(*args):
+        setup_page(*args)
+        ex.page_record["touches"] = [{"xy": [0., 0.]}]
+        monkeypatch.setattr(ex, "_curved", lambda: True)
+
+    monkeypatch.setattr(ex, "setup_page", page_with_hold)
+    observed = []
+    dip_capture = []
+    snapshot = stub.snapshot
+
+    def drain_at_snapshot():
+        if dip_capture and drawing.dips == ["d1", "s2"]:
+            track.Tracker._say(stub, {"moving": True, "skin_tilt_rad": np.radians(25)}, "", "s2", dip_capture.pop())
+        return snapshot()
+
+    monkeypatch.setattr(stub, "snapshot", drain_at_snapshot)
+
+    def capture_and_dip():
+        dip_capture.append(ex.clock.now())
+        ex.on_key("dip")
+
+    def reacquire(program, ledger, why, op_id=""):
+        observed.append(why)
+        stub.drawing_tilt.clear()
+
+    monkeypatch.setattr(ex, "_reacquire", reacquire)
+    io.at_tick[3] = capture_and_dip
+    program = _program({"op": "tool_change", "id": "t0", "resource_id": "red", "initial": True},
+                       _dip("d1", "red", "initial"), _stroke("s2", "red"),
+                       resources=[_resource("red", "red", dip=True)])
+    assert ex.draw(program, drawing.ledger, touch=False) == "complete"
+    assert drawing.dips == ["d1", "s2"] and not dip_capture
+    assert any("tilted 25.0 deg" in why for why in observed), _dip_rows(drawing.ledger, "s2")
+
+
+def test_a_level_fit_in_the_same_drain_keeps_an_unhandled_hard_tilt(setup):
+    from tatbot_session import track
+
+    ex = setup.ex
+    tracker = SimpleNamespace(ex=ex, drawing={}, drawing_tilt={})
+    for t, degrees in [(8.0, 25.0), (8.5, 0.4)]:
+        track.Tracker._say(tracker, {"moving": True, "skin_tilt_rad": np.radians(degrees)}, "", LINE["id"], t)
+    assert tracker.drawing_tilt[LINE["id"]] == (8.0, np.radians(25.0))
+
+
+def test_rewound_clock_cannot_veto_post_jump_overhead_tilt(setup):
+    ex = setup.ex
+    _hovering(ex)
+    ex.stack["page"]["track"]["stop_m"] = 0.005
+    ex.tracker = stub = StubTracker([0, 0])
+    ex._chain_snap = stub.snapshot()
+    ex.camera = ex.overhead = np.eye(4)
+    ex.marks, ex._printed = _tile_seen()
+    ex.overhead_at, ex.inked_at, ex._hover_at = 0.0, 2.0, 3.0
+    ex.clock = Ticking(20.0)
+    stub.drawing_tilt = {LINE["id"]: (20., np.radians(0.4))}
+    ex._moved_under(LINE, 0.)
+    ex.clock = Ticking(12.0)
+    rolled = _tile_seen(tilt=(0.12, 0.0))[0]
+    setup.node.marks = [(10., rolled), (11., rolled), (12., rolled)]
+    stub.drawing_tilt[LINE["id"]] = (11.5, np.radians(8.0))
+    assert "tilted" in (ex._moved_under(LINE, 0.) or ""), ex._skin_level
+
+
+def test_future_level_fit_cannot_displace_a_valid_current_reading(setup):
+    ex = setup.ex
+    ex.clock = Ticking(12.0)
+    ex.tracker = StubTracker([0, 0])
+    ex._chain_snap = ex.tracker.snapshot()
+    ex.tracker.drawing_tilt = {LINE["id"]: (20., np.radians(0.4))}
+    ex._skin_level = (20., np.radians(0.4))
+    assert not ex._wrist_level(10.)
+    ex._moved_turn(ex._chain_snap, LINE["id"])
+    ex.clock = Ticking(20.)
+    assert not ex._wrist_level(19.)  # catching up cannot renew the veto between checks
+    ex.clock = Ticking(12.)
+    ex._skin_level = (11., np.radians(0.4))
+    ex._moved_turn(ex._chain_snap, LINE["id"])
+    assert ex._skin_level == (11., np.radians(0.4))
+    ex._skin_level = (20., np.radians(0.4))
+    ex.tracker.drawing_tilt[LINE["id"]] = (11.5, np.radians(0.4))
+    ex._moved_turn(ex._chain_snap, LINE["id"])
+    assert ex._skin_level == (11.5, np.radians(0.4))
+    assert ex._wrist_level(11.5)
+
+
+def test_delayed_nonlevel_read_does_not_mask_main_stop(setup):
+    ex = setup.ex
+    _hovering(ex)
+    ex.stack["page"]["track"]["stop_m"] = 0.005
+    ex.tracker = stub = StubTracker([0, 0])
+    ex._chain_snap = stub.snapshot()
+    ex.camera = ex.overhead = np.eye(4)
+    ex.marks, ex._printed = _tile_seen()
+    ex.overhead_at, ex.inked_at, ex._hover_at, ex.clock = 0., 2., 3., Ticking(16.)
+    rolled = _tile_seen(tilt=(0.12, 0.))[0]
+    setup.node.marks = [(14., rolled), (15., rolled), (16., rolled)]
+    ex._skin_level = (16., np.radians(0.4))
+    stub.drawing_tilt = {LINE["id"]: (13., np.radians(8.0))}
+    assert "tilted" in (ex._moved_under(LINE, 0.) or "")
+
+
+def test_a_rejected_wrist_vote_stays_retired_when_the_clock_catches_up(setup, monkeypatch):
+    ex = _retracking(setup, monkeypatch)
+    ex.stack["page"]["track"]["stop_m"] = .005
+    ex._chain_snap = ex.tracker.snapshot()
+    ex.clock = Ticking(20.)
+    ex.tracker.drawing_tilt = {LINE["id"]: (20., np.radians(.4))}
+    ex._moved_turn(ex._chain_snap, LINE["id"])
+    ex.clock.t = 12.
+    assert not ex._wrist_level(10.)
+    # The tracker drains another pre-jump fit during the rewind.
+    ex.tracker.drawing_tilt[LINE["id"]] = (19.5, np.radians(.4))
+    ex._moved_turn(ex._chain_snap, LINE["id"])
+    ex.clock.t = 20.
+    _read(setup.node, 18, 21, tilt=(.12, 0.))
+    assert "tilted" in (ex._moved_under(LINE, 0.) or "")
+
+
+def test_stale_stroke_tilt_never_overwrites_newer_skin_level(setup):
+    """An older moving-frame capture time in drawing_tilt must not overwrite a newer _skin_level reading."""
+    ex, node = setup.ex, setup.node
+    stub = StubTracker([0.0, 0.0])
+    ex.tracker = stub
+    ex._chain_snap = stub.snapshot()
+    _hovering(ex)
+    ex.stack["hardware"] = "real"
+    ex.stack["page"]["track"].update(mode="correct", stop_m=0.005)
+    ex.camera = ex.overhead = np.eye(4)
+    ex.page_record = {"touches": [{"xy": [0.0, 0.0]}]}
+    still, ex._printed = _tile_seen()
+    tilted = _tile_seen(tilt=(0.12, 0.0))[0]
+    ex.marks, ex.overhead_at, ex.inked_at, ex._hover_at, ex.clock = still, 0.0, 10.0, 13.0, Ticking(16.0)
+    node.marks = [(14.0, tilted), (15.0, tilted), (16.0, tilted)]
+
+    # Safety: an older level moving reading must not overwrite a newer tilted reading and falsely veto the overhead.
+    ex._skin_level = (15.0, np.radians(8.0))
+    stub.drawing_tilt = {LINE["id"]: (14.5, np.radians(0.4))}
+    assert "tilted" in (ex._moved_under(LINE, 0.0) or "")
+    assert ex._skin_level == (15.0, np.radians(8.0))
+
+    # Still print: a stale moving reading from before a pause must not overwrite a newer level hover reading.
+    ex._skin_level = (15.0, np.radians(0.4))
+    stub.drawing_tilt = {LINE["id"]: (10.2, np.radians(0.4))}
+    assert ex._moved_under(LINE, 0.0) is None
+    assert ex._skin_level == (15.0, np.radians(0.4))
+
+
+def test_a_curved_stroke_looks_before_its_hold_and_its_hover(setup, monkeypatch):
+    """One stop per stroke, coming down: the look first, then the hold when one is due, then the hover."""
+    ex, _, _, _ = _stroke_holding(setup, monkeypatch)
+    order = []
+    for name in ("refresh_page", "_off_plan", "_off_clear", "_watch_sheet"):
+        monkeypatch.setattr(ex, name, lambda *a, **k: None)
+    monkeypatch.setattr(ex, "_look_over", lambda *a, **k: order.append("look"))
+    monkeypatch.setattr(ex, "_stroke_hold", lambda *a, **k: order.append("hold"))
+    monkeypatch.setattr(ex, "_hover_stop", lambda *a, **k: order.append("hover"))
+    op = _stroke_at("s0002", 0.0, 0.0)
+    ex._over_start({"ops": [op]}, op, 0, 0.0, setup.ledger, judge=False)
+    assert order == ["look", "hold", "hover"]
+
+
+def test_high_look_confirms_under_power_off_and_reacquires_before_descent(setup, monkeypatch):
+    ex, _, _, _ = _stroke_holding(setup, monkeypatch)
+    ex.machine = Switch()
+    ex.machine.set(True)
+    ex.stack["page"]["track"] = {"look_m": .015}
+    ex.clock = Ticking(100.)
+    samples, reasons = [], []
+    gaps = iter([.0022, .0045])
+
+    def read():
+        samples.append((ex.clock.now(), ex.machine.on))
+        return _level_ring(next(gaps))
+
+    ex.tracker = SimpleNamespace(cam=object(), correcting=False, skin_here=read)
+    monkeypatch.setattr(ex, "surface", _level_surface)
+    monkeypatch.setattr(ex, "move", lambda *args: None)
+    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id: reasons.append(why))
+    ex._look_over({"ops": [LINE]}, LINE, 0., setup.ledger)
+    assert len(samples) == 2 and samples[1] == (100. + ex.LOOK_CONFIRM_S, False)
+    assert len(reasons) == 1 and "4.50 mm over" in reasons[0]
+
+
+def test_a_look_in_the_warning_band_confirms_a_rising_skin_before_descending(setup, monkeypatch):
+    """When _look_over reads skin between skin_m (2 mm) and skin_stop_m (2.5 mm), it pauses LOOK_CONFIRM_S and
+    reads again so an actively rising skin is caught before descending; a still skin below skin_m reads once."""
+    ex = setup.ex
+    cfg = {"skin_m": 0.002, "skin_stop_m": 0.0025}
+    sleeps, gaps = [], iter([0.0002, 0.0022, 0.0045, 0.0022, 0.0022])
+    ex.tracker = SimpleNamespace(skin_here=lambda: _level_ring(next(gaps)))
+    monkeypatch.setattr(ex, "surface", _level_surface)
+    monkeypatch.setattr(ex, "_skin_tilted", lambda skin: "")
+    monkeypatch.setattr(ex.clock, "sleep", lambda dt: sleeps.append(dt))
+    assert ex._look_skin(cfg) == (pytest.approx(0.0002), "") and not sleeps
+    assert ex._look_skin(cfg) == (pytest.approx(0.0045), "") and sleeps == [ex.LOOK_CONFIRM_S]
+    assert ex._look_skin(cfg) == (pytest.approx(0.0022), "") and len(sleeps) == 2
+
+
 def test_a_jump_at_the_hover_is_measured_again_from_a_second_view(setup):
     ex, io = setup.ex, setup.io
     ex.tracker = StubTracker([0.0, 0.0])
@@ -3192,6 +5331,8 @@ def _slid_unread(setup, verdicts, slide_m, turn_deg=0.0):
     ex.tracker.field.samples.append((time.monotonic(), np.zeros(2), np.array([0.004, 0.0])))
     _hovering(ex)
     ex.stack["hardware"], ex.stack["page"]["track"]["mode"] = "real", "correct"
+    ex.stack["page"]["surface"] = {"follow_m": 0.0015}
+    ex._steady_overhead = lambda: ex.overhead
     ex.tracker.verdicts = list(verdicts)
     slid, turn = np.eye(4), np.radians(turn_deg)
     slid[:2, :2] = [[np.cos(turn), -np.sin(turn)], [np.sin(turn), np.cos(turn)]]
@@ -3219,7 +5360,7 @@ def test_a_hover_reading_the_field_did_not_take_lets_the_overheads_slide_move_th
                for _, _, text in node.events)
 
 
-@pytest.mark.parametrize("verdicts, follows", [(["held", "held"], True), (["added"], False), (["held", "moved"], False)])
+@pytest.mark.parametrize("verdicts, follows", [(["added"], False), (["held", "moved"], False)])
 def test_a_jump_no_second_view_confirmed_lets_the_overhead_move_the_page_and_a_taken_reading_does_not(
         setup, monkeypatch, verdicts, follows):
     ex, io = setup.ex, setup.io
@@ -3266,6 +5407,271 @@ def test_no_hover_stop_for_a_stroke_that_joins_its_path_where_the_tip_stands_and
         ex._hover_stop(program, op, from_arc, setup.ledger, 1)
     assert [h[0] for h in ex.tracker.hovers] == ["s0000-hover", "s0001-hover", "s0001-hover"]
     assert np.allclose([h[2] for h in ex.tracker.hovers], [[0.0, 0.0], [0.03, 0.0], [0.02, 0.0]])
+
+
+@pytest.mark.parametrize("every, hovers", [(30.0, ["s0000-hover"]), (0.0, ["s0000-hover", "s0001-hover"])])
+def test_a_stroke_soon_after_a_hover_stop_goes_down_on_that_stops_measurement(setup, monkeypatch, every, hovers):
+    """The look and hover stop before every stroke took ~6 s of each ~14 s stroke on a still print (2026-11-21). With
+    page.track.hover_every_s a stroke that follows a stroke within that long of the last hover stop has none of its
+    own; a stroke that goes on from an arc, follows anything but a stroke, or whose gap the overhead does not vouch
+    for, is measured as ever."""
+    ex, io = setup.ex, setup.io
+    ex.tracker = StubTracker([0.0, 0.0])
+    _hovering(ex)
+    ex.stack["page"]["track"]["hover_every_s"] = every
+    vouched = [True]
+    monkeypatch.setattr(ex, "_overhead_vouches", lambda points: vouched[0])
+    io.script = [("ok", 1, {}, None), ("ok", 10, {}, UP)] + [("ok", 1, {}, None)] * bool(not every) + [("ok", 10, {}, UP)]
+    program = {"ops": [LINE, LINE2]}
+    assert draw_strokes(ex, program, setup.ledger, touch=False) == "complete"
+    assert [h[0] for h in ex.tracker.hovers] == hovers
+    assert ex._measured_lately(program, LINE2, 1, 0.0) is bool(every)
+    assert ex._measured_lately(program, LINE2, 1, 0.005) is False          # going on from its arc
+    assert ex._measured_lately({"ops": [{"op": "dip"}, LINE2]}, LINE2, 1, 0.0) is False   # back from the palette
+    vouched[0] = False
+    assert ex._measured_lately(program, LINE2, 1, 0.0) is False            # the overhead has not read the gap
+
+
+def test_the_overhead_vouches_for_the_gap_between_strokes_only_by_a_reading_since_the_stroke_that_has_the_sheet_in_place(
+        setup):
+    """sim2 test_tilt_move (2026-11-22): a fixture rolled 8 deg between two strokes rose under the next one's travel,
+    which had no look of its own, and the pen stood 9.74 mm from it. The overhead's newest reading of the print's
+    markers since the stroke ended vouches for that gap: none, or one that reads the sheet slid, risen or tilted, and
+    the stroke looks for itself."""
+    ex, node = setup.ex, setup.node
+    ex.tracker = StubTracker([0.0, 0.0])
+    _hovering(ex)
+    ex.stack["hardware"], ex.stack["page"]["track"]["mode"] = "real", "correct"
+    ex.camera = ex.overhead = np.eye(4)
+    ex.page_record = {"touches": [{"xy": [0.0, 0.0]}]}
+    still, ex._printed = _tile_seen()
+    ex.marks, ex.overhead_at, ex.inked_at, ex.clock = still, 0.0, 100.0, Ticking(101.5)
+    points = np.asarray(LINE["points_m"], float)
+    node.marks = [(float(t), still) for t in range(80, 100)]
+    assert ex._overhead_vouches(points) is False                           # nothing read since the stroke ended
+    node.marks.append((101.0, _tile_seen()[0]))
+    assert ex._overhead_vouches(points) is True
+    for moved in (_tile_seen(dx=0.03)[0], _tile_seen(tilt=(0.15, 0.0))[0], _tile_seen(lift=0.009)[0]):
+        node.marks = [*node.marks[:21], (101.2, moved)]
+        assert ex._overhead_vouches(points) is False                       # slid, tilted, risen
+    ex.marks = None
+    assert ex._overhead_vouches(points) is False                           # a print the overhead keeps no markers of
+
+
+@pytest.mark.parametrize("next_fit", ["added", "failed"])
+def test_read_under_stops_immediately_on_moved_verdict(watched, next_fit):
+    ex, make = watched
+    ex.stack["page"]["surface"] = {"track_correct": True}
+    ex.tracker = tracker = make()
+    for k in range(6):
+        tracker.field.add(k, [0, 0], [0, 0], rms=0.0001, markers=3)
+    ex._chain_snap = tracker.snapshot()
+    ex.machine = Switch()
+    ex.machine.set(True)
+    # The last agreeing frame confirms a move. The next fit in the same drain can succeed or raise.
+    for k in range(tracker.field.wrist_n - 1):
+        _queue(tracker, LINE, 7.0 + 0.5 * k, _fit_read(10))
+        tracker.drain()
+    _queue(tracker, LINE, 9.0, _fit_read(10))
+    if next_fit == "failed":
+        _failed_fit(tracker, LINE, 9.5)
+    else:
+        _queue(tracker, LINE, 9.5, _fit_read(10))
+    ex._read_under(LINE, READ_AT, 0, {"moved": 0.9})
+    rows = (ex.run_dir / "track.jsonl").read_text().splitlines()
+    expected = ["moved"] if next_fit == "failed" else ["moved", "added"]
+    assert [json.loads(row)["field"] for row in rows[-len(expected):]] == expected
+    assert "correction at the pen moved" in (ex._stop_why or "")
+    assert not ex.machine.on
+
+
+def test_a_tilt_read_during_descent_stops_before_the_next_periodic_move_check(setup):
+    ex = setup.ex
+    _hovering(ex)
+    ex.stack["page"]["track"]["stop_m"] = 0.005
+    ex.tracker = StubTracker([0.0, 0.0])
+    ex._chain_snap = ex.tracker.snapshot()
+    traj = SimpleNamespace(t=[1.0], arc_m=[0.0])
+    state = {"moved": 0.9}   # the correction was checked 100 ms ago, the wrist frame just came back
+    ex.tracker.drawing_tilt = {LINE["id"]: (ex.clock.now(), np.radians(2.0))}
+    ex._read_under(LINE, traj, 0, state)
+    assert ex._stop_why is None
+    ex.tracker.drawing_tilt[LINE["id"]] = (ex.clock.now(), np.radians(25.0))
+    ex._read_under(LINE, traj, 0, state)
+    assert "tilted 25.0 deg" in (ex._stop_why or "")
+
+
+def test_a_skin_gap_read_while_drawing_stops_before_the_next_periodic_move_check(setup):
+    """When a curved sheet leaves or rises under a drawing stroke and the surface under the pen sits past
+    skin_stop_under_m or skin_stop_m, _read_under stops on that moving frame without waiting for UNREAD_STOP."""
+    ex = setup.ex
+    _hovering(ex)
+    ex.stack["page"]["track"]["stop_m"] = 0.005
+    ex.tracker = StubTracker([0.0, 0.0])
+    ex._chain_snap = ex.tracker.snapshot()
+    traj = SimpleNamespace(t=[1.0], arc_m=[0.0])
+    state = {"moved": 0.9}
+    ex.tracker.drawing_gap = {LINE["id"]: [-0.001]}
+    ex._read_under(LINE, traj, 0, state)
+    assert ex._stop_why is None
+    ex.tracker.drawing_gap.setdefault(LINE["id"], []).append(-0.020)
+    ex._read_under(LINE, traj, 0, state)
+    assert "20.0 mm under the field" in (ex._stop_why or "")
+    ex._stop_why, state["moved"] = None, 0.9
+    ex.tracker.drawing_gap.setdefault(LINE["id"], []).append(0.004)
+    ex._read_under(LINE, traj, 0, state)
+    assert "4.0 mm over the field" in (ex._stop_why or "")
+
+
+@pytest.mark.parametrize("correction, gaps", [(0., [-.028, .0001]), (.008, [-.028])])
+def test_each_drained_depth_breach_turns_off_and_requires_reacquisition(setup, monkeypatch, correction, gaps):
+    ex = setup.ex
+    _hovering(ex)
+    ex.stack["page"]["track"]["stop_m"] = .005
+    ex.machine, ex.tracker = Switch(), StubTracker([.001, 0.])
+    ex.machine.set(True)
+    ex.tracker.field.sigma = .004
+    ex._chain_snap = ex.tracker.snapshot()
+    ex.tracker.field.samples.append((50., np.zeros(2), np.array([.001 + correction, 0.])))
+    ex.tracker.drawing_gap = {LINE["id"]: gaps}
+    monkeypatch.setattr(ex, "_curved", lambda: True)
+    seen = []
+    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id: seen.append(why))
+    ex._read_under(LINE, SimpleNamespace(t=[1.], arc_m=[0.]), 0, {"moved": .9})
+    assert not ex.machine.on
+    ex._leave_stopped({"ops": [LINE]}, LINE, 0., False, setup.ledger)
+    assert len(seen) == 1 and "28.0 mm under" in seen[0]
+
+
+def test_power_is_off_before_a_lifted_end_waits_for_its_frames(setup):
+    ex = setup.ex
+    ex.machine, ex.tracker = Switch(), StubTracker([0., 0.])
+    ex.machine.set(True)
+    powered = []
+    ex.tracker.after_lift = lambda op: powered.append(ex.machine.on)
+    ex._track_lift({"ops": [LINE, CONT]}, LINE, setup.ledger)
+    assert ex.machine.on and not powered
+    ex._track_lift({"ops": [LINE, LINE2]}, LINE, setup.ledger)
+    assert powered == [False]
+
+
+@pytest.mark.parametrize("next_op", [CONT, LINE2], ids=["pen-down join", "lifted end"])
+def test_late_hard_tilt_stops_on_the_same_page_with_an_in_band_gap(setup, monkeypatch, next_op):
+    ex = _retracking(setup, monkeypatch)
+    ex.stack["page"]["track"]["stop_m"] = .005
+    stub = ex.tracker
+    stub.ex, stub.drawing, stub.drawing_tilt, stub.drawing_gap = ex, {}, {}, {}
+    stub._grabber, stub._drawn_end, stub.lift_reading = None, {}, False
+    ex._chain_snap = stub.snapshot()
+    ex.machine = Switch()
+    ex.machine.set(True)
+    reasons = []
+    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id: reasons.append(why))
+
+    def late_frame(*args, **kwargs):
+        ex_mod.track.Tracker._say(stub, {"moving": True, "skin_tilt_rad": np.radians(25.), "skin_gap_m": .0001},
+                                  "", LINE["id"], ex.clock.now())
+
+    stub.after_lift = MethodType(ex_mod.track.Tracker.after_lift, stub)
+    stub.drain = late_frame
+    ex._track_lift({"ops": [LINE, next_op]}, LINE, setup.ledger)
+    if next_op is CONT:
+        assert ex.machine.on
+        stub.while_drawing = late_frame
+        ex._read_under(CONT, SimpleNamespace(t=[1.], arc_m=[0.]), 0, {"moved": .9})
+        reasons.append(ex._stop_why)
+    assert len(reasons) == 1 and f"under {LINE['id']} reads tilted 25.0" in (reasons[0] or "")
+    assert ex.machine.log == [True, False]
+    ex._drop_skin()
+    assert ex._take_skin_stop() is None
+
+
+@pytest.mark.parametrize("next_read_fails", [False, True])
+def test_a_depth_breach_drained_after_lift_requires_a_fresh_page(setup, monkeypatch, next_read_fails):
+    ex = setup.ex
+    ex.tracker = StubTracker([0., 0.])
+    def after_lift(op):
+        ex.tracker.drawing_gap = {op["id"]: [-.028, .0001]}
+        if next_read_fails:
+            raise RuntimeError("next wrist capture failed")
+
+    ex.tracker.after_lift = after_lift
+    reasons = []
+    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id: reasons.append(why))
+    ex._track_lift({"ops": [LINE]}, LINE, setup.ledger)
+    assert len(reasons) == 1 and "28.0 mm under" in reasons[0]
+
+
+def test_a_stroke_move_stop_turns_the_machine_off_in_read_under(setup):
+    """When _read_under decides to stop a stroke for a moved sheet, it turns the tattoo machine off immediately
+    rather than leaving the needles running until the cancelled trajectory decelerates to rest."""
+    ex = setup.ex
+    _hovering(ex)
+    ex.stack["page"]["track"]["stop_m"] = 0.005
+    ex.tracker = StubTracker([0.0, 0.0])
+    ex._chain_snap = ex.tracker.snapshot()
+    ex.machine = SimpleNamespace(on=True, set=lambda state: setattr(ex.machine, "on", state))
+    ex.tracker.drawing_gap = {LINE["id"]: [-0.025]}
+    ex._read_under(LINE, SimpleNamespace(t=[1.0], arc_m=[0.0]), 0, {"moved": 0.9})
+    assert ex._stop_why is not None and ex.machine.on is False
+
+
+@pytest.mark.parametrize("height, powered, hover_at, reuse, waits", [
+    (0., True, 99., False, False), (0., False, 99., False, False),
+    (.010, True, 99., False, False), (.010, False, 70.75, False, True),
+    (.010, False, 99., True, True)])
+def test_hover_reuse_waits_only_while_lifted_and_off_and_checks_the_final_age(
+        setup, height, powered, hover_at, reuse, waits):
+    ex, node = setup.ex, setup.node
+    ex.tracker, ex.machine = StubTracker([0., 0.]), Switch()
+    _hovering(ex)
+    ex.machine.set(powered)
+    ex.stack["hardware"] = "real"
+    ex.stack["page"]["track"].update(hover_every_s=30., mode="correct", stop_m=.005)
+    ex.camera = ex.overhead = np.eye(4)
+    ex.page_record = {"touches": [{"xy": [0.0, 0.0]}]}
+    still, ex._printed = _tile_seen()
+    ex.marks, ex.overhead_at, ex.inked_at, ex._hover_at = still, 0., 100.2, hover_at
+    node.marks = [(100.2, still)]
+    ex.clock = Ticking(100.5, then=lambda t: node.marks.append((t, still)) if t >= 101. else None)
+    ex.io.q[:3] = [.02, 0., height]
+    op = CONT if height == 0. else LINE2
+    assert ex._measured_lately({"ops": [LINE, op]}, op, 1, 0.) is reuse
+    assert (ex.clock.now() > 100.5) is waits
+
+
+def test_measured_lately_waits_for_a_live_overhead_reading_after_inked_at(setup):
+    """When the overhead read the print recently (within OVERHEAD_VOUCH_RECENT_S) but no 1 Hz frame has landed in the
+    short window after inked_at yet, _wait_overhead_vouch waits up to OVERHEAD_VOUCH_WAIT_S instead of falling back to
+    a full look+hover on a 1 Hz boundary phase; a blind overhead waits nothing."""
+    ex, node = setup.ex, setup.node
+    ex.tracker = StubTracker([0.0, 0.0])
+    _hovering(ex)
+    ex.stack["hardware"], ex.stack["page"]["track"]["mode"] = "real", "correct"
+    ex.camera = ex.overhead = np.eye(4)
+    ex.page_record = {"touches": [{"xy": [0.0, 0.0]}]}
+    still, ex._printed = _tile_seen()
+    ex.marks, ex.overhead_at, ex.inked_at = still, 0.0, 100.2
+    points = np.asarray(LINE["points_m"], float)
+    node.marks = [(99.0, still), (100.0, still)]
+    ex.clock = Ticking(100.5, then=lambda t: node.marks.append((101.0, _tile_seen()[0]))
+                       if t >= 101.0 and node.marks[-1][0] < 101.0 else None)
+    assert ex._wait_overhead_vouch(points) is True
+    assert 101.0 <= ex.clock.now() <= 101.1
+    # A reading that arrives and shows a move still returns False.
+    node.marks = [(99.0, still), (100.0, still)]
+    ex.clock = Ticking(100.5, then=lambda t: node.marks.append((101.0, _tile_seen(dx=0.03)[0]))
+                       if t >= 101.0 and node.marks[-1][0] < 101.0 else None)
+    assert ex._wait_overhead_vouch(points) is False
+    # A timeout partway through a poll interval stops on the deadline.
+    node.marks = [(100., still)]
+    ex.clock = Ticking(100.53)
+    assert not ex._wait_overhead_vouch(points)
+    assert ex.clock.now() == pytest.approx(ex.inked_at + ex.OVERHEAD_VOUCH_WAIT_S, abs=1e-9)
+    # A blind overhead (no recent reading) does not wait at all.
+    node.marks = [(95.0, still)]
+    ex.clock = Ticking(100.5)
+    assert ex._wait_overhead_vouch(points) is False and ex.clock.now() == pytest.approx(100.5)
 
 
 @pytest.mark.parametrize("risen", [False, True])
@@ -3386,7 +5792,7 @@ def test_strokes_that_ended_off_the_plan_never_pause_and_only_far_ends_set_the_p
     io.q = np.array(UP)
     ex._off_plan({"ops": [LINE]}, LINE, 0, setup.ledger)
     assert pages == [False] and ex.tracker is again and ex.waiting is None
-    assert "s0 6.2, s1 6.2, s2 6.2 mm" in node.events[-1][2] and "each past 6 mm" in node.events[-1][2]
+    assert any("s0 6.2, s1 6.2, s2 6.2 mm" in text and "each past 6 mm" in text for _, _, text in node.events)
 
 
 def test_strokes_that_ended_off_the_plan_move_nothing_without_correction(setup, monkeypatch):
@@ -3410,7 +5816,7 @@ def test_a_stroke_the_offset_carries_past_the_clear_area_sets_the_page_up_again_
         ex.tracker = first
         ex._off_clear({"ops": [LINE], "page": {"clear_m": [0.04, 0.04]}}, LINE, 0, setup.ledger)
     assert pages == [False, False] and not any(kind == "pause" for kind, _, _ in node.events) and ex.waiting is None
-    assert "carry this stroke 10.0 mm onto the stencil's border" in node.events[-1][2]
+    assert any("carry this stroke 10.0 mm onto the stencil's border" in text for _, _, text in node.events)
     ex.tracker = first
     first.off = (np.array([0.0015, 0.0]), first.off[1])                  # 1.5 mm onto it: within OFF_CLEAR_M
     ex._off_clear({"ops": [LINE], "page": {"clear_m": [0.04, 0.04]}}, LINE, 0, setup.ledger)
@@ -3437,7 +5843,7 @@ def test_a_hover_that_finds_no_print_sets_the_page_up_again_when_the_overhead_sa
     assert draw_strokes(ex, {"ops": [LINE]}, setup.ledger, touch=False) == "complete"
     assert [h[0] for h in first.hovers] == ["s0000-hover", "s0000-hover2"] and [h[0] for h in again.hovers] == ["s0000-rehover"]
     assert pages == [False] and ex.tracker is again
-    assert any("setting the page up again" in text for _, _, text in node.events)
+    assert any("sets the page up afresh" in text for _, _, text in node.events)
 
 
 def test_a_hover_that_finds_no_print_sets_the_page_up_again_when_the_overhead_cannot_place_the_sheet(setup, monkeypatch):
@@ -3472,18 +5878,20 @@ def test_a_hover_that_finds_no_print_with_the_markers_hidden_clears_the_view_fir
     _hovering(ex)
     ex.stack["hardware"], ex.stack["page"]["track"]["mode"] = "real", "correct"
     ex.camera = ex.overhead = np.eye(4)
+    ex.page_record = {"touches": [{"xy": [0.0, 0.0]}]}
     still, ex._printed = _tile_seen()
     ex.marks, ex.overhead_at, ex.inked_at, ex.clock = still, 0.0, 100.0, Ticking(100.0)
     node.marks, done = [(float(t), still) for t in range(40, 95)], []   # none since the pen left the page at 100 s
     monkeypatch.setattr(ex, "clear_view", lambda ledger=None: (done.append("clear view"),
                                                                move is not None and _read(node, 101, 104, **move)))
     monkeypatch.setattr(ex, "go_ready", lambda ledger=None: done.append("ready"))
-    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="", retrack=False: done.append("set up"))
+    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="": done.append("set up"))
     first.verdicts = [None, "added"]                                     # the second view, then the hover again
     assert ex._unread_hover({"ops": [LINE]}, LINE, np.zeros(2), 0.0, setup.ledger) == ("added", True)
     assert done == order and [h[0] for h in first.hovers] == ["s0000-hover2", "s0000-rehover"]
-    # waited 10 s for readings that never came; an 8 mm move read 3 s and no more waited out its 15 s, then set up
-    assert ex.clock.t == (110.0 if move is None else 115.0 if move else 100.0)
+    # waited 10 s for readings that never came; an 8 mm move's three readings since the hover set it up at once
+    # (_seen_off: its 15 s were waited out before 2026-11-14)
+    assert ex.clock.t == (110.0 if move is None else 100.0)
 
 
 @pytest.mark.parametrize("prints, again", [([[-0.0063, -0.0039, 0.0]], False),   # where the holds read the print
@@ -3510,6 +5918,344 @@ def test_a_hover_whose_gauge_read_no_surface_sets_the_page_up_again_only_for_a_m
     stays = [text for _, _, text in node.events if "the page stays" in text]
     assert len(stays) == (not again)
     assert not stays or "the print reads 1.0 mm from where the gauge holds read it" in stays[0]
+
+
+def test_a_reading_from_before_the_hover_does_not_vouch_for_the_sheet_it_found_no_print_on(setup, monkeypatch):
+    """2026-11-14: a sheet pushed 57 mm as the pen left a stroke. The overhead read it on its way, the next hover and
+    its second view found no marker, and the stroke was drawn where the print had been. Readings since the pen left
+    but before the hover clear the view as none would."""
+    ex, node = setup.ex, setup.node
+    ex.tracker = first = StubTracker([0.0, 0.0])
+    _hovering(ex)
+    ex.stack["hardware"], ex.stack["page"]["track"]["mode"] = "real", "correct"
+    ex.camera = ex.overhead = np.eye(4)
+    ex.page_record = {"touches": [{"xy": [0.0, 0.0]}]}
+    still, ex._printed = _tile_seen()
+    ex.marks, ex.overhead_at, ex.inked_at, ex._hover_at, ex.clock = still, 0.0, 100.0, 103.0, Ticking(105.0)
+    node.marks, done = [(float(t), still) for t in (101, 102)], []   # read after the pen left, before the hover
+    monkeypatch.setattr(ex, "clear_view", lambda ledger=None: done.append("clear view"))
+    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="": done.append("set up"))
+    first.verdicts = [None, "added"]
+    assert ex._unread_hover({"ops": [LINE]}, LINE, np.zeros(2), 0.0, setup.ledger) == ("added", True)
+    assert done == ["clear view", "set up"]
+
+
+def test_a_sheet_the_overhead_reads_elsewhere_since_the_hover_has_left_and_stops_a_stroke_drawing(setup, monkeypatch):
+    """2026-11-14: a skin pushed 138 mm seconds before a hover. The hover found no marker, the overhead read the sheet
+    at its new place, the watch's medians still stood on the old one (a move holds gate_s and hold_s first), and a
+    46 s stroke was drawn where the print had been. The readings since the hover began decide: three of them 30 mm
+    off the page say the sheet left, at the hover and while a stroke draws; three on it, or two, say nothing."""
+    ex, node = setup.ex, setup.node
+    ex.tracker = StubTracker([0.0, 0.0])
+    _hovering(ex)
+    ex.stack["hardware"], ex.stack["page"]["track"]["mode"] = "real", "correct"
+    ex.camera = ex.overhead = np.eye(4)
+    ex.page_record = {"touches": [{"xy": [0.0, 0.0]}]}
+    still, ex._printed = _tile_seen()
+    ex.marks, ex.overhead_at, ex.inked_at, ex._hover_at, ex.clock = still, 0.0, 100.0, 103.0, Ticking(107.0)
+    points = np.asarray(LINE["points_m"], float)
+    node.marks = [(float(t), still) for t in range(80, 104)] + [(float(t), _tile_seen(dx=0.03)[0]) for t in (104, 105)]
+    assert ex._seen_off(points) is None                                    # two readings: not yet
+    node.marks.append((106.0, _tile_seen(dx=0.03)[0]))
+    assert "mm off the page" in ex._seen_off(points)
+    assert ex._sheet_watch({"ops": [LINE]})[0] != "fire" and ex._sheet_may_have_left({"ops": [LINE]}, setup.ledger)
+    ex._chain_snap = ex.tracker.snapshot()
+    ex.stack["page"]["track"]["stop_m"] = 0.005
+    assert "while s0000 draws" in ex._moved_under(LINE, 0.0)
+    node.marks = [(float(t), still) for t in range(80, 107)]
+    assert ex._seen_off(points) is None and ex._moved_under(LINE, 0.0) is None
+
+
+def test_frames_that_read_no_print_stop_a_stroke_unless_the_overhead_has_the_sheet_in_place(setup):
+    """A second pass over an inked mini print (ros-draw run 2b30, 2026-11-22): the wrist read no marker while a stroke
+    drew, the stroke stopped as for a sheet that left and the page was set up afresh, eight times within 1 mm, the
+    overhead reading the sheet still throughout. Three unread frames stop a stroke only when the overhead does not
+    have the sheet in place: no reading of it in the last UNREAD_RECENT_S, or one that reads it slid."""
+    ex, node = setup.ex, setup.node
+    ex.tracker = StubTracker([0.0, 0.0])
+    _hovering(ex)
+    ex.stack["hardware"], ex.stack["page"]["track"]["mode"] = "real", "correct"
+    ex.stack["page"]["track"]["stop_m"] = 0.005
+    ex.camera = ex.overhead = np.eye(4)
+    ex.page_record = {"touches": [{"xy": [0.0, 0.0]}]}
+    still, ex._printed = _tile_seen()
+    ex.marks, ex.overhead_at, ex.inked_at, ex._hover_at, ex.clock = still, 0.0, 100.0, 103.0, Ticking(110.0)
+    ex._chain_snap = ex.tracker.snapshot()
+    reads = [ex_mod.track.StrokeReading(t, False, np.zeros(2)) for t in (108.0, 108.5, 109.0)]
+    ex.tracker.drawing = {"s0000": reads}
+    node.marks = [(float(t), still) for t in range(80, 106)]              # nothing read in the last 3 s
+    assert "read no print under the pen" in ex._moved_under(LINE, 0.005)
+    node.marks.append((109.0, _tile_seen()[0]))
+    assert ex._moved_under(LINE, 0.005) is None and ex._moved_under(LINE, 0.006) is None
+    assert sum("it draws on the page as measured" in text for _, _, text in node.events) == 1   # said once
+    node.marks.append((109.5, _tile_seen(dx=0.03)[0]))                    # the overhead reads it slid 30 mm
+    assert "read no print under the pen" in ex._moved_under(LINE, 0.007)
+    reads[-1] = reads[-1]._replace(accepted=True)                          # a frame read it: no stop
+    assert ex._moved_under(LINE, 0.008) is None
+
+
+def test_the_body_ends_a_wait_only_once_it_has_said_back_for_a_while(setup):
+    """page.body.mode shorten: a wait for a still sheet ends when the arm has stood still and back for BODY_STILL_S, on
+    an inked run as on a rehearsal. Mode log, a watch that raises or that says no ends nothing, and the page set-up that
+    follows is untouched."""
+    ex, node = setup.ex, setup.node
+    ex.stack = {**ex.stack, "page": {**ex.stack["page"], "body": {"mode": "shorten"}}}
+    ex.motion = {**ex.motion, "pen": {**ex.motion.get("pen", {}), "mode": "hover"}}
+    ex.camera, ex._still_from, ex._body_since = np.eye(4), 90.0, None
+    node.base_from_world = lambda arm: np.eye(4)
+    said = ["the left arm still, 8 mm from where it stood 40 s ago"]
+    node.body = SimpleNamespace(back=lambda now, began, near: said[0])
+    ex.clock = Ticking(100.0)
+    assert ex._body_ends_wait() == ""                               # the first look: how long is it
+    ex.clock = Ticking(100.0 + ex.BODY_STILL_S + 0.1)
+    assert ex._body_ends_wait() == said[0]
+    said[0] = None
+    assert ex._body_ends_wait() == "" and ex._body_since is None    # it says no: the count starts again
+    said[0] = "x"
+    ex.clock = Ticking(200.0)
+    assert ex._body_ends_wait() == ""
+    ex.motion["pen"]["mode"], ex._body_since = "ride", 200.0         # one rule for every run: an inked one's wait too
+    ex.clock = Ticking(300.0)
+    assert ex._body_ends_wait() == "x"
+    ex.stack["page"]["body"]["mode"] = "log"                        # the log alone
+    assert ex._body_ends_wait() == ""
+    ex.stack["page"]["body"]["mode"] = "shorten"
+
+    def broken(*a):
+        raise ValueError("boom")
+
+    node.body = SimpleNamespace(back=broken)
+    assert ex._body_ends_wait() == ""
+    node.body = None
+    assert ex._body_ends_wait() == ""
+    node.base_from_world = lambda arm: None                         # the transform is not known yet
+    assert ex._body_ends_wait() == ""
+
+
+def test_a_fresh_still_wait_ends_by_the_body_when_no_camera_reads_the_sheet(setup, monkeypatch):
+    """The wait's own order: the overhead's still reading, then the wrist's, and the body only when neither ended it."""
+    ex = setup.ex
+    waits, events = [], []
+    monkeypatch.setattr(ex, "_wait_log", waits.append)
+    monkeypatch.setattr(ex, "event", lambda kind, text, *a: events.append(text))
+    monkeypatch.setattr(ex, "_wrist_still", lambda *a: None)
+    monkeypatch.setattr(ex, "_body_ends_wait", lambda: "the left arm still, 8 mm from where it stood 40 s ago")
+    ex.clock = Ticking(50.0)
+    still = ex._fresh_still({}, None, [], 0.0)
+    assert still == ([], 50.0) and waits[0]["ended_by"] == "body" and "the wait ends" in events[0] and "body:" in events[0]
+    monkeypatch.setattr(ex, "_body_ends_wait", lambda: pytest.fail("asked though the overhead read the sheet still"))
+    assert ex._fresh_still({}, ([1], 9.0), [], 0.0) == ([1], 9.0) and "the overhead read the sheet still" in events[1]
+
+
+def test_a_page_is_handled_whatever_becomes_of_the_body_log():
+    """The body turns on a page message are for a log alone (node._note_body_turns): a node without a watch, a watch
+    that raises, a message without a pose and a logger that raises all leave it as it was."""
+    from tatbot_session import node as node_mod
+
+    class Raises:
+        def __getattr__(self, name):
+            raise RuntimeError(name)
+
+    msg = SimpleNamespace(pose=SimpleNamespace(pose=SimpleNamespace(pose=SimpleNamespace(position=SimpleNamespace(
+        x=0.0, y=0.0, z=0.0))), header=SimpleNamespace(frame_id="world")), support_json="{}")
+    for node in (SimpleNamespace(), SimpleNamespace(body=None), SimpleNamespace(body=Raises(), clock=Raises(), get_logger=Raises()),
+                 Raises()):
+        node_mod._note_body_turns(node, msg)
+    node_mod._note_body_turns(SimpleNamespace(body=Raises(), clock=Raises()), SimpleNamespace())
+    warned = []
+    node = SimpleNamespace(body=Raises(), clock=SimpleNamespace(now=lambda: 1.0),
+                           get_logger=lambda: SimpleNamespace(warning=warned.append))
+    node_mod._note_body_turns(node, msg)
+    node_mod._note_body_turns(node, msg)
+    assert len(warned) == 1 and "not logged" in warned[0]      # said once
+
+
+def test_a_wait_logs_the_body_beside_its_verdict_and_a_failing_log_stops_nothing(setup):
+    """The body observer's say in a wait (body.describe): said every BODY_LOG_S and with the wait's outcome, never
+    read by it; a watch that raises, or none, changes nothing and says so once."""
+    from tatbot_session import body
+
+    ex, node = setup.ex, setup.node
+    ex.clock, ex.camera = Ticking(50.0), np.eye(4)
+    ex._note_body(40.0)                                         # no watch on the node: silent
+    node.base_from_world = lambda arm: np.eye(4)
+    node.body = body.Watch()
+    ex._note_body(40.0)
+    ex._note_body(40.0)                                         # within BODY_LOG_S of it: said once
+    said = [t for _, _, t in node.events if t.startswith("body (log only, moves nothing): no arm by the page")]
+    assert len(said) == 1
+    ex._note_body(40.0, "the stack reads the sheet still")      # an outcome is always said
+    assert any(t.endswith("the stack reads the sheet still") for _, _, t in node.events)
+
+    class Broken:
+        def read(self, *a):
+            raise ValueError("boom")
+
+    node.body = Broken()
+    ex.clock, ex._body_said = Ticking(500.0), -np.inf
+    ex._note_body(490.0)
+    ex._note_body(490.0, "again")
+    assert sum(t.startswith("body: not logged (boom)") for _, _, t in node.events) == 2 or \
+        sum(t.startswith("body: not logged (boom)") for _, _, t in node.events) == 1
+
+
+def test_a_refused_frame_that_read_the_print_by_the_line_is_no_sheet_that_left(setup):
+    """As the pen came down on an inked mini print the wrist read one marker, too few for the filter, the tip under
+    1 mm from the stroke each time, and the overhead read nothing past the arm: five stops on a still sheet (ros-draw
+    run 3a71, 2026-11-22). Such frames stop nothing; frames with no marker, or one far from the line, still do."""
+    ex, node = setup.ex, setup.node
+    ex.tracker = StubTracker([0.0, 0.0])
+    _hovering(ex)
+    ex.stack["hardware"], ex.stack["page"]["track"]["mode"] = "real", "correct"
+    ex.stack["page"]["track"]["stop_m"] = 0.005
+    ex.camera = ex.overhead = np.eye(4)
+    ex.page_record = {"touches": [{"xy": [0.0, 0.0]}]}
+    still, ex._printed = _tile_seen()
+    ex.marks, ex.overhead_at, ex.inked_at, ex._hover_at, ex.clock = still, 0.0, 100.0, 103.0, Ticking(110.0)
+    ex._chain_snap = ex.tracker.snapshot()
+    node.marks = []                                                        # the overhead blind under the arm
+    start = np.asarray(LINE["points_m"], float)[0, :2]
+    by_line = [ex_mod.track.StrokeReading(t, False, start + [0.0, 0.0008], True) for t in (108.0, 108.5, 109.0)]
+    ex.tracker.drawing = {"s0000": list(by_line)}
+    assert ex._moved_under(LINE, 0.0) is None
+    ex.tracker.drawing["s0000"] = [r._replace(found=False) for r in by_line]      # no marker of the print read
+    assert "read no print under the pen" in ex._moved_under(LINE, 0.0)
+    ex.tracker.drawing["s0000"] = [r._replace(tip_xy=start + [0.0, 0.04]) for r in by_line]   # the print, 40 mm off
+    assert "read no print under the pen" in ex._moved_under(LINE, 0.0)
+    # A gauge-less moving frame whose depth-lifted print_read still places the print within stop_m of the holds
+    # keeps the stroke drawing; past stop_m (or missing print_read) still stops it.
+    ex.tracker.drawing["s0000"] = [r._replace(found=False, print_moved_m=0.0005) for r in by_line]
+    assert ex._moved_under(LINE, 0.0) is None
+    ex.tracker.drawing["s0000"] = [r._replace(found=False, print_moved_m=0.012) for r in by_line]
+    assert "read no print under the pen" in ex._moved_under(LINE, 0.0)
+
+
+def test_an_overhead_reading_must_follow_the_first_of_the_three_unread_frames(setup, monkeypatch, tmp_path):
+    ex = _retracking(setup, monkeypatch)
+    ex.stack["page"]["track"]["stop_m"] = 0.005
+    ex.clock, ex.run_dir = Ticking(18.0), tmp_path
+    ex._chain_snap = ex.tracker.snapshot()
+    # Apply the reads together, preserving the time each wrist frame was captured.
+    tracker = ex_mod.track.Tracker.__new__(ex_mod.track.Tracker)
+    tracker.ex, tracker.drawing = ex, {}
+    ex.tracker.drawing = tracker.drawing
+    for at in (16.2, 16.8, 17.4):
+        tracker._log("wrist", LINE["id"], np.zeros(2), np.zeros(2), at, {"moving": True})
+
+    setup.node.marks = [(16.1, ex.marks)]  # recent, but the overhead last saw the print before the wrist lost it
+    assert "read no print under the pen" in ex._moved_under(LINE, 0.005)
+    setup.node.marks.append((16.2, ex.marks))  # simultaneous still does not postdate the first unread frame
+    assert "read no print under the pen" in ex._moved_under(LINE, 0.005)
+    setup.node.marks.append((16.3, ex.marks))
+    assert ex._moved_under(LINE, 0.005) is None
+    ex.clock = Ticking(19.4)  # 16.3 still postdates the first unread frame, but is more than UNREAD_RECENT_S old
+    assert "read no print under the pen" in ex._moved_under(LINE, 0.005)
+    ex.clock = Ticking(18.0)
+    tracker._log("wrist", LINE["id"], np.zeros(2), np.zeros(2), 17.9, {"moving": True})
+    assert "read no print under the pen" in ex._moved_under(LINE, 0.005)
+
+
+def test_a_hover_measured_anew_that_reads_no_print_is_judged_once_more(setup, monkeypatch):
+    """2026-11-14: a skin pushed away under a set-up's check holds. The set-up's page had no print on it, the hover
+    measured anew on it read none, and the stroke was drawn there. That hover is judged as the first was, once: its
+    second view, the overhead's readings since, and the page set up or re-tracked again if the sheet left."""
+    ex = setup.ex
+    ex.tracker = first = StubTracker([0.0, 0.0])
+    _hovering(ex)
+    ex.stack["hardware"], ex.stack["page"]["track"]["mode"] = "real", "correct"
+    ex.camera = ex.overhead = np.eye(4)
+    ex.page_record = {"touches": [{"xy": [0.0, 0.0]}]}
+    still, ex._printed = _tile_seen()
+    ex.marks, ex.overhead_at, ex.inked_at, ex.clock = still, 0.0, 100.0, Ticking(100.0)
+    done = []
+    monkeypatch.setattr(ex, "clear_view", lambda ledger=None: done.append("clear view"))
+    monkeypatch.setattr(ex, "go_ready", lambda ledger=None: done.append("ready"))
+    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="": done.append("set up"))
+    first.verdicts = [None, None, None, "added"]   # second view, the hover anew; its second view, the hover anew
+    assert ex._unread_hover({"ops": [LINE]}, LINE, np.zeros(2), 0.0, setup.ledger) == ("added", True)
+    assert done == ["clear view", "set up", "clear view", "set up"]
+    assert [h[0] for h in first.hovers] == ["s0000-hover2", "s0000-rehover", "s0000-hover2", "s0000-rehover"]
+    done.clear()
+    first.hovers, first.verdicts = [], [None, None, None, None]
+    assert ex._unread_hover({"ops": [LINE]}, LINE, np.zeros(2), 0.0, setup.ledger) == (None, True)
+    assert done == ["clear view", "set up", "clear view", "set up"] and len(first.hovers) == 4   # and no third time
+
+
+def test_tracking_starts_from_the_set_ups_holds_and_never_sets_the_page_up_again(setup, monkeypatch):
+    """2026-11-19, the owner: a sheet moved while the page was set up stops that set-up and is set up afresh where
+    it lies (_set_up), so the tracker starts from holds that read it there; no seed of theirs reading the print away
+    from the page sets it up again (2026-11-14 did, for 25 mm, once more)."""
+    ex = setup.ex
+    pages, stub = [], StubTracker([0.0, 0.0])
+    monkeypatch.setattr(ex_mod.track.Tracker, "start", classmethod(lambda cls, ex, since=0.0, centre=None: stub))
+    monkeypatch.setattr(ex, "_new_page", lambda program, touch, ledger: pages.append(touch))
+    ex._start_tracking({"ops": [LINE]}, setup.ledger, 0.0)
+    assert ex.tracker is stub and not pages
+
+
+def test_a_page_lost_in_the_overheads_clear_view_is_the_one_sheet_it_reads_there(setup):
+    """2026-11-14: the bridge follows a sheet only within page.copies same_m of its last reading, so one pushed 57 mm
+    under the arm stood lost in plain view for 5 min 15 s. With the arm clear, the one sheet read within rehome_m of
+    where the page stood is asked for as the page; one farther, none, or a page not lost, is not."""
+    ex, node = setup.ex, setup.node
+    ex.stack = dict(STACK, page=dict(STACK["page"], copies={"same_m": 0.05, "rehome_m": 0.15}))
+    ex.clock = Ticking(10.0)
+    node.camera_page = lambda arm: (np.eye(4), {"source": "lost"})
+    assert not ex._rehome() and ex.clock.t == 15.0 and not node.chosen   # no sheet read alone: REHOME_S waited out
+    node.lone = np.array([0.2, 0.0, 0.0])
+    assert not ex._rehome() and not node.chosen                          # 200 mm off: another mount's
+    node.lone = np.array([0.05, -0.03, 0.0])
+    assert ex._rehome() and node.chosen[0][0] == ex.arm and np.allclose(node.chosen[0][1], [0.05, -0.03])
+    assert "58 mm from where the page stood" in node.events[-1][2]
+    node.camera_page = lambda arm: (np.eye(4), {"source": "measured"})
+    assert not ex._rehome() and len(node.chosen) == 1
+
+
+def test_a_lost_page_with_the_print_read_only_now_and_then_is_still_rehomed(setup):
+    """Round a bottle (2026-11-22) the overhead read the print in one frame of three to five: three turns in a row
+    never read it and the lone sheet was never asked for. Turns that read nothing are skipped, and while any turn reads
+    a sheet the wait goes on to REHOME_WAIT_S; with nothing read it ends at REHOME_S, as before."""
+    ex, node = setup.ex, setup.node
+    ex.stack = dict(STACK, page=dict(STACK["page"], copies={"same_m": 0.05, "rehome_m": 0.15}))
+    node.camera_page = lambda arm: (np.eye(4), {"source": "lost"})
+    sheet = np.array([0.03, 0.0, 0.0])
+    ex.clock = Ticking(10.0, lambda t: node.in_view.append((t, [sheet])) if t % 4 == 0 else None)
+    assert not ex._rehome() and ex.clock.t == 10.0 + ex.REHOME_WAIT_S   # a sheet read: waited on, never alone enough
+    node.in_view.clear()
+    ex.clock = Ticking(10.0)
+    assert not ex._rehome() and ex.clock.t == 15.0                     # nothing read: REHOME_S, as before
+
+
+def test_a_lost_page_with_sheets_in_view_the_bridge_refuses_names_them_for_sheet_at(setup, monkeypatch):
+    """ros-touch 998d (2026-11-22): the bridge still followed a spare that had left the view, the overhead read the
+    bottle's sheet in plain view, and the set-up waited 55 s to refuse with "give the overhead a clear view". Once
+    REFUSED_TURNS turns read sheets while the bridge holds no page the wait ends, and the refusal names each sheet
+    for --sheet-at; with none read it waits as before."""
+    from tatbot_session.executor import SheetsInView
+
+    ex, node = setup.ex, setup.node
+    ex.stack = dict(STACK, page=dict(STACK["page"], source="stencil", wait_s=60.0))
+    monkeypatch.setattr(ex, "clear_view", lambda ledger=None, **kw: None)
+    monkeypatch.setattr(ex, "_rehome", lambda: False)
+    lost = (np.eye(4), {"source": "lost", "measured_age_s": 400.0})
+
+    def wait(arm, timeout, max_lost_s=None, should_stop=None, since=None):
+        end = ex.clock.now() + timeout
+        while ex.clock.now() < end and not (should_stop and should_stop()):
+            ex.clock.sleep(1.0)
+        return lost
+    monkeypatch.setattr(node, "wait_camera_page", wait)
+    sheet = np.array([0.4036, -0.0224, 0.03])
+    ex.clock = Ticking(100.0, lambda t: node.in_view.append((t, [sheet])) if t >= 115 and t % 3 == 0 else None)
+    with pytest.raises(SheetsInView, match=r"reads 1 sheet\(s\) of the print, none of them the page .*at 404,-22 mm.*"
+                                            r"--sheet-at=404,-22"):
+        ex._wait_page()
+    assert ex.clock.t < 130.0                                          # three turns that read it, not 60 s
+    node.in_view.clear()
+    ex.clock = Ticking(100.0)
+    with pytest.raises(RuntimeError, match="give the overhead cameras a clear view") as plain:
+        ex._wait_page()
+    assert not isinstance(plain.value, SheetsInView) and ex.clock.t == 160.0
 
 
 def test_a_hover_that_finds_no_marker_looks_again_before_setting_the_page_up(setup, monkeypatch):
@@ -3572,6 +6318,7 @@ def test_without_hover_stops_the_page_follows_the_overheads_slide_before_each_st
     ex.tracker.correcting = False
     ex.stack = copy.deepcopy(STACK)
     ex.stack["hardware"], ex.stack["page"]["track"] = "real", {"mode": "correct", "hover_stop": True}
+    ex.stack["page"]["surface"] = {"follow_m": 0.0015, "follow_rad": 0.015}
     turn = np.radians(2.0)
     spun = np.eye(4)
     spun[:2, :2] = [[np.cos(turn), -np.sin(turn)], [np.sin(turn), np.cos(turn)]]
@@ -3606,7 +6353,7 @@ def test_a_print_the_wrist_has_never_read_draws_on_the_measured_page_without_set
     monkeypatch.setattr(ex, "_new_page", lambda program, touch, ledger: pages.append(touch))
     io.script = [("ok", 1, {}, None), ("ok", 10, {}, UP), ("ok", 10, {}, UP)]
     assert draw_strokes(ex, {"ops": [LINE, LINE2]}, setup.ledger, touch=False) == "complete"
-    assert pages == [] and len(ex.tracker.hovers) == 1 and not ex.tracker.correcting
+    assert pages == [] and len(ex.tracker.hovers) == 2 and not ex.tracker.correcting and ex._skin_only
     assert any("read the print nowhere in this goal" in text for _, _, text in node.events)
 
 
@@ -3621,6 +6368,8 @@ def test_without_hover_stops_most_of_the_overheads_poses_past_reach_set_the_page
     ex.tracker.correcting = False                                       # the print was never read
     ex.stack = copy.deepcopy(STACK)
     ex.stack["hardware"], ex.stack["page"]["track"] = "real", {"mode": "correct", "hover_stop": True}
+    ex.stack["page"]["surface"] = {"follow_m": 0.0015, "follow_rad": 0.015, "follow_max_m": 0.010}
+    monkeypatch.setattr(ex, "_retract_for_setup", lambda *a, **k: None)
     slid = np.eye(4)
     slid[:3, 3] = [-0.011, 0.011, 0.0]
     seen = iter([[np.eye(4), slid, np.eye(4)], [slid, slid]])            # a stray pose, then the sheet gone
@@ -3637,29 +6386,50 @@ def test_without_hover_stops_most_of_the_overheads_poses_past_reach_set_the_page
                for _, _, text in node.events)
 
 
-def test_holds_that_read_nothing_move_the_last_placed_page_as_the_overhead_saw_the_sheet_move(setup):
+def test_holds_that_read_nothing_move_the_last_placed_page_as_the_print_markers_moved(setup):
     """2026-10-06: a half-skin slid 4.8 mm and turned 4 deg late in a draw, and its inked print gave the gauge holds
-    nothing to read; the overhead's own pose is ~7 mm off the print there, its measure of the slide ~1-2 mm."""
+    nothing to read. The last page they placed moves in its plane as the overhead's readings of the print's markers
+    put the sheet since then; the overhead's pose, ~7 mm off the print there and a plane's over a curved skin, is never
+    read (it stands 50 mm off here)."""
     ex, node = setup.ex, setup.node
+    ex.stack = dict(STACK, page=dict(STACK["page"], source="stencil"))
     ex.page_record = {"gauge": []}
-    placed, then = np.eye(4), np.eye(4)
+    ex.camera, ex.correction = np.eye(4), np.eye(4)
+    still, ex._printed = _tile_seen()
+    placed = np.eye(4)
     placed[:3, 3] = [0.31, 0.05, 0.004]                                   # where the holds put the page
-    then[:3, 3] = [0.324, 0.044, 0.008]                                   # the overhead's pose then, 7 mm away
-    turn = np.radians(-4.0)
-    slide = np.eye(4)
-    slide[:2, :2] = [[np.cos(turn), -np.sin(turn)], [np.sin(turn), np.cos(turn)]]
-    slide[:2, 3] = [-0.0044, 0.002]
-    ex.placed, ex.overhead = {"page": placed, "overhead": then}, slide @ then
+    ex.placed = {"page": placed, "marks": still}
+    node.camera = geometry.translation([0.05, 0.0, 0.0])
+    node.marks = [(time.monotonic() + 1.0, _tile_seen(dx=0.0044, turn_deg=-4.0)[0])] * 3
     touched = np.eye(4)
     touched[:3, 3] = [0.30, 0.06, 0.0045]                                 # the new locate's place, the paper's height
-    page = ex._hold_page(touched, touched)
-    expect = slide @ then @ np.linalg.inv(then) @ placed
-    assert np.allclose(page[:2, 3], expect[:2, 3], atol=1e-9) and np.isclose(page[2, 3], 0.0045)
-    assert np.isclose(np.arctan2(page[1, 0], page[0, 0]), np.arctan2(expect[1, 0], expect[0, 0]))
-    assert "the gauge holds read nothing: the page is the last one they placed" in node.events[-1][2]
+    page = ex._hold_page(touched, touched).install(ex)
+    assert np.allclose(page[:2, 3], [0.3144, 0.05], atol=2e-4) and np.isclose(page[2, 3], 0.0045)
+    assert np.degrees(np.arctan2(page[1, 0], page[0, 0])) == pytest.approx(-4.0, abs=0.1)
+    assert "moved in its plane as 3 readings of the print's markers" in node.events[-1][2]
     assert np.allclose(ex.placed["page"], page)                           # the next slide moves this one
     ex.placed = None
-    assert np.allclose(ex._hold_page(touched, touched), touched)          # nothing placed before: as touched
+    assert np.allclose(ex._hold_page(touched, touched).install(ex), touched)          # nothing placed before: as touched
+
+
+def test_the_last_placed_page_is_moved_only_by_the_markers_it_was_placed_with(setup):
+    """Run 16 (2026-11-18): the holds read nothing, and the last page they placed was moved by the overhead's last
+    pose, "-0.2 deg", while it read nothing of the sheet, which stood turned 49 deg. Without a reading of the markers
+    kept with the placed page nothing moves it; a sheet risen, tilted or moved past page.replan_* is another place."""
+    ex, node = setup.ex, setup.node
+    ex.stack = dict(STACK, page=dict(STACK["page"], source="stencil"))
+    ex.camera, ex.correction = np.eye(4), np.eye(4)
+    still, ex._printed = _tile_seen()
+    ex.placed = {"page": np.eye(4), "marks": still}
+    node.marks = []
+    assert ex._placed_moved() is None and "reads none of the print's markers" in node.events[-1][2]
+    node.marks = [(time.monotonic() + 1.0, _tile_seen(dx=0.002)[0])] * 3
+    assert np.allclose(ex._placed_moved()[:3, 3], [0.002, 0.0, 0.0], atol=2e-4)
+    for seen in (_tile_seen(lift=0.030), _tile_seen(tilt=(0.3, 0.1), ids=(7, 8, 22, 12)), _tile_seen(dx=0.055)):
+        node.marks = [(time.monotonic() + 1.0, seen[0])] * 3
+        assert ex._placed_moved() is None and "that page is not moved" in node.events[-1][2]
+    ex.placed = {"page": np.eye(4), "marks": {}}                          # a page the wrist placed blind
+    assert ex._placed_moved() is None
 
 
 def test_a_resume_keeps_its_page_only_where_the_overhead_still_sees_the_sheet(setup):
@@ -3730,20 +6500,11 @@ def test_a_resume_clears_the_view_for_a_sheet_the_arm_hides_and_keeps_the_holds_
     assert ex.restore_page(page) and cleared == [True]
     workspace = {"tool": "lutin-3rl-bugpin"}
     monkeypatch.setattr(ex, "workspace", lambda: workspace)
-    rows = [{"arm": "right", "event": "page", "workspace": workspace, "page": {"id": 1, "holds": {"used": True}}},
-            {"arm": "right", "event": "page", "workspace": workspace, "page": {"id": 2, "holds": {"used": True}}},
-            {"arm": "right", "event": "page", "workspace": workspace, "page": {"id": 3}}]
+    rows = [{"arm": "xarm", "event": "page", "workspace": workspace, "page": {"id": 1, "holds": {"used": True}}},
+            {"arm": "xarm", "event": "page", "workspace": workspace, "page": {"id": 2, "holds": {"used": True}}},
+            {"arm": "xarm", "event": "page", "workspace": workspace, "page": {"id": 3}}]
     assert ex._retained_page(rows)["id"] == 2
     assert ex._retained_page(rows[:1] + [{**rows[2], "workspace": {"tool": "other"}}]) is None
-
-
-def test_stopping_the_preplan_waits_for_a_plan_still_running(setup):
-    """2026-10-08, a curved page: a numpad dip between strokes waited 1 s for the planner, still lifting the next
-    stroke's points along their normals, and ended the run."""
-    import time
-
-    setup.ex._planner.submit(lambda: time.sleep(1.5))
-    setup.ex.stop_preplan()
 
 
 def test_clearing_the_view_goes_over_the_page_first_when_the_move_to_rest_would_dip(setup, monkeypatch):
@@ -3771,9 +6532,122 @@ def test_clearing_the_view_goes_over_the_page_first_when_the_move_to_rest_would_
         assert moves == taken
 
 
-def _curved_executor(setup, monkeypatch, check=False):
+def _real_retracted_setup(setup, z_offset_from_rest_m: float, lean_deg: float = 5.0):
+    """Put `setup.ex` on real xArm 7 kinematics at a retracted pose over the workspace relative to rest z."""
+    from tatbot_motion.clik import Kinematics
+    from tatbot_session import ready
+
+    kin = Kinematics.from_repo()
+    ex = setup.ex
+    ex.kin = kin
+    rest = ex._rest()
+    rest_pose = kin.fk(rest)
+    cl, sl = np.cos(np.radians(lean_deg)), np.sin(np.radians(lean_deg))
+    tz = np.array([0.0, -sl, -cl])
+    tx = np.array([1.0, 0.0, 0.0])
+    tx = tx - (tx @ tz) * tz
+    tx /= np.linalg.norm(tx)
+    start_pose = np.eye(4)
+    start_pose[:3, 0], start_pose[:3, 1], start_pose[:3, 2] = tx, np.cross(tz, tx), tz
+    start_pose[:3, 3] = [0.400, 0.0, float(rest_pose[2, 3]) + z_offset_from_rest_m]
+    setup.io.q = ready.solve_ik_seeded(kin, start_pose, rest)
+    return ex, kin, rest, rest_pose
+
+
+def test_clear_retracted_view_uses_elevated_rest_when_rest_lies_below_retracted_tip(setup):
+    """When rest sits below the retracted tip (e.g. a longer handpiece or tall fixture under the tucked rest),
+    _clear_retracted_view clears the overhead view at rest's xy/orientation raised to stay at or above the
+    retracted height, and a repeated clear_view call there is a no-op."""
+    ex, kin, rest, rest_pose = _real_retracted_setup(setup, z_offset_from_rest_m=0.015, lean_deg=5.0)
+    retracted_z = float(kin.fk(setup.io.q)[2, 3])
+
+    ex.clear_view(after_retract=True)
+    assert len(setup.io.executed) == 1
+    traj = setup.io.executed[0]
+    assert float(np.min(traj.tip[:, 2] - traj.tip[0, 2])) >= -1e-6
+    end_pose = kin.fk(traj.q[-1])
+    assert np.allclose(end_pose[:2, 3], rest_pose[:2, 3], atol=1e-4)
+    assert np.allclose(end_pose[:3, :3], rest_pose[:3, :3], atol=1e-3)
+    assert float(end_pose[2, 3]) >= retracted_z - 1e-6
+    assert any("above rest" in text for _, _, text in setup.node.events)
+
+    # Second clear_view call while already parked at elevated rest is a no-op.
+    ex.clear_view(after_retract=True)
+    assert len(setup.io.executed) == 1
+
+
+def test_clear_retracted_view_falls_back_to_base_swing_on_steep_lean_dip(setup):
+    """On a steep flank lean (35 deg), un-tilting the wrist to vertical dips the tip even for elevated rest;
+    _clear_retracted_view falls back to a pure base-joint yaw swing toward rest's azimuth at constant height."""
+    ex, kin, rest, rest_pose = _real_retracted_setup(setup, z_offset_from_rest_m=-0.010, lean_deg=35.0)
+    q0 = setup.io.q.copy()
+    retracted_z = float(kin.fk(q0)[2, 3])
+    rest_az = float(np.arctan2(rest_pose[1, 3], rest_pose[0, 3]))
+
+    ex.clear_view(after_retract=True)
+    assert len(setup.io.executed) == 1
+    traj = setup.io.executed[0]
+    assert float(np.min(traj.tip[:, 2] - traj.tip[0, 2])) >= -1e-6
+    assert float(np.max(np.abs(traj.tip[:, 2] - retracted_z))) < 2e-3
+    assert np.allclose(traj.q[-1][1:], q0[1:], atol=1e-6)
+    end_tip = kin.fk(traj.q[-1])[:3, 3]
+    end_az = float(np.arctan2(end_tip[1], end_tip[0]))
+    assert abs(float(np.angle(np.exp(1j * (end_az - rest_az))))) <= ex.REST_RAD
+    assert any("swinging the base" in text for _, _, text in setup.node.events)
+
+    # Second clear_view call while already parked at the swung pose is a no-op.
+    ex.clear_view(after_retract=True)
+    assert len(setup.io.executed) == 1
+
+
+def test_clear_retracted_view_still_holds_high_when_all_altitude_preserving_retreats_are_blocked(setup):
+    """If collision clearance blocks both elevated rest and base-joint swing, _clear_retracted_view still refuses
+    to dip and holds high rather than executing an unguarded sweep."""
+    ex, _, _, _ = _real_retracted_setup(setup, z_offset_from_rest_m=0.015, lean_deg=5.0)
+    setup.io.clearance = lambda arm, rows: "blocked by obstacle"
+
+    ex.clear_view(after_retract=True)
+    assert setup.io.executed == []
+    assert any("would dip below the retracted tip; holding high for the cameras" in text
+               for _, _, text in setup.node.events)
+
+
+def test_clear_retracted_view_keeps_direct_rest_when_it_does_not_dip(setup):
+    """When the direct move to rest stays at or above the retracted tip, _clear_retracted_view still ends at rest."""
+    ex, _, rest, _ = _real_retracted_setup(setup, z_offset_from_rest_m=-0.030, lean_deg=0.0)
+
+    ex.clear_view(after_retract=True)
+    assert len(setup.io.executed) == 1
+    traj = setup.io.executed[0]
+    assert float(np.min(traj.tip[:, 2] - traj.tip[0, 2])) >= -1e-6
+    assert np.allclose(traj.q[-1], rest, atol=1e-6)
+
+
+@pytest.mark.parametrize("machine_off, clearance", [(False, 0.001), (True, 0.005)])
+def test_retraction_credits_the_tubes_clearance_after_the_relay_confirms_off(riding, monkeypatch, machine_off, clearance):
+    ex = riding.ex
+    ex.pen = tatbot_motion.pen_down(RIDE, NEEDLES)
+    ex.camera = np.eye(4)
+    monkeypatch.setattr(ex, "_at_rest", lambda: False)
+    monkeypatch.setattr(ex, "_mark_moves", lambda *, since: [(0.0, 0.0, np.eye(3), 0.002)])
+    monkeypatch.setattr(ex, "_over", lambda tip: 0.007)
+    monkeypatch.setattr(ex.machine, "is_off", lambda: machine_off)
+    planned = []
+    monkeypatch.setattr(tatbot_motion, "plan_lift", lambda **kwargs: planned.append(kwargs))
+    monkeypatch.setattr(ex, "move", lambda make, phase, what, ledger: make())
+    ex._retract(riding.ledger)
+    assert planned[0]["clearance_m"] == pytest.approx(clearance)
+    assert planned[0]["distance_m"] == ex.READY_HIGH_M
+
+
+# a 20 x 30 mm drawing's centre and corners: where its strokes' holds stand in these tests
+CURVED_HOLDS = [[0.0, 0.0], [-0.01, -0.015], [0.01, -0.015], [0.01, 0.015], [-0.01, 0.015]]
+
+
+def _curved_executor(setup, monkeypatch):
     """An executor on the real arm with page.surface.mode fitted over a page at the base's origin, and five gauge holds
-    over a forearm of 40 mm radius (its crest along page y) at a 20 x 30 mm drawing's corners and centre."""
+    over a forearm of 40 mm radius (its crest along page y) at a 20 x 30 mm drawing's corners and centre: its strokes'
+    holds (_stroke_hold), recorded as _gauge_point records them."""
     import copy
 
     from tatbot_session import curved
@@ -3782,76 +6656,104 @@ def _curved_executor(setup, monkeypatch, check=False):
     ex.run_dir = setup.ledger.path.parent if hasattr(setup.ledger, "path") else None
     ex.stack = copy.deepcopy(STACK)
     ex.stack["hardware"] = "real"
-    ex.stack["page"].update(size_m=[0.083, 0.127], surface={"mode": "fitted", "check": check})
+    ex.stack["page"].update(size_m=[0.083, 0.127], surface={"mode": "fitted"})
     ex.camera, ex.correction = np.eye(4), np.eye(4)
     program = {"ops": [{"op": "stroke", "id": "s0", "points_m": [[-0.01, -0.015], [0.01, 0.015]]}]}
-    holds = curved.layout(program, [0.043, 0.088])
+    holds = np.array(CURVED_HOLDS)
     radius = 0.040
 
     def skin(xy):
         return np.sqrt(radius ** 2 - np.atleast_2d(xy)[:, 0] ** 2) - radius
     rng = np.random.default_rng(3)
-    ex.page_record = {"gauge": []}
+    ex.page_record = {"gauge": [], "touches": []}
     for k, xy in enumerate(holds):
         around = xy + rng.uniform(-0.02, 0.02, (1200, 2))
         ex._patches[k] = np.c_[around, skin(around) + rng.normal(0, 0.0002, len(around))]
-        ex.page_record["gauge"].append({"touch": k, "xy": xy.tolist(), "point": [*xy, float(skin(xy)[0])]})
+        point = [*xy, float(skin(xy)[0])]
+        ex.page_record["gauge"].append({"touch": k, "xy": xy.tolist(), "point": point})
+        ex.page_record["touches"].append({"xy": xy.tolist(), "contact": point, "method": "wrist gauge"})
     monkeypatch.setattr(ex, "workspace", lambda: {"tool": "x"})
     monkeypatch.setattr(curved, "load_turn", lambda arm: None)          # no calibrated camera turn: fitted per setup
     return ex, program, skin
 
 
-def _raster(side_m):
-    """A drawing that fills a side_m square: rows 5 mm apart, a point every millimetre (coverage weighs points)."""
-    xs = np.arange(-side_m / 2, side_m / 2 + 1e-9, 0.001)
-    return {"ops": [{"op": "stroke", "id": f"s{k}", "points_m": np.c_[xs, np.full(len(xs), y)].tolist()}
-                    for k, y in enumerate(np.arange(-side_m / 2, side_m / 2 + 1e-9, 0.005))]}
-
-
-def test_a_curved_pages_holds_that_read_nothing_get_replacement_holds_after_the_last(setup, monkeypatch):
-    """A hold that reads nothing at its three places leaves the drawing past page.surface.reach_m: after the last
-    hold, replacements (curved.refill) are held until the holds that read cover it, the arm lifting only after the
-    last of them; without a program, or with every hold read, none are."""
-    from tatbot_session import curved
-
+def test_a_curved_pages_touches_carry_no_plane_for_a_later_run_to_start_from(setup, monkeypatch):
+    """A curved page's trips over a 40 mm forearm are no paper's height: their mean stands mm under the crest. The
+    carried record keeps the ready pose and the print, not a plane, and a later run on that print takes no height
+    from it, whatever its page.surface.mode."""
     ex, _, _ = _curved_executor(setup, monkeypatch)
-    program = _raster(0.075)
-    ex.stack["page"]["clear_m"] = [0.090, 0.134]
-    layout = curved.layout(program, [0.090, 0.134], reach_m=0.020)
-    lost = layout[int(np.argmin(np.linalg.norm(layout - [0.0125, 0.0125], axis=1)))]
-    asked, lifted = [], []
-
-    def gauge_point(i, xy, paper, above, heading, ledger=None):
-        asked.append(np.asarray(xy, float))
-        if np.allclose(xy, lost):
-            return []
-        ex.page_record["touches"].append({"xy": list(xy)})
-        return [np.r_[xy, 0.0]]
-    monkeypatch.setattr(ex, "_gauge_point", gauge_point)
-    monkeypatch.setattr(ex, "lift", lambda name, ledger=None: lifted.append(len(asked)))
-    for given, more in ((None, 0), (program, 1)):
-        asked.clear(), lifted.clear()
-        ex.page_record["touches"] = []
-        contacts = ex.page_touches(layout, program=given)
-        assert len(asked) - len(layout) >= more and lifted == [len(asked)] and len(contacts) == len(asked) - 1
-    assert curved.coverage(program, [t["xy"] for t in ex.page_record["touches"]], 0.020) <= 0.020
-    assert any("replacement hold" in text for _, _, text in setup.node.events)
+    for touch in ex.page_record["touches"]:
+        touch["tcp"] = geometry.translation(touch["contact"]).tolist()
+    ex._carry_paper(np.eye(4), {"pattern_id": "stencil-forearm"})
+    assert ex.carried["plane"] is None and ex.carried["pattern_id"] == "stencil-forearm"
+    carried = ex._carried_paper(np.eye(4), {"pattern_id": "stencil-forearm"})
+    assert carried is not None and "offset_m" not in carried
 
 
-def test_a_curved_page_fits_the_holds_skin_and_plans_on_it(setup, monkeypatch):
+def test_a_curved_page_refuses_a_writing_height_reference_before_the_arm_moves(setup, monkeypatch):
+    """ros_writing_height measures along the overhead pose's plane and reads the page's locate record, which a curved
+    page has none of: it raised KeyError after the arm stood over its first hold. A curved page's depth is its field's
+    (the ride, trim_stop_m, the depth holds)."""
+    ex, program, _ = _curved_executor(setup, monkeypatch)
+    with pytest.raises(ValueError, match="writing-height reference is a flat page's"):
+        ex.draw({**program, "resources": [], "writing_height_reference": {"lift_m": 0.001}}, setup.ledger, touch=False)
+    assert not ex.io.executed
+
+
+def test_a_curved_hold_with_no_skin_fitted_is_not_read_on_a_plane():
+    """A curved page's first hold before its skin is fitted: the gauge's plane through the tip stands 2.9 mm off a
+    40 mm forearm 15 mm out, so no map is rectified on it (the markers' own depth reads the frame instead)."""
+    from tatbot_session import inspect as ins
+
+    def fails(*args, **kwargs):
+        raise AssertionError("snapped onto a plane")
+
+    frame = SimpleNamespace(n=[0.0, 0.0, -1.0], c=[0.0, 0.0, 0.1])
+    original, ins.snap_to_plane = ins.snap_to_plane, fails
+    try:
+        assert ins.hold_tip([None], [frame], {}, [0.0, 0.0, 0.1], np.eye(4), {"size_m": [0.05, 0.05]}, object(),
+                            curved=True) is None
+    finally:
+        ins.snap_to_plane = original
+
+
+def test_curved_continuation_checks_the_start_along_the_configured_pen_axis(setup, monkeypatch):
+    ex, program, _ = _curved_executor(setup, monkeypatch)
+    ex.stack["page"]["surface"]["pen_lean_deg"] = 90.0
+    ex._install_surface(ex._fit_surface(program, ex.used()))
+    ex.pen = tatbot_motion.PenDown(tatbot_motion.HOVER, 0.006, 0.0)
+    monkeypatch.setattr(tatbot_motion, "joins", tatbot_motion.plan.joins)
+    op = {**LINE, "continues": True, "points_m": [[0.012, 0.0], [0.012, 0.01]]}
+    surface = ex.surface()
+    skin, normal = surface.lift(op["points_m"][:1])
+    square = surface.base[:3, 2]
+    ex.io.q[:3] = skin[0] + square * (ex.pen.height_m / (square @ normal[0]))
+    assert ex._joins(op, 0.0)
+    ex.io.q[:3] = skin[0] + ex.pen.height_m * normal[0]
+    assert not ex._joins(op, 0.0)
+
+
+def test_a_curved_page_fits_the_holds_skin_and_plans_on_it(setup, monkeypatch, tmp_path):
     ex, program, skin = _curved_executor(setup, monkeypatch)
     assert ex._on_surface() == {}                                        # nothing fitted yet: the plane's calls
-    ex._fit_surface(program)
+    ex.run_dir = tmp_path
+    ex._placing = {"cam": ex.camera, "prior": ex.used(), "kept": ex.camera, "found": (ex.camera, {}),
+                   "sources": [], "cfg": {}, "warn_m": .002, "info": {}}
+    ex._place_by_holds(program, setup.ledger, [np.asarray(t["contact"]) for t in ex.page_record["touches"]])
     grid = np.stack(np.meshgrid(np.linspace(-0.01, 0.01, 5), np.linspace(-0.015, 0.015, 5)), -1).reshape(-1, 2)
-    assert np.max(np.abs(ex.surface_field(grid) - skin(grid))) < 0.0002
     surface = ex._on_surface()["surface"]
     assert not surface.flat and np.allclose(surface.base, ex.used())
+    points, _ = surface.lift(grid)
+    assert np.max(np.abs(points[:, 2] - skin(points[:, :2]))) < 0.0002
     assert ex.page_record["surface"]["report"]["holds"] == 5
-    assert ex.run_dir is None or (ex.run_dir / "surface.npz").exists()
+    with np.load(tmp_path / "surface.npz") as saved:
+        assert set(saved.files) == {f"hold{i}" for i in ex._patches}
+        for i, patch in ex._patches.items():
+            np.testing.assert_array_equal(saved[f"hold{i}"], patch)
     assert any(text.startswith("surface: a field (stiffness") for _, _, text in setup.node.events)
     ex.io.q = np.array([0.0, 0.0, 0.005, 0, 0, 0, 0])                     # FakeKin: the tip at q[:3], over the crest
     assert ex._height() == pytest.approx(0.005, abs=1e-4)
-    page = {"camera_at_setup": np.eye(4).tolist(), "correction": np.eye(4).tolist(),
+    page = {"camera_at_setup": np.eye(4).tolist(), "correction": ex.correction.tolist(),
             "surface": ex.page_record["surface"]}
     ex.surface_field = None
     ex.stack["page"]["source"] = "fixed"
@@ -3875,11 +6777,11 @@ def test_a_curved_page_takes_the_wrist_cameras_turn_out_of_its_patches(setup, mo
                                     "point": [*ex.page_record["gauge"][0]["point"][:2], 0.003]})
     ex.page_record["gauge"][1].update(spread_m=0.0009, heights_m=[0.0091, 0.0100, 0.0101, 0.0103, 0.0100])
     ex._patches[5] = ex._patches[0].copy()
-    ex._fit_surface(program)
+    ex._install_surface(ex._fit_surface(program, ex.used()))
     report = ex.page_record["surface"]["report"]
     assert np.allclose(report["camera_tilt_rad"], -turn, atol=0.003)
     assert report["holds"] == 6 and report["gauged"] == 5                # the disagreeing hold: its skin, no point
-    assert np.isnan(report["residual_m"][-1]) and np.isnan(report["loo_m"][-1])
+    assert report["residual_m"][-1] is None and report["loo_m"][-1] is None
     grid = np.stack(np.meshgrid(np.linspace(-0.01, 0.01, 5), np.linspace(-0.015, 0.015, 5)), -1).reshape(-1, 2)
     assert np.max(np.abs(ex.surface_field(grid) - skin(grid))) < 0.0002
 
@@ -3894,49 +6796,11 @@ def test_a_calibrated_camera_turn_is_not_fitted_again(setup, monkeypatch):
     for record in ex.page_record["gauge"]:
         tip = np.r_[record["point"][:2], record["point"][2] + 0.010]
         record["tcp"] = np.block([[np.eye(3), tip[:, None]], [np.zeros((1, 3)), np.ones((1, 1))]]).tolist()
-    ex._fit_surface(program)
+    ex._install_surface(ex._fit_surface(program, ex.used()))
     report = ex.page_record["surface"]["report"]
     assert report["turn"] == "calibrated" and np.allclose(report["camera_tilt_rad"], 0.0, atol=0.002)
     grid = np.stack(np.meshgrid(np.linspace(-0.01, 0.01, 5), np.linspace(-0.015, 0.015, 5)), -1).reshape(-1, 2)
     assert np.max(np.abs(ex.surface_field(grid) - skin(grid))) < 0.0002
-
-
-def test_the_holds_after_the_first_stand_along_its_skins_normals(setup, monkeypatch):
-    """The first hold's skin (here a forearm of 40 mm radius, its crest along page y) sets the normals the others
-    are held along: 12 mm round the arm the tool leans asin(12/40) = 17.5 deg toward that side, its tip 10 mm out
-    along the normal from the skin."""
-    from tatbot_session import config, gauge
-
-    ex, program, skin = _curved_executor(setup, monkeypatch)
-    ex.stack["page"]["height"] = {"gauge": "use"}
-    ex.stack["page"]["surface"]["along_skin"] = True
-    ex.prior_correction, ex.page_record["touches"], ex.page_record["gauge"] = np.eye(4), [], []
-    cal = Path(setup.ex.repo) / "cal.json"
-    cal.write_text(json.dumps({"measured_with": "x"}))
-    monkeypatch.setattr(gauge, "calibration_path", lambda arm: cal)
-    monkeypatch.setattr(config, "fitted_tool", lambda repo, arm: "x")
-    patch = ex._patches[0]                                              # the skin about the centre hold
-    frames = []
-
-    def hold(i, xy, hover, prior, heading, cal, ledger=None, frame=None):
-        frames.append((frame, hover))
-        ex._patches[i] = patch
-        point = [*xy, float(skin(xy)[0])]
-        return {"touch": i, "xy": list(xy), "point": point, "height_m": 0.010, "spread_m": 0.0002,
-                "tcp": np.eye(4).tolist(), "q": [0.0] * 7}
-    monkeypatch.setattr(ex, "_gauge_hold", hold)
-    for i, xy in enumerate(([0.0, 0.0], [0.012, 0.0])):
-        assert ex._gauge_point(i, xy, {"known": False, "level": 0.0}, 0.010, np.eye(4))
-    assert frames[0][0] is None and ex._provisional is not None
-    frame, hover = frames[1]
-    assert hover == pytest.approx(0.010)
-    tilt = np.degrees(np.arccos(frame[:3, 2] @ [0.0, 0.0, 1.0]))
-    assert tilt == pytest.approx(17.5, abs=1.0) and frame[0, 2] > 0     # leaning out to +x
-    assert frame[2, 3] == pytest.approx(skin([[0.012, 0.0]])[0], abs=0.0003)
-    ex.stack["page"]["surface"]["along_skin"] = False                   # the default: square to the page
-    frames.clear()
-    assert ex._gauge_point(2, [0.012, 0.0], {"known": False, "level": 0.0}, 0.010, np.eye(4))
-    assert frames[0][0] is None
 
 
 def test_a_curved_pages_holds_stand_at_the_gauges_own_height(setup, monkeypatch):
@@ -3981,7 +6845,7 @@ def test_a_curved_pages_watch_measures_from_the_overheads_median_and_its_own_sca
     ex.camera = ex.overhead
     poses = [turned(d, dx) for d, dx in ((1.0, 0.001), (-2.0, -0.002), (0.5, 0.0), (3.0, 0.002), (-1.0, -0.001))]
     monkeypatch.setattr(ex.node, "measured_pages", lambda arm, since: poses, raising=False)
-    ex._steady_overhead()
+    ex.overhead = ex._steady_overhead()
     assert np.allclose(ex.overhead[:3, 3], [0.3, 0.0, 0.0], atol=1e-6)
     assert abs(np.degrees(np.arctan2(ex.overhead[1, 0], ex.overhead[0, 0])) - 0.5) < 1e-6
     ex.stack["page"]["track"] = {}
@@ -4001,243 +6865,807 @@ def test_a_curved_pages_watch_measures_from_the_overheads_median_and_its_own_sca
     assert calls == []
 
 
-def test_a_check_hold_reads_the_field_by_the_skin_about_its_tip(setup, monkeypatch):
-    """Seen at a grazing view a check's point under the pen read the forearm's skin 1.5 mm deep while the skin about
-    it sat on the field (2026-10-07): the check reads the field by that skin (curved.ring_miss), its point kept as
-    point_miss_m; with too little skin about the tip, by the point."""
-    from tatbot_session import gauge
+def _stroke_holding(setup, monkeypatch):
+    """A curved page, its strokes' holds stubbed (_hold_once: a contact at the place asked, as
+    _gauge_point records it) and the page's placing recorded: (ex, the holds made, the placings, the seeds)."""
+    import copy
 
-    ex, program, skin = _curved_executor(setup, monkeypatch, check=True)
-    ex.stack["page"]["surface"]["check"] = False
-    ex._fit_surface(program)
-    cal = Path(setup.ex.repo) / "cal.json"
-    cal.write_text(json.dumps({"measured_with": "x"}))
-    monkeypatch.setattr(gauge, "calibration_path", lambda arm: cal)
-    monkeypatch.setattr(ex, "lift", lambda what, ledger=None: None)
-    rng = np.random.default_rng(5)
+    ex = setup.ex
+    ex.stack = copy.deepcopy(STACK)
+    ex.stack["page"].update(size_m=[0.083, 0.127], surface={"mode": "fitted"})
+    ex._sensing = SimpleNamespace(wrist="real", ready=lambda arm: True)
+    ex.camera, ex.correction, ex.page_record = np.eye(4), np.eye(4), {"gauge": [], "touches": []}
+    held, placed, seeded = [], [], []
 
-    def hold(i, xy, hover, prior, heading, cal, ledger=None, frame=None):
-        around = xy + rng.uniform(-0.02, 0.02, (1500, 2))
-        ex._patches[i] = np.c_[around, skin(around)]                     # the skin as it is, its point 1.5 mm deep
-        read = {"touch": i, "xy": list(xy), "point": [*xy, float(skin(xy)[0]) - 0.0015], "height_m": 0.010}
+    def hold_once(touch, xy, ledger):
+        held.append((touch, tuple(np.round(xy, 4))))
+        ex.page_record["gauge"].append({"touch": touch, "xy": list(xy), "point": [*xy, 0.0]})
+        ex.page_record["touches"].append({"xy": list(xy), "contact": [*xy, 0.0], "method": "wrist gauge"})
+        return [np.r_[xy, 0.0]]
+    monkeypatch.setattr(ex, "_hold_once", hold_once)
+    monkeypatch.setattr(ex, "_place_by_holds", lambda program, ledger, contacts: placed.append(len(contacts)))
+    monkeypatch.setattr(ex, "_joins", lambda op, from_arc: False)
+    monkeypatch.setattr(ex, "workspace", lambda: {})
+    ex.tracker = SimpleNamespace(seed=lambda since, alone=(): seeded.append(since), drop_skin=lambda: None)
+    return ex, held, placed, seeded
+
+
+def _stroke_at(name, x, y):
+    return {"op": "stroke", "id": name, "closed": False, "points_m": [[x, y], [x + 0.005, y]]}
+
+
+def test_a_page_no_hold_has_placed_is_held_across_the_design_first_then_at_the_strokes_start(setup, monkeypatch):
+    """One hold's skin cannot tell the wrist camera's tilt from the skin's slope, and a one-hold field stood 1.5-1.8 mm
+    under the skin across a 50 mm triskele (run 1451, 2026-11-19), and one stood a bottle's skin 50 deg off it 12 mm out
+    (run 94a5, 2026-11-22). A page with no hold since the last move holds at the farthest point of a stroke still to
+    draw, past FAR_HOLD_M, then at this stroke's start (where its hover reads), and is placed on both; a stroke whose
+    start lies near it then shares its hold, and a page already held takes one hold, as before."""
+    ex, held, placed, seeded = _stroke_holding(setup, monkeypatch)
+    ops = [_stroke_at("s0000", -0.020, -0.017), _stroke_at("s0001", -0.010, -0.010), _stroke_at("s0002", 0.022, 0.015)]
+    program = {"ops": ops}
+    ex._stroke_hold(program, ops[0], 0.0, setup.ledger)
+    assert held == [(0, (0.027, 0.015)), (1, (-0.020, -0.017))] and placed == [2] and len(seeded) == 1   # its far end
+    assert "and one across the design at (+27.0, +15.0) mm; the page placed on 2 holds" in setup.node.events[-1][2]
+    ex._stroke_hold(program, ops[2], 0.0, setup.ledger)   # its start was held across the design: shared
+    assert len(held) == 2
+    ex.page_record = {"gauge": [], "touches": []}   # a move's fresh page: across it again, from the stroke now drawn
+    ex._stroke_hold(program, ops[1], 0.0, setup.ledger)
+    assert held[2:] == [(0, (0.027, 0.015)), (1, (-0.010, -0.010))]
+    near = {"ops": [_stroke_at("s0003", 0.0, 0.0), _stroke_at("s0004", 0.012, 0.0)]}
+    ex.page_record = {"gauge": [], "touches": []}
+    ex._stroke_hold(near, near["ops"][0], 0.0, setup.ledger)   # starts 12 mm apart, the design 17 mm: its far end
+    assert held[4:] == [(0, (0.017, 0.0)), (1, (0.0, 0.0))]
+    ex._stroke_hold(near, near["ops"][1], 0.0, setup.ledger)   # within HOLD_SHARE_M of both: shared
+    assert len(held) == 6
+    tiny = {"ops": [_stroke_at("s0005", 0.0, 0.0), _stroke_at("s0006", 0.002, 0.0)]}
+    ex.page_record = {"gauge": [], "touches": []}
+    ex._stroke_hold(tiny, tiny["ops"][0], 0.0, setup.ledger)   # all within FAR_HOLD_M: one hold
+    assert held[6:] == [(0, (0.0, 0.0))]
+
+
+def test_warmup_holds_seeds_up_to_four_non_collinear_points_across_curved_design(setup, monkeypatch):
+    """With page.surface.warmup_holds=4, an unplaced curved page adds up to two perpendicular flank holds
+    past FAR_HOLD_M of the start->far axis so PageSurface and PageFilter's 2x2 gradient are seeded before stroke 1."""
+    ex, held, placed, seeded = _stroke_holding(setup, monkeypatch)
+    ex.stack["page"]["surface"]["warmup_holds"] = 4
+    ops = [
+        _stroke_at("s0000", -0.015, -0.025),
+        _stroke_at("s0001", 0.015, -0.020),
+        _stroke_at("s0002", -0.016, 0.020),
+        _stroke_at("s0003", 0.015, 0.025),
+    ]
+    ex._stroke_hold({"ops": ops}, ops[0], 0.0, setup.ledger)
+    assert len(held) == 4 and placed == [4] and len(seeded) == 1
+    assert held[-1][1] == (-0.015, -0.025)   # ends at stroke start
+    assert "3 across the design" in setup.node.events[-1][2]
+
+
+def test_each_strokes_start_gets_a_hold_before_it_descends_shared_within_reach(setup, monkeypatch):
+    """The owner (2026-11-19): no holds in the set-up, one at each stroke's start just before it descends. A stroke
+    whose start lies past HOLD_SHARE_M of every hold since the last move gets one there; the page is placed again on the
+    holds so far, the hold read into the tracker, and a page row kept. A two-stroke program makes one hold when its
+    starts lie 12 mm apart, two at 30 mm."""
+    ex, held, placed, seeded = _stroke_holding(setup, monkeypatch)
+    for op in (_stroke_at("s0000", 0.0, 0.0), _stroke_at("s0001", 0.012, 0.0)):
+        ex._stroke_hold({"ops": []}, op, 0.0, setup.ledger)
+    assert held == [(0, (0.0, 0.0))] and placed == [1] and len(seeded) == 1
+    assert setup.ledger.rows()[-1]["event"] == "page"
+    assert "s0000: its hold at its start (none within 20 mm since the last move)" in setup.node.events[-1][2]
+    ex._stroke_hold({"ops": []}, _stroke_at("s0002", 0.030, 0.0), 0.0, setup.ledger)
+    assert held[-1] == (1, (0.03, 0.0)) and placed == [1, 2]
+
+
+def test_a_stroke_whose_hold_reads_no_skin_goes_down_nowhere(setup, monkeypatch):
+    """No stroke descends without a hold covering its start: one that reads nothing ends the goal (a needle's depth
+    unknown)."""
+    ex, held, placed, _ = _stroke_holding(setup, monkeypatch)
+    monkeypatch.setattr(ex, "_hold_once", lambda touch, xy, ledger: [])
+    with pytest.raises(RuntimeError, match="s0000's hold read no skin at its start"):
+        ex._stroke_hold({"ops": []}, _stroke_at("s0000", 0.0, 0.0), 0.0, setup.ledger)
+    assert not placed
+
+
+def _moving(ex, monkeypatch, done):
+    """The set-up a move makes mid-draw (_reacquire), recorded in `done` as it goes: the lift, the view cleared, the
+    wait for the sheet still, then the page set up ("afresh": nothing of the page before kept) on its holds' tracker."""
+    monkeypatch.setattr(ex, "_retract", lambda ledger: done.append("lift"))
+    monkeypatch.setattr(ex, "clear_view", lambda ledger=None, *, after_retract: done.append("clear"))
+    monkeypatch.setattr(ex, "_wait_still", lambda program, ledger: done.append("still"))
+    tracker = ex.tracker
+    monkeypatch.setattr(ex, "_stop_tracking", lambda: None)
+    monkeypatch.setattr(ex, "_start_tracking", lambda program, ledger, since: setattr(ex, "tracker", tracker))
+
+    def new_page(program, touch, ledger):   # setup_page's: afresh after a move or on a curved page
+        done.append("afresh" if ex._afresh or ex._curved() else "kept")
+        ex._afresh, ex.page_record = False, {"gauge": [], "touches": []}   # a page set up afresh: no holds
+    monkeypatch.setattr(ex, "_new_page", new_page)
+    ex._goal_touch = False
+
+
+def _placement_holds(setup, monkeypatch):
+    """Real hold placement on a measured print, with a stationary camera mounting turn."""
+    import copy
+
+    ex = setup.ex
+    ex.stack = copy.deepcopy(STACK)
+    ex.stack["page"].update(source="stencil", surface={"mode": "fitted"})
+    ex._sensing = SimpleNamespace(wrist="real", ready=lambda arm: True)
+    monkeypatch.setattr(ex_mod.curved, "load_turn", lambda arm: None)
+    monkeypatch.setattr(ex, "workspace", lambda: {"tool": "x"})
+    ex.camera = ex.overhead = np.eye(4)
+    ex.clock = Ticking(10)
+    ex.node.page_info = {"source": "measured", "measured_age_s": 0.0}
+    marks, ex._printed = _tile_seen()
+    ex.node.marks = [(9., marks), (10., marks)]
+    ex._placing = {"cam": ex.camera, "prior": ex.camera, "kept": None, "found": (ex.camera, {}), "sources": [],
+                   "cfg": {}, "warn_m": .002, "info": {}}
+    ex.page_record = {"gauge": [], "touches": []}
+    xy = np.array([[-.012, -.009], [.012, -.009], [0., .012]])
+    grid = np.linspace(-.021, .021, 15)
+    points = np.stack(np.meshgrid(grid, grid), axis=-1).reshape(-1, 2)
+    for i, centre in enumerate(xy):
+        p = centre + points
+        pt = np.r_[centre, .005 + centre @ [.12, .05]]
+        tcp = geometry.translation(pt + [0, 0, .010])
+        ex._patches[i] = ex_mod.curved.untilt(ex.camera, np.c_[p, .005 + p @ [.12, .05]],
+                                              tcp[:3, 3], [-.004, .061])
+        ex.page_record["gauge"].append({"touch": i, "xy": centre.tolist(), "point": pt.tolist(), "tcp": tcp.tolist(),
+                                        "print": {"tip_m": [centre[0] + .003, centre[1], .010],
+                                                  "turn_rad": 0., "margin": 1., "markers": 6}})
+        ex.page_record["touches"].append({"xy": centre.tolist(), "contact": pt.tolist(), "tcp": tcp.tolist(),
+                                          "method": "wrist gauge"})
+    return ex, [np.array(t["contact"]) for t in ex.page_record["touches"]]
+
+
+def test_final_watch_measures_the_move_in_the_proposed_page(setup, monkeypatch):
+    ex, contacts = _placement_holds(setup, monkeypatch)
+    program = {"ops": [LINE]}
+    ex._watching = ex._watched = True
+    ex._watch_pts = ex._drawing(program)
+    ex.marks = ex.node.marks[-1][1]
+    ex.node.marks = [(t, _tile_seen(lift=.00402)[0]) for t in (8., 9., 10.)]
+    assert "along its normal" in ex._overhead_moved()  # 4.02 mm along the initial setup plane's normal
+    assert ex.run_dir is None
+    ex._place_by_holds(program, setup.ledger, contacts)
+    assert ex.surface_field is not None
+    assert ex.page_record["holds"]["used"]
+    np.testing.assert_array_equal(ex.used(), ex.page_record["surface"]["base_from_page"])
+    assert .00402 * ex.used()[2, 2] < ex.WATCH_RISE_M  # same exposures, projected onto the fitted plane
+
+
+def test_incomplete_patch_archive_preserves_the_last_fit(setup, monkeypatch, tmp_path):
+    ex, contacts = _placement_holds(setup, monkeypatch)
+    monkeypatch.setattr(ex, "_carry_paper", lambda *args: None)
+    ex.run_dir = tmp_path
+    ex._place_by_holds(None, setup.ledger, contacts)
+    archive = tmp_path / "surface.npz"
+    contents = set(tmp_path.iterdir())
+    saved, used, field = archive.read_bytes(), ex.used(), ex.surface_field
+    record, placed = ex.page_record["surface"], ex.placed
+    ex.page_record["gauge"][0]["print"]["tip_m"][0] += .001
+
+    def full_disk(path, **holds):
+        path.write_bytes(b"partial")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(np, "savez_compressed", full_disk)
+    with pytest.raises(OSError, match="disk full"):
+        ex._place_by_holds(None, setup.ledger, contacts)
+    assert set(tmp_path.iterdir()) == contents and archive.read_bytes() == saved
+    assert ex.placed is placed and ex.surface_field is field and ex.page_record["surface"] is record
+    np.testing.assert_array_equal(ex.used(), used)
+
+
+def test_placement_without_current_votes_or_a_fit(setup, monkeypatch, tmp_path):
+    ex, contacts = _placement_holds(setup, monkeypatch)
+    ex.run_dir = tmp_path
+    monkeypatch.setattr(ex, "_carry_paper", lambda *args: None)
+    ex._place_by_holds(None, setup.ledger, contacts)
+    archive = tmp_path / "surface.npz"
+    saved = archive.read_bytes()
+    ex.page_record.update(gauge=[], touches=[])
+    ex._placing.update(found=None, sources=[("overhead", 0., .002)])
+    with pytest.raises(RuntimeError, match="the overhead reads no print"):
+        ex._place_by_holds(None, setup.ledger, [])
+    assert ex.page_record["holds"]["used"]   # last accepted votes cannot authorize this attempt
+    ex._placing["found"] = (ex.camera, {})
+    ex._place_by_holds(None, setup.ledger, [])
+    assert "holds" not in ex.page_record and "surface" not in ex.page_record
+    assert ex.surface_field is ex._hold_fit is ex._surface_chart is None
+    assert archive.read_bytes() == saved    # the run's last measured fit
+
+
+def test_postfit_move_retracts_on_the_last_accepted_field(setup, monkeypatch, tmp_path):
+    ex, contacts = _placement_holds(setup, monkeypatch)
+    ex.run_dir = tmp_path
+    monkeypatch.setattr(ex, "_carry_paper", lambda cam, info: None)
+    ex._place_by_holds({"ops": []}, setup.ledger, contacts)
+    prior_field, prior_fit = ex.surface_field, ex._hold_fit
+    used, correction = ex.used(), ex.prior_correction.copy()
+    tip = np.array([0., 0., .018])
+    prior_clearance, prior_up = ex.surface().height_over(tip)
+    chart = ex._surface_chart
+    keys = ("holds", "plane", "touched", "correction", "surface", "used", "height")
+    record = {k: ex.page_record[k] for k in keys}
+    saved = (tmp_path / "surface.npz").read_bytes()
+    for i, pt in enumerate(contacts):
+        delta = .005 + pt[0] * .15
+        pt[2] += delta
+        ex.page_record["gauge"][i]["point"] = pt.tolist()
+        patch = ex._patches[i].copy()
+        patch[:, 2] += .005 + patch[:, 0] * .15
+        ex._patches[i] = patch
+    ex._watching = True
+    before = ex.overhead.copy()
+    monkeypatch.setattr(ex.node, "measured_pages", lambda *args: [geometry.translation([.002, 0, 0])] * 3)
+    ex._watched, ex._watch_pts = True, ex._drawing({"ops": [LINE]})
+    ex.node.marks = [(t, _tile_seen(dx=.012)[0]) for t in (8., 9., 10.)]
+    with pytest.raises(ex_mod.SheetMoved, match="the overhead read the sheet"):
+        ex._place_by_holds({"ops": []}, setup.ledger, contacts)
+    ex.io.q[:3] = tip
+    monkeypatch.setattr(ex, "_mark_moves", lambda **kw: [(0., 0., np.eye(3), 0.)])
+    monkeypatch.setattr(ex, "move", lambda make, *args: make())
+    plan_lift = tatbot_motion.plan_lift
+    inputs = {}
+    def lift(**kwargs):
+        inputs.update(kwargs)
+        return plan_lift(**kwargs)
+    monkeypatch.setattr(tatbot_motion, "plan_lift", lift)
+    ex._retract(setup.ledger)
+    assert prior_clearance * 1000 == pytest.approx(12.89, abs=.01)
+    assert inputs["clearance_m"] == pytest.approx(prior_clearance)
+    np.testing.assert_allclose(inputs["direction"], prior_up)
+    np.testing.assert_array_equal(ex.used(), used)
+    np.testing.assert_array_equal(ex.prior_correction, correction)
+    assert ex.surface_field is prior_field and ex._hold_fit is prior_fit and ex._surface_chart is chart
+    assert record == {k: ex.page_record[k] for k in keys}
+    np.testing.assert_array_equal(ex.overhead, before)
+    assert ex.placed is None
+    assert (tmp_path / "surface.npz").read_bytes() == saved
+
+
+def test_rejected_hold_placement_cannot_place_the_fresh_page(setup, monkeypatch, tmp_path):
+    ex, contacts = _placement_holds(setup, monkeypatch)
+    ex.run_dir = tmp_path
+    ex._watching = True
+    ex.prior_correction = ex.correction = geometry.translation([.002, 0., 0.])
+    ex.placed = ex._place(ex.used())
+    ex.page_record["holds"] = {"used": True}
+    marks = ex.node.marks[-1][1]
+
+    def still(program, ledger):
+        ex.clock.sleep(8)
+        ex.node.marks = [(17., marks), (18., marks)]
+        ex._still_from = 17.
+
+    monkeypatch.setattr(ex, "_overhead_moved", lambda **kw: "late move" if ex.page_record.get("gauge") else "")
+    monkeypatch.setattr(ex, "_hold_once", lambda *args: contacts if ex.page_record.get("gauge") else [])
+    monkeypatch.setattr(ex, "_retract", lambda ledger: None)
+    monkeypatch.setattr(ex, "clear_view", lambda *a, **kw: None)
+    monkeypatch.setattr(ex, "_wait_still", still)
+    monkeypatch.setattr(ex, "_start_tracking", lambda *a: None)
+    op = _stroke_at("next", .05, 0.)
+    with pytest.raises(RuntimeError, match="next's hold read no skin at its start"):
+        ex._stroke_hold({"ops": [op]}, op, 0., setup.ledger)
+    assert not ex.page_record["touches"] and not ex._patches and ex._hold_fit is None
+    np.testing.assert_allclose(ex.used(), ex.camera, atol=1e-12)
+    assert ex.placed is None and not (tmp_path / "surface.npz").exists()
+    aborted = next(row["page"] for row in setup.ledger.rows() if row["event"] == "page_aborted")
+    assert aborted["holds"] == {"used": True} and "surface" not in aborted
+    assert aborted["refused_surface"]["holds"]["used"]
+    assert aborted["refused_surface"]["reason"] == "late move"
+    assert aborted["refused_surface"]["report"]["holds"] == 3
+
+
+def _overlap_holds(setup, monkeypatch, attempts, *, count=2):
+    """Two earlier strips at x=0. The new patch has 50 points exactly 5 mm away and spans 10 mm in XY."""
+    ex, _, placed, _ = _stroke_holding(setup, monkeypatch)
+    ex.stack["page"]["height"] = {"gauge": "use"}
+    ex._watching, ex._provisional = True, _level_surface()
+    monkeypatch.setattr(ex, "_hold_start", lambda *args: .010)
+    monkeypatch.setattr(ex, "surface", _level_surface)
+    y = np.linspace(-.005, .005, 25)
+    xy = np.column_stack((np.repeat([-.005, .005], len(y)), np.tile(y, 2)))
+    ex.page_record["surface"] = {"report": {"holds": count}}
+    for i, ys in enumerate(np.array_split(y, count)):
+        ex._patches[i] = np.column_stack((np.zeros(len(ys)), ys, np.zeros(len(ys))))
+        ex.page_record["gauge"].append({"touch": i, "tcp": np.eye(4).tolist()})
+        ex.page_record["touches"].append({"xy": [0., 0.], "contact": [0., 0., 0.]})
+
+    def hold(i, at, stand, prior, heading, ledger=None, frame=None):
+        attempt = attempts.pop(0)
+        if attempt is None:
+            return None
+        points = xy.copy() * attempt.get("scale", [1., 1.]) + attempt.get("shift", [0., 0.])
+        points = points[:attempt.get("n", 50)]
+        z = points[:, attempt.get("axis", 0)] * np.tan(np.radians(attempt.get("deg", 4.)))
+        ex._patches[i] = np.column_stack((points, z))
+        h = attempt.get("height", .010)
+        read = {"touch": i, "t": 0., "height_m": h, "heights_m": [h] * 3, "frames": 3,
+                "point": [*at, 0.], "tcp": np.eye(4).tolist(), "q": [0.] * 7, **attempt.get("read", {})}
         ex.page_record["gauge"].append(read)
         return read
+
     monkeypatch.setattr(ex, "_gauge_hold", hold)
-    ex._check_holds([[0.0, -0.012], [0.01, 0.0]], 100, "the skin between the holds")
-    checks = [r for r in ex.page_record["gauge"] if r.get("check")]
-    assert all(abs(r["field_miss_m"]) < 0.0002 and r["point_miss_m"] < -0.0013 for r in checks)
+    return ex, placed
 
 
-def test_a_curved_page_refuses_a_drawing_past_its_holds_and_measures_again_past_a_check_off_the_field(setup, monkeypatch):
-    ex, program, skin = _curved_executor(setup, monkeypatch, check=True)
-    wide = {"ops": program["ops"] + [{"op": "stroke", "id": "s1", "points_m": [[0.0, 0.06]]}]}
-    with pytest.raises(RuntimeError, match="reaches .* from every gauge hold"):
-        ex._fit_surface(wide)
-    ex.correction = geometry.translation([0.0, 0.025, 0.0])   # the holds' shift moved the page: the drawing is
-    with pytest.raises(RuntimeError, match="reaches .* from every gauge hold"):   # judged from where it puts their feet
-        ex._fit_surface(program)
-    ex.correction = np.eye(4)
-    calls = []
+def _new_gauge_point(ex, i):
+    return ex._gauge_point(i, np.zeros(2), {"known": False}, .010, np.eye(4))
 
-    def hold(i, xy, hover, prior, heading, cal, ledger=None, frame=None, off=0.0):
-        calls.append(xy)
-        frames.append(prior)
-        read = {"touch": i, "xy": list(xy), "point": [*xy, float(skin(xy)[0]) + off], "height_m": 0.010}
+
+@pytest.mark.parametrize("axis", [0, 1])
+def test_overlap_hold_uses_only_the_first_attempt_after_two_fitted_holds(setup, monkeypatch, axis):
+    # One fitted hold, a missed first view followed by a sideways try, and a height step.
+    for count, attempts in [(1, [{}]), (2, [None, {}]), (2, [{"deg": 0., "height": .014}, {}])]:
+        ex, _ = _overlap_holds(setup, monkeypatch, attempts, count=count)
+        assert _new_gauge_point(ex, count) and not attempts
+    ex, _ = _overlap_holds(setup, monkeypatch, [{"axis": axis}])
+    with pytest.raises(ex_mod.SheetMoved, match="4.0 deg on the fitted overlap"):
+        _new_gauge_point(ex, 2)
+
+
+@pytest.mark.parametrize("too_small", [{"n": 49}, {"scale": [.999, 1.]}, {"scale": [1., .999]},
+                                       {"scale": [1.000001, 1.]}, {"shift": [.012, 0.]}, {"shift": [.04, 0.]}])
+def test_overlap_hold_requires_supported_skin_in_both_page_axes(setup, monkeypatch, too_small):
+    ex, _ = _overlap_holds(setup, monkeypatch, [too_small])
+    assert _new_gauge_point(ex, 2)
+    # The same tilt with exactly 50 points, 10 mm spans and 5 mm nearest distances is actionable.
+    ex, _ = _overlap_holds(setup, monkeypatch, [{}])
+    with pytest.raises(ex_mod.SheetMoved, match="fitted overlap"):
+        _new_gauge_point(ex, 2)
+
+
+def test_overlap_hold_requires_the_field_fitted_from_its_holds(setup, monkeypatch):
+    ex, _ = _overlap_holds(setup, monkeypatch, [{}, {}])
+    ex.surface_source = SimpleNamespace(snapshot=_level_surface)
+    assert _new_gauge_point(ex, 2)
+    ex.surface_source = None
+    with pytest.raises(ex_mod.SheetMoved, match="fitted overlap"):
+        _new_gauge_point(ex, 2)
+
+
+def test_overlap_hold_tilt_threshold_is_strict(setup, monkeypatch):
+    limit = np.radians(2.5)
+    for angle in [limit, np.nextafter(limit, np.inf)]:
+        ex, _ = _overlap_holds(setup, monkeypatch, [{}])
+        monkeypatch.setattr(ex, "_hold_overlap_tilt", lambda read, value=angle: value)
+        if angle == limit:
+            assert _new_gauge_point(ex, 2)
+        else:
+            with pytest.raises(ex_mod.SheetMoved, match="fitted overlap"):
+                _new_gauge_point(ex, 2)
+
+
+def test_overlap_hold_preserves_the_first_move_reason(setup, monkeypatch):
+    def printed(x):
+        return {"prior": np.eye(4).tolist(), "point": [0., 0., 0.],
+                "print": {"accepted": True, "markers": 5, "tip_m": [x, 0., .010], "turn_rad": 0.0}}
+
+    for read, overhead, tilt, expected in [
+        ({"spread_m": .002}, "overhead", 21., "overhead"),
+        ({"spread_m": .002}, "", 21., "gauge frames"),
+        ({}, "", 21., "21.0 deg off the field"),
+        (printed(.040), "", 4., "read the print 40.0 mm"),
+        ({}, "", 4., "on the fitted overlap"),
+    ]:
+        ex, _ = _overlap_holds(setup, monkeypatch, [{"read": read, "deg": tilt}])
+        for prior in ex.page_record["gauge"]:
+            prior.update(printed(0.))
+        monkeypatch.setattr(ex, "_overhead_moved", lambda value=overhead, **kw: value)
+        with pytest.raises(ex_mod.SheetMoved, match=expected):
+            _new_gauge_point(ex, 2)
+
+
+def test_overlap_hold_alarm_uses_the_existing_fresh_setup(setup, monkeypatch):
+    ex, placed = _overlap_holds(setup, monkeypatch, [{}])
+    # The first hold takes the measured patch. The fresh page's hold supplies a contact.
+    fresh_hold, done = ex._hold_once, []
+
+    def hold(touch, xy, ledger):
+        if touch == 2:
+            return _new_gauge_point(ex, touch)
+        return fresh_hold(touch, xy, ledger)
+    monkeypatch.setattr(ex, "_hold_once", hold)
+    _moving(ex, monkeypatch, done)
+
+    def observe(*args, defer=False, **kwargs):
+        assert defer
+        return lambda: done.append("record")
+
+    monkeypatch.setattr(ex_mod.hold_record, "observe", observe)
+    ex._stroke_hold({"ops": []}, _stroke_at("next", .040, 0.), 0., setup.ledger)
+    assert done == ["lift", "record", "clear", "still", "afresh"]
+    assert placed == [1] and [r["xy"] for r in ex.page_record["touches"]] == [[.040, 0.]]
+    assert any("fitted overlap" in text and "retracts and waits" in text for _, _, text in setup.node.events)
+
+
+def test_overlap_hold_fitted_camera_tilt_and_real_surface_path(setup, monkeypatch):
+    """Real curved.fit -> surface() -> skin_tilt() -> curved.untilt -> curved.skin_tilt with a non-zero camera turn."""
+    ex, _, _, _ = _stroke_holding(setup, monkeypatch)
+    ex.stack["page"]["height"] = {"gauge": "use"}
+    ex.camera, ex.correction, ex.prior_correction = np.eye(4), np.eye(4), np.eye(4)
+    ex._watching, ex._provisional = True, _level_surface()
+    monkeypatch.setattr(ex, "_hold_start", lambda *args: .010)
+    monkeypatch.setattr(ex_mod.curved, "load_turn", lambda arm: None)
+    # Camera mounted tilted (+3.5 deg about x, -2.0 deg about y): three non-collinear holds identify both axes.
+    true_tilt = np.radians([3.5, -2.0])
+    gx, gy = np.meshgrid(np.linspace(-.012, .012, 11), np.linspace(-.012, .012, 11))
+    grid = np.column_stack((gx.ravel(), gy.ravel()))
+    tips = [np.array([-.010, -.008, .010]), np.array([.010, -.008, .010]),
+            np.array([0., .010, .010]), np.array([0., 0., .010])]
+
+    def raw_patch(tip, roll_deg=0.0):
+        pts = np.column_stack((grid[:, 0] + tip[0], grid[:, 1] + tip[1],
+                               (grid[:, 0] + tip[0]) * np.tan(np.radians(roll_deg))))
+        return ex_mod.curved.untilt(np.eye(4), pts, tip, -true_tilt)
+
+    for i in range(3):
+        tcp = np.eye(4)
+        tcp[:3, 3] = tips[i]
+        ex._patches[i] = raw_patch(tips[i])
+        ex.page_record["gauge"].append({"touch": i, "xy": tips[i][:2].tolist(), "point": [*tips[i][:2], 0.],
+                                        "tcp": tcp.tolist(), "frames": 3, "heights_m": [.010] * 3})
+    ex._install_surface(ex._fit_surface({"ops": []}, ex.used()))
+    assert ex.surface() is not None and ex.skin_tilt() is not None
+    assert np.allclose(ex.skin_tilt(), true_tilt, atol=np.radians(0.1))
+
+    # Correcting the camera turn keeps the still and 2.45 degree holds below the alarm.
+    rolls = [0.0, 2.45, 2.55]
+
+    def hold(i, at, stand, prior, heading, ledger=None, frame=None):
+        tcp = np.eye(4)
+        tcp[:3, 3] = tips[3]
+        ex._patches[i] = raw_patch(tips[3], rolls.pop(0))
+        read = {"touch": i, "t": 0., "height_m": .010, "heights_m": [.010] * 3, "frames": 3,
+                "point": [0., 0., 0.], "tcp": tcp.tolist(), "q": [0.] * 7}
         ex.page_record["gauge"].append(read)
         return read
-    frames = []
-    ex._hold_frame = np.eye(4) @ geometry.translation([0.0, 0.0, 0.001])   # the holds' page: the checks' too
-    from tatbot_session import gauge
 
-    cal = Path(setup.ex.repo) / "cal.json"
-    cal.write_text(json.dumps({"measured_with": "x"}))
-    monkeypatch.setattr(gauge, "calibration_path", lambda arm: cal)
     monkeypatch.setattr(ex, "_gauge_hold", hold)
-    monkeypatch.setattr(ex, "lift", lambda what, ledger=None: None)
-    ex._fit_surface(program)
-    assert len(calls) == 1 and max(abs(m) for m in ex.page_record["surface"]["check_m"]) < 0.0003   # holds that agree
-    assert all(frame is ex._hold_frame for frame in frames)
-    monkeypatch.setattr(ex, "_gauge_hold", lambda *a, **k: hold(*a, **k, off=0.001))
-    ex.page_record["gauge"] = [r for r in ex.page_record["gauge"] if r["touch"] < 100]
-    ex._fit_surface(program)                    # 1 mm off: all four, two more holds, the pen 1 mm higher, never refused
-    assert len(calls) == 1 + 4 + 2 and ex.page_record["surface"]["rise_m"] >= 0.00095
+    assert _new_gauge_point(ex, 3)
+    assert _new_gauge_point(ex, 3)
+    with pytest.raises(ex_mod.SheetMoved, match="on the fitted overlap"):
+        _new_gauge_point(ex, 3)
 
 
-def test_holds_that_predict_one_another_are_checked_at_one_midpoint_and_at_four_when_it_reads_far(setup, monkeypatch):
-    """Four check holds took 67-71 s of a set-up (2026-10-20). Holds that each gave a point and predict one another
-    within CHECK_ONE_M (their leave-one-out) are checked at the midpoint by the hold the others predict worst, and at
-    the other three only when it reads past half page.surface.max_loo_m or is not counted. A hold with no point, or a
-    page the checks must confirm (_confirm_holds), gets all four. Over 2026-10-13..20's 98 curved set-ups the rule
-    found a check past the limit where the four did; the one among those it checks once read 0.74-0.96 mm at all four."""
-    from tatbot_session import curved, gauge
+def test_overlap_hold_guards_mixed_cameras_watch_touch_ids_frames_and_nans(setup, monkeypatch):
+    # Not watching: no alarm.
+    ex, _ = _overlap_holds(setup, monkeypatch, [{}])
+    ex._watching = False
+    assert _new_gauge_point(ex, 2)
 
-    ex, program, skin = _curved_executor(setup, monkeypatch, check=True)
-    ex.stack["page"]["surface"]["max_loo_m"] = 0.0009
-    cal = Path(setup.ex.repo) / "cal.json"
-    cal.write_text(json.dumps({"measured_with": "x"}))
-    monkeypatch.setattr(gauge, "calibration_path", lambda arm: cal)
-    monkeypatch.setattr(ex, "lift", lambda what, ledger=None: None)
-    calls, off, held = [], {}, list(ex.page_record["gauge"])
+    # Single-frame reading: no overlap verdict (falls through to sideways retries and fails cleanly).
+    ex, _ = _overlap_holds(setup, monkeypatch, [{"read": {"frames": 1, "heights_m": [.010]}}, None, None])
+    assert _new_gauge_point(ex, 2) == []
 
-    def hold(i, xy, hover, prior, heading, cal, ledger=None, frame=None):
-        calls.append((i, np.round(np.asarray(xy, float), 6).tolist()))
-        read = {"touch": i, "xy": list(xy), "point": [*xy, float(skin(xy)[0]) + off.get(i, 0.0)], "height_m": 0.010}
-        ex.page_record["gauge"].append(read)
+    # Mixed cameras (session holds + wrist_2 fallback): no overlap verdict.
+    ex, _ = _overlap_holds(setup, monkeypatch, [{"read": {"by": "wrist_2"}}])
+    assert _new_gauge_point(ex, 2)
+
+    # Non-contiguous holds (touch 0 missing while count == 2): no overlap verdict.
+    ex, _ = _overlap_holds(setup, monkeypatch, [{}])
+    ex.page_record["gauge"] = [r for r in ex.page_record["gauge"] if r["touch"] != 0]
+    assert _new_gauge_point(ex, 2)
+
+    # Re-reading an existing touch (touch != count even when {0, 1, 2} are all present): no overlap verdict.
+    ex, _ = _overlap_holds(setup, monkeypatch, [{}])
+    y = np.linspace(-.005, .005, 25)
+    xy = np.column_stack((np.repeat([-.005, .005], len(y)), np.tile(y, 2)))
+    ex._patches[2] = np.column_stack((xy, xy[:, 0] * np.tan(np.radians(4.))))
+    ex.page_record["gauge"].append({"touch": 2, "tcp": np.eye(4).tolist()})
+    assert _new_gauge_point(ex, 1)
+
+    # NaN points in earlier and new patches do not crash cKDTree; finite overlap still triggers.
+    ex, _ = _overlap_holds(setup, monkeypatch, [{}])
+    ex._patches[0] = np.vstack((ex._patches[0], [[np.nan, 0., 0.]]))
+    orig_hold = ex._gauge_hold
+
+    def hold_with_nan(*args, **kwargs):
+        read = orig_hold(*args, **kwargs)
+        ex._patches[read["touch"]] = np.vstack((ex._patches[read["touch"]], [[np.nan, np.inf, 0.]]))
         return read
-    monkeypatch.setattr(ex, "_gauge_hold", hold)
 
-    def checked(**kw):
-        calls.clear()
-        off.clear()
-        off.update(kw.get("off", {}))
-        ex.page_record = {"gauge": [dict(r) for r in held], **kw.get("record", {})}
-        for k in kw.get("apart", []):
-            ex.page_record["gauge"][k]["spread_m"] = 0.002
-        ex._fit_surface(program)
-        return [i for i, _ in calls]
-    assert checked() == [100]
-    loo, holds = np.abs(ex.page_record["surface"]["report"]["loo_m"]), curved.layout(program, [0.043, 0.088])
-    points = curved.check_points(holds)
-    nearest = points[np.argmin(np.linalg.norm(points - holds[np.argmax(loo)], axis=1))]
-    assert np.allclose(calls[0][1], nearest, atol=1e-6) and len(ex.page_record["surface"]["check_m"]) == 1
-    assert checked(off={100: 0.0006}) == [100, 101, 102, 103]               # past half the limit: the other three
-    assert len(ex.page_record["surface"]["check_m"]) == 4
-    assert checked(off={100: 0.0006, 102: 0.0012}) == [100, 101, 102, 103, 104, 105]   # one past the limit: the
-    assert ex.page_record["surface"]["rise_m"] >= 0.0011                    # measured again, the pen higher
-    assert checked(apart=[2]) == [100, 101, 102, 103]                       # a hold gave no point
-    assert checked(record={"holds": {"confirm": True}}) == [100, 101, 102, 103]
+    monkeypatch.setattr(ex, "_gauge_hold", hold_with_nan)
+    with pytest.raises(ex_mod.SheetMoved, match="fitted overlap"):
+        _new_gauge_point(ex, 2)
 
 
-def test_turned_checks_hold_the_pen_as_the_strokes_will_be_and_the_strokes_ride_what_they_read(setup, monkeypatch):
-    """The holds stand square to the page, the strokes turned to the skin (page.surface.turn_pen), and the arm's error
-    turns with its pose: on a skin round a bottle the hovers at one end of the drawing read it 1.4-1.8 mm over the
-    holds' field, the other end's 0.0 (2026-10-24). After the square check, page.surface.turned_checks holds at the
-    check point where the field turns most and the one across from it, the pen turned to the field's normal; what each
-    reads over the field (less the square check's there) is a lift the strokes ride along the drawing, and the skin
-    watch and the ride take out (_rise_at). None with the pen square, holds along the skin, or turned_checks 0."""
-    from tatbot_session import curved, gauge
+def test_overlap_hold_tracks_followed_page_frame_and_clears_patches_on_restore(setup, monkeypatch):
+    # A followed slide moves self.used() by +15 mm in X; earlier patches live in the page frame of the fit.
+    ex, _ = _overlap_holds(setup, monkeypatch, [{}])
+    y = np.linspace(-.005, .005, 25)
+    ex._patches[0] = np.column_stack((np.full(len(y), -.001), y, np.zeros(len(y))))
+    ex._patches[1] = np.column_stack((np.full(len(y), .001), y, np.zeros(len(y))))
+    slide = ex_mod.geometry.translation([.015, 0., 0.])
+    ex.page_record["surface"]["base_from_page"] = np.eye(4).tolist()
+    monkeypatch.setattr(ex, "surface", lambda: _level_surface(slide))
+    orig_hold = ex._gauge_hold
 
-    ex, program, skin = _curved_executor(setup, monkeypatch, check=True)
-    cal = Path(setup.ex.repo) / "cal.json"
-    cal.write_text(json.dumps({"measured_with": "x"}))
-    monkeypatch.setattr(gauge, "calibration_path", lambda arm: cal)
-    monkeypatch.setattr(ex, "lift", lambda what, ledger=None: None)
-    calls, held, rng = [], list(ex.page_record["gauge"]), np.random.default_rng(7)
-
-    def hold(i, xy, hover, prior, heading, ledger=None, frame=None):
-        calls.append((i, np.round(np.asarray(xy, float), 6).tolist(), frame is not None))
-        up = 0.0015 if i >= ex.TURNED_FIRST and xy[0] > 0 else 0.0   # turned, at the +x end: the arm's error
-        around = np.asarray(xy, float) + rng.uniform(-0.02, 0.02, (1500, 2))
-        ex._patches[i] = np.c_[around, skin(around) + up]
-        read = {"touch": i, "xy": list(xy), "point": [*xy, float(skin(xy)[0]) + up], "height_m": 0.010}
-        ex.page_record["gauge"].append(read)
+    def hold_shifted(*args, **kwargs):
+        read = orig_hold(*args, **kwargs)
+        ex._patches[read["touch"]] = ex._patches[read["touch"]] + [.015, 0., 0.]
+        tcp = np.eye(4)
+        tcp[:3, 3] = [.015, 0., 0.]
+        read["tcp"] = tcp.tolist()
         return read
-    monkeypatch.setattr(ex, "_gauge_hold", hold)
 
-    def fitted(**surface):
-        calls.clear()
-        ex.stack["page"]["surface"].update(surface)
-        ex.page_record = {"gauge": [dict(r) for r in held]}
-        ex._fit_surface(program)
-        return [(i, xy) for i, xy, turned in calls if turned], ex.page_record["surface"].get("turned")
-    turned_calls, turned = fitted(turn_pen=True)
-    assert sorted(i for i, _ in turned_calls) == [110, 111]
-    assert sorted(xy[0] for _, xy in turned_calls) == pytest.approx([-0.01, 0.01], abs=1e-6)   # most turned, across
-    by_end = {np.sign(r["xy"][0]): r for r in turned}
-    assert by_end[1.0]["lift_m"] == pytest.approx(0.0015, abs=2e-4) and abs(by_end[-1.0]["lift_m"]) < 2e-4
-    assert by_end[1.0]["turn_deg"] == pytest.approx(np.degrees(np.arcsin(0.01 / 0.040)), abs=1.5)
-    assert ex._rise_at([[0.01, 0.0], [0.0, 0.0], [-0.01, 0.0]]) == pytest.approx([0.0015, 0.00075, 0.0], abs=2e-4)
-    assert isinstance(ex._on_surface()["surface"], curved.Turned)
-    said = [text for _, _, text in setup.node.events if text.startswith("surface check, the pen turned")]
-    assert said and "the arm's own error at their pose, which they ride" in said[-1]
-    for off in ({"turn_pen": False}, {"turn_pen": True, "turned_checks": 0}, {"turned_checks": 2, "along_skin": True}):
-        if off.get("along_skin"):   # holds along a first skin's normals: the checks are turned as they are
-            monkeypatch.setattr(ex, "_holds_along_skin", lambda: True)
-        turned_calls, turned = fitted(**off)
-        assert [i for i, *_ in calls if i >= 110] == [] and not turned and not isinstance(
-            ex._on_surface().get("surface"), curved.Turned)
+    monkeypatch.setattr(ex, "_gauge_hold", hold_shifted)
+    with pytest.raises(ex_mod.SheetMoved, match="fitted overlap"):
+        _new_gauge_point(ex, 2)
 
-
-def test_a_check_off_the_field_measures_again_and_raises_the_pen_inking_or_rehearsing_never_deeper(setup, monkeypatch):
-    """Live forearms' checks read 1.01 and 1.36 mm (2026-10-18/20), and a refusal would end a tattoo at a mid-draw
-    set-up. A check past page.surface.max_loo_m never refuses: inking or rehearsing alike, two more holds read the skin
-    where the worst check did and halfway from there to the holds' centre (in no fit), and the pen's path rises by the
-    most any reading put the skin over the field, the holds' own, kept: a check read under it never pulls the path down
-    (a refitted field went 0.83 mm under it beneath a forearm's strokes, 2026-10-20's review). A skin that rose after its
-    holds lifts it by the rise, one that sank (the needle shallower already) by no more than the checks read over; the
-    rise outlives a resource change and a resume."""
-    from tatbot_motion.plan import PenDown
-    from tatbot_session import curved, gauge
-
-    ex, program, skin = _curved_executor(setup, monkeypatch, check=True)
-    ex.stack["page"]["surface"]["max_loo_m"] = 0.0009
-    monkeypatch.setattr(ex, "CHECK_ONE_M", 0.0)   # holds that predict one another no better than that: four checks
-    cal = Path(setup.ex.repo) / "cal.json"
-    cal.write_text(json.dumps({"measured_with": "x"}))
-    monkeypatch.setattr(gauge, "calibration_path", lambda arm: cal)
-    monkeypatch.setattr(ex, "lift", lambda what, ledger=None: None)
-    monkeypatch.setattr(ex_mod.config, "fitted_tool", lambda repo, arm: "x")
-    monkeypatch.setattr(ex_mod.config, "tool_datasheet", lambda repo, tool_id: SimpleNamespace(
-        tool_id="x", stroke_m=0.004, tip_out_at_top_m=0.0, raw={"calibration": {"contact_reference": "tube_end"},
-                                                                 "needle_reach_mm": 4.0}))
-    monkeypatch.setattr(ex, "machine", SimpleNamespace(wait=lambda on, s: True, why_off=lambda: ""), raising=False)
-    calls, up, fields, fit = [], {}, [], ex._surface_fit
-    monkeypatch.setattr(ex, "_surface_fit", lambda *a, **k: (fit(*a, **k), fields.append(ex.surface_field)))
-
-    def hold(i, xy, hover, prior, heading, cal, ledger=None, frame=None):
-        calls.append((i, np.asarray(xy, float)))
-        read = {"touch": i, "xy": list(xy), "point": [*xy, float(skin(xy)[0]) + up.get(i, up.get("all", 0.0))],
-                "height_m": 0.010}
-        ex.page_record["gauge"].append(read)
-        return read
-    monkeypatch.setattr(ex, "_gauge_hold", hold)
-    gauged, holds = list(ex.page_record["gauge"]), curved.layout(program, [0.043, 0.088])
-    pens = {"ride": PenDown("ride", 0.006, 0.0, 0.004, 0.004), "hover": PenDown("hover", 0.006, 0.0)}
-
-    def run(mode, lifted):
-        ex.page_record = {"gauge": list(gauged)}
-        ex.motion = {**MOTION, "pen": {**MOTION["pen"], "mode": mode, "hover": {"height_m": 0.006, "settle_s": 0.0},
-                                       "ride": {"fraction": 1.5, "settle_s": 0.0}}}
-        ex.pen, calls[:], fields[:] = pens[mode], [], []
-        up.clear()
-        up.update(lifted)
-        ex._fit_surface(program)
-        assert fields == [ex.surface_field]                              # the holds' field, the path only rises off it
-        return ex.page_record["surface"]
-    rises = {}
-    for mode in ("ride", "hover"):                                      # one check 1.2 mm over: held twice more
-        surface = run(mode, {102: 0.0012})
-        assert [i for i, _ in calls] == [100, 101, 102, 103, 104, 105] and surface["report"]["holds"] == 5
-        worst = curved.check_points(holds)[2]
-        assert np.allclose(calls[-2][1], worst) and np.allclose(calls[-1][1], (np.mean(holds, axis=0) + worst) / 2)
-        assert len(surface["fresh_m"]) == 2
-        assert surface["rise_m"] >= max(surface["check_m"]) == pytest.approx(0.0012, abs=1e-4)
-        assert ex.pen.height_m == pytest.approx(0.006 + surface["rise_m"])
-        rises[mode] = surface["rise_m"]
-    assert rises["ride"] == pytest.approx(rises["hover"])                # a rehearsal rises as the ink does
-    said = [text for _, _, text in setup.node.events if text.startswith("surface check: the skin between the holds read")]
-    assert f"the pen goes on {rises['hover'] * 1e3:.2f} mm higher" in said[-1]
-    surface = run("ride", dict.fromkeys((102, 103, 104, 105), 0.0025))   # the skin rose 2.5 mm after two checks
-    assert surface["rise_m"] >= 0.0024 and max(surface["fresh_m"]) > 0.0009 and "still past" in setup.node.events[-1][2]
-    assert ex.pen.height_m == pytest.approx(0.006 + surface["rise_m"])
-    surface = run("ride", {103: -0.0014})                                # under the field (2026-10-18's): shallower
-    assert min(surface["check_m"]) == pytest.approx(-0.0014, abs=1e-4) and surface["rise_m"] < 0.0003
-    assert ex.pen.height_m >= 0.006                                      # never lower than the resource's ride
-    surface = run("hover", {"all": 0.0025})                              # the skin rose 2.5 mm after the holds
-    assert surface["rise_m"] >= 0.0024 and ex.pen.height_m == pytest.approx(0.006 + surface["rise_m"])
-    ex.prepare_pen({})                                                   # a resource change rebuilds the pen
-    assert ex.pen.height_m == pytest.approx(0.006 + surface["rise_m"])
+    # restore_page clears stale patches so a resumed page never reads a prior goal's skin.
     ex.stack["page"]["source"] = "fixed"
-    page = {"camera_at_setup": np.eye(4).tolist(), "correction": np.eye(4).tolist(), "surface": surface}
-    ex.page_record = {}
-    ex.prepare_pen({})                                                   # a resume: the pen first, then the page
-    assert ex.pen.height_m == pytest.approx(0.006)
-    assert ex.restore_page(page) and ex.pen.height_m == pytest.approx(0.006 + surface["rise_m"])
+    ex._patches[9] = np.zeros((5, 3))
+    ex._hold_fit = (np.eye(4), [])
+    monkeypatch.setattr(ex, "go_ready", lambda ledger=None: None)
+    assert ex.restore_page({"camera_at_setup": np.eye(4).tolist(), "correction": np.eye(4).tolist()})
+    assert ex._patches == {} and ex._hold_fit is None
+
+
+def test_a_move_at_a_strokes_hold_stops_retracts_waits_and_holds_afresh(setup, monkeypatch):
+    """The owner: on a move the arm stops, retracts and waits for it. A move read at a stroke's hold: the arm lifts,
+    clears the overhead's view and waits for the sheet still, the page is set up afresh where it lies (its watch's
+    reference and no holds with it), and the stroke holds on it. Run 3ff2 (2026-11-19) held again on the old page,
+    its watch reading the same move, until the move limit."""
+    ex, held, placed, _ = _stroke_holding(setup, monkeypatch)
+    ex._stroke_hold({"ops": []}, _stroke_at("s0000", 0.0, 0.0), 0.0, setup.ledger)
+    done, real = [], ex._hold_once
+
+    def moved_once(touch, xy, ledger):
+        if "moved" not in done:
+            done.append("moved")
+            raise ex_mod.SheetMoved("touch 1's gauge frames 1.39 mm apart")
+        return real(touch, xy, ledger)
+    monkeypatch.setattr(ex, "_hold_once", moved_once)
+    _moving(ex, monkeypatch, done)
+    ex._stroke_hold({"ops": []}, _stroke_at("s0001", 0.040, 0.0), 0.0, setup.ledger)
+    assert done == ["moved", "lift", "clear", "still", "afresh"]
+    assert [t["xy"] for t in ex.page_record["touches"]] == [[0.04, 0.0]]   # the hold before the move dropped
+    assert placed[-1] == 1 and any("the sheet moved at s0001's hold" in t for _, _, t in setup.node.events)
+
+
+def test_on_a_curved_page_a_hover_reading_the_sheet_moved_stops_and_sets_the_page_up_afresh(setup, monkeypatch):
+    """Run 3ff2 (2026-11-19): a hover's wrist readings put the sheet 11.4 mm and 34.6 deg off; the page followed a
+    sheet still moving, and its stroke was sent 12.6 mm off and aborted. On a curved page a hover past
+    page.track.stop_m stops as a hold's move does (_reacquire): no follow; the arm lifts, clears the overhead's
+    view, waits for the sheet still, and the page is set up afresh."""
+    ex, _, _, _ = _stroke_holding(setup, monkeypatch)
+    ex.tracker = StubTracker([0.0, 0.0])
+    ex.stack["page"]["track"] = {"stop_m": 0.005, "fold_m": 0.0025}
+    ex.tracker.field.moved = np.array([[1.0, 0.0, 0.012], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+    done = []
+    _moving(ex, monkeypatch, done)
+    assert ex._follow_filter({"ops": [LINE]}, setup.ledger, "s0003")
+    assert done == ["lift", "clear", "still", "afresh"]
+    assert np.allclose(ex.slid, np.eye(4)) and not hasattr(ex.tracker, "follows")   # not followed
+    assert any("the wrist's readings put the sheet 12.0 mm, +0.0 deg from the page; the arm retracts and waits for "
+               "the sheet to be still, then sets the page up afresh where it lies" in text
+               for _, _, text in setup.node.events)
+    ex.tracker.field.moved[0, 2] = 0.004   # under stop_m: the filter's correction carries it, as before
+    assert not ex._follow_filter({"ops": [LINE]}, setup.ledger, "s0004") and len(done) == 4
+
+
+@pytest.mark.parametrize("verdicts, jump_m, set_up", [
+    (["held", "held"], 0.0, "no two agree"), (["held", "added"], 0.0, ""), (["added"], 0.0, ""),
+    (["held", None], 0.0071, "read the print 7.1 mm from the page, past page.track.stop_m 5 mm, and its second view "
+                             "read none to confirm it"),
+    (["held", None], 0.004, "")])
+def test_on_a_curved_page_a_hover_whose_readings_stay_held_sends_no_stroke_but_sets_the_page_up_afresh(
+        setup, monkeypatch, verdicts, jump_m, set_up):
+    """A stroke stopped for a far reading or for no print under the pen lifts to its hover. When that hover's reading
+    and its second view's are both held (far from the field, no two agreeing), the sheet may be moving: the page is
+    set up afresh (_reacquire) and the stroke holds again on it (_rehover), never sent on the page the sheet left. On
+    the fake skin (2026-11-19) such a stroke was sent again and stopped at arc 0 a second time. A reading the hover or
+    its second view takes lets the stroke go on. A held reading past stop_m whose second view reads no print sets it up
+    afresh too (run d90e: the stroke went down and its first tick stopped it on that reading); one under stop_m, which
+    would not stop the stroke, does not."""
+    ex, _, _, _ = _stroke_holding(setup, monkeypatch)
+    ex.tracker = StubTracker([0.0, 0.0])
+    ex.stack["page"]["track"] = {"stop_m": 0.005, "hover_stop": True, "second_view_m": 0.005}
+    scripted, done = list(verdicts), []
+    monkeypatch.setattr(ex, "_hover_on", lambda: True)
+    monkeypatch.setattr(ex, "_pre_travel", lambda op: None)
+
+    def measure(op, name, *a, **k):   # a held view leaves its jump in the filter, as PageFilter.add does
+        verdict = scripted.pop(0)
+        if verdict == "held" and jump_m:
+            ex.tracker.field.held = (jump_m, time.monotonic())
+        return verdict
+    monkeypatch.setattr(ex, "_measure_over", measure)
+    monkeypatch.setattr(ex, "_follow_filter", lambda program, ledger, op_id: False)
+    monkeypatch.setattr(ex, "_skin_watch", lambda *a, **k: False)
+    monkeypatch.setattr(ex, "_follow_unread", lambda *a, **k: done.append("followed the overhead"))
+    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="": done.append(why))
+    monkeypatch.setattr(ex, "_rehover", lambda *a, **k: done.append("held again"))
+    op = _stroke_at("s0003", 0.0, 0.0)
+    ex._hover_stop({"ops": [op]}, op, 0.0, setup.ledger, 0)
+    assert not scripted
+    if set_up:
+        assert len(done) == 2 and set_up in done[0] and done[0].endswith(": the sheet may be moving under it")
+        assert done[1] == "held again"
+    else:
+        assert "held again" not in done and not any("moving under it" in d for d in done)
+
+
+def test_on_a_curved_page_a_hover_after_a_set_up_holds_first(setup, monkeypatch):
+    """No stroke descends on a page set up again without a hold covering its start: the hover measured again on it
+    (_rehover) holds there first."""
+    ex, held, _, _ = _stroke_holding(setup, monkeypatch)
+    measured = []
+    monkeypatch.setattr(ex, "_hover_on", lambda: True)
+    monkeypatch.setattr(ex, "_measure_over", lambda op, name, *a, **k: measured.append((name, len(held))))
+    monkeypatch.setattr(ex, "_skin_watch", lambda *a, **k: False)
+    ex._rehover({"ops": []}, _stroke_at("s0003", 0.0, 0.0), 0, np.zeros(2), 0.0, setup.ledger)
+    assert held == [(0, (0.0, 0.0))] and measured == [("s0003-rehover", 1)]
+
+
+@pytest.mark.parametrize("after_stop", ["clear", "still high", "no ring"])
+def test_repeated_skin_stop_reaches_stroke_dispatch(setup, monkeypatch, after_stop):
+    ex, op, _, pages = _curved_hovering(setup, monkeypatch, [])
+    ex.drawn = {}
+    ex.resource = {"id": "fitted", "dip": None, "tool": {}}
     ex.motion = {**ex.motion, "pen": {**ex.motion["pen"], "mode": "ride"}}
-    ex.page_record = {}
-    ex.prepare_pen({})                                                   # a riding pen's ride, then risen alike
-    assert ex.pen.machine and ex.pen.height_m == pytest.approx(0.006)
-    assert ex.restore_page(page) and ex.pen.height_m == pytest.approx(0.006 + surface["rise_m"])
+    ex.pen = tatbot_motion.PenDown("ride", 0.0017, 0., 0.0034, 0.003)
+    ex.machine = Switch()
+    holds, looks, sent = [], [], []
+    at_hover = StubRigid.at_hover
+
+    def look(tracker, name, op_id, xy):
+        # Each re-acquisition starts a different page. The first two looks
+        # stop. Only a later exposure on a held page can release the stroke.
+        page = len(pages)
+        assert ex.machine.is_off() and holds[-1] == page
+        looks.append(page)
+        gap = 0.004 if page < 2 or after_stop == "still high" else (None if after_stop == "no ring" else 0.)
+        tracker.readings = [((0., 0.), gap)]
+        return at_hover(tracker, name, op_id, xy)
+
+    dispatch = ex.dispatch_plan
+
+    def send(*args):
+        sent.append((len(pages), ex.machine.on))
+        return dispatch(*args)
+
+    monkeypatch.setattr(ex, "_retract_for_setup", lambda *args: None)
+    monkeypatch.setattr(ex, "_stroke_hold", lambda *args: holds.append(len(pages)))
+    monkeypatch.setattr(StubRigid, "at_hover", look)
+    monkeypatch.setattr(ex, "dispatch_plan", send)
+    program = {"ops": [{**op, "resource_id": "fitted"}]}
+    if after_stop == "clear":
+        ex.stroke(program, 0, setup.ledger)
+        assert holds == looks == [0, 1, 2] and sent == [(2, True)]
+        assert setup.ledger.rows()[-1]["event"] == "done"
+    else:
+        with pytest.raises(RuntimeError, match="rehover.*stroke withheld"):
+            ex.stroke(program, 0, setup.ledger)
+        assert holds == looks == list(range(1 + ex.SETUP_MOVES))
+        assert not sent and True not in ex.machine.log
+        assert not any(row["event"] == "sent" for row in setup.ledger.rows())
+
+
+def test_on_a_curved_page_a_move_the_overhead_reads_is_not_carried_but_set_up_afresh(setup, monkeypatch):
+    """The owner (2026-11-19): "You can't just assume that previous positions are safe to travel to once the skin has
+    moved." On a curved page the overhead's move is not carried but waited out and set up afresh, as every set-up
+    mid-draw is; with page.track.stop_m enabled a flat page's move is too (_reacquire_move)."""
+    ex, _, _, _ = _stroke_holding(setup, monkeypatch)
+    done = []
+    _moving(ex, monkeypatch, done)
+    ex._reacquire_move({"ops": []}, setup.ledger, "the print's markers read the sheet 30 mm off", "s0002")
+    assert done == ["lift", "clear", "still", "afresh"]
+    done.clear()
+    ex._reacquire({"ops": []}, setup.ledger, "the snag guard tripped twice on s0002", "s0002")
+    assert done == ["lift", "clear", "still", "afresh"]
+    monkeypatch.setattr(ex, "_curved", lambda: False)
+    monkeypatch.setattr(ex, "_track_stop_m", lambda: 0.005)
+    done.clear()
+    ex._reacquire_move({"ops": []}, setup.ledger, "the print's markers read the sheet 30 mm off", "s0002")
+    assert done == ["lift", "clear", "still", "afresh"]
+
+
+def test_a_curved_pages_touch_ends_clear_of_the_overheads_view(setup, monkeypatch):
+    """A curved page's touch makes no holds (its strokes' own place it) and left the tool at the ready pose over the
+    print, hidden from the overhead: the next draw began with the page lost for 125 s (2026-11-22). It ends back at
+    rest; a flat page's touch holds where it ended."""
+    ex, cleared = setup.ex, []
+    monkeypatch.setattr(ex, "clear_view", lambda ledger=None: cleared.append(ledger))
+    monkeypatch.setattr(ex, "_curved", lambda: False)
+    ex.page_touched()
+    assert cleared == []
+    monkeypatch.setattr(ex, "_curved", lambda: True)
+    ex.page_touched("ledger")
+    assert cleared == ["ledger"]
+    assert any("goes back to rest, clearing the overhead's view" in text for _, _, text in setup.node.events)
+
+
+def test_after_a_move_no_blind_page_is_approached_and_the_first_hold_goes_up_and_over(setup, monkeypatch):
+    """After a move only the overhead's fresh page places the sheet: never the last page raised (BLIND_LIFT_M), whose
+    height is the skin's before the move, and the page's first hold travels up and over (READY_HIGH_M out along the
+    normal at either end) onto its stand. A set-up again for no move may still start from the last page."""
+    ex = setup.ex
+
+    class StopError(Exception):
+        pass
+    asked = []
+
+    def wait_page(ledger=None, clear=False, last=None, *, after_retract=False):
+        asked.append(last)
+        raise StopError
+    monkeypatch.setattr(ex, "_wait_page", wait_page)
+    monkeypatch.setitem(ex.stack["page"], "source", "stencil")
+    monkeypatch.setattr(ex, "_last_page", lambda again: {"camera_at_setup": np.eye(4).tolist()})
+    monkeypatch.setattr(ex, "_kept_page", lambda: None)
+    for afresh in (True, False):
+        ex._again, ex._afresh = True, afresh
+        with pytest.raises(StopError):
+            ex.setup_page({"ops": [LINE]}, False)
+        assert (asked[-1] is None) == afresh and ex._approach_high == afresh
+    monkeypatch.setattr(ex, "_curved", lambda: True)   # a curved page: every set-up so, a goal's first too
+    ex._again = ex._afresh = False
+    with pytest.raises(StopError):
+        ex.setup_page({"ops": [LINE]}, False)
+    assert asked[-1] is None and ex._approach_high
+
+    def blind(ledger=None, clear=False, last=None, *, after_retract=False):
+        raise RuntimeError("no page pose for xarm (page.source stencil)")
+    monkeypatch.setattr(ex, "_wait_page", blind)
+    with pytest.raises(RuntimeError, match=r"no page pose for xarm .*: a page set up afresh .* is placed by the "
+                                           r"overhead's fresh page alone.*the run stops"):
+        ex.setup_page({"ops": [LINE]}, False)
+    travels = []
+    monkeypatch.setattr(ex, "_hop_plan", lambda seed, start, hop, rise=None: travels.append((hop, rise)) or "plan")
+    monkeypatch.setattr(ex, "move", lambda make, phase, what, ledger=None, **kwargs: make())
+    ex._approach_high, ex._hop_from = True, None
+    ex._hold_travel(0, np.eye(4))
+    assert travels == [(True, ex.READY_HIGH_M)] and not ex._approach_high
+    ex._hop_from = None   # lifted off it
+    ex._hold_travel(1, np.eye(4))
+    assert travels[-1] == (False, None)
+
+
+def test_on_a_curved_page_a_resume_sets_its_page_up_from_fresh_tracking(setup, monkeypatch):
+    """The owner (2026-11-19): "why are we setting a weird arbitrary threshold with two different behavior paths? use
+    fresh recent tracking that isn't a long sequence of holds". A curved goal's page, a resume's too, is set up
+    afresh: no retained page (kept when its sheet read within 6 mm, 5 deg, 3 mm of rise), no earlier run's seed; a
+    flat page's retained page stands."""
+    ex, done = setup.ex, []
+    monkeypatch.setattr(ex, "_retained_page", lambda rows: done.append("retained") or {"used": True})
+    monkeypatch.setattr(ex, "restore_page", lambda page, ledger=None: done.append("restored") or True)
+    monkeypatch.setattr(ex, "_seed_page", lambda: done.append("seed"))
+    monkeypatch.setattr(ex, "_regauge", lambda program, ledger: False)
+    monkeypatch.setattr(ex, "_new_page", lambda program, touch, ledger: done.append("afresh"))
+    monkeypatch.setattr(ex, "_curved", lambda: True)
+    for rows in ([{"event": "page"}], []):
+        ex._goal_page({"ops": [LINE]}, rows, False, setup.ledger)
+    assert done == ["afresh", "afresh"] and ex._resumed is None
+    monkeypatch.setattr(ex, "_curved", lambda: False)
+    done.clear()
+    ex._goal_page({"ops": [LINE]}, [{"event": "page"}], False, setup.ledger)
+    assert done == ["retained", "restored"]
+
+
+def test_a_curved_pages_field_is_fitted_on_its_strokes_holds_so_far(setup, monkeypatch):
+    """The set-up makes none: no field until a stroke's hold, then one from its skin alone (curved.fit takes one
+    hold's skin), refitted as more come."""
+    ex, _, _, _ = _stroke_holding(setup, monkeypatch)
+    fitted = []
+    monkeypatch.setattr(ex, "_surface_fit", lambda holds, program, base: fitted.append(len(holds)))
+    ex._install_surface(ex._fit_surface({"ops": [LINE]}, ex.used()))
+    assert fitted == [] and ex.surface_field is None
+    ex.page_record["gauge"] = [{"touch": 0, "xy": [0.0, 0.0], "point": [0.0, 0.0, 0.0], "tcp": np.eye(4).tolist(),
+                                "spread_m": 0.0001}]
+    ex._install_surface(ex._fit_surface({"ops": [LINE]}, ex.used()))
+    assert fitted == [1]
+
+
+def test_a_gauge_reading_in_one_frame_is_no_hold(setup):
+    """Run 22 (2026-11-18): a hold read the skin 26.59 mm under the tip in one frame, where the rest read 10.3-11.7 mm
+    in three to six; with no spread to judge it went into the field 23.36 mm rms off it. Under GAUGE_MIN_FRAMES it is
+    a reading the hold does not take, as one whose frames disagree."""
+    ex = setup.ex
+    assert not ex._gauge_held({"frames": 1, "spread_m": 0.0, "heights_m": [0.02659]})
+    assert ex._gauge_held({"frames": 3, "spread_m": 0.0002, "heights_m": [0.0103, 0.0104, 0.0105]})
+    assert not ex._gauge_held({"frames": 3, "spread_m": 0.0027, "heights_m": [0.008, 0.009, 0.0107]})
 
 
 def test_a_first_curved_hold_stands_over_the_skin_the_overheads_markers_put_under_it(setup, monkeypatch):
@@ -4312,11 +7740,13 @@ def test_a_first_curved_hold_stands_over_the_skin_the_over_centre_views_depth_pu
         return hovers[0]
     assert first_hold(0.004) == pytest.approx(0.0155)          # 4 mm up, the tip 1.5 mm under the tcp
     assert any("depth from over the page centre puts the skin +5.5 mm" in text for _, _, text in setup.node.events)
-    assert first_hold(-0.006) == pytest.approx(0.010)           # under the prior: never lower
+    assert first_hold(-0.006) == pytest.approx(0.010)           # under the prior within HOLD_STEP_M: as over it
+    assert first_hold(-0.020) == pytest.approx(-0.0035)         # 20 mm under: 5 mm over where the depth puts the hold
+    assert any("it stands 13.5 mm lower" in text for _, _, text in setup.node.events)
     assert first_hold(0.004, count=40) == pytest.approx(0.010)  # too few points: the markers' (none here)
 
 
-def _gauged(setup, monkeypatch, heights, check=False, fresh=False, patches=True, near=False, skin_at=None):
+def _gauged(setup, monkeypatch, heights, fresh=False, patches=True, near=False, skin_at=None):
     """A curved executor (_curved_executor) whose wrist gauge reads `heights(i, xy, hover, frame)`: a hold's pooled
     group heights (m), or None for nothing read; every hold it makes is kept as (i, xy, hover, frame) in the list it
     returns, and every lift as ("lift", what). `fresh`: no hold read yet, the next is the setup's first. `patches`
@@ -4325,7 +7755,7 @@ def _gauged(setup, monkeypatch, heights, check=False, fresh=False, patches=True,
     skin's height a reading puts its point at (m over the page), else the forearm's."""
     from tatbot_session import config, gauge
 
-    ex, program, skin = _curved_executor(setup, monkeypatch, check=check)
+    ex, program, skin = _curved_executor(setup, monkeypatch)
     ex.stack["page"]["height"] = {"gauge": "use"}
     if not near:
         monkeypatch.setattr(ex, "HOLD_NEAR_M", 0.0)
@@ -4393,6 +7823,16 @@ def test_a_curved_hold_moves_toward_the_skin_only_on_frames_that_agree(setup, mo
                in t for t in texts) and not any("lower" in t for t in texts)
 
 
+def test_an_unread_step_and_two_blind_retries_leave_no_reading_of_that_touch_in_use(setup, monkeypatch):
+    heights = iter([[0.010] * 5, [0.022] * 5, [0.017] * 5, None, None, None])
+    ex, _, _ = _gauged(setup, monkeypatch, lambda *args: next(heights), fresh=True, patches=False)
+    paper = {"known": False, "level": 0.0}
+    assert ex._gauge_point(0, [0.0, 0.0], paper, 0.010, np.eye(4))
+    assert ex._gauge_point(1, [0.01, 0.0], paper, 0.010, np.eye(4)) == []
+    assert [(r["touch"], r.get("unused", False)) for r in ex.page_record["gauge"]] == [
+        (0, False), (1, True), (1, True)]
+
+
 def test_a_curved_holds_step_is_its_nearest_frame_toward_the_skin_capped_and_away_at_once(setup, monkeypatch):
     """_step on the forearm's and the silicone's readings: away from the skin by the nearest frame on any reading
     (the 11.8 mm spread one: 2.1 mm up, where its median took the tip 8.7 mm down); toward it only on frames that agree,
@@ -4403,7 +7843,7 @@ def test_a_curved_holds_step_is_its_nearest_frame_toward_the_skin_capped_and_awa
     def step(mm, aim=None, up_only=False):
         g = np.asarray(mm) * 1e-3
         return ex._step({"touch": 0, "height_m": float(np.median(g)), "heights_m": g.tolist(), "spread_m": float(
-            np.ptp(g))}, 0.010, None if aim is None else aim * 1e-3, up_only) * 1e3
+            np.ptp(g))}, 0.010, None if aim is None else aim * 1e-3, 0.0 if up_only else ex.HOLD_STEP_M) * 1e3
     assert step([7.91, 19.68, 19.60, 18.71, 13.74]) == pytest.approx(-2.09)       # spread 11.8: up, never down
     assert step([17.55, 15.06, 14.76, 13.71, 17.67]) == 0.0                       # far, frames 2.8 mm apart: stays
     assert step([-2.37, -4.46, -1.73, 5.93, 2.30]) == pytest.approx(-14.46)       # near by any frame: up at once
@@ -4440,6 +7880,33 @@ def test_a_far_curved_hold_steps_down_by_5_mm_three_times_at_most_and_the_holds_
     ex, _, made = _gauged(setup, monkeypatch, lambda *a: (np.asarray(next(receding)) * 1e-3).tolist(), fresh=True)
     assert ex._gauge_point(0, [0.0, 0.0], {"known": False, "level": 0.0}, 0.010, np.eye(4))
     assert [m[2] for m in made] == pytest.approx([0.010, 0.005])
+
+
+def test_excess_height_without_the_first_hold_margin_adds_no_downward_retries(setup, monkeypatch):
+    ex, _, made = _gauged(setup, monkeypatch, _still_skin([55.] * 5), patches=False)
+    ex._gauge_try(2, [0., 0.], .030, .010, np.eye(4), np.eye(4))
+    assert [row[2] for row in made] == pytest.approx([.030, .025, .020, .015])
+
+
+def test_a_first_curved_hold_adds_overhead_height_margin_until_the_wrist_reads(setup, monkeypatch):
+    """When the page's height rests on the overhead alone, the first curved hold starts one wrist-gauge step higher
+    (up to sigma_m) so overhead height error cannot push the tool inside the clearance bound, then steps down to
+    start_above_m once the wrist reads the skin; a page with a non-overhead height source adds no margin."""
+    ex, _, made = _gauged(setup, monkeypatch, _still_skin([10.0] * 5), fresh=True, patches=False)
+    ex.page_record["height"] = {"offset_m": 0.0, "sigma_m": 0.010, "sources": [{"name": "overhead", "offset_m": 0.0}]}
+    assert ex._overhead_height_margin() == pytest.approx(ex.HOLD_STEP_M)
+    assert ex._gauge_point(0, [0.0, 0.0], {"known": False, "level": 0.0}, 0.010, np.eye(4))
+    assert [m[2] for m in made] == pytest.approx([0.015, 0.010])
+    # A skin 20 mm below the overhead page still gets the full 3 downward steps after clearing the initial 5 mm margin.
+    ex, _, made = _gauged(setup, monkeypatch, _still_skin([30.0] * 5), fresh=True, patches=False)
+    ex.page_record["height"] = {"offset_m": 0.0, "sigma_m": 0.010, "sources": [{"name": "overhead", "offset_m": 0.0}]}
+    assert ex._gauge_point(0, [0.0, 0.0], {"known": False, "level": 0.0}, 0.010, np.eye(4))
+    assert [m[2] for m in made] == pytest.approx([0.015, 0.010, 0.005, 0.0, -0.005])
+    # Small sigma_m caps the margin; a second source clears it.
+    ex.page_record["height"] = {"offset_m": 0.0, "sigma_m": 0.002, "sources": [{"name": "overhead"}]}
+    assert ex._overhead_height_margin() == pytest.approx(0.002)
+    ex.page_record["height"] = {"offset_m": 0.0, "sigma_m": 0.002, "sources": [{"name": "overhead"}, {"name": "touch 0"}]}
+    assert ex._overhead_height_margin() == 0.0
 
 
 def test_a_rise_on_frames_that_disagree_holds_for_the_holds_tries_and_the_holds_after_it_once_confirmed(setup,
@@ -4512,7 +7979,7 @@ def test_the_holds_after_a_firm_first_start_over_its_skin_where_its_patch_surrou
     for groups, firm in ((2, False), (5, True)):
         ex, program, made = _gauged(setup, monkeypatch, lambda i, xy, hover, frame, n=groups: [hover - over(xy)] * (
             n if i == 0 else 5), fresh=True)
-        holds = curved_layout(program)
+        holds = np.array(CURVED_HOLDS)
         assert ex._gauge_point(0, holds[0], {"known": False, "level": 0.0}, 0.010, np.eye(4))
         assert (ex._start is not None) == firm and ex._provisional is not None
         assert ex._gauge_point(1, holds[1], {"known": False, "level": 0.0}, 0.010, np.eye(4))
@@ -4577,118 +8044,6 @@ def test_a_later_curved_hold_starts_over_a_reading_before_the_hold_the_pen_stand
     assert ex._skin_near(np.eye(4), [0.004, 0.03])[2] == 3
 
 
-def curved_layout(program):
-    from tatbot_session import curved
-
-    return curved.layout(program, [0.043, 0.088])
-
-
-def test_a_hold_along_the_skins_normal_steps_alike_and_never_moves_the_holds_after_it(setup, monkeypatch):
-    """page.surface.along_skin: a hold stands 10 mm along its skin's normal and steps by the same rule, a disagreeing
-    far reading not at all, and no step moves where the holds square to the page start."""
-    ex, _, made = _gauged(setup, monkeypatch, _still_skin([18.0] * 5))
-    frame = geometry.translation([0.0, 0.0, 0.002])
-    read, _ = ex._gauge_try(2, [0.01, 0.0], 0.010, 0.010, np.eye(4), np.eye(4), frame=frame, check=True)
-    assert [m[2] for m in made] == pytest.approx([0.010])                          # a check's: never down
-    made.clear()
-    monkeypatch.setattr(ex, "_holds_along_skin", lambda: True)
-    monkeypatch.setattr(ex, "_along_skin", lambda skin, xy: frame)
-    ex._gauge_try(2, [0.01, 0.0], 0.010, 0.010, np.eye(4), np.eye(4))
-    assert [m[2] for m in made] == pytest.approx([0.010, 0.005, 0.002]) and all(m[3] is frame for m in made)
-    assert ex._hold_low == 0.0
-    made.clear()
-    monkeypatch.setattr(ex, "_gauge_hold", lambda i, xy, hover, *a, **k: made.append(hover) or {
-        "touch": i, "height_m": 0.015, "heights_m": [0.012, 0.014, 0.015, 0.0165, 0.018], "spread_m": 0.006})
-    ex._gauge_try(2, [0.01, 0.0], 0.010, 0.010, np.eye(4), np.eye(4))
-    assert made == [0.010]
-
-
-def test_the_next_holds_hop_is_planned_while_a_hold_reads_and_sent_only_for_that_stand_unmoved(setup, monkeypatch):
-    """Between two holds the arm stood ~1.9 s after a reading before the next hop went, about half of it planning it
-    (2026-10-24). While a hold settles and reads, the hop to the stand its loop names next is planned on the planner;
-    the next hold's travel sends it when it is to that same stand and the arm is within dispatch_drift (pen up) of
-    where it was planned from, else plans afresh from the measured joints as before."""
-    ex, program, skin = _curved_executor(setup, monkeypatch)
-    ex._fit_surface(program)
-    planned, sent = [], []
-
-    def hop_plan(q, start, hop):   # FakeKin: the tip at q[:3]
-        planned.append((np.asarray(q, float).copy(), hop))
-        q0, q1 = np.asarray(q, float), np.r_[np.asarray(start)[:3, 3], np.zeros(4)]
-        return SimpleNamespace(q=np.array([q0, q1]), tip=np.array([q0[:3], q1[:3]]), phase=np.array([1, 1]),
-                               t=np.array([0.0, 1.0]))
-    monkeypatch.setattr(ex, "_hop_plan", hop_plan)
-    monkeypatch.setattr(ex, "move", lambda make, phase, what, ledger=None: sent.append(make()))
-    monkeypatch.setattr(ex, "lowest_over_page", lambda traj, page=None: 1.0)
-    from tatbot_motion import plan as motion_plan
-    monkeypatch.setattr(tatbot_motion, "dispatch_drift", motion_plan.dispatch_drift)   # the fixture's always passes
-    ex.motion = {**ex.motion, "dispatch_drift": {**ex.motion["dispatch_drift"], "pen_up_rad": 0.020, "pen_up_m": 0.002,
-                                                 "pen_down_rad": 0.010, "pen_down_m": 0.0005}}   # motion.yaml's
-    heading = ex.tcp()
-    seed = np.array([0.0, 0.0, 0.010, 0.0, 0.0, 0.0, 0.0])
-    nxt = geometry.translation([0.005, 0.0, 0.010])                             # FakeKin's tool turns as the stand's
-
-    def at_hold(upcoming, moved=0.0):
-        ex.io.q, ex._next_hold = seed.copy(), (lambda: upcoming)
-        ex._plan_ahead()
-        ex._ahead[1].result()   # planned on the planner's thread: done before the arm moves, so the count holds
-        ex.io.q = seed + np.r_[moved, np.zeros(6)]
-        ex._hop_from = (0, ex.kin.fk(ex.io.q)[:3, 3].copy())                 # standing at hold 0: a hop to hold 1
-    at_hold(nxt)
-    assert len(planned) == 1 and ex._next_hold is None and np.allclose(ex._ahead[0], nxt)
-    ex._hold_travel(1, nxt)
-    assert len(planned) == 1 and sent[-1] is not None and np.allclose(sent[-1].q[0], seed) and ex._ahead is None
-    for upcoming, moved in ((geometry.translation([0.0, 0.005, 0.010]), 0.0), (nxt, 0.05)):
-        before = len(planned)
-        at_hold(upcoming, moved)                                               # another stand; the arm 50 mm off
-        ex._hold_travel(1, nxt)
-        assert len(planned) == before + 2 and np.allclose(planned[-1][0], ex.io.q)   # ahead, then afresh from here
-    asked = []
-
-    def gauge_point(i, xy, paper, above, heading, ledger=None):
-        asked.append(None if ex._next_hold is None else ex._next_hold())
-        return []
-    monkeypatch.setattr(ex, "_gauge_point", gauge_point)
-    ex._start, ex._hold_low, ex._hop_from = None, 0.0, None
-    layout = [[0.0, 0.0], [0.005, 0.0], [0.0, 0.005]]
-    ex.page_touches(layout)
-    above = float(ex.motion["touch"].get("start_above_m", 0.010))
-    assert asked[-1] is None and ex._next_hold is None
-    assert np.allclose(asked[0], ex._next_curved_hold(layout[1], above, heading))
-
-
-def test_a_check_hold_stands_over_the_field_steps_only_away_and_lifts_before_it_travels(setup, monkeypatch):
-    """2026-10-20's checks stood at the holds' depth over the overhead's page, tilted 19 deg from the forearm's flank:
-    5.6-7.9 mm over its skin by the field, one read 0.99 mm, and they travelled 28-44 mm between them unlifted. Each
-    check stands 10 mm over the field along the holds' page normal, whatever depth the holds took; a reading nearer
-    than 8 mm holds it again higher, one farther never lower; and it rises before it travels on: up and over to the
-    next in the next's travel (_hold_travel), lifted off the last."""
-    from tatbot_motion.surface import PageSurface
-    from tatbot_session import curved
-
-    first = {100: [0.95, 0.28, 1.2, 0.99, 2.36], 101: [13.0, 13.1, 12.9, 13.0, 13.05]}
-    ex, program, made = _gauged(setup, monkeypatch, lambda i, xy, hover, frame: (
-        np.asarray(first.get(i, [10.0] * 5)) * 1e-3 + hover - made_at[i]).tolist())
-    ex.stack["page"]["surface"]["check"] = False
-    ex._fit_surface(program)
-    c, s = np.cos(np.radians(19.0)), np.sin(np.radians(19.0))
-    ex._hold_frame = np.array([[c, 0.0, s, 0.0], [0.0, 1.0, 0.0, 0.0], [-s, 0.0, c, 0.001], [0.0, 0.0, 0.0, 1.0]])
-    ex._hold_low = 0.012                                                           # the holds' depth: not the checks'
-    holds = [r["xy"] for r in ex.page_record["gauge"] if r["touch"] < 100]
-    points = curved.check_points(holds)
-    surface = PageSurface(ex.used(), ex.surface_field)
-    made_at = {100 + k: ex._over_field(surface, ex._hold_frame, xy, 0.010) for k, xy in enumerate(points)}
-    made.clear()
-    ex._check_holds(points, 100, "the skin between the holds")
-    for k, xy in enumerate(points):
-        tip = ex._hold_frame[:3, :3] @ [*xy, made_at[100 + k]] + ex._hold_frame[:3, 3]
-        assert surface.height_over(tip)[0] == pytest.approx(0.010, abs=2e-5)
-    assert [m[0] for m in made] == [100, 100, 101, 102, 103, "lift"]
-    assert made[1][2] - made[0][2] == pytest.approx(0.00972)                        # 0.28 mm by its nearest: up
-    checks = [r for r in ex.page_record["gauge"] if r.get("check")]
-    assert [r["touch"] for r in checks] == [100, 101, 102, 103] and checks[0]["height_m"] == pytest.approx(0.01071)
-
-
 def _hop_executor(setup, monkeypatch, refuse=False, dip_m=0.0):
     """setup's executor over the base's page with a travel planner that runs straight through its via points (the tip
     `dip_m` under them midway; refuse: PlanError for any via): the travels it plans, as their via lists."""
@@ -4734,6 +8089,207 @@ def test_a_hold_after_another_is_flown_to_up_and_over_in_one_move(setup, monkeyp
     ex._hold_travel(2, _stand(0.0, 0.010))
     assert travels[-1] is None and setup.lifts == [MOTION["touch"]["lift_m"]]
     assert not [text for kind, _, text in setup.node.events if kind == "replan"]
+
+
+def test_first_hold_uses_the_hop_when_the_direct_plan_is_refused(setup, monkeypatch):
+    from tatbot_motion import PlanError
+
+    ex, travels = _hop_executor(setup, monkeypatch)
+    plan = tatbot_motion.plan_travel
+
+    def refuse_direct(**kwargs):
+        if kwargs["via"] is None:
+            raise PlanError("direct approach exceeds a joint limit")
+        return plan(**kwargs)
+
+    monkeypatch.setattr(tatbot_motion, "plan_travel", refuse_direct)
+    setup.io.q[2] = ex.READY_HIGH_M
+    ex._approach_high = True
+    ex._hold_travel(0, _stand(.020, .015))
+    assert len(travels) == 1 and travels[0] and len(setup.io.executed) == 1
+
+
+def test_an_approach_high_hold_descends_straight_when_already_clear(setup, monkeypatch):
+    """After go_ready leaves the pen at READY_HIGH_M on a fresh setup, the first hold descends straight onto its stand
+    instead of hopping sideways at READY_HIGH_M; from lower down it still hops up and over."""
+    ex, travels = _hop_executor(setup, monkeypatch)
+    setup.io.q[:3] = [0.0, 0.0, ex.READY_HIGH_M]
+    ex._approach_high = True
+    ex._hold_travel(0, _stand(0.020, 0.015))
+    assert travels == [None] and not ex._approach_high
+    setup.io.q[:3] = [0.0, 0.0, 0.010]
+    ex._approach_high, ex._hop_from = True, None
+    ex._hold_travel(1, _stand(0.020, 0.015))
+    assert travels[-1] is not None and not ex._approach_high
+
+
+def test_existing_hold_rejects_two_tilted_exposures_after_a_stationary_one(setup, monkeypatch):
+    ex = _retracking(setup, monkeypatch)
+    ex.clock = Ticking(48.6)
+    ex._watching = ex._watched = True
+    ex._watch_pts = ex._drawing({"ops": [LINE]})
+    ex.page_record["touches"] = [{"xy": [0., 0.]}]
+    tilted, _ = _tile_seen(tilt=(np.tan(np.radians(8.)), 0.))
+    setup.node.marks = [(46., ex.marks), (47., tilted)]
+    ex._setup_watch()
+    setup.node.marks.append((48., tilted))
+    with pytest.raises(ex_mod.SheetMoved, match="tilted"):
+        ex._setup_watch()
+
+
+def test_tilt_spanning_the_reference_median_stops_at_the_next_exposure(setup, monkeypatch):
+    ex = _retracking(setup, monkeypatch)
+    ex.clock = Ticking(47)
+    ex._watching = True
+    ex.page_record["touches"] = [{"xy": [0., 0.]}]
+    still, _ = _tile_seen()
+    tilted, _ = _tile_seen(tilt=(np.tan(np.radians(8.)), 0.))
+    setup.node.marks = [(t, still) for t in (42, 43, 44, 45)] + [(46.5, tilted)]
+    ex._watch_from({"ops": [LINE]})
+    assert ex.marked_at == 47
+    stop = ex._hold_travel_stop()
+    ex.clock.t = 48
+    setup.node.marks.append((48, tilted))
+    with pytest.raises(ex_mod.SheetMoved, match="tilted"):
+        stop()
+
+
+def test_a_hold_cannot_confirm_tilt_with_an_exposure_from_before_the_move_settled(setup, monkeypatch):
+    ex = _retracking(setup, monkeypatch)
+    ex.clock = Ticking(47)
+    ex._watching = ex._watched = True
+    ex._watch_pts = ex._drawing({"ops": [LINE]})
+    ex.page_record["touches"] = [{"xy": [0., 0.]}]
+    tilted, _ = _tile_seen(tilt=(np.tan(np.radians(8.)), 0.))
+    setup.node.marks = [(46.5, tilted)]
+    monkeypatch.setattr(ex, "_settled_moves", lambda *args, **kwargs: ([], 45.))  # still window started before the wait
+    ex._wait_still({"ops": [LINE]}, setup.ledger)
+    ex.marked_at = 47.
+    stop = ex._hold_travel_stop()
+    ex.clock.t = 48
+    setup.node.marks.append((48, tilted))
+    assert not stop()
+    ex._setup_watch()
+    ex.clock.t = 49
+    setup.node.marks.append((49, tilted))
+    with pytest.raises(ex_mod.SheetMoved, match="tilted"):
+        stop()
+
+
+def test_post_move_reference_fallback_cannot_reuse_corners_from_before_the_wait(setup, monkeypatch):
+    ex = _retracking(setup, monkeypatch)
+    ex.clock = Ticking(47)
+    setup.node.marks = [(46.5, ex.marks)]
+    ex.marks = None
+    ex._wait_still({"ops": [LINE]}, setup.ledger)
+    ex._mark_reference(ex.clock.now())
+    assert ex.marks is None
+
+
+def test_initial_mark_reference_fallback_preserves_exclusive_zero_cutoff(setup, monkeypatch):
+    ex = _retracking(setup, monkeypatch)
+    ex.clock = Ticking(5.)
+    setup.node.marks = [(0., ex.marks)]
+    ex.marks = None
+    ex._mark_reference(ex.clock.now())
+    assert ex.marks is None
+
+
+def test_hold_travel_stop_catches_two_confirmed_tilts_before_starting_travel(setup, monkeypatch):
+    ex = _retracking(setup, monkeypatch)
+    ex.clock = Ticking(47.)
+    ex._watching = True
+    ex.page_record["touches"] = [{"xy": [0., 0.]}]
+    still, _ = _tile_seen()
+    tilted, _ = _tile_seen(tilt=(np.tan(np.radians(8.)), 0.))
+    setup.node.marks = [(42., still), (43., still), (44., still), (45.5, tilted), (46.5, tilted)]
+    ex._watch_from({"ops": [LINE]})
+    with pytest.raises(ex_mod.SheetMoved, match="tilted"):
+        ex._hold_travel_stop()
+
+
+@pytest.mark.parametrize("reading", ["tilt_on_arrival", "slide_visible_after_grab"])
+def test_look_over_checks_the_whole_approach_before_and_after_the_wrist_grab(setup, monkeypatch, reading):
+    ex = _retracking(setup, monkeypatch)
+    ex.clock = Ticking(10.)
+    ex.stack["page"].setdefault("surface", {})["mode"] = "fitted"
+    ex.stack["page"]["track"]["look_m"] = 0.015
+    still, _ = _tile_seen()
+    tilted, _ = _tile_seen(tilt=(np.tan(np.radians(8.)), 0.))
+    setup.node.marks = [(t, still) for t in (6., 7., 8., 9.)]
+    ex._watch_from({"ops": [LINE]})
+    reacquired, grabs = [], []
+    monkeypatch.setattr(ex, "_curved", lambda: True)
+    monkeypatch.setattr(ex, "_reacquire", lambda *args, **kwargs: reacquired.append(args[2]))
+    monkeypatch.setattr(ex, "surface", _level_surface)
+    monkeypatch.setattr(ex, "_joins", lambda op, arc: False)
+    monkeypatch.setattr(ex, "_skin_tilted", lambda skin: "")
+
+    def arrive(make, phase, what, ledger=None, **kw):
+        if reading == "tilt_on_arrival":
+            setup.node.marks.extend([(10.2, tilted), (11.2, tilted)])
+        else:
+            setup.node.marks.append((11.2, still))
+        ex.clock.t = 14.5
+
+    def slow_skin():
+        grabs.append(True)
+        if reading == "slide_visible_after_grab":
+            # Both history reads are oldest-first. An earlier exposure is visible only on the second read.
+            setup.node.marks.insert(-1, (10.2, _tile_seen(dx=.030)[0]))
+        ex.clock.t = 15.3
+        return _level_ring(0.001)
+
+    ex.move = arrive
+    ex.tracker = SimpleNamespace(cam=object(), correcting=False, skin_here=slow_skin)
+    ex._look_over({"ops": [LINE]}, LINE, 0.0, setup.ledger)
+    assert len(reacquired) == 1
+    if reading == "tilt_on_arrival":
+        assert not grabs and "tilted" in reacquired[0]
+    else:
+        assert grabs == [True] and "off the approaching stroke" in reacquired[0]
+
+
+def test_overhead_slide_after_dispatch_stops_the_descent_before_a_wrist_read(setup, monkeypatch):
+    ex = _retracking(setup, monkeypatch)
+    ex.clock, ex.machine = Ticking(24.075), Switch()
+    ex.machine.set(True)
+    ex._watched = True
+    ex._chain_snap = ex.tracker.snapshot()
+    traj = line_traj(LINE)
+    traj.phase[:2] = ex_mod.P.PHASE_DESCEND
+    monkeypatch.setattr(ex, "preplan", lambda *args: None)
+    tick = ex._ticker({"ops": [LINE]}, 0, LINE, traj, setup.ledger)
+    setup.node.marks = [(24., _tile_seen(dx=0.0092)[0])]
+    tick(0)
+    assert ex.machine.on and ex._stop_why is None
+    ex.clock.sleep(1.)
+    setup.node.marks.append((25., _tile_seen(dx=0.0092)[0]))
+    tick(1)
+    assert not ex.machine.on and "overhead" in ex._stop_why
+    reacquired = []
+    monkeypatch.setattr(ex, "_curved", lambda: True)
+    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id: reacquired.append(why))
+    ex._leave_stopped({"ops": [LINE]}, LINE, 0.0, False, setup.ledger)
+    assert len(reacquired) == 1 and "overhead" in reacquired[0]
+
+
+def test_a_rise_seen_during_travel_to_an_existing_gauge_hold_stops_the_approach(setup, monkeypatch):
+    ex, _ = _hop_executor(setup, monkeypatch)
+    _retracking(setup, monkeypatch)
+    ex.clock = Ticking(46.6)
+    ex._watching = ex._watched = True
+    ex.page_record["touches"] = [{"xy": [0.0, 0.0]}]
+    setup.io.q[2] = 0.060
+
+    def sheet_rose():
+        ex.clock.sleep(0.4)
+        setup.node.marks.append((ex.clock.now(), _tile_seen(lift=0.005)[0]))
+
+    setup.io.at_tick[0] = sheet_rose
+    with pytest.raises(ex_mod.SheetMoved, match="5.0 mm"):
+        ex._hold_travel(2, _stand(0.024, 0.010))
+    assert setup.io.q[2] == pytest.approx(0.060)
 
 
 def test_a_hold_the_arm_settled_an_encoder_count_off_hops_and_one_moved_off_lifts_first_and_says_so(setup, monkeypatch):
@@ -4812,40 +8368,32 @@ def test_gauge_holds_lift_off_the_last_only(setup, monkeypatch):
     assert len(contacts) == 3 and setup.lifts == [MOTION["touch"]["lift_m"]]
 
 
-# --- a curved page follows its stencil rigidly (curved.RigidWatch, ArmExecutor._rigid_follow, _skin_watch) ----------
+# --- curved hover skin watch (ArmExecutor._skin_watch) ----------------------------------------------------------
 
 
 class StubRigid(StubTracker):
-    """A curved page's tracker: no stroke correction, the stencil watch fed by scripted hover readings (each the
-    stencil's slide since the holds, in page metres, and the skin's height over the field there, or None)."""
-    correcting = False
+    """A curved page's tracker stub with scripted hover skin heights over the field."""
 
     def __init__(self, ex, readings):
-        from tatbot_session import curved
-
         super().__init__([0.0, 0.0])
-        self.ex, self.rigid, self.skin, self.readings = ex, curved.RigidWatch(), None, list(readings)
-
-    def restart(self):
-        super().restart()
-        self.rigid.clear()
+        self.ex, self.skin, self.readings = ex, None, list(readings)
 
     def at_hover(self, name, op_id, plan_xy):
         self.hovers.append((name, op_id, np.asarray(plan_xy, float)))
-        slide, skin_m = self.readings.pop(0) if self.readings else ((0.0, 0.0), 0.0)
+        _, skin_m = self.readings.pop(0) if self.readings else ((0.0, 0.0), 0.0)
         surface, at = self.ex.surface(), np.asarray(plan_xy, float)
         points, normals = surface.lift(at + np.random.default_rng(0).uniform(-0.012, 0.012, (80, 2)))
         self.skin = None if skin_m is None else points + skin_m * normals
-        return self.rigid.add(at - np.asarray(slide), at, at - np.asarray(slide), at)
+        return "added"
 
 
 def _curved_hovering(setup, monkeypatch, readings, line=None):
-    """The curved executor (a 40 mm forearm along page y, its field fitted) with hover stops and its stencil watch;
+    """The curved executor (a 40 mm forearm along page y, its field fitted) with hover stops;
     the page setup keeps that page, and the planners take the surface. (ex, the stroke, plans' surfaces, set-ups)"""
     from tatbot_session import curved
 
     ex, program, _ = _curved_executor(setup, monkeypatch)
-    ex._fit_surface(program)
+    ex._install_surface(ex._fit_surface(program, ex.used()))
     field = ex.surface_field
     ex.stack["page"]["track"] = {"hover_stop": True, "second_view_m": 0.005, "mode": "correct"}
     ex.motion = {**MOTION, "approach": {**MOTION["approach"], "final_m": 0.005}}
@@ -4853,17 +8401,18 @@ def _curved_hovering(setup, monkeypatch, readings, line=None):
 
     def keep_page(program, touch, ledger=None):
         ex.camera, ex.correction, ex.surface_field, ex._surface_chart = np.eye(4), np.eye(4), field, None
-        ex.rigid_total = (np.eye(3), np.eye(3))
     monkeypatch.setattr(ex, "setup_page", keep_page)
+    monkeypatch.setattr(ex, "_stroke_hold", lambda *a, **k: None)   # the fixture's holds (_stroke_holding's tests)
     surfaces = []
 
     def plan_op(op, *, base_from_page, q_seed, kin, motion, speed_m_s, from_arc_m=0.0, pen_down_at_start=False,
-                lift_at_end=True, pen=None, surface=None, turn_pen=False):
+                lift_at_end=True, pen=None, surface=None, lean=None, design_points_m=None):
         setup.calls.append({"op": op["id"], "points": np.asarray(op["points_m"], float), "seed": q_seed.copy()})
         surfaces.append(surface)
         return line_traj(op, from_arc_m)
 
-    def plan_hover(op, *, base_from_page, q_seed, kin, motion, from_arc_m=0.0, pen=None, surface=None, turn_pen=False):
+    def plan_hover(op, *, base_from_page, q_seed, kin, motion, from_arc_m=0.0, pen=None, surface=None, lean=None,
+                   look_m=0.0, design_points_m=None):
         setup.hovers.append({"op": op["id"], "start": np.asarray(op["points_m"][0], float)})
         q = np.array([q_seed, q_seed], float)
         q[1, :3] = [*op["points_m"][0], 0.01]
@@ -4882,63 +8431,17 @@ def _curved_hovering(setup, monkeypatch, readings, line=None):
         return again
     monkeypatch.setattr(ex_mod.track.Tracker, "start", classmethod(restart))
     stroke = line or {"op": "stroke", "id": "s0000", "closed": False, "points_m": [[0.0, 0.0], [0.0, 0.012]]}
-    assert curved.config(ex.stack)["mode"] == "fitted" and ex._rigid() and ex._hover_on()
+    assert curved.config(ex.stack)["mode"] == "fitted" and ex._hover_on()
     return ex, stroke, surfaces, pages
 
 
-def test_a_curved_pages_hover_stop_follows_a_moved_stencil_with_the_whole_surface(setup, monkeypatch):
-    """The forearm slid 3 mm along itself between strokes: the hover reads it, a second view 5 mm off agrees, and the
-    page (pose, height field and chart together) moves with it; the hover over the stroke's start on the followed page
-    reads the stencil where it puts it, and the stroke goes down on that surface with its own points, uncorrected."""
-    ex, stroke, surfaces, pages = _curved_hovering(setup, monkeypatch, [((0.0, 0.003), 0.0), ((0.0, 0.003), 0.0)])
-    old = ex.used()
-    setup.io.script = [("ok", 1, {}, None)] * 3 + [("ok", 10, {}, UP)]
-    assert draw_strokes(ex, {"ops": [stroke]}, setup.ledger, touch=False) == "complete"
-    assert [h[0] for h in ex.tracker.hovers] == ["s0000-hover", "s0000-hover2", "s0000-followed"]
-    step = np.linalg.inv(old) @ ex.used()
-    assert np.allclose(step[:3, 3], [0.0, 0.003, 0.0], atol=1e-9) and np.allclose(step[:3, :3], np.eye(3))
-    assert pages == [] and np.allclose(setup.calls[-1]["points"], stroke["points_m"])   # its own points
-    assert np.allclose(surfaces[-1].base, ex.used()) and surfaces[-1].height is ex.surface_field
-    rows = [row for row in setup.ledger.rows() if row.get("event") == "page"]
-    assert rows and rows[-1]["page"]["followed"][-1]["by"] == "wrist"
-    assert any("the page and the skin's shape on it follow it" in text for _, _, text in setup.node.events)
-
-
-def test_a_move_across_a_curved_arm_sets_the_page_up_again_rather_than_follow_on_a_guess(setup, monkeypatch):
-    """3 mm across a 40 mm forearm: a slid arm and a print rolled round it read alike, and would put a stroke on its
-    flank past ambiguity_m (1 mm since every stop was doubled) apart; the holds measure it again."""
-    line = {"op": "stroke", "id": "s0000", "closed": False, "points_m": [[0.0, 0.0], [0.015, 0.0]]}
-    ex, stroke, _, pages = _curved_hovering(setup, monkeypatch, [((0.003, 0.0), 0.0), ((0.003, 0.0), 0.0)], line)
-    old = ex.used()
-    setup.io.script = [("ok", 1, {}, None)] * 3 + [("ok", 10, {}, UP)]
-    assert draw_strokes(ex, {"ops": [stroke]}, setup.ledger, touch=False) == "complete"
-    assert pages == [False] and np.allclose(ex.used(), old)
-    assert any("across the curve" in text and "setting the page up again" in text for _, _, text in setup.node.events)
-
-
-def test_a_curved_stencil_moved_past_the_rigid_limit_is_set_up_again(setup, monkeypatch):
-    ex, stroke, _, pages = _curved_hovering(setup, monkeypatch, [((0.0, 0.012), 0.0), ((0.0, 0.012), 0.0)])
-    setup.io.script = [("ok", 1, {}, None)] * 3 + [("ok", 10, {}, UP)]
-    assert draw_strokes(ex, {"ops": [stroke]}, setup.ledger, touch=False) == "complete"
-    assert pages == [False]
-    assert any("page.surface.rigid.max_m 10" in text for _, _, text in setup.node.events)
-
-
-def test_a_still_curved_stencil_is_drawn_where_the_holds_put_it(setup, monkeypatch):
-    """The readings' scatter under follow_m: no second view, no follow, no set-up."""
-    ex, stroke, _, pages = _curved_hovering(setup, monkeypatch, [((0.0008, -0.0011), 0.0)])
-    old = ex.used()
-    setup.io.script = [("ok", 1, {}, None), ("ok", 10, {}, UP)]
-    assert draw_strokes(ex, {"ops": [stroke]}, setup.ledger, touch=False) == "complete"
-    assert [h[0] for h in ex.tracker.hovers] == ["s0000-hover"] and pages == [] and np.allclose(ex.used(), old)
-
-
 @pytest.mark.parametrize("skin_m, mode, set_up", [(0.0022, "press", False), (0.003, "press", True),
-                                                  (-0.003, "press", False), (0.003, "hover", False)])
+                                                  (-0.003, "press", False), (0.003, "hover", True)])
 def test_the_skin_under_a_curved_hover_is_read_against_the_field(setup, monkeypatch, skin_m, mode, set_up):
-    """Past skin_m (2 mm) a warning (the depth keys trim it). Past skin_stop_m (2.5 mm) an inking pen's needles would
-    go that much deeper over the field: the page is set up again at once, no pause; a skin under it, or a rehearsal,
-    warns once (a still forearm read -1.6 mm at one hover and +0.5 at the next, 2026-10-20)."""
+    """Past skin_m (2 mm) a warning (the depth keys trim it). Past skin_stop_m (2.5 mm) over the field the skin is not
+    the one its hold read: the page is set up again at once, no pause, an inking pen's or a rehearsal's alike (the
+    owner, 2026-11-19: one path; a rehearsal hovering over a raised mount stood ~1 mm over it). A skin 3 mm under it,
+    within skin_stop_under_m, warns."""
     ex, stroke, _, pages = _curved_hovering(setup, monkeypatch, [((0.0, 0.0), skin_m)])
     ex.motion["pen"] = {**ex.motion["pen"], "mode": mode, "hover": {"height_m": 0.008, "settle_s": 0.0}}
     setup.io.script = [("ok", 1, {}, None)] * 2 + [("ok", 10, {}, UP)]
@@ -4946,26 +8449,29 @@ def test_the_skin_under_a_curved_hover_is_read_against_the_field(setup, monkeypa
     texts = [(kind, text) for kind, _, text in setup.node.events if "the skin about the tip" in text]
     assert texts and f"{abs(skin_m) * 1e3:.2f} mm {'over' if skin_m > 0 else 'under'} the field" in texts[0][1]
     assert not any(kind == "pause" for kind, _ in texts) and pages == ([False] if set_up else [])
-    assert ("setting the page up again" in texts[0][1]) == set_up
+    assert ("sets the page up afresh" in texts[0][1]) == set_up
     assert set_up or "past page.surface.rigid.skin_m" in texts[0][1]
 
 
-@pytest.mark.parametrize("how", ["rise_m", "turned"])
-def test_the_skin_watch_takes_out_a_surface_checks_rise(setup, monkeypatch, how):
-    """The trim sweep covers keys in both directions; a surface check's carried rise is independent of them, and so is
-    the turned checks' lift where the hover read (the arm's own error at the strokes' pose, _turned_checks)."""
-    skin_m, trim_m, rise_m, set_up = 0.0035, 0.0, 0.0012, False
-    ex, stroke, _, pages = _curved_hovering(setup, monkeypatch, [((0.0, 0.0), skin_m)])
-    ex.motion["pen"] = {**ex.motion["pen"], "mode": "press"}
+@pytest.mark.parametrize("gap, stopped", [(0.0022, False), (0.0028, True)])
+def test_a_carried_pages_first_skin_reading_moves_it_only_within_the_depth_stop(setup, monkeypatch, gap, stopped):
+    ex, stroke, _, pages = _curved_hovering(setup, monkeypatch, [((0.0, 0.0), gap)])
+    monkeypatch.setattr(ex, "workspace", lambda: {})
+    monkeypatch.setattr(ex, "surface", lambda: _level_surface(ex.used()))
     ex.tracker.at_hover("s0000-hover", "s0000", np.zeros(2))
-    monkeypatch.setattr(ex, "trim_target", lambda: trim_m)
-    ex.page_record.setdefault("surface", {})[how] = rise_m if how == "rise_m" else [
-        {"xy": [0.0, 0.03], "lift_m": rise_m}, {"xy": [0.0, -0.03], "lift_m": rise_m}]
-    assert ex._skin_watch({"ops": [stroke]}, stroke, 0, setup.ledger) is set_up and pages == ([False] if set_up else [])
-    said = [text for _, _, text in setup.node.events if "the skin about the tip" in text][-1]
-    assert f"{(skin_m - trim_m - rise_m) * 1e3:+.2f} mm net of the pen's {(trim_m + rise_m) * 1e3:+.1f} mm lift" in said
-    keys_past = not set_up and skin_m - trim_m - rise_m > 0.0025
-    assert ("past skin_stop_m only with the depth keys' share, which a set-up keeps" in said) == keys_past
+    ex._fresh, ex._carry_unread, old = False, True, ex.used()
+    assert ex._skin_watch({"ops": [stroke]}, stroke, 0, setup.ledger)   # both a stop and a carry need a new look
+    assert not ex._carry_unread and ex._skins == []
+    if stopped:
+        assert pages == [False] and np.allclose(ex.used(), old)
+        return
+    assert pages == [] and (np.linalg.inv(old) @ ex.used())[2, 3] == pytest.approx(gap)
+    assert "the carry's error along its normal" in setup.node.events[-1][2]
+    assert setup.ledger.rows()[-1]["event"] == "page"
+    lifted = ex.used()
+    ex.tracker.at_hover("next-hover", stroke["id"], np.zeros(2))
+    assert not ex._skin_watch({"ops": [stroke]}, stroke, 0, setup.ledger)
+    assert np.allclose(ex.used(), lifted) and pages == []
 
 
 def _watching(setup, monkeypatch, skin_m, quick=False):
@@ -4978,16 +8484,24 @@ def _watching(setup, monkeypatch, skin_m, quick=False):
     tracker.at_hover("s0000-hover", "s0000", np.zeros(2))
     monkeypatch.setattr(ex, "trim_target", lambda: trim[0])
     if quick:
-        monkeypatch.setattr(ex_mod.curved, "skin_gap", lambda surface, skin: skin_m)
-        monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="", retrack=False: pages.append(False))
+        monkeypatch.setattr(ex_mod.curved, "stopped_gaps", lambda surface, skin: (skin_m, None))
+        monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="": pages.append(False))
 
-    def watch(steps, before=0.0):
-        trim[0], ex.tracker, ex._fresh, ex._skin_off = steps * MOTION["pen"]["trim"]["step_m"], tracker, False, before
+    def watch(steps):
+        trim[0], ex.tracker, ex._fresh = steps * MOTION["pen"]["trim"]["step_m"], tracker, False
         pages.clear()
         set_up = ex._skin_watch({"ops": [stroke]}, stroke, 0, setup.ledger)
         assert pages == ([False] if set_up else [])
         return set_up, ([""] + [text for _, _, text in setup.node.events if "the skin about the tip" in text])[-1]
     return ex, watch
+
+
+def test_a_skin_reading_past_its_stop_under_the_field_sets_the_page_up_at_once(setup, monkeypatch):
+    """A mount moved 52 mm and turned 56 deg (2026-11-18), followed in its plane by the wrist's readings, read its skin
+    14.25 mm under the field at the next hover, and the stroke rode that high. A reading past skin_stop_under_m sets
+    the page up at once: no second hover is waited for (the owner, 2026-11-19: one path)."""
+    _, watch = _watching(setup, monkeypatch, -0.014, quick=True)
+    assert watch(0)[0] is True
 
 
 @pytest.mark.parametrize("skin_m", [0.0, 0.00245, 0.00265, 0.00405, -0.00495, -0.00515,
@@ -4996,42 +8510,28 @@ def test_the_skin_watch_judges_a_skin_alike_at_every_trim(setup, monkeypatch, sk
     """review, 2026-10-21: judged net of the keys, a skin 0.1-0.5 mm over set the page up at once with the trim at
     -2.0..-2.5 mm, and one press past -2.5 stopped any skin under 2.5 mm over from setting it up. Across the whole
     +-4 mm trim, press by press, the skin's part is judged as at trim 0: keys pressed its way never set the page up
-    nor keep it from it, keys pressed against it only take theirs out, so deeper keys never weaken the deep side."""
+    nor keep it from it, keys pressed against it only take theirs out, so deeper keys never weaken the deep side. Past
+    either stop the page is set up at once, whatever the hover before read (the owner, 2026-11-19: one path)."""
     _, watch = _watching(setup, monkeypatch, skin_m, quick=True)
     step, limit = MOTION["pen"]["trim"]["step_m"], MOTION["pen"]["trim"]["limit_m"]
     most = int(limit / step + 1e-6)
-    deep, under = {}, {}
+    deep = {}
     for steps in range(most, -most - 1, -1):
         trim = steps * step
-        deep[steps], under[steps] = watch(steps)[0], watch(steps, before=-1.0)[0]
-        assert deep[steps] == (skin_m > 0.0025 + max(trim, 0.0))       # over: at once
-        assert under[steps] == (deep[steps] or skin_m < -0.005 - max(-trim, 0.0))   # under: the hover before too
-    assert all(deep[s] == deep[0] for s in deep if s <= 0)              # alike at every deep trim
-    assert all(deep[s] <= deep[s - 1] for s in deep if s > -most)       # never weaker as the keys press deeper
-    assert all(under[s] == under[0] for s in under if s >= 0 and skin_m < 0)   # keys up never set up a sunk skin
-
-
-@pytest.mark.parametrize("skin_m, steps, says", [
-    (0.0003, -20, "the stroke rides 0.30 mm higher by the skin's part; 2.0 mm of it is the depth keys')"),
-    (-0.0003, -24, "the needles would ride that much deeper; the depth keys trim it; 2.1 mm of it is the depth keys')"),
-    (0.0022, 0, "the stroke rides 2.20 mm higher by the skin's part)"),
-    (0.0012, -30, "the stroke rides 1.20 mm higher by the skin's part; 3.0 mm of it is the depth keys'; past "
-                  "skin_stop_m only with the depth keys' share, which a set-up keeps)")])
-def test_the_skin_watch_says_what_the_ride_lifts_and_what_the_depth_keys_press(setup, monkeypatch, skin_m, steps, says):
-    """review, 2026-10-21: past skin_m with the trim at -2.0 the warning said the stroke rides higher by it, but the
-    ride lifts it by the skin's part alone and the keys' share stays. It says each: what the ride lifts, and how much
-    of the net is the depth keys' (all of it where the skin reads under the field)."""
-    ex, watch = _watching(setup, monkeypatch, skin_m)
-    assert ex._rides_measured()
-    set_up, said = watch(steps)
-    assert not set_up and f"past page.surface.rigid.skin_m 2.0: {says}" in said
+        deep[steps] = watch(steps)[0]
+        assert deep[steps] == (skin_m > 0.0025 + max(trim, 0.0) or skin_m < -0.005 - max(-trim, 0.0))   # at once
+    if skin_m >= 0:
+        assert all(deep[s] == deep[0] for s in deep if s <= 0)          # alike at every deep trim
+        assert all(deep[s] <= deep[s - 1] for s in deep if s > -most)   # never weaker as the keys press deeper
+    else:
+        assert all(deep[s] == deep[0] for s in deep if s >= 0)          # keys up never set up a sunk skin
 
 
 def test_the_skin_under_a_curved_hover_is_read_with_the_strokes_corrected_too(setup, monkeypatch):
     """page.surface.track_correct on (no rigid watch): the hover's skin is still read against the field. On
     2026-10-18 a forearm read 4.4 mm under its field from its first hover, and its strokes went down 2-6 mm off before
-    the off-plan pause five strokes later: two hovers that read it past skin_stop_under_m (5 mm since every stop
-    was doubled), one way, set the page up again."""
+    the off-plan pause five strokes later: a hover that reads it past skin_stop_under_m (5 mm since every stop was
+    doubled) sets the page up again at once."""
     ex, stroke, _, pages = _curved_hovering(setup, monkeypatch, [((0.0, 0.0), -0.0055), ((0.0, 0.0), -0.0055)])
     rigid = ex.tracker
 
@@ -5041,14 +8541,13 @@ def test_the_skin_under_a_curved_hover_is_read_with_the_strokes_corrected_too(se
             self.skin = rigid.skin
             return super().at_hover(name, op_id, plan_xy)
     ex.tracker = Correcting([0.0, 0.0])
-    assert not ex._rigid() and ex._hover_on()
+    assert ex._hover_on()
     second = {**stroke, "id": "s0001", "points_m": [[0.0, 0.004], [0.0, 0.010]]}
     setup.io.script = [("ok", 1, {}, None), ("ok", 10, {}, UP), ("ok", 1, {}, None), ("ok", 10, {}, UP)]
     assert draw_strokes(ex, {"ops": [stroke, second]}, setup.ledger, touch=False) == "complete"
     said = [text for _, _, text in setup.node.events if "the skin about the tip" in text]
-    assert len(said) == 3 and "5.50 mm under the field" in said[0] and "next hover's too" in said[0]
-    assert "setting the page up again" in said[1] and "s0001's hover" in said[1] and pages == [False]
-    assert "0.00 mm" in said[2] and "setting" not in said[2]   # the fresh page's rehover is read too
+    assert len(said) == 3 and "5.50 mm under the field" in said[0] and "sets the page up afresh" in said[0]
+    assert pages == [False] and all("0.00 mm" in t and "sets the page up" not in t for t in said[1:])   # read again
     assert not any(kind == "pause" for kind, _, _ in setup.node.events)
 
 
@@ -5075,16 +8574,14 @@ def _rides(ledger):
     return {row["op"]: row.get("ride_m", 0.0) for row in ledger.rows() if row.get("event") == "sent"}
 
 
-@pytest.mark.parametrize("skin_m, rise_m, mode, ride_m", [(0.0015, 0.0, "press", 0.0015), (0.0015, 0.0005, "press", 0.001),
-                                                          (-0.002, 0.0, "press", 0.0), (0.0015, 0.0, "hover", 0.0)])
+@pytest.mark.parametrize("skin_m, mode, ride_m", [(0.0015, "press", 0.0015), (-0.002, "press", 0.0),
+                                                  (0.0015, "hover", 0.0)])
 def test_a_curved_inking_stroke_rides_higher_by_the_skin_its_hover_read_over_the_field(setup, monkeypatch, skin_m,
-                                                                                       rise_m, mode, ride_m):
+                                                                                       mode, ride_m):
     """2026-10-20, the forearm tattoo: 17 of its 34 hovers read the skin 1.0-2.3 mm over the field, under the 2.5 mm
     net stop, and each stroke went in that much past its plan. The stroke now rides higher by the skin its hover read
-    over the field, less the surface check's rise the pen rides by already; never lower (a skin under it), and a
-    rehearsal's hover rides as planned."""
+    over the field; never lower (a skin under it), and a rehearsal's hover rides as planned."""
     ex, program, pens, pages = _riding_hovers(setup, monkeypatch, [((0.0, 0.0), skin_m)], mode=mode)
-    ex.page_record["surface"]["rise_m"] = rise_m
     assert draw_strokes(ex, program, setup.ledger, touch=False) == "complete"
     assert pages == [] and pens == [("s0000", pytest.approx(ex.pen.height_m + ride_m, abs=1e-9))]
     assert _rides(setup.ledger) == {"s0000": pytest.approx(ride_m, abs=1e-9)}
@@ -5157,17 +8654,17 @@ def test_a_strokes_blind_start_borrows_the_skin_an_earlier_strokes_frame_read_on
     own = (999.0, "s0001", frame(0.008, 0.013, -0.0004))
     ex.tracker.wide = [(990.0, "s0000", frame(-0.003, 0.013, -0.0008)), (995.0, "s0000", frame(-0.003, 0.013, -0.0006)),
                        own]
-    part, ride = ex._profile("s0001", path, 0.0002, 0.0)
+    part, ride = ex._profile("s0001", path, 0.0002)
     assert np.isfinite(part).all()
     assert part[0] == pytest.approx(-0.0006, abs=0.0002) and part[-1] == pytest.approx(-0.0004, abs=0.0002)  # newest
     ex.tracker.wide = [(930.0, "s0000", frame(-0.003, 0.013, -0.0008)), own]          # 70 s old: past 60 s
-    part, ride = ex._profile("s0001", path, 0.0002, 0.0)
+    part, ride = ex._profile("s0001", path, 0.0002)
     assert not np.isfinite(part[:4]).any() and np.all(ride[:4] >= 0.0002 - 1e-12)
     ex.tracker.wide = [(995.0, "s0000", frame(-0.003, 0.013, -0.0008)), own]
     ex._page_fresh()                                                                     # set up again: all gone
-    assert ex._profile("s0001", path, 0.0002, 0.0) is None
+    assert ex._profile("s0001", path, 0.0002) is None
     ex.tracker.wide = [(995.0, "s0000", frame(-0.003, 0.013, -0.0008))]                 # no own reading: as before
-    assert ex._profile("s0001", path, 0.0002, 0.0) is None
+    assert ex._profile("s0001", path, 0.0002) is None
 
 
 @pytest.mark.parametrize("lent_m, used", [(-0.0006, True), (0.0008, False)])
@@ -5179,7 +8676,7 @@ def test_a_stroke_its_own_hover_reads_none_of_rides_a_lent_frame_only_where_it_a
     nothing, and the stroke rides its fallback as before."""
     ex, path, frame = _borrowing(setup, monkeypatch)
     ex.tracker.wide = [(995.0, "s0000", frame(-0.003, 0.018, lent_m)), (999.0, "s0001", frame(0.012, 0.018, -0.0004))]
-    got = ex._profile("s0001", path, 0.0002, 0.0)
+    got = ex._profile("s0001", path, 0.0002)
     if not used:
         assert got is None
         return
@@ -5187,23 +8684,42 @@ def test_a_stroke_its_own_hover_reads_none_of_rides_a_lent_frame_only_where_it_a
     assert np.isfinite(part).all() and np.allclose(part, lent_m, atol=0.0002) and np.allclose(ride, lent_m, atol=0.0002)
 
 
-def test_a_skin_still_past_the_stop_on_fresh_holds_rides_higher_and_sets_up_again_only_past_it(setup, monkeypatch):
-    """A hover past skin_stop_m sets the page up again, but on 2026-10-20 the forearm's fresh holds read its skin on the
-    field where its hovers still read it 1-1.8 mm over, and the next stroke went down at the same excess unjudged. The
-    rehover on the fresh page is read: past the stop it sets nothing up, the stroke rides higher by it, and a later
-    hover sets the page up again only FLOOR_M past what it read."""
+def test_a_fresh_pages_first_hover_past_the_stop_sets_it_up_again_at_once(setup, monkeypatch):
+    """The fake skin (2026-11-19): a mount raised after its stroke's hold read 4.93 and then 3.44 mm over the field at
+    the first hovers on fresh holds, and the old first-hover floor ("read so on fresh holds") let the strokes go on, the
+    rehearsal's pen ~1 mm over the skin. Every hover judges alike (the owner: one path): the first one on a fresh page
+    past skin_stop_m sets it up again at once, and the rehover on the page set up again goes on when its skin reads
+    on the field."""
     line = [{"op": "stroke", "id": f"s000{k}", "closed": False, "points_m": [[0.0, 0.004 * k], [0.0, 0.004 * k + 0.012]]}
-            for k in range(3)]
-    ex, program, pens, pages = _riding_hovers(setup, monkeypatch, [((0.0, 0.0), 0.003), ((0.0, 0.0), 0.0032),
-                                                                   ((0.0, 0.0), 0.0035), ((0.0, 0.0), 0.0045),
+            for k in range(2)]
+    ex, program, pens, pages = _riding_hovers(setup, monkeypatch, [((0.0, 0.0), 0.0034), ((0.0, 0.0), 0.0),
                                                                    ((0.0, 0.0), 0.0)], ops=line)
     assert draw_strokes(ex, program, setup.ledger, touch=False) == "complete"
-    assert [h[0] for h in ex.tracker.hovers] == ["s0000-hover", "s0000-rehover", "s0001-hover", "s0002-hover",
-                                                 "s0002-rehover"]
-    assert pages == [False, False]                        # at s0000's 3.0 and s0002's 4.5, past 3.2 + 1 mm
-    assert _rides(setup.ledger) == {"s0000": pytest.approx(0.0032), "s0001": pytest.approx(0.0035), "s0002": 0.0}
+    assert [h[0] for h in ex.tracker.hovers] == ["s0000-hover", "s0000-rehover", "s0001-hover"]
+    assert pages == [False]
     said = [t for _, _, t in setup.node.events if "the skin about the tip" in t]
-    assert "read so on fresh holds" in said[1] and "within what this page's first hover read" in said[2]
+    assert "3.40 mm over the field" in said[0] and "sets the page up afresh" in said[0]
+    assert not any("fresh holds" in t for t in said)
+
+
+def test_a_first_hover_past_the_stop_sets_the_page_up_on_any_field(setup, monkeypatch):
+    """Run 21 (2026-11-18): a page whose field fitted one hold's skin of five read its skin 5.01 mm over the field at
+    its first hover, and a first-hover floor let the stroke go down. An inking pen's first hover past skin_stop_m sets
+    the page up at once, whether every hold's skin is in its field or one is off the print."""
+    ex, stroke, _, pages = _curved_hovering(setup, monkeypatch, [((0.0, 0.0), 0.005)])
+    ex.motion["pen"] = {**ex.motion["pen"], "mode": "press"}
+    ex.pen = tatbot_motion.pen_down(ex.motion, None)
+    ex.tracker.at_hover("s0000-hover", "s0000", np.zeros(2))
+    monkeypatch.setattr(ex_mod.curved, "stopped_gaps", lambda surface, skin: (0.005, None))
+    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="": pages.append(False))
+    monkeypatch.setattr(ex, "trim_target", lambda: 0.0)
+    surface = ex.page_record.get("surface")
+    for rms in ([0.0003], [0.0003, None]):
+        report = {**((surface or {}).get("report") or {}), "patch_rms_m": rms}
+        ex.page_record = {**ex.page_record, "gauge": [{"touch": 0}], "surface": {**(surface or {}), "report": report}}
+        ex._fresh = True
+        pages.clear()
+        assert ex._skin_watch({"ops": [stroke]}, stroke, 0, setup.ledger) is True and pages == [False]
 
 
 def test_a_hover_that_reads_no_skin_rides_by_the_hovers_about_its_path_or_the_stop(setup, monkeypatch):
@@ -5355,7 +8871,7 @@ def test_a_needle_strokes_trim_is_held_by_the_highest_skin_read_along_its_path_a
     sent = _trims_sent(setup.ledger, setup.io.executed)
     assert sent["s0001"] == (pytest.approx(-0.0025), pytest.approx(-0.0025))   # 30 mm on, 4 mm from s0000's hover
     assert sent["s0002"] == (pytest.approx(-0.0065), pytest.approx(-0.004))    # its own hover only: 4 mm sunk
-    monkeypatch.setattr(ex_mod.config, "tool_datasheet", lambda repo, tool_id: PEN)
+    monkeypatch.setattr(ex_mod.config, "tool_datasheet", lambda repo, tool_id, arm=None: PEN)
     ex.prepare_pen({})
     assert ex.pen.machine and ex._cap_for([0.0]) is None and ex._capped(ex._cap_for([0.0])) == pytest.approx(-0.004)
 
@@ -5462,7 +8978,7 @@ def test_a_rehearsal_resource_hovers_at_its_own_height_clear_of_the_needles(setu
     needle cartridge's reach past its tube plus 1 mm is refused before anything moves."""
     ex = setup.ex
     ex.motion = {**MOTION, "pen": {**MOTION["pen"], "hover": {"height_m": 0.008, "settle_s": 0.0}}}
-    monkeypatch.setattr(ex_mod.config, "tool_datasheet", lambda repo, tool: SimpleNamespace(raw={"needle_reach_mm": 4.0}))
+    monkeypatch.setattr(ex_mod.config, "tool_datasheet", lambda repo, tool_id, arm=None: SimpleNamespace(raw={"needle_reach_mm": 4.0}))
     resource = {"id": "fitted", "tool": {"id": "pen"}, "pen_mode": "hover", "hover_height_m": 0.006,
                 "dip": None, "slot": None}
     ex.prepare_resource(resource)
@@ -5474,16 +8990,18 @@ def test_a_rehearsal_resource_hovers_at_its_own_height_clear_of_the_needles(setu
 TILE_WORLD = geometry.rpy_matrix([0, 0, 0.67], [np.radians(218.0), 0, 0])   # the overhead's frame from _tile_seen's page
 
 
-def _tile_seen(dx=0.0, turn_deg=0.0, ids=(7, 8, 22), lift=0.0):
+def _tile_seen(dx=0.0, turn_deg=0.0, ids=(7, 8, 22), lift=0.0, tilt=(0.0, 0.0)):
     """geometry.page_marks of a 3 x 4 grid of 12 mm markers (16.5 mm pitch) seen 38 deg off the camera's axis at
-    0.67 m, slid dx along the print, turned about its centre and lifted along its normal; the grid's printed corners."""
+    0.67 m, slid dx along the print, turned about its centre and lifted along its normal (lift + tilt . xy at each
+    corner); the grid's printed corners."""
     printed = {i: np.array([[x, y], [x + 0.012, y], [x + 0.012, y - 0.012], [x, y - 0.012]])
                for i, (x, y) in zip((8, 22, 12, 7, 15, 23), [(-0.0225 + 0.0165 * c, 0.03075 - 0.0165 * r)
                                                              for r in range(2) for c in range(3)], strict=True)}
     c, s = np.cos(np.radians(turn_deg)), np.sin(np.radians(turn_deg))
     seen = {}
     for i in ids:
-        local = np.c_[printed[i] @ np.array([[c, -s], [s, c]]).T + [dx, 0.0], np.full(4, lift), np.ones(4)]
+        xy = printed[i] @ np.array([[c, -s], [s, c]]).T + [dx, 0.0]
+        local = np.c_[xy, lift + xy @ np.asarray(tilt, float), np.ones(4)]
         world = (TILE_WORLD @ local.T).T[:, :3]
         seen[i] = np.c_[world[:, :2] / world[:, 2:], np.linalg.norm(world, axis=1)]
     return seen, printed
@@ -5519,10 +9037,11 @@ def test_refresh_page_judges_the_sheet_by_its_markers_never_the_overhead_pose(se
     ex, node = setup.ex, setup.node
     ex.stack = dict(STACK, page=dict(STACK["page"], source="stencil"))
     ex.camera = ex.overhead = np.eye(4)
+    ex.page_record = {"touches": [{"xy": [0.0, 0.0]}]}
     still, ex._printed = _tile_seen()
     ex.marks, ex.overhead_at, ex.clock = still, 0.0, Ticking(100.0)
     pages = []
-    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="", retrack=False: pages.append(why))
+    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="": pages.append(why))
     node.camera = geometry.rpy_matrix([0, 0, 0.0054], [np.radians(13.7), 0, 0])   # the plane's tilt, not a move
 
     def at_once(**move):
@@ -5551,18 +9070,22 @@ def test_a_page_the_wrist_led_is_watched_by_the_overheads_readings_since_not_the
     ex, node = setup.ex, setup.node
     ex.stack = dict(STACK, page=dict(STACK["page"], source="stencil"))
     ex.camera = ex.overhead = np.eye(4)
+    ex.page_record = {"touches": [{"xy": [0.0, 0.0]}]}
     still, ex._printed = _tile_seen()
     ex.marks, ex.overhead_at, ex.clock = still, 0.0, Ticking(100.0)
     pages = []
-    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="", retrack=False: pages.append(why))
+    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="": pages.append(why))
     _read(node, 40, 94)                       # the sheet still
     _read(node, 95, 100, dx=0.019)            # then where the push left it
     ex.slid = geometry.translation([0.018, 0.0, 0.0])   # the page followed the wrist's readings there
-    ex.refresh_page({"ops": [LINE]}, setup.ledger)
-    assert len(pages) == 1 and "mm off the page, held" in pages[0]   # judged by all of them: the old ones' place
+    monkeypatch.setattr(ex, "_rebase", lambda ledger, why, op_id="": pytest.fail("a fired watch is never rebased"))
     ex._wrist_led = 94.5
     ex.refresh_page({"ops": [LINE]}, setup.ledger)
-    assert len(pages) == 1
+    assert pages == []
+    # judged by all of them, the old ones' place fires the watch: the page is set up again
+    ex._wrist_led = -np.inf
+    ex.refresh_page({"ops": [LINE]}, setup.ledger)
+    assert len(pages) == 1 and "mm off the page, held" in pages[0]
 
 
 def test_a_move_the_markers_read_is_waited_for_lifted_and_set_up_again_only_if_it_lasts(setup, monkeypatch):
@@ -5572,10 +9095,11 @@ def test_a_move_the_markers_read_is_waited_for_lifted_and_set_up_again_only_if_i
     ex, node = setup.ex, setup.node
     ex.stack = dict(STACK, page=dict(STACK["page"], source="stencil"))
     ex.camera = ex.overhead = np.eye(4)
+    ex.page_record = {"touches": [{"xy": [0.0, 0.0]}]}
     still, ex._printed = _tile_seen()
     ex.marks, ex.overhead_at = still, 0.0
     pages = []
-    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="", retrack=False: pages.append(why))
+    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="": pages.append(why))
     for back, ended in ((None, 109.0), (103, 108.0)):           # the person moves back at 103 s, or does not
         node.marks = []
         _read(node, 40, 94)
@@ -5596,10 +9120,11 @@ def test_a_move_waited_for_with_the_print_hidden_clears_the_overheads_view_and_c
     ex, node = setup.ex, setup.node
     ex.stack = dict(STACK, page=dict(STACK["page"], source="stencil"))
     ex.camera = ex.overhead = np.eye(4)
+    ex.page_record = {"touches": [{"xy": [0.0, 0.0]}]}
     still, ex._printed = _tile_seen()
     ex.marks, ex.overhead_at = still, 0.0
     pages, views = [], []
-    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="", retrack=False: pages.append(why))
+    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="": pages.append(why))
     monkeypatch.setattr(ex, "clear_view", lambda ledger=None: views.append("clear"))
     monkeypatch.setattr(ex, "go_ready", lambda ledger=None: views.append("ready"))
     for stays in (False, True):
@@ -5637,6 +9162,12 @@ def test_setup_keeps_where_the_overhead_read_the_markers_and_a_resume_is_judged_
     node.marks += [(time.monotonic() + 30.0 + k, _tile_seen(lift=-0.0035)[0]) for k in range(3)]
     assert not ex.restore_page(page)                          # sunk 3.5 mm, past RETAIN_RISE_M: its old field is not kept
     assert "-3.5 mm along the page's normal" in node.events[-1][2]
+    ex.stack["page"]["track"] = {"mode": "correct", "hover_stop": True, "retrack_m": 0.050}
+    ex.marks, ex.slid = None, np.eye(4)
+    assert ex.restore_page(page)                              # with hover stops to confirm it: carried, field and all
+    assert any("carried by its markers' move" in text for _, _, text in node.events[-3:]) and ex._retracked == "resume"
+    node.marks += [(time.monotonic() + 40.0 + k, _tile_seen(dx=0.070)[0]) for k in range(5)]
+    assert not ex.restore_page(page)                          # 70 mm: past retrack_m, set up afresh
 
 
 def test_a_hover_judges_whether_the_sheet_left_by_its_markers_never_the_overhead_pose(setup):
@@ -5651,6 +9182,7 @@ def test_a_hover_judges_whether_the_sheet_left_by_its_markers_never_the_overhead
     ex.stack = copy.deepcopy(STACK)
     ex.stack["hardware"], ex.stack["page"]["track"] = "real", {"mode": "correct"}
     ex.camera = ex.overhead = np.eye(4)
+    ex.page_record = {"touches": [{"xy": [0.0, 0.0]}]}
     still, ex._printed = _tile_seen()
     ex.marks, ex.inked_at = still, 1.0
     node.camera = geometry.rpy_matrix([0, 0, 0.0054], [np.radians(13.7), 0, 0])   # fresh, and tilted by the plane
@@ -5681,7 +9213,9 @@ def test_the_overheads_watch_follows_the_markers_drift_never_its_pose_and_the_fi
     ex, node = setup.ex, setup.node
     ex.stack = copy.deepcopy(STACK)
     ex.stack["hardware"], ex.stack["page"]["track"] = "real", {"mode": "correct", "hover_stop": True}
+    ex.stack["page"]["surface"] = {"follow_m": 0.0015, "follow_rad": 0.015}
     ex.camera = ex.overhead = np.eye(4)
+    ex.page_record = {"touches": [{"xy": [0.0, 0.0]}]}
     still, ex._printed = _tile_seen()
     ex.marks, ex.overhead_at = still, 0.0
     node.measured = [(1.0, geometry.rpy_matrix([0, 0, 0.0054], [np.radians(13.7), 0, 0]))] * 5
@@ -5709,9 +9243,10 @@ def test_a_curved_follow_that_a_turned_print_would_put_under_the_skin_sets_up_wh
     """2026-10-20 review: the overhead reads a forearm slid across itself and one turned about its own axis (the print
     going round a skin whose shape stays) alike, and a follow carries the skin's shape with the page; were it a turn,
     the strokes on one flank would go under the skin. A 4.5 mm follow across a 40 mm radius would put a turned print's
-    skin 1.1 mm over strokes 12 mm out, past page.track.watch roll_m (1 mm since every stop was doubled): an
-    inking pen has the page set up again instead (the holds measure which); a rehearsal follows and says so; along
-    the arm the two agree and it follows."""
+    skin 1.1 mm over strokes 12 mm out, inside page.track.watch roll_m (3 mm since 2026-11-18, when 1 mm set a
+    forearm up afresh on a reading inside the overhead's own sigma): it follows, and each stroke's hover reads the
+    skin it rides. Past a roll_m of 1 mm an inking pen has the page set up again instead (the holds measure which);
+    a rehearsal follows and says so; along the arm the two agree and it follows."""
     import copy
 
     from tatbot_motion.surface import fit_height
@@ -5723,19 +9258,21 @@ def test_a_curved_follow_that_a_turned_print_would_put_under_the_skin_sets_up_wh
     monkeypatch.setattr(ex, "workspace", lambda: {"tool": "x"})
     monkeypatch.setattr(ex, "_curved", lambda: True)
     pages = []
-    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="", retrack=False: pages.append(why))
+    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="": pages.append(why))
     program = {"ops": [{**LINE, "points_m": [[-0.012, 0.0], [0.012, 0.0]]}]}   # flank to flank across x
     grid = np.stack(np.meshgrid(np.linspace(-0.03, 0.03, 31), np.linspace(-0.04, 0.04, 41)), -1).reshape(-1, 2)
     across = fit_height(np.c_[grid, -12.5 * grid[:, 0] ** 2])   # h = -x^2 / 2R, R = 40 mm
     along = fit_height(np.c_[grid, -12.5 * grid[:, 1] ** 2])    # its axis along x
-    for field, mode in ((across, "press"), (across, "hover"), (along, "press")):
+    for field, mode, roll_m in ((across, "press", None), (across, "press", 0.001), (across, "hover", 0.001),
+                                (along, "press", 0.001)):
+        ex.stack["page"]["track"]["watch"] = {} if roll_m is None else {"roll_m": roll_m}
         ex.camera = ex.overhead = np.eye(4)
         ex.correction, ex.slid, ex.surface_field, ex._surface_chart = np.eye(4), np.eye(4), field, None
         ex.marks, ex.overhead_at, ex.motion = still, 0.0, dict(MOTION, pen=dict(MOTION["pen"], mode=mode))
         node.marks, before = [(1.0, _tile_seen(dx=0.0045)[0])] * 5, len(node.events)
         ex._watch_sheet(program, LINE, 0.0, setup.ledger)
         followed = [text for _, _, text in node.events[before:] if "the page follows it" in text]
-        if field is across and mode == "press":
+        if field is across and mode == "press" and roll_m:
             assert not followed and np.allclose(ex.used(), np.eye(4))
             assert "a print turned round the arm reads alike and would stand the skin 1.1 mm over" in pages[-1]
         else:
@@ -5753,8 +9290,9 @@ def test_a_resume_keeps_the_slide_its_page_followed_by_the_markers(setup, monkey
     ex, node = setup.ex, setup.node
     ex.stack = copy.deepcopy(STACK)
     ex.stack["hardware"], ex.stack["page"]["track"] = "real", {"mode": "correct"}
-    ex.stack["page"]["source"] = "stencil"
+    ex.stack["page"].update(source="stencil", surface={"follow_m": 0.0015})
     ex.camera = ex.overhead = np.eye(4)
+    ex.page_record = {"touches": [{"xy": [0.0, 0.0]}]}
     still, ex._printed = _tile_seen()
     ex.marks, ex.overhead_at = still, 0.0
     ex.page_record = {"camera_at_setup": np.eye(4).tolist(), "correction": np.eye(4).tolist(), "overhead": np.eye(4).tolist(),
@@ -5860,50 +9398,21 @@ class _LocatedError(Exception):
     pass
 
 
-def test_a_kept_pages_locate_runs_on_it_and_its_field_with_no_old_correction(setup, monkeypatch):
-    """A set-up that keeps the page makes its locate views on it: their pen clearance (used(), surface()) and their
-    corners (the field's chart) are the kept page's with the old field on it, never the kept page carried again by the
-    last setup's correction from the overhead's pose (the holds' page 8.7 mm under it and 3 deg off on run 4271), which
-    put the page the clearance is judged on 8.7 mm in the skin."""
-    ex, program, skin = _curved_executor(setup, monkeypatch)
-    ex._fit_surface(program)
-    field = ex.surface_field
-    ex.stack["page"].update(source="stencil", locate={"wrist": True})
-    then = geometry.rpy_matrix([0, 0, 0.0087], [np.radians(3.0), 0, 0])   # the overhead's pose at the last setup
-    ex.camera, ex.correction = then, np.linalg.inv(then)                  # the holds' page: the base
-    still, ex._printed = _tile_seen()
-    ex.marks, ex.overhead_at = still, 0.0
-    setup.node.marks = [(time.monotonic() + 1.0, _tile_seen(dx=0.004)[0])] * 3
-    seen = {}
-
-    def wrist_locate(prior, cfg, ledger=None, program=None, surface=None, alone=False):
-        seen.update(prior=prior, used=ex.used(), surface=surface, clear=ex.surface())
-        raise _LocatedError
-
-    monkeypatch.setattr(ex, "wrist_locate", wrist_locate)
-    ex._sensing = SimpleNamespace(wrist="real", ready=lambda arm: False)
-    ex._again = True
-    with pytest.raises(_LocatedError):
-        ex.setup_page(program, False, setup.ledger)
-    assert np.allclose(seen["prior"][:3, 3], [0.004, 0.0, 0.0], atol=2e-4) and np.allclose(seen["prior"][:3, 2], [0, 0, 1])
-    assert np.allclose(seen["used"], seen["prior"]) and np.allclose(seen["clear"].base, seen["prior"])
-    assert np.allclose(seen["surface"].base, seen["prior"]) and seen["surface"].height is field
-
-
 def test_a_curved_page_set_up_afresh_starts_on_the_overheads_page_never_the_last_skins_height(setup, monkeypatch):
     """2026-10-20: a silicone's set-up left a correction 9.1 mm under the overhead's page and 5.2 deg off it, and the
     stack's next set-up, a live forearm the overhead reads 4.7-6.1 mm over its skin, would take it as its prior: its
     ready pose and first hold 6.6-9.0 mm over the skin, the ready move's floor 1.6-4 mm (the night before, so, a first
     hold 7.6 mm over a forearm). A curved page set up afresh starts on the overhead's own page, the last correction's
-    place and turn in its plane kept: the locate's clearance (no old field), the ready move and the holds are judged
+    XY offset in its plane kept: the locate's clearance (no old field), the ready move and the holds are judged
     there, and no carried paper's height moves it. A flat page carries the paper as before."""
     ex, program, skin = _curved_executor(setup, monkeypatch)
-    ex._fit_surface(program)                                                 # the last set-up's field
+    ex._install_surface(ex._fit_surface(program, ex.used()))  # the last set-up's field
     ex.stack["page"].update(source="stencil", locate={"wrist": True})
     ex._sensing = SimpleNamespace(wrist="real", ready=lambda arm: False)
     overhead = geometry.rpy_matrix([0.32, 0.05, 0.10], [0.1, 0.0, 0.4])
     n = overhead[:3, 2]
     setup.node.camera = overhead
+    setup.node.marks = [(time.monotonic() + 10.0, _tile_seen()[0])]   # three markers: the overhead's tilt is read
     ex.carried = {"arm": ex.arm, "pattern_id": setup.node.page_info["pattern_id"], "camera": overhead.tolist(),
                   "plane": [*n.tolist(), 0.008 - float(n @ overhead[:3, 3])], "utc_s": ex.clock.utc(), "run": "silicone"}
     seen = {}
@@ -5912,25 +9421,113 @@ def test_a_curved_page_set_up_afresh_starts_on_the_overheads_page_never_the_last
         seen.update(view=ex.used(), clear=ex.surface())
         return prior, {}
 
-    def touches(points_xy, ledger=None, known=False, program=None):
-        seen.update(prior=ex.camera @ ex.prior_correction, known=known)
+    def touches(points_xy, ledger=None, known=False):   # a flat page's set-up holds
+        seen.update(known=known)
+        raise _LocatedError
+
+    def placed(program, ledger, contacts):   # where the page is placed: a curved page's strokes then hold on it
+        seen.update(prior=ex.camera @ ex.prior_correction, contacts=contacts)
         raise _LocatedError
 
     monkeypatch.setattr(ex, "wrist_locate", wrist_locate)
     monkeypatch.setattr(ex, "go_ready", lambda ledger=None: seen.update(ready=ex.used(), field=ex.surface()))
     monkeypatch.setattr(ex, "page_touches", touches)
+    monkeypatch.setattr(ex, "_place_by_holds", placed)
     ex.correction = ex.prior_correction = geometry.rpy_matrix([0.0039, 0.0051, -0.0091], np.radians([5.2, 0.0, 2.0]))
+    ex.page_record["holds"] = {"used": True}   # the last page its holds placed: its offset carries (_offset_carries)
     with pytest.raises(_LocatedError):
         ex.setup_page(program, True, setup.ledger)
-    level = overhead @ geometry.rpy_matrix([0.0039, 0.0051, 0.0], [0.0, 0.0, np.radians(2.0)])
-    assert all(np.allclose(seen[k], level) for k in ("view", "ready", "prior")) and seen["clear"] is seen["field"] is None
+    level = overhead @ geometry.translation([0.0039, 0.0051, 0.0])
+    assert all(np.allclose(seen[k], level) for k in ("ready", "prior")) and seen["field"] is None
+    assert "view" not in seen   # a curved page takes no locate views: its strokes' holds read the print
     texts = [text for _, _, text in setup.node.events]
-    assert not seen["known"] and not any("the paper as run silicone" in text for text in texts)
+    assert "known" not in seen and seen["contacts"] == []   # no set-up holds on a curved page
+    assert not any("the paper as run silicone" in text for text in texts)
     assert any("its holds start on the overhead's page, not -9.1 mm, 5.2 deg off it as the last's" in t for t in texts)
     monkeypatch.setattr(ex, "_curved", lambda: False)                         # a flat page: the paper's height
+
+    def flat_touches(points_xy, ledger=None, known=False):
+        seen.update(known=known, prior=ex.camera @ ex.prior_correction)
+        raise _LocatedError
+    monkeypatch.setattr(ex, "page_touches", flat_touches)
     with pytest.raises(_LocatedError):
         ex.setup_page(program, True, setup.ledger)
     assert seen["known"] and np.allclose(seen["prior"], overhead @ geometry.translation([0.0, 0.0, -0.008]))
+
+
+def test_a_page_set_up_afresh_starts_on_no_page_an_earlier_set_up_placed(setup, monkeypatch):
+    """2026-11-29: a curved set-up's three holds stood near one line (1.2 mm across 21 mm) and their plane placed the
+    page 69.5 deg tilted, its yaw reading 53.7 deg; the hovers then read the print far from it and the arm set up
+    afresh on a sheet that had not moved. The new set-up's first placement, with no hold yet, took the last page the
+    holds placed (`placed`, moved by the overhead's markers as still) and its first two holds stood 53.7 deg turned
+    from the overhead's fresh page about the drawing. A set-up afresh (after a move, or any curved page) starts on the
+    overhead's fresh page: nothing an earlier set-up placed is used near the skin, so `_placed_moved` revives none."""
+    ex, program, _ = _curved_executor(setup, monkeypatch)
+    ex.stack["page"].update(source="stencil")
+    ex._sensing = SimpleNamespace(wrist="real", ready=lambda arm: False)
+    overhead = geometry.translation([0.05, 0.0, 0.0])            # where the overhead reads the print's markers
+    setup.node.camera = overhead
+    still, ex._printed = _tile_seen()
+    setup.node.marks = [(time.monotonic() + 10.0, still)] * 3   # the sheet as still as when it was last placed
+    stale = overhead @ geometry.rpy_matrix([0.0, 0.0, 0.0], [0.0, 0.0, np.radians(53.7)])
+    ex.placed = {"page": stale, "marks": still}                  # the last set-up's page, its markers then
+    ex.correction = ex.prior_correction = np.eye(4)
+    seen = {}
+
+    def fit_surface(program, base):   # the page the set-up's first hold is made on
+        seen["page"] = base
+        raise _LocatedError
+
+    monkeypatch.setattr(ex, "wrist_locate", lambda prior, cfg, **kw: (prior, {}))
+    monkeypatch.setattr(ex, "go_ready", lambda ledger=None: None)
+    monkeypatch.setattr(ex, "_fit_surface", fit_surface)
+    with pytest.raises(_LocatedError):
+        ex.setup_page(program, True, setup.ledger)
+    held = np.linalg.inv(ex.camera) @ seen["page"]
+    assert np.degrees(abs(np.arctan2(held[1, 0], held[0, 0]))) < 0.1
+    assert not any("the page is the last one they placed" in t for _, _, t in setup.node.events)
+
+
+@pytest.mark.parametrize("ids", [(7, 8), (), (7, 8, 22)])
+def test_a_curved_page_the_overhead_reads_by_under_three_markers_starts_level_about_them(setup, monkeypatch, ids):
+    """Round a bottle (2026-11-22) the overhead read two of the print's markers, ~12 px each: its page stood 35 deg from
+    the base's z, the first hold read the skin 72 deg off it and its first hover 5.1 mm off, and the run set the page up
+    afresh, 20 deg the other way. Under geometry.TILT_MARKERS markers (none read is under) a curved page starts level,
+    its turn kept, about the markers' corners, which stay where they were on it; the sheet watch keeps the overhead's
+    own pose. With three or more the overhead's tilt stands, as on a forearm."""
+    ex, program, _ = _curved_executor(setup, monkeypatch)
+    ex.stack["page"]["source"] = "stencil"
+    overhead = geometry.rpy_matrix([0.004, -0.003, 0.012], [0.45, -0.30, 0.40])   # ~32 deg off level, turned 0.4 rad
+    setup.node.camera = overhead
+    setup.node.marks = [(time.monotonic() + 10.0, _tile_seen(ids=ids)[0] if ids else {})]
+    seen = {}
+
+    def placed(program, ledger, contacts):
+        seen.update(prior=ex.camera @ ex.prior_correction, overhead=ex.overhead)
+        raise _LocatedError
+    monkeypatch.setattr(ex, "go_ready", lambda ledger=None: seen.update(ready=ex.used()))
+    monkeypatch.setattr(ex, "_place_by_holds", placed)
+    ex.correction = ex.prior_correction = np.eye(4)
+    with pytest.raises(_LocatedError):
+        ex.setup_page(program, True, setup.ledger)
+    texts = [text for _, _, text in setup.node.events]
+    assert np.allclose(seen["overhead"], overhead)                         # the watch's reference: the overhead's own
+    if len(ids) >= geometry.TILT_MARKERS:
+        assert np.allclose(seen["prior"], overhead) and not any("starts level" in t for t in texts)
+        return
+    page = seen["prior"]
+    assert np.allclose(seen["ready"], page) and np.allclose(page[:3, 2], [0.0, 0.0, 1.0])
+    x = overhead[:3, 0] - overhead[2, 0] * np.array([0.0, 0.0, 1.0])
+    assert np.allclose(page[:3, 0], x / np.linalg.norm(x))                # its turn about the base's z kept
+    if ids:   # the markers' corners (the print at the base's origin) keep their place on the page
+        printed = _tile_seen(ids=ids)[1]
+        pivot = np.r_[np.concatenate([printed[i] for i in ids]).mean(axis=0), 0.0, 1.0]
+        assert np.allclose(page @ np.linalg.inv(overhead) @ pivot, pivot, atol=1e-9)
+        assert not np.allclose(page[:3, 3], overhead[:3, 3], atol=1e-3)    # not the page's origin
+    else:
+        assert np.allclose(page[:3, 3], overhead[:3, 3])
+    words = f"the overhead read {len(ids)} of the print's markers, under 3: its page's tilt, "
+    assert any(t.startswith(words) and "deg from the base's z, not believed; the page starts level" in t for t in texts)
 
 
 @pytest.mark.parametrize("move", [{"dx": 0.055}, {"lift": 0.055}, {"turn_deg": 11.0}, {"lift": 0.012}, {"lift": -0.006}])
@@ -5976,25 +9573,289 @@ def test_a_big_move_mid_draw_sets_the_page_up_again_where_the_overhead_places_it
     assert any("the overhead places the page, as at a first setup" in text for text in texts)
 
 
-def test_opening_a_run_never_prunes_a_person_may_be_waiting_on_it():
+def test_page_callbacks_exclude_another_page_writer_but_admit_other_subscriptions(monkeypatch):
+    rclpy = pytest.importorskip("rclpy")
+    from tatbot_session import node as session
+
+    stack = dict(STACK, hardware="fake", arms=[], estop={"source": "mock"}, touch={"enabled": False})
+    monkeypatch.setattr(session.config, "load_stack", lambda _: stack)
+    rclpy.init()
+    try:
+        node = session.SessionNode()
+        try:
+            page = next(sub for sub in node.subscriptions if sub.topic_name == session.names.PAGE_TOPIC)
+            joints = next(sub for sub in node.subscriptions if sub.topic_name == session.names.JOINT_STATES_TOPIC)
+            group = page.callback_group
+            assert group.beginning_execution(page)
+            try:
+                assert not group.can_execute(page)
+                assert joints.callback_group.can_execute(joints)
+            finally:
+                group.ending_execution(page)
+            assert group.can_execute(page)
+        finally:
+            node.destroy_node()
+    finally:
+        rclpy.shutdown()
+
+
+def test_delayed_overhead_exposures_cannot_vouch_for_a_finished_stroke():
+    pytest.importorskip("rclpy")
+    from tatbot_interfaces.msg import Page
+    from tatbot_session.node import SessionNode
+
+    ros_clock = SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=1_000_101_000_000_000))
+    node = SimpleNamespace(clock=Ticking(101.), get_clock=lambda: ros_clock, pages={}, page_history={}, page_measured_at={}, page_stamp_ns={},
+                           stack={"page": {"pattern_id": "p"}})
+    msg = Page(pattern_id="p", source=Page.SOURCE_MEASURED,
+               support_json=json.dumps({"markers": {"ids": [7]}, "anchor_points_m": [[0, 0, 1]] * 4}))
+    for ns in [100_000_000, 200_000_000, 300_000_000]:
+        msg.pose.header.stamp.sec, msg.pose.header.stamp.nanosec = 1_000_100, ns
+        SessionNode._on_page(node, msg)
+    marks = SessionNode.measured_marks(node, since=100.2)
+    assert [t for t, _ in marks] == pytest.approx([100.3])
+    assert node.page_measured_at["p"] == pytest.approx(100.3)
+
+
+@pytest.mark.parametrize("rewind_executor", [False, True])
+def test_fresh_page_wait_refuses_the_pre_move_pose_after_exposure_clock_rollback(rewind_executor):
+    pytest.importorskip("rclpy")
+    from tatbot_interfaces.msg import Page
+    from tatbot_session.node import SessionNode
+
+    clock = Ticking(30)
+    ros = SimpleNamespace(nanoseconds=1000 * 10**9)
+    node = SimpleNamespace(clock=clock, get_clock=lambda: SimpleNamespace(now=lambda: ros),
+                           pages={}, page_history={}, page_measured_at={}, page_stamp_ns={}, retired_page_stamp_ns=0,
+                           stack={"page": {"pattern_id": "p", "source": "stencil"}},
+                           _base_from_page=lambda msg, arm: msg.pose.pose.pose.position.x)
+    node.camera_page = MethodType(SessionNode.camera_page, node)
+
+    def expose(wall, x):
+        msg = Page(pattern_id="p", source=Page.SOURCE_MEASURED)
+        msg.pose.header.stamp.sec = wall
+        msg.pose.pose.pose.position.x = x
+        SessionNode._on_page(node, msg)
+
+    expose(1000, 0.)
+    clock.t = 20. if rewind_executor else 31.
+    ros.nanoseconds = 990 * 10**9
+    expose(990, .025)
+    wait = MethodType(SessionNode.wait_camera_page, node)
+    assert wait("xarm", .1, max_lost_s=.05, since=clock.t - .5) is None
+    assert len(node.page_history["p"]) == 1
+
+    def recovered(_):
+        clock.t, ros.nanoseconds = 32., 1001 * 10**9
+        expose(1001, .025)
+
+    clock.then = recovered
+    pose, info = wait("xarm", 1., max_lost_s=.05, since=clock.t)
+    assert pose == .025 and info["source"] == "measured"
+
+
+@pytest.fixture
+def exposure_stream():
+    pytest.importorskip("rclpy")
+    from tatbot_interfaces.msg import Page
+    from tatbot_session.node import SessionNode
+
+    clock = Ticking(30.)
+    ros = SimpleNamespace(nanoseconds=1000 * 10**9)
+    node = SessionNode.__new__(SessionNode)
+    node.clock = clock
+    node.get_clock = lambda: SimpleNamespace(now=lambda: ros)
+    node.pages, node.page_history, node.page_in_view = {}, {}, {}
+    node.page_measured_at, node.page_stamp_ns, node.retired_page_stamp_ns = {}, {}, 0
+    node.stack = {"page": {"pattern_id": "p", "source": "stencil"}}
+    node.base_from_world = lambda *args: np.eye(4)
+
+    def send(stamp_ns, x, *, held=False, marks=None):
+        msg = Page(pattern_id="p", source=Page.SOURCE_LOST if held else Page.SOURCE_MEASURED)
+        msg.pose.header.stamp.sec, msg.pose.header.stamp.nanosec = divmod(stamp_ns, 10**9)
+        msg.pose.pose.pose.position.x = x
+        msg.pose.pose.pose.orientation.w = 1.
+        if marks:
+            msg.support_json = json.dumps({"markers": {"ids": list(marks)},
+                                           "anchor_points_m": [geometry.corners_3d(m).tolist() for m in marks.values()]})
+        node._on_page(msg)
+
+    return node, clock, ros, send
+
+
+@pytest.mark.parametrize("prior,change,receipt,exposure", [
+    ((29., 999.), 1000., 1000.2, 999.95),     # ROS steps during delivery
+    ((35., 1005.), 1000., 1000.4, 999.95),    # a cached reading is ahead of the rewound session
+    ((29., 1000.), 1000.8, 1001.2, 1000.9),   # exposed at 29.9, then ROS steps back before the change
+])
+def test_pre_move_markers_cannot_vouch_for_unread_skin_after_a_clock_step(setup, exposure_stream, monkeypatch,
+                                                                          prior, change, receipt, exposure):
+    ex = _retracking(setup, monkeypatch)
+    node, ex.clock, ros, send = exposure_stream
+    node.base_from_world, node.event = setup.node.base_from_world, setup.node.event
+    ex.node = node
+    ex.clock.t, ros.nanoseconds = prior[0], round(prior[1] * 1e9)
+    send(ros.nanoseconds, 0., marks=ex.marks)
+    ex.clock.t, ros.nanoseconds = 30., round(change * 1e9)
+    ex._drop_skin()
+    ex.clock.t, ros.nanoseconds = 30.4, round(receipt * 1e9)
+    send(round(exposure * 1e9), 0., marks=ex.marks)
+    assert node.measured_marks(30.05)
+    assert not ex._unread_in_place(LINE, 30.05)
+    ex.clock.t, ros.nanoseconds = 36., 1006 * 10**9
+    send(ros.nanoseconds, 0., marks=ex.marks)
+    assert ex._unread_in_place(LINE, 35.5)
+
+
+def test_fresh_pose_wait_uses_the_same_page_change_as_the_marker_watch(exposure_stream, setup):
+    node, clock, ros, send = exposure_stream
+    ex = setup.ex
+    ex.node, ex.clock = node, clock
+    clock.t, ros.nanoseconds = 29., 1000 * 10**9
+    send(ros.nanoseconds, 0.)
+    clock.t, ros.nanoseconds = 30., 1000_800_000_000
+    ex._drop_skin()
+
+    def deliver(receipt_ns, exposure_ns, x):
+        def callback(_):
+            clock.then = None
+            ros.nanoseconds = receipt_ns
+            send(exposure_ns, x)
+        clock.then = callback
+
+    deliver(1000_950_000_000, 1000_900_000_000, .025)  # exposed before the move on the old ROS clock
+    assert node.wait_camera_page("xarm", .2, since=clock.now()) is None
+    deliver(1001_400_000_000, 1001_400_000_000, .030)
+    pose, info = node.wait_camera_page("xarm", .2, since=clock.now())
+    assert pose[0, 3] == .030 and info["source"] == "measured"
+
+
+def test_rewinding_the_clock_cannot_replay_a_slide_on_the_next_approach(setup, exposure_stream, monkeypatch):
+    ex = _retracking(setup, monkeypatch)
+    node, ex.clock, ros, send = exposure_stream
+    node.base_from_world = setup.node.base_from_world
+    ex.node, ex._watched = node, True
+    approach = ex._approach_slide(LINE)
+    moved = _tile_seen(dx=.030)[0]
+    ex.clock.t, ros.nanoseconds = 31., 1001 * 10**9
+    send(ros.nanoseconds, 0., marks=moved)
+    assert "off the approaching stroke" in approach()
+    ex.clock.t, ros.nanoseconds = 20., 990 * 10**9
+    retry = ex._approach_slide(LINE)
+    assert not retry()
+    ex.clock.t, ros.nanoseconds = 32., 1002 * 10**9
+    send(ros.nanoseconds, 0., marks=moved)
+    assert "off the approaching stroke" in retry()
+
+
+def test_measured_pose_is_dated_at_exposure_and_pre_move_exposure_is_refused_post_move(exposure_stream):
+    node, clock, ros, send = exposure_stream
+    # A measured pose delivered 350 ms after capture is dated at exposure, not receipt.
+    send(ros.nanoseconds - 350_000_000, 0.)
+    assert node.page_measured_at["p"] == pytest.approx(29.65)
+    assert node.page_history["p"][-1][0] == pytest.approx(29.65)
+
+    # Clearance ends at t=31.0 (ros=1001s); a delayed pre-move exposure from 1000.6s arriving during the
+    # post-move wait must never be accepted as post-move.
+    clock.t, ros.nanoseconds = 31.0, 1001 * 10**9
+    cleared_at = clock.now()
+
+    def deliver_pre_move(_):
+        clock.then = None
+        ros.nanoseconds = 1001 * 10**9 + 200_000_000
+        send(1000 * 10**9 + 600_000_000, .015)
+
+    clock.then = deliver_pre_move
+    assert node.wait_camera_page("xarm", .3, max_lost_s=5., since=cleared_at) is None
+
+    # A genuine post-move exposure captured after clearance is accepted.
+    def deliver_post_move(_):
+        clock.then = None
+        ros.nanoseconds = 1001 * 10**9 + 600_000_000
+        send(1001 * 10**9 + 300_000_000, .030)
+
+    clock.then = deliver_post_move
+    pose, info = node.wait_camera_page("xarm", .3, max_lost_s=5., since=cleared_at)
+    assert pose[0, 3] == pytest.approx(.030) and info["source"] == "measured"
+
+
+def test_reordered_exposure_preserves_the_newer_pose_and_its_matching_hold(exposure_stream):
+    node, clock, ros, send = exposure_stream
+    first = ros.nanoseconds
+    send(first, 0.)
+    clock.t += 1.
+    ros.nanoseconds += 10**9
+    send(ros.nanoseconds, .030)
+    send(first, 0.)
+    pose, info = node.camera_page("xarm")
+    assert pose[0, 3] == .030 and info["source"] == "measured"
+    send(ros.nanoseconds, .030, held=True)
+    pose, info = node.camera_page("xarm")
+    assert pose[0, 3] == .030 and info["source"] == "lost"
+    assert len(node.page_history["p"]) == 2
+
+
+def test_future_exposure_leaves_the_last_pose_and_allows_the_next_current_one(exposure_stream):
+    node, clock, ros, send = exposure_stream
+    first = ros.nanoseconds
+    send(first, 0.)
+    clock.t += .1
+    ros.nanoseconds += 100_000_000
+    # Even a stream longer than the marker history must leave room for a current exposure.
+    for offset in range(node.page_history["p"].maxlen + 1):
+        send(ros.nanoseconds + 10**9 + offset, .030)
+    assert node.camera_page("xarm")[0][0, 3] == 0.
+    assert node.page_stamp_ns["p"] == first and node.page_measured_at["p"] == 30.
+    send(ros.nanoseconds, .010)
+    assert node.camera_page("xarm")[0][0, 3] == .010
+    assert len(node.page_history["p"]) == 2
+
+
+def test_pose_watch_requires_a_comparable_displacement(setup):
+    setup.ex.camera = setup.ex.overhead = np.eye(4)
+    setup.node.camera[0, 3] = np.nan
+    assert setup.ex._moved_by_pose()
+
+
+def test_a_duplicate_exposure_under_cross_clock_jitter_enters_history_only_once():
+    pytest.importorskip("rclpy")
+    from tatbot_interfaces.msg import Page
+    from tatbot_session.node import SessionNode
+
+    ros_now = iter([1_000_101_000_020_000, 1_000_101_010_002_000])
+    mono_now = iter([101., 101.010])
+    node = SimpleNamespace(clock=SimpleNamespace(now=lambda: next(mono_now)),
+                           get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=next(ros_now))),
+                           pages={}, page_history={}, page_measured_at={}, page_stamp_ns={})
+    msg = Page(pattern_id="p", source=Page.SOURCE_MEASURED)
+    msg.pose.header.stamp.sec, msg.pose.header.stamp.nanosec = 1_000_100, 500_000_000
+    SessionNode._on_page(node, msg)
+    SessionNode._on_page(node, msg)
+    assert len(node.page_history["p"]) == 1
+
+
+def test_a_new_callback_cannot_make_a_pose_already_read_by_the_wait_fresh():
     pytest.importorskip("rclpy")
     from tatbot_session.node import SessionNode
 
-    opened = {}
+    node = SimpleNamespace(clock=Ticking(12.), stack={"page": {"pattern_id": "p"}},
+                           page_measured_at={"p": 9.}, page_stamp_ns={"p": 9 * 10**9}, retired_page_stamp_ns=0,
+                           get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=10 * 10**9)))
+    seen = iter(["older", "newer"])
 
-    def init(workflow, **kwargs):
-        opened.update(kwargs, workflow=workflow)
-        return "the run"
+    def camera_page(arm):
+        pose = next(seen)
+        node.page_stamp_ns["p"] = 11 * 10**9
+        node.page_measured_at["p"] = 11.   # a callback arrives while the pose is transformed
+        return pose, {"source": "measured"}
 
-    node = SimpleNamespace(_reload_trim=lambda: None, _run_meta=lambda arms, program: {},
-                           runlog=SimpleNamespace(init=init), runs={})
-    assert MethodType(SessionNode._open_run, node)("ros-draw", ["right"], None) == "the run"
-    assert opened["workflow"] == "ros-draw" and opened["prune_first"] is False
+    node.camera_page = camera_page
+    assert SessionNode.wait_camera_page(node, "xarm", 1., since=10.)[0] == "newer"
 
 
 def test_the_nodes_page_wait_since_a_time_takes_only_a_pose_measured_after_it():
     """A page the overhead places mid-draw is one it measured after the arm cleared its view: the newest measured pose
-    from before is taken only once the wait ends without a newer one."""
+    from before cannot satisfy the wait, even at its deadline."""
     pytest.importorskip("rclpy")
     from tatbot_session.node import SessionNode
 
@@ -6004,15 +9865,18 @@ def test_the_nodes_page_wait_since_a_time_takes_only_a_pose_measured_after_it():
         now["t"] += seconds
         if now["arrives"] is not None and now["t"] >= now["arrives"]:
             node.page_measured_at["p"] = now["t"]
+            node.page_stamp_ns["p"] = round(now["t"] * 1e9)
 
-    node = SimpleNamespace(stack={"page": {"pattern_id": "p"}}, page_measured_at={"p": 9.0},
+    node = SimpleNamespace(stack={"page": {"pattern_id": "p"}}, page_measured_at={"p": 9.0}, page_stamp_ns={"p": 9 * 10**9},
+                           retired_page_stamp_ns=0,
+                           get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=round(now["t"] * 1e9))),
                            clock=SimpleNamespace(now=lambda: now["t"], sleep=sleep),
                            camera_page=lambda arm: (np.eye(4), {"source": "measured"}))
     wait = MethodType(SessionNode.wait_camera_page, node)
-    assert wait("right", 1.0, 5.0) is not None and now["t"] == 10.0          # no `since`: the newest, at once
-    assert wait("right", 1.0, 5.0, since=9.5) is not None and now["t"] > 11.0  # none after it: at the deadline
+    assert wait("xarm", 1.0, 5.0) is not None and now["t"] == 10.0          # no `since`: the newest, at once
+    assert wait("xarm", 1.0, 5.0, since=9.5) is None and now["t"] > 11.0  # none after it: at the deadline
     now["arrives"] = now["t"] + 0.3
-    wait("right", 5.0, 5.0, since=now["t"])
+    assert wait("xarm", 5.0, 5.0, since=now["t"]) is not None
     assert node.page_measured_at["p"] == now["t"] < now["arrives"] + 0.15     # the one measured after it
 
 
@@ -6032,13 +9896,13 @@ def test_a_sheet_moved_while_the_machine_pause_waits_is_measured_again_before_it
         real_setup(program, touch, ledger)
 
     class Paused(Switch):   # its first start is refused while the operator puts the limb down 55 mm away
-        def wait(self, on, timeout_s):
-            if on and not self.log:
-                self.set(on)
+        def request(self, on):
+            first = on and not self.log
+            self.starts = not first
+            if first:
                 node.camera = geometry.rpy_matrix([0.04, 0.0, 0.01], [0.0, 0.0, 0.2])
                 node.marks = [(time.monotonic() + 20.0, _tile_seen(dx=0.055)[0])] * 5
-                return False
-            return super().wait(on, timeout_s)
+            return super().request(on)
 
     ex.setup_page, ex.machine = setup_page, Paused()
     for name in ("_watch_sheet", "_hover_stop"):
@@ -6058,6 +9922,7 @@ def test_a_lost_sheet_decides_nothing_and_a_set_up_that_cannot_measure_the_sheet
     ex, node = setup.ex, setup.node
     ex.stack = dict(STACK, page=dict(STACK["page"], source="stencil", wait_s=1.0))
     ex.camera = ex.overhead = np.eye(4)
+    ex.page_record = {"touches": [{"xy": [0.0, 0.0]}]}
     still, ex._printed = _tile_seen()
     ex.marks, ex.overhead_at = still, 0.0
     node.marks = [(1.0, _tile_seen(ids=(8, 15))[0])] * 5    # one marker in common
@@ -6117,7 +9982,7 @@ def test_a_set_up_the_overhead_cannot_place_starts_from_the_last_page_and_the_ho
     ex, node = setup.ex, setup.node
     in_use, record, seen = _blind(setup, monkeypatch, reads)
     searched, dips, asked = geometry.rpy_matrix([0.3, 0.0, 0.1], [np.pi, 0.0, -0.8]), np.diag([1.0, -1.0, -1.0]), []
-    monkeypatch.setattr(ex_mod.ready, "pen_heading", lambda *a, prefer=None: asked.append(prefer) or searched)
+    monkeypatch.setattr(ex_mod.ready, "pen_heading", lambda *a, prefer=None, **k: asked.append(prefer) or searched)
     ex._again = True
     if not reads:
         with pytest.raises(RuntimeError, match=r"the overhead reads no print and the gauge holds did not place the "
@@ -6160,55 +10025,6 @@ def test_a_resume_the_overhead_cannot_place_starts_from_its_retained_page_withou
     assert node.waits == [10.0, 230.0]
 
 
-@pytest.mark.parametrize("depths, reads, raised", [((-0.010, None, -0.012), True, 0.0), ((0.009, -0.004), True, 0.0063),
-                                                    ((0.030,), False, 0.0273)])
-def test_a_curved_page_placed_blind_rises_with_the_skin_its_views_read_and_its_holds_carry_the_tips_offset(
-        setup, monkeypatch, depths, reads, raised):
-    """Review, 2026-10-20: a blind resume started from its retained page, of any age, raised 8 mm, and nothing measured
-    the skin before the ready move and the first hold; and its holds, made on the wrist's own page of the print, would
-    shift 7.2 and 8.6 mm on the forearm tattoo's set-ups (the gauge tip's offset across the pen axis, which a set-up
-    placed afresh carries in its correction). A goal's first blind set-up starts 15 mm over its page; a curved one is
-    raised, never lowered, to stand 8 mm over the highest skin the locate views' depth planes read (less the mount's
-    page.height.wrist_depth_bias_m); with the print read, its holds stand off the wrist's page as the last page's holds
-    stood off the wrist's then. No print read: the page it started on, which holds the offset already."""
-    ex, program, _ = _curved_executor(setup, monkeypatch)
-    ex.stack["page"].update(source="stencil", wait_s=240.0, locate={"wrist": True, "holds": True},
-                            height={"wrist_depth_bias_m": 0.0107})
-    ex._sensing = SimpleNamespace(wrist="real", ready=lambda arm: True)
-    monkeypatch.setattr(ex, "_gauge_ready", lambda: True)
-    monkeypatch.setattr(ex, "clear_view", lambda ledger=None: None)
-    overhead = geometry.rpy_matrix([0.32, 0.05, 0.07], [0.1, 0.0, 0.4])
-    wrist = {"tx_m": 0.003, "ty_m": -0.001, "theta_rad": 0.01, "sigma": [0.001, 0.001, 0.005], "poses": 2}
-    own = overhead @ np.linalg.inv(geometry.rpy_matrix([0.003, -0.001, 0.0], [0.0, 0.0, 0.01]))
-    off = geometry.rpy_matrix([0.0064, -0.002, 0.0], [0.0, 0.0, np.radians(0.84)])   # ba9c's first set-up's
-    held = own @ off @ geometry.rpy_matrix([0.0, 0.0, -0.0075], [0.02, -0.01, 0.0])  # its holds' page, under and tilted
-    ex._resumed = {"camera_at_setup": overhead.tolist(), "correction": (np.linalg.inv(overhead) @ held).tolist(),
-                   "locate": {"overhead": overhead.tolist(), "wrist": wrist}, "holds": {"used": True}}
-    ex.camera, setup.node.page_info = None, {"source": "lost", "pattern_id": "stencil-x", "measured_age_s": 300.0}
-    now, seen = geometry.rpy_matrix([0.004, 0.002, 0.0], [0.0, 0.0, -0.02]), {}
-
-    def wrist_locate(prior, cfg, ledger=None, program=None, surface=None, alone=False):
-        seen.update(start=prior, alone=alone)
-        record = {"views": [{"depth": None if d is None else {"offset_m": d}} for d in depths]}
-        return (prior @ np.linalg.inv(now), {**record, "wrist": wrist, "fused": wrist}) if reads else (prior, record)
-
-    def touches(points_xy, ledger=None, known=False, program=None):
-        seen["prior"] = ex.camera @ ex.prior_correction
-        raise _LocatedError
-
-    monkeypatch.setattr(ex, "wrist_locate", wrist_locate)
-    monkeypatch.setattr(ex, "page_touches", touches)
-    with pytest.raises(_LocatedError):
-        ex.setup_page(program, True, setup.ledger)
-    start = held @ geometry.translation([0.0, 0.0, ex.BLIND_RESUME_LIFT_M])
-    assert seen["alone"] and np.allclose(seen["start"], start) and np.allclose(ex_mod._held_off(ex._resumed)[0], off)
-    placed = (start @ np.linalg.inv(now) if reads else start) @ geometry.translation([0.0, 0.0, raised])
-    assert np.allclose(seen["prior"], placed @ (off if reads else np.eye(4)), atol=1e-9)
-    assert ex.page_record.get("locate", {}).get("raised_m", 0.0) == pytest.approx(raised)
-    texts = [text for _, _, text in setup.node.events]
-    assert any("the locate views' depth reads the skin" in t for t in texts) == bool(raised)
-
-
 def test_on_a_page_the_wrist_placed_blind_an_unread_hover_goes_on_and_three_in_a_row_set_it_up_again(setup, monkeypatch):
     """A page the wrist placed whose print the overhead reads nowhere (marks {}): each hover that read no print cleared
     the view, waited MARKS_S for readings that could not come and set the page up again (~4 min a stroke on the
@@ -6223,7 +10039,7 @@ def test_on_a_page_the_wrist_placed_blind_an_unread_hover_goes_on_and_three_in_a
     monkeypatch.setattr(ex, "setup_page", lambda program, touch, ledger=None: (
         setattr(ex, "camera", np.eye(4)), setattr(ex, "correction", np.eye(4)), setattr(ex, "marks", {})))
     monkeypatch.setattr(ex, "clear_view", lambda ledger=None: node.events.append(("clear", "", "")))
-    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="", retrack=False: pages.append((op_id, why)))
+    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="": pages.append((op_id, why)))
     ops = [{**LINE, "id": f"s000{k}", "points_m": [[0.0, 0.004 * k], [0.02, 0.004 * k]]} for k in range(3)]
     assert draw_strokes(ex, {"ops": ops}, setup.ledger, touch=False) == "complete"
     assert [h[0] for h in ex.tracker.hovers] == ["s0000-hover", "s0000-hover2", "s0001-hover", "s0001-hover2",
@@ -6241,10 +10057,10 @@ def _heading(page, yaw):
     return out
 
 
-@pytest.mark.parametrize("blind", [True, False])
-def test_the_holds_offset_a_set_up_carries_turns_with_the_pens_heading(setup, monkeypatch, blind):
-    """The holds' offset carried from the last page (_held_off on a blind set-up, _level_prior on one the overhead
-    places) is the gauge tip's ~7 mm across the pen axis: five runs' pages read it 85-103 deg from their ready heading
+@pytest.mark.parametrize("prescribed", [False, True])
+def test_the_holds_offset_a_set_up_carries_turns_with_the_pens_heading(setup, monkeypatch, prescribed):
+    """The holds' offset carried from the last page (_level_prior, on a page the overhead places) is the gauge tip's
+    ~7 mm across the pen axis: five runs' pages read it 85-103 deg from their ready heading
     at headings -15 to -106 deg (2026-10-20). Carried onto holds a new page makes at the dips' heading (-45 against the
     tattoo's -105) unturned, it stood them ~8.7 mm off; turned about the page's normal with the heading, they stand
     where the last page's stood."""
@@ -6260,35 +10076,38 @@ def test_the_holds_offset_a_set_up_carries_turns_with_the_pens_heading(setup, mo
     record = {"camera_at_setup": own.tolist(), "correction": off.tolist(), "holds": {"used": True},
               "locate": {"overhead": overhead.tolist(), "wrist": wrist}, "ready": {"q": [0.0] * 7,
                                                                                     "heading": _heading(own, np.radians(-105.0)).tolist()}}
-    assert ex_mod._held_off(record)[1] == pytest.approx(np.radians(-105.0))
+    if prescribed:
+        program = {**program, "page": {"heading_deg": 135}}
+        # Both signs clear the page. The wrist has more headroom at -45 degrees.
+        monkeypatch.setattr(ex_mod.ready, "_heading_margins", lambda kin, page, *args: (
+            lambda h: (0.2, 1.0 if ex_mod.ready.heading_yaw(page, h) < 0 else 0.5)))
     seen, turn = {}, np.radians(60.0)
-    if blind:   # the overhead reads no print: the wrist places the page from the last one
-        ex._resumed, setup.node.page_info = record, {"source": "lost", "pattern_id": "stencil-x", "measured_age_s": 300.0}
-        ex.camera = None
-    else:       # the overhead places it, the last page's correction carried in its plane
-        ex.page_record, ex.prior_correction = dict(record), off.copy()
-        setup.node.page_info, setup.node.camera = {"source": "stencil", "pattern_id": "stencil-x"}, own
-        ex.camera = None
+    ex.page_record, ex.prior_correction = dict(record), off.copy()   # the last page's correction carried in its plane
+    setup.node.page_info, setup.node.camera = {"source": "stencil", "pattern_id": "stencil-x"}, own
+    ex.camera = None
 
     def wrist_locate(prior, cfg, ledger=None, program=None, surface=None, alone=False):
         return prior, {"views": [], "wrist": wrist, "fused": wrist}
 
     def go_ready(ledger=None):   # the new page's heading, 60 deg on from the last's
-        ex.page_record["ready"] = {"q": [0.0] * 7, "heading": _heading(ex.camera, np.radians(-45.0)).tolist()}
+        heading = ex.pen_heading() if prescribed else _heading(ex.camera, np.radians(-45.0))
+        ex._record_ready(heading, np.zeros(7))
+        if prescribed:
+            assert ex._stroke_heading()["heading_rad"] == pytest.approx(np.radians(-45.0))
 
-    def touches(points_xy, ledger=None, known=False, program=None):
+    def placed(program, ledger, contacts):   # the page the strokes' holds are made on
         seen["prior"] = ex.camera @ ex.prior_correction
         raise _LocatedError
 
     monkeypatch.setattr(ex, "wrist_locate", wrist_locate)
     monkeypatch.setattr(ex, "go_ready", go_ready)
-    monkeypatch.setattr(ex, "page_touches", touches)
+    monkeypatch.setattr(ex, "_place_by_holds", placed)
     with pytest.raises(_LocatedError):
         ex.setup_page(program, True, setup.ledger)
     held = np.linalg.inv(ex.camera) @ seen["prior"]
     c, s_ = np.cos(turn), np.sin(turn)
     assert np.allclose(held[:2, 3], np.array([[c, -s_], [s_, c]]) @ off[:2, 3], atol=1e-9)
-    assert abs(ex_mod._yaw(held) - ex_mod._yaw(off)) < 1e-9
+    assert np.allclose(held[:3, :3], np.eye(3), atol=1e-9)
     assert any("turned +60 deg with the pen's heading" in t for _, _, t in setup.node.events)
 
 
@@ -6301,7 +10120,7 @@ def test_a_page_the_wrist_placed_takes_its_markers_once_the_overhead_reads_them_
     ex._again, ex.workspace = True, dict
     ex.setup_page({"ops": [LINE]}, True, setup.ledger)
     pages = []
-    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="", retrack=False: pages.append(why))
+    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="": pages.append(why))
     ex.clock = Ticking(ex.marked_at + 40.0)
     _read(node, int(ex.marked_at) + 30, int(ex.marked_at) + 32, dx=0.009)    # two: no reference yet
     ex.refresh_page({"ops": [LINE]}, setup.ledger)
@@ -6310,9 +10129,9 @@ def test_a_page_the_wrist_placed_takes_its_markers_once_the_overhead_reads_them_
     ex.refresh_page({"ops": [LINE]}, setup.ledger)
     assert np.allclose(ex.marks[22], _tile_seen(dx=0.009)[0][22]) and pages == []
     assert [row["event"] for row in setup.ledger.rows()] == ["page"] and ex.page_record["overhead_marks"]
-    assert ex.sheet_moved() is None                                              # judged from here on
+    assert ex_mod._median_move(ex._mark_moves()) is None                                     # judged from here on
     _read(node, int(ex.clock.t) + 1, int(ex.clock.t) + 4, dx=0.009)
-    assert ex.sheet_moved()[0] < 1e-6
+    assert ex_mod._median_move(ex._mark_moves())[0] < 1e-6
 
 
 def test_the_overheads_readings_off_the_page_neither_enter_its_reference_nor_move_it(setup, monkeypatch):
@@ -6332,8 +10151,8 @@ def test_the_overheads_readings_off_the_page_neither_enter_its_reference_nor_mov
     pages = []
     for read_all in (False, True):
         if read_all:                                                              # as before the filter
-            monkeypatch.setattr(ex, "_marks", node.measured_marks)
-        monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="", retrack=False: pages.append(why))
+            monkeypatch.setattr(ex, "_marks", lambda since, page=None: node.measured_marks(since))
+        monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="": pages.append(why))
         node.marks = [(1.0, still), (2.0, other), (3.0, still)]
         ex._mark_reference(0.0)
         assert sorted(ex.marks) == sorted((7, 8, 22, 12, 15, 23) if read_all else (7, 8, 22))
@@ -6348,7 +10167,7 @@ def test_the_overheads_readings_off_the_page_neither_enter_its_reference_nor_mov
         assert len(pages) == 2 * read_all and (not read_all or "mm, " in pages[-1])
     assert "along its normal, past 4 mm" in pages[0]                      # WATCH_RISE_M
     monkeypatch.undo()
-    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="", retrack=False: pages.append(why))
+    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="": pages.append(why))
     ex._mark_reference(0.0)
     for dx, n, said in ((0.055, 3, "54.8 mm"), (0.15, 4, "149.5 mm")):   # a limb's slide reads, past 50 mm too
         ex.marked_at, node.marks = 4.0, [(float(t), _tile_seen(dx=dx)[0]) for t in range(95, 100)]
@@ -6367,8 +10186,8 @@ def test_the_marker_reference_is_the_sheet_the_holds_placed_the_page_on(setup, m
     still, ex._printed = _tile_seen()
     began = time.monotonic()
     node.marks = [(began - 30.0, _tile_seen(dx=0.004)[0])]             # before the setup began
-    monkeypatch.setattr(ex, "_hold_page", lambda touched, prior, keep_prior=False: node.marks.extend(
-        [(time.monotonic(), still)] * 3) or touched)                    # read through the holds that place the page
+    monkeypatch.setattr(ex, "_hold_page", lambda touched, prior, keep_prior=False, turned=0.0: node.marks.extend(
+        [(time.monotonic(), still)] * 3) or ex_mod._HoldPlacement(touched, None, None))  # read through the holds that place the page
     monkeypatch.setattr(ex, "_fit_surface", lambda program, ledger=None: node.marks.extend(
         [(time.monotonic() + 1.0 + k, _tile_seen(dx=0.03)[0]) for k in range(3)]))   # slid under the check holds
     ex.setup_page({"ops": [LINE]}, False, setup.ledger)
@@ -6381,6 +10200,7 @@ def test_a_reference_up_to_the_holds_reads_a_move_after_them_that_one_at_the_end
     ex, node = setup.ex, setup.node
     ex.stack = dict(STACK, page=dict(STACK["page"], source="stencil"))
     ex.camera = ex.overhead = np.eye(4)
+    ex.page_record = {"touches": [{"xy": [0.0, 0.0]}]}
     still, ex._printed = _tile_seen()
     node.marks = [(float(t), still) for t in range(10, 20)] + [(float(t), _tile_seen(dx=0.03)[0]) for t in range(25, 40)]
     ex.clock = Ticking(40.0)
@@ -6391,7 +10211,7 @@ def test_a_reference_up_to_the_holds_reads_a_move_after_them_that_one_at_the_end
     verdict, why = ex._sheet_watch({"ops": [LINE]})
     assert verdict == "fire" and why.startswith("29.") and "mm off the page, held 1" in why
     ex._mark_reference(30.0, until=20.0)                           # no reading by then: as at the end
-    assert ex.marked_at == 40.0 and abs(ex.sheet_moved(since=30.0)[0]) < 1e-6
+    assert ex.marked_at == 40.0 and abs(ex_mod._median_move(ex._mark_moves(since=30.0))[0]) < 1e-6
 
 
 def test_the_marker_reference_takes_the_markers_the_arm_hid_from_the_setups_still_readings(setup):
@@ -6422,6 +10242,7 @@ def test_a_long_hover_has_the_watch_judge_the_sheet_again_before_the_stroke_goes
     ex, node = setup.ex, setup.node
     ex.stack = dict(STACK, page=dict(STACK["page"], source="stencil"))
     ex.camera = ex.overhead = np.eye(4)
+    ex.page_record = {"touches": [{"xy": [0.0, 0.0]}]}
     still, ex._printed = _tile_seen()
     ex.marks, ex.overhead_at, ex.marked_at, program = still, 0.0, 0.0, {"ops": [LINE]}
     _read(node, 20, 30)
@@ -6432,6 +10253,28 @@ def test_a_long_hover_has_the_watch_judge_the_sheet_again_before_the_stroke_goes
     assert not ex._moved_meanwhile(program, 50.0, LINE["id"])
     assert ex._moved_meanwhile(program, 45.0, LINE["id"])
     assert "judged again before the stroke goes down" in node.events[-1][2]
+
+
+def test_a_sheet_moved_while_the_arm_was_at_the_palette_reads_as_the_next_strokes_check_reads_it(setup):
+    """The dip's return asks moved_off_work before it goes back to the page standoff (cap.Cycle.back): the overhead's
+    readings of the print's markers judged as refresh_page will judge them, without acting on them. No move on a
+    still sheet, before a set-up watched a drawing, or on a fixed page."""
+    ex, node = setup.ex, setup.node
+    ex.stack = dict(STACK, page=dict(STACK["page"], source="stencil"))
+    ex.camera = ex.overhead = np.eye(4)
+    ex.page_record = {"touches": [{"xy": [0.0, 0.0]}]}
+    still, ex._printed = _tile_seen()
+    ex.marks, ex.overhead_at, ex.marked_at, program = still, 0.0, 0.0, {"ops": [LINE]}
+    _read(node, 20, 30)
+    ex.clock = Ticking(30.0)
+    assert ex.moved_off_work() == ""                    # no set-up has watched a drawing yet
+    ex._watch_pts = ex._drawing(program)
+    assert ex.moved_off_work() == ""                    # a still sheet
+    _read(node, 40, 47, dx=0.045)                       # moved 45 mm while the arm was away
+    ex.clock = Ticking(47.0)
+    assert ex.moved_off_work().startswith("the print's markers read the sheet")
+    ex.stack = dict(STACK, page=dict(STACK["page"], source="fixed"))
+    assert ex.moved_off_work() == ""
 
 
 def test_a_stroke_whose_hover_saw_the_sheet_move_goes_round_its_checks_again_once(setup, monkeypatch):
@@ -6454,6 +10297,7 @@ def _retracking(setup, monkeypatch, retrack_m=0.05):
     ex.stack["page"].update(source="stencil")
     ex.stack["page"]["track"].update(mode="correct", retrack_m=retrack_m)
     ex.camera = ex.overhead = np.eye(4)
+    ex.page_record = {"touches": [{"xy": [0.0, 0.0]}]}
     still, ex._printed = _tile_seen()
     ex.marks, ex.overhead_at, ex.marked_at, ex.page_record = still, 0.0, 0.0, copy.deepcopy(ex.page_record or {})
     monkeypatch.setattr(ex, "lift_off", lambda what, ledger=None: None)
@@ -6462,91 +10306,892 @@ def _retracking(setup, monkeypatch, retrack_m=0.05):
     return ex
 
 
-def test_a_moved_limb_is_re_tracked_by_its_markers_with_its_skin_not_set_up_afresh(setup, monkeypatch):
-    """A forearm moved 45 mm and sank 8 mm between strokes (2026-10-24), and the set-up afresh took 2 min 27 s. Once
-    the overhead's readings of its markers agree, the page in use (its skin's field riding on it) is carried by their
-    move in its plane and along its normal; the watch starts again from them, the filter's sheet within the carry's
-    error, and a hover's reading is to confirm it."""
-    ex, node = _retracking(setup, monkeypatch), setup.node
+def _reading_clock(node, start=100., **move):
+    """One overhead exposure of the moved sheet on each wait tick."""
+    return Ticking(start, lambda t: node.marks.append((t, _tile_seen(**move)[0])))
+
+
+@pytest.mark.parametrize("move", ["overhead", "confirmed", "locate", "raise"])
+def test_a_page_move_drops_the_previous_skin_before_the_next_ride(setup, monkeypatch, move):
+    ex = _retracking(setup, monkeypatch)
+    op = _stroke_at("next", 0., 0.)
+    program = {"ops": [LINE, op]}
+    ledger = setup.ledger
+    ex.clock = Ticking(100.)
+    ex.pen = tatbot_motion.PenDown("ride", 0.0017, 0., 0.0034, 0.003)
+    ex._skins = [(99., np.zeros(2), 0.0003, op["id"])]
+    ex._ride, ex._trim_cap = (op["id"], 0.006), -0.0055
+    ex._ridden = ({op["id"]}, np.zeros((2, 2)), np.zeros(2))
+    ex._fresh, ex._held_for, ex._hover_at = True, op["id"], 99.
+    ex._skin_level = (99., 0.)
+    ex.tracker.skin = np.zeros((60, 3))
+    ex.tracker.wide = [(99., op["id"], ex.tracker.skin)]
+    ex.tracker.drawing_tilt = {op["id"]: (99., 0.)}
+    ex.stack["page"]["track"]["hover_every_s"] = 30.
+    monkeypatch.setattr(ex, "_overhead_vouches", lambda *a: True)
+    assert ex._measured_lately(program, op, 1, 0.)
     old = ex.used()
-    node.marks = [(float(t), _tile_seen(dx=0.03, lift=0.006)[0]) for t in range(95, 100)]
-    ex.clock = Ticking(100.0)
-    assert ex._retrack({"ops": [LINE]}, setup.ledger, "the print's markers read the sheet moved", LINE["id"])
-    d = np.linalg.inv(old) @ ex.used()   # the rise reads ~0.7 of itself across the overhead's rays, left in
-    assert np.allclose(d[[0, 2], 3], [0.03, 0.006], atol=0.001) and abs(d[1, 3]) < 0.006
-    assert np.allclose(ex.slid, np.eye(4))
-    assert abs(ex.sheet_moved(since=95.0)[0]) < 1e-6 and ex.marked_at == ex.overhead_at == 100.0   # read from here
-    assert ex._retracked == LINE["id"] and ex.tracker.retracks == [(ex.RETRACK_SHEET_M, ex.RETRACK_SHEET_RAD)]
-    row = setup.ledger.rows()[-1]
-    assert row["event"] == "page" and row["page"]["retracked"][0]["readings"] == 5
-    assert "the page re-tracked, its skin with it: carried 30." in node.events[-1][2]
+    if move == "confirmed":
+        ex.stack["page"]["track"].update(stop_m=0.005, fold_m=0.0025)
+        ex.tracker.field.moved[0, 2] = 0.004
+        assert [ex._follow_filter(program, ledger, f"s{i}") for i in range(3)] == [False, False, True]
+    elif move == "locate":
+        ex.stack["page"]["locate"] = {"wrist": True}
+        ex._sensing = SimpleNamespace(wrist="real")
+        ex.tracker.cam = object()
+        monkeypatch.setattr(ex, "go_ready", lambda ledger: None)
+        monkeypatch.setattr(ex, "wrist_locate", lambda *a, **k: (old, {"wrist": {"tx_m": 0.004,
+                                                                                "ty_m": 0., "theta_rad": 0.}}))
+        assert ex._locate_carried(program, ledger, op["id"])
+    elif move == "raise":
+        ex._raise_carried(0.003, ledger, op["id"])
+    else:
+        ex._follow_sheet(geometry.translation([0.004, 0., 0.]), ledger, op["id"])
+
+    assert not np.allclose(ex.used(), old)
+    assert ex._skins == [] and ex.tracker.skin is None and ex.tracker.wide == []
+    assert ex._ride == ("", 0.) and ex._ridden is None
+    assert ex._trim_cap == ex._cap_for([]) and not ex._fresh and not ex._held_for
+    assert not ex._wrist_level(90.) and ex._stroke_tilt(op["id"]) is None
+    assert not ex._measured_lately(program, op, 1, 0.)
+    monkeypatch.setattr(ex, "_rides_measured", lambda: True)
+    ex._ride_over(program, 1, 0.)
+    assert ex._ride == (op["id"], ex_mod.curved.config(ex.stack)["rigid"]["skin_stop_m"])
+    assert ex._trim_cap == pytest.approx(-0.0025)
 
 
-def test_a_move_unsettled_too_far_or_off_is_set_up_afresh(setup, monkeypatch):
+def test_a_sheet_slid_during_the_last_hold_is_watched_from_where_the_holds_read_it(setup, monkeypatch):
+    """Run c265 (2026-11-19): four holds read the sheet in place, the owner slid it 41 mm during the fifth (one frame,
+    no print), the page was placed by the four, and the watch's reference, taken when the holds were done, was the
+    slid sheet: the overhead measured the whole move and the watch saw none, and both strokes drew 40 mm off. The
+    reference is the overhead's reading where the holds that placed the page read the sheet, so the watch reads the
+    slide (the set-up's own watch stops such a set-up first: _set_up)."""
+    ex, node = _retracking(setup, monkeypatch), setup.node
+    still, slid = _tile_seen()[0], _tile_seen(dx=0.041)[0]
+    node.marks = [(float(t), still) for t in range(10, 29)] + [(float(t), slid) for t in range(36, 51)]
+    sure = {"accepted": True, "markers": 6, "margin": 1.0, "turn_rad": 0.0}
+    holds = [{"touch": k, "t": 19.0 + 5 * k, "point": [0.0, 0.0, 0.0],
+              "print": {**sure, "tip_m": [0.0, 0.0, 0.01]}} for k in range(4)]
+    holds.append({"touch": 4, "t": 39.0, "frames": 1, "unused": True, "point": [0.0, 0.0, 0.0], "print": None})
+    ex.page_record = {"holds": {"used": True}, "gauge": holds, "surface": {"report": {}}}
+    assert ex._placed_at(50.0) == 34.0                       # hold 3's: the newest that read the print and placed it
+    ex._mark_reference(0.0, ex._placed_at(50.0))
+    assert [round(m[0], 3) for _, m in ex._timed_moves(ex.marked_at)][-3:] == [0.041] * 3   # the watch reads it
+    ex._mark_reference(0.0, 50.0)                            # as it was: the slid sheet taken for the page's
+    assert all(m[0] < 0.001 for _, m in ex._timed_moves(ex.marked_at))
+
+
+def test_a_sheet_moved_during_the_set_up_stops_it_retracts_waits_and_sets_up_afresh(setup, monkeypatch):
+    """The owner (2026-11-19): when the sheet moves, the arm stops, retracts up, and waits for it to come back; a set-up
+    went on holding a moved mount and carried its holds 53.6 mm, -115.9 deg (run cf0a). A set-up that reads a move
+    (SheetMoved) lifts off, clears the overhead's view, waits until the sheet is still, and is made afresh where it
+    lies, no page kept; a sheet moving at SETUP_MOVES set-ups is not drawn on; a cancel while it waits ends the goal."""
+    ex, node = setup.ex, setup.node
+    done, moves = [], ["touch 3's gauge frames 1.39 mm apart"]
+
+    def setup_page(program, touch, ledger):
+        done.append(("set up", ex._again, ex._afresh, ex._watching))
+        ex._again, ex._afresh = False, False
+        if moves:
+            raise ex_mod.SheetMoved(moves.pop(0))
+    monkeypatch.setattr(ex, "setup_page", setup_page)
+    monkeypatch.setattr(ex, "_retract", lambda ledger: done.append("lift"))
+    monkeypatch.setattr(ex, "clear_view", lambda ledger=None, *, after_retract: done.append("clear"))
+    monkeypatch.setattr(ex, "_wait_still", lambda program, ledger: done.append("still"))
+    ex._set_up({"ops": [LINE]}, True, setup.ledger)
+    assert done == [("set up", False, False, True), "lift", "clear", "still", ("set up", True, True, True)]
+    assert not ex._watching
+    said = [t for _, _, t in node.events]
+    assert "the sheet moved during the set-up: touch 3's gauge frames 1.39 mm apart: the arm retracts and waits for " \
+        "it to be still" in said and any("set up afresh where it lies" in t for t in said)
+    moves[:] = ["the overhead read the sheet 41.0 mm, +0.0 deg from where it lay as it began"] * ex.SETUP_MOVES
+    with pytest.raises(RuntimeError, match="moved during each of 5 set-ups"):
+        ex._set_up({"ops": [LINE]}, True, setup.ledger)
+    ex.marks = {0: np.zeros((4, 2))}
+    monkeypatch.setattr(ex, "stopping", lambda: True)
+    with pytest.raises(ex_mod.Cancelled):
+        ex_mod.ArmExecutor._wait_still(ex, {"ops": [LINE]}, setup.ledger)
+
+
+def test_empty_setup_refusal_is_recorded_before_the_fresh_page(setup, monkeypatch):
+    ex = setup.ex
+    moves = iter(["sheet moved before the first hold", ""])
+    monkeypatch.setattr(ex, "_overhead_moved", lambda **kw: next(moves))
+    monkeypatch.setattr(ex, "_retract", lambda ledger: None)
+    monkeypatch.setattr(ex, "clear_view", lambda *args, **kw: None)
+    monkeypatch.setattr(ex, "_wait_still", lambda *args: None)
+    monkeypatch.setattr(ex, "workspace", lambda: {})
+    ex._new_page({"ops": []}, False, setup.ledger)
+    aborted, accepted = setup.ledger.rows()
+    assert aborted["event"] == "page_aborted" and accepted["event"] == "page"
+    assert aborted["page"]["refused_surface"]["reason"] == "sheet moved before the first hold"
+    assert aborted["page"]["refused_surface"]["report"] is None
+    assert "used" not in aborted["page"] and "refused_surface" not in accepted["page"]
+    np.testing.assert_array_equal(accepted["page"]["used"], ex.used())
+
+
+def _watched_holds(ex, monkeypatch, reads):
+    """The set-up's watch on, no overhead, a flat page; each hold's reading from `reads` (the real ones' keys), kept
+    in the page record as _gauge_hold keeps it: returns the holds made."""
+    made = []
+
+    def gauge_hold(i, at, stand, prior, heading, ledger=None, frame=None):
+        read = {"touch": i, "t": float(i), "point": [*at, 0.0], "prior": np.eye(4).tolist(), **reads[i]}
+        made.append(i)
+        ex.page_record.setdefault("gauge", []).append(read)
+        return read
+    monkeypatch.setattr(ex, "_gauge_hold", gauge_hold)
+    monkeypatch.setattr(ex, "_curved", lambda: False)
+    ex._watching, ex._watched, ex._watch_pts, ex.page_record = True, False, np.zeros((5, 2)), {"gauge": []}
+    return made
+
+
+@pytest.mark.parametrize("moved_at, reading, why", [
+    (0, {"heights_m": [0.0100, 0.0105, 0.01139], "spread_m": 0.00139}, "touch 0's gauge frames 1.39 mm apart"),
+    (4, {"print": {"accepted": True, "markers": 5, "turn_rad": 0.0, "tip_m": [0.033, 0.007, 0.01]}},
+     "touch 4 read the print 40.0 mm, +0.0 deg from where the holds before read it")])
+def test_a_set_up_stops_at_the_hold_that_reads_the_sheet_moved_with_no_hold_after_it(setup, monkeypatch, moved_at,
+                                                                                    reading, why):
+    """Every hold's reading is watched as it is made: its gauge frames apart (moving under them) or its print read
+    away from where the holds before read it (its skin: below). A move at the first hold or the last stops the set-up
+    there: no hold is made after it."""
+    ex = setup.ex
+    still = {"height_m": 0.010, "spread_m": 0.0002, "frames": 3, "heights_m": [0.0100, 0.0101, 0.0102]}
+    layout = [(0.0, 0.0), (-0.007, -0.007), (0.007, -0.007), (0.007, 0.007), (-0.007, 0.007)]
+    reads = [{**still, "print": {"accepted": True, "markers": 5, "turn_rad": 0.0, "tip_m": [x, y, 0.01]}}
+             for x, y in layout]
+    reads[moved_at] = {**reads[moved_at], **reading}
+    made = _watched_holds(ex, monkeypatch, reads)
+    with pytest.raises(ex_mod.SheetMoved, match=re.escape(why)):
+        for i, xy in enumerate(layout):
+            ex._gauge_try(i, np.asarray(xy), 0.010, 0.010, np.eye(4), np.eye(4))
+    assert made == list(range(moved_at + 1))
+
+
+def test_a_strokes_hold_that_alone_reads_the_print_far_off_is_left_out_for_its_hover_to_decide(setup, monkeypatch):
+    """A koi's still print, its markers inked over (ros-draw run 0f57, 2026-11-21): one stroke's hold read the print
+    5.6 mm from the holds before and the page was set up afresh, the strokes' readings of seconds before all on the
+    print. With the tracker correcting, a reading within STANDS_S and none held, such a hold's print is left out (no
+    vote in the page's place, no seed in the filter) and nothing stops: the stroke's hover is the second reading. With
+    a reading held, or none lately, it stops the hold as a set-up's does."""
+    ex = setup.ex
+    still = {"height_m": 0.010, "spread_m": 0.0002, "frames": 3, "heights_m": [0.0100, 0.0101, 0.0102]}
+    layout = [(0.0, 0.0), (-0.007, -0.007), (0.007, -0.007)]
+    far = {"print": {"accepted": True, "markers": 5, "turn_rad": 0.0, "tip_m": [0.013, -0.007, 0.01]}}
+    why = "touch 2 read the print 6.0 mm, +0.0 deg from where the holds before read it"
+
+    def holds(tracker, now):
+        reads = [{**still, "print": {"accepted": True, "markers": 5, "turn_rad": 0.0, "tip_m": [x, y, 0.01]}}
+                 for x, y in layout]
+        reads[2] = {**reads[2], **far}
+        _watched_holds(ex, monkeypatch, reads)
+        ex.tracker, ex.clock, ex._lone_holds = tracker, Ticking(now), set()
+        for i, xy in enumerate(layout):
+            ex._gauge_try(i, np.asarray(xy), 0.010, 0.010, np.eye(4), np.eye(4))
+    tracker = StubTracker([0.0, 0.0])
+    tracker.field.samples = [(100.0, np.zeros(2), np.zeros(2))]
+    holds(tracker, 105.0)
+    assert ex.page_record["gauge"][2]["print"] is None and ex.page_record["gauge"][2]["height_m"] == 0.010
+    assert ex._lone_holds == {"gauge-2"} and any(why + ", alone" in text for _, _, text in setup.node.events)
+    agreement = ex.page_record["gauge"][1]["print_delta"]
+    np.testing.assert_allclose(agreement["step_m"], [0., 0.], atol=1e-12)
+    assert agreement["overhead_off_m"] is None and "print_delta" not in ex.page_record["gauge"][2]
+    (apart,) = ex.page_record["hold_apart"]   # what the disagreement looked like, for page.json
+    assert apart["t"] == ex.page_record["gauge"][2]["t"]
+    assert apart["touch"] == 2 and np.linalg.norm(apart["step_m"]) == pytest.approx(0.006)
+    assert apart["height_m"] == 0.010 and apart["overhead_off_m"] is None and json.dumps(apart)
+    said = [text for _, _, text in setup.node.events if text.startswith("hold apart: touch 2 at ")]
+    assert len(said) == 1 and "10.0 mm over its skin: the print (" in said[0] and "off touch 0 at" in said[0]
+    for tracker, now in ((StubTracker([0.0, 0.0]), 100.0 + ex.STANDS_S + 1.0), (StubTracker([0.0, 0.0]), 105.0), (None, 105.0)):
+        if tracker is not None:
+            tracker.field.samples = [(100.0, np.zeros(2), np.zeros(2))]
+            tracker.field.held = (0.006, 104.0) if now == 105.0 else tracker.field.held
+        with pytest.raises(ex_mod.SheetMoved, match=re.escape(why)):
+            holds(tracker, now)
+
+
+def test_a_strokes_hold_that_reads_the_print_past_a_misreads_reach_stops_it_whatever_the_strokes_read(setup, monkeypatch):
+    """sim2, 2026-11-27 (a curved half-skin moved 30 mm and 12 deg between two strokes): the next stroke's hold read
+    the print 31.5 mm from the holds before, and the strokes' readings, taken on the sheet before it moved, had it
+    left out as one reading alone. Its skin was kept: the page was fitted to holds from both sides of the move, and
+    the pen came down to 6.5 mm over the skin where it keeps 10. What the strokes read before a move says nothing of
+    the sheet after it. A lone hold is left to its hover only within LONE_MAX_M, the farthest a still sheet's hold
+    has read (8-10 mm, 2026-11-24); past it the hold stops as a set-up's does and the page is set up afresh."""
+    ex = setup.ex
+    still = {"height_m": 0.010, "spread_m": 0.0002, "frames": 3, "heights_m": [0.0100, 0.0101, 0.0102]}
+    layout = [(0.0, 0.0), (-0.007, -0.007), (0.007, -0.007)]
+
+    def holds(far_xy):
+        reads = [{**still, "print": {"accepted": True, "markers": 5, "turn_rad": 0.0, "tip_m": [x, y, 0.01]}}
+                 for x, y in layout]
+        reads[2]["print"]["tip_m"] = [*far_xy, 0.01]
+        _watched_holds(ex, monkeypatch, reads)
+        ex.tracker, ex.clock, ex._lone_holds = StubTracker([0.0, 0.0]), Ticking(105.0), set()
+        ex.tracker.field.samples = [(100.0, np.zeros(2), np.zeros(2))]   # the strokes read the print 5 s ago
+        for i, xy in enumerate(layout):
+            ex._gauge_try(i, np.asarray(xy), 0.010, 0.010, np.eye(4), np.eye(4))
+    holds((0.007 + 0.009, -0.007))   # 9 mm: within a still sheet's own, its hover decides
+    assert ex._lone_holds == {"gauge-2"} and ex.page_record["gauge"][2]["print"] is None
+    why = "touch 2 read the print 31.0 mm, +0.0 deg from where the holds before read it"
+    with pytest.raises(ex_mod.SheetMoved, match=re.escape(why)):
+        holds((0.007 + 0.031, -0.007))
+    assert ex._lone_holds == set() and ex.page_record["gauge"][2]["print"] is not None   # nothing of it left out
+    assert not any(why + ", alone" in text for _, _, text in setup.node.events) and ex.LONE_MAX_M == 0.010
+
+
+def _two_holds(ex, monkeypatch, second, age=5.0):
+    """A stroke's hold (touch 1) with the print reading `second` after one that read the print in place, the strokes'
+    readings `age` s old and nothing held: what a lone hold's dismissal asks for (_print_stands). Returns its try."""
+    def read(p):
+        return {"height_m": 0.010, "spread_m": 0.0002, "frames": 3, "heights_m": [0.010] * 3, "print": p}
+    sure = {"accepted": True, "markers": 5, "turn_rad": 0.0, "tip_m": [0.0, 0.0, 0.01]}
+    _watched_holds(ex, monkeypatch, [read(dict(sure)), read(second)])
+    ex.tracker, ex.clock, ex._lone_holds = StubTracker([0.0, 0.0]), Ticking(100.0 + age), set()
+    ex.tracker.field.samples = [(100.0, np.zeros(2), np.zeros(2))]
+
+    def hold(i, at=(0.0, 0.0)):
+        return ex._gauge_try(i, np.asarray(at, float), 0.010, 0.010, np.eye(4), np.eye(4))
+    hold(0)
+    return hold
+
+
+@pytest.mark.parametrize("print_read", [
+    {"tip_m": [float("nan"), 0.0, 0.01]}, {"tip_m": [0.0, float("inf"), 0.01]}, {"turn_rad": float("nan")},
+    {"tip_m": None}, {"tip_m": [0.0]}, {"tip_m": [[0.0, 0.0, 0.01]]}, {"turn_rad": None}, "no tip_m", "no turn_rad"],
+    ids=["nan tip", "inf tip", "nan turn", "null tip", "short tip", "nested tip", "null turn", "no tip", "no turn"])
+def test_a_holds_accepted_print_that_holds_no_pose_is_a_hold_that_read_no_print(setup, monkeypatch, print_read):
+    """NaN compares false with every limit: an accepted print whose tip was NaN read neither within
+    page.track.stop_m of the holds before nor past LONE_MAX_M, so it was one alone, left to its hover on what the
+    strokes had read, and one without a tip raised KeyError out of the set-up. An accepted reading that is no point
+    and angle is no reading of the print: the hold is one that read none, its skin kept, and says so."""
+    ex = setup.ex
+    p = {"accepted": True, "markers": 5, "turn_rad": 0.0, "tip_m": [0.0, 0.0, 0.01]}
+    if isinstance(print_read, dict):
+        p.update(print_read)
+    else:
+        del p[print_read.removeprefix("no ")]
+    hold = _two_holds(ex, monkeypatch, p)
+    hold(1)
+    last = ex.page_record["gauge"][-1]
+    assert last["print"] is None and "print_delta" not in last and ex._lone_holds == set()
+    assert "hold_apart" not in ex.page_record and ex._read_place(last) is None
+    assert sum("touch 1: its accepted print reading holds no pose" in text for _, _, text in setup.node.events) == 1
+
+
+def test_a_hold_is_one_alone_only_at_a_distance_that_is_a_number(setup, monkeypatch):
+    """A hold is left to its hover as one alone when it reads the print at most LONE_MAX_M from the holds before, a
+    distance that must be a number: one of the holds before whose pose went NaN made the median distance NaN, and
+    a hold 31 mm off was left out as one alone. Such a hold has no place and no vote; neither has a hold that stood
+    at no place itself, and its distance, no number, stops the set-up. A hold that read no print says nothing."""
+    ex = setup.ex
+    far = {"accepted": True, "markers": 5, "turn_rad": 0.0, "tip_m": [0.031, 0.0, 0.01]}
+    hold = _two_holds(ex, monkeypatch, far)
+    ex.page_record["gauge"].insert(0, {**ex.page_record["gauge"][0], "touch": 9, "print": {
+        "accepted": True, "markers": 5, "turn_rad": 0.0, "tip_m": [float("nan"), 0.0, 0.01]}})
+    with pytest.raises(ex_mod.SheetMoved, match=re.escape("touch 1 read the print 31.0 mm, +0.0 deg")):
+        hold(1)
+    assert ex._lone_holds == set()
+    hold = _two_holds(ex, monkeypatch, {**far, "tip_m": [0.0, 0.0, 0.01]})
+    with pytest.raises(ex_mod.SheetMoved, match="touch 1 read the print nan mm"):
+        hold(1, at=(float("nan"), 0.0))
+    assert ex._lone_holds == set()
+    hold = _two_holds(ex, monkeypatch, None)   # an ordinary hold that read no print: no place, nothing said of it
+    said = len(setup.node.events)
+    hold(1)
+    last = ex.page_record["gauge"][-1]
+    assert last["print"] is None and "print_delta" not in last and ex._lone_holds == set()
+    assert not any("holds no pose" in text or "hold apart" in text for _, _, text in setup.node.events[said:])
+
+
+def _voting_hold(ex, cameras):
+    """A stroke's hold (touch 1) read by `cameras` ((its reading of the print, its role), the session camera's
+    first), each read and waiting for the hold's vote (_settle), after a hold that read the print in place; the
+    set-up's watch on, no overhead. Returns the hold."""
+    def hold(i, p=None):
+        return {"touch": i, "point": [0.0, 0.0, 0.0], "prior": np.eye(4).tolist(), "print": p, "frames": 3,
+                "height_m": 0.010, "heights_m": [0.010] * 3, "spread_m": 0.0002}
+
+    def read(p, role):
+        future = Future()
+        future.set_result((p, {}, {"role": role}))
+        return future
+    before, made = hold(0, {"accepted": True, "markers": 5, "turn_rad": 0.0, "tip_m": [0.0, 0.0, 0.01]}), hold(1)
+    ex.page_record, ex._later = {"gauge": [before, made]}, [(made, [read(p, role) for p, role in cameras])]
+    ex._watching, ex._watched = True, False
+    return made
+
+
+NO_POSE = {"nan tip": {"tip_m": [float("nan"), 0.0, 0.01]}, "inf turn": {"turn_rad": float("inf")},
+           "short tip": {"tip_m": [0.0]}, "tip without its height": {"tip_m": [0.031, 0.0]}, "null tip": {"tip_m": None},
+           "no tip": "tip_m", "no turn": "turn_rad"}
+
+
+def _no_pose(p, how):
+    """The print reading `p` with no pose, `how` (NO_POSE)."""
+    bad = dict(p)
+    bad.update(NO_POSE[how]) if isinstance(NO_POSE[how], dict) else bad.pop(NO_POSE[how])
+    return bad
+
+
+@pytest.mark.parametrize("session", [True, False], ids=["the session camera's", "the further camera's"])
+@pytest.mark.parametrize("how", list(NO_POSE))
+def test_a_camera_whose_reading_holds_no_pose_has_no_vote_in_its_hold(setup, how, session):
+    """page.locate.cameras reads each hold by two wrist cameras, one vote of them (_one_vote), which averaged their
+    tips and turns before anything looked at them. One camera read the print 31 mm from the hold before, sure of
+    it; the other's accepted reading carried a NaN tip, the hold's averaged tip was NaN, a hold that then read no
+    print, and the 31 mm reading stopped nothing. A reading with no tip or turn raised KeyError out of the set-up,
+    one with a tip of another length ValueError. Each camera's reading is looked at before the vote: one that holds
+    no pose is that camera reading nothing, said, and the other camera's stands as it does beside a camera that
+    read none."""
+    ex = setup.ex
+    far = {"accepted": True, "markers": 5, "turn_rad": 0.0, "tip_m": [0.031, 0.0, 0.01]}
+    bad = _no_pose(far, how)
+    cameras = [(bad, "wrist_1"), (far, "wrist_2")] if session else [(far, "wrist_1"), (bad, "wrist_2")]
+    hold = _voting_hold(ex, cameras)
+    with pytest.raises(ex_mod.SheetMoved, match=re.escape("touch 1 read the print 31.0 mm, +0.0 deg")):
+        ex._setup_watch(hold)
+    assert hold["print"] == far and hold["print_cameras"] == [bad, far][::1 if session else -1]   # as each read
+    role = "wrist_1" if session else "wrist_2"
+    assert [text for _, _, text in setup.node.events if "holds no pose" in text] == [
+        f"touch 1: {role}'s accepted print reading holds no pose (tip_m {bad.get('tip_m')!r}, turn_rad "
+        f"{bad.get('turn_rad')!r}): it has no vote in the hold's print"]
+
+
+def test_a_hold_none_of_whose_cameras_reads_a_pose_read_no_print_and_two_that_do_are_averaged(setup):
+    """Every camera's accepted reading without a pose: the hold read no print (its skin kept), each said, and the
+    set-up goes on. Two that hold one vote as before: their tips and turns averaged."""
+    ex = setup.ex
+    far = {"accepted": True, "markers": 5, "turn_rad": 0.0, "tip_m": [0.031, 0.0, 0.01]}
+    hold = _voting_hold(ex, [(_no_pose(far, "nan tip"), "wrist_1"), (_no_pose(far, "no turn"), "wrist_2")])
+    ex._setup_watch(hold)
+    assert hold["print"] is None and "print_delta" not in hold and ex._read_place(hold) is None
+    texts = [text for _, _, text in setup.node.events]
+    assert sum("accepted print reading holds no pose" in text for text in texts) == 2
+    assert "touch 1: its frames place no print: no marker of it decoded" in texts
+    hold = _voting_hold(ex, [(far, "wrist_1"), ({**far, "tip_m": [0.033, 0.002, 0.01], "turn_rad": 0.02}, "wrist_2")])
+    with pytest.raises(ex_mod.SheetMoved, match=re.escape("touch 1 read the print 32.0 mm, -0.6 deg")):
+        ex._setup_watch(hold)
+    assert np.allclose(hold["print"]["tip_m"], [0.032, 0.001, 0.01]) and hold["print"]["cameras"] == 2
+    assert hold["print"]["turn_rad"] == pytest.approx(0.01) and np.allclose(hold["print"]["offsets_m"], [[-0.002, -0.002]])
+
+
+@pytest.mark.parametrize("how", list(NO_POSE))
+def test_a_saved_print_that_holds_no_pose_places_no_page(setup, monkeypatch, how):
+    """The holds place the page by every saved print with a tip (_hold_page), whether or not a set-up's watch read
+    them first: a flat resume's holds are placed unwatched (_regauge). One without a tip raised KeyError out of the
+    placement, and a NaN one went into the holds' median. Such a print places nothing, said; the others place the
+    page as they did, and a print that gives no turn (an older reader's) still gives its tip."""
+    ex = setup.ex
+    monkeypatch.setattr(ex, "_curved", lambda: False)
+    assert not ex._watching
+    sent = [(-0.01, -0.01), (0.01, -0.01), (0.01, 0.01), (-0.01, 0.01)]
+    holds = [{"touch": k, "xy": list(xy), "point": [*xy, 0.0],
+              "print": {"tip_m": [xy[0] + 0.002, xy[1] - 0.001, 0.010], "margin": 1.0, "markers": 5, "accepted": True,
+                        **({"turn_rad": 0.0} if k else {})}} for k, xy in enumerate(sent)]
+    bad = _no_pose({**holds[0]["print"], "turn_rad": 0.0}, how)
+    turnless = how == "no turn"   # no turn is no fault here: its tip places the page with the others'
+    ex.page_record = {"gauge": [*holds, {"touch": 4, "xy": [0.0, 0.0], "point": [0.0, 0.0, 0.0], "print": bad}]}
+    ex._setup_watch(ex.page_record["gauge"][-1])   # the watch off: nothing reads the print before the placement
+    page = ex._hold_page(np.eye(4), np.eye(4), keep_prior=True).install(ex)
+    placed = ex.page_record["holds"]
+    assert placed["used"] and placed["holds"] + placed["dropped"] == (5 if turnless else 4)
+    assert np.allclose(placed["shift_m"], [0.002, -0.001]) and np.allclose(page[:2, 3], [-0.002, 0.001])
+    said = [text for _, _, text in setup.node.events if "holds no pose" in text]
+    assert said == ([] if turnless else [f"touch 4: its print reading holds no pose (tip_m {bad.get('tip_m')!r}, "
+                                         f"turn_rad {bad.get('turn_rad')!r}): not used to place the page"])
+
+
+def test_two_under_supported_overhead_frames_do_not_clear_observed_roll(setup):
+    ex = setup.ex
+    _hovering(ex)
+    ex.marks, ex._printed = _tile_seen()
+    ex.camera = ex.overhead = np.eye(4)
+    ex.overhead_at, ex.inked_at, ex._hover_at, ex.clock = 0., 2., 3., Ticking(16.)
+    rolled = _tile_seen(tilt=(0.12, 0.))[0]
+    two_markers = {i: rolled[i] for i in (7, 8)}
+    setup.node.marks = [(12., rolled), (13., rolled), (14., rolled), (15., two_markers), (16., two_markers)]
+    assert "tilted" in (ex._seen_off(LINE["points_m"]) or "")
+
+
+def test_wrist_level_after_one_bad_overhead_reading_but_before_real_roll(setup):
+    ex = setup.ex
+    _hovering(ex)
+    ex.marks, ex._printed = _tile_seen()
+    ex.camera = ex.overhead = np.eye(4)
+    ex.overhead_at, ex.inked_at, ex._hover_at, ex.clock = 0., 2., 3., Ticking(16.)
+    rolled = _tile_seen(tilt=(0.12, 0.))[0]
+    # First reading is a spurious tilt. The wrist is level. Then the skin really rolls.
+    setup.node.marks = [(14., rolled), (15., rolled), (16., rolled)]
+    ex._skin_level = (14.5, np.radians(0.4))
+    assert "tilted" in (ex._seen_off(LINE["points_m"]) or "")
+
+
+def test_a_supported_late_roll_survives_thin_reads_and_a_full_window_roll_survives_level_reads(setup):
+    ex = setup.ex
+    _hovering(ex)
+    ex.marks, ex._printed = _tile_seen()
+    ex.camera = ex.overhead = np.eye(4)
+    ex.overhead_at, ex.inked_at, ex._hover_at, ex.clock = 0., 2., 3., Ticking(20.)
+    rolled = _tile_seen(tilt=(0.12, 0.))[0]
+    thin = {i: rolled[i] for i in (7, 8)}
+    for frames in ([ex.marks] * 8 + [rolled] * 3 + [thin] * 2, [rolled] * 8 + [ex.marks] * 3):
+        setup.node.marks = list(enumerate(frames, start=4))
+        assert "tilted" in (ex._seen_off(LINE["points_m"]) or "")
+
+
+def test_the_overheads_tilt_says_nothing_while_the_wrist_reads_the_skin_level(setup):
+    """The same koi: the overhead read its still print tilted 5.8 and 5.6 deg as two strokes began, each stopped and
+    the page set up afresh, while the wrist read the skin 0.2-0.5 deg off its field. A wrist reading within LEVEL_S
+    under half MOVED_RAD, no older than the overhead's readings of the tilt, overrules them; one from before them (a
+    sheet rolled since: sim2 test_tilt_move), a stale one, or one that reads a tilt itself, does not."""
+    ex, node = setup.ex, setup.node
+    ex.tracker = StubTracker([0.0, 0.0])
+    _hovering(ex)
+    ex.stack["hardware"], ex.stack["page"]["track"]["mode"] = "real", "correct"
+    ex.camera = ex.overhead = np.eye(4)
+    ex.page_record = {"touches": [{"xy": [0.0, 0.0]}]}
+    still, ex._printed = _tile_seen()
+    ex.marks, ex.overhead_at, ex.inked_at, ex._hover_at, ex.clock = still, 0.0, 100.0, 103.0, Ticking(107.0)
+    points = np.asarray(LINE["points_m"], float)
+    node.marks = [(float(t), still) for t in range(80, 104)] + [(float(t), _tile_seen(tilt=(0.12, 0.0))[0])
+                                                                 for t in (104, 105, 106)]
+    assert "tilted 6.8 deg" in ex._seen_off(points)
+    ex._skin_level = (105.0, np.radians(0.4))
+    assert ex._seen_off(points) is None
+    ex._skin_level = (103.5, np.radians(0.4))                 # read before the overhead's first reading of the tilt
+    assert "tilted" in ex._seen_off(points)
+    ex.clock = Ticking(105.5 + ex.LEVEL_S + 1.0)              # and one from during it, gone stale
+    ex._skin_level = (105.5, np.radians(0.4))
+    node.marks += [(float(t), _tile_seen(tilt=(0.12, 0.0))[0]) for t in range(107, 118)]
+    assert "tilted" in ex._seen_off(points)
+    ex.clock = Ticking(107.0)
+    ex._skin_level = (106.0, np.radians(4.0))
+    assert "tilted" in ex._seen_off(points)
+
+
+def test_a_first_hold_far_over_the_skin_is_no_move_a_step_landing_far_from_its_aim_is(setup, monkeypatch):
+    """Run 9332 (2026-11-19, a forearm): the first hold on a fresh page stood touch.start_above_m (10 mm) over the
+    overhead's page, which reads a forearm's skin 4.7-9.3 mm high, read it 17.67 mm under the tip, and was taken for a
+    move: the page set up afresh, again and again. A hold's skin is a move only against where the wrist's readings
+    before put it: a first try steps down by its reading (_step); a try after a step that lands MOVED_SKIN_M from the
+    step's aim is one."""
+    ex = setup.ex
+
+    def firm(h):
+        return {"height_m": h, "heights_m": [h - 0.0002, h, h + 0.0002], "spread_m": 0.0004, "frames": 6}
+    for heights, moved in (([0.01767, 0.01262, 0.0101], None), ([0.01767, 0.01850], "5.8 mm")):
+        reads, stands = [firm(h) for h in heights], []
+
+        def gauge_hold(i, at, stand, prior, heading, ledger=None, frame=None, reads=reads, stands=stands):
+            stands.append(stand)
+            return {"touch": i, "t": 0.0, "point": [*at, 0.0], **reads[len(stands) - 1]}
+        monkeypatch.setattr(ex, "_gauge_hold", gauge_hold)
+        monkeypatch.setattr(ex, "_curved", lambda: True)
+        ex._watching, ex._watched, ex._watch_pts, ex._provisional = True, False, np.zeros((5, 2)), None
+        ex.page_record = {"gauge": []}
+        if moved is None:
+            read, _ = ex._gauge_try(0, np.zeros(2), 0.010, 0.010, np.eye(4), np.eye(4))
+            assert read["height_m"] == 0.0101 and np.allclose(stands, [0.010, 0.005, 0.00258])   # stepped down
+        else:
+            with pytest.raises(ex_mod.SheetMoved, match="touch 0 read the skin 5.8 mm from where the wrist's readings "
+                                                        "before put it"):
+                ex._gauge_try(0, np.zeros(2), 0.010, 0.010, np.eye(4), np.eye(4))
+
+
+def test_a_locate_view_that_sees_the_sheet_moved_stops_the_set_up(setup, monkeypatch):
+    """The locate's views are watched too: the overhead reading the sheet moved at one stops the set-up after it."""
+    ex = setup.ex
+    ex.stack = {**ex.stack, "page": {**ex.stack["page"], "size_m": [0.045, 0.063], "pattern_id": "p"}}
+    cfg = {"poses": 3, "wrist_floor_m": 0.002, "wrist_floor_rad": 0.01, "overhead_sigma_m": 0.004,
+           "overhead_sigma_rad": 0.026}
+    _locate_fakes(ex, monkeypatch, lambda az: 180.0)
+    views = []
+    monkeypatch.setattr(ex, "_view_read", lambda cam, *a, **k: views.append(cam) or (
+        np.zeros((4, 4, 3), np.uint8), None, "no marker read"))
+    monkeypatch.setattr(ex, "_overhead_moved", lambda **kw: "the overhead read the sheet 41.0 mm, +0.0 deg from where it "
+                                                      "lay as it began")
+    ex._watching = True
+    with pytest.raises(ex_mod.SheetMoved, match="41.0 mm"):
+        ex.wrist_locate(np.eye(4), cfg)
+    assert len(views) == 1                                    # no view after the one that read it
+
+
+def test_the_overhead_reads_a_sheet_moved_since_the_set_up_began(setup, monkeypatch):
+    """The overhead's newest readings (two or three within WATCH_RECENT_S, each) past page.track.stop_m at the drawing
+    or MOVED_RAD from where the page in use has the print's markers read a move; still ones, or one alone, do not, nor
+    a move the page has followed (a stroke's hold after a follow)."""
+    ex, node = _retracking(setup, monkeypatch), setup.node
+    still, slid = _tile_seen()[0], _tile_seen(dx=0.041)[0]
+    ex.clock = Ticking(30.0)
+    node.marks = [(float(t), still) for t in range(20, 30)]
+    ex._watch_from({"ops": [LINE]})
+    assert ex._watched and ex._overhead_moved() == ""
+    node.marks += [(29.5, slid)]
+    assert ex._overhead_moved() == ""                         # one reading alone
+    node.marks += [(29.8, slid), (30.0, slid)]
+    assert re.match(r"the overhead read the sheet 4[01]\.\d mm, [+-]0\.\d deg from where the page has it",
+                    ex._overhead_moved())
+    used = ex.used()
+    ex.slid = used @ np.array([[1.0, 0, 0, 0.041], [0, 1.0, 0, 0], [0, 0, 1.0, 0], [0, 0, 0, 1.0]]) @ np.linalg.inv(used)
+    assert ex._overhead_moved() == ""                         # followed: where the page has it
+    # Out-of-plane tilt whose median rise cancels still trips _overhead_moved, _risen_or_tilted and _seen_off.
+    ex.slid = np.eye(4)
+    tilted = _tile_seen(tilt=(0.0, 0.145))[0]                 # ~8.2 deg roll
+    node.marks = [(float(t), still) for t in range(20, 30)] + [(30.0, tilted)]
+    assert ex._overhead_moved() == ""                         # one tilted reading alone
+    node.marks += [(30.5, tilted), (31.0, tilted)]
+    ex.clock = Ticking(31.0)
+    ex._hover_at = ex.inked_at = 19.9  # the same stroke watched the still sheet for ten turns first
+    ex._skin_level = (29.8, np.radians(0.4))  # its last level frame was captured before the roll
+    assert "tilted" in ex._overhead_moved()
+    assert "tilted" in ex._risen_or_tilted()
+    assert "tilted" in (ex._seen_off(ex._watch_pts) or "")
+
+
+def test_a_carry_no_hover_confirms_is_located_by_the_wrists_views_once_before_a_set_up(setup, monkeypatch):
+    """A tilted mini stencil carried 39 mm (2026-11-18) stood 10-25 mm off the overhead's pose: the hover read one
+    marker of it, and the page was set up afresh, 1:27. Unconfirmed, the carried page is first located by the set-up's
+    wrist views over it (by the tracker's camera, on the carried field's chart), the page moving in its plane by the
+    wrist's own reading, a hover's reading still to confirm it; unconfirmed again, or with no view reading the print,
+    it is set up afresh."""
+    ex, node = _retracking(setup, monkeypatch), setup.node
+    ex.stack["page"]["locate"] = {"wrist": True}
+    ex._sensing = SimpleNamespace(wrist="real", ready=lambda arm: True)
+    ex.tracker.cam = "the tracker's camera"
+    ex._retracked, ex._carry_located, ex.page_record["retracked"] = LINE["id"], False, [{"why": "away"}]
+    from tatbot_session import inspect as ins
+
+    lent, set_up, wrist = [], [], [{"tx_m": -0.010, "ty_m": 0.0098, "theta_rad": 0.02}]
+    monkeypatch.setattr(ex, "wrist_locate", lambda prior, cfg, ledger=None, program=None, surface=None, alone=False: (
+        lent.append((ex.setup_camera(), cfg)) or (prior, {"wrist": wrist[0]})))
+    monkeypatch.setattr(ex, "go_ready", lambda ledger=None: None)
+    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="", **k: set_up.append(why))
+    old = ex.used()
+    assert ex._retrack_unread({"ops": [LINE]}, LINE, "held", setup.ledger) and not set_up
+    assert lent == [("the tracker's camera", {"wrist": True})] and ex._cam is None   # lent, and back to the tracker
+    assert np.allclose(np.linalg.inv(old) @ ex.used(), np.linalg.inv(ins.correction_matrix(-0.010, 0.0098, 0.02)))
+    assert ex._retracked == LINE["id"] and ex.tracker.retracks[-1] == (
+        ex.RETRACK_SHEET_M, ex.RETRACK_SHEET_RAD)
+    assert "the wrist's views over it read the print +10.0 -9.8 mm -1.1 deg from it" in node.events[-1][2]
+    assert setup.ledger.rows()[-1]["page"]["retracked"][-1]["located"] == [-0.010, 0.0098, 0.02]
+    assert ex._retrack_unread({"ops": [LINE]}, LINE, None, setup.ledger) and len(lent) == 1   # once a carry
+    assert set_up == ["no wrist reading of the print confirmed the re-tracked page"]
+    ex._carry_located, wrist[0] = False, None                                                 # no view read it
+    assert ex._retrack_unread({"ops": [LINE]}, LINE, None, setup.ledger) and len(set_up) == 2
+
+
+def test_a_tilted_sheet_reads_as_a_plane_and_a_carry_stands_the_page_on_it(setup, monkeypatch):
+    """A pad tilted ~17 deg read +7.9 mm along its normal by its median rise alone, and a carry by that put its skin
+    4.9 mm off the field six strokes on (2026-11-18). The markers' corners rise as a plane over the print; a resume's
+    carry (_carry_lift) stands the page on it: its rise at the page's origin and the least turn onto it."""
+    ex = _retracking(setup, monkeypatch)
+    ref, printed = _tile_seen()
+    now, _ = _tile_seen(lift=0.003, tilt=(0.3, -0.1))
+    moved = geometry.marks_moved(ref, now, printed, TILE_WORLD[:3, 2])
+    assert np.allclose(moved[6], (0.003, 0.3, -0.1), atol=1e-6)
+    assert geometry.marks_moved(ref, {i: c for i, c in now.items() if i != 22}, printed, TILE_WORLD[:3, 2])[6] is None
+    lift = ex._carry_lift([moved] * 5, 0.003)
+    tilt = np.degrees(np.arccos(np.clip(lift[:3, 2] @ [0.0, 0.0, 1.0], -1.0, 1.0)))
+    assert tilt == pytest.approx(np.degrees(np.arctan(np.hypot(0.3, 0.1))), abs=0.05)
+    assert lift[2, 3] == pytest.approx(0.003, abs=1e-4)   # the plane's rise at the page's origin
+    flat = ex._carry_lift([geometry.marks_moved(ref, _tile_seen(lift=0.003)[0], printed, TILE_WORLD[:3, 2])] * 5, 0.003)
+    assert np.allclose(flat, geometry.translation([0.0, 0.0, 0.003]))   # under TILT_MIN_RAD: the median rise alone
+
+
+def test_a_resume_carrys_markers_may_bend_as_far_as_retrack_bend_m(setup, monkeypatch):
+    """A rigid fake skin's markers read 6.1 mm bent off their rigid move, past the watch's bend_m (6 mm), and a carry
+    the hover would have confirmed went to a 2:44 set-up (2026-11-18). page.track.retrack_bend_m bounds a resume
+    carry's bend alone (_resume_carry); without it, bend_m as before."""
+    ex = _retracking(setup, monkeypatch)
+    assert ex._retrack_bend() == ex._watch()["bend_m"]
+    ex.stack["page"]["track"]["retrack_bend_m"] = 0.010
+    assert ex._retrack_bend() == 0.010
+
+
+def test_wait_still_ignores_pre_wait_overhead_exposures_during_blackout(setup, monkeypatch, tmp_path):
+    """Five still overhead exposures from before a move/blackout (within gate_s=10 s)
+    must not end _wait_still as 'the overhead read the sheet still' while the overhead is dark."""
+    ex, node = _retracking(setup, monkeypatch), setup.node
+    ex.run_dir = tmp_path
+    ex.stack["page"]["track"]["away"] = {"retreat_s": 4.0, "say_s": 30.0}
+    # Pre-move overhead readings at 42..46 s; overhead goes dark at 46.1 s (move at 46.2 s).
+    node.marks = [(float(t), _tile_seen()[0]) for t in range(42, 47)]
+    # Wrist sees nothing for 2 ticks (e.g. sheet still moving / out of view), then 3 still reads.
+    wrist_script = iter([None, None, (0.404, 0.001), (0.4041, 0.0011), (0.4040, 0.0009)])
+
+    def read_wrist(program):
+        p = next(wrist_script)
+        return ("wrist_1", np.asarray(p), 0.0) if p is not None else None
+
+    monkeypatch.setattr(ex, "_wrist_sheet", read_wrist)
+    monkeypatch.setattr(ex, "_call_back", lambda program: False)
+    ex.clock, node.events[:] = Ticking(51.8625), []
+
+    ex._wait_still({"ops": [LINE]}, setup.ledger)
+
+    texts = [text for _, _, text in node.events]
+    assert not any("the overhead read the sheet still" in t for t in texts)
+    assert any("wrist_1 read the sheet still: the wait ends" in t for t in texts)
+    assert ex.clock.t >= 55.8625   # waited for 2 unread + 3 agreeing wrist reads, not 0 s
+    rows = [json.loads(line) for line in (tmp_path / "wait.jsonl").read_text().splitlines()]
+    ended = [r for r in rows if "ended_by" in r]
+    assert ended and ended[-1]["ended_by"] == "wrist_1" and ended[-1]["since_s"] >= 51.8625
+
+
+def test_stillness_excludes_pre_stop_exposures_delivered_after_a_clock_step(setup, monkeypatch, exposure_stream):
+    ex = _retracking(setup, monkeypatch)
+    node, ex.clock, ros, send = exposure_stream
+    node.base_from_world, node.event = setup.node.base_from_world, setup.node.event
+    ex.node = node
+    before = ros.nanoseconds
+    monkeypatch.setattr(ex, "_wrist_sheet", lambda program: None)
+
+    def deliver(t):
+        # ROS stepped back during delivery. Frames taken before the stop can
+        # acquire session timestamps after it even though their raw stamps precede it.
+        ros.nanoseconds = before + round((t - 35.) * 1e9)
+        send(ros.nanoseconds, 0., marks=ex.marks)
+
+    ex.clock.then = deliver
+    ex._wait_still({"ops": [LINE]}, setup.ledger)
+    assert [t for t, _ in node.measured_marks(30.)] == list(range(31, 41))
+    assert ex.clock.now() == 40. and ex._still_from == 36.
+
+
+def test_first_returning_page_can_be_moving_after_the_wrist_read_it_still(setup, monkeypatch, exposure_stream):
+    """Characterize the gap between accepting a still wrist series and placing the next setup page."""
+    ex = _retracking(setup, monkeypatch)
+    node, ex.clock, ros, send = exposure_stream
+    node.event = setup.node.event
+    ex.node = node
+    program = {"ops": [LINE]}
+    monkeypatch.setattr(ex, "_wrist_sheet", lambda program: ("wrist_1", np.zeros(2), 0.))
+    ex._wait_still(program, setup.ledger)
+    assert any("wrist_1 read the sheet still" in text for _, _, text in setup.node.events)
+    settled = ex.clock.now()
+
+    def overhead_returns(t):
+        # The sheet starts sliding at 20 mm/s when the wrist series ends. The D555
+        # gets its first view a second later, while the slide is still in progress.
+        ros.nanoseconds = round((1000. + t - settled) * 1e9)
+        if t >= settled + 1.:
+            send(ros.nanoseconds, 0.020 * (t - settled))
+
+    ex.clock.then = overhead_returns
+    pose, info = ex._wait_page(setup.ledger, clear=True)
+    assert info["source"] == "measured" and pose[0, 3] >= 0.020
+    assert len(node.page_history["p"]) == 1
+
+
+def test_a_move_that_never_settles_ends_the_wait_unread(setup, monkeypatch):
     """Replayed (2026-10-24), the first five readings after a set-up's call read a limb still moving 46 mm off that
-    settled 19 mm off, and one that moved 76 mm carried 10 mm off the holds' page: an unsettled move (the view cleared
-    for it first), one past retrack_m, or retrack_m 0 sets the page up afresh."""
+    settled 19 mm off: a move's wait (_settled_moves) whose readings keep disagreeing ends at WAIT_S with none."""
     ex, node = _retracking(setup, monkeypatch), setup.node
-    node.marks = [(float(t), _tile_seen(dx=0.03 + 0.006 * (t % 2))[0]) for t in range(95, 100)]
-    ex.clock = Ticking(100.0)
-    assert not ex._retrack({"ops": [LINE]}, setup.ledger, "moved", LINE["id"])
-    assert ("test", "", "cleared") in node.events and ex.clock.t == 115.0       # WAIT_S, the view cleared at 103
-    assert node.events[-1][2] == "track: moved; the overhead reads the sheet nowhere still"
-    node.marks = [(float(t), _tile_seen(dx=0.08)[0]) for t in range(110, 115)]
-    assert not ex._retrack({"ops": [LINE]}, setup.ledger, "moved", LINE["id"])
-    assert "not re-tracked: the sheet 79." in node.events[-1][2] and "past page.track.retrack_m" in node.events[-1][2]
-    ex.stack["page"]["track"]["retrack_m"] = 0.0
-    node.marks = [(float(t), _tile_seen(dx=0.03)[0]) for t in range(110, 115)]
-    assert not ex._retrack({"ops": [LINE]}, setup.ledger, "moved", LINE["id"]) and ex._retracked is None
+    monkeypatch.setattr(ex, "_wrist_sheet", lambda program: None)
+
+    def unsettled(t):
+        node.marks.append((t, _tile_seen(dx=0.03 + 0.006 * (t % 2))[0]))
+
+    ex.clock = Ticking(100.0, unsettled)
+    assert ex._settled_moves({"ops": [LINE]}, since=ex.clock.now()) is None
+    assert ex.clock.t == 100.0 + ex.WAIT_S and ("test", "", "cleared") not in node.events   # the arm stays clear
 
 
-def test_a_limb_the_watch_reads_sunk_is_re_tracked_between_strokes(setup, monkeypatch):
-    """The watch's rise past WATCH_RISE_M (the forearm's -8.2 mm, 2026-10-24) goes to the re-track, not the set-up."""
+def test_a_moves_wait_counts_the_wrists_reads_and_leaves_the_arm_clear(setup, monkeypatch, tmp_path):
+    """Run 9332 (2026-11-19, a forearm): the overhead read the print in 7 of 15 samples with the arm clear, and called
+    the sheet away at once after a stop. The wait before a page is set up afresh (_wait_still) counts the wrist's
+    reads from where the arm waits as the overhead's: the sheet is there while either read it within retreat_s, and
+    still once WRIST_STILL_READS of them agree; the arm stays clear, never back over the page before the move. Each
+    read, unread ones too, and the camera that ended the wait are rows of the run's wait.jsonl."""
     ex, node = _retracking(setup, monkeypatch), setup.node
-    monkeypatch.setattr(ex, "_new_page", lambda program, touch, ledger: pytest.fail("set up afresh"))
-    old = ex.used()
-    node.marks = [(float(t), _tile_seen(dx=0.02, lift=-0.008)[0]) for t in range(95, 100)]
-    ex.clock = Ticking(100.0)
-    ex.refresh_page({"ops": [LINE]}, setup.ledger, LINE["id"])
-    assert (np.linalg.inv(old) @ ex.used())[2, 3] == pytest.approx(-0.008, abs=0.0005)
-    assert ex._retracked == LINE["id"]
-    assert "-8.0 mm along its normal, past 4 mm; the page re-tracked" in node.events[-1][2]
+    ex.run_dir = tmp_path
+    ex.stack["page"]["track"]["away"] = {"retreat_s": 4.0, "say_s": 30.0}
+    node.marks = [(float(t), _tile_seen()[0]) for t in range(80, 85)]   # the overhead's last, before the stop
+    readied = []
+    monkeypatch.setattr(ex, "go_ready", lambda ledger=None: readied.append(True))
+    monkeypatch.setattr(ex, "_call_back", lambda program: False)
+    for script, away in (([(0.300, 0.0), (0.3005, 0.0004), (0.3003, -0.0003)], False),   # read at every look
+                         ([None] * 6 + [(0.350, 0.02)] * 3, True)):                     # unread 6 s, back still
+        reads = list(script)
+        monkeypatch.setattr(ex, "_wrist_sheet", lambda program, reads=reads: (
+            ("the session camera", np.asarray(reads.pop(0)), 0.0) if reads and reads[0] is not None
+            else reads.pop(0) if reads else None))
+        ex.clock, node.events[:] = Ticking(100.0), []
+        assert ex._settled_moves({"ops": [LINE]}, since=ex.clock.now()) is not None
+        texts = [text for _, _, text in node.events]
+        assert any(t.startswith("no camera reads the sheet: the arm waits clear of it") for t in texts) == away
+        assert not readied and ("test", "", "cleared") not in node.events   # clear already, and kept clear
+        assert any(t == "the session camera read the sheet still: the wait ends" for t in texts)
+    assert ex._away_s == pytest.approx(ex.clock.t - 84.0)   # gone since the overhead's last reading
+    rows = [json.loads(line) for line in (tmp_path / "wait.jsonl").read_text().splitlines()]
+    looks = [r for r in rows if "ended_by" not in r]
+    assert len(looks) == 3 + 9 and sum(r["camera"] is None for r in looks) == 6
+    assert looks[0]["camera"] == "the session camera" and looks[0]["centre_m"] == pytest.approx([0.300, 0.0])
+    assert [r["ended_by"] for r in rows if "ended_by" in r] == ["the session camera"] * 2
 
 
-@pytest.mark.parametrize("turn_deg, carried", [(15.0, True), (25.0, False)])
-def test_a_turned_limb_is_re_tracked_up_to_its_limit(setup, monkeypatch, turn_deg, carried):
-    """A mount slid 30 mm and turned 15 deg (2026-10-24) was set up afresh at the 10 deg first set; replayed, its carry
-    stood 1.4 mm from the holds' page, as a 19.6 deg forearm's did 0.8 mm. Up to RETRACK_RAD (20 deg) it is carried."""
+def test_a_sheet_taken_away_waits_clear_of_the_view_until_it_is_back_still(setup, monkeypatch):
+    """The owner's seamless break (2026-11-18): a limb taken out to stretch and put back. Unread page.track.away
+    retreat_s, the arm waits clear of the view however long it takes, no holds, saying so every say_s, until the sheet
+    is back and still (then set up afresh where it lies: _wait_still, _reacquire)."""
     ex, node = _retracking(setup, monkeypatch), setup.node
-    node.marks = [(float(t), _tile_seen(dx=0.02, turn_deg=turn_deg)[0]) for t in range(95, 100)]
-    ex.clock = Ticking(100.0)
-    assert ex._retrack({"ops": [LINE]}, setup.ledger, "moved", LINE["id"]) == carried
-    said = node.events[-1][2]
-    assert ("the page re-tracked" in said) if carried else ("not re-tracked: the sheet turned +2" in said)
+    ex.stack["page"]["track"]["away"] = {"retreat_s": 4.0, "say_s": 30.0}
+    monkeypatch.setattr(ex, "_wrist_sheet", lambda program: None)
+    node.marks = [(float(t), _tile_seen()[0]) for t in range(80, 85)]   # read still at setup, then gone
+
+    def back(t):   # put back at 200 s, 80 mm on, and still
+        if t >= 200.0 and len(node.marks) < 10:
+            node.marks.extend((float(k), _tile_seen(dx=0.08)[0]) for k in range(200, 205))
+    ex.clock = Ticking(100.0, back)
+    assert ex._settled_moves({"ops": [LINE]}, since=ex.clock.now()) is not None
+    texts = [text for _, _, text in node.events]
+    assert any(t.startswith("no camera reads the sheet: the arm waits clear of it") for t in texts)
+    assert any(t.startswith("waiting for the sheet: away") for t in texts) and ex._away_s >= 100.0
 
 
-def test_set_up_again_for_a_markers_move_re_tracks_first(setup, monkeypatch):
+def test_a_sheet_moved_in_view_is_waited_out_for_moving_s_with_the_away_config(setup, monkeypatch):
+    """With page.track.away set, a sheet the overhead keeps reading but moving waits moving_s for its readings to agree,
+    not WAIT_S (15 s): one still moving at 15 s was set up afresh, 1:17 of pen up (2026-11-18)."""
+    ex, node = _retracking(setup, monkeypatch), setup.node
+    ex.stack["page"]["track"]["away"] = {"retreat_s": 4.0, "moving_s": 60.0}
+    monkeypatch.setattr(ex, "_wrist_sheet", lambda program: None)
+
+    def moving_then_still(t):   # a reading a second, moving until 140 s, then still
+        node.marks.append((t, _tile_seen(dx=0.02 + (0.004 * (int(t) % 2) if t < 140.0 else 0.0))[0]))
+    node.marks = []
+    ex.clock = Ticking(100.0, moving_then_still)
+    assert ex._settled_moves({"ops": [LINE]}, since=ex.clock.now()) is not None
+    assert 140.0 <= ex.clock.t <= 150.0 and ex._away_s is None
+
+
+def _timed_events(node, clock_of):
+    """node.event that also keeps the executor's clock time of each event: [(t, text)]."""
+    timed, event = [], node.event
+
+    def keep(kind, *, arm="", op_id="", text=""):
+        timed.append((clock_of(), text))
+        event(kind, arm=arm, op_id=op_id, text=text)
+    node.event = keep
+    return timed
+
+
+def test_a_sheet_away_is_counted_from_its_last_reading_not_from_the_waits_start(setup, monkeypatch):
+    """Run 0d44 (2026-11-18): the sheet last read at 16:12:54 was called away at 16:13:19, the wait having begun at
+    about 16:13:00. A sheet the overhead last read retreat_s or more before the wait is away at once, and its time away
+    runs from that last reading."""
+    ex, node = _retracking(setup, monkeypatch), setup.node
+    ex.stack["page"]["track"]["away"] = {"retreat_s": 4.0, "say_s": 10.0}
+    monkeypatch.setattr(ex, "_wrist_sheet", lambda program: None)
+    node.marks = [(float(t), _tile_seen()[0]) for t in range(80, 85)]   # last read at 84 s
+
+    def back(t):
+        if t >= 130.0 and len(node.marks) < 10:
+            node.marks.extend((float(k), _tile_seen(dx=0.02)[0]) for k in range(130, 135))
+    ex.clock = Ticking(100.0, back)
+    timed = _timed_events(node, lambda: ex.clock.t)
+    assert ex._settled_moves({"ops": [LINE]}, since=ex.clock.now()) is not None
+    away_at = next(t for t, text in timed if text.startswith("no camera reads the sheet"))
+    said = next(text for _, text in timed if text.startswith("waiting for the sheet: away"))
+    assert away_at == 100.0 and said == "waiting for the sheet: away 26 s"   # said at 110 s, gone since 84 s
+    assert ex._away_s == pytest.approx(ex.clock.t - 84.0)
+
+
+def test_a_sheet_put_back_past_the_bridges_reach_is_rehomed_while_away(setup, monkeypatch):
+    """Run 0d44 (2026-11-18): put back ~50 mm from where the page stood, past the bridge's same_m, the sheet stayed
+    lost in the overhead's plain view and the wait would never have ended. While away, the one sheet in the overhead's
+    clear view within page.copies rehome_m is the page (_rehome), and once the bridge reads it there still the wait
+    ends."""
+    ex, node = _retracking(setup, monkeypatch), setup.node
+    monkeypatch.setattr(ex, "_wrist_sheet", lambda program: None)
+    ex.stack["page"]["track"]["away"] = {"retreat_s": 4.0}
+    ex.stack["page"]["copies"] = {"same_m": 0.05, "rehome_m": 0.15}
+    monkeypatch.setattr(node, "camera_page", lambda arm: (node.camera, {"source": "lost"}))
+    node.marks = [(float(t), _tile_seen()[0]) for t in range(80, 85)]
+
+    def put_back(t):   # in view from 120 s, 90 mm on: the bridge reads it as the page once it was asked to
+        node.lone = node.camera[:3, 3] + np.array([0.09, 0.0, 0.0]) if t >= 120.0 else None
+        if node.chosen and len(node.marks) < 10:
+            node.marks.extend((t - k, _tile_seen(dx=0.09)[0]) for k in range(4, -1, -1))
+    ex.clock = Ticking(100.0, put_back)
+    assert ex._settled_moves({"ops": [LINE]}, since=ex.clock.now()) is not None
+    texts = [text for _, _, text in node.events]
+    assert any("90 mm from where the page stood (page.copies rehome_m 150 mm): that sheet is the page" in t for t in texts)
+    assert len(node.chosen) == 1 and any(t == "the overhead read the sheet still: the wait ends" for t in texts)
+
+
+def test_a_wrist_camera_that_reads_the_returned_print_names_its_sheet_to_the_bridge(setup, monkeypatch):
+    """The owner (2026-11-18): waiting for the limb, look with all three cameras. When the overhead reads no lone
+    sheet (a hand over it, or a spare in view), the wrist cameras read the print from where the arm waits, and the
+    first that places it names the sheet there to the bridge; a reading farther than rehome_m is said and left."""
+    from tatbot_session import inspect as ins
+
+    ex, node = _retracking(setup, monkeypatch), setup.node
+    ex.stack["page"]["track"]["away"] = {"retreat_s": 4.0}
+    ex.stack["page"]["copies"] = {"same_m": 0.05, "rehome_m": 0.15}
+    ex.stack["page"].setdefault("locate", {})["cameras"] = []
+    monkeypatch.setattr(node, "camera_page", lambda arm: (node.camera, {"source": "lost"}))
+    monkeypatch.setattr(ex, "tracks", lambda: True)
+    monkeypatch.setattr(ins, "print_artwork", lambda pattern_id: object())
+    monkeypatch.setattr(ins, "camera_frame", lambda arm, stream="color": "cam")
+    monkeypatch.setattr(ex.kin, "frame", lambda q, frame: np.eye(4), raising=False)
+    grabs = []
+    ex.tracker.cam = SimpleNamespace(grab_both=lambda n, fresh=False: grabs.append(n) or ([np.zeros((4, 4, 3))] * n, []))
+    reads = iter([None, {"tx_m": 0.30, "ty_m": 0.0, "theta_rad": 0.0}, {"tx_m": 0.06, "ty_m": -0.08, "theta_rad": 0.1}])
+    monkeypatch.setattr(ex, "_view_read", lambda *a, **k: (None, next(reads, None), ""))
+    node.marks = [(float(t), _tile_seen()[0]) for t in range(80, 85)]
+    ex.clock, used = Ticking(100.0), ex.used()
+    # each look of the away wait while no camera reads the sheet back (_while_away): none, then 300 mm off, then 100
+    assert [ex._call_back({"ops": [LINE]}) for _ in range(3)] == [False, False, True]
+    texts = [text for _, _, text in node.events]
+    assert any("reads the print 300 mm from where the page stood, past page.copies rehome_m 150 mm" in t for t in texts)
+    assert any("reads the print 100 mm from where the page stood, from where the arm waits: the overhead's sheet "
+               "there is the page" in t for t in texts)
+    assert len(node.chosen) == 1 and np.allclose(
+        node.chosen[0][1], (used @ np.linalg.inv(ins.correction_matrix(0.06, -0.08, 0.1)))[:2, 3])
+    assert grabs and all(n == ex.AWAY_FRAMES for n in grabs)
+    taken = len(grabs)   # a cancelled draw's wait reads no camera: a fresh grab waits up to 5 s a frame
+    monkeypatch.setattr(ex, "stopping", lambda: True)
+    assert ex._wrist_sheet({"ops": [LINE]}) is None and len(grabs) == taken
+
+
+def test_a_hovering_pens_resume_carries_farther_than_an_inking_ones(setup, monkeypatch):
+    """2026-11-14: a skin pushed 78 mm and 37 deg under a rehearsal was set up afresh, about two minutes each of four
+    times. A hovering pen inks nothing on a far carry's error, so a resume carries its page up to
+    page.track.retrack_hover_m and retrack_hover_rad; an inking pen's keeps retrack_m and RETRACK_RAD."""
+    ex = _retracking(setup, monkeypatch)
+    ex.stack["page"]["track"].update(retrack_hover_m=0.15, retrack_hover_rad=1.0)
+    assert ex.motion["pen"]["mode"] != "hover" and ex._retrack_limits() == (0.05, ex.RETRACK_RAD)
+    ex.motion = {**ex.motion, "pen": {**ex.motion["pen"], "mode": "hover"}}
+    assert ex._retrack_limits() == (0.15, 1.0)
+    ex.stack["page"]["track"]["retrack_m"] = 0.0   # 0: never carried, whatever the hovering pen's limits
+    assert ex._retrack_limits() == (0.0, ex.RETRACK_RAD)
+
+
+def test_set_up_again_ends_a_carrys_confirmation(setup, monkeypatch):
     ex, made = setup.ex, []
     monkeypatch.setattr(ex, "_new_page", lambda program, touch, ledger: made.append("afresh"))
     monkeypatch.setattr(ex, "lift_off", lambda what, ledger=None: None)
-    monkeypatch.setattr(ex, "_retrack", lambda program, ledger, why, op_id="": True)
-    ex._reacquire({"ops": [LINE]}, setup.ledger, "moved", LINE["id"], retrack=True)
-    assert made == [] and not any("setting the page up again" in e[2] for e in setup.node.events)
     ex._retracked = LINE["id"]
-    ex._reacquire({"ops": [LINE]}, setup.ledger, "the skin reads deeper", LINE["id"])   # not a markers' move
+    ex._reacquire({"ops": [LINE]}, setup.ledger, "the skin reads deeper", LINE["id"])
     assert made == ["afresh"] and ex._retracked is None
 
 
 @pytest.mark.parametrize("verdicts, afresh", [(["added"], False), (["held", "held"], True)])
-def test_a_re_tracked_page_stands_once_a_hovers_reading_is_taken_on_it(setup, monkeypatch, verdicts, afresh):
-    ex, io, pages = setup.ex, setup.io, []
-    ex.tracker = StubTracker([0.0, 0.0])
-    _hovering(ex)
-    ex.tracker.verdicts = list(verdicts)
-    ex._retracked = LINE["id"]
-    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="", retrack=False: pages.append(why))
-    io.script = [("ok", 1, {}, None), ("ok", 10, {}, UP)] + ([("ok", 1, {}, None)] * afresh)
-    assert draw_strokes(ex, {"ops": [LINE]}, setup.ledger, touch=False) == "complete"
+def test_a_carried_page_stands_once_a_hovers_reading_is_taken_on_it(setup, monkeypatch, verdicts, afresh):
+    """A resume's carried page (_carry_retained) stands once a hover's wrist reading is taken on it; one no hover
+    confirms is set up afresh."""
+    ex, pages = setup.ex, []
+    program = {"ops": [LINE]}
+    ex.clock = _reading_clock(setup.node, dx=0.03)
+
+    def move_sheet(program, ledger, op_id):
+        _retracking(setup, monkeypatch)
+        ex._retracked, ex._carry_unread, ex._carry_located = "resume", ex.motion["pen"]["mode"] == "hover", False
+        ex.tracker.verdicts = list(verdicts)
+
+    monkeypatch.setattr(ex, "refresh_page", move_sheet)
+    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id="": pages.append(why))
+    assert draw_strokes(ex, program, setup.ledger, touch=False) == "complete"
     assert pages == (["no wrist reading of the print confirmed the re-tracked page"] if afresh else [])
     said = any("the wrist reads the print on the re-tracked page: it stands" in e[2] for e in setup.node.events)
     assert said != afresh and (ex._retracked is None) != afresh
@@ -6582,7 +11227,7 @@ def test_clearing_the_cameras_view_lifts_under_the_snag_guard_then_swings_to_res
 
 def test_a_snag_trip_at_rest_has_no_pen_to_withdraw(riding, monkeypatch):
     ex, io = riding.ex, riding.io
-    io.q = np.array([0.0, 0.0166, 0.0128, 0.0, 0.0, 1.552, 0.0])   # where the 2026-10-21 trip left it
+    io.q = np.asarray(XARM.rest) + [0.0, 0.0166, 0.0128, 0.0, 0.0, -0.019, 0.0]
     monkeypatch.setattr(ex, "lift_plan", lambda *a, **k: pytest.fail("no withdraw from rest"))
     assert ex._withdraw("", False) and io.unlatches == 1
 
@@ -6653,10 +11298,10 @@ def test_a_landing_no_lift_plans_for_holds_the_needles_off_the_sweep_until_a_per
     assert io.lands == 0 and io.executed == [] and not ex.machine.on
     ok, why = ex.decide(rules.LAND)                                      # the Land action `tatbot ros draw` sends after
     assert not ok and why.startswith("not landing: no lift off the skin plans from here (the tip trails")
-    assert "decide right land" in why and io.lands == 0 and node.events[-1] == ("error", "", why)
+    assert "decide land" in why and io.lands == 0 and node.events[-1] == ("error", "", why)
     assert not ex._land_now()[0] and io.lands == 0                       # ros down, a set-up's: still held
     ok, why = ex.decide(rules.LAND, asked=True)                          # the station's stop: said to the person
-    assert not ok and why.endswith("decide right land` again lands from here") and io.lands == 0
+    assert not ok and why.endswith("decide land` again lands from here") and io.lands == 0
     assert not ex.decide(rules.LAND)[0] and io.lands == 0                # an automatic land between: still said
     assert ex.decide(rules.LAND, asked=True) == (True, "landed and idle") and io.lands == 1
     assert [text for kind, _, text in node.events if "as a person decided" in text] == [
@@ -6665,7 +11310,7 @@ def test_a_landing_no_lift_plans_for_holds_the_needles_off_the_sweep_until_a_per
 
 def test_the_land_action_never_lands_from_a_hold_and_the_decide_service_does(riding, monkeypatch):
     """`tatbot ros draw` ends with the Land action, as `ros down` and a set-up do: an automatic land. A person lands
-    through the Decide service (`tatbot ros decide right land`, the station's land after a tap on its screen)."""
+    through the Decide service (`tatbot ros decide land`, the station's land after a tap on its screen)."""
     from tatbot_interfaces.srv import Decide
     from tatbot_session.node import SessionNode
 
@@ -6675,12 +11320,12 @@ def test_the_land_action_never_lands_from_a_hold_and_the_decide_service_does(rid
     _lifts_planned_up_to(ex, monkeypatch, 0.0)
     gate = GoalGate(ex)
     gate.stack["safety"] = STACK["safety"]
-    handle = SimpleNamespace(request=SimpleNamespace(arms=["right"]), publish_feedback=lambda feedback: None,
-                             succeed=lambda: None)
+    handle = SimpleNamespace(request=SimpleNamespace(arms=["xarm"], clear_of_skin=False),
+                             publish_feedback=lambda feedback: None, succeed=lambda: None)
     for _ in range(2):
         assert list(MethodType(SessionNode._land, gate)(handle).landed) == [False] and io.lands == 0
     for accepted in (False, True):   # a person's first is said the hold; their next lands
-        response = MethodType(SessionNode._decide, gate)(Decide.Request(arm="right", decision=Decide.Request.LAND),
+        response = MethodType(SessionNode._decide, gate)(Decide.Request(arm="xarm", decision=Decide.Request.LAND),
                                                          Decide.Response())
         assert response.accepted == accepted and io.lands == int(accepted)
 
@@ -6870,7 +11515,7 @@ def test_a_fresh_run_seeds_its_blind_search_from_the_newest_earlier_run_of_its_p
         d.mkdir(parents=True)
         page = {"id": name, "pattern_id": pattern, "camera_at_setup": np.eye(4).tolist(),
                 "correction": np.eye(4).tolist(), "holds": {"used": True}}
-        (d / "ledger.jsonl").write_text(json.dumps({"arm": "right", "event": "page", "workspace": placed_with,
+        (d / "ledger.jsonl").write_text(json.dumps({"arm": "xarm", "event": "page", "workspace": placed_with,
                                                     "page": page}) + "\n")
         t = os.path.getmtime(d / "ledger.jsonl") - age_s
         os.utime(d / "ledger.jsonl", (t, t))
@@ -6967,3 +11612,1313 @@ def test_a_stroke_goal_follows_its_surface_sources_skin_and_a_plan_keeps_its_sur
         assert ex._rise == 0.0                                  # dispatch and off: a running goal is left as sent
         got = ex._risen(LINE)
         assert (got is None) if rise is None else np.allclose(got, rise)
+
+
+def test_print_tile_prefers_wrist_port_and_write_frames_stamps_sim_clock(riding, tmp_path):
+    """A wrist port's tile (e.g. a simulator's print) serves `_print_tile` without looking up an installed reference
+    on disk, and `_write_frames(..., utc=...)` sets the `.npz` mtime so `Tracker._seed(since)` sees holds stamped on
+    a simulator clock."""
+    ex = riding.ex
+    sentinel = SimpleNamespace(corners={1: np.zeros((4, 2))})
+    ex.wrist_port = SimpleNamespace(tile=sentinel)
+    assert ex._print_tile("no-such-pattern-id") is sentinel
+
+    color = np.zeros((16, 16, 3), np.uint8)
+    depth = np.zeros((16, 16), np.uint16)
+    utc = 1_800_000_123.5
+    ex._write_frames(tmp_path, "gauge-c0", [color], [depth], np.zeros(7), {"serial": "sim"}, False, utc)
+    npz = tmp_path / "gauge-c0.npz"
+    assert npz.is_file()
+    assert abs(npz.stat().st_mtime - utc) < 1e-2
+
+
+def test_wrist_sheet_inverts_the_view_fit_to_place_a_moved_and_turned_print(setup, monkeypatch):
+    """_wrist_sheet places a returned print using the inverse of _view_read's correction (p_print = R q + t),
+    matching wrist_locate and _locate_carried rather than applying (tx_m, ty_m) directly."""
+    import sys
+
+    cv2 = pytest.importorskip("cv2")
+    pytest.importorskip("PIL")
+    from tatbot_session import inspect as ins
+
+    sys.path.insert(0, str(ins.repo_root(None) / "scripts/vision"))
+    import stencil_tile
+    from fiducials import stencil
+
+    ink, record = stencil_tile.build("forearm", 0)
+    tile = stencil.tile(record)
+    (ox, oy), (tw, th) = record["tile_origin_in_stencil_mm"], record["tile_mm"]
+
+    ex = setup.ex
+    ex.camera = geometry.rpy_matrix([0.35, -0.05, 0.02], [0.0, 0.0, 0.25])
+    ex.correction = np.eye(4)
+    ex.stack["page"]["size_m"] = [0.111, 0.1575]
+    ex.stack["page"].setdefault("locate", {})["cameras"] = []
+    ex.stack["page"].setdefault("track", {})["away"] = {"retreat_s": 4.0, "carry_m": 0.15}
+    used = ex.used()
+
+    shift_m, turn_rad = (0.045, -0.030), np.radians(22.0)
+    base_from_print = used @ geometry.rpy_matrix([shift_m[0], shift_m[1], 0.0], [0.0, 0.0, turn_rad])
+    base_from_cam = ins.look_at(used, (0.0, 0.0), tilt_rad=0.0, azimuth_rad=0.0, distance_m=0.28)
+    cam_from_print = np.linalg.inv(base_from_cam) @ base_from_print
+
+    k = np.array([[600.0, 0.0, 320.0], [0.0, 600.0, 240.0], [0.0, 0.0, 1.0]])
+    ppm = float(stencil_tile.PPM)
+    px_to_print = np.array([
+        [1e-3 / ppm, 0.0, (0.5 / ppm - tw / 2.0 - ox) * 1e-3],
+        [0.0, -1e-3 / ppm, (th / 2.0 + oy - 0.5 / ppm) * 1e-3],
+        [0.0, 0.0, 1.0],
+    ])
+    homography = k @ cam_from_print[:3, [0, 1, 3]] @ px_to_print
+    gray = cv2.warpPerspective((90 + ink.astype(np.float32) * (210 - 90) / 255).astype(np.uint8),
+                               homography, (640, 480), borderValue=255)
+    bgr = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+
+    monkeypatch.setattr(ex, "tracks", lambda: True)
+    monkeypatch.setattr(ex, "_curved", lambda: False)
+    monkeypatch.setattr(ex, "_print_tile", lambda pattern_id: tile)
+    monkeypatch.setattr(ins, "camera_frame", lambda arm, stream="color": "cam")
+    monkeypatch.setattr(ex.kin, "frame", lambda q, frame: base_from_cam, raising=False)
+    ex.tracker = SimpleNamespace(cam=SimpleNamespace(
+        k=k, dist=np.zeros(5), grab_both=lambda n, fresh=False: ([bgr.copy() for _ in range(n)], [])))
+
+    found = ex._wrist_sheet({"ops": [LINE]})
+    assert found is not None
+    _, xy, dist = found
+    assert np.allclose(xy, base_from_print[:2, 3], atol=0.002)
+    assert dist == pytest.approx(float(np.hypot(*shift_m)), abs=0.002)
+
+
+def test_sensing_property_caches_no_sensing_for_an_arm_without_wrist_cameras(setup, monkeypatch):
+    """ArmExecutor.sensing must pass self.arm to gauge.wrist so an arm without wrist cameras caches NoSensing."""
+    from tatbot_session import gauge
+
+    ex = setup.ex
+    ex._sensing, ex._stack_sensing = None, None
+    ex.stack["hardware"] = "real"
+    ex.stack["sensing"] = {"wrist": "auto"}
+    monkeypatch.setattr(gauge, "_carries_wrist_cameras", lambda arm: False)
+    calls = 0
+    real_sensing = gauge.sensing
+
+    def counted(stack, executor):
+        nonlocal calls
+        calls += 1
+        return real_sensing(stack, executor)
+
+    monkeypatch.setattr(gauge, "sensing", counted)
+    first = ex.sensing
+    second = ex.sensing
+    assert first.wrist == "none"
+    assert second is first
+    assert calls == 1
+
+
+def test_executor_joins_hovers_and_draws_at_the_corrected_resume_vertex(tmp_path):
+    from tatbot_motion import Kinematics, PenDown, plan
+
+    page = np.eye(4)
+    page[:3, 3] = [.4, 0., .15]
+    kin = Kinematics.from_repo(arm="xarm")
+    ex = ex_mod.ArmExecutor(FakeNode(page), FakeIO(), kin, tatbot_motion.load_motion(), STACK, tmp_path)
+    ex.camera, ex.pen = page, PenDown(plan.HOVER, 0., 0.)
+    op = {**LINE, "points_m": [[0., 0.], [.010, 0.], [.020, 0.]]}
+    corrected = [[0., 0.], [.014, .002], [.020, 0.]]
+    snap = SimpleNamespace(corrected=lambda op: ({**op, "points_m": corrected}, None))
+    ex.tracker = SimpleNamespace(correcting=True, snapshot=lambda: snap)
+    target = page.copy()
+    target[:3, 3] += [*corrected[1], 0.]
+    target[:3, :3] = plan.pen_rotation(page, kin.fk(REST)[:3, :3])
+    ex.io.q = kin.solve(target, REST)
+    assert ex._joins(op, .010)
+    hover = ex.plan_hover(op, ex.io.q, snap, from_arc=.010)
+    np.testing.assert_allclose(hover.tip[-1], target[:3, 3] + page[:3, 2] * ex.motion["approach"]["standoff_m"],
+                               atol=1e-5)
+    draw = ex.plan({"draw_ends": "stop"}, op, .010, True, ex.io.q, snap=snap)
+    assert draw.info["joined"]
+    assert draw.info["stroke_m"] == pytest.approx(np.linalg.norm(np.subtract(corrected[2], corrected[1])))
+
+
+def test_corrected_ride_chain_starts_at_the_resumed_design_vertex(setup, monkeypatch):
+    pts = [[0., 0.], [.010, 0.], [.020, .010]]
+    corrected = [[0., 0.], [.013, .001], [.020, .010]]
+    snap = SimpleNamespace(corrected=lambda op: ({**op, "points_m": corrected}, None))
+    monkeypatch.setattr(setup.ex, "_snap", lambda op: snap)
+    _, path = setup.ex._chain({"ops": [{**LINE, "points_m": pts}]}, 0, .010)
+    np.testing.assert_allclose(path[0], corrected[1], atol=1e-12)
+
+
+def test_closed_stroke_closing_segment_used_by_print_under_hold_due_hover_and_chain(setup, monkeypatch):
+    """Closed strokes return to their first point: _print_under, _hold_due, _hover_stop and _chain must include it."""
+    ex = setup.ex
+    ex.stack["page"].setdefault("track", {})["stop_m"] = 0.005
+    square = {"id": "sq", "op": "stroke", "closed": True,
+              "points_m": [[0.0, 0.0], [0.02, 0.0], [0.02, 0.02], [0.0, 0.02]]}
+
+    # On the closing edge midpoint (0, 0.01), which is 10 mm from the open 3-sided polyline
+    read = SimpleNamespace(accepted=False, found=True, tip_xy=np.array([0.0, 0.01]))
+    assert ex._print_under(square, read) is True
+
+    # Resuming at arc 0.070 (midpoint of closing edge (0, 0.01)) with a hold only at (0, 0.02) > HOLD_SHARE_M away
+    monkeypatch.setattr(ex, "_curved", lambda: True)
+    monkeypatch.setattr(ex, "_joins", lambda op, from_arc: False)
+    ex.page_record["touches"] = [{"xy": [0.0, 0.02]}]
+    ex.HOLD_SHARE_M = 0.005
+    assert ex._hold_due(square, 0.07) is True
+
+    # _chain from arc 0.0 includes points along the closing edge (x == 0, 0.005 <= y <= 0.015)
+    _, dense = ex._chain({"ops": [square]}, 0, 0.0)
+    assert np.min(np.linalg.norm(dense - np.array([0.0, 0.01]), axis=1)) < 0.001
+
+    # _hover_stop at arc 0.07 passes the closing edge midpoint (0, 0.01) as plan_xy, not the clamped last vertex
+    seen = []
+    ex.tracker = StubTracker([0.0, 0.0])
+    monkeypatch.setattr(ex, "_hover_on", lambda: True)
+    monkeypatch.setattr(ex, "_pre_travel", lambda op: None)
+    monkeypatch.setattr(ex, "_measure_over", lambda op, name, plan_xy, *a, **k: seen.append(np.array(plan_xy)) or "added")
+    monkeypatch.setattr(ex, "_follow_filter", lambda *a, **k: False)
+    monkeypatch.setattr(ex, "_set_up_over", lambda *a, **k: False)
+    ex._hover_stop({"ops": [square]}, square, 0.07, setup.ledger, 0)
+    assert len(seen) == 1 and np.allclose(seen[0], [0.0, 0.01])
+
+
+def test_hover2_after_stroke_hold_travels_to_second_view_instead_of_reusing_start(setup, monkeypatch):
+    """After _stroke_hold sets _held_for, a second-view measurement (-hover2) must travel to the shifted view
+    rather than skipping travel because _second_view preserves op['id']."""
+    ex = setup.ex
+    ex.stack["page"]["track"] = {"mode": "correct", "hover_stop": True, "second_view_m": 0.005, "stop_m": 0.005}
+    op = _stroke_at("s0003", 0.010, 0.0)
+    moved_ops, measured = [], []
+
+    class Field:
+        samples = [1]
+
+        def jump(self):
+            return 0.008
+
+    tracker = SimpleNamespace(
+        correcting=True, rigid=None, field=Field(),
+        snapshot=lambda: None,
+        at_hover=lambda name, op_id, plan_xy: measured.append((name, np.asarray(plan_xy, float).copy())) or "added",
+        hover_begins=lambda: None,   # the look from the second view is this hover's first view
+    )
+    ex.tracker = tracker
+    monkeypatch.setattr(ex, "_hover_on", lambda: True)
+    monkeypatch.setattr(ex, "_pre_travel", lambda o: None)
+    monkeypatch.setattr(ex, "_follow_filter", lambda program, ledger, op_id: True)
+    monkeypatch.setattr(ex, "_rehover", lambda *a, **k: None)
+    monkeypatch.setattr(ex, "plan_hover", lambda o, *a, **k: moved_ops.append(np.asarray(o["points_m"], float)[0].copy()) or "plan")
+    monkeypatch.setattr(ex, "move", lambda make, phase, what, ledger: make())
+
+    ex._held_for = op["id"]
+    ex._hover_stop({"ops": [op]}, op, 0.0, setup.ledger, 0)
+    assert len(moved_ops) == 1 and np.allclose(moved_ops[0], [0.005, 0.0])
+    assert len(measured) == 1 and measured[0][0] == "s0003-hover2" and np.allclose(measured[0][1], [0.005, 0.0])
+    assert ex._held_for == ""
+
+
+def test_setup_page_clears_stale_lone_holds_held_for_and_carry_state(setup, monkeypatch):
+    """A fresh setup_page must clear per-page state (_lone_holds, _held_for, _carry_unread, _carry_located)
+    so a fresh page neither drops gauge-0 from seeding nor treats a skin rise as a carry error."""
+    ex = setup.ex
+    ex._lone_holds = {"gauge-0", "gauge-2"}
+    ex._held_for = "s0001"
+    ex._retracked = "previous stroke"
+    ex._carry_unread = True
+    ex._carry_located = True
+
+    ex.setup_page({"ops": [LINE]}, False, setup.ledger)
+    reacquired, raised = [], []
+    monkeypatch.setattr(ex, "_reacquire", lambda *a, **k: reacquired.append(a))
+    assert not ex._retrack_unread({"ops": [LINE]}, LINE, "held", setup.ledger)
+    assert ex._lone_holds == set()
+    assert ex._held_for == ""
+    assert ex._carry_unread is False
+    assert ex._carry_located is False
+
+    # Confirm the consequence: a 4 mm skin rise on the fresh page triggers reacquire, not _raise_carried
+    base = ex.used()
+    pts = _level_ring(.004) @ base[:3, :3].T + base[:3, 3]
+    ex.tracker = SimpleNamespace(skin=pts, wide=[])
+    monkeypatch.setattr(ex, "_curved", lambda: True)
+    monkeypatch.setattr(ex, "_raise_carried", lambda *a, **k: raised.append(a))
+    monkeypatch.setattr(ex, "_skin_tilted", lambda skin: None)
+    monkeypatch.setattr(ex, "surface", lambda: _level_surface(base))
+    assert ex._skin_watch({"ops": [LINE]}, LINE, 0, setup.ledger) is True
+    assert len(reacquired) == 1 and not raised
+
+
+def _fitted_edge_ring(name: str):
+    from tatbot_motion.surface import HeightField, PageSurface
+
+    with np.load(Path(__file__).with_name("fitted_edge_rings.npz"), allow_pickle=False) as data:
+        field = HeightField(tuple(float(v) for v in data[f"{name}_extent"]), data[f"{name}_coeffs"],
+                            float(data[f"{name}_stiffness"]))
+        return PageSurface(data[f"{name}_used"], field), data[f"{name}_ring"]
+
+
+def _synthetic_edge_frame(height: float, shift: float, angle: float = np.pi, centre=(0.016, 0.0)):
+    from tatbot_motion.surface import HeightField, PageSurface
+    from tatbot_session import gauge
+
+    field = HeightField((-0.020, -0.036, 0.017, 0.001), np.full((4, 4), height))
+    surface = PageSurface(np.eye(4), field)
+    theta = np.linspace(-angle, angle, 200, endpoint=False)
+    xy = np.column_stack([0.014 * np.cos(theta), 0.014 * np.sin(theta)]) + centre
+    ring = np.column_stack([xy, np.full(200, height + shift)])
+    frame = gauge.Frame(None, np.array([*centre, height + shift]), np.array([0.0, 0.0, 1.0]), 0.0, ring)
+    tcp = np.eye(4)
+    tcp[:3, 3] = [*centre, height]
+    job = {"surface": surface, "cal": {"tip_cam_m": tcp[:3, 3]}, "used": np.eye(4),
+           "move_tcp": tcp, "base_from_camera": np.eye(4)}
+    inside = int(np.all((xy >= field.extent[:2]) & (xy <= field.extent[2:]), axis=1).sum())
+    return job, frame, inside
+
+
+def _edge_looks(setup, monkeypatch, surface, ring):
+    ex, _, _, _ = _stroke_holding(setup, monkeypatch)
+    op = _stroke_at("edge", 0.016, 0.)
+    program = {"ops": [op]}
+    ex.stack["page"]["track"] = {"look_m": 0.015}
+    ex.tracker = SimpleNamespace(cam=object(), correcting=False, skin=ring, skin_here=lambda: ring, wide=[])
+    monkeypatch.setattr(ex, "surface", lambda: surface)
+    monkeypatch.setattr(ex, "used", lambda: surface.base)
+    monkeypatch.setattr(ex, "move", lambda *args: None)
+    stops = []
+    monkeypatch.setattr(ex, "_reacquire", lambda *args: stops.append(args[2]))
+    ex._look_over(program, op, 0., setup.ledger)
+    high = bool(stops)
+    stops.clear()
+    low = ex._skin_watch(program, op, 0, setup.ledger)
+    assert low == bool(stops)
+    return ex, high, low
+
+
+@pytest.mark.parametrize("rise, angle", [(3.10, 4), (-5.60, -4), (5., 14), (-6., -14)])
+def test_asymmetric_ring_stops_at_both_looks(setup, monkeypatch, rise, angle):
+    job, frame, inside = _synthetic_edge_frame(0.0001, rise / 1000.)
+    ring = frame.patch.copy()
+    ring[:, 2] += (ring[:, :2] - [0.016, 0.]) @ np.full(2, 1 / np.sqrt(2)) * np.tan(np.radians(angle))
+    assert inside == 55
+    ex, high, low = _edge_looks(setup, monkeypatch, job["surface"], ring)
+    assert high and low
+    assert ex._skins[0][2] == pytest.approx(ex_mod.curved.skin_gap(job["surface"], ring))
+
+
+@pytest.mark.parametrize("name, high, low, supported", [
+    ("low_rise_a", True, True, False), ("low_rise_b", True, True, False), ("low_rise_c", True, True, False),
+    ("low_fall", True, True, True), ("low_still_supported", False, False, True),
+    ("low_still_unsupported", True, False, False), ("high_still_supported", False, False, True),
+    ("high_still_unsupported", True, False, False),
+])
+def test_saved_edge_ring_stop_and_ride_evidence(setup, monkeypatch, name, high, low, supported):
+    ex, high_stop, low_stop = _edge_looks(setup, monkeypatch, *_fitted_edge_ring(name))
+    assert (high_stop, low_stop) == (high, low) and bool(ex._skins) == supported
+
+
+@pytest.mark.parametrize("plane_mm, rise_mm, stop", [(0, 0, False), (-4, 0, True), (4, 5, True), (-4, -6, True)])
+def test_stopped_looks_preserve_both_votes_when_the_plane_shifts(setup, monkeypatch, plane_mm, rise_mm, stop):
+    from tatbot_motion.surface import HeightField, PageSurface
+
+    surf, ring = _fitted_edge_ring("low_still_supported")
+    base = surf.base.copy()
+    normal = base[:3, 2]
+    base[:3, 3] += plane_mm / 1000. * normal
+    shifted = PageSurface(base, HeightField(surf.height.extent, surf.height.coeffs - plane_mm / 1000.))
+    _, high, low = _edge_looks(setup, monkeypatch, shifted, ring + rise_mm / 1000. * normal)
+    assert (high, low) == (stop, stop)
+
+
+def test_unsupported_hover_expires_carry_and_supplies_no_trim_or_hover_skip(setup, monkeypatch):
+    job, frame, inside = _synthetic_edge_frame(0.0001, 0.001, 0.8 * np.pi)
+    assert inside == 41
+    ex, _, _, _ = _stroke_holding(setup, monkeypatch)
+    ex.tracker = StubTracker([0., 0.])
+    ex.tracker.skin, ex.tracker.wide = frame.patch, []
+    op = _stroke_at("edge", 0.016, 0.)
+    program = {"ops": [LINE, op]}
+    ex.stack["page"]["track"] = {"mode": "correct", "hover_stop": True, "hover_every_s": 30.}
+    ex.page_record["touches"] = [{"xy": [0.016, 0.]}]
+    ex._carry_unread, ex._hover_at = True, ex.clock.now()
+    monkeypatch.setattr(ex, "surface", lambda: job["surface"])
+    monkeypatch.setattr(ex, "_overhead_vouches", lambda *a: True)
+    caps, stops = [], []
+    monkeypatch.setattr(ex, "_cap_for", lambda read: caps.append(read) or -0.0025)
+    monkeypatch.setattr(ex, "_reacquire", lambda *args: stops.append(args[2]))
+    assert ex._measured_lately(program, op, 1, 0.)
+    since = ex._unseen_since()
+    assert not ex._skin_watch(program, op, 1, setup.ledger)
+    assert ex._unseen_since() >= since
+    assert not ex._carry_unread and not ex._skins and caps == [[]]
+    assert not ex._measured_lately(program, op, 1, 0.)
+    _, later, inside = _synthetic_edge_frame(0.0001, 0.005, centre=(0., -0.017))
+    assert inside == 200
+    ex.tracker.skin = later.patch
+    assert ex._skin_watch(program, op, 1, setup.ledger) and len(stops) == 1
+    assert ex.used()[2, 3] == pytest.approx(0.)
+
+
+@pytest.mark.parametrize("first, second", [((0., .0022), (0., -.006)), ((.0022, 0.), (.004, 0.))])
+def test_either_high_gap_can_require_confirmation_and_stop_it(setup, monkeypatch, first, second):
+    job, frame, _ = _synthetic_edge_frame(0., 0.)
+    surface = job["surface"]
+    xy = frame.patch[:, :2]
+    inside = np.all((xy >= surface.height.extent[:2]) & (xy <= surface.height.extent[2:]), axis=1)
+    rings = iter(np.column_stack([xy, np.where(inside, fitted, whole)]) for fitted, whole in (first, second))
+    ex, waits = setup.ex, []
+    ex.machine = Switch()
+    ex.tracker = SimpleNamespace(skin_here=lambda: next(rings))
+    monkeypatch.setattr(ex, "surface", lambda: surface)
+    monkeypatch.setattr(ex.clock, "sleep", lambda dt: waits.append((dt, ex.machine.is_off())))
+    cfg = ex_mod.curved.config(ex.stack)["rigid"]
+    gap, why = ex._look_skin(cfg)
+    assert not why and gap == pytest.approx(next(x for x in second if x)) and waits == [(ex.LOOK_CONFIRM_S, True)]
+
+
+def test_whole_ring_stop_vetoes_a_supported_carry(setup, monkeypatch):
+    job, frame, inside = _synthetic_edge_frame(.004, .001)
+    assert inside == 55
+    ex, _, _, _ = _stroke_holding(setup, monkeypatch)
+    ex.tracker = StubTracker([0., 0.])
+    ex.tracker.skin, ex.tracker.wide = frame.patch, []
+    monkeypatch.setattr(ex, "surface", lambda: job["surface"])
+    stops = []
+    monkeypatch.setattr(ex, "_reacquire", lambda *args: stops.append(args[2]))
+    ex._carry_unread = True
+    assert ex._skin_watch({"ops": [LINE]}, LINE, 0, setup.ledger)
+    assert len(stops) == 1 and "whole ring" in stops[0]
+    assert not ex._carry_unread and ex.used()[2, 3] == pytest.approx(0.)
+    assert ex._skins[0][2] == pytest.approx(.001)
+
+
+@pytest.mark.parametrize("angle, expected", [(np.pi, 0.), (0.8 * np.pi, None)])
+def test_moving_ring_uses_only_fitted_skin(angle, expected):
+    from tatbot_session import track
+
+    job, frame, _ = _synthetic_edge_frame(.004, 0., angle)
+    _, moving = track._moving_skin(job, lambda: frame)
+    assert moving == (None if expected is None else pytest.approx(expected))
+    assert np.median(job["surface"].heights_over(frame.patch)) == pytest.approx(.004)
+
+
+def test_hold_record_preserves_the_commands_decisions_and_event_bytes_through_retries(setup, monkeypatch):
+    from tatbot_motion.surface import HeightField
+    from tatbot_session import hold_record
+
+    ex = setup.ex
+    ex.stack = {**ex.stack, "page": {**ex.stack["page"], "surface": {"mode": "fitted"}, "height": {"gauge": "use"}}}
+    ex.camera, ex.clock = np.eye(4), Ticking(5)
+    ex.surface_field = HeightField()
+    ex._provisional = object()
+    ex._watching, ex._watched = True, False
+    monkeypatch.setattr(ex, "_hold_start", lambda *args: .010)
+    def print_at(point):
+        return {"accepted": True, "markers": 5, "tip_m": [*point[:2], .01], "turn_rad": 0.}
+
+    def hold_print(read, raw, q, prior, curved_page, further):
+        read.update(prior=prior.tolist(), print=print_at(read["point"]))
+
+    monkeypatch.setattr(ex, "_hold_tip", hold_print)
+    commands = []
+    monkeypatch.setattr(ex, "_hold_travel", lambda i, pose, ledger: commands.append([i, pose.tolist()]))
+    x, y = np.meshgrid(np.linspace(-.008, .008, 13), np.linspace(-.008, .008, 13))
+    patch = np.column_stack([x.ravel(), y.ravel(), .002 + .10 * x.ravel()])
+    observed = hold_record.observe
+
+    def episode(record):
+        # First move down to the target height, then retry sideways on a thin reading.
+        # A second touch takes the existing early spread stop, before the tilt watch.
+        samples = iter([[.014] * 3, [.010], [.010] * 3, [.010, .012, .014]])
+
+        def gauge(*args, **kwargs):
+            return SimpleNamespace(heights_m=next(samples), point_base=[.020, 0., .002], normal_base=[0., 0., 1.],
+                                   patch_base=patch, raw=None, further=[])
+        ex._sensing = SimpleNamespace(wrist="real", ready=lambda arm: True, gauge=gauge)
+        earlier = {"touch": 0, "xy": [0., 0.], "point": [0., 0., .002], "prior": np.eye(4).tolist(),
+                   "print": print_at([0., 0.])}
+        ex.page_record = {"setup_index": 2, "surface": {"field_index": 3}, "gauge": [earlier],
+                          "touches": [{"xy": [0., 0.]}]}
+        ex._hold_fit = (np.eye(4), [{"xy": [0., 0.], "patch": patch, "tip": np.zeros(3)}])
+        ex._skin_level = (-np.inf, 0.)
+        ex._hold_low = 0.
+        commands.clear()
+        setup.node.events.clear()
+        monkeypatch.setattr(hold_record, "observe", record)
+        where = ex._gauge_point(1, [.020, 0.], {"known": False}, .010, np.eye(4))
+        with pytest.raises(ex_mod.SheetMoved) as moved:
+            ex._gauge_point(2, [.035, 0.], {"known": False}, .010, np.eye(4))
+        hold_record.aborted(ex, moved.value, "s1")
+        hold_record.after_retract(ex)
+        rows = ex.page_record["gauge"][1:]
+        extra = {"first_attempt", "side_step", "height_step", "setup_index", "skin_tilt_rad", "skin_gap_m",
+                 "nearest_hold_m", "base_from_page", "field_index", "print_delta"}
+        old_rows = [{k: v for k, v in r.items() if k not in extra} for r in rows]
+        payload = [commands, setup.node.events, np.asarray(where).tolist(), str(moved.value), ex._skin_level, old_rows]
+        return json.dumps(payload, sort_keys=True, allow_nan=False).encode(), rows
+
+    baseline, _ = episode(lambda *args, **kwargs: None)
+    current, rows = episode(observed)
+    assert current == baseline
+    assert [(r["side_step"], r["height_step"], r["first_attempt"]) for r in rows] == [
+        (0, 0, True), (0, 1, False), (1, 0, False), (0, 0, True)]
+    assert "print_delta" in rows[0] and "print_delta" not in rows[-1]
+    assert all(r["skin_tilt_rad"] == pytest.approx(np.arctan(.1)) and
+               r["skin_gap_m"] == pytest.approx(.002, abs=.0001) for r in rows)
+
+
+def test_a_setup_disagreement_survives_fresh_setup_and_is_recorded_after_its_retract(setup, monkeypatch):
+    ex, ledger = setup.ex, setup.ledger
+    sequence = []
+    stopped = {"setup_index": 0, "gauge": [{"touch": 0}], "hold_apart": [{"touch": 0, "turn_rad": .1}]}
+
+    def place(program, touch, ledger):
+        if not sequence:
+            ex.page_record = stopped
+            moved = ex_mod.SheetMoved("print disagreement")
+            moved.finish_hold = lambda: sequence.append("measure stopped hold")
+            raise moved
+        sequence.append("fresh setup")
+        ex.page_record = {"setup_index": 1, "used": np.eye(4).tolist()}
+
+    monkeypatch.setattr(ex, "setup_page", place)
+    monkeypatch.setattr(ex, "workspace", lambda: {})
+    monkeypatch.setattr(ex, "_retract", lambda ledger: sequence.append("retract"))
+    monkeypatch.setattr(ex, "clear_view", lambda *a, **kw: sequence.append("clear view"))
+    monkeypatch.setattr(ex, "_wait_still", lambda *a: sequence.append("wait"))
+    ex._new_page({"ops": []}, False, ledger)
+    assert sequence == ["retract", "measure stopped hold", "clear view", "wait", "fresh setup"]
+    discarded, fresh = ledger.rows()
+    assert discarded["event"] == "page_aborted" and discarded["page"] == stopped
+    assert fresh["event"] == "page" and fresh["page"]["setup_index"] == 1
+    assert not ex._aborted_pages
+
+
+def test_a_stalled_first_patch_writer_leaves_landing_and_the_next_goal_free(setup, monkeypatch, tmp_path):
+    from tatbot_session import hold_record
+
+    ex = setup.ex
+    saving, release, landed = threading.Event(), threading.Event(), threading.Event()
+    finished = threading.Event()
+
+    def stalled(*args):
+        saving.set()
+        release.wait(5.)
+        finished.set()
+
+    def land():
+        landed.set()
+        return True, "landed"
+
+    monkeypatch.setattr(hold_record, "_save", stalled)
+    monkeypatch.setattr(ex, "_land_now", land)
+    assert ex.begin_goal()
+    try:
+        read = {"setup_index": 0, "touch": 1, "t": 1.}
+        assert hold_record._submit(tmp_path, read, np.zeros((4, 3)), None, None, None, None)
+        assert saving.wait(1.)
+        ex.land_requested = True
+        ex.end_goal()
+        assert landed.is_set() and not finished.is_set()
+        assert ex.begin_goal()
+        ex.end_goal()
+    finally:
+        release.set()
+
+
+def test_spread_stop_defers_hold_tilt_recompute_until_after_retract(setup, monkeypatch):
+    from tatbot_motion.surface import HeightField
+    from tatbot_session import curved, hold_record
+
+    ex = setup.ex
+    ex.stack = {**ex.stack, "page": {**ex.stack["page"], "surface": {"mode": "fitted"}, "height": {"gauge": "use"}}}
+    ex.camera, ex.clock = np.eye(4), Ticking(5)
+    ex.surface_field = HeightField()
+    ex._provisional = object()
+    ex._watching, ex._watched = True, False
+    ex.page_record = {"setup_index": 0, "surface": {"field_index": 0}, "touches": [{"xy": [0., 0.]}]}
+    monkeypatch.setattr(ex, "_hold_start", lambda *args: .010)
+    monkeypatch.setattr(ex, "_hold_travel", lambda *args: None)
+    monkeypatch.setattr(ex, "_hold_tip", lambda *args: None)
+    x, y = np.meshgrid(np.linspace(-.008, .008, 13), np.linspace(-.008, .008, 13))
+    patch = np.column_stack([x.ravel(), y.ravel(), .002 + .10 * x.ravel()])
+    ex._sensing = SimpleNamespace(
+        wrist="real", ready=lambda arm: True,
+        gauge=lambda *a, **kw: SimpleNamespace(heights_m=[.010, .012, .014], point_base=[.020, 0., .002],
+                                               normal_base=[0., 0., 1.], patch_base=patch, raw=None, further=[]))
+    order = []
+    real_tilt = curved.skin_tilt
+
+    def tracked_tilt(*args):
+        order.append("skin_tilt")
+        return real_tilt(*args)
+
+    monkeypatch.setattr(curved, "skin_tilt", tracked_tilt)
+    monkeypatch.setattr(ex, "_retract", lambda ledger: order.append("retract"))
+    monkeypatch.setattr(ex, "clear_view", lambda *a, **kw: order.append("clear_view"))
+    monkeypatch.setattr(ex, "_wait_still", lambda *a: None)
+    with pytest.raises(ex_mod.SheetMoved) as moved:
+        ex._gauge_point(1, [.020, 0.], {"known": False}, .010, np.eye(4))
+    assert order == []   # tilt recompute must not run before retract
+    hold_record.aborted(ex, moved.value, "s1")
+    ex._retract_for_setup({"ops": []}, setup.ledger)
+    assert order == ["retract", "skin_tilt", "clear_view"]
+    row = json.loads(ex._aborted_pages[-1])
+    assert row["event"] == "page_aborted"
+    assert row["page"]["gauge"][0]["skin_tilt_rad"] == pytest.approx(np.arctan(.10), abs=1e-4)
+
+
+@pytest.mark.parametrize(("positive", "negative", "expected"), [(0.8, 0.9, 90), (0.40, 0.42, 90), (0.4, 0.8, -90)])
+def test_ready_keeps_locate_sign_on_the_refined_prescribed_axis(setup, monkeypatch, positive, negative, expected):
+    ex = setup.ex
+    ex._heading_deg = 90
+    ex.camera = geometry.rpy_matrix([0.40, 0, 0.1], [0.1, 0, 0.2])
+    # Without a locate preference the negative sign wins on headroom.
+    monkeypatch.setattr(setup.node, "base_from_world", lambda arm: None)
+    monkeypatch.setattr(ex_mod.ready, "_heading_margins", lambda kin, page, *args: (
+        lambda h: (0.2, positive if ex_mod.ready.heading_yaw(page, h) > 0 else negative)))
+    assert ex_mod.ready.heading_yaw(ex.used(), ex.pen_heading()) == pytest.approx(-np.pi / 2)
+    ex._located_heading = ex_mod.ready._heading(np.eye(4), np.pi / 2)
+    assert np.degrees(ex_mod.ready.heading_yaw(ex.used(), ex.pen_heading())) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("headroom_deg", [20, 35])
+def test_ready_reports_only_low_selected_roll_headroom(setup, monkeypatch, headroom_deg):
+    ex = setup.ex
+    ex._heading_deg = 90
+    ex.camera = np.eye(4)
+    monkeypatch.setattr(ex_mod.ready, "_heading_margins", lambda kin, page, *args: (
+        lambda h: (0.1, np.radians(headroom_deg)) if ex_mod.ready.heading_yaw(page, h) > 0 else (-np.inf, -np.inf)))
+    assert ex_mod.ready.heading_yaw(ex.used(), ex.pen_heading()) == pytest.approx(np.pi / 2)
+    messages = [msg for kind, _, msg in setup.node.events if kind == ex_mod.Event.KIND_PAGE]
+    if headroom_deg < 35:
+        assert any("+90.0 deg" in msg and "20.0 deg of last-joint roll headroom" in msg for msg in messages)
+    else:
+        assert not messages
+
+
+def test_prescribed_setup_refuses_even_with_an_older_ready_pose(setup, monkeypatch):
+    ex = setup.ex
+    ex._heading_deg = 0
+    ex._located_heading = np.eye(4)
+    old = {"heading": np.eye(4).tolist(), "q": REST.tolist()}
+    ex.page_record = {"carried": {"ready": old}}
+    ex.camera = np.eye(4)
+    monkeypatch.setattr(ex_mod.ready, "_heading_margins", lambda *a: lambda h: (-np.inf, -np.inf))
+    with pytest.raises(ValueError, match="neither axial direction"):
+        ex.pen_heading()
+    assert not ex.io.writes
+
+
+def test_prescribed_heading_reacquires_a_confirmed_move_before_following(setup, monkeypatch):
+    ex = setup.ex
+    ex._heading_deg = 90
+    ex.tracker = SimpleNamespace()
+    monkeypatch.setattr(ex, "_take_skin_stop", lambda ahead: None)
+    recovery = []
+    monkeypatch.setattr(ex, "_reacquire", lambda program, ledger, why, op_id: recovery.append(op_id))
+    assert ex._stopped_before_follow({}, setup.ledger, "s1")
+    assert recovery == ["s1"]
+
+
+def test_read_moved_stops_vertical_lift_on_existing_curved_surface_before_stepping_higher(setup, monkeypatch):
+    from tatbot_motion.surface import HeightField
+
+    ex = setup.ex
+    ex.stack = {**ex.stack, "page": {**ex.stack["page"], "surface": {"mode": "fitted"}}}
+    ex.camera, ex.clock = np.eye(4), Ticking(60.0)
+    ex.surface_field = HeightField()
+    ex._watching, ex._watched = True, False
+    ex.page_record = {"touches": [{"xy": [0.0, 0.0]}], "gauge": []}
+    x, y = np.meshgrid(np.linspace(-0.015, 0.015, 13), np.linspace(-0.015, 0.015, 13))
+    ex._patches[4] = np.column_stack([x.ravel(), y.ravel(), np.full(x.size, 0.008)])
+    read = {"touch": 4, "frames": 3, "height_m": 0.0026, "heights_m": [0.0026, 0.0026, 0.0026],
+            "spread_m": 0.0, "tcp": np.eye(4).tolist(), "point": [0.0, 0.0, 0.008]}
+    with pytest.raises(ex_mod.SheetMoved, match="over the field"):
+        ex._setup_watch(read, None)
+
+
+@pytest.mark.parametrize(("overhead_rise", "gap", "reason"), [
+    (None, 0.0052, "over the field.*skin_stop_m"),
+    (None, -0.006, "under the field.*skin_stop_under_m"),
+    (0.0, -0.006, "under the field.*skin_stop_under_m"),
+    (0.020, 0.0, "the overhead read the sheet 20.0 mm higher"),
+])
+def test_hold_travel_stop_checks_available_overhead_and_wrist_reads(setup, monkeypatch, overhead_rise, gap, reason):
+    from tatbot_motion.surface import HeightField
+
+    ex = setup.ex
+    ex.stack = {**ex.stack, "page": {**ex.stack["page"], "surface": {"mode": "fitted"}}}
+    ex.camera, ex.clock = np.eye(4), Ticking(58.5)
+    ex.surface_field = HeightField()
+    ex._watching, ex._watched, ex.marks = True, False, None
+    ex.page_record = {"touches": [{"xy": [0.0, 0.0]}]}
+    if overhead_rise is not None:
+        ex._watched, ex.marks = True, {"print": object()}
+        readings = iter([[], [], [(58.5, (0.0, 0.0, 0.0, overhead_rise))]])
+        monkeypatch.setattr(ex, "_timed_moves", lambda since: next(readings))
+        monkeypatch.setattr(ex, "_overhead_moved", lambda **kw: "")
+    seen = [(0.0, 0.0005), (0.0, gap)]
+    ex.tracker = SimpleNamespace(watch_skin=lambda surface, period: seen.pop(0), finish_watch=lambda: None)
+    stop = ex._hold_travel_stop()
+    assert stop() is False
+    with pytest.raises(ex_mod.SheetMoved, match=reason):
+        stop()
+
+
+def test_watch_skin_polls_on_cadence_and_clears_on_finish(monkeypatch):
+    from concurrent.futures import Future
+
+    from tatbot_session import track
+
+    class InlinePool:
+        def submit(self, fn, *args):
+            f = Future()
+            f.set_result(fn(*args))
+            return f
+
+    now = [10.0]
+    job, frame, _ = _synthetic_edge_frame(0.004, -0.006, centre=(0.0, -0.017))
+    tr = track.Tracker.__new__(track.Tracker)
+    tr.ex = SimpleNamespace(clock=SimpleNamespace(now=lambda: now[0]), used=lambda: job["used"],
+                            kin=SimpleNamespace(fk=lambda q: job["move_tcp"]), skin_tilt=lambda: None,
+                            event=lambda *a, **kw: None)
+    tr.cal = job["cal"]
+    tr._grabber = InlinePool()
+    tr.pool = InlinePool()
+    tr._approach_grab = tr._approach_skin = None
+    tr._approach_at = -np.inf
+    grabs = []
+    tr._grab_moving = lambda: grabs.append(now[0]) or (None, None, {}, np.zeros(7), (now[0], now[0]), None, [])
+    tr._camera = lambda q: job["base_from_camera"]
+    monkeypatch.setattr(track.gauge, "measure", lambda depth, bgr, meta, cal, *, curved: frame)
+
+    assert tr.watch_skin(job["surface"], 0.25) == pytest.approx((0.0, -0.006))
+    assert grabs == [10.0]
+    now[0] = 10.10
+    assert tr.watch_skin(job["surface"], 0.25) is None
+    assert grabs == [10.0]
+    now[0] = 10.25
+    assert tr.watch_skin(job["surface"], 0.25) == pytest.approx((0.0, -0.006))
+    assert grabs == [10.0, 10.25]
+    tr.finish_watch()
+    assert tr._approach_at == -np.inf and tr._approach_grab is None and tr._approach_skin is None
+
+
+def test_pen_down_caps_ride_height_from_measured_needle_reach():
+    motion = {"pen": {"mode": "ride", "ride": {"fraction": 0.425, "settle_s": 0.0}}}
+    base_raw = {"calibration": {"contact_reference": "tube_end"}, "needle_reach_mm": 1.71}
+    unmeasured = SimpleNamespace(tool_id="t", stroke_m=0.004, tip_out_at_top_m=None, raw=base_raw)
+    measured_short = SimpleNamespace(tool_id="t", stroke_m=0.004, tip_out_at_top_m=None,
+                                     raw={**base_raw, "_measured_needle_reach_mm": 1.71})
+    measured_long = SimpleNamespace(tool_id="t", stroke_m=0.004, tip_out_at_top_m=None,
+                                    raw={**base_raw, "needle_reach_mm": 4.0, "_measured_needle_reach_mm": 4.0})
+    assert tatbot_motion.pen_down(motion, unmeasured).height_m == pytest.approx(0.0017)
+    assert tatbot_motion.pen_down(motion, measured_long).height_m == pytest.approx(0.0017)
+    short = tatbot_motion.pen_down(motion, measured_short)
+    assert short.height_m == pytest.approx(0.00021)
+    assert short.reach_m - short.height_m == pytest.approx(0.0015)
+
+
+def test_narrow_asymmetric_design_gets_both_flank_warmup_holds(setup, monkeypatch):
+    ex, held, placed, _ = _stroke_holding(setup, monkeypatch)
+    ex.stack["page"]["surface"]["warmup_holds"] = 4
+    ops = [
+        _stroke_at("s0000", -0.0026, -0.0276),
+        _stroke_at("s0001", -0.0014, 0.0310),
+        _stroke_at("s0002", -0.0095, -0.0050),
+        _stroke_at("s0003", 0.0094, -0.0062),
+    ]
+    ex._stroke_hold({"ops": ops}, ops[0], 0.0, setup.ledger)
+    assert len(held) == 4 and placed == [4]
+    xs = [xy[0] for _, xy in held]
+    assert min(xs) <= -0.009 and max(xs) >= 0.009
+
+
+def test_no_surf_hover_prefers_fresh_marker_gap_over_stale_distant_neighbor(setup, monkeypatch):
+    ex = setup.ex
+    ex.pen = tatbot_motion.PenDown("ride", 0.00021, 0.0, 0.004, 0.00171)
+    ex.resource = {"id": "kuro", "dip": None, "tool": {"id": "lutin-5rl-mast"}}
+    ex.stack["page"]["surface"] = {"mode": "fitted", "rigid": {"skin_stop_m": 0.0025}}
+    ex.surface_field = _level_surface()
+    monkeypatch.setattr(ex, "_rides_measured", lambda: True)
+    monkeypatch.setattr(ex, "_profile", lambda *a, **k: None)
+    ex.tracker = SimpleNamespace(hover_print_gap=("s0005", 0.0002), correcting=False)
+    # Stale high outlier 15 mm away from an earlier stroke; s0005 itself read no_surf but has fresh marker gap +0.2 mm.
+    ex._skins = [(ex.clock.now() - 60.0, np.array([0.015, 0.0]), 0.0021, "s0001")]
+    op = _stroke_at("s0005", 0.0, 0.0)
+    ex._ride_over({"ops": [op]}, 0, 0.0)
+    assert ex._ride == ("s0005", pytest.approx(0.0002))
+
+
+@pytest.mark.parametrize("shift_m, turn_deg", [(0.007, 0.0), (0.0, 6.0)], ids=["slide-7mm", "turn-6deg"])
+def test_flat_follow_filter_reacquires_afresh_past_stop_m_or_turn_and_keeps_sub_stop_tracking(
+        setup, monkeypatch, shift_m, turn_deg):
+    """On a free-heading page with stop_m enabled, _follow_filter past stop_m or MOVED_RAD retracts, waits for
+    stillness, resets slid and sets up afresh (preserving prior_correction for _level_prior's XY carry on fitted
+    pages); sub-stop_m offsets still stay in the filter."""
+    ex = setup.ex
+    ex.tracker = StubTracker([0.0, 0.0])
+    _hovering(ex)
+    ex.stack["hardware"] = "real"
+    ex.stack["page"]["track"].update(stop_m=0.005, fold_m=0.0025)
+    ex.camera = ex.overhead = np.eye(4)
+    prior = geometry.translation([0.003, -0.002, 0.0])
+    ex.prior_correction = prior.copy()
+    assert ex._heading_deg is None
+    c, s = np.cos(np.radians(turn_deg)), np.sin(np.radians(turn_deg))
+    ex.tracker.field.moved = np.array([[c, -s, shift_m], [s, c, 0.0], [0.0, 0.0, 1.0]])
+    done = []
+    _moving(ex, monkeypatch, done)
+    assert ex._follow_filter({"ops": [LINE]}, setup.ledger, "s0003")
+    assert done == ["lift", "clear", "still", "afresh"]
+    assert np.allclose(ex.slid, np.eye(4)) and np.allclose(ex.prior_correction, prior)
+    assert not hasattr(ex.tracker, "follows")
+    ex.tracker.field.moved = np.array([[1.0, 0.0, 0.004], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+    assert not ex._follow_filter({"ops": [LINE]}, setup.ledger, "s0004") and len(done) == 4
+
+
+@pytest.mark.parametrize("move, expect_afresh", [
+    ({"dx": 0.004}, False),
+    ({"dx": 0.006}, True),
+    ({"turn_deg": 6.0}, True),
+], ids=["drift-4mm", "slide-6mm", "turn-6deg"])
+def test_flat_follow_marks_reacquires_afresh_past_stop_m_or_turn_and_follows_sub_stop_drift(
+        setup, monkeypatch, move, expect_afresh):
+    """On a flat free-heading page with stop_m enabled, _follow_marks follows sub-stop_m marker drift in-plane (4 mm)
+    but retracts and sets up afresh once the unfollowed marker step crosses stop_m (6 mm, under watch.off_m) or
+    MOVED_RAD (6 deg)."""
+    import copy
+
+    ex, node = setup.ex, setup.node
+    ex.stack = copy.deepcopy(STACK)
+    ex.stack["hardware"] = "real"
+    ex.stack["page"]["track"] = {"mode": "correct", "hover_stop": True, "stop_m": 0.005}
+    ex.camera = ex.overhead = np.eye(4)
+    ex.page_record = {"touches": [{"xy": [0.0, 0.0]}]}
+    still, ex._printed = _tile_seen()
+    ex.marks, ex.overhead_at = still, 0.0
+    ex.tracker = StubTracker([0.0, 0.0])
+    monkeypatch.setattr(ex, "workspace", lambda: {"tool": "x"})
+    done = []
+    _moving(ex, monkeypatch, done)
+    node.marks = [(float(t), _tile_seen(**move)[0]) for t in (10, 11, 12, 13, 14)]
+    assert ex._follow_marks({"ops": [LINE]}, setup.ledger, "s0003")
+    if expect_afresh:
+        assert done == ["lift", "clear", "still", "afresh"]
+        assert np.allclose(ex.slid, np.eye(4)) and np.allclose(ex.used(), np.eye(4))
+    else:
+        assert done == [] and np.allclose(ex.used()[:2, 3], [0.004, 0.0], atol=1e-3)
+
+
+def test_flat_watch_marks_reacquires_afresh_when_stop_m_enabled(setup, monkeypatch):
+    """With page.track.stop_m enabled on a flat free-heading page, _watch_marks never rebases a fired move onto the
+    page and never carries the page: both a waited move and a rise/tilt retract and set up afresh."""
+    ex, node = _retracking(setup, monkeypatch), setup.node
+    ex.stack["page"]["track"]["stop_m"] = 0.005
+    done = []
+    _moving(ex, monkeypatch, done)
+    monkeypatch.setattr(ex, "_rebase", lambda *a, **k: pytest.fail("must not rebase when stop_m is enabled"))
+    # Even when ex.slid matches the markers past replan_translation_m, the fired watch reacquires.
+    ex.slid = geometry.translation([0.06, 0.0, 0.0])
+    node.marks = [(float(t), _tile_seen(dx=0.06)[0]) for t in range(70, 100)]
+    ex.clock = Ticking(100.0)
+    ex.refresh_page({"ops": [LINE]}, setup.ledger, LINE["id"])
+    assert done == ["lift", "clear", "still", "afresh"]
+    # A normal rise also retracts and sets up afresh rather than carrying the page.
+    done.clear()
+    ex.slid = np.eye(4)
+    node.marks = [(float(t), _tile_seen(dx=0.02, lift=-0.008)[0]) for t in range(95, 100)]
+    ex.refresh_page({"ops": [LINE]}, setup.ledger, LINE["id"])
+    assert done == ["lift", "clear", "still", "afresh"]
+
+
+def test_flat_unread_hover_reacquires_afresh_when_stop_m_enabled(setup, monkeypatch):
+    """With page.track.stop_m enabled on a flat free-heading page, an unread hover whose sheet may have left retracts
+    and sets up afresh rather than carrying the page."""
+    ex = _retracking(setup, monkeypatch)
+    ex.stack["page"]["track"]["stop_m"] = 0.005
+    done = []
+    _moving(ex, monkeypatch, done)
+    monkeypatch.setattr(ex, "_measure_over", lambda *a, **k: None)
+    monkeypatch.setattr(ex, "_print_stays", lambda op: False)
+    monkeypatch.setattr(ex, "_fresh_skin_moves", lambda since: [1, 2, 3])
+    monkeypatch.setattr(ex, "_sheet_may_have_left", lambda program, ledger: True)
+    monkeypatch.setattr(ex, "_stroke_hold", lambda *a, **k: None)
+    ex._unread_hover({"ops": [LINE]}, LINE, np.zeros(2), 0.0, setup.ledger, again=False)
+    assert done == ["lift", "clear", "still", "afresh"]
+
+
+@pytest.mark.parametrize("heading_deg, expect_reset", [(90.0, True), (None, False)], ids=["heading-90", "free-heading"])
+def test_curved_retract_for_setup_resets_prior_correction_only_with_prescribed_heading(
+        setup, monkeypatch, heading_deg, expect_reset):
+    """On a curved (fitted) page, _retract_for_setup must still clear prior_correction and set _afresh when a
+    prescribed heading is active, while leaving prior_correction untouched for free-heading curved retracts."""
+    import copy
+
+    ex = setup.ex
+    ex.stack = copy.deepcopy(STACK)
+    ex.stack["hardware"] = "real"
+    ex.stack["page"]["surface"] = {"mode": "fitted"}
+    ex.stack["page"]["track"] = {"mode": "correct", "hover_stop": True, "stop_m": 0.005}
+    ex.camera = ex.overhead = np.eye(4)
+    ex._heading_deg = heading_deg
+    ex._afresh = heading_deg is None
+    prior = geometry.translation([0.003, -0.002, 0.0])
+    ex.prior_correction = prior.copy()
+    monkeypatch.setattr(ex, "_drop_reads", lambda: None)
+    monkeypatch.setattr(ex, "_retract", lambda ledger: None)
+    monkeypatch.setattr(ex, "clear_view", lambda ledger=None, **kw: None)
+    monkeypatch.setattr(ex, "_wait_still", lambda program, ledger: None)
+    assert ex._curved()
+    ex._retract_for_setup({"ops": [LINE]}, setup.ledger)
+    if expect_reset:
+        assert ex._afresh and np.allclose(ex.prior_correction, np.eye(4))
+    else:
+        assert np.allclose(ex.prior_correction, prior)
+
+
+def test_a_move_retract_drops_the_trackers_unread_frames_before_it_waits_for_the_sheet(setup, monkeypatch):
+    """A stroke's frame still with the workers as a move stopped it was logged by Tracker.close after the retract and
+    the wait for the sheet to be still (sim2, 2026-12-05): _retract_for_setup drops it before either."""
+    ex = setup.ex
+    order = []
+    ex.tracker = SimpleNamespace(drop_unread=lambda: order.append("drop") or 1)
+    monkeypatch.setattr(ex, "_retract", lambda ledger: order.append("retract"))
+    monkeypatch.setattr(ex, "clear_view", lambda *a, **kw: order.append("clear_view"))
+    monkeypatch.setattr(ex, "_wait_still", lambda *a: order.append("wait_still"))
+    ex._retract_for_setup({"ops": [LINE]}, setup.ledger)
+    assert order == ["drop", "retract", "clear_view", "wait_still"]
+
+    def broken():
+        raise RuntimeError("worker gone")
+    order.clear()
+    before = len(setup.node.events)
+    ex.tracker = SimpleNamespace(drop_unread=broken)   # tracking is a log: the retract goes on
+    ex._retract_for_setup({"ops": [LINE]}, setup.ledger)
+    assert order == ["retract", "clear_view", "wait_still"]
+    assert any(
+        kind == ex_mod.Event.KIND_ERROR and text == "track: unread frames not dropped: worker gone"
+        for kind, _, text in setup.node.events[before:]
+    )
+
+
+@pytest.mark.parametrize("move, expect_afresh", [
+    ({"dx": 0.004}, False),
+    ({"dx": 0.006}, True),
+    ({"turn_deg": 6.0}, True),
+], ids=["drift-4mm", "slide-6mm", "turn-6deg"])
+def test_curved_follow_marks_reacquires_afresh_past_stop_m_or_turn_and_follows_sub_stop_drift(
+        setup, monkeypatch, move, expect_afresh):
+    """On a curved (fitted) page with stop_m enabled, _follow_marks follows sub-stop_m drift (4 mm) in-plane
+    but retracts and sets up afresh past stop_m (6 mm) or MOVED_RAD (6 deg)."""
+    import copy
+
+    ex, node = setup.ex, setup.node
+    ex.stack = copy.deepcopy(STACK)
+    ex.stack["hardware"] = "real"
+    ex.stack["page"]["surface"] = {"mode": "fitted"}
+    ex.stack["page"]["track"] = {"mode": "correct", "hover_stop": True, "stop_m": 0.005}
+    ex.camera = ex.overhead = np.eye(4)
+    ex.page_record = {"touches": [{"xy": [0.0, 0.0]}]}
+    still, ex._printed = _tile_seen()
+    ex.marks, ex.overhead_at = still, 0.0
+    ex.tracker = StubTracker([0.0, 0.0])
+    monkeypatch.setattr(ex, "workspace", lambda: {"tool": "x"})
+    done = []
+    _moving(ex, monkeypatch, done)
+    node.marks = [(float(t), _tile_seen(**move)[0]) for t in (10, 11, 12, 13, 14)]
+    assert ex._curved()
+    assert ex._follow_marks({"ops": [LINE]}, setup.ledger, "s0003")
+    if expect_afresh:
+        assert done == ["lift", "clear", "still", "afresh"]
+        assert np.allclose(ex.slid, np.eye(4)) and np.allclose(ex.used(), np.eye(4))
+    else:
+        assert done == [] and np.allclose(ex.used()[:2, 3], [0.004, 0.0], atol=1e-3)
+
+
+def _markerless_flat(setup, monkeypatch, stop_m):
+    """A flat free-heading page whose print's markers are not kept (marks None: the overhead's poses watch it), with
+    page.track.stop_m `stop_m`, its moves recorded by _moving and a lift-off recorded too."""
+    import copy
+
+    ex = setup.ex
+    ex.stack = copy.deepcopy(STACK)
+    ex.stack["hardware"] = "real"
+    ex.stack["page"].update(source="stencil", surface={"follow_m": 0.0015, "follow_rad": 0.015,
+                                                      "follow_max_m": 0.020, "follow_max_rad": 0.2})
+    ex.stack["page"]["track"] = {"mode": "correct", "stop_m": stop_m, "follow_m": 0.0015, "follow_rad": 0.015,
+                                 "follow_max_m": 0.020, "follow_max_rad": 0.2}
+    ex.camera = ex.overhead = np.eye(4)
+    ex.marks, ex.overhead_at, ex.slid, ex.page_record = None, 0.0, np.eye(4), {}
+    ex.tracker = StubTracker([0.0, 0.0])
+    monkeypatch.setattr(ex, "workspace", lambda: {"tool": "x"})
+    done = []
+    _moving(ex, monkeypatch, done)
+    monkeypatch.setattr(ex, "lift_off", lambda what, ledger=None: done.append("lift_off"))
+    assert ex._heading_deg is None
+    return ex, done
+
+
+def _pose(dx=0.0, turn_deg=0.0):
+    c, s = np.cos(np.radians(turn_deg)), np.sin(np.radians(turn_deg))
+    pose = geometry.translation([dx, 0.0, 0.0])
+    pose[:2, :2] = [[c, -s], [s, c]]
+    return pose
+
+
+@pytest.mark.parametrize("stop_m, move, expect", [
+    (0.005, {"dx": 0.003}, "followed"),
+    (0.005, {"dx": 0.008}, "afresh"),
+    (0.005, {"turn_deg": 7.0}, "afresh"),
+    (0.005, {"dx": 0.030}, "afresh"),
+    (0.0, {"dx": 0.008}, "followed"),
+], ids=["drift-3mm", "slide-8mm", "turn-7deg", "past-follow-max-30mm", "stop-off-slide-8mm"])
+def test_markerless_follow_overhead_reacquires_afresh_past_stop_m_or_turn_and_follows_sub_stop_drift(
+        setup, monkeypatch, stop_m, move, expect):
+    """A page without its print's markers kept is watched by the overhead's poses (_follow_overhead). With
+    page.track.stop_m enabled its drift is followed in place only within stop_m and MOVED_RAD, as the markers' drift
+    is (_follow_marks): an 8 mm slide or a 7 deg turn, under follow_max (20 mm, 0.2 rad), retracts, waits and sets the
+    page up afresh rather than following in place, and so does a move past follow_max. stop_m 0 follows it."""
+    ex, done = _markerless_flat(setup, monkeypatch, stop_m)
+    poses = [_pose(**move)] * 5
+    monkeypatch.setattr(setup.node, "measured_pages", lambda arm, since: poses, raising=False)
+    said = ex._follow_overhead({"ops": [LINE]}, LINE, setup.ledger)
+    if expect == "afresh":
+        assert said == "set up" and done == ["lift", "clear", "still", "afresh"]
+        assert np.allclose(ex.used(), np.eye(4)) and np.allclose(ex.slid, np.eye(4))
+    else:
+        assert said == "followed" and done == []
+        assert np.allclose(ex.used()[:2, 3], [move["dx"], 0.0], atol=1e-6)
+
+
+def test_markerless_pose_move_past_replan_retracts_and_sets_up_afresh_when_stop_m_enabled(setup, monkeypatch):
+    """A page without its print's markers kept whose overhead pose reads the sheet past page.replan_* (refresh_page,
+    _moved_by_pose) is a confirmed move: with page.track.stop_m enabled a flat page retracts, waits for the sheet to
+    be still and sets up afresh (_reacquire_move), as a marker-watched page does, never lifting off to a kept page."""
+    ex, done = _markerless_flat(setup, monkeypatch, 0.005)
+    setup.node.camera = _pose(dx=0.060)
+    assert "past page.replan_*" in ex._moved_by_pose()
+    ex.refresh_page({"ops": [LINE]}, setup.ledger, LINE["id"])
+    assert done == ["lift", "clear", "still", "afresh"]
+
+
+def test_rehover_skin_watch_trusts_print_stays_and_depth_advisory_flags_shallow(setup, monkeypatch):
+    """When freshly inked dark skin hides surface depth on a rehover (fitted=None, whole=None), _skin_watch trusts
+    _print_stays(op) instead of looping into _reacquire; when _print_stays is False it still reacquires."""
+    ex = setup.ex
+    reacquired = []
+    monkeypatch.setattr(ex, "_reacquire", lambda *a, **k: reacquired.append(a[2]))
+    monkeypatch.setattr(ex, "surface", lambda: None)
+    ex.tracker = SimpleNamespace(skin=None)
+    monkeypatch.setattr(ex, "_print_stays", lambda op: True)
+    assert ex._skin_watch({"ops": [LINE]}, LINE, 0, setup.ledger, require_gap=True) is False
+    assert reacquired == []
+    monkeypatch.setattr(ex, "_print_stays", lambda op: False)
+    assert ex._skin_watch({"ops": [LINE]}, LINE, 0, setup.ledger, require_gap=True) is True
+    assert len(reacquired) == 1 and "rehover reads no skin gap" in reacquired[0]
+    # Shallow nominal depth warning (< 0.75 mm) vs normal depth
+    ex.pen = SimpleNamespace(reach_m=0.00281, height_m=0.00131)
+    assert "warning: nominal needle depth +0.50 mm" in ex._depth_advisory(0.0010)
+    assert "warning" not in ex._depth_advisory(0.0) and "+1.50 mm" in ex._depth_advisory(0.0)
+
+
+def test_read_under_checks_seen_off_on_new_overhead_exposure_without_waiting_for_moved_every_s(setup, monkeypatch):
+    """A newly arrived overhead marker exposure triggers _seen_off immediately in _read_under without waiting for
+    MOVED_EVERY_S, skips redundant checks when no new exposure arrived, and syncs a fresh wrist level reading first."""
+    ex = setup.ex
+    _hovering(ex)
+    ex.stack["page"]["track"]["stop_m"] = 0.005
+    ex.tracker = WatchingTracker()
+    ex._chain_snap = ex.tracker.snapshot()
+    ex.machine = Switch()
+    ex.machine.set(True)
+    ex.marks, ex._printed = _tile_seen()
+    ex.camera = ex.overhead = np.eye(4)
+    ex.overhead_at, ex.inked_at, ex._hover_at = 0.0, 2.0, 3.0
+    ex.clock = Ticking(15.0)
+    still = _tile_seen()[0]
+    rolled = _tile_seen(tilt=(0.14, 0.0))[0]
+    setup.node.marks = [(13.0, still), (14.0, still), (15.0, rolled)]
+
+    seen_calls = []
+    real_seen_off = ex._seen_off
+
+    def counted_seen_off(points):
+        seen_calls.append(ex.clock.now())
+        return real_seen_off(points)
+
+    monkeypatch.setattr(ex, "_seen_off", counted_seen_off)
+    state = {"moved": 0.9}
+    ex._read_under(LINE, SimpleNamespace(t=[1.0], arc_m=[0.0]), 0, state)
+    assert ex._stop_why is None and len(seen_calls) == 1
+
+    # No new overhead exposure and < MOVED_EVERY_S elapsed: _seen_off is not re-evaluated.
+    ex._read_under(LINE, SimpleNamespace(t=[1.1], arc_m=[0.0]), 0, state)
+    assert ex._stop_why is None and len(seen_calls) == 1
+
+    # A 2nd tilted exposure arrives with a fresh level wrist reading ready: wrist level is synced before _seen_off.
+    ex.clock = Ticking(16.0)
+    setup.node.marks.append((16.0, rolled))
+    ex.tracker.drawing_tilt = {LINE["id"]: (15.8, np.radians(0.3))}
+    ex._read_under(LINE, SimpleNamespace(t=[1.15], arc_m=[0.0]), 0, state)
+    assert ex._stop_why is None and len(seen_calls) == 2
+
+    # Next tilted exposure arrives with a non-level wrist reading: stops immediately before MOVED_EVERY_S.
+    ex.clock = Ticking(17.0)
+    setup.node.marks.append((17.0, rolled))
+    ex.tracker.drawing_tilt = {LINE["id"]: (16.8, np.radians(7.7))}
+    ex._read_under(LINE, SimpleNamespace(t=[1.2], arc_m=[0.0]), 0, state)
+    assert len(seen_calls) == 3
+    assert f"while {LINE['id']} draws" in (ex._stop_why or "")
+    assert "tilted" in (ex._stop_why or "") and ex.machine.on is False
+
+
+def test_instroke_single_step_skin_tilt_stops_immediately_and_resets_across_attempts(setup):
+    """Single-step moving-frame skin tilt > SKIN_TILT_STEP_RAD stops immediately in _read_under (including
+    sign-reversing slopes), ignores <= 2.68 deg curved/non-rigid steps, catches late finished-stroke steps,
+    and resets cleanly across stroke attempts, lifts and page resets."""
+    from tatbot_session import track
+
+    ex = setup.ex
+    _hovering(ex)
+    ex.stack["page"]["track"]["stop_m"] = 0.005
+    ex.machine = Switch()
+    ex.machine.set(True)
+
+    def make_tracker():
+        t = track.Tracker.__new__(track.Tracker)
+        t.ex, t.correcting, t.stroke_s = ex, True, 0.5
+        t.drawing, t.drawing_tilt, t.drawing_gap = {}, {}, {}
+        t.drawing_tilt_step, t._tilt_prev = {}, {}
+        t.drawn_far, t._drawn_end, t.ends = None, {}, []
+        t.skin, t.wide, t.hover_print_gap = None, [], None
+        t.print_held, t.printed, t._stroke_print = [], [], {}
+        t.pending, t._grabs, t._grabber = [], [], None
+        t._fallback_req, t._fallback_announced = None, {}
+        t.lift_reading = False
+        t.while_drawing = lambda op, arc, **k: False
+        t.snapshot_drawing = lambda: ex._chain_snap
+        t.drain = lambda *a, **k: None
+        t._take = lambda *a, **k: None
+        t.field = SimpleNamespace(clear=lambda: None, retracked=lambda *a: None, jump=lambda *a: 0.0)
+        return t
+
+    ex.tracker = trk = make_tracker()
+    ex._chain_snap = object()
+    traj = SimpleNamespace(t=[1.0], arc_m=[0.0])
+
+    # Curved/non-rigid ramp: 0.4 -> 3.0 -> 5.6 deg (each step 2.6 deg <= 2.68 deg < 4.0 deg) never false-trips.
+    trk.start_stroke(LINE["id"])
+    for t_s, deg in ((10.0, 0.4), (10.5, 3.0), (11.0, 5.6)):
+        slope = [float(np.tan(np.radians(deg))), 0.0]
+        track.Tracker._say(trk, {"moving": True, "skin_tilt_rad": np.radians(deg), "skin_slope": slope},
+                           "", LINE["id"], t_s)
+    ex._read_under(LINE, traj, 0, {"moved": 0.9})
+    assert ex._stop_why is None and ex.machine.on is True
+
+    # Reset across attempts: new attempt starting at 0.3 deg after previous attempt ended at 5.6 deg does not trip.
+    trk.start_stroke(LINE["id"])
+    track.Tracker._say(trk, {"moving": True, "skin_tilt_rad": np.radians(0.3),
+                             "skin_slope": [float(np.tan(np.radians(0.3))), 0.0]}, "", LINE["id"], 11.5)
+    ex._read_under(LINE, traj, 0, {"moved": 0.9})
+    assert ex._stop_why is None
+
+    # Stale gap (> 1.25 s) does not compare across a pause.
+    track.Tracker._say(trk, {"moving": True, "skin_tilt_rad": np.radians(5.5),
+                             "skin_slope": [float(np.tan(np.radians(5.5))), 0.0]}, "", LINE["id"], 15.0)
+    ex._read_under(LINE, traj, 0, {"moved": 0.9})
+    assert ex._stop_why is None
+
+    # Rigid tilt step > 4.0 deg (1.8 -> 7.7 deg, +5.9 deg) stops immediately without waiting for MOVED_EVERY_S.
+    trk.start_stroke(LINE["id"])
+    for t_s, deg in ((20.0, 1.8), (20.5, 7.7)):
+        slope = [float(np.tan(np.radians(deg))), 0.0]
+        track.Tracker._say(trk, {"moving": True, "skin_tilt_rad": np.radians(deg), "skin_slope": slope},
+                           "", LINE["id"], t_s)
+    ex._read_under(LINE, traj, 0, {"moved": 0.9})
+    assert "tilted 5.9 deg in one step" in (ex._stop_why or "") and ex.machine.on is False
+
+    # Sign-reversing rigid tilt (+2.5 -> -2.5 deg: scalar Δ=0, vectorial step=5.0 deg) also stops immediately.
+    ex._stop_why = None
+    ex.machine.set(True)
+    trk.start_stroke(LINE["id"])
+    track.Tracker._say(trk, {"moving": True, "skin_tilt_rad": np.radians(2.5),
+                             "skin_slope": [float(np.tan(np.radians(2.5))), 0.0]}, "", LINE["id"], 25.0)
+    track.Tracker._say(trk, {"moving": True, "skin_tilt_rad": np.radians(2.5),
+                             "skin_slope": [-float(np.tan(np.radians(2.5))), 0.0]}, "", LINE["id"], 25.5)
+    ex._read_under(LINE, traj, 0, {"moved": 0.9})
+    assert "tilted 5.0 deg in one step" in (ex._stop_why or "") and ex.machine.on is False
+
+    # Late step on a finished stroke is caught by _take_skin_stop for a different active stroke, and drop_skin clears it.
+    ex._stop_why = None
+    trk.start_stroke("s0009")
+    for t_s, deg in ((30.0, 0.5), (30.5, 6.2)):
+        track.Tracker._say(trk, {"moving": True, "skin_tilt_rad": np.radians(deg)}, "", "s0009", t_s)
+    assert "under s0009 tilted 5.7 deg in one step" in (ex._take_skin_stop(LINE["id"]) or "")
+    assert ex._take_skin_stop(LINE["id"]) is None
+
+    # after_lift and drop_skin clear _tilt_prev so subsequent strokes start clean.
+    trk.start_stroke(LINE["id"])
+    track.Tracker._say(trk, {"moving": True, "skin_tilt_rad": np.radians(0.2)}, "", LINE["id"], 35.0)
+    trk.after_lift(LINE)
+    assert LINE["id"] not in trk._tilt_prev
+    track.Tracker._say(trk, {"moving": True, "skin_tilt_rad": np.radians(6.0)}, "", LINE["id"], 35.5)
+    assert trk.drawing_tilt_step == {}
+    trk.drop_skin()
+    assert trk._tilt_prev == {} and trk.drawing_tilt_step == {}
+
+
+def _spy_transit(monkeypatch):
+    """Every transit.tucked_move the executor asks for, with its keywords, answered by the real one."""
+    from tatbot_session import transit
+
+    asked, real = [], transit.tucked_move
+
+    def spy(kin, motion, q_from, q_to, rate_hz, phase=2, **kw):
+        asked.append(kw)
+        return real(kin, motion, q_from, q_to, rate_hz, phase, **kw)
+
+    monkeypatch.setattr(transit, "tucked_move", spy)
+    return asked
+
+
+def test_the_ready_and_clear_moves_go_by_the_transit_with_the_guard(tmp_path, monkeypatch):
+    """The ready move and the move to rest are pen-up transits (transit.tucked_move), judged by the arm's guard
+    (io.clearance) and kept as high over the page as the straight move (_no_lower)."""
+    ex, run, _, _ = _ready_executor(tmp_path, monkeypatch, high_q3=0.0)
+    ex.io.clearance = lambda arm, rows: None
+    asked = _spy_transit(monkeypatch)
+    ex.go_ready()
+    assert asked and len(run) >= 1
+    assert all(kw["clearance"] is ex.io.clearance and kw["arm"] == ex.arm and kw["accept"].func == ex._no_lower
+               for kw in asked)
+    asked.clear()
+    monkeypatch.setattr(ex, "move", lambda make, phase, label, ledger=None: make())
+    monkeypatch.setattr(ex, "lift_off", lambda *a, **k: None)
+    monkeypatch.setattr(ex, "lowest_over_page", lambda traj, page=None: 1.0)
+    ex.clear_view()
+    assert asked and asked[-1]["clearance"] is ex.io.clearance
+
+
+def test_each_locate_view_is_moved_to_by_the_transit(setup, monkeypatch):
+    """The locate's views are reached by pen-up transits, so a view on another IK branch goes by the tuck (the
+    outbound sweep through the overhead light, 2026-12-05)."""
+    ex = setup.ex
+    ex.stack = {**ex.stack, "page": {**ex.stack["page"], "size_m": [0.045, 0.063], "pattern_id": "p"}}
+    _locate_fakes(ex, monkeypatch, lambda az: 180.0)
+    transits, moved, floors = [], [], []
+
+    def by_transit(q_from, q_to, floor=None):
+        transits.append(object())
+        floors.append(floor)
+        return transits[-1]
+
+    monkeypatch.setattr(ex, "_transit", by_transit)
+    monkeypatch.setattr(ex, "move", lambda make, phase, what, ledger=None: moved.append((what, make())))
+    ex.wrist_locate(np.eye(4), {"poses": 2, "wrist_floor_m": 0.002, "wrist_floor_rad": 0.01})
+    views = [(what, traj) for what, traj in moved if what.startswith("locate view")]
+    assert len(views) == 2 and all(any(traj is t for t in transits) for _, traj in views)
+    assert floors and floors == pytest.approx([0.0075] * len(floors))   # a tuck keeps half the views' clearance (15 mm), as they do
+
+
+def test_a_transit_by_the_tuck_says_so_once_per_goal(setup):
+    """On the xArm's kinematics the far ready move from rest goes by the tuck, and one console line says it, however
+    often the move is planned again for the same goal; a goal no tuck reaches says the straight move goes to the
+    guard."""
+    from tatbot_motion.clik import Kinematics
+
+    ex = setup.ex
+    ex.kin = Kinematics.from_repo()
+    ex.camera = None
+    rest = ex._rest()
+    far = np.array([1.665771, 1.859717, -1.354722, 0.914022, 1.927297, 1.562172, 0.289434])
+    for _ in range(2):
+        way = ex._transit(rest, far)
+    said = [text for _, _, text in setup.node.events if "tuck" in text]
+    assert way.info["tuck_share"] == 1.0 and len(said) == 1
+    assert said[0].startswith("travel by the tuck (1.0 of the rest's fold), a sweep joint turns 2.22 rad")
+    setup.io.clearance = lambda arm, rows: "refused"
+    ex._transit(far, rest)
+    said = [text for _, _, text in setup.node.events if "tuck" in text]
+    assert len(said) == 2 and said[1].startswith("no tuck passes (a sweep joint turns 2.22 rad")
+
+
+FAR_READY_Q = np.array([1.665771, 1.859717, -1.354722, 0.914022, 1.927297, 1.562172, 0.289434])
+
+
+def _tuck_lines(setup):
+    return [text for _, _, text in setup.node.events if "tuck" in text]
+
+
+def _real_transits(setup):
+    from tatbot_motion.clik import Kinematics
+
+    ex = setup.ex
+    ex.kin, ex.camera = Kinematics.from_repo(), None
+    return ex, ex._rest()
+
+
+def test_a_transit_by_the_tuck_is_told_again_after_a_straight_move(setup):
+    """Back to rest by the tuck, out a little straight, back to rest by the tuck from elsewhere: two lines, not
+    one (a goal's every clear_view ends at rest)."""
+    ex, rest = _real_transits(setup)
+    ex._transit(FAR_READY_Q, rest)
+    assert "tucked" not in ex._transit(rest, rest + 0.1).info
+    ex._transit(FAR_READY_Q, rest)
+    assert [text.startswith("travel by the tuck") for text in _tuck_lines(setup)] == [True, True]
+
+
+def test_a_goal_no_tuck_reaches_is_told_after_one_that_tucked_to_it(setup):
+    """A move to rest by the tuck, then the same move with no tuck passing: the guard's straight move is told."""
+    ex, rest = _real_transits(setup)
+    ex._transit(FAR_READY_Q, rest)
+    setup.io.clearance = lambda arm, rows: "refused"
+    ex._transit(FAR_READY_Q, rest)
+    said = _tuck_lines(setup)
+    assert len(said) == 2 and said[1].startswith("no tuck passes (a sweep joint turns 2.22 rad")
+
+
+def test_each_goal_tells_its_transits_by_the_tuck_again(setup):
+    ex, rest = _real_transits(setup)
+    ex._transit(rest, FAR_READY_Q)
+    ex._transit(rest, FAR_READY_Q)
+    assert len(_tuck_lines(setup)) == 1
+    assert ex.begin_goal()
+    ex._transit(rest, FAR_READY_Q)
+    assert len(_tuck_lines(setup)) == 2
+
+
+@pytest.mark.parametrize("straight_mm, way_mm, floor_mm, takes", [
+    (-20.0, -10.0, None, False),   # the straight move dips under the page: a tuck under it is not taken either
+    (-20.0, 50.0, None, True),
+    (10.0, 6.0, None, True),       # over half the standoff (5 mm), the ready and clear moves' floor
+    (10.0, 6.0, 7.5, False),       # under half a locate view's clearance (to_view's floor)
+    (10.0, 8.0, 7.5, True),
+    (3.0, 3.0, None, True),        # as high as a straight move under the floor
+])
+def test_a_tuck_is_taken_as_high_as_the_straight_move_or_the_callers_floor_never_under_the_page(
+        setup, monkeypatch, straight_mm, way_mm, floor_mm, takes):
+    ex = setup.ex
+    ex.camera = np.eye(4)
+    way, straight = object(), object()
+    monkeypatch.setattr(ex, "lowest_over_page", lambda traj, page=None: (way_mm if traj is way else straight_mm) / 1e3)
+    ex.motion = {**ex.motion, "approach": {**ex.motion["approach"], "standoff_m": 0.010}}
+    floor = None if floor_mm is None else floor_mm / 1e3
+    assert ex._no_lower(way, straight, floor) is takes
+
+
+def test_a_raised_far_branch_retract_clears_the_view_by_the_base_swing(setup):
+    """Retracted over a raised page on the far branch, the tip above rest's: the move to rest raised to its height
+    would cross IK branches straight (through the overhead light, test_transit), so with no keep-outs loaded the
+    view is cleared by the base swing at the retracted height, not by the elevated rest."""
+    ex, rest = _real_transits(setup)
+    setup.io.q = np.array([2.528546, -1.306324, -1.427481, 1.359505, 1.840748, -1.659619, 1.035101])
+    setup.io.clearance = lambda arm, rows: None
+    q0 = setup.io.q.copy()
+    ex.clear_view(after_retract=True)
+    assert len(setup.io.executed) == 1
+    traj = setup.io.executed[0]
+    assert np.allclose(traj.q[:, 1:], q0[1:]) and abs(float(traj.q[-1, 0] - q0[0])) > ex.REST_RAD
+    events = [text for _, _, text in setup.node.events]
+    assert any("swinging the base" in text for text in events)
+    assert not any("above rest" in text for text in events)

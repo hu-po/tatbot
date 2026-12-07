@@ -7,12 +7,12 @@ from tatbot_description import arm_model
 from tatbot_session import geometry as g
 from tatbot_session import inspect as ins
 
-WXAI = arm_model.load("trossen-wxai")
-REST = np.array(WXAI.rest)   # the landed sleep pose
-# a stand-in's model, and the WXAI wrist's frames its description lists (inspect.wrist_bodies, cube_frames)
-ON_WXAI = {"arm_model": WXAI, "n": WXAI.n, "revolute": WXAI.arm_index, "carriage": WXAI.carriage,
-           "model": SimpleNamespace(frames=[SimpleNamespace(name=f"right/{name}") for name in (
-               "wrist_tag2", "wrist_tag3", "wrist_tag4", "realsense_link", "realsense_lower_link", "tool_mount")])}
+XARM = arm_model.load("ufactory-xarm7")
+REST = np.array(XARM.rest)   # the landed sleep pose
+# a stand-in's model, and the XARM wrist's frames its description lists (inspect.wrist_bodies, cube_frames)
+ON_XARM = {"arm_model": XARM, "n": XARM.n, "revolute": XARM.arm_index,
+           "model": SimpleNamespace(frames=[SimpleNamespace(name=f"xarm/{name}") for name in (
+               "wrist_tag4", "wrist_tag5", "wrist_tag30", "realsense1_link", "realsense2_link", "tool_mount")])}
 
 K = np.array([[640.0, 0, 640.0], [0, 640.0, 360.0], [0, 0, 1]])
 PAGE = g.rpy_matrix([0.33, 0.06, 0.044], [0.02, -0.01, -1.5])
@@ -131,6 +131,24 @@ def _tile_page(extent, ppm, *, shift=(0.0, 0.0)):
 CLEAR = (0.062, 0.112)
 
 
+def test_a_tip_over_the_print_is_followed_down_the_pens_axis_when_it_is_known():
+    """A hovering tip 10 mm over the print, the pen tilted 20 deg off its normal: the normal's foot lies 10 mm x
+    tan(20 deg) = 3.6 mm aside of where the pen comes down (its axis's meeting with the print's plane); the reading
+    takes the latter when the gauge calibration gives the axis, as the arm's own foot is taken (Tracker.tcp_on_print)."""
+    cam_from_print = g.rpy_matrix([0.004, -0.003, 0.150], [3.1, 0.2, 0.4])
+    tilt = np.radians(20.0)
+    axis_print = np.array([np.sin(tilt), 0.0, -np.cos(tilt)])   # down into the print, leaning along +x
+    down = np.array([0.006, -0.002, 0.0])
+    tip_print = down - 0.010 / np.cos(tilt) * axis_print       # 10 mm over the print, the pen through `down`
+    tip_cam = (cam_from_print @ np.r_[tip_print, 1.0])[:3]
+    axis_cam = cam_from_print[:3, :3] @ axis_print
+    normal = ins.tip_on_print(cam_from_print, tip_cam)
+    along = ins.tip_on_print(cam_from_print, tip_cam, axis_cam)
+    assert np.allclose(along[:2], down[:2], atol=1e-9) and abs(along[2] - 0.010) < 1e-9
+    assert abs(np.linalg.norm(normal[:2] - down[:2]) - 0.010 * np.tan(tilt)) < 1e-9
+    assert np.allclose(ins.tip_on_print(cam_from_print, tip_cam, -axis_cam), along)   # either way along the axis
+
+
 def test_hold_tip_reads_a_fiducial_tile_by_its_markers():
     """The same hold over a fiducial-tile print (scripts/lib/stencil_tile.py): its markers, each at its printed place,
     put the tip on the print within a quarter millimetre from a believed page 6 mm and 2 deg off, and say how many
@@ -219,8 +237,8 @@ def test_holds_shift_leaves_out_the_holds_the_track_would_not_take():
 def test_holds_shift_on_a_curved_page_takes_the_holds_own_turn():
     """On a curved page the page turns by the median of each hold's own marker fit's turn (2026-10-19: 0.1-0.4 deg
     apart over a forearm's holds, the locate's views 0.4-0.8 deg apart) and shifts by each tip less where that turn
-    puts where it was sent; a flat page's turn stays the locate's, and a wild one is not taken (the places' own turn
-    still is)."""
+    puts where it was sent; a flat page's turn stays the locate's, and a wild marker turn leaves the page
+    at its original yaw. The places still supply a diagnostic turn."""
     sent = [(-0.0175, -0.02), (0.0175, -0.02), (0.0175, 0.02), (0.0, 0.0), (-0.0175, 0.02)]
     turn, shift = np.radians(0.5), np.array([0.001, -0.002])
     rot = ins.correction_matrix(0.0, 0.0, turn)[:2, :2]
@@ -230,7 +248,7 @@ def test_holds_shift_on_a_curved_page_takes_the_holds_own_turn():
     assert np.isclose(found["turn_rad"], turn) and np.allclose(found["shift_m"], shift, atol=1e-9)
     assert ins.holds_shift(holds)["turn_rad"] == 0.0
     wild = [{**h, "turn_rad": np.radians(10.0)} for h in holds]
-    assert np.isclose(ins.holds_shift(wild, turned=True)["turn_rad"], turn)
+    assert ins.holds_shift(wild, turned=True)["turn_rad"] == 0.0
     assert ins.holds_shift(wild, turned=True)["fit_turn_rad"] == pytest.approx(turn)
 
 
@@ -248,7 +266,7 @@ def test_holds_take_out_a_turned_pages_turn_with_its_shift():
     """2026-10-19, a forearm print: the five holds put the page 2-3 deg off the locate's (a spot read again later
     agreed to 0.04-0.23 mm), and a shift alone left 0.9 mm at the corner holds. A page truly turned 3 deg about a
     point off the holds' centre: the move carries every hold's believed point onto where its tip stood."""
-    holds = _turned_holds(3.0)
+    holds = [{**h, "turn_rad": np.radians(3.0)} for h in _turned_holds(3.0)]
     found = ins.holds_shift(holds, turned=True)
     assert np.isclose(np.degrees(found["turn_rad"]), 3.0) and found["holds"] == 5
     assert ins.holds_shift(holds)["turn_rad"] == 0.0                                # a flat page: the locate's
@@ -261,20 +279,26 @@ def test_holds_take_out_a_turned_pages_turn_with_its_shift():
     assert found["spread_m"] == pytest.approx([0.0, 0.0], abs=1e-9)
 
 
-def test_a_turn_is_taken_only_from_enough_holds_spread_wide_and_within_the_locates_reach():
-    """Four holds (one misread turns the page and nothing shows it), four places with one hold made again (recorded
-    twice, 2026-10-19), five within 2 mm of each other, or a turn past 5 deg (a misread: the locate holds the yaw to
-    1-1.5 deg) keep the median shift alone."""
+def test_fifth_hold_with_shear_keeps_marker_yaw_and_reports_the_rotation_of_the_places():
+    marks = np.radians(0.7)
+    holds = _turned_holds(0.7)
+    for hold in holds:
+        hold["turn_rad"] = marks
+        hold["tip_m"][0] += 0.04 * hold["xy"][1]
+    four = ins.holds_shift(holds[:4], turned=True)
+    five = ins.holds_shift(holds, turned=True)
+    assert five["holds"] == 5 and abs(np.degrees(five["fit_turn_rad"] - marks)) > 0.7
+    assert four["turn_rad"] == five["turn_rad"] == five["move"][2] == marks
+
+
+def test_holds_without_marker_turns_only_shift_the_page():
+    """Even five widely spaced places on a rotated print only supply a diagnostic turn."""
     again = [*_turned_holds(3.0)[:4], {**_turned_holds(3.0)[0], "xy": (HOLDS[0] + [0.0006, -0.0004]).tolist()}]
-    for holds in (_turned_holds(3.0)[:4], again, _turned_holds(3.0, sent=HOLDS * 0.1), _turned_holds(6.0)):
+    for holds in (_turned_holds(3.0), _turned_holds(3.0)[:4], again, _turned_holds(3.0, sent=HOLDS * 0.1), _turned_holds(6.0)):
         found = ins.holds_shift(holds, turned=True)
         r = np.array([np.subtract(h["tip_m"][:2], h["xy"]) for h in holds])
         assert found["turn_rad"] == 0.0 and abs(found["fit_turn_rad"]) > 0.04
         assert np.allclose(found["shift_m"], np.median(r, axis=0)) and np.allclose(found["move"][:2], found["shift_m"])
-
-
-def test_inner_edges_are_the_clear_centres():
-    assert g.inner_edges(CLEAR) == {"left": -0.031, "right": 0.031, "bottom": -0.056, "top": 0.056}
 
 
 def test_fuse_weights_by_inverse_variance():
@@ -383,10 +407,11 @@ def test_aim_rejects_each_bad_posture_and_takes_the_next_clear_view():
         out = ins.rpy_matrix([0.0, y, z], [np.pi + np.radians(deg), 0.0, 0.0])
         return out
 
-    clear = np.array([0.1, 0, 0, -0.6, 0, 0, 0.0])
+    clear = np.array([0.1, 0, 0, 0, 0, 0.6, 0.0])
     bad = np.array([0.7, 0, 0, 0, 0, 0, 0.0])
-    # 3 mrad from a limit; past MAX_WRIST_RAD; near the reference but past the fixed range
-    moved = {"joint limit": (1, -8.997), "wrist turn": (3, -1.2), "wrist range": (5, -0.6)}
+    # Give the range case a nearby reference so it isolates the range check.
+    roll_lower = XARM.wrist_range_rad[-1][0]
+    moved = {"joint limit": (1, -8.997), "wrist turn": (4, -1.2), "wrist range": (6, roll_lower - 0.1)}
     for reason in ("joint limit", "arm reach", "pen tilt", "wrist turn", "wrist range", "cube below mount",
                    "cube near table", "side"):
         rejected = bad.copy()
@@ -397,19 +422,22 @@ def test_aim_rejects_each_bad_posture_and_takes_the_next_clear_view():
         def frame(q, name, reason=reason, rejected=rejected):
             if "missing" in name:
                 raise ValueError("URDF lacks frame")
-            if name == "right/tool_mount":
+            if name == "xarm/tool_mount":
                 return pose(z=0.100)
-            if name == "right/wrist_tag4" and np.array_equal(q, rejected):
+            if name == "xarm/wrist_tag4" and np.array_equal(q, rejected):
                 return pose(z={"cube below mount": 0.110, "cube near table": 0.033}.get(reason, 0.150),
                             y=0.200 if reason == "side" else 0.0)
             return pose()
 
-        kin = SimpleNamespace(arm="right", lower=np.full(7, -9.0), upper=np.full(7, 9.0), frame=frame, **ON_WXAI,
+        kin = SimpleNamespace(arm="xarm", lower=np.full(7, -9.0), upper=np.full(7, 9.0), frame=frame, **ON_XARM,
                               fk=lambda q, reason=reason, rejected=rejected: pose(60.0 if reason == "pen tilt" and np.array_equal(q, rejected) else 0.0))
         options = {"frame": "cam", "clearance_m": 0.015, "reference": np.zeros(7), "max_y": 0.100,
                    "max_arm_rad": 0.6 if reason == "arm reach" else None, "max_pen_tilt_deg": 45.0,
                    "cube_up_m": -1.0 if reason == "cube near table" else ins.CUBE_UP_M,
                    "tilts_deg": (20,), "distances_m": (0.18,), "rolls_deg": (0,)}
+        if reason == "wrist range":
+            options["reference"][6] = roll_lower + 0.1
+            clear[6] = roll_lower + 0.5
         choices = iter([rejected, clear])
         got = ins.aim(kin, lambda *_, choices=choices: next(choices).copy(), np.eye(4), (0, 0), np.zeros(7),
                       azimuths=(0.0, 1.0), **options)
@@ -421,14 +449,15 @@ def test_aim_rejects_each_bad_posture_and_takes_the_next_clear_view():
             got = ins.aim(kin, lambda *_, choices=choices: next(choices).copy(), np.eye(4), (0, 0), np.zeros(7),
                           azimuths=(0.0, 1.0), **{**options, "max_arm_rad": None})
             assert np.array_equal(got[0], rejected)
-    assert ins.frames_of(kin, np.zeros(7), ("{arm}/wrist_tag4", "{arm}/missing_frame")) == ["right/wrist_tag4"]
+        clear[6] = 0.0
+    assert ins.frames_of(kin, np.zeros(7), ("{arm}/wrist_tag4", "{arm}/missing_frame")) == ["xarm/wrist_tag4"]
 
 
 def test_the_wrist_range_holds_rest_and_the_weeks_motion_and_leaves_out_the_turn_into_the_cables():
     def wrist(a, b, c):
         return np.array([0.0, 0.0, 0.0, a, b, c, 0.0])
 
-    kin = SimpleNamespace(**ON_WXAI)
+    kin = SimpleNamespace(**ON_XARM)
     assert ins.wrist_in_range(kin, wrist(0.0, 0.0, 1.5708))    # rest
     assert ins.wrist_in_range(kin, wrist(-1.534, -1.045, -0.172)) and ins.wrist_in_range(kin, wrist(0.007, 0.951, 3.031))
     assert not ins.wrist_in_range(kin, wrist(-0.69, -0.64, -1.78))   # stopped by the e-stop on its way further
@@ -439,14 +468,14 @@ def test_the_lower_wrist_camera_is_a_wrist_body_kept_on_the_arms_side_and_over_t
     the side line, or stands under BODY_CLEARANCE_M over the page, is refused as one of the upper's would be."""
     from tatbot_session import inspect as ins
 
-    at = {"right/realsense_lower_link": [0.3, -0.1, 0.2]}
+    at = {"xarm/realsense2_link": [0.3, -0.1, 0.2]}
 
     class Kin:
-        arm, lower, upper = "right", np.full(7, -3.0), np.full(7, 3.0)
-        arm_model, n, revolute, carriage = WXAI, WXAI.n, WXAI.arm_index, WXAI.carriage
-        model = SimpleNamespace(frames=[SimpleNamespace(name=f"right/{name}") for name in (
-            "link_6", "wrist_tag2", "wrist_tag3", "wrist_tag4", "realsense_link", "realsense_link_joint",
-            "realsense_lower_link", "tool_mount")])
+        arm, lower, upper = "xarm", np.full(7, -3.0), np.full(7, 3.0)
+        arm_model, n, revolute = XARM, XARM.n, XARM.arm_index
+        model = SimpleNamespace(frames=[SimpleNamespace(name=f"xarm/{name}") for name in (
+            "link_6", "wrist_tag4", "wrist_tag5", "wrist_tag30", "realsense1_link", "realsense_link_joint",
+            "realsense2_link", "tool_mount")])
 
         def frame(self, q, name):
             pose = np.eye(4)
@@ -454,39 +483,27 @@ def test_the_lower_wrist_camera_is_a_wrist_body_kept_on_the_arms_side_and_over_t
             return pose
 
         def fk(self, q):
-            return self.frame(q, "right/tcp")
+            return self.frame(q, "xarm/tcp")
 
     kin = Kin()
     body = ins.wrist_bodies(kin)
-    assert body == ["right/wrist_tag2", "right/wrist_tag3", "right/wrist_tag4", "right/realsense_link",
-                    "right/realsense_lower_link", "right/tool_mount"]
-    assert "right/realsense_lower_link" in body and "right/realsense_link" in body
+    assert body == ["xarm/wrist_tag4", "xarm/wrist_tag5", "xarm/wrist_tag30", "xarm/realsense1_link",
+                    "xarm/realsense2_link", "xarm/tool_mount"]
+    assert "xarm/realsense2_link" in body and "xarm/realsense1_link" in body
 
     def clear():
         return ins.view_clear(kin, np.zeros(7), np.eye(4), margin_rad=0.0, clearance_m=0.015, body=body,
                               body_clearance_m=ins.BODY_CLEARANCE_M, side=body, max_y=0.0)
     assert clear()
-    at["right/realsense_lower_link"] = [0.3, 0.02, 0.2]      # past the side line
+    at["xarm/realsense2_link"] = [0.3, 0.02, 0.2]      # past the side line
     assert not clear()
-    at["right/realsense_lower_link"] = [0.3, -0.1, 0.05]     # under the bodies' clearance
+    at["xarm/realsense2_link"] = [0.3, -0.1, 0.05]     # under the bodies' clearance
     assert not clear()
-
-
-def test_a_top_down_view_is_aimed_about_the_page_levelled_with_the_side_line_farther(monkeypatch):
-    """2026-10-21: views 35-40 deg off saw a forearm print's markers squashed; they are read straight down.
-    top_down aims about the page levelled (its centre and turn kept) on TOP_DOWN's grid, the side line farther."""
-    calls, tilted = [], ins.rpy_matrix([0.3, 0.0, 0.1], [0.2, 0.0, 0.5])
-    monkeypatch.setattr(ins, "aim", lambda kin, solve, page, xy, q, **k: calls.append((page, k)))
-    ins.top_down(None, None, tilted, (0.0, 0.0), np.zeros(7), max_y=0.1, frame="cam")
-    (page, k), = calls
-    assert np.allclose(page[:3, 2], [0, 0, 1.0]) and np.allclose(page[:3, 3], tilted[:3, 3])
-    assert abs(page[:3, 0] @ tilted[:3, 0]) > np.cos(0.21) and k["max_y"] == pytest.approx(0.1 + ins.TOP_DOWN_SIDE_M)
-    assert {key: k[key] for key in ins.TOP_DOWN} == ins.TOP_DOWN and ins.TOP_DOWN["tilts_deg"] == (0, 5, 10)
 
 
 def test_an_over_centre_view_is_the_ready_pose_raised_square_to_the_page():
     """2026-10-24: the locate's first look stands the pen square to the page `height_m` over its centre at the ready
-    move's heading, solved from the ready move's seed with the carriage where it is (inspect.over_centre); it keeps the
+    move's heading, solved from the ready move's seed (inspect.over_centre); it keeps the
     joint margins, the pen's and the wrist bodies' clearance over the page and a way off the arm itself, and no side
     line (the ready pose under it has none); the markers it sees by `see`, None without."""
     from types import SimpleNamespace
@@ -499,7 +516,7 @@ def test_an_over_centre_view_is_the_ready_pose_raised_square_to_the_page():
         pose = np.eye(4)
         pose[:3, 3] = at.get(name, page[:3, 3] + 0.2 * page[:3, 2] + [0.0, 0.5, 0.0])
         return pose
-    kin = SimpleNamespace(arm="right", lower=np.full(7, -3.0), upper=np.full(7, 3.0), frame=frame, **ON_WXAI,
+    kin = SimpleNamespace(arm="xarm", lower=np.full(7, -3.0), upper=np.full(7, 3.0), frame=frame, **ON_XARM,
                           fk=lambda q: solved[-1][0])
 
     def solve(kin, target, seed):
@@ -510,14 +527,14 @@ def test_an_over_centre_view_is_the_ready_pose_raised_square_to_the_page():
                               height_m=0.050, seed=REST)
     target, seed = solved[-1]
     assert np.allclose(target[:3, 3], page[:3, 3] + 0.050 * page[:3, 2]) and np.allclose(target[:3, 2], -page[:3, 2])
-    assert target[:3, 0] @ heading[:3, 0] > 0.99 and np.allclose(seed, [*REST[:6], 0.02])
+    assert target[:3, 0] @ heading[:3, 0] > 0.99 and np.allclose(seed, REST)
     assert np.allclose(q, 0.1) and view == {"over_m": 0.050, "seen": None}
     _, view = ins.over_centre(kin, solve, page, (0.0, 0.0), here, heading, frame="cam", clearance_m=0.015,
                               height_m=0.100, see=lambda base_from_camera: 4)
     assert view == {"over_m": 0.100, "seen": 4}
     assert ins.over_centre(kin, solve, page, (0.0, 0.0), here, heading, frame="cam", clearance_m=0.015,
                            height_m=0.050, self_gap=lambda q: -0.01) is None              # its way crosses the arm
-    at["right/realsense_lower_link"] = page[:3, 3] + 0.03 * page[:3, 2]
+    at["xarm/realsense2_link"] = page[:3, 3] + 0.03 * page[:3, 2]
     assert ins.over_centre(kin, solve, page, (0.0, 0.0), here, heading, frame="cam", clearance_m=0.015,
                            height_m=0.050) is None                                         # a body near the page
 
@@ -534,7 +551,7 @@ def test_a_view_is_chosen_by_the_markers_it_sees_before_its_joint_cost():
     from types import SimpleNamespace
 
     down = ins.rpy_matrix([0.0, 0.0, 0.15], [np.pi, 0.0, 0.0])
-    kin = SimpleNamespace(arm="right", lower=np.full(7, -9.0), upper=np.full(7, 9.0), frame=lambda q, name: down, **ON_WXAI,
+    kin = SimpleNamespace(arm="xarm", lower=np.full(7, -9.0), upper=np.full(7, 9.0), frame=lambda q, name: down, **ON_XARM,
                           fk=lambda q: down)
     options = {"frame": "cam", "clearance_m": 0.015, "reference": np.zeros(7), "max_arm_rad": None,
                "tilts_deg": (20,), "distances_m": (0.18,), "rolls_deg": (0,), "azimuths": (0.0, np.pi / 2),
@@ -582,7 +599,7 @@ def test_the_tools_footprint_is_its_datasheet_profile_moved_onto_the_measured_ti
 
     mount = np.eye(4)
     mount[:3, 3] = [0.0, 0.03, 0.05]   # 30 mm below the camera's axis, 50 mm out, along it
-    kin = SimpleNamespace(arm="right", frame=lambda q, name: mount if name.endswith("tool_mount") else np.eye(4))
+    kin = SimpleNamespace(arm="xarm", frame=lambda q, name: mount if name.endswith("tool_mount") else np.eye(4))
     k = np.array([[651.0, 0.0, 640.0], [0.0, 651.0, 360.0], [0.0, 0.0, 1.0]])
     profile = [(0.0, 0.01), (0.05, 0.01)]
 
@@ -645,3 +662,172 @@ def test_analyse_drops_views_far_from_the_expected_shift_and_pairs_each_with_its
     assert "1 of 3 views" in ins.summary(gated)
 
 
+def _fake_wrist_frame(data, num: int):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        get_data=lambda: data,
+        get_timestamp=lambda: float(num),
+        get_frame_number=lambda: num,
+        get_frame_timestamp_domain=lambda: "host",
+    )
+
+
+def _fake_wrist_pipe():
+    from types import SimpleNamespace
+
+    n = 0
+
+    def wait_for_frames(timeout_ms):
+        nonlocal n
+        n += 1
+        color = _fake_wrist_frame(np.full((4, 4, 3), n, np.uint8), n)
+        depth = _fake_wrist_frame(np.full((4, 4), 1000 + n, np.uint16), n)
+        return SimpleNamespace(get_color_frame=lambda: color, get_depth_frame=lambda: depth)
+
+    return SimpleNamespace(wait_for_frames=wait_for_frames)
+
+
+def _run_grab(cam, errors, observe=None):
+    try:
+        cam.grab_both(1, observe=observe)
+    except BaseException as exc:  # noqa: BLE001
+        errors.append(exc)
+
+
+def test_wrist_camera_grab_both_keeps_depth_for_tap_under_lock():
+    """A concurrent WristCamera.grab_both must not clear raw_depth before taking self.lock."""
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    published, errors = [], []
+    cam = ins.WristCamera.__new__(ins.WristCamera)
+    cam.lock, cam.pipe, cam.align = threading.Lock(), _fake_wrist_pipe(), None
+    cam.depth, cam.depth_scale = True, 1e-4
+    cam.tap = SimpleNamespace(put=lambda c, d, s: published.append((int(c[0, 0, 0]), int(d[0, 0]), s)))
+    cam.capture_timestamps, cam.raw_depth, cam.stamp_ns = [], [], None
+
+    in_lock, release_lock = threading.Event(), threading.Event()
+
+    def observe():
+        in_lock.set()
+        release_lock.wait(2.0)
+        return [0.0]
+
+    t1 = threading.Thread(target=_run_grab, args=(cam, errors, observe))
+    t1.start()
+    assert in_lock.wait(2.0)
+    t2 = threading.Thread(target=_run_grab, args=(cam, errors))
+    t2.start()
+    time.sleep(0.05)
+    release_lock.set()
+    t1.join(3.0)
+    t2.join(3.0)
+    assert errors == []
+    assert len(published) == 2
+    assert {depth for _, depth, _ in published} == {1001, 1002}
+
+
+def _fake_realsense(events: list, *, fail_settle: bool):
+    intr = SimpleNamespace(fx=600.0, fy=600.0, ppx=320.0, ppy=240.0, coeffs=[0.0] * 5,
+                           model="brown_conrady", width=640, height=480)
+    stream_profile = SimpleNamespace(as_video_stream_profile=lambda: SimpleNamespace(get_intrinsics=lambda: intr))
+    device = SimpleNamespace(supports=lambda _: False, get_info=lambda _: "000000000001")
+    profile = SimpleNamespace(get_device=lambda: device, get_stream=lambda _: stream_profile)
+    cfg = SimpleNamespace(enable_device=lambda s: None, enable_stream=lambda *a: None)
+
+    def wait_for_frames(timeout_ms):
+        if fail_settle:
+            raise RuntimeError("Frame didn't arrive within 5000")
+        return None
+
+    pipe = SimpleNamespace(
+        start=lambda c: events.append("pipe_start") or profile,
+        wait_for_frames=wait_for_frames,
+        stop=lambda: events.append("pipe_stop"),
+    )
+    return SimpleNamespace(
+        pipeline=lambda: pipe, config=lambda: cfg, align=lambda s: None,
+        stream=SimpleNamespace(color="color", depth="depth"),
+        format=SimpleNamespace(bgr8="bgr8", z16="z16"),
+        camera_info=SimpleNamespace(usb_type_descriptor="usb", serial_number="serial"),
+    )
+
+
+def _fake_claim_factory(events: list):
+    return lambda: (events.append("claim_acquire") or SimpleNamespace(release=lambda: events.append("claim_release")))
+
+
+def test_wrist_camera_init_failure_stops_pipeline_and_releases_claim(monkeypatch):
+    """A failure during auto-exposure settle, tap/preview setup, or serial lookup must not leak the
+    RealSense pipeline, tap, or wrist_claim lock."""
+    import sys
+
+    events: list[str] = []
+    monkeypatch.setattr(ins.wrist_claim, "Claim", _fake_claim_factory(events))
+
+    monkeypatch.setitem(sys.modules, "pyrealsense2", _fake_realsense(events, fail_settle=True))
+    with pytest.raises(RuntimeError, match="Frame didn't arrive"):
+        ins.WristCamera(serial="000000000001", depth=False)
+    assert events == ["claim_acquire", "pipe_start", "pipe_stop", "claim_release"]
+
+    events.clear()
+    monkeypatch.setitem(sys.modules, "pyrealsense2", _fake_realsense(events, fail_settle=False))
+    tap = SimpleNamespace(close=lambda: events.append("tap_close"))
+    with pytest.raises(RuntimeError, match="preview failed"):
+        ins.WristCamera(
+            serial="000000000001", depth=False,
+            tap=lambda cam: events.append("tap_open") or tap,
+            preview=lambda: (_ for _ in ()).throw(RuntimeError("preview failed")),
+        )
+    assert events == ["claim_acquire", "pipe_start", "tap_open", "tap_close", "pipe_stop", "claim_release"]
+
+    events.clear()
+    monkeypatch.setattr(ins, "configured_serial", lambda: (_ for _ in ()).throw(RuntimeError("missing serial")))
+    with pytest.raises(RuntimeError, match="missing serial"):
+        ins.WristCamera(serial="", depth=False)
+    assert events == ["claim_acquire", "claim_release"]
+
+
+@pytest.mark.parametrize("failure, expected", [
+    ("pipeline", ["claim_release"]),
+    ("get_device", ["pipe_start", "pipe_stop", "claim_release"]),
+    ("preview", ["pipe_start", "tap_close", "pipe_stop", "claim_release"]),
+])
+def test_camera_open_preserves_first_error_and_releases_acquired_resources(monkeypatch, failure, expected):
+    import sys
+
+    events = []
+    original = RuntimeError(failure)
+
+    def fail(*args):
+        raise original
+
+    def cleanup(name):
+        events.append(name)
+        if name == "tap_close":
+            raise KeyboardInterrupt
+        raise OSError(name)
+
+    rs = _fake_realsense(events, fail_settle=False)
+    pipe = rs.pipeline()
+    start = pipe.start
+
+    def start_pipe(config):
+        profile = start(config)
+        if failure == "get_device":
+            profile.get_device = fail
+        return profile
+
+    pipe.start = start_pipe
+    pipe.stop = lambda: cleanup("pipe_stop")
+    if failure == "pipeline":
+        rs.pipeline = fail
+    monkeypatch.setitem(sys.modules, "pyrealsense2", rs)
+    monkeypatch.setattr(ins.wrist_claim, "Claim", lambda: SimpleNamespace(release=lambda: cleanup("claim_release")))
+    with pytest.raises(RuntimeError) as caught:
+        ins.WristCamera(serial="test-camera", tap=lambda cam: SimpleNamespace(close=lambda: cleanup("tap_close")),
+                        preview=fail)
+    assert caught.value is original
+    assert events == expected

@@ -1,4 +1,4 @@
-"""`--fit` on a fiducial-tile print: the widest a design is drawn and still leaves the cameras the print's markers.
+"""Choose a drawing width for `--fit` on a fiducial-tile print.
 
 The page's room is the first bound (`image.fit_width`). A design that fills a tile print covers the markers the print
 is tracked by, so the width is then stepped down until the marker budget holds (tatbot_ink.markers, stack.yaml
@@ -19,7 +19,9 @@ REFUSED = "covers the markers its print is tracked by"   # the compile's refusal
 
 def areas(sep, looks: dict, canvas_mm, at: str | None) -> list:
     """The separation's layers as tatbot_ink.markers.predict_areas takes them: drawn in order, on the page."""
-    cx, cy = (float(v) for v in at.split(",")) if at else (0.0, 0.0)
+    from .acquire import parse_at
+
+    cx, cy = parse_at(at)
     w, h = canvas_mm
     extent = tuple(v / 1000 for v in (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2))
     return [(lay.ink_id, [round(255 * c) for c in looks[lay.ink_id].srgb], lay.source < 255, extent)
@@ -58,7 +60,7 @@ def smaller(width_mm: float, px_per_mm: float) -> float:
 
 
 def carried(plan_at, width_mm: float, px_per_mm: float, stencil: Path, at: str | None) -> tuple[float, dict | None]:
-    """(the widest width at or under `width_mm` whose separation keeps the marker budget, the record) for
+    """(the first width tried whose separation keeps the marker budget, the record) for
     `plan_at(width_mm)` -> (sep, looks, canvas_mm); the record is None on a print without markers."""
     record = {"page_mm": round(width_mm, 2), "steps": []}
     while True:

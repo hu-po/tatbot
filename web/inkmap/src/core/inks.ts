@@ -6,7 +6,8 @@ export interface Ink {
   id: string;
   name: string;
   rgb: [number, number, number];
-  /** False keeps an ink out of suggestions: the lining blacks, or one black design would suggest all three. */
+  /** False keeps an ink out of suggestions: the lining blacks, or one black design would suggest all three, and
+   * the cap mixes, which someone stirs for a run and no bottle holds. */
   suggest?: boolean;
 }
 

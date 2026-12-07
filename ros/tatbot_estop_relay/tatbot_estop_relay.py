@@ -70,7 +70,7 @@ import time
 import tty
 
 MAX_FRAME = 128     # bytes, newline included; the driver rejects longer datagrams too
-REOPEN_S = 0.5      # cpp/teleop estop_monitor REOPEN_PERIOD_MS
+REOPEN_S = 0.5      # reopen period on serial fault
 READ_TIMEOUT_S = 0.5
 FRAME_PERIOD_NS = 10_000_000   # 100 Hz, firmware/estop_pico/code.py
 

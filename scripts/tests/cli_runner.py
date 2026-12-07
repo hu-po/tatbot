@@ -23,12 +23,11 @@ def tatbot(*args: str, node: str | None = None, env: dict | None = None, timeout
            isolated: bool = False) -> subprocess.CompletedProcess:
     """Invoke `tatbot` as `node` (default: the operator example node) and return the process.
 
-    TATBOT_TRAIN_ROOT points nowhere so a training tree on the host cannot make
-    a verb look available, and TATBOT_EE_TOOL is dropped so a tool statement in
-    the caller's shell cannot pass for one the test made. `env` wins over both.
+    A tool statement must come from the test, so drop the caller's TATBOT_EE_TOOL
+    before applying `env`.
     `isolated` runs the interpreter with -S: the CLI's own stdlib-only claim.
     """
-    e = dict(os.environ, TATBOT_NODE=node or nodes.example_node("operator"), TATBOT_TRAIN_ROOT="/nonexistent")
+    e = dict(os.environ, TATBOT_NODE=node or nodes.example_node("operator"))
     e.pop("TATBOT_EE_TOOL", None)
     e.update(env or {})
     argv = [sys.executable, *(["-S"] if isolated else []), str(CLI), *args]

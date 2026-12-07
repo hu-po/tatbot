@@ -1,5 +1,4 @@
-"""config/inkmap/inks.json: each ink's id, name and colour, for the public Inkmap. The catalogue's vendors, products and
-stock stay in config/inks.yaml, which the public tree does not carry."""
+"""config/inkmap/inks.json: each ink's id, name and colour, for the Inkmap, held equal to the catalogue (config/inks.yaml)."""
 import json
 from pathlib import Path
 

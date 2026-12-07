@@ -8,72 +8,75 @@ import shlex
 from pathlib import Path
 
 from tatbot_cli import EXIT_NAMES, __version__, nodes
-from tatbot_cli.metadata import operation_effects, requirements
-from tatbot_cli.registry import NOUN_SUMMARY, TIER_GATES, TIER_MEANING, TIERS, all_verbs, nouns
+from tatbot_cli.metadata import operation_metadata
+from tatbot_cli.registry import TIER_GATES, TIER_MEANING, TIERS, Verb, all_verbs, noun_summary, nouns
 
 
-def _private_node_re() -> re.Pattern:
+def _private_node_re(repo: Path | None = None) -> re.Pattern:
     """Node names to redact from public Markdown, from config/nodes.json —
     the deployment's own config, so no fleet hostname is frozen into source.
     Matches nothing when no fleet is described."""
     from tatbot_cli.registry import repo_root
 
-    names = sorted(nodes.load(repo_root()), key=len, reverse=True)
+    names = sorted(nodes.load(repo if repo is not None else repo_root()), key=len, reverse=True)
     if not names:
         return re.compile(r"(?!x)x")  # matches nothing
     alt = "|".join(re.escape(n) for n in names)
     return re.compile(rf"(?i)(?<![a-z0-9])({alt})(?![a-z0-9])")
 
 
-_PRIVATE_NODE = _private_node_re()
-
-def _public_text(value: str) -> str:
+def _public_text(value: str, private_node: re.Pattern | None = None) -> str:
     """Remove deployment identities from generated public prose."""
-    value = _PRIVATE_NODE.sub("configured host", value)
+    pattern = private_node if private_node is not None else _private_node_re()
+    value = pattern.sub("configured host", value)
     value = re.sub(r"(?<![\w/])(?:~/|/)[^ )`]+", "<path>", value)
-    value = re.sub(r"\bconfig/training/[^ )`]+", "<manifest>", value)
     value = re.sub(r"--tag(?:=|\s+)[^ )`]+", "--tag <label>", value)
     value = re.sub(r"(?i)cameras, calibration, tracking, deploy", "offline vision processing and calibration", value)
     return value
 
 
+def _verb_schema(v: Verb, nmap: dict, schema_version: int) -> dict:
+    row = {
+        "name": v.name, "noun": v.noun, "verb": v.verb, "tier": v.tier, "summary": v.summary,
+        "role": v.role, "role_from": v.role_for.describe if v.role_for else None,
+        "nodes": nodes.nodes_with(nmap, v.role) if v.role else None,
+        "gates": list(v.gates), "needs_tool": v.needs_tool, "launch_id": False,
+        "passthrough": v.passthrough, "wraps": list(v.wraps), "doc": v.doc,
+        "invariants": list(v.invariants),
+        "example": f"tatbot {v.name} {shlex.join(v.example)}".strip(),
+    }
+    if schema_version == 1:
+        return row
+
+    row.update(
+        canonical_name=v.name, deprecated=None, group=v.group,
+        visibility=v.visibility, audience=v.audience, disposition=v.disposition,
+        **operation_metadata(v, v.role),
+        arguments=v.argument_spec.schema(), conflict_groups=v.argument_spec.groups,
+        output={"result": v.output, "dry_run": "json", "explain": "json",
+                "modes": v.output_modes,
+                "errors": "CLI errors: JSON; backend exit codes/output preserved"},
+        passthrough_policy=("remainder" if v.passthrough and v.args is None else
+                            "explicit" if v.passthrough else "none"),
+    )
+    return row
+
+
 def as_dict(repo: Path, schema_version: int = 2) -> dict:
+    if schema_version not in (1, 2):
+        raise ValueError("supported schema versions are 1 and 2")
     nmap = nodes.load(repo)
     data = {
         "version": __version__,
         "tiers": {t: {"meaning": TIER_MEANING[t], "gates": list(TIER_GATES[t])} for t in TIERS},
         "exit_codes": {str(k): v for k, v in EXIT_NAMES.items()},
         "nodes": nmap,
-        "nouns": [{"noun": n, "summary": NOUN_SUMMARY.get(n, "")} for n in nouns()],
-        "verbs": [{
-            "name": v.name, "noun": v.noun, "verb": v.verb, "tier": v.tier, "summary": v.summary,
-            "role": v.role, "role_from": v.role_for.describe if v.role_for else None,
-            "nodes": nodes.nodes_with(nmap, v.role) if v.role else None,
-            "gates": list(v.gates), "needs_tool": v.needs_tool, "launch_id": v.launch_id,
-            "passthrough": v.passthrough, "wraps": list(v.wraps), "doc": v.doc,
-            "invariants": list(v.invariants),
-            "example": f"tatbot {v.name} {shlex.join(v.example)}".strip(),
-        } for v in all_verbs()],
+        "nouns": [{"noun": n, "summary": noun_summary(n)} for n in nouns()],
+        "verbs": [_verb_schema(v, nmap, schema_version) for v in all_verbs()],
     }
-    if schema_version == 1:
-        return data
-    if schema_version != 2:
-        raise ValueError("supported schema versions are 1 and 2")
-    data.update(schema="tatbot.cli-schema/2", schema_version=2)
-    for row, v in zip(data["verbs"], all_verbs(), strict=True):
-        row.update(canonical_name=v.canonical_name, deprecated=v.deprecated,
-                   group=v.group,
-                   visibility=v.visibility, audience=v.audience, disposition=v.disposition,
-                   effects=operation_effects(v),
-                   requirements=requirements(v), arguments=v.argument_spec.schema(),
-                   conflict_groups=v.argument_spec.groups,
-                   output={"result": v.output, "dry_run": "json", "explain": "json",
-                           "modes": v.output_modes,
-                           "errors": "CLI errors: JSON; backend exit codes/output preserved"},
-                   passthrough_policy=("remainder" if v.passthrough and v.args is None else
-                                       "explicit" if v.passthrough else "none"))
+    if schema_version == 2:
+        data.update(schema="tatbot.cli-schema/2", schema_version=2)
     return data
-
 
 
 def as_disposition(repo: Path) -> str:
@@ -85,9 +88,8 @@ def as_disposition(repo: Path) -> str:
     none — a placement nobody could justify is a placement nobody reviewed.
     """
     from tatbot_cli.audience import AUDIENCES
-    from tatbot_cli.registry import all_verbs as verbs
 
-    rows = list(verbs())
+    rows = list(all_verbs())
     out = ["# `tatbot` command disposition\n",
            "<!-- GENERATED by `scripts/tatbot schema --disposition`. Do not edit; "
            "`scripts/check cli` fails when stale. -->\n",
@@ -127,18 +129,22 @@ def _md_header(full: bool) -> list[str]:
     """The title, generation notice and the text above the tables."""
     if full:
         out = ["# `tatbot` command reference (complete)\n",
-               "<!-- GENERATED by `scripts/tatbot schema --md --full > docs/cli-full.md`. "
+               "<!-- GENERATED by `scripts/tatbot schema --md --full`. "
                "Do not edit; `scripts/check cli` fails when stale. The public subset is docs/cli.md. -->\n",
                "Every verb, tier, node and example. Current [interface contract](cli-contract.md).\n"]
     else:
         out = ["# `tatbot` command reference\n",
                "<!-- GENERATED by `scripts/tatbot schema --md > docs/cli.md`. Do not edit; `scripts/check cli` fails when stale. -->\n",
-               "Offline CLI workflows for public development and replay. Maintainers can inspect the complete machine-readable schema with `tatbot schema --json`.\n"]
+               "Public CLI workflows. The tier beside each command indicates whether it can move the arm. "
+               "The complete machine-readable reference is available with `tatbot schema --json`.\n"]
     out.append("```\ntatbot [global flags] <noun> [verb] [args] [-- passthrough args]\n```\n")
     routing = "`--on <node>`, `--ee-tool <id>`, " if full else ""
-    out.append("Global flags may appear anywhere before the first `--`, as `--flag value` or `--flag=value`, unless a "
-               f"declared command option owns that spelling: `--json`, `--dry-run`, {routing}`--explain`, `-q`, `-v`. "
-               "Stating one twice with different values is a usage error.\n")
+    out.append(f"The global options `--json`, `--dry-run`, {routing}and `--explain` may appear anywhere before "
+               "the first `--`. Command options take precedence. A global option taking a value accepts "
+               "`--flag value` or `--flag=value`. Giving it two different values is a usage error. "
+               "Short `-q` and `-v` are also global anywhere before `--` unless a command owns them or "
+               "takes a backend remainder, where they go to the backend (place them before the noun to "
+               "use them globally there).\n")
     out.append("`--json` execution is supported only by commands declaring structured output in `schema --json`; "
                "all commands support JSON plans and explanations. "
                "Backend flags on structured commands require `--`; tokens after it are preserved.\n")
@@ -153,18 +159,18 @@ def _md_verb_row(v: dict, full: bool, scrub) -> str:
     extras = []
     if v["needs_tool"]:
         extras.append("`--ee-tool`")
-    if v["launch_id"]:
-        extras.append("launch id")
     if v["passthrough"]:
         extras.append(f"`--` → {v['passthrough']}")
-    summ = scrub(v["summary"] + (f" ({'; '.join(extras)})" if extras else ""))
+    # A bare `|` would end the cell early, and the table drops the cells past its header.
+    summ = scrub(v["summary"] + (f" ({'; '.join(extras)})" if extras else "")).replace("|", r"\|")
     return f"| `{v['name']}` | `{v['tier']}` | {where} | {wraps} | {summ} |"
 
 
-def _public_example_arg(arg: str, repo: Path) -> str:
+def _public_example_arg(arg: str, repo: Path, private_node: re.Pattern | None = None) -> str:
     """Examples are deliberately schematic: node names, tool IDs, paths and
     inventory identifiers are deployment-specific/private."""
-    if _PRIVATE_NODE.fullmatch(arg):
+    pattern = private_node if private_node is not None else _private_node_re(repo)
+    if pattern.fullmatch(arg):
         return "<configured-node>"
     names_a_tool = "tool" in arg and not arg.startswith("-")
     if names_a_tool or (repo / "config" / "tools" / f"{arg}.yaml").is_file():
@@ -173,9 +179,66 @@ def _public_example_arg(arg: str, repo: Path) -> str:
         return "<inventory-id>"
     if arg.startswith(("~/", "/", "<")):
         return "<path>"
-    if re.match(r"^\d{8}T\d{6}Z-", arg) or "run-id" in arg or _PRIVATE_NODE.search(arg):
+    if re.match(r"^\d{8}T\d{6}Z-", arg) or "run-id" in arg or pattern.search(arg):
         return "<run-id>"
-    return _public_text(arg)
+    return _public_text(arg, pattern)
+
+
+def _md_tiers(tiers: dict, shown: list[dict], full: bool) -> list[str]:
+    out = ["\n## Safety tiers\n"]
+    if full:
+        out.append("| tier | meaning | gates |\n| --- | --- | --- |")
+        out.extend(f"| `{t}` | {rec['meaning']} | {'; '.join(rec['gates']) or '—'} |"
+                   for t, rec in tiers.items())
+        return out
+    out.append("Use `--explain` on a command to see its declared gates.\n")
+    out.append("| tier | meaning |\n| --- | --- |")
+    shown_tiers = dict.fromkeys(v["tier"] for v in shown)
+    out.extend(f"| `{tier}` | {tiers[tier]['meaning']} |" for tier in shown_tiers)
+    return out
+
+
+def _md_nodes(nmap: dict) -> list[str]:
+    if not nmap:
+        return []
+    out = [
+        "\n## Nodes and roles\n",
+        "From `config/nodes.json` (targets are the canonical Tailscale addresses).\n",
+        "| node | ssh | arch | roles |\n| --- | --- | --- | --- |",
+    ]
+    out.extend(
+        f"| `{name}` | `{rec.get('ssh', '')}` | {rec.get('arch', '')} | {', '.join(rec.get('roles', []))} |"
+        for name, rec in nmap.items()
+    )
+    return out
+
+
+def _md_verbs(shown: list[dict], nouns_meta: list[dict], full: bool, scrub) -> list[str]:
+    summaries = {x["noun"]: x["summary"] for x in nouns_meta}
+    out = ["\n## Verbs\n"]
+    cur = None
+    for v in shown:
+        if v["noun"] != cur:
+            cur = v["noun"]
+            summ = scrub(summaries[cur])
+            suffix = f" — {summ}" if summ else ""
+            out.append(f"\n### `tatbot {cur}`{suffix}\n")
+            out.append("| verb | tier | runs on | wraps | summary |\n| --- | --- | --- | --- | --- |")
+        out.append(_md_verb_row(v, full, scrub))
+    return out
+
+
+def _md_examples(shown: list[dict], repo: Path, full: bool, private_node: re.Pattern | None) -> list[str]:
+    out = ["\n## Examples\n", "```"]
+    for v in shown:
+        if full:
+            out.append(v["example"])
+            continue
+        args = [_public_example_arg(arg, repo, private_node)
+                for arg in shlex.split(v["example"])[1 + len(v["name"].split()):]]
+        out.append(f"tatbot {v['name']} {shlex.join(args)}".strip())
+    out.append("```\n")
+    return out
 
 
 def as_markdown(repo: Path, full: bool = False) -> str:
@@ -183,54 +246,29 @@ def as_markdown(repo: Path, full: bool = False) -> str:
 
     Public (default): a checked-in page, so it must not expose node inventory,
     SSH targets, local paths, private plans, or internal example arguments —
-    only offline verbs of the public nouns. JSON remains the complete
+    only verbs marked public. JSON remains the complete
     machine-readable schema.
 
     ``full``: the complete private table (every noun, tier, node and example,
-    unscrubbed) for docs/cli-full.md — regenerated, never hand-edited.
+    unscrubbed), which only a private tree keeps — regenerated, never hand-edited.
     """
     d = as_dict(repo)
-    scrub = (lambda v: v) if full else _public_text
-    out = _md_header(full)
-    out.append("## Exit codes\n")
-    out.append("| code | meaning |\n| --- | --- |")
-    for k, v in d["exit_codes"].items():
-        out.append(f"| {k} | {v} |")
-    out.append("\n## Safety tiers\n")
-    out.append("| tier | meaning | gates |\n| --- | --- | --- |")
-    for t, rec in d["tiers"].items():
-        if t != "offline" and not full:
-            continue
-        out.append(f"| `{t}` | {rec['meaning']} | {'; '.join(rec['gates']) or '—'} |")
-    if full and d["nodes"]:
-        out.append("\n## Nodes and roles\n")
-        out.append("From `config/nodes.json` (targets are the canonical Tailscale addresses).\n")
-        out.append("| node | ssh | arch | roles |\n| --- | --- | --- | --- |")
-        for name, rec in d["nodes"].items():
-            out.append(f"| `{name}` | `{rec.get('ssh', '')}` | {rec.get('arch', '')} | {', '.join(rec.get('roles', []))} |")
-    out.append("\n## Verbs\n")
+    private_node = None if full else _private_node_re(repo)
+    scrub = (lambda v: v) if full else (lambda v: _public_text(v, private_node))
     shown = [v for v in d["verbs"] if full or v["visibility"] == "public"]
-    cur = None
-    for v in shown:
-        if v["noun"] != cur:
-            cur = v["noun"]
-            summ = scrub(next(x["summary"] for x in d["nouns"] if x["noun"] == cur))
-            suffix = f" — {summ}" if summ else ""
-            out.append(f"\n### `tatbot {cur}`{suffix}\n")
-            out.append("| verb | tier | runs on | wraps | summary |\n| --- | --- | --- | --- | --- |")
-        out.append(_md_verb_row(v, full, scrub))
-    out.append("\n## Bash completion\n")
-    out.append("Generate and source completion explicitly (Bash 4+):\n")
-    out.append("```sh\ntatbot completion bash > /tmp/tatbot-completion.bash\nsource /tmp/tatbot-completion.bash\n```\n")
-    out.append("Generation prints shell code; it does not install anything or edit shell startup files. "
-               "Completion is generated from the canonical commands, options and choices.\n")
-    out.append("\n## Examples\n")
-    out.append("```")
-    for v in shown:
-        if full:
-            out.append(v["example"])
-            continue
-        args = [_public_example_arg(arg, repo) for arg in shlex.split(v["example"])[1 + len(v["name"].split()):]]
-        out.append(f"tatbot {v['name']} {shlex.join(args)}".strip())
-    out.append("```\n")
+    out = _md_header(full)
+    out.extend(["## Exit codes\n", "| code | meaning |\n| --- | --- |",
+                *(f"| {k} | {v} |" for k, v in d["exit_codes"].items())])
+    out.extend(_md_tiers(d["tiers"], shown, full))
+    if full:
+        out.extend(_md_nodes(d["nodes"]))
+    out.extend(_md_verbs(shown, d["nouns"], full, scrub))
+    out.extend([
+        "\n## Bash completion\n",
+        "Generate and source completion explicitly (Bash 4+):\n",
+        "```sh\ntatbot completion bash > /tmp/tatbot-completion.bash\nsource /tmp/tatbot-completion.bash\n```\n",
+        "Generation prints shell code; it does not install anything or edit shell startup files. "
+        "Completion is generated from the canonical commands, options and choices.\n",
+    ])
+    out.extend(_md_examples(shown, repo, full, private_node))
     return "\n".join(out)

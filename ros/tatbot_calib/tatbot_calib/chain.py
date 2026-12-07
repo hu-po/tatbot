@@ -1,9 +1,7 @@
-"""Registration residuals: shared wrist-tag seat correction and joint_1..joint_4 offsets at FK(q + dq).
+"""Registration residuals for the wrist-tag seat and the model's declared joint offsets.
 
-Base yaw and wrist roll are absorbed by camera registration and tag seat; the
-carriage is not fitted. Model selection uses left-out runs, or left-out holds
-for one run. Layout output is an adoption candidate; adopting it requires new
-registrations. Joint offsets supply priors for tip and wrist-camera calibration.
+Model selection uses left-out runs, or left-out holds for one run. Layout
+output is an adoption candidate. Adopting it requires new registrations.
 """
 from __future__ import annotations
 
@@ -37,7 +35,7 @@ STILL_RAD = 2e-3             # a hold whose joints moved more than this during i
 @dataclass
 class Run:
     """One registration's sightings ({"hold", "q" (7), "tag", "pixels" (4x2)}), the camera's optics and the
-    camera <- base it adopted (the start of every fit)."""
+    fitted camera <- base transform from its report (the initial camera pose)."""
     name: str
     k: np.ndarray
     dist: np.ndarray
@@ -46,14 +44,21 @@ class Run:
 
 
 def run_from_dir(path: Path) -> Run:
-    """A ros-register run directory's holds, optics and camera <- base."""
+    """A registration's holds, fitted camera pose and bundle optics. Without a saved bundle, use the frame optics."""
+    from tatbot_bridge import capture
+
+    from tatbot_calib import register
+
     path = Path(path)
     rows = [json.loads(line) for line in (path / "holds.jsonl").read_text().splitlines() if line.strip()]
-    optics = next((row["intrinsics"] for row in rows if row.get("intrinsics")), None)
-    if optics is None:
-        raise ValueError(f"{path.name}: no hold carries the camera's optics")
-    k = np.array([[optics["fx"], 0.0, optics["ppx"]], [0.0, optics["fy"], optics["ppy"]], [0.0, 0.0, 1.0]])
-    dist = np.array((list(optics.get("distortion_coefficients") or []) + [0.0] * 5)[:5], float)
+    bundle = path / "calibration.json"
+    if bundle.is_file():
+        k, dist, _ = register._bundle_optics(json.loads(bundle.read_text()))
+    else:
+        optics = next((row["intrinsics"] for row in rows if row.get("intrinsics")), None)
+        if optics is None:
+            raise ValueError(f"{path.name}: no hold carries the camera's optics")
+        k, dist = capture.k_dist(optics)
     camera = np.asarray(json.loads((path / "report.json").read_text())["camera_from_base"], float)
     return Run(path.name, k, dist, sightings_of(rows), camera)
 
@@ -83,8 +88,7 @@ class Chain:
 
     @property
     def free(self) -> tuple[int, ...]:
-        """The joints whose zero offsets the fit frees: the arm's model's calibrated_offsets (on the WXAI 1-4: joint_0
-        is a base yaw, joint_5 the seat's roll)."""
+        """The joints whose zero offsets the fit frees: the arm's model's calibrated_offsets."""
         return tuple(self.kin.arm_model.calibrated_offsets)
 
     def models(self) -> dict:
@@ -156,9 +160,9 @@ def fit(chain: Chain, runs: list[Run], free=None, seat: bool = True) -> dict:
 
 
 def hold_out(chain: Chain, runs: list[Run], free=None, seat: bool = True, full=None) -> dict:
-    """The median corner error of what the fit was not given. Several runs: each left out in turn, the shared terms
-    fitted to the others and its camera alone to them. One run: each hold left out, its corners at the camera and
-    terms of the rest (warm-started from `full`, the fit of all)."""
+    """Score each held-out run with shared terms fitted to the other runs and its camera fitted to its own corners.
+    For a single run, predict each held-out hold with both camera and shared terms fitted to the remaining holds,
+    starting from the full fit. Return the median of the per-run or per-hold median corner errors."""
     free = chain.free if free is None else free
     n = len(runs)
     if n > 1:
@@ -238,7 +242,7 @@ NOISE_PX = 0.8   # the corner error a plan is judged at: the rigid fits' median 
 
 
 def information(c: Chain, k, dist, camera_from_base, q, tags, step: float = 1e-5) -> np.ndarray:
-    """A hold's rows of the Jacobian at the measured chain: d(corner px)/d(camera 6, seat 6, joints 1-4) for the
+    """A hold's rows of the Jacobian at the measured chain: d(corner px)/d(camera 6, seat 6, c.free) for the
     tags it would show from camera_from_base (forward differences)."""
     import cv2
 
@@ -260,7 +264,8 @@ def information(c: Chain, k, dist, camera_from_base, q, tags, step: float = 1e-5
 
 
 def predicted_sigma(jacobians, noise_px: float = NOISE_PX) -> dict:
-    """The 1-sigma the holds would give the seat (mm, deg) and joints 1-4 (mrad) at `noise_px` per corner."""
+    """The 1-sigma the holds would give the seat (mm, deg) and the model's declared joint offsets (c.free, mrad) at
+    `noise_px` per corner."""
     sd = np.sqrt(np.clip(np.diag(np.linalg.pinv(sum(j.T @ j for j in jacobians))), 0.0, None)) * noise_px
     return {"seat_mm": np.round(sd[9:12] * 1e3, 2).tolist(), "seat_deg": np.round(np.degrees(sd[6:9]), 3).tolist(),
             "dq_mrad": np.round(sd[12:] * 1e3, 2).tolist()}
@@ -286,10 +291,10 @@ def describe(report: dict) -> list[str]:
     return lines
 
 
-def report_for(c: Chain, runs: list[Run], out_dir: Path, models=None) -> dict:
+def report_for(c: Chain, runs: list[Run], out_dir: Path) -> dict:
     """compare, with the seat alone's layout written as out_dir/wrist-layout.json: the candidate for a stack that
     carries no joint model."""
-    report, fits = compare(c, runs, models)
+    report, fits = compare(c, runs)
     if "seat" in fits:
         record = {**layout_record(c, runs, fits["seat"]), "model": "seat"}
         (Path(out_dir) / "wrist-layout.json").write_text(json.dumps(record, indent=2) + "\n")
@@ -303,13 +308,11 @@ def main(argv=None) -> int:
     import argparse
     import sys
 
-    from tatbot_description import drawing_arm
-
     from tatbot_calib import register
 
     parser = argparse.ArgumentParser(prog="chain", description=main.__doc__.split("\n\n")[0])
     parser.add_argument("runs", nargs="+", help="ros-register run ids or directories, all of one arm")
-    parser.add_argument("--arm", default=drawing_arm(), choices=sorted(register.TARGETS))
+    parser.set_defaults(arm="xarm")
     ns = parser.parse_args(argv)
     from tatbot_description import repo_root, robot_description
     repo = repo_root()

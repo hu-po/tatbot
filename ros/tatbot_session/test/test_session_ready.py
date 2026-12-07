@@ -1,5 +1,4 @@
-"""The ready move: IK from the staged pose (on the joint_1/joint_2 lower limits) to the tool over the
-centre of the configured fixed page, and the quintic joint-space move under the pen-up joint speed."""
+"""Ready poses, preferred heading selection, and bounded joint moves for the xArm."""
 from __future__ import annotations
 
 import numpy as np
@@ -7,7 +6,7 @@ import pytest
 from tatbot_description import arm_model
 from tatbot_session import geometry, ready
 
-STAGED = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.5707963267948966, 0.0])
+STAGED = np.array(arm_model.for_arm("xarm").rest)
 
 
 @pytest.mark.parametrize('angle', [0., .4, np.pi-1e-7, np.pi])
@@ -28,13 +27,13 @@ def kin():
     from tatbot_description import repo_root, robot_description
     from tatbot_motion import Kinematics
 
-    return Kinematics(robot_description(repo_root(None), arms=("right",)), "right")
+    return Kinematics(robot_description(repo_root(None), arms=("xarm",)), "xarm")
 
 
 def test_ready_ik_from_the_staged_pose(kin):
     from tatbot_description import load_stack
 
-    fixed = load_stack()["page"]["fixed"]["right"]  # stack.yaml's page, read as page.source fixed reads it
+    fixed = load_stack()["page"]["fixed"]["xarm"]  # stack.yaml's page, read as page.source fixed reads it
     page = geometry.rpy_matrix(fixed["xyz"], fixed.get("rpy", [0.0, 0.0, 0.0]))
     target = geometry.tool_down_pose(page, [0.0, 0.0], 0.010, kin.fk(STAGED))
     q = ready.solve_ik(kin, target, STAGED)
@@ -43,22 +42,21 @@ def test_ready_ik_from_the_staged_pose(kin):
     assert geometry.rotation_angle(reached, target) < 1e-4
     assert np.all(q[:6] >= kin.lower[:6] + ready.MARGIN_RAD / 2 - 1e-12)
     assert np.all(q[:6] <= kin.upper[:6] - ready.MARGIN_RAD / 2 + 1e-12)
-    assert q[6] == STAGED[6]  # the carriage holds
 
 
 def test_joint_move_is_a_rest_to_rest_quintic_under_the_cap(kin):
     q_to = STAGED + np.array([0.4, 1.2, 0.9, -0.3, -0.5, -0.7, 0.002])
-    move = ready.joint_move(kin.joint_names, STAGED, q_to, max_rad_s=1.0, max_m_s=0.001, rate_hz=100, kin=kin)
+    move = ready.joint_move(kin.joint_names, STAGED, q_to, max_rad_s=1.0, rate_hz=100, kin=kin)
     assert np.allclose(move.q[0], STAGED) and np.allclose(move.q[-1], q_to)
     assert np.allclose(move.qd[0], 0) and np.allclose(move.qd[-1], 0)
-    assert np.abs(move.qd[:, :6]).max() <= 1.0 + 1e-6 and abs(move.qd[:, 6]).max() <= 0.001 + 1e-9
+    assert np.abs(move.qd).max() <= 1.0 + 1e-6
     assert np.all(np.diff(move.t) > 0) and move.t[0] == 0.0
     assert np.allclose(move.tip[-1], kin.fk(q_to)[:3, 3])
     with pytest.raises(ValueError):
         ready.solve_ik(kin, geometry.rpy_matrix([2.0, 0.0, 0.0], [0, 0, 0]), STAGED, iterations=50)
 
 
-OFF_STOPS = STAGED + np.array([0.0, 0.6, 0.6, 0.0, 0.0, 0.0, 0.0])   # joints 1 and 2 clear of their rest stops
+OFF_STOPS = STAGED + np.array([0.0, 0.6, 0.6, 0.0, 0.0, 0.0, 0.0])
 
 
 def test_a_configured_joint_move_starts_and_stops_under_its_acceleration_and_jerk_caps(kin):
@@ -66,51 +64,49 @@ def test_a_configured_joint_move_starts_and_stops_under_its_acceleration_and_jer
     standoff (0.19 rad): under the pen-up joint speed alone 1.26 s and the 0.5 s floor, at 2.4 and 4.4 rad/s^2 with
     the jerk stepping to 20 and 91 rad/s^3 as they started; under ready.JOINT_ACCEL_RAD_S2 and JOINT_JERK_RAD_S3, 2.0
     and 1.3 s. A move the caps do not bind (0.3 rad/s) keeps its time; an uncapped one is as it was."""
-    motion = {"joint_speed": {"pen_up_rad_s": 1.0}, "carriage": {"max_m_s": 0.001}}
+    motion = {"joint_speed": {"pen_up_rad_s": 1.0}}
     shape = np.array([0.8, -0.5, 1.0, 0.7, -0.9, 0.6, 0.0])
     for span, alone_s, capped_s in ((0.67, 1.256, 2.004), (0.19, 0.5, 1.316)):
         q_to = OFF_STOPS + span * shape
-        alone = ready.joint_move(kin.joint_names, OFF_STOPS, q_to, max_rad_s=1.0, max_m_s=0.001, rate_hz=400)
+        alone = ready.joint_move(kin.joint_names, OFF_STOPS, q_to, max_rad_s=1.0, rate_hz=400)
         move = ready.pen_up_joint_move(kin, motion, OFF_STOPS, q_to, 400.0)
         assert alone.duration_s == pytest.approx(alone_s, abs=1e-3) and move.duration_s == pytest.approx(capped_s, abs=1e-3)
         accel = np.gradient(move.qd[:, :6], move.t, axis=0)
         assert np.abs(accel).max() <= ready.JOINT_ACCEL_RAD_S2 * 1.001
         assert np.abs(accel[1]).max() / move.t[1] <= ready.JOINT_JERK_RAD_S3 * 1.01   # the jerk it starts with
         assert np.allclose(move.q[-1], q_to) and np.allclose(move.qd[[0, -1]], 0.0)
-    slow = ready.joint_move(kin.joint_names, STAGED, STAGED + 1.25 * shape, max_rad_s=0.3, max_m_s=0.002, rate_hz=100,
+    slow = ready.joint_move(kin.joint_names, STAGED, STAGED + 1.25 * shape, max_rad_s=0.3, rate_hz=100,
                             max_rad_s2=ready.JOINT_ACCEL_RAD_S2, max_rad_s3=ready.JOINT_JERK_RAD_S3)
     assert slow.duration_s == pytest.approx(15.0 / 8.0 * 1.25 / 0.3, abs=0.01)
 
 
-def test_a_configured_joint_move_from_rest_lifts_off_slowly_then_speeds_up_under_the_caps(kin):
-    """Leaving rest, where the stops carry the arm and joint_3's velocity integral sits at its clamp, the wrist fell
-    10-13 mrad ahead of a reference at 0.05-0.1 rad/s and 17.6-18.2 mrad ahead of one at 0.3-0.5 rad/s; the swing to
-    the first locate view at 0.3 rad/s (8.1 s) then chattered at 5 Hz as it slowed, the tip 2.8-6.7 mm (2026-10-20/21).
-    From rest a configured move covers its largest joint's first LIFT_RAD/2 under LIFT_RAD_S and only then speeds up,
-    never slowing before its peak, under the caps: that swing in 3.6 s. Off the stops, or short, it is the plain one."""
-    motion = {"joint_speed": {"pen_up_rad_s": 1.0}, "carriage": {"max_m_s": 0.001}}
-    way = np.array([-0.05, 1.25, 1.30, -1.16, -0.04, -0.04, 0.0])   # that first view, from rest
-    move = ready.pen_up_joint_move(kin, motion, STAGED, STAGED + way, 400.0)
+def test_a_configured_joint_move_from_lower_stops_lifts_off_slowly_under_the_caps(kin):
+    motion = {"joint_speed": {"pen_up_rad_s": 1.0}}
+    at_stops = STAGED.copy()
+    lift = list(kin.arm_model.of_roles("shoulder", "elbow"))
+    at_stops[lift] = kin.lower[lift]
+    way = np.array([-0.05, 1.25, 1.30, 1.16, -0.04, -0.04, 0.0])
+    move = ready.pen_up_joint_move(kin, motion, at_stops, at_stops + way, 400.0)
     plain = ready.pen_up_joint_move(kin, motion, OFF_STOPS, OFF_STOPS + way, 400.0)
     assert plain.duration_s == pytest.approx(np.sqrt(ready.QUINTIC_ACCEL * 1.30), abs=1e-3)   # 2.74 s
     assert move.duration_s == pytest.approx(15.0 / 16.0 + np.sqrt(ready.QUINTIC_ACCEL * 1.20), abs=1e-3)   # 3.57 s
     speed = np.abs(move.qd[:, 2])   # joint_2 leads
-    assert speed[np.abs(move.q[:, 2] - STAGED[2]) <= ready.LIFT_RAD / 2].max() <= ready.LIFT_RAD_S + 1e-9
+    assert speed[np.abs(move.q[:, 2] - at_stops[2]) <= ready.LIFT_RAD / 2].max() <= ready.LIFT_RAD_S + 1e-9
     assert np.all(np.diff(speed[: int(np.argmax(speed)) + 1]) >= -1e-9)
     accel = np.gradient(move.qd[:, :6], move.t, axis=0)
     assert np.abs(move.qd[:, :6]).max() <= 1.0 and np.abs(accel).max() <= ready.JOINT_ACCEL_RAD_S2 * 1.001
     assert np.abs(np.diff(accel, axis=0) / np.diff(move.t)[:, None]).max() <= ready.JOINT_JERK_RAD_S3 * 1.01
-    assert np.allclose(move.q[[0, -1]], [STAGED, STAGED + way]) and np.allclose(move.qd[[0, -1]], 0.0)
-    short = ready.pen_up_joint_move(kin, motion, STAGED, STAGED + 0.15 * np.sign(way), 400.0)
+    assert np.allclose(move.q[[0, -1]], [at_stops, at_stops + way]) and np.allclose(move.qd[[0, -1]], 0.0)
+    short = ready.pen_up_joint_move(kin, motion, at_stops, at_stops + 0.15 * np.sign(way), 400.0)
     assert short.duration_s == pytest.approx(np.cbrt(ready.QUINTIC_JERK * 0.15 / ready.JOINT_JERK_RAD_S3), abs=1e-3)
 
 
 def test_a_seeded_solve_falls_back_to_the_middle_of_the_limits(monkeypatch):
     from types import SimpleNamespace
 
-    wxai = arm_model.load("trossen-wxai")
+    model = arm_model.load("ufactory-xarm7")
     kin = SimpleNamespace(lower=np.full(7, -1.0), upper=np.array([1.0, 3.0, 1.0, 1.0, 1.0, 1.0, 0.04]),
-                          arm_model=wxai, revolute=wxai.arm_index, carriage=wxai.carriage)
+                          arm_model=model, revolute=model.arm_index)
     seeds = []
 
     def solve_ik(kin, target, q_seed):
@@ -122,12 +118,12 @@ def test_a_seeded_solve_falls_back_to_the_middle_of_the_limits(monkeypatch):
     monkeypatch.setattr(ready, "solve_ik", solve_ik)
     got = ready.solve_ik_seeded(kin, np.eye(4), STAGED)
     assert np.allclose(seeds[0], STAGED)
-    assert np.allclose(got[:6], [0.0, 1.0, 0.0, 0.0, 0.0, 0.0]) and got[6] == STAGED[6]
+    assert np.allclose(got[:6], [0.0, 1.0, 0.0, 0.0, 0.0, 0.0]) and got[6] == pytest.approx(-.48)
 
 
-def test_a_station_goals_way_starts_in_joint_space_only_from_rest(kin):
+def test_a_station_goals_way_starts_in_joint_space_at_a_limit(kin):
     """ready.station_way, the executor's way to a goal under the probe guard (and the calibration's wrist check's):
-    from rest on the joint limits the joints over the start at the clearance plane; elsewhere the plane's corners
+    from a joint limit the joints over the start at the clearance plane; elsewhere the plane's corners
     for the Cartesian planner; nothing at the start itself."""
     from tatbot_motion import load_motion
 
@@ -141,8 +137,10 @@ def test_a_station_goals_way_starts_in_joint_space_only_from_rest(kin):
         return out
 
     start = pose([0.25, 0.10, 0.07])
-    q_over, via = ready.station_way(kin, motion, STAGED, start)
-    z = max(float(kin.fk(STAGED)[2, 3]), 0.07 + rise)
+    near_limit = STAGED.copy()
+    near_limit[6] = kin.upper[6] - 0.003
+    q_over, via = ready.station_way(kin, motion, near_limit, start)
+    z = max(float(kin.fk(near_limit)[2, 3]), 0.07 + rise)
     assert via == [] and np.allclose(kin.fk(q_over)[:3, 3], [0.25, 0.10, z], atol=1e-4)
     q = ready.solve_ik(kin, pose([0.30, -0.05, 0.15]), STAGED)   # off the limits
     q_over, via = ready.station_way(kin, motion, q, start)
@@ -163,32 +161,215 @@ def _touch(yaw_deg: float) -> np.ndarray:
 
 
 def test_a_new_page_takes_the_dips_heading_where_it_keeps_its_margin(kin):
-    """2026-10-20, a forearm print's set-up page: the search took -105 deg, and every dip turned the wrist 76 deg to
-    the station touch's -30 and back at 8 deg/s, ~36 s a dip. The touch's heading first, then 15 deg steps either side
-    of it: -30 keeps 0.32 rad, -45 the floor, and its whole curved design planned there."""
-    page = geometry.rpy_matrix([0.3429, 0.0275, 0.0808], [-0.0857, 0.1174, -0.0157])
+    page = geometry.rpy_matrix([0.40, 0.0275, 0.15], [-0.0857, 0.1174, -0.0157])
     clear = [0.045, 0.063]
-    assert _base_yaw(page, ready.pen_heading(kin, page, clear, 0.010, STAGED)) == pytest.approx(-105.3, abs=0.5)
-    assert _base_yaw(page, ready.pen_heading(kin, page, clear, 0.010, STAGED, prefer=_touch(-30.0))) == \
-        pytest.approx(-45.3, abs=0.5)
+    preferred = _touch(-30.0)
+    heading = ready.pen_heading(kin, page, clear, 0.010, STAGED, prefer=preferred)
+    assert ready.heading_yaw(page, heading) == pytest.approx(ready.heading_yaw(page, preferred))
+    assert abs(_base_yaw(page, ready.pen_heading(kin, page, clear, 0.010, STAGED)) + 30.0) > 15.0
+
+
+def test_a_curved_pages_heading_leaves_the_last_wrist_joint_room_with_the_pen_leaned(kin):
+    """2026-11-23, a print round a 33 mm bottle 363 mm ahead of the base and 3 mm up: the wrist's last joints stand
+    15 deg from in line there, every heading's square margin is level, and the heading searched square left joint 7
+    far up its window, where a leaning pen ran it to its limit. Searched with the pen leaned (ready.LEAN_RAD) the
+    heading leaves that joint ROLL_MARGIN_RAD either way with the pen leaned 20 deg toward each side of the page."""
+    page = np.array([[0.6774, 0.7168, -0.1654, 0.3631], [-0.6937, 0.6972, 0.1809, -0.0171],
+                     [0.2450, -0.0078, 0.9695, 0.0030], [0.0, 0.0, 0.0, 1.0]])
+    page[:3, :3] = np.linalg.qr(page[:3, :3])[0] * np.sign(np.diag(np.linalg.qr(page[:3, :3])[1]))
+    clear, dips = [0.042, 0.042], ready._heading(page, 0.0)
+    roll = kin.arm_model.wrist[-1]
+
+    def ready_roll(heading) -> float:
+        return float(ready.solve_ik_seeded(kin, geometry.tool_down_pose(page, (0.0, 0.0), 0.010, heading), STAGED)[roll])
+
+    square = ready.pen_heading(kin, page, clear, 0.010, STAGED, prefer=dips)
+    leaned = ready.pen_heading(kin, page, clear, 0.010, STAGED, prefer=dips, lean_rad=ready.LEAN_RAD)
+    assert abs(ready_roll(square)) > np.radians(50.0)
+    assert abs(ready_roll(leaned)) < np.radians(20.0)
+    for toward in ((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)):
+        lean = ready._leaned(page, toward, ready.LEAN_RAD)
+        target = geometry.tool_down_pose(lean, (0.0, 0.0), 0.010, leaned)
+        target[:3, 3] = page[:3, 3] + 0.010 * lean[:3, 2]
+        q = ready.solve_ik(kin, target, ready.solve_ik_seeded(kin, geometry.tool_down_pose(page, (0.0, 0.0), 0.010,
+                                                                                         leaned), STAGED))
+        assert min(q[roll] - kin.lower[roll], kin.upper[roll] - q[roll]) >= ready.ROLL_MARGIN_RAD
 
 
 def test_the_dips_heading_steps_to_the_nearest_heading_that_keeps_the_margin(kin, monkeypatch):
-    """Over a page near the base line (x along the base's -y) the search's own best is -30 deg (0.56 rad); from a
-    touch at -75 (0.16) the steps go -60 / -90, -45 / -105, -30 / -120: the nearest that keeps the margin. The
-    margins follow the fitted tool's tip in urdf/tatbot.urdf, so each threshold sits between the two it separates."""
-    page = np.eye(4)
-    page[:3, :3] = [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]
-    page[:3, 3] = [0.296, 0.013, 0.003]
-    clear = [0.090, 0.134]
+    page = geometry.rpy_matrix([0.40, 0.013, 0.15], [0.0, 0.0, 0.0])
+    preferred = _touch(-75.0)
+
+    def solve_at_heading(kin, target, q_seed):
+        # A controlled limit margin on the first joint exercises the ordering over all five samples.
+        yaw = round(_base_yaw(page, target))
+        margin = {-75: 0.16, -90: 0.20, -60: 0.21, -105: 0.24, -45: 0.36, -30: 0.56}.get(yaw, 0.10)
+        q = (kin.lower + kin.upper) / 2
+        q[0] = kin.lower[0] + margin
+        return q
+
+    monkeypatch.setattr(ready, "solve_ik_seeded", solve_at_heading)
 
     def chosen(**kw):
-        return _base_yaw(page, ready.pen_heading(kin, page, clear, 0.010, STAGED, **kw))
+        return _base_yaw(page, ready.pen_heading(kin, page, [0.090, 0.134], 0.010, STAGED, **kw))
 
-    assert chosen() == pytest.approx(-30.0, abs=0.1)
-    assert chosen(prefer=_touch(-75.0)) == pytest.approx(-30.0, abs=0.1)        # -45 keeps 0.36 rad
-    monkeypatch.setattr(ready, "PREFER_MARGIN_RAD", 0.30)                        # over -60's 0.21, under -45's 0.36
-    assert chosen(prefer=_touch(-75.0)) == pytest.approx(-45.0, abs=0.1)
-    assert chosen(prefer=_touch(-60.0)) == pytest.approx(-45.0, abs=0.1)        # -45 (0.36) over -75 (0.16)
-    monkeypatch.setattr(ready, "PREFER_MARGIN_RAD", 1.0)                         # none keeps it: the search
-    assert chosen(prefer=_touch(-75.0)) == pytest.approx(-30.0, abs=0.1)
+    assert chosen() == pytest.approx(-30.0)
+    assert chosen(prefer=preferred) == pytest.approx(-30.0)
+    monkeypatch.setattr(ready, "PREFER_MARGIN_RAD", 0.30)
+    assert chosen(prefer=preferred) == pytest.approx(-45.0)
+    monkeypatch.setattr(ready, "PREFER_MARGIN_RAD", 1.0)
+    assert chosen(prefer=preferred) == pytest.approx(-30.0)
+
+
+@pytest.mark.parametrize("failure", [None, "corner", "lean", "ik"])
+def test_prescribed_axis_scores_both_directions_over_the_page(kin, monkeypatch, failure):
+    page = geometry.rpy_matrix([0.40, 0.02, 0.15], [0.07, 0.1, -0.33])
+    roll = kin.arm_model.wrist[-1]
+    seen = set()
+
+    def square(kin, target, seed):
+        yaw = round(np.degrees(ready.heading_yaw(page, target)))
+        seen.add(yaw)
+        assert yaw in (25, -155)
+        if failure == "ik":
+            raise ValueError("unreachable")
+        q = (kin.lower + kin.upper) / 2
+        q[roll] = kin.lower[roll] + (0.65 if yaw == 25 else 1.2)
+        if failure == "corner" and (np.linalg.inv(page) @ target)[0, 3] > 0.01:
+            q[0] = kin.lower[0] + 0.02
+        return q
+
+    def leaned(kin, target, seed):
+        q = seed.copy()
+        if failure == "lean":
+            q[roll] = kin.upper[roll] - 0.02
+        return q
+
+    monkeypatch.setattr(ready, "solve_ik_seeded", square)
+    monkeypatch.setattr(ready, "solve_ik", leaned)
+    args = (kin, page, [0.05, 0.07], 0.01, STAGED)
+    options = {"heading_deg": 205, "joint_margin_rad": 0.0333, "lean_rad": ready.LEAN_RAD}
+    if failure:
+        with pytest.raises(ValueError, match="neither axial direction"):
+            ready.pen_heading(*args, **options)
+    else:
+        chosen = ready.pen_heading(*args, **options)
+        assert np.degrees(ready.heading_yaw(page, chosen)) == pytest.approx(-155)
+    assert seen == {25, -155}
+
+
+@pytest.mark.parametrize(("positive_roll", "expected"), [(0.75, 90), (0.5, -90)])
+def test_prescribed_axis_prefers_sign_away_from_overhead_when_both_clear_roll_margin(kin, monkeypatch, positive_roll, expected):
+    page = geometry.rpy_matrix([0.40, 0.02, 0.15], [0.0, 0.0, 0.0])
+    roll = kin.arm_model.wrist[-1]
+
+    def square(kin, target, seed):
+        yaw = round(np.degrees(ready.heading_yaw(page, target)))
+        q = (kin.lower + kin.upper) / 2
+        q[roll] = kin.lower[roll] + (positive_roll if yaw == 90 else 1.2)
+        return q
+
+    monkeypatch.setattr(ready, "solve_ik_seeded", square)
+    monkeypatch.setattr(ready, "solve_ik", lambda kin, target, seed: seed.copy())
+    # Overhead sits on page -Y, so +90 deg (+Y) points the wrist bracket away from it even though -90 deg has more roll headroom.
+    overhead = np.array([0.40, -0.30, 0.85])
+    chosen = ready.pen_heading(kin, page, [0.05, 0.07], 0.01, STAGED, heading_deg=90, joint_margin_rad=0.0333,
+                               lean_rad=ready.LEAN_RAD, overhead_base=overhead)
+    assert np.degrees(ready.heading_yaw(page, chosen)) == pytest.approx(expected)
+    # Flipping overhead to +Y selects -90 deg instead.
+    chosen_flip = ready.pen_heading(kin, page, [0.05, 0.07], 0.01, STAGED, heading_deg=90, joint_margin_rad=0.0333,
+                                    lean_rad=ready.LEAN_RAD, overhead_base=np.array([0.40, 0.35, 0.85]))
+    assert np.degrees(ready.heading_yaw(page, chosen_flip)) == pytest.approx(-90)
+
+
+def test_leaned_heading_prefers_overhead_clear_yaw_and_respects_clear_dip_preference(kin, monkeypatch):
+    """Curved-page heading search filters out overhead-occluding headings while preserving ROLL_MARGIN_RAD,
+    ranks clear alternatives by margin and roll before overhead alignment, guards near-zenith overhead poses,
+    and falls back to tied `kept` unchanged when no overhead-clear heading clears the margin limits."""
+    page = geometry.rpy_matrix([0.40, 0.02, 0.15], [0.0, 0.0, 0.0])
+    roll = kin.arm_model.wrist[-1]
+
+    def make_solver(roll_by_yaw: dict[int, float]):
+        def square(_kin, target, _seed):
+            yaw = round(np.degrees(ready.heading_yaw(page, target))) % 360
+            q = (kin.lower + kin.upper) / 2
+            q[roll] = kin.lower[roll] + roll_by_yaw.get(yaw, 0.10)
+            return q
+        return square
+
+    monkeypatch.setattr(ready, "solve_ik", lambda _kin, _target, seed: seed.copy())
+    # All four cardinal directions tie on all-joint margin and clear ROLL_MARGIN_RAD.
+    monkeypatch.setattr(ready, "solve_ik_seeded", make_solver({0: 0.90, 90: 0.90, 180: 0.90, 270: 0.90}))
+
+    # Overhead sits on page +X (0 deg): kept[0] (0 deg) is occluded, so prefer=None picks the clear tie-break (180 deg).
+    oh_pos_x = np.array([0.80, 0.02, 0.85])
+    chosen = ready.pen_heading(kin, page, [0.05, 0.07], 0.01, STAGED, lean_rad=ready.LEAN_RAD, overhead_base=oh_pos_x)
+    assert abs(np.degrees(ready.heading_yaw(page, chosen))) == pytest.approx(180.0)
+
+    # Overhead sits on page +Y (+90 deg): kept[0] (0 deg, dot=0.0) is already overhead-clear so prefer=None keeps it.
+    oh_pos_y = np.array([0.40, 0.40, 0.85])
+    chosen_already_clear = ready.pen_heading(kin, page, [0.05, 0.07], 0.01, STAGED, lean_rad=ready.LEAN_RAD,
+                                             overhead_base=oh_pos_y)
+    assert np.degrees(ready.heading_yaw(page, chosen_already_clear)) == pytest.approx(0.0)
+
+    # An overhead-clear dip preference (0 deg, dot=0.0) is honoured over -90 deg.
+    dip_clear = ready._heading(page, 0.0)
+    chosen_dip_clear = ready.pen_heading(kin, page, [0.05, 0.07], 0.01, STAGED, prefer=dip_clear,
+                                         lean_rad=ready.LEAN_RAD, overhead_base=oh_pos_y)
+    assert np.degrees(ready.heading_yaw(page, chosen_dip_clear)) == pytest.approx(0.0)
+
+    # A dip preference pointing directly at overhead (+90 deg, dot=+1.0) is filtered out for a clear yaw (0/180 deg).
+    dip_occluded = ready._heading(page, np.radians(90.0))
+    chosen_dip_occ = ready.pen_heading(kin, page, [0.05, 0.07], 0.01, STAGED, prefer=dip_occluded,
+                                       lean_rad=ready.LEAN_RAD, overhead_base=oh_pos_y)
+    assert abs(np.degrees(ready.heading_yaw(page, chosen_dip_occ)) - 90.0) >= 85.0
+
+    # N1: when kept[0] is occluded (0 deg pointing at +X) and widened clear headings differ in margin/roll,
+    # rank by margin and roll first (90 deg: dot=0.0, roll=0.84) rather than smallest dot (180 deg: dot=-1.0, roll=0.65).
+    monkeypatch.setattr(ready, "solve_ik_seeded", make_solver({0: 0.95, 90: 0.84, 180: 0.65}))
+    chosen_margin_first = ready.pen_heading(kin, page, [0.05, 0.07], 0.01, STAGED, lean_rad=ready.LEAN_RAD,
+                                            overhead_base=oh_pos_x)
+    assert np.degrees(ready.heading_yaw(page, chosen_margin_first)) == pytest.approx(90.0)
+
+    # B1 & N2: a widened overhead-clear heading below ROLL_MARGIN_RAD (0.50 rad = 28.6 deg < 35 deg) is rejected,
+    # falling back to tied `kept` (0 deg) unchanged instead of dropping below 35 deg.
+    monkeypatch.setattr(ready, "solve_ik_seeded", make_solver({0: 0.90, 180: 0.50}))
+    chosen_strict_roll = ready.pen_heading(kin, page, [0.05, 0.07], 0.01, STAGED, lean_rad=ready.LEAN_RAD,
+                                           overhead_base=oh_pos_x)
+    assert np.degrees(ready.heading_yaw(page, chosen_strict_roll)) == pytest.approx(0.0)
+
+    # N3: near-zenith overhead position (1 mm horizontal offset at 600 mm height) returns None and leaves choice intact.
+    near_zenith = np.array([0.401, 0.02, 0.75])
+    assert ready._overhead_plane_dir(page, near_zenith) is None
+    monkeypatch.setattr(ready, "solve_ik_seeded", make_solver({0: 0.90, 180: 0.90}))
+    chosen_zenith = ready.pen_heading(kin, page, [0.05, 0.07], 0.01, STAGED, lean_rad=ready.LEAN_RAD,
+                                      overhead_base=near_zenith)
+    assert np.degrees(ready.heading_yaw(page, chosen_zenith)) == pytest.approx(0.0)
+
+    # When leaned roll collapses below ROLL_MARGIN_RAD (and best < PREFER_MARGIN_RAD), roll headroom takes precedence.
+    monkeypatch.setattr(ready, "solve_ik_seeded", make_solver({90: 0.40, 270: 0.25}))
+    chosen_collapsed = ready.pen_heading(kin, page, [0.05, 0.07], 0.01, STAGED, lean_rad=ready.LEAN_RAD,
+                                         overhead_base=oh_pos_y)
+    assert np.degrees(ready.heading_yaw(page, chosen_collapsed)) == pytest.approx(90.0)
+
+
+def test_ready_branch_margins_solves_high_and_center_at_explicit_origin(kin, monkeypatch):
+    """_ready_branch_margins solves q_high and q_center at explicit (0, 0) rather than points[0],
+    and only reuses q_center for points equal to (0, 0)."""
+    page = geometry.rpy_matrix([0.40, 0.02, 0.15], [0.0, 0.0, 0.0])
+    heading = ready._heading(page, 0.0)
+    calls = []
+
+    def spy_seeded(_kin, target, _seed):
+        local = np.linalg.inv(page) @ target
+        calls.append((round(float(local[0, 3]), 4), round(float(local[1, 3]), 4), round(float(local[2, 3]), 4)))
+        return (kin.lower + kin.upper) / 2
+
+    monkeypatch.setattr(ready, "solve_ik_seeded", spy_seeded)
+    monkeypatch.setattr(ready, "solve_ik", lambda _kin, _target, seed: seed.copy())
+    # Pass a non-origin points[0] and an origin point later in the list.
+    pts = [(0.02, -0.01), (0.0, 0.0), (-0.02, 0.01)]
+    ready._ready_branch_margins(kin, page, pts, 0.010, STAGED, 0.0, heading)
+    assert calls[:2] == [(0.0, 0.0, ready.READY_HIGH_M), (0.0, 0.0, 0.010)]
+    # Only the two non-origin points trigger additional solve_ik_seeded calls; (0, 0) reuses q_center.
+    assert calls[2:] == [(0.02, -0.01, 0.010), (-0.02, 0.01, 0.010)]

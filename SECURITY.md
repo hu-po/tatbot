@@ -8,8 +8,8 @@ not in a public issue, pull request or discussion. Include the affected path
 or command, the release or commit, and how to reproduce it.
 
 Treat as security issues anything that could move an arm unexpectedly or
-weaken the e-stop path, the controller limits, the carriage contact cap, the
-trip retract or exclusive driver ownership, as well as the usual software
+weaken the e-stop path, the controller limits, the trip retract or exclusive
+driver ownership, as well as the usual software
 classes: leaked credentials, code execution, unauthenticated network control,
 and compromised dependencies or workflows.
 
@@ -21,7 +21,7 @@ as a merged pull request here.
 
 ## Dependencies
 
-The Rust workspace, the LeRobot plugin, the Inkmap editor and the docs build
+The Rust workspace, the Inkmap editor and the docs build
 install from lockfiles, and every GitHub Action in this repository's workflows
 is pinned to a full commit SHA. Updates adopt releases that have been public
 for at least seven days unless they fix a vulnerability. `scripts/deps_audit.py`

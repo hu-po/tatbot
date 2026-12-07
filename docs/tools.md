@@ -1,15 +1,15 @@
 ---
 summary: Public tool registry and geometry conventions
 tags: [tools, geometry, configuration]
-updated: 2026-11-10
+updated: 2026-11-23
 audience: [dev, contributor]
 ---
 
-# Tool registry
+# Tools
 
 Every end-effector tool used by code should have one versioned datasheet under
-`config/tools/`. Simulation geometry, URDF links, calibration, and dataset
-metadata must derive from that record instead of repeating dimensions.
+`config/tools/`. Simulation geometry, URDF links and calibration
+derive from that record instead of repeating dimensions.
 
 ## Datasheet contract
 
@@ -22,20 +22,27 @@ A datasheet's `calibration:` block declares how the station probe may touch
 the tool: `face_kind: halo`, a tube's end, with the ring's outside
 (`wall_radius_m`), its hole (`face_radius_m`), where a rim touch puts the ball
 (`rim_touch_radius_m`) and how far up the wall a side touch meets it
-(`side_touch_height_m`). The needle cartridges and the laser's nose declare
+(`side_touch_height_m`). The needle cartridges declare
 one. The probe calibration refuses a tool whose datasheet declares none
 (`ros/README.md` §7). `contact_reference: tube_end` makes the planner ride the
 tube's end on the surface. `accuracy_profile: needle-tube` tells the probe
 calibration that an edge pass will not trip the probe, because a cartridge's
 floating needles graze the ball. `feature` belongs to the retired one-arm
 mechanical recipe, and nothing reads it; it stays because a datasheet's bytes
-are its tool identity, which the URDF and every recorded dataset carry. The
+are its tool identity, which the URDF carries. The
 touch probe on the installed palette replaces that recipe's pits
-(`docs/palette.md`).
+([palette](palette.md)).
 
-A fitted mechanical point is stored apart from `tcp_z_m`: a standoff tool
-keeps its nominal working point, and a contact tool's seated point carries an
-unresolved writing-contact correction.
+That identity is the sha256 of the file's bytes, so rewording a comment changes
+it. It is a record of which revision made an artifact, not a lock. A compiled
+program carries it per resource (`tool.datasheet_sha256`) beside the datasheet
+facts it was compiled with, and a draw compares only the tool's id with the
+fitted cartridge: a program prepared before a datasheet edit still draws, with
+the facts it carries. Simulator scenarios and archived datasets also record it.
+The checked-in tool block in `urdf/xarm7.urdf` records the hash prefix of the
+datasheet selected by `config/workspace.yaml`. After editing that datasheet,
+including its comments, run `tatbot tool urdf` to regenerate the block.
+`tatbot tool urdf -- --check` checks it without writing.
 
 `config/workspace.yaml` retains `mechanical_contact_*` as calibration records:
 coordinates, contact reference, accuracy profile, fit status and source session.
@@ -43,39 +50,64 @@ Motion consumers use `pen_tip_offset_*` and the resolved working TCP; the
 historical contact record alone grants no motion or fit qualification.
 
 On an arm's ROS owner the fitted cartridge and its tip are runtime state, not
-git: `tatbot ros cartridge fit <tool> --arm <arm>` records the cartridge in the
+git: `tatbot ros cartridge fit <tool>` records the cartridge in the
 mount and `tatbot ros calib apply` its adopted tip, each in
 `~/tatbot-ros/calib/cartridge-<arm>.json` (`scripts/lib/cartridge_fit.py`).
 `tool_spec.read_workspace` lays that record over the section's `tool_id` and tip
 keys there, so a swap or an adoption needs no commit or deploy. The record keeps
-a tip per cartridge type: fitting a type again starts from its last measured
-tip, marked carried until a run measures this cartridge's, and a type never
-measured on the arm starts at its datasheet's nominal tip. The section in git is
-the seed the arm's first fit or adoption copies.
+a tip per cartridge type and each type's last whole calibration (its tip and
+wrist gauges from `calib cartridge`, tied to its `instance`): fitting that type
+again without naming another `--instance` restores that stored calibration
+(`restored`). Otherwise it starts from the type's last measured tip, marked
+`carried` until a run measures this cartridge's, or from the datasheet's nominal
+tip (`nominal`) for a type never measured on the arm. The section in git is the
+seed the arm's first fit or adoption copies.
+
+During set-up the session camera's gauge is read from
+`~/tatbot-ros/calib/wrist-gauge-<arm>-<role>.json` in the home directory where
+the stack runs. Set-up requests an initial wrist-camera adoption when that file
+is missing, including when `TATBOT_ROS_ROOT` selects a different workspace.
+
+For commands that require a tool, the CLI reads `--ee-tool <id>` first, then
+`TATBOT_EE_TOOL`. If both are omitted, the execution owner reads its configured
+fitted tool. An unknown ID is refused. `tatbot tool list` shows the available IDs.
+
+A tool that rides its own mount may declare `payload: {mass_kg, com_m}`, the whole load on the arm's flange with
+it fitted. The stack sends the fitted tool's to the arm's controller when it starts; a tool that declares none
+takes the arm section's in `config/workspace.yaml`.
 
 ## Resolved geometry
 
-The datasheet body profile, a planted touch-off, and the working TCP are
-different facts. `scripts/lib/tool_spec.py` resolves them once for the real
-URDF, simulation URDF, FK, and dataset metadata:
+`tool_urdf.rendered(repo, path)` accepts relative, absolute and `~` paths for
+both the checkout and the URDF. Relative paths start at the current working directory.
+When the URDF resolves to the configured arm model, it includes the fitted tool.
 
-- `mount_from_body` places the unchanged physical body profile.
-- `body_tip_offset_m` is where rendered/contact material ends.
-- `tip_offset_m` is what the calibration physically planted.
+In `scripts/lib/tool_spec.py`, `resolved_tool_geometry()` returns a
+`ResolvedToolGeometry` with the following values in the tool mount frame.
+
+- `body_origin_m` and `body_rpy_rad` place and orient the datasheet's body profile.
+- `body_tip_offset_m` is the far end of that profile.
+- `touch_offset_m` is the fitted tool's measured touch-off point when available.
+  Otherwise it is the datasheet's nominal body tip and `measured` is false.
 - `tcp_offset_m` is the working point used by FK and planning.
 
-For contact tools those three endpoints must agree within 0.5 mm. A
-well-conditioned fixed-point/pivot touch-off qualifies the contact vector. For
-an axisymmetric profile whose mount origin lies on its centreline, the vector
-also determines the contact-relevant axis; roll is unobservable but does not
-change the geometry. Metadata therefore separates
-`contact_geometry_status: pivot-calibrated` from
-`body_pose_status: axis-inferred` instead of calling the
-whole result provisional. Non-contact tools may separate material and TCP only by their explicit
-datasheet standoff.
+For a contact tool, the resolver places the body tip and TCP at the touch-off
+point. For a standoff tool, the TCP extends along the same axis by the
+datasheet's standoff. A qualifying pivot touch-off gives a contact tool
+`contact_status: pivot-calibrated`. The body axis follows the measured
+mount-to-tip vector (`body_pose_status: axis-inferred`). Rotation about that
+axis leaves an axisymmetric profile unchanged.
 
-Dataset metadata always records the concrete geometry that ran, including a
-nominal fallback and its source; null offsets are not a geometry contract.
+Contact qualification is evidence-bound by the touch-off's tool/frame identity,
+pose count, condition number, rotation spread, residual, datasheet tip range,
+and seat-angle range. Held-out and leave-one-out disagreement travel as
+uncertainty metadata; they never widen the collision/marking band. Physical
+capture procedures and calibration values stay in the private operator
+documentation rather than this public contract.
+
+Public examples should use a clearly marked fixture tool. Physical dimensions,
+calibration values, and deployment choices that are not needed to build the
+software remain private.
 
 ## The drawn line
 
@@ -104,14 +136,14 @@ at the working speed on the substrate, measure the line against a known pitch
 The pen's passes over each spot (`tatbot_ink.passes`: a program's
 `stats.passes`, a run's `passes.json`) are counted at `line.width_mm`, else at
 each path's generation width; `tatbot ros compile --mark-width-mm` counts at
-another width, and `stats.passes.marks` says which. No needle cartridge's mark
-on skin is measured, so the 3RL counts at its 0.3 mm paths.
+another width, and `stats.passes.marks` says which. The 3RL datasheet omits
+`line.width_mm`, so its counted width can vary from path to path in one program.
 
 ## The fade: `fade_lift_mm`
 
 A stroke may fade: its `deposition` per point (a whip from `tatbot art shade`) rides
 `(1 - deposition) * fade_lift_mm` higher than the pen's path, so deposition 0 lifts
-the mark out (ros/README.md 4.2). `fade_lift_mm`, in (0, 4] mm like the pen trim's
+the mark out (`ros/README.md` §4.2). `fade_lift_mm`, in (0, 4] mm like the pen trim's
 reach, is the lift over which the tool's mark goes from full to nothing: read it from
 a ride ladder on the tool's substrate. The 3RL records 0.7 mm: a fade ladder on the
 silicone skin, five lines rising evenly from a -1.75 mm trim, inked 4-6 mm of each
@@ -122,20 +154,22 @@ up; whether a lifted needle's gradient survives healing on skin is untested.
 
 ## The stroke: press or ride
 
-A rotary machine's tip reciprocates through its stroke. A page touch trips
+A rotary machine's installed cam sets its stroke. The fitted tool datasheet
+records that machine setting. A page touch trips
 only once the tip is pushed up to the top of that stroke, where it stops, so
 the touched page is where the tip meets the surface at the top of its stroke,
 whether the machine runs or not. Two optional fields place the stroke, and
 `ToolSpec.stroke_m` and `ToolSpec.tip_out_at_top_m` validate them at load:
 
 ```yaml
-stroke_mm: 4.0            # the machine's stroke with this cartridge, in (0, 6]
+stroke_mm: 4.0            # the installed machine cam's stroke, in (0, 6]
 tip_out_at_top_mm: -1.0   # the tip out of the cartridge's tube at the top of the stroke; negative: inside it
 ```
 
-The collar that sets the tip's protrusion moves the TCP, so a change needs a
-new touch-off. How the drawing path uses these is motion tuning, `motion.yaml`
-`pen.mode`, read at every draw against the fitted tool's datasheet:
+When the needle tip is the contact reference, moving it with the collar
+changes the TCP and needs a new touch-off. A tube-end reference locates the
+nozzle, while the collar sets the needle reach past it. Each draw reads
+`motion.yaml` `pen.mode` and the fitted tool's datasheet to place the path.
 
 - **press:** the machine stays off, the tip stays at the top of its stroke,
   and the path presses `pen.press.lift_m` into the page; the arm's and mount's
@@ -151,47 +185,53 @@ tube's end is its contact reference (`calibration.contact_reference:
 tube_end`, a needle cartridge). Its touches and wrist gauge then measure the
 tube's end, which is the TCP, so the path is that end's height and riding
 needs only `stroke_mm`. `needle_reach_mm` records how far the needles pass the
-tube's end at the bottom of the stroke; the run's `pen down` event then says
-how deep they go.
-
-Public examples should use a clearly marked fixture tool. Physical dimensions,
-calibration values, and deployment choices that are not needed to build the
-software remain private.
-
-Contact qualification is evidence-bound by the touch-off's tool/frame identity,
-pose count, condition number, rotation spread, residual, datasheet tip range,
-and seat-angle range. Held-out and leave-one-out disagreement travel as
-uncertainty metadata; they never widen the collision/marking band. Optional
-explicit body geometry separately revalidates its report digest and
-current-seat identity, falling back to the inferred axis if that evidence is
-missing or stale. Physical capture procedures and calibration values stay in
-the private operator documentation rather than this public contract.
+tube's end at the bottom of the stroke. The run's `pen down` event reports
+nominal needle depth as the datasheet reach minus the planned ride height.
+A positive value places the fully extended needles past the modeled surface.
 
 ## Cartridge exchanges
 
-Every fitted needle cartridge dips (`ink.mode: real`, `ros/README.md` §6).
+The shipped needle cartridges use `ink.mode: real` (`ros/README.md` §6).
+A resource for one of these cartridges schedules ink dips when it names a
+palette slot and draws dry when it omits the slot.
 `ink.mode: cartridge` stays in the vocabulary for a self-inking refill, which
 writes from its own supply and never dips; no shipped datasheet declares one.
 
 Bind each acquired DBV3 pen to a resource with `tatbot-inks/3`. A resource may
 set its own `dip:` values (`mm_per_dip`, `dwell_s`, `above_ink_m`, `drain_s`,
-`drain_above_rim_m`) over the datasheet's. `drain_s` is a hold over the cap
-after the dwell with the machine running, `drain_above_rim_m` over its rim; no
-datasheet states one yet, so no dip drains until a lab drain ladder measures
-it, and a drain without a stated height holds 3 mm over the rim.
+`drain_above_rim_m`) over the datasheet's. A positive `drain_s` adds a hold
+after the ink dwell at `drain_above_rim_m` over the rim (default 3 mm).
+The shipped datasheets omit the ink drain. A resource can enable it for a
+trial or set `drain_s: 0` to omit it.
 
+Use `dwell_s: 2.0` as the starting value for an untested needle cartridge.
 A cartridge fitted on another's dip values says so: `dip.card: {status:
 borrowed, from: [...]}`. `tatbot ros compile` refuses it for a design until
-its dip card is read ([lab](lab.md)) and the datasheet says `status: read`
+its dip card is read (`tatbot lab`) and the datasheet says `status: read`
 with the study; `--allow-borrowed-dip` draws on the borrowed values anyway,
 and the program's resource then carries `dip_card: borrowed`. The 1007RL
-(`lutin-7rl`) is the first: its depth and dwell are the 11RL's and its
-`mm_per_dip` the 3RL's first figure. At a resource change the arm lands and the operator swaps the
-cartridge by hand. Cartridges of
-one machine share its body, so the resumed run keeps its measured page; a
+(`lutin-7rl`) uses that starting dwell (`2.0 s`), the tube end at the declared
+ink level (`above_ink_m: 0.0`), and `mm_per_dip: 50.0` (by-eye adjustments,
+still carrying `dip.card: {status: borrowed, ...}` until its dip card is read).
+
+Between resources with the same tool and ink, the executor keeps the fitted
+cartridge. With a new ink and `activation.method: rinse`, it rinses that
+cartridge in the rinse cup and continues. For a manual exchange the arm
+lands and the operator swaps the cartridge. Cartridges of one machine
+share its body, so the resumed run keeps its measured page; a
 different physical geometry needs calibration and new page touches. A fresh
 cartridge of the same type can still seat its tube's end millimetres from the
 last one's: a new 3RL on the xArm (2026-11-09) put its ink 2-3 mm off the plan.
-Calibrate the tip again after one (`tatbot ros calib sweep`, `apply`), then the
-station touch and its height, then each wrist camera's `calib wristcam` and
-`calib gauge`, which hold the tip in the camera's frame.
+After one, `tatbot ros calib cartridge` measures the tip across its axis with
+the palette camera (`calib sweep`, adopted `--across-only`) and then pins both
+wrist gauges to the pen's end in one pass over the palette (`ros2 run
+tatbot_calib swap --keep-tcp`), storing that calibration for the type. Adopting
+or remembering a held wrist pass requires its tip to be within 0.01 mm of the
+tip recorded for that cartridge type. If the tips differ by more, run
+`tatbot ros calib cartridge` with that cartridge fitted. The separate
+`tatbot ros calib swap` takes the tip from the wrist cameras. In either
+case, the station touch and the cameras' hand-eyes carry while the tip
+stays within 5 mm of the touch's. A type never measured on the arm, or a step
+that refuses, takes the full chain (`calib sweep`, `apply`, the station touch
+and its height, each camera's `calib wristcam`). `tatbot ros cartridge status`
+names what to run next.

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
+import { createHash } from "node:crypto"
 import { test } from "node:test"
 
 import {
@@ -8,6 +9,7 @@ import {
   canonicalJson,
   parseJsonStrict,
   readContractJson,
+  validateContract,
 } from "../src/core/human-representation/schema.ts"
 import { validatePlacementFile } from "../src/core/schema.ts"
 
@@ -46,6 +48,12 @@ test("the complete fixture chain matches the Python canonical digest goldens", a
   assert.ok(artwork.inks.length > 1)
 })
 
+test("the reference execution program retains its byte encoding across placement inspection changes", async () => {
+  const execution = await readContractJson(readFileSync(new URL("execution-program.json", root), "utf8"))
+  const bytes = Buffer.from(canonicalJson(execution))
+  assert.equal(createHash("sha256").update(bytes).digest("hex"), "4322390d10076e6f2adca6fd6a10382b7683a20fc232ac8007bef4562fda8bce")
+})
+
 test("canonical numbers have one cross-language spelling", () => {
   for (const [value, canonical] of [
     [1.0, "1"],
@@ -82,6 +90,35 @@ test("canonical keys use UTF-16 order and nested execution objects are closed", 
     readContractJson(JSON.stringify(execution)),
     (error: unknown) => error instanceof ContractError && error.code === "unknown_field",
   )
+})
+
+test("execution reports an invalid tool before re-reading the embedded events", async () => {
+  const execution = JSON.parse(readFileSync(new URL("execution-program.json", root), "utf8"))
+  execution.tool = null
+  const pending = validateContract(execution)
+  // The embedded ink program has been read and its digest is pending.
+  execution.ink_program.events = null
+  await assert.rejects(pending, {
+    name: "ContractError", code: "wrong_type", path: "$.tool", message: "wrong_type at $.tool: expected object",
+  })
+})
+
+test("execution captures the digest input in the same turn as the final field check", async () => {
+  const execution = JSON.parse(readFileSync(new URL("execution-program.json", root), "utf8"))
+  const expected = execution.content_sha256
+  const declared = "0".repeat(64)
+  execution.content_sha256 = declared
+  const provenance = execution.provenance
+  Object.defineProperty(execution, "provenance", {
+    get() {
+      queueMicrotask(() => { execution.preflight.max_surface_age_s = NaN })
+      return provenance
+    },
+  })
+  await assert.rejects(validateContract(execution), {
+    name: "ContractError", code: "wrong_hash", path: "$.content_sha256",
+    message: `wrong_hash at $.content_sha256: declared ${declared}, computed ${expected}`,
+  })
 })
 
 test("body states select one named or tracked pose source", async () => {

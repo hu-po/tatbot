@@ -12,7 +12,6 @@ rectangle at `width_mm`, so a crop that disagrees would draw the design at anoth
 from __future__ import annotations
 
 import base64
-import hashlib
 import io
 import json
 import re
@@ -66,7 +65,7 @@ def source(brief_path: Path, placement_id: str | None, out: Path) -> dict:
     record the separation report keeps."""
     from PIL import Image, ImageOps
 
-    from .image import art_box, flatten_paper, load, on_paper
+    from .image import art_box, flatten_paper, generation_sidecar, load, on_paper
 
     brief = validate_brief(json.loads(brief_path.read_text()))
     place = placement(brief, placement_id)
@@ -88,6 +87,8 @@ def source(brief_path: Path, placement_id: str | None, out: Path) -> dict:
         path.with_suffix(".json").write_text(json.dumps({
             "schema": "tatbot.art-generation/1", "prompt": generation["prompt"], "model": generation["model"],
             "generator": generation["generator"], "subject": art["name"]}, indent=1) + "\n")
+    elif generation_sidecar(path):
+        path.with_suffix(".json").unlink()
     crop = art_box(flatten_paper(load(path)))
     if max(abs(a - b) for a, b in zip(crop, (x, y, w, h), strict=True)) > CROP_TOLERANCE_PX:
         raise ValueError(f"{art['name']}: the pipeline crops the image to {list(crop)} px but the brief sized "
@@ -118,7 +119,7 @@ def stock_art(entry: dict, image: bytes) -> dict:
     record = {"schema": SCHEMA, "content_sha256": "", "name": entry["name"], "art_px": entry["art_px"],
               "source": entry["source"], "palette": entry["palette"],
               "image": {"media_type": "image/jpeg" if entry["image"].endswith(".jpg") else "image/png",
-                        "sha256": hashlib.sha256(image).hexdigest(), "width_px": entry["width_px"],
+                        "sha256": entry.get("sha256"), "width_px": entry["width_px"],
                         "height_px": entry["height_px"], "data_base64": base64.b64encode(image).decode()}}
     record["content_sha256"] = canonical_digest(record)
     return validate_art_record(record)

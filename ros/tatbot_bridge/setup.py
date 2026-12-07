@@ -18,5 +18,6 @@ setup(
     entry_points={"console_scripts": [
             'bridge = tatbot_bridge.node:main',
             'page_watch = tatbot_bridge.watch:main',
+            'arm_state = tatbot_bridge.arm_state_node:main',
         ]},
 )

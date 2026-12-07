@@ -19,7 +19,8 @@ wake`, not a retry.
   rest until each is active, on the bus and not restarting, then the displays
   and the node's display ``hardware`` units (the viewer hub, the load monitor).
 - ``window``: the node's demo viewer window. Sleep closes it; wake opens it
-  with WINDOW_OPEN (a window that runs is left as it is), and only over the
+  with WINDOW_OPEN (a window that runs is kept running, not restarted, and
+  brought to the front), and only over the
   node's direct cable to the hub where it has one: a window on the rig port
   delays the arm controller's packets.
 
@@ -49,7 +50,8 @@ SLEEPING_ROLES = ("overhead-depth", "track")
 # key before anything that dials the bus.
 ROUTER_KEY = "zenohd"
 # What a window node runs at wake; station/bin/station-launch opens the same at boot. No --restart: a
-# window that runs is left as it is, so a wake on an awake rig does not replay the hub's buffer into it.
+# running window stays up without restarting (and --fullscreen brings it to the front), so a wake on an awake
+# rig does not replay the hub's buffer into it.
 WINDOW_OPEN = ("--memory-limit", "4GB", "--fullscreen")
 WINDOW_UNIT = "tatbot-viewer-window.service"  # scripts/vision/rerun_session.sh VIEWER_WINDOW_UNIT
 # The ROS 2 drawing stack (tatbot_cli.tatbot_ros.UNITS): `tatbot ros up|down` own it, sleep never does.

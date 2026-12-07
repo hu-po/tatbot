@@ -218,3 +218,12 @@ test("a size in a sentence comes out as a width, and a distance from somewhere s
   }
   assert.deepEqual(takeWidth("on the left forearm"), { text: "on the left forearm", widthMm: null });
 });
+
+test("decimal widths and offsets keep the full measure in a tattoo request", () => {
+  const request = takeWidth("A 1.5 inch rose 2.5 cm below the left elbow.");
+  assert.equal(request.widthMm, 38.1);
+  const program = parseSentence(request.text);
+  assert.equal(program.motif, "rose");
+  assert.equal(program.site.relation?.offset_m, 0.025);
+  assert.equal(takeWidth(".5 inches wide on the left forearm").widthMm, 12.7);
+});

@@ -31,6 +31,7 @@ D405_USB_ID = "8086:0b5b"
 USB3_MBPS = 5000
 LINK_MBPS = 1000
 JUMBO_MTU = 9000
+XARM_REPORT_PORTS = {"real-time": 30000, "normal": 30001}
 CLOCK_SKEW_S = 2.0
 DISK_FREE_FRACTION = 0.10
 HOT_C = 85.0
@@ -97,6 +98,9 @@ def expectations(repo: Path, nmap: dict) -> dict[str, dict]:
     vision = repo / "rust/visiond/config/vision.toml"
     cams = realsense_cameras(vision.read_text()) if vision.exists() else []
     arm = _drawing_arm(repo)
+    estop_gpio = stack.stack_defaults(repo).get("relay_gpio") or ""
+    if not re.fullmatch(r"GPIO\d+", estop_gpio):
+        estop_gpio = ""
     ctx = {"gateway": nodes.rig(repo).get("gateway"), "arm": arm,
            "overhead": nodes.cameras(repo).get("overhead_depth")}
     out = {}
@@ -112,18 +116,13 @@ def expectations(repo: Path, nmap: dict) -> dict[str, dict]:
                         "part": "pink drawing" if c["arm"] == arm["id"] else part} for c in cams if c["owner_role"] in roles],
                "units": [{"name": u, "unit": u, "part": p} for u, p in units],
                "peers": _peers(roles, part, lan=bool(rec.get("lan")), **ctx)}
-        if "estop-relay" in roles and (line := _estop_gpio(repo)):
-            exp["estop_gpio"] = {"line": line, "part": ROLE_PART["estop-relay"]}
+        if "ros" in roles and arm["id"] == "xarm":
+            exp["xarm_address"] = arm["address"]
+        if "estop-relay" in roles and estop_gpio:
+            exp["estop_gpio"] = {"line": estop_gpio, "part": ROLE_PART["estop-relay"]}
         _hardware(exp, hw, (rec.get("ssh") or "").split("@")[0])
         out[name] = exp
     return out
-
-
-def _estop_gpio(repo: Path) -> str | None:
-    """The drawing e-stop's GPIO line on the relay Pi (stack.yaml estop.relay_gpio), e.g. GPIO17."""
-    path = repo / "ros/tatbot_bringup/config/stack.yaml"
-    found = re.search(r"^estop:.*?^\s+relay_gpio:\s*(GPIO\d+)", path.read_text(), re.M | re.S) if path.exists() else None
-    return found.group(1) if found else None
 
 
 def _estop(node: str, exp: dict, facts: dict) -> list[dict]:
@@ -197,7 +196,7 @@ def _links(node: str, part: str, exp: dict, facts: dict) -> list[dict]:
         f = ifaces.get(prof["iface"])
         if f is not None and not f.get("carrier"):
             out.append(_r(part, node, "warn", f"{node} {prof['name']}: {prof['iface']} has no link (other end off or unplugged?)"))
-        elif f is not None and f.get("speed"):
+        elif f is not None and f.get("speed") and prof.get("active"):
             out.append(_r(part, node, "ok", f"{node} {prof['name']}: {prof['iface']} {f['speed']} Mb/s"))
     return out
 
@@ -239,6 +238,29 @@ def _present(node: str, exp: dict, facts: dict) -> list[dict]:
     return out
 
 
+def _xarm_reports(node: str, exp: dict, facts: dict) -> list[dict]:
+    if not exp.get("xarm_address"):
+        return []
+    reports = facts.get("xarm_reports", {})
+    part = ROLE_PART["ros"]
+    results = []
+    for name, port in XARM_REPORT_PORTS.items():
+        report = reports.get(name, {})
+        label = f"xArm {name} report on TCP {port}"
+        if "frame_bytes" not in report:
+            detail = report.get("problem", "no report sampled")
+            results.append(_r(part, node, "fail", f"{label}: {detail}"))
+        elif name == "real-time":
+            results.append(_r(part, node, "ok", f"{label}: {report['frame_bytes']} bytes, "
+                              f"mode {report['mode']}, state {report['state']}"))
+        else:
+            error, warning = report["error_code"], report["warn_code"]
+            status = "fail" if error else "warn" if warning else "ok"
+            results.append(_r(part, node, status, f"{label}: {report['frame_bytes']} bytes, "
+                              f"error {error}, warning {warning}"))
+    return results
+
+
 def judge(node: str, exp: dict, facts: dict | None, *, error: str | None = None,
           local_unix: float | None = None) -> list[dict]:
     """Results for one node from what its probe found. `facts` None = unreachable."""
@@ -249,7 +271,7 @@ def judge(node: str, exp: dict, facts: dict | None, *, error: str | None = None,
         return [_r(p, node, "fail", what) for p in sorted(served, key=PARTS.index)]
     return (_host(node, part, facts, local_unix) + _failed_units(node, part, exp, facts)
             + _links(node, part, exp, facts) + _usb(node, exp, facts) + _present(node, exp, facts)
-            + _estop(node, exp, facts))
+            + _estop(node, exp, facts) + _xarm_reports(node, exp, facts))
 
 
 def verdicts(results: list[dict]) -> dict[str, dict]:

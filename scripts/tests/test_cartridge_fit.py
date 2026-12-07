@@ -45,7 +45,7 @@ def test_the_owner_reads_its_fitted_cartridge_and_that_cartridges_tip(tmp_path):
     for key in ("mechanical_contact_x", "mechanical_contact_session", "touchoff"):
         assert key not in section, f"{TOOL}'s {key} showed through under {OTHER}"
     assert section["payload"] == XARM["payload"] and section["tip_frame"] == XARM["tip_frame"]
-    assert tool_spec.read_workspace(repo)["right"] == WORKSPACE["right"]
+    assert tool_spec.parse_simple_yaml((repo / "config" / "workspace.yaml").read_text())["xarm"] == WORKSPACE["xarm"]
     assert cartridge_fit.tip_state(record) == "nominal"
 
 
@@ -79,3 +79,13 @@ def test_a_rewrite_keeps_the_record_it_replaces_and_a_broken_one_never_falls_bac
     cartridge_fit.path(repo, "xarm").write_text(json.dumps(broken))
     with pytest.raises(ValueError, match="not three finite numbers"):
         tool_spec.read_workspace(repo)
+
+
+def test_adopt_stores_and_reads_measured_needle_reach_mm(tmp_path):
+    repo = deployed(tmp_path)
+    seed = cartridge_fit.seeded(XARM, "xarm")
+    adopted = cartridge_fit.adopt(seed, seed["tips"][TOOL]["section"], run_id="r1", utc="2026-11-30T20:00:00Z",
+                                  needle_reach_mm=2.15)
+    cartridge_fit.write(repo, adopted)
+    assert cartridge_fit.measured_needle_reach_mm(repo, "xarm", TOOL) == pytest.approx(2.15)
+    assert cartridge_fit.measured_needle_reach_mm(repo, "xarm", OTHER) is None

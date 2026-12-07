@@ -1,7 +1,6 @@
 #pragma once
-// Process plumbing for the driver, ported from cpp/teleop: real-time setup (realtime.cpp), the
-// arm-driver lock (driver_lease.hpp, exclusive mode only) and the flight recorder
-// (flight_recorder.cpp).
+// Process plumbing for the driver: real-time setup, the
+// arm-driver lock (exclusive mode only) and the flight recorder.
 #include <pthread.h>
 
 #include <atomic>
@@ -29,8 +28,8 @@ std::map<int, long> read_max_frequencies(const std::string & sysfs_root = "/sys/
 // priority. Threads it creates afterwards (the SDK's daemon) inherit both. Never throws.
 RtSetup apply_realtime(int priority, const std::vector<int> & cpus);
 
-// /tmp/tatbot-arm-driver.lock, the same flock that wxai_teleop, arm_recover and LeRobot
-// take: exclusive, never unlinked. One per process, shared by both arms. Throws "driver busy".
+// /tmp/tatbot-arm-driver.lock, the exclusive lock held by the live controller
+// The lockfile is never unlinked. An overlapping controller gets "driver busy".
 class DriverLock
 {
 public:

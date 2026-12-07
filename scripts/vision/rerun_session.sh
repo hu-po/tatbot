@@ -233,6 +233,8 @@ rerun_session::start_server() {
     return 1
   fi
   mkdir -p "$RERUN_RUNTIME_DIR"
+  # shellcheck source=scripts/lib/nodes.sh
+  declare -F tatbot_nodes::listen >/dev/null || source "$RERUN_SESSION_REPO/scripts/lib/nodes.sh"
   local -a serve=()
   # TATBOT_VIEWER_WEB=1 also serves the browser viewer (a phone in the lab);
   # browser tabs ignore the memory cap, so it is opt-in.
@@ -241,7 +243,7 @@ rerun_session::start_server() {
   else
     serve=(--serve-grpc)
   fi
-  setsid "$RERUN_BIN" "${serve[@]}" --bind "${TATBOT_RERUN_BIND:-127.0.0.1}" --port "$port" \
+  setsid "$RERUN_BIN" "${serve[@]}" --bind "${TATBOT_RERUN_BIND:-$(tatbot_nodes::listen)}" --port "$port" \
     --server-memory-limit "$server_memory_limit" \
     > "$RERUN_RUNTIME_DIR/server.log" 2>&1 < /dev/null &
   local pid=$!
@@ -290,10 +292,10 @@ rerun_session::_borrow_display() {
 # — the operator's window is the viewer. `tatbot viewer
 # open` passes `borrow` to use the node's own desktop deliberately.
 # Returns 1 without a display: the server keeps buffering for a later `open`.
-# A recorded .rrd/.wxtl in a window of its own, capped like every window and maximized once it maps: the
+# A recorded .rrd in a window of its own, capped like every window and maximized once it maps: the
 # operator shell's `rerun file.rrd` (scripts/rerun_maximized.bash). Its file, not the fleet viewer.
 rerun_session::view_file() {
-  [ "$#" -ge 1 ] || { echo "usage: rerun_session::view_file <file.rrd|file.wxtl> [rerun args]" >&2; return 2; }
+  [ "$#" -ge 1 ] || { echo "usage: rerun_session::view_file <file.rrd> [rerun args]" >&2; return 2; }
   rerun_session::_borrow_display || true
   rerun_session::window_state maximized >/dev/null 2>&1 &
   "$RERUN_BIN" --memory-limit "$VIEWER_MEMORY_LIMIT" "$@"
@@ -345,11 +347,15 @@ rerun_session::window_memory_max() {
 # $VIEWER_WINDOW_UNIT, whose main process keeps it on its hub
 # (rerun_session::keep_window). The viewer drops its oldest rows at
 # --memory-limit; the unit's MemoryMax is the hard ceiling for the whole unit.
+# OOMPolicy=continue: when that ceiling kills the viewer, systemd leaves the
+# unit and its loop running, so the loop treats the kill like any other end of
+# the window. Under the default (stop) the station's demo page was killed at
+# its ceiling twice on 2026-11-17/18 and stayed dark until someone reopened it.
 # A running unit or window is left as it is, unless the third argument is
 # `restart`: it is closed and opened again (a new cap, a new path to the hub).
 # The fourth is the window's state once it maps, `maximized` (the default) or
 # `fullscreen` (rerun_session::window_state); a running unit is made
-# fullscreen too, and one that already is is not touched. Without a user
+# fullscreen too and brought to the front. Without a user
 # manager (no systemd login session) the window starts detached instead, and
 # nothing keeps it on its hub. 1 = no display here.
 rerun_session::open_window() {
@@ -382,7 +388,7 @@ rerun_session::open_window() {
   [ "$state" = fullscreen ] && full=(--fullscreen)
   mkdir -p "$RERUN_RUNTIME_DIR"
   systemctl --user reset-failed "$VIEWER_WINDOW_UNIT" >/dev/null 2>&1 || true
-  systemd-run --user --quiet --collect --unit "$VIEWER_WINDOW_UNIT" -p MemoryMax="$max" \
+  systemd-run --user --quiet --collect --unit "$VIEWER_WINDOW_UNIT" -p MemoryMax="$max" -p OOMPolicy=continue \
     -p StandardOutput="append:$RERUN_RUNTIME_DIR/gui.log" -p StandardError="append:$RERUN_RUNTIME_DIR/gui.log" \
     "${env[@]}" "$RERUN_SESSION_REPO/scripts/viewer.sh" window --connect "$proxy" --memory-limit "$memory_limit" \
     "${full[@]}" || return 2
@@ -407,9 +413,11 @@ rerun_session::_window_on_hub() {
 # redials a hub that restarted: on 2026-11-08 the station's stayed up on stale
 # data after one restart and went after another, and its demo page was dark for
 # 18 h. So a window that has been off its hub for WINDOW_LOST_S is closed and,
-# once the hub answers, opened again in its state, behind the window that has
-# the focus. A window that ends by itself stays closed and ends the unit,
-# except the fullscreen demo page: it has no close button, and it comes back.
+# once the hub answers, opened again in its state: a maximized one behind the
+# window that has the focus, the fullscreen demo page in front as before.
+# A window that ends by itself stays closed and ends the unit,
+# except the fullscreen demo page: it has no close button, and it comes back,
+# whether it exited or was killed at the unit's MemoryMax (open_window).
 # The proxy never changes, so a window on the direct cable never moves to the
 # rig LAN. `tatbot viewer stop` (and so `tatbot rig sleep`) stops the unit, and
 # this loop with it.
@@ -471,15 +479,16 @@ rerun_session::web_url() {
 # `fullscreen` (rerun-cli has neither flag). scripts/lib/x11_window.py sends the
 # window manager the EWMH request, so no key is typed and no focus is needed; a
 # window already in the state is not asked again. Fullscreen is the demo page:
-# the focus goes back to the window that held it (the station's agent terminal),
-# and the operator alt-tabs to the viewer. A second argument `behind` does the
-# same in either state: a window reopened on its hub never takes the focus from
-# what someone is doing. Silently nothing off X11.
+# it comes to the front, over the station's agent terminal, and the operator
+# alt-tabs to the agent. A second argument `behind` gives a maximized window's
+# focus back to the window that held it: a window reopened on its hub never
+# takes the focus from what someone is doing at a desk. Silently nothing off X11.
 rerun_session::window_state() {
   [ -z "${WAYLAND_DISPLAY:-}" ] && [ -n "${DISPLAY:-}" ] || return 0
-  local -a keep=()
-  if [ "${1:-maximized}" = fullscreen ] || [ "${2:-}" = behind ]; then keep=(--keep-focus); fi
-  python3 "$RERUN_SESSION_REPO/scripts/lib/x11_window.py" rerun "${1:-maximized}" "${keep[@]}"
+  local -a focus=()
+  if [ "${1:-maximized}" = fullscreen ]; then focus=(--take-focus)
+  elif [ "${2:-}" = behind ]; then focus=(--keep-focus); fi
+  python3 "$RERUN_SESSION_REPO/scripts/lib/x11_window.py" rerun "${1:-maximized}" "${focus[@]}"
 }
 
 # What every launcher calls. On the fleet viewer node (or in local mode):

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 from pathlib import Path
 
@@ -48,7 +49,7 @@ def server_environment(app_file: str, env: dict[str, str] | None = None) -> dict
 
 def default_provider(env: dict[str, str]) -> str:
     """An operator can choose a local default; hosted visitors start with Inkgen."""
-    provider = "inkgen" if env.get("SPACE_ID") else env.get("INKGEN_PROVIDER", "inkgen").strip()
+    provider = "inkgen" if env.get("SPACE_ID") else (env.get("INKGEN_PROVIDER") or "").strip() or "inkgen"
     if provider not in PROVIDER_NAMES:
         raise RequestError("INKGEN_PROVIDER must be inkgen, fal, gemini or openai")
     return provider
@@ -63,6 +64,8 @@ def provider_key(provider: str, supplied: str | None, *, public: bool, env: dict
     key = key.strip()
     if not key:
         raise RequestError(f"enter your {provider} API key" if public else f"enter an API key or set {variable}")
-    if len(key) > 512 or any(character.isspace() for character in key):
-        raise RequestError("paste only the API key, without an environment-variable assignment")
+    # http.client encodes header values as Latin-1. Keep opaque high bytes
+    # that it can carry, while refusing controls and whitespace before admission.
+    if not re.fullmatch(r"[!-~\xa1-\xff]{1,512}", key):
+        raise RequestError("paste only the API key, without spaces or invalid header characters")
     return key

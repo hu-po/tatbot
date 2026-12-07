@@ -32,7 +32,7 @@ def test_public_policy_from_env_and_private_off():
     public = AdmissionPolicy.from_env(public=True, env={})
     assert (public.per_ip_per_min, public.per_ip_per_day, public.daily_budget_s) == (6, 60, 1800)
     private = AdmissionPolicy.from_env(public=False, env={})
-    assert not private.enabled
+    assert (private.per_ip_per_min, private.per_ip_per_day, private.daily_budget_s) == (0, 0, 0)
     for _ in range(100):  # a batch worker's own process never inherits the public cap
         private.admit("198.51.100.1", 12)
 
@@ -65,6 +65,38 @@ def test_daily_budget_is_shared_and_reports_spend():
     clock.t += 86_401
     policy.admit("c", 12)
     assert policy.spent_s() == 12
+
+
+@pytest.mark.parametrize(("limits", "elapsed"), [
+    pytest.param({"per_ip_per_min": 1}, 10.75, id="fractional-minute-wait"),
+    pytest.param({"per_ip_per_day": 1}, 10, id="daily-address-expiry"),
+    pytest.param({"daily_budget_s": 12}, 10, id="daily-budget-expiry"),
+])
+def test_retry_after_allows_the_next_request_when_the_quota_expires(limits, elapsed):
+    clock = Clock()
+    policy = AdmissionPolicy(clock=clock, **limits)
+    policy.admit("a", 12)
+    clock.t += elapsed
+    with pytest.raises(RefusalError) as refused:
+        policy.admit("a", 12)
+    clock.t += refused.value.retry_after_s
+    if "daily_budget_s" in limits:
+        assert policy.spent_s() == 0
+    policy.admit("a", 12)
+
+
+def test_zero_cost_requests_do_not_skew_daily_budget_retry_after():
+    clock = Clock(1_000.0)
+    policy = AdmissionPolicy(daily_budget_s=24, clock=clock)
+    policy.admit("cloud", 0)
+    clock.t = 50_000.0
+    policy.admit("a", 12)
+    policy.admit("b", 12)
+    clock.t = 50_010.0
+    with pytest.raises(RefusalError) as refused:
+        policy.admit("c", 12)
+    assert refused.value.status == 503
+    assert refused.value.retry_after_s == 86_390
 
 
 def test_gate_runs_one_render_at_a_time_and_bounds_the_line():
@@ -156,3 +188,140 @@ def test_fake_engine_follows_the_seed():
     b = engine.render(normalize_request({"subject": "x", "seed": 2}))
     again = engine.render(normalize_request({"subject": "x", "seed": 1}))
     assert a.data.startswith(b"\x89PNG") and a.data != b.data and a.data == again.data
+
+
+def test_gate_without_a_line_still_runs_on_an_idle_engine():
+    # max_waiting=0 means no line behind the render, not no render: an idle
+    # engine admits its caller, and only a caller who would have to wait is busy.
+    gate = InferenceGate(max_waiting=0, wait_s=5)
+    held = threading.Event()
+    go = threading.Event()
+
+    def hold() -> None:
+        with gate.acquire():
+            held.set()
+            go.wait(5)
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    assert held.wait(5)
+    with pytest.raises(RefusalError) as refused, gate.acquire():
+        pass
+    assert refused.value.status == 503
+    go.set()
+    thread.join(5)
+    with gate.acquire():
+        pass
+
+
+def test_concurrent_admissions_record_timestamps_in_order():
+    """Reading the clock outside the lock let an older timestamp land behind a newer one."""
+    first_read = threading.Event()
+    second_done = threading.Event()
+    reads = 0
+
+    def clock() -> float:
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            first_read.set()
+            second_done.wait(0.05)
+            return 1_000.0
+        if reads == 2:
+            return 1_010.0
+        return 1_000.0 + 86_400
+
+    policy = AdmissionPolicy(per_ip_per_day=2, clock=clock)
+    errors: list[BaseException] = []
+
+    def first() -> None:
+        try:
+            policy.admit("a", 0)
+        except BaseException as exc:
+            errors.append(exc)
+
+    def second() -> None:
+        try:
+            policy.admit("a", 0)
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            second_done.set()
+
+    t1 = threading.Thread(target=first)
+    t1.start()
+    assert first_read.wait(5)
+    t2 = threading.Thread(target=second)
+    t2.start()
+    t1.join(5)
+    t2.join(5)
+    assert errors == []
+    # 24 hours after t=1000, that admission has expired; only the t=1010 one remains.
+    policy.admit("a", 0)
+
+
+def test_expired_and_unbounded_addresses_do_not_accumulate():
+    clock = Clock(1_000.0)
+    policy = AdmissionPolicy(per_ip_per_min=5, per_ip_per_day=50, clock=clock)
+    for i in range(20):
+        policy.admit(f"198.51.100.{i}", 0)
+    assert len(policy._per_ip) == 20
+    clock.t += 86_401
+    policy.admit("203.0.113.1", 0)
+    assert list(policy._per_ip) == ["203.0.113.1"]
+
+    unlimited = AdmissionPolicy(clock=clock)
+    for i in range(10):
+        unlimited.admit(f"198.51.100.{i}", 0)
+    assert unlimited._per_ip == {}
+
+
+def test_expiry_keeps_a_returning_address_and_removes_its_older_neighbor():
+    clock = Clock()
+    policy = AdmissionPolicy(per_ip_per_day=2, clock=clock)
+    policy.admit("returning", 0)
+    policy.admit("once", 0)
+    clock.t += 1
+    policy.admit("returning", 0)
+    clock.t += 86_399
+    policy.admit("new", 0)
+    assert set(policy._per_ip) == {"returning", "new"}
+
+
+@pytest.mark.parametrize("raw", ["nan", "inf", "-inf"])
+def test_gate_refuses_non_finite_wait_s(raw):
+    with pytest.raises(ValueError, match="wait_s"):
+        InferenceGate(wait_s=float(raw))
+    with pytest.raises(ValueError, match="wait_s"):
+        InferenceGate.from_env({"INKGEN_QUEUE_WAIT_S": raw})
+
+
+def test_combined_address_limits_report_the_binding_retry_after():
+    """When both per-minute and daily limits are exceeded, retry_after_s must clear both."""
+    clock = Clock(1_000.0)
+    policy = AdmissionPolicy(per_ip_per_min=2, per_ip_per_day=2, clock=clock)
+    policy.admit("a", 0)
+    policy.admit("a", 0)
+    clock.t += 10
+    with pytest.raises(RefusalError) as refused:
+        policy.admit("a", 0)
+    assert refused.value.status == 429
+    assert "daily limit" in refused.value.detail
+    assert refused.value.retry_after_s == 86_390
+    clock.t += refused.value.retry_after_s
+    policy.admit("a", 0)
+
+    clock = Clock(1_000.0)
+    policy = AdmissionPolicy(per_ip_per_min=2, per_ip_per_day=3, clock=clock)
+    policy.admit("b", 0)
+    clock.t += 86_380
+    policy.admit("b", 0)
+    policy.admit("b", 0)
+    clock.t += 10  # 10 s until the daily slot frees, 50 s until the minute burst clears
+    with pytest.raises(RefusalError) as refused:
+        policy.admit("b", 0)
+    assert refused.value.status == 429
+    assert "slow down" in refused.value.detail
+    assert refused.value.retry_after_s == 50
+    clock.t += refused.value.retry_after_s
+    policy.admit("b", 0)

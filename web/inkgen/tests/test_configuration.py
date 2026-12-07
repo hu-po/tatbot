@@ -45,7 +45,12 @@ def test_only_local_requests_can_use_an_operator_key():
     assert env == {"FAL_KEY": "operator-value"}
 
 
-@pytest.mark.parametrize("key", ["bad\nkey", "env key=value", "x" * 513])
+def test_provider_key_preserves_visible_latin1_header_bytes():
+    assert provider_key("fal", "caf\xe9", public=True, env={}) == "caf\xe9"
+
+
+@pytest.mark.parametrize("key", ["bad\nkey", "env key=value", "x" * 513,
+                                  "key\u200bzero-width", "key\x00nul", "key\u2013dash"])
 def test_invalid_keys_are_never_echoed(key):
     with pytest.raises(RequestError) as error:
         provider_key("fal", key, public=True, env={})
@@ -65,3 +70,8 @@ def test_provider_default_does_not_follow_key_presence():
     assert default_provider({"INKGEN_PROVIDER": "openai"}) == "openai"
     with pytest.raises(RequestError):
         default_provider({"INKGEN_PROVIDER": "unknown"})
+
+
+def test_blank_provider_setting_uses_inkgen_default():
+    assert default_provider({"INKGEN_PROVIDER": ""}) == "inkgen"
+    assert default_provider({"INKGEN_PROVIDER": "   "}) == "inkgen"

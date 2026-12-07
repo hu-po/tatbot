@@ -1,9 +1,13 @@
-"""The time laws ported from scripts/lib/pen_path.py keep their tested behaviour (scripts/tests/test_pen_path.py)."""
+"""The time laws ported from the retired scripts/lib/pen_path.py keep their tested behaviour."""
+import json
 import math
+from pathlib import Path
 
 import numpy as np
 import pytest
+from tatbot_motion import plan
 from tatbot_motion import timelaw as tl
+from tatbot_motion.surface import HeightField, PageSurface
 
 PERIOD = 0.0025
 
@@ -56,6 +60,8 @@ def test_resample_by_arclength_hits_vertices_and_trim_keeps_the_rest():
     assert np.allclose(trimmed, [[1.0, 0.5], [1.0, 2.0]])
     assert tl.polyline_length(trimmed) == pytest.approx(1.5)
     assert tl.trim_polyline(poly, 0.0) is poly or np.array_equal(tl.trim_polyline(poly, 0.0), poly)
+    dot = np.array([[0.2, 0.3]])
+    np.testing.assert_array_equal(tl.trim_polyline(dot, 0.001), dot)
 
 
 def test_corner_speed_limits_isolated_corner_and_dense_arc():
@@ -124,6 +130,158 @@ def test_corner_time_law_slows_corners_preserves_geometry_and_respects_the_budge
     for vertex in (1, 2):
         away &= np.abs(s - arc[vertex]) > 2e-5
     assert np.abs(accel[away]).max() < retime.corner_accel_m_s2 * 1.2
+
+
+def test_corner_time_law_keeps_the_tail_ease_and_never_shortens_a_gentle_corner():
+    """Tail ticks of a quintic ease move under 1e-9 m each; dropping the endpoint from the dilation grid
+    chopped 10-47 ms off the ease-out and made gentle limited corners finish faster than a straight line."""
+    retime = tl.Retime()
+    angle = math.radians(10.0)
+    gentle = np.array([[0.0, 0.0], [0.01, 0.0], [0.01 + 0.01 * math.cos(angle), 0.01 * math.sin(angle)]])
+    length = tl.polyline_length(gentle)
+    plain_t, _, _ = tl.time_law(length, length / 0.0035 + 2.0, 2.0, PERIOD)
+    t, s, _, info = tl.corner_time_law(gentle, 0.0035, 2.0, PERIOD, retime)
+    assert info["limited_vertices"] == 1
+    assert info["added_s"] > 0.0
+    assert t[-1] > plain_t[-1]
+    assert s[-1] == pytest.approx(length)
+
+
+def _z_rotations(angles):
+    return np.stack([tl.axis_rotation([0., 0., 1.], angle) for angle in angles])
+
+
+@pytest.mark.parametrize(("vertex", "noise"), [(0, 0.), (1, 0.), (2, 0.), (2, 1e-15)])
+def test_repeated_vertex_inherits_the_moving_chord_rate(vertex, noise):
+    arc = np.array([0., 0.005, 0.010])
+    angles = np.array([0., 0.100, 0.195])
+    repeated = np.insert(arc, vertex + 1, arc[vertex])
+    rotations = _z_rotations(np.insert(angles, vertex + 1, angles[vertex] + noise))
+    # Check both the vertex grid and a refined grid, including the zero-width interval.
+    refined = np.sort(np.r_[repeated, 0.0025, 0.0075])
+    for grid, source in ((repeated, None), (refined, repeated)):
+        mids = 0.5 * (grid[:-1] + grid[1:])
+        expected = np.sin(np.diff(angles)) / np.diff(arc)
+        rates = tl.rotation_rates(rotations, grid, rotation_arc=source)
+        np.testing.assert_array_equal(rates[:, :2], 0.)
+        np.testing.assert_allclose(rates[:, 2], np.where(mids < arc[1], expected[0], expected[1]))
+    args = (0.0035, 0.5, PERIOD, tl.Retime())
+    clean = tl.corner_time_law(arc[:, None], *args, rotations=_z_rotations(angles), omega_max=0.375)
+    actual = tl.corner_time_law(repeated[:, None], *args, rotations=rotations, omega_max=0.375)
+    assert actual[3] == clean[3]
+    for a, b in zip(actual[:3], clean[:3], strict=True):
+        np.testing.assert_array_equal(a, b)
+
+
+def test_rotation_rates_with_no_moving_chords():
+    rates = tl.rotation_rates(_z_rotations([0., 1e-15]), np.zeros(4), rotation_arc=np.zeros(2))
+    np.testing.assert_array_equal(rates, np.zeros((3, 3)))
+
+
+def test_steady_turn_is_limited_by_angular_speed_alone():
+    arc = np.array([0., 0.005, 0.010])
+    angle_per_m = 2.0
+    rotations = _z_rotations(angle_per_m * arc)
+    args = (arc[:, None], 0.004, 0.5, PERIOD, tl.Retime())
+    _, _, _, uncapped = tl.corner_time_law(*args, rotations=rotations)
+    omega_max = 0.004
+    t, s, _, info = tl.corner_time_law(*args, rotations=rotations, omega_max=omega_max)
+    assert uncapped["added_s"] == 0.
+    assert info["added_s"] > 0.
+    omega = angle_per_m * np.diff(s) / np.diff(t)
+    assert omega.max() == pytest.approx(omega_max, rel=1e-4)
+    assert info["limited_vertices"] == len(arc)
+
+
+@pytest.mark.parametrize("omega_max", [0., -0.1])
+def test_nonpositive_angular_speed_leaves_the_angular_acceleration_limit_active(omega_max):
+    arc = np.array([0., 0.005, 0.010])
+    rotations = _z_rotations([0., 0., 0.1])
+    args = (arc[:, None], 0.0035, 0.5, PERIOD, tl.Retime())
+    expected = tl.corner_time_law(*args, rotations=rotations)
+    actual = tl.corner_time_law(*args, rotations=rotations, omega_max=omega_max)
+    assert expected[3]["added_s"] > 0.
+    assert actual[3] == expected[3]
+    for a, b in zip(actual[:3], expected[:3], strict=True):
+        np.testing.assert_array_equal(a, b)
+
+
+def _bottle_flank_stroke(ys):
+    fixture = json.loads((Path(__file__).parent / "data/bottle-r33-ring.json").read_text())
+    surface = PageSurface(fixture["base_from_page"], HeightField.from_dict(fixture["field"]))
+    xy = [[0.018, y] for y in ys]
+    poly, _, axes = plan._surface_stroke({"points_m": xy}, surface, plan.PenDown(plan.PRESS, 0., 0.),
+                                         0., 0., plan.PenLean(9., 0.005))
+    r_pen = plan._pen_rotation(axes[0], np.diag([1., -1., -1.]))
+    return poly, axes, r_pen
+
+
+def _rotary_law(poly, rotations):
+    retime = tl.Retime(corner_accel_m_s2=0.050, angular_accel_rad_s2=0.5)
+    return tl.corner_time_law(poly, 0.0035, 0.5, PERIOD, retime, rotations=rotations, omega_max=0.375)
+
+
+def _assert_complete_stroke(t, s, speed, poly):
+    assert np.isfinite([t, s, speed]).all()
+    assert np.all(np.diff(t) > 0.) and np.all(np.diff(s) >= 0.)
+    assert s[-1] == tl.arc_lengths(poly)[-1]
+
+
+@pytest.mark.parametrize("eps", [1e-6, 1e-7, 1e-8, 1e-9, 1e-10, 1e-11, 1e-12])
+@pytest.mark.parametrize("reverse", [False, True], ids=["start-ease", "end-ease"])
+def test_short_bottle_flank_turn_in_an_end_ease(eps, reverse):
+    # This y is 5 mm of lifted arc from the start. Move it just inside the second
+    # vertex's smoothing window so the short chord carries a turn even as eps shrinks.
+    y = -0.010077667989188
+    ys = [-0.015, -0.015 + 2.5 * eps, y + eps, 0.015]
+    poly, axes, r_pen = _bottle_flank_stroke(ys[::-1] if reverse else ys)
+    rotations = np.stack([plan._pen_rotation(a, r_pen) for a in axes])
+    first, second = rotations[-2:] if reverse else rotations[:2]
+    assert tl.rotation_angle(second @ first.T) > 0.003
+    t, s, speed, _ = _rotary_law(poly, rotations)
+    _assert_complete_stroke(t, s, speed, poly)
+    assert t[-1] < 16.0
+
+
+@pytest.mark.parametrize(("arc", "angles", "max_duration"), [
+    ([0., 1e-10, 0.010], [0., 0.02, 0.02], 4.1),
+    ([0., 0.010 - 1e-10, 0.010], [0., 0., 0.02], 4.1),
+    ([0., 2e-6], [0., 0.05], 1.14),
+], ids=["start-ease", "end-ease", "two-points"])
+def test_short_rotary_chord_adds_turn_time_to_the_ease(arc, angles, max_duration):
+    poly = np.asarray(arc)[:, None]
+    t, s, speed, info = _rotary_law(poly, _z_rotations(angles))
+    _assert_complete_stroke(t, s, speed, poly)
+    assert t[-1] < max_duration
+    # The short chord at cruise takes less than a tick. Allow that tick when
+    # comparing its extra time with the time required by the rotary speed limit.
+    assert info["added_s"] >= np.sin(angles[-1]) / 0.375 - PERIOD
+
+
+@pytest.mark.parametrize("eps", [1e-6, 1e-8, 1e-10, 1e-12])
+def test_short_chord_across_a_bottle_flank_turn(eps):
+    # At this y the 5 mm smoothing window reaches the flank's 35th half-millimetre grid step.
+    y = -0.00317946542382942
+    poly, axes, r_pen = _bottle_flank_stroke([-0.015, y - eps, y + eps, 0.015])
+    rotations = np.stack([plan._pen_rotation(a, r_pen) for a in axes])
+    t, s, speed, _ = _rotary_law(poly, rotations)
+    assert 15.40 < t[-1] < 15.50
+    assert np.isfinite(speed).all() and np.all(np.diff(s) >= 0.)
+    assert s[-1] == pytest.approx(tl.polyline_length(poly))
+    # Use the draw leg's interpolated axes to measure the turn actually requested on each tick.
+    tick_rotations = np.stack([plan._pen_rotation(a, r_pen) for a in plan._along(poly, axes, s)])
+    turn = 2 * np.arcsin(np.linalg.norm(np.diff(tick_rotations, axis=0), axis=(1, 2)) / np.sqrt(8.))
+    assert (turn / np.diff(t)).max() <= 0.375 * 1.0001  # per-chord rates use the small-angle approximation
+
+
+def test_flat_corner_timing_is_independent_of_the_rotary_budget():
+    args = (_hatch_stroke(), 0.003, 2., PERIOD, tl.Retime())
+    expected = tl.corner_time_law(*args)
+    actual = tl.corner_time_law(*args, rotations=None, omega_max=1e-6)
+    assert actual[3]["duration_s"] == pytest.approx(6.796057503, abs=1e-8)
+    assert actual[3] == expected[3]
+    for a, b in zip(actual[:3], expected[:3], strict=True):
+        assert a.tobytes() == b.tobytes()
 
 
 def test_pen_up_leg_is_one_continuous_profile_on_the_exact_polyline():
@@ -205,3 +363,14 @@ def test_rotation_helpers():
     assert angle == pytest.approx(0.7)
     mid = tl.rotation_slerp(np.eye(3), tl.axis_rotation([1.0, 0.0, 0.0], 1.0), [0.5])[0]
     assert tl.rotation_angle(mid) == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize("angle", [math.pi - 5e-7, math.pi + 5e-7])
+def test_travel_turns_the_short_way_on_both_sides_of_a_half_turn(angle):
+    axis = np.array([0.0, 0.6, -0.8])
+    start = tl.axis_rotation([1.0, 0.0, 0.0], 0.4)
+    target = tl.axis_rotation(axis, angle) @ start
+    mid, end = tl.rotation_slerp(start, target, [0.5, 1.0])
+    shortest = math.remainder(angle, 2 * math.pi)
+    np.testing.assert_allclose(mid, tl.axis_rotation(axis, shortest / 2) @ start, atol=1e-9, rtol=0)
+    np.testing.assert_allclose(end, target, atol=1e-9, rtol=0)

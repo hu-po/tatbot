@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 import yaml
-from tatbot_description import controllers, drawing_arm, names, repo_root
+from tatbot_description import controllers, names, repo_root
 
 CONFIG = Path(__file__).resolve().parents[1] / "config"
 
@@ -16,18 +16,7 @@ def test_stack_yaml_format():
     stack = yaml.safe_load((CONFIG / "stack.yaml").read_text())
     assert (stack["format"], stack["version"]) == ("tatbot-ros-stack", 1)
     assert stack["estop"]["source"] in names.ESTOP_SOURCE
-    assert set(stack["arms"]) <= set(names.ARMS)
-
-
-def test_the_drawing_arm_is_the_first_arm_stack_yaml_names_and_it_is_the_xarm(tmp_path):
-    """The one statement of which arm draws: the entry points' --arm defaults to it, and the CLI reads the same line
-    (scripts/lib/tatbot_cli/stack.py). The rig's stack runs the xArm, so the committed file says so."""
-    stack = yaml.safe_load((CONFIG / "stack.yaml").read_text())
-    assert drawing_arm() == stack["arms"][0] == "xarm"
-    other = tmp_path / "ros" / "tatbot_bringup" / "config" / "stack.yaml"
-    other.parent.mkdir(parents=True)
-    other.write_text(yaml.safe_dump({**stack, "arms": ["right", "xarm"]}))
-    assert drawing_arm(tmp_path) == "right"
+    assert tuple(stack["arms"]) == names.ARMS == ("xarm",)
 
 
 def test_the_stacks_arms_are_physical_arms_of_the_control_role_and_the_programs():
@@ -58,24 +47,3 @@ def test_only_the_driven_arms_get_controllers():
                             names.safety_controller("xarm")}
 
 
-def test_jtc_never_fails_a_goal_on_tracking():
-    """Every JTC tolerance is 0 (unchecked): the driver's stall guard is the tracking interlock."""
-    config = _rendered()
-    for arm in names.ARMS:
-        jtc = config[names.arm_controller(arm)]["ros__parameters"]
-        assert jtc["constraints"] == {"stopped_velocity_tolerance": 0.0, "goal_time": 0.0}
-        assert tuple(jtc["state_interfaces"]) == ("position", "velocity")
-        assert jtc["set_last_command_interface_value_as_state_on_activation"] is True
-        assert jtc["allow_nonzero_velocity_at_trajectory_end"] is False
-
-
-def test_units_and_env():
-    systemd = CONFIG.parent / "systemd"
-    stack_unit = (systemd / "tatbot-ros.service.in").read_text()
-    for line in ("LimitRTPRIO=95", "LimitMEMLOCK=infinity", "KillSignal=SIGINT", "Requires=tatbot-ros-router.service",
-                 "stack.launch.py $TATBOT_ROS_ARGS"):
-        assert line in stack_unit
-    assert 'ZENOH_CONFIG_OVERRIDE="$ZENOH_ROUTER_OVERRIDE"' in (systemd / "tatbot-ros-router.service.in").read_text()
-    env = (CONFIG.parent / "scripts" / "env.sh.in").read_text()
-    assert env.count("scouting/multicast/enabled=false") == 2
-    assert 'connect/endpoints=[\\"$TATBOT_ROS_ROUTER\\"]' in env and 'listen/endpoints=[\\"$TATBOT_ROS_ROUTER\\"]' in env

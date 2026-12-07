@@ -75,7 +75,7 @@ pub struct RealSenseConfig {
     /// captures exactly one; without it a bench capture takes every group.
     #[serde(default)]
     pub group: String,
-    /// Physical mounting arm, independent of a session's teleop role. Omitted
+    /// Physical mounting arm. Omitted
     /// means unassigned; capture is possible but arm-specific consumers refuse.
     #[serde(default)]
     pub arm: Option<String>,
@@ -184,45 +184,8 @@ impl VisionConfig {
             if !camera.group.is_empty() {
                 validate_name(&camera.group)?;
             }
-            for (name, value) in [
-                ("visual_preset", camera.visual_preset),
-                ("laser_power", camera.laser_power),
-                ("depth_units_m", camera.depth_units_m),
-            ] {
-                if value.is_some_and(|value| !value.is_finite()) {
-                    return Err(format!("{} {name} must be finite", camera.name));
-                }
-            }
-            if camera.depth_units_m.is_some_and(|value| value <= 0.0) {
-                return Err(format!("{} depth_units_m must be positive", camera.name));
-            }
-            for controls in [&camera.depth_controls, &camera.color_controls] {
-                if controls
-                    .exposure_us
-                    .is_some_and(|v| !v.is_finite() || v <= 0.0)
-                    || controls.gain.is_some_and(|v| !v.is_finite() || v < 0.0)
-                    || (controls.exposure_us.is_some() && controls.auto_exposure != Some(false))
-                {
-                    return Err(format!(
-                        "{} invalid sensor controls; manual exposure requires auto_exposure=false",
-                        camera.name
-                    ));
-                }
-            }
-            if camera.color.stream != "color" || camera.depth.stream != "depth" {
-                return Err(format!(
-                    "{} must define color and depth streams",
-                    camera.name
-                ));
-            }
-            camera.color.validate()?;
-            camera.depth.validate()?;
-            if camera.color.format == PixelFormat::Z16 || camera.depth.format != PixelFormat::Z16 {
-                return Err(format!(
-                    "{} depth must be Z16 and color must not be depth",
-                    camera.name
-                ));
-            }
+            camera.validate_device_settings()?;
+            camera.validate_streams()?;
         }
         Ok(())
     }
@@ -293,6 +256,68 @@ impl VisionConfig {
     }
 }
 
+impl RealSenseConfig {
+    fn validate_device_settings(&self) -> Result<(), String> {
+        for (name, value) in [
+            ("visual_preset", self.visual_preset),
+            ("laser_power", self.laser_power),
+            ("depth_units_m", self.depth_units_m),
+        ] {
+            if value.is_some_and(|value| !value.is_finite()) {
+                return Err(format!("{} {name} must be finite", self.name));
+            }
+        }
+        if self.depth_units_m.is_some_and(|value| value <= 0.0) {
+            return Err(format!("{} depth_units_m must be positive", self.name));
+        }
+        for controls in [&self.depth_controls, &self.color_controls] {
+            let valid_exposure = controls.exposure_us.is_none_or(|us| {
+                us.is_finite() && us > 0.0 && controls.auto_exposure == Some(false)
+            });
+            let valid_gain = controls.gain.is_none_or(|gain| gain.is_finite() && gain >= 0.0);
+            if !valid_exposure || !valid_gain {
+                return Err(format!(
+                    "{} invalid sensor controls; manual exposure requires auto_exposure=false",
+                    self.name
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_streams(&self) -> Result<(), String> {
+        if self.color.stream != "color" || self.depth.stream != "depth" {
+            return Err(format!("{} must define color and depth streams", self.name));
+        }
+        realsense_fps(&self.color)?;
+        realsense_fps(&self.depth)?;
+        if !matches!(
+            self.color.format,
+            PixelFormat::Yuyv | PixelFormat::Rgb8 | PixelFormat::Bgr8
+        ) {
+            return Err(format!(
+                "{} cannot capture {:?} color (expected YUYV, RGB8 or BGR8)",
+                self.name, self.color.format
+            ));
+        }
+        if self.depth.format != PixelFormat::Z16 {
+            return Err(format!("{} depth must be Z16", self.name));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn realsense_fps(profile: &StreamProfile) -> Result<usize, String> {
+    profile.validate()?;
+    if profile.fps_num % profile.fps_den != 0 {
+        return Err(format!(
+            "RealSense {} stream requires whole FPS, got {}/{}",
+            profile.stream, profile.fps_num, profile.fps_den
+        ));
+    }
+    Ok((profile.fps_num / profile.fps_den) as usize)
+}
+
 fn validate_name(name: &str) -> Result<(), String> {
     if name.trim().is_empty() {
         return Err("camera name must not be empty".into());
@@ -326,6 +351,33 @@ pub(crate) mod tests {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config/vision.example.toml");
         let config = VisionConfig::load(path).expect("example config must load");
         assert!(!config.cameras.realsense.is_empty());
+    }
+
+    #[test]
+    fn rejects_color_formats_the_realsense_backend_cannot_request() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/vision.example.toml");
+        let mut config = VisionConfig::load(path).unwrap();
+        for format in [PixelFormat::H264, PixelFormat::Jpeg, PixelFormat::Y8] {
+            config.cameras.realsense[0].color.format = format;
+            assert!(config.validate().is_err(), "accepted {format:?} for capture");
+        }
+    }
+
+    #[test]
+    fn realsense_stream_rates_must_be_exact_whole_frames_per_second() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/vision.example.toml");
+        let mut config = VisionConfig::load(path).unwrap();
+        config.cameras.realsense[0].color.fps_num = 60;
+        config.cameras.realsense[0].color.fps_den = 2;
+        config.validate().unwrap();
+
+        config.cameras.realsense[0].depth.fps_num = 30_000;
+        config.cameras.realsense[0].depth.fps_den = 1001;
+        assert!(config.validate().is_err(), "depth would request 29 FPS");
+        config.cameras.realsense[0].depth.fps_num = 30;
+        config.cameras.realsense[0].depth.fps_den = 1;
+        config.cameras.realsense[0].color.fps_num = 1;
+        assert!(config.validate().is_err(), "color would request 0 FPS");
     }
 
     #[test]

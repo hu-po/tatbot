@@ -7,7 +7,7 @@
 #
 # scripts/tests/conftest.py derives what each module imports and skips
 # what is absent in the light profile. The full offline profile requires every
-# declared dependency (except the separately provisioned LeRobot integration).
+# declared dependency.
 
 -r requirements-light.txt
 
@@ -21,22 +21,5 @@ opencv-python-headless==5.0.0.93
 open3d==0.19.0
 threadpoolctl==3.6.0
 
-# LeRobot dataset-layout tests: train_dataset, train_depth_encoding.
-pyarrow
-
-# Policy/checkpoint tests: train_offline_eval, train_sampler, train_tb_bridge.
-# Large (~2.5 GB with CUDA wheels). `scripts/check tests --light` omits it.
-torch
-
-# train_tb_bridge reads back what the TensorBoard logger wrote.
-tensorboard
-
-# test_stencil_rerun logs display caps into a recording spy; the version is the
-# one fleet-wide pin (python/lerobot_robot_tatbot/pyproject.toml).
+# test_stencil_rerun logs display caps into a recording spy. Match the viewer version.
 rerun-sdk==0.36.0
-
-# NOT listed, deliberately: lerobot. train_dataset, train_depth_encoding and
-# train_offline_eval import it, but it is a whole robotics stack from a git
-# fork carrying a pinned trossen-arm override -- too much to drag into this
-# suite's throwaway environment for integration modules. conftest.py skips them and
-# says so; run the suite from python/lerobot_robot_tatbot/.venv to include them.

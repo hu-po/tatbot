@@ -1,8 +1,8 @@
 """What each catalogued ink looks like, with the evidence behind it.
 
 `config/inks.yaml` keeps `rgb` as the display colour. An optional `appearance` list records observations
-(`srgb`, `source`, `substrate`, `date`); the strongest source for the substrate wins, then one recorded
-for `any` substrate, then `rgb` itself as `nominal`. A render carries the weakest source it used.
+(`srgb`, `source`, `substrate`, `date`); the strongest matching source (`substrate` or `any`) wins, preferring
+the requested substrate on a tie, then `rgb` itself as `nominal`. A render carries the weakest source it used.
 """
 from __future__ import annotations
 

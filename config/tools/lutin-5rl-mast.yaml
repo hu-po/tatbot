@@ -7,9 +7,9 @@
 # The TCP is the centre of the tube's end, which the wrist gauge measures; the
 # needles reach needle_reach_mm past it at the bottom of each stroke.
 #
-# Fitted on the pink arm 2026-10-07 for the per-cartridge bench (gauge fit, ride
-# ladder, test lines, mm_per_dip). Until its own sweep and station touch, its tip
-# across its axis and its length are the 3RL's installed ones.
+# Benchmarked for per-cartridge gauge fit, ride ladder, test lines, and
+# mm_per_dip. Until its own sweep and station touch, its tip across its axis
+# and its length are the 3RL's installed ones.
 schema_version: 2
 tool_id: lutin-5rl-mast
 kind: rotary_pen
@@ -83,18 +83,25 @@ seat_tolerance_deg: 15.0
 # strokes pull ink up into the tube (operator, 2026-10-04). Nothing presses the
 # tube into the ink.
 dip:
-  above_ink_m: 0.0029      # the tube's end this far over the declared ink level while the machine runs: just under
-                           # a large cap's rim with ink 3 mm below it. At 1.5 mm into the ink for 1.5 s the 1005RL's
-                           # five needles came out overloaded and dropped ink (operator, 2026-10-07); here ~1 mm
-  dwell_s: 0.5             # the machine running over the ink: a third of the 3RL's
+  above_ink_m: 0.0015      # keep the plastic tube end 1.5 mm clear of the declared ink level so only the stroking
+                           # needles enter the ink (0.9 mm dipped too deep into L2 on 2026-11-30)
+  dwell_s: 2.0             # the machine running over the ink: every needle cartridge 2 s since the owner asked
+                           # for longer dips on all of them (2026-11-20; this one was 0.5 s and the 5RL's 0.5 s
+                           # turned the machine on for half a second in M4)
+  drain_s: 1.0             # hold over the rim with machine running so excess ink falls back into the cap, not onto skin
+  drain_above_rim_m: 0.002
   hover_m: 0.008           # the tube's end this far over the rim before it goes down and after it comes up
   speed_m_s: 0.010         # along the cap's axis, down and up
   wall_margin_m: 0.0015    # the tool's outside keeps this from the bore's wall, beyond the station's uncertainty
   mm_per_dip: 120.0        # the 3RL's first figure until this cartridge's own fade block
+  uptake_ul: 25.0          # what one dip takes out of the cap, which lowers the cap's declared level for the next
+                           # (tatbot_session.cap took). An estimate between the 3RL's and the 7RL's (owner, 2026-11-21:
+                           # the wider cartridges take a cap's level down fast)
   mm_per_dip_by_ink:       # {ink_id: mm}: measured per ink on this tool's substrate
     # one dip (needles ~1 mm into the ink, 0.5 s), then 20 mm lines at the 3.0 mm ride on a half-skin: six lines
     # solid, faint from 120 mm (2026-10-07); five needles lay more per millimetre
     nighthawk_black: 100.0
+    kuro_sumi_black: 85.0
   # A resource activated by a rinse (tatbot-inks/3 `activation: {method: rinse, slot, ink_id}`) takes the cartridge
   # from the last ink to its own in a cap of water, no landing: one dip there with the machine running, held longer
   # than an ink dip, the tube's end at the water's declared level so the stroking needles flush it (operator,

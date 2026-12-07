@@ -4,7 +4,7 @@ import copy
 import cv2
 import numpy as np
 import pytest
-from tatbot_session.fidelity import _expected, measure
+from tatbot_contracts.ros_fidelity import _expected, measure
 
 EXTENT = (-.04, -.04, .04, .04)
 PPM = 4

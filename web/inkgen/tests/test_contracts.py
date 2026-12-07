@@ -31,17 +31,6 @@ def test_import_pulls_in_no_model_stack():
     assert out.stdout.strip() == "[]"
 
 
-def test_engine_identity_needs_no_weights():
-    """`identity()` answers before anything is loaded, so health is cheap."""
-    from engine import Engine
-
-    engine = Engine(GenerationSettings(model="x/y", model_revision="a" * 40), device="cpu")
-    identity = engine.identity()
-    assert identity["loaded"] is False
-    assert identity["model_revision"] == "a" * 40
-    assert identity["settings"]["steps"] == 8
-
-
 def test_seed_zero_is_a_seed():
     request = normalize_request({"subject": "a swallow", "seed": 0})
     assert request.seed == 0
@@ -55,7 +44,7 @@ def test_absent_seed_is_chosen_once_and_reported():
     assert result_document(request, png_sha256="0" * 64, seconds=1, device="cpu")["seed"] == request.seed
 
 
-@pytest.mark.parametrize("value", [-1, SEED_MAX + 1, "abc", 1.5, True, [], {}])
+@pytest.mark.parametrize("value", [-1, SEED_MAX + 1, "abc", 1.5, True, [], {}, float("inf")])
 def test_unusable_seeds_are_refused(value):
     with pytest.raises(RequestError):
         normalize_seed(value)
@@ -70,10 +59,23 @@ def test_blank_seed_string_means_choose_one():
     {"subject": ""},
     {"subject": "x" * 121},
     {"subject": "x", "style": "s" * 161},
+    {"subject": "x", "style": ["bold"]},
+    {"subject": "x", "model": ["a/b"]},
     {"subject": "x", "steps": 0},
+    {"subject": "x", "steps": True},
+    {"subject": "x", "steps": 8.5},
     {"subject": "x", "width": 64},
+    {"subject": "x", "width": 512.5},
+    {"subject": "x", "guidance": True},
     {"subject": "x", "model_revision": "main"},
+    {"subject": "x", "model_revision": False},
+    {"subject": "x", "model_revision": 0},
+    {"subject": "x", "model_revision": []},
     {"subject": "x", "seeed": 1},
+    {"subject": None},  # was drawn as the word "None"
+    {"subject": ["a swallow"]},
+    {"subject": "x", "width": float("inf")},  # JSON Infinity escaped as OverflowError, a bare 500
+    {"subject": "x", "guidance": 10**400},  # huge JSON int escaped float() as OverflowError, a bare 500
 ])
 def test_unusable_requests_are_refused(payload):
     with pytest.raises(RequestError):
@@ -91,6 +93,8 @@ def test_identical_intents_share_one_digest_and_different_settings_do_not():
     a = normalize_request({"subject": "a swallow", "seed": 7})
     b = normalize_request({"subject": " a  swallow", "seed": 7})
     assert a.digest == b.digest
+    neg_zero = normalize_request({"subject": "a swallow", "seed": 7, "guidance": -0.0})
+    assert neg_zero == a and neg_zero.digest == a.digest
     assert a.digest != normalize_request({"subject": "a swallow", "seed": 8}).digest
     assert a.digest != normalize_request({"subject": "a swallow", "seed": 7, "steps": 9}).digest
 
@@ -121,6 +125,7 @@ def test_settings_from_env_refuse_a_moving_revision():
     with pytest.raises(RequestError):
         GenerationSettings.from_env({"INKGEN_MODEL_REVISION": "refs/pr/3"})
     assert GenerationSettings.from_env({}).model == DEFAULT_MODEL
+    assert GenerationSettings.from_env({"INKGEN_MODEL": "   "}).model == DEFAULT_MODEL
 
 
 def test_result_document_repeats_what_was_used():

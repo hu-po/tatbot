@@ -3,7 +3,7 @@
 <package format="3">
   <name>tatbot_hardware</name>
   <version>0.1.0</version>
-  <description>ros2_control SystemInterface for one Trossen WXAI arm: SDK owner, e-stop reader (serial, udp, none), hold latch, guards, carriage trip-retract, landing, flight ring; a lockstep sim backend where it is built.</description>
+  <description>ros2_control SystemInterface for the xArm, with e-stop, motion guards, landing and flight logging.</description>
   <maintainer email="hello@tatbot.ai">hu-po</maintainer>
   <license>MIT</license>
   <license>BSD-3-Clause</license>

@@ -1,6 +1,3 @@
-// The ros2_control adapter. Lifecycle, parameters and interface export follow trossen_arm_ros's
-// TrossenArmHardwareInterface (see sdk_backend.cpp for its licence); everything that decides
-// motion is in core.cpp.
 #include "tatbot_hardware/tatbot_arm.hpp"
 
 #include <sched.h>
@@ -27,7 +24,7 @@ namespace tatbot_hardware
 namespace
 {
 using hardware_interface::return_type;
-constexpr double kFeedbackWaitS = 1.0;   // arm_recover MEASUREMENT_WAIT_S
+constexpr double kFeedbackWaitS = 1.0;   // wait for initial non-zero joint feedback
 
 double now_s()
 {
@@ -62,13 +59,6 @@ std::vector<std::string> words(const std::string & text)
   std::string token;
   while (in >> token) {out.push_back(token);}
   return out;
-}
-
-// Serializes SDK connects across both arms (README section 5).
-std::mutex & connect_mutex()
-{
-  static std::mutex mutex;
-  return mutex;
 }
 
 // One flight-log record per control tick (little-endian, packed; README section 13).
@@ -145,47 +135,9 @@ TatbotArm::CallbackReturn TatbotArm::on_init(
       return it == p.end() || it->second.empty() ? fallback : std::stod(it->second);
     };
   try {
-    arm_ = text("arm", "right");
+    arm_ = text("arm", "xarm");
     sdk_ = text("sdk", "fake");
     ip_ = text("ip", "");
-    sdk_options_.end_effector = text("end_effector", sdk_options_.end_effector);
-    sdk_options_.motor_parameters = text("motor_parameters", sdk_options_.motor_parameters);
-    const auto idle_ki = numbers(text("idle_velocity_ki_scale", ""));
-    if (!idle_ki.empty()) {
-      if (idle_ki.size() != sdk_options_.idle_velocity_ki_scale.size()) {
-        RCLCPP_FATAL(get_logger(), "idle_velocity_ki_scale needs one value per arm joint (6)");
-        return CallbackReturn::ERROR;
-      }
-      std::copy(idle_ki.begin(), idle_ki.end(), sdk_options_.idle_velocity_ki_scale.begin());
-    }
-    for (auto [key, target] : {std::pair{"position_kp_scale", &sdk_options_.position_kp_scale},
-        std::pair{"velocity_kp_scale", &sdk_options_.velocity_kp_scale},
-        std::pair{"velocity_ki_scale", &sdk_options_.velocity_ki_scale},
-        std::pair{"friction_transition_velocity", &sdk_options_.friction_transition_velocity},
-        std::pair{"friction_constant_term", &sdk_options_.friction_constant_term}})
-    {
-      const auto values = numbers(text(key, ""));
-      if (values.empty()) {continue;}
-      if (values.size() != target->size()) {
-        RCLCPP_FATAL(get_logger(), "%s needs one value per arm joint (6)", key);
-        return CallbackReturn::ERROR;
-      }
-      std::copy(values.begin(), values.end(), target->begin());
-    }
-    sdk_options_.carriage_position_offset_m = num("carriage_position_offset_m", sdk_options_.carriage_position_offset_m);
-    sdk_options_.palm_mass_kg = num("palm_mass_kg", sdk_options_.palm_mass_kg);
-    const auto palm_com = numbers(text("palm_com_m", ""));
-    if (std::isfinite(sdk_options_.palm_mass_kg) && palm_com.size() != 3) {
-      RCLCPP_FATAL(get_logger(), "palm_mass_kg needs palm_com_m as three values");
-      return CallbackReturn::ERROR;
-    }
-    if (palm_com.size() == 3) {std::copy(palm_com.begin(), palm_com.end(), sdk_options_.palm_com_m.begin());}
-    // The controller's make (the arm model's): Trossen's SDK or UFACTORY's, with the xArm's load and sensitivity.
-    controller_ = text("controller", "trossen");
-    if (controller_ != "trossen" && controller_ != "xarm") {
-      RCLCPP_FATAL(get_logger(), "controller must be trossen or xarm, not '%s'", controller_.c_str());
-      return CallbackReturn::ERROR;
-    }
     xarm_options_.ip = ip_;
     xarm_options_.payload_mass_kg = num("payload_mass_kg", xarm_options_.payload_mass_kg);
     const auto payload_com = numbers(text("payload_com_m", ""));
@@ -214,25 +166,12 @@ TatbotArm::CallbackReturn TatbotArm::on_init(
     probe_settings_.relay_addr = text("probe_relay_addr", "");
     probe_settings_.timeout_s = num("probe_timeout_s", 0.2);
     Config & c = cfg_;
-    c.carriage_qualified = text("carriage_qualified", "true") != "false";
     c.step_limit_rad = num("step_limit_rad", c.step_limit_rad);
-    c.step_limit_m = num("step_limit_m", c.step_limit_m);
     c.feedback_warmup_s = num("feedback_warmup_s", c.feedback_warmup_s);
     c.stall_error_rad = num("stall_error_rad", c.stall_error_rad);
     c.stall_time_s = num("stall_time_s", c.stall_time_s);
     c.stall_progress_rad = num("stall_progress_rad", c.stall_progress_rad);
     c.over_velocity_rad_s = num("over_velocity_rad_s", c.over_velocity_rad_s);
-    c.over_velocity_m_s = num("over_velocity_m_s", c.over_velocity_m_s);
-    c.carriage_baseline_samples = static_cast<int>(num("carriage_baseline_samples", c.carriage_baseline_samples));
-    c.carriage_trip_ticks = static_cast<int>(num("carriage_trip_ticks", c.carriage_trip_ticks));
-    c.carriage_settle_ticks = static_cast<int>(num("carriage_settle_ticks", c.carriage_settle_ticks));
-    c.carriage_rebaseline_samples =
-      static_cast<int>(num("carriage_rebaseline_samples", c.carriage_rebaseline_samples));
-    c.carriage_judge_below_rad_s = num("carriage_judge_below_rad_s", c.carriage_judge_below_rad_s);
-    c.carriage_retract_s = num("carriage_retract_s", c.carriage_retract_s);
-    c.carriage_contact_cap_n = num("carriage_contact_cap_n", c.carriage_contact_cap_n);
-    c.carriage_contact_deflect_m = num("carriage_contact_deflect_m", c.carriage_contact_deflect_m);
-    c.carriage_retract_m = num("carriage_retract_m", c.carriage_retract_m);
     c.tip_lag_trip_m = num("tip_lag_trip_m", c.tip_lag_trip_m);
     c.tip_lag_hold_s = num("tip_lag_hold_s", c.tip_lag_hold_s);
     c.tip_lag_arm_after_s = num("tip_lag_arm_after_s", c.tip_lag_arm_after_s);
@@ -244,19 +183,21 @@ TatbotArm::CallbackReturn TatbotArm::on_init(
     c.landing_takeover_s = num("landing_takeover_s", c.landing_takeover_s);
     c.landing_staged_s = num("landing_staged_s", c.landing_staged_s);
     c.landing_sleep_s = num("landing_sleep_s", c.landing_sleep_s);
+    c.landing_peak_rad_s = num("landing_peak_rad_s", c.landing_peak_rad_s);
     c.landing_verify_rad = num("landing_verify_rad", c.landing_verify_rad);
-    c.landing_verify_carriage_m = num("landing_verify_carriage_m", c.landing_verify_carriage_m);
     c.landing_budget_s = num("landing_budget_s", c.landing_budget_s);
     c.command_delay_s = num("command_delay_s", c.command_delay_s);
     const auto staged = numbers(text("staged_positions", ""));
-    if (staged.size() == kJoints) {std::copy(staged.begin(), staged.end(), c.staged_positions.begin());}
+    if (staged.size() != kJoints) {
+      RCLCPP_FATAL(get_logger(), "staged_positions needs the seven joints of the xArm model's rest pose");
+      return CallbackReturn::ERROR;
+    }
+    std::copy(staged.begin(), staged.end(), c.staged_positions.begin());
     fake_page_ = p.count("fake_page_z") && !p.at("fake_page_z").empty();
     fake_page_z_ = num("fake_page_z", 0.0);
     fake_page_stiffness_ = num("fake_page_stiffness_n_m", 0.0);
     fake_plant_.delay_s = num("fake_delay_s", fake_plant_.delay_s);
     fake_plant_.tau = num("fake_lag_s", fake_plant_.tau);
-    carriage_min_m_ = num("carriage_min_m", carriage_min_m_);
-    carriage_max_m_ = num("carriage_max_m", carriage_max_m_);
     controller_query_period_s_ = num("controller_query_period_s", controller_query_period_s_);
     sim_options_.arm = arm_;
     sim_options_.endpoint = text("sim_endpoint", "");
@@ -275,23 +216,12 @@ TatbotArm::CallbackReturn TatbotArm::on_init(
     return CallbackReturn::ERROR;
   }
 
-  // Joints by name, in controller order, and the tool carriage among them or none: the arm's model
-  // (tatbot_description.hardware_params `joints` and `carriage_joint`).
+  // The arm model supplies the joint names in controller order.
   const auto joint_names = words(text("joints", ""));
   if (joint_names.size() != kJoints || info_.joints.size() != kJoints) {
     RCLCPP_FATAL(get_logger(), "expected the arm model's %zu joints, got %zu named and %zu in ros2_control", kJoints,
       joint_names.size(), info_.joints.size());
     return CallbackReturn::ERROR;
-  }
-  const auto carriage = text("carriage_joint", "");
-  cfg_.carriage.reset();
-  if (!carriage.empty()) {
-    const auto it = std::find(joint_names.begin(), joint_names.end(), carriage);
-    if (it == joint_names.end()) {
-      RCLCPP_FATAL(get_logger(), "carriage_joint %s is not one of the joints", carriage.c_str());
-      return CallbackReturn::ERROR;
-    }
-    cfg_.carriage = static_cast<size_t>(it - joint_names.begin());
   }
   for (size_t i = 0; i < kJoints; ++i) {
     const auto it = std::find(joint_names.begin(), joint_names.end(), info_.joints[i].name);
@@ -373,11 +303,9 @@ TatbotArm::CallbackReturn TatbotArm::on_configure(const State &)
     }
     if (sdk_ == "real") {
       lock_ = runtime::DriverLock::acquire();
-      backend_ = controller_ == "xarm" ? make_xarm_backend(xarm_options_) : make_sdk_backend(ip_, sdk_options_);
+      backend_ = make_xarm_backend(xarm_options_);
       if (!backend_) {
-        RCLCPP_FATAL(get_logger(), "%s", controller_ == "xarm" ?
-          "built without UFACTORY's xArm SDK (TATBOT_XARM_SDK off or offline)" :
-          "built without the Trossen SDK (TATBOT_ARM_SDK off or offline)");
+        RCLCPP_FATAL(get_logger(), "built without UFACTORY's xArm SDK (TATBOT_XARM_SDK off or offline)");
         return CallbackReturn::ERROR;
       }
     } else if (sdk_ == "sim") {
@@ -389,7 +317,6 @@ TatbotArm::CallbackReturn TatbotArm::on_configure(const State &)
     } else {
       FakeOptions options = fake_plant_;
       options.start = cfg_.staged_positions;
-      options.carriage = cfg_.carriage;
       if (fake_page_) {
         options.fk = fk_;
         options.page_z = fake_page_z_;
@@ -418,19 +345,14 @@ TatbotArm::CallbackReturn TatbotArm::on_configure(const State &)
     release();
     return CallbackReturn::ERROR;
   }
-  // TCP getters and the post-landing close, off the control thread. Every SDK call, these included,
-  // holds the driver's one data mutex for its whole round trip (trossen_arm.hpp "Mutex ownership"),
-  // so each query stalls the 400 Hz loop by 1.5-2.5 ms: at 10 Hz that was ~120 late ticks a minute
-  // on the WXAI follower (bench 2026-09-26). A controller error also surfaces as an SDK
-  // exception on the next read or command (sticky_error_), so the query runs every
-  // controller_query_period_s; a close request is served within 100 ms.
+  // Poll controller errors and handle the post-landing close off the control thread.
   aux_ = std::make_shared<Aux>();
   aux_->open = true;
   aux_thread_ = std::thread([aux = aux_, backend = backend_.get(), logger = get_logger(), arm = arm_,
       period = controller_query_period_s_]() {
       sched_param other{};
       sched_setscheduler(0, SCHED_OTHER, &other);
-      bool reported = false;
+      std::string last_reported;
       auto next_query = std::chrono::steady_clock::now();
       while (!aux->stop.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -449,7 +371,7 @@ TatbotArm::CallbackReturn TatbotArm::on_configure(const State &)
             // connection until it was power-cycled; a stack stopped after landing closes exactly so.
             backend->disconnect();
             aux->error.store(false);
-            reported = false;
+            last_reported.clear();
             RCLCPP_INFO(logger, "%s landed: its SDK session is closed until a wake reconnects", arm.c_str());
             continue;
           }
@@ -461,10 +383,10 @@ TatbotArm::CallbackReturn TatbotArm::on_configure(const State &)
           }
         }
         aux->error.store(!error.empty());
-        if (!error.empty() && !reported) {
+        if (!error.empty() && error != last_reported) {
           RCLCPP_ERROR(logger, "%s controller error: %s", arm.c_str(), error.c_str());
         }
-        reported = !error.empty();
+        last_reported = error;
       }
       aux->done.store(true);
     });
@@ -497,29 +419,16 @@ void TatbotArm::record_controller()
 void TatbotArm::open_session()
 {
   // SCHED_FIFO and the CPU pin first, on a helper thread, so the SDK's daemon thread that
-  // configure() starts inherits both (cpp/teleop realtime::apply).
+  // configure() starts inherits both.
   std::exception_ptr failure;
   runtime::RtSetup rt;
   std::thread helper([&]() {
       rt = runtime::apply_realtime(rt_priority_, rt_cpus_);
-      std::lock_guard<std::mutex> lock(connect_mutex());
       try {backend_->connect();} catch (...) {failure = std::current_exception();}
     });
   helper.join();
   if (failure) {std::rethrow_exception(failure);}
   try {
-    if (cfg_.carriage) {
-      // A power-cycled controller boots with a -4 mm carriage floor, while a loaded carriage rests
-      // on its stop near -4.7 mm: holding that pose idles motor 6 and every later command fails
-      // with "modes different than configured modes" (cpp/teleop/arm_recover.cpp). Apply the
-      // follower limits of config/trossen/follower.yaml before the first command.
-      std::lock_guard<std::mutex> lock(connect_mutex());
-      const auto before = backend_->set_carriage_limits(carriage_min_m_, carriage_max_m_);
-      if (sdk_ == "real") {
-        RCLCPP_INFO(get_logger(), "%s carriage limits [%.4f, %.4f] m (controller had [%.4f, %.4f])",
-          arm_.c_str(), carriage_min_m_, carriage_max_m_, before.first, before.second);
-      }
-    }
     if (!backend_->describe().empty()) {
       RCLCPP_INFO(get_logger(), "%s controller: %s", arm_.c_str(), backend_->describe().c_str());
     }
@@ -544,7 +453,10 @@ void TatbotArm::open_session()
       }
       if (nonzero_since >= 0 && t - nonzero_since >= cfg_.feedback_warmup_s) {break;}
       if (nonzero_since < 0 && t >= until) {
-        throw std::runtime_error("no non-zero joint measurement within 1 s of connecting");
+        const std::string standing = backend_->error();
+        throw std::runtime_error(
+          standing.empty() ? "no non-zero joint measurement within 1 s of connecting"
+                           : "no non-zero joint measurement within 1 s of connecting (" + standing + ")");
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
@@ -651,7 +563,7 @@ void TatbotArm::release()
   if (backend_ && (aux_stuck || (phase != Phase::kLanded && phase != Phase::kInactive))) {
     // Commanded and not landed: closing the SDK session (cleanup(), also run by its destructor)
     // idles the controller and the arm falls. Leave the session open, holding the last sent pose,
-    // with the driver lock, until the process ends (wxai_teleop's holding handover). A configure
+    // with the driver lock, until the process ends. A configure
     // that failed before any command (kInactive) closes normally.
     struct Held
     {
@@ -727,7 +639,17 @@ hardware_interface::return_type TatbotArm::write(const rclcpp::Time &, const rcl
   ProbeStatus probe;
   if (probe_) {probe = probe_->status(steady);}
   const double t = now();
-  const Output out = core_->tick(t, fb_, cmd, estop, aux_->error.load() || sticky_error_.load(), probe);
+  const std::string fast_err = aux_->open.load() ? backend_->fast_error() : std::string{};
+  if (!fast_err.empty()) {
+    if (fast_err != last_fast_error_) {
+      RCLCPP_ERROR(get_logger(), "%s controller error: %s", arm_.c_str(), fast_err.c_str());
+      last_fast_error_ = fast_err;
+    }
+  } else {
+    last_fast_error_.clear();
+  }
+  const bool controller_error = aux_->error.load() || sticky_error_.load() || !fast_err.empty();
+  const Output out = core_->tick(t, fb_, cmd, estop, controller_error, probe);
   if (out.reset_commands) {
     for (size_t i = 0; i < info_.joints.size(); ++i) {
       position_command_[i] = fb_.q[index_[i]];

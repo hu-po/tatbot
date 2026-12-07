@@ -26,12 +26,10 @@ sim_fingerprint::guarded() {
     ros/tatbot_description \
     ros/tatbot_session \
     ros/tatbot_bringup/config/stack.yaml \
-    rust/tatbot-arm \
     web/inkmap/public/bodies \
     web/inkmap/src/core \
     web/inkmap/tools \
-    config/inkmap \
-    scripts/eval
+    config/inkmap
 }
 
 # TATBOT_SIM_PASS_DIR moves the markers: a job that records many PASSes keeps
@@ -44,12 +42,8 @@ sim_fingerprint::cache_dir() {
 # else it reads.
 sim_fingerprint::guarded_tests() {
   sim_fingerprint::guarded
-  printf '%s\n' cpp/teleop
-  # The fast Python suite runs tatbot-arm-guide and compares its compiled
-  # source record with the checkout. Include every Rust input in that record,
-  # even the workspace lockfile outside tatbot-arm's own directory.
-  printf '%s\n' scripts python cpp/teleop web/inkmap/src web/inkmap/tools web/inkmap/public/designs docs/cli.md \
-    rust/Cargo.toml rust/Cargo.lock rust/trossen-arm-sys
+  printf '%s\n' scripts python web/inkmap/src web/inkmap/tools web/inkmap/public/designs docs/cli.md \
+    rust/Cargo.toml rust/Cargo.lock
   # A project that carries a scripts/check job pack runs its own tests/ there,
   # so editing those must not re-run this suite. The rest of the project stays
   # in the key: the CLI reads it (a verb's wrapped entry point, metadata a verb
@@ -68,7 +62,7 @@ sim_fingerprint::guarded_tests() {
 # A second argument names the function that lists the guarded paths.
 sim_fingerprint::compute() {
   local repo="${1:-$PWD}" guard="${2:-sim_fingerprint::guarded}" profile=full
-  [[ -f "$repo/config/workspace.yaml" && -f "$repo/config/trossen/tatbot.yaml" ]] || profile=public
+  [[ -f "$repo/config/workspace.yaml" ]] || profile=public
   local -a paths=()
   # In the checkout, so a guard that globs (a job pack) reads the repo it hashes.
   mapfile -t paths < <(cd "$repo" && "$guard")

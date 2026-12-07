@@ -1,12 +1,10 @@
 """A cartridge whose datasheet says its dip values are another's is refused for a design until its card is read."""
 from __future__ import annotations
 
-import shutil
-
 import pytest
 import tatbot_ink
 import yaml
-from ink_designs import REPO, artwork, element, program, write
+from ink_designs import artwork, element, program, write
 from resource_fixtures import fixture_repo, manifest, resource, save
 from tatbot_ink.__main__ import main
 from tatbot_ink.errors import CompileError
@@ -17,9 +15,6 @@ from tatbot_ink.input import read_input
 def design(tmp_path):
     art = artwork(program([('black', [element([[.003, .01], [.013, .01]])])]))
     repo = fixture_repo(tmp_path / 'repo')
-    motion = repo / 'ros/tatbot_motion/config/motion.yaml'
-    motion.parent.mkdir(parents=True)
-    shutil.copyfile(REPO / 'ros/tatbot_motion/config/motion.yaml', motion)
     inks = manifest(tmp_path / 'inks.yaml', read_input(art), [resource('N', tool='round-3', mode='ride')],
                     [('black', 'N')], substrate='practice')
     return write(tmp_path, art), repo, inks
@@ -41,7 +36,7 @@ def test_borrowed_dip_values_are_refused_for_a_design_and_drawn_only_when_allowe
         tatbot_ink.compile(path, repo=repo, inks_path=inks)
     allowed = tatbot_ink.compile(path, repo=repo, inks_path=inks, allow_borrowed_dip=True)
     assert allowed['resources'][0]['dip_card'] == 'borrowed' and allowed['resources'][0]['dip'] == plain['resources'][0]['dip']
-    args = ['compile', str(path), '--repo', str(repo), '--arm', 'right', '--inks', str(inks), '-o', str(tmp_path / 'out')]
+    args = ['compile', str(path), '--repo', str(repo), '--inks', str(inks), '-o', str(tmp_path / 'out')]
     assert main(args) == 1 and main([*args, '--allow-borrowed-dip']) == 0
     card(repo, {'status': 'read', 'study': 'dip-round-3'})
     assert 'dip_card' not in tatbot_ink.compile(path, repo=repo, inks_path=inks)['resources'][0]
@@ -59,8 +54,3 @@ def test_a_borrowed_cartridge_drawn_dry_is_not_refused(design):
     assert tatbot_ink.compile(path, repo=repo, inks_path=inks)['stats']['dips'] == 0
 
 
-def test_the_1007rl_is_the_first_borrowed_cartridge_and_no_other_datasheet_claims_a_card():
-    """Its depth and dwell are the 11RL's and its mm_per_dip the 3RL's first figure (2026-11-10's red)."""
-    cards = {path.stem: (yaml.safe_load(path.read_text()).get('dip') or {}).get('card')
-             for path in sorted((REPO / 'config/tools').glob('*.yaml'))}
-    assert {tool: value['status'] for tool, value in cards.items() if value} == {'lutin-7rl': 'borrowed'}

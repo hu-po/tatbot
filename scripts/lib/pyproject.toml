@@ -16,7 +16,7 @@
 # puts every script root on sys.path, so a consumer that needs more of the
 # script tree calls it once instead of naming each module.
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]

@@ -11,7 +11,8 @@ export interface SiteEntry {
   aspects?: string[];
   aliases?: string[];
   plural?: boolean;
-  snomed?: string;
+  fma?: string;
+  uberon?: string;
   parent?: string;
   anchor?: string;
 }
@@ -36,89 +37,117 @@ interface CompoundAlias {
   canonical?: boolean;
 }
 
-export const INKLANG_VERSION: string = sitesJson.inklang;
-export const SITES = sitesJson.sites as unknown as Record<string, SiteEntry>;
-export const ZONES = sitesJson.zones as unknown as Record<string, ZoneEntry>;
+export interface RawLexiconData {
+  inklang: string;
+  sites: Record<string, SiteEntry>;
+  zones: Record<string, ZoneEntry>;
+  compound_aliases: Record<string, CompoundAlias>;
+  aspects: Record<string, string[]>;
+  laterality_words: Record<string, string[]>;
+  levels: Record<string, string[]>;
+}
+
+export interface InkLangLexicon {
+  readonly version: string;
+  readonly sites: Record<string, SiteEntry>;
+  readonly zones: Record<string, ZoneEntry>;
+  readonly siteMap: Map<string, SiteHit>;
+  readonly canonicalPhrase: Map<string, string>;
+  readonly aspectWords: Map<string, string>;
+  readonly lateralityWords: Map<string, Laterality>;
+  readonly levelWords: Map<string, Level>;
+}
 
 export function normalizeWords(value: string): string[] {
   return value
     .toLowerCase()
-    .replace(/[.,!?;:()\"]/g, " ")
-    .replace(/-/g, " ")
-    .split(/\s+/)
+    .split(/[\s,!?;:()"-]+|\.(?!\d)/)
     .filter((token) => token.length > 0);
 }
 
 export const wordKey = (words: string[]): string => words.join(" ");
 
-const siteMap = new Map<string, SiteHit>();
-const canonicalPhrase = new Map<string, string>();
-
-for (const [id, entry] of Object.entries(SITES)) {
-  for (const phrase of [id, entry.name, ...(entry.aliases ?? [])]) {
-    siteMap.set(wordKey(normalizeWords(phrase)), { id, aspect: null, level: null });
+function buildWordMap<T extends string>(entries: Record<string, string[]>): Map<string, T> {
+  const map = new Map<string, T>();
+  for (const [id, aliases] of Object.entries(entries)) {
+    map.set(id, id as T);
+    for (const alias of aliases) map.set(alias, id as T);
   }
+  return map;
 }
-for (const [id, entry] of Object.entries(ZONES)) {
-  for (const phrase of [id, entry.name, ...(entry.aliases ?? [])]) {
-    siteMap.set(wordKey(normalizeWords(phrase)), { id, aspect: null, level: null });
+
+export function createLexicon(raw: RawLexiconData): InkLangLexicon {
+  const siteMap = new Map<string, SiteHit>();
+  const canonicalPhrase = new Map<string, string>();
+  for (const [id, entry] of Object.entries(raw.sites)) {
+    for (const phrase of [id, entry.name, ...(entry.aliases ?? [])]) {
+      siteMap.set(wordKey(normalizeWords(phrase)), { id, aspect: null, level: null });
+    }
   }
-}
-for (const [phrase, target] of Object.entries(
-  sitesJson.compound_aliases as Record<string, CompoundAlias>,
-)) {
-  siteMap.set(wordKey(normalizeWords(phrase)), {
-    id: target.site,
-    aspect: target.aspect ?? null,
-    level: target.level ?? null,
-  });
-  if (target.canonical) {
-    canonicalPhrase.set(`${target.site}|${target.aspect ?? ""}|${target.level ?? ""}`, phrase);
+  for (const [id, entry] of Object.entries(raw.zones)) {
+    for (const phrase of [id, entry.name, ...(entry.aliases ?? [])]) {
+      siteMap.set(wordKey(normalizeWords(phrase)), { id, aspect: null, level: null });
+    }
   }
+  for (const [phrase, target] of Object.entries(raw.compound_aliases)) {
+    siteMap.set(wordKey(normalizeWords(phrase)), {
+      id: target.site,
+      aspect: target.aspect ?? null,
+      level: target.level ?? null,
+    });
+    if (target.canonical) {
+      canonicalPhrase.set(`${target.site}|${target.aspect ?? ""}|${target.level ?? ""}`, phrase);
+    }
+  }
+  return {
+    version: raw.inklang,
+    sites: raw.sites,
+    zones: raw.zones,
+    siteMap,
+    canonicalPhrase,
+    aspectWords: buildWordMap<string>(raw.aspects),
+    lateralityWords: buildWordMap<Laterality>(raw.laterality_words),
+    levelWords: buildWordMap<Level>(raw.levels),
+  };
 }
 
-export const ASPECT_WORDS = new Map<string, string>();
-for (const [id, aliases] of Object.entries(sitesJson.aspects as Record<string, string[]>)) {
-  ASPECT_WORDS.set(id, id);
-  for (const alias of aliases) ASPECT_WORDS.set(alias, id);
+export const DEFAULT_LEXICON = createLexicon(sitesJson as unknown as RawLexiconData);
+export const INKLANG_VERSION: string = DEFAULT_LEXICON.version;
+export const SITES = DEFAULT_LEXICON.sites;
+export const ZONES = DEFAULT_LEXICON.zones;
+export const ASPECT_WORDS = DEFAULT_LEXICON.aspectWords;
+export const LATERALITY_WORDS = DEFAULT_LEXICON.lateralityWords;
+export const LEVEL_WORDS = DEFAULT_LEXICON.levelWords;
+
+export function isZone(id: string, lexicon: InkLangLexicon = DEFAULT_LEXICON): boolean {
+  return id in lexicon.zones;
 }
 
-export const LATERALITY_WORDS = new Map<string, Laterality>();
-for (const [id, aliases] of Object.entries(
-  sitesJson.laterality_words as Record<string, string[]>,
-)) {
-  LATERALITY_WORDS.set(id, id as Laterality);
-  for (const alias of aliases) LATERALITY_WORDS.set(alias, id as Laterality);
-}
-
-export const LEVEL_WORDS = new Map<string, Level>();
-for (const [id, aliases] of Object.entries(sitesJson.levels as Record<string, string[]>)) {
-  LEVEL_WORDS.set(id, id as Level);
-  for (const alias of aliases) LEVEL_WORDS.set(alias, id as Level);
-}
-
-export function isZone(id: string): boolean {
-  return id in ZONES;
-}
-
-export function findSiteSuffix(tokens: string[], from = 0): { hit: SiteHit; start: number } | null {
+export function findSiteSuffix(
+  tokens: string[],
+  from = 0,
+  lexicon: InkLangLexicon = DEFAULT_LEXICON,
+): { hit: SiteHit; start: number } | null {
   for (let start = from; start < tokens.length; start++) {
-    const hit = siteMap.get(wordKey(tokens.slice(start)));
+    const hit = lexicon.siteMap.get(wordKey(tokens.slice(start)));
     if (hit) return { hit, start };
   }
   return null;
 }
 
-export function exactSiteHit(tokens: string[]): SiteHit | null {
-  return siteMap.get(wordKey(tokens)) ?? null;
+export function exactSiteHit(tokens: string[], lexicon: InkLangLexicon = DEFAULT_LEXICON): SiteHit | null {
+  return lexicon.siteMap.get(wordKey(tokens)) ?? null;
 }
 
-export function preferredSiteWords(site: Pick<SitePhrase, "id" | "laterality" | "aspect" | "level">): string {
-  const spec = SITES[site.id] ?? ZONES[site.id];
+export function preferredSiteWords(
+  site: Pick<SitePhrase, "id" | "laterality" | "aspect" | "level">,
+  lexicon: InkLangLexicon = DEFAULT_LEXICON,
+): string {
+  const spec = lexicon.sites[site.id] ?? lexicon.zones[site.id];
   if (!spec) throw new InkLangError("INKLANG_UNKNOWN_SITE", `unknown site "${site.id}"`, "site.id");
   const parts: string[] = [];
   if (site.laterality !== null) parts.push(site.laterality);
-  const compound = canonicalPhrase.get(`${site.id}|${site.aspect ?? ""}|${site.level ?? ""}`);
+  const compound = lexicon.canonicalPhrase.get(`${site.id}|${site.aspect ?? ""}|${site.level ?? ""}`);
   if (compound) {
     parts.push(compound);
   } else {
@@ -129,9 +158,9 @@ export function preferredSiteWords(site: Pick<SitePhrase, "id" | "laterality" | 
   return parts.join(" ");
 }
 
-export function validateSitePhrase(sitePhrase: SitePhrase): void {
-  const site = SITES[sitePhrase.id];
-  const zone = ZONES[sitePhrase.id];
+export function validateSitePhrase(sitePhrase: SitePhrase, lexicon: InkLangLexicon = DEFAULT_LEXICON): void {
+  const site = lexicon.sites[sitePhrase.id];
+  const zone = lexicon.zones[sitePhrase.id];
   if (!site && !zone) {
     throw new InkLangError("INKLANG_UNKNOWN_SITE", `unknown site "${sitePhrase.id}"`, "site.id");
   }
@@ -187,7 +216,7 @@ export function validateSitePhrase(sitePhrase: SitePhrase): void {
   const relation = sitePhrase.relation;
   if (!relation) return;
   if (relation.kind === "between") {
-    if (!relation.other || !(relation.other.id in SITES)) {
+    if (!relation.other || !(relation.other.id in lexicon.sites)) {
       throw new InkLangError(
         "INKLANG_INVALID_RELATION",
         "between needs a second known leaf site",
@@ -199,7 +228,7 @@ export function validateSitePhrase(sitePhrase: SitePhrase): void {
       laterality: relation.other.laterality,
       aspect: null,
       level: null,
-    });
+    }, lexicon);
   } else if (
     typeof relation.offset_m !== "number"
     || !(relation.offset_m > 0)

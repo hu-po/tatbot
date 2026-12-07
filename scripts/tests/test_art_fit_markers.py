@@ -101,3 +101,27 @@ def test_a_print_without_markers_is_fitted_to_its_page_alone(tmp_path):
         {"pattern_id": "stencil-plain", "page_mm": [40, 62], "clear_center_uv": [0, 0, 1, 1]}))
     code, out = _separate(tmp_path, tmp_path / "print")
     assert code == 0 and json.loads((out / "separation.json").read_text())["fit"] == {"room_mm": [40.0, 62.0]}
+
+
+def test_compile_program_keeps_long_marker_refusal_so_fit_steps_down(tmp_path, monkeypatch):
+    """Multi-ink marker refusals exceed 600 characters; truncating to the tail dropped fit.REFUSED and aborted --fit."""
+    import subprocess
+
+    from tatbot_art import acquire
+
+    detail = "; ".join(
+        f"after ink_{k} (stroke s010{k}) the overhead would read 1 of the print's 18 markers "
+        f"(0 anchors; the budget is 4, 2 of them anchors): lost 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11"
+        for k in range(4)
+    )
+    stderr = (
+        f"tatbot_ink compile: the design {fit.REFUSED}: {detail}. "
+        "Draw it smaller or off the markers it covers, or pass --allow-marker-loss to draw it anyway.\n"
+    )
+    assert len(stderr) > 800
+    monkeypatch.setattr(
+        acquire.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess([], 1, stdout="", stderr=stderr)
+    )
+    with pytest.raises(RuntimeError) as exc:
+        acquire.compile_program([tmp_path / "a.json"], tmp_path / "inks.yaml", tmp_path / "out", [])
+    assert fit.REFUSED in str(exc.value)

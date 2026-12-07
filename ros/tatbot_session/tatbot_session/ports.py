@@ -68,7 +68,7 @@ class GaugeRead:
     """One gauge hold's reading: each frame's height of the tip over the surface along normal_base (m), the surface's
     point under the tip and its normal (base), the skin about it (N x 3 base; empty on a flat page), the raw
     frames (real wrist only; None otherwise): ((colours, depths, meta[, every colour taken]), the gauge's frames, its
-    calibration), the print's markers read in every colour taken, and each further camera's
+    calibration), and each further camera's
     (page.locate.cameras: {view, camera, shots, frames, heights_m, used}, used when its heights joined these)."""
     heights_m: list
     point_base: np.ndarray
@@ -77,6 +77,11 @@ class GaugeRead:
     raw: tuple | None = None
     further: tuple = ()
     pen_seen: bool = True   # False: no frame showed the pen; read at its fitted place (gauge.measure fitted_pen)
+    # When the surface estimate excludes a median-matched camera, the move watch and hold steps still see its frames.
+    motion_heights_m: list | None = None
+    normal_spread_rad: float = 0.0   # the frames' normals' largest angle from normal_base (their mean)
+    # (role, how far the session camera's frames disagreed, m): the further camera this hold was read by instead
+    by: tuple | None = None
 
 
 class Sensing(Protocol):
@@ -113,10 +118,15 @@ class NoSensing:
 
 
 class NodePort(Protocol):
+    """`page_pose_live` (optional, False when absent): camera_page follows the sheet, an overhead reading the page;
+    a constellation page set up without it stands at its configured frame (ArmExecutor._setup_constellation_page)."""
     guard: object
     def wait_camera_page(self, arm: str, timeout: float, max_lost_s=None, should_stop=None, since=None): ...
     def measured_pages(self, arm: str, since: float) -> list: ...
     def measured_marks(self, since: float) -> list: ...
+    def lone_sheet(self, arm: str, since: float, count: int) -> np.ndarray | None: ...
+    def sheets_seen(self, arm: str, since: float) -> list: ...
+    def choose_sheet(self, arm: str, xy_m) -> None: ...
     def base_from_world(self, arm: str) -> np.ndarray | None: ...
     def camera_page(self, arm: str): ...
     def event(self, kind: str, *, arm: str = "", op_id: str = "", text: str = "") -> None: ...
@@ -129,6 +139,7 @@ class ArmPort(Protocol):
     q: np.ndarray | None
     safety: dict
     active: object
+    active_start_s: float | None   # start of the active goal in clock.now() seconds (including after a retarget)
     op_id: str
     goal_log: object
     latched: bool        # read-only (properties on ArmIO)
@@ -173,12 +184,7 @@ class SafetyReadings:
         return None if np.isnan(q).any() else q
 
     def seed(self) -> np.ndarray:
-        """Measured joints with a carriage from the last command (its encoder rests 10-20 um off)."""
-        q = self.measured()
-        carriage = arm_model.for_arm(self.arm).carriage
-        if self.last_command is not None and carriage is not None:
-            q[carriage] = self.last_command[carriage]
-        return q
+        return self.measured()
 
 
 def goal_tag(op_id: str, traj, first: int = 0) -> str:
@@ -225,7 +231,7 @@ def execute(io, traj, run, refused=None):
     the goal and JTC report a success), nor a way io.clearance refuses (the node's collision guard; `refused(why)`
     hears it). io.active is the goal's from here. A goal done waits out the arm model's command_delay_s, so the
     measured joints read next answer its last command: the xArm's arrive 95 ms late, and a dip's dwell seeded from
-    them held the tool 0.95 mm over its dwell height after a 10 mm/s descent (2026-11-09). The WXAI's is 0. A goal
+    them held the tool 0.95 mm over its dwell height after a 10 mm/s descent (2026-11-09). A goal
     that ends drawing does not wait: a `continues` op goes on pen-down from its end, and a pause there would dot."""
     io.active = traj
     if io.flag("landed"):

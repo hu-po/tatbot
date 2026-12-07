@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Scene } from "./components/Scene.tsx";
 import { ShowcaseHud, ShowcasePanel } from "./components/Showcase.tsx";
 import { TopBar } from "./components/TopBar.tsx";
@@ -10,6 +10,8 @@ import { bodyMode, useUi } from "./ui.ts";
 import { COLLECTION_SCHEMA, loadStockArt, loadStockRender, type StockArt } from "./core/design-assets.ts";
 import { startProjectSession } from "./project-session.ts";
 import { exportProjectBackup } from "./exports.ts";
+
+const PoseReplay = lazy(async () => ({ default: (await import("./components/PoseReplay.tsx")).PoseReplay }));
 
 const PHONE_QUERY = "(max-width: 768px) and (pointer: coarse)";
 
@@ -34,6 +36,7 @@ export function App() {
   // The phone layout (a tray under the stage) is for touch screens; a desktop
   // window dragged narrow keeps its dock and toolbar where they are.
   const [mobile, setMobile] = useState(() => window.matchMedia(PHONE_QUERY).matches);
+  const [replay, setReplay] = useState(false);
   const showcase = new URLSearchParams(window.location.search).get("showcase") === "1";
   const setDesigns = useStore((s) => s.setDesigns);
   const setError = useStore((s) => s.setError);
@@ -57,11 +60,10 @@ export function App() {
   const choosing = useUi((s) => s.choosing);
   const tray = useUi((s) => s.tray);
   const setTray = useUi((s) => s.setTray);
-  const popover = useUi((s) => s.popover);
+  const tissueOverlay = useUi((s) => s.tissueOverlay);
   const setPopover = useUi((s) => s.setPopover);
   const notice = useUi((s) => s.notice);
   const setNotice = useUi((s) => s.setNotice);
-  const dock = useRef<HTMLElement>(null);
   const mode = bodyMode(placing, selected, placementCount, choosing);
 
   useEffect(() => { if (!showcase) return startProjectSession(); }, [showcase]);
@@ -74,7 +76,11 @@ export function App() {
   // the Accept toolbar or the placing card is never hidden behind a collapsed
   // handle; the person may still collapse or expand it afterwards.
   useEffect(() => { if (mobile) setTray("working"); }, [mobile, mode, setTray]);
-  useEffect(() => { if (mobile && tray !== "collapsed" && mode === "choose") dock.current?.querySelector<HTMLElement>("[role=tab][aria-selected=true]")?.focus({ preventScroll: true }); }, [mobile, tray, mode]);
+  // Collapsing the phone tray hides the tissue panel's authority line and credit;
+  // never leave the tissue overlay visible on the body without them.
+  useLayoutEffect(() => {
+    if (mobile && tray === "collapsed" && tissueOverlay) useUi.getState().setTissueOverlay(null);
+  }, [mobile, tray, tissueOverlay]);
 
   useEffect(() => {
     document.title = showcase ? "Tatbot — procedural body showcase" : "Inkmap — tattoo preview";
@@ -94,7 +100,7 @@ export function App() {
   }, [setDesigns, setError]);
 
   useEffect(() => {
-    if (showcase) return;
+    if (showcase || replay) return;
     const onKey = (e: KeyboardEvent) => {
       // Escape closes what is on top first: a menu, then an expanded tray,
       // then the edit itself. An edit is never cancelled by closing a menu.
@@ -128,7 +134,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [showcase, cancelPlacing, nudgeRotation, nudgeSize, accept, mobile, setPopover, setTray]);
+  }, [showcase, replay, cancelPlacing, nudgeRotation, nudgeSize, accept, mobile, setPopover, setTray]);
 
   // Toasts fade out on their own.
   useEffect(() => {
@@ -136,6 +142,8 @@ export function App() {
     const id = window.setTimeout(() => setToast(null), 2200);
     return () => window.clearTimeout(id);
   }, [toast, setToast]);
+
+  if (replay) return <Suspense fallback={null}><PoseReplay close={() => setReplay(false)} /></Suspense>;
 
   if (showcase) return (
     <div className="app showcase">
@@ -150,8 +158,8 @@ export function App() {
     : null;
 
   return (
-    <div className={`app editor ${mobile ? "mobile" : "desktop"} tray-${tray} mode-${mode}${popover ? " popover-open" : ""}`}>
-      <TopBar mobile={mobile} />
+    <div className={`app editor ${mobile ? "mobile" : "desktop"} tray-${tray} mode-${mode}`}>
+      <TopBar mobile={mobile} onReplay={() => setReplay(true)} />
       <StockRenders />
       <div className="workarea">
         <main className="stage" aria-label="Body">
@@ -168,7 +176,7 @@ export function App() {
               <button type="button" onClick={() => window.dispatchEvent(new Event("inkmap-save-retry"))}>Retry local save</button></p>}
           </div>
         </main>
-        <aside ref={dock} className="dock" aria-label="Body editor panel">
+        <aside className="dock" aria-label="Body editor panel">
           {mobile && <div className="tray-handle">
             <button type="button" className="tray-toggle" aria-expanded={tray !== "collapsed"} onClick={() => setTray(tray === "collapsed" ? "working" : tray === "working" ? "expanded" : "collapsed")}>
               {tray === "collapsed" ? `▲ ${mode === "place" ? "Place it" : mode === "adjust" ? "Adjust" : mode === "choose" ? "Choose artwork" : "Placements"}` : tray === "working" ? "▲ more" : "▼ less"}

@@ -4,7 +4,6 @@ __pycache__/
 .venv
 .env
 uv.lock
-!python/lerobot_robot_tatbot/uv.lock
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
@@ -15,9 +14,6 @@ docs/_build/
 
 # Rust
 target/
-
-# C++ / CMake
-cpp/teleop/build/
 
 # Editor / OS
 .DS_Store
@@ -30,7 +26,6 @@ outputs/
 # These patterns are a backstop for a stray write, not the mechanism.
 # Deliberately NOT *.csv: a future tracked data file would vanish silently.
 *.log
-*.wxtl
 *.rrd
 /tatbot-logs/
 /.tatbot-deploy.json

@@ -17,7 +17,6 @@ from pathlib import Path
 
 import numpy as np
 from tatbot_bridge import capture
-from tatbot_description import drawing_arm
 from tatbot_motion.timelaw import axis_rotation
 
 
@@ -26,17 +25,13 @@ def __getattr__(name):
 
 
 WORKFLOW = "ros-register"
-# Each registered arm's tags (config/fiducials.json): the WXAI's wrist tags, the xArm's cube; the blue arm is the
-# teleop leader alone
-TARGETS = {"right": "wrist", "xarm": "xarm_cube"}
-LABELS = {"right": "pink", "xarm": "xarm"}
+# Each registered arm's tags (config/fiducials.json): the xArm's cube.
+TARGETS = {"xarm": "xarm_cube"}
 VISION = Path("~/tatbot-logs/vision").expanduser()
 STACK_CALIB = Path("~/tatbot-ros/calib").expanduser()
-# The gates a candidate must pass before --adopt installs it. A 47 mm tag spans about 23 px at 640x360 from
-# the installed mount, so a corner is good to a fraction of a pixel and a layout error of a few millimetres
-# shows as a pixel or two; one hold must not move the answer more than a drawing tolerance. Pixel gates are in
-# pixels of a 640-wide image and scale with the colour stream's width (px_scale): a millimetre is twice the
-# pixels at 1280x720.
+# The gates a candidate must pass before --adopt installs it. The xArm wrist tags have a 46 mm edge. Pixel
+# residual limits are specified at 640 pixels wide and scale with image width (px_scale). Adoption also limits
+# how far omitting one hold can move the registration.
 MIN_HOLDS = 12
 MIN_HOLDS_PER_TAG = 3
 MAX_MEDIAN_PX = 2.5
@@ -71,25 +66,24 @@ def px_scale(width) -> float:
 
 
 # --- the holds --------------------------------------------------------------------------------------------------
-def _rz(deg: float) -> np.ndarray:
-    return axis_rotation([0., 0., 1.], math.radians(deg))
-
-
-def _axis(axis: str, deg: float) -> np.ndarray:
-    return axis_rotation([1., 0., 0.] if axis == 'x' else [0., 1., 0.], math.radians(deg))
+def _hold_pose(xyz, yaw_deg: float, axis: str, tilt_deg: float) -> np.ndarray:
+    """TCP pose in the arm base, starting tool-down, then yawing about base z and tilting about base x or y."""
+    yaw = axis_rotation([0., 0., 1.], math.radians(yaw_deg))
+    tilt = axis_rotation([1., 0., 0.] if axis == "x" else [0., 1., 0.], math.radians(tilt_deg))
+    pose = np.diag([1.0, -1.0, -1.0, 1.0])
+    pose[:3, :3] = tilt @ yaw @ pose[:3, :3]
+    pose[:3, 3] = xyz
+    return pose
 
 
 # Each grid point takes these tool attitudes in turn: (turn about the tool axis from the arm's own heading,
-# base axis tilted about, tilt), degrees. The pen sits off the wrist axis, so its heading is far from free: on
-# the WXAI follower at the page only 60 deg either side of its rest heading reaches, with joint margins of 0.5-0.7 rad
-# at +-30 deg; a tilt about base x keeps them, one about base y costs them (2026-09-29, register --plan-only).
+# base axis tilted about, tilt), degrees. Tilting about base x keeps joint margins better than tilting about base y.
 ATTITUDES = ((0.0, "x", 0.0), (30.0, "x", -20.0), (-30.0, "x", 20.0))
 
 
-def rest_heading_deg(kin, rest=None) -> float:
-    """The tool's heading at rest (None: the arm's model's rest): its x axis's direction in the base's xy plane, degrees."""
-    rest = kin.arm_model.rest if rest is None else rest
-    x_axis = kin.fk(np.asarray(rest, float))[:3, 0]
+def rest_heading_deg(kin) -> float:
+    """The tool's heading at the arm's model's rest: its x axis's direction in the base's xy plane, degrees."""
+    x_axis = kin.fk(np.asarray(kin.arm_model.rest, float))[:3, 0]
     return math.degrees(math.atan2(x_axis[1], x_axis[0]))
 
 
@@ -113,20 +107,19 @@ VIEW_TURNS = (-40.0, -20.0, 0.0, 20.0, 40.0)
 VIEW_TILTS = (("x", 0.0), ("x", 20.0), ("x", -20.0), ("y", 15.0), ("y", -15.0))
 
 
-
-
 class Posture:
     """Whether the arm holds a pose as an inspection view must be held (tatbot_session.inspect.upright): the pen
     within 30 deg of straight down, each wrist joint within 40 deg of the pen-down joints over the hold
     (pen_down_reference) and the arm's tag cube (inspect.cube_frames) over the tool mount; with `self_gap`
-    (self_guard's for the arm) inspect.VIEW_SELF_MARGIN_M clear of the arm's own bodies. Seeded from rest, the planner's IK took the base
-    yaw 80 deg round with the wrist turned back, and 10 of its 27 holds stood within 15 mm of the arm's own bodies,
-    one 18 mm into the guard's floor (the WXAI, 2026-10-01)."""
+    (self_guard's for the arm) inspect.VIEW_SELF_MARGIN_M clear of the arm's own bodies, keeping holds clear of the
+    arm's own links and the guard's floor; with `keepout_gap` (Clearance.keepout_gap) as far past the guard's
+    obstacle clearance from the workspace's keep-outs, which a real stack refuses every way into."""
 
-    def __init__(self, kin, ready, table_z: float, self_gap=None):
+    def __init__(self, kin, ready, table_z: float, self_gap=None, keepout_gap=None):
         from tatbot_session import inspect
 
         self.kin, self.ready, self.inspect, self.self_gap = kin, ready, inspect, self_gap
+        self.keepout_gap = keepout_gap
         self.rest = np.array(kin.arm_model.rest, float)   # where a run starts
         # the table, z up; pen_down_reference turns the pen through every heading itself, so its yaw is free
         self.page = np.eye(4)
@@ -143,11 +136,45 @@ class Posture:
                 self.kin, self.ready.solve_ik_seeded, self.page, pose[:2, 3], self.rest, float(pose[2, 3] - self.page[2, 3]))
         return self.references[key]
 
+    def solve(self, pose, seed):
+        """The endpoint solved from the preceding hold, when upright and clear of the arm."""
+        try:
+            q = self.ready.solve_ik_seeded(self.kin, pose, seed)
+        except ValueError:
+            return None
+        return q if self.ok(pose, q) else None
+
     def ok(self, pose: np.ndarray, q) -> bool:
         ref = self.reference(pose)
         if ref is None or not self.inspect.upright(self.kin, q, ref, self.page, self.cube, self.mount):
             return False
-        return self.self_gap is None or float(self.self_gap(q)) >= self.inspect.VIEW_SELF_MARGIN_M
+        margin = self.inspect.VIEW_SELF_MARGIN_M
+        if self.self_gap is not None and float(self.self_gap(q)) < margin:
+            return False
+        return self.keepout_gap is None or self.keepout_gap(q).distance_m >= margin
+
+
+def upright_grid(poses, posture: Posture, start) -> list[np.ndarray]:
+    """Keep the fixed grid's order, seeding each pose from the last accepted joints."""
+    kept, q = [], start
+    for i, pose in enumerate(poses):
+        solved = posture.solve(pose, q)
+        if solved is None:
+            print(f"# grid hold {i:02d} dropped: no upright solution clear of the arm and the keep-outs from the "
+                  "preceding hold", flush=True)
+            continue
+        kept.append(pose)
+        q = solved
+    return kept
+
+
+def _thin_grid(poses) -> str | None:
+    """Why a qualified fixed grid cannot satisfy registration's MIN_HOLDS gate, else None."""
+    distinct = len(set(pose_views(poses)))
+    if distinct >= MIN_HOLDS:
+        return None
+    return (f"only {len(poses)} grid holds ({distinct} distinct poses) qualify as upright and clear "
+            f"(need {MIN_HOLDS} distinct poses for registration)")
 
 
 def planned_poses(kin, arm: str, prior: dict, target, center_xy, table_z: float, *, heading_deg: float,
@@ -155,7 +182,7 @@ def planned_poses(kin, arm: str, prior: dict, target, center_xy, table_z: float,
     """Holds chosen for what they measure of the chain (choose_holds) from upright candidates (view_candidates),
     ordered as a nearest-neighbour tour from rest. Each hold is solved again from the one before, as the executor
     solves its way there, and one that is not upright then is dropped and said. Returns (the tour, the 1-sigma it
-    predicts for the tags' seat and joints 1-4, tatbot_calib.chain.predicted_sigma)."""
+    predicts for the tags' seat and the model's declared joint offsets, tatbot_calib.chain.predicted_sigma)."""
     from tatbot_calib import chain
 
     candidates = view_candidates(kin, arm, prior, target, center_xy, table_z, heading_deg=heading_deg,
@@ -168,13 +195,10 @@ def planned_poses(kin, arm: str, prior: dict, target, center_xy, table_z: float,
         nearest = min(left, key=lambda i: float(np.linalg.norm(candidates[i][0][:3, 3] - here)))
         left.remove(nearest)
         pose = candidates[nearest][0]
-        try:
-            q_next = ready.solve_ik_seeded(kin, pose, q)
-        except ValueError:
-            q_next = None
-        if q_next is None or not posture.ok(pose, q_next):
+        q_next = posture.solve(pose, q)
+        if q_next is None:
             print(f"# planned hold at {np.round(pose[:3, 3], 3).tolist()} dropped: solved from the hold before it, "
-                  "it is not upright", flush=True)
+                  "it is not upright and clear", flush=True)
             continue
         tour.append(nearest)
         here, q = pose[:3, 3], q_next
@@ -187,14 +211,11 @@ def view_candidates(kin, arm: str, prior: dict, target, center_xy, table_z: floa
     """Every pose of a 4x4 grid at each height, five turns of the tool about its axis and five tilts that the arm
     holds upright (`posture`, solved from the pen-down joints over it) with 0.15 rad of joint margin and that shows
     at least one tag (predicted_views): (pose, joints, the tags it shows)."""
-    down = np.diag([1.0, -1.0, -1.0])
     out = []
-    grid = [(dx, dy, h) for dx in np.linspace(-spread_m, spread_m, 4) for dy in np.linspace(-spread_m, spread_m, 4)
-            for h in heights_m]
-    for (dx, dy, height), turn, (axis, tilt) in itertools.product(grid, VIEW_TURNS, VIEW_TILTS):
-        pose = np.eye(4)
-        pose[:3, :3] = _axis(axis, tilt) @ _rz(heading_deg + turn) @ down
-        pose[:3, 3] = (center_xy[0] + dx, center_xy[1] + dy, table_z + height)
+    offsets = np.linspace(-spread_m, spread_m, 4)
+    grid = ((center_xy[0] + dx, center_xy[1] + dy, table_z + h) for dx in offsets for dy in offsets for h in heights_m)
+    for xyz, turn, (axis, tilt) in itertools.product(grid, VIEW_TURNS, VIEW_TILTS):
+        pose = _hold_pose(xyz, heading_deg + turn, axis, tilt)
         seed = posture.reference(pose)
         if seed is None:
             continue
@@ -215,10 +236,9 @@ def view_candidates(kin, arm: str, prior: dict, target, center_xy, table_z: floa
 
 def choose_holds(kin, arm: str, prior: dict, target, candidates, count: int, jacobians: dict) -> list[int]:
     """Greedily the candidate that most raises the log determinant of what the holds tell the chain
-    (tatbot_calib.chain.information: the camera, the tags' seat, joints 1-4, linearised at the prior's camera),
-    among those at least DISTINCT_M or DISTINCT_DEG from every hold chosen. Today's registrations, planned for the
-    tags each hold shows, would pin joints 1-4 to 3-6 mrad at 0.8 px; chosen this way 40 holds over the same
-    candidates pin them to 1.2-2.0 (WXAI, 2026-10-01). Returns candidate indices; `jacobians` keeps each one's rows."""
+    (tatbot_calib.chain.information: the camera, the tags' seat and the model's declared joint offsets, linearised at the prior's camera),
+    among those at least DISTINCT_M or DISTINCT_DEG from every hold chosen, using the information for the camera, tag
+    seat and any free joint offsets. Returns candidate indices; `jacobians` keeps each one's rows."""
     from tatbot_calib import chain
 
     c = chain.Chain(kin, arm, target)
@@ -252,22 +272,70 @@ def self_guard(repo: Path, kin):
     return Guard.from_registrations(repo, {kin.arm: np.eye(4)}, load_motion(), {kin.arm: kin.arm_model.rest})
 
 
+def workspace_keepouts(repo: Path, stack: dict, arm: str) -> tuple[list, float | None, str]:
+    """The workspace keep-outs a real stack keeps `arm` out of (tatbot_motion.collision.keepouts_spec on hardware
+    real, as tatbot_calib.program plans): a registration drives the rig's arm while the installed stack.yaml says
+    mock, and the executor refuses every way into them. stack.yaml `keepouts` still decides, none included. Returns
+    (the parts in the arm's base as load_keepouts gives them, the spec's `table_top_z_m` or None, a line saying
+    which). A spec that is named but does not load, or stands in another arm's base, raises, as it stops a stack."""
+    import yaml
+    from tatbot_motion.collision import keepouts_spec, load_keepouts
+
+    spec = keepouts_spec({**stack, "hardware": "real"})
+    if spec is None:
+        return [], None, "no workspace keep-outs (stack.yaml keepouts says none)"
+    path = Path(spec).expanduser()
+    path = path if path.is_absolute() else repo / path
+    frame_arm, parts = load_keepouts(path)
+    if frame_arm != arm:
+        raise ValueError(f"{path}: its keep-outs stand in the {frame_arm} arm's base, not the {arm} arm's")
+    table = (yaml.safe_load(path.read_text()) or {}).get("table_top_z_m")
+    return parts, None if table is None else float(table), f"{len(parts)} workspace keep-outs ({path.name})"
+
+
+class Clearance:
+    """A hold's distance from the workspace's keep-outs (workspace_keepouts' parts, in the arm's base, where
+    self_guard's scene stands the arm): every body but the fixed base, which the executor leaves out too, and the
+    tool included, so a hold also keeps its pen off them."""
+
+    def __init__(self, guard, arm: str, parts: list):
+        from tatbot_motion.collision import FIXED_BODIES
+
+        self.guard, self.arm, self.parts = guard, arm, list(parts)
+        self.skip = (*FIXED_BODIES, "tattoo_needle")   # as the guard's check_tool: the tool's capsules hold the needle
+
+    def keepout_gap(self, q):
+        """The nearest keep-out at joints q past the guard's obstacle clearance (collision.Gap; m, negative under
+        it; body_b names the keep-out). Infinite with none."""
+        from tatbot_motion.collision import Gap
+
+        gaps = self.guard.scene.parts_clearances(self.arm, [np.asarray(q, float)], self.parts, skip=self.skip)
+        if not gaps:
+            return Gap(float("inf"), "", "")
+        near = min(gaps.values(), key=lambda gap: gap.distance_m)
+        return Gap(near.distance_m - self.guard.obstacle_margin_m, near.body_a, near.body_b, None, near.raw_m)
+
+
 def run_path(value: str) -> Path:
     """An earlier ros-register run's directory, from the directory or its run id."""
     run = Path(value).expanduser()
     return run if run.is_dir() else Path("~/tatbot-logs").expanduser() / WORKFLOW / value
 
 
+def _bundle_optics(bundle: dict) -> tuple[np.ndarray, np.ndarray, dict]:
+    optics = bundle["cameras"][capture.COLOR]
+    intr = optics["intrinsics"]
+    k = np.array([[intr["fx"], 0.0, intr["cx"]], [0.0, intr["fy"], intr["cy"]], [0.0, 0.0, 1.0]], float)
+    return k, np.asarray(optics["distortion"]["coefficients"], float), intr
+
+
 def load_prior(value: str) -> dict:
     """A prior camera pose from an earlier ros-register run (its directory or run id): its fit and bundle."""
     run = run_path(value)
     report = json.loads((run / "report.json").read_text())
-    optics = json.loads((run / "calibration.json").read_text())["cameras"][capture.COLOR]
-    k = np.array([[optics["intrinsics"]["fx"], 0, optics["intrinsics"]["cx"]],
-                  [0, optics["intrinsics"]["fy"], optics["intrinsics"]["cy"]], [0, 0, 1]], float)
+    k, dist, intr = _bundle_optics(json.loads((run / "calibration.json").read_text()))
     return {"camera_from_base": np.asarray(report["camera_from_base"], float), "k": k, "run": run.name,
-            "dist": np.asarray(optics["distortion"]["coefficients"], float),
-            "size": (optics["intrinsics"]["width"], optics["intrinsics"]["height"])}
+            "dist": dist, "size": (intr["width"], intr["height"])}
 
 
 # A prior from the tags the arm shows at rest: a few frames of one pose, good to a centimetre or two, which is all
@@ -276,11 +344,16 @@ REST_SHOTS = 5
 REST_MAX_MEDIAN_PX = 3.0
 
 
-def rest_prior(arm: str, repo: Path, kin, target, detector, rig) -> dict | None:
+def rest_prior(arm: str, repo: Path, kin, target, detector, rig, *, run=None) -> dict | None:
     """A prior camera pose from the wrist tags the overhead sees where the arm stands now, moving nothing: what an
     earlier run's fit gives, without assuming the camera, the arm or the table stayed where that run found them.
     2026-10-05: a re-layout's holds planned from the old fit and a fixed grid saw the tags at 11 of 27 holds; this
     prior, then a script beside the run logs, planned 40 that saw them at 38. None when too few tags show."""
+    def note(message):
+        print(f"# rest prior: {message}", flush=True)
+        if run is not None:
+            run.event("rest_prior", message=message)
+
     camera = capture.Camera(repo)
     try:
         q0 = rig.joints()
@@ -289,7 +362,7 @@ def rest_prior(arm: str, repo: Path, kin, target, detector, rig) -> dict | None:
     finally:
         camera.close()
     if float(np.max(np.abs(q1 - q0))) > STILL_RAD:
-        print("# rest prior: the arm moved during its frames", flush=True)
+        note("the arm moved during its frames")
         return None
     q = (q0 + q1) / 2.0
     intrinsics = capture.intrinsics_of(shots[0]["metadata"])
@@ -298,13 +371,17 @@ def rest_prior(arm: str, repo: Path, kin, target, detector, rig) -> dict | None:
                   "points": corner_points(kin, arm, q, int(d.tag_id), target.edge_m)}
                  for i, shot in enumerate(shots) for d in detector.detect(capture.COLOR, shot["image"], shot["stamp_ns"])]
     if len({s["tag"] for s in sightings}) < 1 or len(sightings) < 3:
-        print(f"# rest prior: {len(sightings)} tag sightings in {REST_SHOTS} frames at rest", flush=True)
+        note(f"{len(sightings)} tag sightings in {REST_SHOTS} frames at rest")
         return None
-    camera_from_base, kept = solve(sightings, k, dist)
+    try:
+        camera_from_base, kept = solve(sightings, k, dist)
+    except RuntimeError as error:
+        note(str(error))
+        return None
     median = float(np.median(residuals(camera_from_base, kept, k, dist)))
     camera_in_base = np.linalg.inv(camera_from_base)[:3, 3]
-    print(f"# rest prior: tags {sorted({s['tag'] for s in kept})} in {len(kept)} sightings, {median:.2f} px; the "
-          f"camera at {np.round(camera_in_base, 3).tolist()} m in {arm}/base_link", flush=True)
+    note(f"tags {sorted({s['tag'] for s in kept})} in {len(kept)} sightings, {median:.2f} px; the "
+         f"camera at {np.round(camera_in_base, 3).tolist()} m in {arm}/base_link")
     if median > REST_MAX_MEDIAN_PX * px_scale(intrinsics["width"]):
         return None
     return {"camera_from_base": camera_from_base, "k": k, "dist": dist, "run": "the rest pose",
@@ -316,21 +393,15 @@ def hold_poses(center_xy, table_z: float, *, heading_deg: float = 0.0, spread_m:
     """TCP poses in the arm base: a 3x3 grid around `center_xy`, alternately at each height over the table,
     the tool pointing down (URDF rpy pi 0 yaw) at the arm's heading and turned or tilted a little, three
     attitudes per point, visited in a serpentine so consecutive holds are near each other."""
-    down = np.diag([1.0, -1.0, -1.0])   # rpy (pi, 0, 0): the tool's z along -z of the base
     poses = []
     offsets = (-spread_m, 0.0, spread_m)
     for row, dx in enumerate(offsets):
         for col, dy in enumerate(offsets if row % 2 == 0 else offsets[::-1]):
             height = heights_m[(row * 3 + col) % len(heights_m)]
+            xyz = (center_xy[0] + dx, center_xy[1] + dy, table_z + height)
             for turn, axis, tilt in ATTITUDES:
-                pose = np.eye(4)
-                pose[:3, :3] = _axis(axis, tilt) @ _rz(heading_deg + turn) @ down
-                pose[:3, 3] = (center_xy[0] + dx, center_xy[1] + dy, table_z + height)
-                poses.append(pose)
+                poses.append(_hold_pose(xyz, heading_deg + turn, axis, tilt))
     return poses
-
-
-# --- the camera -------------------------------------------------------------------------------------------------
 
 
 # --- the bundle -------------------------------------------------------------------------------------------------
@@ -502,7 +573,6 @@ def _view(sighting: dict) -> int:
 def hold_out(sightings: list[dict], camera_from_base: np.ndarray, k, dist) -> dict:
     """Each view left out in turn (a sighting's "view" from fit's pose_views, else its hold): how far its absence
     moves the arm base in the world (mm, deg)."""
-    world_from_base = camera_from_base
     moves = []
     for view in sorted({_view(s) for s in sightings}):
         rest = [s for s in sightings if _view(s) != view]
@@ -510,8 +580,8 @@ def hold_out(sightings: list[dict], camera_from_base: np.ndarray, k, dist) -> di
             continue
         other, _ = solve(rest, k, dist)
         moves.append({"view": view, "holds": sorted({s["hold"] for s in sightings if _view(s) == view}),
-                      "mm": float(np.linalg.norm(other[:3, 3] - world_from_base[:3, 3]) * 1000),
-                      "deg": _angle_deg(other, world_from_base)})
+                      "mm": float(np.linalg.norm(other[:3, 3] - camera_from_base[:3, 3]) * 1000),
+                      "deg": _angle_deg(other, camera_from_base)})
     return {"views": len(moves), "max_mm": max((m["mm"] for m in moves), default=None),
             "max_deg": max((m["deg"] for m in moves), default=None), "each": moves}
 
@@ -539,7 +609,7 @@ def registration_record(arm: str, bundle: dict, bundle_path: Path, world_from_ba
                         root_from_base: np.ndarray, report: dict, run_id: str) -> dict:
     world_from_root = world_from_base @ np.linalg.inv(root_from_base)
     fit = report["fit"]
-    return {"schema": "tatbot.arm-registration/1", "arm": arm, "arm_label": LABELS.get(arm, arm),
+    return {"schema": "tatbot.arm-registration/1", "arm": arm, "arm_label": arm,
             "calibration_id": bundle["bundle_id"],
             "camera_bundle_sha256": hashlib.sha256(bundle_path.read_bytes()).hexdigest(),
             "camera_bundle_path": str(bundle_path),
@@ -558,15 +628,6 @@ def registration_record(arm: str, bundle: dict, bundle_path: Path, world_from_ba
                                                "tag layout held; the camera's optics as it reports them"}}
 
 
-def robot_world_record(registration: dict, kin_link: str, layout: dict) -> dict:
-    """robot-world-current.json for the right arm: the URDF root in the world (historical key world_from_base)."""
-    return {"world_from_base": registration["world_from_root"], "calibration_id": registration["calibration_id"],
-            "link": kin_link, "link_from_tag": layout, "mode": "d555_wrist_tags",
-            "observations": registration["fit"]["observations"],
-            "corner_px_median": round(float(registration["fit"]["median_px"]), 3)}
-
-
-# --- the run ----------------------------------------------------------------------------------------------------
 def install(path: Path, destination: Path, replaced: Path) -> None:
     """Install `path` as `destination`, keeping what it replaces under `replaced`."""
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -578,37 +639,41 @@ def install(path: Path, destination: Path, replaced: Path) -> None:
     temporary.replace(destination)
 
 
+def install_registration(candidate: Path, arm: str) -> list[str]:
+    """Install both copies of the arm registration and back up each under the run's replaced/<directory>/."""
+    done = []
+    for directory in (VISION, STACK_CALIB):
+        destination = directory / f"arm-registration-{arm}-current.json"
+        install(candidate, destination, candidate.parent / "replaced" / directory.name)
+        done.append(str(destination))
+    return done
+
+
 def adopt(run_dir: Path, arm: str, reused_bundle: bool) -> list[str]:
-    """The bundle, this arm's registration and the robot-world golden where consumers read them."""
-    replaced = run_dir / "replaced"
+    """Install a new camera bundle, if any, before its arm registration."""
     done = []
     if not reused_bundle:
-        install(run_dir / "calibration.json", VISION / "calibration-current.json", replaced)
-        done.append(str(VISION / "calibration-current.json"))
-    for directory in (VISION, STACK_CALIB):
-        install(run_dir / f"arm-registration-{arm}.json", directory / f"arm-registration-{arm}-current.json",
-                replaced / directory.name)
-        done.append(str(directory / f"arm-registration-{arm}-current.json"))
-    if (run_dir / "robot-world.json").is_file():   # the WXAI follower's alone (write_outputs)
-        install(run_dir / "robot-world.json", VISION / "robot-world-current.json", replaced)
-        done.append(str(VISION / "robot-world-current.json"))
-    return done
+        bundle = VISION / "calibration-current.json"
+        install(run_dir / "calibration.json", bundle, run_dir / "replaced")
+        done.append(str(bundle))
+    return done + install_registration(run_dir / f"arm-registration-{arm}.json", arm)
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="register", description=__doc__.split("\n\n")[0])
-    parser.add_argument("--arm", default=drawing_arm(), choices=sorted(TARGETS))
+    parser.set_defaults(arm="xarm")
     parser.add_argument("--center", type=float, nargs=2, metavar=("X", "Y"), default=None,
                         help="the grid's centre in <arm>/base_link, m (default: the configured page's centre)")
     parser.add_argument("--table-z", dest="table_z", type=float, default=None,
-                        help="the table's height in <arm>/base_link, m (default: the configured page's)")
+                        help="the table's height in <arm>/base_link, m (default: the workspace keep-outs' "
+                             "table_top_z_m, else the configured page's)")
     parser.add_argument("--spread", type=float, default=0.07, help="grid half-width, m")
     parser.add_argument("--heights", type=float, nargs="+", default=[0.12, 0.17], help="tool heights over the table, m")
     parser.add_argument("--max-holds", dest="max_holds", type=int, default=0, help="stop after this many (0: all)")
     parser.add_argument("--prior", default="",
                         help="rest (the wrist tags the camera sees where the arm stands, no motion) or an earlier "
                              "ros-register run (directory or run id) whose fit plans the holds: upright ones, chosen "
-                             "for what they measure of the camera, the tags' seat and joints 1-4")
+                             "for what they measure of the camera, the tags' seat and the model's declared joint offsets")
     parser.add_argument("--holds", type=int, default=27, help="with --prior: how many holds to plan")
     parser.add_argument("--adopt", action="store_true", help="install the result when it passes the gates")
     parser.add_argument("--dry-run", dest="dry_run", action="store_true",
@@ -618,79 +683,106 @@ def main(argv=None) -> int:
     from tatbot_description import names, repo_root, robot_description
     repo = repo_root()
     capture._lib(repo)
+    import tatbot_runlog
     from fiducials import load_inventory
     from fiducials.detector import DetectorConfig, FiducialDetector
     from tatbot_motion import Kinematics
     from tatbot_session import ready
 
     from tatbot_calib.cli import _stack
+    from tatbot_calib.program import Rig
 
     stack = _stack(repo)
     fixed = stack["page"]["fixed"][ns.arm]["xyz"]
     center = ns.center or fixed[:2]
-    table_z = fixed[2] if ns.table_z is None else ns.table_z
     kin = Kinematics(robot_description(None, arms=(ns.arm,)), ns.arm)   # the nominal mount: world = URDF root
     root_from_base = np.linalg.inv(kin.frame(np.zeros(kin.n), names.WORLD))
     inventory = load_inventory(repo / "config" / "fiducials.json")
     target = inventory.target(TARGETS[ns.arm])
     detector = FiducialDetector.from_inventory(inventory, DetectorConfig(min_side_px=8.0, refinement="edges"),
                                                target=TARGETS[ns.arm])
-    from tatbot_calib.program import Rig
 
-    # one connection to the stack for the run: a second after closing the first fails if that close timed out in
-    # zenoh, as it did right after a setup's restart (2026-10-22, the station agent's calibration)
-    rig = Rig(ns.arm) if ns.prior == "rest" or not ns.dry_run else None
+    run = tatbot_runlog.init(WORKFLOW, meta={"arm": ns.arm, "dry_run": ns.dry_run},
+                             attach_logging=False, argv=["tatbot_calib", "register", *(argv or sys.argv[1:])])
+    code = 1
     try:
-        return _main(ns, argv, repo, kin, root_from_base, target, detector, ready, rig, center, table_z)
+        keepouts = workspace_keepouts(repo, stack, ns.arm)
+        table_z = default_table_z(ns.table_z, keepouts[1], fixed[2])
+        # Reuse the connection for the rest frames and holds. Reopening after a zenoh close timeout can fail.
+        rig = Rig(ns.arm) if ns.prior == "rest" or not ns.dry_run else None
+        try:
+            result = _main(ns, run, repo, kin, root_from_base, target, detector, ready, rig, center, table_z,
+                           keepouts=keepouts)
+        finally:
+            if rig is not None:
+                rig.close()
+        code = result
     finally:
-        if rig is not None:
-            rig.close()
+        run.finalize(code, status="ok" if code == 0 else "fail")
+    return code
 
 
-def _main(ns, argv, repo, kin, root_from_base, target, detector, ready, rig, center, table_z) -> int:
-    import tatbot_runlog
+def default_table_z(given: float | None, keepouts_table: float | None, page_z: float) -> float:
+    """The table the holds stand over: --table-z, else the table top the workspace keep-outs measured, else the
+    configured fixed page's height. The fixed page is a mock's, nominal and in the air (150 mm over the base's
+    plate); after the rig's 2026-12-04 gantry move holds over it (270-320 mm up) saw no tag and went into the
+    light's envelope, while those 50 mm under to 110 mm over the plate saw the tags."""
+    if given is not None:
+        return float(given)
+    return float(keepouts_table if keepouts_table is not None else page_z)
+
+
+def _main(ns, run, repo, kin, root_from_base, target, detector, ready, rig, center, table_z, *,
+          keepouts=((), None, "no workspace keep-outs")) -> int:
+    """Plan the holds and run them. `keepouts` is workspace_keepouts': every hold stands clear of them."""
+    from tatbot_session.inspect import VIEW_SELF_MARGIN_M
 
     prior = None
     if ns.prior == "rest":
-        prior = rest_prior(ns.arm, repo, kin, target, detector, rig)
+        prior = rest_prior(ns.arm, repo, kin, target, detector, rig, run=run)
         if prior is None:
             print("# no prior from the rest pose: the holds are a grid about the configured page", flush=True)
     elif ns.prior:
         prior = load_prior(ns.prior)
+    guard = self_guard(repo, kin)
+    clearance = Clearance(guard, ns.arm, keepouts[0]) if guard is not None and keepouts[0] else None
+    posture = Posture(kin, ready, table_z, lambda q: guard.self_gap(ns.arm, q),
+                      clearance.keepout_gap if clearance is not None else None)
+    print(f"# holds {VIEW_SELF_MARGIN_M * 1000:.0f} mm past the guard's clearances from the arm "
+          f"itself and {keepouts[2]}; table z {table_z:.4f}", flush=True)
     if prior is not None:
-        guard = self_guard(repo, kin)
-        posture = Posture(kin, ready, table_z, lambda q: guard.self_gap(ns.arm, q))
         poses, sigma = planned_poses(kin, ns.arm, prior, target, center, table_z, heading_deg=rest_heading_deg(kin),
                                      spread_m=ns.spread, heights_m=tuple(ns.heights), count=ns.holds, ready=ready,
                                      posture=posture)
+        dq = f"the model's declared joint offsets to {sigma['dq_mrad']} mrad and " if sigma.get("dq_mrad") else ""
         print(f"# {len(poses)} upright holds planned from the fit of run {prior['run']}, each clear of the arm "
-              f"itself; at 0.8 px they would pin joints 1-4 to {sigma['dq_mrad']} mrad and the tags' seat to "
-              f"{sigma['seat_mm']} mm", flush=True)
+              f"itself and the keep-outs; at 0.8 px they would pin {dq}the tags' seat to {sigma['seat_mm']} mm",
+              flush=True)
     else:
-        poses = hold_poses(center, table_z, heading_deg=rest_heading_deg(kin), spread_m=ns.spread,
-                           heights_m=tuple(ns.heights))
+        grid = hold_poses(center, table_z, heading_deg=rest_heading_deg(kin), spread_m=ns.spread,
+                          heights_m=tuple(ns.heights))
+        poses = upright_grid(grid, posture, rig.joints() if rig is not None else posture.rest)
+        if (why := _thin_grid(poses)):
+            run.update(holds=len(poses), hold_plan="grid")
+            print(f"# refused: {why}", flush=True)
+            print(json.dumps({"ok": False, "run_dir": str(run.dir), "why": [why]}))
+            return 3
     if ns.max_holds:
         poses = poses[:ns.max_holds]
 
-    run = tatbot_runlog.init(WORKFLOW, meta={"arm": ns.arm, "holds": len(poses), "dry_run": ns.dry_run},
-                             attach_logging=False, argv=["tatbot_calib", "register", *(argv or sys.argv[1:])])
+    run.update(holds=len(poses), hold_plan="grid" if prior is None else ns.prior)
     run_dir = Path(run.dir)
     (run_dir / "frames").mkdir(exist_ok=True)
-    try:
-        code = _run(ns, run_dir, repo, kin, root_from_base, target, detector, poses, center, table_z, ready, rig)
-    except BaseException:
-        run.finalize(1, status="fail")
-        raise
-    run.finalize(code, status="ok" if code == 0 else "fail")
-    return code
+    return _run(ns, run_dir, repo, kin, root_from_base, target, detector, poses, center, table_z, ready, rig,
+                posture)
 
 
 def _run(ns, run_dir: Path, repo: Path, kin, root_from_base, target, detector, poses, center, table_z, ready,
-         rig) -> int:
+         rig, posture=None) -> int:
     print(f"# {len(poses)} holds around ({center[0]:.3f}, {center[1]:.3f}) over table z {table_z:.4f} in "
           f"{ns.arm}/base_link; tags {list(target.ids)} at {target.edge_m * 1000:.0f} mm; run {run_dir}", flush=True)
     if ns.dry_run:
-        plan_only(kin, poses, ready)
+        plan_only(kin, poses, ready, posture)
         return 0
     sightings, first, rows = capture_holds(ns.arm, repo, kin, target, detector, poses, run_dir, rig)
     if first is None or len({s["hold"] for s in sightings}) < 3:
@@ -702,7 +794,7 @@ def _run(ns, run_dir: Path, repo: Path, kin, root_from_base, target, detector, p
     report = fit(ns.arm, bundle, reused, sightings, target)
     record = registration_record(ns.arm, bundle, run_dir / "calibration.json",
                                  np.asarray(report["camera_from_base"]), root_from_base, report, run_dir.name)
-    write_outputs(ns.arm, run_dir, kin, target, record)
+    (run_dir / f"arm-registration-{ns.arm}.json").write_text(json.dumps(record, indent=2) + "\n")
     report["adopted"] = adopt(run_dir, ns.arm, reused) if ns.adopt and not report["refused"] else []
     report["chain"] = chain_report(ns.arm, kin, target, bundle, rows, report, run_dir)
     (run_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -710,14 +802,21 @@ def _run(ns, run_dir: Path, repo: Path, kin, root_from_base, target, detector, p
     return 0 if not report["refused"] else 3
 
 
-def plan_only(kin, poses, ready) -> None:
-    """Reach-check the holds from rest, the way the stack's joint fallback solves them; move nothing."""
+def plan_only(kin, poses, ready, posture=None) -> None:
+    """Reach-check the holds from rest, the way the stack's joint fallback solves them, and with `posture`'s keep-out
+    clearance say how far past the guard's each stands from its nearest keep-out; move nothing."""
     q = np.array(kin.arm_model.rest, float)
+    keepout_gap = getattr(posture, "keepout_gap", None)
     for i, pose in enumerate(poses):
         try:
             q = ready.solve_ik_seeded(kin, pose, q)
             margin = float(np.min(np.minimum(q[kin.revolute] - kin.lower[kin.revolute], kin.upper[kin.revolute] - q[kin.revolute])))
-            print(f"hold {i:02d} xyz {np.round(pose[:3, 3], 3).tolist()} reach ok, joint margin {margin:.3f} rad")
+            near = ""
+            if keepout_gap is not None:
+                gap = keepout_gap(q)
+                near = (f", {gap.distance_m * 1000:.1f} mm past the keep-out clearance ({gap.body_a.split('/')[-1]} "
+                        f"{gap.raw_m * 1000:.1f} mm from {gap.body_b})")
+            print(f"hold {i:02d} xyz {np.round(pose[:3, 3], 3).tolist()} reach ok, joint margin {margin:.3f} rad{near}")
         except ValueError as error:
             print(f"hold {i:02d} xyz {np.round(pose[:3, 3], 3).tolist()} unreachable: {error}")
 
@@ -757,13 +856,14 @@ def capture_holds(arm: str, repo: Path, kin, target, detector, poses,
             rows.append(hold_row(i, pose, q_before, q_after, shot, detector.detect(capture.COLOR, shot["image"], shot["stamp_ns"])))
             sightings += hold_sightings(rows[-1], kin, arm, target)
     finally:
-        with (run_dir / "holds.jsonl").open("w") as fh:
-            fh.writelines(json.dumps(row) + "\n" for row in rows)
         try:
-            print(f"# landed: {rig.land()}", flush=True)
-        except RuntimeError as error:
-            print(f"# landing: {error}", flush=True)
-        camera.close()
+            with (run_dir / "holds.jsonl").open("w") as fh:
+                fh.writelines(json.dumps(row) + "\n" for row in rows)
+        finally:
+            try:
+                print(f"# landed: {rig.land()}", flush=True)
+            finally:
+                camera.close()
     return sightings, first, rows
 
 
@@ -815,10 +915,7 @@ def bundle_for(first: dict, run_dir: Path) -> tuple[dict, bool]:
 
 
 def fit(arm: str, bundle: dict, reused: bool, sightings: list[dict], target) -> dict:
-    optics = bundle["cameras"][capture.COLOR]
-    k = np.array([[optics["intrinsics"]["fx"], 0, optics["intrinsics"]["cx"]],
-                  [0, optics["intrinsics"]["fy"], optics["intrinsics"]["cy"]], [0, 0, 1]], float)
-    dist = np.asarray(optics["distortion"]["coefficients"], float)
+    k, dist, intr = _bundle_optics(bundle)
     sightings = [dict(s, view=view) for s, view in zip(sightings, pose_views([s["tcp"] for s in sightings]),
                                                        strict=True)]
     camera_from_base, kept = solve(sightings, k, dist)
@@ -835,7 +932,7 @@ def fit(arm: str, bundle: dict, reused: bool, sightings: list[dict], target) -> 
                       "holds": len({s["hold"] for s in kept}), "poses": len({s["view"] for s in kept}),
                       "median_px": float(np.median(errors)),
                       "p95_px": float(np.percentile(errors, 95)), "max_px": float(np.max(errors)),
-                      "width_px": int(optics["intrinsics"].get("width", GATE_WIDTH_PX))},
+                      "width_px": int(intr.get("width", GATE_WIDTH_PX))},
               "per_tag": per_tag, "hold_out": hold_out(kept, camera_from_base, k, dist),
               "camera_from_base": camera_from_base.tolist()}
     report["refused"] = gates(report)
@@ -848,26 +945,13 @@ def chain_report(arm: str, kin, target, bundle: dict, rows, report: dict, run_di
     wrist-layout.json. Reported only: it gates and adopts nothing, and a failure in it costs the registration nothing."""
     from tatbot_calib import chain
 
-    optics = bundle["cameras"][capture.COLOR]
-    k = np.array([[optics["intrinsics"]["fx"], 0, optics["intrinsics"]["cx"]],
-                  [0, optics["intrinsics"]["fy"], optics["intrinsics"]["cy"]], [0, 0, 1]], float)
-    run = chain.Run(run_dir.name, k, np.asarray(optics["distortion"]["coefficients"], float), chain.sightings_of(rows),
+    k, dist, _ = _bundle_optics(bundle)
+    run = chain.Run(run_dir.name, k, dist, chain.sightings_of(rows),
                     np.asarray(report["camera_from_base"], float))
     try:
         return chain.report_for(chain.Chain(kin, arm, target), [run], run_dir)
     except (ValueError, RuntimeError, np.linalg.LinAlgError) as error:
         return {"error": f"{type(error).__name__}: {error}"}
-
-
-def write_outputs(arm: str, run_dir: Path, kin, target, record: dict) -> None:
-    (run_dir / f"arm-registration-{arm}.json").write_text(json.dumps(record, indent=2) + "\n")
-    if arm != "right":
-        return
-    zero = np.zeros(kin.n)
-    layout = {str(t): np.linalg.solve(kin.frame(zero, target.parent_frame),
-                                      kin.frame(zero, f"{arm}/wrist_tag{t}")).tolist() for t in target.ids}
-    (run_dir / "robot-world.json").write_text(json.dumps(robot_world_record(record, target.parent_frame, layout),
-                                                         indent=2) + "\n")
 
 
 def summarize(report: dict, run_dir: Path) -> None:

@@ -82,7 +82,9 @@ def measure(paths: list[str]) -> dict[tuple[str, str], int]:
         match = MESSAGE.match(item["message"])
         if not match:  # message shape changed; fail loudly rather than silently pass
             raise SystemExit(f"unparsed C901 message: {item['message']!r}")
-        rel = os.path.relpath(item["filename"], REPO)
+        rel = Path(os.path.relpath(item["filename"], REPO)).as_posix()
+        if _is_excluded(rel):
+            continue
         found[(rel, match.group(1))] = int(match.group(2))
     return found
 
@@ -176,13 +178,29 @@ def update(found: dict[tuple[str, str], int], base: dict[tuple[str, str], int],
     return 0
 
 
+def _normalize_path(raw: str) -> str:
+    path = Path(raw)
+    if not path.is_absolute():
+        path = REPO / path
+    return Path(os.path.relpath(path.resolve(), REPO.resolve())).as_posix()
+
+
+def _is_excluded(rel: str) -> bool:
+    return rel == EXCLUDED_PREFIX.rstrip("/") or rel.startswith(EXCLUDED_PREFIX)
+
+
+def _in_scope(key_path: str, scopes: list[str]) -> bool:
+    return any(scope == "." or key_path == scope or key_path.startswith(scope + "/") for scope in scopes)
+
+
 def resolve_paths(args, parser) -> tuple[list[str], bool]:
     scoped = bool(args.paths)
     if scoped and args.update:
         parser.error("--update rewrites the whole baseline; do not scope it to paths")
     if not scoped:
         return tracked_python(), False
-    return [p for p in args.paths if not p.startswith(EXCLUDED_PREFIX)], True
+    normalized = [_normalize_path(p) for p in args.paths]
+    return [p for p in normalized if not _is_excluded(p)], True
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -213,8 +231,7 @@ def main(argv: list[str] | None = None) -> int:
         # is unseen, not gone. This is the pre-commit path: in a shared checkout
         # the tree carries other agents' in-flight edits, and a whole-tree ratchet
         # would fail their commit over a file the committer never touched.
-        seen = set(paths)
-        base = {key: value for key, value in base.items() if key[0] in seen}
+        base = {key: value for key, value in base.items() if _in_scope(key[0], paths)}
 
     worse, fresh, better, settled = compare(found, base)
     report(found, worse, fresh, better, [(k, base[k]) for k in settled])

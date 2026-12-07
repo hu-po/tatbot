@@ -5,10 +5,16 @@ outcome, and write the page and the drawn lines into the run. No ROS.
 from __future__ import annotations
 
 import json
+import time
 import traceback
+from pathlib import Path
+from types import SimpleNamespace
 
-from tatbot_session import drawn, geometry
+from tatbot_contracts import ros_drawn as drawn
+
+from tatbot_session import geometry, hold_record
 from tatbot_session.executor import ArmExecutor, Cancelled, Landed
+from tatbot_session.executor_common import PlanSlowdowns
 from tatbot_session.ledger import Ledger
 from tatbot_session.ports import Event
 
@@ -37,7 +43,8 @@ def marker_loss(program: dict, stack: dict, references=None) -> str | None:
     program prepared with --allow-marker-loss, a rehearsal (no ink) or a page whose print has no markers.
     `references`: where prints are installed (default: this node's)."""
     page = stack["page"]
-    untracked = stack.get("hardware") != "real" or page["source"] != "stencil" or page.get("static_run")
+    untracked = (stack.get("hardware") != "real" or page["source"] != "stencil" or page.get("static_run")
+                 or (program.get("page") or {}).get("kind") == "constellation")
     if (untracked or "markers" not in page or "rehearsal" in program
             or program.get("preparation", {}).get("allow_marker_loss")):
         return None
@@ -116,17 +123,72 @@ def draw(ex: ArmExecutor, program: dict, ledger, *, from_op: str, touch: bool, o
         return f"error: {exc}"
 
 
-def write_page_and_drawn(run_dir, ex: ArmExecutor, program: dict | None, multi: bool) -> None:
-    """page[-<arm>].json, and drawn[-<arm>].svg and passes[-<arm>].json from the ledger's measured lines across
-    every attempt."""
+def console(run_dir, line: str) -> None:
+    """A line in the run's console.log, as the session's events are."""
+    with open(Path(run_dir) / "console.log", "a", encoding="utf-8") as stream:
+        stream.write(f"{time.strftime('%H:%M:%S')} {line}\n")
+
+
+def release_arms(execs) -> list[SimpleNamespace]:
+    """End a goal on each of its arms (end_goal) and return what its run records of each from this goal: the arm,
+    its plan slow-downs and its go_ready postures, taken before that arm's end_goal. end_goal frees the arm, and a
+    next goal's begin_goal then starts fresh ones: record_plan_slowdowns and record_ready_posture read these."""
+    goal = []
+    for ex in execs:
+        try:
+            goal.append(SimpleNamespace(arm=ex.arm, plan_slowdowns=ex.plan_slowdowns.snapshot(),
+                                        ready_postures=list(getattr(ex, "ready_postures", ()))))
+        finally:   # the arm is released whatever the snapshot did
+            ex.end_goal()
+            ex.pipeline_trace = ex.io.pipeline_trace = None
+    return goal
+
+
+def record_plan_slowdowns(run, execs) -> str:
+    """The planner's slow-downs over this goal's plans, every arm's counted together (a diagnostic that gates
+    nothing): run.jsonl's `plan_slowdowns` row, meta.json's `plan_slowdowns` (a resumed run's last attempt) and a
+    console line. Returns the line."""
+    slowed = PlanSlowdowns.combined(ex.plan_slowdowns.summary() for ex in execs)
+    run.event("plan_slowdowns", **slowed)
+    run.update(plan_slowdowns=slowed)
+    line = "plan slow-downs (diagnostic): " + PlanSlowdowns.words(slowed)
+    console(run.dir, line)
+    return line
+
+
+def record_ready_posture(run, execs) -> str | None:
+    """One-line tail summary of each arm's go_ready posture(s) in this goal, appended to console.log and
+    run.jsonl so end-of-console readers see the reached joint branch and elbow height."""
+    parts = [f"{ex.arm} {entry}" for ex in execs for entry in getattr(ex, "ready_postures", ())]
+    if not parts:
+        return None
+    line = "ready posture: " + "; ".join(parts)
+    run.event("ready_posture", entries=parts)
+    console(run.dir, line)
+    return line
+
+
+def write_page_and_drawn(run_dir, ex: ArmExecutor, program: dict | None, multi: bool, *, terminal_aborts=None) -> None:
+    """page[-<arm>].json, and drawn[-<arm>].svg, passes[-<arm>].json and dose[-<arm>].json from the ledger's
+    measured lines across every attempt."""
+    hold_record.after_retract(ex)   # also keep a stop whose recovery itself failed
     tag = f"-{ex.arm}" if multi else ""
     (run_dir / f"page{tag}.json").write_text(json.dumps(ex.page_record, indent=1) + "\n")
+    ledger = Ledger(run_dir / "ledger.jsonl") if program is not None else None
+    if ledger is not None and ex._aborted_pages:
+        lines, ex._aborted_pages = ex._aborted_pages, []
+        if terminal_aborts is None:
+            ledger.flush_aborts(lines)
+        else:
+            terminal_aborts.append((ledger, lines))
+    rows = ledger.rows() if ledger is not None else []
     if program is not None:
-        ex.drawn = drawn.from_rows(Ledger(run_dir / "ledger.jsonl").rows(), ex.arm)
+        ex.drawn = drawn.from_rows(rows, ex.arm)
     if program is not None and ex.drawn:
         page = ex.stack["page"]
         drawn.write(run_dir / f"drawn{tag}.svg", program, ex.drawn, size_m=page["size_m"], clear_m=page["clear_m"])
         write_passes(run_dir / f"passes{tag}.json", ex, program)
+        write_dose(run_dir / f"dose{tag}.json", ex, program, rows)
 
 
 def write_passes(path, ex: ArmExecutor, program: dict) -> None:
@@ -143,4 +205,21 @@ def write_passes(path, ex: ArmExecutor, program: dict) -> None:
             for name in ("planned", "drawn")) + f" ({path.name})"
     except Exception as exc:  # noqa: BLE001 - see above
         text = f"passes: not counted ({exc})"
+    ex.node.event(Event.KIND_PAGE, arm=ex.arm, text=text)
+
+
+def write_dose(path, ex: ArmExecutor, program: dict, rows) -> None:
+    """The needle pokes the run laid along each finished stroke, from when its measured tip passed each part of it,
+    beside those its commanded arc gives (tatbot_ink.dose.drawn), and a line of it. Tracking only, as write_passes;
+    a ledger whose goals recorded no sample times writes nothing."""
+    try:
+        from tatbot_ink import dose
+
+        record = dose.drawn(program, ex.motion, drawn.timed_from_rows(rows, ex.arm))
+        if record is None:
+            return
+        path.write_text(json.dumps(record, indent=1) + "\n")
+        text = f"{dose.drawn_headline(record)} ({path.name})"
+    except Exception as exc:  # noqa: BLE001 - see write_passes
+        text = f"dose drawn: not counted ({exc})"
     ex.node.event(Event.KIND_PAGE, arm=ex.arm, text=text)

@@ -151,7 +151,7 @@ def write_viewer_asset(target, tag_id, assets_dir):
 def main():
     inventory = load_inventory()
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('--target', choices=sorted(inventory.targets), default='wrist')
+    ap.add_argument('--target', choices=sorted(inventory.targets), default='xarm_cube')
     ap.add_argument('--ids', help='comma-separated configured target or spare ids')
     ap.add_argument('--output', type=Path)
     ap.add_argument(

@@ -3,7 +3,7 @@
 # node names and ssh targets live. Source after REPO is set:
 #
 #   source "$REPO/scripts/lib/nodes.sh"
-#   ARM="$(tatbot_nodes::target arm)"   # user@host, empty if no such node
+#   ROS="$(tatbot_nodes::target ros)"   # user@host, empty if no such node
 #
 # Empty output means "no node carries that role here" — callers decide
 # whether that is fatal or a skipped optional step.
@@ -31,6 +31,24 @@ for name, rec in data.items():
         break
 if value:
     print(value)
+PY
+}
+
+# listen  — the address this fleet's services (the Rerun viewer, the design
+# generator) bind: `__listen__.bind` in config/nodes.json,
+# else loopback, so a checkout that describes no such fleet serves only itself.
+tatbot_nodes::listen() {
+  local repo
+  repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+  python3 - "$repo" <<'PY'
+import json, sys
+from pathlib import Path
+try:
+    stanza = json.loads((Path(sys.argv[1]) / "config" / "nodes.json").read_text()).get("__listen__")
+except (OSError, json.JSONDecodeError, AttributeError):
+    stanza = None
+bind = stanza.get("bind") if isinstance(stanza, dict) else None
+print(bind or "127.0.0.1")
 PY
 }
 

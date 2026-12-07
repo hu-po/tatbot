@@ -1,30 +1,31 @@
 """The overhead D555 registered through the wrist D405 instead of the wrist's fiducial cube (ros/README.md section 7).
 
-The cube's registration (register.py) places the D555 by the cube's tags through FK and their layout on the carriage.
+The cube's registration (register.py) places the D555 by the cube's tags through FK and their layout on the end effector.
 The cube gives under load and its stickers stand millimetres off their layout: that fit carried a ~2 deg tilt, which
 read the palette station 8.5 mm low against the wrist camera and the measured tool alike (2026-10-22). This places
 the camera by what it and the wrist D405 both see, through FK and the D405's mount on the tool: its gauge file's
-(calib wristcam, then calib gauge) when it holds the fitted tool, else the URDF's chain (Trossen's rigid mount; the
+(calib wristcam, then calib gauge) when it holds the fitted tool, else the URDF's chain (the
 xArm's printed bracket put the D405s 4.4-5.6 mm off it, 2026-11-09):
 
-- the palette's roof tag, its pose in the arm base from the wrist's holds over it (wristcam.HandEye's views, the tag
+- the palette tag, its pose in the arm base from the wrist's holds over it (wristcam.HandEye's views, the tag
   left free), and the fiducial tile on the holder, its markers' corners in the base by bundle adjustment of the
   wrist's straight-down views (every corner free, each view where FK puts it); each against its corners in one D555
   frame taken with the arm at rest;
 - the wrist's depth of the station and the holder against the D555's own, point to plane on its flat patches.
 
-A tile marker the fit misses past twice the markers' median miss (OUTLIER_M at least) is a bad read on one side and is
-left out once (2026-10-22: 6 of 17, each 2.2-4.6 mm off, the rest 0.2-1.5 mm; solve). Each region (station, holder)
-is left out and predicted by the other: one alone extrapolates past ten millimetres to the other, so the run needs both. A tile the D555 cannot read (the 12 mm forearm
-tile) has its views aimed at the bridge's page and rests on the wrist's depth there (ros/README.md section 7). The D555's optics are held as it reports them
+A holder marker (tile or page) the fit misses past twice its kind's median miss (OUTLIER_M at least) is a bad read on
+one side and is left out once (2026-10-22: 6 of 17, each 2.2-4.6 mm off, the rest 0.2-1.5 mm; solve). Each region
+(station, holder) is left out and predicted by the other: one alone extrapolates past ten millimetres to the other, so
+the run needs both. A tile the D555 cannot read (the 12 mm forearm tile) has its views aimed at the bridge's page and
+uses the wrist's depth, any shared upsampled markers, and stencild's world-frame page targets there (ros/README.md
+section 7). The D555's optics are held as it reports them
 (it sees the tile ~1 % larger than the wrist puts it; its depth agrees there within 0.1 mm). The run writes the holds,
-candidate.json (a tatbot.arm-registration/1 record) and report.md; --adopt installs it where register.adopt does, the
-robot-world golden's camera with it, and the station touch must be made again (its registration changed).
+candidate.json (a tatbot.arm-registration/1 record) and report.md. On adoption the run keeps the previous copies
+under replaced/vision/ and replaced/calib/. The station touch must be made again after the registration changes.
 """
 from __future__ import annotations
 
 import argparse
-import dataclasses
 import json
 import math
 import sys
@@ -49,7 +50,7 @@ MATCH_M = 0.010                # a wrist point pairs with the D555's nearest poi
 FLAT_M = 0.0015                # ... on a patch flat to this (its 12 neighbours' least spread)
 DEPTH_SIGMA_M = 0.002
 DEPTH_WEIGHT = 400             # all the depth together weighs as this many points, so it cannot drown the tags
-TAG_SIGMA_PX = 0.5             # the roof tag and the tile's 40 mm anchors at ~0.6 m; its 18 mm markers 0.8
+TAG_SIGMA_PX = 0.5             # the palette tag and the tile's 40 mm anchors at ~0.6 m; its 18 mm markers 0.8
 OUTLIER_M = 0.002
 BAD_READ_PX = 12.0             # a wrist read the bundle misses this far is a wrong read or one the needle cut
 # The straight-down views' baselines leave a marker's height to 1-2 mm by parallax alone, and the D555 sees the tile
@@ -105,6 +106,8 @@ class Scene:
         v, u = np.nonzero((depth_m > 0.3) & (depth_m < 1.0))
         keep = (v % step == 0) & (u % step == 0)
         v, u = v[keep], u[keep]
+        if len(u) < 12:   # no neighbourhood for a surface normal
+            return cls(np.empty((0, 3)), np.empty((0, 3)), np.empty(0, dtype=bool))
         z = depth_m[v, u].astype(float)
         rays = cv2.undistortPoints(np.c_[u, v].astype(np.float64).reshape(-1, 1, 2), k, dist)[:, 0]
         points = np.c_[rays * z[:, None], z]
@@ -172,7 +175,13 @@ def tile_in_base(views, start) -> tuple[dict, float, int]:
     sol = adjust(np.concatenate([np.asarray(start[i], float) for i in ids]).ravel(), obs)
     bad = px_rms(sol) > BAD_READ_PX
     if bad.any():
-        sol = adjust(sol.x, [o for o, b in zip(obs, bad, strict=True) if not b])
+        kept_obs = [o for o, b in zip(obs, bad, strict=True) if not b]
+        if not kept_obs:
+            return {}, 0.0, int(bad.sum())
+        prev, old_at = sol.x.reshape(-1, 4, 3), at
+        ids = sorted({i for _, i in kept_obs})
+        at = {i: n for n, i in enumerate(ids)}
+        sol = adjust(np.concatenate([prev[old_at[i]] for i in ids]).ravel(), kept_obs)
     pts = sol.x.reshape(-1, 4, 3)
     return {i: pts[at[i]] for i in ids}, float(np.sqrt(np.mean(px_rms(sol) ** 2))), int(bad.sum())
 
@@ -195,6 +204,8 @@ def fit(start, targets, clouds, scene: Scene, k, dist, *, regions=REGIONS, tags=
     x = np.zeros(6)
     for _ in range(8):
         pairs = [scene.pairs(start @ pose(x), c) for r, c in clouds if r in regions] if depth else []
+        if not use and not any(len(p) for p, _, _ in pairs):
+            break
         scale = DEPTH_SIGMA_M * math.sqrt(max(1, sum(len(p) for p, _, _ in pairs)) / DEPTH_WEIGHT)
         sol = least_squares(_residuals, x, args=(start, use, pairs, scale, k, dist), loss="soft_l1", f_scale=2.0,
                             x_scale="jac")
@@ -204,38 +215,44 @@ def fit(start, targets, clouds, scene: Scene, k, dist, *, regions=REGIONS, tags=
     return start @ pose(x)
 
 
+def _corner_errors(world_from_base, targets, k, dist) -> tuple[np.ndarray, np.ndarray]:
+    """Reprojection error in pixels and camera depth in metres for each target corner."""
+    base = np.concatenate([t.base for t in targets])
+    seen = base @ world_from_base[:3, :3].T + world_from_base[:3, 3]
+    errors = np.linalg.norm(project(seen, k, dist) - np.concatenate([t.pixels for t in targets]), axis=1)
+    return errors, seen[:, 2]
+
+
+def tag_misses(world_from_base, targets, k, dist) -> dict:
+    """Corner reprojection RMS in pixels and in metres at the corners' median depth."""
+    errors, depths = _corner_errors(world_from_base, targets, k, dist)
+    rms_px = float(np.sqrt(np.mean(errors ** 2)))
+    return {"tags_px": rms_px, "tags_m": float(rms_px * np.median(depths) / k[0, 0])}
+
+
 def misses(world_from_base, targets, clouds, scene: Scene, k, dist) -> dict:
-    """Per region: its targets' rms in the D555 (px, and mm at their range) and its depth's median miss (m)."""
+    """Per region, report the targets' reprojection RMS and median point-to-plane miss (m, positive toward the D555)."""
     out = {}
     for region in REGIONS:
         use = [t for t in targets if t.region == region]
-        row = {}
-        if use:
-            base = np.concatenate([t.base for t in use])
-            seen = base @ world_from_base[:3, :3].T + world_from_base[:3, 3]
-            e = np.linalg.norm(project(seen, k, dist) - np.concatenate([t.pixels for t in use]), axis=1)
-            row.update(tags_px=float(np.sqrt(np.mean(e ** 2))),
-                       tags_m=float(np.sqrt(np.mean(e ** 2)) * np.median(seen[:, 2]) / k[0, 0]))
+        row = tag_misses(world_from_base, use, k, dist) if use else {}
         pairs = [scene.pairs(world_from_base, c) for r, c in clouds if r == region]
         if pairs and sum(len(p) for p, _, _ in pairs):
             p, q, nrm = (np.concatenate(a) for a in zip(*pairs, strict=True))
             d = np.einsum("ij,ij->i", p @ world_from_base[:3, :3].T + world_from_base[:3, 3] - q, nrm)
-            row.update(depth_median_m=float(np.median(d)), depth_points=len(d))
+            # SVD fits an unoriented plane. Reverse the sign where the normal points away from the camera at the origin.
+            d[np.einsum("ij,ij->i", q, nrm) > 0] *= -1
+            row.update(depth_median_m=float(np.median(d)), depth_points=len(d),
+                       depth_views=sum(len(points) > 0 for points, _, _ in pairs))
         out[region] = row
     return out
-
-
-def target_miss_m(world_from_base, target: Target, k, dist) -> float:
-    seen = target.base @ world_from_base[:3, :3].T + world_from_base[:3, 3]
-    e = np.linalg.norm(project(seen, k, dist) - target.pixels, axis=1)
-    return float(np.sqrt(np.mean(e ** 2)) * np.median(seen[:, 2]) / k[0, 0])
 
 
 def solve(installed, targets, clouds, scene: Scene, k, dist) -> tuple[np.ndarray, dict]:
     """The registration and its report: the fit of both regions after the tile's outliers, the installed one's and
     each variant's misses (each region left out, tags alone, depth alone)."""
     fitted = fit(installed, targets, clouds, scene, k, dist)
-    first = {t.name: target_miss_m(fitted, t, k, dist) for t in targets if t.region == "holder"}
+    first = {t.name: tag_misses(fitted, [t], k, dist)["tags_m"] for t in targets if t.region == "holder"}
     # stencild's page may stand millimetres off whole; a wrist read off its layout stands off alone (2026-10-23: one
     # forearm marker 17.5 mm off the print's surface, the rest within 2 mm). A small tile's few shared markers miss
     # alike, and a fixed 2 mm left most of them out (2026-10-23, 10-25: 3 of 4, 2 of 2, 2 of 3), the holder on one or
@@ -244,8 +261,9 @@ def solve(installed, targets, clouds, scene: Scene, k, dist) -> tuple[np.ndarray
     kinds = {name.split()[0] for name in first}
     bound = {k: max(OUTLIER_M, 2.0 * float(np.median([m for n, m in first.items() if n.split()[0] == k]))) for k in kinds}
     dropped = [name for name, miss in first.items() if miss > bound[name.split()[0]]]
-    targets = [t for t in targets if t.name not in dropped]
-    fitted = fit(installed, targets, clouds, scene, k, dist)
+    if dropped:
+        targets = [t for t in targets if t.name not in dropped]
+        fitted = fit(installed, targets, clouds, scene, k, dist)
     variants = {"installed": installed, "fitted": fitted}
     for region in REGIONS:
         variants[f"without the {region}"] = fit(installed, targets, clouds, scene, k, dist,
@@ -256,6 +274,10 @@ def solve(installed, targets, clouds, scene: Scene, k, dist) -> tuple[np.ndarray
               "holder_by": ", ".join(sorted({t.name.split()[0] for t in targets if t.region == "holder"})) or "depth alone",
               "variants": {name: {"turn_deg": turn_deg(installed, w), **misses(w, targets, clouds, scene, k, dist)}
                            for name, w in variants.items()}}
+    if targets:
+        errors, _ = _corner_errors(fitted, targets, k, dist)
+        report["corner_errors_px"] = {"median": float(np.median(errors)), "p95": float(np.percentile(errors, 95)),
+                                      "max": float(np.max(errors))}
     return fitted, report
 
 
@@ -267,41 +289,31 @@ def record(installed: dict, world_from_base: np.ndarray, report: dict, run_id: s
     """The installed registration with this world <- base, its camera bundle and frames kept."""
     root_from_base = np.asarray(installed["root_from_arm_base"], float)
     fitted = report["variants"]["fitted"]
+    errors = report.get("corner_errors_px", {})
     return {**installed, "world_from_arm_base": world_from_base.tolist(),
            "world_from_root": (world_from_base @ np.linalg.inv(root_from_base)).tolist(),
            "fit": {"observations": report["targets"], "distinct_poses": None,
-                   "median_px": fitted.get("station", {}).get("tags_px"), "max_px": None, "p95_px": None,
+                   "median_px": errors.get("median"), "max_px": errors.get("max"), "p95_px": errors.get("p95"),
                    "per_region": fitted},
+           "per_camera": {register.COLOR: {"fit_observations": report["targets"], "median_px": errors.get("median"),
+                                          "max_px": errors.get("max")}},
            "withheld": {"observations": 0, "median_px": None, "max_px": None},
            "hold_out": {name: report["variants"][f"without the {name}"][name] for name in REGIONS},
            "per_tag": {}, "rig": {"capture": run_id, "method": "wrist",
-                                  "note": "the D555 placed through the wrist D405: the palette's roof tag and the "
+                                  "note": "the D555 placed through the wrist D405: the palette tag and the "
                                           "holder's fiducial tile in one D555 frame, the wrist's depth against its "
                                           "own; the wrist cube not used; the camera's optics as it reports them"}}
 
 
 def adopt(run_dir: Path, arm: str) -> list[str]:
-    """The candidate where register.adopt installs a registration (the robot-world golden's world <- base with it,
-    its tag layout kept), each one it replaces kept under run_dir/replaced."""
-    candidate = run_dir / "candidate.json"
-    done = []
-    for directory in (register.VISION, register.STACK_CALIB):
-        destination = directory / f"arm-registration-{arm}-current.json"
-        register.install(candidate, destination, run_dir / "replaced" / directory.name)
-        done.append(str(destination))
-    world = register.VISION / "robot-world-current.json"
-    if arm == "right" and world.is_file():
-        golden = json.loads(world.read_text())
-        golden["world_from_base"] = json.loads(candidate.read_text())["world_from_root"]
-        (run_dir / "robot-world.json").write_text(json.dumps(golden, indent=2) + "\n")
-        register.install(run_dir / "robot-world.json", world, run_dir / "replaced")
-        done.append(str(world))
-    return done
+    return register.install_registration(run_dir / "candidate.json", arm)
 
 
 def _report(report: dict, ball_gap: dict | None) -> str:
     lines = ["# The overhead D555 through the wrist D405\n", f"- the holder placed by its {report['holder_by']}",
-             f"- tile markers left out past {OUTLIER_M * 1000:.0f} mm: {', '.join(report['dropped']) or 'none'}", "",
+             f"- holder markers left out (past twice their kind's median, {OUTLIER_M * 1000:.0f} mm at least): "
+             f"{', '.join(report['dropped']) or 'none'}", "",
+             "Depth is the median wrist offset from the D555 surface along its normal, positive toward the D555.", "",
              "| registration | turn from installed | station tag | station depth | holder tile | holder depth |",
              "|---|---|---|---|---|---|"]
     for name, row in report["variants"].items():
@@ -319,7 +331,7 @@ def _report(report: dict, ball_gap: dict | None) -> str:
 
 # --- the run ----------------------------------------------------------------------------------------------------
 class Capture:
-    """One run's views: the static D555 frame, the wrist's holds over the roof tag and its views of the tile."""
+    """One run's views: the static D555 frame, the wrist's holds over the palette tag and its views of the tile."""
 
     def __init__(self, cal: program.Calibration, camera, detector, model, tile, gauge: dict | None = None):
         from tatbot_session import inspect as ins
@@ -373,7 +385,7 @@ class Capture:
     def station(self, base_from_tag: np.ndarray) -> None:
         hand = wristcam.HandEye(self.cal, base_from_tag, self.camera, self.detector, self.model, self.frame, self.gauge)
         pool = hand.candidates()
-        self.cal.say(f"station: {len(pool)} views of the roof tag clear of the station; {STATION_HOLDS} wanted")
+        self.cal.say(f"station: {len(pool)} views of the palette tag clear of the station; {STATION_HOLDS} wanted")
         def wanted() -> int:
             return STATION_HOLDS - sum(h["region"] == "station" for h in self.holds)
 
@@ -386,8 +398,8 @@ class Capture:
         landed arm (the session client's, by default)."""
         import subprocess
 
-        program.retreat(self.cal.rig, self.kin)
-        (wake or (lambda arm: subprocess.run(["ros2", "run", "tatbot_session", "client", "wake", "--arm", arm],
+        program.retreat(self.cal.rig, self.kin, self.cal)
+        (wake or (lambda arm: subprocess.run(["ros2", "run", "tatbot_session", "client", "wake"],
                                              check=True, timeout=90, capture_output=True)))(self.cal.arm)
         for _ in range(60):
             self.cal.rig.spin(0.5)
@@ -453,10 +465,15 @@ def corner_depths(depth_m, corners, half: int = 3) -> np.ndarray:
     """The depth (m) about each corner's pixel, NaN where under half the patch reads (the D405's native depth grid
     stands within a few pixels of its colour's; the D555's depth is aligned to its colour)."""
     out = np.full(len(corners), np.nan)
+    height, width = depth_m.shape
+    area = (2 * half + 1) ** 2
     for n, (u, v) in enumerate(np.round(corners).astype(int)):
+        if not (0 <= u < width and 0 <= v < height):
+            continue
         patch = depth_m[max(v - half, 0):v + half + 1, max(u - half, 0):u + half + 1]
-        if (patch > 0).sum() >= (2 * half + 1) ** 2 // 2:
-            out[n] = float(np.median(patch[patch > 0]))
+        samples = patch[patch > 0]
+        if 2 * samples.size >= area:
+            out[n] = float(np.median(samples))
     return out
 
 
@@ -473,7 +490,7 @@ def wrist_cloud(depth_raw, meta: dict, base_from_depth: np.ndarray, seed: int) -
 
 
 def roof_tag_px(detector, image) -> np.ndarray | None:
-    """The palette's roof tag's (ID 0) corners in an image, or None."""
+    """The palette tag's (ID 0) corners in an image, or None."""
     seen = [d for d in detector.detect("tag", image, 0) if int(d.tag_id) == 0]
     return np.asarray(seen[0].corners_px, float).reshape(4, 2) if seen else None
 
@@ -490,7 +507,7 @@ def page_targets(tile, corners: dict, world_from_page, sigma_m: float, k, dist) 
             for i in sorted(corners)]
 
 
-def tile_targets(capture: Capture, static_image, meta, page=None) -> tuple[list[Target], dict]:
+def tile_targets(capture: Capture, d555: dict, meta, page=None) -> tuple[list[Target], dict]:
     """The tile's markers both cameras read: their corners in the base from the wrist's holder views (tile_in_base,
     each read's D405 depth with it), against the D555's reads of them, and with `page` (world <- page, its sigma,
     k, dist) against stencild's page."""
@@ -510,7 +527,6 @@ def tile_targets(capture: Capture, static_image, meta, page=None) -> tuple[list[
     if not start:
         return [], {"tile_views": len(views)}
     corners, rms, out = tile_in_base(views, start)
-    d555 = d555_reads(static_image, capture.tile)
     targets = [Target("holder", f"tile {i}", corners[i], d555[i], TAG_SIGMA_PX if capture.tile.sides_m[i] > 0.03 else 0.8)
                for i in sorted(set(d555) & set(corners))]
     shared = len(targets)
@@ -520,16 +536,19 @@ def tile_targets(capture: Capture, static_image, meta, page=None) -> tuple[list[
                      "tile_reads_out": out, "tile_shared": shared}
 
 
-def targets_from(capture: Capture, prior_tag, static_image, meta, page=None) -> tuple[list[Target], list, dict]:
+def targets_from(capture: Capture, prior_tag, static_image, d555: dict, meta, page=None) -> tuple[list[Target], list, dict]:
     """The run's targets and clouds from its holds and static frame, and what they said along the way."""
     roof = [(capture.camera_pose(h["q"]), capture.camera.k, capture.camera.dist, px)
             for h in capture.holds if h["region"] == "station"
             and (px := roof_tag_px(capture.detector, h["color"])) is not None]
-    base_from_tag, per_view = tag_in_base(roof, capture.model, prior_tag)
     seen = roof_tag_px(capture.detector, static_image)
-    targets = [] if seen is None else [
-        Target("station", "roof tag", (base_from_tag @ np.c_[capture.model, np.ones(4)].T).T[:, :3], seen)]
-    tile, said = tile_targets(capture, static_image, meta, page)
+    if roof:
+        base_from_tag, per_view = tag_in_base(roof, capture.model, prior_tag)
+        targets = [] if seen is None else [
+            Target("station", "palette tag", (base_from_tag @ np.c_[capture.model, np.ones(4)].T).T[:, :3], seen)]
+    else:
+        per_view, targets = np.zeros(0), []
+    tile, said = tile_targets(capture, d555, meta, page)
     clouds = [(h["region"], wrist_cloud(h["depth_raw"], meta, capture.depth_pose(h["q"]), n))
               for n, h in enumerate(capture.holds)]
     return targets + tile, clouds, {"roof_tag_views": len(roof), "roof_tag_px": per_view.round(2).tolist(), **said}
@@ -546,10 +565,10 @@ def page_in_base(page, world_from_base: np.ndarray) -> np.ndarray:
 
 
 def unmeasured(targets, clouds) -> str | None:
-    """Why a fit cannot place the camera, or None: the station needs its roof tag; the holder a tile or its depth."""
+    """Why a fit cannot place the camera, or None: the station needs its palette tag; the holder a tile or its depth."""
     regions = {t.region for t in targets}
     if "station" not in regions:
-        return "the D555 or the wrist reads no roof tag at the station"
+        return "the D555 or the wrist reads no palette tag at the station"
     if "holder" not in regions and sum(region == "holder" and len(c) > 0 for region, c in clouds) < HOLDER_DEPTH_VIEWS:
         return f"the holder has no tile marker both cameras read and under {HOLDER_DEPTH_VIEWS} views of its depth"
     return None
@@ -568,21 +587,23 @@ def measured_mount(cal, tool_id: str) -> dict | None:
     return None
 
 
-def placed_station(cal, fix: station.StationFix, tool_id: str, urdf: Path):
-    """(the station touch or None, the fix placed by it): the views are placed by the touch, whose height against the
-    overhead's is what this registration mends; by the overhead fix when no touch speaks for now."""
+def placed_station(cal, fix: station.StationFix, tool_id: str, urdf: Path) -> station.StationFix | None:
+    """The fix placed by the touch, or None when the views must use the overhead fix."""
     try:
         touch = station.load_touch(cal.arm)
         palette = station.touched_palette(touch, fix, tool_id=tool_id, tcp_m=cal.tip0, palette_urdf=urdf,
-                                          joint_offsets=station.joint_offsets(cal.repo, cal.arm), check_height=False)
+                                          joint_offsets=station.joint_offsets(cal.repo, cal.arm),
+                                          same_body=station.same_machine(cal.repo, touch.tool_id, tool_id),
+                                          check_height=False)
     except station.StaleStationError as error:
         cal.say(f"S0: the views are placed by the overhead fix: {error}")
-        return None, fix
+        return None
     ball = (palette @ np.append(station.ball_in_palette(urdf), 1.0))[:3]
-    return touch, dataclasses.replace(fix, base_from_palette=palette, ball=ball)
+    return fix.posed(palette, ball)
 
 
-def write(cal, installed: dict, targets, clouds, shot: dict, optics, said: dict, touch, fix, adopting: bool) -> int:
+def write(cal, installed: dict, targets, clouds, shot: dict, optics, said: dict, touched: station.StationFix | None,
+          fix, adopting: bool) -> int:
     """The fit, candidate.json, report.json and report.md, and with `adopting` its installation: 0, or 1 when a
     region is unmeasured."""
     if why := unmeasured(targets, clouds):
@@ -592,10 +613,14 @@ def write(cal, installed: dict, targets, clouds, shot: dict, optics, said: dict,
     start = np.asarray(installed["world_from_arm_base"], float)
     fitted, report = solve(start, targets, clouds, Scene.from_depth(np.asarray(shot["depth_m"], float), k, dist),
                            k, dist)
+    holder = report["variants"]["fitted"]["holder"]
+    if "tags_px" not in holder and holder.get("depth_views", 0) < HOLDER_DEPTH_VIEWS:
+        cal.say(f"the holder needs {HOLDER_DEPTH_VIEWS} matched depth views without holder targets: nothing written")
+        return 1
     gap = None
-    if touch is not None:   # the touched ball less the overhead fix's, through each registration
+    if touched is not None:   # the ball used to place the views less the overhead fix's, through each registration
         in_world = start[:3, :3] @ np.asarray(fix.ball, float) + start[:3, 3]
-        gap = {name: (np.asarray(touch.ball, float) - (np.linalg.inv(w)[:3, :3] @ in_world + np.linalg.inv(w)[:3, 3]))
+        gap = {name: (touched.ball - (np.linalg.inv(w)[:3, :3] @ in_world + np.linalg.inv(w)[:3, 3]))
                .tolist() for name, w in (("installed", start), ("fitted", fitted))}
     run_dir = cal.run.dir
     (run_dir / "candidate.json").write_text(json.dumps(record(installed, fitted, report, run_dir.name), indent=2) + "\n")
@@ -606,9 +631,21 @@ def write(cal, installed: dict, targets, clouds, shot: dict, optics, said: dict,
     if adopting:
         for path in adopt(run_dir, cal.arm):
             cal.say(f"adopted: {path}")
-        cal.say("the station touch's registration changed: touch it again (tatbot ros calib run --arm "
-                f"{cal.arm} --station-only, then tatbot ros calib height)")
+        cal.say("the station touch's registration changed: touch it again (tatbot ros calib run --station-only, "
+                "then tatbot ros calib height)")
     return 0
+
+
+def capture_static(camera, directory: Path) -> dict:
+    """Save the overhead's frame with the arm at rest. An absent depth frame has no pixels."""
+    try:
+        shot = camera.capture(time.time_ns())
+    finally:
+        camera.close()
+    if shot["depth_m"] is None:
+        shot["depth_m"] = np.empty((0, 0), dtype=np.float32)
+    np.savez_compressed(directory / "static.npz", overhead_rgb_bgr=shot["image"], overhead_depth_m=shot["depth_m"])
+    return shot
 
 
 def run(args) -> int:
@@ -640,31 +677,28 @@ def run(args) -> int:
     kin = Kinematics(robot_description(None, arms=(args.arm,)), args.arm)
     run_log = tatbot_runlog.init(program.WORKFLOW, meta={"arm": args.arm, "method": "overhead", "station": args.station,
                                                          "pattern": args.pattern},
-                                 attach_logging=False, argv=["tatbot_calib", "overhead", "--arm", args.arm])
+                                 attach_logging=False, argv=["tatbot_calib", "overhead"])
     cal = program.Calibration(None, run_log, repo, args.arm, halo_tip, 0.0, kin)
-    sweep.equip(cal, fix, load_motion())
-    urdf = repo / "urdf" / "palette.urdf"
-    touch, placed = placed_station(cal, fix, tool.tool_id, urdf)
-    program.place_station(cal, placed)
-    registration = register.STACK_CALIB / f"arm-registration-{args.arm}-current.json"
-    installed = json.loads(registration.read_text())
-    world_from_base0 = np.asarray(installed["world_from_arm_base"], float)
-    inventory = load_inventory(repo / "config" / "fiducials.json")
-    roof = inventory.target("palette")
-    detector = FiducialDetector.from_inventory(inventory, DetectorConfig(min_side_px=8.0, refinement="edges",
-                                                                        cell_margin=0.30), target="palette")
-    camera = ins.WristCamera(depth=True)
-    camera.size = (1280, 720)   # wristcam.HandEye's margins
-    cal.rig, code = program.Rig(args.arm), 1
+    camera, code = None, 1
     try:
+        sweep.equip(cal, fix, load_motion())
+        urdf = repo / "urdf" / "palette.urdf"
+        touched = placed_station(cal, fix, tool.tool_id, urdf)
+        placed = touched or fix
+        program.place_station(cal, placed)
+        registration = register.STACK_CALIB / f"arm-registration-{args.arm}-current.json"
+        installed = json.loads(registration.read_text())
+        world_from_base0 = np.asarray(installed["world_from_arm_base"], float)
+        inventory = load_inventory(repo / "config" / "fiducials.json")
+        roof = inventory.target("palette")
+        detector = FiducialDetector.from_inventory(inventory, DetectorConfig(min_side_px=8.0, refinement="edges",
+                                                                            cell_margin=0.30), target="palette")
+        camera = ins.open_wrist_camera(depth=True)
+        camera.size = (1280, 720)   # wristcam.HandEye's margins
+        cal.rig = program.Rig(args.arm)
         program._preflight(cal)
-        d555 = overhead.Camera(repo)
-        try:   # the arm stands at rest, clear of the station and the holder
-            shot = d555.capture(time.time_ns())
-        finally:
-            d555.close()
+        shot = capture_static(overhead.Camera(repo), run_log.dir)
         k, dist = overhead.k_dist(overhead.intrinsics_of(shot["metadata"]))
-        np.savez_compressed(run_log.dir / "static.npz", overhead_rgb_bgr=shot["image"], overhead_depth_m=shot["depth_m"])
         reads = d555_reads(shot["image"], tile)
         base_from_tile = tile_frame(tile, reads, shot["depth_m"], k, dist, world_from_base0)
         prior_tag = placed.base_from_palette @ station.palette_from_tag(urdf, require_confirmed=True)
@@ -682,28 +716,20 @@ def run(args) -> int:
         else:
             capture.from_rest()
             capture.holder(base_from_tile)
-        targets, clouds, said = targets_from(capture, prior_tag, shot["image"], camera.depth_metadata, seen)
+        targets, clouds, said = targets_from(capture, prior_tag, shot["image"], reads, camera.depth_metadata, seen)
         cal.say("captured: " + json.dumps(said))
-        code = write(cal, installed, targets, clouds, shot, (k, dist), said, touch, fix, args.adopt)
+        code = write(cal, installed, targets, clouds, shot, (k, dist), said, touched, fix, args.adopt)
     except RuntimeError as error:
         cal.say(f"stopped: {error}")
     finally:
-        camera.close()
-        if not program._latched(cal):
-            program.retreat(cal.rig, kin)
-        cal.rig.close()
-        run_log.finalize(code, status="ok" if code == 0 else "fail")
+        program.close_run(cal, run_log, code, camera)
     print(json.dumps({"ok": code == 0, "run_dir": str(run_log.dir)}), flush=True)
     return code
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="tatbot_calib overhead", description=__doc__.split("\n\n")[0])
-    parser.add_argument("--arm", required=True)
-    parser.add_argument("--tool", default=None)
-    parser.add_argument("--station", required=True, help="this run's station.json (tatbot ros station)")
-    parser.add_argument("--run-started", type=float, required=True)
-    parser.add_argument("--max-age-s", type=float, default=station.MAX_AGE_S)
+    program.add_run_arguments(parser)
     parser.add_argument("--pattern", required=True, help="the fiducial tile on the holder (an installed stencil id)")
     parser.add_argument("--adopt", action="store_true")
     return run(parser.parse_args(argv))

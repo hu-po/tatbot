@@ -49,10 +49,10 @@ def test_a_derived_gauge_says_so_and_keeps_what_was_measured():
     assert derived["measured_with"] == derived["tool"] == "lutin-7rl" and derived["tip_mount_m"] == TIP_7RL
     assert derived["run"] == BEFORE["run"] and derived["correction_m"] == BEFORE["correction_m"]
     assert derived["axis_cam"] == BEFORE["axis_cam"] and derived["tip_length_m"] == BEFORE["tip_length_m"]
-    # the pen's cone end moves with its tip
-    for key in ("tip_cam_m", "cone_end_cam_m"):
-        assert [d - b for d, b in zip(derived[key], BEFORE[key], strict=True)] == pytest.approx(
-            [v / 1000 for v in step["tip_moved_cam_mm"]], abs=1e-6)
+    # the tip moves in the camera while cone_end_cam_m stays anchored on the stationary collet cone
+    assert [d - b for d, b in zip(derived["tip_cam_m"], BEFORE["tip_cam_m"], strict=True)] == pytest.approx(
+        [v / 1000 for v in step["tip_moved_cam_mm"]], abs=1e-6)
+    assert derived["cone_end_cam_m"] == BEFORE["cone_end_cam_m"]
     again = _derived(derived, gauge_derive.tip_before(derived, "lutin-7rl", [9.0, 9.0, 9.0], None), TIP_3RL)
     assert [s["run"] for s in again["derived"]] == [SWEEP, SWEEP]
     assert again["tip_cam_m"] == pytest.approx(BEFORE["tip_cam_m"], abs=1e-9)   # back where it was measured
@@ -92,3 +92,15 @@ def test_a_gauge_that_records_no_tip_stands_for_the_installed_one_only_when_meas
         gauge_derive.tip_before(gauge, "lutin-3rl-bugpin", installed, since)
     with pytest.raises(gauge_derive.NotDerivedError, match="before the installed tip"):
         gauge_derive.tip_before({**gauge, "utc": "2026-11-10T17:04:21Z"}, "lutin-7rl", installed, since)
+
+
+def test_derive_refuses_wide_end_cross_tool_and_large_body_jumps():
+    """Deriving a needle pen from a wide-end tool (e.g. a laser pen) or across a >25 mm tip jump would carry over
+    incompatible end_radius_m and hand-eye geometry; derive must refuse both."""
+    wide = {**BEFORE, "measured_with": "picosecond-laser-pen", "tool": "picosecond-laser-pen",
+            "end_radius_m": 0.009, "body_radius_m": 0.027}
+    with pytest.raises(gauge_derive.NotDerivedError, match="wide end_radius_m"):
+        _derived(gauge=wide)
+    far_tip = [TIP_3RL[0], TIP_3RL[1], TIP_3RL[2] + 0.064]
+    with pytest.raises(gauge_derive.NotDerivedError, match="derive limit"):
+        _derived(now=far_tip)

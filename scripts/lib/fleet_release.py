@@ -3,24 +3,20 @@
 `build` runs on the build node as the last line of a full deploy's remote build
 and writes `<stage>/build.json`, a `tatbot.receipt/1` of kind `build` naming the
 source sha and the sha256 of every binary a checkout resolves through it: the
-bus controller and, on the arm node, the offline planner. The receipt also
+bus controller. The receipt also
 hashes staged service executables for an exact same-source build reuse check. `verify` runs where a launcher runs -- the
 mirror checkout a full deploy stamped with `.tatbot-build.json`, a Gitless
 viewer overlay verified against its source manifest, or a release's own
 `source/` -- and refuses when the checkout has moved past its receipt,
 carries tracked edits, or any named binary no longer has the digest the deploy
-recorded. Neither command runs cmake or cargo. A reuse probe hashes generated
-build trees in full, so its cost scales with their bytes rather than just the
-named binaries.
+recorded. None of the three commands (`build`, `verify`, `reusable`) runs cargo.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
-import os
 import re
-import stat
 import subprocess
 from pathlib import Path
 
@@ -33,12 +29,10 @@ RECEIPT = 'build.json'
 STAMP = '.tatbot-build.json'
 
 # What a checkout resolves through its receipt, relative to the release
-# directory. The bus controller is staged into bin/; the planner is built in
-# the release's source tree. Keep the stamped release protected from pruning
-# for as long as a checkout uses it.
+# directory. The bus controller is staged into bin/. Keep the stamped release
+# protected from pruning for as long as a checkout uses it.
 LAUNCH_BINARIES = {
     'fleetctl': 'bin/fleetctl',
-    'path_plan_check': 'source/cpp/teleop/build/path_plan_check',
 }
 SHA1 = re.compile(r'[0-9a-f]{40}\Z')
 SHA256 = re.compile(r'[0-9a-f]{64}\Z')
@@ -61,112 +55,7 @@ def _component_path(stage: Path, relative: str) -> Path:
     return result
 
 
-def _tree_path(stage: Path, relative: str) -> Path:
-    root = _component_path(stage, relative)
-    if root.is_symlink() or not root.is_dir():
-        raise ValueError(f'generated tree missing or redirected: {relative}')
-    return root
-
-
-def _linked_content(path: Path, root: Path) -> list:
-    target = os.readlink(path)
-    resolved = path.resolve(strict=True)
-    if resolved.is_dir():
-        if not resolved.is_relative_to(root):
-            raise ValueError(f'generated tree directory symlink escapes: {path}')
-        bound = ['directory', stat.S_IMODE(resolved.stat().st_mode)]
-    elif resolved.is_file():
-        bound = ['file', stat.S_IMODE(resolved.stat().st_mode),
-                 resolved.stat().st_size, sha256_file(resolved)]
-    else:
-        raise ValueError(f'unsupported generated tree symlink: {path}')
-    return ['symlink', stat.S_IMODE(path.lstat().st_mode), target, bound]
-
-
-def tree_contents(root: Path) -> dict:
-    """Hash every generated path, file byte, mode and symlink in a tree.
-
-    Directory symlinks are not traversed; an external directory symlink is
-    refused. External file symlinks bind both the link text and target bytes.
-    This is deliberately a full scan on build/reuse, never a cached mtime key.
-    """
-    if root.is_symlink() or not root.is_dir():
-        raise ValueError(f'generated tree missing or redirected: {root}')
-    digest = hashlib.sha256()
-    entries = 0
-    file_bytes = 0
-    resolved_root = root.resolve()
-    digest.update(json.dumps(['.', 'directory', stat.S_IMODE(root.stat().st_mode)],
-                             separators=(',', ':')).encode() + b'\n')
-
-    def visit(directory):
-        nonlocal entries, file_bytes
-        for path in sorted(directory.iterdir(), key=lambda item: item.name):
-            relative = path.relative_to(root).as_posix()
-            mode = path.lstat().st_mode
-            if stat.S_ISDIR(mode):
-                record = [relative, 'directory', stat.S_IMODE(mode)]
-                digest.update(json.dumps(record, separators=(',', ':')).encode() + b'\n')
-                entries += 1
-                visit(path)
-            elif stat.S_ISREG(mode):
-                size = path.stat().st_size
-                record = [relative, 'file', stat.S_IMODE(mode), size, sha256_file(path)]
-                digest.update(json.dumps(record, separators=(',', ':')).encode() + b'\n')
-                entries += 1
-                file_bytes += size
-            elif stat.S_ISLNK(mode):
-                record = [relative, *_linked_content(path, resolved_root)]
-                digest.update(json.dumps(record, separators=(',', ':')).encode() + b'\n')
-                entries += 1
-            else:
-                raise ValueError(f'unsupported generated tree member: {path}')
-
-    visit(root)
-    if not entries:
-        raise ValueError(f'empty generated tree: {root}')
-    return {'sha256': digest.hexdigest(), 'entries': entries, 'file_bytes': file_bytes}
-
-
-def _python_toolchain(venv: Path) -> Path | None:
-    """Find a bounded uv-managed base Python tree, if this venv uses one.
-
-    A system interpreter commonly resolves under /usr. Scanning all of /usr
-    would turn a build receipt into an expensive, unstable OS snapshot; such
-    a venv can be built but is ineligible for generated-tree build reuse.
-    """
-    interpreter = (venv / 'bin/python').resolve(strict=True)
-    if not interpreter.is_file() or interpreter.parent.name != 'bin':
-        return None
-    toolchain = interpreter.parent.parent
-    if toolchain.is_relative_to(venv.resolve()):
-        return None
-    if (toolchain.parent.name != 'python' or toolchain.parent.parent.name != 'uv'
-            or not toolchain.name.startswith('cpython-') or not (toolchain / 'lib').is_dir()):
-        return None
-    return toolchain
-
-
-def generated_contents(stage: Path, trees) -> tuple[dict, dict]:
-    """Receipt all requested build trees and each venv's external stdlib."""
-    named = {}
-    toolchains = {}
-    for relative in sorted(set(trees)):
-        root = _tree_path(stage, relative)
-        named[relative] = tree_contents(root)
-        if root.name in ('.venv', 'observer-venv'):
-            toolchain = _python_toolchain(root)
-            if toolchain is not None:
-                toolchains[relative] = {'path': str(toolchain), **tree_contents(toolchain)}
-    return named, toolchains
-
-
-def build(stage: Path, source_sha: str, node: str, features, binaries, components=(), trees=()) -> dict:
-    """The receipt for `stage`; every named binary must exist and be executable."""
-    if not stage.is_absolute():
-        raise ValueError('release root must be absolute')
-    if not SHA1.match(source_sha):
-        raise ValueError('invalid source identity')
+def _hash_launch_binaries(stage: Path, binaries) -> dict:
     unknown = sorted(set(binaries) - set(LAUNCH_BINARIES))
     if unknown:
         raise ValueError('not a launch binary: ' + ', '.join(unknown))
@@ -178,17 +67,30 @@ def build(stage: Path, source_sha: str, node: str, features, binaries, component
         named[name] = {'path': str(path), 'sha256': sha256_file(path)}
     if not named:
         raise ValueError('a build receipt names at least one launch binary')
-    named_components = {}
+    return named
+
+
+def _hash_components(stage: Path, components) -> dict:
+    named = {}
     for relative in sorted(set(components)):
         path = _component_path(stage, relative)
         if not path.is_file():
             raise ValueError(f'component missing: {path}')
-        named_components[relative] = sha256_file(path)
-    named_trees, toolchains = generated_contents(stage, trees)
+        named[relative] = sha256_file(path)
+    return named
+
+
+def build(stage: Path, source_sha: str, node: str, features, binaries, components=()) -> dict:
+    """The receipt for `stage`; every named binary must exist and be executable."""
+    if not stage.is_absolute():
+        raise ValueError('release root must be absolute')
+    if not SHA1.match(source_sha):
+        raise ValueError('invalid source identity')
+    named = _hash_launch_binaries(stage, binaries)
+    named_components = _hash_components(stage, components)
     return {'schema': SCHEMA, 'kind': KIND, 'source_sha': source_sha, 'node': node,
             'release': str(stage), 'features': sorted(set(features)), 'binaries': named,
-            'components': named_components, 'generated_trees': named_trees,
-            'python_toolchains': toolchains}
+            'components': named_components}
 
 
 def load(path: Path) -> dict:
@@ -201,7 +103,7 @@ def load(path: Path) -> dict:
         raise ValueError(f'invalid build receipt at {path}')
     _validate_binaries(receipt, path)
     _validate_components(receipt, path)
-    _validate_trees(receipt, path)
+    _validate_legacy_trees(receipt, path)
     return receipt
 
 
@@ -220,7 +122,8 @@ def _validate_components(receipt, path):
             raise ValueError(f'invalid build receipt component {relative!r} at {path}')
 
 
-def _validate_trees(receipt, path):
+def _validate_legacy_trees(receipt, path):
+    """Older build receipts can still reach install and verify through a checkout stamp."""
     for relative, record in receipt.get('generated_trees', {}).items():
         _component_path(Path(receipt['release']), relative)
         if not _tree_record(record):
@@ -273,37 +176,60 @@ def checkout_identity(checkout: Path, expected: str, release: Path | None = None
     raise ValueError('neither a git checkout nor a built release')
 
 
-def verify(checkout: Path) -> dict:
-    """The receipt that binds `checkout`, or a ValueError naming what moved."""
-    receipt_path = (checkout.parent / RECEIPT if checkout.name == 'source' and not (checkout / '.git').exists()
-                    else checkout / STAMP)
-    receipt = load(receipt_path)
-    if (Path(receipt['release']) / INCOMPLETE).exists():
-        raise ValueError('previous build did not finish')
-    head = checkout_identity(checkout, receipt['source_sha'], Path(receipt['release']))
-    if head != receipt['source_sha']:
-        raise ValueError(f'checkout is at {head[:12]}, the build receipt names {receipt["source_sha"][:12]}; '
-                         'deploy this revision or check out the built one')
-    if not Path(receipt['release']).is_dir():
-        raise ValueError(f'the built release is gone: {receipt["release"]}')
-    for name, record in receipt['binaries'].items():
+def _verify_launch_binaries(release: Path, binaries: dict) -> None:
+    for name, record in binaries.items():
         path = Path(record['path'])
-        expected = _component_path(Path(receipt['release']), LAUNCH_BINARIES[name])
+        expected = _component_path(release, LAUNCH_BINARIES[name])
         if path != expected:
             raise ValueError(f'launch binary path differs: {name} at {path}')
         if not path.is_file() or not (path.stat().st_mode & 0o111):
             raise ValueError(f'launch binary missing or not executable: {name} at {path}')
         if sha256_file(path) != record['sha256']:
             raise ValueError(f'launch binary changed since its build: {name} at {path}')
-    for relative, digest in receipt.get('components', {}).items():
-        path = _component_path(Path(receipt['release']), relative)
+
+
+def _verify_components(release: Path, components: dict) -> None:
+    for relative, digest in components.items():
+        path = _component_path(release, relative)
         if not path.is_file() or sha256_file(path) != digest:
             raise ValueError(f'component changed since its build: {relative} at {path}')
+
+
+def verify(checkout: Path) -> dict:
+    """The receipt that binds `checkout`, or a ValueError naming what moved."""
+    receipt_path = (checkout.parent / RECEIPT if checkout.name == 'source' and not (checkout / '.git').exists()
+                    else checkout / STAMP)
+    receipt = load(receipt_path)
+    release = Path(receipt['release'])
+    if (release / INCOMPLETE).exists():
+        raise ValueError('previous build did not finish')
+    head = checkout_identity(checkout, receipt['source_sha'], release)
+    if head != receipt['source_sha']:
+        raise ValueError(f'checkout is at {head[:12]}, the build receipt names {receipt["source_sha"][:12]}; '
+                         'deploy this revision or check out the built one')
+    if not release.is_dir():
+        raise ValueError(f'the built release is gone: {receipt["release"]}')
+    _verify_launch_binaries(release, receipt['binaries'])
+    _verify_components(release, receipt.get('components', {}))
     return receipt
 
 
+def _verify_receipt_binding(receipt: dict, stage: Path, source_sha: str, node: str,
+                            features, binaries, components) -> None:
+    if (receipt['source_sha'] != source_sha or receipt.get('node') != node
+            or receipt['release'] != str(stage)
+            or receipt['features'] != sorted(set(features))
+            or set(receipt['binaries']) != set(binaries)
+            or set(receipt.get('components', {})) != set(components)
+            or receipt.get('generated_trees')):
+        raise ValueError('build component set differs')
+    for name, record in receipt['binaries'].items():
+        if record['path'] != str(stage / LAUNCH_BINARIES[name]):
+            raise ValueError(f'launch binary path differs: {name}')
+
+
 def reusable(stage: Path, source_sha: str, node: str, features, binaries,
-             components, manifest_sha256: str, trees=()) -> dict:
+             components, manifest_sha256: str) -> dict:
     """Prove a complete same-source build before skipping all build commands."""
     if (stage / INCOMPLETE).exists():
         raise ValueError('previous build did not finish')
@@ -313,40 +239,26 @@ def reusable(stage: Path, source_sha: str, node: str, features, binaries,
     if hashlib.sha256(manifest).hexdigest() != manifest_sha256:
         raise ValueError('source manifest differs')
     receipt = verify(stage / 'source')
-    if (receipt['source_sha'] != source_sha or receipt.get('node') != node
-            or receipt['release'] != str(stage)
-            or receipt['features'] != sorted(set(features))
-            or set(receipt['binaries']) != set(binaries)
-            or set(receipt.get('components', {})) != set(components)
-            or set(receipt.get('generated_trees', {})) != set(trees)):
-        raise ValueError('build component set differs')
-    for name, record in receipt['binaries'].items():
-        if record['path'] != str(stage / LAUNCH_BINARIES[name]):
-            raise ValueError(f'launch binary path differs: {name}')
-    named_trees, toolchains = generated_contents(stage, trees)
-    venvs = {relative for relative in trees if Path(relative).name in ('.venv', 'observer-venv')}
-    if set(toolchains) != venvs:
-        raise ValueError('generated environment has no bounded Python toolchain receipt')
-    if (receipt.get('generated_trees', {}) != named_trees
-            or receipt.get('python_toolchains', {}) != toolchains):
-        raise ValueError('generated runtime tree or Python toolchain changed since build')
+    _verify_receipt_binding(receipt, stage, source_sha, node, features, binaries, components)
     return receipt
 
 
-def main(argv=None):
+def _add_stage_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument('--stage', type=Path, required=True)
+    subparser.add_argument('--sha', required=True)
+    subparser.add_argument('--node', required=True)
+    subparser.add_argument('--features', default='', help='comma-separated build features to record')
+    subparser.add_argument('--binary', action='append', default=[], choices=sorted(LAUNCH_BINARIES),
+                           help='a launch binary the receipt must name; repeatable')
+    subparser.add_argument('--component', action='append', default=[],
+                           help='release-relative staged service artifact; repeatable')
+
+
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     builder = commands.add_parser('build', help='write <stage>/build.json after a deploy build')
-    builder.add_argument('--stage', type=Path, required=True)
-    builder.add_argument('--sha', required=True)
-    builder.add_argument('--node', required=True)
-    builder.add_argument('--features', default='', help='comma-separated build features to record')
-    builder.add_argument('--binary', action='append', default=[], choices=sorted(LAUNCH_BINARIES),
-                         help='a launch binary the receipt must name; repeatable')
-    builder.add_argument('--component', action='append', default=[],
-                         help='release-relative staged service artifact; repeatable')
-    builder.add_argument('--tree', action='append', default=[],
-                         help='generated release tree whose full contents are bound; repeatable')
+    _add_stage_args(builder)
     verifier = commands.add_parser('verify', help='check a checkout against its build receipt')
     verifier.add_argument('--checkout', type=Path, required=True)
     verifier.add_argument('--binary', choices=sorted(LAUNCH_BINARIES),
@@ -354,44 +266,52 @@ def main(argv=None):
     verifier.add_argument('--feature', action='append', default=[],
                           help='a daemon feature the receipt must carry; repeatable')
     reuse = commands.add_parser('reusable', help='verify a complete staged build for exact reuse')
-    reuse.add_argument('--stage', type=Path, required=True)
-    reuse.add_argument('--sha', required=True)
-    reuse.add_argument('--node', required=True)
-    reuse.add_argument('--features', default='')
+    _add_stage_args(reuse)
     reuse.add_argument('--manifest-sha256', required=True)
-    reuse.add_argument('--binary', action='append', default=[], choices=sorted(LAUNCH_BINARIES))
-    reuse.add_argument('--component', action='append', default=[])
-    reuse.add_argument('--tree', action='append', default=[])
+    return parser
+
+
+def _parse_features(raw: str) -> list[str]:
+    return [f for f in raw.split(',') if f]
+
+
+def _cmd_build(args) -> None:
+    stage = args.stage.resolve()
+    receipt = build(stage, args.sha, args.node, _parse_features(args.features),
+                    args.binary, args.component)
+    temporary = stage / (RECEIPT + '.next')
+    temporary.write_text(json.dumps(receipt, indent=2) + '\n')
+    temporary.replace(stage / RECEIPT)
+    (stage / INCOMPLETE).unlink(missing_ok=True)
+    print(stage / RECEIPT)
+
+
+def _cmd_reusable(args) -> None:
+    reusable(args.stage.resolve(), args.sha, args.node, _parse_features(args.features),
+             args.binary, args.component, args.manifest_sha256)
+    print(args.sha)
+
+
+def _cmd_verify(args) -> None:
+    receipt = verify(args.checkout.resolve())
+    absent = sorted(set(args.feature) - set(receipt['features']))
+    if absent:
+        raise ValueError('the daemon was built without ' + ', '.join(absent)
+                         + '; the release carries ' + (', '.join(receipt['features']) or 'no features'))
+    if args.binary:
+        if args.binary not in receipt['binaries']:
+            raise ValueError(f'the build receipt names no {args.binary}')
+        print(receipt['binaries'][args.binary]['path'])
+    else:
+        print(json.dumps(receipt, indent=2))
+
+
+def main(argv=None):
+    parser = _build_parser()
     args = parser.parse_args(argv)
+    handlers = {'build': _cmd_build, 'reusable': _cmd_reusable, 'verify': _cmd_verify}
     try:
-        if args.command == 'build':
-            stage = args.stage.resolve()
-            receipt = build(stage, args.sha, args.node,
-                            [f for f in args.features.split(',') if f], args.binary, args.component,
-                            args.tree)
-            temporary = stage / (RECEIPT + '.next')
-            temporary.write_text(json.dumps(receipt, indent=2) + '\n')
-            temporary.replace(stage / RECEIPT)
-            (stage / INCOMPLETE).unlink(missing_ok=True)
-            print(stage / RECEIPT)
-            return
-        if args.command == 'reusable':
-            reusable(args.stage.resolve(), args.sha, args.node,
-                     [f for f in args.features.split(',') if f], args.binary,
-                     args.component, args.manifest_sha256, args.tree)
-            print(args.sha)
-            return
-        receipt = verify(args.checkout.resolve())
-        absent = sorted(set(args.feature) - set(receipt['features']))
-        if absent:
-            raise ValueError('the daemon was built without ' + ', '.join(absent)
-                             + '; the release carries ' + (', '.join(receipt['features']) or 'no features'))
-        if args.binary:
-            if args.binary not in receipt['binaries']:
-                raise ValueError(f'the build receipt names no {args.binary}')
-            print(receipt['binaries'][args.binary]['path'])
-        else:
-            print(json.dumps(receipt, indent=2))
+        handlers[args.command](args)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(3, f'fleet release refused: {error}\n')
 

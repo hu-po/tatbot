@@ -24,7 +24,8 @@ def main(raw: Path, corpus: Path, plan_path: Path) -> int:
     plan = json.loads(plan_path.read_text())
     batches = json.loads((raw / "batches.json").read_text())
     by_text = {_norm(p["text"]): p for p in plan["prompts"]}
-    have = {json.loads(f.read_text())["image"]["sha256"] for f in corpus.glob("*/*.json")}
+    filed = (json.loads(f.read_text()).get("image") for f in corpus.glob("*/*.json"))
+    have = {image["sha256"] for image in filed if isinstance(image, dict)}  # traced sidecars name a file only
     unmatched = 0
     for batch in batches["batches"]:
         prompt = by_text.get(_norm(batch["prompt"]))

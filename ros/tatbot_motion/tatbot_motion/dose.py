@@ -60,12 +60,13 @@ class StrokeDose:
     edges_m: np.ndarray     # (n + 1,) bin edges, m from the stroke's first point along it; a flying end's marking band
                             # reaches a little outside [0, length]
     pokes: np.ndarray       # (n,) pokes in each bin
-    touchdown: float        # pokes on the first point while the pen comes down and settles there
+    touchdown: float        # pokes on the first point while the pen comes down and settles there (plus a dot's pen-down dwell)
     liftoff: float          # pokes on the last point while it lifts
     start: str              # STOP, FLY or JOIN
     end: str
     corners: int            # vertices the corner law slowed
     drawing_s: float        # the time its needles are over its line (a dot: its dwell), the dwells at its ends apart
+    peak_m: float | None = None   # where its corner peak is read (a drawn dose: where its sent one's is); None: densest_m
 
     @property
     def steady_per_mm(self) -> float:
@@ -88,26 +89,37 @@ class StrokeDose:
         lo, hi = self.laid([a_m, b_m])
         return float(hi - lo)
 
+    def _inner(self) -> tuple[np.ndarray, np.ndarray]:
+        """(each bin's centre, whether it lies between the stroke's first and last END_M)."""
+        end = min(END_M, 0.5 * self.length_m)
+        centre = 0.5 * (self.edges_m[:-1] + self.edges_m[1:])
+        return centre, (centre > end) & (centre < self.length_m - end)
+
+    def densest_m(self) -> float | None:
+        """The centre of its densest bin away from its ends when a corner slowed it, else None."""
+        centre, inner = self._inner()
+        return float(centre[inner][np.argmax(self.per_mm[inner])]) if self.corners and inner.any() else None
+
     def summary(self) -> dict:
         """Pokes per millimetre over the stroke's first and last END_M and its middle (the median between them),
-        its densest BIN_M away from its ends when a corner slowed it, the share of its line over OVER times the
-        steady dose, and the pokes on the spot at each end."""
+        its bin at peak_m, else its densest away from its ends, when a corner slowed it, the share of its line over
+        OVER times the steady dose, and the pokes on the spot at each end."""
         if self.length_m <= 1e-6:   # a dot: every poke on one spot
             return {"start_per_mm": None, "middle_per_mm": None, "end_per_mm": None, "corner_peak_per_mm": None,
                     "over_share": 1.0, "over_mm": 0.0, "touchdown_pokes": round(self.touchdown, 1),
                     "liftoff_pokes": round(self.liftoff, 1), "pokes": round(self.total, 1)}
         end = min(END_M, 0.5 * self.length_m)
-        centre, per_mm = 0.5 * (self.edges_m[:-1] + self.edges_m[1:]), self.per_mm
-        inner = (centre > end) & (centre < self.length_m - end)
+        (centre, inner), per_mm = self._inner(), self.per_mm
         middle = float(np.median(per_mm[inner if inner.any() else np.ones(len(centre), bool)]))
-        peak = float(per_mm[inner].max()) if self.corners and inner.any() else None
+        at = self.densest_m() if self.peak_m is None else self.peak_m
+        peak = None if at is None or not self.corners else float(per_mm[np.argmin(np.abs(centre - at))])
         on = (centre > 0.0) & (centre < self.length_m)
         over = on & (per_mm > OVER * self.steady_per_mm)
         return {"start_per_mm": round(self.between(0.0, end) / (end * 1000.0), 1), "middle_per_mm": round(middle, 1),
                 "end_per_mm": round(self.between(self.length_m - end, self.length_m) / (end * 1000.0), 1),
                 "corner_peak_per_mm": None if peak is None else round(peak, 1),
                 "over_share": round(float(over.sum() / max(on.sum(), 1)), 3),
-                "over_mm": round(float(over.sum() * BIN_M * 1000.0), 2),
+                "over_mm": round(float(np.diff(self.edges_m)[over].sum() * 1000.0), 2),
                 "touchdown_pokes": round(self.touchdown, 1), "liftoff_pokes": round(self.liftoff, 1),
                 "pokes": round(self.total, 1)}
 

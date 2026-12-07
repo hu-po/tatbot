@@ -45,8 +45,6 @@ DISPOSITION: dict[str, tuple[str, str]] = {
     "check": (PRIMARY, "the repository's own checks, before pushing"),
     "logs": (PRIMARY, "every workflow writes one; debugging starts here"),
     "estop check": (PRIMARY, "bench-check before an attended session"),
-    "arm recover": (PRIMARY, "the routine way out of a controller fault"),
-    "arm set-ip": (ADVANCED, "commissioning a controller, not operating one"),
     "tool list": (PRIMARY, "what may be stated as --ee-tool"),
     "tool show": (PRIMARY, "the datasheet the constants come from"),
     "tool sync": (ADVANCED, "a maintenance check on datasheet/code agreement"),
@@ -62,10 +60,11 @@ DISPOSITION: dict[str, tuple[str, str]] = {
     "rig off": (PRIMARY, "the end of a demo: arms landed, hosts shut down, strip safe to switch off"),
     "rig check": (PRIMARY, "after the strip comes on: is every host, link, camera, controller and service in place"),
     "rig lan-install": (ADVANCED, "once per rig, and after a node map change: ssh and the clock keep working with no uplink"),
+    "rig recover": (PRIMARY, "after a physical interruption or rig shift: gated scan, re-calibration, rehearsal, and safe resume"),
     # --- work ------------------------------------------------------------------
     "work start": (PRIMARY, "the first thing a session does: its own worktree, its own pushed branch"),
     "work status": (PRIMARY, "what is unlanded on this node, and how old it is"),
-    "work land": (PRIMARY, "the way work reaches main: rebase, fast tier, push, retry"),
+    "work land": (PRIMARY, "the way work reaches main: rebase, land gate, push, retry"),
     "work park": (PRIMARY, "leave work unlanded on purpose, pushed, with a reason"),
     "work sweep": (ADVANCED, "what the hourly timer runs; by hand when a node was offline"),
     "work init": (ADVANCED, "once per dev machine: mark the mirror, arm the hooks, install the timer"),
@@ -74,14 +73,6 @@ DISPOSITION: dict[str, tuple[str, str]] = {
     "node run": (ADVANCED, "arbitrary remote execution; deliberate, not routine"),
     "schema": (ADVANCED, "machine discovery of the command tree"),
     "completion bash": (ADVANCED, "one-time shell setup"),
-
-    # --- teleop -----------------------------------------------------------------
-    "teleop start": (PRIMARY, "the session other workflows attach to"),
-    "teleop plan": (PRIMARY, "inspect physical arm assignments and executor support without hardware"),
-    "teleop check": (PRIMARY, "why a start would refuse, before trying it"),
-    "teleop analyze": (ADVANCED, "offline reading of a flight log"),
-    "teleop poses": (ADVANCED, "measured follower FK for offline camera correlation"),
-    "teleop trace-network": (ADVANCED, "bounded passive evidence when controller feedback drops"),
 
     # --- ROS 2 drawing stack -----------------------------------------------------
     "ros deploy": (PRIMARY, "how a commit reaches the ROS workspace on the ros node"),
@@ -92,31 +83,26 @@ DISPOSITION: dict[str, tuple[str, str]] = {
     "ros compile": (PRIMARY, "a design becomes the program the robot runs"),
     "ros draw": (PRIMARY, "the drawing path: a compiled program on the running stack"),
     "ros touch": (PRIMARY, "measure the page plane by touch before drawing"),
-    "ros station": (PRIMARY, "where the palette is now, from its roof tag; calibration never uses a stored pose"),
-    "ros calib": (PRIMARY, "the automatic tool-tip calibration on the station probe, between two fresh station fixes"),
+    "ros station": (PRIMARY, "where the palette is now, from its tag; calibration never uses a stored pose"),
+    "ros calib": (PRIMARY, "tool-tip, wrist-camera, gauge and overhead calibration after a fresh station fix, plus tip adoption"),
     "ros palette": (PRIMARY, "what each palette cap holds and its measured ink level, which a dip reads"),
     "ros cartridge": (PRIMARY, "which cartridge is in an arm's mount and how its tip stands, recorded on the ROS owner"),
+    "ros supply": (PRIMARY, "the tattoo machine's voltage, which sets its needle rate, from software"),
     "ros setup": (PRIMARY, "the one step after setting the rig up anywhere: arm, camera, palette and stencil measured"),
     "ros register": (PRIMARY, "where an arm stands in the overhead camera's world; the stencil page's pose needs it"),
     "ros chain": (ADVANCED, "judging a registration's wrist-tag seat and joint offsets before anyone adopts them"),
     "ros jog": (PRIMARY, "the first real motion of a bench morning: one joint, a few millimetres"),
     "ros inspect": (PRIMARY, "the wrist camera's look at a finished drawing: coverage, placement on the print, then rest"),
     "ros views": (ADVANCED, "the lab's before and after frames; `lab capture` runs it for a planned run"),
-    "ros decide": (PRIMARY, "the operator's continue or land after an e-stop"),
+    "ros decide": (PRIMARY, "the operator's continue or land after a pause or latch, or skip/redraw after a crash"),
     "ros cancel": (PRIMARY, "stop a running draw or touch from any terminal; the arm holds where it is"),
     "ros timing": (ADVANCED, "diagnose camera-to-controller age and missing timing evidence in a recorded run"),
     "ros logs": (PRIMARY, "debugging a ROS run starts here"),
-    "ros relay-install": (ADVANCED, "one-time setup of the palette Pi's e-stop relay"),
-
-    # --- calibration -----------------------------------------------------------
-    "calib pose": (ADVANCED, "position a parked wrist to inspect tool visibility before calibration"),
-    "calib inspect": (ADVANCED, "measure the current pose before choosing a calibration or task target"),
-    "calib register-fit": (ADVANCED, "review original native holds after moving an arm base or fixed camera"),
-    "calib joint-measure": (ADVANCED, "an attended diagnostic before proposing joint or payload settings"),
+    "ros relay-install": (ADVANCED, "one-time setup of the palette Pi's e-stop, probe and machine relays, or the station keyboard's keys relay"),
 
     # --- vision ----------------------------------------------------------------
-    "vision deploy": (PRIMARY, "build and deploy the vision/teleop stack"),
-    "vision handeye d405": (ADVANCED, "a specialist wrist-camera solve"),
+    "vision deploy": (PRIMARY, "build and deploy the Rerun viewer stack"),
+    "vision snapshot": (PRIMARY, "passive single-frame camera observation for operators and multimodal agents"),
     "vision capture": (ADVANCED, "the wrist cameras without an executor"),
     "vision tags print": (ADVANCED, "produces a print sheet, occasionally"),
     "vision stencil generate": (ADVANCED, "the fiducial-tile skin stencil (forearm or silicone) and its printable PNG"),
@@ -124,10 +110,11 @@ DISPOSITION: dict[str, tuple[str, str]] = {
     "vision tags export": (ADVANCED, "publishes the wrist layout to the repo"),
     "vision d": (ADVANCED, "explicit access to the Rust vision binary"),
     "vision track-target": (ADVANCED, "publishes a measured target for an experiment"),
-    "vision surface replay": (EXPERIMENTAL, "evidence about surface tracking, not an operation"),
     "vision depth compare": (EXPERIMENTAL, "compares retained depth evidence"),
-    "vision surface rgbd": (EXPERIMENTAL, "an offline registration/depth benchmark"),
-    "vision surface attachment-benchmark": (EXPERIMENTAL, "a controlled comparison, for a decision"),
+
+    # --- track -----------------------------------------------------------------
+    "track replay": (EXPERIMENTAL, "replays stored wrist frames through offline trackers to produce reading rows and a scoreboard"),
+    "track status": (PRIMARY, "shows the resolved tracking context, profile rule, and per-tracker mode"),
 
     # --- viewer and panel ------------------------------------------------------
     "live cockpit": (PRIMARY, "every live sensor in one view"),
@@ -147,20 +134,7 @@ DISPOSITION: dict[str, tuple[str, str]] = {
     "ink sync": (ADVANCED, "collects other nodes' ledgers"),
     "ink": (ADVANCED, "explicit access to the rest of ink.py"),
 
-    # --- policies and datasets -------------------------------------------------
-    "rollout bench": (ADVANCED, "no-robot plausibility check of a policy's action chunks"),
-    "rollout contract": (ADVANCED, "reads a checkpoint's input/action contract"),
-    "serve start": (ADVANCED, "runs the async policy server explicitly"),
-    "serve stop": (ADVANCED, "stops the named server"),
-    "train run": (PRIMARY, "one training job"),
-    "train manifest": (ADVANCED, "renders or runs a job from a manifest"),
-    "train offline-eval": (ADVANCED, "scores saved checkpoints"),
-    "train profile": (ADVANCED, "this node's training profile"),
-    "train pause": (ADVANCED, "yields the GPU to a rollout"),
-    "train resume": (ADVANCED, "takes it back"),
-    "data hub": (PRIMARY, "the dataset archive"),
-    "data ds": (ADVANCED, "LeRobot dataset tools"),
-    "data tool-meta": (ADVANCED, "stamps a dataset with its tool identity"),
+    # --- body models -------------------------------------------------
     "body bootstrap": (ADVANCED, "one-time body-model cache setup"),
     "body audit": (ADVANCED, "hash audit of that cache"),
 
@@ -169,6 +143,7 @@ DISPOSITION: dict[str, tuple[str, str]] = {
     "drawingbot export": (EXPERIMENTAL, "replays native acquisition independently of compilation"),
     "drawingbot container": (EXPERIMENTAL, "packages and verifies the mounted-app acquisition runtime"),
     "inkmap dev": (PRIMARY, "the preview app on this machine"),
+    "inkmap replay-prepare": (ADVANCED, "prepares a local offline body replay"),
     "inkmap resolve": (ADVANCED, "resolves placement text to an anchor"),
     "inkmap release-prepare": (ADVANCED, "builds a gated release packet"),
     "inkmap release-audit": (ADVANCED, "verifies one"),

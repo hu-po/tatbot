@@ -21,7 +21,7 @@ def document(value):
 # differ only in where the tangential term is taken: at the current estimate
 # (`BrownConrady`) or at the estimate with the radial scale removed
 # (`BrownConradyInverse`). Ported so that deprojection needs no SDK wheel; the
-# checked-in `tests/fixtures/deprojection-sdk-table.json` pins the SDK's own
+# checked-in `scripts/tests/fixtures/deprojection-sdk-table.json` pins the SDK's own
 # answers for both models.
 DEPROJECTION_MODELS = ('None', 'BrownConrady', 'BrownConradyInverse')
 DEPROJECTION_ITERATIONS = 10
@@ -121,21 +121,6 @@ def color_depth_m(depth_m, rays, model, intrinsics):
     return np.where(np.isfinite(depth) & (depth > 0) & np.isfinite(result) & (result > 0), result, 0.)
 
 
-# The installed camera updates its intrinsics as it warms. Report the ray
-# change for diagnosis; a small thermal change is not a reason to hold a run.
-
-
-def optics_drift(intrinsics, saved):
-    """Largest ray-direction change from bound to live optics, in radians:
-    the focal scale for fx/fy and the principal-point offset over the focal length."""
-    focal = np.array([saved['fx'], saved['fy']], float)
-    live = np.array([intrinsics[k] for k in ('fx', 'fy', 'ppx', 'ppy')], float)
-    bound = np.array([saved[k] for k in ('fx', 'fy', 'cx', 'cy')], float)
-    if not np.isfinite([*live, *bound]).all() or min(focal) <= 0:
-        return np.inf
-    return float(np.max(np.abs(live-bound)/np.tile(focal, 2)))
-
-
 def require_calibrated_model(intrinsics, camera, device_serial=None):
     """Check the camera model identity; thermal focal drift is diagnostic."""
     saved, distortion = camera['intrinsics'], camera['distortion']
@@ -153,19 +138,6 @@ def require_calibrated_model(intrinsics, camera, device_serial=None):
     bound = camera.get('metadata', {}).get('device_serial')
     if bound and device_serial != bound:
         raise ValueError('active RGB-D device differs from bound calibration')
-
-
-def deproject_aligned(depth, units_m, intrinsics, model, depth_range):
-    raw = np.asarray(depth)
-    rays = camera_rays(json.dumps(intrinsics, sort_keys=True))
-    if (raw.dtype != np.uint16 or raw.shape != rays.shape[:2]
-            or not np.isfinite(units_m) or units_m <= 0):
-        raise ValueError('invalid aligned depth encoding, dimensions or units')
-    measured = raw.astype(float)*units_m
-    measured[raw == 65535] = 0
-    z = color_depth_m(measured, rays, model, intrinsics)
-    valid = (raw > 0) & (raw < 65535) & (measured >= depth_range[0]) & (measured <= depth_range[1]) & (z > 0)
-    return rays[valid]*z[valid, None]
 
 
 def verify_pair(color, depth):
@@ -196,7 +168,6 @@ def verify_pair(color, depth):
         raise ValueError('rgbd_adjacent_exposures')
 
 
-# Native wrist page-plane fitting, also used by the ROS owner and capture replay.
 def rgbd_frame(frame):
     """An aligned RGB-D frame's depth in metres on the colour pixels and its rays, checked as one exposure:
     ({"depth_m", "rays", "depth_range"}, warnings)."""
@@ -210,15 +181,13 @@ def rgbd_frame(frame):
     if da.get("aligned_to") != cm["sensor_name"]:
         raise ValueError("depth_alignment_unverified")
     verify_pair(cm, dm)
-    intr = da["intrinsics"]
-    intr = json.loads(intr) if isinstance(intr, str) else intr
+    intr = document(da["intrinsics"])
     if any(intr[key] != dm["profile"][key] for key in ("width", "height")):
         raise ValueError("depth_intrinsics_profile_mismatch")
     rays = camera_rays(json.dumps(intr, sort_keys=True))
     if depth.shape != rays.shape[:2] or depth.shape != frame["image"].shape[:2]:
         raise ValueError("aligned_depth_shape_mismatch")
-    color_intr = ca["intrinsics"]
-    color_intr = json.loads(color_intr) if isinstance(color_intr, str) else color_intr
+    color_intr = document(ca["intrinsics"])
     warnings = ["aligned_color_depth_intrinsics_disagree"] if color_intr != intr else []
     alignment = paired_alignment(ca, da, intr)
     depth = color_depth_m(depth, rays, alignment, intr)
@@ -237,6 +206,7 @@ def camera_intrinsics(intrinsics: dict, width: int, height: int) -> dict:
             'distortion_model': RS_DISTORTION_MODELS.get(str(intrinsics['model']))}
 
 
+# Wrist page-plane fitting and clearance checks (ROS session, capture replay, sim evaluation).
 def depth_points(depth_m: np.ndarray, k: np.ndarray, *, stride: int = 4, near_m: float = 0.07,
                  far_m: float = 0.5, intrinsics: dict | None = None) -> np.ndarray:
     """Sampled in-range pixels as native depth optical points (N, 3)."""
@@ -302,7 +272,7 @@ def wrist_clearance(fit, base_from_page, base_from_depth, base_from_tcp, *, fram
                     systematic_sigma_m=0.008):
     """One-capture tip-to-plane comparison. Common rigid upstream FK error cancels in relative distance.
 
-    This does not cancel camera/TCP mount error, tool flex, carriage state or cartridge phase. The
+    This does not cancel camera/TCP mount error, tool flex or cartridge phase. The
     unmeasured mount floor is kept separate from plane residual; no inverse-variance posterior is claimed.
     The fit comes from a prior-bounded ROI, so even relative clearance still depends on ROI identity.
     """

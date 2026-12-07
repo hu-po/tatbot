@@ -1,18 +1,20 @@
 """Immutable body-cache verification and bootstrap; stdlib and hash-only.
 
-Both bootstrap and the runtime loader verify through this module. Reviewed-spec
-policy belongs at each entry boundary; synthetic fixtures may exercise the same
-structural verifier without claiming a reviewed model identity.
+The body CLI (`bootstrap` and `audit`) and the SOMA bake subprocess verify
+through this module. Reviewed-spec policy belongs at each entry boundary;
+synthetic fixtures may exercise the same structural verifier without claiming a
+reviewed model identity.
 """
 
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import os
 import shutil
+from itertools import chain
 from pathlib import Path, PurePosixPath
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 from .canonical import ContractError, canonical_bytes, parse_json
@@ -125,10 +127,12 @@ def _safe_relative(raw: str) -> PurePosixPath:
     return path
 
 
-def _ensure_no_symlink_ancestors(path: Path) -> None:
-    for candidate in (path, *path.parents):
+def _ensure_no_symlink_ancestors(path: Path, *, through: Path | None = None) -> None:
+    for candidate in chain((path,), path.parents):
         if candidate.is_symlink():
             raise BodyCacheError("symlink", str(candidate))
+        if candidate == through:
+            break
 
 
 def _is_repository_root(path: Path) -> bool:
@@ -148,16 +152,6 @@ def _ensure_outside_repository(path: Path, code: str) -> None:
     for candidate in (resolved, *resolved.parents):
         if _is_repository_root(candidate):
             raise BodyCacheError(code, str(resolved))
-
-
-def _ensure_no_symlink(path: Path, root: Path) -> None:
-    current = path
-    while current != root.parent:
-        if current.is_symlink():
-            raise BodyCacheError("symlink", str(current))
-        if current == root:
-            break
-        current = current.parent
 
 
 def _fields(value: Any, path: str, required: set[str]) -> dict[str, Any]:
@@ -357,9 +351,7 @@ def load_spec(path: Path) -> tuple[dict[str, Any], str]:
         if not path.is_file():
             raise BodyCacheError("invalid_spec", "spec must be a regular UTF-8 JSON file")
         spec = _parse_json(path.read_text(encoding="utf-8"))
-    except BodyCacheError:
-        raise
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise BodyCacheError("invalid_spec", str(exc)) from exc
     return validate_spec(spec)
 
@@ -383,10 +375,7 @@ def validate_spec(spec: Any) -> tuple[dict[str, Any], str]:
         "software_lock",
         "security",
     }
-    unknown = sorted(set(spec) - required)
-    missing = sorted(required - set(spec))
-    if unknown or missing:
-        raise BodyCacheError("spec_fields", f"missing={missing}; unknown={unknown}")
+    _fields(spec, "spec", required)
     actual = hashlib.sha256(_canonical(spec, omit_digest=True)).hexdigest()
     if spec["content_sha256"] != actual:
         raise BodyCacheError("wrong_spec_hash", f"declared {spec['content_sha256']}; computed {actual}")
@@ -450,22 +439,29 @@ def _validate_denials(spec: dict[str, Any]) -> None:
     required_denials = {"SMPL/", "SMPLX/", "MANO/", "Anny/", "GarmentMeasurements/"}
     if not required_denials <= set(denied):
         raise BodyCacheError("denied_prefixes", "required model-family exclusions are missing")
+    prefixes = tuple(item.rstrip("/") + "/" for item in denied)
+    for entry in spec["assets"]:
+        if entry["path"].startswith(prefixes):
+            raise BodyCacheError("denied_path", entry["path"])
 
 
-def _inventory(root: Path) -> list[str]:
+def _check_inventory(root: Path, expected: set[str]) -> None:
     _ensure_no_symlink_ancestors(root)
     if not root.is_dir():
         raise BodyCacheError("missing_cache", str(root))
-    if root.is_symlink():
-        raise BodyCacheError("symlink", str(root))
-    result: list[str] = []
+    found: set[str] = set()
     for path in sorted(root.rglob("*")):
-        _ensure_no_symlink(path, root)
+        _ensure_no_symlink_ancestors(path, through=root)
         if path.is_file():
-            result.append(path.relative_to(root).as_posix())
+            found.add(path.relative_to(root).as_posix())
         elif not path.is_dir():
             raise BodyCacheError("special_file", str(path))
-    return result
+    unlisted = found - expected
+    if unlisted:
+        raise BodyCacheError("unlisted_file", ", ".join(sorted(unlisted)))
+    missing = expected - found
+    if missing:
+        raise BodyCacheError("missing_asset", ", ".join(sorted(missing)))
 
 
 def require_reviewed_digest(spec_digest: str) -> None:
@@ -488,36 +484,40 @@ def audit(
     return verify_cache(spec, cache_dir)
 
 
-def verify_cache(spec: dict[str, Any], cache_dir: Path) -> dict[str, Any]:
-    """Read and hash every asset immediately before any runtime deserialization."""
-    spec, spec_digest = validate_spec(spec)
-    _ensure_outside_repository(cache_dir, "cache_inside_repository")
-    allow = {entry["path"]: entry for entry in spec["assets"]}
-    found = _inventory(cache_dir)
-    expected = sorted([*allow, METADATA])
-    unlisted = sorted(set(found) - set(expected))
-    missing = sorted(set(expected) - set(found))
-    if unlisted:
-        raise BodyCacheError("unlisted_file", ", ".join(unlisted))
-    if missing:
-        raise BodyCacheError("missing_asset", ", ".join(missing))
-    denied = tuple(str(item).rstrip("/") + "/" for item in spec["denied_prefixes"])
-    for rel in found:
-        if rel.startswith(denied):
-            raise BodyCacheError("denied_path", rel)
+def _cache_metadata(spec: dict[str, Any], spec_digest: str) -> dict[str, Any]:
+    return {
+        "schema": "tatbot.body-cache/1",
+        "model_spec_sha256": spec_digest,
+        "asset_revision": spec["asset_source"]["revision"],
+        "assets": [entry["path"] for entry in spec["assets"]],
+    }
+
+
+def _verify_assets(
+    root: Path,
+    allow: dict[str, dict[str, Any]],
+    *,
+    require_readonly: bool = False,
+) -> list[dict[str, Any]]:
     verified = []
     for rel, entry in sorted(allow.items()):
-        path = cache_dir / rel
-        _ensure_no_symlink(path, cache_dir)
+        path = root / rel
+        _ensure_no_symlink_ancestors(path, through=root)
         size = path.stat().st_size
         if size != entry["size"]:
-            raise BodyCacheError("size_mismatch", f"{rel}: expected {entry['size']}, got {size}")
+            detail = f"{rel}: expected {entry['size']}, got {size}" if require_readonly else rel  # bootstrap: path only
+            raise BodyCacheError("size_mismatch", detail)
         digest = sha256_file(path)
         if digest != entry["sha256"]:
-            raise BodyCacheError("digest_mismatch", f"{rel}: expected {entry['sha256']}, got {digest}")
-        if path.stat().st_mode & 0o222:
+            detail = f"{rel}: expected {entry['sha256']}, got {digest}" if require_readonly else rel  # bootstrap: path only
+            raise BodyCacheError("digest_mismatch", detail)
+        if require_readonly and path.stat().st_mode & 0o222:
             raise BodyCacheError("mutable_cache", rel)
         verified.append({"path": rel, "size": size, "sha256": digest})
+    return verified
+
+
+def _verify_metadata(cache_dir: Path, expected: dict[str, Any]) -> None:
     metadata_path = cache_dir / METADATA
     if metadata_path.stat().st_mode & 0o222:
         raise BodyCacheError("mutable_cache", METADATA)
@@ -526,18 +526,62 @@ def verify_cache(spec: dict[str, Any], cache_dir: Path) -> dict[str, Any]:
         metadata = _parse_json(metadata_bytes.decode("utf-8"))
     except BodyCacheError as exc:
         raise BodyCacheError("invalid_metadata", f"{exc.code}: {exc.detail}") from exc
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise BodyCacheError("invalid_metadata", str(exc)) from exc
-    expected_metadata = {
-        "schema": "tatbot.body-cache/1",
-        "model_spec_sha256": spec_digest,
-        "asset_revision": spec["asset_source"]["revision"],
-        "assets": [entry["path"] for entry in spec["assets"]],
-    }
-    if metadata != expected_metadata:
+    if metadata != expected:
         raise BodyCacheError("metadata_mismatch", METADATA)
-    if metadata_bytes != _canonical(expected_metadata) + b"\n":
+    if metadata_bytes != _canonical(expected) + b"\n":
         raise BodyCacheError("noncanonical_metadata", METADATA)
+
+
+def _prepare_staging_path(cache_dir: Path) -> Path:
+    _ensure_no_symlink_ancestors(cache_dir)
+    if cache_dir.exists():
+        if not cache_dir.is_dir() or any(cache_dir.iterdir()):
+            raise BodyCacheError("cache_not_empty", str(cache_dir))
+        cache_dir.rmdir()
+    cache_dir.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_no_symlink_ancestors(cache_dir.parent)
+    staging = cache_dir.parent / f".{cache_dir.name}.bootstrap-{os.getpid()}"
+    if staging.exists():
+        raise BodyCacheError("staging_exists", str(staging))
+    return staging
+
+
+def _stage_and_replace(
+    source_dir: Path,
+    staging: Path,
+    cache_dir: Path,
+    allow: dict[str, dict[str, Any]],
+    metadata: dict[str, Any],
+) -> None:
+    try:
+        staging.mkdir(mode=0o700)
+        for rel, entry in sorted(allow.items()):
+            source = source_dir / rel
+            target = staging / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+            if target.stat().st_size != entry["size"] or sha256_file(target) != entry["sha256"]:
+                raise BodyCacheError("copy_verification_failed", rel)
+            target.chmod(0o444)
+        (staging / METADATA).write_bytes(_canonical(metadata) + b"\n")
+        (staging / METADATA).chmod(0o444)
+        os.replace(staging, cache_dir)
+    except Exception:
+        if staging.exists():
+            shutil.rmtree(staging)
+        raise
+
+
+def verify_cache(spec: dict[str, Any], cache_dir: Path) -> dict[str, Any]:
+    """Read and hash every asset before any model deserialization."""
+    spec, spec_digest = validate_spec(spec)
+    _ensure_outside_repository(cache_dir, "cache_inside_repository")
+    allow = {entry["path"]: entry for entry in spec["assets"]}
+    _check_inventory(cache_dir, {*allow, METADATA})
+    verified = _verify_assets(cache_dir, allow, require_readonly=True)
+    _verify_metadata(cache_dir, _cache_metadata(spec, spec_digest))
     return {
         "schema": "tatbot.body-audit/1",
         "status": "pass",
@@ -562,69 +606,14 @@ def bootstrap(
         require_reviewed_digest(spec_digest)
     _ensure_outside_repository(cache_dir, "cache_inside_repository")
     allow = {entry["path"]: entry for entry in spec["assets"]}
-    found = _inventory(source_dir)
-    unlisted = sorted(set(found) - set(allow))
-    missing = sorted(set(allow) - set(found))
-    if unlisted:
-        raise BodyCacheError("unlisted_file", ", ".join(unlisted))
-    if missing:
-        raise BodyCacheError("missing_asset", ", ".join(missing))
-    for rel, entry in sorted(allow.items()):
-        path = source_dir / rel
-        _ensure_no_symlink(path, source_dir)
-        if path.stat().st_size != entry["size"]:
-            raise BodyCacheError("size_mismatch", rel)
-        if sha256_file(path) != entry["sha256"]:
-            raise BodyCacheError("digest_mismatch", rel)
-    if cache_dir.exists():
-        if cache_dir.is_symlink():
-            raise BodyCacheError("symlink", str(cache_dir))
-        if not cache_dir.is_dir() or any(cache_dir.iterdir()):
-            raise BodyCacheError("cache_not_empty", str(cache_dir))
-        cache_dir.rmdir()
-    _ensure_no_symlink_ancestors(cache_dir.parent)
-    cache_dir.parent.mkdir(parents=True, exist_ok=True)
-    _ensure_no_symlink_ancestors(cache_dir.parent)
-    staging = cache_dir.parent / f".{cache_dir.name}.bootstrap-{os.getpid()}"
-    if staging.exists():
-        raise BodyCacheError("staging_exists", str(staging))
-    try:
-        staging.mkdir(mode=0o700)
-        for rel, entry in sorted(allow.items()):
-            source = source_dir / rel
-            target = staging / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, target)
-            if target.stat().st_size != entry["size"] or sha256_file(target) != entry["sha256"]:
-                raise BodyCacheError("copy_verification_failed", rel)
-            target.chmod(0o444)
-        metadata = {
-            "schema": "tatbot.body-cache/1",
-            "model_spec_sha256": spec_digest,
-            "asset_revision": spec["asset_source"]["revision"],
-            "assets": [entry["path"] for entry in spec["assets"]],
-        }
-        (staging / METADATA).write_bytes(_canonical(metadata) + b"\n")
-        (staging / METADATA).chmod(0o444)
-        os.replace(staging, cache_dir)
-    except Exception:
-        if staging.exists():
-            shutil.rmtree(staging)
-        raise
+    _check_inventory(source_dir, set(allow))
+    _verify_assets(source_dir, allow)
+    staging = _prepare_staging_path(cache_dir)
+    _stage_and_replace(source_dir, staging, cache_dir, allow, _cache_metadata(spec, spec_digest))
     return audit(spec_path, cache_dir, require_reviewed_spec=require_reviewed_spec)
 
 
 def public_refusal_code(code: str) -> str:
-    if code in {
-        "body_model_unpinned",
-        "body_asset_missing",
-        "body_asset_hash_mismatch",
-        "body_asset_path_denied",
-        "body_topology_mismatch",
-        "body_rest_surface_mismatch",
-        "body_units_or_axes_invalid",
-    }:
-        return code
     if code in _MISSING_CODES:
         return "body_asset_missing"
     if code in _HASH_MISMATCH_CODES:
@@ -658,8 +647,6 @@ def write_audit_report(payload: dict[str, Any], output: Path, cache_dir: Path) -
         _ensure_no_symlink_ancestors(output)
         cache_root = cache_dir.resolve(strict=True)
         output_root = output.resolve(strict=False)
-    except BodyCacheError:
-        raise
     except OSError as exc:
         raise BodyCacheError("evidence_write_failed", str(exc)) from exc
     report_target = output_root / "audit.json"
@@ -672,13 +659,14 @@ def write_audit_report(payload: dict[str, Any], output: Path, cache_dir: Path) -
         _ensure_no_symlink_ancestors(output)
         report = output / "audit.json"
         _ensure_no_symlink_ancestors(report)
-        with report.open("xb") as stream:
+        if report.exists():
+            raise BodyCacheError("evidence_exists", str(report))
+        with NamedTemporaryFile(dir=output) as stream:
             stream.write(_canonical(payload) + b"\n")
             stream.flush()
+            os.fchmod(stream.fileno(), 0o444)
             os.fsync(stream.fileno())
-        report.chmod(0o444)
-    except BodyCacheError:
-        raise
+            os.link(stream.name, report)
     except FileExistsError as exc:
         raise BodyCacheError("evidence_exists", str(output / "audit.json")) from exc
     except OSError as exc:

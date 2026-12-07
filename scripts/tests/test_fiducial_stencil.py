@@ -24,12 +24,17 @@ def sheet(layout):
 
 
 def sample(ink, record, page_xy):
-    """The ink at page-frame points (metres, y up), bilinear."""
+    """The ink at page-frame points (metres, y up), bilinear; off-skin NaN points sample outside the tile (0 ink)."""
     (ox, oy), (tw, th) = record["tile_origin_in_stencil_mm"], record["tile_mm"]
     ppm = stencil_tile.PPM
     sx = (page_xy[..., 0] * 1000 + tw / 2 + ox) * ppm - 0.5
     sy = (th / 2 - page_xy[..., 1] * 1000 + oy) * ppm - 0.5
-    return cv2.remap(ink, sx.astype(np.float32), sy.astype(np.float32), cv2.INTER_LINEAR, borderValue=0)
+    # Map non-finite coordinates outside the source bounds explicitly: cv2.remap maps NaN to borderValue on x86
+    # (cvFloor(NaN) == INT_MIN) but interpolates NaN on aarch64 (fcvtms(NaN) == 0).
+    finite = np.isfinite(sx) & np.isfinite(sy)
+    sx = np.where(finite, sx, -2.0).astype(np.float32)
+    sy = np.where(finite, sy, -2.0).astype(np.float32)
+    return cv2.remap(ink, sx, sy, cv2.INTER_LINEAR, borderValue=0)
 
 
 def on_skin(ink_alpha, seed=0):
@@ -52,15 +57,59 @@ def page_image(layout, tx, ty, turn_deg, ppm=5.0):
     return on_skin(sample(ink, record, p)), t, extent
 
 
+def in_view(t, extent, tx, ty, turn_deg, *, quiet_border=True):
+    """The markers page_image's image shows whole: each corner p of the moved print is seen at q = R^T (p - t).
+    With quiet_border (default), the marker's one-cell white quiet border (1 / FAMILIES[t.family][0] of its side
+    around each edge) must lie inside `extent` too: no detector is guaranteed to read a tag clipped inside its
+    quiet zone."""
+    c, s = np.cos(np.radians(turn_deg)), np.sin(np.radians(turn_deg))
+    scale = 1.0 + 2.0 / stencil_tile.FAMILIES[t.family][0] if quiet_border else 1.0
+
+    def whole(i):
+        pts = t.corners[i]
+        if scale != 1.0:
+            centre = pts.mean(axis=0)
+            pts = centre + (pts - centre) * scale
+        q = (pts - [tx, ty]) @ np.array([[c, -s], [s, c]])
+        return np.all((q >= extent[:2]) & (q <= extent[2:]))
+
+    return [i for i in sorted(t.ids) if whole(i)]
+
+
 @pytest.mark.parametrize("layout", sorted(stencil_tile.LAYOUTS))
 @pytest.mark.parametrize("move", [(0.0, 0.0, 0.0), (0.004, -0.003, 5.0), (-0.007, 0.002, -9.0)])
 def test_a_moved_print_reads_back_its_move(layout, move):
+    """Every marker the page image shows whole (tag plus its one-cell quiet border) is read. The image is the
+    believed page and 10 mm round it, so a move carries some past its edge: turned 9 deg, the 190 mm wrist band
+    swings each end ~15 mm across, and mini-36h11's marker 410 sits 0.2 mm inside the edge, clipping its 1.5 mm
+    quiet zone. A marker whose corners lie inside the edge with only part of its quiet border clipped may still be
+    read, so fit["ids"] sits between `in_view` (full quiet border) and `in_view(..., quiet_border=False)`."""
     image, t, extent = page_image(layout, *move)
     fit = stencil.fit(image, t, extent, 5.0)
-    assert fit["accepted"] and fit["markers"] >= len(t.ids) - 3
+    whole = in_view(t, extent, *move)
+    inside = in_view(t, extent, *move, quiet_border=False)
+    assert fit["accepted"] and whole and set(whole) <= set(fit["ids"]) <= set(inside)
     assert abs(fit["tx_m"] - move[0]) < 1e-4 and abs(fit["ty_m"] - move[1]) < 1e-4
     assert abs(np.degrees(fit["theta_rad"]) - move[2]) < 0.05
     assert fit["margin"] == 1.0 and fit["sides"] == ["markers"]
+
+
+def test_a_fit_made_for_a_point_weighs_the_markers_near_it_over_a_stretched_print():
+    _, _, t = sheet("forearm")
+    ids = sorted(t.ids)
+    left = min(float(t.corners[i][:, 0].min()) for i in ids)
+    # a print stretched 2% along x about its left edge: no one rigid move takes every marker home
+    seen = {i: t.corners[i] + np.c_[0.02 * (t.corners[i][:, 0] - left), np.zeros(4)] for i in ids}
+    at = seen[min(ids, key=lambda i: t.corners[i][:, 0].min())].mean(axis=0)   # a pen by the leftmost marker
+    alike, near = stencil.fit_points(seen, t), stencil.fit_points(seen, t, about=at, near_m=0.025)
+    assert near["ids"] == alike["ids"] and stencil.fit_points(seen, t, about=at)["tx_m"] == alike["tx_m"]
+
+    def miss(fit):   # how far the fit leaves the pen's point from its printed place
+        c, s = np.cos(fit["theta_rad"]), np.sin(fit["theta_rad"])
+        home = at - [0.02 * (at[0] - left), 0.0]
+        return float(np.linalg.norm(np.array([[c, -s], [s, c]]) @ at + [fit["tx_m"], fit["ty_m"]] - home))
+
+    assert miss(near) < 0.8 * miss(alike)
 
 
 def test_a_misread_marker_is_left_out():
@@ -491,3 +540,69 @@ def test_the_overhead_places_a_forearm_print_by_the_skin_under_its_centre():
     assert found["radius_m"] < 0.06 and turned_by(flat[:3, 2], pose[:3, 2]) > 5.0
     assert turned_by(found["camera_from_target"][:3, 2], pose[:3, 2]) < 2.0
     assert np.linalg.norm(found["camera_from_target"][:3, 3] - pose[:3, 3]) < 0.0007
+
+
+def _draw_tag(dictionary, tag_id: int, side_px: int) -> np.ndarray:
+    if hasattr(cv2.aruco, "generateImageMarker"):
+        return cv2.aruco.generateImageMarker(dictionary, tag_id, side_px)
+    return cv2.aruco.drawMarker(dictionary, tag_id, side_px)
+
+
+def test_subset_dictionary_preserves_max_correction_bits_and_matches_full_dictionary():
+    """Subsetting the AprilTag dictionary to the tile's allowed IDs preserves `maxCorrectionBits`, decodes the
+    same allowed IDs with identical corners, and never misclassifies a foreign disallowed code."""
+    from fiducials.detector import FiducialDetector, subset_dictionary
+
+    for family, allowed, foreign in (("apriltag_36h11", frozenset({3, 17, 42, 105, 512}), 200),
+                                     ("apriltag_16h5", frozenset({1, 5, 11, 22}), 19)):
+        base = tag_dictionary(family)
+        sub, lut = subset_dictionary(family, allowed)
+        assert lut is not None and lut.tolist() == sorted(allowed)
+        assert sub.markerSize == base.markerSize
+        assert sub.maxCorrectionBits == base.maxCorrectionBits
+        assert np.array_equal(sub.bytesList, base.bytesList[sorted(allowed)])
+
+        frame = np.full((240, 480), 235, np.uint8)
+        placed = [(sorted(allowed)[0], 30), (sorted(allowed)[-1], 190), (foreign, 350)]
+        for tid, x0 in placed:
+            frame[70:150, x0:x0 + 80] = _draw_tag(base, tid, 80)
+
+        cfg = DetectorConfig(min_side_px=10.0, refinement="edges", skin=True)
+        sub_det = FiducialDetector(allowed, cfg, family=family)
+        full_det = FiducialDetector(set(range(int(base.bytesList.shape[0]))), cfg, family=family)
+        sub_found = {d.tag_id: d.corners_px for d in sub_det.detect("cam", frame, 0)}
+        full_found = {d.tag_id: d.corners_px for d in full_det.detect("cam", frame, 0) if d.tag_id in allowed}
+        assert set(sub_found) == {sorted(allowed)[0], sorted(allowed)[-1]}
+        assert set(sub_found) == set(full_found)
+        for tid in sub_found:
+            np.testing.assert_allclose(sub_found[tid], full_found[tid], atol=1e-6)
+
+
+def test_refine_edges_batch_matches_single_and_rejects_degenerate_or_shifted_quads():
+    """Batch vectorized `refine_edges_batch` matches `refine_edges` subpixel corners on rotated synthetic tags
+    and rejects blank/degenerate or over-shifted quads."""
+    from fiducials.detector import refine_edges, refine_edges_batch
+
+    base = tag_dictionary("apriltag_36h11")
+    frame = np.full((260, 400), 230, np.uint8)
+    quads = []
+    for k, x0 in enumerate((40, 210)):
+        frame[60:160, x0:x0 + 100] = _draw_tag(base, 10 + k, 100)
+        quads.append(np.array([[x0 + 0.6, 59.5], [x0 + 99.4, 60.4],
+                               [x0 + 98.7, 159.3], [x0 + 0.3, 158.6]], dtype=np.float64))
+    blurred = cv2.GaussianBlur(frame, (3, 3), 0.7)
+    batch, ok = refine_edges_batch(blurred, np.stack(quads, axis=0))
+    assert ok.tolist() == [True, True]
+    for i, q in enumerate(quads):
+        single = refine_edges(blurred, q)
+        assert single is not None
+        np.testing.assert_allclose(batch[i], single, atol=1e-12)
+        x0 = 40 if i == 0 else 210
+        expected = np.array([[x0 - 0.5, 59.5], [x0 + 99.5, 59.5], [x0 + 99.5, 159.5], [x0 - 0.5, 159.5]])
+        assert float(np.max(np.linalg.norm(batch[i] - expected, axis=1))) < 0.35
+
+    blank = np.full((120, 120), 200, np.uint8)
+    _, blank_ok = refine_edges_batch(blank, np.array([[[20, 20], [80, 20], [80, 80], [20, 80]]], float))
+    assert blank_ok.tolist() == [False]
+    _, tight_ok = refine_edges_batch(blurred, np.stack(quads, axis=0), max_shift_px=0.05)
+    assert tight_ok.tolist() == [False, False]

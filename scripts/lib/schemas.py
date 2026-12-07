@@ -1,7 +1,7 @@
-"""The artifact schema table both languages read.
+"""The artifact schema table (`config/schemas.json`) and its ratchet.
 
 `config/schemas.json` is the source and this module is its reader. Registered families carry
-each artifact as `{"schema": <family>, "kind": <kind>, ...}`. The `legacy`
+each artifact's schema and the field named by the family's `keyed_by`. The `legacy`
 table maps each name written before the fold to its `[family, kind]`, so a run
 directory recorded under an old name still opens: `is_schema` accepts a legacy
 row exactly as it accepts the pair. Nothing here compares a date; the table is
@@ -26,9 +26,10 @@ PATH = ROOT / "config" / "schemas.json"
 
 SURFACE = "tatbot.session-surface/1"
 RECEIPT = "tatbot.receipt/1"
+TRACK_READING = "tatbot.track-reading/1"
 
 # The scan set: the fleet and stencil sources, never their test modules.
-SCAN_DIRS = ("rust/fleetctl/src", "rust/tatbot-arm/src")
+SCAN_DIRS = ("rust/fleetctl/src",)
 SCAN_GLOBS = ("scripts/lib/fleet_*.py",
               *(f"scripts/lib/{name}.py" for name in (
                   "live_inputs", "schemas", "tracking_rgb", "view_assets")))
@@ -60,17 +61,21 @@ def resolve(schema, kind=None):
     return tuple(row) if row else None
 
 
+def _kind_key(family):
+    return table()["families"].get(family, {}).get("keyed_by", "kind")
+
+
 def is_schema(document, family, kind):
-    """The document is `{schema: family, kind}` or a legacy name mapping to it."""
+    """The document carries this family and kind, or a legacy name mapping to them."""
     if not isinstance(document, dict) or not isinstance(document.get("schema"), str):
         return False
-    kind_field = document.get("kind")
+    kind_field = document.get(_kind_key(document["schema"]))
     return resolve(document["schema"], kind_field if isinstance(kind_field, str) else None) == (family, kind)
 
 
 def stamp(family, kind):
-    """`{"schema": family, "kind": kind}` to extend with the document's fields."""
-    return {"schema": family, "kind": kind}
+    """Schema and family-specific kind field to extend with the document's fields."""
+    return {"schema": family, _kind_key(family): kind}
 
 
 def _rust_test_lines(lines):

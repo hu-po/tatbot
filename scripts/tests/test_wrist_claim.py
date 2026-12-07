@@ -5,6 +5,8 @@ import threading
 import time
 from pathlib import Path
 
+import pytest
+
 LIB = Path(__file__).resolve().parents[1] / 'lib'
 sys.path.insert(0, str(LIB))
 
@@ -102,3 +104,68 @@ def test_a_claim_opens_anyway_after_a_feed_that_never_lets_go(tmp_path):
     assert 0.2 <= time.monotonic() - started < 2.0 and 'opening anyway' in said[0]
     claim.release()
     stuck.close()
+
+
+@pytest.mark.parametrize('outcome', ['raises', 'none'])
+def test_a_failed_or_empty_feed_start_releases_the_feed_lock(tmp_path, outcome):
+    """If IdleFeed.start() raises or returns None, _open() must not leave the feed lock held:
+    otherwise every later Claim stalls for its full wait_s."""
+    errors, attempts = [], 0
+
+    def start():
+        nonlocal attempts
+        attempts += 1
+        if outcome == 'raises':
+            raise RuntimeError('camera open failed')
+        return None
+
+    feed = wrist_claim.IdleFeed(start, root=tmp_path, quiet_s=0.0, poll_s=0.05, log=errors.append)
+    try:
+        _until(lambda: attempts >= 1 and (outcome != 'raises' or bool(errors)))
+        claim_log = []
+        claim = wrist_claim.Claim(root=tmp_path, wait_s=0.3, log=claim_log.append)
+        try:
+            assert claim_log == []
+            assert wrist_claim._free(tmp_path / 'feed')
+        finally:
+            claim.release()
+    finally:
+        feed.close()
+
+
+def test_a_failing_preview_close_still_releases_the_feed_lock(tmp_path):
+    """If preview.close() raises, IdleFeed._close() must still release the feed lock so later Claims do not stall."""
+    errors = []
+
+    class BrokenClose(Preview):
+        def close(self):
+            raise RuntimeError('camera close failed')
+
+    events = []
+    feed = wrist_claim.IdleFeed(lambda: BrokenClose(events), root=tmp_path, quiet_s=0.0, poll_s=0.05, log=errors.append)
+    try:
+        _until(lambda: events == ['opened'])
+        claim_log = []
+        claim = wrist_claim.Claim(root=tmp_path, wait_s=0.3, log=claim_log.append)
+        try:
+            assert claim_log == []
+            assert wrist_claim._free(tmp_path / 'feed')
+            assert any('camera close failed' in msg for msg in errors)
+        finally:
+            claim.release()
+    finally:
+        feed.close()
+
+
+def test_a_failed_claim_wait_releases_the_claims_lock(tmp_path, monkeypatch):
+    """If waiting for the feed raises inside Claim.__init__(), the claims lock must not stay held."""
+    real_free = wrist_claim._free
+
+    def broken_free(path):
+        raise OSError('feed probe failed')
+
+    monkeypatch.setattr(wrist_claim, '_free', broken_free)
+    with pytest.raises(OSError, match='feed probe failed') as exc:
+        wrist_claim.Claim(root=tmp_path, wait_s=0.5)
+    monkeypatch.setattr(wrist_claim, '_free', real_free)
+    assert exc.value and not wrist_claim.claimed(tmp_path)

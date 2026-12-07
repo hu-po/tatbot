@@ -1,5 +1,5 @@
-"""The station fix: a fresh roof-tag solve into an arm's frame, the refusal of anything older than its run, and
-the comparison that catches a palette moved between two fixes (probe-calibration plan, principle 8)."""
+"""The palette-tag fix in arm coordinates, its freshness checks with clock-skew tolerance, and the translation
+and rotation thresholds used to detect palette movement between fixes (ros/README.md section 7)."""
 from __future__ import annotations
 
 import math
@@ -25,10 +25,6 @@ def fix_at(xyz, yaw_deg=0.0, source="overhead_tag", utc="2026-09-28T16:00:00Z"):
     base_from_palette = rigid(xyz, yaw_deg)
     ball = (base_from_palette @ np.append(station.ball_in_palette(PALETTE), 1.0))[:3]
     return station.StationFix("left", base_from_palette, ball, utc, source)
-
-
-def test_the_ball_hangs_where_the_palette_urdf_puts_it():
-    assert np.allclose(station.ball_in_palette(PALETTE), [0.0, 0.0, 0.0556])
 
 
 @pytest.mark.parametrize('mutation', ['parent', 'moving', 'duplicate', 'missing'])
@@ -116,7 +112,7 @@ def _orthonormal(m):
 
 
 def seen(base_from_palette, noise_px=0.0, seed=0):
-    """The roof tag's corners as the D555 sees the palette at base_from_palette."""
+    """The palette tag's corners as the D555 sees the palette at base_from_palette."""
     import cv2
 
     tag = base_from_palette @ station.palette_from_tag(PALETTE) @ np.c_[MODEL, np.ones(4)].T
@@ -165,7 +161,7 @@ def test_the_depth_places_the_tag_where_the_light_moves_its_corners():
     corners, _ = station.level_pose(dim, K, np.zeros(5), camera_from_base, MODEL, palette_tag)
     ball = lambda pose: (pose @ np.append(station.ball_in_palette(PALETTE), 1.0))[:3]   # noqa: E731
     assert np.linalg.norm(ball(corners) - ball(truth)) > 0.006
-    tag = camera_from_base @ truth @ palette_tag      # the palette's roof, its plane in the depth
+    tag = camera_from_base @ truth @ palette_tag      # the palette tag's seat, its plane in the depth
     ys, xs = np.mgrid[0:360, 0:640]
     rays = np.stack([(xs - K[0, 2]) / K[0, 0], (ys - K[1, 2]) / K[1, 1], np.ones_like(xs, float)], -1)
     depth = (tag[:3, 2] @ tag[:3, 3]) / (rays @ tag[:3, 2])
@@ -190,15 +186,15 @@ def test_a_tag_not_standing_level_is_refused():
 def test_shots_average_into_one_fix_and_a_disagreeing_one_refuses_it():
     shots = [rigid([0.0952 + dx, 0.3116, 0.0202], yaw_deg=67.3 + dyaw) for dx, dyaw in
              ((0.0, 0.0), (0.0003, 0.05), (-0.0003, -0.05))]
-    fix = station.from_poses("right", shots, "2026-09-29T16:00:00Z", PALETTE, "overhead_tag", {"camera": "d555"})
+    fix = station.from_poses("xarm", shots, "2026-09-29T16:00:00Z", PALETTE, "overhead_tag", {"camera": "d555"})
     assert np.allclose(fix.ball, [0.0952, 0.3116, 0.0202 + 0.0556], atol=1e-6)
     assert fix.detail["shots"] == 3 and fix.detail["shot_spread_mm"] == pytest.approx(0.3, abs=1e-3)
     assert fix.source == "overhead_tag" and fix.detail["camera"] == "d555"
     with pytest.raises(ValueError, match="disagree"):
-        station.from_poses("right", [*shots, rigid([0.1002, 0.3116, 0.0202], yaw_deg=67.3)], "2026-09-29T16:00:00Z",
+        station.from_poses("xarm", [*shots, rigid([0.1002, 0.3116, 0.0202], yaw_deg=67.3)], "2026-09-29T16:00:00Z",
                            PALETTE, "overhead_tag")
     with pytest.raises(ValueError, match="no shot"):
-        station.from_poses("right", [], "2026-09-29T16:00:00Z", PALETTE, "overhead_tag")
+        station.from_poses("xarm", [], "2026-09-29T16:00:00Z", PALETTE, "overhead_tag")
 
 
 def test_a_fix_from_before_the_run_or_too_old_is_refused():
@@ -222,7 +218,7 @@ def test_a_moved_station_is_told_from_the_repeatability_of_its_source():
     assert moved["tolerance_m"] == station.MOVED_M["overhead_tag"]
     assert station.station_moved(before, fix_at([0.21, -0.27, 0.064], yaw_deg=1.0))["moved"]   # turned on the spot
     with pytest.raises(ValueError, match="two arms"):
-        station.station_moved(before, station.StationFix("right", before.base_from_palette, before.ball,
+        station.station_moved(before, station.StationFix("xarm", before.base_from_palette, before.ball,
                                                           before.measured_utc, before.source))
 
 
@@ -266,3 +262,69 @@ def test_estop_keep_out_covers_the_bottom_of_the_installed_housing():
         assert np.linalg.norm(np.array([*xy, -0.007]) - centre) <= radius
     # The actuator reaches Z47 with radius 16.
     assert np.linalg.norm(np.array([0.144, -0.051, 0.047]) - centre) <= radius
+
+
+@pytest.mark.parametrize("bad_against", ["other_arm", "missing", "incomplete", "nonfinite"])
+def test_station_fix_reports_not_ok_and_finalizes_when_against_fails(tmp_path, monkeypatch, capsys, bad_against):
+    """When --against names another arm's fix or a missing file, cli.fix must return 3 with ok=False and finalize."""
+    import json
+    import sys
+    from types import SimpleNamespace
+
+    from tatbot_calib import cli
+
+    current = station.StationFix("xarm", rigid([0.21, -0.27, 0.064]), np.array([0.21, -0.27, 0.12]),
+                                 "2026-09-28T16:00:00Z", "overhead_tag")
+    run_dir = tmp_path / "ros-station" / "20260928T160000Z-test-0001"
+    run_dir.mkdir(parents=True)
+    finalized, updated = [], []
+    fake_run = SimpleNamespace(
+        dir=run_dir,
+        update=lambda **kw: updated.append(kw),
+        finalize=lambda code, status="ok": finalized.append((code, status)),
+    )
+    monkeypatch.setitem(sys.modules, "tatbot_runlog", SimpleNamespace(init=lambda *a, **k: fake_run))
+    monkeypatch.setattr(cli, "measure", lambda repo, arm, shots, out_dir: current)
+    if bad_against == "other_arm":
+        earlier = tmp_path / "other.json"
+        earlier.write_text(json.dumps(fix_at([0.21, -0.27, 0.064]).as_dict()))
+        against = str(earlier)
+    elif bad_against in ("incomplete", "nonfinite"):
+        earlier = tmp_path / "bad.json"
+        record = current.as_dict()
+        if bad_against == "incomplete":
+            del record["ball"]
+        else:
+            record["ball"][2] = float("nan")
+        earlier.write_text(json.dumps(record))
+        against = str(earlier)
+    else:
+        against = str(tmp_path / "no-such-fix.json")
+    args = SimpleNamespace(arm="xarm", shots=8, against=against)
+    assert cli.fix(args) == 3
+    assert finalized == [(3, "fail")] and updated == [{"outcome": "fail"}]
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["ok"] is False and payload.get("message")
+
+
+def test_station_fix_finalizes_run_log_when_measure_raises_unexpected_error(tmp_path, monkeypatch):
+    """An unexpected exception during cli.fix must still update and finalize the run log as failed."""
+    import sys
+    from types import SimpleNamespace
+
+    from tatbot_calib import cli
+
+    run_dir = tmp_path / "ros-station" / "20260928T160000Z-test-0002"
+    run_dir.mkdir(parents=True)
+    finalized, updated = [], []
+    fake_run = SimpleNamespace(
+        dir=run_dir,
+        update=lambda **kw: updated.append(kw),
+        finalize=lambda code, status="ok": finalized.append((code, status)),
+    )
+    monkeypatch.setitem(sys.modules, "tatbot_runlog", SimpleNamespace(init=lambda *a, **k: fake_run))
+    monkeypatch.setattr(cli, "measure", lambda *a: (_ for _ in ()).throw(FileNotFoundError("missing stack.yaml")))
+    args = SimpleNamespace(arm="xarm", shots=8, against="")
+    with pytest.raises(FileNotFoundError, match="missing stack.yaml"):
+        cli.fix(args)
+    assert updated == [{"outcome": "fail"}] and finalized == [(1, "fail")]

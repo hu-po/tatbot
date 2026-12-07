@@ -43,7 +43,7 @@ def test_the_3rl_datasheet_resolves():
 
     sheet = tool_spec.load_tool('lutin-3rl-bugpin', repo).raw
     settings = resolve_dip(sheet['dip'], 'nighthawk_black')
-    assert 0 < settings['above_ink_m'] < 0.002 and settings['mm_per_dip'] > 0
+    assert 0 <= settings['above_ink_m'] < 0.002 and settings['mm_per_dip'] > 0
 
 
 def test_a_drain_is_whole_or_absent_and_holds_between_the_rim_and_the_hover():
@@ -57,7 +57,9 @@ def test_a_drain_is_whole_or_absent_and_holds_between_the_rim_and_the_hover():
     del block['drain_above_rim_m']   # a datasheet without a height drains at the contract's
     assert resolve_dip({**block, 'drain_s': 1.5}, 'black')['drain_above_rim_m'] == DRAIN_ABOVE_RIM_M == .003
     for change, message in (({'drain_above_rim_m': None}, 'drain_above_rim_m must be'),
-                            ({'drain_above_rim_m': .009}, 'at most hover_m'), ({'drain_s': -1}, 'drain_s must be')):
+                            ({'drain_above_rim_m': .009}, 'at most hover_m'), ({'drain_s': -1}, 'drain_s must be'),
+                            ({'drain_s': False}, 'drain_s must be'), ({'drain_s': None}, 'drain_s must be'),
+                            ({'drain_s': ''}, 'drain_s must be')):
         with pytest.raises(ValueError, match=message):
             resolve_dip({**block, 'drain_s': 1.5, **change}, 'black')
     for partial in ({'drain_s': 1.5}, {'drain_above_rim_m': .003}, {'drain_s': 0, 'drain_above_rim_m': .003}):

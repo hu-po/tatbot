@@ -32,8 +32,11 @@ from __future__ import annotations
 import argparse
 import functools
 import ipaddress
+import math
 import os
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -116,20 +119,22 @@ def cmd_load(args) -> int:
         return _die(f"unknown ink {args.ink!r} (known: {', '.join(inks)})")
     slot = palette[args.slot]
     usable = slot.size.capacity_ul * slot.size.usable_frac
-    if args.ul <= 0 or args.ul > usable:
-        return _die(f"{args.slot} ({slot.size.size_id}) takes at most {usable:.0f} uL usable, not {args.ul}")
+    prev = load[args.slot]
+    if not prev.fill_known and prev.ink_id:
+        return _die(f'{args.slot}: volume is unknown; use the owner palette declaration for its new measured level')
+    remaining = usable - prev.fill_ul
+    if not 0 < args.ul <= remaining:
+        return _die(f"{args.slot}: fill must be positive and fit the remaining {remaining:g} uL (got {args.ul:g})")
     inv = ink_spec.load_inventory(REPO)
     if args.bottle and args.bottle not in inv["bottles"]:
         return _die(f"unknown bottle {args.bottle!r}")
     if args.cap_stock and args.cap_stock not in inv["caps"]:
         return _die(f"unknown cap stock {args.cap_stock!r}")
-    prev = load[args.slot]
-    if not prev.fill_known and prev.ink_id:
-        return _die(f'{args.slot}: volume is unknown; use the owner palette declaration for its new measured level')
     if not prev.dry and prev.ink_id != args.ink:
         return _die(f"{args.slot} still holds {prev.ink_id}; `ink.py dump {args.slot}` first")
+    bottle = args.bottle or (prev.bottle if prev.ink_id == args.ink else None)
     load[args.slot] = ink_spec.SlotLoad(args.slot, args.ink, prev.fill_ul + float(args.ul),
-                                 args.bottle or prev.bottle, ink_spec._utc())
+                                 bottle, ink_spec.utc_stamp())
     path = ink_spec.write_palette_load(load, REPO)
     ink_spec.append_event("cap.fill", "real", slot=args.slot, ink_id=args.ink, ul=float(args.ul),
                          bottle=args.bottle, cap_stock=args.cap_stock)
@@ -150,7 +155,7 @@ def cmd_dump(args) -> int:
     if args.slot not in palette:
         return _die(f"unknown slot {args.slot!r}")
     prev = load[args.slot]
-    load[args.slot] = ink_spec.SlotLoad(args.slot, None, 0.0, None, ink_spec._utc())
+    load[args.slot] = ink_spec.SlotLoad(args.slot, None, 0.0, None, ink_spec.utc_stamp())
     ink_spec.write_palette_load(load, REPO)
     ink_spec.append_event("cap.dump", "real", slot=args.slot, ink_id=prev.ink_id,
                          ul_discarded=prev.fill_ul if prev.fill_known else None)
@@ -166,6 +171,8 @@ def cmd_bottle(args) -> int:
     if args.verb == "add":
         if args.id in bottles:
             return _die(f"bottle {args.id!r} exists")
+        if not 0 <= args.ml < math.inf:
+            return _die("bottle volume (--ml) must be finite and nonnegative")
         if args.ink not in ink_spec.load_inks(REPO):
             return _die(f"unknown ink {args.ink!r}")
         bottles[args.id] = {"ink": args.ink, "ml": args.ml, "purchased": args.purchased,
@@ -177,7 +184,7 @@ def cmd_bottle(args) -> int:
             return _die(f"unknown bottle {args.id!r}")
         b = bottles[args.id]
         if args.verb == "open":
-            b["opened"] = ink_spec._utc()[:10]
+            b["opened"] = ink_spec.utc_stamp()[:10]
             if b.get("remaining_ml") is None:
                 b["remaining_ml"] = b.get("ml")
             ink_spec.append_event("bottle.open", "real", bottle_id=args.id, ink_id=b.get("ink"))
@@ -208,10 +215,11 @@ def cmd_cartridge(args) -> int:
             return _die(f"unknown cartridge {args.id!r}")
         c = carts[args.id]
         if args.verb == "fit":
+            n = 1 if args.n is None else args.n
             if c.get("count") is not None:
-                c["count"] = max(0, c["count"] - args.n)
-            c["opened"] = c.get("opened") or ink_spec._utc()[:10]
-            ink_spec.append_event("cartridge.fit", "real", cartridge_id=args.id, n=args.n,
+                c["count"] = max(0, c["count"] - n)
+            c["opened"] = c.get("opened") or ink_spec.utc_stamp()[:10]
+            ink_spec.append_event("cartridge.fit", "real", cartridge_id=args.id, n=n,
                            tool_id=c.get("fits"))
         elif args.verb == "count":
             c["count"] = args.n
@@ -283,7 +291,7 @@ def cmd_reconcile(args) -> int:
         print(f"  {slot_id:24s} file {cur:7.1f}  replay {replayed:7.1f} uL{mark}")
         if args.write and mark:
             load[slot_id] = ink_spec.SlotLoad(slot_id, r.cap_ink.get(slot_id), replayed,
-                                       load[slot_id].bottle, ink_spec._utc())
+                                       load[slot_id].bottle, ink_spec.utc_stamp())
     print("bottles (uL poured into caps per the ledger):")
     for bid, used in r.bottle_used_ul.items():
         b = inv["bottles"].get(bid)
@@ -396,14 +404,11 @@ def cmd_mise(args) -> int:
     for spec in args.need or []:
         ink, _, ul = spec.partition("=")
         needs[ink] = float(ul or 0)
-    # --ink names the colour, --strokes-mm the length: fill needs from them
-    # BEFORE demanding that needs be non-empty, or the documented
-    # `--ink X --strokes-mm N` form is refused by the guard meant for
-    # `--strokes-mm` alone.
-    if args.ink and args.strokes_mm:
-        needs[args.ink] = pol.stroke_ul(args.strokes_mm, args.strokes_mm / max(args.speed_mm_s, 1e-6))
-    if args.strokes_mm and not needs:
-        return _die("--strokes-mm needs --need <ink>=<uL> or --ink <ink>")
+    if args.strokes_mm:
+        if not args.ink:
+            return _die("--strokes-mm needs --ink <ink>")
+        needs[args.ink] = needs.get(args.ink, 0.0) + pol.stroke_ul(
+            args.strokes_mm, args.strokes_mm / max(args.speed_mm_s, 1e-6))
     if args.program:
         if not args.ink:
             return _die("--program needs --ink <ink_id>: a program says where, not what colour")
@@ -430,6 +435,7 @@ def cmd_mise(args) -> int:
 def cmd_plan(args) -> int:
     tool = tool_spec.load_tool(args.tool_id, REPO)
     pol = ink_spec.policy_for(tool)
+    inks = ink_spec.load_inks(REPO)
     palette = ink_spec.load_palette(REPO)
     load = ink_spec.load_palette_load(REPO, palette)
     needs = []
@@ -440,13 +446,13 @@ def cmd_plan(args) -> int:
         needs.append(ink_spec.StrokeNeed(mm, s, ink))
     try:
         ink_spec.require_supply(pol, palette, load, needs_ink=True, tool_id=tool.tool_id)
-        plans = ink_spec.plan_dips(needs, pol, palette, load, tool_id=tool.tool_id)
+        plans = ink_spec.plan_dips(needs, pol, palette, load, tool_id=tool.tool_id, inks=inks)
     except ink_spec.InkSupplyError as exc:
         return _die(str(exc))
     total = sum(pol.stroke_ul(n.contact_mm, n.contact_s) for n in needs)
     print(f"{tool.tool_id} ({pol.mode}): {len(needs)} strokes cost {total:.2f} uL, {len(plans)} dips")
     for d in plans:
-        depth = ink_spec.dip_plunge_m(pol, palette[d.slot_id], load[d.slot_id].fill_ul)
+        depth = ink_spec.dip_plunge_m(pol, palette[d.slot_id], d.cap_fill_ul)
         print(f"  before stroke {d.before_stroke:3d}: {d.slot_id:24s} {d.reason:13s} "
               f"{d.charge_before_ul:.2f} -> {d.charge_after_ul:.2f} uL, plunge {depth * 1000:.1f} mm")
     return 0
@@ -478,12 +484,22 @@ def sync_source(nmap: dict, target: str) -> tuple[str, str]:
     return target, host
 
 
+def _copy_ledger(source: str, dest: Path) -> int:
+    with tempfile.TemporaryDirectory(dir=dest.parent) as scratch:
+        incoming = Path(scratch) / "ledger.jsonl"
+        cmd = ["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", source, str(incoming)]
+        result = subprocess.run(cmd, check=False, capture_output=True, text=True)
+        if result.returncode:
+            raise OSError(result.stderr.strip() or "copy failed")
+        count = len(ink_spec.read_events(incoming, include_remote=False))
+        incoming.replace(dest)
+        return count
+
+
 def cmd_sync(args) -> int:
     """Copy each node's ledger into <ledger dir>/remote/<node>.jsonl. The
     ledger is append-only and every event carries an id, so a copy is safe
     to re-pull and read_events counts each event once."""
-    import subprocess
-
     rdir = ink_spec.remote_ledger_dir()
     rdir.mkdir(parents=True, exist_ok=True)
     nmap = nodes.load(REPO)
@@ -491,14 +507,12 @@ def cmd_sync(args) -> int:
     for target in args.nodes:
         ssh, node = sync_source(nmap, target)
         dest = rdir / f"{node}.jsonl"
-        src = f"{ssh}:{args.remote_path}"
-        cmd = ["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", src, str(dest)]
-        r = subprocess.run(cmd, check=False, capture_output=True, text=True)
-        if r.returncode != 0:
-            print(f"  {target}: {r.stderr.strip() or 'copy failed'}", file=sys.stderr)
+        try:
+            n = _copy_ledger(f"{ssh}:{args.remote_path}", dest)
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            print(f"  {target}: {exc}", file=sys.stderr)
             rc = 1
             continue
-        n = len(ink_spec.read_events(dest, include_remote=False))
         print(f"  {target}: {n} event(s) -> {dest}")
     evs = ink_spec.read_events()
     print(f"ledger now sees {len(evs)} event(s) across local + {len(list(rdir.glob('*.jsonl')))} remote file(s)")
@@ -514,9 +528,15 @@ def _tool_arg(p: argparse.ArgumentParser) -> None:
                    help="the tool in the mount (default: $TATBOT_EE_TOOL)")
 
 
-def _require_tool(args, what: str) -> str | None:
-    if not args.tool_id:
-        return f"{what} needs --ee-tool <id> (or TATBOT_EE_TOOL): name the tool in the mount"
+def _validate_args(args) -> str | None:
+    if args.cmd in ("mise-en-place", "plan") and not args.tool_id:
+        return f"{args.cmd} needs --ee-tool <id> (or TATBOT_EE_TOOL): name the tool in the mount"
+    if args.cmd == "bottle" and args.verb == "add" and (not args.ink or args.ml is None):
+        return "bottle add needs --ink and --ml"
+    if args.cmd == "cartridge" and args.verb == "add" and (not args.spec or not args.needle_code or args.count is None):
+        return "cartridge add needs --spec, --needle-code and --count"
+    if args.cmd == "cartridge" and args.verb == "count" and args.n is None:
+        return "cartridge count needs <n>"
     return None
 
 
@@ -554,7 +574,7 @@ def main(argv=None) -> int:
     p.set_defaults(fn=cmd_cartridge)
     p.add_argument("verb", choices=["add", "fit", "count", "retire"])
     p.add_argument("id")
-    p.add_argument("n", nargs="?", type=int, default=1)
+    p.add_argument("n", nargs="?", type=int, default=None)
     p.add_argument("--spec")
     p.add_argument("--needle-code")
     p.add_argument("--count", type=int)
@@ -608,14 +628,9 @@ def main(argv=None) -> int:
     p.add_argument("--remote-path", default="tatbot-logs/ink/ledger.jsonl")
 
     args = ap.parse_args(argv)
-    if args.cmd in ("mise-en-place", "plan"):
-        why = _require_tool(args, args.cmd)
-        if why:
-            return _die(why)
-    if args.cmd == "bottle" and args.verb == "add" and (not args.ink or args.ml is None):
-        return _die("bottle add needs --ink and --ml")
-    if args.cmd == "cartridge" and args.verb == "add" and (not args.spec or not args.needle_code or args.count is None):
-        return _die("cartridge add needs --spec, --needle-code and --count")
+    why = _validate_args(args)
+    if why:
+        return _die(why)
     return args.fn(args)
 
 

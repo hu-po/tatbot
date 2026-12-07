@@ -1,9 +1,8 @@
 """A tool whose tip is a tube's end, on the station probe's ball: where each touch starts, and what a contact says.
 
-A tool the station can probe ends in a halo (its datasheet's `calibration.face_kind: halo`): a ring, the tube's
-end, around a hole. The laser pen's nose is a chrome ring 9.0 mm in radius outside, around a 7.7 mm hole with the
-lens recessed in it; a needle cartridge's is its tube's end, around the needles' exit. Contacts use the wall, never
-the hole:
+A tool the station can probe ends in a halo (its datasheet's `calibration.face_kind: halo`).
+On a needle cartridge, the halo is the tube's end around the needles' exit.
+The probe contacts the wall:
 
 - **side**: the tool moves across its own axis until the wall's side meets the ball. The ball's centre is then
   `side_radius` from the axis (the wall's radius + the ball's, less the trigger's bias). Opposed pairs cancel
@@ -32,16 +31,18 @@ import numpy as np
 from tatbot_description.transforms import rpy_matrix
 from tatbot_motion.timelaw import axis_rotation
 
+KEEP_OUT_CAP_M = 0.0025   # the original lateral overtravel checked on every touch route
 BALL_RADIUS_M = 0.001   # the probe's 2.000 mm ball (urdf/palette.urdf)
-ENVELOPE_CHECKED_M = 0.120   # the tool's envelope checked against the station up to here from the end: above it
-                             # the tool stands higher than every part, the roof tag's 60 mm over the ball included
+ENVELOPE_CHECKED_M = 0.120   # axial length sampled from the tool end when checking station clearance. On merged
+                             # palette v9 the highest modelled palette keep-out is the camera-mount post, 23 mm above
+                             # the probe-ball centre in the palette frame
 
 
 @dataclass(frozen=True)
 class Halo:
     """A rigid tube's end: its sides, with the axial reference on its ring. Metres."""
     wall_radius_m: float    # calibration.wall_radius_m: the ring's outside, where side touches meet the ball
-    hole_radius_m: float    # calibration.face_radius_m: the hole (the laser's lens face, a cartridge's bore)
+    hole_radius_m: float    # calibration.face_radius_m: the hole inside the ring
     rim_radius_m: float     # calibration.rim_touch_radius_m: an edge pass over a bore stops with the ball under it
     side_height_m: float    # calibration.side_touch_height_m: a side touch meets the ball this far up the wall
     envelope: tuple = ()    # ((h, r), ...): the tool's outside radius r, h up the axis from the end plane
@@ -73,7 +74,7 @@ class Halo:
 
     @property
     def hole_takes_ball(self) -> bool:
-        """A hole wider than the ball lets it rise inside, clear of the ring: the laser's does, a bore does not."""
+        """A hole wider than the ball lets it rise inside, clear of the ring."""
         return self.hole_radius_m > BALL_RADIUS_M
 
     def radius_at(self, h: float) -> float:
@@ -90,8 +91,8 @@ class Halo:
 
 @dataclass(frozen=True)
 class TouchPlan:
-    kind: str                 # side | search | edge | back
-    label: str                # e.g. "+d", "rim 120"
+    kind: str                 # side | search | edge
+    label: str                # e.g. "+d", "edge 74.0"
     start: np.ndarray         # tcp start pose (4x4, base)
     direction: np.ndarray     # unit, base
     prior_m: float            # the expected contact this far along the direction
@@ -139,7 +140,7 @@ def edge_pass(ball_xy_side: TouchPlan, end_height_m: float, prior_m: float | Non
                      ball_xy_side.prior_m if prior_m is None else prior_m)
 
 
-def route(here: np.ndarray, plan: TouchPlan, clearance_m: float, extra_m: float = 0.0025) -> list[np.ndarray]:
+def route(here: np.ndarray, plan: TouchPlan, clearance_m: float, extra_m: float = KEEP_OUT_CAP_M) -> list[np.ndarray]:
     """The end-plane centre's way for a goal: up to the clearance plane (motion.yaml probe.clearance_m) over the
     start, across, down to the start, then the touch's travel to its cap (the executor's station_via and
     plan_touch)."""

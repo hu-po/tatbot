@@ -3,12 +3,12 @@
 Every contact is a row of joints latched at the probe's edge. Through forward kinematics to the tool mount, the
 tip `a` and its axis `u` (both in the tool mount) land in the base, where the ball's centre `c` sits: the distance
 from c to the axis line is the contact's side radius (the wall's radius + the ball's, less the arm's give before
-the probe trips). The give differs with the push's direction: the WXAI's pairs at v11 read half-spans of 1.6 mm across
-its heading and 2.7 mm along it, and repeated (2026-09-30), so each attitude's pair axis (d, p) takes its own side
+the probe trips). Because compliance differs with push direction, each attitude's pair axis (d, p) takes its own side
 radius. A pair's midpoint, where both pushes give alike, carries the tip; its half-span, the give.
 
-Side contacts say nothing along the axis, and with upright attitudes only, the axis's tilt and the joint offsets
-trade off with the tip across it: the caller holds those with priors. Validation refits without each attitude group
+Side contacts say nothing along the axis, and with upright attitudes only, the axis's tilt trades off with the tip
+across it: the caller holds the tip's length and axis tilt with priors (joint offsets are not modelled here).
+Validation refits without each attitude group
 and predicts that group's contacts. Pure numpy and scipy; the forward kinematics is a callable.
 """
 from __future__ import annotations
@@ -135,6 +135,17 @@ def _sigma(result, n_contacts: int, n_params: int) -> dict:
     return {"tip_m": s[0:3].tolist(), "axis_rad": float(np.hypot(s[3], s[4])), "ball_m": s[5:8].tolist()}
 
 
+def _pair_residuals(contacts, distances) -> np.ndarray:
+    """Centre the distances for each pair axis within one held-out attitude."""
+    by_axis = {}
+    for contact, distance in zip(contacts, distances, strict=True):
+        by_axis.setdefault(contact.axis, []).append(distance)
+
+    radii = {axis: np.mean(values) for axis, values in by_axis.items() if len(values) >= 2}
+    return np.array([distance - radii[c.axis] for c, distance in zip(contacts, distances, strict=True)
+                     if c.axis in radii])
+
+
 def leave_one_group_out(contacts, frame_at, **kwargs) -> dict:
     """For each attitude group: refit without it and predict its contacts. {group: rms miss in metres}. With
     `per_axis` a held-out pair axis's own side radius is its contacts' mean distance to the predicted axis (the give
@@ -143,21 +154,11 @@ def leave_one_group_out(contacts, frame_at, **kwargs) -> dict:
     for group in sorted({c.group for c in contacts if c.group}):
         kept = [c for c in contacts if c.group != group]
         held = [c for c in contacts if c.group == group]
-        if len(kept) < 8 or not held:
+        if len(kept) < 8:
             continue
-        f = fit(kept, frame_at, **kwargs)
-        distance = _distances(f.tip, f.axis, f.ball, held, frame_at)
-        radius = {}
-        for i, c in enumerate(held):
-            radius.setdefault(_key(c, tuple(f.side_radii)), []).append(distance[i])
-        if kwargs.get("per_axis"):
-            # a pair axis with one contact predicts nothing (its own radius takes it all): an attitude skipped
-            # after one touch read 0.000 mm held out (blue, round 20)
-            radius = {key: float(np.mean(v)) for key, v in radius.items() if len(v) >= 2}
-        else:
-            radius = dict.fromkeys(radius, f.side_radius)
-        miss = np.array([distance[i] - radius[_key(c, tuple(f.side_radii))] for i, c in enumerate(held)
-                         if _key(c, tuple(f.side_radii)) in radius])
+        fitted = fit(kept, frame_at, **kwargs)
+        distances = _distances(fitted.tip, fitted.axis, fitted.ball, held, frame_at)
+        miss = _pair_residuals(held, distances) if kwargs.get("per_axis") else distances - fitted.side_radius
         if len(miss):
             out[group] = float(np.sqrt(np.mean(miss ** 2)))
     return out

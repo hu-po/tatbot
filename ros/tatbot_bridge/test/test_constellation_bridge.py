@@ -1,0 +1,157 @@
+"""Unit tests for tatbot_bridge.constellation and Bridge in page_source:=constellation."""
+from __future__ import annotations
+
+import json
+
+import numpy as np
+import pytest
+from tatbot_bridge import constellation
+
+
+def _envelope(**payload):
+    base = {
+        "frame": "world",
+        "source": "measured",
+        "capture_ns": 5_000_000_000,
+        "corners_world": {
+            "104": [[0.3, -0.05, 0.01], [0.312, -0.05, 0.01], [0.312, -0.038, 0.01], [0.3, -0.038, 0.01]],
+        },
+        "marker_count": 1,
+        "sigma_m": 0.0012,
+        "motion_authority": False,
+    }
+    return json.dumps({
+        "schema": constellation.SCHEMA,
+        "stamp": {"wall_ns": 5_000_000_123},
+        "payload": {**base, **payload},
+    })
+
+
+def test_parses_measured_and_lost_constellation_envelopes():
+    parsed = constellation.parse(_envelope())
+    assert parsed is not None
+    assert parsed["source"] == "measured"
+    assert parsed["stamp_ns"] == 5_000_000_123
+    assert parsed["capture_ns"] == 5_000_000_000
+    assert parsed["sigma_m"] == pytest.approx(0.0012)
+    assert set(parsed["corners_world"]) == {104}
+    assert parsed["corners_world"][104].shape == (4, 3)
+
+    lost = constellation.parse(_envelope(source="lost", corners_world={}, marker_count=0))
+    assert lost is not None
+    assert lost["source"] == "lost" and lost["corners_world"] == {}
+
+
+@pytest.mark.parametrize("payload", [
+    {"motion_authority": True},
+    {"frame": "camera"},
+    {"source": "guessed"},
+    {"source": "measured", "corners_world": {}},
+    {"source": "measured", "corners_world": None},
+    {"source": "lost", "corners_world": {"104": [[0, 0, 0]] * 4}},
+    {"corners_world": {"0104": [[0, 0, 0]] * 4}},
+    {"corners_world": {"999": [[0, 0, 0]] * 4}},
+    {"corners_world": {"104": [[0, 0]] * 4}},
+    {"corners_world": {"104": [[0, 0, float("nan")]] * 4}},
+    {"sigma_m": 0.0},
+    {"sigma_m": -0.001},
+])
+def test_rejects_authority_foreign_or_malformed_constellation(payload):
+    assert constellation.parse(_envelope(**payload)) is None
+
+
+@pytest.mark.parametrize("data", ["", "{", "[]", '{"schema": "tatbot.head-pose/1"}', b"\xff"])
+def test_rejects_junk_and_other_schemas(data):
+    assert constellation.parse(data) is None
+
+
+def test_base_from_world_corners_and_encode_ros_payload():
+    wfb = np.eye(4)
+    wfb[:3, 3] = [0.1, -0.2, 0.3]
+    corners_w = {104: np.array([[0.3, -0.1, 0.4], [0.312, -0.1, 0.4], [0.312, -0.088, 0.4], [0.3, -0.088, 0.4]])}
+    corners_b = constellation.base_from_world_corners(wfb, corners_w)
+    np.testing.assert_allclose(corners_b[104][0], [0.2, 0.1, 0.1])
+
+    parsed = constellation.parse(_envelope())
+    encoded = json.loads(constellation.encode_ros_payload(
+        parsed, frame="xarm/base_link", corners=corners_b, body_turns=[{"t": 1}],
+    ))
+    assert encoded["schema"] == constellation.SCHEMA
+    assert encoded["frame"] == "xarm/base_link"
+    assert encoded["body"] == {"turns": [{"t": 1}]}
+    assert "104" in encoded["corners"]
+
+
+def test_constellation_bridge_publishes_overhead_head_and_ee_without_pattern_id(tmp_path, monkeypatch):
+    rclpy = pytest.importorskip("rclpy")
+    from tatbot_bridge import head, stack
+    from tatbot_bridge import node as bridge_node
+    from tatbot_description import names
+
+    stack_cfg = tmp_path / "stack.yaml"
+    stack_cfg.write_text(
+        'format: tatbot-ros-stack\nversion: 1\narms: [xarm]\nhardware: mock\n'
+        'page:\n  source: constellation\n  body:\n    mode: "off"\n'
+    )
+    wfb = np.eye(4)
+    wfb[:3, 3] = [0.1, -0.2, 0.3]
+    monkeypatch.setattr(stack, "world_from_arm_base", lambda cfg, arm: wfb if arm == "xarm" else None)
+
+    subs = {}
+
+    class FakeBus:
+        def declare_subscriber(self, topic, cb):
+            subs[topic] = cb
+            return type("Sub", (), {"undeclare": lambda self: None})()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(stack, "open_bus", lambda endpoint: FakeBus())
+    rclpy.init(args=["--ros-args", "-p", f"config:={stack_cfg}", "-p", "page_source:=constellation",
+                     "-p", "bus_endpoint:=tcp/127.0.0.1:1"])
+    node = None
+    try:
+        node = bridge_node.Bridge()
+        assert node.source == "constellation"
+        assert node.sub is None and node.constellation_sub is not None
+        with pytest.raises(ValueError, match="no stencil sheet"):
+            node._choose_at("xarm,300,0")
+
+        published = {"constellation": [], "head": [], "ee": []}
+        node.constellation_pub = type("Pub", (), {"publish": lambda self, m: published["constellation"].append(m)})()
+        node.head_pub = type("Pub", (), {"publish": lambda self, m: published["head"].append(m)})()
+        node.ee_pubs["xarm"] = type("Pub", (), {"publish": lambda self, m: published["ee"].append(m)})()
+
+        class Smp:
+            def __init__(self, payload: bytes):
+                self.payload = type("P", (), {"to_bytes": lambda self: payload})()
+
+        subs[constellation.TOPIC](Smp(_envelope().encode()))
+        head_env = json.dumps({
+            "schema": head.SCHEMA,
+            "stamp": {"wall_ns": 5_000_000_000},
+            "payload": {"head_id": "overhead", "frame": "world", "source": "measured",
+                        "world_from_head": np.eye(4).tolist(), "motion_authority": False},
+        })
+        subs[head.TOPIC](Smp(head_env.encode()))
+        ee_env = json.dumps({
+            "payload": {"estimate": {
+                "status": "measured", "timestamp_ns": 5_000_000_000,
+                "world_from_ee": np.eye(4).tolist(), "translation_sigma_mm": 2.0,
+            }},
+        })
+        subs["tatbot/tracking/ee/xarm"](Smp(ee_env.encode()))
+
+        node._drain()
+        assert len(published["constellation"]) == 1
+        out = json.loads(published["constellation"][0].data)
+        assert out["frame"] == names.base_frame("xarm")
+        np.testing.assert_allclose(out["corners"]["104"][0], [0.2, 0.15, -0.29])
+        assert len(published["head"]) == 1 and published["head"][0].header.frame_id == names.base_frame("xarm")
+        assert len(published["ee"]) == 1 and published["ee"][0].header.frame_id == names.base_frame("xarm")
+        node.close()
+    finally:
+        if node is not None:
+            node.destroy_node()
+        rclpy.try_shutdown()

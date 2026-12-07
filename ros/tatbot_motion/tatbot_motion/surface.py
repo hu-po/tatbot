@@ -13,7 +13,7 @@ maps one to the other by unfolding the surface from the page's centre, triangle 
 alone (Inkmap's intrinsic unfold, web/inkmap/src/core/unfold.ts, on a regular grid). On the plane the chart is the
 identity, so a flat page plans exactly as before.
 
-Stdlib and numpy only.
+Stdlib and numpy only, but for a fit's solve (scipy's banded Cholesky, _Normal.solve).
 """
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ CHART_STEP_M = 0.001      # the chart's grid spacing
 CHART_MARGIN_M = 0.005    # the chart covers the fitted region and this much around it
 FOOT_ITERATIONS = 30      # PageSurface.foot's fixed point, until it moves less than FOOT_TOL_M: three left a point 10 mm
 FOOT_TOL_M = 1e-7         # over a 35 mm forearm's flank, 10 mm off the crest, 0.2 mm from its foot
+ALONG_MIN_COS = 0.2       # PageSurface.along's slant floor: floors -normal @ d at 0.2 (~78 deg from the normal, ~12 deg from the surface)
 KNOT_M = 0.004            # the field's knots are at most this far apart: a bend of 10 mm radius is met within 0.01 mm
 STIFFNESS = tuple(10.0 ** e for e in range(1, -7, -1))   # the bending penalties a fit chooses among, stiffest first
 STIFF_ENOUGH = 1.1        # ... the stiffest whose held-out error is within this of the best one's
@@ -83,6 +84,14 @@ class HeightField:
         four = np.arange(4)
         return self.coeffs[iy[:, None, None] + four[None, :, None], ix[:, None, None] + four[None, None, :]]
 
+    def value_and_gradient(self, xy) -> tuple[np.ndarray, np.ndarray]:
+        """(N,) heights and (N, 2) (dh/dx, dh/dy) in one spline lookup."""
+        iy, ix, weights, along_x, along_y = self._cells(xy)
+        patch = self._patch(iy, ix)
+        h = np.einsum("nab,nab->n", patch, weights)
+        g = np.stack([np.einsum("nab,nab->n", patch, along_x), np.einsum("nab,nab->n", patch, along_y)], axis=1)
+        return h, g
+
     def __call__(self, xy) -> np.ndarray:
         iy, ix, weights, _, _ = self._cells(xy)
         return np.einsum("nab,nab->n", self._patch(iy, ix), weights)
@@ -107,12 +116,14 @@ class HeightField:
         rows, columns = self.coeffs.shape
         step = (np.asarray(self.extent[2:]) - np.asarray(self.extent[:2])) / (np.array([columns, rows]) - 3)
 
-        def difference(n: int, order: int) -> np.ndarray:
-            return np.diff(np.eye(n), order, axis=0)
-        xx = np.kron(np.eye(rows), difference(columns, 2)) / step[0] ** 2
-        yy = np.kron(difference(rows, 2), np.eye(columns)) / step[1] ** 2
-        xy = np.kron(difference(rows, 1), difference(columns, 1)) / (step[0] * step[1])
-        return xx.T @ xx + 2.0 * xy.T @ xy + yy.T @ yy
+        def squared(n: int, order: int) -> np.ndarray:   # D'D of the order's differences over n coefficients
+            d = np.diff(np.eye(n), order, axis=0)
+            return d.T @ d
+        # (A kron B)'(A kron B) = A'A kron B'B: the forms' own products, never the whole differences' (1.7 s a
+        # field of 1584 coefficients, and a fit made it again for every hold it held out)
+        return (np.kron(np.eye(rows), squared(columns, 2)) / step[0] ** 4
+                + 2.0 * np.kron(squared(rows, 1), squared(columns, 1)) / (step[0] * step[1]) ** 2
+                + np.kron(squared(rows, 2), np.eye(columns)) / step[1] ** 4)
 
     def as_dict(self) -> dict:
         return {"extent": [float(v) for v in self.extent], "coeffs": self.coeffs.tolist(), "stiffness": self.stiffness}
@@ -132,75 +143,143 @@ class HeightField:
         return fit_height(np.c_[xy, h], extent=extent, stiffness=STIFFNESS[-1], min_points=1)
 
 
+class _Normal:
+    """fit_fields' weighted normal equations: a point's height is sixteen of its field's coefficients (column,
+    weight) and the unknowns every point may share, and the fields' bending is penalised."""
+
+    def __init__(self, z, weights, fields, extra=None, extra_penalty=None):
+        self.z, self.w = np.asarray(z, float), np.asarray(weights, float)
+        self.extra = np.zeros((len(self.z), 0)) if extra is None else np.asarray(extra, float)
+        self.extra_penalty = None if extra_penalty is None else np.asarray(extra_penalty, float)
+        if self.extra_penalty is not None and self.extra_penalty.shape != (self.extra.shape[1], self.extra.shape[1]):
+            raise ValueError(f"extra_penalty shape {self.extra_penalty.shape} does not match "
+                             f"{self.extra.shape[1]} shared unknowns")
+        self.blank = [_blank(extent) for _, _, extent in fields]
+        self.start = np.cumsum([0] + [f.coeffs.size for f in self.blank])
+        self.size = self.start[-1] + self.extra.shape[1]
+        self.column, self.weight = np.zeros((len(self.z), 16), int), np.zeros((len(self.z), 16))
+        self.bend = np.zeros((self.size, self.size))
+        for k, ((rows, xy, _), f) in enumerate(zip(fields, self.blank, strict=True)):
+            self.column[rows], self.weight[rows] = f.rows(xy)
+            self.column[rows] += self.start[k]
+            self.bend[self.start[k]:self.start[k + 1], self.start[k]:self.start[k + 1]] = f.bending()
+        # a coefficient meets, in a point or in the bending, only those within three rows of knots of it
+        self.band = min(self.start[-1] - 1, max(3 * f.coeffs.shape[1] + 3 for f in self.blank))
+
+    def normal(self, rows):
+        """The weighted normal equations of the points `rows`: (gram, right side, z's own square)."""
+        n = self.start[-1]
+        c, v, e, zw = self.column[rows], self.weight[rows], self.extra[rows], self.z[rows] * self.w[rows]
+        vw = v * self.w[rows, None]
+        gram = np.zeros((self.size, self.size))
+        pairs = (c[:, :, None] * n + c[:, None, :]).ravel()
+        gram[:n, :n] = np.bincount(pairs, (vw[:, :, None] * v[:, None, :]).ravel(), n ** 2).reshape(n, n)
+        rhs = np.r_[np.bincount(c.ravel(), (v * zw[:, None]).ravel(), n), e.T @ zw]
+        for j in range(e.shape[1]):
+            gram[:n, n + j] = gram[n + j, :n] = np.bincount(c.ravel(), (vw * e[:, j, None]).ravel(), n)
+        gram[n:, n:] = e.T @ (e * self.w[rows, None])
+        return gram, rhs, float(self.z[rows] @ zw)
+
+    def solve(self, gram, rhs, rho):
+        """The coefficients and shared unknowns under the bending penalty `rho`. The ridge only names an answer
+        where neither a point nor the bending reaches. The fields' block is banded and the shared unknowns border
+        it: a banded Cholesky and the border's Schur complement, 10 ms for a field of 1584 coefficients the dense
+        solve took 0.6 s over; that solve still answers a system the Cholesky finds not positive definite."""
+        from scipy.linalg import cho_solve_banded, cholesky_banded
+
+        n, trace = self.start[-1], np.trace(gram)
+        a = gram + rho * trace / max(np.trace(self.bend), 1e-300) * self.bend
+        a[np.diag_indices_from(a)] += 1e-12 * trace / len(rhs)
+        if self.extra_penalty is not None:
+            a[n:, n:] += self.extra_penalty
+        lower = np.zeros((self.band + 1, n))
+        for k in range(self.band + 1):
+            lower[k, :n - k] = np.diagonal(a[:n, :n], -k)
+        try:
+            inner = cho_solve_banded((cholesky_banded(lower, lower=True), True), np.c_[rhs[:n], a[:n, n:]])
+        except np.linalg.LinAlgError:
+            return np.linalg.solve(a, rhs)
+        if n == self.size:
+            return inner[:, 0]
+        shared = np.linalg.solve(a[n:, n:] - a[n:, :n] @ inner[:, 1:], rhs[n:] - a[n:, :n] @ inner[:, 0])
+        return np.r_[inner[:, 0] - inner[:, 1:] @ shared, shared]
+
+    def kept(self, coeffs, keep, reject_m: float) -> np.ndarray:
+        """Keep points with absolute residual below max(reject_m, 3 * 1.4826 * MAD), using residuals in `keep` for MAD."""
+        r = self.z - np.einsum("nk,nk->n", self.weight, coeffs[self.column]) - self.extra @ coeffs[self.start[-1]:]
+        mad = float(np.median(np.abs(r[keep] - np.median(r[keep]))))
+        return np.abs(r) < max(reject_m, 3.0 * 1.4826 * mad)
+
+
 def fit_fields(z, weights, fields, extra=None, *, groups=None, stiffness: float | None = None,
-               reject_m: float = 0.0008, rounds: int = 4) -> tuple[list[HeightField], np.ndarray]:
+               reject_m: float = 0.0008, rounds: int = 4, extra_penalty=None) -> tuple[list[HeightField], np.ndarray]:
     """Height fields through measured heights `z` (N,), robustly, with any unknowns that are linear in them.
 
     `fields`: [(rows, xy, extent)], one field per entry over the points `rows` (indices into z) at page (x, y).
     `extra` (N, E): columns of unknowns every point may share (a camera's turn: z = h(x, y) + extra @ e). Returns
-    the fields and e. Each round refits to the points within max(reject_m, 3 MADs) of the last. `weights` (N,)
-    favour points measured better.
+    the fields and e. Optional `extra_penalty` (E, E) adds a quadratic prior e' P e to the shared unknowns' normal
+    equations (None leaves the system untouched). The first round fits all points. Later rounds use the previous
+    fit's residual cutoff (_Normal.kept). `weights` (N,) favour points measured better.
 
     The bending penalty is `stiffness`, or chosen: the points are held out a part at a time (`groups` (N,), the
     hold each came from, so that what one hold saw is predicted from the others; else at random) and the stiffest
-    penalty that predicts them within STIFF_ENOUGH of the best is kept. One penalty serves every field."""
-    z, w = np.asarray(z, float), np.asarray(weights, float)
-    extra = np.zeros((len(z), 0)) if extra is None else np.asarray(extra, float)
-    blank = [_blank(extent) for _, _, extent in fields]
-    start = np.cumsum([0] + [f.coeffs.size for f in blank])
-    size = start[-1] + extra.shape[1]
-    # a point's height is sixteen of its field's coefficients (column, weight), and the shared unknowns
-    column, weight = np.zeros((len(z), 16), int), np.zeros((len(z), 16))
-    for k, (rows, xy, _) in enumerate(fields):
-        column[rows], weight[rows] = blank[k].rows(xy)
-        column[rows] += start[k]
-    bend = np.zeros((size, size))
-    for k, f in enumerate(blank):
-        bend[start[k]:start[k + 1], start[k]:start[k + 1]] = f.bending()
-    fold = np.random.default_rng(0).integers(0, FOLDS, len(z)) if groups is None else np.asarray(groups) % FOLDS
-
-    def normal(rows):
-        """The weighted normal equations of the points `rows`: (gram, right side, z's own square)."""
-        c, v, e, zw = column[rows], weight[rows], extra[rows], z[rows] * w[rows]
-        vw = v * w[rows, None]
-        gram = np.zeros((size, size))
-        pairs = (c[:, :, None] * start[-1] + c[:, None, :]).ravel()
-        gram[:start[-1], :start[-1]] = np.bincount(
-            pairs, (vw[:, :, None] * v[:, None, :]).ravel(), start[-1] ** 2).reshape(start[-1], start[-1])
-        rhs = np.r_[np.bincount(c.ravel(), (v * zw[:, None]).ravel(), start[-1]), e.T @ zw]
-        for j in range(extra.shape[1]):
-            gram[:start[-1], start[-1] + j] = gram[start[-1] + j, :start[-1]] = np.bincount(
-                c.ravel(), (vw * e[:, j, None]).ravel(), start[-1])
-        gram[start[-1]:, start[-1]:] = e.T @ (e * w[rows, None])
-        return gram, rhs, float(z[rows] @ zw)
-
-    def solve(gram, rhs, rho):   # the ridge only names an answer where neither a point nor the bending reaches
-        size = np.trace(gram)
-        penalty = rho * size / max(np.trace(bend), 1e-300) * bend
-        return np.linalg.solve(gram + penalty + 1e-12 * size / len(rhs) * np.eye(len(rhs)), rhs)
+    penalty that predicts them within STIFF_ENOUGH of the best is kept. With only one populated hold the fit
+    holds out points within that hold. One penalty serves every field."""
+    eq = _Normal(z, weights, fields, extra, extra_penalty=extra_penalty)
+    z = eq.z
+    fold = (np.random.default_rng(0).integers(0, FOLDS, len(z)) if groups is None
+            else np.unique(np.asarray(groups), return_inverse=True)[1] % FOLDS)
 
     def choose(keep) -> float:
-        parts = [normal(keep & (fold == k)) for k in range(FOLDS)]
+        parts = [eq.normal(mask) for k in range(FOLDS) if (mask := keep & (fold == k)).any()]
+        if len(parts) < 2:
+            rand = np.random.default_rng(0).integers(0, FOLDS, len(z))
+            parts = [eq.normal(mask) for k in range(FOLDS) if (mask := keep & (rand == k)).any()]
+        if len(parts) < 2:
+            return STIFFNESS[0]
         gram, rhs = sum(p[0] for p in parts), sum(p[1] for p in parts)
         missed = []
         for rho in STIFFNESS:
-            fits = [(solve(gram - g, rhs - r, rho), g, r, zz) for g, r, zz in parts]
-            missed.append(sum(zz - 2.0 * c @ r + c @ g @ c for c, g, r, zz in fits))
+            fits = [(eq.solve(gram - g, rhs - r, rho), g, r, zz) for g, r, zz in parts]
+            # On a level skin the three terms of a squared residual can cancel to just below zero.
+            missed.append(sum(max(zz - 2.0 * c @ r + c @ g @ c, 0.0) for c, g, r, zz in fits))
         return next(rho for rho, miss in zip(STIFFNESS, missed, strict=True) if miss <= STIFF_ENOUGH ** 2 * min(missed))
 
     keep = np.ones(len(z), bool)
-    coeffs = np.zeros(size)
+    coeffs = np.zeros(eq.size)
     for _ in range(rounds):
         if stiffness is None:
             stiffness = choose(keep)
-        gram, rhs, _ = normal(keep)
-        coeffs = solve(gram, rhs, stiffness)
-        r = z - np.einsum("nk,nk->n", weight, coeffs[column]) - extra @ coeffs[start[-1]:]
-        mad = float(np.median(np.abs(r[keep] - np.median(r[keep]))))
-        keep = np.abs(r) < max(reject_m, 3.0 * 1.4826 * mad)
-    out = [HeightField(f.extent, coeffs[start[k]:start[k + 1]].reshape(f.coeffs.shape), float(stiffness))
-           for k, f in enumerate(blank)]
-    return out, coeffs[start[-1]:]
+        gram, rhs, _ = eq.normal(keep)
+        coeffs = eq.solve(gram, rhs, stiffness)
+        keep = eq.kept(coeffs, keep, reject_m)
+    out = [HeightField(f.extent, coeffs[eq.start[k]:eq.start[k + 1]].reshape(f.coeffs.shape), float(stiffness))
+           for k, f in enumerate(eq.blank)]
+    return out, coeffs[eq.start[-1]:]
+
+
+def held_out(points, weights, groups, height: HeightField, reject_m: float = 0.0008,
+             rounds: int = 4) -> dict[int, HeightField]:
+    """The field fit_height gives without each of `groups` (N,) in turn, over `height`'s extent at its stiffness:
+    {group: the field the rest give}. The rest's normal equations are the whole set's less the group's own and less
+    those of the few points a round leaves out, so a round is one solve: fitted afresh for each of 31 holds they
+    took 100 s of a set-up's 128 s, the arm standing at its last hold (2026-11-15)."""
+    pts, groups = np.asarray(points, float).reshape(-1, 3), np.asarray(groups)
+    eq = _Normal(pts[:, 2], weights, [(np.arange(len(pts)), pts[:, :2], height.extent)])
+    gram, rhs, _ = eq.normal(np.ones(len(pts), bool))
+    out = {}
+    for group in np.unique(groups):
+        rest = groups != group
+        if not rest.any():
+            continue
+        own, right, _ = eq.normal(~rest)
+        keep = rest
+        for _ in range(rounds):
+            less, less_right, _ = eq.normal(rest & ~keep)
+            coeffs = eq.solve(gram - own - less, rhs - right - less_right, height.stiffness)
+            keep = rest & eq.kept(coeffs, keep, reject_m)
+        out[int(group)] = HeightField(height.extent, coeffs.reshape(height.coeffs.shape), height.stiffness)
+    return out
 
 
 def fit_height(points, weights=None, *, extent=None, groups=None, stiffness: float | None = None,
@@ -254,8 +333,8 @@ class Chart:
 
 
 def unfold(height: HeightField, step: float = CHART_STEP_M, margin: float = CHART_MARGIN_M) -> Chart:
-    """The chart by unfolding the surface over a grid from the vertex nearest the page's origin: the seed's two
-    triangles laid flat with their first edge along +x, then breadth first every triangle across a placed edge, its
+    """The chart by unfolding the surface over a grid from the vertex nearest the page's origin: the seed's first
+    triangle laid flat with its first edge along +x, then breadth first every triangle across a placed edge, its
     third vertex placed from the edge's two by its 3D edge lengths, on the far side from the triangle already there.
     A vertex keeps the first place it got (nearest the seed). Exact on a developable surface; on a doubly curved one
     the walk's paths disagree by the curvature they enclose (millimetres over a palm), which is the print's own
@@ -359,13 +438,20 @@ class PageSurface:
         n = np.column_stack([-g[:, 0], -g[:, 1], np.ones(len(g))])
         return n / np.linalg.norm(n, axis=1, keepdims=True)
 
+    def lift_local(self, uv) -> tuple[np.ndarray, np.ndarray]:
+        """((N, 3) page-frame surface points over print points uv, (N, 3) page-frame unit normals)."""
+        xy = self.chart.to_plane(uv)
+        h, g = self.height.value_and_gradient(xy)
+        n = np.column_stack([-g[:, 0], -g[:, 1], np.ones(len(g))])
+        n = n / np.linalg.norm(n, axis=1, keepdims=True)
+        return np.column_stack([xy, h]), n
+
     def lift(self, uv, offset_m=0.0) -> tuple[np.ndarray, np.ndarray]:
         """((N, 3) base points `offset_m` (one, or one per point) along the surface's normal over print points uv,
         (N, 3) base unit normals)."""
-        xy = self.chart.to_plane(uv)
-        h = self.height(xy)
-        n = self.normals_page(xy)
-        local = np.column_stack([xy, h]) + np.asarray(offset_m, float).reshape(-1, 1) * n
+        local, n = self.lift_local(uv)
+        if not (isinstance(offset_m, (int, float)) and offset_m == 0.0):
+            local = local + np.asarray(offset_m, float).reshape(-1, 1) * n
         return (local @ self.base[:3, :3].T + self.base[:3, 3]), n @ self.base[:3, :3].T
 
     def height_over(self, point_base) -> tuple[float, np.ndarray]:
@@ -388,12 +474,31 @@ class PageSurface:
         gaps[on] = self._feet(local[on])[1]
         return gaps
 
+    def along(self, point_base, direction_base) -> tuple[np.ndarray, float]:
+        """(the print point (u, v) where the line from a base point along `direction_base` meets the surface, the
+        distance along it, m): a pen's foot down its own axis, where its needle comes down. The normal's foot of a pen
+        tilted t to the skin lies height x tan(t) aside of it, and two estimates of the normal (the print's markers,
+        the holds' field) that differ by a few degrees put a 10 mm hover's two feet 2.2 mm rms apart over a medium print
+        on the curved mount, against 0.9 mm down the pen's axis (25 holds, 2026-11-19)."""
+        p, d = np.asarray(point_base, float), np.asarray(direction_base, float)
+        d = d / np.linalg.norm(d)
+        if float(self.height_over(p)[1] @ d) > 0.0:   # either way along the line: toward the surface
+            d = -d
+        s = 0.0
+        for _ in range(FOOT_ITERATIONS):   # step along the line by the height over the surface, over its slant
+            gap, normal = self.height_over(p + s * d)
+            step = gap / max(-float(normal @ d), ALONG_MIN_COS)
+            s += step
+            if abs(step) < FOOT_TOL_M:
+                break
+        return self.foot(p + s * d)[0], s
+
     def foot(self, point_base) -> tuple[np.ndarray, float, np.ndarray]:
         """(the print point (u, v) of the surface under a base point, along the surface's normal there; the point's
         height over it; that unit normal in the base). Far over a curved skin the fixed point below diverges: a tip
         42 mm over a forearm's field ran off its extent, and the height it brought back held a landing as one at the
         skin (2026-10-23). An iterate that runs away (non-finite, or ending off the fitted extent from a point
-        over it) takes the field's nearest point instead (_nearest); every other foot is the fixed point's."""
+        over it, or wandering off the field from its chart margin) takes the field's nearest point instead (_nearest)."""
         xy, gap, n = self._feet(self._local(point_base))
         return self.chart.to_chart(xy)[0], float(gap[0]), n[0] @ self.base[:3, :3].T
 
@@ -404,13 +509,22 @@ class PageSurface:
     def _feet(self, local: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """foot's fixed point for page-frame points (N, 3), each iterated until its own end: ((N, 2) the base-plane
         feet, (N,) the points' heights over them, (N, 3) the page-frame unit normals there)."""
+        if self.flat and np.isfinite(local).all():
+            return local[:, :2].copy(), local[:, 2].astype(float), np.broadcast_to([0.0, 0.0, 1.0], local.shape).copy()
         x0, y0, x1, y1 = self.height.extent
-        lo, hi = np.array([x0, y0]) - CHART_MARGIN_M, np.array([x1, y1]) + CHART_MARGIN_M
+        ex_lo, ex_hi = np.array([x0, y0]), np.array([x1, y1])
+        lo, hi = ex_lo - CHART_MARGIN_M, ex_hi + CHART_MARGIN_M
 
         def within(xy) -> np.ndarray:
             return np.all((lo <= xy) & (xy <= hi), axis=1)
 
-        over, xy, going = within(local[:, :2]), local[:, :2].copy(), np.ones(len(local), bool)
+        def in_extent(xy) -> np.ndarray:
+            return np.all((ex_lo <= xy) & (xy <= ex_hi), axis=1)
+
+        over, xy, going = in_extent(local[:, :2]), local[:, :2].copy(), np.ones(len(local), bool)
+        collar = within(xy) & ~over
+        settled = np.zeros(len(local), bool)
+        left_chart = np.zeros(len(local), bool)
         with np.errstate(over="ignore", invalid="ignore"):   # a diverging iterate is caught below, not warned of
             for _ in range(FOOT_ITERATIONS):   # the foot of the normal through the point, from its shadow on the plane
                 if not going.any():
@@ -420,11 +534,16 @@ class PageSurface:
                 step = at[:, :2] - (at[:, 2] - self.height(last))[:, None] * n[:, :2] / np.maximum(n[:, 2], 1e-6)[:, None]
                 moved = np.linalg.norm(step - last, axis=1)
                 xy[going] = step
-                going[going] = ~((moved < FOOT_TOL_M) | ~np.isfinite(moved) | (over[going] & ~within(step)))
+                settled[going] = moved < FOOT_TOL_M
+                left_chart[going] |= ~within(step)
+                going[going] = ~(settled[going] | ~np.isfinite(moved) | (over[going] & left_chart[going]))
         # past its extent the field is the plane it left along, where a runaway iterate can come to rest: a foot
         # there, from a point over the field, is not one
-        fitted = np.all((lo + CHART_MARGIN_M <= xy) & (xy <= hi - CHART_MARGIN_M), axis=1)
-        for i in np.flatnonzero(~np.isfinite(xy).all(axis=1) | (over & ~fitted)):
+        # A shadow just outside the fitted edge can settle on either side of it.
+        # A bounded iterate ending inside the fit keeps its precision even when it used the full budget.
+        outside = ~in_extent(xy)
+        runaway = (over & outside) | (collar & ~settled & (left_chart | outside))
+        for i in np.flatnonzero(~np.isfinite(xy).all(axis=1) | runaway):
             xy[i] = self._nearest(local[i])
         n = self.normals_page(xy)
         return xy, np.einsum("ij,ij->i", local - np.c_[xy, self.height(xy)], n), n

@@ -19,12 +19,25 @@ cannot see those users; the free-memory reading can. Free memory comes from
 `nvidia-smi`, or from /proc/meminfo `MemAvailable` on a unified-memory node,
 whose `nvidia-smi` reports no memory figures. A request larger than the lease
 could ever hand out is a ValueError at once, never a wait, even while every slot
-is held.
+is held. A card the host cannot read (nvidia-smi fails, hangs or is missing)
+raises MemoryUnreadableError, a ValueError that names a fault of the node.
 
 Busy. `acquire(mib)` raises BlockingIOError at once when no slot can be
 granted; the tatbot CLI maps that to exit 6, and a unit test SKIPs on it. A run
 that should wait passes `wait_s` and joins a bounded first-come queue; it gets
 the same error if the queue is full or the wait runs out.
+
+Priority. A waiter that passes `priority=True` (CI's GPU suites) queues ahead
+of every ordinary waiter, first-come among its own kind, and only its own kind
+counts toward its queue bound. Its ticket's name starts with a zero timestamp,
+so it sorts first by name, which is how every version of this module orders
+the queue: a sitting that imported an older copy still lets it go first.
+Priority changes only who is granted the next free slot. A slot is still one
+exclusive flock, memory admission still applies, and no holder is ever
+preempted. A waiter may pass `cancelled`, a callable polled while it waits; when
+it returns true, `acquire` withdraws the ticket and raises InterruptedError.
+`occupancy` reads the holders and the queue, in grant order, without reading
+memory: CI's status shows a waiting GPU suite's place from it.
 
 Files live under $TATBOT_GPU_LEASE_DIR, else <XDG state>/tatbot/gpu-lease. They
 never go in /tmp, which systemd's PrivateTmp hides from services.
@@ -41,8 +54,8 @@ where a node's GPU users log in as different users.
 
 STDLIB ONLY, like tatbot_paths: the CLI, the tests and the engine environments
 all import it. `python3 scripts/lib/gpu_lease.py status` prints this node's
-lease; `hold --mib N [--wait-s S] -- CMD...` runs CMD under a slot and exits 6
-when the lease is busy.
+lease; `hold --mib N [--wait-s S] -- CMD...` runs CMD under a slot, exits 6
+when the lease is busy, and exits 5 when the host cannot read its GPU.
 """
 
 from __future__ import annotations
@@ -61,7 +74,9 @@ from pathlib import Path
 import tatbot_paths
 
 MAX_QUEUE = 4  # waiters past this are refused at once: each one may wait the full wait_s
+PRIORITY = f"{0:020d}-"  # a priority ticket's name prefix: a zero timestamp sorts before every ordinary ticket
 POLL_S = 2.0
+EXIT_HW_UNREACHABLE = 5  # tatbot_cli.EXIT_HW_UNREACHABLE: the host cannot read its GPU card
 EXIT_BUSY = 6  # tatbot_cli.EXIT_BUSY
 _RECORD_KEYS = {"slots", "reserve_mib", "unified"}
 _NVIDIA_SMI = ("nvidia-smi", "--query-gpu=memory.total,memory.free", "--format=csv,noheader,nounits")
@@ -135,13 +150,40 @@ def parse_meminfo(text: str) -> dict:
     return {"total_mib": values["MemTotal"], "free_mib": values["MemAvailable"], "source": "meminfo"}
 
 
+class MemoryUnreadableError(ValueError):
+    """The host could not read its card: nvidia-smi failed, hung or is missing.
+
+    A fault of the node (a driver/library mismatch after a package upgrade
+    exits 18), not of the request or the record. A ValueError, so every caller
+    that caught the old reading error still catches it; CI reports a run that
+    met it as INCOMPLETE, not ERROR."""
+
+
+def nvidia_smi_error(reply: subprocess.CompletedProcess[str]) -> str:
+    """Format a non-zero nvidia-smi exit, falling back to stdout and hinting on exit 18."""
+    lines = [
+        line.strip()
+        for stream in (reply.stderr or "", reply.stdout or "")
+        for line in stream.splitlines()
+        if line.strip()
+    ]
+    detail = "; ".join(dict.fromkeys(lines))[:200]
+    message = f"nvidia-smi exit {reply.returncode}: {detail}" if detail else f"nvidia-smi exit {reply.returncode}"
+    if reply.returncode == 18:
+        return f"{message} (driver/library mismatch: reboot the node)"
+    return message
+
+
 def read_memory(gpu: dict, *, timeout_s: float = 5.0) -> dict:
     """{total_mib, free_mib, source} for this node's GPU, as its record says to read it."""
     if gpu["unified"]:
         return parse_meminfo(Path("/proc/meminfo").read_text())
-    reply = subprocess.run(_NVIDIA_SMI, capture_output=True, text=True, timeout=timeout_s, check=False)
+    try:
+        reply = subprocess.run(_NVIDIA_SMI, capture_output=True, text=True, timeout=timeout_s, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise MemoryUnreadableError(f"nvidia-smi did not run: {error}") from error
     if reply.returncode:
-        raise ValueError(f"nvidia-smi exit {reply.returncode}: {reply.stderr.strip()[:200]}")
+        raise MemoryUnreadableError(nvidia_smi_error(reply))
     return parse_nvidia_smi(reply.stdout)
 
 
@@ -200,22 +242,28 @@ def _queue(directory: Path, *, prune: bool) -> list[tuple[str, dict]]:
 
 
 class _Ticket:
-    """A waiter's place in the queue: a flocked file, renamed in only once locked."""
+    """A waiter's flocked queue file, created while holding admit.lock."""
 
-    def __init__(self, directory: Path, holder: dict):
+    def __init__(self, directory: Path, holder: dict, priority: bool = False):
         queue = directory / "queue"
         queue.mkdir(exist_ok=True)
-        self.name = f"{time.time_ns():020d}-{os.getpid()}-{id(self):x}.json"
-        staging = queue / f".{self.name}.tmp"
-        self._fd = os.open(staging, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o644)
-        fcntl.flock(self._fd, fcntl.LOCK_EX)
-        os.write(self._fd, json.dumps(holder, sort_keys=True).encode())
+        self.name = f"{PRIORITY if priority else ''}{time.time_ns():020d}-{os.getpid()}-{id(self):x}.json"
         self.path = queue / self.name
-        os.rename(staging, self.path)
+        self._fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o644)
+        try:
+            fcntl.flock(self._fd, fcntl.LOCK_EX)
+            data = json.dumps(holder, sort_keys=True).encode()
+            if os.write(self._fd, data) != len(data):
+                raise OSError("incomplete GPU queue ticket write")
+        except BaseException:
+            self.close()
+            raise
 
     def close(self) -> None:
-        self.path.unlink(missing_ok=True)
-        os.close(self._fd)
+        try:
+            self.path.unlink(missing_ok=True)
+        finally:
+            os.close(self._fd)
 
 
 class Lease:
@@ -270,11 +318,16 @@ def _claim(directory: Path, slot: int, holder: dict) -> Lease | None:
     return Lease(slot, fd, sidecar, holder)
 
 
+def _ahead(queue: list[str], priority: bool) -> list[str]:
+    """The live tickets a newcomer of this kind would stand behind: all of them, or only the priority ones."""
+    return [name for name in queue if name.startswith(PRIORITY)] if priority else queue
+
+
 def _try_grant(directory: Path, gpu: dict, holder: dict, read, ticket: _Ticket | None):
     """(Lease, None) or (None, why not). Runs under admit.lock."""
     held, free = _slots(directory, gpu["slots"])
     queue = [name for name, _ in _queue(directory, prune=True)]
-    ahead = queue.index(ticket.name) if ticket else len(queue)
+    ahead = queue.index(ticket.name) if ticket else len(_ahead(queue, holder.get("priority", False)))
     if len(free) <= ahead:
         holders = ", ".join(f"pid {h.get('pid')} {h.get('purpose') or '?'}" for h in held)
         return None, f"{len(held)}/{gpu['slots']} slots held ({holders}); {ahead} waiting ahead"
@@ -323,15 +376,25 @@ def _observe(directory: Path, count: int, timeout_s: float) -> tuple[list[dict],
         os.close(fd)
 
 
+def _holder(mib: int, purpose: str, run_id: str | None, priority: bool) -> dict:
+    """Who asks: the slot's sidecar and the queue ticket record it. `priority` appears only when true."""
+    holder = {"pid": os.getpid(), "run_id": run_id or os.environ.get("TATBOT_RUN_ID"),
+              "worktree": str(tatbot_paths.repo_root()), "purpose": purpose, "mib": mib, "since": _utc()}
+    return {**holder, "priority": True} if priority else holder
+
+
 def acquire(mib: int, wait_s: float = 0.0, purpose: str = "", *, run_id: str | None = None,
             gpu: dict | None = None, directory: Path | None = None, memory=None,
-            poll_s: float = POLL_S, max_queue: int = MAX_QUEUE) -> Lease:
+            poll_s: float = POLL_S, max_queue: int = MAX_QUEUE, priority: bool = False,
+            cancelled=None) -> Lease:
     """A slot for `mib` MiB of GPU memory, as a context manager.
 
     wait_s 0 raises BlockingIOError at once when the lease is busy; a positive
     wait queues (at most `max_queue` waiters) and raises it when the wait runs
-    out. `gpu` defaults to this node's record and `memory` (a callable returning
-    read_memory's dict) to reading the node. With no record the lease is empty."""
+    out. `priority` queues ahead of every ordinary waiter; `cancelled` (a callable)
+    ends a wait with InterruptedError once it returns true. `gpu` defaults to this
+    node's record and `memory` (a callable returning read_memory's dict) to
+    reading the node. With no record the lease is empty."""
     if type(mib) is not int or mib < 0:
         raise ValueError(f"mib must be a non-negative integer, not {mib!r}")
     gpu = validate(gpu) if gpu is not None else node_gpu()
@@ -343,8 +406,7 @@ def acquire(mib: int, wait_s: float = 0.0, purpose: str = "", *, run_id: str | N
         raise ValueError(f"{mib} MiB can never be granted here: the lease hands out at most {budget} MiB")
     directory = Path(directory) if directory is not None else lease_dir()
     directory.mkdir(parents=True, exist_ok=True)
-    holder = {"pid": os.getpid(), "run_id": run_id or os.environ.get("TATBOT_RUN_ID"),
-              "worktree": str(tatbot_paths.repo_root()), "purpose": purpose, "mib": mib, "since": _utc()}
+    holder = _holder(mib, purpose, run_id, priority)
     deadline = time.monotonic() + max(0.0, wait_s)
     ticket = None
     try:
@@ -356,6 +418,8 @@ def acquire(mib: int, wait_s: float = 0.0, purpose: str = "", *, run_id: str | N
             remaining = deadline - time.monotonic()
             if lease or remaining <= 0:
                 break
+            if cancelled is not None and cancelled():
+                raise InterruptedError("GPU lease wait cancelled")
             time.sleep(min(poll_s, remaining))
     finally:
         if ticket:
@@ -366,10 +430,22 @@ def acquire(mib: int, wait_s: float = 0.0, purpose: str = "", *, run_id: str | N
 
 
 def _join(directory: Path, holder: dict, max_queue: int) -> _Ticket:
-    waiting = len(_queue(directory, prune=True))
+    priority = holder.get("priority", False)
+    waiting = len(_ahead([name for name, _ in _queue(directory, prune=True)], priority))
     if waiting >= max_queue:
-        raise BlockingIOError(f"GPU lease busy: the queue is full ({waiting} waiting)")
-    return _Ticket(directory, holder)
+        kind = "priority " if priority else ""
+        raise BlockingIOError(f"GPU lease busy: the {kind}queue is full ({waiting} waiting)")
+    return _Ticket(directory, holder, priority)
+
+
+def occupancy(slots: int, *, directory: Path | None = None, timeout_s: float = 5.0) -> dict:
+    """{held, free_slots, queued}: who holds each slot and who waits, in grant order. Read-only.
+
+    No memory reading, so it is cheap enough to poll: CI's status shows a queued
+    GPU suite's holders and place from it."""
+    directory = Path(directory) if directory is not None else lease_dir()
+    held, free, queued = _observe(directory, slots, timeout_s)
+    return {"held": held, "free_slots": len(free), "queued": queued}
 
 
 def status(gpu: dict, *, directory: Path | None = None, memory=None, timeout_s: float = 5.0) -> dict:
@@ -391,6 +467,9 @@ def _hold(args) -> int:
     except BlockingIOError as exc:
         print(f"gpu_lease: {exc}", file=sys.stderr)
         return EXIT_BUSY
+    except MemoryUnreadableError as exc:
+        print(f"gpu_lease: host GPU unavailable: {exc}", file=sys.stderr)
+        return EXIT_HW_UNREACHABLE
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"gpu_lease: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
@@ -399,14 +478,15 @@ def _hold(args) -> int:
             print("gpu_lease: this node has no gpu record; running without a lease", file=sys.stderr)
         # The child keeps the slot's lock open, so a killed wrapper does not free a slot still in use.
         fds = (lease.fileno(),) if lease.held else ()
-        return subprocess.run(args.command, pass_fds=fds, check=False).returncode
+        returncode = subprocess.run(args.command, pass_fds=fds, check=False).returncode
+        return 128 - returncode if returncode < 0 else returncode
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="gpu_lease.py", description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status", help="this node's lease as JSON")
-    hold = sub.add_parser("hold", help="run a command under a slot; exit 6 when busy")
+    hold = sub.add_parser("hold", help="run a command under a slot; exit 6 when busy, 5 when host GPU unavailable")
     hold.add_argument("--mib", type=int, required=True)
     hold.add_argument("--wait-s", type=float, default=0.0)
     hold.add_argument("--purpose", default="")
@@ -421,6 +501,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         gpu = node_gpu()
         report = status(gpu) if gpu else {"applicable": False, "reason": "no gpu record for this node"}
+    except MemoryUnreadableError as exc:
+        print(f"gpu_lease: host GPU unavailable: {exc}", file=sys.stderr)
+        return EXIT_HW_UNREACHABLE
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"gpu_lease: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1

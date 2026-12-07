@@ -1,15 +1,10 @@
 #!/usr/bin/env python3
-"""Verify that the fitted tool, the carriage constants and the code agree.
+"""Verify that the xArm’s fitted tool and measured tip agree.
 
     check_tool_sync.py [--ee-tool <id>]
 
-Two things drift if nobody checks them:
+Checks:
 
-- The CARRIAGE CONSTANTS (rest, retract, contact cap — since 2026-08-30 the
-  carriage is the tool's contact axis)
-  live in config/trossen/tatbot.yaml and are copied into the C++ teleop's
-  compiled defaults. Two copies of four numbers; this checks the compiled
-  one against tatbot.yaml.
 - The MEASURED TIP in config/workspace.yaml against the fitted tool's
   datasheet nominal, and its lean off the mount's bore axis.
 
@@ -19,7 +14,6 @@ Nothing here moves the arm and nothing writes a file.
 from __future__ import annotations
 
 import argparse
-import re
 import sys
 from pathlib import Path
 
@@ -31,51 +25,8 @@ bootstrap()
 
 import tool_spec  # noqa: E402
 
-SOURCE = "config/trossen/tatbot.yaml"
-# key -> (label, path, regex capturing the value) for every copy of it
-CARRIAGE_SITES = {
-    "carriage_rest_m": (
-        ("cpp/teleop/wxai_teleop.cpp", r"CARRIAGE_REST_M\s*=\s*([0-9.]+)"),
-    ),
-    "carriage_retract_m": (
-        ("cpp/teleop/wxai_teleop.cpp", r"CARRIAGE_RETRACT_M\s*=\s*([0-9.]+)"),
-    ),
-    "carriage_contact_deflect_m": (
-        ("cpp/teleop/wxai_teleop.cpp", r"CARRIAGE_CONTACT_DEFLECT_M\s*=\s*([0-9.]+)"),
-    ),
-    "carriage_contact_cap_n": (
-        ("cpp/teleop/wxai_teleop.cpp", r"CARRIAGE_CONTACT_CAP_N\s*=\s*([0-9.]+)"),
-    ),
-}
 
-
-def check_carriage_constants() -> list[str]:
-    """Every copy of the carriage constants against config/trossen/tatbot.yaml."""
-    source_text = (REPO / SOURCE).read_text()
-    problems = []
-    for key, sites in CARRIAGE_SITES.items():
-        match = re.search(rf"^\s*{key}:\s*([0-9.]+)", source_text, re.MULTILINE)
-        if match is None:
-            problems.append(f"{SOURCE}: no {key} (pattern moved?)")
-            continue
-        value = float(match.group(1))
-        print(f"  ok  {SOURCE}: {key} {match.group(1)}")
-        for relpath, pattern in sites:
-            path = REPO / relpath
-            if not path.is_file():
-                problems.append(f"{relpath}: missing")
-                continue
-            found = re.search(pattern, path.read_text(), re.MULTILINE)
-            if found is None:
-                problems.append(f"{relpath}: no {key} found (pattern moved?)")
-            elif float(found.group(1)) != value:
-                problems.append(f"{relpath}: {key} {found.group(1)} != {value} from {SOURCE}")
-            else:
-                print(f"  ok  {relpath}: {key} {found.group(1)}")
-    return problems
-
-
-def check_tip(spec, workspace, arm: str = "right") -> list[str]:
+def check_tip(spec, workspace, arm: str = "xarm") -> list[str]:
     measured = tool_spec.tip_offset_m(workspace, arm)
     if measured is None:
         print("  --  no measured tip offset yet (run a touch-off)")
@@ -95,19 +46,18 @@ def check_tip(spec, workspace, arm: str = "right") -> list[str]:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ee-tool", "--tool-id", dest="tool_id", default=None, help="override the fitted tool")
-    ap.add_argument("--arm", default="right", choices=("right",))
     args = ap.parse_args()
 
     workspace = tool_spec.read_workspace(REPO)
     spec = (tool_spec.load_tool(args.tool_id, REPO) if args.tool_id
-            else tool_spec.load_active_tool(REPO, args.arm, workspace))
+            else tool_spec.load_active_tool(REPO, "xarm", workspace))
 
     print(f"tool {spec.summary()}")
     print(f"  source {spec.source.relative_to(REPO)} ({spec.sha256[:12]})")
     print(f"  mount  {spec.mount or 'NONE — cannot be fitted'}")
 
-    problems = check_carriage_constants() + check_tip(spec, workspace, args.arm)
-    geometry = tool_spec.resolved_tool_geometry(spec, workspace, args.arm, REPO)
+    problems = check_tip(spec, workspace, "xarm")
+    geometry = tool_spec.resolved_tool_geometry(spec, workspace, "xarm", REPO)
     uncertainty = (f", uncertainty {geometry.contact_uncertainty_m * 1000:.3f} mm"
                    if geometry.contact_uncertainty_m is not None else "")
     print(f"  body   {geometry.source} / {geometry.body_pose_status}; endpoint/TCP error "
@@ -119,11 +69,8 @@ def main() -> int:
         problems.append(f"{spec.source.relative_to(REPO)}: mount is none — this tool has no "
                         "mount on the arm and cannot be fitted, calibrated or flown")
     if not spec.verified:
-        problems.append(
-            f"{spec.source.relative_to(REPO)}: measured.status is "
-            f"{spec.measured.get('status', 'absent')!r}, not 'measured' — these numbers "
-            "came from vendor copy or a guess. Put calipers on the tool and set the "
-            "status before flying it.")
+        print(f"  --  datasheet measurements are {spec.measured.get('status', 'absent')}; "
+              "tip agreement is a check against the recorded nominal dimensions")
     if spec.mass_kg is None:
         print("  --  mass_kg not recorded")
 

@@ -2,16 +2,12 @@
 
 The Rust producer owns the wire contract in ``rust/visiond/src/transport.rs``.
 Keep the small decoder here so every Python vision consumer gets identical
-validation and latest-frame-wins behavior without copying socket code.
+validation without copying socket code.
 """
 
 from __future__ import annotations
 
-import contextlib
-import hashlib
 import json
-import math
-import queue
 import socket
 import struct
 import threading
@@ -34,7 +30,20 @@ def payload_descriptor(payload: dict) -> tuple[str, dict]:
     return variant.lower(), fields
 
 
-def decode_video(data: bytes, descriptor: dict, *, preserve_luma: bool = False) -> np.ndarray:
+def exposure_ns(metadata: dict) -> tuple[int, int] | None:
+    """A frame's exposure as (start, end) in host unix ns: the owner's normalized source stamp ends it and the
+    frame's `actual_exposure_us` attribute is its length (0 when the owner reports none). None when the source
+    clock is not normalized to unix time. ValueError for a malformed stamp or an exposure outside 0-100 ms."""
+    end = metadata["timestamps"].get("normalized_unix_ns")
+    if end is None:
+        return None
+    length = float((metadata.get("attributes") or {}).get("actual_exposure_us", 0)) * 1000
+    if type(end) is not int or not np.isfinite(length) or not 0 <= length <= 100_000_000:
+        raise ValueError("invalid owner exposure timing")
+    return end - int(length), end
+
+
+def decode_video(data: bytes, descriptor: dict) -> np.ndarray:
     width, height = int(descriptor["width"]), int(descriptor["height"])
     pixel_format = descriptor["format"].lower()
     if width <= 0 or height <= 0:
@@ -53,7 +62,7 @@ def decode_video(data: bytes, descriptor: dict, *, preserve_luma: bool = False) 
         if len(data) != width * height:
             raise ValueError("invalid Y8 payload length")
         gray = np.frombuffer(data, dtype=np.uint8).reshape(height, width)
-        return gray if preserve_luma else cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+        return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
     if pixel_format not in ("bgr8", "rgb8"):
         raise ValueError(f"vision consumer needs decoded BGR/RGB pixels, got {pixel_format}")
     expected = width * height * 3
@@ -145,7 +154,7 @@ class UnixWireReader:
         return decode_frame_set(*self.receive_raw())
 
 
-def decode_frame_set(header: dict, payloads: list[bytes], *, retain_payloads: bool = False) -> dict:
+def decode_frame_set(header: dict, payloads: list[bytes]) -> dict:
     """Decode one raw set (from ``receive_raw``) into images and depth arrays."""
     frames = {}
     for wire_frame, payload in zip(header["frames"], payloads, strict=True):
@@ -155,13 +164,6 @@ def decode_frame_set(header: dict, payloads: list[bytes], *, retain_payloads: bo
         # (the D405 pair); keep both under the sensor rather than letting
         # the second overwrite the first.
         entry = frames.setdefault(metadata["sensor_name"], {"metadata": metadata})
-        if retain_payloads:
-            profile = metadata["profile"]
-            payload_format = "z16" if variant == "depth" else descriptor["format"].lower()
-            if (any(profile[key] != descriptor[key] for key in ("width", "height"))
-                    or profile["format"].lower() != payload_format):
-                raise ValueError("original wire payload descriptor differs from its metadata profile")
-            entry["raw_payload"] = payload
         if variant == "video":
             entry["image"] = decode_video(payload, descriptor)
             entry["image_metadata"] = metadata
@@ -179,91 +181,3 @@ def decode_frame_set(header: dict, payloads: list[bytes], *, retain_payloads: bo
         "maximum_skew_ns": int(header["maximum_skew_ns"]),
         "frames": frames,
     }
-
-
-def latest_socket_sets(path: Path, connect_timeout_s: float = 10.0, duration_s: float | None = None, *,
-                       stop_event: threading.Event | None = None, retain_payloads: bool = False):
-    """Drain continuously while yielding only the newest complete frame set.
-
-    The socket thread only reads bytes; each yielded set is decoded here, on
-    the consumer's thread, so a slow or cold decode can never stall the
-    owner's writes past its client timeout. Sets the consumer never takes
-    are dropped undecoded.
-    """
-    if duration_s is not None and (not math.isfinite(duration_s) or duration_s <= 0):
-        raise ValueError("duration_s must be finite and positive")
-    deadline = None if duration_s is None else time.monotonic() + duration_s
-    latest: queue.Queue = queue.Queue(maxsize=1)
-    stopped = stop_event if stop_event is not None else threading.Event()
-    active_reader: list[UnixWireReader] = []
-
-    def deliver(item) -> None:
-        try:
-            latest.put_nowait(item)
-        except queue.Full:
-            with contextlib.suppress(queue.Empty):
-                latest.get_nowait()
-            latest.put_nowait(item)
-
-    def receive_loop() -> None:
-        reader = None
-        try:
-            reader = UnixWireReader(path, connect_timeout_s=min(connect_timeout_s, duration_s) if duration_s is not None else connect_timeout_s,
-                                    stop_event=stopped)
-            active_reader.append(reader)
-            while not stopped.is_set():
-                deliver(reader.receive_raw())
-        except EOFError:
-            if not stopped.is_set():
-                deliver(None)
-        except Exception as error:  # delivered to the processing thread
-            if not stopped.is_set():
-                deliver(error)
-        finally:
-            if reader is not None:
-                reader.close()
-
-    worker = threading.Thread(target=receive_loop, name="visiond-socket-reader", daemon=True)
-    worker.start()
-    try:
-        while not stopped.is_set():
-            remaining = None if deadline is None else deadline - time.monotonic()
-            if remaining is not None and remaining <= 0:
-                break
-            try:
-                item = latest.get(timeout=min(0.1, remaining) if remaining is not None else 0.1)
-            except queue.Empty:
-                continue
-            if item is None:
-                break
-            if isinstance(item, Exception):
-                raise item
-            yield decode_frame_set(*item, retain_payloads=retain_payloads)
-    finally:
-        stopped.set()
-        for reader in active_reader:
-            with contextlib.suppress(OSError):
-                reader.socket.shutdown(socket.SHUT_RDWR)
-                reader.close()
-        worker.join(timeout=1.0)
-
-
-def read_evidence_frame(camera_dir: Path, entry: dict, *, preserve_luma: bool = False) -> dict:
-    path = (camera_dir / entry["payload_file"]).resolve()
-    if not path.is_relative_to(camera_dir.resolve()):
-        raise ValueError("evidence payload escapes recording directory")
-    payload = path.read_bytes()
-    if len(payload) != int(entry["payload_bytes"]):
-        raise ValueError(f"payload length mismatch for {path}")
-    if hashlib.sha256(payload).hexdigest() != entry["sha256"]:
-        raise ValueError(f"payload checksum mismatch for {path}")
-    metadata = entry["metadata"]
-    profile = metadata["profile"]
-    descriptor = {
-        "format": profile["format"],
-        "width": profile["width"],
-        "height": profile["height"],
-    }
-    if profile["format"] == "z16":
-        return {"metadata": metadata, "depth": decode_depth(payload, descriptor)}
-    return {"metadata": metadata, "image": decode_video(payload, descriptor, preserve_luma=preserve_luma)}

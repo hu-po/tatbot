@@ -5,8 +5,7 @@
 # scripts/vision/stencil_observer.py: the fiducial-tile reading
 # (fiducials.stencil, numpy and OpenCV only) and the digest-bound capture
 # readers under scripts/lib and scripts/vision. No RealSense wheel: distortion deprojection is the numpy
-# port pinned by the checked-in SDK table. scipy is deliberately absent: only
-# the session scan-binding path reaches it, and the fleet observer never
-# binds a scan.
+# port pinned by the checked-in SDK table. scipy is deliberately absent: the
+# observer and fiducials.stencil use numpy and OpenCV only.
 numpy==2.5.4
 opencv-python-headless==5.0.0.93

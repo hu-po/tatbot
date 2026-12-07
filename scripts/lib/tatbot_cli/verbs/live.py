@@ -22,7 +22,7 @@ def _cockpit_args(p):
       args=_cockpit_args, example=("--fps", "2"), doc="docs/vision.md", tty=True,
       invariants=(
           "Opens no camera and no arm: it subscribes to the frames the camera owners already publish on the bus.",
-          "Viewer memory and the subscriber's rate are capped; the launcher refuses an uncapped start.",
+          "The subscriber's preview rate is capped (default 2 Hz normal, 5 Hz showcase); visiond refuses rates outside (0, 5] Hz.",
           "Streams into a recording of its own, which every window on the fleet viewer switches to; it refuses "
           "to join live-cameras, the standing cockpit's recording, whose overlays sit in camera world.",
       ))

@@ -9,13 +9,12 @@ import os
 import platform
 from pathlib import Path
 
-from tatbot_contracts.process import PROC, alive, process_record, process_stamp  # noqa: F401 -- runtime API
+from tatbot_contracts.process import alive, process_record  # noqa: F401 -- runtime API
 from tatbot_contracts.ros_runtime import (  # noqa: F401 -- existing session/launch API
     configuration_digest,
     controller_identity,
     publish,
     record_controller,
-    software_digest,
     source_digest,
     source_status,
     workspace_description,
@@ -25,6 +24,7 @@ from tatbot_contracts.ros_runtime import (  # noqa: F401 -- existing session/lau
 
 def session_identity(repo, controller_reference=None, configuration=None, workspace=None):
     """Snapshot module and owner-library source trees; check current bytes at admission/readback."""
+    import cv2
     import numpy
     import tatbot_bridge
     import tatbot_contracts
@@ -39,7 +39,7 @@ def session_identity(repo, controller_reference=None, configuration=None, worksp
     roots.update({f'scripts/{folder}': str(Path(repo).resolve()/'scripts'/folder) for folder in ('lib', 'vision')})
     return {'schema': 'tatbot.ros-runtime/2', 'revision_at_start': config.revision(repo),
             'source_roots': roots, 'sources_sha256': source_digest(roots),
-            'python': platform.python_version(), 'numpy': numpy.__version__,
+            'python': platform.python_version(), 'numpy': numpy.__version__, 'opencv': cv2.__version__,
             **process_record(os.getpid()), 'controller_reference': controller_reference,
             'configuration_sha256': configuration, 'workspace_sha256': workspace}
 

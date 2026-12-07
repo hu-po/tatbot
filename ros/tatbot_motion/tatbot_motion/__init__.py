@@ -1,6 +1,7 @@
 """Native Cartesian time laws, CLIK and drawing choreography; no ROS imports.
-Frames are <arm>/base_link <- X in metres, with six revolute joints and the carriage in metres.
-The loaded TCP's +z points along the tool; drawing holds tcp z = -page z (ros/README.md).
+Frames are <arm>/base_link <- X in metres, with seven revolute joints in radians.
+The loaded TCP's +z points along the tool; drawing holds tcp z = -page z on a flat page, or opposite each
+point's PenLean axis on a curved surface (ros/README.md).
 """
 from __future__ import annotations
 
@@ -21,6 +22,7 @@ from tatbot_motion.plan import (
     RIDE,
     STOP,
     PenDown,
+    PenLean,
     Trajectory,
     blend_start,
     dispatch_drift,
@@ -44,7 +46,7 @@ MOTION_VERSION = 1
 __all__ = [
     "Kinematics", "PlanError", "Trajectory", "load_motion", "motion_path", "plan_op", "plan_travel", "hop_via", "plan_hover",
     "plan_lift", "plan_touch",
-    "probe_travel_m", "to_knots", "blend_start", "dispatch_drift", "guard_arm_time_s", "joins", "PenDown", "pen_down", "PRESS", "RIDE", "HOVER",
+    "probe_travel_m", "to_knots", "blend_start", "dispatch_drift", "guard_arm_time_s", "joins", "PenDown", "PenLean", "pen_down", "PRESS", "RIDE", "HOVER",
     "PHASE_TRAVEL", "PHASE_DESCEND", "PHASE_SETTLE", "PHASE_DRAW", "PHASE_LIFT", "PHASE_TOUCH",
     "Trim", "compose", "dwell", "slow_from_s",
 ]
@@ -119,3 +121,6 @@ def _check_pen(pen: dict, path) -> None:
     if hold is not None and not (abs(float(hold["start_m"])) <= float(trim["limit_m"]) and float(hold["window_s"]) > 0.0
                                  and isinstance(hold["substrates"], list)):
         raise ValueError(f"{path}: pen.trim.hold needs substrates, a start_m within limit_m and a positive window_s")
+    if hold is not None and (int(hold.get("samples", 1)) < 1 or int(hold.get("samples", 1)) > 1
+                             and not 0.0 <= float(hold.get("lead_m", -1.0)) <= 2 * float(trim["limit_m"])):
+        raise ValueError(f"{path}: pen.trim.hold samples must be 1 or more, and more than 1 needs a lead_m within the trim's span")

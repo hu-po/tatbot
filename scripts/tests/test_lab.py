@@ -43,13 +43,25 @@ def lab_root(tmp_path, monkeypatch):
 @pytest.fixture()
 def study(tmp_path, lab_root):
     record = {"schema": lab.STUDY, "id": "card", "created": "2026-11-08T00:00:00Z", "question": "What does it lay?",
-              "arm": "right", "stencil": {"pattern_id": PATTERN, "layout": "silicone", "tile_mm": [111.0, 157.5]},
+              "arm": "xarm", "stencil": {"pattern_id": PATTERN, "layout": "silicone", "tile_mm": [111.0, 157.5]},
               "cell_mm": 16.0, "constants": {"battery_v": 6.0, "machine_hz": 51.0, "stroke_mm": 4.0},
               "cartridges": ["lutin-3rl-bugpin"], "inks": ["true_black", "bright_red"],
               "palette": {"true_black": "inkcap_large_2", "bright_red": "inkcap_medium_1", "water": "inkcap_large_1"},
               "techniques": list(space.TECHNIQUES), "bounds": {"trim_mm": [-2.5, -1.0], "speed_mm_s": [2.5, 6.0]}}
     store.create(record)
     return record
+
+
+def test_status_json_is_one_document_for_empty_and_populated_labs(study, tmp_path, monkeypatch, capsys):
+    from tatbot_lab import cli
+
+    assert cli.main(["status", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == [
+        {"study": study["id"], "question": study["question"], "trials": {}, "sheets": {}, "plans": []}
+    ]
+    monkeypatch.setenv("TATBOT_LAB_ROOT", str(tmp_path / "empty"))
+    assert cli.main(["status", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == []
 
 
 def _catalog():
@@ -61,10 +73,12 @@ def _proposal(technique="line", ink="true_black", **settings):
             "settings": {"trim_mm": -2.0, "speed_mm_s": 4.0, **settings}}
 
 
-def test_a_study_names_a_cap_for_every_ink_and_for_water(study):
-    bad = {**study, "id": "other", "palette": {"true_black": "inkcap_large_2", "bright_red": "inkcap_medium_1"}}
-    with pytest.raises(ValueError, match="water"):
-        lab.study(bad)
+def test_a_study_names_a_cap_for_every_ink_and_rinses_in_the_rinse_cup(study):
+    with pytest.raises(ValueError, match="a cap for every ink"):
+        lab.study({**study, "id": "other", "palette": {"true_black": "inkcap_large_2"}})
+    # water is not the study's to place; one written before the rinse cup still names a cap for it
+    inks_only = {ink: cap for ink, cap in study["palette"].items() if ink != "water"}
+    assert lab.study({**study, "id": "other", "palette": inks_only})["palette"] == inks_only
     with pytest.raises(ValueError, match="two liquids in one cap"):
         lab.study({**study, "palette": {**study["palette"], "bright_red": "inkcap_large_2"}})
 
@@ -393,9 +407,66 @@ def test_an_overhead_read_takes_the_chosen_sheets_region_unless_given_one(tmp_pa
     assert cli._region(SimpleNamespace(roi=None, instrument="overhead"), tmp_path / "none", p) == (None, None)
 
 
+@pytest.mark.parametrize("missing", ["intrinsics", "world_from_page"])
+def test_an_overhead_read_cannot_use_the_whole_frame_for_a_selected_sheet(tmp_path, missing):
+    from types import SimpleNamespace
+
+    from tatbot_lab import cli
+
+    pose = np.diag([1.0, -1.0, -1.0, 1.0])
+    pose[:3, 3] = [0.1, 0.0, 0.9]
+    sheet = {"world_from_page": pose.tolist()}
+    overhead = {"intrinsics": {"fx": 640, "fy": 640, "ppx": 640, "ppy": 360, "width": 1280, "height": 720}}
+    if missing == "intrinsics":
+        overhead["intrinsics"] = None
+    else:
+        del sheet["world_from_page"]
+    (tmp_path / "views.json").write_text(json.dumps({"sheet_at": "400,-100", "sheets": [sheet], "overhead": overhead}))
+    p = SimpleNamespace(tile_mm=(40.0, 62.0))
+    with pytest.raises(ValueError, match="--roi"):
+        cli._region(SimpleNamespace(roi=None, instrument="overhead"), tmp_path, p)
+    assert cli._region(SimpleNamespace(roi="10,20,30,40", instrument="overhead"), tmp_path, p) == (
+        [10, 20, 30, 40], "given")
+
+
 def _planned_run(tmp_path, study):
     result = _planned(tmp_path, study)
     return result, result["runs"][0]
+
+
+@pytest.mark.parametrize("bad_input", ["unpaired", "corrupt"])
+def test_read_refuses_incomplete_frame_pairs_before_recording_a_cell(tmp_path, study, capsys, bad_input):
+    cv2 = pytest.importorskip("cv2")
+    from tatbot_lab import cli
+
+    directory = _print(tmp_path / "print")
+    image, layout = stencil_tile.build("silicone", 0)
+    (directory / "tile.json").write_text(json.dumps(layout))
+    assert cv2.imwrite(str(directory / "stencil.png"), image)
+    propose.add(study, [_proposal()])
+    result = plan.plan(study, store.trials("card"), tile.load(directory), "sheet-a", _catalog())
+    run_dir = store.plans_dir("card") / result["plan"] / "run-01"
+    before, after = (run_dir / "views" / side for side in ("before", "after"))
+    image = cv2.resize(image, None, fx=4 / stencil_tile.PPM, fy=4 / stencil_tile.PPM, interpolation=cv2.INTER_AREA)
+    for side in (before, after):
+        side.mkdir(parents=True)
+        assert cv2.imwrite(str(side / "v01-wrist.png"), image)
+    (after / "overhead.png").touch()  # only wrist views participate in this read
+    if bad_input == "unpaired":
+        bad_frame = before / "v02-wrist.png"
+        assert cv2.imwrite(str(after / bad_frame.name), image)
+    else:
+        bad_frame = before / "v01-wrist.png"
+        bad_frame.write_bytes(b"truncated PNG")
+
+    args = ["read", "card", "--plan", result["plan"], "--run", "run-01", "--stencil", str(directory)]
+    assert cli.main(args) == 2
+    assert str(bad_frame) in capsys.readouterr().err
+    assert store.trials("card")["t0001"]["status"] == "planned"
+    assert not (run_dir / "reads.json").exists()
+    assert cv2.imwrite(str(bad_frame), image)
+    assert cli.main(args) == 0
+    assert store.trials("card")["t0001"]["metrics"]["views"] == (2 if bad_input == "unpaired" else 1)
 
 
 def test_a_lab_run_photographs_draws_with_its_cartridge_stated_photographs_again_and_reads(tmp_path, study,
@@ -450,8 +521,8 @@ def test_a_failed_step_stops_the_run_and_from_resumes_it_with_what_came_before(t
     after = iter([5, 0])
     steps = []
     monkeypatch.setattr(cli, "cmd_capture", lambda ns: steps.append(ns.side) or (0 if ns.side == "before" else next(after)))
-    monkeypatch.setattr(cli, "_draw", lambda study, summary, sheet_at, ends=None: (steps.append("draw") or 0,
-                                                                               {"ros_run_id": "r1"}))
+    monkeypatch.setattr(cli, "_draw", lambda summary, sheet_at, ends=None: (steps.append("draw") or 0,
+                                                                            {"ros_run_id": "r1"}))
     monkeypatch.setattr(cli, "cmd_read", lambda ns: steps.append(f"read:{ns.run_id}") or 0)
     ns = SimpleNamespace(study="card", plan=result["plan"], run=run["run"], stencil="/print", sheet_at=None,
                          start="before")
@@ -460,6 +531,69 @@ def test_a_failed_step_stops_the_run_and_from_resumes_it_with_what_came_before(t
     steps.clear()
     assert cli.cmd_run(SimpleNamespace(**{**vars(ns), "start": "after"})) == 0
     assert steps == ["after", "read:r1", "read:r1"]   # the draw's run id kept from the first attempt
+
+
+def test_draw_retry_command_keeps_the_sheet_stroke_ends_and_stencil(tmp_path, study, monkeypatch, capsys):
+    import shlex
+
+    from tatbot_lab import cli
+
+    result, run = _planned_run(tmp_path, study)
+    attempts = []
+
+    def refused(summary, sheet_at, ends):
+        attempts.append((sheet_at, ends))
+        return 3, {}
+
+    monkeypatch.setattr(cli, "_draw", refused)
+    monkeypatch.setattr(cli, "cmd_capture", lambda ns: pytest.fail("a draw retry must start at draw"))
+    stencil = str(tmp_path / "my print")
+    args = ["run", "card", "--plan", result["plan"], "--run", run["run"], "--stencil", stencil, "--from", "draw",
+            "--sheet-at=-100,400", "--ends=fly"]
+    assert cli.main(args) == 3
+    retry = shlex.split(capsys.readouterr().out.splitlines()[-1])
+    assert retry[:2] == ["tatbot", "lab"]
+    assert cli.parser().parse_args(retry[2:]).stencil == stencil
+    assert cli.main(retry[2:]) == 3
+    assert attempts == [("-100,400", "fly"), ("-100,400", "fly")]
+
+
+def test_missing_before_views_records_the_failed_after_step(tmp_path, study, monkeypatch, capsys):
+    from tatbot_lab import cli
+
+    result, run = _planned_run(tmp_path, study)
+    monkeypatch.setattr("subprocess.run", lambda *a, **kw: pytest.fail("missing before views should stop capture"))
+    args = ["run", "card", "--plan", result["plan"], "--run", run["run"], "--stencil", "/print", "--from", "after"]
+    assert cli.main(args) == 2
+    output = capsys.readouterr()
+    assert "no held before views" in output.err
+    path = store.plans_dir("card") / result["plan"] / run["run"] / "lab-run.json"
+    steps = json.loads(path.read_text())["steps"]
+    assert set(steps) == {"after"} and steps["after"]["exit"] == 2
+    assert "no held before views" in steps["after"]["error"]
+    assert "--from after" in output.out
+
+
+def test_draw_exception_preserves_recorded_draw_and_omits_retry_command(tmp_path, study, monkeypatch, capsys):
+    from tatbot_lab import cli
+
+    result, run = _planned_run(tmp_path, study)
+    path = store.plans_dir("card") / result["plan"] / run["run"] / "lab-run.json"
+    prior = {"plan": result["plan"], "run": run["run"],
+             "steps": {"draw": {"at": "2026-11-23T00:00:00Z", "exit": 0, "ros_run_id": "r1", "ends": "fly"}}}
+    path.write_text(json.dumps(prior, indent=1) + "\n")
+
+    def boom(summary, sheet_at, ends):
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid byte after draw")
+
+    monkeypatch.setattr(cli, "_draw", boom)
+    args = ["run", "card", "--plan", result["plan"], "--run", run["run"], "--stencil", "/print", "--from", "draw",
+            "--sheet-at=-100,400", "--ends=fly"]
+    assert cli.main(args) == 2
+    output = capsys.readouterr()
+    assert "invalid byte after draw" in output.err
+    assert "--from draw" not in output.out
+    assert json.loads(path.read_text()) == prior
 
 
 def test_a_trial_is_judged_by_its_wrist_read_whatever_the_overhead_read_after():
@@ -482,3 +616,231 @@ def test_a_study_may_bound_the_dose_in_place_of_the_speed(study):
         space.speed_bounds([0.0, 20.0], 51.0)
     ladder = [p for p in propose.card(study, "lutin-3rl-bugpin", ["true_black"]) if "speed ladder" in p["hypothesis"]]
     assert ladder and all(f"{51.0 / p['settings']['speed_mm_s']:.1f} pokes/mm" in p["hypothesis"] for p in ladder)
+
+
+def _drawn(study_id, n, technique, settings, wrist, overhead, *, status="read", day="2026-11-09"):
+    """A trial as `tatbot lab run` leaves it: placed, drawn by a ros-draw run, read by the wrist and the overhead."""
+    run_id = f"draw-{n}"
+    reads = [{"at": f"{day}T23:{n:02d}:00Z", "views": 2, "instrument": "wrist", "side": "after", "run_id": run_id,
+              "metrics": wrist},
+             {"at": f"{day}T23:{n:02d}:01Z", "views": 1, "instrument": "overhead", "side": "after", "run_id": run_id,
+              "metrics": overhead}] if status == "read" else []
+    return {"schema": lab.TRIAL, "study": study_id, "id": f"t{n:04d}", "created": f"{day}T22:00:00Z", "status": status,
+            "technique": technique, "cartridge": {"type": "lutin-3rl-bugpin"}, "inks": ["true_black"],
+            "settings": settings, "hypothesis": f"{technique} at trim {settings['trim_mm']}",
+            "placement": {"plan": "p0001", "run": f"run-{n:02d}", "sheet": "f18-a", "cell": f"m{n}"},
+            "run": {"program_sha256": "ab" * 32, **({"run_id": run_id} if status == "read" else {})},
+            "reads": reads, **({"metrics": wrist} if status == "read" else {})}
+
+
+@pytest.fixture()
+def repo_name(monkeypatch):
+    """The record names the repository it runs from by its origin remote; a fresh export has none."""
+    from tatbot_lab import record
+
+    monkeypatch.setattr(record, "owner_repo", lambda url=None: "someone/some-repo")
+
+
+def test_a_study_writes_its_wiki_experiment_as_the_first_lab_day_was_written_by_hand(study, lab_root, repo_name):
+    """The 2026-11-09 card (card-3rl-xarm-f18-deep, re-read with today's readers): every number of the hand-written
+    record's results table comes back from the ledger, and the record is one the wiki's schema takes as current."""
+    from tatbot_lab import record
+
+    deep = {**study, "id": "card-deep", "question": "Where does the 3RL start to mark on the xArm?",
+            "bounds": {"trim_mm": [-4.0, -0.75], "speed_mm_s": [2.5, 6.0]}}
+    store.create(deep)
+    ends = {"starts": 6.8, "stops": 4.3, "turns": 5.7, "middles": 6.5, "starts_over_middles": 1.05,
+            "stops_over_middles": 0.67, "turns_over_middles": 0.88}
+    bands = [{"quarter": [0, 0.25], "periods_mm": [2.03, 1.22, 1.02], "amplitude_dL": [4.5, 2.9, 2.0]},
+             {"quarter": [0.75, 1.0], "periods_mm": [6.1, 3.05, 1.53], "amplitude_dL": [12.58, 4.5, 2.94]}]
+    carry = [{"peak": 23.7, "strong_mm": 120.0, "visible_mm": 120.0, "outlasted": True},
+             {"peak": 5.9, "strong_mm": 34.0, "visible_mm": 20.0, "outlasted": False}]
+    store.append("card-deep", [
+        _drawn("card-deep", 1, "line", {"trim_mm": -0.75, "speed_mm_s": 4.25},
+               {"noise_dL": 0.98, "dL_mean": -0.1, "ink_width_mm": [0.01], "speckle": {"share": 0.0}},
+               {"noise_dL": 1.2, "dL_mean": -0.7}),
+        _drawn("card-deep", 2, "line", {"trim_mm": -2.5, "speed_mm_s": 4.25},
+               {"noise_dL": 1.45, "dL_mean": 9.6, "ink_width_mm": [0.982, 0.957, 0.945, 0.807, 0.713],
+                "speckle": {"share": 0.014}}, {"noise_dL": 1.1, "dL_mean": 11.1}),
+        _drawn("card-deep", 3, "carry", {"trim_mm": -2.5, "speed_mm_s": 4.25},
+               {"noise_dL": 2.45, "dL_mean": 11.7, "carry": carry}, {"noise_dL": 1.3, "dL_mean": 12.3}),
+        _drawn("card-deep", 4, "solid", {"trim_mm": -2.5, "speed_mm_s": 4.25},
+               {"noise_dL": 2.22, "dL_mean": 17.9, "bands": bands, "speckle": {"share": 0.024}},
+               {"noise_dL": 1.3, "dL_mean": 17.5}),
+        _drawn("card-deep", 5, "corners", {"trim_mm": -2.5, "speed_mm_s": 4.25},
+               {"noise_dL": 2.05, "dL_mean": 5.1, "stroke_ends": ends}, {"noise_dL": 1.3, "dL_mean": 7.0}),
+        _drawn("card-deep", 6, "line", {"trim_mm": -4.0, "speed_mm_s": 4.25}, None, None, status="dropped")])
+
+    text = record.experiment(["card-deep"], "2026-11-09-xarm-lab-first-day")
+    front, body = text.removeprefix("---\n").split("\n---\n", 1)
+    meta = yaml.safe_load(front)
+    assert meta["id"] == "experiments.2026-11-09-xarm-lab-first-day" and meta["kind"] == "experiment"
+    assert meta["status"] == "current" and meta["updated"] == "2026-11-09" and meta["owner_repo"] == "someone/some-repo"
+    assert "Where does the 3RL start to mark" in meta["question"] and meta["summary"]
+    assert "draw-2" in meta["implementation"]   # each trial's ros-draw run, for the record's provenance
+    rows = {line.split("|")[1].strip(): [c.strip() for c in line.split("|")[2:-1]]
+            for line in body.splitlines() if line.startswith("| t0")}
+    # trial: cell, technique, ink, trim, speed, other settings, wrist dL (floor), overhead dL, width, speckle, notes
+    assert rows["t0001"][3:9] == ["-0.75", "4.25", "", "-0.1 (0.98)", "-0.7", "0.01"]
+    assert rows["t0002"][6:10] == ["9.6 (1.45)", "11.1", "0.88", "1.4%"]   # the record's ~0.88 mm: the strokes' mean
+    assert "first dip strong over 120 mm and still going" in rows["t0003"][10]
+    assert "strongest band 6.1 mm, 12.6 L*" in rows["t0004"][10]
+    assert "ends over the middles: starts 1.05, stops 0.67, turns 0.88" in rows["t0005"][10]
+    assert "t0006" not in rows and "t0006 line at trim -4 (dropped)" in body
+
+
+def test_a_record_names_its_repository_by_the_origin_remote():
+    from tatbot_lab import record
+
+    assert record.owner_repo("git@github.com:someone/some-repo.git\n") == "someone/some-repo"
+    assert record.owner_repo("https://github.com/someone/some-repo") == "someone/some-repo"
+
+
+def test_a_record_takes_the_unreadable_values_a_read_leaves_and_never_writes_over_a_record(study, lab_root, tmp_path,
+                                                                                            repo_name):
+    """A read leaves None where it could not measure (a stroke's width, an empty cell, a carry with no level); the
+    record leaves those blank. A record exists once: a hand-written one under the same id is never replaced."""
+    from types import SimpleNamespace
+
+    from tatbot_lab import cli, record
+
+    deep = {**study, "id": "deep", "bounds": {"trim_mm": [-4.0, -0.75], "speed_mm_s": [2.5, 6.0]}}
+    store.create(deep)
+    store.append("deep", [
+        _drawn("deep", 1, "line", {"trim_mm": -2.5, "speed_mm_s": 4.25},
+               {"noise_dL": 1.0, "dL_mean": None, "ink_width_mm": [0.9, None, 0.7]}, {"noise_dL": 1.0, "dL_mean": -0.0}),
+        _drawn("deep", 2, "carry", {"trim_mm": -2.5, "speed_mm_s": 4.25},
+               {"noise_dL": 1.0, "dL_mean": 3.0, "carry": [{"strong_mm": None, "outlasted": False}]},
+               {"noise_dL": 1.0, "dL_mean": None})])
+    rows = {line.split("|")[1].strip(): [c.strip() for c in line.split("|")[2:-1]]
+            for line in record.experiment(["deep"], "x").splitlines() if line.startswith("| t0")}
+    assert rows["t0001"][6:9] == ["(1)", "0", "0.80"] and rows["t0002"][7] == ""
+    out = tmp_path / "experiments"
+    (out / "taken").mkdir(parents=True)
+    (out / "taken" / "README.md").write_text("by hand\n")
+    ns = SimpleNamespace(studies=["deep"], id="taken", out=str(out))
+    assert cli.main(["record", "deep", "--id", "taken", "--out", str(out)]) == 2
+    assert (out / "taken" / "README.md").read_text() == "by hand\n"
+    assert cli.main(["record", "deep", "--id", "../escape", "--out", str(out)]) == 2 and not (tmp_path / "escape").exists()
+    assert cli.cmd_record(SimpleNamespace(**{**vars(ns), "id": "fresh"})) == 0 and (out / "fresh" / "README.md").exists()
+
+
+def test_propose_cli_refuses_empty_file_and_nonpositive_search_cleanly(study, tmp_path, capsys):
+    from tatbot_lab import cli
+
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("\n")
+    assert cli.main(["propose", "card", "--file", str(empty)]) == 2
+    assert "no proposals" in capsys.readouterr().err
+    assert cli.main(["propose", "card", "--search", "0", "--technique", "line"]) == 2
+    assert "batch size" in capsys.readouterr().err
+    assert cli.main(["propose", "card", "--search", "-1", "--technique", "line"]) == 2
+    assert "batch size" in capsys.readouterr().err
+
+
+@pytest.fixture()
+def volts_study(study, lab_root):
+    record = {**study, "id": "volts", "bounds": {**study["bounds"], "machine_v": [5.0, 10.0]}}
+    store.create(record)
+    return record
+
+
+def test_a_voltage_is_stated_by_every_trial_of_a_study_that_bounds_it_and_by_no_other(study, volts_study):
+    with pytest.raises(ValueError, match="every trial states it"):
+        propose.add(volts_study, [_proposal()])
+    with pytest.raises(ValueError, match="holds machine_v fixed"):
+        propose.add(study, [_proposal(machine_v=8.0)])
+    with pytest.raises(ValueError, match="outside the study's bounds"):
+        propose.add(volts_study, [_proposal(machine_v=11.0)])
+    assert space.dose_per_mm(study, {"speed_mm_s": 3.0}) == pytest.approx(17.0)
+    assert space.dose_per_mm(volts_study, {"speed_mm_s": 3.0, "machine_v": 8.0}) is None
+
+
+def test_trials_at_different_voltages_are_different_runs_each_setting_its_supply(tmp_path, volts_study):
+    p = tile.load(_print(tmp_path / "print"))
+    propose.add(volts_study, [_proposal(machine_v=8.0), _proposal("wave", machine_v=8.0), _proposal(machine_v=5.5)])
+    result = plan.plan(volts_study, store.trials("volts"), p, "sheet-a", _catalog())
+    assert [(r["machine_v"], len(r["cells"])) for r in result["runs"]] == [(5.5, 1), (8.0, 2)]
+    assert result["runs"][0]["draw"].startswith("tatbot ros supply on --volts 5.5 && tatbot ros draw ")
+
+
+def _volts_run(tmp_path, volts_study, monkeypatch, draw_exit=0, supply_exits=(0, 0)):
+    from types import SimpleNamespace
+
+    from tatbot_lab import cli
+
+    p = tile.load(_print(tmp_path / "print"))
+    propose.add(volts_study, [_proposal(machine_v=8.5)])
+    result = plan.plan(volts_study, store.trials("volts"), p, "sheet-a", _catalog())
+    calls, exits = [], iter(supply_exits)
+    monkeypatch.setattr(cli, "cmd_capture", lambda ns: 0)
+    monkeypatch.setattr(cli, "cmd_read", lambda ns: 0)
+    monkeypatch.setattr(cli, "_draw", lambda summary, sheet_at, ends=None: (calls.append("draw") or draw_exit,
+                                                                            {"ros_run_id": "r"}))
+    monkeypatch.setattr("subprocess.run", lambda argv, **kw: (calls.append(" ".join(argv[1:])),
+                                                              SimpleNamespace(returncode=next(exits)))[1])
+    ns = SimpleNamespace(study="volts", plan=result["plan"], run="run-01", stencil="/print", sheet_at=None,
+                         start="before")
+    code = cli.cmd_run(ns)
+    record = json.loads((store.plans_dir("volts") / result["plan"] / "run-01" / "lab-run.json").read_text())
+    return code, calls, record["steps"].get("draw")
+
+
+def test_a_lab_run_sets_its_voltage_before_the_draw_and_puts_the_studys_back_after(tmp_path, volts_study, monkeypatch):
+    code, calls, draw = _volts_run(tmp_path, volts_study, monkeypatch)
+    assert code == 0 and calls == ["ros supply on --volts 8.5", "draw", "ros supply on --volts 6"]
+    assert draw["machine_v"] == 8.5 and draw["exit"] == 0
+
+
+def test_a_failed_draw_still_puts_the_voltage_back(tmp_path, volts_study, monkeypatch):
+    code, calls, draw = _volts_run(tmp_path, volts_study, monkeypatch, draw_exit=3)
+    assert code == 3 and calls[-1] == "ros supply on --volts 6" and draw["exit"] == 3
+
+
+def test_a_supply_that_cannot_be_set_stops_the_run_before_any_ink(tmp_path, volts_study, monkeypatch):
+    code, calls, draw = _volts_run(tmp_path, volts_study, monkeypatch, supply_exits=(5,))
+    assert code == 5 and calls == ["ros supply on --volts 8.5"] and "not set to 8.5 V" in draw["error"]
+
+
+def test_a_wave_swings_about_its_line_and_ends_on_it():
+    wave = patterns.place("wave", {"trim_mm": -2, "speed_mm_s": 4}, (-8.0, -8.0, 8.0, 8.0))
+    assert len(wave) == 3
+    top = wave[0][0]
+    assert top[0, 1] == pytest.approx(3.5) and top[-1, 1] == pytest.approx(3.5)        # starts and ends on its line
+    assert top[:, 1].max() - 3.5 == pytest.approx(1.0, abs=0.02) and 3.5 - top[:, 1].min() == pytest.approx(1.0, abs=0.02)
+    assert np.all(np.diff(top[:, 0]) > 0) and np.linalg.norm(np.diff(top, axis=0), axis=1).max() < 0.5
+    with pytest.raises(ValueError, match="more than"):
+        patterns.place("wave", {"trim_mm": -2, "speed_mm_s": 4, "amplitude_mm": 4.0}, (-8.0, -8.0, 8.0, 8.0))
+
+
+def test_a_print_that_states_no_pitch_gives_cells_the_room_between_its_closest_grid_markers(tmp_path):
+    directory = _print(tmp_path / "print")
+    layout = json.loads((directory / "tile.json").read_text())
+    stated = layout["pitch_mm"]
+    (directory / "tile.json").write_text(json.dumps({**layout, "pitch_mm": None}))
+    p = tile.load(directory)
+    assert p.pitch_mm == pytest.approx(stated)
+    with pytest.raises(ValueError, match="overlaps its neighbours"):
+        tile.cells(p, stated)
+
+
+def test_a_run_goes_on_when_only_the_overheads_read_fails(monkeypatch, capsys):
+    """The wrist's read is the run's; the overhead's failing is said, with the command that reads it again."""
+    from types import SimpleNamespace
+
+    from tatbot_lab import cli
+
+    ns = SimpleNamespace(study="card", plan="p0001", run="run-01", stencil="/s")
+    monkeypatch.setattr(cli, "cmd_read", lambda args: 2 if args.instrument == "overhead" else 0)
+    assert cli._read_both(ns, "r1") == 0
+    assert "--instrument overhead" in capsys.readouterr().out
+
+    def raises(args):
+        if args.instrument == "overhead":
+            raise ValueError("cell m114: no view places it")
+        return 0
+
+    monkeypatch.setattr(cli, "cmd_read", raises)
+    assert cli._read_both(ns, "r1") == 0
+    monkeypatch.setattr(cli, "cmd_read", lambda args: 2)
+    assert cli._read_both(ns, "r1") == 2

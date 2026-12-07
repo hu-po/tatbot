@@ -97,7 +97,7 @@ def test_the_ledger_stamps_rows_on_the_session_clock_and_logs_goals(tmp_path):
 
     clock = StepClock()
     clock.t = 2.5
-    row = Ledger(tmp_path / "ledger.jsonl", clock).append("sent", "right", op="s0001", index=1, arc_m=0.0)
+    row = Ledger(tmp_path / "ledger.jsonl", clock).append("sent", "xarm", op="s0001", index=1, arc_m=0.0)
     assert row["t"] == 1e9 + 2.5 and row["t_clock"] == 2.5
     log, traj = GoalLog(tmp_path / "goals.jsonl"), _traj([0.0, 0.1, 0.2])
     log.append("s0001", ports.goal_tag("s0001", traj), 2.5, None, *ports.goal_points(traj))
@@ -119,16 +119,6 @@ def test_the_real_arm_senses_the_page_with_its_own_wrist_only():
             gauge.wrist({"hardware": "real", "sensing": {"wrist": kind}})
     with pytest.raises(ValueError, match="sensing.wrist"):
         gauge.wrist({"hardware": "fake", "sensing": {"wrist": "d405"}})
-
-
-def test_an_arm_without_wrist_cameras_senses_nothing_and_the_pink_arm_its_own():
-    """vision.toml mounts the D405s on the WXAI follower: on real hardware it keeps its wrist, while the xArm, which
-    carries none of them, sets its page up without one."""
-    from tatbot_session import gauge
-
-    assert gauge.wrist({"hardware": "real"}, "right") == "real"
-    assert gauge.wrist({"hardware": "real"}, "xarm") == "none"
-    assert gauge.wrist({"hardware": "fake"}, "right") == "none"
 
 
 def test_a_sim_switch_tells_its_sink_and_its_endpoint_each_change():
@@ -154,7 +144,7 @@ def test_a_sim_switch_tells_its_sink_and_its_endpoint_each_change():
 
 def test_a_goal_done_waits_out_the_arms_command_delay_before_anyone_reads_the_joints():
     """The xArm's measured joints answer a command 95 ms late: read at once, a dip's dwell held the tool 0.95 mm over
-    its dwell height and failed (2026-11-09). The WXAI answers at once, nothing that did not end ok waits, and nor
+    its dwell height and failed (2026-11-09). Nothing that did not end ok waits, and nor
     does a goal that ends drawing, which a `continues` op goes on from pen-down."""
     def io(arm):
         slept = []
@@ -162,7 +152,7 @@ def test_a_goal_done_waits_out_the_arms_command_delay_before_anyone_reads_the_jo
                                clock=SimpleNamespace(sleep=slept.append)), slept
 
     lift, draw = ports.Phase.PHASE_LIFT, ports.Phase.PHASE_DRAW
-    for arm, status, last, waits in (("xarm", "ok", lift, [0.095]), ("right", "ok", lift, []),
+    for arm, status, last, waits in (("xarm", "ok", lift, [0.095]),
                                      ("xarm", "failed", lift, []), ("xarm", "latched", lift, []),
                                      ("xarm", "ok", draw, [])):
         port, slept = io(arm)
@@ -175,7 +165,7 @@ def test_a_sim_goal_whose_tick_raises_is_cancelled_as_the_real_arms_is():
     from tatbot_session import sim
 
     cancels = []
-    arm = sim.SimArm("right", SimpleNamespace(t_ns=0, done=False, jtc=SimpleNamespace(cancel=lambda: cancels.append(1))),
+    arm = sim.SimArm("xarm", SimpleNamespace(t_ns=0, done=False, jtc=SimpleNamespace(cancel=lambda: cancels.append(1))),
                      SimpleNamespace(run_until=lambda t_ns, until=None: None, now=lambda: 0.0))
     arm._send = lambda traj, stamp_ns, first=0: 0.0
     traj = SimpleNamespace(t=np.array([0.0, 1.0]), q=np.zeros((2, 7)))

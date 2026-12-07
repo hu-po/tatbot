@@ -3,7 +3,7 @@
 <package format="3">
   <name>tatbot_bringup</name>
   <version>0.1.0</version>
-  <description>Tatbot's launch file, stack and controller configuration, systemd templates and the `tatbot ros` backend.</description>
+  <description>Tatbot's launch file, stack and controller configuration, systemd templates, env.sh template and bringup check/summary scripts.</description>
   <maintainer email="hello@tatbot.ai">hu-po</maintainer>
   <license>MIT</license>
 
@@ -19,22 +19,31 @@
   <exec_depend>joint_state_broadcaster</exec_depend>
   <exec_depend>joint_trajectory_controller</exec_depend>
   <exec_depend>gpio_controllers</exec_depend>
-  <exec_depend>mock_components</exec_depend>
+  <exec_depend>hardware_interface</exec_depend>  <!-- mock_components/GenericSystem -->
   <exec_depend>robot_state_publisher</exec_depend>
   <exec_depend>rmw_zenoh_cpp</exec_depend>
+  <exec_depend>ros2bag</exec_depend>
   <exec_depend>rosbag2_storage_mcap</exec_depend>
+  <exec_depend>ros2launch</exec_depend>
+  <exec_depend>ros2run</exec_depend>
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>ament_index_python</exec_depend>
+  <!-- scripts/flight_summary.py -->
+  <exec_depend>tatbot_motion</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
   <!-- scripts/mock_check.py -->
   <exec_depend>rclpy</exec_depend>
   <exec_depend>control_msgs</exec_depend>
   <exec_depend>controller_manager_msgs</exec_depend>
   <exec_depend>sensor_msgs</exec_depend>
   <exec_depend>trajectory_msgs</exec_depend>
+  <!-- tatbot_runlog (launch/stack.launch.py) and tatbot_contracts.ros_program (test/test_config.py) are repo-local
+       modules ($TATBOT_REPO/scripts/lib and $TATBOT_REPO/python/tatbot_contracts/src on PYTHONPATH): no rosdep key -->
 
   <test_depend>ament_cmake_pytest</test_depend>
+  <test_depend>rosgraph_msgs</test_depend>
 
   <export>
     <build_type>ament_cmake</build_type>

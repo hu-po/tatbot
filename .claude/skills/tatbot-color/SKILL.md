@@ -10,8 +10,8 @@ budgeted quantity, not a word in a prompt. Decide it with the tools, then write 
 
 ## The constraints that shape every palette
 
-- **At most five inks per load.** The palette has six caps, and a one-cartridge piece keeps one cap of
-  water for rinses. Choose the inks before generating anything.
+- **At most five inks per load.** A draft binds inks to five of the palette's caps; rinse water stands
+  in its own cup beside the palette. Choose the inks before generating anything.
 - **Line costs time.** A colour ink carries about 60 mm of line per dip, black about 130 mm. A dip gap
   costs about 48 s, a rinse about 40 s, and each stroke about 3 s. Large filled areas and many inks
   are what make a piece long.

@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "xarm",
+  "hardware": true,
+  "driver": {
+    "backend": "xarm",
+    "xarm_ip": null,
+    "estop_device": null
+  },
+  "arm": {
+    "model": "ufactory-xarm7",
+    "dof": 7,
+    "limits": {
+      "source": "controller"
+    },
+    "provenance": "config/arm-models/ufactory-xarm7.yaml"
+  },
+  "tool": {
+    "registry": "config/tools",
+    "mount": "tool_mount",
+    "contact_axis": "tool_z"
+  }
+}

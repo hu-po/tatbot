@@ -6,7 +6,7 @@ import { artNotes, profileArt, suggestInks, type ArtProfile } from "./art-profil
 import { inkById, type Ink } from "./inks.ts";
 import type { InkmapRender } from "./render-record.ts";
 
-/** Textures stay at most this many pixels on their longer side; 1024 px over a 60 mm design is 17 px/mm. */
+/** Textures stay at most this many pixels on their longer side; 2048 px over a 60 mm design is 34 px/mm. */
 const MAX_TEXTURE_PX = 2048;
 /** A profile reads the art at most this many pixels on its longer side: an ink's fattest spot is millimetres wide. */
 const MAX_PROFILE_PX = 512;

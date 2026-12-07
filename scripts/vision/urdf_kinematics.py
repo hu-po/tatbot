@@ -132,9 +132,9 @@ class UrdfChain:
 if __name__ == "__main__":
     import sys
     chain = UrdfChain(sys.argv[1] if len(sys.argv) > 1
-                      else Path(__file__).resolve().parents[2] / "urdf/tatbot.urdf")
+                      else Path(__file__).resolve().parents[2] / "urdf/xarm7.urdf")
     zeros = {}
-    for link in ("right/link_6", "right/realsense_link", "palette_tag", "palette_root"):
+    for link in ("xarm/link7", "xarm/realsense1_link", "xarm/tool_mount"):
         try:
             pose = chain.link_pose(link, zeros)
             print(f"{link:32s} xyz={np.round(pose[:3, 3], 4)}")

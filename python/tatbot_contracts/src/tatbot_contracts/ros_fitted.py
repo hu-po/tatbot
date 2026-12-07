@@ -8,10 +8,6 @@ from __future__ import annotations
 import copy
 
 
-def owner_fitted(resource):
-    return resource.get('identity_source') == 'owner_fitted'
-
-
 def fitted_resource(tool, pen_mode):
     return {'id': 'fitted', 'identity_source': 'owner_fitted', 'tool': copy.deepcopy(tool),
             'ink_id': 'none' if tool['ink'] == 'none' else 'fitted', 'rgb': None, 'pen_mode': pen_mode,

@@ -1,9 +1,10 @@
-"""`tatbot lab`: studies, trials, plans and cell readings (docs/lab.md). No robot here: a plan's
-programs are drawn by `tatbot ros draw`, and `read` takes the frames a draw's before and after views left."""
+"""`tatbot lab`: studies, trials, plans, rig captures/runs and cell readings (docs/lab.md). Only `capture` and `run`
+touch the rig (through `tatbot ros views` and `tatbot ros draw`); the rest is offline."""
 from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 from collections import Counter
 from pathlib import Path
@@ -48,7 +49,7 @@ def cmd_new(ns) -> int:
         bounds["speed_mm_s"] = space.speed_bounds(bounds.pop(space.DOSE), constants["machine_hz"])
         print(f"lab new: {space.DOSE} at {constants['machine_hz']:g} Hz is speed_mm_s "
               f"{bounds['speed_mm_s'][0]:g}:{bounds['speed_mm_s'][1]:g}")
-    record = {"schema": lab.STUDY, "id": ns.id, "created": store.now(), "question": ns.question, "arm": ns.arm,
+    record = {"schema": lab.STUDY, "id": ns.id, "created": store.now(), "question": ns.question, "arm": "xarm",
               "stencil": {"pattern_id": p.pattern_id, "layout": p.layout, "tile_mm": list(p.tile_mm)},
               "cell_mm": ns.cell_mm, "constants": constants, "cartridges": ns.cartridges.split(","),
               "inks": ns.inks.split(","), "palette": _pairs(ns.palette, "--palette"),
@@ -62,14 +63,14 @@ def cmd_new(ns) -> int:
 
 def cmd_propose(ns) -> int:
     study = store.load(ns.study)
-    if sum(map(bool, (ns.file, ns.card, ns.dip_card, ns.search))) != 1:
+    if sum(v is not None for v in (ns.file, ns.card, ns.dip_card, ns.search)) != 1:
         raise ValueError("propose takes one of --file PROPOSALS.jsonl, --card CARTRIDGE, --dip-card CARTRIDGE or "
                          "--search N")
-    if ns.card:
+    if ns.card is not None:
         records = propose.add_card(study, ns.card, (ns.inks or ",".join(study["inks"])).split(","))
-    elif ns.dip_card:
+    elif ns.dip_card is not None:
         records = propose.add_dip_card(study, ns.dip_card, (ns.inks or study["inks"][0]).split(",")[0])
-    elif ns.search:
+    elif ns.search is not None:
         if not ns.technique:
             raise ValueError("--search needs --technique: each technique's marks are their own archive")
         cartridge, ink = ns.cartridge or study["cartridges"][0], ns.ink or study["inks"][0]
@@ -80,10 +81,14 @@ def cmd_propose(ns) -> int:
     else:
         text = Path(ns.file).read_text()
         proposals = [json.loads(line) for line in text.splitlines() if line.strip()]
+        if not proposals:
+            raise ValueError(f"{ns.file}: no proposals found")
         records = propose.add(study, proposals)
+    if not records:
+        raise ValueError("no proposals matched this study")
     runs = len({space.run_key(r) for r in records})
     print(f"lab propose: {len(records)} trials ({records[0]['id']}..{records[-1]['id']}) in {runs} runs "
-          f"of cartridge, depth and speed")
+          f"of cartridge, depth, speed and voltage")
     return 0
 
 
@@ -114,7 +119,8 @@ def cmd_plan(ns) -> int:
     for r in result["runs"]:
         est = f"{r['est_s'] / 60:.0f} min modelled" if r["est_s"] else "untimed"
         dose = space.dose_per_mm(study, r)
-        print(f"  {r['run']}: {r['cartridge']} trim {r['trim_mm']:g} speed {r['speed_mm_s']:g} ({dose:.1f} pokes/mm), "
+        rate = f"{dose:.1f} pokes/mm" if dose is not None else f"{r[space.VOLTS]:g} V"
+        print(f"  {r['run']}: {r['cartridge']} trim {r['trim_mm']:g} speed {r['speed_mm_s']:g} ({rate}), "
               f"{len(r['trials'])} cells, {', '.join(r['inks'])}, {est}\n    {r['draw']}")
     print(f"lab plan: {result['plan']} on sheet {ns.sheet}, {len(result['runs'])} runs, "
           f"{sum(len(r['trials']) for r in result['runs'])} cells, {result['est_s'] / 60:.0f} min modelled"
@@ -134,7 +140,8 @@ def cmd_status(ns) -> int:
                     "sheets": dict(sheets), "plans": sorted(d.name for d in store.plans_dir(study_id).glob("p*"))})
     if ns.json:
         print(json.dumps(out, indent=1))
-    for s in out if not ns.json else ():
+        return 0
+    for s in out:
         counts = ", ".join(f"{n} {k}" for k, n in s["trials"].items()) or "no trials"
         print(f"{s['study']}: {counts}; plans {', '.join(s['plans']) or 'none'}; cells used "
               + (", ".join(f"{n} on {k}" for k, n in s["sheets"].items()) or "none") + f"\n  {s['question']}")
@@ -143,20 +150,36 @@ def cmd_status(ns) -> int:
     return 0
 
 
+def cmd_record(ns) -> int:
+    from tatbot_lab import record
+
+    text = record.experiment(ns.studies, lab._id(ns.id, "--id"))
+    if not ns.out:
+        print(text, end="")
+        return 0
+    path = Path(ns.out).expanduser() / ns.id / "README.md"
+    if path.exists():   # a record is written once; what a person added to it is theirs
+        raise ValueError(f"{path} exists: give the experiment another --id")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    print(f"lab record: {ns.id} from {', '.join(ns.studies)} -> {path}")
+    return 0
+
+
 def cmd_capture(ns) -> int:
     """A run's views on the rig (`tatbot ros views`) into <run>/views/<side>/: the overhead D555's first (unless
     --no-overhead), then every cell from a close-up hold over its centre, or with --rest-view the one view where the arm
     stands; --overhead-only never touches the arm. after and dry aim by the page the before side used, so their poses
     match; with --sheet-at the holds aim by the overhead tracker at the sheet nearest that point instead (no set-up),
-    which after and dry take from the before side. before holds the arm awake for the draw, after lands it and marks
-    the run's trials drawn, dry (the same views once the ink has dried) changes no trial."""
+    which after and dry take from the before side. Wrist capture wakes a landed arm: before leaves it holding for the
+    draw, after lands it and marks the run's planned trials drawn, and dry (the same views once the ink has dried)
+    lands it and changes no trial."""
     import subprocess
 
-    study = store.load(ns.study)
     run_dir = store.plans_dir(ns.study) / ns.plan / ns.run
     cells = lab.cells(json.loads((run_dir / "cells.json").read_text()))
     here = run_dir / "views" / ns.side
-    argv = [str(REPO / "scripts" / "tatbot"), "ros", "views", "--arm", study["arm"],
+    argv = [str(REPO / "scripts" / "tatbot"), "ros", "views",
             "--label", f"{ns.study}-{ns.plan}-{ns.run}-{ns.side}", "--fetch", str(here)]
     argv += ["--overhead"] if ns.overhead or ns.overhead_only else []
     if ns.overhead_only:
@@ -190,15 +213,35 @@ OVERHEAD_WAIT_S = 20.0   # how long a capture waits for the overhead to measure 
 RUN_STEPS = ("before", "draw", "after", "read")
 
 
+def _run_step(step, ns, summary, steps) -> tuple[int, dict]:
+    from types import SimpleNamespace
+
+    if step in ("before", "after"):
+        capture = SimpleNamespace(study=ns.study, plan=ns.plan, run=ns.run, side=step, rest_view=False,
+                                  overhead=True, overhead_only=False, sheet_at=ns.sheet_at if step == "before" else None)
+        return cmd_capture(capture), {}
+    if step == "draw":
+        return _draw_at_volts(summary, store.load(ns.study), ns.sheet_at, getattr(ns, "ends", None))
+    return _read_both(ns, (steps.get("draw") or {}).get("ros_run_id")), {}
+
+
+def _retry_command(ns, step: str) -> str:
+    args = ["tatbot", "lab", "run", ns.study, "--plan", ns.plan, "--run", ns.run, "--stencil", ns.stencil, "--from", step]
+    if ns.sheet_at:
+        args.append(f"--sheet-at={ns.sheet_at}")
+    if ends := getattr(ns, "ends", None):
+        args.append(f"--ends={ends}")
+    return shlex.join(args)
+
+
 def cmd_run(ns) -> int:
     """One planned run on the rig, end to end: its cells photographed before (the arm left holding), the run drawn
     by `tatbot ros draw` (its cartridge stated, so a cartridge the mount does not hold is refused; on --sheet-at's
     sheet; no inspection, the arm landed after), photographed after (from that rest, as before), and read from the
-    wrist's views and the overhead's. Each step's outcome goes to <run>/lab-run.json; a failed step stops the run,
-    and --from resumes at it."""
-    from types import SimpleNamespace
-
-    study = store.load(ns.study)
+    wrist's views and the overhead's. Each step's outcome goes to <run>/lab-run.json, including a capture or read
+    error (exit 2); an error raised out of `draw` propagates without rewriting its record or printing `--from draw`,
+    since the sheet may already be inked. Any other failed step stops the run and prints a `--from` retry command."""
+    store.load(ns.study)
     run_dir = store.plans_dir(ns.study) / ns.plan / ns.run
     plan_path = run_dir.parent / "plan.json"
     summary = next((r for r in json.loads(plan_path.read_text())["runs"] if r["run"] == ns.run), None)
@@ -207,47 +250,42 @@ def cmd_run(ns) -> int:
     record_path = run_dir / "lab-run.json"
     record = json.loads(record_path.read_text()) if record_path.is_file() else {"plan": ns.plan, "run": ns.run,
                                                                                 "steps": {}}
-    capture = {"study": ns.study, "plan": ns.plan, "run": ns.run, "rest_view": False, "overhead": True,
-               "overhead_only": False}
     for step in RUN_STEPS[RUN_STEPS.index(ns.start):]:
         print(f"lab run: {ns.plan}/{ns.run} {step}", flush=True)
-        if step == "before":
-            code, extra = cmd_capture(SimpleNamespace(**capture, side="before", sheet_at=ns.sheet_at)), {}
-        elif step == "draw":
-            code, extra = _draw(study, summary, ns.sheet_at, getattr(ns, "ends", None))
-        elif step == "after":
-            code, extra = cmd_capture(SimpleNamespace(**capture, side="after", sheet_at=None)), {}
-        else:
-            drew = (record["steps"].get("draw") or {}).get("ros_run_id")
-            code, extra = _read_both(ns, drew), {}
+        try:
+            code, extra = _run_step(step, ns, summary, record["steps"])
+        except (ValueError, KeyError, OSError) as error:
+            if step == "draw":
+                raise
+            print(f"lab run: {error}", file=sys.stderr)
+            code, extra = 2, {"error": str(error)}
         record["steps"][step] = {"at": store.now(), "exit": code, **extra}
         record_path.write_text(json.dumps(record, indent=1) + "\n")
         if code:
-            print(f"lab run: {step} exited {code}; once it is fixed, `tatbot lab run {ns.study} --plan {ns.plan} "
-                  f"--run {ns.run} --stencil {ns.stencil} --from {step}`")
+            print(f"lab run: {step} exited {code}. Once it is fixed, resume with\n{_retry_command(ns, step)}")
             return code
     print(f"lab run: {ns.plan}/{ns.run} drawn and read: {len(summary['trials'])} cells -> {run_dir}")
     return 0
 
 
-def draw_argv(study: dict, summary: dict, sheet_at: str | None, ends: str | None = None) -> list[str]:
+def draw_argv(summary: dict, sheet_at: str | None, ends: str | None = None) -> list[str]:
     """`tatbot ros draw` for a planned run: its cartridge stated, its trim, no inspection, and with `ends` its stroke
     ends drawn that way (`--ends`: stop or fly, over the stack's motion.yaml). The arm lands after it: held over the
     sheet it hid the sheet from the overhead, and the after views, aimed by the overhead from rest as the before
     views were, found none (2026-11-09)."""
     return [str(REPO / "scripts" / "tatbot"), "--ee-tool", summary["cartridge"], "ros", "draw", summary["program"],
-            "--arm", study["arm"], f"--trim-mm={summary['trim_mm']:g}", "--no-inspect",
+            f"--trim-mm={summary['trim_mm']:g}", "--no-inspect",
             *([f"--sheet-at={sheet_at}"] if sheet_at else []), *([f"--ends={ends}"] if ends else [])]
 
 
-def _draw(study: dict, summary: dict, sheet_at: str | None, ends: str | None = None) -> tuple[int, dict]:
+def _draw(summary: dict, sheet_at: str | None, ends: str | None = None) -> tuple[int, dict]:
     """The draw, its output passed through as it comes; the ros node's run id from the client's result line, and
     the ends it was drawn with when the run was given them."""
     import contextlib
     import subprocess
 
     ros_run = None
-    with subprocess.Popen(draw_argv(study, summary, sheet_at, ends), stdout=subprocess.PIPE, text=True) as proc:
+    with subprocess.Popen(draw_argv(summary, sheet_at, ends), stdout=subprocess.PIPE, text=True) as proc:
         for line in proc.stdout:
             print(line, end="", flush=True)
             if line.startswith("{") and '"run_id"' in line:
@@ -256,15 +294,54 @@ def _draw(study: dict, summary: dict, sheet_at: str | None, ends: str | None = N
     return proc.returncode, {"ros_run_id": ros_run, **({"ends": ends} if ends else {})}
 
 
+def supply_argv(volts: float) -> list[str]:
+    """`tatbot ros supply on` at a voltage: the machine's supply switched on and set."""
+    return [str(REPO / "scripts" / "tatbot"), "ros", "supply", "on", "--volts", f"{volts:g}"]
+
+
+def _draw_at_volts(summary: dict, study: dict, sheet_at: str | None, ends: str | None = None) -> tuple[int, dict]:
+    """The draw at the run's own supply voltage, where its study varies it: the supply set before the draw and put
+    back at the study's held voltage after it, drawn or not, so no later run or design inherits a trial's. A supply
+    that cannot be set stops the run before any ink (its exit code); one that cannot be put back fails it after."""
+    import subprocess
+
+    volts = summary.get(space.VOLTS)
+    if volts is None:
+        return _draw(summary, sheet_at, ends)
+    if code := subprocess.run(supply_argv(volts)).returncode:
+        return code, {"error": f"the supply was not set to {volts:g} V"}
+    try:
+        code, extra = _draw(summary, sheet_at, ends)
+    finally:
+        held = study["constants"]["battery_v"]
+        back = subprocess.run(supply_argv(held)).returncode
+    if back:
+        print(f"lab run: the supply was not put back at {held:g} V (exit {back}): tatbot ros supply status",
+              file=sys.stderr)
+    return code or back, {**extra, space.VOLTS: volts}
+
+
 def _read_both(ns, ros_run: str | None) -> int:
-    """`lab read` of the after views from the wrist, then from the overhead; the first failure's code."""
+    """`lab read` of the after views from the wrist, then from the overhead. The wrist's is the run's reading and its
+    failure the step's; the overhead's is a second opinion, so its failure is said and the run goes on: on the ring
+    print it placed too few markers about a cell in eight runs of eleven while the wrist read every one, and each
+    stopped a batch (2026-11-28)."""
     from types import SimpleNamespace
 
-    for instrument in ("wrist", "overhead"):
-        code = cmd_read(SimpleNamespace(study=ns.study, plan=ns.plan, run=ns.run, stencil=ns.stencil, before=None,
+    def read(instrument: str) -> int:
+        return cmd_read(SimpleNamespace(study=ns.study, plan=ns.plan, run=ns.run, stencil=ns.stencil, before=None,
                                         after=None, instrument=instrument, side="after", run_id=ros_run, roi=None))
-        if code:
-            return code
+
+    if code := read("wrist"):
+        return code
+    try:
+        code = read("overhead")
+    except (ValueError, KeyError, OSError) as error:
+        print(f"lab run: {error}", file=sys.stderr)
+        code = 2
+    if code:
+        print(f"lab run: the overhead's read failed (exit {code}); the wrist's stands "
+              f"(`tatbot lab read {ns.study} --plan {ns.plan} --run {ns.run} --instrument overhead` reads it again)")
     return 0
 
 
@@ -291,10 +368,13 @@ def _region(ns, before: Path, p) -> tuple[list | None, str | None]:
         return _roi(ns.roi), "given"
     path = before / "views.json"
     meta = json.loads(path.read_text()) if path.is_file() else {}
-    sheets = [s for s in meta.get("sheets") or [] if s.get("world_from_page")]
-    intrinsics = (meta.get("overhead") or {}).get("intrinsics")
-    if ns.instrument != "overhead" or not meta.get("sheet_at") or len(sheets) != 1 or not intrinsics:
+    if ns.instrument != "overhead" or not meta.get("sheet_at"):
         return None, None
+    sheets = meta.get("sheets") or []
+    intrinsics = (meta.get("overhead") or {}).get("intrinsics")
+    if len(sheets) != 1 or not sheets[0].get("world_from_page") or not intrinsics:
+        raise ValueError(f"the chosen sheet ({meta['sheet_at']} mm) needs one sheet pose and overhead intrinsics "
+                         f"in {path} to locate it in the frame. Give its region with --roi")
     from tatbot_lab import read
 
     roi = read.frames.sheet_roi(sheets[0]["world_from_page"], p.tile_mm, intrinsics)
@@ -303,10 +383,8 @@ def _region(ns, before: Path, p) -> tuple[list | None, str | None]:
     return roi, "sheet"
 
 
-def _roi(text: str | None):
-    """`x0,y0,x1,y1` image pixels, or None."""
-    if not text:
-        return None
+def _roi(text: str) -> list[float]:
+    """`x0,y0,x1,y1` image pixels."""
     box = [float(v) for v in text.split(",")]
     if len(box) != 4 or box[0] >= box[2] or box[1] >= box[3]:
         raise ValueError("--roi is x0,y0,x1,y1 in image pixels, x0 < x1 and y0 < y1")
@@ -314,8 +392,6 @@ def _roi(text: str | None):
 
 
 def cmd_read(ns) -> int:
-    import cv2
-
     from tatbot_lab import read
 
     study, trials = store.load(ns.study), store.trials(ns.study)
@@ -326,11 +402,7 @@ def cmd_read(ns) -> int:
         raise ValueError(f"the print is {p.pattern_id}, the run's cells are on {cells['pattern_id']}")
     before = Path(ns.before) if ns.before else run_dir / "views" / "before"
     after = Path(ns.after) if ns.after else run_dir / "views" / ns.side
-    names = sorted(f.name for f in before.iterdir() if f.suffix.lower() in (".png", ".jpg", ".jpeg")
-                   and (f.name == "overhead.png") == (ns.instrument == "overhead")) if before.is_dir() else []
-    if not names or any(not (after / n).exists() for n in names):
-        raise ValueError(f"{before} and {after} hold the same frame names, one pair a view (tatbot lab capture)")
-    views = [(cv2.imread(str(before / n)), cv2.imread(str(after / n))) for n in names]
+    views = read.frames.load_pairs(before, after, ns.instrument)
     t = read.frames.tile(p.directory)
     roi, roi_from = _region(ns, before, p)
     if roi_from == "sheet":
@@ -377,17 +449,18 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--id", required=True)
     p.add_argument("--question", required=True)
     p.add_argument("--stencil", required=True, help="the generated print its cells sit on (its directory)")
-    p.add_argument("--arm", required=True, help="the drawing arm (the tatbot lab verb gives stack.yaml's)")
     p.add_argument("--cell-mm", type=float, default=16.0)
     p.add_argument("--cartridges", required=True, help="tool ids, in the order to fit them")
     p.add_argument("--inks", required=True)
-    p.add_argument("--palette", required=True, help="ink=slot,...,water=slot: the caps that hold them")
+    p.add_argument("--palette", required=True, help="ink=slot,...: the cap that holds each ink (rinses go into the rinse cup)")
     p.add_argument("--techniques", default=",".join(space.TECHNIQUES))
     p.add_argument("--bound", action="append", default=[], help="setting=low:high; repeat. Unbounded settings are "
-                                                                "held at their technique's default")
+                                                                "held at their technique's or cartridge datasheet's "
+                                                                "default (trim_mm and speed_mm_s, or dose_per_mm, are "
+                                                                "never defaulted)")
     p.add_argument("--constants", help="override the held machine constants: battery_v=..,machine_hz=..,stroke_mm=..")
     p.set_defaults(func=cmd_new)
-    p = sub.add_parser("propose", help="trials from a JSON-lines file, or a cartridge's characterization card")
+    p = sub.add_parser("propose", help="trials from a JSON-lines file, a cartridge's card or dip card, or the search")
     p.add_argument("study")
     p.add_argument("--file")
     p.add_argument("--card", metavar="CARTRIDGE")
@@ -399,7 +472,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--cartridge", help="with --search: default the study's first")
     p.add_argument("--ink", help="with --search: default the study's first")
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--max-runs", type=int, default=3, help="with --search: distinct depth and speed pairs, each a run")
+    p.add_argument("--max-runs", type=int, default=3,
+                   help="with --search: distinct depths, speeds and voltages together, each a run")
     p.set_defaults(func=cmd_propose)
     p = sub.add_parser("run", help="one planned run on the rig: views before, the draw, views after, the reads")
     p.add_argument("study")
@@ -424,12 +498,18 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("study", nargs="?")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_status)
+    p = sub.add_parser("record", help="the wiki experiment record of studies, from their ledgers")
+    p.add_argument("studies", nargs="+")
+    p.add_argument("--id", required=True, help="the experiment's directory name, e.g. 2026-11-16-xarm-lab")
+    p.add_argument("--out", help="the wiki's experiments directory: writes OUT/ID/README.md (default stdout)")
+    p.set_defaults(func=cmd_record)
     p = sub.add_parser("capture", help="a run's views on the rig, before or after it draws (tatbot ros views)")
     p.add_argument("study")
     p.add_argument("--plan", required=True)
     p.add_argument("--run", required=True)
     p.add_argument("--side", required=True, choices=("before", "after", "dry"))
-    p.add_argument("--rest-view", action="store_true", help="the one view where the arm stands, no motion")
+    p.add_argument("--rest-view", action="store_true",
+                   help="the one wrist view where the arm stands; the usual wake and landing steps still apply")
     p.add_argument("--no-overhead", dest="overhead", action="store_false", help="no overhead D555 view")
     p.add_argument("--overhead-only", action="store_true", help="the overhead's view alone: the arm is not touched")
     p.add_argument("--sheet-at", dest="sheet_at", help="aim at the sheet nearest x,y mm in the arm's base, as the "

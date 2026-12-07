@@ -12,16 +12,11 @@ import pytest
 SHA = 'a' * 40
 
 
-def make_release(root, *, arm=True):
+def make_release(root):
     stage = root / 'releases' / SHA
     binaries = {'fleetctl': b'#!/bin/sh\nexit 2\n'}
-    if arm:
-        binaries['path_plan_check'] = b'#!/bin/sh\nexit 3\n'
-    paths = {stage / release.LAUNCH_BINARIES[name]: body for name, body in binaries.items()}
-    if arm:
-        # A generated environment tree the arm build may receipt.
-        paths[stage / 'source/python/lerobot_robot_tatbot/.venv/bin/python'] = b'#!/bin/sh\nexit 4\n'
-    for path, body in paths.items():
+    for name, body in binaries.items():
+        path = stage / release.LAUNCH_BINARIES[name]
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(body)
         path.chmod(0o755)
@@ -45,24 +40,24 @@ def make_checkout(root):
 
 def test_build_names_the_features_and_every_launch_binary_digest(tmp_path):
     stage = make_release(tmp_path)
-    receipt = release.build(stage, SHA, 'arm-node', ['trossen', 'rerun'],
-                            ['fleetctl', 'path_plan_check'])
+    receipt = release.build(stage, SHA, 'camera-node', ['rerun'], ['fleetctl'])
     assert receipt['schema'] == 'tatbot.receipt/1' and receipt['kind'] == 'build'
     assert receipt['source_sha'] == SHA and receipt['release'] == str(stage)
-    assert receipt['features'] == ['rerun', 'trossen']
+    assert receipt['features'] == ['rerun']
     assert set(receipt['binaries']) == set(release.LAUNCH_BINARIES)
     for name, record in receipt['binaries'].items():
         path = stage / release.LAUNCH_BINARIES[name]
         assert record['path'] == str(path)
         assert record['sha256'] == hashlib.sha256(path.read_bytes()).hexdigest()
     # A named binary the build did not produce fails the build, not a launch.
+    empty = tmp_path / 'viewer' / 'releases' / SHA
+    empty.mkdir(parents=True)
     with pytest.raises(ValueError, match='launch binary missing'):
-        release.build(make_release(tmp_path / 'viewer', arm=False), SHA, 'viewer', [],
-                      ['fleetctl', 'path_plan_check'])
+        release.build(empty, SHA, 'viewer', [], ['fleetctl'])
     with pytest.raises(ValueError, match='not a launch binary'):
-        release.build(stage, SHA, 'arm-node', [], ['wxai_teleop'])
+        release.build(stage, SHA, 'camera-node', [], ['unknown-bin'])
     with pytest.raises(ValueError, match='release root must be absolute'):
-        release.build(stage.relative_to(tmp_path), SHA, 'arm-node', [], ['fleetctl'])
+        release.build(stage.relative_to(tmp_path), SHA, 'camera-node', [], ['fleetctl'])
 
 
 def test_release_root_in_receipt_is_absolute(tmp_path):
@@ -96,11 +91,11 @@ def test_checkout_switches_to_a_relocated_build_only_with_its_new_receipt(tmp_pa
 def test_verify_binds_each_launch_path_to_the_receipt_release(tmp_path):
     stage = make_release(tmp_path)
     checkout = make_checkout(tmp_path)
-    receipt = release.build(stage, git(checkout, 'rev-parse', 'HEAD'), 'arm-node', [],
+    receipt = release.build(stage, git(checkout, 'rev-parse', 'HEAD'), 'camera-node', [],
                             list(release.LAUNCH_BINARIES))
-    receipt['binaries']['path_plan_check'] = dict(receipt['binaries']['fleetctl'])
+    receipt['binaries']['fleetctl']['path'] = str(stage / 'other/fleetctl')
     (checkout / release.STAMP).write_text(json.dumps(receipt))
-    with pytest.raises(ValueError, match='launch binary path differs: path_plan_check'):
+    with pytest.raises(ValueError, match='launch binary path differs: fleetctl'):
         release.verify(checkout)
 
 
@@ -119,8 +114,9 @@ def test_build_and_verify_refuse_a_launch_parent_symlink_outside_release(tmp_pat
         release.verify(checkout)
 
 
-def test_complete_staged_service_build_is_reusable_only_while_every_binding_matches(tmp_path):
-    stage = make_release(tmp_path, arm=False)
+@pytest.fixture
+def service_build(tmp_path):
+    stage = make_release(tmp_path)
     component = stage / 'bin/tatbot-visiond'
     component.write_bytes(b'#!/bin/sh\nexit 5\n')
     component.chmod(0o755)
@@ -138,6 +134,13 @@ def test_complete_staged_service_build_is_reusable_only_while_every_binding_matc
     release.main(['build', '--stage', str(stage), '--sha', SHA, '--node', 'camera-node',
                   '--binary', 'fleetctl', '--component', 'bin/tatbot-visiond'])
     assert not (stage / release.INCOMPLETE).exists()
+    return stage, manifest_bytes
+
+
+def test_complete_staged_service_build_is_reusable_only_while_every_binding_matches(service_build, tmp_path):
+    stage, manifest_bytes = service_build
+    source = stage / 'source'
+    component = stage / 'bin/tatbot-visiond'
     manifest_digest = hashlib.sha256(manifest_bytes).hexdigest()
     def expected():
         return release.reusable(stage, SHA, 'camera-node', [],
@@ -180,99 +183,42 @@ def test_complete_staged_service_build_is_reusable_only_while_every_binding_matc
         expected()
 
 
-def test_arm_reuse_requires_exact_generated_trees_and_base_python(tmp_path):
-    stage = make_release(tmp_path)
-    source = stage / 'source'
-    (source / 'tracked').write_text('source')
-    venv = source / 'python/lerobot_robot_tatbot/.venv'
-    (venv / 'lib').mkdir()
-    (venv / 'lib/package.py').write_text('module = 1\n')
-    interpreter = venv / 'bin/python'
-    interpreter.unlink()
-    toolchain = tmp_path / 'uv/python/cpython-test'
-    (toolchain / 'bin').mkdir(parents=True)
-    (toolchain / 'lib').mkdir()
-    (toolchain / 'bin/python3.11').write_bytes(b'base interpreter')
-    (toolchain / 'bin/python3.11').chmod(0o755)
-    (toolchain / 'lib/os.py').write_text('stdlib = 1\n')
-    interpreter.symlink_to(toolchain / 'bin/python3.11')
-    manifest = {'schema': 'tatbot.receipt/1', 'kind': 'source-manifest',
-                'source_sha': SHA, 'archive_sha256': 'f' * 64,
-                'files': {'tracked': {'kind': 'file', 'executable': False,
-                                      'sha256': hashlib.sha256(b'source').hexdigest()}}}
-    manifest_bytes = json.dumps(manifest).encode()
-    (stage / 'source-manifest.json').write_bytes(manifest_bytes)
-    (stage / 'build.sha').write_text(SHA)
-    trees = ['source/cpp/teleop/build', 'source/python/lerobot_robot_tatbot/.venv']
-    binaries = list(release.LAUNCH_BINARIES)
-    receipt = release.build(stage, SHA, 'arm-node', ['rerun', 'trossen'], binaries, trees=trees)
-    (stage / release.RECEIPT).write_text(json.dumps(receipt))
-    manifest_digest = hashlib.sha256(manifest_bytes).hexdigest()
+def test_legacy_tree_receipt_verifies_but_only_empty_trees_match_the_service_build(service_build):
+    stage, manifest_bytes = service_build
+    path = stage / release.RECEIPT
+    receipt = json.loads(path.read_bytes())
+    reuse_args = (stage, SHA, 'camera-node', [], ['fleetctl'], ['bin/tatbot-visiond'],
+                 hashlib.sha256(manifest_bytes).hexdigest())
+    receipt.update(generated_trees={}, python_toolchains={})
+    path.write_text(json.dumps(receipt))
+    assert release.reusable(*reuse_args) == receipt
 
-    def reused():
-        return release.reusable(stage, SHA, 'arm-node', ['rerun', 'trossen'], binaries,
-                                [], manifest_digest, trees)
-
-    assert reused() == receipt
-    assert set(receipt['generated_trees']) == set(trees)
-    assert receipt['python_toolchains']['source/python/lerobot_robot_tatbot/.venv']['path'] == str(toolchain)
+    record = {'sha256': 'b' * 64, 'entries': 1, 'file_bytes': 12}
+    receipt['generated_trees']['runtime'] = record
+    receipt['python_toolchains']['runtime'] = {**record, 'path': str(stage / 'python')}
+    path.write_text(json.dumps(receipt))
+    assert release.verify(stage / 'source') == receipt
     with pytest.raises(ValueError, match='component set differs'):
-        release.reusable(stage, SHA, 'arm-node', ['rerun', 'trossen'], binaries,
-                         [], manifest_digest, trees[:1])
-    (venv / 'lib/package.py').write_text('module = 2\n')
-    with pytest.raises(ValueError, match='generated runtime tree'):
-        reused()
-    (venv / 'lib/package.py').write_text('module = 1\n')
-    (venv / 'lib/extra.py').write_text('unreceipted')
-    with pytest.raises(ValueError, match='generated runtime tree'):
-        reused()
-    (venv / 'lib/extra.py').unlink()
-    (toolchain / 'lib/os.py').write_text('stdlib = 2\n')
-    with pytest.raises(ValueError, match='Python toolchain changed'):
-        reused()
-    (toolchain / 'lib/os.py').write_text('stdlib = 1\n')
-    assert reused() == receipt
-    (venv / 'lib').chmod(0o700)
-    with pytest.raises(ValueError, match='generated runtime tree'):
-        reused()
-    (venv / 'lib').chmod(0o755)
-    venv.chmod(0o700)
-    with pytest.raises(ValueError, match='generated runtime tree'):
-        reused()
-    venv.chmod(0o755)
+        release.reusable(*reuse_args)
 
 
-def test_unbounded_system_python_is_built_but_never_reused(tmp_path):
-    stage = make_release(tmp_path)
-    venv = stage / 'source/python/lerobot_robot_tatbot/.venv'
-    interpreter = venv / 'bin/python'
-    interpreter.unlink()
-    system = tmp_path / 'system-python'
-    (system / 'bin').mkdir(parents=True)
-    (system / 'lib').mkdir()
-    (system / 'bin/python3').write_bytes(b'system interpreter')
-    (system / 'lib/os.py').write_bytes(b'system standard library')
-    interpreter.symlink_to(system / 'bin/python3')
-    trees = ['source/python/lerobot_robot_tatbot/.venv']
-    receipt = release.build(stage, SHA, 'arm-node', [], ['fleetctl'], trees=trees)
-    assert receipt['generated_trees'] and receipt['python_toolchains'] == {}
-    (stage / release.RECEIPT).write_text(json.dumps(receipt))
-    source = stage / 'source'
-    (source / 'tracked').write_text('source')
-    manifest = {'schema': 'tatbot.receipt/1', 'kind': 'source-manifest',
-                'source_sha': SHA, 'archive_sha256': 'f' * 64,
-                'files': {'tracked': {'kind': 'file', 'executable': False,
-                                      'sha256': hashlib.sha256(b'source').hexdigest()}}}
-    manifest_bytes = json.dumps(manifest).encode()
-    (stage / 'source-manifest.json').write_bytes(manifest_bytes)
-    (stage / 'build.sha').write_text(SHA)
-    with pytest.raises(ValueError, match='no bounded Python toolchain receipt'):
-        release.reusable(stage, SHA, 'arm-node', [], ['fleetctl'], [],
-                         hashlib.sha256(manifest_bytes).hexdigest(), trees)
+@pytest.mark.parametrize('fields', [
+    {'generated_trees': []},
+    {'python_toolchains': None},
+    {'generated_trees': {'runtime': {}}},
+    {'python_toolchains': {'runtime': {'path': '/python', 'sha256': 'b' * 64, 'entries': 1, 'file_bytes': 0}}},
+])
+def test_verify_refuses_malformed_legacy_tree_fields(service_build, fields):
+    stage, _ = service_build
+    path = stage / release.RECEIPT
+    receipt = json.loads(path.read_bytes())
+    path.write_text(json.dumps({**receipt, **fields}))
+    with pytest.raises(ValueError, match='invalid'):
+        release.verify(stage / 'source')
 
 
 def test_component_receipt_rejects_path_escape_and_missing_artifact(tmp_path):
-    stage = make_release(tmp_path, arm=False)
+    stage = make_release(tmp_path)
     with pytest.raises(ValueError, match='component missing'):
         release.build(stage, SHA, 'camera-node', [], ['fleetctl'], ['bin/absent'])
     with pytest.raises(ValueError, match='invalid component path'):
@@ -284,14 +230,14 @@ def test_component_receipt_rejects_path_escape_and_missing_artifact(tmp_path):
 
 
 def test_component_receipt_hashes_a_venv_interpreter_leaf_symlink(tmp_path):
-    stage = make_release(tmp_path, arm=False)
+    stage = make_release(tmp_path)
     external_python = tmp_path / 'python-runtime'
     external_python.write_bytes(b'python v1')
     external_python.chmod(0o755)
-    venv = stage / 'source/python/lerobot_robot_tatbot/.venv/bin'
+    venv = stage / 'source/python/tatbot_sim2/.venv/bin'
     venv.mkdir(parents=True)
     (venv / 'python').symlink_to(external_python)
-    relative = 'source/python/lerobot_robot_tatbot/.venv/bin/python'
+    relative = 'source/python/tatbot_sim2/.venv/bin/python'
     receipt = release.build(stage, SHA, 'arm-node', [], ['fleetctl'], [relative])
     assert receipt['components'][relative] == hashlib.sha256(b'python v1').hexdigest()
     (stage / release.RECEIPT).write_text(json.dumps(receipt))
@@ -315,11 +261,10 @@ def test_component_receipt_hashes_a_venv_interpreter_leaf_symlink(tmp_path):
 
 def test_the_cli_writes_the_receipt_beside_the_stage_and_verify_reads_it_back(tmp_path, capsys):
     stage = make_release(tmp_path)
-    release.main(['build', '--stage', str(stage), '--sha', SHA, '--node', 'arm-node',
-                  '--features', 'trossen,rerun', '--binary', 'fleetctl',
-                  '--binary', 'path_plan_check'])
+    release.main(['build', '--stage', str(stage), '--sha', SHA, '--node', 'camera-node',
+                  '--features', 'zenoh,rerun', '--binary', 'fleetctl'])
     written = json.loads((stage / 'build.json').read_text())
-    assert written['features'] == ['rerun', 'trossen']
+    assert written['features'] == ['rerun', 'zenoh']
     assert capsys.readouterr().out.strip() == str(stage / 'build.json')
     repo = make_checkout(tmp_path)
     written['source_sha'] = git(repo, 'rev-parse', 'HEAD')
@@ -330,7 +275,7 @@ def test_the_cli_writes_the_receipt_beside_the_stage_and_verify_reads_it_back(tm
     assert json.loads(capsys.readouterr().out)['release'] == str(stage)
     # A caller that needs a build feature names it; a receipt without it refuses.
     release.main(['verify', '--checkout', str(repo), '--binary', 'fleetctl',
-                  '--feature', 'trossen', '--feature', 'rerun'])
+                  '--feature', 'zenoh', '--feature', 'rerun'])
     assert capsys.readouterr().out.strip() == str(stage / 'bin/fleetctl')
     with pytest.raises(SystemExit) as refused:
         release.main(['verify', '--checkout', str(repo), '--binary', 'fleetctl', '--feature', 'realsense'])
@@ -342,7 +287,7 @@ def test_the_cli_writes_the_receipt_beside_the_stage_and_verify_reads_it_back(tm
 def test_verify_refuses_a_checkout_that_moved_past_its_receipt(tmp_path, moved, capsys):
     stage = make_release(tmp_path)
     repo = make_checkout(tmp_path)
-    receipt = release.build(stage, git(repo, 'rev-parse', 'HEAD'), 'arm-node', ['trossen', 'rerun'],
+    receipt = release.build(stage, git(repo, 'rev-parse', 'HEAD'), 'arm-node', ['zenoh', 'rerun'],
                             list(release.LAUNCH_BINARIES))
     (repo / '.tatbot-build.json').write_text(json.dumps(receipt))
     assert release.verify(repo) == receipt
@@ -375,7 +320,7 @@ def test_verify_refuses_a_checkout_that_moved_past_its_receipt(tmp_path, moved, 
 def test_verify_never_runs_cmake_or_cargo(tmp_path, monkeypatch):
     stage = make_release(tmp_path)
     repo = make_checkout(tmp_path)
-    receipt = release.build(stage, git(repo, 'rev-parse', 'HEAD'), 'arm-node', ['trossen'],
+    receipt = release.build(stage, git(repo, 'rev-parse', 'HEAD'), 'arm-node', ['zenoh'],
                             list(release.LAUNCH_BINARIES))
     (repo / '.tatbot-build.json').write_text(json.dumps(receipt))
     seen = []
@@ -401,7 +346,7 @@ def test_verify_never_runs_cmake_or_cargo(tmp_path, monkeypatch):
 
 
 def test_gitless_viewer_overlay_verifies_only_manifested_source(tmp_path):
-    stage = make_release(tmp_path, arm=False)
+    stage = make_release(tmp_path)
     source = stage / 'source'
     checkout = tmp_path / 'viewer'
     relative = 'scripts/lib/tatbot_digest.py'

@@ -21,12 +21,15 @@ CELLS = "tatbot.lab-cells/1"
 SETTINGS: dict[str, type] = {
     "trim_mm": float,       # depth trim of the run, mm (negative is deeper)
     "speed_mm_s": float,    # pen-down speed of the program, mm/s
+    "machine_v": float,     # the machine's supply voltage for the run, which sets its needle rate
     "lines": int,           # strokes in the cell
     "length_mm": float,     # length of each stroke
     "pitch_mm": float,      # spacing between strokes
     "passes": int,          # times each stroke is drawn
     "angle_deg": float,     # stroke direction in the page, 0 along +x
     "deposition": float,    # whip: the lightest end's deposition, 0..1
+    "amplitude_mm": float,  # wave: how far each stroke swings to either side of its line
+    "wavelength_mm": float,   # wave: the length of one swing there and back
     "mm_per_dip": float,    # line one dip draws before the next, over the cartridge datasheet's
     "dip_dwell_s": float,   # time the tube holds in the cap with the machine running, over the datasheet's
     "dip_above_ink_mm": float,   # how far over the declared ink level the tube's end holds, over the datasheet's
@@ -56,8 +59,8 @@ def _id(value: Any, where: str) -> str:
     return value
 
 
-def _ids(value: Any, where: str, *, empty: bool = False) -> list[str]:
-    if not isinstance(value, list) or (not value and not empty):
+def _ids(value: Any, where: str) -> list[str]:
+    if not isinstance(value, list) or not value:
         raise ValueError(f"{where}: expected a list of ids")
     for item in value:
         _id(item, where)
@@ -108,8 +111,9 @@ def _pattern(value: Any, where: str) -> None:
 
 
 def _palette(palette: Any, inks: list[str]) -> None:
-    if not isinstance(palette, dict) or set(palette) != {*inks, "water"}:
-        raise ValueError("study.palette: expected a cap for every ink and for water")
+    # every rinse goes into the rinse cup (tatbot_contracts.dip.RINSE_SLOT); a study from before it names a cap for water
+    if not isinstance(palette, dict) or set(palette) - {"water"} != {*inks}:
+        raise ValueError("study.palette: expected a cap for every ink")
     for ink, slot in palette.items():
         _id(slot, f"study.palette.{ink}")
     if len(set(palette.values())) != len(palette):

@@ -27,21 +27,20 @@ name = "upper"
 serial = "upper"
 role = "wrist_2"
 group = "d405"
-arm = "right"
+arm = "xarm"
 owner_role = "test-owner"
 [[cameras.realsense]]
 name = "lower"
 serial = "lower"
 role = "wrist_1"
 group = "d405"
-arm = "right"
+arm = "xarm"
 owner_role = "test-owner"
 [[cameras.realsense]]
-name = "left"
-serial = "left"
-role = "wrist_left"
+name = "probe"
+serial = "probe"
+role = "wrist_probe"
 group = "d405"
-arm = "left"
 owner_role = "test-owner"
 ''')
     actual = owner_module.capture_arm
@@ -90,7 +89,7 @@ def test_owner_capture_preserves_metric_depth_and_distinct_provenance(tmp_path):
     reader.repeat = True
     cams = OwnerCameras({'wrist_2': 'upper', 'wrist_1': 'lower'}, reader)
     try:
-        path = vision_capture.capture(cams, tmp_path, 1, [0.] * 6, .002, time.time(), 8)
+        path = vision_capture.capture(cams, tmp_path, 1, [0.] * 7, time.time(), 8)
         with np.load(path) as arrays:
             for role in ('wrist_2', 'wrist_1'):
                 assert arrays['depth_' + role].dtype == np.uint16
@@ -117,17 +116,17 @@ def test_changed_owner_profile_refuses_before_done_file(tmp_path):
     reader.units = .001
     try:
         with pytest.raises(ValueError, match='profile changed'):
-            vision_capture.capture(cams, tmp_path, 1, [0.] * 6, .002, time.time(), 8)
+            vision_capture.capture(cams, tmp_path, 1, [0.] * 7, time.time(), 8)
         assert not (tmp_path / 'capture-1.done').exists()
     finally:
         cams.close()
 
 
-def test_single_manifested_camera_keeps_evidence_and_excludes_other_arm(tmp_path):
+def test_single_manifested_camera_keeps_only_the_selected_view(tmp_path):
     reader = Reader()  # The source also offers a second device; it is not selected.
     cams = OwnerCameras({'wrist_2': 'upper'}, reader)
     try:
-        path = vision_capture.capture(cams, tmp_path, 1, [0.] * 6, .002, time.time(), 8)
+        path = vision_capture.capture(cams, tmp_path, 1, [0.] * 7, time.time(), 8)
         with np.load(path) as arrays:
             assert json.loads(str(arrays['camera_roles'])) == ['wrist_2']
             assert str(arrays['camera_serial_wrist_2']) == 'upper'
@@ -139,26 +138,7 @@ def test_single_manifested_camera_keeps_evidence_and_excludes_other_arm(tmp_path
     assert reader.closed
 
 
-def test_the_left_wrist_answers_under_its_own_role_from_its_owner(tmp_path):
-    """The left arm's one wrist camera (`wrist_left`, the `left-wrist-cameras`
-    owner's stream) answers a capture keyed by its own role."""
-    reader = Reader()
-    reader.serials = ('left', 'upper')  # the stream offers another device too
-    cams = OwnerCameras({'wrist_left': 'left'}, reader)
-    try:
-        assert cams.arm == 'left'
-        path = vision_capture.capture(cams, tmp_path, 1, [0.] * 6, .002, time.time(), 8)
-        with np.load(path) as arrays:
-            assert json.loads(str(arrays['camera_roles'])) == ['wrist_left']
-            assert str(arrays['camera_serial_wrist_left']) == 'left'
-            assert np.all(arrays['valid_wrist_left'] == 8)
-            assert not any('wrist_2' in name for name in arrays.files)
-    finally:
-        cams.close()
-    assert reader.closed
-
-
-@pytest.mark.parametrize('registry', [{}, {'wrist_probe': 'probe'}, {'wrist_left': 'left', 'wrist_2': 'upper'},
+@pytest.mark.parametrize('registry', [{}, {'wrist_unknown': 'probe'}, {'wrist_probe': 'probe', 'wrist_2': 'upper'},
                                     {'wrist_2': 'same', 'wrist_1': 'same'}])
 def test_invalid_selected_camera_registry_refuses(registry):
     with pytest.raises(ValueError, match='distinct manifested wrist cameras of one arm'):

@@ -4,6 +4,9 @@ model that made the data beats the rigid one, by run and by hold; the seated lay
 in the form the layout exporter adopts; unreached, tagless and moving holds are not sightings."""
 from __future__ import annotations
 
+import json
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -13,8 +16,28 @@ from tatbot_calib import chain, register  # noqa: E402
 
 K = np.array([[322.2, 0.0, 323.4], [0.0, 321.7, 181.4], [0.0, 0.0, 1.0]])
 DIST = np.array([-0.0527, 0.057, -0.0008, -0.0001, -0.0179])
-TRUE_DQ = np.array([0.0, 0.020, -0.015, 0.025, 0.010, 0.0, 0.0])   # rad, joint_1..joint_4
+TRUE_DQ = np.array([0.0, 0.020, -0.015, 0.025, 0.010, 0.0, 0.0])   # rad, joint2..joint5
 TRUE_SEAT = (0.012, -0.030, 0.010, -0.006, 0.007, 0.002)             # rotvec (rad), translation (m)
+
+
+@pytest.mark.parametrize("saved_bundle", [True, False])
+def test_replayed_projection_uses_the_registration_bundle_when_available(tmp_path, saved_bundle):
+    warm_k = K.copy()
+    warm_k[0, 0] += 1.0
+    frame = {"fx": warm_k[0, 0], "fy": warm_k[1, 1], "ppx": warm_k[0, 2], "ppy": warm_k[1, 2],
+             "distortion_coefficients": DIST.tolist()}
+    (tmp_path / "holds.jsonl").write_text(json.dumps({"intrinsics": frame}) + "\n")
+    pose = np.eye(4)
+    (tmp_path / "report.json").write_text(json.dumps({"camera_from_base": pose.tolist()}))
+    if saved_bundle:
+        color = {"intrinsics": {"fx": K[0, 0], "fy": K[1, 1], "cx": K[0, 2], "cy": K[1, 2]},
+                 "distortion": {"coefficients": DIST.tolist()}}
+        (tmp_path / "calibration.json").write_text(json.dumps({"cameras": {register.COLOR: color}}))
+
+    run = chain.run_from_dir(tmp_path)
+    point = np.array([[0.25, 0.10, 0.50]])
+    expected = register._project(pose, point, K if saved_bundle else warm_k, DIST)
+    np.testing.assert_allclose(register._project(run.camera_from_base, point, run.k, run.dist), expected)
 
 
 def _chain():
@@ -25,8 +48,9 @@ def _chain():
     register._lib(repo)
     from fiducials import load_inventory
 
-    kin = Kinematics(robot_description(None, arms=("right",)), "right")
-    return chain.Chain(kin, "right", load_inventory(repo / "config" / "fiducials.json").target("wrist"))
+    kin = Kinematics(robot_description(None, arms=("xarm",)), "xarm")
+    kin.arm_model = replace(kin.arm_model, calibrated_offsets=(1, 2, 3, 4))
+    return chain.Chain(kin, "xarm", load_inventory(repo / "config" / "fiducials.json").target("xarm_cube"))
 
 
 def _camera(rotvec=(2.6, 0.3, -0.2), at=(0.05, 0.10, 0.75)):
@@ -78,7 +102,7 @@ def test_held_out_the_model_that_made_the_data_beats_the_rigid_one():
     assert held["rigid"]["by"] == "run" and set(held["rigid"]["each"]) == {"a", "b", "c"}
     assert held["seat+joints"]["median_px"] < 0.35 * held["rigid"]["median_px"]   # 0.30 with the seated layout
     row = report["models"]["seat+joints"]["fit"]
-    assert set(row["dq_mrad"]) == {"joint_1", "joint_2", "joint_3", "joint_4"}
+    assert set(row["dq_mrad"]) == {"joint2", "joint3", "joint4", "joint5"}
     assert row["seat"]["parent_frame"] == c.target.parent_frame
 
 

@@ -1,11 +1,11 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "tatbot-surface"
 version = "0.1.0"
-description = "Torch-free readers for the reference body surface, its pose rig, surface traces and v6 placements"
+description = "Torch-free readers for the reference body surface, its pose rig, surface traces and v7 placements"
 authors = [{ name = "Hugo Ponte" }]
 license = "MIT"
 requires-python = ">=3.11"

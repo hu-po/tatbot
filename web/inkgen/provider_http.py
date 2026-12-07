@@ -1,6 +1,7 @@
 """Bounded provider HTTP requests; credentials and upstream errors stay private."""
 from __future__ import annotations
 
+import http.client
 import json
 import urllib.error
 import urllib.request
@@ -21,10 +22,19 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def checked_url(url: str, hosts: tuple[str, ...], *, subdomains: bool = False) -> str:
-    parsed = urlsplit(url)
+    if not isinstance(url, str) or any(ord(c) <= 0x20 or ord(c) >= 0x7F for c in url):
+        raise ProviderError("provider returned an unsupported result URL")
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        raise ProviderError("provider returned an unsupported result URL") from None
     host = parsed.hostname or ""
-    allowed = host in hosts or (subdomains and any(host.endswith("." + item) for item in hosts))
-    if parsed.scheme != "https" or not allowed or parsed.username or parsed.password or parsed.port:
+    allowed = host in hosts or (
+        subdomains and all(host.split(".")) and any(host.endswith("." + item) for item in hosts)
+    )
+    if (parsed.scheme != "https" or not allowed or parsed.username is not None
+            or parsed.password is not None or port is not None):
         raise ProviderError("provider returned an unsupported result URL")
     return url
 
@@ -37,8 +47,11 @@ def request(method: str, url: str, headers: dict[str, str], payload: dict | None
         with urllib.request.build_opener(_NoRedirect()).open(outgoing, timeout=timeout) as response:
             data = response.read(MAX_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as exc:
-        raise _http_error(exc.code) from None
-    except (TimeoutError, OSError, urllib.error.URLError):
+        try:
+            raise _http_error(exc.code) from None
+        finally:
+            exc.close()
+    except (TimeoutError, OSError, urllib.error.URLError, http.client.HTTPException):
         raise ProviderError("provider connection failed; check its dashboard before retrying a paid request", 504) from None
     if len(data) > MAX_RESPONSE_BYTES:
         raise ProviderError("provider response exceeds the image size limit")

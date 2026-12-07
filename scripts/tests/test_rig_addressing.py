@@ -13,10 +13,9 @@ REPO = Path(__file__).resolve().parents[2]
 from tatbot_cli import nodes, rig_addressing  # noqa: E402
 
 RIG_FILES = [
+    "config/arms.json",
     "config/nodes.json",
     "config/profiles/tatbot.json",
-    "config/trossen/leader.yaml",
-    "config/trossen/follower.yaml",
 ]
 
 
@@ -52,20 +51,10 @@ def test_renumbering_names_every_file_that_still_holds_the_old_subnet(rig_copy):
     problems, skip = rig_addressing.check(rig_copy)
     assert skip is None
     joined = "\n".join(problems)
-    router = nodes.require_role(nodes.load(rig_copy), "bus-router")
-    arm = nodes.require_role(nodes.load(rig_copy), "arm")
-    for needle in ("__cameras__.overhead_depth", f"{router}.lan", f"{arm}.ssh_lan",
-                   "tatbot.json: driver.leader_ip", "tatbot.json: driver.follower_ip",
-                   "leader.yaml: gateway", "follower.yaml: dns"):
+    node_addresses = [f"{name}.{field}" for name, record in nodes.load(rig_copy).items()
+                      for field in ("lan", "ssh_lan") if record.get(field)]
+    for needle in ("__cameras__.overhead_depth", "config/profiles/tatbot.json: driver.xarm_ip", *node_addresses):
         assert needle in joined, f"{needle} missing from:\n{joined}"
-
-
-def test_controller_yaml_must_match_the_profile_and_the_gateway(rig_copy):
-    path = rig_copy / "config/trossen/follower.yaml"
-    stray = str(nodes.rig_subnet(rig_copy).network_address + 222)
-    path.write_text(path.read_text().replace("manual_ip: ", f"manual_ip: {stray} #", 1))
-    problems, _ = rig_addressing.check(rig_copy)
-    assert any(f"follower.yaml: manual_ip {stray} but the profile drives the follower at" in p for p in problems)
 
 
 def test_a_migration_in_progress_accepts_both_subnets_and_lists_what_remains(rig_copy):
@@ -84,7 +73,7 @@ def test_a_migration_in_progress_accepts_both_subnets_and_lists_what_remains(rig
 
 def test_no_rig_stanza_is_a_skip_not_a_failure(tmp_path):
     (tmp_path / "config").mkdir()
-    (tmp_path / "config/nodes.json").write_text(json.dumps({"host": {"ssh": "u@203.0.113.5", "roles": ["arm"]}}))
+    (tmp_path / "config/nodes.json").write_text(json.dumps({"host": {"ssh": "u@203.0.113.5", "roles": ["ros"]}}))
     problems, skip = rig_addressing.check(tmp_path)
     assert problems == [] and skip
 
@@ -115,10 +104,10 @@ def test_a_direct_cable_address_stays_off_the_rig_subnet_and_names_a_held_role(t
     path = tmp_path / "config/nodes.json"
     path.write_text(json.dumps(fleet))
     assert rig_addressing.check(tmp_path) == ([], None)
-    fleet["hub"]["links"] = {"station": "192.0.2.77", "kiosk": "198.51.100.6", "tb-hub": "not-an-ip"}
+    fleet["hub"]["links"] = {"station": "192.0.2.77", "kiosk": "198.51.100.6", "missing-role": "not-an-ip"}
     path.write_text(json.dumps(fleet))
     problems, _ = rig_addressing.check(tmp_path)
     assert problems == ["hub.links.station '192.0.2.77' is in the rig subnet 192.0.2.0/24; a direct cable needs its own",
                         "hub.links.kiosk '198.51.100.6': no node holds role kiosk",
-                        "hub.links.tb-hub 'not-an-ip': no node holds role tb-hub",
-                        "hub.links.tb-hub 'not-an-ip' is not an IPv4 address"]
+                        "hub.links.missing-role 'not-an-ip': no node holds role missing-role",
+                        "hub.links.missing-role 'not-an-ip' is not an IPv4 address"]

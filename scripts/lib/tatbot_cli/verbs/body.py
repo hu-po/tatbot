@@ -39,11 +39,11 @@ def _refuse(
     action: str,
     exc: BodyCacheError,
     *,
-    spec_path: Path | None = None,
+    spec_path: Path,
     data_root: Path | None = None,
 ) -> int:
     code = public_refusal_code(exc.code)
-    hashes = input_hashes(spec_path, data_root) if spec_path is not None else {}
+    hashes = input_hashes(spec_path, data_root)
     if ctx.json:
         print(
             json.dumps(
@@ -77,7 +77,6 @@ def _bootstrap_args(parser) -> None:
     _common_args(parser)
     parser.add_argument(
         "--source-dir",
-        default=os.environ.get("TATBOT_BODY_SOURCE_DIR"),
         help="already-downloaded allowlisted bytes (or TATBOT_BODY_SOURCE_DIR); no downloader is included",
     )
 
@@ -98,35 +97,23 @@ def _bootstrap_args(parser) -> None:
     ),
     doc=DOC,
     invariants=(
-        "Contains no downloader; source bytes must already exist in --source-dir.",
+        "Reads pre-downloaded assets from --source-dir, or from TATBOT_BODY_SOURCE_DIR when the flag is omitted.",
         f"Accepts only reviewed BodyModelSpec digest {REVIEWED_SPEC_SHA256}.",
         "Refuses mutable revisions, unlisted files, symlinks, path escapes, size or digest mismatch, and non-empty destinations.",
+        "Verifies source files by size and SHA-256, then verifies the copies and marks them read-only.",
         "Copies bytes before any TorchScript, USD, NPZ, or OBJ parser can see them.",
         "JSON refusals use the plan's stable body_* code and include available input SHA-256 values.",
     ),
 )
 def body_bootstrap(ctx, ns, rest):
     spec_path = Path(ns.spec)
-    source_dir = Path(ns.source_dir) if ns.source_dir else None
-    if rest:
-        return _refuse(
-            ctx,
-            "bootstrap",
-            BodyCacheError("unexpected_arguments", " ".join(rest)),
-            spec_path=spec_path,
-        )
-    if not ns.source_dir:
-        return _refuse(
-            ctx,
-            "bootstrap",
-            BodyCacheError("missing_source", "pass --source-dir"),
-            spec_path=spec_path,
-        )
-    assert source_dir is not None
+    source_dir = os.environ.get("TATBOT_BODY_SOURCE_DIR") if ns.source_dir is None else ns.source_dir
     try:
+        if not source_dir:
+            raise BodyCacheError("missing_source", "pass --source-dir")
         payload = bootstrap(
             spec_path,
-            source_dir,
+            Path(source_dir),
             Path(ns.cache_dir),
             require_reviewed_spec=True,
         )
@@ -169,14 +156,6 @@ def _audit_effects(effects, ns, rest):
 def body_audit(ctx, ns, rest):
     spec_path = Path(ns.spec)
     cache_dir = Path(ns.cache_dir)
-    if rest:
-        return _refuse(
-            ctx,
-            "audit",
-            BodyCacheError("unexpected_arguments", " ".join(rest)),
-            spec_path=spec_path,
-            data_root=cache_dir,
-        )
     try:
         payload = audit(spec_path, cache_dir, require_reviewed_spec=True)
         if ns.output:

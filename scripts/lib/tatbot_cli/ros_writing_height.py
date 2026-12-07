@@ -61,8 +61,10 @@ def _source(reference, arm, run_dir, workspace):
 
 
 def _local(program, source, page, old):
-    print_id = program.get('diagnostic', {}).get('physical_print_id')
-    if (not print_id or print_id != source.get('diagnostic', {}).get('physical_print_id')
+    if (program.get('page') or {}).get('kind') == 'constellation' or page.get('source') == 'constellation':
+        raise ValueError('writing reference belongs to a different physical print')
+    print_id = (program.get('diagnostic') or {}).get('physical_print_id')
+    if (not print_id or print_id != (source.get('diagnostic') or {}).get('physical_print_id')
             or not old.get('pattern_id') or old['pattern_id'] != page.get('pattern_id')):
         raise ValueError('writing reference belongs to a different physical print')
     if np.linalg.norm(_centre(program) - _centre(source)) > .045:

@@ -93,7 +93,9 @@ dip:
   above_ink_m: 0.0029      # the tube's end this far over the declared ink level while the machine runs: just under
                            # a large cap's rim with ink 3 mm below it. At 1.5 mm into the ink for 1.5 s the 1005RL's
                            # five needles came out overloaded and dropped ink (operator, 2026-10-07); here ~1 mm
-  dwell_s: 0.5             # the machine running over the ink: a third of the 3RL's
+  dwell_s: 2.0             # the machine running over the ink: every needle cartridge 2 s since the owner asked
+                           # for longer dips on all of them (2026-11-20; this one was 0.5 s and the 5RL's 0.5 s
+                           # turned the machine on for half a second in M4)
   hover_m: 0.008           # the tube's end this far over the rim before it goes down and after it comes up
   speed_m_s: 0.010         # along the cap's axis, down and up
   wall_margin_m: 0.0015    # the tool's outside keeps this from the bore's wall, beyond the station's uncertainty

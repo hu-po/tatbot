@@ -4,7 +4,27 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any
+
+
+def decimal_token(value: float) -> str:
+    """Format a float so argparse accepts small negative values as operands rather than unknown flags."""
+    text = str(value)
+    if value < 0 and "e" in text:
+        return format(Decimal(text), "f")
+    return text
+
+
+def positive_count(value: str) -> int:
+    count = int(value)
+    if count < 1:
+        raise argparse.ArgumentTypeError("count must be at least 1")
+    return count
+
+
+positive_count.value_type = int
+positive_count.bounds = (1, None)
 
 
 @dataclass
@@ -25,12 +45,7 @@ class Argument:
             "positional": not bool(action.option_strings), "nargs": action.nargs,
             "type": "bool" if self.options.get("action") in ("store_true", "store_false") else getattr(value_type, "__name__", "string"),
             "default": action.default, "const": action.const,
-            # A type may carry the choices itself when argparse cannot enforce
-            # them directly — a phase name accepts compatibility aliases that
-            # must be translated but never advertised, which `choices=` would
-            # either reject or list.
-            "choices": list(action.choices) if action.choices is not None
-            else list(convert.choices) if hasattr(convert, "choices") else None,
+            "choices": list(action.choices) if action.choices is not None else None,
             "range": list(convert.bounds) if hasattr(convert, "bounds") else None,
             "exclusive_bounds": list(getattr(convert, "exclusive_bounds", (False, False))) if hasattr(convert, "bounds") else None,
             "required": action.required, "conflict_group": self.group,

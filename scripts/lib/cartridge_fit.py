@@ -9,8 +9,12 @@ fitted tool and one tip. The stack reads them when it starts; both verbs restart
 
 A record keeps a tip per cartridge type, so fitting a type again starts from the last tip measured with it. That tip
 is `carried`, not measured: a fresh 3RL seated its tube's end ~2 mm across and 2.45 mm along from the last one's
-(2026-11-10). A type never measured on the arm starts at its datasheet's nominal tip. Stdlib only: tool_spec imports
-this.
+(2026-11-10). A type never measured on the arm starts at its datasheet's nominal tip.
+
+It also keeps each type's last whole calibration (`stored`: the tip and both wrist gauges of a `calib cartridge`, and
+the cartridge it measured, `instance`). Fitting that type again restores it (`restored`) unless the fit names another
+instance: a new cartridge, measured afresh. The same 3RL taken out and put back read its tip 0.035 mm from before at
+the palette camera (2026-11-20), where a calibration takes ~6 min. Stdlib only: tool_spec imports this.
 """
 from __future__ import annotations
 
@@ -92,27 +96,69 @@ def fit(record: dict, tool: str, nominal_tip, *, instance: str | None, utc: str)
     """The record with `tool` fitted at `utc`: the last tip measured with that type, else `nominal_tip` (its
     datasheet's, in the mount frame)."""
     tips = dict(record["tips"])
-    if tool not in tips:
+    if tool in tips:   # carried: a restore marks it again (restore)
+        tips[tool] = {key: value for key, value in tips[tool].items() if key != "restored_utc"}
+    else:
         x, y, z = (float(v) for v in nominal_tip)
         tips[tool] = {"utc": None, "source": NOMINAL, "section": {
             "pen_tip_offset_x": x, "pen_tip_offset_y": y, "pen_tip_offset_z": z, "tool_fit": {"status": NOMINAL}}}
     return {**record, "tool_id": tool, "instance": instance, "fitted_utc": utc, "tips": tips}
 
 
-def adopt(record: dict, section: dict, *, run_id: str, utc: str) -> dict:
-    """The record with `section` (probe_calibration_adopt's tip keys) as its fitted tool's measured tip."""
-    tips = {**record["tips"], record["tool_id"]: {"utc": utc, "source": run_id, "section": section}}
+def store(record: dict, tool: str, *, run: str, utc: str, gauges: dict) -> dict:
+    """The record keeping `tool`'s whole calibration: its tip as the record holds it now, `gauges` ({file: gauge}, the
+    wrist pass `run`'s) and the fitted instance, so fitting that cartridge again restores it."""
+    entry = {"instance": record.get("instance"), "run": run, "utc": utc, "tip": record["tips"][tool]["section"],
+             "gauges": gauges}
+    return {**record, "stored": {**record.get("stored", {}), tool: entry}}
+
+
+def restorable(record: dict, tool: str, instance: str | None) -> dict | None:
+    """`tool`'s stored calibration when a fit of it may take it: one is stored and the fit names no other instance."""
+    entry = record.get("stored", {}).get(tool)
+    if entry is None or (instance and instance != entry.get("instance")):
+        return None
+    return entry
+
+
+def restore(record: dict, entry: dict, *, utc: str) -> dict:
+    """The fitted record with its tool's tip the stored calibration's, marked restored at `utc` (tip_state)."""
+    tip = {"utc": entry["utc"], "source": entry["run"], "section": entry["tip"], "restored_utc": utc}
+    return {**record, "tips": {**record["tips"], record["tool_id"]: tip}}
+
+
+def adopt(record: dict, section: dict, *, run_id: str, utc: str, needle_reach_mm: float | None = None) -> dict:
+    """The record with `section` (probe_calibration_adopt's tip keys) as its fitted tool's measured tip, plus
+    optically measured `needle_reach_mm` when provided by the sweep."""
+    entry = {"utc": utc, "source": run_id, "section": section}
+    if needle_reach_mm is not None and math.isfinite(float(needle_reach_mm)) and float(needle_reach_mm) > 0.0:
+        entry["needle_reach_mm"] = round(float(needle_reach_mm), 2)
+    tips = {**record["tips"], record["tool_id"]: entry}
     return {**record, "tips": tips}
+
+
+def measured_needle_reach_mm(repo, arm: str, tool_id: str) -> float | None:
+    """Return the optically measured needle_reach_mm for `tool_id` on `arm` from cartridge-<arm>.json, or None."""
+    try:
+        rec = load(repo, arm)
+    except (OSError, ValueError):
+        return None
+    if rec is None:
+        return None
+    val = (rec.get("tips") or {}).get(tool_id, {}).get("needle_reach_mm")
+    return float(val) if isinstance(val, (int, float)) and math.isfinite(val) and val > 0.0 else None
 
 
 def tip_state(record: dict) -> str:
     """How the fitted cartridge's tip stands: `measured` (a run's, adopted since the cartridge was fitted, or since the
-    record was seeded when no fit was recorded), `carried` (git's seed, or a run's from an earlier cartridge of its
-    type) or `nominal`."""
+    record was seeded when no fit was recorded), `restored` (its stored calibration, put back by this fit), `carried`
+    (git's seed, or a run's from an earlier cartridge of its type) or `nominal`."""
     tip = record["tips"][record["tool_id"]]
     if tip["source"] in (NOMINAL, SEED):
         return NOMINAL if tip["source"] == NOMINAL else "carried"
     fitted = record.get("fitted_utc")
+    if fitted and str(tip.get("restored_utc") or "") >= fitted:
+        return "restored"
     return "measured" if not fitted or str(tip.get("utc") or "") >= fitted else "carried"
 
 

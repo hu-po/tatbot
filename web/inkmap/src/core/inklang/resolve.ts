@@ -29,8 +29,7 @@ function expandSite(site: SitePhrase): SitePhrase[] {
     ? (["left", "right"] as const).map((laterality) => ({ ...site, laterality }))
     : [site];
   const zone = ZONES[site.id];
-  if (!zone) return sideVariants;
-  return sideVariants.flatMap((variant) => zone.members.flatMap((member) => {
+  const baseVariants = !zone ? sideVariants : sideVariants.flatMap((variant) => zone.members.flatMap((member) => {
     const memberSpec = SITES[member];
     if (memberSpec.laterality === "sided" && variant.laterality === null) {
       return (["left", "right"] as const).map((laterality) => ({
@@ -41,6 +40,12 @@ function expandSite(site: SitePhrase): SitePhrase[] {
     }
     return [{ ...variant, id: member }];
   }));
+  const other = site.relation?.kind === "between" ? site.relation.other : undefined;
+  if (!other || SITES[other.id]?.laterality !== "sided" || other.laterality !== null) return baseVariants;
+  return baseVariants.flatMap((variant) => (["left", "right"] as const).map((laterality) => ({
+    ...variant,
+    relation: { ...variant.relation!, other: { ...other, laterality } },
+  })));
 }
 
 function policyRecord(policy: ResolutionPolicy): ResolutionPolicy {
@@ -74,7 +79,7 @@ function candidateFor(index: AtlasIndex, site: SitePhrase, besideDirection?: -1 
   return {
     label: besideDirection === undefined
       ? realizePlacement(site)
-      : `${besideDirection < 0 ? "left" : "right"} of ${realizePlacement({ ...site, relation: undefined }).replace(/^on the /, "")}`,
+      : `${besideDirection > 0 ? "left" : "right"} of ${realizePlacement({ ...site, relation: undefined }).replace(/^on the /, "")}`,
     site_id: site.id,
     laterality: site.laterality,
     anchor,
@@ -157,8 +162,10 @@ export function resolveIntent(
     }
     if (policy.id === "interactive" && intent.ambiguities.length > 0) {
       const candidates = options.map((option) => option.candidate);
+      // Different endpoint pairs can have the same midpoint on the mesh.
+      const between = intent.site.relation?.kind === "between";
       const unique = [...new Map(candidates.map((item) => [
-        `${item.site_id}:${item.laterality}:${item.anchor.face}`,
+        between ? item.label : `${item.site_id}:${item.laterality}:${item.anchor.face}`,
         item,
       ])).values()];
       return {

@@ -2,8 +2,8 @@
 
 An ink alone gives tints by line pitch (coverage = deposited width / pitch). Two inks hatched at their own
 angles give optical mixes. Area colour follows a Yule-Nielsen modified Neugebauer model in linear sRGB
-reflectance over the Demichel primaries (substrate, ink i, ink j, the i-over-j overlap), with `n` = 2
-until the swatch card fits it. A translucent overlap filters (Ri * Rj / Rsub); an opaque one covers.
+reflectance over the Demichel primaries (substrate, ink i, ink j, the j-over-i overlap), with `n` = 2
+until the swatch card fits it. A translucent second ink filters (Ri * Rj / Rsub); an opaque one covers.
 """
 from __future__ import annotations
 
@@ -12,10 +12,10 @@ from itertools import combinations, product
 
 import numpy as np
 
-from .color import cielab, delta_e00, linear_to_srgb, srgb_to_linear
+from .color import cielab, delta_e00, linear_to_srgb, oklab, srgb_to_linear
 
 # Screen-angle practice: each ink of a load keeps its own hatch angle, at least 15 degrees apart from the
-# next, black on 45 when present. Index = position in the load.
+# next, black on 45 when present. Index = position in darkest-first RGB-sum order (`angles`).
 SCREEN_ANGLES = (45.0, -45.0, 0.0, 90.0, 15.0, -75.0)
 LEVELS = (1 / 3, 2 / 3, 1.0)
 
@@ -83,6 +83,7 @@ def achievable(looks, substrate_srgb, width_mm: float = 0.6, levels=LEVELS, n: f
 
     Cheaper recipes (less line per cm², hence fewer dips) win when two land within `min_delta_e` CIEDE2000.
     """
+    looks = list(looks)
     by_id = {lk.ink_id: lk for lk in looks}
     ang = angles(looks)
 
@@ -91,7 +92,11 @@ def achievable(looks, substrate_srgb, width_mm: float = 0.6, levels=LEVELS, n: f
 
     recipes = [(layer(i, c),) for i, c in product(by_id, levels)]
     for i, j in combinations(by_id, 2):
-        recipes += [(layer(i, a), layer(j, b)) for a, b in product(levels, levels)]
+        pairs = [(layer(i, a), layer(j, b)) for a, b in product(levels, levels)]
+        # An opaque overlap follows the drawing order. Keep the candidate order for cost ties.
+        if (by_id[i].opaque or by_id[j].opaque) and oklab(by_id[i].srgb)[0] < oklab(by_id[j].srgb)[0]:
+            pairs = [(second, first) for first, second in pairs]
+        recipes.extend(pairs)
     swatches = []
     for rec in recipes:
         srgb = mix(substrate_srgb, [(by_id[lay.ink_id], lay.coverage) for lay in rec], n)

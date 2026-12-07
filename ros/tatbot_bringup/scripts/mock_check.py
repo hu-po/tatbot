@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Bring the stack up on mock hardware in an isolated graph and check the control layer.
 
-    python3 mock_check.py [--domain 52] [--port 7452 | 0] [--arms ARMS] [-- LAUNCH_ARG:=VALUE ...]
+    python3 mock_check.py [--domain 52] [--port 0] [--timeout 90] [--logs DIR] [-- LAUNCH_ARG:=VALUE ...]
 
 It starts its own rmw_zenohd on 127.0.0.1:<port> (0 = any free port) and `ros2 launch
-tatbot_bringup stack.launch.py hardware:=mock page_source:=fixed touch:=false` against it, then:
+tatbot_bringup stack.launch.py hardware:=mock estop_source:=none page_source:=fixed touch:=false rerun:=false`
+against it, then:
   1. every spawned controller is active (controller_manager/list_controllers);
   2. /joint_states arrives near the 400 Hz control rate;
   3. <arm>_safety_controller/gpio_states carries the 21 safety states in order, estop_ok 1;
-  4. a small FollowJointTrajectory goal (0.05 rad on joint_0 and 2 mm of carriage, and back)
+  4. a small FollowJointTrajectory goal (0.05 rad on joint1, and back)
      SUCCEEDS, the measured joints moved and end where it ended, and the arm is not latched
      afterwards (JTC SUCCESS alone is not execution: a latched driver holds while the goal
      "succeeds", every JTC tolerance being unchecked).
@@ -145,7 +146,7 @@ class Probe:
         return {f"{arm}_gpio_states_ok": ok}
 
     def jtc(self, arm: str) -> dict:
-        """0.05 rad on the arm's base joint and 2 mm of its carriage, if it has one, over 1 s, then back over 1 s."""
+        """0.05 rad on the arm's base joint over 1 s, then back over 1 s."""
         from control_msgs.action import FollowJointTrajectory
         from rclpy.action import ActionClient
         from tatbot_description import arm_model
@@ -153,7 +154,7 @@ class Probe:
 
         model = arm_model.for_arm(arm)
         joints = self.names.joint_names(arm)
-        moving = {model.of_roles("base")[0]: 0.05} | ({} if model.carriage is None else {model.carriage: 0.002})
+        moving = {model.of_roles("base")[0]: 0.05}
         start_q = [self.latest.get(j, float("nan")) for j in joints]
         target = [q + moving.get(i, 0.0) for i, q in enumerate(start_q)]
         goal = FollowJointTrajectory.Goal()
@@ -204,12 +205,10 @@ def checks(arms: list[str], timeout_s: float) -> dict:
 
 
 def main(argv: list[str]) -> int:
-    from tatbot_description import drawing_arm
 
     parser = argparse.ArgumentParser(prog="mock_check.py")
     parser.add_argument("--domain", type=int, default=52)
     parser.add_argument("--port", type=int, default=0, help="router port; 0 = a free port")
-    parser.add_argument("--arms", default=drawing_arm())
     parser.add_argument("--timeout", type=float, default=90.0, help="seconds for the controllers to activate")
     parser.add_argument("--logs", default=None, help="directory for router.log and launch.log")
     parser.add_argument("launch_args", nargs="*", help="extra NAME:=VALUE launch arguments")
@@ -224,7 +223,7 @@ def main(argv: list[str]) -> int:
     from ament_index_python.packages import get_package_prefix
 
     zenohd = Path(get_package_prefix("rmw_zenoh_cpp")) / "lib" / "rmw_zenoh_cpp" / "rmw_zenohd"
-    arms = [arm for arm in ns.arms.split(",") if arm]
+    arms = ["xarm"]
     router = start([str(zenohd)], router_env, logs / "router.log")
     launch = None
     result: dict = {"domain": ns.domain, "port": port, "logs": str(logs)}
@@ -233,7 +232,7 @@ def main(argv: list[str]) -> int:
         # runtime_record last: no extra argument can point it at a live stack's record. rerun:=false before
         # the caller's arguments: a check never draws into the fleet viewer's standing recording unless asked.
         launch = start(["ros2", "launch", "tatbot_bringup", "stack.launch.py", "hardware:=mock",
-                        "estop_source:=none", "page_source:=fixed", "touch:=false", f"arms:={ns.arms}", "rerun:=false",
+                        "estop_source:=none", "page_source:=fixed", "touch:=false", "rerun:=false",
                         *ns.launch_args, f"runtime_record:={logs / 'runtime.json'}"],
                        env, logs / "launch.log")
         os.environ.update(env)  # rclpy reads the RMW, domain and zenoh endpoint from here

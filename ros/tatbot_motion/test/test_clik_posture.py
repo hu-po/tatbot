@@ -28,15 +28,16 @@ def _hold(kin, q0, seconds):
 
 
 def test_a_held_tip_lets_the_arm_roll_back_to_its_posture(xarm, motion):
-    """The tip held where rest puts it, the arm started 0.2 rad along its one self-motion: the posture pulls it back to
-    rest along that self-motion. A straight step along the self-motion's tangent leaves its curve, ~0.9 mm at the tip,
-    which the task closes in its first second; from then the tip holds within 0.02 mm while the arm rolls back."""
-    rest = np.array(arm_model.for_arm("xarm").rest)
-    _, _, vt = np.linalg.svd(xarm.jacobian(rest))
-    q0 = rest + 0.2 * vt[-1]                          # the Jacobian's null direction at rest
-    p, v, rot, pen = _hold(xarm, rest, 4.0)
-    out = clik(xarm, q0, p, v, rot, pen, PERIOD, motion["clik"], motion["carriage"])
-    assert np.abs(out.q[-1] - rest).max() < 0.01 < np.abs(q0 - rest).max()
+    """The tip held where the posture target puts it, the arm started 0.2 rad along its one self-motion: the posture
+    pulls it back to posture.target along that self-motion. A straight step along the self-motion's tangent leaves its
+    curve, ~0.9 mm at the tip, which the task closes in its first second; from then the tip holds within 0.02 mm while
+    the arm rolls back."""
+    posture = np.array(arm_model.for_arm("xarm").posture.target)
+    _, _, vt = np.linalg.svd(xarm.jacobian(posture))
+    q0 = posture + 0.2 * vt[-1]                       # the Jacobian's null direction at the posture target
+    p, v, rot, pen = _hold(xarm, posture, 4.0)
+    out = clik(xarm, q0, p, v, rot, PERIOD, motion["clik"])
+    assert np.abs(out.q[-1] - posture).max() < 0.01 < np.abs(q0 - posture).max()
     second = int(round(1.0 / PERIOD))
     assert out.model_error_m[second:].max() < 2e-5 and out.orientation_error_rad[second:].max() < 5e-4
 
@@ -51,7 +52,7 @@ def test_a_line_across_the_page_keeps_the_wrist_off_its_singularity_and_inside_i
     p = start[:3, 3] + np.outer(np.linspace(0.0, 0.150, n), [0.0, 1.0, 0.0])
     v = np.gradient(p, PERIOD, axis=0)
     rot = np.repeat(start[None, :3, :3], n, axis=0)
-    out = clik(xarm, q0, p, v, rot, np.ones(n, bool), PERIOD, motion["clik"], motion["carriage"])
+    out = clik(xarm, q0, p, v, rot, PERIOD, motion["clik"])
     assert out.model_error_m.max() < 2e-4
     wrist = list(model.wrist)
     low, high = np.asarray(model.wrist_range_rad).T
@@ -65,7 +66,7 @@ def test_a_tip_held_far_from_the_posture_stays_put_while_the_arm_turns_toward_it
     leaked into the tip, which drifted 0.6 mm in the second and failed the dwell."""
     q0 = np.array([0.3612, 0.1891, 0.1383, 0.4846, -0.0759, 0.2973, 0.573])
     p, v, rot, pen = _hold(xarm, q0, 1.0)
-    out = clik(xarm, q0, p, v, rot, pen, PERIOD, motion["clik"], motion["carriage"])
+    out = clik(xarm, q0, p, v, rot, PERIOD, motion["clik"])
     assert np.abs(out.q[-1] - q0).max() > 0.005   # the pull did turn the arm
     assert out.model_error_m.max() < 2e-5 and out.orientation_error_rad.max() < 5e-4
 

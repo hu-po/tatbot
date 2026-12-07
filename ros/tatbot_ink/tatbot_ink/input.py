@@ -1,13 +1,20 @@
 """Read the shared frozen path artwork: one acquisition, or several drawn as layers."""
 from __future__ import annotations
 
-from tatbot_contracts.artwork import SCHEMA, canvas_m, require_acquired_artwork
+from tatbot_contracts.artwork import SCHEMA, canvas_m, require_acquired_artwork, validate_path_artwork
 
 from tatbot_ink.errors import CompileError
 
+SIM_DESIGN_ADAPTER = "tatbot-sim-design/1"
 
-def _artwork(record):
+
+def _artwork(record, *, allow_sim_design: bool = False):
     try:
+        if allow_sim_design and isinstance(record, dict) and (record.get("conversion") or {}).get("adapter") == SIM_DESIGN_ADAPTER:
+            if (record.get("program") or {}).get("provenance", {}).get("producer") != SIM_DESIGN_ADAPTER:
+                raise ValueError("sim-design artwork provenance producer must match its adapter")
+            validate_path_artwork(record)
+            return
         require_acquired_artwork(record)
     except (ValueError, KeyError, TypeError) as error:
         raise CompileError(str(error)) from error
@@ -20,8 +27,8 @@ def _centred(document):
 
 
 def read_layers(documents):
-    """Acquired artworks drawn as layers in the order given, each centred on the page like a single artwork:
-    one DBV3 acquisition per pen (a design's colour layers, generated at one canvas size)."""
+    """Acquired Artwork/2 files drawn as layers in the order given, each centred on the page like a single artwork:
+    e.g. one acquisition per pen (a design's colour layers, generated at one canvas size)."""
     if not 1 <= len(documents) <= 100:
         raise CompileError("expected 1..100 artwork layers")
     for document in documents:
@@ -36,10 +43,10 @@ def read_layers(documents):
                            for i, document in enumerate(documents, 1)]}
 
 
-def read_input(document):
+def read_input(document, *, allow_sim_design: bool = False):
     """Return the validated artwork as one placement, centred on the page."""
     if document.get("schema") != SCHEMA:
         raise CompileError(f"expected {SCHEMA}: acquired DBV3 artwork.json, one file or several as layers")
-    _artwork(document)
+    _artwork(document, allow_sim_design=allow_sim_design)
     return {"name": document["name"], "artworks": {"artwork": document}, "placements": [
         {"id": "placement", "artwork_id": "artwork", "placement": _centred(document)}]}

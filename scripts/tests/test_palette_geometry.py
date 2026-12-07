@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import json
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import numpy as np
@@ -26,43 +28,20 @@ def _root_mm(design: dict) -> np.ndarray:
 
 
 def test_runtime_tag_frame_matches_the_installed_cad_manifest():
+    from tatbot_motion.station import palette_from_tag
+
     design = _design()
     tag = design['runtime']['installed_tag']
-    transform = ink_spec.palette_from_tag(REPO)
+    urdf = REPO / ink_spec.palette_geometry(REPO)['urdf']
+    joint = ET.parse(urdf).find("joint/child[@link='palette_tag']/..")
+    assert joint is not None and joint.get("type") == "fixed"
+    transform = palette_from_tag(urdf)
     assert transform[:3, 3] == pytest.approx((np.array(tag['xyz_mm']) - _root_mm(design)) / 1000)
     yaw = np.deg2rad(tag['yaw_deg'])
     assert transform[:3, 1] == pytest.approx([-np.sin(yaw), np.cos(yaw), 0])
-    assert ink_spec.tag_in_palette_root(REPO) == pytest.approx(transform[:3, 3])
-
-
-def test_the_probe_and_camera_frames_are_v11s_so_their_calibration_carries_over():
-    """v9 keeps the probe and the Pi camera 122 mm apart at one height; its root keeps the ball 55.6 mm over it."""
-    import xml.etree.ElementTree as ET
-    joints = {j.find('child').get('link'): j.find('origin') for j in ET.parse(REPO / 'urdf/palette.urdf').getroot()
-              .iter('joint')}
-    xyz = {name: [float(v) for v in joints[name].get('xyz').split()] for name in ('palette_probe_ball', 'palette_camera')}
-    assert xyz['palette_probe_ball'] == pytest.approx([0, 0, 0.0556])
-    assert xyz['palette_camera'] == pytest.approx([0.122, 0, 0.0556])
-    assert [float(v) for v in joints['palette_camera'].get('rpy').split()] == pytest.approx([0, 0, np.pi])
-
-
-def test_base_from_root_is_the_inverse_of_the_urdf_mount():
-    """base_from_root maps the arm's base origin (in root) back to the origin."""
-    import xml.etree.ElementTree as ET
-    bfr = ink_spec.base_from_root_matrix(REPO, "right")
-    # The base origin in root is the URDF mount; base_from_root takes it home.
-    mount = ET.parse(REPO / "urdf" / "tatbot.urdf").getroot().find('joint[@name="right/mount_joint"]/origin')
-    base_in_root = np.fromstring(mount.get("xyz"), sep=" ")
-    np.testing.assert_allclose((bfr @ np.append(base_in_root, 1))[:3], 0.0, atol=1e-12)
-    # a pure rotation+translation (rigid): top-left 3x3 orthonormal
-    assert np.allclose(bfr[:3, :3] @ bfr[:3, :3].T, np.eye(3), atol=1e-9)
-
-
-import json  # noqa: E402
 
 
 def test_installed_geometry_matches_cad_and_robot_has_no_palette():
-    import xml.etree.ElementTree as ET
     design = _design()
     root = _root_mm(design)
     layout = ink_spec.palette_layout_from_urdf(REPO)
@@ -78,9 +57,9 @@ def test_installed_geometry_matches_cad_and_robot_has_no_palette():
         assert np.array(xyz) == pytest.approx(expected[name], abs=1e-9)
     robot = ET.parse(REPO / 'urdf/tatbot.urdf').getroot()
     assert not any(link.get('name', '').startswith(('palette_', 'inkcap_')) for link in robot.findall('link'))
-    camera = next(j for j in robot.findall('joint') if j.get('name') == 'camera1_mount_joint')
-    assert camera.find('parent').get('link') == 'rig_center'
-    assert [float(v) for v in camera.find('origin').get('xyz').split()] == pytest.approx([-.074, 0, .085])
+    frame = next(j for j in robot.findall('joint') if j.get('name') == '600mm_front_horizontal_joint')
+    assert frame.find('parent').get('link') == 'rig_center'
+    assert [float(v) for v in frame.find('origin').get('xyz').split()] == pytest.approx([.0275, 0, -.01])
 
 
 def test_rim_heights_come_from_the_pocket_floor_and_the_cap_outside(tmp_path):

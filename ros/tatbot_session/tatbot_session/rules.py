@@ -1,13 +1,15 @@
 """Which Decide answers an arm accepts while it waits (ros/README.md section 8). Pure Python.
 
 An arm waits for one of:
-- `pause`: a pause op holds at the standoff; CONTINUE resumes, LAND lands.
+- `pause`: for example, machine_running waits here when the machine fails to start before a riding goal.
+  CONTINUE retries or returns for a fresh measurement. LAND requests landing. Version 2 rejects pause ops.
 - `latched`: the driver holds after an e-stop, a stall, a contact trip or a failed goal; CONTINUE
-  unlatches (never a step) and re-plans the op, LAND lands. CONTINUE is refused, leaving LAND, while
-  the e-stop is pressed, after a controller error, when the pose moved more than 0.05 rad or 5 mm
-  from the latched pose, or when the fitted tool changed. Past resume_timeout_s the arm announces and
-  lands by itself.
-- `uncertain`: an op a crash left `sent`; REDRAW draws it from its start, SKIP marks it skipped.
+  unlatches (never a step) and re-plans the op. LAND requests landing, which requires a released e-stop.
+  CONTINUE is refused while the e-stop is pressed, when the pose moved more than 0.05 rad or 5 mm
+  from the latched pose, or when the fitted tool changed. A reported controller error ends the wait
+  and prevents landing while it persists. After resume_timeout_s with the e-stop released, the executor
+  requests landing automatically.
+- `uncertain`: a stroke a crash left `sent`; REDRAW draws it from its start, SKIP marks it skipped, LAND lands.
 
 A landed arm takes no Draw, Touch or trajectory goal at all until it is woken (landed_refusal).
 """
@@ -44,7 +46,7 @@ def landed_refusal(arm: str) -> str:
     `client wake`), while its trajectory controller would still report each goal a success with the arm at rest
     (2026-09-29)."""
     return (f"the {arm} arm has landed and stays idle until it is woken: `tatbot ros draw` and `tatbot ros calib "
-            f"run` wake it, or `ros2 run tatbot_session client wake --arm {arm}` on the ros node")
+            f"run` wake it, or `ros2 run tatbot_session client wake` on the ros node")
 
 
 def check(waiting: str | None, decision: int) -> str | None:

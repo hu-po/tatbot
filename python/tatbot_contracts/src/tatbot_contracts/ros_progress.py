@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 PROGRESS = ("sent", "done", "aborted", "skipped")
 FINISHED = ("done", "skipped")
+PAGE_ARC = "design_page"
 
 
 def read(path: str | Path) -> list[dict]:
@@ -48,10 +50,12 @@ def next_index(ops: list[dict], rows: list[dict], arm: str, start: int = 0) -> i
 
 
 def resume_arc(rows: list[dict], arm: str, op_id: str) -> float:
-    """Where an op resumes: the arc of its last `aborted`, else 0 (never sent, or REDRAW from the start)."""
+    """Resume a marked abort on the design. An older fitted-path address restarts at zero."""
     row = last_events(rows, arm).get(op_id)
-    if row and row["event"] == "aborted":
-        return float(row.get("arc_m") or 0.0)
+    if row and row["event"] == "aborted" and row.get("arc_frame") == PAGE_ARC:
+        arc = float(row.get("arc_m") or 0.0)
+        if math.isfinite(arc) and arc >= 0.0:
+            return arc
     return 0.0
 
 
