@@ -146,9 +146,6 @@ true_black:
 mix_navy:
   display_name: "Navy (2 Blue Sky : 1 True Black)"
   rgb: [80, 99, 112]
-  vendor: null
-  product: "cap mix"
-  bottle_ml: null
   viscosity: color
   prompt_phrase: "with slate navy ink"
   mix: {"blue_sky": 2, "true_black": 1}
@@ -156,12 +153,95 @@ mix_navy:
 mix_indigo:
   display_name: "Indigo (1 Blue Sky : 1 Light Purple)"
   rgb: [113, 128, 200]
-  vendor: null
-  product: "cap mix"
-  bottle_ml: null
   viscosity: color
   prompt_phrase: "with indigo blue ink"
   mix: {"blue_sky": 1, "light_purple": 1}
+
+# Dynamic Color Co. OG 12-Color Tattoo Ink Set (active rig set since 2026-12-02;
+# nominal display RGBs until measured on a drawn swatch card).
+dynamic_black:
+  display_name: Dynamic Black (BLK)
+  rgb: [12, 12, 14]
+  viscosity: lining
+  prompt_phrase: "with black ink"
+  set: dynamic_og
+
+dynamic_white:
+  display_name: Dynamic White (WD-1)
+  rgb: [255, 255, 255]
+  viscosity: opaque
+  prompt_phrase: "with white ink"
+  set: dynamic_og
+
+dynamic_fire_red:
+  display_name: Dynamic Fire Red (RD-1)
+  rgb: [224, 38, 32]
+  viscosity: color
+  prompt_phrase: "with fire red ink"
+  set: dynamic_og
+
+dynamic_chinese_red:
+  display_name: Dynamic Chinese Red (RD-2)
+  rgb: [198, 28, 34]
+  viscosity: color
+  prompt_phrase: "with deep red ink"
+  set: dynamic_og
+
+dynamic_burgundy_red:
+  display_name: Dynamic Burgundy Red (RD-4)
+  rgb: [128, 22, 42]
+  viscosity: color
+  prompt_phrase: "with burgundy red ink"
+  set: dynamic_og
+
+dynamic_orange:
+  display_name: Dynamic Orange (OD-5)
+  rgb: [242, 118, 28]
+  viscosity: color
+  prompt_phrase: "with orange ink"
+  set: dynamic_og
+
+dynamic_canary_yellow:
+  display_name: Dynamic Canary Yellow (YD-4)
+  rgb: [250, 218, 34]
+  viscosity: color
+  prompt_phrase: "with canary yellow ink"
+  set: dynamic_og
+
+dynamic_green:
+  display_name: Dynamic Green (GD-1)
+  rgb: [34, 152, 68]
+  viscosity: color
+  prompt_phrase: "with green ink"
+  set: dynamic_og
+
+dynamic_blue:
+  display_name: Dynamic Blue (BD-1)
+  rgb: [28, 96, 214]
+  viscosity: color
+  prompt_phrase: "with blue ink"
+  set: dynamic_og
+
+dynamic_violet:
+  display_name: Dynamic Violet (VD-1)
+  rgb: [112, 54, 168]
+  viscosity: color
+  prompt_phrase: "with violet ink"
+  set: dynamic_og
+
+dynamic_magenta:
+  display_name: Dynamic Magenta (MD-1)
+  rgb: [204, 38, 134]
+  viscosity: color
+  prompt_phrase: "with magenta ink"
+  set: dynamic_og
+
+dynamic_brown:
+  display_name: Dynamic Brown (BRN)
+  rgb: [120, 68, 42]
+  viscosity: color
+  prompt_phrase: "with brown ink"
+  set: dynamic_og
 
 water:
   display_name: Water

@@ -184,7 +184,7 @@ class _PageBridge(_CallbackBridge):
         self.dirty = set(node.LAYERS)
         live_pose = np.eye(4)
         live_pose[0, 3] = 0.75
-        self.frames = {"xarm/base_link": np.eye(4), "page/stencil-live": live_pose}
+        self.frames = {"xarm/base_link": np.eye(4), "page/fixed": live_pose}
         self.page_logs = []
         self.rr.LineStrips3D = lambda strips, **kw: ("strips", strips, kw)
         self.rr.log = self._record_page
@@ -204,43 +204,24 @@ def test_planned_stroke_shows_its_closing_edge_in_both_views(tmp_path):
            {"id": "loop", "op": "stroke", "closed": True, "points_m": vertices},
            {"id": "explicit", "op": "stroke", "closed": True, "points_m": loop}]
     bridge = _CallbackBridge(tmp_path)
+    bridge.stack = {"page": {"source": "fixed"}}
     bridge.run = node.scene.DrawState(tmp_path, {"ops": ops}, "xarm")
     bridge.drawing, bridge.clear = True, bridge.size
-    bridge._log_stencil = _noop
     logged, statics = {}, set()
     bridge.rr.log = _log_into(logged, statics)
     bridge.rr.LineStrips2D = bridge.rr.LineStrips3D = lambda strips, **kw: strips
 
     node.RerunBridge._log_plan(bridge)
     node.RerunBridge._log_planned(bridge)
+    assert not bridge.failed
     plan = {f"draw/ros/{entity}" for entity in node.PLAN_STATIC} - {
-        "draw/ros/design/stencil", "draw/ros/design/constellation", "draw/ros/design/constellation/id"
-    }   # no print or constellation here
+        "draw/ros/design/constellation", "draw/ros/design/constellation/id"
+    }   # no constellation here
     assert statics == plan                                     # each one blanking clears static
     for world, design, expected in zip(logged["draw/ros/strokes/planned"], logged["draw/ros/design/planned"],
                                        [vertices, loop, loop], strict=True):
         np.testing.assert_allclose(world[:, :2], expected)
         np.testing.assert_allclose(design, node.scene.design_mm(expected, bridge.size))
-
-
-def test_log_stencil_skips_constellation_runs_and_constellation_stack_source(tmp_path):
-    installed = tmp_path / "stencils" / "references" / "stencil-1"
-    installed.mkdir(parents=True)
-    (installed / "tracking.json").write_text(json.dumps({
-        "pattern_id": "stencil-1", "page_mm": [100.0, 100.0], "clear_center_uv": [0.1, 0.1, 0.9, 0.9],
-    }))
-    (installed / "stencil.png").write_bytes(b"not-called")
-
-    bridge = _CallbackBridge(tmp_path)
-    bridge.stack = {"page": {"source": "constellation", "pattern_id": "stencil-1"}}
-    bridge.run = SimpleNamespace(arm="xarm", pattern_id=None, page_kind="stencil")
-    node.RerunBridge._log_stencil(bridge)
-    assert bridge.events == []
-
-    bridge.stack = {"page": {"source": "stencil", "pattern_id": "stencil-1"}}
-    bridge.run = SimpleNamespace(arm="xarm", pattern_id=None, page_kind="constellation")
-    node.RerunBridge._log_stencil(bridge)
-    assert bridge.events == []
 
 
 def test_log_plan_and_clear_for_constellation_run(tmp_path):
@@ -267,11 +248,10 @@ def test_log_plan_and_clear_for_constellation_run(tmp_path):
     bridge.rr.Points2D = lambda points, **kw: ("points2d", kw.get("labels"))
     bridge.rr.LineStrips3D = lambda strips, **kw: ("strips3d", len(strips))
     bridge._lookup = lambda frame: np.eye(4)
-    bridge._log_stencil = node.RerunBridge._log_stencil.__get__(bridge)
 
     node.RerunBridge._log_plan(bridge)
+    assert not bridge.failed
     logged = dict(bridge.events)
-    assert "draw/ros/design/stencil" not in logged
     assert logged["draw/ros/design/constellation"] == ("strips2d", 1)
     assert logged["draw/ros/design/constellation/id"] == ("points2d", ["7"])
 
@@ -284,6 +264,43 @@ def test_log_plan_and_clear_for_constellation_run(tmp_path):
     bridge.events.clear()
     node.RerunBridge._log_page_constellation(bridge)
     assert bridge.events == [("draw/ros/page/constellation", ("strips3d", 2))]
+
+
+def test_design_constellation_updates_from_live_page_json_with_wide_forearm_stickers(tmp_path):
+    """Live runs carry no reference in program.json; once page.json arrives with wide forearm stickers
+    (50-100 mm from a 15 mm design), _log_design_constellation renders them on the Design map."""
+    bridge = _CallbackBridge(tmp_path)
+    bridge.drawing, bridge.clear = True, bridge.size
+    bridge.stack = {"page": {"source": "constellation"}}
+    program = {
+        "arm": "xarm",
+        "page": {"kind": "constellation", "constellation": {"profile": "forearm_medium"}},
+        "ops": [{"id": "s1", "op": "stroke", "points_m": [[-0.005, 0.0], [0.005, 0.0]]}],
+    }
+    bridge.run = node.scene.DrawState(tmp_path, program, "xarm")
+    bridge.rr.LineStrips2D = lambda strips, **kw: ("strips2d", len(strips))
+    bridge.rr.Points2D = lambda points, **kw: ("points2d", kw.get("labels"))
+    node.RerunBridge._log_plan(bridge)
+    assert "draw/ros/design/constellation" not in dict(bridge.events)
+
+    # Simulate page.json arriving after 3-view constellation setup with stickers at -55 mm and +85 mm.
+    bridge.run.page = {
+        "used": np.eye(4).tolist(),
+        "constellation": {
+            "frame": np.eye(4).tolist(),
+            "reference": {
+                "corners_base": {
+                    "415": [[-0.060, 0.0, 0.0], [-0.048, 0.0, 0.0], [-0.048, 0.012, 0.0], [-0.060, 0.012, 0.0]],
+                    "471": [[0.080, -0.020, 0.0], [0.092, -0.020, 0.0], [0.092, -0.008, 0.0], [0.080, -0.008, 0.0]],
+                },
+            },
+        },
+    }
+    bridge.events.clear()
+    node.RerunBridge._log_design_constellation(bridge)
+    logged = dict(bridge.events)
+    assert logged["draw/ros/design/constellation"] == ("strips2d", 2)
+    assert logged["draw/ros/design/constellation/id"] == ("points2d", ["415", "471"])
 
 
 def test_stationary_tip_follows_the_page_on_the_design_map(tmp_path):
@@ -530,7 +547,7 @@ def test_page_follows_live_topic_between_draws_and_when_ledger_page_has_no_used_
     moved_pose[0, 3] = 0.90
 
     bridge = _PageBridge(tmp_path)
-    lost_msg = SimpleNamespace(pattern_id="stencil-live", source=node.Page.SOURCE_LOST)
+    lost_msg = SimpleNamespace(pattern_id="fixed", source=node.Page.SOURCE_LOST)
     bridge._on_page(lost_msg)
     bridge._on_tick()
     assert len(bridge.page_logs) == 1
@@ -551,8 +568,8 @@ def test_page_follows_live_topic_between_draws_and_when_ledger_page_has_no_used_
     assert np.allclose(strips[0][:, 2], 0.0)
     assert kw["colors"] == [node.scene.LOST_RGB]
 
-    bridge.frames["page/stencil-live"] = moved_pose
-    bridge._on_page(SimpleNamespace(pattern_id="stencil-live", source=node.Page.SOURCE_MEASURED))
+    bridge.frames["page/fixed"] = moved_pose
+    bridge._on_page(SimpleNamespace(pattern_id="fixed", source=node.Page.SOURCE_FIXED))
     assert "page" in bridge.dirty
     bridge._on_tick()
     strips, kw = bridge.page_logs[-1][1][1], bridge.page_logs[-1][1][2]
@@ -584,7 +601,7 @@ def test_resuming_before_run_start_restores_the_ledger_page_and_surface(tmp_path
     run_dir = _curved_page_run(tmp_path, "20261121T122500Z-node-draw",
                                {"status": "interrupted", "ended_at": "2026-11-21T12:26:00Z"})
     bridge = _PageBridge(tmp_path)
-    bridge._on_page(SimpleNamespace(pattern_id="stencil-live", source=node.Page.SOURCE_LOST))
+    bridge._on_page(SimpleNamespace(pattern_id="fixed", source=node.Page.SOURCE_LOST))
     bridge._on_tick()
     assert bridge.drawing is False and len(bridge.page_logs) == 1
     assert np.isclose(bridge.page_logs[-1][1][1][0][:-1, 0].mean(), 0.75)
@@ -655,7 +672,7 @@ def test_live_page_updates_move_planned_and_done_strokes_before_ledger_page(tmp_
             self.rr.log = _log_into(logged)
 
     bridge = Bridge()
-    msg = SimpleNamespace(pattern_id="stencil-live", source=node.Page.SOURCE_MEASURED)
+    msg = SimpleNamespace(pattern_id="fixed", source=node.Page.SOURCE_FIXED)
     bridge._on_page(msg)
     bridge._on_tick()
     assert np.isclose(logged["draw/ros/strokes/planned"][1][0][0, 0], 0.75)
@@ -663,7 +680,7 @@ def test_live_page_updates_move_planned_and_done_strokes_before_ledger_page(tmp_
 
     moved_pose = np.eye(4)
     moved_pose[0, 3] = 0.90
-    bridge.frames["page/stencil-live"] = moved_pose
+    bridge.frames["page/fixed"] = moved_pose
     logged.clear()
     bridge._on_page(msg)
     assert {"page", "planned", "done"} <= bridge.dirty
@@ -688,12 +705,12 @@ def test_current_stroke_follows_page_pose_without_more_draw_feedback(tmp_path, t
     bridge._follow("draw")
     logged = {}
     bridge.rr.log = _log_into(logged)
-    page = SimpleNamespace(pattern_id="stencil-live", source=node.Page.SOURCE_MEASURED)
+    page = SimpleNamespace(pattern_id="fixed", source=node.Page.SOURCE_FIXED)
     bridge._on_page(page)
     bridge._on_tick()
 
     if tf_pending:
-        del bridge.frames["page/stencil-live"]
+        del bridge.frames["page/fixed"]
     fb = SimpleNamespace(arm="xarm", op_id="s1", index=0, total=1, phase=node.Draw.Feedback.PHASE_DRAW, arc_m=0.008)
     bridge._on_feedback(SimpleNamespace(feedback=fb))
     entity = "draw/ros/strokes/current"
@@ -705,7 +722,7 @@ def test_current_stroke_follows_page_pose_without_more_draw_feedback(tmp_path, t
 
     pose = np.eye(4)
     pose[0, 3] = 0.90
-    bridge.frames["page/stencil-live"] = pose
+    bridge.frames["page/fixed"] = pose
     bridge._on_tick()
     strips = logged[entity][1]
     assert len(strips) == 1

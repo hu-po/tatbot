@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-import itertools
 import json
 import math
 import numbers
@@ -28,325 +27,20 @@ from tatbot_session.executor_common import (
     Cancelled,
     P,
     SheetMoved,
-    SheetsInView,
     _HoldPlacement,
     _median_move,
     _median_pose,
-    _page_by_constellation,
     _past,
     _SurfaceFit,
     _yaw,
+    publish,
+    setup_dir,
 )
 from tatbot_session.ports import Event
 
 
 class _PageMixin:
     # --- page ----------------------------------------------------------------------------------
-    # The locate plans its views about the page tilted at most AIM_TILT_RAD from the base's z, its centre and turn kept;
-    # each view reads the print on `prior` itself. About the overhead's page of a forearm print at 19.1 and 20.5 deg
-    # (the chord plane of its markers in view, 2026-10-20) no view was reachable; about the bent layout's 14.5 and 12.6
-    # deg (stencild since) 17 and 21 were, capped at 10 deg 22 and 24 (replayed without the self-collision test).
-    AIM_TILT_RAD = np.radians(10.0)
-
-    def wrist_locate(self, prior: np.ndarray, cfg: dict, ledger=None, program=None,
-                     surface=None, alone: bool = False) -> tuple[np.ndarray, dict]:
-        """Fuse overhead and wrist XY/yaw, recording page depth and replayable captures; `alone` (a prior no overhead
-        pose placed, _blind_prior): the wrist's own, searched for over the overhead's skin when no view reads it
-        (_overhead_skin).
-        Each reachable view reads the print's markers on the page plane (inspect.view_fit) and samples native
-        depth; see ros/README.md. On a curved page each marker corner is lifted by its own depth instead
-        (track.print_read), and no depth plane gives a height: rectified onto the overhead's plane, 8.8 mm over a
-        forearm's skin, a 50 deg view read no marker and the other a turn 0.5 deg off the holds' (2026-10-19). The
-        lifted corners place the print layout in 3-D. track.lifted_fit reads the fitted centre's XY and the
-        heading of its u axis in `prior`'s frame.
-        """
-        from tatbot_session import inspect as ins
-
-        # The view search solves hundreds of candidates, most unreachable: over a straight-down search's 576 (2026-10-22)
-        # those that converged took 5 iterations median, 71 at most; the 274 that did not, 98% of its time at 400 each.
-        solve_ik = functools.partial(ready.solve_ik, iterations=100)
-        page, z, plan = self.stack["page"], prior[:3, 2], np.array(prior, float)
-        tilt = min(float(np.arccos(np.clip(z[2], -1.0, 1.0))), self.AIM_TILT_RAD)   # its z turned the least onto it
-        plan[:3, :3] = closeup._turn(z, [*z[:2] / max(np.hypot(*z[:2]), 1e-12) * np.sin(tilt), np.cos(tilt)]) @ prior[:3, :3]
-        frame, ppm = ins.camera_frame(self.arm), 5.0
-        extent = ins.page_extent(page["size_m"])
-        tile = self._print_tile(page.get("pattern_id"))
-        max_y = float(prior[1, 3]) - float(cfg.get("side_margin_m", 0.0))
-        from tatbot_cli import ros_depth
-
-        cam, clear = self.setup_camera(), float(cfg.get("clearance_m", 0.015))
-        sols, views, further, best, curved_page = [], [], [], None, self._curved()
-        hint = self._view_hint(plan, page.get("pattern_id"))
-
-        def to_view(q_t):   # at a third of the pen-up speed joint_3 chattered at 5 Hz lowering, the tip 2.8-6.7 mm
-            return self._transit(self.io.seed(), q_t, 0.5 * clear)   # a far view (another IK branch) by the tuck
-
-        skin = self._overhead_skin(plan, ledger) if alone else None   # read at rest, the arm out of the overhead's view
-        guard = getattr(self.node, "guard", None)
-        self_gap = None if guard is None else (lambda q: guard.self_gap(self.arm, q))
-
-        # The views over the print are chosen by the markers they see past the tool, straight down from as high as its
-        # smallest keeps MARKER_PX and looking aside of it too; a search's (where the print may be) as before.
-        see = None if tile is None else self._markers_seen(cam, plan, tile, frame)
-        down = {} if see is None else {"see": see, "around": ins.AROUND,
-                                       "distances_m": ins.top_down_distances(tile, cam.k[0, 0])}
-        oblique = {} if see is None else {"see": see}
-
-        def reach(n, page_n, xy):   # straight down on it first (inspect.top_down), else obliquely as before
-            return self._reach_view(n, best, hint, to_view, clear, [functools.partial(
-                how, self.kin, solve_ik, page_n, xy, self.io.measured(), frame=frame, clearance_m=clear, max_y=max_y,
-                self_gap=self_gap, **(chosen if page_n is plan else {}))
-                for how, chosen in ((ins.top_down, down), (ins.aim, oblique))], page=None if page_n is plan else page_n)
-
-        def look(n, q_t, view, search=None):   # one view: moved to, its frames and depth kept, its print read
-            nonlocal best
-            best, xy = best or (view if "azimuth_deg" in view else None), (0.0, 0.0) if search is None else search["xy"]
-            grid = (ins.page_extent(page["size_m"], 0.010 + max(map(abs, xy))), ppm)   # a search's print moved this far
-            self.move(functools.partial(to_view, q_t), P.PHASE_TRAVEL, f"locate view {n}", ledger)
-            self.clock.sleep(float(cfg.get("settle_s", 0.8)))
-            frames, depths = cam.grab_both(int(cfg.get("frames", 5)), observe=lambda: ros_depth.observe(self.io),
-                                           fresh=True)
-            q_view = self.io.measured()
-            base_from_cam = self.kin.frame(q_view, frame)
-            capture = f"depth{n}-{int(self.clock.utc() * 1e9)}"
-            out = None if self.run_dir is None else self.run_dir / "locate" / capture
-            height, depth_observation, clearance = ros_depth.retain(
-                cam, frames, depths, self.kin, q_view, prior, out, depth_frame=ins.camera_frame(self.arm, "depth"),
-                color_frame=frame)
-            self._keep_skin(view, cam, depths, q_view)
-            image, sol, why = self._view_read(cam, frames, base_from_cam, prior, tile, grid, curved_page, surface)
-            self._say_view(n, sol, why)
-            sols.append(sol)
-            views.append({**view, "fit": sol, "depth": height, "depth_observation": depth_observation, "clearance": clearance,
-                          **({"search": search} if search else {})})
-            self._keep_view(n, image, frames[0], views[-1], capture)
-            seen = self._locate_further(n, q_view, int(cfg.get("frames", 5)), sols, further, functools.partial(
-                self._view_read, prior=prior, tile=tile, grid=grid, curved_page=curved_page, surface=surface))
-            self._setup_watch()
-            return sol or seen
-
-        taken, poses = self._over_views(prior, cfg, look, functools.partial(
-            ins.over_centre, self.kin, solve_ik, prior, (0.0, 0.0), frame=frame, clearance_m=clear,
-            self_gap=self_gap, see=see), to_view, sols, alone)
-        for n in range(taken, taken + poses):   # each about the page centre; their search said nothing, 53 s at first
-            began, aimed = self.clock.now(), reach(n, plan, (0.0, 0.0))   # (2026-10-22)
-            self.event(Event.KIND_PAGE, f"locate view {n}: {'none' if aimed is None else 'one'} reachable in "
-                       f"{self.clock.now() - began:.1f} s")
-            if aimed is None and best is None:   # every view searched from where the arm stands: so would the
-                break                            # next pose's be (2026-10-17/18: three alike; 2026-10-20: 117 s)
-            if aimed is not None:
-                look(n, *aimed)
-        aims = self._skin_search(skin, extent, plan, poses, reach, look) if alone and not any(sols) else []
-        heights = [] if curved_page else [v["depth"]["offset_m"] for v in views if v["depth"] is not None]
-        wrist = ins.combine_views(sols, floor=(float(cfg["wrist_floor_m"]), float(cfg["wrist_floor_m"]),
-                                               float(cfg["wrist_floor_rad"])))
-        record = {"overhead": prior.tolist(), "wrist": wrist, "views": views, **({"search": aims} if aims else {}),
-                  **({"further": further} if further else {})}
-        if not heights and not curved_page:
-            reasons = ", ".join(v["depth_observation"]["reason"] for v in views) or "no reachable view"
-            self.event(Event.KIND_PAGE, f"wrist depth: no usable page plane ({reasons}); no depth height enters fusion")
-        if heights:
-            spread = 1.4826 * float(np.median(np.abs(np.array(heights) - np.median(heights)))) if len(heights) > 2 else \
-                float(np.ptp(heights)) / 2
-            cfg_h = self.stack["page"]["height"]
-            bias = float(cfg_h.get("wrist_depth_bias_m", 0.0))   # the CAD mount's measured offset over the touches
-            record["depth"] = {"offset_m": float(np.median(heights)) - bias, "raw_offset_m": float(np.median(heights)),
-                               "bias_m": bias, "views": len(heights),
-                               "sigma_m": max(spread, float(cfg_h["wrist_depth_sigma_m"]))}
-        if wrist is None:
-            self.event(Event.KIND_PAGE, f"wrist locate: {len(views)} views of the print reached, none read its "
-                       f"markers; the {'last page, raised,' if alone else 'overhead pose'} stands")
-            return prior, record
-        sigma_o = (float(cfg["overhead_sigma_m"]), float(cfg["overhead_sigma_m"]), float(cfg["overhead_sigma_rad"]))
-        # The wrist's own estimate stands for a prior no overhead pose placed (alone), and for an overhead pose two views
-        # or more read past three sigmas of the two from it: a resume (2026-10-20) took the overhead's first pose while
-        # they jumped 35-80 mm frame to frame, the wrist read the print 34.9 mm, 7.7 deg from it, the fused page stood
-        # 7 mm off the print, and the holds' shift (7.8 mm) came within 1.2 mm of where they would not have moved it.
-        far = wrist["poses"] > 1 and (np.hypot(wrist["tx_m"], wrist["ty_m"]) > 3 * np.hypot(sigma_o[0], max(
-            wrist["sigma"][:2])) or abs(wrist["theta_rad"]) > 3 * np.hypot(sigma_o[2], wrist["sigma"][2]))
-        fused = {k: wrist[k] for k in ("tx_m", "ty_m", "theta_rad", "sigma")} if alone or far else ins.fuse(
-            [((0.0, 0.0, 0.0), sigma_o), ((wrist["tx_m"], wrist["ty_m"], wrist["theta_rad"]), wrist["sigma"])])
-        record["fused"] = {**fused, "overhead_set_aside": bool(far and not alone)}
-        pose = prior @ np.linalg.inv(ins.correction_matrix(fused["tx_m"], fused["ty_m"], fused["theta_rad"]))
-        matched = sum(s is not None for s in sols)
-        self.event(Event.KIND_PAGE, "wrist locate: print {:+.1f} {:+.1f} mm {:+.2f} deg from the {} "
-                   "(sigma {:.1f} {:.1f} mm, {} views, {} by its markers); {} {:+.1f} {:+.1f} mm {:+.2f} deg".format(
-                       -wrist["tx_m"] * 1e3, -wrist["ty_m"] * 1e3, -np.degrees(wrist["theta_rad"]),
-                       "last page, raised" if alone else "overhead pose",
-                       wrist["sigma"][0] * 1e3, wrist["sigma"][1] * 1e3, wrist["poses"], matched,
-                       "the overhead's set aside past 3 sigma: the wrist's own" if far and not alone else
-                       "the wrist's own" if alone else "fused",
-                       -fused["tx_m"] * 1e3, -fused["ty_m"] * 1e3, -np.degrees(fused["theta_rad"])))
-        return pose, record
-
-    def _over_views(self, prior: np.ndarray, cfg: dict, look, over, to_view, sols: list,
-                    alone: bool) -> tuple[int, int]:
-        """The locate's over-centre views (inspect.over_centre: `over` with the joints and height left to give), at
-        each of page.locate.over_m in turn until page.locate.over_enough of the cameras' reads place the print, at the
-        ready move's heading and branch (_ready_for); each read by `look`. A view whose markers none would be seen
-        (markers_seen) is not moved to, nor one whose joint path takes the pen under half the clearance over the page.
-        None on a blind locate (`alone`: no overhead pose under it). (The views taken, the top-down views still to
-        take: page.locate.poses, none once enough reads placed the print.)"""
-        poses = int(cfg.get("poses", 3))
-        heights = [] if alone else [float(h) for h in cfg.get("over_m") or ()]
-        if not heights:
-            return 0, poses
-        clear, began, n = float(cfg.get("clearance_m", 0.015)), self.clock.now(), 0   # the first's time: the heading's
-        heading, seed = self._ready_for(prior, self.stack["page"].get("pattern_id"))   # search too
-        for h in heights:
-            aimed = over(self.io.measured(), heading, height_m=h, seed=seed)
-            seen = None if aimed is None else aimed[1]["seen"]
-            self.event(Event.KIND_PAGE, f"locate view {n}: over the page centre at {h * 1e3:.0f} mm, " + (
-                "not reachable" if aimed is None else "reachable" if seen is None else f"{seen} markers in view")
-                + f" ({self.clock.now() - began:.1f} s)")
-            low = None if aimed is None or seen == 0 else self.lowest_over_page(to_view(aimed[0]))
-            if low is not None and low < 0.5 * clear:
-                self.event(Event.KIND_REPLAN, f"locate view {n} skipped: the move would take the pen "
-                                              f"{low * 1e3:+.1f} mm over the page")
-            elif low is not None:
-                look(n, *aimed)
-                n += 1
-                if sum(s is not None for s in sols) >= int(cfg.get("over_enough", 2)):
-                    return n, 0
-            began = self.clock.now()
-        return n, poses
-
-    def _locate_further(self, n: int, q, count: int, sols: list, further: list, read):
-        """Locate view n read by the further cameras too (_further_frames: page.locate.cameras), from the same pose `q`
-        at their own URDF pose (`read`: the view's _view_read): each fit appended to `sols` (combine_views) and its
-        record to `further`, its images kept as locate/view<n>-<role>.png. The first fit read, or None."""
-        found = None
-        for other, cam, (shots, _, _) in self._further_frames(None, q, count):
-            image, seen, why = read(cam, shots, self.kin.frame(q, other["frame"]))
-            self._say_view(f"{n} by {other['role']}", seen, why)
-            sols.append(seen)
-            further.append({"view": n, "camera": other["role"], "fit": seen})
-            self._keep_view(f"{n}-{other['role']}", image, shots[0], further[-1])
-            found = found or seen
-        return found
-
-    def _markers_seen(self, cam, page: np.ndarray, tile, frame: str):
-        """inspect.aim's `see` for views of `tile` laid on `page`: base_from_camera -> its markers seen past the fitted
-        tool, whose datasheet footprint stands on the gauge's measured tip (inspect.tool_footprint)."""
-        from tatbot_session import inspect as ins
-
-        gauged = gauge.calibration_path(self.arm)
-        tip = json.loads(gauged.read_text()).get("tip_cam_m") if gauged.exists() else None
-        profile = config.tool_datasheet(self.repo, config.fitted_tool(self.repo, self.arm)).profile
-        hidden = ins.tool_footprint(self.kin, self.io.measured(), cam.k, profile, frame, tip)
-        return lambda base_from_camera: ins.markers_seen(page, base_from_camera, tile, cam.k, hidden)
-
-    def _say_view(self, n: int, sol, why: str) -> None:
-        """A locate view that placed nothing says why: the markers decoded and the check that dropped each."""
-        if sol is None:
-            self.event(Event.KIND_PAGE, f"locate view {n} read no placement: {why}")
-
-    def _keep_view(self, n, image, frame, view: dict, capture: str | None = None) -> None:
-        """A locate view's page image and first frame under the run's locate/, its depth capture named in its record."""
-        if self.run_dir is None:
-            return
-        import cv2
-
-        (self.run_dir / "locate").mkdir(exist_ok=True)
-        cv2.imwrite(str(self.run_dir / "locate" / f"view{n}.png"), image)
-        cv2.imwrite(str(self.run_dir / "locate" / f"frame{n}.png"), frame)
-        if capture is not None:
-            view["depth_capture"] = f"locate/{capture}.npz"
-
-    def _reach_view(self, n: int, best, hint, to_view, clear: float, aims, page=None):
-        """The view (joints, view) the locate's pose n moves to, or None: by each of `aims` in turn (the straight-down
-        views, then the oblique ones), about its first view (alternating sides), else about `hint`'s (_view_hint) and
-        then among every view; one whose joint path takes the pen under half `clear` over the page (`page`, a search's
-        raised over its skin, else the page in use) is skipped (a view pose keeps the pen clear, the path to it need
-        not: go_ready)."""
-        side = 1 if n % 2 else -1
-        ways = [[best["azimuth_deg"] + side * d for d in (15, 30, 45)]] if best else (
-            [] if not hint else [[h + d for h in hint for d in (-15, 0, 15)]]) + [None]
-        for aim, azimuths in itertools.product(aims, ways):
-            aimed = aim(azimuths=None if azimuths is None else np.radians(azimuths))
-            if aimed is not None and (low := self.lowest_over_page(to_view(aimed[0]), page)) < 0.5 * clear:
-                self.event(Event.KIND_REPLAN, f"locate view {n} skipped: the move would take the pen "
-                                              f"{low * 1e3:+.1f} mm over the page")
-            elif aimed is not None:
-                return aimed
-        return None
-
-    # A blind locate whose views read no marker searches the skin the overhead's depth still reads where it decodes no
-    # print (2026-10-21: a forearm's markers inked over, the person's arm perhaps moved since): more views over the
-    # last page's centre and the eight points the print's extent from it that have skin under them (inspect.skin_aims),
-    # each over its own highest skin, BLIND_LIFT_M up, at the locate's own clearance, until one reads the print's
-    # markers. A search that reads none, or no depth to aim it, leaves the refusal as it was.
-    def _overhead_skin(self, page: np.ndarray, ledger=None) -> np.ndarray | str:
-        """The overhead D555's depth in `page`'s frame (N, 3), every second pixel, or why there is none, read with the
-        arm at rest out of its view (clear_view: no move when there already). The lens's distortion is left out: it
-        aims views and measures nothing."""
-        from tatbot_bridge import capture
-
-        self.clear_view(ledger)
-        try:
-            camera = capture.Camera(self.repo)
-            try:
-                shot = camera.capture(int(self.clock.utc() * 1e9))
-            finally:
-                camera.close()
-            k, _ = capture.k_dist(capture.intrinsics_of(shot["metadata"]))
-        except Exception as error:  # noqa: BLE001 - no capture from the overhead's owner: no search
-            return str(error) or type(error).__name__
-        base = self.node.base_from_world(self.arm)
-        if shot["depth_m"] is None or base is None:
-            return "its capture carries no depth" if base is not None else "no transform to the arm's base"
-        from tatbot_session import inspect as ins
-
-        points = ins.depth_points(shot["depth_m"], k, stride=2, near_m=0.2, far_m=2.0)
-        return (np.linalg.inv(page) @ base @ np.c_[points, np.ones(len(points))].T)[:3].T
-
-    def _skin_search(self, skin, extent, plan, first: int, reach, look) -> list[dict]:
-        """The search's aims, its views reached (`reach`) and read (`look`, numbered from `first`) until one reads the
-        print; each planned about `plan` raised over its own skin, the print still read on the locate's prior."""
-        from tatbot_session import inspect as ins
-
-        if isinstance(skin, str):
-            self.event(Event.KIND_PAGE, f"wrist search: no overhead depth to aim it ({skin})")
-            return []
-        aims = ins.skin_aims(skin, extent[2:], lift_m=self.BLIND_LIFT_M)
-        wide = [] if aims else ins.wide_aims(skin, extent[2:], lift_m=self.BLIND_LIFT_M)
-        self.event(Event.KIND_PAGE, f"wrist search: the overhead's depth reads skin under {len(aims)} of 9 points about "
-                   "the last page" + ("" if aims or not wide else ", and under {} about the skin nearest it, {:+.0f} {:+.0f} "
-                                      "mm from it".format(len(wide), *np.multiply(wide[0]["xy"], 1e3)))
-                   + (f", the views raised up to {max(a['rise_m'] for a in aims or wide) * 1e3:.1f} mm over "
-                      f"it: {len(aims or wide)} more locate views" if aims or wide else ": no search"))
-        aims = aims or wide
-        for n, at in enumerate(aims, first):
-            aimed = reach(n, plan @ geometry.translation([0.0, 0.0, at["rise_m"]]), at["xy"])
-            if aimed is None:   # said: 2026-10-21's nine aims reached none, and the log was silent
-                self.event(Event.KIND_PAGE, "wrist search: view {} over the skin {:+.0f} {:+.0f} mm from the last page "
-                           "not reachable".format(n, *np.multiply(at["xy"], 1e3)))
-            elif look(n, *aimed, search=at) is not None:
-                self.event(Event.KIND_PAGE, "wrist search: view {} over the skin {:+.0f} {:+.0f} mm from the last page "
-                           "read the print's markers".format(n, *np.multiply(at["xy"], 1e3)))
-                break
-        return aims
-
-    @staticmethod
-    def _view_read(cam, frames, base_from_cam, prior, tile, grid, curved_page: bool, surface=None):
-        """Return the view image, marker fit (or None), and a reason if the fit is missing. A flat page uses
-        inspect.view_fit on the median of frames rectified to the page grid. For a curved page, track.print_read
-        detects markers in the median image and the individual frames, lifts their corners with pooled depth,
-        and obtains the in-plane correction from the fitted 3-D print pose."""
-        from tatbot_session import inspect as ins
-
-        if not curved_page:
-            image = ins.median_stack([ins.rectify(f, prior, base_from_cam, cam.k, cam.dist, *grid) for f in frames])
-            sol = ins.view_fit(image, tile, *grid)
-            return image, sol, "" if sol is not None else "no marker of the print kept its shape on the page"
-        image, seen = ins.median_stack(frames), {}
-        read = track.print_read({"bgr": image, "frames": frames, "depth": gauge.pool(cam.raw_depth),
-                                 "meta": cam.depth_metadata, "used": prior, "base_from_camera": base_from_cam,
-                                 "surface": surface}, tile, seen)
-        sol = read.get("print_sol") if "print_fit" in read else None
-        ins.wrist_tap.show_markers(cam, getattr(cam, "stamp_ns", None), image.shape, "locate", seen, sol)
-        return image, sol, read.get("print_none", "")
-
     PAGE_FIRST_WAIT_S = 10.0   # a page message after a stack restart; page.wait_s extends it for a lost print
 
     def _wait_page(self, ledger=None, clear: bool = False, last: dict | None = None, *,
@@ -360,22 +54,17 @@ class _PageMixin:
         clear_view = functools.partial(self.clear_view, after_retract=True) if after_retract else self.clear_view
         if clear:
             clear_view(ledger)
-            self._rehome()
         since = self.clock.now() if clear else None
         camera = self.node.wait_camera_page(self.arm, timeout=min(wait_s, self.PAGE_FIRST_WAIT_S), max_lost_s=max_lost_s,
                                             since=since)
         stale = "no page pose yet" if camera is None else geometry.stale_page(camera[1], max_lost_s)
         if stale and wait_s > self.PAGE_FIRST_WAIT_S:
-            # The arm itself hides a print through a draw and a held inspection; the tracker decodes it again
-            # once uncovered. Waiting for that measurement keeps the freshness rule; it never accepts a stale pose.
             self.event(Event.KIND_PAGE, f"{stale}: waiting up to {wait_s - self.PAGE_FIRST_WAIT_S:.0f} s more for "
                        "the cameras to measure it again")
             clear_view(ledger)
-            self._rehome()
-            looked = self.clock.now()
             camera = self.node.wait_camera_page(
                 self.arm, timeout=wait_s - self.PAGE_FIRST_WAIT_S, max_lost_s=max_lost_s, since=since,
-                should_stop=lambda: self.stopping() or self._refused_sheets(looked) is not None)
+                should_stop=self.stopping)
             if self.stopping():
                 raise Cancelled()
         stale = "no page pose" if camera is None else geometry.stale_page(camera[1], max_lost_s)
@@ -383,54 +72,11 @@ class _PageMixin:
             self.event(Event.KIND_PAGE, f"{stale}: the overhead reads no print, so the wrist and the gauge holds "
                        "place the page from the last one")
             return None
-        if stale and (refused := self._refused_sheets(self.clock.now() - wait_s)) is not None:
-            raise SheetsInView(f"{stale}: the overhead reads {len(refused)} sheet(s) of the print, none of them the "
-                               "page the stack follows (the sheet it followed left the view): "
-                               + ", ".join(f"at {p[0] * 1e3:.0f},{p[1] * 1e3:.0f} mm" for p in refused)
-                               + "; draw again with --sheet-at=X,Y naming the sheet to draw on, e.g. "
-                               f"--sheet-at={refused[0][0] * 1e3:.0f},{refused[0][1] * 1e3:.0f}")
         if camera is None:
             raise RuntimeError(f"no page pose for {self.arm} (page.source {self.stack['page']['source']})")
         if stale:
             raise RuntimeError(f"{stale}; give the overhead cameras a clear view of the page, then draw again")
         return camera
-
-    REHOME_S, REHOME_TURNS = 5.0, 3
-    REHOME_WAIT_S = 15.0   # how long _rehome waits for REHOME_TURNS readings while the overhead reads any sheet
-    REFUSED_TURNS = 3      # turns that read sheets while the bridge holds no page: none of them is the page
-
-    def _refused_sheets(self, since: float) -> list | None:
-        """The sheets of the print the overhead read on the newest turn after `since` (node.sheets_seen, in the base),
-        once REFUSED_TURNS turns since then read some while the stack's bridge held no page; else None."""
-        turns = self.node.sheets_seen(self.arm, since)
-        return turns[-1] if len(turns) >= self.REFUSED_TURNS else None
-
-    def _rehome(self) -> bool:
-        """With the arm clear of the overhead's view and the page lost to the bridge, the one sheet of the print the
-        overhead reads is the page again, within page.copies rehome_m of where the page stood: True once the bridge
-        was asked (its page_at). The bridge follows a sheet only while each reading stands within same_m of the last,
-        so that a spare never stands in for a page the arm hides; a sheet pushed 57 mm under the arm (2026-11-14)
-        stayed lost in plain view, the wrist searched for it from the old place, and the draw went on 5 min 15 s
-        later. Here the arm hides nothing, and REHOME_TURNS turns that read the print read one sheet alone within
-        REHOME_S, or within REHOME_WAIT_S while the overhead reads any: round a bottle it read the print in one frame
-        of three to five (2026-11-22)."""
-        reach = float((self.stack["page"].get("copies") or {}).get("rehome_m", 0.0))
-        newest = self.node.camera_page(self.arm)
-        if not reach or newest is None or newest[1].get("source") != "lost":
-            return False
-        at, sheet = self.clock.now(), None
-        while sheet is None and not self.stopping() and (self.clock.now() < at + self.REHOME_S or (
-                self.clock.now() < at + self.REHOME_WAIT_S and self.node.sheets_seen(self.arm, at))):
-            self.clock.sleep(0.5)
-            sheet = self.node.lone_sheet(self.arm, at, self.REHOME_TURNS)
-        moved = None if sheet is None else float(np.linalg.norm(sheet - newest[0][:3, 3]))
-        if moved is None or moved > reach:
-            return False
-        self.node.choose_sheet(self.arm, sheet[:2])
-        self.event(Event.KIND_PAGE, f"the page was lost with one sheet of the print in the overhead's clear view, "
-                   f"{moved * 1e3:.0f} mm from where the page stood (page.copies rehome_m {reach * 1e3:.0f} mm): "
-                   "that sheet is the page")
-        return True
 
     # A curved page starts on the overhead's pose of it, and its tilt is read from the print's markers: under
     # geometry.TILT_MARKERS that tilt is noise. Round a bottle the overhead read two 12 px markers in one frame of five:
@@ -454,12 +100,6 @@ class _PageMixin:
                    f"its page's tilt, {geometry.tilt_deg(cam):.1f} deg from the base's z, not believed; the page starts "
                    f"level about {'the markers it read' if pivot is not None else 'its centre'}")
         return geometry.level_page(cam, pivot)
-
-    def _name_the_sheet(self, cam: np.ndarray, info: dict) -> None:
-        """Say which sheet is the page when the overhead sees others of the print (tatbot_bridge.page.PageChooser)."""
-        if others := info.get("other_copies_m"):
-            self.event(Event.KIND_PAGE, f"the page is the sheet {np.linalg.norm(cam[:3, 3]) * 1e3:.0f} mm from the arm; "
-                       f"{len(others)} more of the print in view, {', '.join(f'{d * 1e3:.0f}' for d in others)} mm from it")
 
     def _constellation_cfg(self, program: dict | None) -> dict:
         prog_cfg = ((program or {}).get("page") or {}).get("constellation") or {}
@@ -1004,6 +644,11 @@ class _PageMixin:
         try:
             targets = self._plan_constellation_view_targets(cam, cfg, max_views=3)
             if not targets:
+                if len(ov_corners) < 2:
+                    raise RuntimeError(
+                        f"constellation setup: no reachable wrist view targets and only {len(ov_corners)} "
+                        f"overhead marker(s) ({sorted(ov_corners)})"
+                    )
                 self.event(Event.KIND_PAGE,
                            "constellation setup: no reachable wrist view targets; falling back to overhead corners")
             for idx, (label, q_t) in enumerate(targets):
@@ -1054,6 +699,13 @@ class _PageMixin:
         xy = np.abs(pts @ page_from_base[:3, :3].T + page_from_base[:3, 3])[:, :2]
         return float(2 * xy[:, 0].max()), float(2 * xy[:, 1].max())
 
+    def _drop_constellation_lock(self) -> None:
+        """Forget the constellation lock a set-up before this one held: its warp (which surface() lays over used()),
+        the pre-plan's copy of it, and a peel stop read on it. Every set-up starts from fresh tracking."""
+        self._constellation_warp = None
+        self._preplan_warp = None
+        self._peel_reacquire_why = ""
+
     def _apply_constellation_page(
         self,
         cam: np.ndarray,
@@ -1068,7 +720,11 @@ class _PageMixin:
         program: dict | None = None,
     ) -> None:
         """Persist constellation setup state, page_record, and attach live tracker."""
-        from tatbot_session.constellation import ConstellationTracker, page_layout
+        from tatbot_session.constellation import (
+            ConstellationTracker,
+            check_strokes_clear_of_stickers,
+            page_layout,
+        )
 
         base_frame = cam.copy() if overhead is None else np.asarray(overhead, float).copy()
         t_align = np.eye(4, dtype=float)
@@ -1085,10 +741,9 @@ class _PageMixin:
         self._constellation_profile = profile
         self._constellation_overhead_bias = dict(ref.overhead_bias)
         self._constellation_tracker = ConstellationTracker(ref, profile=profile)
-        self._constellation_layout = page_layout(ref, cam, self._constellation_size(program, ref, cam))
+        self._constellation_layout = page_layout(ref, base_frame, self._constellation_size(program, ref, base_frame))
         self._printed = None
-        self._constellation_warp = None
-        self._peel_reacquire_why = ""
+        self._drop_constellation_lock()
         self._wrist_rots = []
         if align is not None:
             self._constellation_tracker.set_seed_pose(align[0], align[1])
@@ -1125,6 +780,10 @@ class _PageMixin:
         }
         self.surface_field, self._surface_chart, self._patches = None, None, {}
         self._hold_low, self._provisional, self._start = 0.0, None, None
+        if hasattr(self, "_page_fresh") and hasattr(self, "_lone_holds"):
+            self._page_fresh()
+        else:
+            self._skins, self._ride, self._ridden = [], ("", 0.0), None
         cfg_h = (self.stack.get("page") or {}).get("height") or {}
         self._placing = {
             "cam": cam,
@@ -1142,6 +801,9 @@ class _PageMixin:
                 self.tracker.constellation.set_seed_pose(align[0], align[1])
         rms_note = "" if reproj_rms_px is None else f", rms={reproj_rms_px:.2f}px"
         self.event(Event.KIND_PAGE, f"constellation page ready ({profile}, markers={ref.marker_ids()}{rms_note})")
+        if not again and program is not None and (overlap := check_strokes_clear_of_stickers(program, ref, base_frame)):
+            self.event(Event.KIND_PAGE, f"constellation placement refused: {overlap}")
+            raise RuntimeError(f"constellation placement refused: {overlap}")
         if ledger is not None:
             self.go_ready(ledger)
 
@@ -1165,6 +827,45 @@ class _PageMixin:
             return None
         return align_reference_to_overhead(ref, ov_corners)
 
+    def _filter_resetup_constellation_corners(
+        self,
+        ov_corners: dict[int, np.ndarray],
+        again: bool,
+        afresh: bool,
+    ) -> dict[int, np.ndarray]:
+        """On mid-run re-setup, keep only markers overlapping the prior constellation to reject stray table tags."""
+        prior_ref = getattr(self, "_constellation_ref", None)
+        if not (again or afresh) or prior_ref is None:
+            return ov_corners
+        prior_ids = {int(m) for m in prior_ref.marker_ids()}
+        if not prior_ids:
+            return ov_corners
+        overlap = {m: c for m, c in ov_corners.items() if int(m) in prior_ids}
+        if not overlap:
+            raise RuntimeError(
+                f"constellation re-setup: overhead saw only unrelated markers {sorted(ov_corners)} "
+                f"(expected overlap with {sorted(prior_ids)})"
+            )
+        return overlap
+
+    def _sync_live_constellation_ref(self, cam: np.ndarray, ref, profile: str, program: dict | None):
+        """After a live overhead re-setup shifts ``self.used()``, carry the reference into the new page frame."""
+        from tatbot_session.constellation import ConstellationTracker, page_layout
+
+        if getattr(self, "camera", None) is None or not hasattr(self, "used"):
+            return ref
+        new_cam = np.asarray(self.used(), dtype=float).reshape(4, 4)
+        delta = new_cam @ np.linalg.inv(cam)
+        if np.allclose(delta, np.eye(4), atol=1e-6):
+            return ref
+        shifted = ref.transformed(delta[:3, :3], delta[:3, 3])
+        self._constellation_ref = shifted
+        self._constellation_tracker = ConstellationTracker(shifted, profile=profile)
+        self._drop_constellation_lock()
+        self._constellation_layout = page_layout(shifted, new_cam, self._constellation_size(program, shifted, new_cam))
+        self._printed = None
+        return shifted
+
     def _setup_constellation_page(self, program: dict | None, touch: bool = False, ledger=None) -> None:
         """Set up a sticker-only curved or compliant page from a 3D fiducial constellation."""
         from tatbot_session.constellation import (
@@ -1180,6 +881,7 @@ class _PageMixin:
         afresh = bool(getattr(self, "_afresh", False))
         self._again, self._afresh = False, False
         self._constellation_setup_rms_px = None
+        self._drop_constellation_lock()   # before its holds and wrist views: surface() lays it over the new page
         cfg = self._constellation_cfg(program)
         profile = str(cfg.get("profile", "scalp_rigid"))
         live = bool(getattr(getattr(self, "node", None), "page_pose_live", False))
@@ -1195,9 +897,10 @@ class _PageMixin:
             self._printed = None   # _layout(): the stickers, read again from this set-up's layout
             self._constellation_live_setup = True
             try:
-                self._setup_stencil_page(program, touch, ledger)
+                self._setup_fixed_page(program, touch, ledger)
             finally:
                 self._constellation_live_setup = False
+            ref = self._sync_live_constellation_ref(cam, ref, profile, program)
             self.page_record.update(page_source="constellation", profile=profile, markers=ref.marker_ids())
             if getattr(self, "tracker", None) is not None:
                 self.tracker.set_constellation(ref, profile=profile, t0=self.overhead_at)
@@ -1219,7 +922,7 @@ class _PageMixin:
             return
 
         allowed_ids, edge_sizes_m, default_edge_m = self._constellation_fiducial_cfg()
-        if not again and not afresh and "reference" in cfg:
+        if not afresh and "reference" in cfg and (not again or "frame" not in cfg):
             ref = ConstellationReference.from_dict(cfg["reference"])
             if (aligned := self._try_reference_overhead_lock(ref, allowed_ids, edge_sizes_m)) is not None:
                 rot, trans = aligned
@@ -1229,7 +932,7 @@ class _PageMixin:
                 cam = t_align @ base_frame
                 sizes = infer_marker_sizes_m(ref.corners_base, edge_sizes_m, default_edge_m)
                 self._apply_constellation_page(
-                    cam, ref, profile, sizes, again=False, ledger=ledger, overhead=base_frame, align=(rot, trans),
+                    cam, ref, profile, sizes, again=again, ledger=ledger, overhead=base_frame, align=(rot, trans),
                     program=program,
                 )
                 return
@@ -1240,6 +943,7 @@ class _PageMixin:
         ov_corners = self._capture_constellation_overhead(allowed_ids, edge_sizes_m, since=setup_since, pool_s=1.2)
         if not ov_corners:
             raise RuntimeError("constellation setup: no overhead constellation stickers detected")
+        ov_corners = self._filter_resetup_constellation_corners(ov_corners, again, afresh)
         anchor = self._constellation_head_anchor()
         clustered = cluster_constellation_corners(ov_corners, anchor_point=anchor)
         cam = fit_constellation_frame(clustered)
@@ -1444,6 +1148,7 @@ class _PageMixin:
         ref = getattr(self, "_constellation_ref", None)
         if ref is None:
             return False
+        self._drop_constellation_lock()   # before the confirmation view: only the warp it measures is installed
         cfg = self._constellation_cfg(program)
         allowed_ids, edge_sizes_m, _ = self._constellation_fiducial_cfg()
         ov_corners = self._capture_constellation_overhead(allowed_ids, edge_sizes_m,
@@ -1684,13 +1389,18 @@ class _PageMixin:
     def setup_page(self, program: dict | None, touch: bool, ledger=None) -> None:
         self._heading_deg = (program or {}).get("page", {}).get("heading_deg")
         self.snag_guard(False)
-        if _page_by_constellation(self.stack, program):
+        source = self.stack["page"]["source"]
+        if source == "constellation":
             self._setup_constellation_page(program, touch, ledger)
             return
-        self._constellation_layout = None
-        self._setup_stencil_page(program, touch, ledger)
+        if source == "fixed":
+            self._constellation_layout = None
+            self._drop_constellation_lock()
+            self._setup_fixed_page(program, touch, ledger)
+            return
+        raise RuntimeError(f"unsupported page.source {source!r} (expected 'constellation' or 'fixed')")
 
-    def _setup_stencil_page(self, program: dict | None, touch: bool, ledger=None) -> None:
+    def _setup_fixed_page(self, program: dict | None, touch: bool, ledger=None) -> None:
         (again, self._again), (afresh, self._afresh) = (self._again, False), (self._afresh, False)
         afresh = afresh or self._curved()   # a curved page: every page from fresh tracking (_goal_page)
         self._carried_yaw, self._over_skin, self._located_heading = None, [], None
@@ -1706,17 +1416,17 @@ class _PageMixin:
             found = self._wait_page(ledger, clear=again and kept is None and not fixed, last=last,
                                     after_retract=again and afresh)
         except RuntimeError as blind:
-            if not afresh or fixed or isinstance(blind, SheetsInView):
+            if not afresh or fixed:
                 raise
             raise RuntimeError(f"{blind}: a page set up afresh (after a move, or any curved page) is "
                                "placed by the overhead's fresh page alone, never an older page the skin may have "
                                "left: the run stops; give the overhead a clear view of the print, then draw again"
                                ) from blind
         cam, info = found or self._blind_prior(last, again)
-        self._name_the_sheet(cam, info)
         self.camera, self.overhead = cam, cam if found else np.asarray(last.get("overhead") or last["camera_at_setup"])
-        self._marks_seen = [] if kept is not None else [m for _, m in self.node.measured_marks(
-            self.clock.now() - float(self.stack["page"].get("max_lost_s", 5.0)))]
+        self._marks_seen = [] if kept is not None else [
+            m for _, m in getattr(self.node, "measured_marks", lambda *a: [])(
+                self.clock.now() - float(self.stack["page"].get("max_lost_s", 5.0)))]
         cam = self.camera = self._level_start(cam, found, kept)
         self.overhead_at, self.slid = self.clock.now(), np.eye(4)
         self._setup_slid = np.eye(4)
@@ -1785,7 +1495,7 @@ class _PageMixin:
             self.placed = None
             raise
         if fit is not None and self.run_dir is not None:
-            fit.save_patches(self.run_dir)
+            fit.save_patches(self.run_dir, setup_dir(self.run_dir, self.page_record))
         self.page_record.pop("refused_surface", None)
         if overhead is not None:
             self.overhead = overhead
@@ -1799,7 +1509,6 @@ class _PageMixin:
         self._mark_reference(self.overhead_at, self._placed_at(placed_at))   # the sheet the holds placed it on
         if kept is None and found:   # a kept page's height is the holds', not the overhead's: the next run's start stays
             self._carry_paper(cam, a["info"])   # the first's; a page the wrist placed has no overhead pose to carry it by
-        self._reference_writing_height(program)
 
     # A curved page's set-up makes no gauge holds (the owner, 2026-11-19: "no holds in the set-up, one hold at each
     # stroke's start just before it descends"; the set-up's holds were deleted 2026-11-19): a stroke whose start lies
@@ -2195,12 +1904,10 @@ class _PageMixin:
 
     def _steady_overhead(self) -> np.ndarray | None:
         """On a curved page the overhead's pose the sheet watch measures from is the median of those it measured while
-        the page was set up (the page's centre and its turn, as sheet_slide takes them), not the one it started from:
-        on the forearm (2026-10-07) single poses scattered +-5 deg, and one stroke after setup the watch read a still
-        forearm as turned 8.8 deg."""
+        the page was set up (the page's centre and its turn, as sheet_slide takes them), not the one it started from."""
         if not self._curved() or self.overhead is None:
             return
-        poses = self.node.measured_pages(self.arm, self.overhead_at)
+        poses = getattr(self.node, "measured_pages", lambda *a: [])(self.arm, self.overhead_at)
         if len(poses) < 3:
             return
         overhead = _median_pose(self.overhead, poses)
@@ -2247,25 +1954,10 @@ class _PageMixin:
         return max((r["t"] for r in self.page_record.get("gauge", []) if "t" in r and not r.get("unused")
                     and (r.get("print") or {}).get("accepted")), default=done)
 
-    def _print_tile(self, pattern_id: str | None = None):
-        """The print's tile: the wrist port's when present (ports.WristPort), else the installed reference."""
-        if getattr(self.wrist_port, "tile", None) is not None:
-            return self.wrist_port.tile
-        rec = getattr(self, "page_record", None) or {}
-        is_const = (self.stack["page"]["source"] == "constellation"
-                    or rec.get("source") == "constellation"
-                    or rec.get("page_source") == "constellation"
-                    or bool(getattr(self, "_constellation_live_setup", False)))
-        if is_const and getattr(self, "_constellation_layout", None) is not None:
-            return self._constellation_layout   # the stickers (_setup_constellation_page)
-        from tatbot_session import inspect as ins
-
-        return ins.print_artwork(self.stack["page"].get("pattern_id") if pattern_id is None else pattern_id)
-
     def _layout(self) -> dict:
-        """The installed print's markers' printed corners (inspect.print_artwork), loaded once; {} without a tile."""
+        """The active constellation or port sticker corners, loaded once; {} without one."""
         if self._printed is None:
-            tile = self._print_tile()
+            tile = getattr(self.wrist_port, "tile", None) or getattr(self, "_constellation_layout", None)
             self._printed = {} if tile is None else tile.corners
         return self._printed
 
@@ -2301,7 +1993,7 @@ class _PageMixin:
     MARKS_REACH_M = 0.2
 
     def _marks(self, since: float, page=None) -> list:
-        readings, base = self.node.measured_marks(since), self.node.base_from_world(self.arm)
+        readings, base = getattr(self.node, "measured_marks", lambda *a: [])(since), self.node.base_from_world(self.arm)
         if base is None or self.camera is None or not self._layout():
             return readings
         page = self.used() if page is None else page
@@ -2320,9 +2012,8 @@ class _PageMixin:
 
     def _overhead_now(self, newest: np.ndarray) -> np.ndarray:
         """The overhead's pose of the sheet now: `newest`, its newest pose; on a curved page the median of its newest
-        WATCH_POSES (its match on a raised print scatters ±3-4 mm and ±5 deg pose to pose, and with the arm over the
-        print it measures one now and then: a single stray pose stopped the swallow after three strokes, 2026-10-07)."""
-        poses = self.node.measured_pages(self.arm, 0.0)[-self.WATCH_POSES:] if self._curved() else []
+        WATCH_POSES."""
+        poses = getattr(self.node, "measured_pages", lambda *a: [])(self.arm, 0.0)[-self.WATCH_POSES:] if self._curved() else []
         return _median_pose(newest, poses) if len(poses) >= 3 else newest
 
     def _fit_surface(self, program, base) -> _SurfaceFit | None:
@@ -2388,7 +2079,7 @@ class _PageMixin:
         change) or a resumed page."""
         if self.pen is not None:
             cfg = self.motion["pen"][self.pen.mode]
-            if self.pen.machine:
+            if self.pen.mode == "ride":
                 base = float(cfg["fraction"]) * self.pen.stroke_m
                 if self.pen.reach_m is not None and self.pen.height_m < base:
                     base = self.pen.height_m
@@ -2605,28 +2296,6 @@ class _PageMixin:
         if path is not None:
             path.write_text(json.dumps(self.carried, indent=1) + "\n")
 
-    # The azimuth (deg) the last setup reached its first locate view at (the carried paper's), which the next searches
-    # about first: every view (inspect.aim, 964 IK solves, 616 failing after 400 iterations) took 39-43 s on the ros
-    # node before the arm moved (2026-10-20), three azimuths about 1 s. A view's azimuth is the page's (inspect.look_at)
-    # and its reach the arm's, so it is carried in the arm's base too and turned onto this page: carried as the page's
-    # alone, a print turned 87-125 deg since its last setup missed it and searched every view, 63-83 s, four setups
-    # running (2026-10-24), where the first view stood within 182-253 deg of the base's x over every setup since
-    # 2026-10-20, whichever print. Which markers the tool hides is the print's, though: on the same print turned
-    # 59 deg (2026-10-23) the page's azimuth saw 10 markers and the base's 4. On the same print both are searched
-    # together, the most markers seen first (inspect.aim); the page's alone when the base's lies within 15 deg of it.
-    def _view_hint(self, page, pattern_id) -> list[float]:
-        """The azimuths on `page` (base_from_page) the first view is searched about: the carried first view's turned
-        from the base onto it, and on the same print its own; none without a carried view."""
-        carried = self._carried()
-        base = self._carried_view() if carried.get("arm") == self.arm else None
-        if base is None:
-            return []
-        out = [(base - float(np.degrees(_yaw(np.asarray(page))))) % 360.0]
-        if carried.get("pattern_id") == pattern_id and carried.get("view_deg") is not None:
-            own = float(carried["view_deg"]) % 360.0
-            out = [own] if abs((own - out[0] + 180.0) % 360.0 - 180.0) < 15.0 else [own, *out]
-        return out
-
     def _carried_view(self) -> float | None:
         """The carried first view's azimuth about the base's z from its x; a file from before it was carried so, its
         page azimuth (view_deg) turned by the page it was carried with."""
@@ -2680,16 +2349,6 @@ class _PageMixin:
         if words:
             measured["planes"] = out
             self.event(Event.KIND_PAGE, "planes: " + "; ".join(words))
-
-    def _reference_writing_height(self, program):
-        if not program or not program.get('writing_height_reference'):
-            return
-        from tatbot_cli.ros_writing_height import resolve
-
-        self.pen, evidence = resolve(program, self.arm, self.run_dir, self.page_record, self.pen, self.workspace())
-        self.page_record['writing_height_reference'] = evidence
-        self.event(Event.KIND_PAGE, f"writing reference: buffer {self.pen.height_m * 1000:.2f} mm; "
-                   f"at least {evidence['lift_m'] * 1000:.2f} mm over the completed source path")
 
     def _constellation_active_ids(self) -> set[int]:
         for trk in (getattr(self, "_constellation_tracker", None),
@@ -2951,7 +2610,7 @@ class _PageMixin:
     # it.
     def _rebase(self, ledger, why: str, op_id: str = "") -> None:
         since = (now := self.clock.now()) - self._watch()["follow_s"]
-        poses = self.node.measured_pages(self.arm, since)
+        poses = getattr(self.node, "measured_pages", lambda *a: [])(self.arm, since)
         self.overhead = _median_pose(self.page_overhead(), poses) if poses else self.page_overhead()
         if self.tracker is not None:
             self.tracker.rebased()
@@ -3262,7 +2921,8 @@ class _PageMixin:
     def _wrist_frames(self, name: str, q, count: int, every: bool = False) -> tuple[list, list, dict] | None:
         """`count` colour and raw depth frames from the wrist D405 taken from now, the first written behind as
         touches/<name>.png and .npz with the joints q (with `every`, each further frame too, as
-        touches/<name>/<k>.jpg and touches/<name>/<k>.npz); None without the real wrist (sensing.wrist), without the wrist camera, or when the
+        touches/<name>/<k>.jpg and touches/<name>/<k>.npz), the .npz kept in the set-up's own directory too
+        (executor_common.SETUPS); None without the real wrist (sensing.wrist), without the wrist camera, or when the
         capture fails (reported: the camera opens afresh at the next reading)."""
         if not self.wrist_on():
             return None
@@ -3274,8 +2934,10 @@ class _PageMixin:
             self.event(Event.KIND_ERROR, f"wrist frames {name}: {error}")
             return None
         depths, meta = list(cam.raw_depth), cam.depth_metadata
+        kept = setup_dir(self.run_dir, self.page_record)
         self._later.append((None, [self._writes.submit(self._write_frames, self.run_dir / "touches", name, colors,
-                                                       depths, np.asarray(q, float), meta, every, self.clock.utc())]))
+                                                       depths, np.asarray(q, float), meta, every, self.clock.utc(),
+                                                       kept)]))
         return colors, depths, meta
 
     def wrist_on(self) -> bool:
@@ -3312,15 +2974,24 @@ class _PageMixin:
         return out
 
     @staticmethod
-    def _write_frames(out, name: str, colors, depths, q, meta, every: bool, utc: float | None = None) -> None:
+    def _write_frames(out, name: str, colors, depths, q, meta, every: bool, utc: float | None = None,
+                      kept: Path | None = None) -> None:
+        """The frames as _wrist_frames says; the .npz renamed into place whole (stamped `utc` first), written in
+        `kept`, the set-up's own directory, when given and published from there as out/<name>.npz."""
         import cv2
 
         out.mkdir(parents=True, exist_ok=True)
         cv2.imwrite(str(out / f"{name}.png"), colors[0])
-        npz = out / f"{name}.npz"
-        np.savez_compressed(npz, depth_raw=depths[0], q=q, meta=json.dumps(meta))
+        npz = (kept or out) / f"{name}.npz"
+        npz.parent.mkdir(parents=True, exist_ok=True)
+        staged = npz.with_name(f".{npz.name}.tmp")
+        with open(staged, "wb") as file:
+            np.savez_compressed(file, depth_raw=depths[0], q=q, meta=json.dumps(meta))
         if utc is not None:
-            os.utime(npz, (utc, utc))
+            os.utime(staged, (utc, utc))
+        staged.replace(npz)
+        if kept is not None:
+            publish(npz, out / npz.name)
         if every:   # the rest of the series, to read each frame again offline: touches/<name>/<k>.npz and .jpg
             (out / name).mkdir(exist_ok=True)
             for k in range(1, len(colors)):
@@ -3783,7 +3454,7 @@ class _PageMixin:
         camera shows the sheet moved."""
         watched = bool(self._watching and self.page_record.get("touches"))
         overhead = bool(watched and self._watched and self.marks)
-        surface = self.surface() if watched else None
+        surface = (self.setup_surface() or self.surface()) if watched else None
         wrist = surface is not None and self.tracker is not None and hasattr(self.tracker, "watch_skin")
         if not (overhead or wrist):
             return self.stopping
@@ -3838,50 +3509,9 @@ class _PageMixin:
     READ_WORKERS = 2
 
     def _hold_tip(self, read: dict, raw, q, prior, curved_page: bool, further=()) -> None:
-        """Where a gauge hold's wrist frames put the tip on the print (inspect.hold_tip), with page.locate.holds and
-        the installed tile print's markers; raw: the real wrist's (shots, frames, calibration), else None; prior: the
-        page the hold was made on; a curved page's read on its skin (the first hold's, else its own) in the print's mm.
-        `further` (GaugeRead.further): the further cameras' frames, each read alike on its own calibration and pose
-        (the URDF's, as the tracker's further views), the hold's print one vote of them all (_one_vote)."""
-        from tatbot_session import inspect as ins
-
-        page, read["print"], read["prior"] = self.stack["page"], None, np.asarray(prior, float).tolist()
-        if raw is None or not (page.get("locate") or {}).get("holds"):
-            return
-        (shots, frames, cal), turn = raw, curved.load_turn(self.arm)
-        camera, first, patch, point = (self.kin.frame(q, ins.camera_frame(self.arm)), self._provisional,
-                                       self._patches.get(read["touch"]), read["point"])
-        # each camera's markers onto its wrist pane, at the stamp its tap published its frame at: taken now, before the
-        # next hold's grab
-        role = getattr(self.wrist_port, "session_role", None) or (page.get("locate") or {}).get("camera") or "session"
-        reads = [(cam, getattr(cam, "stamp_ns", None), shots, frames, cal, None, role)
-                 for cam in [self._cam]] + [(f["camera"], getattr(f["camera"], "stamp_ns", None), f["shots"], f["frames"],
-                                            f["view"]["cal"], self.kin.frame(q, f["view"]["frame"]), f["view"]["role"])
-                                           for f in further]
-
-        def tip(cam, stamp, shots, got, own, base, role):   # one camera's, off the kinematics, on what the hold held
-            tile = self._print_tile(page.get("pattern_id"))
-            skin = (first or self._skin_of(prior, patch, point)) if curved_page else None
-            colors, depths, meta, *every = shots
-            tip_cam, axis = own["tip_cam_m"], own.get("axis_cam")   # the tip followed down the pen's axis
-            base = base if base is not None else curved.camera_pose(camera, tip_cam, turn) if curved_page else camera
-            marks = {}
-            out = None if tile is None else ins.hold_tip(colors, got, meta, tip_cam, np.linalg.inv(base) @ prior,
-                                                         page, tile, markers=marks, every=next(iter(every), None),
-                                                         axis_cam=axis, surface=skin, curved=curved_page,
-                                                         near_m=track.near_m(self.stack))
-            if tile is not None:   # a thin map's read by its markers' own depth (track.trusted_read)
-                out = track.trusted_read(out, lambda: None if not depths else track.lifted_hold(
-                    colors[0], depths[0], meta, tip_cam, base, prior, tile, out, axis_cam=axis))
-            ins.wrist_tap.show_markers(cam, stamp, np.shape(colors[-1]), f"hold {read['touch']}", marks, out)
-            return out, marks, hold_record.print_support(role, tile, out, marks)
-        # A hold votes by its last reading: an earlier reading of this touch whose print reads have not begun is
-        # cancelled (a moved mount's stepping holds queued theirs 8-27 s each, 2026-11-18).
-        for earlier, futures in self._later:
-            if earlier is not None and earlier.get("touch") == read["touch"]:
-                for future in futures:
-                    future.cancel()
-        self._later.append((read, [self._reads.submit(tip, *each) for each in reads]))   # one vote of them (_settle)
+        """Record the hold's prior page pose without reading legacy stencil print tiles."""
+        del raw, q, curved_page, further
+        read["print"], read["prior"] = None, np.asarray(prior, float).tolist()
 
     SURE_MARKERS = 3   # a hold's camera reading the print by this many markers or more, accepted, is sure of it
 

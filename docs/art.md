@@ -108,7 +108,7 @@ modeled seconds plus fixed gaps for the operations it leaves out:
 | Operation | Gap | Basis |
 | --- | --- | --- |
 | dip | 48 s | median gap measured on a full colour piece |
-| rinse | 40 s | allowance |
+| rinse | 85 s | allowance (30 s dwell + 10 s drain + travel) |
 | cartridge swap | 180 s | allowance |
 
 Initial resource selections (unless `rinse_first` is set on a rinsing resource) and changes keeping the
@@ -218,10 +218,10 @@ offset fill's; for DBV3 layers, the separation writes only the greyscale sources
    drawing the most line in the largest (ties broken by ink ID), and every rinse to the rinse cup. It is a draft; the palette decides which cap really holds
    which ink. `tatbot ros compile` makes the program, which is rendered on `--substrate`.
 
-### Page fit and marker budget
+### Page fit
 
-Before DBV3 runs, the canvas is checked against the page the compile will use: the print `--stencil` names, else
-the nominal page's 90 x 134 mm clear centre. A design that cannot fit is refused there, and a plan only says so.
+Before DBV3 runs, the canvas is checked against the page the compile will use: the frame `--frame` names (from
+`config/page-frames.json`), else `--constellation`, else the nominal page's 90 x 134 mm clear centre. A design that cannot fit is refused there, and a plan only says so.
 In `separation.json`, `page.fits` gives the page check. A build refused for exceeding the page also records the
 reason under `failed`. The summary line names any ink that drew nothing at the chosen size.
 
@@ -230,19 +230,7 @@ crop the separation makes, and records the room as `fit`. Omitting `--at` centre
 `--at=X,Y` takes two finite page coordinates in millimetres. Use the equals form for a negative X
 coordinate, for example `--at=-2,3`. Both dimensions are checked after rounding to output
 pixels, including the eight-pixel minimum on each axis. It sizes a design composed for that page, such as a tile
-round's ([Designs for a stencil tile](#designs-for-a-stencil-tile)); it is not for shrinking a larger design.
-
-On a fiducial-tile print, `--fit` checks the marker budget (`stack.yaml` `page.markers`, described in
-`ros/README.md` section 4.2). It first treats each separation region as fully inked. When building a program,
-including an all-offset design built without `--app`, it checks the drawn paths too. After a failed check it
-tries 90% of the previous width, rounded down to a whole output pixel. It stops at the first passing width
-or fails if the next step would be below 6 mm.
-
-In `separation.json`, `fit.markers` gives the page-fit width (`page_mm`), the accepted width (`carried_mm`)
-and the steps tried. Steps with a marker count include the overhead, anchor and wrist counts. When the
-compiler refuses a width for marker loss, its step records the width, `by: program` and `within: false`.
-
-`--allow-marker-loss` keeps the page-fit width and allows compilation past the marker budget, for a sheet fixed on its mount.
+round's ([Designs for a page frame](#designs-for-a-page-frame)); it is not for shrinking a larger design.
 
 ### Report and fidelity
 
@@ -352,14 +340,12 @@ names others; an image, `--width-mm` or `--fit` beside `--brief` is refused, sin
 ## The voting loop
 
 The owner votes on designs on a private claude.ai page, `python/tatbot_art/gallery.html`. Each design
-opens a review panel with three views:
+opens a review panel with two views:
 
 - **Original** shows the generated art.
 - **Robot rendition** shows the acquired paths or the ink separation while paths are pending. The caption lists
   recorded stroke types, inks and their cartridges, and the modelled minutes and dips when available. Use the
   rendition selector to compare available versions. Open a published fill study from the selector to vote on it.
-- **On stencil** shows that rendition over the recorded print, with the canvas and print sizes in millimetres.
-  It uses the compiled placement or the planned canvas placement for a sketch.
 
 The panel offers Keep, Drop, and Shortlist. Use Left and Right to review the next or previous design, U to
 keep, D to drop, and S to shortlist. The page keeps these collections in its database:
@@ -379,19 +365,12 @@ The page shows the same designs three ways:
   Thin lines join look-alikes, and coloured lines run to the kept designs a design was built on.
 - **Pyramid**: what each design has earned.
 
-### Preparing renditions and scale previews
-
-Run `tatbot art wall` with `--stencil-previews DIR` to export scale previews for designs with a recorded
-stencil placement. The command overlays `drawn.png` when acquired, or `target.png` for a sketch, on the
-verified stencil reference at the separation's recorded size and position. The dimensions describe the print
-reference. Upload each PNG as a wall asset under its filename stem and rerun `tatbot art wall` with those
-asset IDs. The filename identifies the print, placement, and rendition together.
+### Preparing renditions
 
 To compare another stroke type, cartridge, or ink load, acquire the same source image with
 `tatbot art separate` into `CORPUS/separations/<id>~<label>` and upload its `<id>~<label>-drawn` asset.
-Use the design's recorded size and print for a scale comparison. The wall checks the source image digest
-before adding the rendition. These extra renditions share the source design's vote. Published fill studies
-keep their own votes.
+The wall checks the source image digest before adding the rendition. These extra renditions share the source
+design's vote. Published fill studies keep their own votes.
 
 ### The pyramid
 
@@ -482,7 +461,7 @@ Each `OUT/<id>/` holds:
   `bundles.json` records the shared load as `load`.
 - `program/`: `tatbot ros compile layers/*.json --inks inks.yaml --at=X,Y`, every layer on one canvas.
   At the page centre its strokes and dips are the separation's own. `--at X,Y` centres the design on
-  the stencil page and `--stencil` names the print. `--at ID=X,Y` places one design at its own
+  the page, and `--site` / `--constellation` select the constellation setup. `--at ID=X,Y` places one design at its own
   position, so several designs can share one page, for example stacked on one silicone skin. Each design
   is still its own program, drawn in turn.
 - `render.png` on `--substrate`, beside the separation's `target.png` and `drawn.png`.
@@ -497,40 +476,39 @@ A bundle never turns, flips or scales a design: DBV3 drew it at its size. A size
 separation at that width, so new artwork and a new `inks.yaml`. To choose the size and place on a body,
 place the source image in Inkmap and separate its brief.
 
-## Designs for a stencil tile
+## Designs for a page frame
 
-The lab draws one design on each small tile print. A forearm18 tile holds 40 x 62 mm over its six 18 mm markers,
-and the design goes over them. A design for a tile is composed for it, never a larger design fitted down. At 40 mm
+The lab draws small designs on fixed page frames (`config/page-frames.json`), such as a `forearm18` (40 x 62 mm).
+A design for a frame is composed for it, never a larger design fitted down. At 40 mm
 wide, a five-ink koi composed for the wall's 60 mm put 65% of its colour in regions under 2 mm, its black packed
 over most of the rest, and modelled 94 min with 47 dips. The traditional style's budget at 35 mm is 15–25 min.
 
-A tile's minutes follow how much of it is inked. The first tile round modelled about 9 min per 100 mm² inked
-(correlation 0.90 over its 27 designs; about 17 min per metre of line, 0.97). Asked to fill the tile, its designs
+A frame's minutes follow how much of it is inked. The first frame round modelled about 9 min per 100 mm² inked
+(correlation 0.90 over its 27 designs; about 17 min per metre of line, 0.97). Asked to fill the frame, its designs
 inked 40–78% of it and ran 9–155 min, median 82.
 
-1. **Propose.** `tatbot art propose ... --tile forearm18` composes the round for a tile of
-   `config/stencil-tiles.json`:
-   - every prompt ends with the tile's size and how little of it to ink. It asks for a small tattoo inside an
+1. **Propose.** `tatbot art propose ... --tile forearm18` composes the round for a frame of
+   `config/page-frames.json`:
+   - every prompt ends with the frame's size and how little of it to ink. It asks for a small tattoo inside an
      upright 40 by 62 mm area, mostly outline and bare skin. Ink covers no more than a third of it, colour sits in
      a few small shapes, and there is no filled background, panel or frame. The shapes are few, large and thick,
      with nothing finer than 2 mm and no gap narrower than 1 mm;
    - a load holds black and at most two colours (`loop.TILE_INKS`, the style skills' 35 mm budget);
-   - a style the tile cannot draw is left out, whatever its votes: dotwork, because programs have no dot
+   - a style the frame cannot draw is left out, whatever its votes: dotwork, because programs have no dot
      (`loop.TILE_AVOID_STYLES`). Styles that only read poorly at this size, such as fine-line, stay for the votes
      to judge;
-   - an ask the tile cannot draw, too many inks or such a style, waits for another round;
-   - the plan records the tile as `tile`: the Flow aspect nearest it (9:16 for forearm18), the inks, the styles
+   - an ask the frame cannot draw, too many inks or such a style, waits for another round;
+   - the plan records the frame as `tile`: the Flow aspect nearest it (9:16 for forearm18), the inks, the styles
      left out, and `minutes_budget`, the traditional style's 25 min at 35 mm scaled by area (51 min for
-     forearm18, about a third of the tile inked).
+     forearm18, about a third of the frame inked).
 2. **Generate** the round in Flow at the plan's aspect and file it as any round.
-3. **Separate.** `tatbot art tiles --plan prompts-rN.json --corpus DIR --stencil PRINT --out DIR/tiles-rN.json
-   [--app DBV3]` separates every design of the round, or the ids named, with `tatbot art separate --fit --stencil
-   PRINT`:
-   - each fitted at the print's centre and checked against its marker budget, into the corpus's
-     `separations/<id>/`, where the wall, `promote` and `bundle` find it as any round's; on a print with markers,
-     the index gives both widths as `markers`;
-   - with `--app`, each is a program compiled onto the print, with its render and minutes: one program a tile,
-     for `tatbot ros draw separations/<id>/program/program.json` once that tile's page is set up;
+3. **Separate.** `tatbot art tiles --plan prompts-rN.json --corpus DIR --frame FRAME --out DIR/tiles-rN.json
+   [--app DBV3]` separates every design of the round, or the ids named, with `tatbot art separate --fit --frame
+   FRAME`:
+   - each fitted at the frame's centre into the corpus's
+     `separations/<id>/`, where the wall, `promote` and `bundle` find it as any round's;
+   - with `--app`, each is a program compiled with its render and minutes: one program per design,
+     for `tatbot ros draw separations/<id>/program/program.json`;
    - the index, `tatbot.art-tiles/1`, lists per design its canvas, the inks that drew nothing, its `detail` and,
      once acquired, its minutes, dips, fidelity, program and render, with `over_budget` when its minutes pass the
      tile's budget. The flag is advisory: the design stays on the wall and in the index, and the votes decide. A

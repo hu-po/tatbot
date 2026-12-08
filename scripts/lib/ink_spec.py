@@ -111,6 +111,7 @@ class CapSize:
     usable_frac: float = 0.7
     product: str | None = None
     standard_level_m: float | None = None   # the level `palette load` declares when none is given
+    seat_m: float = 0.0                     # cap base height above the pocket floor (matches tatbot_motion.dip)
 
     @property
     def bore_diameter_m(self) -> float:
@@ -213,6 +214,7 @@ def _parse_cap_sizes(raw_sizes: dict) -> dict[str, CapSize]:
             usable_frac=float(d.get("usable_frac", 0.7)),
             product=d.get("product"),
             standard_level_m=None if d.get("standard_level_m") is None else float(d["standard_level_m"]),
+            seat_m=float(d.get("seat_m", 0.0)),
         )
         if not 0.0 < cs.wall_m < cs.height_m / 2 or cs.bore_diameter_m <= 0.0:
             raise ValueError(
@@ -736,7 +738,7 @@ def palette_rim_layout(repo: Path | str = REPO) -> dict:
     slots = load_palette(repo)
     out = {}
     for name, (x, y, floor) in layout.items():
-        z = rims.get(name, floor + slots[name].size.height_m)
+        z = rims.get(name, floor + slots[name].size.height_m + slots[name].size.seat_m)
         if not math.isfinite(float(z)) or not floor < float(z) < floor + 0.05:
             raise ValueError(f"{name}: invalid rim height {z}")
         out[name] = (x, y, float(z))
@@ -939,6 +941,12 @@ def _existing_note(path: Path) -> str | None:
         return None
 
 
+def _write_atomic(path: Path, text: str) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
 def write_palette_load(load: dict[str, SlotLoad], repo: Path | str = REPO,
                        note: str | None = None) -> Path:
     path = Path(repo) / LOAD_RELPATH
@@ -958,7 +966,7 @@ def write_palette_load(load: dict[str, SlotLoad], repo: Path | str = REPO,
             } for s in load.values()
         },
     }
-    path.write_text(_preserve_header(path) + "\n".join(_emit(body)) + "\n")
+    _write_atomic(path, _preserve_header(path) + "\n".join(_emit(body)) + "\n")
     return path
 
 
@@ -967,5 +975,5 @@ def write_inventory(inv: dict, repo: Path | str = REPO) -> Path:
     body = {"schema_version": SCHEMA_VERSION, "utc": utc_stamp()}
     for section in ("bottles", "cartridges", "caps"):
         body[section] = inv.get(section) or {}
-    path.write_text(_preserve_header(path) + "\n".join(_emit(body)) + "\n")
+    _write_atomic(path, _preserve_header(path) + "\n".join(_emit(body)) + "\n")
     return path

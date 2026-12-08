@@ -114,7 +114,7 @@ test("a chart wider than the cylinder circumference refuses overlap instead of p
 test("a palm-sized design on chest-like curvature builds despite the chart's curvature wedges", () => {
   // Chest/shoulder curvature is around a 150 mm radius. The developed chart of
   // a 50 mm design there leaves wedge gaps of about a percent of the area; a
-  // flat stencil tolerates that and so must the preview.
+  // flat transfer tolerates that and so must the preview.
   const g = sphere(0.15);
   const anchor = { face: equatorFace(g), barycentric: [1 / 3, 1 / 3, 1 / 3] as [number, number, number] };
   for (const size of [20, 50, 100]) {

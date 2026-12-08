@@ -38,3 +38,4 @@ tatbot_mcp = ["ui/*.html"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+markers = ["needs_sim2: runs the simulator's scenario files"]

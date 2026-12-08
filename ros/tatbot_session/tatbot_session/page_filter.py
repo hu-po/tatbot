@@ -90,6 +90,7 @@ class PageFilter:
         self.t = None
         self.held = None
         self.loose = None         # (t, its jump): a far reading too loose to decide a move; it stops a stroke
+        self.last_turned = False
         self.samples: list = []   # the wrist readings taken: (t, u, r)
         self.follow = np.eye(3)   # a snapshot's: the page's follows since setup when it was taken
         self._base_n = self.n
@@ -131,24 +132,59 @@ class PageFilter:
         joseph = np.eye(self.n) - gain @ jac
         self.P = joseph @ self.P @ joseph.T + gain @ cov_r @ gain.T
 
+    def _commit_turn(self, t: float, yaw: float | None, follow) -> bool:
+        """Apply a confirmed reading's yaw update and record `last_turned`."""
+        if yaw is not None and self.turn(t, yaw, follow):
+            self.last_turned = True
+            return True
+        return False
+
+    def _reading_jac_y(self, u, r, follow, camera: int, shared_stop: bool) -> tuple[np.ndarray, np.ndarray]:
+        jac = self._view_jac(u, follow, camera)
+        if shared_stop:
+            jac[:, CAMERAS:self.views] = np.eye(2)
+        return jac, r - self._read(u, follow, jac)
+
+    def _confirm_held(self, u, r, stop: float, follow, y, t: float, camera: int, yaw: float | None) -> str:
+        held = self.held
+        if held is not None and np.linalg.norm(u - held[0]) < self.apart:
+            return "held"   # the same place again: no second view
+        if held is None or not self._one_move(u, y, held):
+            self.held = (u, r, np.eye(2) * stop, follow, y, t, camera, yaw)
+            return "held"
+        if yaw is not None:
+            self._commit_turn(t, yaw, follow)
+        elif len(held) > 7 and held[7] is not None:
+            self._commit_turn(t, held[7], held[3])
+        # opened to the jump the two agree on, as a pull is: at open_m alone a 30 mm move two readings agreed on was
+        # taken 23 mm, and the strokes after it stood 1-1.5 mm off (sim2 xarm-mount-shove, 2026-11-12)
+        self.P[SHEET, SHEET] += np.diag([max(self.open[0] ** 2, float(y @ y))] * 2 + [self.open[1] ** 2])
+        for entry in (held, (u, r, np.eye(2) * stop, follow, y, t, camera, yaw)):
+            hu, hr, hcov, hf, _, ht, hc = entry[:7]
+            hj = self._view_jac(hu, hf, hc)
+            self._update(hr - self._read(hu, hf, hj), hj, hcov)
+            self.samples.append((ht, hu, hr))
+        self.held = self.loose = None
+        return "moved"
+
     # --- the readings ------------------------------------------------------------------------------------------------
     def add(self, t: float, u, r, check: bool = True, *, rms: float, markers: int, follow=None, camera: int = 0,
-            moving: bool = False) -> str:
+            moving: bool = False, yaw: float | None = None) -> str:
         """A wrist reading (residual r at u, page metres, `follow` the page's follows then) by `camera` (0: the session's,
         then the further ones): 'added', 'held' (past the gate: a second must agree) or 'moved' (a second agreed as one
         rigid move: both taken). Unchecked, a gauge hold's, read at the skin rather than over it, so hold_m less like
         the strokes' own. One taken while its stroke drew (`moving`) weighs moving_m more and is no stop's; a move it
-        shows (a pull, a second view) is judged and taken on a stop's noise."""
+        shows (a pull, a second view) is judged and taken on a stop's noise. An optional `yaw` (rad) is applied via
+        `turn()` only once the reading is accepted ('added' or 'moved'), never when 'held'."""
+        self.last_turned = False
         self.to(t)
         u, r, follow = np.asarray(u, float), np.asarray(r, float), np.eye(3) if follow is None else np.asarray(follow)
         stop = self.floor ** 2 + (self.k * rms) ** 2 / max(markers, 1) + (0.0 if check else self.hold ** 2)
         var = stop + (self.moving ** 2 if moving else 0.0)
-        jac, cov_r = self._view_jac(u, follow, camera), np.eye(2) * var
-        if self.n > CAMERAS and not moving:   # further cameras: this stop's error is a state its readings share
-            cov_r = np.eye(2) * self._at_stop(t, var)
-            jac[:, CAMERAS:self.views] = np.eye(2)
-        y, s = r - self._read(u, follow, jac), jac @ self.P @ jac.T + cov_r
-        still = np.eye(2) * (var - stop)
+        shared_stop = self.n > CAMERAS and not moving
+        cov_r = np.eye(2) * (self._at_stop(t, var) if shared_stop else var)
+        jac, y = self._reading_jac_y(u, r, follow, camera, shared_stop)
+        s, still = jac @ self.P @ jac.T + cov_r, np.eye(2) * (var - stop)
         # A print whose markers warped (a silicone skin, 2026-11-15) reads 10 mm displaced wherever one bad marker is
         # all the wrist sees: two such readings agreed, and the page followed 4.7 and 7.5 mm back and forth under a
         # still skin once ink had blinded the overhead. Past the gate, a reading by fewer than move_markers is no
@@ -171,27 +207,17 @@ class PageFilter:
                 self.loose = (t, y)
             return "held"
         if check and (pull := self._pulls(y, stop_cov)) is not None:   # the sheet moved: opened to it, taken whole
+            if self._commit_turn(t, yaw, follow):
+                jac, y = self._reading_jac_y(u, r, follow, camera, shared_stop)
             self.P[SHEET, SHEET] += np.diag(np.r_[np.maximum(self.open[0] ** 2, pull ** 2), self.open[1] ** 2])
             self._update(y, jac, cov_r - still)
             self.samples.append((t, u, r))
             self.held = self.loose = None
             return "moved"
         if outlier:
-            held = self.held
-            if held is not None and np.linalg.norm(u - held[0]) < self.apart:
-                return "held"   # the same place again: no second view
-            if held is None or not self._one_move(u, y, held):
-                self.held = (u, r, np.eye(2) * stop, follow, y, t, camera)
-                return "held"
-            # opened to the jump the two agree on, as a pull is: at open_m alone a 30 mm move two readings agreed on was
-            # taken 23 mm, and the strokes after it stood 1-1.5 mm off (sim2 xarm-mount-shove, 2026-11-12)
-            self.P[SHEET, SHEET] += np.diag([max(self.open[0] ** 2, float(y @ y))] * 2 + [self.open[1] ** 2])
-            for hu, hr, hcov, hf, _, ht, hc in (held, (u, r, np.eye(2) * stop, follow, y, t, camera)):
-                hj = self._view_jac(hu, hf, hc)
-                self._update(hr - self._read(hu, hf, hj), hj, hcov)
-                self.samples.append((ht, hu, hr))
-            self.held = self.loose = None
-            return "moved"
+            return self._confirm_held(u, r, stop, follow, y, t, camera, yaw)
+        if self._commit_turn(t, yaw, follow):
+            jac, y = self._reading_jac_y(u, r, follow, camera, shared_stop)
         self._update(y, jac, cov_r)
         self.samples.append((t, u, r))
         self.held = self.loose = None

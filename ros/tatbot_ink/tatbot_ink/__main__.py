@@ -1,4 +1,4 @@
-"""python -m tatbot_ink compile ARTWORK [ARTWORK ...] [--ee-tool ID] [--speed MM_S] [--inks FILE] [--max-segment-s S] [--max-stroke-mm MM] [--join-mm MM] [--repo DIR] [--at X,Y] [--width MM] [--stencil DIR | --site SITE --constellation FILE] [--min-stroke-mm MM] [--mark-width-mm MM] [--keep-region='X,Y;X,Y;...'] [--after PROGRAM]... [--wiped] [--allow-borrowed-dip] [--allow-marker-loss] [-o DIR]
+"""python -m tatbot_ink compile ARTWORK [ARTWORK ...] [--ee-tool ID] [--speed MM_S] [--inks FILE] [--max-segment-s S] [--max-stroke-mm MM] [--join-mm MM] [--repo DIR] [--at X,Y] [--width MM] [--site SITE] [--constellation FILE] [--min-stroke-mm MM] [--mark-width-mm MM] [--keep-region='X,Y;X,Y;...'] [--after PROGRAM]... [--wiped] [--allow-borrowed-dip] [-o DIR]
 
 Writes DIR/program.json and DIR/preview.svg (DIR defaults to the current directory) and prints the
 program's stats as one JSON line. --speed is mm/s like the CLI (`tatbot ros compile --speed 3.5`).
@@ -40,9 +40,6 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--at", default=None, metavar="X,Y",
                      help="put the canvas centre here, mm in the page frame (x right, y toward the top of the print)")
     run.add_argument("--width", type=float, default=None, help="assert acquired canvas width in mm; regenerate the artwork to resize it")
-    run.add_argument("--stencil", type=Path, default=None, metavar="DIR",
-                     help="the generated print it is drawn on (its directory): place it inside that print's clear centre "
-                          "instead of the nominal 128 x 172 mm page's")
     run.add_argument("--site", default=None, metavar="SITE",
                      help="target site or mount for constellation tracking (sets page kind to constellation)")
     run.add_argument("--constellation", type=Path, default=None, metavar="FILE",
@@ -58,15 +55,12 @@ def main(argv: list[str] | None = None) -> int:
                           "when at least half its length is inside, or is dropped otherwise. When both sides exceed "
                           "20 mm, only qualifying inside pieces remain. Use --keep-region=... for a negative first x.")
     run.add_argument("--after", type=Path, action="append", default=[], metavar="PROGRAM",
-                     help="a program.json already drawn on this print (repeat, oldest first): a lighter ink is refused "
-                          "over a darker one's mark it drew, and its ink counts against the --stencil print's markers")
+                     help="a program.json already drawn before this one (repeat, oldest first): a lighter ink is refused "
+                          "over a darker one's mark it drew")
     run.add_argument("--wiped", action="store_true",
                      help="the print was wiped after the last --after program (requires --after), so its ink no longer refuses this one's")
     run.add_argument("--allow-borrowed-dip", action="store_true",
                      help="Permit a resource to dip using borrowed settings (dip.card.status borrowed).")
-    run.add_argument("--allow-marker-loss", action="store_true",
-                     help="write a program whose ink leaves the --stencil print's markers under the budget (stack.yaml "
-                          "page.markers): for a sheet fixed on its mount, drawn without tracking it")
     run.add_argument("-o", "--out", type=Path, default=Path("."), help="output directory (default .)")
     args = parser.parse_args(argv)
     try:
@@ -78,21 +72,17 @@ def main(argv: list[str] | None = None) -> int:
         repo = repo_root(args.repo)
         program = compile(args.artwork[0] if len(args.artwork) == 1 else args.artwork, arm=ARMS[0], tool_id=args.tool, repo=repo, speed_m_s=args.speed / 1000.0,
                           inks_path=args.inks, max_segment_s=args.max_segment_s,
-                          at_m=at_m, width_m=None if args.width is None else args.width / 1000.0, stencil=args.stencil,
+                          at_m=at_m, width_m=None if args.width is None else args.width / 1000.0,
                           site=args.site, constellation=args.constellation,
                           min_stroke_m=args.min_stroke_mm / 1000.0,
                           mark_width_m=None if args.mark_width_mm is None else args.mark_width_mm / 1000.0,
                           keep_region_m=region_m,
                           max_stroke_m=None if args.max_stroke_mm is None else args.max_stroke_mm / 1000.0,
                           after=args.after, wiped=args.wiped, allow_borrowed_dip=args.allow_borrowed_dip,
-                          allow_marker_loss=args.allow_marker_loss,
                           join_m=None if args.join_mm is None else args.join_mm / 1000.0)
     except (CompileError, OSError, KeyError, ValueError) as error:  # a malformed artwork is a refusal too
         print(f"tatbot_ink compile: {error}", file=sys.stderr)
         return 1
-    for note in program["stats"]["notes"]:
-        if note.startswith("marker budget"):
-            print(f"tatbot_ink compile: {note}", file=sys.stderr)
     program_path = write_program(program, args.out / "program.json")
     preview_path = write_preview(program, args.out / "preview.svg", repo=repo)
     print(json.dumps({**program["stats"], "program": str(program_path), "preview": str(preview_path)}))

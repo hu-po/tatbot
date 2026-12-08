@@ -18,8 +18,7 @@ MAX_LAUNCH_FILES = 3
 # Which joint is which comes from the arm's model (scripts/lib/arm_model.py), never from its number. These hardcoded
 # six-joint / carriage idioms would run on the xArm's seven revolute joints without an error and misread them. A line
 # indexing anything else says so with NOT_JOINTS.
-JOINT_INDEX = re.compile(r"\[:6\]|\[:, *:6\]|\[6\]|\bkCarriage\b|\bkWristRoll\b|\bfor [a-z]\w* in range\([67]\)|joint_\{|"
-                         r"/joint_\d|left_carriage_joint")
+JOINT_INDEX = re.compile(r"\[:6\]|\[:, *:6\]|\[6\]|\bfor [a-z]\w* in range\([67]\)|joint_\{|/joint_\d")
 NOT_JOINTS = "arm-model: not joints"
 
 

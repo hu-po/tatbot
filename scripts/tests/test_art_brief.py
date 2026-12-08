@@ -183,9 +183,9 @@ def test_one_failing_placement_does_not_stop_the_rest(tmp_path, capsys, monkeypa
     assert "failed" in json.loads((out / "02-ring" / "separation.json").read_text())
 
 
-def _build_only_checking_the_page(sep, catalog, jobs, canvas_mm, report, out, *, app, substrate, stencil, at,
-                                  allow_marker_loss=False):
-    if refusal := pipeline.check_page(report, canvas_mm, stencil, at):
+def _build_only_checking_the_page(sep, catalog, jobs, canvas_mm, report, out, *, app, substrate, frame=None, at=None,
+                                  site=None, constellation=None):
+    if refusal := pipeline.check_page(report, canvas_mm, frame, at, constellation=constellation):
         raise ValueError(refusal)
     return {**report, "line_mm": {}, "time": {"minutes": 0, "dips": 0, "rinses": 0},
             "fidelity": {"vs_target": {"mean": 0}}}
@@ -219,11 +219,9 @@ def test_planning_past_the_page_only_says_so(tmp_path, capsys):
     assert "holds 90 x 134 mm" in capsys.readouterr().out
 
 
-def test_the_page_check_reads_a_named_print_and_the_canvas_centre(tmp_path):
-    (tmp_path / "tracking.json").write_text(json.dumps(
-        {"pattern_id": "tile", "page_mm": [45, 63], "clear_center_uv": [0, 0, 1, 1]}))
-    assert acquire.page_fit((45, 63), tmp_path)["fits"]
-    assert not acquire.page_fit((45.5, 63), tmp_path)["fits"]
+def test_the_page_check_reads_a_named_frame_and_the_canvas_centre():
+    assert acquire.page_fit((45, 63), "forearm")["fits"]
+    assert not acquire.page_fit((45.5, 63), "forearm")["fits"]
     assert acquire.page_fit((60, 60))["fits"]
     assert not acquire.page_fit((60, 60), at="20,0")["fits"]
     for bad in ("", "10", "10,20,30", "nan,0", "0,inf"):

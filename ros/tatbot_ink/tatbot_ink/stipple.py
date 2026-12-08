@@ -81,7 +81,9 @@ def schedule_stipple(
     for batch_idx, start in enumerate(range(0, len(ordered), dots_per_dip), 1):
         batch = ordered[start:start + dots_per_dip]
         if slot is not None:
-            ops.append({"id": f"{prefix}-dip-{batch_idx:03d}", "op": "dip", "resource_id": resource_id, "slot": slot})
+            reason = "initial" if batch_idx == 1 else "replenish"
+            ops.append({"id": f"{prefix}-dip-{batch_idx:03d}", "op": "dip", "resource_id": resource_id, "slot": slot,
+                        "reason": reason})
         ops.append({
             "id": f"{prefix}-stipple-{batch_idx:03d}",
             "op": "stipple",

@@ -1686,7 +1686,8 @@ def _cmd_fetch(args) -> int:
     code, out = _remote(node, ["root"])
     root = out.strip().splitlines()[-1] if code == 0 and out.strip() else "~/tatbot-logs"
     src = f"{target}:{root}/*/{args.run_id}*/"
-    cmd = (["rsync", "-a", "--partial", "--info=progress2"]
+    # -H: a set-up's kept surface.npz and touches/<name>.npz are the latest's files by hard link; copy them once
+    cmd = (["rsync", "-a", "-H", "--partial", "--info=progress2"]
            + (fleet.copy_cap(nmap, node) if fleet is not None and node in nmap else []) + excludes
            + ["-e", " ".join(SSH[:1] + SSH[2:])]
            + [src, str(dest / args.run_id) + "/"])

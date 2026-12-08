@@ -33,7 +33,7 @@ def stopping(motion):
 def _program(strokes, speed=0.0035, continues=()):
     ops = [{"op": "stroke", "id": f"s{k:04d}", "resource_id": "ink", "closed": False, "continues": k in continues,
             "generation_width_m": W, "points_m": points} for k, points in enumerate(strokes)]
-    return {"draw_speed_m_s": speed, "page": {"kind": "stencil", "size_m": [0.1, 0.1], "clear_m": [0.1, 0.1]},
+    return {"draw_speed_m_s": speed, "page": {"kind": "constellation", "size_m": [0.1, 0.1], "clear_m": [0.1, 0.1]},
             "resources": [{"id": "ink", "pen_mode": "ride", "tool": {"id": "tool", "line_width_m": None}}], "ops": ops}
 
 

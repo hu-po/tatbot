@@ -210,3 +210,22 @@ TEST(XArmReport, EachDecoderRequiresItsEntireFieldPrefix)
   EXPECT_FALSE(decode_normal(report_frame(131)));
   EXPECT_TRUE(decode_normal(report_frame(132)));
 }
+
+TEST(XArmReport, ARichFrameCarriesPerJointMotorTemperaturesWhileNormalLeavesThemZero)
+{
+  const auto normal_only = decode_normal(report_frame(251));
+  ASSERT_TRUE(normal_only);
+  for (size_t j = 0; j < 7; ++j) {EXPECT_EQ(normal_only->temperatures[j], 0.0) << j;}
+
+  auto rich = report_frame(494);
+  rich[4] = 0x11;   // servo mode, moving
+  rich[131] = 3;    // collision sensitivity
+  const int8_t temps[7] = {31, 34, 38, 42, 36, 33, 29};
+  for (size_t j = 0; j < 7; ++j) {rich[245 + j] = static_cast<uint8_t>(temps[j]);}
+  const auto decoded = decode_normal(rich);
+  ASSERT_TRUE(decoded);
+  EXPECT_EQ(decoded->mode, 1);
+  EXPECT_EQ(decoded->state, 1);
+  EXPECT_EQ(decoded->collision_sensitivity, 3);
+  for (size_t j = 0; j < 7; ++j) {EXPECT_EQ(decoded->temperatures[j], static_cast<double>(temps[j])) << j;}
+}

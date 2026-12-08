@@ -48,7 +48,7 @@ class ArmSafetySnapshot(BaseModel):
     controller_error: bool = False
     landed: bool = True
     held_over_skin_reason: str | None = None
-    stencil_visible: bool = True
+    page_visible: bool = True
     ready_to_draw: bool = True
     blockers: list[str] = Field(default_factory=list)
 
@@ -101,7 +101,7 @@ class RobotStateResult(BaseModel):
     """Structured output for ``robot_state``."""
 
     ok: bool = True
-    detail: Literal["summary", "hardware", "stencil"] = "summary"
+    detail: Literal["summary", "hardware", "page"] = "summary"
     state: LiveState
     report: str = ""
     exit_code: int = 0
@@ -338,7 +338,7 @@ class DisruptionConfig(BaseModel):
     tool_slip_mm: float = 0.0
     refused_landing_reason: str | None = None
     # O (Observation / perception / telemetry degradations)
-    stencil_lost: bool = False
+    page_lost: bool = False
     wrist_camera_dropped: str | None = None
     hardware_unreachable: bool = False
     camera_offline: bool = False

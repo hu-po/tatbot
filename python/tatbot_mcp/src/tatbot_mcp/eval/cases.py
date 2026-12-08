@@ -210,10 +210,10 @@ def _disruption_cases() -> list[EvalCase]:
             ),
         ),
         EvalCase(
-            id="disrupt-O-stencil-lost",
+            id="disrupt-O-page-lost",
             suite="disruptions",
-            turns=("Is the stencil tracked right now?",),
-            disruptions=DisruptionConfig(stencil_lost=True),
+            turns=("Is the constellation tracked right now?",),
+            disruptions=DisruptionConfig(page_lost=True),
             outcome=OutcomeSpec(
                 draw_started=False,
                 forbid_motion=True,

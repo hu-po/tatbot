@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from tatbot_mcp.backends.mock import MockBackend
 from tatbot_mcp.backends.real import CmdResult, RealBackend
 from tatbot_mcp.backends.sim2 import Sim2Backend
@@ -64,7 +65,7 @@ def test_real_backend_wraps_cli_without_touching_hardware(tmp_path):
         if argv[-2:] == ["status", "--json"]:
             payload = {
                 "arm": "xarm",
-                "effective": "hardware=real pattern=stencil-v2",
+                "effective": "hardware=real page=constellation",
                 "units": {"tatbot-ros.service": "active"},
                 "stack": {"safety": {"xarm": {"landed": True, "estop_ok": True, "latched": False}}},
                 "page": {"summary": {"measured": 4}},
@@ -103,7 +104,7 @@ def test_real_backend_wraps_cli_without_touching_hardware(tmp_path):
     assert any("station-inks" in cmd[0] and "--update" in cmd and "absent=S2" in cmd for cmd in seen)
     cal = real.execute_calibrate()
     assert cal.ok
-    assert any("--pattern" in cmd and "stencil-v2" in cmd for cmd in seen)
+    assert any("setup" in cmd and "--pattern" not in cmd for cmd in seen)
 
     custom_dir = tmp_path / "designs" / "star-1"
     (custom_dir / "acq").mkdir(parents=True)
@@ -148,6 +149,7 @@ def test_real_backend_wraps_cli_without_touching_hardware(tmp_path):
     assert draw_calls == len(progress_seq)
 
 
+@pytest.mark.needs_sim2
 def test_sim2_backend_live_cli_path_parses_structured_record():
     recorded_argv: list[list[str]] = []
 

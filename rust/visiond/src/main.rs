@@ -136,7 +136,7 @@ enum Command {
         /// Robot-world registration for world-frame tracking overlays.
         #[arg(long)]
         robot_world: Option<PathBuf>,
-        /// Draw trackd's, stencild's and posed's world-frame overlays as
+        /// Draw trackd's, posed's, and rigid-target world-frame overlays as
         /// published, at identity in the bus's camera world (the ROS `world`),
         /// where the Demo tab shows them.
         #[arg(long, conflicts_with_all = ["robot_world", "calibration"])]

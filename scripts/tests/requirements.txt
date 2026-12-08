@@ -14,11 +14,6 @@
 # Fiducial/vision tests: ee_fiducial, ee_tracker_io, fiducial_inventory.
 opencv-python-headless==5.0.0.93
 
-# Metric RGB-D and original-material comparison tests. Match the offline
-# benchmark environment. Use Python 3.12 for the Open3D wheel set. Distortion
-# deprojection is a numpy port pinned by a checked-in SDK table, so the
-# RealSense wheel is not a test dependency.
-open3d==0.19.0
 threadpoolctl==3.6.0
 
 # test_stencil_rerun logs display caps into a recording spy. Match the viewer version.

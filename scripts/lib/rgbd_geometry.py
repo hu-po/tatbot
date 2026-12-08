@@ -1,4 +1,4 @@
-"""Shared optical rays and aligned-depth geometry for scans and stencil tracking.
+"""Shared optical rays and aligned-depth geometry for scans and page tracking.
 
 RealSense alignment changes the pixel grid but retains native depth Z. A color
 ray therefore needs the captured depth-to-color transform before it has metric

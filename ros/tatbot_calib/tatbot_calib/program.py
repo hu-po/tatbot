@@ -140,7 +140,7 @@ class Rig:
         return self.q.copy()
 
     def page(self, timeout_s: float = 5.0):
-        """The bridge's latest Page (stencild's or the fixed one), or None within timeout_s."""
+        """The bridge's latest Page (constellationd's or the fixed one), or None within timeout_s."""
         from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
         from tatbot_interfaces.msg import Page
 

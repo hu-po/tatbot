@@ -280,9 +280,10 @@ def test_each_stop_is_scored_before_anything_read_there_is_fed_and_the_summary_i
         miss = np.linalg.norm(kf.predict([stop.u], np.eye(3))[0][0] - stop.row["residual_m"])
         expected["next" if stop.row["inliers"] >= 4 else "next_few"].append(miss)
         fed = stop.row["residual_m"] if k == 0 else world.carried(names[0], name)
-        if k == 0:   # the anchor is the tags' reading whole, its turn too; a reading made from motion offers none
-            kf.turn(stop.t, stop.row["yaw_rad"], np.eye(3))
-        kf.add(stop.t, stop.u, fed, True, rms=0.0004, markers=stop.row["inliers"], follow=np.eye(3), camera=0)
+        # the anchor is the tags' reading whole, its turn too; a reading made from motion offers none
+        yaw = stop.row["yaw_rad"] if k == 0 and stop.row["inliers"] >= 3 else None
+        kf.add(stop.t, stop.u, fed, True, rms=0.0004, markers=stop.row["inliers"], follow=np.eye(3), camera=0,
+               yaw=yaw)
 
     calls = []
 
@@ -546,7 +547,7 @@ def test_missing_historical_inputs_are_named_and_cost_only_what_needs_them(tmp_p
     for name, change, message in (
             ("no-events", lambda w: (w.path / "events.jsonl").unlink(), "neither run.jsonl nor events.jsonl"),
             ("no-ledger", lambda w: (w.path / "ledger.jsonl").unlink(), "no ledger.jsonl"),
-            ("no-refs", lambda w: (w.path / "overhead.jsonl").write_text("{}\n"), "page.json and --refs"),
+            ("no-page", lambda w: (w.path / "overhead.jsonl").write_text("{}\n"), "page.json"),
             ("no-setup", lambda w: (w.path / "ledger.jsonl").write_text(""), "records no set-up")):
         world = still_forearm(tmp_path / name / "run")
         argv = world.write()
@@ -597,7 +598,7 @@ def test_the_recorded_overhead_feed_and_the_opencv_versions_reach_the_summary(tm
     for row in world.ledger:
         row["t_clock"] = row["t"] - EPOCH
     argv = world.write([world.motion(names[0], name) for name in names[1:]])
-    context = {"surface": "human_skin", "site": "forearm", "contact": "hover", "stencil": None, "tool": None}
+    context = {"surface": "human_skin", "site": "forearm", "contact": "hover", "tool": None}
     (world.path / "track-readings.jsonl").write_text("".join(json.dumps({
         "ran": "session", "tracker": "overhead_tags", "mode": "fused", "t": 12.0 + 8.0 * k, "count": 6, "context": context,
         "value": {"frame": "setup_page", "t0": 0.0, "t1": 12.0 + 8.0 * k, "slide_m": [0.0002 * (k + 1), 0.0],

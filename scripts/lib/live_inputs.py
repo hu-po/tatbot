@@ -1,4 +1,4 @@
-"""Decode registered, checksum-bound live captures from camera owners (the stencil observer's input)."""
+"""Decode registered, checksum-bound live captures from camera owners (constellation observer inputs)."""
 
 import json
 from pathlib import Path

@@ -107,7 +107,7 @@ def _continuous(program: dict, motion: dict, doses: dict):
             previous_resource = None
             continue
         pts = _line(op, motion)
-        pts = pts[np.r_[True, np.linalg.norm(np.diff(pts, axis=0), axis=1) > 0]]
+        pts = pts[passes._moved(pts)]
         w, d = float(width[op["id"]]), doses[op["id"]]
         if (op.get("continues") and groups and previous_resource == op["resource_id"]
                 and groups[-1][0] == w and np.array_equal(groups[-1][1][-1][0][-1], pts[0])):
@@ -118,14 +118,13 @@ def _continuous(program: dict, motion: dict, doses: dict):
     return groups
 
 
-def _add_dwells(pokes: np.ndarray, steady: np.ndarray, parts, width: float, origin, cell: float, nx: int) -> None:
-    """Add each chunk's touchdown and liftoff dwell pokes to the endpoint discs."""
+def _dwells(parts, width: float, origin, cell: float, nx: int):
+    """Each chunk's touchdown and liftoff dwell on its endpoint discs: (cells, pokes, steady passes)."""
     for pts, d in parts:
         if d.touchdown or d.liftoff:
             touched, end = passes._footprints(pts[[0, -1]], width, origin, cell, nx)
             dwell = np.array([d.touchdown, d.liftoff])[end]
-            np.add.at(pokes, touched, dwell)
-            np.add.at(steady, touched, dwell / (d.steady_per_mm * width * 1000.0))
+            yield touched, dwell, dwell / (d.steady_per_mm * width * 1000.0)
 
 
 def _sample_contact(parts, cell: float):
@@ -150,13 +149,38 @@ def _visit_groups(flat: np.ndarray, sample: np.ndarray, again: np.ndarray, cuts:
     """Group swept cell visits so visits from one stroke chunk pool together while a visit straddling a join
     normalizes both halves together, independently of later visits to that cell."""
     visits = np.flatnonzero(again)
-    ends = np.r_[visits[1:] - 1, len(flat) - 1]
+    ends = np.concatenate((visits[1:] - 1, [len(flat) - 1]))
     first_chunk = np.searchsorted(cuts, sample[visits], side="right")
     last_chunk = np.searchsorted(cuts, sample[ends], side="right")
     new_group = (np.diff(flat[visits]) != 0) | (np.diff(first_chunk) != 0) | (np.diff(last_chunk) != 0)
-    starts = visits[np.r_[True, new_group]]
-    at = np.repeat(np.arange(len(starts)), np.diff(np.r_[starts, len(flat)]))
+    starts = visits[np.concatenate(([True], new_group))]
+    at = np.repeat(np.arange(len(starts)), np.diff(np.concatenate((starts, [len(flat)]))))
     return flat[starts], at
+
+
+def _covered(program: dict, motion: dict, doses: dict):
+    """(the flat index of each cell a mark covered, ascending, its pokes, its steady passes, the grid's lower-left
+    corner (x, y), its cell, nx, ny), or None without a stroke: grid's cells."""
+    groups = _continuous(program, motion, doses)
+    if not groups:
+        return None
+    origin, cell, nx, ny = passes._bounds([(pts, width) for width, parts in groups for pts, _ in parts])
+    added = []   # (cells, pokes, steady passes) in the order a dense grid would take them
+    for width, parts in groups:
+        added.extend(_dwells(parts, width, origin, cell, nx))
+        points, s, laid, even, cuts = _sample_contact(parts, cell)
+        flat, sample, again = passes._sweep(points, arc_lengths(points), s, width, origin, cell, nx)
+        touched, at = _visit_groups(flat, sample, again, cuts)
+        n = len(touched)
+        times = np.bincount(at[again], minlength=n)
+        moving = np.bincount(at, laid[sample], minlength=n)
+        relative = moving / np.maximum(np.bincount(at, even[sample], minlength=n), 1e-12)
+        added.append((touched, moving, times * relative))
+    # bincount sums each cell's weights in their order from zero, as adding them to a zeroed grid in turn does
+    index, pokes, steady = (np.concatenate(part) for part in zip(*added, strict=True))
+    flat, at = np.unique(index, return_inverse=True)
+    return (flat, np.bincount(at, pokes, len(flat)), np.round(np.bincount(at, steady, len(flat)), 2),
+            origin, cell, nx, ny)
 
 
 def grid(program: dict, motion: dict, doses: dict | None = None):
@@ -167,41 +191,32 @@ def grid(program: dict, motion: dict, doses: dict | None = None):
     the stroke passed the cell (tatbot_ink.passes' rule: again once it comes back after going more than its width
     along the line) times how its pokes there compare with the steady dose over the same line, and each dwell over
     the pokes a steady pass lays across the mark."""
-    doses = strokes(program, motion) if doses is None else doses
-    groups = _continuous(program, motion, doses)
-    if not groups:
+    covered = _covered(program, motion, strokes(program, motion) if doses is None else doses)
+    if covered is None:
         return None
-    origin, cell, nx, ny = passes._bounds([(pts, width) for width, parts in groups for pts, _ in parts])
-    pokes, steady = np.zeros(nx * ny), np.zeros(nx * ny)
-    for width, parts in groups:
-        _add_dwells(pokes, steady, parts, width, origin, cell, nx)
-        points, s, laid, even, cuts = _sample_contact(parts, cell)
-        flat, sample, again = passes._sweep(points, arc_lengths(points), s, width, origin, cell, nx)
-        touched, at = _visit_groups(flat, sample, again, cuts)
-        n = len(touched)
-        times = np.bincount(at[again], minlength=n)
-        moving = np.bincount(at, laid[sample], minlength=n)
-        np.add.at(pokes, touched, moving)
-        relative = moving / np.maximum(np.bincount(at, even[sample], minlength=n), 1e-12)
-        np.add.at(steady, touched, times * relative)
-    return pokes.reshape(ny, nx), np.round(steady, 2).reshape(ny, nx), origin, cell
+    flat, pokes, steady, origin, cell, nx, ny = covered
+    dense = np.zeros((2, nx * ny))
+    dense[0, flat], dense[1, flat] = pokes, steady
+    return dense[0].reshape(ny, nx), dense[1].reshape(ny, nx), origin, cell
 
 
-def cells(raster) -> dict:
+def cells(covered) -> dict:
     """The most and the 95th percentile of pokes an inked cell takes and of the steady passes that is, the mm2 at or
-    over passes.AT_LEAST steady passes, and the hotspots."""
-    if raster is None:
+    over passes.AT_LEAST steady passes, and the hotspots, of _covered's cells (every other takes none: the grid's
+    margin always has some)."""
+    if covered is None:
         return {"cell_mm": None, "inked_mm2": 0.0, "max_pokes": 0.0, "p95_pokes": 0.0, "max_passes": 0.0,
                 "p95_passes": 0.0, "mm2_at_least": {str(n): 0.0 for n in passes.AT_LEAST}, "hotspots": []}
-    pokes, steady, origin, cell = raster
+    flat, pokes, steady, origin, cell, nx, _ = covered
     inked, area = pokes > 0, cell * cell * 1e6
-    hotspots = [{"at_mm": spot, "pokes": round(float(pokes[r, c]), 1), "passes": round(value, 1)}
-                for r, c, spot, value in passes._hotspots(steady, origin, cell)]
+    rows, cols = np.divmod(flat, nx)
+    hotspots = [{"at_mm": spot, "pokes": round(float(pokes[i]), 1), "passes": round(value, 1)}
+                for i, spot, value in passes._hotspots(rows, cols, steady, origin, cell)]
     has_ink = bool(inked.any())
     return {"cell_mm": round(cell * 1000, 4), "inked_mm2": round(float(inked.sum() * area), 2),
-            "max_pokes": round(float(pokes.max()), 1),
+            "max_pokes": round(float(pokes.max(initial=0.0)), 1),
             "p95_pokes": round(float(np.percentile(pokes[inked], 95)), 1) if has_ink else 0.0,
-            "max_passes": round(float(steady.max()), 1),
+            "max_passes": round(float(steady.max(initial=0.0)), 1),
             "p95_passes": round(float(np.percentile(steady[inked], 95)), 1) if has_ink else 0.0,
             "mm2_at_least": {str(n): round(float((steady >= n).sum() * area), 2) for n in passes.AT_LEAST},
             "hotspots": hotspots}
@@ -235,7 +250,7 @@ def summary(program: dict, motion: dict, doses: dict | None = None, *, raster: b
                                "strokes": sum(row["corner_peak_per_mm"] is not None for row in rows.values())},
         "touchdown_pokes": round(max((d.touchdown for d in doses.values()), default=0.0), 1),
         "liftoff_pokes": round(max((d.liftoff for d in doses.values()), default=0.0), 1),
-        "cells": cells(grid(program, motion, doses)) if raster else None,
+        "cells": cells(_covered(program, motion, doses)) if raster else None,
         # per stroke: start, middle, end, corner peak (pokes per mm; null: a dot, no slowed corner), share over 2x,
         # and the pokes on the spot where it comes down and where it lifts (0: that end flies or is joined)
         "strokes": {op_id: [row["start_per_mm"], row["middle_per_mm"], row["end_per_mm"], row["corner_peak_per_mm"],

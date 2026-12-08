@@ -19,7 +19,7 @@ SENSORS = {"wrist", "overhead"}
 STATUSES = {"fused", "published", "replayed"}
 COUNTS = {"markers", "matches", "landmarks"}
 EVIDENCE = {"rig", "replay", "sim"}
-_KEYS = {"display_name", "measures", "reference", "sensor", "needs_print", "status", "error", "filter",
+_KEYS = {"display_name", "measures", "reference", "sensor", "status", "error", "filter",
          "measured_on", "wrong_when", "gate", "cost"}
 _ERROR_KEYS = {"sigma_m", "median_m", "per", "min_count", "far"}
 
@@ -31,7 +31,6 @@ class Tracker:
     measures: str
     reference: str
     sensor: str
-    needs_print: bool
     status: str
     error: dict
     filter: dict            # page_filter.PageFilter parameters, a fused tracker's alone
@@ -44,20 +43,9 @@ class Tracker:
 
     def evidence_for(self, context: Context) -> str | None:
         """Report the most specific compatible source. Sigma and fusion use their own stricter checks."""
-        if self.needs_print and context.stencil == "none":
-            return None
         if context in self.evidence_in:
             return self.evidence_in[context]
-        if context.stencil is not None and context.tool is not None:
-            sources = {
-                self.evidence_in[row]
-                for row in (dataclasses.replace(context, tool=None), dataclasses.replace(context, stencil=None))
-                if row in self.evidence_in
-            }
-            if sources:
-                # Equally specific rows can name different sources.
-                return sources.pop() if len(sources) == 1 else None
-        return self.evidence_in.get(dataclasses.replace(context, stencil=None, tool=None))
+        return self.evidence_in.get(dataclasses.replace(context, tool=None))
 
     def sigma_m(self, context: Context, count: int | None = None) -> float | None:
         """One reading's per-axis error in this context, or None where the catalogue has no measurement to offer:
@@ -85,7 +73,7 @@ def _surfaces() -> set[str]:
 
 
 def _measurements(
-    name: str, rows: list[dict], surfaces: set[str], *, needs_print: bool,
+    name: str, rows: list[dict], surfaces: set[str],
 ) -> tuple[dict[Context, str], dict[Context, float]]:
     evidence_in, sigma_in = {}, {}
     for row in rows:
@@ -99,8 +87,6 @@ def _measurements(
             _fail(name, f"invalid measured context values for {sorted(invalid)}")
         context = Context(**fields)
         _one_of(name, "surface", context.surface, surfaces)
-        if needs_print and context.stencil == "none":
-            _fail(name, "needs a print and cannot be measured with stencil 'none'")
         if context in evidence_in:
             _fail(name, f"duplicate measured context {context}")
         evidence_in[context] = evidence
@@ -129,10 +115,9 @@ def _tracker(name: str, raw: dict, surfaces: set[str]) -> Tracker:
         _fail(name, "a fused tracker, and no other, names its page-filter parameters")
     if not raw["measured_on"]:
         _fail(name, "no context: a number nobody measured anywhere is not an entry")
-    needs_print = bool(raw["needs_print"])
-    evidence_in, sigma_in = _measurements(name, raw["measured_on"], surfaces, needs_print=needs_print)
+    evidence_in, sigma_in = _measurements(name, raw["measured_on"], surfaces)
     return Tracker(id=name, display_name=raw["display_name"], measures=raw["measures"], reference=raw["reference"],
-                   sensor=raw["sensor"], needs_print=needs_print, status=raw["status"], error=error,
+                   sensor=raw["sensor"], status=raw["status"], error=error,
                    filter=dict(raw.get("filter") or {}), measured_on=tuple(evidence_in),
                    evidence_in=evidence_in, sigma_in=sigma_in,
                    wrong_when=" ".join(str(raw["wrong_when"]).split()), gate=str(raw["gate"]), cost=dict(raw["cost"]))
@@ -146,11 +131,10 @@ def load(path: Path = PATH) -> dict[str, Tracker]:
     return {name: _tracker(name, entry, surfaces) for name, entry in raw.items()}
 
 
-def offered(context: Context, *, print_allowed: bool = True, trackers: dict[str, Tracker] | None = None) -> dict:
-    """tracker id -> its per-axis sigma in this context, None where it was never measured there or gives no
-    sigma; a tracker that needs a print is left out where none may be applied."""
+def offered(context: Context, *, trackers: dict[str, Tracker] | None = None) -> dict:
+    """tracker id -> its per-axis sigma in this context, None where it was never measured there or gives no sigma."""
     trackers = load() if trackers is None else trackers
-    return {t.id: t.sigma_m(context) for t in trackers.values() if print_allowed or not t.needs_print}
+    return {t.id: t.sigma_m(context) for t in trackers.values()}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -183,8 +167,6 @@ class Profiles:
 
     def _require_fusion_evidence(self, rule: Rule, name: str, context: Context) -> None:
         tracker = self.trackers[name]
-        if tracker.needs_print and context.stencil == "none":
-            raise ValueError(f"{self.path.name}: {rule.name}: {name} needs a print for {context}")
         evidence = tracker.evidence_in.get(context)
         if evidence is None:
             if not self._can_fuse_baseline(tracker, context):
@@ -261,12 +243,10 @@ def workspace_context(
     surface: str | None = None,
     site: str | None = None,
     contact: str | None = None,
-    stencil: str | None = None,
     tool: str | None = None,
 ) -> Context:
-    """Resolve a Context from workspace/stack defaults and any explicit overrides."""
+    """Resolve a Context from workspace defaults and any explicit overrides."""
     ws = yaml.safe_load((repo / "config" / "workspace.yaml").read_text()) or {}
-    stack = yaml.safe_load((repo / "ros" / "tatbot_bringup" / "config" / "stack.yaml").read_text()) or {}
     surfaces = _surfaces()
     resolved_surface = surface or (ws.get("page") or {}).get("substrate")
     if resolved_surface not in surfaces:
@@ -275,7 +255,6 @@ def workspace_context(
     motion_path = repo / "ros" / "tatbot_motion" / "config" / "motion.yaml"
     pen_mode = ((yaml.safe_load(motion_path.read_text()) or {}).get("pen") or {}).get("mode", "hover") if motion_path.exists() else "hover"
     resolved_contact = contact or ("hover" if pen_mode == "hover" else "ink")
-    resolved_stencil = stencil if stencil is not None else ((stack.get("page") or {}).get("pattern_id") or None)
     resolved_tool = tool
     if resolved_tool is None:
         tool_id = (ws.get("xarm") or {}).get("tool_id")
@@ -287,6 +266,5 @@ def workspace_context(
         surface=resolved_surface,
         site=resolved_site,
         contact=resolved_contact,
-        stencil=resolved_stencil,
         tool=resolved_tool,
     )

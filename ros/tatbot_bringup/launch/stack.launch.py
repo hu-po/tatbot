@@ -5,8 +5,7 @@ tatbot_rerun, tatbot_arm_state and a stack-wide MCAP.
 Empty configuration overrides keep the values loaded from stack.yaml. `tatbot ros up` writes
 the operator's overrides into ~/tatbot-ros/stack.env for the systemd unit. The launch
 opens a `ros-stack` run (tatbot_runlog) and writes into it:
-  stack.yaml              the effective configuration (arguments applied, the page's size and clear centre
-                          from the installed print page.pattern_id names); every tatbot node reads it through
+  stack.yaml              the effective configuration (arguments applied); every tatbot node reads it through
                           its `stack` (or `config`) parameter
   robot_description.urdf  what robot_state_publisher and controller_manager got
   ros/                    ROS_LOG_DIR of every node
@@ -46,7 +45,6 @@ from tatbot_description import (
     repo_root,
     robot_description,
 )
-from tatbot_session.config import print_page
 from tatbot_session.runtime import (
     configuration_digest,
     record_controller,
@@ -70,8 +68,7 @@ ARGUMENTS = {
     "probe_relay_addr": ("", "the probe relay's source address; '' = stack.yaml probe.relay_addr"),
     "machine_addr": ("", "the machine relay's address; '' = stack.yaml machine.addr"),
     "keypad_from": ("", "the only address the keypad takes keys from; '' = stack.yaml keypad.from_addr"),
-    "page_source": ("", "stencil | fixed | constellation; '' = stack.yaml page.source"),
-    "pattern_id": ("", "the installed print to draw on; '' = stack.yaml page.pattern_id"),
+    "page_source": ("", "fixed | constellation; '' = stack.yaml page.source"),
     "touch": ("", "true | false: page touches at run start; '' = stack.yaml touch.enabled"),
     "rerun": ("", "true | false: start tatbot_rerun; '' = stack.yaml rerun.enabled"),
     "record": ("", "true | false: stack-wide MCAP in the ros-stack run; '' = stack.yaml record"),
@@ -102,7 +99,6 @@ OVERRIDES = {
     "machine_addr": (("machine", "addr"), str),
     "keypad_from": (("keypad", "from_addr"), str),
     "page_source": (("page", "source"), str),
-    "pattern_id": (("page", "pattern_id"), str),
     "touch": (("touch", "enabled"), _bool),
     "rerun": (("rerun", "enabled"), _bool),
     "record": (("record",), _bool),
@@ -138,10 +134,10 @@ def check_arms(stack: dict) -> tuple:
 
 
 def check_placement(stack: dict, placed: dict) -> None:
-    """A real arm drawing on the camera-tracked stencil needs its adopted registration: without it the
+    """A real arm drawing on a camera-tracked constellation needs its adopted registration: without it the
     base would hang at the nominal URDF mount while the page arrives in the camera's world."""
     missing = [arm for arm in stack["arms"] if arm not in placed]
-    if stack["hardware"] == "real" and stack["page"]["source"] in ("stencil", "constellation") and missing:
+    if stack["hardware"] == "real" and stack["page"]["source"] == "constellation" and missing:
         raise RuntimeError("no adopted registration for " + ", ".join(
             f"{arm} ({(stack.get('registration') or {}).get(arm) or 'registration.' + arm + ' unset'})"
             for arm in missing) + ": run `tatbot ros deploy`, or use page_source fixed")
@@ -169,7 +165,6 @@ def generate(context, *args, **kwargs):
     values = {name: LaunchConfiguration(name).perform(context) for name in ARGUMENTS}
     repo = repo_root(values["repo"] or None)
     stack = effective_stack(values)
-    stack["page"] = print_page(repo, stack["page"])
     arms = check_arms(stack)
     placed = registrations(stack)
     check_placement(stack, placed)
@@ -286,8 +281,9 @@ def _actions(run, repo: Path, stack: dict, arms: tuple, placed: dict) -> list:
         SetEnvironmentVariable("ROS_LOG_DIR", str(run.dir / "ros")),
         LogInfo(msg=f"ros-stack run {run.run_id}: hardware {stack['hardware']}, arms {','.join(arms)}, "
                     f"estop {stack['estop']['source']}, page {stack['page']['source']}"),
-        LogInfo(msg="page geometry from {geometry}: {0:g} x {1:g} mm, clear centre {2:g} x {3:g} mm".format(
-            *(round(v * 1000, 3) for v in (*stack["page"]["size_m"], *stack["page"]["clear_m"])), **stack["page"])),
+        LogInfo(msg="page geometry from {0}: {1:g} x {2:g} mm, clear centre {3:g} x {4:g} mm".format(
+            stack["page"].get("geometry", "stack.yaml"),
+            *(round(v * 1000, 3) for v in (*stack["page"]["size_m"], *stack["page"]["clear_m"])))),
         *(LogInfo(msg=f"{arm}: no adopted registration; base at the nominal urdf mount")
           for arm in arms if arm not in placed),
         *(RegisterEventHandler(OnProcessExit(target_action=process, on_exit=exited)) for process in processes),

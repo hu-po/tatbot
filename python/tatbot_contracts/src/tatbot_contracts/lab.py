@@ -1,10 +1,10 @@
 """The lab's records (docs/lab.md): a study, its trials, and the cells a plan draws them in.
 
-Stdlib only. A study (`tatbot.lab-study/1`) fixes a question, the print its cells sit on, the constants held, the
-cartridges and inks it may use, and the bounds of every setting it may vary. A trial (`tatbot.lab-trial/1`) is one
+Stdlib only. A study (`tatbot.lab-study/1`) fixes a question, the page frame its cells sit on, the constants held,
+the cartridges and inks it may use, and the bounds of every setting it may vary. A trial (`tatbot.lab-trial/1`) is one
 technique drawn with one settings vector in one cell; its record grows as the trial moves through proposed,
-planned, drawn and read. A cells manifest (`tatbot.lab-cells/1`) is where a plan put each trial on the print, page
-millimetres about the tile's centre, x right, y toward the print's top, with its strokes and where the program
+planned, drawn and read. A cells manifest (`tatbot.lab-cells/1`) is where a plan put each trial on the frame, page
+millimetres about the frame's centre, x right, y toward the top, with its strokes and where the program
 dips among them: what the readers measure.
 """
 from __future__ import annotations
@@ -39,7 +39,6 @@ SETTINGS: dict[str, type] = {
 STATUSES = ("proposed", "planned", "drawn", "read", "failed", "dropped")
 CONSTANTS = {"battery_v", "machine_hz", "stroke_mm"}
 _ID = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
-_PATTERN = re.compile(r"stencil-[0-9a-f]{64}")
 _SHA = re.compile(r"[0-9a-f]{64}")
 
 
@@ -97,17 +96,11 @@ def _numbers(value: Any, count: int, where: str) -> list[float]:
     return [_number(v, where) for v in value]
 
 
-def _stencil(stencil: Any, where: str) -> None:
-    _keys(stencil, {"pattern_id", "layout", "tile_mm"}, set(), where)
-    _pattern(stencil["pattern_id"], f"{where}.pattern_id")
-    _id(stencil["layout"], f"{where}.layout")
-    if min(_numbers(stencil["tile_mm"], 2, f"{where}.tile_mm")) <= 0:
-        raise ValueError(f"{where}.tile_mm: expected [width, height] in mm")
-
-
-def _pattern(value: Any, where: str) -> None:
-    if not isinstance(value, str) or not _PATTERN.fullmatch(value):
-        raise ValueError(f"{where}: expected a stencil-<sha256> print id")
+def _frame(frame: Any, where: str) -> None:
+    _keys(frame, {"id", "size_mm"}, set(), where)
+    _id(frame["id"], f"{where}.id")
+    if min(_numbers(frame["size_mm"], 2, f"{where}.size_mm")) <= 0:
+        raise ValueError(f"{where}.size_mm: expected [width, height] in mm")
 
 
 def _palette(palette: Any, inks: list[str]) -> None:
@@ -133,7 +126,7 @@ def _bounds(bounds: Any) -> None:
 
 def study(record: Any) -> dict:
     """A study record, validated; returned unchanged."""
-    _keys(record, {"schema", "id", "created", "question", "arm", "stencil", "cell_mm", "constants", "cartridges",
+    _keys(record, {"schema", "id", "created", "question", "arm", "frame", "cell_mm", "constants", "cartridges",
                    "inks", "palette", "techniques", "bounds"}, set(), "study")
     if record["schema"] != STUDY:
         raise ValueError(f"study: expected {STUDY}")
@@ -141,7 +134,7 @@ def study(record: Any) -> dict:
         _id(record[name], f"study.{name}")
     for name in ("created", "question"):
         _text(record[name], f"study.{name}")
-    _stencil(record["stencil"], "study.stencil")
+    _frame(record["frame"], "study.frame")
     if not 4.0 <= _number(record["cell_mm"], "study.cell_mm") <= 60.0:
         raise ValueError("study.cell_mm: expected 4 to 60 mm")
     constants = _keys(record["constants"], CONSTANTS, set(), "study.constants")
@@ -242,12 +235,11 @@ def _cell(cell: Any) -> None:
 
 def cells(record: Any) -> dict:
     """A cells manifest, validated; returned unchanged."""
-    _keys(record, {"schema", "study", "plan", "run", "sheet", "pattern_id", "cells"}, set(), "cells")
+    _keys(record, {"schema", "study", "plan", "run", "sheet", "frame", "cells"}, set(), "cells")
     if record["schema"] != CELLS:
         raise ValueError(f"cells: expected {CELLS}")
-    for name in ("study", "plan", "run", "sheet"):
+    for name in ("study", "plan", "run", "sheet", "frame"):
         _id(record[name], f"cells.{name}")
-    _pattern(record["pattern_id"], "cells.pattern_id")
     if not isinstance(record["cells"], list) or not record["cells"]:
         raise ValueError("cells.cells: expected a nonempty list")
     for cell in record["cells"]:

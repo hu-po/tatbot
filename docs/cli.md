@@ -34,7 +34,6 @@ Use `--explain` on a command to see its declared gates.
 | --- | --- |
 | `offline` | files only |
 | `sensor` | hardware observations |
-| `motion-auto` | arm moves autonomously |
 | `remote` | changes another node or a long-running service |
 
 ## Verbs
@@ -58,8 +57,6 @@ Use `--explain` on a command to see its declared gates.
 | verb | tier | runs on | wraps | summary |
 | --- | --- | --- | --- | --- |
 | `vision depth compare` | `offline` | this checkout | `scripts/vision/depth_compare.py` | compare filters on a retained raw scan burst |
-| `vision stencil generate` | `offline` | this checkout | `scripts/lib/stencil_generate.py`, `scripts/lib/stencil_tile.py` | generate the skin stencil: a fiducial tile of AprilTag markers with its 300 dpi print |
-| `vision stencil reference` | `offline` | this checkout | `scripts/lib/stencil_reference.py` | write tracking.json beside the stencil artwork. Add --install to copy the reference to this node's observer |
 | `vision tags print` | `offline` | this checkout | `scripts/vision/generate_wrist_tags.py` | render the wrist-tag print sheet (`--` → generate_wrist_tags.py) |
 | `vision snapshot` | `sensor` | this checkout | `scripts/vision/snapshot.py` | capture one passive JPEG frame from the overhead D555 or wrist D405 bus stream |
 
@@ -95,7 +92,7 @@ Use `--explain` on a command to see its declared gates.
 | `art render` | `offline` | this checkout | `scripts/art.sh`, `scripts/art.py`, `scripts/lib/drawing_python.sh`, `scripts/lib/drawing_python.py`, `python/tatbot_art/src/tatbot_art/cli.py`, `python/tatbot_art/src/tatbot_art/inks.py`, `python/tatbot_art/src/tatbot_art/render.py`, `python/tatbot_art/src/tatbot_art/raster.py`, `python/tatbot_art/src/tatbot_art/timing.py` | predicted appearance of a program as ink on a substrate, with dips, rinses and minutes |
 | `art profile` | `offline` | this checkout | `scripts/art.sh`, `scripts/art.py`, `scripts/lib/drawing_python.sh`, `scripts/lib/drawing_python.py`, `python/tatbot_art/src/tatbot_art/cli.py`, `python/tatbot_art/src/tatbot_art/inks.py`, `python/tatbot_art/src/tatbot_art/profile.py`, `python/tatbot_art/src/tatbot_art/timing.py` | drawing, descent, lift, travel, dipping and rinse time from a saved compiled program |
 | `art separate` | `offline` | this checkout | `scripts/art.sh`, `scripts/art.py`, `scripts/lib/drawing_python.sh`, `scripts/lib/drawing_python.py`, `python/tatbot_art/src/tatbot_art/cli.py`, `python/tatbot_art/src/tatbot_art/inks.py`, `python/tatbot_art/src/tatbot_art/separate.py`, `python/tatbot_art/src/tatbot_art/acquire.py`, `python/tatbot_art/src/tatbot_art/offset.py`, `python/tatbot_art/src/tatbot_art/pipeline.py`, `python/tatbot_art/src/tatbot_art/brief.py` | a flat-colour image into per-ink DBV3 layers, a compiled program and a predicted render |
-| `art tiles` | `offline` | this checkout | `scripts/art.sh`, `scripts/art.py`, `scripts/lib/drawing_python.sh`, `scripts/lib/drawing_python.py`, `python/tatbot_art/src/tatbot_art/cli.py`, `python/tatbot_art/src/tatbot_art/inks.py`, `python/tatbot_art/src/tatbot_art/tiles.py`, `python/tatbot_art/src/tatbot_art/pipeline.py`, `python/tatbot_art/src/tatbot_art/loop.py` | a round composed for a stencil tile, each design separated at its size and compiled onto the print |
+| `art tiles` | `offline` | this checkout | `scripts/art.sh`, `scripts/art.py`, `scripts/lib/drawing_python.sh`, `scripts/lib/drawing_python.py`, `python/tatbot_art/src/tatbot_art/cli.py`, `python/tatbot_art/src/tatbot_art/inks.py`, `python/tatbot_art/src/tatbot_art/tiles.py`, `python/tatbot_art/src/tatbot_art/pipeline.py`, `python/tatbot_art/src/tatbot_art/loop.py` | a round composed for a page frame, each design separated at its size and compiled |
 | `art stock-renders` | `offline` | this checkout | `scripts/art.sh`, `scripts/art.py`, `scripts/lib/drawing_python.sh`, `scripts/lib/drawing_python.py`, `python/tatbot_art/src/tatbot_art/cli.py`, `python/tatbot_art/src/tatbot_art/inks.py`, `python/tatbot_art/src/tatbot_art/brief.py`, `python/tatbot_art/src/tatbot_art/pipeline.py` | Inkmap's robot renders of its stock designs, each through DBV3 at its width |
 | `art tone` | `offline` | this checkout | `scripts/art.sh`, `scripts/art.py`, `scripts/lib/drawing_python.sh`, `scripts/lib/drawing_python.py`, `python/tatbot_art/src/tatbot_art/cli.py`, `python/tatbot_art/src/tatbot_art/inks.py`, `python/tatbot_art/src/tatbot_art/tone.py` | measure the hatch fill's grey-to-coverage response with a DBV3 step wedge |
 | `art shade` | `offline` | this checkout | `scripts/art.sh`, `scripts/art.py`, `scripts/lib/drawing_python.sh`, `scripts/lib/drawing_python.py`, `python/tatbot_art/src/tatbot_art/cli.py`, `python/tatbot_art/src/tatbot_art/inks.py`, `python/tatbot_art/src/tatbot_art/shade.py`, `python/tatbot_art/src/tatbot_art/cartridge.py`, `python/tatbot_art/src/tatbot_art/render.py`, `ros/tatbot_motion/tatbot_motion/estimate.py` | a tone image as whip strokes or pendulum zigzags whose deposition fades with the tone, rendered |
@@ -105,20 +102,6 @@ Use `--explain` on a command to see its declared gates.
 | `art map` | `offline` | this checkout | `scripts/art.sh`, `scripts/art.py`, `scripts/lib/drawing_python.sh`, `scripts/lib/drawing_python.py`, `python/tatbot_art/src/tatbot_art/cli.py`, `python/tatbot_art/src/tatbot_art/inks.py`, `python/tatbot_art/src/tatbot_art/atlas.py`, `python/tatbot_art/src/tatbot_art/pyramid.py` | the voting wall's map: designs placed by genes and look, clustered, linked to their nearest |
 | `art promote` | `offline` | this checkout | `scripts/art.sh`, `scripts/art.py`, `scripts/lib/drawing_python.sh`, `scripts/lib/drawing_python.py`, `python/tatbot_art/src/tatbot_art/cli.py`, `python/tatbot_art/src/tatbot_art/inks.py`, `python/tatbot_art/src/tatbot_art/pyramid.py`, `python/tatbot_art/src/tatbot_art/pipeline.py` | the design pyramid's next pass: draw kept or starred sketches, study kept drawings in every fill |
 | `art bundle` | `offline` | this checkout | `scripts/art.sh`, `scripts/art.py`, `scripts/lib/drawing_python.sh`, `scripts/lib/drawing_python.py`, `python/tatbot_art/src/tatbot_art/cli.py`, `python/tatbot_art/src/tatbot_art/inks.py`, `python/tatbot_art/src/tatbot_art/bundle.py`, `python/tatbot_art/src/tatbot_art/acquire.py` | drawn designs as reviewable bundles: the acquired layers, their ink loads, program and render |
-
-### `tatbot lab` — studies of what the rig can tattoo: trials, cells, plans and camera readings
-
-| verb | tier | runs on | wraps | summary |
-| --- | --- | --- | --- | --- |
-| `lab new` | `offline` | this checkout | `scripts/lab.sh`, `scripts/lab.py`, `scripts/lib/drawing_python.sh`, `scripts/lib/drawing_python.py`, `python/tatbot_lab/src/tatbot_lab/cli.py`, `python/tatbot_lab/src/tatbot_lab/store.py`, `python/tatbot_contracts/src/tatbot_contracts/lab.py`, `python/tatbot_lab/src/tatbot_lab/tile.py` | a study: its question, print, cartridges, inks, caps and the bounds of each setting |
-| `lab propose` | `offline` | this checkout | `scripts/lab.sh`, `scripts/lab.py`, `scripts/lib/drawing_python.sh`, `scripts/lib/drawing_python.py`, `python/tatbot_lab/src/tatbot_lab/cli.py`, `python/tatbot_lab/src/tatbot_lab/store.py`, `python/tatbot_contracts/src/tatbot_contracts/lab.py`, `python/tatbot_lab/src/tatbot_lab/propose.py`, `python/tatbot_lab/src/tatbot_lab/space.py`, `python/tatbot_lab/src/tatbot_lab/search.py` | trials from a JSON-lines file, a cartridge's characterization card, or the search |
-| `lab map` | `offline` | this checkout | `scripts/lab.sh`, `scripts/lab.py`, `scripts/lib/drawing_python.sh`, `scripts/lib/drawing_python.py`, `python/tatbot_lab/src/tatbot_lab/cli.py`, `python/tatbot_lab/src/tatbot_lab/store.py`, `python/tatbot_contracts/src/tatbot_contracts/lab.py`, `python/tatbot_lab/src/tatbot_lab/search.py` | each archive's bins of darkness and its second descriptor, and the elite trial of each |
-| `lab plan` | `offline` | this checkout | `scripts/lab.sh`, `scripts/lab.py`, `scripts/lib/drawing_python.sh`, `scripts/lib/drawing_python.py`, `python/tatbot_lab/src/tatbot_lab/cli.py`, `python/tatbot_lab/src/tatbot_lab/store.py`, `python/tatbot_contracts/src/tatbot_contracts/lab.py`, `python/tatbot_lab/src/tatbot_lab/plan.py`, `python/tatbot_lab/src/tatbot_lab/patterns.py`, `python/tatbot_lab/src/tatbot_lab/tile.py`, `ros/tatbot_ink/tatbot_ink/program.py` | proposed trials into runs on a sheet: programs, the draw commands and cell manifests |
-| `lab status` | `offline` | this checkout | `scripts/lab.sh`, `scripts/lab.py`, `scripts/lib/drawing_python.sh`, `scripts/lib/drawing_python.py`, `python/tatbot_lab/src/tatbot_lab/cli.py`, `python/tatbot_lab/src/tatbot_lab/store.py`, `python/tatbot_contracts/src/tatbot_contracts/lab.py` | each study's trials by status, its plans and the cells used on each sheet |
-| `lab record` | `offline` | this checkout | `scripts/lab.sh`, `scripts/lab.py`, `scripts/lib/drawing_python.sh`, `scripts/lib/drawing_python.py`, `python/tatbot_lab/src/tatbot_lab/cli.py`, `python/tatbot_lab/src/tatbot_lab/store.py`, `python/tatbot_contracts/src/tatbot_contracts/lab.py`, `python/tatbot_lab/src/tatbot_lab/record.py` | the wiki experiment record of studies: question, bounds and every read trial's numbers |
-| `lab capture` | `motion-auto` | this checkout | `scripts/lab.sh`, `scripts/lab.py`, `scripts/lib/drawing_python.sh`, `scripts/lib/drawing_python.py`, `python/tatbot_lab/src/tatbot_lab/cli.py`, `python/tatbot_lab/src/tatbot_lab/store.py`, `python/tatbot_contracts/src/tatbot_contracts/lab.py`, `scripts/lib/tatbot_cli/tatbot_ros.py`, `ros/tatbot_session/tatbot_session/views.py` | photograph the run from overhead, then take wrist views over each cell |
-| `lab run` | `motion-auto` | this checkout | `scripts/lab.sh`, `scripts/lab.py`, `scripts/lib/drawing_python.sh`, `scripts/lib/drawing_python.py`, `python/tatbot_lab/src/tatbot_lab/cli.py`, `python/tatbot_lab/src/tatbot_lab/store.py`, `python/tatbot_contracts/src/tatbot_contracts/lab.py`, `scripts/lib/tatbot_cli/tatbot_ros.py`, `ros/tatbot_session/tatbot_session/views.py` | one planned run on the rig: its cells photographed before, drawn, photographed after, and read |
-| `lab read` | `offline` | this checkout | `scripts/lab.sh`, `scripts/lab.py`, `scripts/lib/drawing_python.sh`, `scripts/lib/drawing_python.py`, `python/tatbot_lab/src/tatbot_lab/cli.py`, `python/tatbot_lab/src/tatbot_lab/store.py`, `python/tatbot_contracts/src/tatbot_contracts/lab.py`, `python/tatbot_lab/src/tatbot_lab/read/__init__.py`, `python/tatbot_lab/src/tatbot_lab/read/frames.py`, `python/tatbot_lab/src/tatbot_lab/read/diff.py`, `python/tatbot_lab/src/tatbot_lab/read/measure.py`, `scripts/vision/fiducials/stencil.py` | a drawn run's cells from before and after frames: darkening, carry, fade, bands, speckle |
 
 ### `tatbot track` — offline wrist tracker replay, status and scoring
 
@@ -148,8 +131,6 @@ tatbot completion bash
 tatbot body bootstrap --spec config/body-models/mhr-soma-v1.json --cache-dir '<path>' --source-dir '<path>'
 tatbot body audit --spec config/body-models/mhr-soma-v1.json --cache-dir '<path>'
 tatbot vision depth compare --capture capture-1.npz --settings filters.json
-tatbot vision stencil generate --preset silicone --seed 0 --output '<path>'
-tatbot vision stencil reference --settings stencil/settings.json
 tatbot vision tags print -- --help
 tatbot vision snapshot --camera overhead --json
 tatbot drawingbot generate '<path>' --out '<path>' --app '<path>'
@@ -165,7 +146,7 @@ tatbot art swatch --inks golden_yellow,bright_red,light_green,light_purple,true_
 tatbot art render '<path>' --substrate skin-3 --out '<path>'
 tatbot art profile '<path>' --out '<path>'
 tatbot art separate flash.png --inks golden_yellow,bright_red,light_green,blue_sky,true_black --width-mm 60 --out '<path>' --app '<path>'
-tatbot art tiles --plan '<path>' --corpus '<path>' --stencil '<path>' --out '<path>' --app '<path>'
+tatbot art tiles --plan '<path>' --corpus '<path>' --frame forearm18 --out '<path>' --app '<path>'
 tatbot art stock-renders --app '<path>' --out '<path>'
 tatbot art tone --app '<path>' --out '<path>'
 tatbot art shade '<path>' --width-mm 30 --technique pendulum --tool '<tool-id>' --out '<path>'
@@ -175,15 +156,6 @@ tatbot art propose --designs '<path>' --votes '<path>' --round 2 --out '<path>'
 tatbot art map --designs '<path>' --corpus '<path>' --out '<path>'
 tatbot art promote --designs '<path>' --votes '<path>' --corpus '<path>' --out '<path>'
 tatbot art bundle --votes '<path>' --corpus '<path>' --out '<path>'
-tatbot lab new --id card-3rl --question 'What does the 3RL lay at each depth?' --stencil '<path>' --cartridges '<tool-id>' --inks true_black,bright_red --palette true_black=inkcap_large_2,bright_red=inkcap_medium_1 --bound trim_mm=-2.5:-1.0 --bound speed_mm_s=2.5:6
-tatbot lab propose card-3rl --card '<tool-id>'
-tatbot lab map card-3rl
-tatbot lab plan card-3rl --stencil '<path>' --sheet bef888-a
-tatbot lab status card-3rl
-tatbot lab record card-3rl --id 2026-11-16-xarm-lab
-tatbot lab capture card-3rl --plan p0001 --run run-01 --side before
-tatbot lab run card-3rl --plan p0001 --run run-01 --stencil '<path>' --sheet-at=400,-100
-tatbot lab read card-3rl --plan p0001 --run run-01 --stencil '<path>'
 tatbot track replay '<path>' --out '<path>'
 tatbot track status
 tatbot track shadow '<run-id>'

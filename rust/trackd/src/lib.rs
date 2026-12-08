@@ -1,8 +1,8 @@
 //! Fleet trackers on the camera node. The wrist tracker (`trackd`) estimates
-//! end-effector poses, while the stencil observer (`stencild`), body observer
-//! (`posed`), head-pose observer (`headd`), and overhead constellation observer
-//! (`constellationd`) each supervise a Python estimator. No camera backend or
-//! arm driver lives here; every binary is a subscriber to an owner's socket.
+//! end-effector poses, while the body observer (`posed`), head-pose observer
+//! (`headd`), and overhead constellation observer (`constellationd`) each
+//! supervise a Python estimator. No camera backend or arm driver lives here;
+//! every binary is a subscriber to an owner's socket.
 pub mod capture;
 pub mod evidence;
 pub mod supervisor;

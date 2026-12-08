@@ -3,19 +3,12 @@ read` pairs by name and differences.
 
 A view holds the pen over a page point the way a close-up hold does (client._closeup_hold): a joint move to the close-up
 approach height over the point, straight down to its hover height, frames, straight back up. Every wrist D405 the arm
-carries grabs `frames` frames there and its per-pixel median is kept, as v<NN>-<role>.png. With neither
-`--points` nor `--overhead-pages`, the wrist cameras take one view where the arm stands.
+carries grabs `frames` frames there and its per-pixel median is kept, as v<NN>-<role>.png. Without `--points`, the
+wrist cameras take one view where the arm stands.
 
 When aiming by a recorded page, the after capture names the run whose page the before capture used
 (views.json's `page_run`). Before the first move, `plan` solves each approach pose and checks the wrist against
 the model's range. At each hold, `capture` plans the descent and lift from the measured joints.
-
-Without a page set-up the views can aim from the overhead instead (`sheets`): one tracker sample of a print gives
-every sheet of it in view, each its own page through the arm's adopted registration (tatbot_bridge.page), so a hold
-can stand over each sheet. For this capture, `--sheet-at` selects the sheet whose centre is nearest the given
-base-frame point, within `page.copies.same_m`.
-Without explicit points the wrist targets each selected sheet's centre. Both page sources use
-`page.inspect.closeup_hover_m` unless the caller supplies a hover height.
 
 The overhead D555 is a view of its own, overhead.png: the median of `frames` exposures from its owner's capture over
 the bus (tatbot_bridge.capture), each newer than the last. It is taken before any hold, with the arm where it stands
@@ -82,40 +75,6 @@ def heading(page: dict, fk_now: np.ndarray) -> np.ndarray:
     """The tcp pose a hold keeps its wrist turned as: the set-up's first gauge hold or touch, else where it stands."""
     rows = page.get("gauge") or page.get("touches") or []
     return np.array(rows[0]["tcp"], float) if rows else np.asarray(fk_now, float)
-
-
-def resolve_print(references: Path, given: str) -> str:
-    """The installed print a pattern id or its leading hex digits name (the observer's references)."""
-    hexpart = given.removeprefix("stencil-").lower()
-    found = sorted(p.name for p in Path(references).glob("stencil-*")
-                   if (p / "tracking.json").is_file() and p.name.removeprefix("stencil-").startswith(hexpart))
-    if len(found) != 1:
-        raise ValueError(f"{given!r} names {len(found)} of the prints installed in {references}; it must name one")
-    return found[0]
-
-
-def sheets(sample: dict, world_from_base) -> list[dict]:
-    """Every sheet of a measured tracker sample (tatbot_bridge.page.copies, the most markers first), each a page in
-    the arm's base and in the tracker's world, the overhead's colour optical frame (where `lab read` finds it in the
-    overhead's frame): {"sheet", "base_from_page", "world_from_page", "sigma_m"}."""
-    from tatbot_bridge import page
-
-    return [{"sheet": k, "base_from_page": page.base_from_page(world_from_base, sheet["world_from_target"]),
-             "world_from_page": page.world_from_page(sheet["world_from_target"]),
-             "sigma_m": float(sheet["translation_sigma_m"])} for k, sheet in enumerate(page.copies(sample))]
-
-
-def sheet_at(found: list[dict], xy_m, same_m: float) -> list[dict]:
-    """The one of `found` (sheets) whose centre stands nearest xy_m in the arm's base, if within same_m (stack.yaml
-    page.copies, as the bridge chooses); ValueError saying where each stands."""
-    centres = [np.asarray(s["base_from_page"], float)[:2, 3] for s in found]
-    off = [float(np.linalg.norm(at - np.asarray(xy_m, float))) for at in centres]
-    k = int(np.argmin(off)) if off else -1
-    if k < 0 or off[k] > same_m:
-        where = ", ".join(f"{x * 1e3:.0f},{y * 1e3:.0f}" for x, y in centres) or "none"
-        raise ValueError(f"--sheet-at: no sheet within {same_m * 1e3:.0f} mm of {xy_m[0] * 1e3:.0f},"
-                         f"{xy_m[1] * 1e3:.0f} mm; the overhead reads {len(found)}, at {where} mm")
-    return [found[k]]
 
 
 def targets(pages: list[np.ndarray], points_m) -> list[tuple[np.ndarray, tuple[float, float]]]:

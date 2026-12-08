@@ -1,5 +1,30 @@
 # Release notes
 
+## 2026-12-08 — v0.14.0
+
+### A Smaller Repository
+
+This repository is now a chosen subset of the project: the ROS 2 stack, the
+vision services, Inkmap, the art and body-surface packages, the MCP server
+and the CLI. Fleet, rig and lab tooling, the kiosk app and the tests that
+only run against one deployment are no longer published.
+
+### Dot Stickers Replace the Printed Stencil
+
+The stack now places and follows the page from a constellation of fiducial
+dot stickers on the skin. The printed stencil, its observer service and the
+Stencils page are retired; a fixed page remains for work without stickers.
+Drawing stops when the stickers show the skin tilting out of plane.
+
+### Inks
+
+The ink catalogue gains the twelve-colour Dynamic OG set.
+
+### Checks
+
+This repository's CI now runs the MCP server's tests. `serde_json` moves to
+1.0.157 and `cookie` to 0.18.3 for their security advisories.
+
 ## 2026-12-07 — v0.13.1
 
 ### Public Checks Pass

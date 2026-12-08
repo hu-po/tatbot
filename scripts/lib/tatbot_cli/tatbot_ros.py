@@ -363,7 +363,7 @@ def rerun_sdk(t: Target) -> str:
             f'Rerun bridge will not start until a deploy installs it"')
 
 
-# The stack's OpenCV: the fleet pin (the stencil observer's and the tests'), over the distribution's 4.6, whose
+# The stack's OpenCV: the fleet pin (page tracking and the tests), over the distribution's 4.6, whose
 # marker decoder reads about half as many small or faint markers in the same frames.
 OPENCV = "5.0.0.93"
 
@@ -536,8 +536,6 @@ def launch_args(ns) -> list[str]:
         if value:
             args.append(f"{key}:={value}")
     args += senders(ns, stack_defaults())
-    if getattr(ns, "pattern_id", None):   # up() resolved --pattern on the ros node
-        args.append(f"pattern_id:={ns.pattern_id}")
     if ns.no_touch:
         args.append("touch:=false")
     if ns.rerun:
@@ -575,10 +573,8 @@ def relay_addr(ns, what: str) -> str:
 def effective(ns) -> str:
     """What the stack will run with: the flags given, else stack.yaml."""
     d = stack_defaults()
-    pattern = (("pattern", ns.pattern_id),) if getattr(ns, "pattern_id", None) else ()
     return " ".join(f"{k}={v}" for k, v in (("hardware", ns.hardware or d.get("hardware")),
-                                            ("estop", ns.estop or d.get("estop")), ("page", ns.page or d.get("page")),
-                                            *pattern))
+                                            ("estop", ns.estop or d.get("estop")), ("page", ns.page or d.get("page"))))
 
 
 def role_lan(role: str) -> str | None:
@@ -765,28 +761,6 @@ def refuse_hold_in_cap(t: Target, r: Runner, arm: str | None = None) -> None:
                         "the stack cannot withdraw it, lift it out by hand and remove the marker once clear")
 
 
-REFERENCES = "$HOME/tatbot-logs/stencils/references"   # where the stencil observer reads installed prints
-
-
-def installed_pattern(t: Target, r: Runner, pattern: str) -> str:
-    """The full pattern id of the print installed on the ros node that `pattern` names: the id, or the 12 hex digits
-    its sheet prints after `pattern`. The stack takes the page's size and clear centre from that print."""
-    prefix = pattern if pattern.startswith("stencil-") else f"stencil-{pattern}"
-    if not re.fullmatch(r"stencil-[0-9a-f]{6,64}", prefix):
-        raise VerbError(EXIT_USAGE, f"--pattern {pattern!r}: a pattern id, or at least 6 of the hex digits a print "
-                                    "sheet shows after `pattern`")
-    _, out = r.step("pattern", t.shell(f"cd {REFERENCES} 2>/dev/null && ls -d {prefix}*/ 2>/dev/null; true"),
-                    capture=True)
-    if r.dry:
-        return prefix
-    found = sorted({line.strip().rstrip("/") for line in out.splitlines() if line.strip().startswith("stencil-")})
-    if len(found) != 1:
-        raise VerbError(EXIT_GATE, f"--pattern {pattern}: {'no print is' if not found else f'{len(found)} prints are'} "
-                                   f"installed under it on {t.node}; install the print there first (tatbot vision "
-                                   "stencil reference --settings <artwork>/settings.json --install)")
-    return found[0]
-
-
 def up(ns, r: Runner) -> None:
     lane = sim_lane(getattr(ns, "hardware", None))
     if lane is not None:
@@ -794,8 +768,6 @@ def up(ns, r: Runner) -> None:
     t = ros_target()
     if getattr(ns, "config", None):
         raise VerbError(EXIT_USAGE, "--config is a sim lane's stack (--hardware sim); the ros node runs deploy's")
-    if getattr(ns, "pattern", None):
-        ns.pattern_id = installed_pattern(t, r, ns.pattern)
     # stack.yaml starts the Rerun bridge into the fleet viewer's one standing recording: a lane's would draw over it
     args = " ".join(launch_args(ns) + ([] if t.production or ns.rerun else ["rerun:=false"]))
     eff = effective(ns)
@@ -888,31 +860,25 @@ while :; do
   sleep 0.5
 done
 """
-# Then, when the page comes from the stencil tracker, a measured page on the bus: the print the stack runs with
-# (`ros up --pattern` writes it into stack.env), not stack.yaml's default, which watched an absent print for 3 min
-# and refused the draw (2026-10-06). At most PAGE_WAIT_S, and then the draw goes on: its set-up places the page
-# from the wrist and the gauge holds, and refuses there when they cannot. An inked print the overhead no longer
-# reads held a person still 3 min here before any set-up began (2026-10-21). Each watch ends at its first measured
-# sample: 2 s watches a second apart took 2-6 s for a page already there (2026-11-18); a watch that fails at once
-# (a bus not up yet after a restart) is tried again until the deadline.
-PAGE_WAIT_S = 10   # 60 until 2026-11-18, when a resting arm hiding the print from the overhead took the whole minute
-STACK_PATTERN = r"""pattern=$(sed -n 's/.*pattern_id:=\([^ ]*\).*/\1/p' {root}/stack.env 2>/dev/null)"""
-READY_PAGE = STACK_PATTERN + r"""
+# Then, when the page comes from constellation tracking, a measured observation on the bus: at most PAGE_WAIT_S,
+# and then the draw goes on.
+PAGE_WAIT_S = 10   # 60 until 2026-11-18, when a resting arm hiding the sheet from the overhead took the whole minute
+READY_PAGE = r"""
 end=$((SECONDS + {wait_s}))
 while [ $SECONDS -lt $end ]; do
   left=$((end - SECONDS))
-  timeout $((left + 10)) ros2 run tatbot_bridge page_watch --seconds $left --until-measured --json ${{pattern:+--pattern-id "$pattern"}} 2>/dev/null | grep -q '"measured": [1-9]' && exit 0
+  timeout $((left + 10)) ros2 run tatbot_bridge page_watch --seconds $left --until-measured --json 2>/dev/null | grep -q '"measured": [1-9]' && exit 0
   sleep 1
 done
-echo "no measured page from the overhead in {wait_s} s: the draw's set-up places it from the wrist"; exit 0
+echo "no measured constellation from the overhead in {wait_s} s: the draw's set-up places it from the wrist"; exit 0
 """
 
 
 def page_on_bus(effective: str) -> bool:
-    """Whether a restarted stack's page arrives on the bus: the stencil tracker's does, a fixed page never
+    """Whether a restarted stack's page arrives on the bus: constellation does, a fixed page never
     does. A stack.env with no page source (written before TATBOT_ROS_EFFECTIVE) waits, as it always did."""
     source = next((item.partition("=")[2] for item in effective.split() if item.startswith("page=")), "")
-    return source in ("", "stencil")
+    return source in ("", "constellation")
 
 
 def ready_wait(root: str, arm: str, page: bool) -> str:
@@ -938,7 +904,7 @@ def wake(t: Target, r: Runner, arm: str, page: bool = True, rest: bool = False) 
     """A draw on an arm that landed (the end of the last draw, or a Decide LAND): the driver keeps a landed arm
     idle until it is woken, so wake that arm alone (`client wake`: its controllers and hardware cycled, the other
     arm untouched; a stack restart would take the other arm down mid-goal, 2026-09-30) and wait for it, and for a
-    stencil page on the bus (a fixed page is never there) unless `page` is False: a calibration draws on no page.
+    constellation page on the bus (a fixed page is never there) unless `page` is False: a calibration draws on no page.
     With `rest` an arm that has not landed lands first, so it is taken back at rest: a calibration's way to the
     station starts there (2026-09-29: from 0.3 m out, the planner's crossing to it met joint_1's limit)."""
     land = _land_cmd(t)
@@ -947,7 +913,7 @@ def wake(t: Target, r: Runner, arm: str, page: bool = True, rest: bool = False) 
     if r.dry:
         r.say((f"# then land {arm} unless it has landed" if rest else f"# then, when {arm} reports landed") +
               f": wake {arm} alone and wait for it active"
-              + (" and, on the stencil page source, a measured page" if page else ""))
+              + (" and, on the constellation page source, a measured page" if page else ""))
         return
     row = (((report.get("stack") or {}).get("safety") or {}).get(arm)) or {}
     if not row.get("landed"):
@@ -1006,8 +972,7 @@ echo "args=$(sed -n 's/^TATBOT_ROS_ARGS=//p' stack.env 2>/dev/null)"
 echo "effective=$(sed -n 's/^TATBOT_ROS_EFFECTIVE=//p' stack.env 2>/dev/null)"
 {unit_lines}
 newest=$(ls -1 "${{TATBOT_LOG_ROOT:-$HOME/tatbot-logs}}"/ros-draw 2>/dev/null | grep '^2' | tail -1); echo "newest_run=$newest"
-""" + STACK_PATTERN + r"""
-[ -f env.sh ] && source env.sh && echo "page=$(timeout 10 ros2 run tatbot_bridge page_watch --seconds 2 --json ${{pattern:+--pattern-id "$pattern"}} 2>/dev/null | grep '"summary"')"
+[ -f env.sh ] && source env.sh && echo "page=$(timeout 10 ros2 run tatbot_bridge page_watch --seconds 2 --json 2>/dev/null | grep '"summary"')"
 if {unit_up} && [ -f env.sh ]; then
   echo "client=$(timeout 15 ros2 run tatbot_session client status --json 2>&1 | tail -1)"
 fi
@@ -1078,114 +1043,90 @@ def status(ns, r: Runner) -> None:
         print_status(report, t.root_arg)
 
 
-# The stencil page as the tracker publishes it (page_watch, read only), the page the newest set-up placed, and the
-# sources of the bridge's own page over the same seconds (/tatbot/page: 1 measured, 2 lost). page_watch chooses the
-# page afresh from the records; the running bridge follows the sheet it followed, and on 2026-11-22 it held a spare
-# that had left the view while page_watch said "tracked" over the bottle the session then refused.
-PAGE_SCRIPT = STACK_PATTERN + r"""
+# Overhead constellation tracking (page_watch, read only), the page the newest set-up placed, and bridge constellation
+# samples over the same seconds.
+PAGE_SCRIPT = r"""
 source {root}/env.sh
 echo "setup=$(python3 -c 'import json, sys; p = json.load(open(sys.argv[1])); print(json.dumps({{"run": sys.argv[1].split("/")[-2], "used": p.get("used")}}))' "$(ls -1 "${{TATBOT_LOG_ROOT:-$HOME/tatbot-logs}}"/ros-touch/2*/page.json 2>/dev/null | tail -1)" 2>/dev/null)"
-if command -v ros2 >/dev/null; then
-  ( echo "bridge=$(timeout -s INT -k 2 {seconds} ros2 topic echo --field source /tatbot/page 2>/dev/null | grep -E '^[0-9]+$' | tr '\n' ' ')" ) &
-fi
-timeout {timeout} ros2 run tatbot_bridge page_watch --seconds {seconds} --json ${{pattern:+--pattern-id "$pattern"}}
-wait
+timeout {timeout} ros2 run tatbot_bridge page_watch --seconds {seconds} --json
 """
 
 
-def page_moved(base_from_page: list, xyz_mm: list, rpy_deg: list) -> dict:
+def page_moved(base_from_page: list, xyz_mm: list, rpy_deg: list | None = None) -> dict:
     """Where a tracked pose stands in a placed page's frame: along its x and y, mm, and turned about its normal, deg."""
     d = [xyz_mm[i] / 1000.0 - base_from_page[i][3] for i in range(3)]
     along = [sum(base_from_page[r][c] * d[r] for r in range(3)) * 1000.0 for c in range(2)]
-    placed_yaw = math.degrees(math.atan2(base_from_page[1][0], base_from_page[0][0]))
-    turn = (rpy_deg[2] - placed_yaw + 180.0) % 360.0 - 180.0
-    return {"x_mm": round(along[0], 1), "y_mm": round(along[1], 1), "turn_deg": round(turn, 2)}
+    out = {"x_mm": round(along[0], 1), "y_mm": round(along[1], 1)}
+    if rpy_deg is not None:
+        placed_yaw = math.degrees(math.atan2(base_from_page[1][0], base_from_page[0][0]))
+        out["turn_deg"] = round((rpy_deg[2] - placed_yaw + 180.0) % 360.0 - 180.0, 2)
+    return out
 
 
 def page_report(out: str) -> dict | None:
     """PAGE_SCRIPT's output as a report: the watch's counts, the samples' mean pose and spread, and where it stands from
     the set-up page; None when the watch printed no summary."""
-    setup, samples, summary, sheets, bridge = None, [], None, [], None
+    setup, samples, summary = None, [], None
     for line in out.splitlines():
         if line.startswith("setup="):
             with contextlib.suppress(ValueError):
                 setup = json.loads(line[6:]) or None
-        elif line.startswith("bridge="):
-            sources = line[7:].split()
-            bridge = {"measured": sources.count("1"), "lost": sources.count("2")} if sources else None
         elif line.startswith("{"):
             row = json.loads(line)
             if "summary" in row:
                 summary = row["summary"]
                 continue
-            sheets = row.get("sheets") or sheets
             if row.get("base_xyz_mm"):
                 samples.append(row)
     if summary is None:
         return None
-    report = {"pattern_id": summary.get("pattern_id"), "seconds": summary.get("seconds"),
-              "measured": summary.get("measured"), "lost": summary.get("lost"), "sheets": sheets, "bridge": bridge}
+    report = {"topic": summary.get("topic"), "seconds": summary.get("seconds"),
+              "measured": summary.get("measured"), "lost": summary.get("lost")}
     if not samples:
         return report
     xyz = [row["base_xyz_mm"] for row in samples]
     mean = [sum(v[i] for v in xyz) / len(xyz) for i in range(3)]
     last = samples[-1]
-    report.update(base_xyz_mm=[round(v, 1) for v in mean], heading_deg=round(last["base_rpy_deg"][2], 2),
+    report.update(base_xyz_mm=[round(v, 1) for v in mean],
+                  marker_count=last.get("marker_count"),
+                  marker_ids=last.get("marker_ids"),
                   spread_mm=round(max(max(v[i] for v in xyz) - min(v[i] for v in xyz) for i in range(3)), 2),
                   sigma_mm=last.get("sigma_mm"), age_ms=last.get("age_ms"))
+    if "base_rpy_deg" in last:
+        report["heading_deg"] = round(last["base_rpy_deg"][2], 2)
     if setup and setup.get("used"):
         report["from_setup"] = {"run": setup["run"], "surface_z_mm": round(setup["used"][2][3] * 1000.0, 1),
-                                **page_moved(setup["used"], mean, last["base_rpy_deg"])}
+                                **page_moved(setup["used"], mean, last.get("base_rpy_deg"))}
     return report
-
-
-def sheet_list(sheets: list) -> str:
-    """The print's sheets in view but the page, in a few words: where each stands in the arm's base, which is what
-    --sheet-at takes."""
-    def at(sheet):
-        xy = sheet.get("base_xy_mm")
-        return f"at {xy[0]:.0f},{xy[1]:.0f} mm" if xy else f"{sheet.get('arm_mm', '?')} mm from the arm"
-    return ", ".join(f"{at(sheet)} ({sheet.get('markers')} markers)" for sheet in sheets if not sheet.get("page"))
 
 
 def print_page(report: dict) -> None:
     """Short lines a small agent can repeat as they stand: tracked or not, where (with the surface height the set-up
-    measured, since the overhead alone reads the skin 3-8 mm high), how far off the set-up page, and the print's other
-    sheets in view, which the page is told from by where they stand."""
-    seen, n, sheets = report["measured"], report["measured"] + report["lost"], report.get("sheets") or []
+    measured, since the overhead alone reads the skin 3-8 mm high), and how far off the set-up page."""
+    seen, n = report["measured"], report["measured"] + report["lost"]
     if "base_xyz_mm" not in report:
-        if sheets:
-            print(f"stencil NOT placed: {len(sheets)} sheet(s) of the print in view, none the page: {sheet_list(sheets)}"
-                  " (none where the page stood, or none chosen: ros draw or touch --sheet-at=X,Y chooses one)")
-        else:
-            print(f"stencil NOT seen: 0 of {n} samples in {report['seconds']:g} s (covered, out of view, or another print)")
+        print(f"constellation NOT seen: 0 of {n} samples in {report['seconds']:g} s "
+              "(covered, out of view, or unregistered)")
         return
     x, y, z = report["base_xyz_mm"]
     where = f"centre {x:.0f} mm ahead, {abs(y):.0f} mm {'left' if y >= 0 else 'right'} of the arm (at {x:.0f},{y:.0f})"
-    bridge = report.get("bridge")
-    if bridge and bridge["lost"] and not bridge["measured"]:   # the running bridge follows no sheet as the page
-        print(f"stencil NOT the page: the overhead reads the print {where}, but the stack's bridge held no page over "
-              f"{bridge['lost']} turns (it follows the sheet it last followed, which left): ros draw or touch "
-              f"--sheet-at={x:.0f},{y:.0f} makes this sheet the page")
-        return
-    print(f"stencil tracked: {seen} of {n} samples in {report['seconds']:g} s, steady to {report['spread_mm']:.1f} mm")
+    markers = f", {report['marker_count']} markers {report['marker_ids']}" if report.get("marker_ids") else ""
+    print(f"constellation tracked: {seen} of {n} samples in {report['seconds']:g} s, "
+          f"steady to {report['spread_mm']:.1f} mm{markers}")
     moved = report.get("from_setup")
     if not moved:
         print(f"  {where}; no set-up yet, so its height is the "
               f"overhead's {z:.0f} mm, which reads high")
     else:
+        turn = f", {moved['turn_deg']:+.1f} deg" if "turn_deg" in moved else ""
         print(f"  {where}; surface {moved['surface_z_mm']:.0f} mm up (the "
               f"set-up's; the overhead alone reads {z:.0f})")
-        print(f"  off the set-up page: {moved['x_mm']:+.1f} / {moved['y_mm']:+.1f} mm, {moved['turn_deg']:+.1f} deg "
+        print(f"  off the set-up page: {moved['x_mm']:+.1f} / {moved['y_mm']:+.1f} mm{turn} "
               "(1-3 mm is the set-up's own correction; more means the skin moved)")
-    if len(sheets) > 1:
-        print(f"  also in view, not the page: {sheet_list(sheets)}")
 
 
 def page(ns, r: Runner) -> int:
-    """The stencil page as the overhead tracker sees it now, read only (no arm moves): how many samples it measured or
-    lost over `--seconds`, where the page stands in the arm's base and how steadily, and how far it stands from the
-    page the newest set-up (`tatbot ros touch` or `setup`) placed: move the skin and it follows."""
+    """Overhead constellation tracking as page_watch sees it now, read only (no arm moves)."""
     seconds = float(ns.seconds)
     if not math.isfinite(seconds) or seconds < 0:
         raise VerbError(EXIT_USAGE, f"--seconds must be finite and >= 0, not {ns.seconds!r}")
@@ -1211,16 +1152,14 @@ def page(ns, r: Runner) -> int:
 def compile_argv(design, ns) -> tuple[list[str], dict]:
     designs = [design] if isinstance(design, str) else list(design)
     argv = [str(REPO / 'scripts/lib/drawing_python.sh'), "-m", "tatbot_ink", "compile", *designs]
-    for flag, value in (("--ee-tool", ns.ee_tool), ("--speed", ns.speed), ("--inks", ns.inks), ("-o", ns.out),
-                        ("--stencil", getattr(ns, "stencil", None))):
+    for flag, value in (("--ee-tool", ns.ee_tool), ("--speed", ns.speed), ("--inks", ns.inks), ("-o", ns.out)):
         if value:
             argv += [flag, value]
     for flag, dest in (("--max-segment-s", "max_segment_s"), ("--min-stroke-mm", "min_stroke_mm"),
                        ("--mark-width-mm", "mark_width_mm"), ("--max-stroke-mm", "max_stroke_mm"),
-                       ("--join-mm", "join_mm")):
+                       ("--join-mm", "join_mm"), ("--site", "site"), ("--constellation", "constellation")):
         if getattr(ns, dest, None):
             argv += [flag, getattr(ns, dest)]
-    argv += ["--allow-marker-loss"] if getattr(ns, "allow_marker_loss", False) else []
     # `--at=X,Y` joined: a negative X would otherwise read as a flag
     argv += [f"{flag}={value}" for flag, value in (("--at", getattr(ns, "at", None)), ("--width", getattr(ns, "width", None)),
                                                    ("--keep-region", getattr(ns, "keep_region", None))) if value]
@@ -1265,14 +1204,14 @@ def program_file(path: str, ns, r: Runner) -> Path:
             raise VerbError(EXIT_USAGE, str(error)) from error
         if getattr(ns, 'arm', doc['arm']) != doc['arm']:
             raise VerbError(EXIT_USAGE, f"the program was prepared for the {doc['arm']} arm")
-        if ns.at or ns.width or ns.speed or ns.stencil:
-            raise VerbError(EXIT_USAGE, "--at, --width, --speed and --stencil apply to acquired artwork, "
+        if ns.at or ns.width or ns.speed or getattr(ns, "site", None) or getattr(ns, "constellation", None):
+            raise VerbError(EXIT_USAGE, "--at, --width, --speed, --site and --constellation apply to acquired artwork, "
                                         "not a compiled program")
         return source
     out = Path("<a new temporary directory>") if r.dry else Path(tempfile.mkdtemp(prefix="tatbot-ros-compile-"))
-    argv, env = compile_argv(str(source), argparse.Namespace(ee_tool=ns.ee_tool, speed=ns.speed, inks=None,
-                                                             out=str(out), at=ns.at, width=ns.width,
-                                                             stencil=ns.stencil))
+    argv, env = compile_argv(str(source), argparse.Namespace(
+        ee_tool=ns.ee_tool, speed=ns.speed, inks=None, out=str(out), at=ns.at, width=ns.width,
+        site=getattr(ns, "site", None), constellation=getattr(ns, "constellation", None)))
     r.say(f"# {source.name} is not a tatbot-program: compiling it first")
     r.say(f"[compile] {shlex.join(argv)}")
     if not r.dry:
@@ -1282,7 +1221,7 @@ def program_file(path: str, ns, r: Runner) -> Path:
 
 def rehearsal_file(program: Path, ns, r: Runner) -> Path:
     """The program drawn in the air (tatbot_contracts.ros_program.rehearsal): the same strokes, page setup, gauge
-    holds, hover stops and stencil follow, the pen --standoff-mm over the measured page (default motion.yaml's
+    holds, hover stops and constellation follow, the pen --standoff-mm over the measured page (default motion.yaml's
     pen.hover.height_m), the tattoo machine off, no dips (--dry-dips or --real-dips keep them). Written beside a
     temporary copy; the run is its own."""
     import ink_spec
@@ -1464,7 +1403,7 @@ def draw(ns, r: Runner) -> int:
     if resume != (ns.resume or ""):
         r.say(f"# --resume {ns.resume} is this node's tatbot ros draw; its drawing on the ros node is {resume}")
     extra = "".join(f" {flag} {shlex.quote(value)}" for flag, value in (("--from-op", ns.from_op), ("--run-id", resume))
-                    if value) + sheet_at_flag(ns)
+                    if value)
     viewer_live(t, r)
     if ns.wake:
         wake(t, r, ns.arm)
@@ -1524,11 +1463,6 @@ def swapped(t: Target, r: Runner, ns, name: str) -> str:
     return f" --run-id {shlex.quote(swap['run_id'])}"
 
 
-def sheet_at_flag(ns) -> str:
-    """The client's --sheet-at, written with `=` so a negative x is never read as a flag."""
-    return f" --sheet-at={shlex.quote(ns.sheet_at)}" if getattr(ns, "sheet_at", None) else ""
-
-
 def touch(ns, r: Runner) -> int:
     extra = "".join(f" {flag} {' '.join(shlex.quote(decimal_token(v)) for v in value)}" for flag, value in
                     (("--start", ns.start), ("--rpy", ns.rpy), ("--direction", ns.direction)) if value)
@@ -1537,7 +1471,6 @@ def touch(ns, r: Runner) -> int:
                      if value is not None)
     extra += " --probe" if ns.probe else ""
     extra += " --move" if ns.move else ""
-    extra += sheet_at_flag(ns)
     return run_cancellable(ros_target(), f"exec ros2 run tatbot_session client touch{extra}",
                            r)
 
@@ -1574,9 +1507,8 @@ def views(ns, r: Runner) -> int:
     if ns.wake and ns.wrist:
         wake(t, r, ns.arm)
     extra = "".join(f" {flag}={shlex.quote(str(value))}" for flag, value in
-                    (("--points", ns.points), ("--run", ns.run), ("--frames", ns.frames),
-                     ("--overhead-pages", ns.overhead_pages), ("--sheet-at", ns.sheet_at),
-                     ("--seconds", getattr(ns, "seconds", None))) if value not in (None, ""))
+                    (("--points", ns.points), ("--run", ns.run), ("--frames", ns.frames))
+                    if value not in (None, ""))
     extra += (" --overhead" if ns.overhead else "") + ("" if ns.wrist else " --no-wrist") + (" --depth" if ns.depth else "")
     extra += f" --hover={float(ns.hover_mm) / 1000.0:g}" if ns.hover_mm is not None else ""
     capture = f"ros2 run tatbot_session client views --out ~/{out}{extra}"
@@ -2282,34 +2214,26 @@ def calib_gauge(ns, r: Runner, ball_height: bool = False) -> int:
 def calib_overhead(ns, r: Runner) -> int:
     """`calib overhead`: the overhead D555 registered through the wrist D405, not the wrist's cube
     (tatbot_calib.overhead): a D555 frame with the arm at rest, the wrist's holds over the palette's tag and its
-    views of the fiducial tile on the holder (`--pattern`, the stack's own when unnamed), one fit. `--adopt` installs
-    it on the ros node, keeps it here for deploys, and restarts what read the old one at start: stencild, the EE
+    views of the fiducial tile on the holder (`--tile`, default `forearm18`), one fit. `--adopt` installs
+    it on the ros node, keeps it here for deploys, and restarts what read the old one at start: constellationd, the EE
     tracker and the stack (its stack.env unchanged). The station touch must be made again after."""
     started = time.time()
     t = ros_target()
-    pattern = ns.pattern or stack_pattern(t, r) or stack_defaults().get("pattern_id", "")
-    if not pattern:
-        raise VerbError(EXIT_USAGE, "calib overhead needs the fiducial tile on the holder: --pattern <stencil id>")
+    tile = getattr(ns, "tile", "") or "forearm18"
     station_args = _calib_station_args(t, ns, r, started=started)
     tool = f" --tool {shlex.quote(ns.ee_tool)}" if ns.ee_tool else ""
     _, out = r.step("overhead", t.shell(t.in_env(
-        f"exec ros2 run tatbot_calib overhead {station_args} --pattern {shlex.quote(pattern)}{tool}"
+        f"exec ros2 run tatbot_calib overhead {station_args} --tile {shlex.quote(tile)}{tool}"
         + (" --adopt" if ns.adopt else ""))))
     done = _ok_result(out)
     if ns.adopt and done.get("ok"):
-        r.step("restart", t.shell("sudo systemctl restart tatbot-stencild.service tatbot-trackd.service "
+        r.step("restart", t.shell("sudo systemctl restart tatbot-constellationd.service tatbot-trackd.service "
                                   "tatbot-ros.service"))
         r.step("ready", t.shell(ready_wait(t.root, ns.arm, False)))   # a setup's next step wakes it at once
         keep_registration(t, r, ns.arm)
-        r.say("# adopted: stencild, the EE tracker and the stack restarted on it; touch the station again "
+        r.say("# adopted: constellationd, the EE tracker and the stack restarted on it; touch the station again "
               "(tatbot ros calib run --station-only, then tatbot ros calib height)")
     return 0 if done.get("ok", r.dry) else 1
-
-
-def stack_pattern(t: Target, r: Runner) -> str:
-    """The pattern the running stack was launched on (stack.env's TATBOT_ROS_EFFECTIVE), or ""."""
-    pattern = stack_flag(t, r, "pattern")
-    return "<the stack's pattern>" if r.dry else pattern
 
 
 def stack_flag(t: Target, r: Runner, key: str) -> str:
@@ -2480,7 +2404,7 @@ def _read_draw_line(line: str, out: dict) -> None:
 
 def draw_program(argv: list[str]) -> str | None:
     """The program a `tatbot ros draw` run was given (its first operand), from its argv."""
-    takes = {"--from-op", "--resume", "--sheet-at", "--speed", "--at", "--width", "--stencil", "--run-id", "--ee-tool",
+    takes = {"--from-op", "--resume", "--speed", "--at", "--width", "--run-id", "--ee-tool",
              "--standoff-mm", "--trim-mm", "--dry-dips", "--ends"}
     rest = argv[argv.index("draw") + 1:] if "draw" in argv else []
     skip = False
@@ -2777,10 +2701,10 @@ def setup_follow(run: Path, *, child: subprocess.Popen | None = None) -> int:
 
 
 def setup(ns, r: Runner) -> int:
-    """An arm, the D555, the palette and the stencil measured afresh, as after setting the rig up anywhere: nothing
+    """An arm, the D555, the palette and the constellation page measured afresh, as after setting the rig up anywhere: nothing
     from an earlier layout is assumed. The stack restarts with a fixed page and the probe (a stale registration
     put a tracked page at z 195 mm, where the holds' joint fallback refused them all, 2026-10-05), registers the arm
-    from holds planned off the rest pose's tags, restarts on the stencil, registers the D555 again through the wrist
+    from holds planned off the rest pose's tags, restarts on the constellation page, registers the D555 again through the wrist
     camera (calib overhead) and keeps that registration here, touches the station probe (calib run --station-only, its
     opening fix included), measures the ball's height and the wrist gauge, sets the page up from the wrist camera and
     lands the arm. Each step stops the setup when it fails, but for a gauge reading its holds do not agree on, which
@@ -2819,13 +2743,10 @@ def setup(ns, r: Runner) -> int:
 
 
 def setup_stack(ns, t: Target, r: Runner) -> dict:
-    """The `up` flags setup's restarts share, the print by its full id, which every step then reads (calib overhead
-        names no print by the digits on its sheet)."""
-    if ns.pattern:
-        ns.pattern = installed_pattern(t, r, ns.pattern)
+    """The `up` flags setup's restarts share."""
     return {"hardware": ns.hardware, "estop": ns.estop, "relay_addr": ns.relay_addr,
             "probe": True,
-            "no_touch": False, "rerun": ns.rerun, "hold": False, "pattern": ns.pattern}
+            "no_touch": False, "rerun": ns.rerun, "hold": False}
 
 
 def setup_steps(ns, r: Runner, t: Target, stack: dict) -> list:
@@ -2849,12 +2770,12 @@ def setup_steps(ns, r: Runner, t: Target, stack: dict) -> list:
         ("register", "register the arm to the D555", lambda: register(argparse.Namespace(
             arm=ns.arm, center=None, table_z=None, spread=None, heights=list(SETUP_HEIGHTS), max_holds=None,
             prior="rest", holds=SETUP_HOLDS, adopt=True, plan_only=False), r)),
-        (None, "restart on the stencil", lambda: up(argparse.Namespace(**stack,
-                                                                     page="stencil"), r)),
+        (None, "restart on constellation", lambda: up(argparse.Namespace(**stack,
+                                                                        page="constellation"), r)),
         # the tags' registration is the coarse one, which a moved rig cannot mislead; the one kept is the wrist's,
-        # through the palette's roof tag and the stencil on the holder (the tags' put the station 9 mm low, 2026-10-22)
+        # through the palette's roof tag and the fiducial tile on the holder (the tags' put the station 9 mm low, 2026-10-22)
         ("overhead", "register the D555 through the wrist", lambda: calib_overhead(argparse.Namespace(
-            arm=ns.arm, ee_tool=ns.ee_tool, pattern=ns.pattern, adopt=True), r)),
+            arm=ns.arm, ee_tool=ns.ee_tool, tile=getattr(ns, "tile", "") or "forearm18", adopt=True), r)),
         # the touch's heading is every dip's and rinse's after it: stated, or scored by calib run (reach.choose_heading)
         ("station", "touch the station probe", calib_step("run", station_only=True,
                                                           heading_deg=getattr(ns, "heading_deg", None))),
@@ -2916,7 +2837,7 @@ def setup_gauge(ns, r: Runner, t: Target, calib_step, by_gauge: list[str]) -> in
 
 
 def run_setup_steps(ns, steps: list, timed) -> None:
-    """Each step from --from on (the stencil restart always: a resumed setup loads the newest build on the page it
+    """Each step from --from on (the constellation restart always: a resumed setup loads the newest build on the page it
     measures); a failed one says how to resume at it."""
     keys = [key for key, _, _ in steps if key]
     start = keys.index(getattr(ns, "start", None) or "register")
@@ -2935,8 +2856,7 @@ def run_setup_steps(ns, steps: list, timed) -> None:
 def resume_flags(ns) -> list[str]:
     """The flags a setup was started with, for the line that resumes it."""
     out = []
-    for flag, value in (("--hardware", ns.hardware), ("--estop", ns.estop), ("--relay-addr", ns.relay_addr),
-                        ("--pattern", ns.pattern)):
+    for flag, value in (("--hardware", ns.hardware), ("--estop", ns.estop), ("--relay-addr", ns.relay_addr)):
         if value:
             out += [flag, value]
     return out + (["--rerun"] if ns.rerun else [])
@@ -3171,8 +3091,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--config", help="hardware sim: the run's stack.yaml on the ros-sim owner")
     s.add_argument("--estop", choices=("none", "serial", "udp"))
     s.add_argument("--relay-addr")
-    s.add_argument("--page", choices=("stencil", "fixed", "constellation"))
-    s.add_argument("--pattern")
+    s.add_argument("--page", choices=("fixed", "constellation"))
     s.add_argument("--probe", action="store_true")
     s.add_argument("--no-touch", action="store_true")
     s.add_argument("--rerun", action="store_true")
@@ -3198,15 +3117,14 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("-o", "--out")
     s.add_argument("--at")
     s.add_argument("--width")
-    s.add_argument("--stencil")
+    s.add_argument("--site")
+    s.add_argument("--constellation")
     s.add_argument("--keep-region")
     s.add_argument("--after", action="append")
     s.add_argument("--wiped", action="store_true")
     s.add_argument("--allow-borrowed-dip", action="store_true")
-    s.add_argument("--allow-marker-loss", action="store_true")
     s = sub.add_parser("draw")
     s.add_argument("program", nargs="?")
-    s.add_argument("--sheet-at", dest="sheet_at")
     s.add_argument("--detach", action="store_true")
     s.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     s.add_argument("--progress", action="store_true")
@@ -3214,7 +3132,8 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--json", action="store_true")
     s.add_argument("--at")
     s.add_argument("--width")
-    s.add_argument("--stencil")
+    s.add_argument("--site")
+    s.add_argument("--constellation")
     s.add_argument("--speed")
     s.add_argument("--ee-tool")
     s.add_argument("--from-op")
@@ -3255,7 +3174,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--hardware", choices=("mock", "fake", "real"))
     s.add_argument("--estop", choices=("none", "serial", "udp"))
     s.add_argument("--relay-addr")
-    s.add_argument("--pattern")
+    s.add_argument("--tile", default="")
     s.add_argument("--rerun", action="store_true")
     s.add_argument("--detach", action="store_true")
     s.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
@@ -3276,7 +3195,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--station-only", dest="station_only", action="store_true")
     s.add_argument("--across-only", dest="across_only", action="store_true")
     s.add_argument("--derive-gauges", dest="derive_gauges", action="store_true")
-    s.add_argument("--pattern", default="")
+    s.add_argument("--tile", default="")
     s.add_argument("--camera", default="")
     s.add_argument("--adopt", action="store_true")
     s.add_argument("--force", action="store_true")
@@ -3298,7 +3217,6 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--move", action="store_true")
     s.add_argument("--speed", type=float)
     s.add_argument("--max-travel", dest="max_travel", type=float)
-    s.add_argument("--sheet-at", dest="sheet_at")
     s = sub.add_parser("jog")
     s.add_argument("--joint", type=int, required=True)
     s.add_argument("--delta", type=float, required=True)
@@ -3320,9 +3238,6 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--no-wrist", dest="wrist", action="store_false")
     s.add_argument("--depth", action="store_true", help="each wrist view's depth too (vNN-role.npz, as a hover's)")
     s.add_argument("--hover-mm", type=float)
-    s.add_argument("--overhead-pages", default="")
-    s.add_argument("--sheet-at", dest="sheet_at", default="")
-    s.add_argument("--seconds", type=float)
     s = sub.add_parser("decide")
     s.add_argument("decision", choices=("continue", "land", "skip", "redraw"))
     sub.add_parser("cancel")

@@ -50,8 +50,8 @@ def _place(p) -> None:
     p.add_argument("--at", metavar="X,Y", help="put the canvas centre here, mm in the page frame (x right, y toward the "
                                                "top of the print; write --at=-15,42 for a negative x)")
     p.add_argument("--width", metavar="MM", help="assert acquired canvas width in mm; regenerate to resize")
-    p.add_argument("--stencil", metavar="DIR", help="the generated print it is drawn on (its directory): place the "
-                                                    "artwork inside that print's clear centre, not the nominal page's")
+    p.add_argument("--site", metavar="SITE", help="target site or mount for constellation tracking")
+    p.add_argument("--constellation", metavar="FILE", help="constellation reference JSON file")
 
 
 def _cartridge_args(p):
@@ -98,7 +98,11 @@ def ros_palette(ctx, ns, rest):
 
 
 def _place_flags(ns) -> list[str]:
-    return [f"--{name}={value}" for name in ("at", "width", "stencil") if (value := getattr(ns, name, None))]
+    flags = [f"--{name}={value}" for name in ("at", "width") if (value := getattr(ns, name, None))]
+    for name in ("site", "constellation"):
+        if (value := getattr(ns, name, None)):
+            flags += [f"--{name}", str(value)]
+    return flags
 
 
 def _flags(ns, pairs) -> list[str]:
@@ -140,9 +144,7 @@ def _up_args(p):
                    help="hardware sim: the run's stack.yaml (with the sim overlay), an absolute path on the ros-sim owner")
     p.add_argument("--estop", choices=("none", "serial", "udp"), help="e-stop source; default: stack.yaml estop.source")
     p.add_argument("--relay-addr", metavar="ADDR", help="udp: the relay's source address (default: role estop-relay `lan`)")
-    p.add_argument("--page", choices=("stencil", "fixed", "constellation"), help="page source; default: stack.yaml page.source")
-    p.add_argument("--pattern", metavar="ID", help="the print to draw on, installed on the ros node: its pattern id or "
-                                                   "the hex digits its sheet prints; default: stack.yaml page.pattern_id")
+    p.add_argument("--page", choices=("fixed", "constellation"), help="page source; default: stack.yaml page.source")
     p.add_argument("--no-touch", action="store_true", help="skip the page touches at run start")
     p.add_argument("--rerun", action="store_true",
                    help="request the fleet viewer bridge if its SDK is available (enabled by default on "
@@ -165,7 +167,7 @@ def _up_args(p):
 def ros_up(ctx, ns, rest):
     return _backend(ctx, "up", *_flags(ns, (("hardware", "--hardware"), ("config", "--config"), ("estop", "--estop"),
                                             ("relay_addr", "--relay-addr"),
-                                            ("page", "--page"), ("pattern", "--pattern"),
+                                            ("page", "--page"),
                                             ("no_touch", "--no-touch"),
                                             ("rerun", "--rerun"), ("hold", "--hold"), ("probe", "--probe"))), *rest)
 
@@ -198,7 +200,7 @@ def _page_args(p):
 
 @verb(effects=("network", "remote_exec", "sensor_read"), noun="ros", verb="page", tier=SENSOR, args=_page_args,
       output="json", wraps=WRAPS, doc=DOC, example=("--seconds", "10"),
-      summary="the stencil page as the overhead tracker sees it now: measured or lost, its pose in the arm's base, "
+      summary="overhead constellation tracking as page_watch sees it now: measured or lost, its markers in the arm's base, "
               "and how far it stands from the page the newest set-up placed; moves nothing")
 def ros_page(ctx, ns, rest):
     return _backend(ctx, "page", "--seconds", str(ns.seconds), *(["--json"] if ctx.json else []),
@@ -278,8 +280,7 @@ def _setup_args(p):
     p.add_argument("--hardware", choices=("mock", "fake", "real"), help="default: stack.yaml hardware (mock)")
     p.add_argument("--estop", choices=("none", "serial", "udp"), help="e-stop source; default: stack.yaml estop.source")
     p.add_argument("--relay-addr", metavar="ADDR", help="udp: the relay's source address (default: role estop-relay `lan`)")
-    p.add_argument("--pattern", metavar="ID", help="the print on the skin, installed on the ros node; default: "
-                                                   "stack.yaml page.pattern_id")
+    p.add_argument("--tile", default="", help="fiducial holder tile for `calib overhead` (default: forearm18)")
     p.add_argument("--rerun", action="store_true",
                    help="request the fleet viewer bridge if its SDK is available (enabled by default on "
                         "production, opt-in for other ROS roots, unavailable on sim lanes)")
@@ -302,7 +303,7 @@ def _setup_args(p):
                "start_process", "stop_process"), noun="ros", verb="setup", tier=MOTION_AUTO, args=_setup_args,
       select_output=_wait_progress_output, output_modes=PROGRESS_OUTPUT_MODES, output="json",
       wraps=WRAPS, doc=DOC, example=("--hardware", "real", "--estop", "udp"),
-      summary="measure an arm, the D555, the palette and the stencil afresh after setting the rig up: register, "
+      summary="measure an arm, the D555, the palette and constellation tracking afresh after setting the rig up: register, "
               "the D555 again through the wrist, station touch, page set-up, then land",
       invariants=("Nothing from an earlier layout is assumed: the registration's holds are planned from the tags the "
                   "D555 sees at rest.",
@@ -319,7 +320,7 @@ def ros_setup(ctx, ns, rest):
         return _backend(ctx, "setup", *_wait_flags(ctx, ns), *rest)
     return _backend(ctx, "setup", *(["--ee-tool", ctx.ee_tool] if ctx.ee_tool else []),
                     *_flags(ns, (("hardware", "--hardware"), ("estop", "--estop"), ("relay_addr", "--relay-addr"),
-                                 ("pattern", "--pattern"), ("rerun", "--rerun"),
+                                 ("tile", "--tile"), ("rerun", "--rerun"),
                                  ("start", "--from"))),
                     *([f"--heading-deg={ns.heading_deg:g}"] if ns.heading_deg is not None else []),
                     *(["--detach"] if ns.detach else []), *rest)
@@ -369,7 +370,7 @@ def _calib_args(p):
                    help="apply: move each wrist gauge's tip as the adopted tip moved, through its camera's hand-eye, "
                         "in place of measuring it again per camera; without it apply only reports what each would "
                         "become")
-    p.add_argument("--pattern", default="", help="overhead: the fiducial tile on the holder (default: the stack's)")
+    p.add_argument("--tile", default="", help="overhead: the fiducial tile on the holder (default: forearm18)")
     p.add_argument("--camera", default="", help="wristcam, gauge: the wrist D405 by its vision.toml role (wrist_1, "
                    "wrist_2; default: the session's); height: the ball's height by that wrist camera's gauge in place "
                    "of the palette camera, while it cannot read (the gauge fitted to the fitted cartridge)")
@@ -401,7 +402,7 @@ def _calib_args(p):
                   "else MODE_MOVE); the turns and tilts go only once the park's still shows the tip clear of the "
                   "ball's top."))
 def ros_calib(ctx, ns, rest):
-    flags = [part for flag, value in (("--ee-tool", ctx.ee_tool), ("--run", ns.run), ("--pattern", ns.pattern),
+    flags = [part for flag, value in (("--ee-tool", ctx.ee_tool), ("--run", ns.run), ("--tile", ns.tile),
                                       ("--camera", ns.camera))
              if value for part in (flag, value)] + \
         [f"{flag}={value}" for flag, value in (("--attitudes", ns.attitudes), ("--heading-deg", ns.heading_deg))
@@ -433,26 +434,20 @@ def _compile_args(p):
                         "drawn again over its own (a crossing path stays whole when at least half its length is inside, "
                         "or is cut at the edge when both sides exceed 20 mm); write --keep-region=... for a negative first x")
     p.add_argument("--after", metavar="PROGRAM", action="append",
-                   help="a program.json already drawn on this print (repeat, oldest first): a lighter ink is refused "
-                        "over a darker one's mark it drew, and its ink counts against the --stencil print's markers")
+                   help="a program.json already drawn before this one (repeat, oldest first): a lighter ink is refused "
+                        "over a darker one's mark it drew")
     p.add_argument("--wiped", action="store_true",
                    help="the print was wiped after the last --after program, so its ink no longer refuses this one's")
     p.add_argument("--allow-borrowed-dip", action="store_true",
                    help="draw with a cartridge whose datasheet says its dip values are another's, which is otherwise "
                         "refused until its dip card is read (tatbot lab propose STUDY --dip-card CARTRIDGE)")
-    p.add_argument("--allow-marker-loss", action="store_true",
-                   help="write a program whose ink leaves the --stencil print's markers under the marker budget "
-                        "(stack.yaml page.markers): for a sheet fixed on its mount, drawn without tracking it")
     p.add_argument("-o", "--out", metavar="DIR", help="where program.json and preview.svg go (default .)")
     _place(p)
 
 
 @verb(effects=("read_files", "write_files"), noun="ros", verb="compile", tier=OFFLINE, args=_compile_args,
       wraps=WRAPS, doc=DOC, example=("artwork.json", "--at=0,0"),
-      summary="prepare acquired Artwork/2 files into program.json + preview.svg (tatbot_ink; no arm, no ROS)",
-      invariants=("With --stencil naming a fiducial-tile print, a design whose ink would leave the cameras fewer of "
-                  "its markers than stack.yaml's page.markers budget is noted in stats.notes and, when "
-                  "page.markers.enforce is true, refused naming the stage and markers lost unless --allow-marker-loss.",))
+      summary="prepare acquired Artwork/2 files into program.json + preview.svg (tatbot_ink; no arm, no ROS)")
 def ros_compile(ctx, ns, rest):
     return _backend(ctx, "compile", *ns.artwork,
                     *(["--ee-tool", ctx.ee_tool] if ctx.ee_tool else []),
@@ -462,22 +457,16 @@ def ros_compile(ctx, ns, rest):
                                  ("out", "--out"))), *_place_flags(ns),
                     *([f"--keep-region={ns.keep_region}"] if ns.keep_region else []),
                     *[flag for path in ns.after or [] for flag in ("--after", path)],
-                    *_flags(ns, (("wiped", "--wiped"), ("allow_borrowed_dip", "--allow-borrowed-dip"),
-                                 ("allow_marker_loss", "--allow-marker-loss"))), *rest)
-
-
-SHEET_AT = ("X,Y", "the page is the sheet of the print nearest this point, mm in <arm>/base_link, from now on: "
-                        "`tatbot ros page` says where each sheet in view stands (write --sheet-at=-40,520)")
+                    *_flags(ns, (("wiped", "--wiped"), ("allow_borrowed_dip", "--allow-borrowed-dip"))), *rest)
 
 
 def _draw_args(p):
     p.add_argument("program", nargs="?", help="program.json (or acquired artwork.json, prepared first)")
     p.add_argument("--from-op", metavar="ID", help="start at this op id")
     p.add_argument("--resume", metavar="RUN_ID", help="resume that run's ledger (after a cartridge swap, a landing)")
-    p.add_argument("--sheet-at", dest="sheet_at", metavar=SHEET_AT[0], help=SHEET_AT[1])
     p.add_argument("--no-inspect", action="store_true", help="skip the wrist-camera look after a complete draw")
     p.add_argument("--rehearse", action="store_true",
-                   help="draw the same program in the air: page setup, gauge holds, hover stops and the stencil's "
+                   help="draw the same program in the air: page setup, gauge holds, hover stops and constellation "
                         "follow as with ink, the pen held over the page, the machine off, no dips, no inspection")
     p.add_argument("--standoff-mm", metavar="MM",
                    help="with --rehearse: the pen this far over the measured page (default motion.yaml pen.hover, 6)")
@@ -538,7 +527,7 @@ def ros_draw(ctx, ns, rest):
                     *([f"--trim-mm={ns.trim_mm}"] if ns.trim_mm is not None else []),
                     *(["--rinse-first"] if ns.rinse_first else []),
                     *([f"--ends={ns.ends}"] if ns.ends else []),
-                    *([f"--sheet-at={ns.sheet_at}"] if ns.sheet_at else []), *_place_flags(ns), *rest)
+                    *_place_flags(ns), *rest)
 
 
 def _touch_args(p):
@@ -556,7 +545,6 @@ def _touch_args(p):
                    help="no touch: travel to --start under the guard and hold there (a view of the station)")
     p.add_argument("--speed", type=float, help="the slow leg (m/s; default motion.yaml)")
     p.add_argument("--max-travel", dest="max_travel", type=float, help="m (default motion.yaml)")
-    p.add_argument("--sheet-at", dest="sheet_at", metavar=SHEET_AT[0], help=SHEET_AT[1])
 
 
 @verb(effects=("network", "remote_exec", "autonomous_motion"), noun="ros", verb="touch", tier=MOTION_AUTO,
@@ -568,7 +556,7 @@ def ros_touch(ctx, ns, rest):
     return _backend(ctx, "touch", *single,
                     *_flags(ns, (("prior", "--prior"), ("speed", "--speed"), ("max_travel", "--max-travel"),
                                  ("probe", "--probe"), ("move", "--move"))),
-                    *([f"--sheet-at={ns.sheet_at}"] if ns.sheet_at else []), *rest)
+                    *rest)
 
 
 def _jog_args(p):
@@ -607,8 +595,7 @@ def ros_inspect(ctx, ns, rest):
 def _views_args(p):
     p.add_argument("--label", required=True, help="names the capture: ~/tatbot-logs/ros-views/<label> on the ros node")
     p.add_argument("--points", help="page points in mm for wrist holds, e.g. '--points=-40,52;0,52'. "
-                                    "Omit for sheet centres with --overhead-pages or one wrist view where the arm "
-                                    "stands without it")
+                                    "Omit for one wrist view where the arm stands without it")
     p.add_argument("--run", help="the ros-draw or ros-touch run whose page to aim by (default the newest)")
     p.add_argument("--frames", type=positive_count, help="frames a view and camera, their median kept (default 9)")
     p.add_argument("--fetch", help="copy the frames and views.json into this directory here")
@@ -620,13 +607,7 @@ def _views_args(p):
     p.add_argument("--hover-mm", type=float, help="the pen's height over the page at a hold (default the close-up's, "
                                                   "page.inspect.closeup_hover_m)")
     p.add_argument("--depth", action="store_true", help="each wrist view's depth too, beside its frame as the tracker "
-                                                        "keeps a hover's (v<NN>-<role>.npz): read with track.print_read")
-    p.add_argument("--overhead-pages", help="aim by the overhead tracker, no set-up: a hold over every sheet of this "
-                                            "print it reads (pattern id or leading hex), at --points or its centre")
-    p.add_argument("--sheet-at", dest="sheet_at", metavar=SHEET_AT[0],
-                   help="with --overhead-pages: only the sheet nearest this point, mm in <arm>/base_link")
-    p.add_argument("--seconds", type=float, help="with --overhead-pages: how long to wait for the tracker to measure a "
-                                                 "sheet (default 5)")
+                                                        "keeps a hover's (v<NN>-<role>.npz)")
 
 
 @verb(effects=("network", "remote_exec", "autonomous_motion", "read_files", "write_files"), noun="ros", verb="views",
@@ -640,13 +621,11 @@ def _views_args(p):
 def ros_views(ctx, ns, rest):
     args = ["views", "--label", ns.label,
             *_flags(ns, (("run", "--run"), ("frames", "--frames"), ("fetch", "--fetch"),
-                         ("overhead_pages", "--overhead-pages"), ("overhead", "--overhead"), ("depth", "--depth")))]
+                         ("overhead", "--overhead"), ("depth", "--depth")))]
     args += [f"--points={ns.points}"] if ns.points else []   # one argument: a negative x is no flag
-    args += [f"--sheet-at={ns.sheet_at}"] if ns.sheet_at else []
     args += [flag for flag, keep in (("--hold", ns.land), ("--no-wake", ns.wake), ("--no-wrist", ns.wrist))
              if not keep]
     args += [f"--hover-mm={ns.hover_mm:g}"] if ns.hover_mm is not None else []
-    args += [f"--seconds={ns.seconds:g}"] if ns.seconds is not None else []
     return _backend(ctx, *args, *rest)
 
 

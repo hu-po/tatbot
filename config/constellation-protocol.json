@@ -1,0 +1,89 @@
+{
+  "schema": "tatbot.constellation-protocol/1",
+  "id": "forearm-frame-v1",
+  "site_id": "forearm",
+  "label": "Forearm Constellation Protocol v1",
+  "coordinate_frame": "geodesic_arc_m",
+  "anchor_size_threshold_m": 0.016,
+  "valid_edge_range_m": [
+    0.0085,
+    0.028
+  ],
+  "slots": [
+    {
+      "id": "distal-anchor",
+      "role": "distal_anchor",
+      "label": "20mm WRIST",
+      "u_m": 0.0397,
+      "v_m": 0.0221,
+      "size_m": 0.02,
+      "recommended_id_range": [
+        400,
+        429
+      ],
+      "required_for_orientation": true
+    },
+    {
+      "id": "proximal-neg",
+      "role": "proximal_edge",
+      "label": "E1",
+      "u_m": -0.0425,
+      "v_m": 0.0069,
+      "size_m": 0.012,
+      "recommended_id_range": [
+        465,
+        499
+      ],
+      "required_for_orientation": false
+    },
+    {
+      "id": "proximal-pos",
+      "role": "proximal_edge",
+      "label": "E3",
+      "u_m": -0.0353,
+      "v_m": 0.034,
+      "size_m": 0.012,
+      "recommended_id_range": [
+        465,
+        499
+      ],
+      "required_for_orientation": false
+    },
+    {
+      "id": "proximal-opt-1",
+      "role": "proximal_edge",
+      "label": "E4",
+      "u_m": -0.1234,
+      "v_m": 0.0013,
+      "size_m": 0.012,
+      "recommended_id_range": [
+        465,
+        499
+      ],
+      "required_for_orientation": false
+    }
+  ],
+  "optimization": {
+    "method": "sim2-hill-climber",
+    "seed": 7,
+    "iterations": 260,
+    "accepted": 92,
+    "score": 37.262,
+    "sticker_count": 4,
+    "sticker_cost": 2.5,
+    "parsimony_penalty": 10.0,
+    "overhead_vis_mean": 0.75,
+    "overhead_min_visible": 3,
+    "wrist_vis_mean": 1.0,
+    "wrist_any_frac": 1.0,
+    "roll_std_deg": 0.7747,
+    "slide_std_mm": 1.3754,
+    "roll_slide_corr": 0.1117,
+    "orientation_accuracy": 0.8947,
+    "flip_rate": 0.0,
+    "rendered_detected_count": 4,
+    "rendered_expected_count": 4,
+    "rendered_mean_corner_err_mm": 0.77,
+    "rendered_orientation_ok": true
+  }
+}

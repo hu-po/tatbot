@@ -3,7 +3,7 @@
 <package format="3">
   <name>tatbot_bridge</name>
   <version>0.1.0</version>
-  <description>zenoh and ROS: stencild page poses on the tatbot bus become /tatbot/page and tf page/PATTERN_ID.</description>
+  <description>zenoh and ROS: overhead constellation, head, body, and EE tracking on the tatbot bus.</description>
   <maintainer email="hello@tatbot.ai">hu-po</maintainer>
   <license>MIT</license>
 

@@ -1,5 +1,5 @@
 """track.Tracker: the pen tip on the print, read in the wrist's frames and logged into the filter (ros/README.md 4.4,
-stencil tracking)."""
+constellation tracking)."""
 import json
 
 import numpy as np
@@ -8,52 +8,6 @@ from tatbot_session.page_filter import PageFilter
 from tatbot_session.track import Tracker, consistently_off
 
 GAUGE = [[-0.02, -0.02], [0.02, -0.02], [0.02, 0.02], [-0.02, 0.02], [0.0, 0.0]]
-
-
-def test_a_fit_the_runs_page_cannot_find_is_tried_from_the_overheads(monkeypatch):
-    """A sheet slid 50 mm is past the wrist fit's reach from the run's page; the overhead saw where it went."""
-    from tatbot_session import track
-
-    def hold_tip(colors, frames, meta, tip_cam, cam_from_page, page, tile, markers=None, axis_cam=None, surface=None,
-                 curved=False, near_m=0.0):
-        found = cam_from_page[1, 3] > 0.01
-        return {"tip_m": [0.0, 0.0, 0.011], "cam_from_print": np.eye(4).tolist(), "markers": 9 if found else 1,
-                "ids": list(range(9 if found else 1)), "score": 1.0, "margin": 1.0 if found else 0.1,
-                "rms_m": 0.0008, "accepted": found}
-    monkeypatch.setattr(track, "_TILE", object())
-    monkeypatch.setattr(track.gauge, "measure", lambda *a, **k: object())
-    monkeypatch.setattr(track.ins, "hold_tip", hold_tip)
-    moved = np.eye(4)
-    moved[1, 3] = 0.05
-    job = {"bgr": None, "depth": None, "meta": {}, "q": None, "used": np.eye(4), "tip_cam": None, "cal": {},
-           "page": {}, "base_from_camera": np.eye(4)}
-    assert not track._measure({**job, "overhead": None})["accepted"]
-    out = track._measure({**job, "overhead": moved})
-    assert out["accepted"] and out["prior"] == "overhead" and out["inliers"] == 9
-
-
-def test_a_frame_whose_map_keeps_one_marker_is_read_by_its_markers_own_depth(monkeypatch):
-    """Run c265 (2026-11-19): a sheet slid 41 mm, and every hover's map, rectified over the page believed, kept 1 marker
-    (not accepted) where the frames held 3-6 the holds' own-depth read placed: in-stroke tracking took 0 of 24 and 0
-    of 39 readings, and both strokes drew 40 mm off. The tracker reads such a frame as the holds do (lifted_hold)."""
-    from tatbot_session import track
-
-    pose = np.eye(4)
-    pose[:3, 3] = [0.040, 0.010, 0.15]
-    monkeypatch.setattr(track, "_TILE", object())
-    monkeypatch.setattr(track.gauge, "measure", lambda *a, **k: object())
-    monkeypatch.setattr(track.ins, "hold_tip", lambda *a, **k: {
-        "tip_m": [0.0, 0.0, 0.011], "cam_from_print": np.eye(4).tolist(), "markers": 1, "ids": [400], "score": 0.2,
-        "margin": 0.0, "rms_m": 0.0008, "accepted": False})
-    monkeypatch.setattr(track, "print_read", lambda job, tile=None, markers=None: {"print_fit": [0.0, 0.0, 0.0],
-        "print_sol": {"cam_from_print": pose.tolist(), "markers": 5, "ids": [400, 401, 402, 403, 404], "rms_m": 0.0007,
-                      "accepted": True, "score": 1.0, "margin": 1.0, "theta_rad": 0.0}})
-    job = {"bgr": np.zeros((4, 4, 3)), "depth": np.ones((4, 4)), "meta": {}, "q": None, "used": np.eye(4),
-           "tip_cam": np.array([0.0, 0.0, 0.15]), "cal": {}, "page": {}, "base_from_camera": np.eye(4)}
-    out = track._measure({**job, "overhead": None})
-    assert out["accepted"] and out["lifted"] and out["inliers"] == 5
-    assert np.allclose(out["tip_m"][:2], [-0.040, -0.010])
-    assert not track._measure({**job, "depth": None, "overhead": None})["accepted"]   # no depth: the map's alone
 
 
 def test_the_overheads_prior_is_the_runs_page_moved_in_its_own_plane_as_the_sheet_moved():
@@ -75,274 +29,6 @@ def test_the_overheads_prior_is_the_runs_page_moved_in_its_own_plane_as_the_shee
     assert tracker._overhead(used) is None
 
 
-def test_a_reading_is_the_print_markers_on_the_gauges_surface(monkeypatch, tmp_path):
-    """The tip on the print as the gauge holds read it (inspect.hold_tip), accepted as hold_tip accepts it; no tile,
-    no gauge surface or no marker seen is not found, with the reason in the log."""
-    from types import SimpleNamespace
-
-    from tatbot_session import track
-
-    surface, seen = object(), {}
-
-    def hold_tip(colors, frames, meta, tip_cam, cam_from_page, page, tile, markers=None, axis_cam=None, surface=None,
-                 curved=False, near_m=0.0):
-        seen.update(frames=frames, cam_from_page=cam_from_page)
-        return None if meta.get("blank") else {"tip_m": [0.001, 0.002, 0.012], "cam_from_print": np.eye(4).tolist(),
-                                                "markers": meta["markers"], "ids": list(range(meta["markers"])),
-                                                "score": 1.0, "margin": 1.0, "rms_m": 0.0009,
-                                                "accepted": meta["markers"] >= 2}
-    monkeypatch.setattr(track.gauge, "measure", lambda depth, bgr, meta, cal: surface if depth else None)
-    monkeypatch.setattr(track.ins, "hold_tip", hold_tip)
-    used = np.eye(4)
-    used[0, 3] = 0.3
-    job = {"bgr": None, "depth": 1, "meta": {"markers": 7}, "q": None, "used": used, "tip_cam": None, "cal": {},
-           "page": {"size_m": [0.111, 0.1575], "clear_m": [0.111, 0.1575]}, "base_from_camera": np.eye(4),
-           "overhead": None}
-    monkeypatch.setattr(track, "_TILE", None)
-    assert track._measure(job)["error"] == "no fiducial-tile print installed for the page"
-    monkeypatch.setattr(track, "_TILE", object())
-    out = track._measure(job)
-    assert out["fit"] == "markers" and out["accepted"] and out["inliers"] == 7 and out["tip_m"][1] == 0.002
-    assert seen["frames"] == [surface] and np.allclose(seen["cam_from_page"], used)   # the camera is base here
-    assert not track._measure({**job, "meta": {"markers": 1}})["accepted"]
-    out = track._measure({**job, "meta": {"blank": True}})
-    assert not out.get("fit") and out["error"] == "no marker of the print seen"
-    monkeypatch.setattr(track, "print_read", lambda job, markers=None: {"print_none": "no marker of the print read"})
-    out = track._measure({**job, "depth": 0})                            # no surface by the tip: not a missing print
-    assert not out.get("fit") and out["surface"] is False
-    assert out["error"] == "gauge read no surface; no marker of the print read"
-
-    events = []
-    tracker = Tracker.__new__(Tracker)
-    tracker.field, tracker._fed, tracker.ends, tracker.rigid = PageFilter(), 0.0, [], None
-    tracker.ex = SimpleNamespace(run_dir=tmp_path, event=lambda kind, text, op_id="": events.append(text),
-                                 _timed_moves=lambda since: [])
-    row = {**track._measure(job), "tip_m": [0.002, 0.001, 0.011]}
-    assert tracker._log("s0001", "s0001", np.array([0.002, 0.0]), np.zeros(2), 1.0, row) == "added"
-    assert "7 markers, rms 0.90 mm" in events[0] and "+0.00 +1.00 mm from the plan" in events[0]
-    assert np.allclose(tracker.field.samples[0][2], [0.002, 0.001])
-
-
-def _wrist_frame(base_from_print):
-    """A wrist frame of the forearm fiducial-tile print (scripts/lib/stencil_tile.py, seed 0) with no pen in view:
-    its colour, raw depth and their metadata (the D405's colour and depth one view), the camera's pose; the Tile."""
-    import cv2
-
-    pytest.importorskip("PIL")
-    import stencil_tile
-    from fiducials import stencil
-    from tatbot_session import inspect as ins
-
-    ink, record = stencil_tile.build("forearm", 0)
-    (ox, oy), (tw, th) = record["tile_origin_in_stencil_mm"], record["tile_mm"]
-    print_from_cam = ins.look_at(np.eye(4), (0.005, 0.0), tilt_rad=np.radians(20), azimuth_rad=np.radians(200),
-                                 distance_m=0.13)
-    v, u = np.mgrid[0:720, 0:1280].astype(float)
-    rays = np.stack([(u - 640.0) / 640.0, (v - 360.0) / 640.0, np.ones_like(u)], axis=-1)
-    o, d = print_from_cam[:3, 3], rays @ print_from_cam[:3, :3].T
-    z = -o[2] / d[..., 2]                                                 # each pixel's depth to the print
-    hit = (o[:2] + z[..., None] * d[..., :2]) * 1000
-    sx = ((hit[..., 0] + tw / 2 + ox) * stencil_tile.PPM - 0.5).astype(np.float32)
-    sy = ((th / 2 - hit[..., 1] + oy) * stencil_tile.PPM - 0.5).astype(np.float32)
-    grey = (90 + cv2.remap(ink, sx, sy, cv2.INTER_AREA, borderValue=255).astype(np.float32) * 110 / 255).astype(np.uint8)
-    meta = {"depth_units_m": 1e-4, "intrinsics": {"fx": 640.0, "fy": 640.0, "ppx": 640.0, "ppy": 360.0},
-            "color_from_depth": {"rotation": np.eye(3).ravel().tolist(), "translation_m": [0.0] * 3},
-            "color_intrinsics": {"k": [[640.0, 0, 640.0], [0, 640.0, 360.0], [0, 0, 1]], "coeffs": [0.0] * 5}}
-    return {"bgr": np.dstack([grey] * 3), "depth": np.round(z / 1e-4).astype(np.uint16), "meta": meta,
-            "base_from_camera": base_from_print @ print_from_cam}, stencil.tile(record)
-
-
-def test_a_frame_whose_gauge_read_no_surface_still_reads_the_print_on_its_own_depth(monkeypatch):
-    """Hovering 6 mm over a forearm print (2026-10-19) the gauge read no pen or no surface by the tip in 43 of 61
-    unread readings, each logged as no marker of the print seen. The print's markers lifted by the frame's own depth
-    (print_read) still place it on the page in use, here 3 mm, -2 mm and 2 deg from it, and the camera's FK pose 1 cm
-    off along the page's normal (the hovers' read) moves nothing."""
-    from tatbot_session import gauge, track
-    from tatbot_session import inspect as ins
-
-    used = ins.rpy_matrix([0.32, 0.05, 0.03], [0.02, -0.01, -1.5])
-    moved = ins.correction_matrix(0.003, -0.002, np.radians(2.0))
-    frame, tile = _wrist_frame(used @ moved)
-    monkeypatch.setattr(track, "_TILE", tile)
-    job = {**frame, "used": used, "q": None, "tip_cam": np.zeros(3), "cal": {}, "overhead": np.eye(4)}
-    assert gauge.measure(job["depth"], job["bgr"], job["meta"], {}) is None
-    out = track._measure(job)
-    assert out["surface"] is False and not out.get("fit") and out["print_markers"] >= 8
-    err = ins.correction_matrix(*out["print_fit"]) @ moved                # the reading undoes the move
-    assert np.linalg.norm(err[:2, 3]) < 3e-4 and abs(np.degrees(np.arctan2(err[1, 0], err[0, 0]))) < 0.3
-    at = np.asarray(out["print_at"])
-    assert np.allclose(out["print_off_m"], (moved @ [*at, 0.0, 1.0])[:2] - at, atol=3e-4)
-    assert out["error"].startswith("gauge read no surface; print ") and out["error"].endswith(
-        f"mm off the page by {out['print_markers']} markers")
-    lifted = used @ ins.rpy_matrix([0.0, 0.0, 0.01], [0.0, 0.0, 0.0]) @ np.linalg.inv(used) @ job["base_from_camera"]
-    assert np.allclose(track.print_read({**job, "base_from_camera": lifted})["print_fit"], out["print_fit"], atol=1e-9)
-
-
-def _lifted(tile, base_from_print, ids, radius_m=None, noise_m=0.0002, seed=0):
-    """Markers `ids` of `tile` laid on its print (round a cylinder about print v of radius_m, unstretched) as a view
-    looking down on them lifts their corners by depth: id -> (4, 3) camera metres, and base_from_camera."""
-    rng = np.random.default_rng(seed)
-    base_from_camera = base_from_print @ np.array([[1.0, 0, 0, 0.004], [0, -1.0, 0, 0.002], [0, 0, -1.0, 0.16],
-                                                   [0, 0, 0, 1.0]])
-    out = {}
-    for i in ids:
-        u, v = tile.corners[i].T
-        x, z = (u, 0 * u) if radius_m is None else (radius_m * np.sin(u / radius_m), radius_m * (np.cos(u / radius_m) - 1))
-        base = (base_from_print @ np.c_[x, v, z, np.ones(4)].T).T
-        cam = (np.linalg.inv(base_from_camera) @ base.T).T[:, :3]
-        out[i] = cam + rng.normal(0.0, noise_m, cam.shape)
-    return out, base_from_camera
-
-
-def test_a_print_round_a_forearm_is_judged_about_the_skins_curve_not_a_plane():
-    """About the flat layout, in its plane, a forearm's own curve reads as error: over 57 locate views of forearm prints
-    (2026-10-20/21) 1.08 mm median where the layout laid round the skin read 0.88 across the corners' rays, and two
-    views at the 1.6 mm cap read 1.13 and 1.53. The whole forearm print round a slim 26 mm wrist (as tight as its layout
-    bends), its corners 0.3 mm out: about a plane 1.6 mm, over three times what it reads about the skin's curve, which is
-    accepted."""
-    pytest.importorskip("PIL")
-    import stencil_tile
-    from fiducials import stencil
-    from tatbot_session import track
-
-    tile = stencil.tile(stencil_tile.build("forearm", 0)[1])
-    ids = sorted(tile.corners)
-    seen, base_from_camera = _lifted(tile, np.eye(4), ids, radius_m=0.026, noise_m=0.0003)
-    points = np.concatenate([seen[i] for i in ids])
-    target = np.concatenate([stencil.target_corners(tile, i) for i in ids])
-    flat = stencil.kabsch(target, points)
-    off = (np.c_[target, np.ones(len(target))] @ flat.T)[:, :3] - points
-    off -= np.outer(off @ flat[:3, 2], flat[:3, 2])
-    flat_rms = float(np.sqrt(np.mean(np.sum(off ** 2, axis=1))))
-    fit = track.lifted_fit(seen, tile, base_from_camera, np.eye(4))
-    assert fit["accepted"] and fit["markers"] == len(ids) and fit["rms_m"] < 0.0006
-    assert fit["fit_radius_m"] == pytest.approx(.026, abs=.002)
-    assert flat_rms > 0.0015 and flat_rms > 3 * fit["rms_m"]
-
-
-def _placement_error(fit, moved):
-    from tatbot_session import inspect as ins
-
-    err = ins.correction_matrix(fit["tx_m"], fit["ty_m"], fit["theta_rad"]) @ moved
-    return float(np.linalg.norm(err[:2, 3])), abs(float(np.degrees(np.arctan2(err[1, 0], err[0, 0]))))
-
-
-def test_the_print_is_placed_by_its_markers_lifted_corners_whatever_the_tilt_of_the_page_it_is_put_on():
-    """2026-10-21: a fresh run's blind search stood on the last run's page, the forearm since at another place and
-    angle. Carried onto that page's plane, a print tilted 25 deg off it reads its markers shrunk and their spacing
-    short by the tilt's cosine; the corners' 3-D fit (track.lifted_fit) places it at its slide and turn in that plane
-    within 0.3 mm and 0.3 deg whatever the tilt, on a 40 mm forearm's curve too. A misread code (a marker read as
-    another id) keeps no printed distance to the rest and is left out; a lone marker a pitch from where the page puts
-    it is no placement (lone_ok)."""
-    pytest.importorskip("PIL")
-    import stencil_tile
-    from fiducials import stencil
-    from tatbot_session import inspect as ins
-    from tatbot_session import track
-
-    tile = stencil.tile(stencil_tile.build("forearm", 0)[1])
-    used = ins.rpy_matrix([0.32, 0.05, 0.03], [0.02, -0.01, -1.5])
-    moved = ins.correction_matrix(0.003, -0.002, np.radians(2.0))
-    ids = sorted(tile.corners, key=lambda i: np.linalg.norm(tile.corners[i].mean(axis=0) - [0.008, 0.016]))[:4]
-    #  ^ a 2 x 2 piece off the print's centre, as a view sees part of it
-    tilted = ins.rpy_matrix([0.008, 0.004, 0.0], [np.radians(25.0), np.radians(8.0), 0.0])     # the skin, not the page
-    for radius in (None, 0.040):
-        seen, base_from_camera = _lifted(tile, used @ np.linalg.inv(moved) @ tilted, ids, radius)
-        fit = track.lifted_fit(seen, tile, base_from_camera, used)
-        assert fit["accepted"] and fit["ids"] == sorted(ids) and fit["rms_m"] <= track.LIFTED_RMS_M
-        slide, turn = _placement_error(fit, np.linalg.inv(moved) @ ins.rpy_matrix(
-            [*(tilted[:2, 3]), 0.0], [0.0, 0.0, float(np.arctan2(tilted[1, 0], tilted[0, 0]))]))
-        assert slide < 3e-4 and turn < 0.3 and fit["tilt_deg"] > 20.0
-        if radius is None:   # the print in the camera, FK aside (a gauge hold's tip through it, track.lifted_hold)
-            truth = np.linalg.inv(base_from_camera) @ used @ np.linalg.inv(moved) @ tilted
-            at = np.c_[np.concatenate([tile.corners[i] for i in ids]), np.zeros((4 * len(ids), 1)),
-                       np.ones((4 * len(ids), 1))]
-            assert np.allclose((np.asarray(fit["cam_from_print"]) @ at.T)[:3], (truth @ at.T)[:3], atol=5e-4)
-    # as carried onto the page's plane before (each corner's x, y there): the markers shrink, the print is misplaced
-    planar = {i: (np.linalg.inv(used) @ base_from_camera @ np.c_[c, np.ones(4)].T)[:2].T for i, c in seen.items()}
-    old = stencil.fit_points(planar, tile)
-    assert old is None or not old["accepted"] or _placement_error(old, np.linalg.inv(moved) @ ins.rpy_matrix(
-        [*(tilted[:2, 3]), 0.0], [0.0, 0.0, float(np.arctan2(tilted[1, 0], tilted[0, 0]))]))[0] > 0.001
-    wrong = next(i for i in tile.corners if i not in ids)   # a marker read as another code
-    misread = {**{i: c for i, c in seen.items() if i != ids[0]}, wrong: seen[ids[0]]}
-    fit = track.lifted_fit(misread, tile, base_from_camera, used)
-    assert fit["accepted"] and wrong not in fit["ids"] and fit["markers"] == 3
-    far = ins.correction_matrix(0.02, 0.0, 0.0)               # one marker, 20 mm (over a pitch) from the page's
-    lone, cam = _lifted(tile, used @ np.linalg.inv(far), ids[:1])
-    assert not track.lifted_fit(lone, tile, cam, used)["accepted"]
-
-
-def test_a_transfer_stretched_with_the_skin_is_placed_and_a_misread_or_a_false_code_still_is_not():
-    """2026-10-21, a faded transfer on a forearm turned since it was laid: its true 15 and 23 lifted 10.4-13.9 mm a
-    side (printed 12) and their corners -2.6..+1.8 mm off their printed distances, past the 15% size and 2.5 mm
-    checks, and no view placed the print. A print stretched 12% along u and pressed 8% across it, a 2 x 2 piece, is
-    placed within 0.5 mm and 1 deg of where it lies. A code read a pitch from where it is printed (a misread) and one
-    read off the print (a false code at its printed size) are each left out, and alone place nothing; the reads of a
-    code at two places are kept apart (track._read_places), the median of each."""
-    import dataclasses
-
-    pytest.importorskip("PIL")
-    import stencil_tile
-    from fiducials import stencil
-    from tatbot_session import inspect as ins
-    from tatbot_session import track
-
-    tile = stencil.tile(stencil_tile.build("forearm", 0)[1])
-    used = ins.rpy_matrix([0.32, 0.05, 0.03], [0.02, -0.01, -1.5])
-    moved = ins.correction_matrix(0.002, 0.010, np.radians(2.0))
-    ids = sorted(tile.corners, key=lambda i: np.linalg.norm(tile.corners[i].mean(axis=0) - [0.008, 0.016]))[:4]
-    centre = np.mean([tile.corners[i].mean(axis=0) for i in ids], axis=0)
-    skin = dataclasses.replace(tile, corners={i: (c - centre) * [1.12, 0.92] + centre for i, c in tile.corners.items()})
-    seen, cam = _lifted(skin, used @ np.linalg.inv(moved), ids, 0.040)
-    fit = track.lifted_fit(seen, tile, cam, used)
-    assert fit["accepted"] and fit["ids"] == sorted(ids)
-    slide, turn = _placement_error(fit, np.linalg.inv(moved))
-    assert slide < 5e-4 and turn < 1.0
-    near = sorted(tile.corners, key=lambda i: np.linalg.norm(tile.corners[i].mean(axis=0) - tile.corners[ids[0]].mean(axis=0)))
-    other = next(i for i in near if i not in ids)   # the code of the nearest marker not in view, read at ids[0]'s place
-    misread = {(other, 0): seen[ids[0]], **{(i, 0): seen[i] for i in ids[1:]}}
-    fit = track.lifted_fit(misread, tile, cam, used)
-    assert fit["accepted"] and other not in fit["ids"] and "off the others' printed distances" in fit["why"]
-    false = seen[ids[1]] + [0.09, 0.05, 0.02]        # a code at its printed size 100 mm off, on the mat
-    fit = track.lifted_fit({**{(i, 0): seen[i] for i in ids[:2]}, (ids[2], 1): false}, tile, cam, used)
-    assert fit["accepted"] and fit["ids"] == sorted(ids[:2])
-    assert not track.lifted_fit({(ids[2], 1): false}, tile, cam, used)["accepted"]
-    square = np.array([[0.0, 0.0], [30.0, 0.0], [30.0, 30.0], [0.0, 30.0]])
-    places = track._read_places([(23, square + 640), (23, square + 641), (23, square + [1074, 584]), (12, square)])
-    assert sorted(places) == [(12, 0), (23, 0), (23, 1)] and np.allclose(places[(23, 0)], square + 640.5)
-
-
-def test_a_curved_pages_locate_view_reads_the_print_by_each_corners_depth_not_the_overheads_plane():
-    """A curved page's locate view (ArmExecutor._view_read) lifts each marker corner by its own depth: a prior 9 mm
-    over the print, as the overhead's plane stood over a forearm's skin (2026-10-19), still reads the print's 3 mm,
-    -2 mm and 2 deg; rectified onto that prior's plane, as a flat page's view is, the same view reads it mm off."""
-    from types import SimpleNamespace
-
-    from tatbot_session import inspect as ins
-    from tatbot_session.executor import ArmExecutor
-
-    used = ins.rpy_matrix([0.32, 0.05, 0.03], [0.02, -0.01, -1.5])
-    moved = ins.correction_matrix(0.003, -0.002, np.radians(2.0))
-    frame, tile = _wrist_frame(used @ moved)
-    prior = used @ ins.rpy_matrix([0.0, 0.0, 0.009], [0.0, 0.0, 0.0])
-    shown = []   # the viewer's wrist pane: the view's markers at the frame the tap published (wrist_tap)
-    cam = SimpleNamespace(raw_depth=[frame["depth"]] * 3, depth_metadata=frame["meta"], stamp_ns=1_800_000_000,
-                          k=np.asarray(frame["meta"]["color_intrinsics"]["k"]), dist=np.zeros(5),
-                          tap=SimpleNamespace(markers=shown.append, log=pytest.fail))
-    args = (cam, [frame["bgr"]] * 3, frame["base_from_camera"], prior, tile, (ins.page_extent(tile.size_m), 5.0))
-    _, sol, _ = ArmExecutor._view_read(*args, True)
-    err = ins.correction_matrix(sol["tx_m"], sol["ty_m"], sol["theta_rad"]) @ moved
-    assert np.linalg.norm(err[:2, 3]) < 3e-4 and abs(np.degrees(np.arctan2(err[1, 0], err[0, 0]))) < 0.3
-    assert sol["markers"] >= 8 and sol["sides"] == ["markers"] and len(sol["sigma"]) == 3   # as combine_views takes
-    (view,) = shown
-    assert (view["frame_ns"], view["size"], view["reading"], view["accepted"]) == (1_800_000_000, [1280, 720], "locate",
-                                                                                   True)
-    assert sorted(m["id"] for m in view["markers"] if m["fit"]) == sol["ids"] and len(view["markers"]) >= sol["markers"]
-    assert all(0 <= u < 1280 and 0 <= v < 720 for m in view["markers"] for u, v in m["corners_px"])
-    _, flat, _ = ArmExecutor._view_read(*args, False)
-    assert flat is None or np.linalg.norm([flat["tx_m"] - sol["tx_m"], flat["ty_m"] - sol["ty_m"]]) > 0.002
-
-
 def test_a_gauge_miss_is_held_to_where_the_holds_read_the_print(tmp_path):
     """The camera's FK pose puts the print ~5 mm off the page at the holds and the hovers alike, so a hover's gauge
     miss is judged by where the holds read it there (their median), with its own op's readings only: a sheet slid
@@ -353,6 +39,7 @@ def test_a_gauge_miss_is_held_to_where_the_holds_read_the_print(tmp_path):
 
     tracker = Tracker.__new__(Tracker)
     tracker.field, tracker._fed, tracker.ends, tracker.rigid = PageFilter(), 0.0, [], None
+    tracker.tracker_modes = {"wrist_tags": "fused", "overhead_tags": "fused", "constellation": "fused"}
     tracker.print_held, tracker.printed, events = [], [], []
     tracker.ex = SimpleNamespace(run_dir=tmp_path, event=lambda kind, text, op_id="": events.append(text),
                                  _timed_moves=lambda since: [])
@@ -403,6 +90,7 @@ def test_only_stroke_ends_count_toward_the_off_plan_pause(tmp_path):
 
     tracker = Tracker.__new__(Tracker)
     tracker.field, tracker._fed, tracker.ends, tracker.pending = PageFilter(), 0.0, [], []
+    tracker.tracker_modes = {"wrist_tags": "fused", "overhead_tags": "fused", "constellation": "fused"}
     tracker.off_m, tracker.off_count = 0.0015, 2
     tracker.ex = SimpleNamespace(run_dir=tmp_path, event=lambda kind, text, op_id="": None, _timed_moves=lambda since: [])
 
@@ -476,11 +164,9 @@ def test_moving_and_lift_frames_are_not_hovers_print(tmp_path):
 def test_a_frame_taken_while_a_stroke_drew_at_utc_zero_is_still_one(monkeypatch):
     """A frame's utc said whether it was taken while its stroke drew, by its truth: at a clock reading 0.0 (a
     simulator's, or a port's own epoch) the frame's skin was not read and its row was a reading at rest, which the
-    stencil watch took as its own held reading. Whether a utc is there says it, whatever it reads."""
+    constellation tracker took as its own held reading. Whether a utc is there says it, whatever it reads."""
     from tatbot_session import track
 
-    monkeypatch.setattr(track, "_fit", lambda job, *a: {"fit": "markers", "tip_m": [0.003, 0.0, 0.011], "inliers": 9,
-                                                        "rms_m": 0.0005, "accepted": True})
     monkeypatch.setattr(track, "_moving_skin", lambda job, gauged: (0.1, 0.002))
     job = {"used": np.eye(4), "curved": True, "tcp": None, "surface": np.eye(4), "move_tcp": np.eye(4)}
     drawn = track._read({**job, "utc": 0.0})
@@ -599,47 +285,6 @@ def test_the_arms_tip_is_taken_down_its_own_axis_as_the_reading_takes_the_camera
     assert np.linalg.norm(got - skin.foot(tcp[:3, 3])[0]) > 0.002   # the normal's foot stands aside
 
 
-@pytest.mark.parametrize("markers, lifted, accepted, used", [
-    (9, None, True, "map"), (3, "lifted", True, "lifted"), (3, None, False, "map"), (1, None, False, "map")])
-def test_a_thin_map_read_is_read_by_its_markers_own_depth_or_left_out(markers, lifted, accepted, used):
-    """A map rectified on a wrong field decoded 2-5 markers and its readings spread 3 mm (run 1451, 2026-11-19): a map
-    read is trusted on MAP_MIN_MARKERS markers or more; on fewer the markers' own depth reads the frame (lifted_hold,
-    no field), and a thin read neither takes is left out of the filter (not accepted)."""
-    from tatbot_session import track
-
-    mapped = {"markers": markers, "accepted": markers >= 2, "tip_m": [0.0, 0.0, 0.01]}
-    other = {"markers": 4, "accepted": True, "lifted": True, "tip_m": [0.001, 0.0, 0.01]}
-    calls = []
-    read = track.trusted_read(mapped, lambda: calls.append(1) or (other if lifted else None))
-    assert read["accepted"] is accepted and (read.get("lifted") is True) is (used == "lifted")
-    assert bool(calls) is (markers < track.MAP_MIN_MARKERS)
-
-
-def test_trusted_read_keeps_accepted_map_when_lifted_is_collinear_or_no_richer():
-    """On a curved forearm after the outline inks over the middle columns, only one column remains: a collinear 3-D
-    lifted fit rolls around that column axis and shifts the fill ~1.35 mm off the outline. Keep an accepted
-    PageSurface map read when lifted is collinear or decodes no more markers."""
-    from types import SimpleNamespace
-
-    from tatbot_session import track
-
-    mapped = {"markers": 3, "accepted": True, "tip_m": [0.0, 0.0, 0.003]}
-    collinear_lifted = {"markers": 4, "accepted": True, "lifted": True, "collinear": True, "tip_m": [0.001, -0.001, 0.0]}
-    same_count_lifted = {"markers": 3, "accepted": True, "lifted": True, "collinear": False, "tip_m": [0.001, 0.0, 0.0]}
-    assert track.trusted_read(mapped, lambda: collinear_lifted) is mapped
-    assert track.trusted_read(mapped, lambda: same_count_lifted) is mapped
-    # Without an accepted map read, lifted still runs as the fallback.
-    assert track.trusted_read(None, lambda: collinear_lifted) is collinear_lifted
-    # Verify _collinear_markers geometry on a 1-column vs 2-column marker set.
-    def sq(cx, cy):
-        return np.array([[cx - 0.006, cy - 0.006], [cx + 0.006, cy - 0.006],
-                         [cx + 0.006, cy + 0.006], [cx - 0.006, cy + 0.006]])
-    tile = SimpleNamespace(corners={302: sq(-0.022, 0.0), 306: sq(-0.022, 0.015), 310: sq(-0.022, 0.030),
-                                    303: sq(-0.007, 0.0)})
-    assert track._collinear_markers([302, 306, 310], tile) is True
-    assert track._collinear_markers([302, 306, 303], tile) is False
-
-
 def test_closed_stroke_point_at_and_after_lift_include_closing_segment(tmp_path):
     """A closed stroke returns from its last vertex to its first: point_at and after_lift off-line must include that edge."""
     from types import SimpleNamespace
@@ -673,38 +318,6 @@ def test_closed_stroke_vertices_and_length_match_the_unblended_plan(gap):
     assert geometry.stroke_length(op["points_m"], closed=True) == timelaw.polyline_length(planned)
 
 
-def test_moving_curved_frame_preserves_its_skin_gap_for_the_executor(tmp_path, monkeypatch):
-    """A moving curved frame records both skin_tilt_rad and skin_gap_m from its gauge ring, stores drawing_gap on
-    the tracker, and leaves it for the executor when after_lift drains the last frames."""
-    from types import SimpleNamespace
-
-    from tatbot_session import track
-    from tatbot_session.executor import ArmExecutor
-
-    monkeypatch.setattr(track, "_fit", lambda *a, **k: {"fit": None, "error": "no marker of the print seen"})
-    monkeypatch.setattr(track, "_gauged", lambda job: (lambda: object()))
-    monkeypatch.setattr(track.gauge, "ring", lambda frame: np.zeros((60, 3)))
-    monkeypatch.setattr(track, "_carry_skin", lambda job, ring, tcp, most: np.zeros((60, 3)))
-    monkeypatch.setattr(track.curved, "skin_tilt", lambda surface, pts: 0.03)
-    monkeypatch.setattr(track.curved, "skin_gap", lambda surface, pts: -0.028)
-    job = {"curved": True, "utc": 10.5, "surface": object(), "move_tcp": np.eye(4), "used": np.eye(4)}
-    row = track._read({**job, "depth": None, "bgr": None, "meta": {}, "cal": {}})
-    assert row["skin_tilt_rad"] == pytest.approx(0.03)
-    assert row["skin_gap_m"] == pytest.approx(-0.028)
-
-    tracker = Tracker.__new__(Tracker)
-    tracker.field, tracker._fed, tracker.ends, tracker.pending = PageFilter(), 0.0, [], []
-    tracker.drawing, tracker.drawing_tilt, tracker.drawing_gap = {}, {}, {}
-    tracker._grabs, tracker._grabber, tracker.lift_reading, tracker._drawn_end = [], None, False, {}
-    tracker.ex = SimpleNamespace(run_dir=tmp_path, event=lambda *a, **k: None, _timed_moves=lambda since: [],
-                                 SKIN_TILT_RAD=ArmExecutor.SKIN_TILT_RAD)
-    tracker._log("s0002-draw-1", "s0002", np.zeros(2), np.zeros(2), 10.5, row)
-    assert tracker.drawing_gap == {"s0002": [-0.028]}
-    assert tracker.drawing_tilt == {"s0002": (10.5, 0.03)}
-    tracker.after_lift({"id": "s0002", "points_m": [[0.0, 0.0], [0.001, 0.0]]})
-    assert tracker.drawing_gap == {"s0002": [-0.028]} and tracker.drawing_tilt == {}
-
-
 def test_resolve_modes_reads_page_context_without_fallback(tmp_path):
     """Tracker._resolve_modes calls reading_log._page_context without raising AttributeError."""
     from pathlib import Path
@@ -723,13 +336,10 @@ def test_resolve_modes_reads_page_context_without_fallback(tmp_path):
         def event(self, kind, message):
             events.append((kind, message))
 
-        def _print_tile(self):
-            return SimpleNamespace(record={"layout": "silicone-ring"})
-
     context, rule_name, resolved = Tracker._resolve_modes(FakeEx(), {})
     assert not any("fallback" in msg for _, msg in events), f"unexpected fallback: {events}"
     assert context is not None and context["surface"] == "silicon_skin" and context["site"] == "mount"
-    assert "wrist_tags" in resolved and "overhead_tags" in resolved and rule_name
+    assert resolved.get("constellation") == "fused" and rule_name
 
 
 def test_moving_gaugeless_frame_falls_back_to_print_off_m_when_print_held_is_empty():
@@ -745,34 +355,6 @@ def test_moving_gaugeless_frame_falls_back_to_print_off_m_when_print_held_is_emp
              "print_fit": [0.0, -0.0032, 0.0], "print_at": [0.0, 0.0], "print_off_m": [0.0, 0.0032]},
             "err", "s0062", 10.5)
     assert tr.drawing["s0062"][-1].print_moved_m == pytest.approx(0.0002, abs=1e-6)
-
-
-def test_print_here_confirms_look_height_and_offset_from_last_look_job(monkeypatch):
-    """Tracker.print_here lifts agreeing markers from skin_here's frame into the surface's base frame and reports
-    their median height gap over the surface and lateral offset (cancelling FK offset when print_held is populated)."""
-    from types import SimpleNamespace
-
-    from tatbot_session import track
-
-    tr = Tracker.__new__(Tracker)
-    tr.print_held = [[0.0, -0.002, 0.0]]
-    tr.ex = SimpleNamespace(_print_tile=lambda: object())
-    tr._look_job = {"used": np.eye(4), "tcp": np.eye(4), "base_from_camera": np.eye(4),
-                    "cal": {"tip_cam_m": [0.0, 0.0, 0.0]}, "tilt": None}
-    corners = np.array([[0.0, 0.0, 0.0004], [0.01, 0.0, 0.0006], [0.01, 0.01, 0.0004], [0.0, 0.01, 0.0006]])
-    monkeypatch.setattr(track, "print_read", lambda job, tile: {
-        "print_fit": [0.0, -0.0023, 0.0], "print_at": [0.0, 0.0], "print_off_m": [0.0, 0.0023],
-        "print_markers": 4, "print_sol": {"corners_cam": corners.tolist()},
-    })
-    surface = SimpleNamespace(heights_over=lambda pts: np.asarray(pts)[:, 2])
-    seen = tr.print_here(surface)
-    assert seen is not None
-    assert seen["markers"] == 4
-    assert seen["gap_m"] == pytest.approx(0.0005, abs=1e-6)
-    assert seen["off_m"] == pytest.approx(0.0003, abs=1e-6)
-    # Without agreeing markers, print_here returns None.
-    monkeypatch.setattr(track, "print_read", lambda job, tile: {"print_none": "no marker of the print read"})
-    assert tr.print_here(surface) is None
 
 
 def test_moving_gaugeless_frames_seed_per_stroke_print_baseline_after_follow():
@@ -832,24 +414,12 @@ def test_unbound_tracker_say_works_on_duck_typed_stub():
     assert stub_print.drawing["s2"][-1].print_moved_m == pytest.approx(0.0, abs=1e-6)
 
 
-def test_lifted_hold_reuses_prefound_markers_and_moving_skin_matches_two_pass(monkeypatch):
-    """`lifted_hold(..., prefound=...)` avoids a second `stencil.find` call, and single-pass `_moving_skin`
-    matches `(curved.skin_tilt, curved.skin_gap)` with one `heights_over` evaluation."""
+def test_moving_skin_matches_two_pass(monkeypatch):
+    """Single-pass `_moving_skin` matches `(curved.skin_tilt, curved.skin_gap)` with one `heights_over` evaluation."""
     from types import SimpleNamespace
 
-    from fiducials import stencil
     from tatbot_motion.surface import HeightField, PageSurface
     from tatbot_session import curved, track
-
-    frame, tile = _wrist_frame(np.eye(4))
-    prefound = stencil.find(frame["bgr"], tile, track._wrist_detector(tile))
-    assert len(prefound) >= 8
-    calls = []
-    monkeypatch.setattr(stencil, "find", lambda *a, **k: calls.append(1) or {})
-    lifted = track.lifted_hold(frame["bgr"], frame["depth"], frame["meta"], np.array([0.0, 0.0, 0.13]),
-                               frame["base_from_camera"], np.eye(4), tile, prefound=prefound)
-    assert lifted is not None and lifted["accepted"] and lifted["markers"] >= 8
-    assert calls == []
 
     rng = np.random.default_rng(42)
     xy = rng.uniform(-0.025, 0.025, size=(120, 2))
@@ -875,74 +445,6 @@ def test_lifted_hold_reuses_prefound_markers_and_moving_skin_matches_two_pass(mo
     gap_ref = curved.skin_gap(surface, pts)
     assert tilt_fast == pytest.approx(tilt_ref, abs=1e-12)
     assert gap_fast == pytest.approx(gap_ref, abs=1e-12)
-
-
-def _mini_surface_frame(mount):
-    """A known mini print on a bent field, including a black anchor missed by the violet channel."""
-    import cv2
-    import stencil_tile
-    from fiducials import stencil
-    from fiducials.detector import tag_dictionary
-    from tatbot_description import repo_root
-    from tatbot_motion.surface import HeightField, PageSurface
-    from tatbot_session import gauge
-    from tatbot_session import inspect as ins
-
-    _, record = stencil_tile.build("mini-36h11", 0)
-    tile = stencil.tile(record)
-    knots = np.arange(-0.06, 0.061, 0.01)
-    if mount == "half-v4":
-        design = json.loads((repo_root() / "cad/half-skin-mount-v4/design.json").read_text())
-        x, z = np.array(design["left_profile_mm"] + design["right_profile_mm"][1:]).T * 1e-3
-        profile = np.interp(knots, x, z)
-    else:
-        profile = np.sqrt(0.1607692**2 - knots**2) - 0.1607692
-    field = HeightField(extent=(-0.05, -0.05, 0.05, 0.05), coeffs=np.tile(profile, (4, 1)))
-    surface = PageSurface(np.eye(4), field)
-    pose = np.linalg.inv(ins.look_at(np.eye(4), (0.004, -0.002), tilt_rad=0.47, azimuth_rad=0.3, distance_m=0.14))
-    k = np.array([[700, 0, 480], [0, 700, 340], [0, 0, 1]], float)
-    dist = np.zeros(5)
-    image = np.full((680, 960, 3), 230, np.uint8)
-    dictionary = tag_dictionary(tile.family)
-    square = np.float32([[0, 0], [79, 0], [79, 79], [0, 79]])
-    draw_marker = getattr(cv2.aruco, "generateImageMarker", None) or cv2.aruco.drawMarker
-    for marker, quad in tile.corners.items():
-        uv = ins.page_to_pixel(quad, pose, np.eye(4), k, dist, surface)
-        glyph = draw_marker(dictionary, marker, 80)
-        ink = cv2.warpPerspective(glyph, cv2.getPerspectiveTransform(square, uv.astype(np.float32)),
-                                  (image.shape[1], image.shape[0]), borderValue=255) < 128
-        image[ink] = (55, 55, 55) if marker == max(tile.ids) else (120, 37, 116)
-    skin = surface.moved(pose)
-    xy = np.array([[0.009, -0.006]])
-    c, n = (a[0] for a in skin.lift(xy))
-    x, y = np.meshgrid(np.linspace(-0.021, 0.021, 44), np.linspace(-0.021, 0.021, 44))
-    ring, _ = skin.lift(xy + np.c_[x.ravel(), y.ravel()])
-    ring += n * 0.00045 * np.sin(1200 * x.ravel())[:, None]
-    frame = gauge.Frame(np.empty((0, 3)), c, n, 0.0, ring)
-    job = {"bgr": image, "surface": surface, "curved": True, "tip_cam": c + 0.009 * n,
-           "page": {"size_m": tile.size_m}, "meta": {"color_intrinsics": {"k": k, "coeffs": dist}},
-           "cal": {"axis_cam": pose[:3, 2]}, "near_m": 0.015}
-    return job, frame, pose, tile
-
-
-@pytest.mark.parametrize("mount", ["r5", "half-v4"])
-def test_mapped_wrist_matches_hold_on_curved_mini_print(mount):
-    from tatbot_session import inspect as ins
-    from tatbot_session import track
-
-    job, frame, pose, tile = _mini_surface_frame(mount)
-    markers = {}
-    ref = ins.hold_tip([job["bgr"]], [frame], job["meta"], job["tip_cam"], pose, job["page"], tile,
-                       markers=markers, surface=job["surface"], curved=True, axis_cam=job["cal"]["axis_cam"],
-                       near_m=job["near_m"])
-    fast, found = track._fit_mapped_fast(job, frame, pose, tile)
-    assert ref["accepted"] and fast["accepted"] and fast["ids"] == ref["ids"]
-    assert found.keys() == markers.keys() == tile.ids
-    for marker in markers:
-        np.testing.assert_allclose(found[marker], markers[marker], atol=1e-6, rtol=0)
-    assert np.linalg.norm(np.subtract(fast["tip_m"], ref["tip_m"])) < 5e-6
-    missing, raw = track._fit_mapped_fast({**job, "surface": None}, frame, pose, tile)
-    assert missing is None and raw.keys() == tile.ids
 
 
 def _paired_holds(xy_offsets, turn_deltas=None, *, primary_accepted=True, role="wrist_2", unused=False):
@@ -1411,28 +913,6 @@ def test_fallback_timing_provenance_exception_isolation_and_lifecycle_resets(tmp
     assert tracker._fallback_req is None
 
 
-def test_a_constellation_job_is_read_by_its_own_sticker_layout(monkeypatch):
-    """A constellation page's frame is read by its stickers' layout (the job's `tile`), as an installed print's is:
-    the fit gets that layout, never 'constellation mode' and no fit; without one it is no fit, as before."""
-    from tatbot_session import track
-
-    layout = object()
-    seen = []
-
-    def fit(job, base_from_page, gauged, markers=None):
-        seen.append(track._tile(job))
-        return {"fit": "markers", "accepted": True, "surface": True, "tip_m": [0.0, 0.0, 0.0], "margin": 1.0}
-
-    monkeypatch.setattr(track, "_TILE", None)
-    monkeypatch.setattr(track, "_fit", fit)
-    monkeypatch.setattr(track, "_vision_path", lambda: None)
-    job = {"constellation_ids": {101, 102}, "used": np.eye(4), "overhead": None, "bgr": None}
-    out = track._read({**job, "tile": layout})
-    assert out["accepted"] and out["fit"] == "markers" and seen == [layout]
-    out = track._read(job)
-    assert out["fit"] is False and out["error"] == "constellation mode" and seen == [layout]
-
-
 def test_a_frame_in_flight_as_a_move_stops_the_stroke_is_dropped_before_the_wait_not_logged_after_it(tmp_path, monkeypatch):
     """A stroke's frame (0.2 s apart) still with the workers when the overhead read the print 28.9 mm off was left for
     Tracker.close, which ran after the arm's retract and the ~9.5 s wait for the sheet to be still: its tip on the
@@ -1674,9 +1154,9 @@ def test_views_carries_mount_from_camera_without_180_flip_and_blocks_stale_prima
     assert res_stale[0]["tip_cam"] is None
 
 
-def test_resolve_modes_promotes_constellation_fused_without_breaking_stencil(tmp_path):
-    """_resolve_modes resolves constellation_scalp, promotes constellation=='fused' when page.source=='constellation',
-    and keeps legacy stencil mode as 'shadow'."""
+def test_resolve_modes_promotes_constellation_fused_and_respects_override(tmp_path):
+    """_resolve_modes resolves default constellation=='fused' on silicon_skin, promotes shadow->fused when
+    page.source=='constellation' on human_skin, and honours explicit trackers overrides."""
     from pathlib import Path
     from types import SimpleNamespace
 
@@ -1693,13 +1173,17 @@ def test_resolve_modes_promotes_constellation_fused_without_breaking_stencil(tmp
     _, _, modes_forced_off = Tracker._resolve_modes(ex_const, {"trackers": {"constellation": "off"}})
     assert modes_forced_off["constellation"] == "off"
 
-    ex_stencil = SimpleNamespace(
+    ex_default = SimpleNamespace(
         repo=repo, run_dir=tmp_path, arm="xarm", pen=SimpleNamespace(mode="ink"),
         tool_id="lutin-3rl-bugpin", sensing=SimpleNamespace(wrist="real"),
-        stack={"page": {"source": "stencil"}}, page_record={}, event=lambda *a, **k: None,
+        stack={"page": {"source": "fixed"}}, page_record={}, event=lambda *a, **k: None,
     )
-    _, _, modes_stencil = Tracker._resolve_modes(ex_stencil, {})
-    assert modes_stencil["constellation"] == "shadow"
+    _, _, modes_default = Tracker._resolve_modes(ex_default, {})
+    assert modes_default["constellation"] == "fused"
+
+    (tmp_path / "program.json").write_text(json.dumps({"substrate": "human_skin", "placement": {"site": "forearm"}}))
+    _, _, modes_human = Tracker._resolve_modes(ex_const, {})
+    assert modes_human["constellation"] == "fused"
 
 
 def _make_constellation_tracker_fixture(tmp_path, profile: str = "rigid"):
@@ -1781,7 +1265,7 @@ def test_active_constellation_tracker_drives_page_filter_with_tile_none(tmp_path
     from scipy.spatial.transform import Rotation
     from tatbot_session import track
 
-    monkeypatch.setattr(track, "_TILE", None)
+    monkeypatch.setattr(track, "_TILE", None, raising=False)
     ex, trk, corners, obs_row = _make_constellation_tracker_fixture(tmp_path, profile="rigid")
     try:
         # 1) Setup pose -> added
@@ -1828,7 +1312,7 @@ def test_active_constellation_compliant_surface_plans_warped_strokes(tmp_path, m
     from tatbot_session import track
     from tatbot_session.curved import WarpedSurface
 
-    monkeypatch.setattr(track, "_TILE", None)
+    monkeypatch.setattr(track, "_TILE", None, raising=False)
     ex, trk, corners, obs_row = _make_constellation_tracker_fixture(tmp_path, profile="forearm_medium")
     try:
         warped_corners = {m: c + (np.array([0.0, 0.0, 0.0025]) if m == 414 else np.zeros(3))
@@ -1847,27 +1331,6 @@ def test_active_constellation_compliant_surface_plans_warped_strokes(tmp_path, m
         assert len(traj.t) > 2
     finally:
         trk.readings.close()
-
-
-def test_legacy_stencil_mode_regression_with_shadow_constellation(tmp_path):
-    """Legacy stencil mode keeps _fit + shadow_constellation working identically without altering PageFilter."""
-    ex, trk, corners, obs_row = _make_constellation_tracker_fixture(tmp_path, profile="scalp_rigid")
-    trk.tracker_modes = {"wrist_tags": "fused", "overhead_tags": "fused", "constellation": "shadow"}
-    try:
-        row = {
-            **obs_row(corners),
-            "fit": "markers", "tip_m": [0.001, 0.002, 0.0], "cam_from_print": np.eye(4).tolist(),
-            "yaw_rad": 0.0, "inliers": 4, "ids": [1, 2, 3, 4], "rms_m": 0.0007, "accepted": True,
-        }
-        verdict = trk._log("s0001", "s0001", np.array([0.0, 0.0]), np.zeros(2), 1.0, row)
-        assert verdict == "added"
-        assert ex._constellation_warp is None
-        np.testing.assert_allclose(trk.field.samples[0][2], [0.001, 0.002])
-    finally:
-        trk.readings.close()
-    rows = [json.loads(line) for line in (tmp_path / "track-readings.jsonl").read_text().splitlines()]
-    assert any(r["tracker"] == "wrist_tags" and r["mode"] == "fused" for r in rows)
-    assert any(r["tracker"] == "constellation" and r["mode"] == "shadow" for r in rows)
 
 
 def test_submit_includes_fk_tcp_for_moving_fallback_constellation_camera_pose():
@@ -1906,7 +1369,7 @@ def test_executor_surface_propagates_oop_se3_and_correction_and_warp_changed(tmp
     from tatbot_session.page_filter import PageFilter
     from tatbot_session.reading_log import ReadingLog
 
-    monkeypatch.setattr(track, "_TILE", None)
+    monkeypatch.setattr(track, "_TILE", None, raising=False)
     _, _, corners, _ = _make_constellation_tracker_fixture(tmp_path, profile="forearm_medium")
     ref = ConstellationReference(corners, {m: np.zeros((4, 3)) for m in corners})
     base_frame = fit_constellation_frame(corners)
@@ -2019,7 +1482,7 @@ def test_cold_start_constellation_tracker_without_touches_routes_initial_move_to
     from tatbot_session import track
     from tatbot_session.constellation import OverheadObservation
 
-    monkeypatch.setattr(track, "_TILE", None)
+    monkeypatch.setattr(track, "_TILE", None, raising=False)
     ex, trk, corners, obs_row = _make_constellation_tracker_fixture(tmp_path, profile="rigid")
     ex.clock = SimpleNamespace(now=lambda: 10.0)
     ex._followed = lambda: np.eye(3)
@@ -2051,7 +1514,7 @@ def test_empty_wrist_with_stale_or_unstamped_overhead_is_not_accepted_for_unread
     from tatbot_session import track
     from tatbot_session.constellation import OverheadObservation
 
-    monkeypatch.setattr(track, "_TILE", None)
+    monkeypatch.setattr(track, "_TILE", None, raising=False)
     ex, trk, corners, _ = _make_constellation_tracker_fixture(tmp_path, profile="scalp_rigid")
     k = np.array([[640.0, 0.0, 640.0], [0.0, 640.0, 360.0], [0.0, 0.0, 1.0]])
     t_bc = np.eye(4)
@@ -2186,3 +1649,581 @@ def test_watch_skin_job_survives_spawn_process_pool_with_warped_surface():
                 "tilt": None,
             }
             assert pool.submit(track._watch_skin_job, job).result(timeout=30) == (None, None)
+
+
+def test_gauged_fitted_pen_fallback_requires_pen_confirmed_and_recovers_clear_nozzle(tmp_path, monkeypatch):
+    """Clear-nozzle dropout (`pen_cnt < PEN_MIN_POINTS`) in `track._gauged` / `after_lift` / moving curved reads /
+    `skin_here` falls back to `fitted_pen=True` ONLY once setup holds or `WristGauge` have seen a real pen, never
+    before (so an empty grip still fails closed), and logs `fitted_pen` and `skin_gap_m` in `track.jsonl`."""
+    from types import SimpleNamespace
+
+    from tatbot_motion.surface import HeightField, PageSurface
+    from tatbot_session import gauge, track
+    from test_gauge import _forearm_frame
+
+    raw_clear, colour_clear, meta, cal = _forearm_frame(0.040, clear=True)
+    raw_seen, colour_seen, _, _ = _forearm_frame(0.040, clear=False)
+    native = gauge.measure(raw_seen, colour_seen, meta, cal, curved=True)
+    assert native is not None
+    assert gauge.measure(raw_clear, colour_clear, meta, cal, curved=True) is None
+
+    # 1. Without pen_confirmed, _gauged fails closed on a clear-nozzle frame.
+    base_job = {"depth": raw_clear, "bgr": colour_clear, "meta": meta, "cal": cal, "curved": True}
+    g_unconfirmed = track._gauged(base_job)
+    assert g_unconfirmed() is None and not getattr(g_unconfirmed, "fitted_pen", False)
+    assert track._gauged({**base_job, "pen_confirmed": False})() is None
+
+    # 2. With pen_confirmed=True, native-pen frames succeed without invoking fitted_pen=True.
+    seen_calls = []
+    orig_measure = gauge.measure
+
+    def spy_measure(*args, **kwargs):
+        seen_calls.append(bool(kwargs.get("fitted_pen", False)))
+        return orig_measure(*args, **kwargs)
+
+    monkeypatch.setattr(gauge, "measure", spy_measure)
+    g_native = track._gauged({"depth": raw_seen, "bgr": colour_seen, "meta": meta, "cal": cal,
+                              "curved": True, "pen_confirmed": True})
+    assert g_native() is not None and g_native.fitted_pen is False
+    assert seen_calls == [False]
+
+    # 3. With pen_confirmed=True, clear-nozzle frames try native first then recover via fitted_pen=True.
+    seen_calls.clear()
+    g_recovered = track._gauged({**base_job, "pen_confirmed": True})
+    recovered = g_recovered()
+    assert recovered is not None and g_recovered.fitted_pen is True and len(recovered.pen) == 0
+    assert seen_calls == [False, True]
+    assert gauge.height(recovered, cal) == pytest.approx(gauge.height(native, cal), abs=1e-4)
+    monkeypatch.setattr(gauge, "measure", orig_measure)
+
+    # 4. Tracker._submit (after_lift + moving) & skin_here respect gauge.pen_confirmed(ex) invariant:
+    #    - empty gauge / pen_seen=False only -> no skin recovered (fails closed)
+    #    - setup hold saw pen OR WristGauge._pen_seen_in_run (persisting across mid-run re-setup) -> succeeds.
+    surface = PageSurface(np.eye(4), HeightField((-0.05, -0.05, 0.05, 0.05), np.zeros((4, 4))))
+    events = []
+    cam_pose = np.eye(4)
+    cam_pose[:3, 3] = [0.0, 0.0, -float(cal["tip_cam_m"][2])]
+
+    class _SyncPool:
+        def submit(self, fn, *args, **kwargs):
+            res = fn(*args, **kwargs)
+            return SimpleNamespace(done=lambda: True, result=lambda: res)
+
+    class _StubCam:
+        def __init__(self):
+            self.raw_depth = [raw_clear]
+            self.depth_metadata = meta
+
+        def grab_both(self, n, fresh=True):
+            return [colour_clear], [raw_clear]
+
+    def _make_tracker(ex):
+        tr = Tracker.__new__(Tracker)
+        tr.ex, tr.cam, tr.pool, tr.cal = ex, _StubCam(), _SyncPool(), cal
+        tr.tip_cam = np.asarray(cal["tip_cam_m"], float)
+        tr.views, tr._draw_views, tr._fallback_req, tr._fallback_announced = (), (), None, {}
+        tr._grab_meta, tr._pending_meta, tr._grabs, tr._grabber = {}, {}, [], None
+        tr.pending, tr.ends, tr.print_held, tr.printed, tr._stroke_print = [], [], [], [], {}
+        tr.drawing, tr.drawing_tilt, tr.drawing_gap = {}, {}, {}
+        tr.drawing_tilt_step, tr._tilt_prev = {}, {}
+        tr.wide, tr.skin, tr.hover_frames, tr.lift_reading, tr._drawn_end = [], None, 1, True, {}
+        tr.field, tr._fed, tr.correcting, tr._port = PageFilter(), 0.0, True, None
+        tr._timing_applied, tr.readings = {}, None
+        tr.constellation = SimpleNamespace(active_marker_ids=lambda: {414, 415, 444, 445})
+        tr._constellation_t0 = 0.0
+        tr.tracker_modes = {"constellation": "fused"}
+        tr._camera = lambda q: cam_pose
+        tr._overhead = lambda used: None
+        tr._solve_constellation_for_log = lambda t, row, role, tcp_2d: row.update(
+            tip_m=[0.0, 0.0, 0.012], inliers=4, rms_m=0.0002, accepted=True, fit="constellation",
+        )
+        return tr
+
+    def _make_ex(page_record, *, pen_seen_in_run=False):
+        wg = gauge.WristGauge(None)
+        wg._pen_seen_in_run = pen_seen_in_run
+        ex = SimpleNamespace(
+            run_dir=tmp_path,
+            stack={"page": {"source": "constellation", "size_m": [0.083, 0.127],
+                            "clear_m": [0.07, 0.11], "track": {}}},
+            used=lambda: np.eye(4), _curved=lambda: True, surface=lambda: surface,
+            kin=SimpleNamespace(fk=lambda q: np.eye(4)), io=SimpleNamespace(q=np.zeros(7)),
+            skin_tilt=lambda: None, _followed=lambda: np.eye(3),
+            clock=SimpleNamespace(now=lambda: 10.0), _timed_moves=lambda since: [],
+            event=lambda kind, text, op_id="": events.append((kind, text)),
+            page_record=page_record, sensing=wg, SKIN_TILT_RAD=np.radians(15.0),
+        )
+        wg.ex = ex
+        return ex
+
+    (tmp_path / "track").mkdir(exist_ok=True)
+
+    # Unconfirmed cases: empty gauge and pen_seen=False-only must both fail closed on skin recovery.
+    for unconfirmed_record in ({"gauge": []}, {"gauge": [{"touch": 0, "pen_seen": False}]}):
+        tr_bad = _make_tracker(_make_ex(unconfirmed_record, pen_seen_in_run=False))
+        assert tr_bad.skin_here() is None
+        tr_bad.after_lift({"id": "s0001", "points_m": [[0.0, 0.0], [0.01, 0.0]]})
+        tr_bad.drain(wait=True)
+        row_bad = json.loads((tmp_path / "track.jsonl").read_text().splitlines()[-1])
+        assert row_bad.get("skin_gap_m") is None and "fitted_pen" not in row_bad
+
+    # Confirmed via setup hold OR via WristGauge._pen_seen_in_run after mid-run re-setup (empty page_record).
+    for page_rec, in_run in (({"gauge": [{"touch": 0}]}, False), ({"gauge": []}, True)):
+        events.clear()
+        tr_ok = _make_tracker(_make_ex(page_rec, pen_seen_in_run=in_run))
+        skin = tr_ok.skin_here()
+        assert skin is not None and len(skin) >= 50 and tr_ok._look_fitted_pen is True
+        tr_ok.after_lift({"id": "s0002", "points_m": [[0.0, 0.0], [0.01, 0.0]]})
+        tr_ok.drain(wait=True)
+        row_lift = json.loads((tmp_path / "track.jsonl").read_text().splitlines()[-1])
+        assert row_lift.get("accepted") is True and row_lift.get("fitted_pen") is True
+        assert row_lift.get("skin_gap_m") is not None
+        assert any("(fitted pen)" in text for _, text in events)
+        # Moving curved frame also recovers via fitted_pen=True and records skin_gap_m.
+        tr_ok._submit("s0002-draw-1", np.zeros(2), colour_clear, raw_clear, meta, np.zeros(7),
+                      keep=False, op_id="s0002", at=(10.5, 100.5))
+        tr_ok.drain(wait=True)
+        row_mov = json.loads((tmp_path / "track.jsonl").read_text().splitlines()[-1])
+        assert row_mov.get("accepted") is True and row_mov.get("fitted_pen") is True
+        assert row_mov.get("skin_gap_m") is not None and "s0002" in tr_ok.drawing_gap
+
+
+def _render_constellation_bgr(corners_base: dict[int, np.ndarray], t_bc: np.ndarray, k: np.ndarray,
+                              size_hw: tuple[int, int] = (720, 1280)) -> np.ndarray:
+    import cv2
+    from tatbot_session.constellation import CameraIntrinsics, project_points
+
+    h, w = size_hw
+    bgr = np.full((h, w, 3), 230, dtype=np.uint8)
+    aruco = cv2.aruco
+    dictionary = (aruco.getPredefinedDictionary(aruco.DICT_APRILTAG_36h11)
+                  if hasattr(aruco, "getPredefinedDictionary") else aruco.Dictionary_get(aruco.DICT_APRILTAG_36h11))
+    intr = CameraIntrinsics(k)
+    src_pts = np.array([[-0.5, -0.5], [119.5, -0.5], [119.5, 119.5], [-0.5, 119.5]], dtype=np.float32)
+    for mid, c4 in corners_base.items():
+        tag = np.zeros((120, 120), dtype=np.uint8)
+        if hasattr(aruco, "generateImageMarker"):
+            aruco.generateImageMarker(dictionary, int(mid), 120, tag, 1)
+        else:
+            aruco.drawMarker(dictionary, int(mid), 120, tag, 1)
+        tag_bgr = cv2.cvtColor(tag, cv2.COLOR_GRAY2BGR)
+        dst_pts = project_points(c4, t_bc, intr).astype(np.float32)
+        homography = cv2.getPerspectiveTransform(src_pts, dst_pts)
+        mask = np.zeros((h, w), dtype=np.uint8)
+        cv2.fillConvexPoly(mask, np.round(dst_pts).astype(np.int32), 255)
+        warped = cv2.warpPerspective(tag_bgr, homography, (w, h))
+        bgr[mask > 0] = warped[mask > 0]
+    return bgr
+
+
+def test_constellation_here_confirms_look_height_and_offset_from_last_look_job(tmp_path):
+    """Tracker.constellation_here detects constellation stickers in skin_here's frame, solves their 3D pose, and
+    reports median height gap over `surface` and lateral offset from `used` (or None with < 2 markers)."""
+    from types import SimpleNamespace
+
+    from tatbot_session.constellation import ConstellationReference
+
+    ex, trk, raw_corners, _ = _make_constellation_tracker_fixture(tmp_path, profile="scalp_rigid")
+    try:
+        corners = {m: c[[3, 2, 1, 0]] for m, c in raw_corners.items()}
+        ref = ConstellationReference(corners, {m: np.zeros((4, 3)) for m in corners})
+        trk.set_constellation(ref, profile="scalp_rigid", t0=0.0)
+
+        k = np.array([[640.0, 0.0, 640.0], [0.0, 640.0, 360.0], [0.0, 0.0, 1.0]])
+        t_bc = np.eye(4)
+        t_bc[:3, :3] = np.diag([1.0, -1.0, -1.0])
+        t_bc[:3, 3] = [0.315, 0.095, 0.22]
+        meta = {"color_intrinsics": {"k": k.tolist(), "coeffs": [0.0] * 5}}
+        surface = SimpleNamespace(heights_over=lambda pts: np.asarray(pts)[:, 2] - ex.used()[2, 3])
+
+        # 1) Unshifted constellation at setup height -> confirms with ~0 gap and ~0 lateral offset
+        trk._look_job = {
+            "bgr": _render_constellation_bgr(corners, t_bc, k),
+            "depth": None, "meta": meta, "cal": {}, "used": ex.used(), "base_from_camera": t_bc,
+        }
+        seen0 = trk.constellation_here(surface)
+        assert seen0 is not None
+        assert seen0["markers"] == 4
+        assert seen0["gap_m"] == pytest.approx(0.0, abs=1e-3)
+        assert seen0["off_m"] == pytest.approx(0.0, abs=5e-4)
+
+        # 2) Shifted +3 mm X laterally and +6 mm Z normal -> reports matching lateral offset and height gap
+        moved = {m: c + np.array([0.003, 0.0, 0.006]) for m, c in corners.items()}
+        trk._look_job["bgr"] = _render_constellation_bgr(moved, t_bc, k)
+        seen1 = trk.constellation_here(surface)
+        assert seen1 is not None
+        assert seen1["markers"] == 4
+        assert seen1["gap_m"] == pytest.approx(0.006, abs=1e-3)
+        assert seen1["off_m"] == pytest.approx(0.003, abs=8e-4)
+
+        # 3) Blank frame (< 2 markers) -> returns None
+        trk._look_job["bgr"] = np.full((720, 1280, 3), 230, dtype=np.uint8)
+        assert trk.constellation_here(surface) is None
+    finally:
+        trk.readings.close()
+
+
+def test_fit_skin_plane_rejects_grazing_outliers():
+    """MAD-trimmed plane fitting resists grazing-angle / sticker-edge depth outliers on curved limbs."""
+    from tatbot_session import curved
+
+    rng = np.random.default_rng(7)
+    angles = np.linspace(0.0, 2.0 * np.pi, 180, endpoint=False)
+    radii = rng.uniform(0.008, 0.015, size=len(angles))
+    xy = np.column_stack((radii * np.cos(angles), radii * np.sin(angles)))
+    # Clean flat residual (0.5 deg slope + 0.1 mm noise) plus 12% rim outliers (+6 mm on +x edge).
+    h = 0.001 + 0.0087 * xy[:, 0] + rng.normal(0.0, 0.0001, size=len(xy))
+    outlier_mask = (xy[:, 0] > 0.010) & (np.arange(len(xy)) % 2 == 0)
+    h[outlier_mask] += 0.006
+    # Unweighted OLS is pulled past 4 deg; MAD-trimmed _fit_skin_plane recovers the true ~0.5 deg slope.
+    ols = np.linalg.lstsq(np.column_stack((np.ones(len(xy)), xy)), h, rcond=None)[0]
+    assert np.degrees(np.arctan(np.hypot(ols[1], ols[2]))) > 4.0
+    slope = curved._fit_skin_plane(xy, h)
+    assert slope is not None
+    assert np.degrees(np.arctan(np.hypot(slope[0], slope[1]))) == pytest.approx(0.5, abs=0.4)
+
+
+def test_tilt_step_ignores_settling_into_level_band():
+    """A noisy descend frame (5.0 deg) settling into the level band (<= 2.5 deg) does not false-trip,
+    while real outward tilts and sign-reversing tilts still trip immediately."""
+    from types import SimpleNamespace
+
+    trk = Tracker.__new__(Tracker)
+    trk.ex = SimpleNamespace(SKIN_TILT_STEP_RAD=np.radians(4.0), MOVED_RAD=np.radians(5.0))
+    trk.stroke_s = 0.5
+    trk.drawing_tilt_step, trk._tilt_prev = {}, {}
+
+    # Forearm descend signature: 4.99 deg -> 1.75 deg (settling into level band <= 2.5 deg).
+    Tracker._record_tilt_step(trk, "s0002", 10.0, np.radians(4.99), (0.01154, -0.08652))
+    Tracker._record_tilt_step(trk, "s0002", 10.5, np.radians(1.75), (0.03061, 0.00142))
+    assert "s0002" not in trk.drawing_tilt_step
+
+    # Real outward tilt from 1.75 deg -> 7.2 deg still trips.
+    Tracker._record_tilt_step(trk, "s0002", 11.0, np.radians(7.2), (0.03061, 0.122))
+    assert "s0002" in trk.drawing_tilt_step
+
+    # Sign-reversing +2.5 deg -> -2.5 deg (tilt == prev, not settling) still trips.
+    Tracker._record_tilt_step(trk, "s0003", 20.0, np.radians(2.5), (float(np.tan(np.radians(2.5))), 0.0))
+    Tracker._record_tilt_step(trk, "s0003", 20.5, np.radians(2.5), (-float(np.tan(np.radians(2.5))), 0.0))
+    assert "s0003" in trk.drawing_tilt_step
+
+    # With an accepted >=2-marker constellation lock, single-frame 6.5 deg D405 jitter does not false-trip,
+    # while a > 8.0 deg jump still stops immediately.
+    Tracker._record_tilt_step(trk, "s0004", 30.0, np.radians(0.6), (0.0, -0.011), constellation_locked=True)
+    Tracker._record_tilt_step(trk, "s0004", 30.5, np.radians(6.1), (-0.025, -0.103), constellation_locked=True)
+    assert "s0004" not in trk.drawing_tilt_step
+    Tracker._record_tilt_step(trk, "s0004", 31.0, np.radians(15.0), (-0.025, -0.268), constellation_locked=True)
+    assert "s0004" in trk.drawing_tilt_step
+
+
+def test_tracker_sample_does_not_leak_turn_on_held_reading_and_applies_on_confirm():
+    """Tracker._sample must not leak PageFilter.x[2] via turn() when add() holds an unconfirmed reading,
+    and must apply turn cleanly once a second view confirms the move (or leave x[2] clean if still)."""
+    import copy
+    from types import SimpleNamespace
+
+    from tatbot_session.page_filter import PageFilter
+
+    def make_tracker():
+        trk = Tracker.__new__(Tracker)
+        trk.tracker_modes = {"constellation": "fused", "wrist_tags": "off", "overhead_tags": "off"}
+        trk.field = PageFilter(centre=(0.00012, 0.00005), hold_m=0.0015)
+        trk.readings = None
+        trk.ex = SimpleNamespace()
+        trk._feed = lambda t: None
+        return trk
+
+    u1 = np.array([-0.022317, -0.017689])
+    r1 = np.array([-0.023651, -0.023754])
+    u2 = np.array([-0.022287, -0.010041])
+    r2 = np.array([-0.023524, -0.023807])
+
+    trk = make_tracker()
+    row1 = {"fit": "constellation", "yaw_rad": -0.20545, "inliers": 5, "rms_m": 0.000206}
+    assert trk._sample(17.125, u1, r1, row1, np.eye(3), True) == "held"
+    assert "turned" not in row1
+    assert trk.field.x[2] == pytest.approx(0.0, abs=1e-12)
+
+    # Confirming second view applies the turn and reports turned=True.
+    trk_move = make_tracker()
+    trk_move.field = copy.deepcopy(trk.field)
+    row2 = {"fit": "constellation", "yaw_rad": -0.20966, "inliers": 4, "rms_m": 0.00019}
+    assert trk_move._sample(19.120, u2, r2, row2, np.eye(3), True) == "moved"
+    assert row2.get("turned") is True
+    assert trk_move.field.x[2] == pytest.approx(-0.21, abs=0.02)
+
+    # Single-frame outlier on a still skin leaves x[2] near 0 when hover2 reads still.
+    row_still = {"fit": "constellation", "yaw_rad": 0.001, "inliers": 5, "rms_m": 0.0002}
+    assert trk._sample(19.0, u2, np.array([0.0001, -0.0001]), row_still, np.eye(3), True) == "added"
+    assert "turned" not in row_still
+    assert abs(trk.field.x[2]) < 1e-3
+
+
+def _roll_about_frame_x(frame: np.ndarray, deg: float) -> np.ndarray:
+    """Rigid 4x4 transform rolling `deg` about `frame`'s local x axis through its origin."""
+    from scipy.spatial.transform import Rotation
+
+    r_local = Rotation.from_euler("x", deg, degrees=True).as_matrix()
+    m_local = np.eye(4, dtype=float)
+    m_local[:3, :3] = r_local
+    return frame @ m_local @ np.linalg.inv(frame)
+
+
+def test_moving_skin_watch_uses_unwarped_setup_surface_and_does_not_veto_overhead(tmp_path, monkeypatch):
+    """Moving-frame skin-tilt fitting must use the unwarped setup PageSurface rather than live WarpedSurface so a
+    mid-stroke roll split across frames still trips SKIN_TILT_STEP_RAD and never installs a ~0 deg _skin_level veto
+    against overhead tilt, while non-moving hovers keep ex.surface() (WarpedSurface)."""
+    from concurrent.futures import Future
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from tatbot_motion.surface import HeightField, PageSurface
+    from tatbot_session import gauge, track
+    from tatbot_session.constellation import (
+        ConstellationReference,
+        OverheadObservation,
+        fit_constellation_frame,
+        project_points,
+    )
+    from tatbot_session.curved import WarpedSurface
+    from tatbot_session.executor import ArmExecutor
+    from tatbot_session.page_filter import PageFilter
+    from tatbot_session.reading_log import ReadingLog
+
+    monkeypatch.setattr(track, "_TILE", None, raising=False)
+    _, _, corners, _ = _make_constellation_tracker_fixture(tmp_path, profile="scalp_rigid")
+    ref = ConstellationReference(corners, {m: np.zeros((4, 3)) for m in corners})
+    base_frame = fit_constellation_frame(corners)
+    k = np.array([[640.0, 0.0, 640.0], [0.0, 640.0, 360.0], [0.0, 0.0, 1.0]])
+    intr = track.CameraIntrinsics(k)
+    t_bc = np.eye(4, dtype=float)
+    t_bc[:3, :3] = np.diag([1.0, -1.0, -1.0])
+    t_bc[:3, 3] = base_frame[:3, 3] + np.array([0.0, 0.0, 0.22])
+    t_tcp = base_frame.copy()
+    t_tcp[:3, 2] = -base_frame[:3, 2]
+    t_tcp[:3, 3] = base_frame[:3, 3] + base_frame[:3, 2] * 0.002
+    cal = {"tip_cam_m": (np.linalg.inv(t_bc) @ np.r_[t_tcp[:3, 3], 1.0])[:3].tolist()}
+    meta = {"color_intrinsics": {"k": k.tolist(), "coeffs": [0.0] * 5}}
+
+    now_box = [10.0]
+    ov_poses: list[tuple[float, np.ndarray]] = []
+    ov_obs_box = [None]
+    ex = ArmExecutor.__new__(ArmExecutor)
+    ex.repo = Path(__file__).resolve().parents[3]
+    ex.run_dir = tmp_path
+    ex.arm = "xarm"
+    ex.tool_id = None
+    ex.pen = SimpleNamespace(mode="ink")
+    ex.stack = {"page": {"source": "constellation", "size_m": [0.083, 0.127], "clear_m": [0.07, 0.11],
+                         "trim": {"xarm": [0.0, 0.0]}, "surface": {"mode": "fitted"},
+                         "track": {"mode": "correct", "stop_m": 0.005, "stroke_s": 0.5}}}
+    ex.camera = base_frame.copy()
+    ex.overhead = base_frame.copy()
+    ex.overhead_at = 0.0
+    ex.inked_at = 0.0
+    ex._hover_at = 0.0
+    ex._skin_since = 0.0
+    ex._skin_level = (-np.inf, 0.0)
+    ex.slid = np.eye(4, dtype=float)
+    ex.correction = np.eye(4, dtype=float)
+    ex.surface_field = HeightField((-0.05, -0.05, 0.05, 0.05))
+    ex._surface_chart = None
+    ex.surface_source = None
+    ex.marks = None
+    ex._constellation_warp = None
+    ex._constellation_ref = ref
+    ex._constellation_profile = "scalp_rigid"
+    ex.page_record = {"source": "constellation", "gauge": [{"touch": 0}]}
+    ex._sensing = SimpleNamespace(wrist="sim")
+    ex._stack_sensing = None
+    ex.clock = SimpleNamespace(now=lambda: now_box[0], utc=lambda: 100.0 + now_box[0])
+    ex.kin = SimpleNamespace(fk=lambda q: t_tcp.copy(), frame=lambda q, frame: t_bc.copy())
+    ex.node = SimpleNamespace(
+        constellation_overhead=lambda *a, **kw: ov_obs_box[0],
+        event=lambda *a, **kw: None,
+    )
+    ex.event = lambda *a, **kw: None
+    ex._constellation_overhead_poses = lambda since: [(t, p) for t, p in ov_poses if t >= since]
+
+    submitted_surfaces: list[tuple[bool, object]] = []
+
+    class _SyncPool:
+        def submit(self, fn, job):
+            submitted_surfaces.append((job.get("utc") is not None, job.get("surface")))
+            fut = Future()
+            fut.set_result(fn(job))
+            return fut
+
+    trk = track.Tracker.__new__(track.Tracker)
+    trk.ex = ex
+    trk.cal = cal
+    trk.tip_cam = np.asarray(cal["tip_cam_m"], float)
+    trk.pool = _SyncPool()
+    trk.field = PageFilter()
+    trk._fed = 0.0
+    trk.stroke_s = 0.5
+    trk.correcting = True
+    trk.pending = []
+    trk.ends, trk.print_held, trk.printed, trk._stroke_print = [], [], [], {}
+    trk.drawing, trk.drawing_tilt, trk.drawing_gap = {}, {}, {}
+    trk.drawing_tilt_step, trk._tilt_prev = {}, {}
+    trk.views, trk._draw_views = (), ()
+    trk._pending_meta, trk._fallback_req, trk._fallback_announced = {}, None, {}
+    trk._drawn_end, trk._viewing, trk.lift_reading, trk.hover_print_gap = {}, False, True, None
+    trk.skin, trk.wide, trk.drawn_far = None, [], None
+    trk.seed_apart = frozenset()
+    trk.tracker_modes = {"wrist_tags": "off", "overhead_tags": "off", "constellation": "fused"}
+    trk.constellation = None
+    trk._constellation_t0 = 0.0
+    trk.set_constellation(ref, profile="scalp_rigid", t0=0.0)
+    trk.readings = ReadingLog(ex, "wrist-gauge-xarm-wrist_1.json", [])
+    trk._port = SimpleNamespace(turn=None)
+    ex.tracker = trk
+
+    xs, ys = np.meshgrid(np.linspace(-0.02, 0.02, 10), np.linspace(-0.02, 0.02, 10))
+    ring_local = np.column_stack([xs.ravel(), ys.ravel(), np.zeros(xs.size), np.ones(xs.size)])
+    inv_t_bc = np.linalg.inv(t_bc)
+    roll_state = [0.0]
+
+    def _ring_for_roll(_frame, **_kw):
+        m_roll = _roll_about_frame_x(base_frame, roll_state[0])
+        pts_base = (m_roll @ base_frame @ ring_local.T)[:3].T
+        return (inv_t_bc @ np.c_[pts_base, np.ones(len(pts_base))].T)[:3].T
+
+    def _detect_rolled(_bgr, allowed_ids):
+        m_roll = _roll_about_frame_x(base_frame, roll_state[0])
+        out = {}
+        for m, c4 in corners.items():
+            if m in allowed_ids:
+                moved_c4 = (m_roll @ np.c_[c4, np.ones(len(c4))].T)[:3].T
+                out[m] = project_points(moved_c4, t_bc, intr)
+        return out
+
+    monkeypatch.setattr(gauge, "measure", lambda *a, **kw: object())
+    monkeypatch.setattr(gauge, "ring", _ring_for_roll)
+    monkeypatch.setattr(track, "_detect_constellation_markers", _detect_rolled)
+    (tmp_path / "track").mkdir(exist_ok=True)
+
+    def _step_moving(op_id: str, idx: int, t_s: float, deg: float):
+        now_box[0] = t_s
+        roll_state[0] = deg
+        m_roll = _roll_about_frame_x(base_frame, deg)
+        moved = {m: (m_roll @ np.c_[c4, np.ones(len(c4))].T)[:3].T for m, c4 in corners.items()}
+        ov_obs_box[0] = OverheadObservation(moved, captured_at=t_s)
+        trk._submit(f"{op_id}-draw-{idx}", np.zeros(2), np.zeros((4, 4, 3), np.uint8), None, meta, np.zeros(7),
+                    keep=False, op_id=op_id, at=(t_s, 100.0 + t_s))
+        trk.drain(wait=True)
+        return json.loads((tmp_path / "track.jsonl").read_text().splitlines()[-1])
+
+    try:
+        # 1) Exact vh1 split-phase roll (0 -> 3.25 -> 8.0 -> 8.0 deg): frame 1 warps ex._constellation_warp to 3.25 deg;
+        #    frame 2 must still measure cumulative 8.0 deg against unwarped setup surface (not incremental 4.75 deg)
+        #    and record constellation_oop_tilt (> MOVED_RAD = 5 deg); frame 3 must still measure 8.0 deg (never ~0 deg
+        #    settling_level / overhead veto!).
+        r0 = _step_moving("s0002", 0, 10.0, 0.0)
+        assert np.degrees(r0["skin_tilt_rad"]) == pytest.approx(0.0, abs=0.1)
+        r1 = _step_moving("s0002", 1, 10.5, 3.25)
+        assert np.degrees(r1["skin_tilt_rad"]) == pytest.approx(3.25, abs=0.2)
+        assert ex._constellation_warp is not None and ex._constellation_warp.locked
+        assert isinstance(ex.surface(), WarpedSurface)
+        assert "s0002" not in trk.drawing_tilt_step
+        assert trk.constellation_oop_tilt is None
+
+        r2 = _step_moving("s0002", 2, 11.0, 8.0)
+        assert np.degrees(r2["skin_tilt_rad"]) == pytest.approx(8.0, abs=0.3)
+        assert trk.constellation_oop_tilt is not None
+        assert np.degrees(trk.constellation_oop_tilt[1]) == pytest.approx(8.0, abs=0.3)
+        assert isinstance(submitted_surfaces[-1][1], PageSurface)
+
+        r3 = _step_moving("s0002", 3, 11.5, 8.0)
+        assert np.degrees(r3["skin_tilt_rad"]) == pytest.approx(8.0, abs=0.3)
+        ex._sync_skin_level("s0002")
+        m_8 = _roll_about_frame_x(base_frame, 8.0)
+        ov_poses[:] = [(10.8, m_8), (11.2, m_8), (11.6, m_8)]
+        now_box[0] = 11.6
+        seen = ex._seen_off_constellation(np.array([[-0.01, 0.0], [0.01, 0.0]]))
+        assert seen is not None and "tilted" in seen
+
+        # 1b) Under active constellation (2 * SKIN_TILT_STEP_RAD = 8.0 deg depth step gate), a 3.25 -> 12.0 deg split
+        #     roll must still trip drawing_tilt_step (cumulative step 8.75 > 8.0 deg, whereas warped incremental step
+        #     8.75 - 3.25 = 5.5 deg would miss).
+        trk.start_stroke("s0002b")
+        ex._constellation_warp = None
+        trk.set_constellation(ref, profile="scalp_rigid", t0=0.0)
+        trk.constellation_oop_tilt = None
+        _step_moving("s0002b", 0, 15.0, 0.0)
+        _step_moving("s0002b", 1, 15.5, 3.25)
+        r2b = _step_moving("s0002b", 2, 16.0, 12.0)
+        assert np.degrees(r2b["skin_tilt_rad"]) == pytest.approx(12.0, abs=0.4)
+        assert "s0002b" in trk.drawing_tilt_step
+        assert np.degrees(trk.drawing_tilt_step["s0002b"][1]) == pytest.approx(8.75, abs=0.4)
+
+        # 2) Sub-step split (0 -> 3.8 -> 7.6 -> 7.6 deg, both steps < 4.0 deg): overhead tilt must NOT be vetoed.
+        trk.start_stroke("s0003")
+        ex._constellation_warp = None
+        trk.set_constellation(ref, profile="scalp_rigid", t0=0.0)
+        ex._skin_level = (-np.inf, 0.0)
+        _step_moving("s0003", 0, 20.0, 0.0)
+        _step_moving("s0003", 1, 20.5, 3.8)
+        _step_moving("s0003", 2, 21.0, 7.6)
+        r3_sub = _step_moving("s0003", 3, 21.5, 7.6)
+        assert np.degrees(r3_sub["skin_tilt_rad"]) == pytest.approx(7.6, abs=0.3)
+        ex._sync_skin_level("s0003")
+        assert np.degrees(ex._skin_level[1]) > 5.0
+        m_76 = _roll_about_frame_x(base_frame, 7.6)
+        ov_poses[:] = [(20.8, m_76), (21.2, m_76), (21.6, m_76)]
+        now_box[0] = 21.6
+        seen_sub = ex._seen_off_constellation(np.array([[-0.01, 0.0], [0.01, 0.0]]))
+        assert seen_sub is not None and "tilted" in seen_sub
+
+        # 3) Non-moving hover _submit (at=None) keeps ex.surface() (WarpedSurface), while _skin_tilted uses
+        #    unwarped setup_surface() so a rolled warp cannot cause _skin_tilted to install a ~0 deg level veto.
+        trk._submit("s0003-hover", np.zeros(2), np.zeros((4, 4, 3), np.uint8), None, meta, np.zeros(7),
+                    keep=False, op_id="s0003", at=None)
+        trk.drain(wait=True)
+        assert submitted_surfaces[-1][0] is False
+        assert isinstance(submitted_surfaces[-1][1], WarpedSurface)
+
+        pts_rolled_base = (m_76 @ base_frame @ ring_local.T)[:3].T
+        now_box[0] = 22.0
+        ex._skin_tilted(pts_rolled_base)
+        assert np.degrees(ex._skin_level[1]) == pytest.approx(7.6, abs=0.3)
+        seen_after_hover = ex._seen_off_constellation(np.array([[-0.01, 0.0], [0.01, 0.0]]))
+        assert seen_after_hover is not None and "tilted" in seen_after_hover
+
+        # 4) Accepted constellation solve with >= TURN_MARKERS and OOP tilt > MOVED_RAD records
+        #    constellation_oop_tilt and trips _take_skin_stop (catching lift/between-stroke rolls even when
+        #    overhead is occluded), while <= MOVED_RAD or < TURN_MARKERS does not trip.
+        trk.drawing_tilt_step.clear()
+        trk.drawing_gap.clear()
+        trk.constellation_oop_tilt = None
+        ex._afresh = False
+        roll_state[0] = 3.25
+        m_325 = _roll_about_frame_x(base_frame, 3.25)
+        ov_obs_box[0] = OverheadObservation(
+            {m: (m_325 @ np.c_[c4, np.ones(len(c4))].T)[:3].T for m, c4 in corners.items()},
+            captured_at=23.0,
+        )
+        now_box[0] = 23.0
+        trk._submit("s0008", np.zeros(2), np.zeros((4, 4, 3), np.uint8), None, meta, np.zeros(7),
+                    keep=False, op_id="s0008", at=None)
+        trk.drain(wait=True)
+        assert trk.constellation_oop_tilt is None
+
+        roll_state[0] = 8.0
+        ov_obs_box[0] = OverheadObservation(
+            {m: (m_8 @ np.c_[c4, np.ones(len(c4))].T)[:3].T for m, c4 in corners.items()},
+            captured_at=24.0,
+        )
+        now_box[0] = 24.0
+        trk._submit("s0008", np.zeros(2), np.zeros((4, 4, 3), np.uint8), None, meta, np.zeros(7),
+                    keep=False, op_id="s0008", at=None)
+        trk.drain(wait=True)
+        assert trk.constellation_oop_tilt is not None
+        assert np.degrees(trk.constellation_oop_tilt[1]) == pytest.approx(8.0, abs=0.3)
+        why_oop = ex._take_skin_stop(ahead="s0030")
+        assert why_oop is not None and "out of plane" in why_oop
+        assert trk.constellation_oop_tilt is None and ex._afresh is True
+    finally:
+        trk.readings.close()
+

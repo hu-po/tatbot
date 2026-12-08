@@ -103,3 +103,16 @@ jobs:
           uv run --no-project --python 3.12 --with numpy --with scipy --with pytest \
             --with-editable python/tatbot_contracts --with-editable python/tatbot_surface \
             pytest -ra python/tatbot_surface/tests
+
+  mcp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+      - name: MCP server
+        run: |
+          uv run --locked --python 3.12 --project python/tatbot_mcp --extra dev \
+            pytest -q python/tatbot_mcp/tests

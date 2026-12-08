@@ -26,7 +26,6 @@ estop
 robot
 tools
 vision
-stencil-frames
 fiducials
 palette
 inkmap

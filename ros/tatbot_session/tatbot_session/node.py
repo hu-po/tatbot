@@ -28,8 +28,6 @@ from pathlib import Path
 import numpy as np
 import rclpy
 from geometry_msgs.msg import PoseWithCovarianceStamped
-from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
-from rcl_interfaces.srv import SetParameters
 from rclpy.action import ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
@@ -206,13 +204,10 @@ class SessionNode(Node):
         self.tf = Buffer()
         self.tf_listener = TransformListener(self.tf, self)
         self.pages: dict[str, Page] = {}
-        self.page_in_view: dict[str, collections.deque] = {}  # pattern_id -> (self.clock time, the sheets a lost turn read)
-        self.page_at = self.create_client(SetParameters, f"/{names.BRIDGE_NODE}/set_parameters", callback_group=self.cb)
         self.page_measured_at: dict[str, float] = {}  # pattern_id -> self.clock time of its last measured pose
         self.page_stamp_ns: dict[str, int] = {}  # last accepted raw exposure per pattern
         self.retired_page_stamp_ns = 0  # latest exposure from the configured page before a move
         self.body, self.body_warned = body.Watch(), False   # the overhead's arm and hand joints, for a wait's log alone
-        self.page_history: dict[str, collections.deque] = {}  # pattern_id -> (self.clock time, Page, its page_marks) of the newest measured
         self._obs_lock = threading.Lock()
         self._head_pose: tuple[str, np.ndarray, float, float, int, float] | None = None
         self._head_stamp_ns: int = 0
@@ -314,8 +309,6 @@ class SessionNode(Node):
 
     def _on_page(self, msg: Page) -> None:
         _note_body_turns(self, msg)
-        if msg.source == Page.SOURCE_LOST and (seen := geometry.sheets_in_view(msg.support_json)) is not None:
-            self.page_in_view.setdefault(msg.pattern_id, collections.deque(maxlen=20)).append((self.clock.now(), seen))
         captured = None
         if msg.source == Page.SOURCE_MEASURED:
             # The bridge stamps measured poses at exposure. Compare the two ROS times before
@@ -332,9 +325,6 @@ class SessionNode(Node):
         if captured is not None:
             self.page_stamp_ns[msg.pattern_id] = exposure_ns
             self.page_measured_at[msg.pattern_id] = captured
-            # two minutes at the overhead's 1 Hz: the sheet watch's medians and a move's hold (geometry.sheet_watch)
-            self.page_history.setdefault(msg.pattern_id, collections.deque(maxlen=120)).append(
-                (captured, msg, geometry.page_marks(msg.support_json)))
 
     def _accept_stamp(self, stamp_ns: int, last_stamp_ns: int, last_measured_at: float) -> float | None:
         now = self.clock.now()
@@ -572,67 +562,6 @@ class SessionNode(Node):
                                   "stamp": msg.pose.header.stamp.sec + msg.pose.header.stamp.nanosec * 1e-9,
                                   "measured_age_s": geometry.measured_age(measured_at, self.clock.now())}
 
-    def measured_pages(self, arm: str, since: float) -> list[np.ndarray]:
-        """base_from_page of each of the camera's newest measured poses captured after `since` (self.clock),
-        oldest first: a lost page's held pose is not a measurement."""
-        rows = self.page_history.get(self.stack["page"].get("pattern_id"), ())
-        poses = [self._base_from_page(msg, arm) for t, msg, _ in list(rows) if t > since]
-        return [p for p in poses if p is not None]
-
-    def lone_sheet(self, arm: str, since: float, count: int) -> np.ndarray | None:
-        """The centre, in the arm's base (m), of the one sheet of the print the overhead read alone on each of the
-        newest `count` turns after `since` (self.clock) on which the bridge had no page (geometry.lone_sheet, within
-        page.copies same_m of one another); None otherwise."""
-        page = self.stack["page"]
-        turns = [seen for t, seen in list(self.page_in_view.get(page.get("pattern_id"), ())) if t > since]
-        at, base_from_world = geometry.lone_sheet(turns, count, float(page["copies"]["same_m"])), self.base_from_world(arm)
-        return None if at is None or base_from_world is None else base_from_world[:3, :3] @ at + base_from_world[:3, 3]
-
-    def sheets_seen(self, arm: str, since: float) -> list[list[np.ndarray]]:
-        """The sheets of the print the overhead read on each turn after `since` (self.clock) on which the bridge had no
-        page and read any, their centres in the arm's base (m), oldest first; [] before the transform is known."""
-        turns = [seen for t, seen in list(self.page_in_view.get(self.stack["page"].get("pattern_id"), ()))
-                 if t > since and seen]
-        base_from_world = self.base_from_world(arm)
-        if base_from_world is None:
-            return []
-        return [[base_from_world[:3, :3] @ at + base_from_world[:3, 3] for at in turn] for turn in turns]
-
-    def choose_sheet(self, arm: str, xy_m) -> None:
-        """The sheet nearest xy_m in the arm's base is the page from the turn the bridge next reads it there (its
-        page_at): asked, not waited for; the page topic says when."""
-        text = f"{arm},{float(xy_m[0]) * 1e3:.1f},{float(xy_m[1]) * 1e3:.1f}"
-        value = ParameterValue(type=ParameterType.PARAMETER_STRING, string_value=text)
-        self.page_at.call_async(SetParameters.Request(parameters=[Parameter(name="page_at", value=value)]))
-
-    def marker_cursor(self) -> float:
-        """Session cutoff for a new watch, including readings already accepted before a rewind."""
-        return max(self.clock.now(), self.page_measured_at.get(self.stack["page"].get("pattern_id"), -np.inf))
-
-    def retire_page(self) -> None:
-        """Save the latest raw date a pre-change exposure could carry on the observed clocks."""
-        pattern = self.stack["page"].get("pattern_id")
-        now, stamp_ns = self.clock.now(), self.get_clock().now().nanoseconds
-        # A frame in flight during a backward ROS step can carry a stamp past the new ROS time.
-        # Project the retained clock pairs to this boundary on their original time bases.
-        for at, msg, _ in list(self.page_history.get(pattern, ())):
-            stamp_ns = max(stamp_ns, _page_stamp_ns(msg) + math.ceil(max(0., now - at) * 1e9))
-        self.retired_page_stamp_ns = max(self.retired_page_stamp_ns, stamp_ns, self.page_stamp_ns.get(pattern, 0))
-
-    def first_marker_after_retirement(self) -> float:
-        """Session date of the first retained marker exposure past the page change."""
-        if not self.retired_page_stamp_ns:
-            return -np.inf
-        rows = self.page_history.get(self.stack["page"].get("pattern_id"), ())
-        cutoff = self.retired_page_stamp_ns
-        return next((t for t, msg, marks in list(rows) if marks and _page_stamp_ns(msg) > cutoff), np.inf)
-
-    def measured_marks(self, since: float) -> list[tuple[float, dict]]:
-        """(when, self.clock; geometry.page_marks) of the camera's newest measured pages captured after `since`, oldest
-        first; a page without marker readings gives none."""
-        rows = self.page_history.get(self.stack["page"].get("pattern_id"), ())
-        return [(t, marks) for t, _, marks in list(rows) if t > since and marks]
-
     def _base_from_page(self, msg: Page, arm: str) -> np.ndarray | None:
         """A Page's pose in the arm's base frame, or None before the transform is known."""
         pose = msg.pose.pose.pose
@@ -659,6 +588,8 @@ class SessionNode(Node):
         that long ago (a lost page stands for its last measured pose, which may be minutes old); with `since`
         (self.clock), require a new exposure during the wait. A deadline or cancellation without that
         exposure returns None. Without `since`, return the latest pose so the caller can diagnose its age."""
+        if self.stack["page"]["source"] == "fixed":
+            return self.camera_page(arm)
         pattern = self.stack["page"].get("pattern_id")
         if not pattern:
             return None
@@ -754,9 +685,7 @@ class SessionNode(Node):
             meta["program"] = {"sha256": program_sha256(program),
                                "design": program.get("design", {}), "resources": program.get("resources", [])}
         page_cfg = self.stack["page"]
-        is_constellation = page_cfg["source"] == "constellation" or (
-            isinstance(program, dict) and (program.get("page") or {}).get("kind") == "constellation"
-        )
+        is_constellation = page_cfg["source"] == "constellation"
         for arm in arms:
             ws = config.workspace_arm(self.repo, arm)
             registration = str(registration_path(self.stack, arm) or "")

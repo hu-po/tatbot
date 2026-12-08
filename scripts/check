@@ -69,7 +69,7 @@ declare -A JOB_DESC=(
   [tests]="scripts/tests offline profile (--light: core dependencies only)"
   [surface]="python/tatbot_surface: the torch-free body-surface readers Inkmap and sim 2.0 share (numpy and scipy only)"
   [docs]="sphinx build -W"
-  [export-skips]="the scripts tests in a fresh public export: no failure and no skip release validation's export-python suite refuses (not in the fast tier)"
+  [export-skips]="a fresh public export as the public workflow checks it: scripts tests with full dependencies (no failure, no skip release validation refuses), CLI, docs, surface, MCP, dependency audit (network; not in the fast tier)"
   [deps-audit]="every locked or pinned dependency against OSV; advisories past config/deps-audit-allow.tsv fail (network; not in the fast tier)"
   [web]="web/inkmap: typecheck + core tests + vite build"
   [inkgen]="web/inkgen: the generator's idle-stop timer (no model, no GPU)"
@@ -92,7 +92,7 @@ declare -A JOB_HEAVY=([ros]=1)
 # times in the recorded sessions of one workstation, on a main that advances
 # every 10-20 minutes. --full is that set (each job in full), for a change
 # that touches a build root, and for CI.
-FAST_JOBS=(lint-py lint-sh complexity cli nodes tools rerun-caps body-single-path disclosure export plans schemas ros-budget docs inkgen surface tests)
+FAST_JOBS=(lint-py lint-sh complexity cli nodes tools rerun-caps body-single-path disclosure export schemas ros-budget docs inkgen surface tests)
 
 # Optional job packs: python/<project>/check-jobs.sh, which only some checkouts
 # carry. A pack is sourced before any option is read and runs nothing then: it
@@ -343,11 +343,22 @@ job_cli() {
 job_nodes() {
   have python3 || { skip nodes "no python3"; return; }
   # The python side owns the skip reason (no fleet document / no parity
-  # module); surface it as SKIP here rather than a silent PASS.
-  local out
-  out="$(python3 -c 'import sys; sys.path.insert(0, "scripts/lib"); from tatbot_cli import selfcheck; sys.exit(selfcheck.main(["nodes"]))' 2>&1)"
-  if [[ "$out" == SKIP:* ]]; then skip nodes "${out#SKIP: }"; return; fi
-  run_job nodes python3 -c 'import sys; sys.path.insert(0, "scripts/lib"); from tatbot_cli import selfcheck; sys.exit(selfcheck.main(["nodes"]))'
+  # module); surface it as SKIP here rather than running twice.
+  local RUN_JOB_SKIP_EXIT=3
+  run_job nodes python3 -c '
+import contextlib, io, sys
+sys.path.insert(0, "scripts/lib")
+from tatbot_cli import selfcheck
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+    rc = selfcheck.main(["nodes"])
+out = buf.getvalue()
+if out.startswith("SKIP:"):
+    print(out[5:].strip())
+    sys.exit(3)
+sys.stdout.write(out)
+sys.exit(rc)
+'
 }
 
 # The fitted tool's numbers live in five places -- the datasheet, four copies
@@ -451,45 +462,60 @@ job_rerun_caps() {
 # retired representation. Keep the historical asset digests here so a renamed
 # binary or copied JSON fixture cannot evade the textual/model-id checks.
 body_single_path_impl() {
-  local rc=0 path lower digest pattern
+  local rc=0
   local plan=""
-  local legacy='HBM|hbm|hbm-humanoid-v1|0234fb725eae99eae4a1b56fb90893c7a03bcef5d3a14a2ead6eff70f0158a30|908f868a135c7c429d27acc7c7c253dcad3eeb0707159346bd6e0028b1b8eff3|a666e6642b8805af244d0058a243953a6428500cb79bd711beaec31cd65ca211|1f82950b85a77c80f60c389fd0f06b6ce69f248825adff2351b0e1ef9c1aa125|a5e31a6c51eb3e33395f898d017a7a05eecf58a3351d250d18eb407a5879cfaa|1c4685faa6c3ffcf1507c3860794208bb87ca008438134d9bb3df6ca7c4637ba'
-  # Bundles contain base64-encoded WASM and robot renders base64 PNGs, where a
-  # case-insensitive three-byte substring such as "hbm" occurs by chance. Require
-  # a retired model name or digest in generated output; the source/path scan
-  # above remains stricter.
-  local legacy_bundle='hbm-(female|male)-stylized|hbm-humanoid-v1|0234fb725eae99eae4a1b56fb90893c7a03bcef5d3a14a2ead6eff70f0158a30|908f868a135c7c429d27acc7c7c253dcad3eeb0707159346bd6e0028b1b8eff3|a666e6642b8805af244d0058a243953a6428500cb79bd711beaec31cd65ca211|1f82950b85a77c80f60c389fd0f06b6ce69f248825adff2351b0e1ef9c1aa125|a5e31a6c51eb3e33395f898d017a7a05eecf58a3351d250d18eb407a5879cfaa|1c4685faa6c3ffcf1507c3860794208bb87ca008438134d9bb3df6ca7c4637ba'
-  while IFS= read -r path; do
-    [[ -f "$path" ]] || continue
-    [[ "$path" == "$plan" || "$path" == "scripts/check" ]] && continue
-    lower=${path,,}
-    if [[ "$lower" == *hbm* ]]; then
-      echo "$path: retired body token remains in a filename"
-      rc=1
-    fi
-    pattern=$legacy
-    [[ "$path" == web/inkmap/public/designs/renders/*.json || "$path" == web/inkmap/tests/fixtures/render.json ]] && pattern=$legacy_bundle
-    if grep -IEiq "$pattern" "$path"; then
-      echo "$path: retired body token, model ID, or asset digest remains"
-      rc=1
-    fi
-    if ! grep -Iq '' "$path"; then
-      digest=$(sha256sum "$path"); digest=${digest%% *}
-      if [[ "|$legacy|" == *"|$digest|"* ]]; then
-        echo "$path: retired binary asset digest remains"
-        rc=1
-      fi
-    fi
-  done < <(git ls-files --cached --others --exclude-standard)
-
-  if [[ -d web/inkmap/dist ]] && grep -aREIql "$legacy_bundle" web/inkmap/dist; then
-    echo "web/inkmap/dist: built bundle contains a retired body token, ID, or digest"
-    rc=1
-  fi
-
-  python3 - <<"PY" || rc=1
-import json
+  python3 - "$plan" <<"PY" || rc=1
+import hashlib, json, re, subprocess, sys
 from pathlib import Path
+
+plan = sys.argv[1]
+digests = {
+    "0234fb725eae99eae4a1b56fb90893c7a03bcef5d3a14a2ead6eff70f0158a30",
+    "908f868a135c7c429d27acc7c7c253dcad3eeb0707159346bd6e0028b1b8eff3",
+    "a666e6642b8805af244d0058a243953a6428500cb79bd711beaec31cd65ca211",
+    "1f82950b85a77c80f60c389fd0f06b6ce69f248825adff2351b0e1ef9c1aa125",
+    "a5e31a6c51eb3e33395f898d017a7a05eecf58a3351d250d18eb407a5879cfaa",
+    "1c4685faa6c3ffcf1507c3860794208bb87ca008438134d9bb3df6ca7c4637ba",
+}
+legacy_re = re.compile(r"hbm|hbm-humanoid-v1|" + "|".join(digests), re.IGNORECASE)
+bundle_re = re.compile(r"hbm-(?:female|male)-stylized|hbm-humanoid-v1|" + "|".join(digests), re.IGNORECASE)
+files = subprocess.run(
+    ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+    capture_output=True, text=True, check=True,
+).stdout.splitlines()
+
+bad = False
+for rel in files:
+    if rel in (plan, "scripts/check"):
+        continue
+    p = Path(rel)
+    if not p.is_file():
+        continue
+    if "hbm" in rel.lower():
+        print(f"{rel}: retired body token remains in a filename")
+        bad = True
+    data = p.read_bytes()
+    if b"\x00" in data[:8192]:
+        if hashlib.sha256(data).hexdigest() in digests:
+            print(f"{rel}: retired binary asset digest remains")
+            bad = True
+    else:
+        text = data.decode("utf-8", errors="ignore")
+        pat = bundle_re if (
+            rel == "web/inkmap/tests/fixtures/render.json"
+            or (rel.startswith("web/inkmap/public/designs/renders/") and rel.endswith(".json"))
+        ) else legacy_re
+        if pat.search(text):
+            print(f"{rel}: retired body token, model ID, or asset digest remains")
+            bad = True
+
+dist = Path("web/inkmap/dist")
+if dist.is_dir():
+    for f in dist.rglob("*"):
+        if f.is_file() and bundle_re.search(f.read_bytes().decode("utf-8", errors="ignore")):
+            print("web/inkmap/dist: built bundle contains a retired body token, ID, or digest")
+            bad = True
+            break
 
 expected_assets = {
     "mhr-soma-v1.exclusions.bin",
@@ -510,14 +536,6 @@ catalog = json.loads(Path("config/inkmap/body-poses.json").read_text())
 if catalog.get("model_spec_id") != "mhr-soma-v1" or catalog.get("schema") != "tatbot.body-pose-catalog/2":
     raise SystemExit("the sole pose catalog is not the SOMA v2 catalog")
 
-# The catalog was baked from the authoring sheet by web/inkmap/tools/export-soma.py,
-# which carried authored pose metadata and new pose joint controls verbatim and derived the
-# rest. It needed the MHR/SOMA source assets and the ManiSkill simulator's body
-# model, and left with that simulator (git history has it). The authored fields
-# need no assets to compare, and they are the half that drifts: edit a label or
-# a constraint in the sheet without a re-bake, and web/inkmap and sim 2.0 keep
-# serving the old text from the catalog with nothing saying so. Compare exactly
-# the fields the bake copies, and nothing it derives.
 authoring = json.loads(Path("config/body-models/mhr-soma-v1/poses.json").read_text())
 if authoring.get("schema") != "tatbot.soma-pose-authoring/1":
     raise SystemExit("the sole pose authoring sheet is not the SOMA v1 authoring schema")
@@ -540,6 +558,8 @@ for pose_id in authoring["pose_ids"]:
                 f"pose {pose_id!r} field {field!r} was edited in the authoring sheet "
                 f"but not re-baked into the catalog: {authored.get(field)!r} != "
                 f"{baked.get(field)!r}; re-bake (web/inkmap/tools/export-soma.py, in git history)")
+if bad:
+    raise SystemExit(1)
 PY
 
   local forbidden_selector
@@ -740,6 +760,19 @@ print(os.pathsep.join(str(Path.cwd() / path) for path in SCRIPT_ROOTS))
     fi
     if cv_ready; then export PYTHONPATH="$cv:$PYTHONPATH"; else echo "ros: WARNING: OpenCV $cv_pin is not installed in $cv (offline?)"; fi
     echo "ros: markers are decoded with OpenCV $("$ros_python" -c "import cv2; print(cv2.__version__)" 2>/dev/null || echo none) (the rig runs $cv_pin)"
+    xdist="$HOME/.cache/tatbot-check-ros/xdist-3.5.0"
+    xdist_ready() { PYTHONPATH="$xdist:$PYTHONPATH" "$ros_python" -c "import xdist, execnet" 2>/dev/null; }
+    if ! xdist_ready; then
+      mkdir -p "${xdist%/*}" && fresh_x=$(mktemp -d "$xdist.XXXXXX") \
+        && "$ros_python" -m pip install --quiet --no-deps --retries 1 --timeout 20 --target "$fresh_x" "pytest-xdist==3.5.0" "execnet==2.1.1" \
+        && { rm -rf "$xdist"; mv -T "$fresh_x" "$xdist"; }
+      rm -rf "${fresh_x:-}"
+    fi
+    xdist_args=()
+    if xdist_ready; then
+      export PYTHONPATH="$xdist:$PYTHONPATH"
+      xdist_args=(-n auto --dist load)
+    fi
     base="$2"
     mkdir -p "$base/tmp" "$base/ros/log" || exit 1
     export TMPDIR="$base/tmp" ROS_HOME="$base/ros" ROS_LOG_DIR="$base/ros/log"
@@ -770,9 +803,14 @@ print(os.pathsep.join(str(Path.cwd() / path) for path in SCRIPT_ROOTS))
       names+=("$name") pids+=($!)
     }
     if [[ "$1" == 0 ]]; then
-      # Fast: all non-slow Python cases and the hardware gtests. Session, calibration and the remaining
-      # units (including the standalone relays) each take about three minutes; run the three together.
-      pytest_args=(-c "$src/tatbot_session/setup.cfg" --rootdir "$src" -m "not slow" --durations=10)
+      # Fast: all non-slow Python cases and the hardware gtests. Run the three buckets concurrently,
+      # each taking a third of the host cores under pytest-xdist so long-tail single tests overlap.
+      if ((${#xdist_args[@]})); then
+        per_bucket=$(( ($(nproc --all) + 2) / 3 ))
+        ((per_bucket < 2)) && per_bucket=2
+        xdist_args=(-n "$per_bucket" --dist load)
+      fi
+      pytest_args=(-c "$src/tatbot_session/setup.cfg" --rootdir "$src" -m "not slow" --durations=10 "${xdist_args[@]}")
       calib="$src/tatbot_calib/test"
       for directory in "$src"/*/test; do
         [[ "$directory" == "$session" || "$directory" == "$calib" ]] || others+=("$directory")
@@ -1039,13 +1077,22 @@ job_inkgen() {
 
 job_docs() {
   have uvx || { skip docs "uvx not installed"; return; }
+  if ((FAST)); then
+    local base_ref
+    base_ref=$(git merge-base HEAD origin/main 2>/dev/null || echo HEAD)
+    if [[ -z "$(git diff --name-only "$base_ref" -- docs scripts/lib/tatbot_cli 2>/dev/null)" \
+       && -z "$(git ls-files --others --exclude-standard -- docs 2>/dev/null)" ]]; then
+      skip docs "fast tier: no docs changed since origin/main; 'scripts/check docs' runs it"
+      return
+    fi
+  fi
   run_job docs bash -c '
     set -o pipefail
     err=$(mktemp); trap "rm -f $err" EXIT
     # -E forces a fresh read: an incremental build reports 0 warnings because
     # it never re-parses the unchanged pages that emit them.
     uvx --from sphinx --with-requirements docs/requirements.txt \
-      sphinx-build -b html -E --keep-going -q docs docs/_build 2>"$err" || {
+      sphinx-build -j auto -b html -E --keep-going -q docs docs/_build 2>"$err" || {
         sed "s/^/sphinx: /" "$err" >&2; exit 1; }
     n=$(grep -c WARNING "$err" || true)
     if (( n > '"$DOCS_WARN_BASELINE"' )); then

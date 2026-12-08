@@ -1,11 +1,11 @@
-# The stencil observer's interpreter on the camera node (`stencild`).
+# The constellation observer's interpreter on the camera node (`constellationd`).
 #
 # fleet_deploy.py builds `<release>/observer-venv` from this file for the
-# node that runs tatbot-stencild.service. The observer runs
-# scripts/vision/stencil_observer.py: the fiducial-tile reading
-# (fiducials.stencil, numpy and OpenCV only) and the digest-bound capture
+# node that runs tatbot-constellationd.service. The observer runs
+# scripts/vision/constellation_observer.py: the fiducial-tag reading
+# (numpy and OpenCV only) and the digest-bound capture
 # readers under scripts/lib and scripts/vision. No RealSense wheel: distortion deprojection is the numpy
 # port pinned by the checked-in SDK table. scipy is deliberately absent: the
-# observer and fiducials.stencil use numpy and OpenCV only.
+# observer uses numpy and OpenCV only.
 numpy==2.5.4
 opencv-python-headless==5.0.0.93

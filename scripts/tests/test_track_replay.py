@@ -859,7 +859,7 @@ def test_a_fault_past_the_archive_is_raised_and_a_capture_without_its_optics_is_
 
 
 def test_context_from_run_before_flags_and_refusal_of_missing_or_mixed(tmp_path):
-    fallback = {"surface": "silicon_skin", "contact": "hover", "tool": "unspecified", "stencil": "none"}
+    fallback = {"surface": "silicon_skin", "contact": "hover", "tool": "unspecified"}
     sheet = next(p for p in sorted((REPO / "config/tools").glob("*.yaml"))
                  if "kind: rotary_pen" in p.read_text())
     tool = {"id": sheet.stem, "datasheet_sha256": hashlib.sha256(sheet.read_bytes()).hexdigest()}
@@ -868,10 +868,8 @@ def test_context_from_run_before_flags_and_refusal_of_missing_or_mixed(tmp_path)
         "substrate": "human_skin",
         "resources": [{"pen_mode": "ride", "dip": {"dwell_s": 1.0}, "tool": tool}],
     }))
-    assert replay.run_context(tmp_path, fallback) == Context("human_skin", "forearm", "ink", "none", "rotary_pen")
+    assert replay.run_context(tmp_path, fallback) == Context("human_skin", "forearm", "ink", "rotary_pen")
     assert replay._resource_context({"tool": {**tool, "datasheet_sha256": "0" * 64}}) == {}
-    with pytest.raises(ValueError, match="supply --stencil"):
-        replay.run_context(tmp_path, {})
     (tmp_path / "meta.json").write_text(json.dumps({"tracking_context": {"contact": "probe", "site": "forearm"}}))
     with pytest.raises(ValueError, match="conflicting recorded contact"):
         replay.run_context(tmp_path, fallback)
@@ -883,14 +881,14 @@ def test_context_from_run_before_flags_and_refusal_of_missing_or_mixed(tmp_path)
     assert replay.run_context(tmp_path, fallback).contact == "probe"
     (tmp_path / "meta.json").unlink()
     with pytest.raises(ValueError, match="supply --contact"):
-        replay.run_context(tmp_path, {"stencil": "none"})
+        replay.run_context(tmp_path, {})
 
     # A dry ride (no dip profile, not a cartridge supply — e.g. contour contact or fitted diagnostic)
     # must not be assumed to be ink or override an explicit --contact probe flag.
     program["resources"][0] = {"pen_mode": "ride", "dip": None, "slot": None, "tool": {"kind": "rotary_pen", "ink": "dip"}}
     program_path.write_text(json.dumps(program))
     with pytest.raises(ValueError, match="supply --contact"):
-        replay.run_context(tmp_path, {"stencil": "none"})
+        replay.run_context(tmp_path, {})
     assert replay.run_context(tmp_path, {**fallback, "contact": "probe", "site": "forearm"}).contact == "probe"
 
 
@@ -925,7 +923,7 @@ def test_run_order_preserves_fits_and_context_and_records_version(tmp_path, monk
         (run / "meta.json").unlink()
     assert replay.main([*(str(run) for run in dirs), "--out", str(tmp_path / "legacy"),
                         "--site", "forearm", "--surface", "human_skin", "--contact", "hover",
-                        "--stencil", "unspecified", "--tool", "unspecified",
+                        "--tool", "unspecified",
                         "--run-context", "first", "contact=ink", "--no-dense"]) == 0
     saved = json.loads((tmp_path / "legacy/scoreboard.json").read_text())
     assert [saved["contexts"][run.name]["contact"] for run in dirs] == ["ink", "hover"]

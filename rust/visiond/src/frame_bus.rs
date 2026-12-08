@@ -789,7 +789,7 @@ pub struct ViewBusOutput<'a> {
     pub rates: CockpitRates,
     /// 0 runs until `stop` is raised.
     pub duration_seconds: u64,
-    /// trackd's, stencild's and posed's world-frame overlays at identity in the bus's camera world.
+    /// trackd's, posed's, and rigid-target world-frame overlays at identity in the bus's camera world.
     pub camera_world: bool,
     /// The D555 depth shown reaches this far, metres; 0 shows all of it.
     pub overhead_depth_max_m: f64,
@@ -1441,7 +1441,7 @@ pub fn view_bus(
         })
         .wait()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    // Every print the stencil observer publishes, the latest sample per print.
+    // Every rigid target published on tatbot/tracking/target/*, the latest sample per target.
     let targets: Slots = Default::default();
     let prints = targets.clone();
     let beyond = std::sync::Mutex::new(std::collections::BTreeSet::<String>::new());
@@ -1702,9 +1702,9 @@ fn print_slot_free(followed: usize, outlined: bool) -> bool {
     outlined || followed < VIEWER_PRINTS
 }
 
-/// The print a target key names: `tatbot/tracking/target/<pattern_id>`, one
-/// topic per visible print (`stencil-<sha256>`; a tag target keeps its own
-/// shorter id on the same prefix).
+/// The target a key names: `tatbot/tracking/target/<target_id>`, one
+/// topic per visible rigid target (a tag target keeps its own short id on
+/// the same prefix).
 #[cfg(any(feature = "rerun", test))]
 fn target_pattern(key: &str) -> Option<&str> {
     let pattern = key.strip_prefix("tatbot/tracking/target/")?;
@@ -1844,7 +1844,7 @@ mod tests {
 
     #[test]
     fn the_viewer_follows_every_print_target_topic() {
-        let pattern = format!("stencil-{}", "a".repeat(64));
+        let pattern = format!("target-{}", "a".repeat(64));
         assert_eq!(
             target_pattern(&format!("tatbot/tracking/target/{pattern}")),
             Some(pattern.as_str())
@@ -2768,9 +2768,9 @@ mod tests {
     #[test]
     fn the_trackers_fiducials_are_drawn_on_the_overhead_colour_where_they_were_read() {
         // The cockpit's own path: the overhead colour at its row cap, then a
-        // tracking pose and a print as trackd and stencild publish them. Each
+        // tracking pose and a rigid target as trackd publishes them. Each
         // tracker's reads are outlined in the logged image's pixels at the
-        // capture they were read in; a print lost clears its markers.
+        // capture they were read in; a lost target clears its markers.
         let intrinsics = serde_json::json!({"schema": "tatbot.camera-intrinsics/1",
             "width": 1280, "height": 720, "fx": 640.0, "fy": 641.0, "ppx": 638.0, "ppy": 362.0})
         .to_string();
@@ -2799,7 +2799,7 @@ mod tests {
                 {"tag_id": 2, "corners_px": [[953.5, 297.5], [917.5, 287.5], [905.5, 223.5], [941.5, 237.5]]},
                 {"tag_id": 3, "corners_px": [[999.5, 301.5], [1019.5, 301.5], [1019.5, 321.5], [999.5, 321.5]]}]}}
         });
-        let pattern = format!("stencil-{}", "c".repeat(64));
+        let pattern = format!("target-{}", "c".repeat(64));
         let print = |source: &str| serde_json::json!({
             "target_id": pattern, "source": source, "calibration_id": "bundle", "world_from_target": null,
             "support": {"anchor_camera": "overhead_depth_color", "markers": {"ids": [11]},

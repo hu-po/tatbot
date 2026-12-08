@@ -97,7 +97,8 @@ def inks_draft(sep_dir: Path, artwork_digests: set[str], substrate: str | None,
 
 
 def build(sep_dir: Path, out: Path, catalog: dict, compile_program, *, at_mm=(0.0, 0.0),
-          stencil: Path | None = None, substrate: str = "silicone", ink_substrate: str | None = None,
+          site: str | None = None, constellation: Path | None = None,
+          substrate: str = "silicone", ink_substrate: str | None = None,
           spread_mm: float = 0.0, wall: dict | None = None, caps: dict[str, str] | None = None) -> dict:
     """One design's bundle. `compile_program(artworks, inks, out_dir, extra_args)` returns the compile's stats."""
     at_mm = parse_at(at_mm)
@@ -114,7 +115,9 @@ def build(sep_dir: Path, out: Path, catalog: dict, compile_program, *, at_mm=(0.
     files = [shutil.copyfile(lay["path"], layer_dir / f"{lay['layer']}.json") for lay in lays]
     (out / "inks.yaml").write_text(inks_text)
     stats = compile_program(files, out / "inks.yaml", program_dir,
-                            [f"--at={at_mm[0]},{at_mm[1]}", *(["--stencil", str(stencil)] if stencil else [])])
+                            [f"--at={at_mm[0]},{at_mm[1]}",
+                             *(["--site", site] if site else []),
+                             *(["--constellation", str(constellation)] if constellation else [])])
     program = json.loads((program_dir / "program.json").read_text())
     rendering = render_program(program, catalog, substrate, report.get("px_per_mm", 10.0), spread_mm=spread_mm)
     write_png(out / "render.png", to_8bit(rendering.srgb))
@@ -126,6 +129,7 @@ def build(sep_dir: Path, out: Path, catalog: dict, compile_program, *, at_mm=(0.
     caps = {r["ink_id"]: r.get("slot") for r in draft["resources"]}
     line = report.get("line_mm", {})
     side = report.get("generation") or {}
+    page_desc = site or (str(constellation) if constellation else "nominal constellation page 128 x 172 mm")
     bundle = {
         "schema": "tatbot.art-bundle/1", "id": sep_dir.name,
         "image": Path(report["image"]).name, "image_sha256": report["image_sha256"],
@@ -133,7 +137,7 @@ def build(sep_dir: Path, out: Path, catalog: dict, compile_program, *, at_mm=(0.
         "style": report.get("style"), "solid_fill": report.get("solid_fill") or "packed",
         "genes": (wall or {}).get("genes"), "round": (wall or {}).get("round"),
         "canvas_mm": report["canvas_mm"],
-        "placement": {"page": str(stencil) if stencil else "nominal stencil page 128 x 172 mm",
+        "placement": {"page": page_desc,
                       "at_mm": list(at_mm)},
         "layers": [{"layer": lay["layer"], "file": f"layers/{lay['layer']}.json",
                     "artwork_sha256": digests[lay["layer"]], "ink": lay["ink"], "fill": lay["fill"],

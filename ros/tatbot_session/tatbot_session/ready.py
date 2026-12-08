@@ -144,6 +144,19 @@ OVERHEAD_CLEAR_DOT = 0.65
 OVERHEAD_MIN_SIN_ZENITH = 0.15
 # High ready approach height (shared with ArmExecutor.READY_HIGH_M) for tracing the continuous go_ready IK branch.
 READY_HIGH_M = 0.060
+# Maximum base/shoulder/elbow joint excursion from q_seed before a ready IK solution is treated as a flipped branch.
+BRANCH_FLIP_RAD = 1.5
+
+
+def _near_branch(kin, q: np.ndarray, q_seed: np.ndarray, limit: float | None = BRANCH_FLIP_RAD) -> bool:
+    """Whether base/shoulder/elbow joints stay on the same IK branch as ``q_seed`` (within ``limit`` rad)."""
+    if limit is None:
+        return True
+    indices = list(kin.arm_model.of_roles("base", "shoulder", "elbow"))
+    if not indices:
+        return True
+    diff = np.abs(np.asarray(q, float)[indices] - np.asarray(q_seed, float)[indices])
+    return bool(np.all(diff <= float(limit)))
 
 
 def _leaned(page: np.ndarray, toward, lean_rad: float) -> np.ndarray:
@@ -279,7 +292,8 @@ def _pose_margins(q: np.ndarray, r, roll: int, lower: np.ndarray, upper: np.ndar
             float(min(q[roll] - lower[roll], upper[roll] - q[roll])))
 
 
-def _heading_margins_split(kin, page, points, standoff_m, q_seed, lean_rad):
+def _heading_margins_split(kin, page, points, standoff_m, q_seed, lean_rad, *,
+                           max_branch_rad: float | None = None):
     """Score a directed heading at each page point, returning (least, rolled, sq_least, sq_roll)."""
     from tatbot_session.geometry import tool_down_pose
 
@@ -293,6 +307,8 @@ def _heading_margins_split(kin, page, points, standoff_m, q_seed, lean_rad):
         for xy in points:
             try:
                 square = solve_ik_seeded(kin, tool_down_pose(page, xy, standoff_m, heading), q_seed)
+                if not _near_branch(kin, square, q_seed, max_branch_rad):
+                    return -np.inf, -np.inf, -np.inf, -np.inf
                 sq_m = _pose_margins(square, r, roll, lower, upper)
                 if sq_m is None:
                     return -np.inf, -np.inf, -np.inf, -np.inf
@@ -324,7 +340,7 @@ def _heading_margins(kin, page, points, standoff_m, q_seed, lean_rad):
 
 
 def _ready_branch_margins(kin, page, points, standoff_m: float, q_seed, lean_rad: float,
-                          heading: np.ndarray) -> tuple[float, float, float, float]:
+                          heading: np.ndarray, *, max_branch_rad: float | None = None) -> tuple[float, float, float, float]:
     """Score `heading` along the continuous go_ready IK branch (READY_HIGH_M -> standoff_m -> corners -> leans)."""
     from tatbot_session.geometry import tool_down_pose
 
@@ -335,8 +351,12 @@ def _ready_branch_margins(kin, page, points, standoff_m: float, q_seed, lean_rad
     center = (0.0, 0.0)
     try:
         q_high = solve_ik_seeded(kin, tool_down_pose(page, center, max(READY_HIGH_M, standoff_m), heading), q_seed)
+        if not _near_branch(kin, q_high, q_seed, max_branch_rad):
+            return -np.inf, -np.inf, -np.inf, -np.inf
         high_m = _pose_margins(q_high, r, roll, lower, upper)
         q_center = solve_ik_seeded(kin, tool_down_pose(page, center, standoff_m, heading), q_high)
+        if not _near_branch(kin, q_center, q_seed, max_branch_rad):
+            return -np.inf, -np.inf, -np.inf, -np.inf
     except ValueError:
         return -np.inf, -np.inf, -np.inf, -np.inf
     if high_m is None:
@@ -366,7 +386,8 @@ def _ready_branch_margins(kin, page, points, standoff_m: float, q_seed, lean_rad
 
 def _overhead_clear_headings(kin, page: np.ndarray, points, standoff_m: float, q_seed, lean_rad: float,
                              scored: list, kept: list, most: float, prefer,
-                             overhead_dir: np.ndarray) -> tuple[list, bool]:
+                             overhead_dir: np.ndarray, *,
+                             max_branch_rad: float | None = None) -> tuple[list, bool]:
     """Filter curved-page headings to keep TCP +x (the wrist bracket) clear of the overhead camera's view cone
     while preserving ROLL_MARGIN_RAD. Returns (pool, rerank_clear)."""
     def align(row) -> float:
@@ -386,7 +407,8 @@ def _overhead_clear_headings(kin, page: np.ndarray, points, standoff_m: float, q
         for row in scored:
             if align(row) > OVERHEAD_CLEAR_DOT:
                 continue
-            bm = _ready_branch_margins(kin, page, points, standoff_m, q_seed, lean_rad, _heading(page, row[4]))
+            bm = _ready_branch_margins(kin, page, points, standoff_m, q_seed, lean_rad, _heading(page, row[4]),
+                                       max_branch_rad=max_branch_rad)
             if bm[0] >= PREFER_MARGIN_RAD and bm[1] >= ROLL_MARGIN_RAD:
                 clear.append((*bm, row[4]))
     if not clear:
@@ -398,10 +420,16 @@ def _overhead_clear_headings(kin, page: np.ndarray, points, standoff_m: float, q
 def _leaned_heading(kin, page, points, standoff_m: float, q_seed, prefer, lean_rad: float,
                     overhead_base: np.ndarray | None = None) -> np.ndarray | None:
     """pen_heading's choice for a curved page (its `lean_rad`)."""
-    margins = _heading_margins_split(kin, page, points, standoff_m, q_seed, lean_rad)
     yaws = np.radians(np.arange(0.0, 360.0, 15.0))
+    branch_limit: float | None = BRANCH_FLIP_RAD
+    margins = _heading_margins_split(kin, page, points, standoff_m, q_seed, lean_rad, max_branch_rad=branch_limit)
     scored = [(*margins(_heading(page, yaw)), yaw) for yaw in yaws]
     best = max(least for least, _, _, _, _ in scored)
+    if not np.isfinite(best):
+        branch_limit = None
+        margins = _heading_margins_split(kin, page, points, standoff_m, q_seed, lean_rad, max_branch_rad=None)
+        scored = [(*margins(_heading(page, yaw)), yaw) for yaw in yaws]
+        best = max(least for least, _, _, _, _ in scored)
     if not np.isfinite(best):
         return None
     tied = [row for row in scored if row[0] >= best - HEADING_TIE_RAD]
@@ -416,7 +444,8 @@ def _leaned_heading(kin, page, points, standoff_m: float, q_seed, prefer, lean_r
     rerank_clear = False
     if overhead_dir is not None and (most >= ROLL_MARGIN_RAD or best >= PREFER_MARGIN_RAD):
         kept, rerank_clear = _overhead_clear_headings(
-            kin, page, points, standoff_m, q_seed, lean_rad, scored, kept, most, prefer, overhead_dir
+            kin, page, points, standoff_m, q_seed, lean_rad, scored, kept, most, prefer, overhead_dir,
+            max_branch_rad=branch_limit,
         )
     if prefer is not None:
         dips = heading_yaw(page, prefer)

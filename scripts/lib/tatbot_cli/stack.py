@@ -11,7 +11,7 @@ STACK_YAML = "ros/tatbot_bringup/config/stack.yaml"
 
 # stack.yaml's nested settings stack_defaults reads, by (top-level block, key): the name it gives each
 STACK_KEYS = {("estop", "source"): "estop", ("estop", "relay_gpio"): "relay_gpio", ("page", "source"): "page",
-              ("page", "pattern_id"): "pattern_id", ("probe", "relay_gpio"): "probe_gpio",
+              ("probe", "relay_gpio"): "probe_gpio",
               ("probe", "touched"): "probe_touched", ("keypad", "port"): "keypad_port",
               ("keypad", "from_addr"): "keypad_from", ("page", "camera"): "session_camera"}
 

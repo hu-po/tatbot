@@ -1,10 +1,14 @@
 import os
+import re
+from pathlib import Path
 
 project = "tatbot"
 copyright = "2026, Hugo Ponte"
 author = "Hugo Ponte"
-version = "0.13.1"
-release = "0.13.1"
+# The newest release-notes entry names the version.
+version = release = re.search(
+    r"^## .*\bv(\d+\.\d+\.\d+)$", Path(__file__).with_name("release-notes.md").read_text(), re.M
+).group(1)
 
 extensions = [
     "myst_parser",

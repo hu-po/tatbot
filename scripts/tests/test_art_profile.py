@@ -28,7 +28,7 @@ def _program():
                  "points_m": [[-.005, 0.], [.005, 0.]], "generation_width_m": .0005}]
     components = {"drawing": 30., "descent": 12., "settle": 3., "lift": 6., "travel": 9.}
     return {"format": "tatbot-program", "version": 2, "arm": "xarm", "draw_speed_m_s": .0035,
-            "page": {"kind": "stencil", "size_m": [.04, .06], "clear_m": [.04, .06]},
+            "page": {"kind": "constellation", "size_m": [.04, .06], "clear_m": [.04, .06]},
             "preparation": {"adapter": "dbv3-paths-to-ros/2"}, "resources": resources, "ops": ops,
             "stats": {"time_estimate": {"model": "tatbot-duration/2", "modeled_s": 60., "total_s": None,
                       "components_s": components, "unknown_operations": {"dip": 3, "pen_change": 3},
@@ -42,7 +42,7 @@ def test_initial_and_same_tool_and_ink_selections_do_not_rinse():
     report = profile.build(program)
     t = report["time"]
     assert (t["dips"], t["rinses"], t["swaps"], t["selections"]) == (3, 1, 0, 2)
-    assert t["estimated_s"] == 60 + 3 * 48 + 40
+    assert t["estimated_s"] == 60 + 3 * 48 + 85
     assert sum(r["seconds"] for r in report["components"]) == t["estimated_s"]
     assert sum(r["share"] for r in report["components"]) == pytest.approx(1, abs=2e-6)
     assert report["totals"] == {"strokes": 3, "touchdowns": 3, "contact_mm": 30.}
@@ -112,7 +112,7 @@ def test_report_keeps_input_bytes_and_escapes_labels(tmp_path, capsys):
     html = (out / "profile.html").read_text()
     assert "&lt;script&gt;bad()&lt;/script&gt;" in html and "<script>" not in html
     assert "http://" not in html and "https://" not in html
-    assert report["time"]["estimated_s"] == 121
+    assert report["time"]["estimated_s"] == 166
     assert "Travel between strokes" in capsys.readouterr().out
     before = deepcopy(program)
     profile.build(program)
@@ -136,5 +136,5 @@ def test_rinse_first_charges_a_rinse_on_the_initial_tool_change():
     report = profile.build(program)
     t = report["time"]
     assert (t["dips"], t["rinses"], t["swaps"], t["selections"]) == (3, 2, 0, 1)
-    assert t["estimated_s"] == 60 + 3 * 48 + 2 * 40
+    assert t["estimated_s"] == 60 + 3 * 48 + 2 * 85
     assert t == minutes(program)

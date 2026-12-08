@@ -269,3 +269,87 @@ def test_arm_segments_handles_null_wall_ns_in_arm_state(tmp_path, monkeypatch):
     assert reply['errors'] == {}
     assert reply['constellation']['source'] == 'measured'
     assert set(reply['constellation']['corners_world']) == {'104'}
+
+
+def test_rejects_oversized_undersized_and_stretched_quads(tmp_path, monkeypatch):
+    worker = obs_mod.LiveConstellation(_make_binding(tmp_path))
+    # 7 mm and 34 mm quads fall outside tightened 8.4..28 mm bounds; 12 mm and 20 mm pass.
+    frame, rgbd, _ = _synthetic_scene([
+        (104, (-0.08, 0.0), 0.012),
+        (105, (0.0, 0.0), 0.020),
+        (106, (0.09, 0.0), 0.034),
+        (107, (-0.14, 0.04), 0.007),
+    ])
+    monkeypatch.setattr(obs_mod, 'rgbd_frame', lambda _f: (rgbd, []))
+    res = worker.observe(frame, np.eye(4))
+    assert res['source'] == 'measured'
+    assert set(res['corners_world']) == {'104', '105'}
+
+
+def test_suppresses_single_frame_bitflip_ghosts_and_confirms_real_new_tags_in_two_frames(tmp_path, monkeypatch):
+    worker = obs_mod.LiveConstellation(_make_binding(tmp_path))
+    cur_rgbd = {}
+    monkeypatch.setattr(obs_mod, 'rgbd_frame', lambda _f: (cur_rgbd['v'], []))
+
+    # Frame 1 (cold start): establishes #415 and #469 immediately.
+    f1, rgbd1, _ = _synthetic_scene([(415, (-0.06, 0.0), 0.020), (469, (0.08, 0.0), 0.012)])
+    cur_rgbd['v'] = rgbd1
+    r1 = worker.observe(f1, np.eye(4))
+    assert set(r1['corners_world']) == {'415', '469'}
+
+    # Frame 2: #469 blinks out and bit-flip ghost #116 flashes once at the exact same spot,
+    # alongside a stray 1-frame noise ID #210 elsewhere -> both must be suppressed.
+    f2, rgbd2, _ = _synthetic_scene([
+        (415, (-0.06, 0.0), 0.020),
+        (116, (0.08, 0.0), 0.012),
+        (210, (0.0, 0.06), 0.012),
+    ])
+    cur_rgbd['v'] = rgbd2
+    r2 = worker.observe(f2, np.eye(4))
+    assert set(r2['corners_world']) == {'415'}
+
+    # Frame 3: confirmed #469 returns -> emitted immediately; real new sticker #460 appears (pending).
+    f3, rgbd3, _ = _synthetic_scene([
+        (415, (-0.06, 0.0), 0.020),
+        (469, (0.08, 0.0), 0.012),
+        (460, (-0.04, 0.03), 0.012),
+    ])
+    cur_rgbd['v'] = rgbd3
+    r3 = worker.observe(f3, np.eye(4))
+    assert set(r3['corners_world']) == {'415', '469'}
+
+    # Frame 4: real new sticker #460 seen a 2nd time at same location -> confirmed and emitted!
+    r4 = worker.observe(f3, np.eye(4))
+    assert set(r4['corners_world']) == {'415', '460', '469'}
+
+
+def test_track_roi_rediscovers_occluded_proximal_cluster_without_lock_in(tmp_path, monkeypatch):
+    worker = obs_mod.LiveConstellation(_make_binding(tmp_path))
+    cur_rgbd = {}
+    monkeypatch.setattr(obs_mod, 'rgbd_frame', lambda _f: (cur_rgbd['v'], []))
+
+    # Start with only the distal cluster so _track_roi locks tightly on the left (-0.18 m).
+    f_dist, rgbd_dist, _ = _synthetic_scene([
+        (415, (-0.18, 0.0), 0.020),
+        (460, (-0.15, 0.02), 0.012),
+    ])
+    cur_rgbd['v'] = rgbd_dist
+    r0 = worker.observe(f_dist, np.eye(4))
+    assert set(r0['corners_world']) == {'415', '460'}
+    assert worker._track_roi is not None
+
+    # Now proximal sticker #469 appears far outside _track_roi (+0.18 m). Periodic workspace scan
+    # must rediscover and confirm it within REDISCOVER_INTERVAL + 2 frames.
+    f_both, rgbd_both, _ = _synthetic_scene([
+        (415, (-0.18, 0.0), 0.020),
+        (460, (-0.15, 0.02), 0.012),
+        (469, (0.18, 0.0), 0.012),
+    ])
+    cur_rgbd['v'] = rgbd_both
+    found_prox = False
+    for _ in range(obs_mod.REDISCOVER_INTERVAL * 2 + 2):
+        res = worker.observe(f_both, np.eye(4))
+        if '469' in res['corners_world']:
+            found_prox = True
+            break
+    assert found_prox, 'proximal tag outside tight _track_roi was never rediscovered'

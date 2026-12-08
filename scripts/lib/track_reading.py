@@ -3,7 +3,7 @@
 Readers can rely on schema, t (the observation's own time in seconds), tracker
 (catalogue ID), mode, measures, reference, value, sigma_m (per-axis metres or
 None), optional sigma_rad (angular uncertainty in radians or None), count
-(nonnegative integer), context (all five Context fields; stencil and tool may
+(nonnegative integer), context (all four Context fields; tool may
 be None when unknown) and ran (session, stream, post_run or sim_model). The
 caller supplies the catalogue as an ID -> entry mapping with measures and
 reference attributes. Uncertainty is the tracker's own statement for this

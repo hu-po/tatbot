@@ -102,6 +102,7 @@ dip:
   speed_m_s: 0.010         # along the cap's axis, down and up
   wall_margin_m: 0.0015    # the tool's outside keeps this from the bore's wall, beyond the station's uncertainty
   mm_per_dip: 120.0        # inks with no fade block of their own
+  uptake_ul: 40.0          # what one dip takes out of the cap (tatbot_session.cap took); unmeasured magnum estimate
   mm_per_dip_by_ink:       # {ink_id: mm}: measured per ink on this tool's substrate
     # one shallow dip, then lines across the row at the 3.0 mm ride on a half-skin: 220 mm all solid, then
     # sixteen 35 mm lines faint only from the 15th (~500 mm) if at all (operator, 2026-10-08)

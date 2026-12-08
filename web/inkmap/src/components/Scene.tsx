@@ -20,7 +20,7 @@ import { POSE_CATALOG, poseRecord } from "../core/pose.ts";
 import { anchorToPoint, posedFrame, pointToAnchor } from "../core/anchor.ts";
 import { buildDecal } from "../core/decal.ts";
 import { selectionView } from "../core/selection-view.ts";
-import { STENCIL_TILES } from "../core/tiles.ts";
+import { PAGE_FRAMES } from "../core/tiles.ts";
 import { registerCapture } from "../capture.ts";
 import { useSettled } from "../settled.ts";
 import { useUi } from "../ui.ts";
@@ -547,7 +547,7 @@ function Placements() {
   );
 }
 
-/** A tile's edge as a texture: the rectangle a stencil lays on the skin, nothing inside it. */
+/** A frame's edge as a texture: the rectangle the drawing page covers on the skin, nothing inside it. */
 function tileTexture([width, height]: readonly [number, number]): THREE.CanvasTexture {
   const canvas = document.createElement("canvas");
   canvas.width = 512; canvas.height = Math.round(512 * height / width);
@@ -561,13 +561,13 @@ function tileTexture([width, height]: readonly [number, number]): THREE.CanvasTe
   return texture;
 }
 
-/** The chosen stencil tile on the body round the selected design: centred and turned with it, as the compile places
- *  a design on its page. Where the skin cannot chart the tile there is no outline, and nothing else changes. */
+/** The chosen page frame on the body round the selected design: centred and turned with it, as the compile places
+ *  a design on its page. Where the skin cannot chart the frame there is no outline, and nothing else changes. */
 function TileOutline({ placement }: { placement: Placement }) {
   const body = useStore((s) => s.body)!;
   const { anchor, rotation_rad } = useSettled(placement);
   const tileId = useUi((s) => s.tile);
-  const tile = STENCIL_TILES.find((item) => item.id === tileId)!;
+  const tile = PAGE_FRAMES.find((item) => item.id === tileId)!;
   const texture = useMemo(() => tileTexture(tile.size_mm), [tile]);
   useEffect(() => () => texture.dispose(), [texture]);
   const geometry = useMemo(() => {

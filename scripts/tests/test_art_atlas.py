@@ -19,8 +19,8 @@ def _doc(style, subject, inks, fill="packed", round_no=1, drawn=False, **extra):
                       "variant": "base"}, **extra}
 
 
-RED = ["bright_red", "true_black"]
-SKY = ["blue_sky", "golden_yellow", "true_black"]
+RED = ["dynamic_fire_red", "dynamic_black"]
+SKY = ["dynamic_blue", "dynamic_canary_yellow", "dynamic_black"]
 
 
 def _wall():
@@ -184,24 +184,6 @@ def test_a_starred_sketch_is_drawn_so_its_bundle_stops_waiting():
     assert [(w["id"], w["kind"]) for w in promotions(_wall(), star_only, ["packed", "contour"], budget=10)] == [("t2", "draw")]
 
 
-def test_stencil_preview_keeps_the_recorded_size_offset_and_underlying_print():
-    from tatbot_art.wall_previews import place_on_stencil
-
-    sheet = Image.new("RGB", (160, 240), "white")
-    sheet.putpixel((46, 50), (30, 30, 30))
-    ink = Image.new("RGB", (40, 80), "white")
-    ink.paste((200, 30, 40), (20, 0, 40, 80))
-
-    preview = place_on_stencil(sheet, ink, (40, 60), (10, 20), (-5, 10))
-
-    assert preview.size == sheet.size
-    assert preview.getpixel((46, 50)) == (30, 30, 30)
-    assert preview.getpixel((79, 40)) == preview.getpixel((79, 119)) == (200, 30, 40)
-    for point in ((79, 39), (79, 120), (80, 40)):
-        assert preview.getpixel(point) == (255, 255, 255)
-    assert sheet.getpixel((79, 40)) == (255, 255, 255)
-
-
 def test_wall_renditions_require_the_original_digest_and_keep_recipe_metadata(tmp_path):
     from tatbot_art.wall_previews import enrich
 
@@ -224,26 +206,6 @@ def test_wall_renditions_require_the_original_digest_and_keep_recipe_metadata(tm
     assert preview["recipe"] == {"strokes": ["solid:contour"],
                                   "inks": [{"name": "Bright Red", "cartridge": "MAST Pro 1005RL"}]}
     assert preview["canvas_mm"] == [16, 24] and preview["minutes"] == 10
-
-
-def test_wall_stencil_asset_cannot_be_reused_at_a_different_scale(tmp_path, monkeypatch):
-    from tatbot_art import wall_previews
-
-    separation = tmp_path / "design"
-    separation.mkdir()
-    Image.new("RGB", (40, 60), "black").save(separation / "target.png")
-    out = tmp_path / "previews"
-    report = {"canvas_mm": [10, 15], "page": {"stencil": "print", "at_mm": [0, 0], "fits": True}}
-    monkeypatch.setattr(wall_previews, "read_print", lambda _path: (
-        {"page_mm": [40, 60], "reference_id": "reference"}, Image.new("RGB", (160, 240), "white")))
-
-    wall_previews.stencil_for(separation, report, {}, out)
-    [asset] = out.glob("design-stencil-ours-*.png")
-    assets = {asset.stem: "original-preview"}
-    assert wall_previews.stencil_for(separation, report, assets, None)["url"] == "/_blob/original-preview"
-
-    report["canvas_mm"] = [20, 30]
-    assert wall_previews.stencil_for(separation, report, assets, None)["url"] is None
 
 
 def test_promotions_skips_studies_with_no_other_fills_to_run():

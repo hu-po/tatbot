@@ -8,7 +8,7 @@
   "tatbot.session-surface/1": {
    "keyed_by": "kind",
    "default_kind": null,
-   "written_by": "scan, stencil and placement tools"
+   "written_by": "scan, constellation and placement tools"
   },
   "tatbot.receipt/1": {
    "keyed_by": "kind",
@@ -84,11 +84,11 @@
  "external": [
   "tatbot.arm-registration/1",
   "tatbot.camera-intrinsics/1",
+  "tatbot.constellation-protocol/1",
   "tatbot.current-pose-wrist-binding/1",
   "tatbot.d405-handeye/1",
   "tatbot.draw-samples/1",
   "tatbot.joint-plan/1",
-  "tatbot.stencil-reference/1",
   "tatbot.surface/1"
  ],
  "legacy": {},

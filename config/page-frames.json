@@ -1,0 +1,30 @@
+{
+  "schema": "tatbot.page-frames/1",
+  "frames": {
+    "forearm": {
+      "label": "Forearm",
+      "for": "skin",
+      "size_mm": [45.0, 63.0]
+    },
+    "forearm18": {
+      "label": "Forearm 18",
+      "for": "skin",
+      "size_mm": [40.0, 62.0]
+    },
+    "forearm-36h11": {
+      "label": "Forearm 36h11",
+      "for": "skin",
+      "size_mm": [56.0, 71.0]
+    },
+    "mini-36h11": {
+      "label": "Mini 36h11",
+      "for": "skin",
+      "size_mm": [42.0, 42.0]
+    },
+    "silicone": {
+      "label": "Silicone",
+      "for": "silicone",
+      "size_mm": [111.0, 157.5]
+    }
+  }
+}

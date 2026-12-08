@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { DEFAULT_TILE_ID, fitWidthMm, overflowMm, STENCIL_TILES } from "../src/core/tiles.ts";
+import { DEFAULT_TILE_ID, fitWidthMm, overflowMm, PAGE_FRAMES } from "../src/core/tiles.ts";
 
-const tile = (id: string) => STENCIL_TILES.find((item) => item.id === id)!;
+const tile = (id: string) => PAGE_FRAMES.find((item) => item.id === id)!;
 
-test("the tiles are the generator's layouts, and the default is a skin tile", () => {
-  const generator = readFileSync(new URL("../../../scripts/lib/stencil_tile.py", import.meta.url), "utf8");
-  assert.match(generator, /config\/stencil-tiles\.json/, "the tile generator reads the same file");
-  assert.deepEqual(STENCIL_TILES.map((item) => item.id), ["forearm", "forearm18", "forearm-36h11", "mini-36h11", "silicone"]);
+test("the page frames come from config/page-frames.json, and the default is a skin frame", () => {
+  const raw = JSON.parse(readFileSync(new URL("../../../config/page-frames.json", import.meta.url), "utf8"));
+  assert.deepEqual(PAGE_FRAMES.map((item) => item.id), Object.keys(raw.frames));
+  assert.deepEqual(PAGE_FRAMES.map((item) => item.id), ["forearm", "forearm18", "forearm-36h11", "mini-36h11", "silicone"]);
   assert.deepEqual(tile("forearm").size_mm, [45, 63]);
   assert.equal(tile(DEFAULT_TILE_ID).for, "skin");
 });

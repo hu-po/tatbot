@@ -76,7 +76,7 @@ def _separation_input(ns) -> tuple[Path, float, list[str], str, dict]:
             return ns.image, ns.width_mm, ns.inks.split(","), ns.style or "flash", {}
         from . import acquire, image
 
-        room = acquire.page_room(ns.stencil, ns.at)
+        room = acquire.page_room(ns.frame, ns.at, constellation=ns.constellation)
         return (ns.image, image.fit_width(ns.image, room, ns.px_per_mm), ns.inks.split(","), ns.style or "flash",
                 {"fit": {"room_mm": [round(v, 2) for v in room]}})
     from . import brief
@@ -100,41 +100,29 @@ def _per_ink(values: list[str] | None, flag: str, cast=str) -> dict:
     return out
 
 
-def _planned_only(ns, report: dict, canvas_mm, record: dict | None) -> None:
+def _planned_only(ns, report: dict, canvas_mm) -> None:
     """Without DBV3: the separation and its jobs are written, and the page check said."""
-    from . import fit, pipeline
+    from . import pipeline
 
-    refusal = pipeline.check_page(report, canvas_mm, ns.stencil, ns.at)
+    refusal = pipeline.check_page(report, canvas_mm, ns.frame, ns.at, constellation=ns.constellation)
     (ns.out / "separation.json").write_text(json.dumps(report, indent=1) + "\n")
     print(f"art separate: {pipeline.summary_line(report)} -> {ns.out}")
-    if record:
-        print(f"art separate: {fit.line(record)}, by its regions: its paths are counted once DBV3 draws them")
     print("art separate: planned only; pass --app with an activated DBV3 Premium to acquire, compile and render")
     if refusal:
         print(f"art separate: {refusal}")
 
 
-def _built(ns, catalog: dict, planned, record: dict | None) -> tuple[dict, bool]:
-    """(the report of one size acquired, compiled and rendered; whether its size stands). With a marker fit under
-    way (`record`) a size whose compiled paths are under the marker budget does not stand: the compile counted it
-    so (stats.markers), or, the budget enforced, refused it."""
-    from . import fit, pipeline
+def _built(ns, catalog: dict, planned) -> dict:
+    """Acquire, compile and render one separation."""
+    from . import pipeline
 
     sep, _looks, jobs, canvas_mm, report = planned
     try:
-        report = pipeline.build(sep, catalog, jobs, canvas_mm, report, ns.out, app=ns.app, substrate=ns.substrate,
-                                stencil=ns.stencil, at=ns.at, allow_marker_loss=ns.allow_marker_loss)
+        return pipeline.build(sep, catalog, jobs, canvas_mm, report, ns.out, app=ns.app, substrate=ns.substrate,
+                              frame=ns.frame, at=ns.at, site=ns.site, constellation=ns.constellation)
     except (ValueError, RuntimeError) as exc:
-        if record is not None and fit.REFUSED in str(exc):
-            record["steps"].append({"width_mm": canvas_mm[0], "by": "program", "within": False})
-            return report, False
         (ns.out / "separation.json").write_text(json.dumps({**report, "failed": str(exc)}, indent=1) + "\n")
         raise
-    counted = None if record is None else report["compile"].get("markers")
-    if counted is None:
-        return report, True
-    record["steps"].append(fit.step(canvas_mm[0], counted, "program"))
-    return report, counted["within_budget"]
 
 
 def _needs_dbv3(ns, sep) -> bool:
@@ -142,17 +130,12 @@ def _needs_dbv3(ns, sep) -> bool:
     return ns.fill != "offset" or any(lay.fill != "solid:offset" for lay in sep.layers)
 
 
-def _write_separation(ns, catalog: dict, canvas_mm, report: dict, how: dict, record: dict | None,
-                      width_mm: float) -> None:
-    from . import fit, pipeline
+def _write_separation(ns, catalog: dict, canvas_mm, report: dict) -> None:
+    from . import pipeline
 
-    if record:
-        record["carried_mm"] = round(width_mm, 2)
-        report["fit"]["markers"] = record
-        print(f"art separate: {fit.line(record)}")
     (ns.out / "separation.json").write_text(json.dumps(report, indent=1) + "\n")
     print(f"art separate: {pipeline.summary_line(report)} -> {ns.out}")
-    if "brief" in how:
+    if "brief" in report:
         from . import brief
 
         picture = pipeline.ink_on_white(ns.out, catalog, canvas_mm, ns.px_per_mm, report["page"]["at_mm"])
@@ -160,39 +143,20 @@ def _write_separation(ns, catalog: dict, canvas_mm, report: dict, how: dict, rec
 
 
 def _separate_one(ns, catalog: dict) -> None:
-    import tempfile
-
-    from . import fit, pipeline  # imaging dependencies load only for the commands that read images
+    from . import pipeline  # imaging dependencies load only for the commands that read images
 
     image, width_mm, inks, style, how = _separation_input(ns)
-
-    def plan_at(width: float, out: Path):
-        return pipeline.plan(
-            image, inks, catalog, out, width_mm=width, style=style, px_per_mm=ns.px_per_mm,
-            line_width_mm=ns.line_width_mm, mixes=not ns.no_mixes, seed=ns.seed, tone_path=ns.tone, solid_fill=ns.fill,
-            tools=_per_ink(ns.tool, "--tool"), pitch_mm=_per_ink(ns.pitch_mm, "--pitch-mm", float),
-            overlap_mm=ns.overlap_mm)
-
-    def tried(width: float):   # a size tried on the way down leaves no jobs behind
-        with tempfile.TemporaryDirectory() as scratch:
-            sep, looks, _jobs, canvas_mm, _report = plan_at(width, Path(scratch))
-        return sep, looks, canvas_mm
-
-    # --fit on a print with markers: the widest the page holds, then down until the marker budget holds
-    record = None
-    if "fit" in how and ns.stencil is not None and not ns.allow_marker_loss:
-        width_mm, record = fit.carried(tried, width_mm, ns.px_per_mm, ns.stencil, ns.at)
-    while True:
-        planned = plan_at(width_mm, ns.out)
-        sep, _looks, _jobs, canvas_mm, report = planned
-        report.update(how if record is None else {**how, "fit": {**how["fit"], "markers": record}})
-        if not ns.app and _needs_dbv3(ns, sep):
-            return _planned_only(ns, report, canvas_mm, record)
-        report, stands = _built(ns, catalog, planned, record)
-        if stands:
-            break
-        width_mm = fit.smaller(width_mm, ns.px_per_mm)
-    _write_separation(ns, catalog, canvas_mm, report, how, record, width_mm)
+    planned = pipeline.plan(
+        image, inks, catalog, ns.out, width_mm=width_mm, style=style, px_per_mm=ns.px_per_mm,
+        line_width_mm=ns.line_width_mm, mixes=not ns.no_mixes, seed=ns.seed, tone_path=ns.tone, solid_fill=ns.fill,
+        tools=_per_ink(ns.tool, "--tool"), pitch_mm=_per_ink(ns.pitch_mm, "--pitch-mm", float),
+        overlap_mm=ns.overlap_mm)
+    sep, _looks, _jobs, canvas_mm, report = planned
+    report.update(how)
+    if not ns.app and _needs_dbv3(ns, sep):
+        return _planned_only(ns, report, canvas_mm)
+    report = _built(ns, catalog, planned)
+    _write_separation(ns, catalog, canvas_mm, report)
 
 
 def cmd_separate(ns) -> int:
@@ -258,7 +222,23 @@ def cmd_palette(ns) -> int:
     from .pipeline import MAX_INKS
 
     catalog = load_catalog(ns.catalog)
-    pool = [look(catalog, i) for i, entry in catalog.items() if entry.get("viscosity")]   # water has none
+    if getattr(ns, "inks", None):
+        chosen_ids = [i.strip() for i in ns.inks.split(",") if i.strip()]
+        pool = [look(catalog, i) for i in chosen_ids]
+    else:
+        ink_set = getattr(ns, "set", "active")
+        has_dynamic = any(e.get("set") == "dynamic_og" for e in catalog.values())
+        pool = [
+            look(catalog, i)
+            for i, entry in catalog.items()
+            if entry.get("viscosity")
+            and not entry.get("mix")
+            and (
+                ink_set == "all"
+                or (ink_set == "active" and (not has_dynamic or entry.get("set") == "dynamic_og"))
+                or entry.get("set") == ink_set
+            )
+        ]
     if not math.isfinite(ns.width_mm) or ns.width_mm <= 0:
         raise ValueError("palette needs a finite, positive drawn width")
     names = [p.stem for p in ns.images]
@@ -338,7 +318,7 @@ def cmd_wall(ns) -> int:
                                           prompt.get("fill", "packed"), prompt.get("parents"), prompt.get("separation"))
     studies = study_docs(designs, ns.corpus, assets)
     designs.update(studies)
-    enrich(designs, ns.corpus, catalog, assets, ns.stencil_previews)
+    enrich(designs, ns.corpus, catalog, assets)
     write_json(ns.out, designs)
     drawn = sum("drawn" in d["views"] for d in designs.values())
     print(f"art wall: round {ns.round}, {len(designs) - len(studies)} designs and {len(studies)} fill-study variants "
@@ -446,7 +426,7 @@ def cmd_bundle(ns) -> int:
     index = run(ids, ns.corpus, ns.out, load_catalog(ns.catalog),
                 acquire.compile_program,
                 designs=json.loads(ns.designs.read_text()) if ns.designs else None, at_mm=at, poses=poses,
-                stencil=ns.stencil, substrate=ns.substrate,
+                site=ns.site, constellation=ns.constellation, substrate=ns.substrate,
                 ink_substrate=ns.ink_substrate, spread_mm=ns.spread_mm, shared_load=ns.one_load)
     if load := index.get("load"):
         print("art bundle: one load: " + ", ".join(f"{ink} in {cap}" for ink, cap in load.items()))
@@ -460,15 +440,15 @@ def cmd_tiles(ns) -> int:
     from . import tiles
 
     tile, designs = tiles.round_designs(ns.plan, ns.corpus, list(ns.ids))
-    manifest = tiles.print_of(ns.stencil)
-    tiles.check_print(tile, manifest)
+    frame = tiles.frame_spec(ns.frame)
+    tiles.check_frame(tile, frame)
     catalog = load_catalog(ns.catalog)
     parser = build_parser()
     rows, failed = [], []
     for design in designs:
         out = ns.corpus / "separations" / design.id
         argv = ["separate", str(design.image), "--inks", ",".join(design.inks), "--style", design.style,
-                "--fill", design.fill, "--fit", "--stencil", str(ns.stencil), "--substrate", ns.substrate,
+                "--fill", design.fill, "--fit", "--frame", ns.frame, "--substrate", ns.substrate,
                 "--out", str(out), *(["--app", str(ns.app)] if ns.app else [])]
         try:
             _separate_one(parser.parse_args(argv), catalog)
@@ -477,7 +457,7 @@ def cmd_tiles(ns) -> int:
             print(f"art tiles: {design.id}: {exc}", file=sys.stderr)
             continue
         rows.append(tiles.row(design, out, tile["minutes_budget"]))
-    index = tiles.write_index(ns.out, ns.plan, tile, manifest, rows, failed, acquired=bool(ns.app))
+    index = tiles.write_index(ns.out, ns.plan, tile, frame, rows, failed, acquired=bool(ns.app))
     print(f"art tiles: {tiles.summary(index)} -> {ns.out}")
     if not ns.app:
         print("art tiles: planned only; pass --app with an activated DBV3 Premium for programs, renders and minutes")
@@ -519,8 +499,7 @@ def _add_separate_parser(sub) -> None:
     sp.add_argument("--inks", help="comma-separated catalogue ink ids, at most five (with --brief: the art's own)")
     sp.add_argument("--width-mm", type=float, help="drawn width; height follows the image (--brief: the placed one)")
     sp.add_argument("--fit", action="store_true",
-                    help="fit the canvas to the page at --at (the --stencil print or the nominal page), "
-                         "stepping down in width if needed to keep the print's marker budget")
+                    help="fit the canvas to the page at --at (--frame, --constellation, or the nominal page)")
     sp.add_argument("--brief", type=Path, help="an Inkmap tattoo brief: separate its placed image at its width")
     sp.add_argument("--placement", help="with --brief, one placement; without it, every placement in drawing order")
     sp.add_argument("--style", choices=STYLES,
@@ -546,10 +525,9 @@ def _add_separate_parser(sub) -> None:
     sp.add_argument("--line-width-mm", type=float, default=0.6)
     sp.add_argument("--seed", type=int, default=42)
     sp.add_argument("--tone", type=Path, help="tone curve from `tatbot art tone` (default: the measured 0.6 mm one)")
-    sp.add_argument("--stencil", type=Path, help="passed to tatbot ros compile: the page a stencil describes")
-    sp.add_argument("--allow-marker-loss", action="store_true",
-                    help="passed to tatbot ros compile: draw over the print's markers past the marker budget, and "
-                         "with --fit keep the widest the page holds (a sheet fixed on its mount)")
+    sp.add_argument("--frame", help="page frame id from config/page-frames.json (e.g. forearm18)")
+    sp.add_argument("--site", help="passed to tatbot ros compile: constellation target site or mount")
+    sp.add_argument("--constellation", type=Path, help="passed to tatbot ros compile: constellation reference JSON")
     sp.add_argument("--at", help="passed to tatbot ros compile: the canvas centre, X,Y mm in the page frame")
     sp.set_defaults(func=cmd_separate)
 
@@ -558,6 +536,8 @@ def _add_design_parsers(sub) -> None:
     pl = sub.add_parser("palette", help="the inks to load per piece and for the collection, and what missing hues are worth")
     pl.add_argument("images", type=Path, nargs="+", help="flat-colour source images, one piece each")
     pl.add_argument("--width-mm", type=float, required=True, help="drawn width of every piece")
+    pl.add_argument("--set", default="active", help="ink set to optimize over (active, dynamic_og, all)")
+    pl.add_argument("--inks", default=None, help="comma-separated ink IDs to optimize over (overrides --set)")
     pl.add_argument("--out", type=Path, required=True, help="output directory for palette.json")
     pl.set_defaults(func=cmd_palette)
 
@@ -592,7 +572,6 @@ def _add_wall_parsers(sub) -> None:
     wl.add_argument("--plan", type=Path, required=True, help="the round's Flow prompt plan (prompt ids and inks)")
     wl.add_argument("--corpus", type=Path, required=True, help="the art corpus: flow/ images and separations/")
     wl.add_argument("--assets", type=Path, required=True, help="{assets: {<image>-<view>: asset id}} from the uploads")
-    wl.add_argument("--stencil-previews", type=Path, help="export scale previews for recorded stencil placements")
     wl.add_argument("--out", type=Path, required=True)
     wl.set_defaults(func=cmd_wall)
 
@@ -604,7 +583,7 @@ def _add_wall_parsers(sub) -> None:
     pr.add_argument("--explore", type=float, default=0.34, help="share of prompts on untried genes, 0 to 1")
     pr.add_argument("--seed", type=int, default=0)
     pr.add_argument("--asks", type=Path, help="the wall's asks, {id: document}; open ones take the first prompts")
-    pr.add_argument("--tile", help="compose every design for this stencil tile (config/stencil-tiles.json), e.g. forearm18")
+    pr.add_argument("--tile", help="compose every design for this page frame (config/page-frames.json), e.g. forearm18")
     pr.add_argument("--out", type=Path, required=True)
     pr.set_defaults(func=cmd_propose)
 
@@ -636,7 +615,8 @@ def _add_delivery_parsers(sub) -> None:
     bd.add_argument("--at", action="append", default=[],
                     help="the design's centre on the page, X,Y mm (x right, y toward the top); ID=X,Y poses one "
                          "design, so several share one page (repeatable)")
-    bd.add_argument("--stencil", type=Path, help="passed to tatbot ros compile: the print the design is drawn on")
+    bd.add_argument("--site", help="passed to tatbot ros compile: constellation target site or mount")
+    bd.add_argument("--constellation", type=Path, help="passed to tatbot ros compile: constellation reference JSON")
     bd.add_argument("--substrate", default="silicone", choices=sorted(SUBSTRATES), help="the render's substrate")
     bd.add_argument("--ink-substrate", choices=("silicon_skin", "human_skin"),
                     help="tatbot-inks/3 substrate (default: the separation's draft, silicon_skin)")
@@ -658,7 +638,7 @@ def _add_delivery_parsers(sub) -> None:
     tl.add_argument("--plan", type=Path, required=True, help="the round's Flow prompt plan, from propose --tile")
     tl.add_argument("--corpus", type=Path, required=True,
                     help="the art corpus: the round's flow/ images; their separations go to separations/<id>/")
-    tl.add_argument("--stencil", type=Path, required=True, help="a generated print of the tile the round was composed for")
+    tl.add_argument("--frame", required=True, help="page frame from config/page-frames.json the round was composed for")
     tl.add_argument("--app", type=Path, help="activated DBV3 Premium 1.6.22; without it the designs are only planned")
     tl.add_argument("--substrate", default="silicone", choices=sorted(SUBSTRATES))
     tl.add_argument("--out", type=Path, required=True, help="the index, tatbot.art-tiles/1 JSON")

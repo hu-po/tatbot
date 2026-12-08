@@ -236,15 +236,17 @@ def plan(image_path: Path, inks: list[str], catalog: dict, out: Path, *, width_m
     return sep, looks, jobs, canvas_mm, report
 
 
-def check_page(report: dict, canvas_mm, stencil: Path | None, at: str | None) -> str | None:
+def check_page(report: dict, canvas_mm, frame: str | None = None, at: str | None = None, *,
+               constellation: Path | None = None) -> str | None:
     """Record whether the canvas fits its page; a plain refusal when it does not."""
-    page = report["page"] = acquire.page_fit(canvas_mm, stencil, at)
+    page = report["page"] = acquire.page_fit(canvas_mm, frame, at, constellation=constellation)
     if page["fits"]:
         return None
     (w, h), (limit_w, limit_h) = page["canvas_mm"], page["drawable_mm"]
     where = f"at {at} " if at else ""
-    return (f"the design is {w:g} x {h:g} mm, and {'this print' if stencil else 'the nominal page'} {where}holds "
-            f"{limit_w:g} x {limit_h:g} mm: draw it smaller{'' if stencil else ', or name a larger print with --stencil'}")
+    target = f"frame {frame}" if frame else ("the constellation page" if constellation else "the nominal page")
+    return (f"the design is {w:g} x {h:g} mm, and {target} {where}holds "
+            f"{limit_w:g} x {limit_h:g} mm: draw it smaller")
 
 
 def _acquire_layers(sep, jobs: list[Path], acq_root: Path, app: Path | None) -> tuple[list[tuple[Layer, Path]], list[dict]]:
@@ -276,11 +278,13 @@ def _render_and_score(sep, pairs: list[tuple[Layer, Path]], canvas_mm, catalog: 
 
 
 def build(sep, catalog, jobs, canvas_mm, report: dict, out: Path, *, app: Path, substrate: str,
-          stencil: Path | None = None, at: str | None = None, allow_marker_loss: bool = False) -> dict:
-    if refusal := check_page(report, canvas_mm, stencil, at):
+          frame: str | None = None, at: str | None = None, site: str | None = None,
+          constellation: Path | None = None) -> dict:
+    if refusal := check_page(report, canvas_mm, frame, at, constellation=constellation):
         raise ValueError(refusal)
-    compile_args = [*(["--stencil", str(stencil)] if stencil else []), *([f"--at={at}"] if at else []),
-                    *(["--allow-marker-loss"] if allow_marker_loss else [])]
+    compile_args = [*(["--site", site] if site else []),
+                    *(["--constellation", str(constellation)] if constellation else []),
+                    *([f"--at={at}"] if at else [])]
     if app is None and any(lay.fill != "solid:offset" for lay in sep.layers):
         raise ValueError("DBV3 layers need --app, an activated DBV3 Premium")
     if not sep.layers:

@@ -298,7 +298,6 @@ def main():
     parser.add_argument("--site", default="unknown")
     parser.add_argument("--contact", choices=("hover", "ink", "probe"))
     parser.add_argument("--tool", default="unspecified")
-    parser.add_argument("--stencil", default="unspecified")
     ns = parser.parse_args()
     context = {k: v for k, v in vars(ns).items() if k not in {"run_id", "python", "seed", "out"} and v is not None}
     try:

@@ -17,7 +17,7 @@ A holder marker (tile or page) the fit misses past twice its kind's median miss 
 one side and is left out once (2026-10-22: 6 of 17, each 2.2-4.6 mm off, the rest 0.2-1.5 mm; solve). Each region
 (station, holder) is left out and predicted by the other: one alone extrapolates past ten millimetres to the other, so
 the run needs both. A tile the D555 cannot read (the 12 mm forearm tile) has its views aimed at the bridge's page and
-uses the wrist's depth, any shared upsampled markers, and stencild's world-frame page targets there (ros/README.md
+uses the wrist's depth, any shared upsampled markers, and the page bridge's world-frame targets there (ros/README.md
 section 7). The D555's optics are held as it reports them
 (it sees the tile ~1 % larger than the wrist puts it; its depth agrees there within 0.1 mm). The run writes the holds,
 candidate.json (a tatbot.arm-registration/1 record) and report.md. On adoption the run keeps the previous copies
@@ -253,7 +253,7 @@ def solve(installed, targets, clouds, scene: Scene, k, dist) -> tuple[np.ndarray
     each variant's misses (each region left out, tags alone, depth alone)."""
     fitted = fit(installed, targets, clouds, scene, k, dist)
     first = {t.name: tag_misses(fitted, [t], k, dist)["tags_m"] for t in targets if t.region == "holder"}
-    # stencild's page may stand millimetres off whole; a wrist read off its layout stands off alone (2026-10-23: one
+    # constellationd's page may stand millimetres off whole; a wrist read off its layout stands off alone (2026-10-23: one
     # forearm marker 17.5 mm off the print's surface, the rest within 2 mm). A small tile's few shared markers miss
     # alike, and a fixed 2 mm left most of them out (2026-10-23, 10-25: 3 of 4, 2 of 2, 2 of 3), the holder on one or
     # none; kept, the station stood 1.6 mm off the touched ball and the overhead's page 6.2 mm off the wrist's, against
@@ -429,13 +429,13 @@ class Capture:
 
 
 def d555_reads(image, tile) -> dict:
-    """The tile's markers in one D555 frame, by the stencil's detector and then upsampled: the forearm18 tile's 18 mm
-    markers stand ~14 px there, which only the upsampled one reads (2 of 6, 2026-11-09)."""
-    from fiducials import stencil
+    """The tile's markers in one D555 frame, by the holder-tile detector and then upsampled: the forearm18 tile's
+    18 mm markers stand ~14 px there, which only the upsampled one reads (2 of 6, 2026-11-09)."""
+    from fiducials import holder_tile
 
     reads = {}
-    for det in (stencil.detector(tile), stencil.detector(tile, upsample=True)):
-        for i, c in stencil.find(image, tile, det).items():
+    for det in (holder_tile.detector(tile), holder_tile.detector(tile, upsample=True)):
+        for i, c in holder_tile.find(image, tile, det).items():
             reads.setdefault(int(i), np.asarray(c, float))
     return reads
 
@@ -443,10 +443,10 @@ def d555_reads(image, tile) -> dict:
 def tile_frame(tile, reads: dict, depth_m, k, dist, installed: np.ndarray) -> np.ndarray | None:
     """base <- page, roughly, from the D555's reads of the tile through the installed registration: each read
     marker's corners along their rays at the D555's depth there, the tile's layout fitted to them (in
-    stencil.target_corners' frame, the page's with y and z turned over, turned back). For aiming the views only; None
-    under three markers."""
+    holder_tile.target_corners' frame, the page's with y and z turned over, turned back). For aiming the views only;
+    None under three markers."""
     import cv2
-    from fiducials import stencil
+    from fiducials import holder_tile
 
     layout, seen = [], []
     for i, corners in reads.items():
@@ -455,10 +455,10 @@ def tile_frame(tile, reads: dict, depth_m, k, dist, installed: np.ndarray) -> np
             rays = cv2.undistortPoints(np.asarray(corners, float).reshape(-1, 1, 2), k, dist)[:, 0]
             world = np.c_[rays, np.ones(4)] * depths[:, None]
             seen.append((world - installed[:3, 3]) @ installed[:3, :3])
-            layout.append(stencil.target_corners(tile, i))
+            layout.append(holder_tile.target_corners(tile, i))
     if len(seen) < 3:
         return None
-    return stencil.kabsch(np.concatenate(layout), np.concatenate(seen)) @ np.diag([1.0, -1.0, -1.0, 1.0])
+    return holder_tile.kabsch(np.concatenate(layout), np.concatenate(seen)) @ np.diag([1.0, -1.0, -1.0, 1.0])
 
 
 def corner_depths(depth_m, corners, half: int = 3) -> np.ndarray:
@@ -496,28 +496,28 @@ def roof_tag_px(detector, image) -> np.ndarray | None:
 
 
 def page_targets(tile, corners: dict, world_from_page, sigma_m: float, k, dist) -> list[Target]:
-    """The wrist's tile corners where stencild's page (the D555 tracking the print whole) puts them: one rigid
-    observation, so each corner's sigma grows with the markers' count."""
-    from fiducials import stencil
+    """The wrist's tile corners where a world-frame page puts them: one rigid observation, so each corner's sigma
+    grows with the markers' count."""
+    from fiducials import holder_tile
 
     w_t = np.asarray(world_from_page, float) @ np.diag([1.0, -1.0, -1.0, 1.0])   # the target frame: y and z turned
     sigma_px = max(1.0, sigma_m * k[0, 0] / float(w_t[2, 3])) * math.sqrt(len(corners))
     return [Target("holder", f"page {i}", corners[i],
-                   project((w_t[:3, :3] @ stencil.target_corners(tile, i).T).T + w_t[:3, 3], k, dist), sigma_px)
+                   project((w_t[:3, :3] @ holder_tile.target_corners(tile, i).T).T + w_t[:3, 3], k, dist), sigma_px)
             for i in sorted(corners)]
 
 
 def tile_targets(capture: Capture, d555: dict, meta, page=None) -> tuple[list[Target], dict]:
     """The tile's markers both cameras read: their corners in the base from the wrist's holder views (tile_in_base,
     each read's D405 depth with it), against the D555's reads of them, and with `page` (world <- page, its sigma,
-    k, dist) against stencild's page."""
+    k, dist) against a world-frame page."""
     import cv2
-    from fiducials import stencil
+    from fiducials import holder_tile
 
     views, start = [], {}
     for h in (h for h in capture.holds if h["region"] == "holder"):
         b_c = capture.camera_pose(h["q"])
-        reads = {int(i): np.asarray(c, float) for i, c in stencil.find(h["color"], capture.tile).items()}
+        reads = {int(i): np.asarray(c, float) for i, c in holder_tile.find(h["color"], capture.tile).items()}
         depth = np.asarray(h["depth_raw"], float) * float(meta["depth_units_m"])
         depths = {i: d for i, c in reads.items() if np.isfinite(d := corner_depths(depth, c)).all()}
         views.append((b_c, capture.camera.k, capture.camera.dist, reads, depths))
@@ -555,7 +555,7 @@ def targets_from(capture: Capture, prior_tag, static_image, d555: dict, meta, pa
 
 
 def page_in_base(page, world_from_base: np.ndarray) -> np.ndarray:
-    """base <- page from the bridge's Page: stencild's (world) through `world_from_base`, or the fixed one (base)."""
+    """base <- page from the bridge's Page: constellationd's (world) through `world_from_base`, or the fixed one (base)."""
     from tatbot_description.transforms import quat_matrix
 
     p = page.pose.pose.pose   # Page.pose is a PoseWithCovarianceStamped
@@ -648,6 +648,26 @@ def capture_static(camera, directory: Path) -> dict:
     return shot
 
 
+def load_holder_tile(spec: str):
+    """Load a fiducial holder tile from a directory (tile.json), a preset layout name, or an installed ref id."""
+    from tatbot_description import repo_root
+
+    if not spec:
+        return None
+    repo = repo_root(None)
+    for directory in (str(repo / "scripts" / "lib"), str(repo / "scripts" / "vision")):
+        if directory not in sys.path:
+            sys.path.insert(0, directory)
+    from fiducials import holder_tile
+
+    candidate = Path(spec).expanduser()
+    if (candidate / holder_tile.LAYOUT_FILE).is_file():
+        return holder_tile.load(candidate)
+    if spec in holder_tile.PRESETS:
+        return holder_tile.preset(spec)
+    raise FileNotFoundError(f"holder tile {spec!r} not found (no {holder_tile.LAYOUT_FILE} and not a preset)")
+
+
 def run(args) -> int:
     from tatbot_bridge import capture as overhead
     from tatbot_description import repo_root, robot_description
@@ -670,13 +690,14 @@ def run(args) -> int:
 
     fix = station.StationFix.from_dict(json.loads(Path(args.station).expanduser().read_text()))
     station.require_fresh(fix, args.run_started, max_age_s=args.max_age_s)
-    tile = ins.print_artwork(args.pattern)
+    spec = getattr(args, "tile", None) or ""
+    tile = load_holder_tile(spec)
     if tile is None:
-        print(json.dumps({"ok": False, "message": f"no fiducial tile {args.pattern!r} is installed"}))
+        print(json.dumps({"ok": False, "message": f"no fiducial holder tile {spec!r} found"}))
         return 3
     kin = Kinematics(robot_description(None, arms=(args.arm,)), args.arm)
     run_log = tatbot_runlog.init(program.WORKFLOW, meta={"arm": args.arm, "method": "overhead", "station": args.station,
-                                                         "pattern": args.pattern},
+                                                         "tile": spec},
                                  attach_logging=False, argv=["tatbot_calib", "overhead"])
     cal = program.Calibration(None, run_log, repo, args.arm, halo_tip, 0.0, kin)
     camera, code = None, 1
@@ -705,7 +726,7 @@ def run(args) -> int:
         gauge = measured_mount(cal, tool.tool_id)
         capture = Capture(cal, camera, detector, tag_model_corners(roof.edge_m), tile, gauge)
         capture.station(prior_tag)
-        seen = None   # stencild's page, the D555's sight of the print whole: the holder's lateral place
+        seen = None   # constellationd's page, the D555's sight of the print whole: the holder's lateral place
         if base_from_tile is None and (page := cal.rig.page()) is not None:
             base_from_tile = page_in_base(page, world_from_base0)
             if not page.pose.header.frame_id.endswith("base_link"):
@@ -730,7 +751,8 @@ def run(args) -> int:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="tatbot_calib overhead", description=__doc__.split("\n\n")[0])
     program.add_run_arguments(parser)
-    parser.add_argument("--pattern", required=True, help="the fiducial tile on the holder (an installed stencil id)")
+    parser.add_argument("--tile", required=True,
+                        help="the fiducial tile on the holder (layout preset, directory, or installed id)")
     parser.add_argument("--adopt", action="store_true")
     return run(parser.parse_args(argv))
 

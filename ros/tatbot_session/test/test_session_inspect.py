@@ -108,26 +108,6 @@ def test_look_at_tilts_toward_the_azimuth_and_keeps_looking_at_the_point():
     assert np.allclose(ins.page_to_pixel(np.array([[0.0, 0.01]]), PAGE, cam, K, np.zeros(5)), [[640.0, 360.0]])
 
 
-def _tile_page(extent, ppm, *, shift=(0.0, 0.0)):
-    """A rectified page image of the forearm fiducial tile, its markers dark on pale skin, the print moved by `shift`
-    in the believed page frame (scripts/lib/stencil_tile.py, seed 0)."""
-    import sys
-
-    import cv2
-    pytest.importorskip("PIL")
-    sys.path.insert(0, str(ins.repo_root(None) / "scripts/vision"))
-    import stencil_tile
-    from fiducials import stencil
-
-    ink, record = stencil_tile.build("forearm", 0)
-    (ox, oy), (tw, th) = record["tile_origin_in_stencil_mm"], record["tile_mm"]
-    gx, gy = ins.page_grid(extent, ppm)
-    sx = (((gx - shift[0]) * 1000 + tw / 2 + ox) * stencil_tile.PPM - 0.5).astype(np.float32)
-    sy = ((th / 2 - (gy - shift[1]) * 1000 + oy) * stencil_tile.PPM - 0.5).astype(np.float32)
-    img = cv2.remap(ink, sx, sy, cv2.INTER_AREA, borderValue=255)
-    return (90 + img.astype(np.float32) * (210 - 90) / 255).astype(np.uint8), stencil.tile(record)
-
-
 CLEAR = (0.062, 0.112)
 
 
@@ -147,50 +127,6 @@ def test_a_tip_over_the_print_is_followed_down_the_pens_axis_when_it_is_known():
     assert np.allclose(along[:2], down[:2], atol=1e-9) and abs(along[2] - 0.010) < 1e-9
     assert abs(np.linalg.norm(normal[:2] - down[:2]) - 0.010 * np.tan(tilt)) < 1e-9
     assert np.allclose(ins.tip_on_print(cam_from_print, tip_cam, -axis_cam), along)   # either way along the axis
-
-
-def test_hold_tip_reads_a_fiducial_tile_by_its_markers():
-    """The same hold over a fiducial-tile print (scripts/lib/stencil_tile.py): its markers, each at its printed place,
-    put the tip on the print within a quarter millimetre from a believed page 6 mm and 2 deg off, and say how many
-    agreed; read in `every` frame the hold took when the gauge's own show none of them (a faint transfer decodes a
-    different few markers each frame, 2026-10-24)."""
-    import sys
-
-    import cv2
-    pytest.importorskip("PIL")
-    sys.path.insert(0, str(ins.repo_root(None) / "scripts/vision"))
-    import stencil_tile
-    from fiducials import stencil
-    from tatbot_session import gauge
-
-    ink, record = stencil_tile.build("forearm", 0)
-    tile = stencil.tile(record)
-    (ox, oy), (tw, th) = record["tile_origin_in_stencil_mm"], record["tile_mm"]
-    cam_from_print = np.linalg.inv(ins.look_at(np.eye(4), (0.005, 0.0), tilt_rad=np.radians(20),
-                                               azimuth_rad=np.radians(200), distance_m=0.13))
-    v, u = np.mgrid[0:720, 0:1280].astype(float)
-    rays = np.stack([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], np.ones_like(u)], axis=-1)
-    print_from_cam = np.linalg.inv(cam_from_print)
-    o, d = print_from_cam[:3, 3], rays @ print_from_cam[:3, :3].T
-    hit = (o[:2] + (-o[2] / d[..., 2])[..., None] * d[..., :2]) * 1000   # each pixel's point on the print (mm)
-    sx = ((hit[..., 0] + tw / 2 + ox) * stencil_tile.PPM - 0.5).astype(np.float32)
-    sy = ((th / 2 - hit[..., 1] + oy) * stencil_tile.PPM - 0.5).astype(np.float32)
-    image = cv2.remap(ink, sx, sy, cv2.INTER_AREA, borderValue=255)
-    image = (90 + image.astype(np.float32) * (200 - 90) / 255).astype(np.uint8)   # violet on skin, in green
-    surface = gauge.Frame(np.zeros((0, 3)), cam_from_print[:3, 3], cam_from_print[:3, 2], 0.0)
-    meta = {"color_intrinsics": {"k": K.tolist(), "coeffs": [0.0] * 5}}
-    tip = np.array([0.004, -0.007, 0.013])
-    tip_cam = (cam_from_print @ [*tip, 1.0])[:3]
-    page = {"size_m": list(tile.size_m), "clear_m": list(tile.size_m)}
-    for off in (ins.correction_matrix(0.0, 0.0, 0.0), ins.correction_matrix(0.006, -0.004, np.radians(2.0))):
-        found = ins.hold_tip([np.dstack([image] * 3)], [surface], meta, tip_cam, cam_from_print @ off, page, tile)
-        assert found is not None and np.allclose(found["tip_m"], tip, atol=0.00025)
-        assert found["accepted"] and found["markers"] >= 10 and found["margin"] == 1.0
-    blank = np.dstack([np.full_like(image, 200)] * 3)                       # skin alone: no marker in it
-    assert ins.hold_tip([blank], [surface], meta, tip_cam, cam_from_print, page, tile) is None
-    found = ins.hold_tip([blank], [surface], meta, tip_cam, cam_from_print, page, tile,
-                         every=[blank, np.dstack([image] * 3)])
-    assert found is not None and found["accepted"] and np.allclose(found["tip_m"], tip, atol=0.00025)
 
 
 def test_holds_shift_is_the_median_of_where_the_tip_stood_less_where_it_was_sent():
@@ -571,26 +507,6 @@ def test_a_view_is_chosen_by_the_markers_it_sees_before_its_joint_cost():
     assert view["aside_m"] == [0.0, 0.0] and len({tuple(t.round(4)) for t in solved}) == 4
 
 
-def test_the_markers_a_view_sees_are_in_frame_past_the_tool_and_big_enough():
-    """markers_seen counts a marker when its four corners land in the frame, none on the tool's footprint, its sides
-    MARKER_PX long on average; top_down_distances goes as high as the print's smallest marker keeps that size."""
-    from types import SimpleNamespace
-
-    k = np.array([[651.0, 0.0, 640.0], [0.0, 651.0, 360.0], [0.0, 0.0, 1.0]])
-    square = np.array([[-1, 1], [1, 1], [1, -1], [-1, -1]]) * 0.009   # 18 mm, TL/TR/BR/BL in the page frame
-    tile = SimpleNamespace(ids=[0, 1, 2], corners={0: square + [-0.03, 0], 1: square + [0.03, 0], 2: square + [0.5, 0]},
-                           sides_m={0: 0.018, 1: 0.018, 2: 0.018})
-    camera = ins.rpy_matrix([0.0, 0.0, 0.25], [np.pi, 0.0, 0.0])   # looking straight down from 0.25 m
-    clear, left = np.zeros((720, 1280), bool), np.zeros((720, 1280), bool)
-    left[:, :640] = True
-    assert ins.markers_seen(np.eye(4), camera, tile, k, clear) == 2      # the third is out of the frame
-    assert ins.markers_seen(np.eye(4), camera, tile, k, left) == 1       # the tool hides one
-    assert ins.markers_seen(np.eye(4), camera, tile, k, clear, min_px=60.0) == 0   # 47 px a side
-    assert ins.top_down_distances(tile, 651.0) == (ins.TOP_DOWN_M, ins.TOP_DOWN_MAX_M)
-    tile.sides_m = {0: 0.012}
-    assert ins.top_down_distances(tile, 651.0) == (ins.TOP_DOWN_M,)
-
-
 def test_the_tools_footprint_is_its_datasheet_profile_moved_onto_the_measured_tip():
     """The tool rides the camera, so it covers the same pixels in every view: its profile of revolution about the
     mount's z, projected, moved so its tip lies on the gauge's measured tip (2026-10-22: the CAD mount put the tip
@@ -633,32 +549,30 @@ def test_path_clear_refuses_a_way_that_passes_through_the_arm_itself():
     assert ins.path_clear(self_gap, inside, np.array([0.0, 0, 0, 0, 0, 0, 0]))      # an arm inside backs out
 
 
-def test_analyse_drops_views_far_from_the_expected_shift_and_pairs_each_with_its_print_fit():
+def test_analyse_drops_views_far_from_the_expected_shift():
     """Two of three views matched ink 13 mm off (a misregistered view, or another drawing): the median
-    alone reports their shift; the gate around the rig's known shift keeps the one good view, and its
-    placement is its own shift plus its own print correction (the tile's markers)."""
+    alone reports their shift; the gate around the rig's known shift keeps the one good view."""
     pytest.importorskip("cv2")
     import cv2
 
     extent, ppm, clear = (-0.060, -0.085, 0.060, 0.085), 5.0, (0.110, 0.150)
-    plan = np.array([[-0.025, 0.050], [-0.005, 0.050], [-0.005, 0.065]])   # above the 45 x 63 mm tile's markers
+    plan = np.array([[-0.025, 0.050], [-0.005, 0.050], [-0.005, 0.065]])
     program = {"ops": [{"op": "stroke", "points_m": plan.tolist()}]}
-    tile = None
+    h = round((extent[3] - extent[1]) * 1000 * ppm)
+    w = round((extent[2] - extent[0]) * 1000 * ppm)
 
-    def view(border_shift, ink_shift):
-        nonlocal tile
-        img, tile = _tile_page(extent, ppm, shift=border_shift)
-        px = ins.to_image_px(plan + np.asarray(border_shift) + ink_shift, extent, ppm)
+    def view(ink_shift):
+        img = np.full((h, w), 200, dtype=np.uint8)
+        px = ins.to_image_px(plan + np.asarray(ink_shift), extent, ppm)
         cv2.polylines(img, [np.round(px).astype(np.int32)], False, 30, 3)
         return img
 
-    views = [view((0.0, 0.002), (-0.0065, -0.0005)), view((0.0, 0.0), (0.0065, 0.0)), view((0.0, 0.0), (0.0065, 0.0))]
-    plain = ins.analyse(views, program, clear, extent, ppm, tile=tile)
+    views = [view((-0.0065, -0.0005)), view((0.0065, 0.0)), view((0.0065, 0.0))]
+    plain = ins.analyse(views, program, clear, extent, ppm)
     assert plain["ink"]["dx_m"] > 0.004   # the two bad views carry the median
-    gated = ins.analyse(views, program, clear, extent, ppm, tile=tile, ink_prior_m=[-0.0065, -0.0005], ink_gate_m=0.003)
+    gated = ins.analyse(views, program, clear, extent, ppm, ink_prior_m=[-0.0065, -0.0005], ink_gate_m=0.003)
     assert gated["ink"]["views"] == 1 and gated["ink"]["used"] == [0] and gated["ink"]["gated"]
-    # view 0 sees the print 2 mm up and the ink 2 mm up with it: on the print it is off by the ink shift alone
-    assert abs(gated["placement"]["dx_m"] + 0.0065) < 0.001 and abs(gated["placement"]["dy_m"] + 0.0005) < 0.001
+    assert abs(gated["ink"]["dx_m"] + 0.0065) < 0.001 and abs(gated["ink"]["dy_m"] + 0.0005) < 0.001
     assert "1 of 3 views" in ins.summary(gated)
 
 

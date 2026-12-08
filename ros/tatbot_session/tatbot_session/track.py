@@ -1,38 +1,11 @@
-"""Stencil tracking (ros/README.md 4.4): the pen tip on the print, measured with the wrist D405.
+"""Constellation wrist and skin tracking (ros/README.md): the pen tip and skin measured with the wrist D405.
 
 With `page.track.mode` log or correct, the wrist D405 stays open through a draw's op loop. Worker processes
-measure the tip on the print. trusted_read takes an accepted map fit with at least MAP_MIN_MARKERS codes,
-otherwise it tries the markers' own depth (lifted_hold). Both fits use the same full-frame detections.
-The mapped fit snaps the gauge ring to the surface and inverts marker corners on the gauge hold's
-0.4 mm grid. For a pinhole camera it projects only blocks that could reach a decoded corner.
-
-The tracker processes:
-- the goal's own gauge holds when seeding the correction filter or rigid watch;
-- with `hover_stop`, a fresh frame at each stroke's hover before it descends, fitted at once (at_hover);
-- a fresh frame at the end of each stroke's final lift. With page.track.lift_reading false, the filter's newest
-  accepted moving reading with an added or moved verdict supplies the stroke end (off_plan), if one exists;
-- with per-stroke correction or a curved page's stencil watch, and positive `stroke_s`, a frame at most every
-  stroke_s seconds, grabbed off the executor's thread with the joints the frame arrived at. Moving readings keep no
-  skin patch and are no hover's print (printed); under the stencil watch they move nothing, end no stroke for
-  off_plan, and only stop a stroke (Tracker._watch_drawn).
-Each wrist or overhead observation offered to the page filter is logged in <run>/track-readings.jsonl with its
-marker count and observation sigma. Each processed wrist reading gets a row in <run>/track.jsonl. A stopped reading
-emits a page event. Moving readings emit
-individual page events for held or moved verdicts and a summary after the lift. A frame whose gauge
-reads no surface by the tip is read by its own depth instead (print_read), against the goal's gauge holds read so, so
-a hover can tell a gauge that missed from a sheet that left (ArmExecutor._print_stays).
-
-An accepted reading gives a residual: where the pen inks (the gauge's tip point carried onto the print) less where
-the stack believes the TCP is (FK in the run's page frame). With mode correct the executor moves each stroke's
-points by the residual the filter predicts at them (page_filter.PageFilter, with the overhead's marker moves).
-Tracker.off_plan checks whether recent stroke ends have a consistent error. Before an eligible lifted stroke, the
-executor tries to follow the overhead markers for this error. Without a usable follow the correction field remains
-in use. A persistent larger error triggers reacquisition without an operator decision.
+read skin geometry and detect AprilTag 36h11 constellation stickers for `ConstellationTracker`.
 """
 from __future__ import annotations
 
 import contextlib
-import functools
 import itertools
 import json
 import logging
@@ -57,13 +30,8 @@ from tatbot_session.page_filter import PageFilter
 from tatbot_session.ports import Event, Phase
 from tatbot_session.reading_log import ReadingLog, _page_context
 
-_TILE = None
-FIT_GRID_PX_PER_MM = 2.5   # inspect.tile_fit's 0.4 mm grid
-FIT_REACH_PX = 12.0
-_ORIG_HOLD_TIP = ins.hold_tip
 _ORIG_SKIN_TILT = curved.skin_tilt
 _ORIG_SKIN_GAP = curved.skin_gap
-_WRIST_DETECTOR_CACHE: dict[tuple[str, frozenset[int]], object] = {}
 
 
 def consistently_off(offs, limit_m: float, count: int) -> np.ndarray | None:
@@ -111,14 +79,6 @@ def _tip(row: dict) -> np.ndarray | None:
     return tip if tip.shape == (3,) and np.isfinite(tip).all() else None
 
 
-def _init(repo: str, pattern_id: str) -> None:
-    global _TILE
-    from tatbot_bridge import capture
-
-    capture._lib(Path(repo))
-    _TILE = ins.print_artwork(pattern_id)
-
-
 def _measure(job: dict) -> dict:
     """In the worker: keep the frame under track/ (unless it is kept already), read it, return the log row. A
     reading the run's page cannot take is tried again from the overhead's page when it has seen the sheet move:
@@ -140,13 +100,20 @@ def _keep(job: dict) -> None:
 
 
 def _attach_hover_skin(job: dict, gauged, out: dict) -> None:
-    """Attach curved hover skin patches, plus a lifted-marker height fallback when gauge depth dropped out."""
+    """Attach curved hover skin patches and skin_gap_m, plus a lifted-marker height fallback when gauge depth dropped out."""
     out["skin_base"], out["skin_wide_base"] = _skin(job, gauged)
+    surface = job.get("surface")
+    if out["skin_base"] is not None and surface is not None and (
+            curved.skin_gap is not _ORIG_SKIN_GAP
+            or (getattr(surface, "base", None) is not None and getattr(surface, "height", None) is not None)):
+        gap = curved.skin_gap(surface, np.asarray(out["skin_base"], float))
+        if gap is not None:
+            out["skin_gap_m"] = round(float(gap), 6)
     sol = out.get("print_sol") if out.get("skin_base") is None and "print_fit" in out else None
-    if sol is not None and sol.get("corners_cam") and out.get("print_markers", 0) >= 3 and job.get("surface") is not None:
+    if sol is not None and sol.get("corners_cam") and out.get("print_markers", 0) >= 3 and surface is not None:
         corners = np.asarray(sol["corners_cam"], float)
         pts = _carry_skin(job, corners, np.asarray(job["tcp"], float), len(corners))
-        out["print_gap_m"] = round(float(np.median(job["surface"].heights_over(pts))), 6)
+        out["print_gap_m"] = round(float(np.median(surface.heights_over(pts))), 6)
 
 
 DUPLICATE_DIST_PX = 12.0
@@ -241,34 +208,17 @@ def _attach_constellation(job: dict, shown: dict, out: dict) -> None:
         out["constellation_seen"] = sorted(shown)
 
 
-def _read_stencil(job: dict, gauged: dict, shown: dict) -> dict:
-    out = _fit(job, job["used"], gauged, shown)
-    read = out.get("surface", True)   # the gauge read a surface by the tip: no prior helps a frame where it did not
-    if read and not out.get("accepted") and job.get("overhead") is not None:
-        again = _fit(job, job["overhead"], gauged)
-        if again.get("fit") and again["margin"] > out.get("margin", -1):
-            out = {**again, "prior": "overhead"}
-    if job.get("seed") or not read:   # the goal's gauge holds read it too: what a later reading is held to
-        pr_job = {**job, "_prefound": shown} if shown and not job.get("frames") else job
-        out.update(print_read(pr_job, markers=shown))
-    if not read:
-        off = np.asarray(out.get("print_off_m", [np.nan] * 2)) * 1e3
-        out["error"] += (f"; {out['print_none']}" if "print_none" in out else
-                         f"; print {off[0]:+.1f} {off[1]:+.1f} mm off the page by {out['print_markers']} markers")
+def _read(job: dict) -> dict:
+    t0, shown = time.perf_counter(), {}   # the fit's own cost, not the session's time; the markers read (shown)
+    gauged = _gauged(job)
+    out = {"accepted": False, "surface": True, "fit": False, "error": "constellation mode"}
     if job.get("curved") and job.get("tcp") is not None:
         _attach_hover_skin(job, gauged, out)
     elif (job.get("curved") and job.get("utc") is not None and job.get("surface") is not None
           and job.get("move_tcp") is not None):
         _attach_moving_skin(job, gauged, out)
-    return out
-
-
-def _read(job: dict) -> dict:
-    t0, shown = time.perf_counter(), {}   # the fit's own cost, not the session's time; the markers read (shown)
-    if _tile(job) is None and job.get("constellation_ids"):   # stickers with no layout of them on the page
-        out = {"accepted": False, "surface": True, "fit": False, "error": "constellation mode"}
-    else:
-        out = _read_stencil(job, _gauged(job), shown)
+    if getattr(gauged, "fitted_pen", False):
+        out["fitted_pen"] = True
     _attach_constellation(job, shown, out)
     out["fit_s"], out["shown"] = round(time.perf_counter() - t0, 3), shown
     if job.get("utc") is not None:   # a frame taken while the stroke drew (Tracker.while_drawing), at its own time,
@@ -277,8 +227,7 @@ def _read(job: dict) -> dict:
 
 
 def near_m(stack: dict) -> float:
-    """page.track.near_m: how fast a print's markers weigh less in its fit with their distance from the pen
-    (fiducials.stencil.near_weight); 0, or no page.track, weighs them all alike."""
+    """page.track.near_m: weighting falloff with distance from the pen."""
     return float(((stack.get("page") or {}).get("track") or {}).get("near_m", 0.0))
 
 
@@ -290,9 +239,23 @@ WIDE_KEEP_S = 120.0  # ... kept this long (the executor borrows them for page.su
 
 def _gauged(job: dict):
     """The gauge's reading of a job's frame (gauge.measure: the skin under the tip of a curved page), taken at the
-    first call and kept: both fits and the skin watch read the one frame, and its 150 ms was each one's again."""
+    first call and kept: both fits and the skin watch read the one frame, and its 150 ms was each one's again.
+    When setup holds or WristGauge have already confirmed the pen on its axis (`job['pen_confirmed']`) and the
+    native read misses a clear or glared nozzle, falls back once to `fitted_pen=True` (matching WristGauge.gauge)."""
     local = {"curved": True} if job.get("curved") else {}
-    return functools.cache(lambda: gauge.measure(job["depth"], job["bgr"], job["meta"], job["cal"], **local))
+    cached = {}
+
+    def read():
+        if "frame" not in cached:
+            frame = gauge.measure(job["depth"], job["bgr"], job["meta"], job["cal"], **local)
+            if frame is None and job.get("pen_confirmed"):
+                frame = gauge.measure(job["depth"], job["bgr"], job["meta"], job["cal"], **local, fitted_pen=True)
+                read.fitted_pen = frame is not None
+            cached["frame"] = frame
+        return cached["frame"]
+
+    read.fitted_pen = False
+    return read
 
 
 def _carry_skin(job: dict, points: np.ndarray, tcp: np.ndarray, most: int) -> np.ndarray:
@@ -334,10 +297,9 @@ def _moving_skin_fit(job: dict, gauged) -> tuple[float | None, float | None, tup
         return None, None, None
     h = surface.heights_over(inside)
     gap = float(np.median(h))
-    if float(np.min(np.ptp(xy, axis=0))) < geometry.TILT_SPAN_M:
+    slope = curved._fit_skin_plane(xy, h)
+    if slope is None:
         return None, gap, None
-    coef = np.linalg.lstsq(np.column_stack((np.ones(len(xy)), xy)), h, rcond=None)[0]
-    slope = (float(coef[1]), float(coef[2]))
     return float(np.arctan(np.hypot(slope[0], slope[1]))), gap, slope
 
 
@@ -374,271 +336,6 @@ def _skin(job: dict, gauged) -> tuple[list | None, list | None]:
     tcp = np.asarray(job["tcp"], float)
     return (_carry_skin(job, ring, tcp, SKIN_POINTS).tolist(),
             _carry_skin(job, wide, tcp, WIDE_POINTS).tolist())
-
-
-def _wrist_detector(tile):
-    """Per-process detector with the same threshold windows as the gauge hold."""
-    from fiducials import stencil
-
-    key = (tile.family, tile.ids)
-    det = _WRIST_DETECTOR_CACHE.get(key)
-    if det is None:
-        det = stencil.detector(tile)
-        _WRIST_DETECTOR_CACHE[key] = det
-    return det
-
-
-class _GridBlocks:
-    """Bounding spheres for blocks of the hold's fine surface grid, in page coordinates."""
-
-    def __init__(self, shape, local):
-        self.local = local   # identity of inspect's cached geometry, independent of its current pose
-        indices = np.arange(len(local)).reshape(shape)
-        # Repeat boundary nodes only to measure the bounds of partial blocks.
-        side = 16
-        padded = np.pad(indices, [(0, -n % side) for n in shape], mode="edge")
-        blocks = padded.reshape(padded.shape[0] // side, side, -1, side).transpose(0, 2, 1, 3)
-        row = np.arange(shape[0]) // side
-        col = np.arange(shape[1]) // side
-        self.node_block = (row[:, None] * blocks.shape[1] + col).ravel()
-        points = local[blocks.reshape(-1, side**2)]
-        self.centres = (points.min(axis=1) + points.max(axis=1)) / 2
-        self.radii = np.linalg.norm(points - self.centres[:, None], axis=2).max(axis=1)
-
-    def near(self, corners, pose, k):
-        """Every grid node that could project within FIT_REACH_PX of a corner (undistorted pinhole)."""
-        from scipy.spatial import cKDTree
-
-        cam = self.centres @ pose[:3, :3].T + pose[:3, 3]
-        z = cam[:, 2]
-        ahead = z > self.radii
-        centre = cam[ahead, :2] / z[ahead, None]
-        # For an offset d within the sphere, the change in normalized xy is
-        # (d.xy - centre * d.z) / (z + d.z). Bound it before testing the pixel distance.
-        radius_px = (max(k[0, 0], k[1, 1]) * self.radii[ahead] * (1 + np.linalg.norm(centre, axis=1))
-                     / (z[ahead] - self.radii[ahead]))
-        distance, _ = cKDTree(corners).query(centre * k[[0, 1], [0, 1]] + k[:2, 2])
-        keep = ~ahead   # a block touching or behind the camera plane needs individual projection
-        keep[ahead] = distance <= radius_px + FIT_REACH_PX
-        return np.flatnonzero(keep[self.node_block])
-
-
-_grid_blocks = None
-
-
-def _corner_grid(extent, pose, k, dist, skin, corners):
-    """Project the hold's fine grid. Cull whole blocks only when a pinhole bounds their projection."""
-    from tatbot_motion.surface import PageSurface
-
-    if type(skin) is not PageSurface or np.any(dist):
-        _, page, uv = ins._grid_to_pixel(extent, FIT_GRID_PX_PER_MM, pose, np.eye(4), k, dist, skin)
-    else:
-        global _grid_blocks
-        shape, page, local, normals = ins._surface_grid_local(skin, extent, FIT_GRID_PX_PER_MM)
-        blocks = _grid_blocks
-        if blocks is None or blocks.local is not local:
-            blocks = _grid_blocks = _GridBlocks(shape, local)
-        nodes = blocks.near(corners, pose, k)
-        cam = local[nodes] @ pose[:3, :3].T + pose[:3, 3]
-        facing = -np.sum((normals[nodes] @ pose[:3, :3].T) * cam, axis=1) / np.linalg.norm(cam, axis=1)
-        page, uv = page[nodes], ins._project_cam(cam, k, dist)
-        uv[facing < ins.SKIN_FACING] = np.nan
-    valid = np.isfinite(uv).all(axis=1)
-    return page[valid], uv[valid]
-
-
-def _invert_page_corners(found, page, uv):
-    """The hold's eight-neighbor affine inverse and reach test, over the decoded corners."""
-    from scipy.spatial import cKDTree
-
-    if len(uv) < 8:
-        return {}
-    pixels = np.concatenate(list(found.values()))
-    distances, near = cKDTree(uv, balanced_tree=False, compact_nodes=False).query(pixels, k=8)
-    good = distances[:, -1].reshape(-1, 4).max(axis=1) <= FIT_REACH_PX
-    out = {}
-    for idx, (tag_id, keep) in enumerate(zip(found, good, strict=True)):
-        if not keep:
-            continue
-        base = 4 * idx
-        out[tag_id] = np.array([
-            np.r_[pixels[base + k], 1.0] @ np.linalg.lstsq(
-                np.c_[uv[near[base + k]], np.ones(8)], page[near[base + k]], rcond=None
-            )[0]
-            for k in range(4)
-        ])
-    return out
-
-
-def _snap_for_fit(frame, cam_from_page: np.ndarray, surface):
-    """Snap `cam_from_page` onto `frame` (plane or curved surface), returning `(snapped, skin)`."""
-    if surface is None:
-        n = -np.asarray(frame.n, float)
-        return ins.snap_to_plane(cam_from_page, n, float(n @ np.asarray(frame.c, float))), None
-    placed = surface.moved(cam_from_page)
-    gap, normal = placed.height_over(frame.c)
-    about_gap = curved.skin_gap(placed, gauge.ring(frame))
-    snapped = cam_from_page.copy()
-    snapped[:3, 3] += (gap if about_gap is None else about_gap) * normal
-    return snapped, surface.moved(snapped)
-
-
-def _fit_mapped_fast(job: dict, frame, cam_from_page: np.ndarray, tile,
-                     markers=None) -> tuple[dict | None, dict[int, np.ndarray]]:
-    """Fit one wrist frame with the gauge hold's full-frame markers, ring and fine-grid inverse."""
-    from fiducials import stencil
-
-    surface = job.get("surface")
-    found = stencil.find(job["bgr"], tile, _wrist_detector(tile))
-    if markers is not None:
-        markers.update(found)
-    if not found or (job.get("curved") and surface is None):
-        return None, found
-    k, dist = (np.asarray(job["meta"]["color_intrinsics"][key], float) for key in ("k", "coeffs"))
-    extent = ins.page_extent(job["page"]["size_m"])
-    snapped, skin = _snap_for_fit(frame, cam_from_page, surface)
-    axis_cam = (job.get("cal") or {}).get("axis_cam")
-    uv = None if skin is None else (skin.foot(job["tip_cam"])[0] if axis_cam is None else skin.along(job["tip_cam"], axis_cam)[0])
-    about = ins.tip_on_print(snapped, job["tip_cam"], axis_cam)[:2] if uv is None else np.asarray(uv, float)[:2]
-    page, pixels = _corner_grid(extent, snapped, k, dist, skin, np.concatenate(list(found.values())))
-    seen = _invert_page_corners(found, page, pixels)
-    fit = stencil.fit_points(seen, tile, about=about, near_m=float(job.get("near_m", 0.0)))
-    if fit is None:
-        return None, found
-    corr = ins.correction_matrix(fit["tx_m"], fit["ty_m"], fit["theta_rad"])
-    on_print = snapped @ np.linalg.inv(corr)
-    tip = ins.tip_on_print(on_print, job["tip_cam"], axis_cam)
-    if uv is not None:
-        tip[:2] = (corr @ [uv[0], uv[1], 0.0, 1.0])[:2]
-    return ({"tip_m": [float(v) for v in tip], "score": fit["score"], "margin": fit["margin"],
-             "markers": fit["markers"], "ids": fit["ids"], "rms_m": fit["rms_m"], "accepted": fit["accepted"],
-             "cam_from_print": on_print.tolist(), "turn_rad": float(fit["theta_rad"])}, found)
-
-
-def _tile(job: dict):
-    """The print's markers a job is read by: its own (`tile`: a constellation page's stickers,
-    constellation.page_layout) or the worker's installed print (_init)."""
-    tile = job.get("tile")
-    if tile is None:
-        return _TILE
-    _vision_path()
-    return tile
-
-
-def _vision_path() -> None:
-    """scripts/vision (fiducials.stencil) on the path, as inspect.print_artwork puts it for an installed print."""
-    import sys
-
-    path = str(ins.repo_root(None) / "scripts/vision")
-    if path not in sys.path:
-        sys.path.insert(0, path)
-
-
-def _use_fast_fit(job: dict) -> bool:
-    return (ins.hold_tip is _ORIG_HOLD_TIP and isinstance(job.get("bgr"), np.ndarray)
-            and hasattr(_tile(job), "ids") and "size_m" in (job.get("page") or {}))
-
-
-def _fit(job: dict, base_from_page, gauged, markers=None) -> dict:
-    """The tip on the print by the print's markers in this frame, on the gauge's surface: inspect.hold_tip, the gauge
-    holds' reading. A decoded marker names its place, so a reading needs no gate against band repeats."""
-    tile = _tile(job)
-    if tile is None:
-        return {"fit": None, "error": "no fiducial-tile print installed for the page"}
-    frame = gauged()
-    if frame is None:   # no pen or no surface by the tip: not a reading of the print (print_read reads it)
-        return {"fit": None, "surface": False, "error": "gauge read no surface"}
-    axis = (job.get("cal") or {}).get("axis_cam")   # the tip followed down the pen's axis (inspect.tip_on_print)
-    cam_from_page = np.linalg.inv(job["base_from_camera"]) @ base_from_page
-    prefound = None
-    if _use_fast_fit(job):
-        read, prefound = _fit_mapped_fast(job, frame, cam_from_page, tile, markers=markers)
-    else:
-        read = ins.hold_tip([job["bgr"]], [frame], job["meta"], job["tip_cam"], cam_from_page, job["page"], tile,
-                            markers=markers, axis_cam=axis, surface=job.get("surface"), curved=bool(job.get("curved")),
-                            near_m=float(job.get("near_m", 0.0)))
-    read = trusted_read(read, lambda: None if job.get("depth") is None or job.get("bgr") is None else lifted_hold(
-        job["bgr"], job["depth"], job["meta"], job["tip_cam"], job["base_from_camera"], base_from_page, tile, read,
-        axis_cam=axis, prefound=prefound))   # a job with no frame: the map's alone
-    if read is None:
-        return {"fit": None, "error": "no marker of the print seen"}
-    on_page = np.linalg.inv(job["used"]) @ job["base_from_camera"] @ np.asarray(read["cam_from_print"], float)
-    return {"fit": "markers", "tip_m": read["tip_m"], "cam_from_print": read["cam_from_print"],
-            "yaw_rad": float(np.arctan2(on_page[1, 0], on_page[0, 0])),   # the print's turn on the page in use
-            "inliers": read["markers"], "ids": read["ids"], "score": round(float(read["score"]), 3),
-            "margin": round(float(read["margin"]), 3), "rms_m": round(float(read["rms_m"]), 6),
-            "accepted": bool(read["accepted"]), **({"lifted": True} if read.get("lifted") else {})}
-
-
-# A frame's print through the map (inspect.hold_tip: the frame rectified onto the page's skin field) is trusted on
-# MAP_MIN_MARKERS markers or more; on fewer, its markers' own depth reads it (lifted_hold, no field), and a thin map
-# read neither takes is left out of the filter. A field that one hold extrapolated across a 50 mm triskele stood
-# 1.5-1.8 mm under the skin 10-15 mm from it, and the maps rectified on it decoded 2-5 markers of the 9-18 the same
-# strokes kept on a better field: their readings spread 3 mm (x -10..+3 mm), the filter took 114 of 115, and its
-# corrections ran to 8.5 mm (ros-draw run 1451, 2026-11-19).
-MAP_MIN_MARKERS = 5
-
-
-def trusted_read(mapped: dict | None, lift) -> dict | None:
-    """The reading of a frame: the map's (inspect.hold_tip) on MAP_MIN_MARKERS markers or more; else the markers' own
-    depth's (`lift()`, lifted_hold, None without one) when it rescues strictly more non-collinear markers than an
-    accepted map read (a single collinear column on a curved forearm has no cross-axis roll constraint and shifts the
-    projected tip ~1.35 mm off the map's); else the map's (kept accepted when lift was collinear or no richer, left
-    unaccepted when lift was absent)."""
-    if mapped and mapped.get("accepted") and mapped["markers"] >= MAP_MIN_MARKERS:
-        return mapped
-    lifted = lift()
-    if lifted is not None:
-        if (mapped and mapped.get("accepted") and mapped["markers"] >= 2
-                and (lifted.get("collinear") or lifted.get("markers", 0) <= mapped["markers"])):
-            return mapped
-        return lifted
-    if mapped and mapped.get("accepted"):
-        return {**mapped, "accepted": False, "thin": True}
-    return mapped
-
-
-COLLINEAR_SPREAD_M = 0.004   # RMS perpendicular spread of marker centres below which a 3-D pose cannot constrain roll
-
-
-def _collinear_markers(ids, tile) -> bool:
-    corners = getattr(tile, "corners", None)
-    if not corners:
-        return False
-    centres = np.array([corners[i].mean(axis=0) for i in ids if i in corners], float)
-    if len(centres) < 3:
-        return True
-    s = np.linalg.svd(centres - centres.mean(axis=0), compute_uv=False)
-    return float(s[-1] / np.sqrt(len(centres))) < COLLINEAR_SPREAD_M
-
-
-# A frame's print by its markers' corners lifted by its own depth (print_read), when the map inspect.hold_tip reads
-# them through keeps too few (above): the map is rectified over the page believed, and a sheet moved off it leaves the
-# map 0-1 of the markers the frame decoded. A mount moved and tilted during the holds left each hold's map 1 marker of
-# 9-11, where this kept 5-10 at 0.6-0.9 mm (2026-11-18); a sheet slid 41 mm left every hover's map 1 marker, and both
-# strokes drew 40 mm off the print (ros-draw run c265, 2026-11-19). Fitted camera-relative (the gauge's tip through the
-# markers' own pose, as hold_tip's: FK aside, which puts the print 1-3 mm off), it put the tip within 0.1-0.5 mm
-# (median) and 1.3 mm (most) of the map's on 24 undisturbed holds, its turn within 0.7 deg.
-def lifted_hold(bgr, depth, meta, tip_cam, base, used, tile, mapped: dict | None = None,
-                axis_cam=None, prefound: dict | None = None) -> dict | None:
-    """The tip on the print in inspect.hold_tip's keys, by the frame's markers lifted by `depth` and fitted in the
-    camera (print_read, on `used`); None unless two or more of them agree. `mapped`: the map's own read, its markers
-    kept as map_markers. `axis_cam`: the pen's axis in the camera, the tip followed down it (inspect.tip_on_print).
-    `prefound`: already-decoded markers from the same frame to avoid running `stencil.find` a second time."""
-    job = {"bgr": bgr, "depth": depth, "meta": meta, "used": used, "base_from_camera": base}
-    if prefound is not None:
-        job["_prefound"] = prefound
-    read = print_read(job, tile)
-    fit = read.get("print_sol") if "print_fit" in read else None
-    if fit is None:
-        return None
-    tip = ins.tip_on_print(np.asarray(fit["cam_from_print"], float), tip_cam, axis_cam)
-    return {"tip_m": [float(v) for v in tip], "score": fit["score"], "margin": fit["margin"], "markers": fit["markers"],
-            "ids": fit["ids"], "rms_m": fit["rms_m"], "accepted": fit["accepted"],
-            "cam_from_print": fit["cam_from_print"], "turn_rad": float(fit["theta_rad"]), "lifted": True,
-            "collinear": _collinear_markers(fit["ids"], tile),
-            "fit_radius_m": fit.get("fit_radius_m"),
-            "map_markers": int((mapped or {}).get("markers", 0))}
 
 
 CORNER_PX = 4   # a marker corner's depth: the median over the depth pixels this near it
@@ -713,144 +410,6 @@ def lift_constellation_corners(
         if np.isfinite(d4).all():
             out[int(mid)] = cam[4 * n:4 * n + 4] @ t_bc[:3, :3].T + t_bc[:3, 3]
     return out
-
-
-def print_read(job: dict, tile=None, markers=None) -> dict:
-    """Where a frame's own depth puts the print's markers, the gauge aside: each corner lifted along its ray by the
-    median depth about it (CORNER_PX). lifted_fit fits the print layout to those corners in 3-D and reads the
-    fitted centre and heading in the page plane. Acceptance needs at least two distinct codes within the side-length
-    and inter-marker distance tolerances, with transverse RMS at most LIFTED_RMS_M. The FK pose is a few mm off,
-    about alike at every hover, so a reading is held to the goal's gauge holds read the same way (Tracker.print_moved),
-    not to the page. {"print_fit": the correction (tx, ty, turn), "print_at": the agreeing markers' printed centre,
-    "print_off_m": where the page has that point less it, "print_markers", "print_sol": the fit} or {"print_none":
-    why}. `tile`: the print's (the worker's own by default); a curved page's locate views read it so too. `markers` (a
-    dict) takes every marker read: id -> corners in the frame's pixels."""
-    tile = _tile(job) if tile is None else tile
-    if tile is None:
-        return {"print_none": "no fiducial-tile print installed for the page"}
-    _vision_path()
-    import cv2
-    from fiducials import stencil  # on the path once the tile is loaded (inspect.print_artwork)
-
-    if "_prefound" in job and not job.get("frames"):
-        reads = list(job["_prefound"].items())
-    else:
-        reads = list(stencil.find(job["bgr"], tile, _wrist_detector(tile)).items())
-    if job.get("frames"):   # a locate view's own frames read too: their median blurred a marker 3 of 5 read
-        dets = [stencil.detector(tile), stencil.detector(tile, upsample=True)]
-        for frame, det in itertools.product(job["frames"], dets):
-            reads += list(stencil.find(frame, tile, det).items())
-    found = _read_places(reads)   # (id, n) -> corners: one per place a code read at, a false read apart from a true
-    if markers is not None:
-        markers.update({k[0]: c for k, c in sorted(found.items(), key=lambda kc: -kc[0][1])})
-    if not found:
-        return {"print_none": "no marker of the print read"}
-    k, dist = (np.asarray(job["meta"]["color_intrinsics"][key], float) for key in ("k", "coeffs"))
-    keys = sorted(found)
-    rays = cv2.undistortPoints(np.concatenate([found[i] for i in keys]).reshape(-1, 1, 2).astype(float), k, dist)[:, 0]
-    depth = _corner_depths(job, rays, k)
-    cam = np.c_[rays, np.ones(len(rays))] * np.asarray(depth)[:, None]
-    seen = {i: cam[4 * n:4 * n + 4] for n, i in enumerate(keys) if np.isfinite(depth[4 * n:4 * n + 4]).all()}
-    fit = lifted_fit(seen, tile, np.asarray(job["base_from_camera"], float), np.asarray(job["used"], float))
-    if fit is None or fit["markers"] < 2 or not fit["accepted"]:
-        why = [f"{len(found)} reads of {len({k[0] for k in found})} of the print's codes"]
-        why += [f"{len(found) - len(seen)} with no depth at a corner"] if len(seen) < len(found) else []
-        why += [fit["why"]] if fit is not None else []
-        return {"print_none": "; ".join(why), "print_sol": fit}
-    at = np.mean([tile.corners[i].mean(axis=0) for i in fit["ids"]], axis=0)
-    move = [fit["tx_m"], fit["ty_m"], fit["theta_rad"]]
-    return {"print_fit": move, "print_at": at.tolist(), "print_off_m": (seen_at(move, at) - at).tolist(),
-            "print_markers": fit["markers"], "print_sol": fit}
-
-
-LIFTED_AGREE_M = 0.0025   # two markers agree when every corner of one stands as far from each of the other as
-# printed within this and LIFTED_STRETCH of it (stencil._consensus, the chord of a skin curved to the tile's radius
-# allowed), each read within LIFTED_SIZE of its printed side, and the agreeing corners sit within LIFTED_RMS_M of the
-# layout laid round the skin (stencil.bent), across each corner's ray: its depth noise lies along it. About the flat
-# layout, in its plane, a forearm's curve read as error: over 57 locate views of forearm prints (2026-10-20/21, the
-# skin's radius 44 mm median) the flat 1.08 mm median against 0.88 across the rays, at the cap 1.61 and 1.68 against
-# 1.13 and 1.53; the silicone tile on its holder (190-220 mm) 0.89 and 0.78. A transfer on a forearm turned since it
-# was laid gives with the skin: the faded heart's
-# true 15 and 23 lifted 10.4-13.9 mm a side against 12 (-13..+16%), their corners -2.5..+1.9 mm off their printed
-# distances (2026-10-21). A misread code stands a pitch (16.5 mm) or more from where it is printed, a false one off
-# the print: either far past these. A live forearm (2026-11-18) read 1.60-2.14 mm in 9 of 10 locate views whose
-# every marker agreed, and 1.60-1.67 in three of nine holds: refused, they cost 1-2 min of holding still a setup.
-LIFTED_SIZE, LIFTED_STRETCH = 0.25, 0.05
-LIFTED_RMS_M = 0.0025
-PLACE_PX = 12.0   # reads of one code within this of one another (their centres) are one place: its corners' median
-
-
-def _read_places(reads) -> dict:
-    """(id, n) -> (4, 2) corners: each code's reads grouped by place (PLACE_PX), each group's corners' median, the
-    places most read first; a false read of a code elsewhere stays apart from the print's own (the consensus decides)."""
-    out = {}
-    for i in sorted({i for i, _ in reads}):
-        groups: list[list] = []
-        for c in (np.asarray(c, float) for j, c in reads if j == i):
-            near = [g for g in groups if np.linalg.norm(np.mean(g, axis=0).mean(axis=0) - c.mean(axis=0)) < PLACE_PX]
-            if near:
-                near[0].append(c)
-            else:
-                groups.append([c])
-        for n, g in enumerate(sorted(groups, key=len, reverse=True)):
-            out[(i, n)] = np.median(np.stack(g), axis=0)
-    return out
-
-
-def lifted_fit(seen: dict, tile, base_from_camera: np.ndarray, used: np.ndarray) -> dict | None:
-    """The print placed by its markers' corners as the frame's depth lifted them ((id, n) or id -> (4, 3) camera
-    metres): each read kept at its printed size (LIFTED_SIZE), the most that keep their printed distances to one
-    another (stencil._consensus within LIFTED_AGREE_M and LIFTED_STRETCH: a misread code stands a pitch away, a false
-    one off the print), the layout fitted to them in 3-D (stencil.kabsch, laid round the skin's curve by
-    stencil.bent), then put in `used`'s plane: the print's centre along its normal and its u axis turned into it. The
-    page in use supplies neither shape nor tilt: projected onto a stale prior tilted off the skin, the markers' shapes
-    and spacing shrank by its cosine and misplaced the print. No plane or field is fitted to the skin for depth. Keys
-    as stencil.fit_points' (p_print = R(theta) q + t on the page in use), "cam_from_print" (the fitted print in the
-    camera, as inspect.hold_tip's) and "why" (what each check dropped); None with no marker of the print seen."""
-    from fiducials import stencil
-
-    seen = {(k if isinstance(k, tuple) else (k, 0)): np.asarray(c, float) for k, c in seen.items()
-            if (k[0] if isinstance(k, tuple) else k) in tile.corners}
-    if not seen:
-        return None
-
-    def side(c):
-        return "/".join(f"{v * 1e3:.1f}" for v in np.linalg.norm(c - np.roll(c, 1, axis=0), axis=1))
-    sized = {k: c for k, c in seen.items() if stencil._printed_size(c, tile.sides_m[k[0]], LIFTED_SIZE)}
-    why = [f"{k[0]} off its printed size ({side(c)} mm)" for k, c in seen.items() if k not in sized]
-    keep = stencil._consensus(tile, sized, LIFTED_AGREE_M, stretch=LIFTED_STRETCH) if sized else []
-    why += [f"{k[0]} off the others' printed distances" for k in sized if k not in keep]
-    if not keep:
-        return None
-    ids, points = [k[0] for k in keep], np.concatenate([sized[k] for k in keep])
-    target = np.concatenate([stencil.target_corners(tile, i) for i in ids])
-    flat = stencil.kabsch(target, points)
-    pose, radius, rms3, off = stencil.bent(tile, ids, points, flat)
-    off -= points * np.sum(off * points, axis=1, keepdims=True) / np.sum(points ** 2, axis=1, keepdims=True)
-    rms = float(np.sqrt(np.mean(np.sum(off ** 2, axis=1))))   # across each corner's ray (LIFTED_RMS_M)
-    page_from_print = np.linalg.inv(used) @ base_from_camera @ pose @ np.diag([1.0, -1.0, -1.0, 1.0])
-    yaw = float(np.arctan2(page_from_print[1, 0], page_from_print[0, 0]))
-    c, s = np.cos(-yaw), np.sin(-yaw)
-    rot = np.array([[c, -s], [s, c]])
-    shift = -rot @ page_from_print[:2, 3]
-    lone = len(ids) == 1 and stencil.lone_ok(tile, ids[0], rot, shift)
-    accepted = rms <= LIFTED_RMS_M and (len(ids) >= 2 or lone)
-    why += [f"{'+'.join(map(str, sorted(ids)))} agree" + (f", {rms * 1e3:.2f} mm rms past {LIFTED_RMS_M * 1e3:.1f}"
-                                                         if rms > LIFTED_RMS_M else f", {rms * 1e3:.2f} mm rms")]
-    why += [f"one alone, {np.hypot(*shift) * 1e3:.1f} mm from where the page puts it (a misread's reach)"] if (
-        len(ids) == 1 and not lone) else []
-    p = np.concatenate([tile.corners[i] for i in ids])
-    spread = float(np.sqrt(np.mean(np.sum((p - p.mean(axis=0)) ** 2, axis=1))))
-    sigma_xy = max(rms, 1e-4) / np.sqrt(len(p))
-    return {"tx_m": float(shift[0]), "ty_m": float(shift[1]), "theta_rad": -yaw, "scale": [1.0, 1.0], "rms_m": rms,
-            "sigma": [sigma_xy, sigma_xy, float(max(rms, 1e-4) / max(spread, 1e-3) / np.sqrt(len(p)))],
-            "points": int(len(p)), "sides": ["markers"], "score": len(ids) / len(seen), "margin": float(accepted),
-            "tone": "markers", "markers": len(ids), "seen": len(seen), "ids": sorted(ids), "accepted": accepted,
-            "fit_radius_m": float(radius) if np.isfinite(radius) else None, "rms_3d_m": rms3,
-            "tilt_deg": float(np.degrees(np.arccos(np.clip(abs(page_from_print[2, 2]), -1.0, 1.0)))),
-            "cam_from_print": (pose @ np.diag([1.0, -1.0, -1.0, 1.0])).tolist(),   # the markers' own, FK aside
-            "corners_cam": points.tolist(),
-            "why": ", ".join(why)}
 
 
 def seen_at(fit, at) -> np.ndarray:
@@ -983,9 +542,10 @@ class Tracker:
     _pending_meta: dict | None = None
     _grabber, _grabs, drawing, drawing_tilt, drawing_gap = None, (), None, None, None   # frames while a stroke draws (page.track.stroke_s)
     drawing_tilt_step, _tilt_prev = None, None
+    constellation_oop_tilt: tuple[float, float, str] | None = None
     _port = None   # a wrist camera that is not the rig's (ports.WristPort)
     _viewing = False   # at_hover is logging the views it took: the frames whose print is a hover's (_keep_print)
-    tracker_modes = {"wrist_tags": "fused", "overhead_tags": "fused", "constellation": "shadow"}
+    tracker_modes = {"wrist_tags": "fused", "overhead_tags": "fused", "constellation": "fused"}
     constellation: ConstellationTracker | None = None
     _constellation_t0: float = 0.0
     _last_warp = None
@@ -1021,6 +581,7 @@ class Tracker:
         self._approach_at = -np.inf
         self.drawing, self.drawing_tilt, self.drawing_gap = {}, {}, {}
         self.drawing_tilt_step, self._tilt_prev = {}, {}
+        self.constellation_oop_tilt = None
         self.ends = []          # the stroke ends' offsets from the plan, newest last (off_plan)
         self.off_m, self.off_count = float(cfg.get("off_plan_m", 0.0015)), int(cfg.get("off_plan_count", 2))
         self.pending = []
@@ -1126,9 +687,11 @@ class Tracker:
     def _constellation_page_active(ex) -> bool:
         if bool(getattr(getattr(ex, "node", None), "page_pose_live", False)):
             return False
+        page = (getattr(ex, "stack", None) or {}).get("page") or {}
+        if page.get("source") == "fixed":
+            return False
         if hasattr(ex, "_is_constellation_active"):
             return bool(ex._is_constellation_active())
-        page = (getattr(ex, "stack", None) or {}).get("page") or {}
         rec = getattr(ex, "page_record", None) or {}
         return page.get("source") == "constellation" or rec.get("source") == "constellation"
 
@@ -1142,9 +705,13 @@ class Tracker:
     def _resolve_modes(ex, cfg: dict) -> tuple[dict | None, str, dict[str, str]]:
         """Resolve tracker modes from config/tracking-profiles.yaml for the run's context, with page.track.trackers overrides."""
         explicit = dict(cfg.get("trackers") or {})
-        base_modes = {"wrist_tags": "fused", "overhead_tags": "fused", "constellation": "shadow"}
+        base_modes = (
+            {"constellation": "fused"}
+            if Tracker._constellation_page_active(ex)
+            else {"wrist_tags": "fused", "overhead_tags": "fused", "constellation": "fused"}
+        )
         if not hasattr(ex, "repo"):
-            resolved = {name: explicit.get(name, default) for name, default in base_modes.items()}
+            resolved = {**{name: explicit.get(name, default) for name, default in base_modes.items()}, **explicit}
             return None, "default", Tracker._apply_constellation_mode(resolved, ex, explicit)
         try:
             from tatbot_bridge import capture
@@ -1155,10 +722,6 @@ class Tracker:
 
             surface, site = _page_context(ex.run_dir)
             contact = "hover" if getattr(getattr(ex, "pen", None), "mode", None) == "hover" else "ink"
-            try:
-                stencil = ex._print_tile().record.get("layout") or None
-            except Exception:
-                stencil = None
             tool_id = getattr(ex, "tool_id", None)
             tool = None
             if tool_id:
@@ -1166,14 +729,16 @@ class Tracker:
                     tool = session_config.tool_datasheet(Path(ex.repo), tool_id).kind or None
                 except Exception:
                     tool = None
-            context = catalogue.Context(surface=surface, site=site, contact=contact, stencil=stencil, tool=tool)
+            context = catalogue.Context(surface=surface, site=site, contact=contact, tool=tool)
             modes, rule = catalogue.load_profiles(simulator=getattr(ex.sensing, "wrist", None) == "sim").resolve(context)
             resolved = {name: explicit.get(name, modes.get(name, base_modes[name])) for name in base_modes}
-            return ({"surface": surface, "site": site, "contact": contact, "stencil": stencil, "tool": tool},
+            for k, v in explicit.items():
+                resolved.setdefault(k, v)
+            return ({"surface": surface, "site": site, "contact": contact, "tool": tool},
                     rule.name, Tracker._apply_constellation_mode(resolved, ex, explicit))
         except Exception as error:
             ex.event(Event.KIND_PAGE, f"track: context profile fallback to default ({error})")
-            resolved = {name: explicit.get(name, default) for name, default in base_modes.items()}
+            resolved = {**{name: explicit.get(name, default) for name, default in base_modes.items()}, **explicit}
             return None, "default", Tracker._apply_constellation_mode(resolved, ex, explicit)
 
     @classmethod
@@ -1198,8 +763,7 @@ class Tracker:
             return None
         # three workers read the seed's 9-11 holds at once (one took 6 s, 2026-10-20); drain logs them in order
         pool = port.readers(ex) if port is not None else ProcessPoolExecutor(
-            3, mp_context=multiprocessing.get_context("spawn"), initializer=_init,
-            initargs=(str(ex.repo), ex.stack["page"].get("pattern_id")))
+            3, mp_context=multiprocessing.get_context("spawn"))
         tracker = None
         try:
             tracker = cls(ex, cam, pool, cal, cfg, centre)
@@ -1317,6 +881,7 @@ class Tracker:
         self._fallback_announced = {}
         self.skin, self.wide, self.drawing_tilt, self.hover_print_gap = None, [], {}, None
         self.drawing_tilt_step, self._tilt_prev = {}, {}
+        self.constellation_oop_tilt = None
         self.drawing, self._drawn_end = {}, {}
         self.ends, self.print_held, self.printed, self._stroke_print = [], [], [], {}
         self._retire_far()
@@ -1330,6 +895,7 @@ class Tracker:
         self._fallback_req = None
         self.skin, self.wide, self.ends, self.print_held, self.printed, self._stroke_print = None, [], [], [], [], {}
         self.drawing_tilt_step, self._tilt_prev = {}, {}
+        self.constellation_oop_tilt = None
         self.hover_print_gap = None
         self._clear_watch()
 
@@ -1350,6 +916,7 @@ class Tracker:
         self._fallback_req = None
         self.skin, self.wide, self.ends, self.print_held, self.printed, self._stroke_print = None, [], [], [], [], {}
         self.drawing_tilt_step, self._tilt_prev = {}, {}
+        self.constellation_oop_tilt = None
         self.hover_print_gap = None
         self._clear_watch()
         self._fed = self.ex.clock.now()
@@ -1368,31 +935,25 @@ class Tracker:
         view = fallback[0] if fallback is not None else (self.views[camera - 1] if camera else None)
         page, moving = self.ex.stack["page"], at is not None
         fk_q = self.ex.kin.fk(q)
+        surface = (self.ex.setup_surface() if moving and hasattr(self.ex, "setup_surface")
+                   else self.ex.surface())
         job = {"bgr": bgr, "depth": depth, "meta": meta, "q": q, "used": used,
                "tip_cam": view["tip_cam"] if view else self.tip_cam, "cal": view["cal"] if view else self.cal,
                "page": {"size_m": page["size_m"], "clear_m": page["clear_m"]},
-               "curved": self.ex._curved(), "surface": self.ex.surface(),   # a curved page's skin, read in print mm
+               "curved": self.ex._curved(), "surface": surface,   # a curved page's skin, read in print mm
                "overhead": self._overhead(used), "seed": end is None, "near_m": near_m(self.ex.stack),
                "base_from_camera": self._camera(q) if view is None else self.ex.kin.frame(q, view["frame"]),
                "tcp": None if moving else fk_q,
                "move_tcp": fk_q if moving and view is None else None,
                "fk_tcp": fk_q,
                "tilt": self.ex.skin_tilt(), "utc": at[1] if moving else None,
+               "pen_confirmed": gauge.pen_confirmed(self.ex),
                "png": str(self.ex.run_dir / "track" / f"{name}.png") if keep else None,
                "npz": str(self.ex.run_dir / "track" / f"{name}.npz")}
         if view is not None:
             job["camera_role"] = view["role"]
         if self.constellation is not None:
             job["constellation_ids"] = set(self.constellation.active_marker_ids())
-        live_page = bool(getattr(getattr(self.ex, "node", None), "page_pose_live", False))
-        rec = getattr(self.ex, "page_record", None) or {}
-        is_const_page = (page.get("source") == "constellation"
-                         or rec.get("source") == "constellation"
-                         or rec.get("page_source") == "constellation")
-        if (is_const_page
-                and getattr(self.ex, "_constellation_layout", None) is not None
-                and (live_page or self.tracker_modes.get("constellation") != "fused")):
-            job["tile"] = self.ex._constellation_layout   # the stickers are the print's markers (_tile)
         tcp = self.tcp_on_print(used, fk_q, job["surface"])   # print mm, as the tip's
         follow = self.ex._followed()   # the page the frame was taken on
         job['pose_observed_t_s'] = at[0] if moving else None
@@ -1611,7 +1172,8 @@ class Tracker:
                 bgr, depth, meta, q = future.result()[:4]
                 job = {"bgr": bgr, "depth": depth, "meta": meta, "cal": self.cal, "curved": True,
                        "used": self.ex.used(), "surface": surface, "move_tcp": self.ex.kin.fk(q),
-                       "base_from_camera": self._camera(q), "tilt": self.ex.skin_tilt()}
+                       "base_from_camera": self._camera(q), "tilt": self.ex.skin_tilt(),
+                       "pen_confirmed": gauge.pen_confirmed(self.ex)}
                 self._approach_skin = self.pool.submit(_watch_skin_job, job)
             if self._approach_skin is not None and self._approach_skin.done():
                 future, self._approach_skin = self._approach_skin, None
@@ -1677,29 +1239,63 @@ class Tracker:
         q = self.ex.io.q.copy()
         job = {"bgr": colors[-1], "depth": depth, "meta": self.cam.depth_metadata, "cal": self.cal, "curved": True,
                "used": self.ex.used(), "tcp": self.ex.kin.fk(q), "base_from_camera": self._camera(q),
-               "tilt": self.ex.skin_tilt()}
+               "tilt": self.ex.skin_tilt(), "pen_confirmed": gauge.pen_confirmed(self.ex)}
         self._look_job = job
-        skin, _ = _skin(job, _gauged(job))
+        gauged = _gauged(job)
+        skin, _ = _skin(job, gauged)
+        self._look_fitted_pen = bool(getattr(gauged, "fitted_pen", False))
         return None if skin is None else np.asarray(skin, float)
 
-    def print_here(self, surface) -> dict | None:
-        """Confirm a curved page at the high look from the last skin_here() frame when the gauge ring read no skin
-        (e.g. a depth dropout over freshly inked silicone): lift agreeing stencil markers with their own depth and
-        measure their height over `surface` and lateral offset from the page. None without >= 2 agreeing markers."""
+    def _solve_look_constellation(self, job: dict, ctrk: ConstellationTracker, shown: dict[int, np.ndarray],
+                                  cam_pose: np.ndarray, intr: CameraIntrinsics):
+        from tatbot_session.constellation import kabsch_se3
+
+        scratch = ConstellationTracker(ctrk.reference, profile=ctrk.profile,
+                                       huber_scale=ctrk.huber_scale, max_nfev=ctrk.max_nfev)
+        if ctrk._excluded:
+            scratch.exclude_markers(ctrk._excluded)
+        scratch.set_seed_pose(ctrk._last_rot, ctrk._last_trans)
+        if job.get("depth") is not None:
+            lifted = lift_constellation_corners(job["bgr"], job["depth"], job["meta"], shown, cam_pose)
+            shared = sorted(m for m in scratch.active_marker_ids() if m in lifted)
+            if len(shared) >= 2:
+                src = np.vstack([ctrk.reference.corners_base[m] for m in shared])
+                dst = np.vstack([lifted[m] for m in shared])
+                scratch.set_seed_pose(*kabsch_se3(src, dst))
+        obs = WristObservation(ins.session_role() or "wrist_1", cam_pose, intr, shown)
+        return scratch, scratch.update(wrist=[obs])
+
+    def constellation_here(self, surface) -> dict | None:
+        """Confirm a curved constellation page at the high look from the last skin_here() frame when the gauge ring
+        read no skin (e.g. a depth dropout over freshly inked silicone): solve the active constellation markers in that
+        frame and measure their median height over `surface` and lateral offset from `used`. None without >= 2
+        agreeing markers or a locked warp."""
         job = getattr(self, "_look_job", None)
-        tile = self.ex._print_tile() if hasattr(self.ex, "_print_tile") else None
-        if job is None or tile is None or surface is None:
+        ctrk = getattr(self, "constellation", None)
+        if job is None or ctrk is None or surface is None or job.get("bgr") is None:
             return None
-        read = print_read(job, tile)
-        sol = read.get("print_sol") if "print_fit" in read else None
-        if sol is None or not sol.get("corners_cam"):
+        shown = _detect_constellation_markers(job["bgr"], set(ctrk.active_marker_ids()))
+        if len(shown) < 2:
             return None
-        corners = np.asarray(sol["corners_cam"], float)
-        pts = _carry_skin(job, corners, np.asarray(job["tcp"], float), len(corners))
-        off_m = (print_offset(self.print_held, read["print_fit"], read["print_at"])
-                 if self.print_held else float(np.hypot(*read["print_off_m"])))
-        return {"markers": int(read["print_markers"]), "gap_m": float(np.median(surface.heights_over(pts))),
-                "off_m": float(off_m)}
+        cam_pose = _constellation_camera_pose(job)
+        ci = (job.get("meta") or {}).get("color_intrinsics") or {}
+        if cam_pose is None or "k" not in ci:
+            return None
+        intr = CameraIntrinsics(np.asarray(ci["k"], float), np.asarray(ci.get("coeffs") or np.zeros(5), float))
+        scratch, warp = self._solve_look_constellation(job, ctrk, shown, cam_pose, intr)
+        max_rms_px = float((((getattr(getattr(self, "ex", None), "stack", None) or {}).get("page") or {})
+                            .get("constellation") or {}).get("max_rms_px", 5.0))
+        if not warp.locked or warp.peel_flags or (warp.reproj_rms_px is not None and warp.reproj_rms_px > max_rms_px):
+            return None
+        seen_ids = sorted(m for m in shown if m in scratch._mid_idx)
+        if len(seen_ids) < 2:
+            return None
+        pts = np.asarray([warp.apply_point(pt) for m in seen_ids for pt in ctrk.reference.corners_base[m]], float)
+        gap_m = float(np.median(surface.heights_over(pts)))
+        used = np.asarray(job["used"], float)
+        t_ref_page = self._constellation_ref_frame() if getattr(self, "ex", None) is not None else used
+        delta = np.linalg.inv(used) @ (warp.se3 @ t_ref_page)
+        return {"markers": len(seen_ids), "gap_m": gap_m, "off_m": float(np.hypot(delta[0, 3], delta[1, 3]))}
 
     def _view_camera(self, view: dict):
         return view_camera(self.cam, view)
@@ -1724,9 +1320,10 @@ class Tracker:
         return timing.snapshot(self, self.field.snapshot(self.ex._followed()))
 
     def _feed(self, until: float) -> None:
-        """The overhead's readings of the print's markers (ArmExecutor._timed_moves: the sheet's move since setup, by
-        the markers it shares with the setup's reference) since the last fed up to `until`, into the filter."""
-        mode = self.tracker_modes["overhead_tags"]
+        """Legacy overhead_tags filter feed (no-op unless overhead_tags mode is active)."""
+        mode = self.tracker_modes.get("overhead_tags", "off")
+        if mode == "off":
+            return
         for t, move in self.ex._timed_moves(self._fed):
             if t <= until:
                 if mode == "fused":
@@ -1894,6 +1491,21 @@ class Tracker:
             accepted=accepted,
         )
         self._record(ReadingLog.constellation, t, warp, len(seen_ids), t0=self._constellation_t0, mode="fused")
+        self._record_constellation_oop_tilt(t, warp, used, seen_ids, row, accepted)
+
+    def _record_constellation_oop_tilt(
+        self, t: float, warp, used: np.ndarray, seen_ids: list[int], row: dict, accepted: bool,
+    ) -> None:
+        """Record the first accepted post-setup constellation solve whose out-of-plane tilt exceeds MOVED_RAD."""
+        if (not accepted or len(seen_ids) < TURN_MARKERS or not row.get("op_id")
+                or getattr(self, "constellation_oop_tilt", None) is not None
+                or not hasattr(self.ex, "_constellation_oop_frame")
+                or getattr(self.ex, "camera", None) is None):
+            return
+        base_oop = self.ex._constellation_oop_frame(warp, used)
+        tilt = float(geometry.rotation_angle(used, base_oop))
+        if tilt > float(getattr(self.ex, "MOVED_RAD", np.radians(5.0))):
+            self.constellation_oop_tilt = (t, tilt, str(row["op_id"]))
 
     def _solve_constellation_for_log(self, t: float, row: dict, role: str | None, tcp_2d) -> None:
         obs_tuple = row.pop("_constellation_obs", None)
@@ -2029,6 +1641,7 @@ class Tracker:
                 text += f", {off[0] * 1e3:+.2f} {off[1] * 1e3:+.2f} mm from the plan"
             text += f"; {row['inliers']} markers, rms {row['rms_m'] * 1e3:.2f} mm"
             text += " (from the overhead's page)" if row.get("prior") == "overhead" else ""
+            text += " (fitted pen)" if row.get("fitted_pen") else ""
             if row["accepted"]:
                 resid = tip - tcp
                 text += f"; ink {resid[0] * 1e3:+.2f} {resid[1] * 1e3:+.2f} mm from the TCP"
@@ -2042,7 +1655,8 @@ class Tracker:
                     row.update(residual_m=resid.tolist(),
                                field=self._sample(t, tcp, resid, row, follow, end is not None, camera))
                     mode_name = (self.tracker_modes.get("constellation", "shadow")
-                                 if row.get("fit") == "constellation" else self.tracker_modes["wrist_tags"])
+                                 if row.get("fit") == "constellation"
+                                 else self.tracker_modes.get("wrist_tags", "off"))
                     text += {"added": "", "held": " (held: far from the field, a second must agree)",
                              "moved": " (the wrist's readings agree: the sheet moved, the filter opens to it)",
                              None: f" ({mode_name})"}[row["field"]]
@@ -2050,7 +1664,11 @@ class Tracker:
                         and row.get("phase", Phase.PHASE_DRAW) == Phase.PHASE_DRAW):
                     self._stroke_end(name, op_id, off)
             else:
-                text += " (not accepted)"
+                if row.get("fit") == "constellation" and int(row.get("inliers", 0)) < 2:
+                    seen = row.get("ids") or row.get("constellation_seen") or []
+                    text += f" (not accepted: need >=2 constellation stickers in wrist view, saw {seen})"
+                else:
+                    text += " (not accepted)"
         self._queue_fallback(row, op_id, camera, fallback)
         timing.applied(self, row, camera, watch_only=watch_only)
         self._keep_skin(row, op_id, t, primary=not camera and fallback is None and not row.get("moving"))
@@ -2133,13 +1751,22 @@ class Tracker:
                 if not hard_tilt:
                     self.drawing_tilt[op_id] = (t, tilt)
                 if not row.get("fallback"):
-                    Tracker._record_tilt_step(self, op_id, t, tilt, slope)
+                    constellation_locked = getattr(self, "constellation", None) is not None
+                    Tracker._record_tilt_step(self, op_id, t, tilt, slope, constellation_locked=constellation_locked)
             if row.get("skin_gap_m") is not None and self.drawing_gap is not None:
                 self.drawing_gap.setdefault(op_id, []).append(float(row["skin_gap_m"]))
         if not row.get("moving") or row.get("field") in ("held", "moved"):
             self.ex.event(Event.KIND_PAGE, text, op_id)
 
-    def _record_tilt_step(self, op_id: str, t: float, tilt: float, slope: tuple[float, float] | None) -> None:
+    def _record_tilt_step(
+        self,
+        op_id: str,
+        t: float,
+        tilt: float,
+        slope: tuple[float, float] | None,
+        *,
+        constellation_locked: bool = False,
+    ) -> None:
         """Record the first single-step moving-frame skin-tilt jump past SKIN_TILT_STEP_RAD within one stroke."""
         steps = getattr(self, "drawing_tilt_step", None)
         prevs = getattr(self, "_tilt_prev", None)
@@ -2150,7 +1777,11 @@ class Tracker:
         if prev is not None and 0.0 <= t - prev[0] <= max_dt and op_id not in steps:
             step = watch.tilt_step_rad((prev[1], prev[2]), (tilt, slope))
             limit = float(getattr(getattr(self, "ex", None), "SKIN_TILT_STEP_RAD", np.radians(4.0)))
-            if step > limit:
+            if constellation_locked:
+                limit *= 2.0
+            level = float(getattr(getattr(self, "ex", None), "MOVED_RAD", np.radians(5.0))) / 2.0
+            settling_level = tilt < prev[1] and tilt <= level
+            if step > limit and not settling_level:
                 steps[op_id] = (t, step, prev[1], tilt)
         prevs[op_id] = (t, tilt, slope)
 
@@ -2170,15 +1801,16 @@ class Tracker:
         """An accepted reading into the filter by `camera`, after the overhead's readings up to it."""
         is_constellation = row.get("fit") == "constellation"
         mode = (self.tracker_modes.get("constellation", "shadow")
-                if is_constellation else self.tracker_modes["wrist_tags"])
+                if is_constellation else self.tracker_modes.get("wrist_tags", "off"))
         self._feed(t)
         has_turn = row.get("yaw_rad") is not None and row["inliers"] >= TURN_MARKERS
         moving = bool(row.get("moving"))
         if mode == "fused":
-            if has_turn and self.field.turn(t, row["yaw_rad"], follow):
-                row["turned"] = True
+            yaw = row["yaw_rad"] if has_turn else None
             verdict = self.field.add(t, tcp, resid, check, rms=row["rms_m"], markers=row["inliers"], follow=follow,
-                                     camera=camera, moving=moving)
+                                     camera=camera, moving=moving, yaw=yaw)
+            if getattr(self.field, "last_turned", False):
+                row["turned"] = True
         else:
             verdict = None
         if mode != "off" and not is_constellation:

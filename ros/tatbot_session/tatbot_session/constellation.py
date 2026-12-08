@@ -109,6 +109,14 @@ class ConstellationReference:
     def centers(self) -> np.ndarray:
         return np.array([self.corners_base[m].mean(axis=0) for m in self.marker_ids()], dtype=float)
 
+    def transformed(self, rot: np.ndarray, trans: np.ndarray) -> ConstellationReference:
+        """Return a copy of this reference rigidly shifted by ``x' = x @ rot.T + trans``."""
+        r = np.asarray(rot, dtype=float).reshape(3, 3)
+        t = np.asarray(trans, dtype=float).reshape(3)
+        corners = {int(k): np.asarray(v, dtype=float) @ r.T + t for k, v in self.corners_base.items()}
+        bias = {int(k): np.asarray(v, dtype=float) @ r.T for k, v in self.overhead_bias.items()}
+        return ConstellationReference(corners_base=corners, overhead_bias=bias)
+
     def to_dict(self) -> dict:
         return {
             "corners_base": {str(k): np.asarray(v, float).tolist() for k, v in sorted(self.corners_base.items())},
@@ -155,6 +163,86 @@ def page_layout(reference: ConstellationReference, base_from_page: np.ndarray, s
         corners[int(mid)] = p[:, :2].copy()
         sides[int(mid)] = float(_edge_lengths(np.asarray(pts, dtype=float).reshape(4, 3)).mean())
     return PageLayout(family, (float(size_m[0]), float(size_m[1])), corners, sides)
+
+
+def _sample_polyline_2d(points_m: np.ndarray, step_m: float = 0.001) -> np.ndarray:
+    """Return polyline vertices plus intermediate samples spaced by at most `step_m`."""
+    pts = np.asarray(points_m, dtype=float).reshape(-1, 2)
+    if len(pts) <= 1:
+        return pts
+    chunks = [pts[:1]]
+    for a, b in zip(pts[:-1], pts[1:], strict=True):
+        seg = float(np.linalg.norm(b - a))
+        n = max(1, int(math.ceil(seg / max(step_m, 1e-6))))
+        if n == 1:
+            chunks.append(b[None, :])
+        else:
+            t = np.linspace(0.0, 1.0, n + 1)[1:, None]
+            chunks.append(a[None, :] + t * (b - a)[None, :])
+    return np.vstack(chunks)
+
+
+def _sticker_obb_2d(
+    corners_2d: np.ndarray,
+    *,
+    quiet_scale: float,
+    margin_m: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float] | None:
+    """Oriented 2D bounding box `(center, u_hat, v_hat, half_u, half_v)` for a sticker + quiet zone + margin."""
+    pts = np.asarray(corners_2d, dtype=float).reshape(4, 2)
+    u = pts[1] - pts[0]
+    nu = float(np.linalg.norm(u))
+    if nu < 1e-9:
+        return None
+    u_hat = u / nu
+    v_hat = np.array([-u_hat[1], u_hat[0]], dtype=float)
+    center = pts.mean(axis=0)
+    rel = pts - center
+    half_u = float(np.max(np.abs(rel @ u_hat))) * quiet_scale + margin_m
+    half_v = float(np.max(np.abs(rel @ v_hat))) * quiet_scale + margin_m
+    return center, u_hat, v_hat, half_u, half_v
+
+
+def check_strokes_clear_of_stickers(
+    program: dict | None,
+    reference: ConstellationReference,
+    base_from_page: np.ndarray,
+    *,
+    quiet_scale: float = 1.25,
+    margin_m: float = 0.002,
+    sample_step_m: float = 0.001,
+) -> str | None:
+    """Return an error message if any planned stroke enters a fiducial sticker's quiet zone + `margin_m`."""
+    if not program or not reference.corners_base:
+        return None
+    strokes = [op for op in (program.get("ops") or []) if op.get("op") == "stroke" and op.get("points_m")]
+    if not strokes:
+        return None
+    layout = page_layout(reference, base_from_page, (1.0, 1.0))
+    boxes: list[tuple[int, tuple[np.ndarray, np.ndarray, np.ndarray, float, float]]] = []
+    for mid, c2d in sorted(layout.corners.items()):
+        obb = _sticker_obb_2d(c2d, quiet_scale=quiet_scale, margin_m=margin_m)
+        if obb is not None:
+            boxes.append((mid, obb))
+    for op in strokes:
+        pts = _sample_polyline_2d(np.asarray(op["points_m"], dtype=float), step_m=sample_step_m)
+        sid = str(op.get("id", "stroke"))
+        for mid, (center, u_hat, v_hat, half_u, half_v) in boxes:
+            rel = pts - center
+            gap_u = np.abs(rel @ u_hat) - half_u
+            gap_v = np.abs(rel @ v_hat) - half_v
+            inside = (gap_u <= 0.0) & (gap_v <= 0.0)
+            if np.any(inside):
+                idx = int(np.argmax(np.minimum(-gap_u[inside], -gap_v[inside])))
+                pen_mm = float(np.minimum(-gap_u[inside], -gap_v[inside])[idx] * 1000.0)
+                pt_mm = pts[inside][idx] * 1000.0
+                ctr_mm = center * 1000.0
+                return (
+                    f"stroke {sid} overlaps fiducial sticker {mid} "
+                    f"(penetration {pen_mm:.1f} mm into {margin_m * 1000.0:.1f} mm margin at "
+                    f"[{pt_mm[0]:+.1f}, {pt_mm[1]:+.1f}] mm; sticker center [{ctr_mm[0]:+.1f}, {ctr_mm[1]:+.1f}] mm)"
+                )
+    return None
 
 
 def project_points(
@@ -1164,7 +1252,8 @@ class ConstellationTracker:
 
         oop_dirs, ray_dir, obs_centroid = (
             self._oop_conditioning(active_w, active_ov, active_priors, mids)
-            if allowed_mids is None else ([], None, None)
+            if (allowed_mids is None or (active_ov is None and len(active_w) == 1))
+            else ([], None, None)
         )
         n_anchor = self._anchor_rot @ self._ref_normal
         c_seed = None if obs_centroid is None else (seed_rot @ obs_centroid + seed_trans)

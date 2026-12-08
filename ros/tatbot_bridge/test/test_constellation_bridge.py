@@ -114,9 +114,7 @@ def test_constellation_bridge_publishes_overhead_head_and_ee_without_pattern_id(
     try:
         node = bridge_node.Bridge()
         assert node.source == "constellation"
-        assert node.sub is None and node.constellation_sub is not None
-        with pytest.raises(ValueError, match="no stencil sheet"):
-            node._choose_at("xarm,300,0")
+        assert node.constellation_sub is not None
 
         published = {"constellation": [], "head": [], "ee": []}
         node.constellation_pub = type("Pub", (), {"publish": lambda self, m: published["constellation"].append(m)})()
@@ -155,3 +153,66 @@ def test_constellation_bridge_publishes_overhead_head_and_ee_without_pattern_id(
         if node is not None:
             node.destroy_node()
         rclpy.try_shutdown()
+
+
+def test_bridge_rejects_stencil_source_and_supports_fixed(tmp_path, monkeypatch):
+    rclpy = pytest.importorskip("rclpy")
+    from tatbot_bridge import node as bridge_node
+
+    stack_cfg = tmp_path / "stack.yaml"
+    stack_cfg.write_text(
+        'format: tatbot-ros-stack\nversion: 1\narms: [xarm]\nhardware: mock\n'
+        'page:\n  source: fixed\n  fixed:\n    xarm: {xyz: [0.4, 0.0, 0.15], rpy: [0.0, 0.0, 0.0]}\n'
+    )
+    rclpy.init(args=["--ros-args", "-p", f"config:={stack_cfg}", "-p", "page_source:=stencil"])
+    try:
+        with pytest.raises(ValueError, match="unsupported page.source"):
+            bridge_node.Bridge()
+    finally:
+        rclpy.try_shutdown()
+
+    rclpy.init(args=["--ros-args", "-p", f"config:={stack_cfg}", "-p", "page_source:=fixed"])
+    fixed_node = None
+    try:
+        fixed_node = bridge_node.Bridge()
+        assert fixed_node.source == "fixed"
+        assert "xarm" in fixed_node.fixed
+    finally:
+        if fixed_node is not None:
+            fixed_node.destroy_node()
+        rclpy.try_shutdown()
+
+
+def test_page_watch_describes_and_waits_until_measured(tmp_path, monkeypatch, capsys):
+    from tatbot_bridge import stack, watch
+
+    stack_cfg = tmp_path / "stack.yaml"
+    stack_cfg.write_text(
+        'format: tatbot-ros-stack\nversion: 1\narms: [xarm]\nhardware: mock\n'
+        'page:\n  source: constellation\n'
+    )
+    wfb = np.eye(4)
+    wfb[:3, 3] = [0.1, -0.2, 0.3]
+    reg_path = tmp_path / "reg.json"
+    reg_path.write_text(json.dumps({"calibration_id": "cal-1"}))
+    monkeypatch.setattr(stack, "world_from_arm_base", lambda cfg, arm: wfb)
+    monkeypatch.setattr(stack, "registration_path", lambda cfg, arm: reg_path)
+    monkeypatch.setattr(stack, "bus_endpoint", lambda: "tcp/127.0.0.1:7447")
+
+    class FakeBus:
+        def declare_subscriber(self, topic, cb):
+            assert topic == constellation.TOPIC
+            cb(type("Smp", (), {"payload": type("P", (), {"to_bytes": lambda self: _envelope().encode()})()})())
+            return type("Sub", (), {"undeclare": lambda self: None})()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(stack, "open_bus", lambda endpoint: FakeBus())
+    rc = watch.main(["--config", str(stack_cfg), "--seconds", "2", "--until-measured", "--json"])
+    assert rc == 0
+    lines = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
+    assert lines[0]["source"] == "measured" and lines[0]["marker_ids"] == [104]
+    assert "base_xyz_mm" in lines[0]
+    assert lines[-1]["summary"]["measured"] == 1
+

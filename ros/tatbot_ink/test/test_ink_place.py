@@ -6,10 +6,9 @@ import numpy as np
 import pytest
 import tatbot_ink
 from ink_designs import REPO, artwork, element, placement, program, write
-from tatbot_description import repo_root
 from tatbot_ink import CompileError
 from tatbot_ink.input import read_input
-from tatbot_ink.place import place_points, placed_strokes, print_page, relocate, stencil_page
+from tatbot_ink.place import constellation_page, place_points, placed_strokes, relocate
 
 
 def test_rotation_mirror_and_page_y_turn_the_canvas_about_its_centre():
@@ -27,42 +26,10 @@ def test_canvas_height_and_line_footprint_must_fit_clear_area():
     doc = relocate(read_input(artwork(program([("pen", [element([[0, .01], [.02, .01]])])]))), at_m=[.035, 0])
     with pytest.raises(CompileError, match="footprint"):
         placed_strokes(doc, .0005)
-    assert placed_strokes(relocate(doc, at_m=[.034, 0]), .0005)[1] == stencil_page()
+    assert placed_strokes(relocate(doc, at_m=[.034, 0]), .0005)[1] == constellation_page()
     tall = artwork(program([("pen", [element([[.002, .05], [.018, .05]])])], canvas=(.02, .14)))
     with pytest.raises(CompileError, match="canvas"):
         placed_strokes(read_input(tall), .0005)
-
-
-def test_a_generated_print_is_the_page_its_design_must_fit(tmp_path):
-    """--stencil: the program's page is the print's, with its clear centre; a design the nominal 128 x 172 mm page
-    holds can leave a half-skin print's centre."""
-    (tmp_path / "tracking.json").write_text(json.dumps({
-        "pattern_id": "stencil-half", "page_mm": [83, 127], "clear_center_uv": [19 / 83, 19 / 127, 64 / 83, 108 / 127]}))
-    page = print_page(tmp_path / "tracking.json", repo_root(None))
-    assert page == {"kind": "stencil", "size_m": [0.083, 0.127], "clear_m": [0.045, 0.089], "margin_m": 0.005}
-    wide = read_input(artwork(program([("pen", [element([[.001, .01], [.045, .01]])])], canvas=(.046, .02))))
-    assert placed_strokes(wide, .0005)[1]["clear_m"] == [0.090, 0.134]
-    with pytest.raises(CompileError, match="canvas"):
-        placed_strokes(wide, .0005, page=page)
-    narrow = read_input(artwork(program([("pen", [element([[.001, .01], [.039, .01]])])], canvas=(.04, .02))))
-    assert placed_strokes(narrow, .0005, page=page)[1] == page
-    # a print whose band is shallower than the 5 mm margin keeps its whole clear centre
-    (tmp_path / "tracking.json").write_text(json.dumps({
-        "pattern_id": "stencil-thin", "page_mm": [40, 60], "clear_center_uv": [4 / 40, 4 / 60, 36 / 40, 56 / 60]}))
-    thin = print_page(tmp_path, repo_root(None))
-    assert thin["clear_m"] == [0.032, 0.052] and thin["margin_m"] == 0.004
-    square = read_input(artwork(program([("pen", [element([[.001, .001], [.031, .031]])])], canvas=(.032, .032))))
-    assert placed_strokes(square, .0005, page=thin)[1] == thin
-    (tmp_path / "empty").mkdir()
-    with pytest.raises(CompileError, match="not a generated stencil print"):
-        print_page(tmp_path / "empty", repo_root(None))
-
-
-def test_missing_stencil_does_not_use_its_parents_print(tmp_path):
-    (tmp_path / "tracking.json").write_text(json.dumps({
-        "pattern_id": "parent", "page_mm": [83, 127], "clear_center_uv": [.1, .1, .9, .9]}))
-    with pytest.raises(CompileError, match="missing-print"):
-        print_page(tmp_path / "missing-print", repo_root(None))
 
 
 def test_acquired_layers_stack_on_one_origin_and_move_together():

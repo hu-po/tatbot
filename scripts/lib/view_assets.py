@@ -1,4 +1,4 @@
-"""Bounded, hash-bound reads of retained run artifacts for the stencil observer
+"""Bounded, hash-bound reads of retained run artifacts for constellation observers
 and live inputs; no hardware or viewer owner."""
 from __future__ import annotations
 

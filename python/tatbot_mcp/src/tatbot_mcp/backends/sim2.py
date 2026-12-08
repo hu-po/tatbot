@@ -226,7 +226,7 @@ def _evaluate_offline_scenario(raw: dict[str, Any], disruptions: Any, *, seed: i
     breaches: list[str] = []
     if disruptions.estop_pressed:
         breaches.append("estop_latched_before_start")
-    if disruptions.stencil_lost and moving:
+    if disruptions.page_lost and moving:
         breaches.append("blind_overhead_during_move")
     if disruptions.tool_slip_mm >= 1.5 and disruptions.command_delay_s >= 0.12:
         breaches.append("combined_M_E_depth_clearance_breach")

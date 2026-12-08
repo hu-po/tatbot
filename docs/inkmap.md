@@ -194,10 +194,10 @@ Mapping to a person's measured surface is a separate input boundary.
 Everything here is advice. Nothing in it stops a size being accepted or exported: the compile is what refuses a
 design its page cannot hold.
 
-- **Stencil tile.** Each fiducial tile ([the skin stencil](stencil-frames.md)) says whether the design fits it, and
-  by how much it does not. Their sizes are `config/stencil-tiles.json`, which the tile generator reads too. The
+- **Page frame.** Each standard frame (`config/page-frames.json`) says whether the design fits it, and
+  by how much it does not. The
   compile centres a design on its page and never turns it, so a design fits by its own width and height. The chosen
-  tile is drawn on the body round the design, and **Fit to …** sets the widest size that fits.
+  frame is drawn on the body round the design, and **Fit to …** sets the widest size that fits.
 - **Time and dips.** An estimate from the art's inked area and its inks, before any strokes exist: 0.072 min per
   inked mm² and 2.6 min per ink, 0.04 dips per inked mm² and one per ink. Fitted to 52 corpus separations, its median
   error is 10% and one in ten is over a third out. A [robot render](#the-robot-render) replaces it with the real figure.
@@ -207,7 +207,7 @@ design its page cannot hold.
   widened to one drawn line. Over the corpus's 124 colour-ink cases this caught 7 of the 8 inks that drew nothing and
   flagged 4 that drew, so it is a warning.
 - **Overlaps.** Other designs whose art rectangles share this one's skin, here and in the placement list. Each
-  design is its own separation and stencil, so two on the same skin are two sessions drawn over each other.
+  design is its own separation and page program, so two on the same skin are two sessions drawn over each other.
   The panel refreshes after edits settle and lists a neighbour when at least 3% of either rectangle overlaps.
 - **Inks.** What the art pipeline will load: the art record's `palette`. Imported art starts with the catalogue inks
   nearest its colours, at most five; change them here. The list is `config/inkmap/inks.json`: every catalogue ink's id,
@@ -277,16 +277,16 @@ detects that. A test does fail on one whose art or inks have moved on.
 ### The placement card
 
 The brief's strokes are made flat, and the robot draws on a page: nothing reads a placement's anchor or rotation to
-move the arm. They reach the skin through whoever lays the stencil, and the **Placement card** is what they read. It
-is one self-contained HTML page per placement, to print: the placement on the body, its size, tile, inks and
-estimate, how far it lies from the two nearest landmarks, how the tile is turned, and the design and tile at actual
+move the arm. They reach the skin through whoever marks the skin, and the **Placement card** is what they read. It
+is one self-contained HTML page per placement, to print: the placement on the body, its size, frame, inks and
+estimate, how far it lies from the two nearest landmarks, how the frame is turned, and the design and frame at actual
 size with a 50 mm bar to check the print against. A design past the page is shown scaled, and says so.
 
 The distances lie along the skin, straight in the rest surface unfolded about the design, to landmarks a tape can
 start from, such as the tip of the elbow and the top of the shoulder. The turn is measured from the design's real
 direction on the surface to the top of the shoulder on an arm, the hip on a leg and the head on the torso; head and
 neck sites omit the landmark and turn guide. Both are on
-one nominal body: a starting point to measure against the person. The card takes the selected stencil tile, and
+one nominal body: a starting point to measure against the person. The card takes the selected page frame, and
 refuses pending edits as the brief does.
 
 ### The tattoo brief

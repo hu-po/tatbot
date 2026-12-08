@@ -28,7 +28,7 @@ SURFACE = "tatbot.session-surface/1"
 RECEIPT = "tatbot.receipt/1"
 TRACK_READING = "tatbot.track-reading/1"
 
-# The scan set: the fleet and stencil sources, never their test modules.
+# The scan set: the fleet and page-tracking sources, never their test modules.
 SCAN_DIRS = ("rust/fleetctl/src",)
 SCAN_GLOBS = ("scripts/lib/fleet_*.py",
               *(f"scripts/lib/{name}.py" for name in (

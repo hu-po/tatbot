@@ -22,14 +22,13 @@ def test_overrides():
     stack = stack_launch.effective_stack({
         "hardware": "fake", "estop_source": "udp", "estop_udp_port": "7641",
         "estop_relay_addr": "192.0.2.9", "estop_device": "/dev/ttyACM3", "page_source": "fixed",
-        "touch": "false", "rerun": "true", "record": "true", "profile": "bench", "pattern_id": "stencil-half",
+        "touch": "false", "rerun": "true", "record": "true", "profile": "bench",
         "keypad_from": "192.0.2.4"})
     assert stack["keypad"] == {**stack["keypad"], "from_addr": "192.0.2.4"}
     assert stack["arms"] == ["xarm"]
     assert stack["estop"] == {**stack["estop"], "source": "udp", "udp_port": 7641, "relay_addr": "192.0.2.9",
                               "serial_device": "/dev/ttyACM3"}
     assert (stack["hardware"], stack["profile"], stack["page"]["source"]) == ("fake", "bench", "fixed")
-    assert stack["page"]["pattern_id"] == "stencil-half"
     assert stack["page"]["surface"]["mode"] == "fitted"
     assert (stack["touch"]["enabled"], stack["rerun"]["enabled"], stack["record"]) == (False, True, True)
     with pytest.raises(ValueError):
@@ -62,9 +61,9 @@ def test_runtime_record_defaults_to_the_workspace_root(tmp_path):
 
 
 @pytest.mark.parametrize("hardware,source,raises", [
-    ("real", "stencil", True), ("real", "constellation", True), ("real", "fixed", False),
-    ("mock", "stencil", False), ("mock", "constellation", False), ("fake", "stencil", False)])
-def test_real_stencil_needs_a_registration(hardware, source, raises):
+    ("real", "constellation", True), ("real", "fixed", False),
+    ("mock", "constellation", False), ("fake", "constellation", False)])
+def test_real_constellation_needs_a_registration(hardware, source, raises):
     stack = {"arms": ["xarm"], "hardware": hardware, "page": {"source": source},
              "registration": {"xarm": "/nonexistent/arm-registration-xarm-current.json"}}
     placed = stack_launch.registrations(stack)
@@ -90,14 +89,17 @@ def test_the_bridge_gets_its_isolated_sdk_and_never_the_helper_that_shadows_it(t
     assert stack_launch._rerun({"rerun": {"enabled": False}}, repo) is None
 
 
-def test_constellation_page_source_ignores_installed_stencil_pattern(tmp_path):
-    stack = stack_launch.effective_stack({"page_source": "constellation"})
+def test_default_page_source_is_constellation():
+    stack = stack_launch.effective_stack(dict.fromkeys(stack_launch.ARGUMENTS, ""))
     assert stack["page"]["source"] == "constellation"
-    installed = tmp_path / "stencils" / "references" / stack["page"]["pattern_id"]
-    installed.mkdir(parents=True)
-    (installed / "tracking.json").write_text(
-        '{"pattern_id": "p", "page_mm": [50, 50], "clear_center_uv": [0.1, 0.1, 0.9, 0.9]}'
-    )
-    resolved = stack_launch.print_page(stack_launch.repo_root(None), stack["page"], tmp_path)
-    assert resolved["size_m"] == stack["page"]["size_m"]
-    assert resolved["geometry"] == "stack.yaml"
+    assert "pattern_id" not in stack["page"]
+
+
+def test_actions_builds_from_effective_stack_without_geometry_key(tmp_path):
+    from types import SimpleNamespace
+
+    stack = stack_launch.effective_stack(dict.fromkeys(stack_launch.ARGUMENTS, ""))
+    stack["hardware"] = "mock"
+    run = SimpleNamespace(dir=tmp_path, run_id="test-run", event=lambda *a, **kw: None, finalize=lambda rc: None)
+    actions = stack_launch._actions(run, stack_launch.repo_root(None), stack, ("xarm",), {})
+    assert actions and (tmp_path / "stack.yaml").is_file()

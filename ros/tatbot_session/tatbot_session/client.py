@@ -2,10 +2,9 @@
 
     client draw PROGRAM [--from-op ID] [--run-id ID]     # PROGRAM may be '' with --run-id
     client touch                                         # set up the page and return its plane
-      draw and touch: [--sheet-at=X,Y]   the page is the sheet nearest this point, mm in <arm>/base_link
     client jog --joint N --delta D [--speed RAD_S]       # one joint from its measured position
     client inspect [--run ID] [--frames N] [--poses N]   # photograph a finished drawing with the wrist D405
-    client views --out DIR [--points='X,Y;...'] [--overhead-pages PRINT] [--overhead] [--no-wrist]
+    client views --out DIR [--points='X,Y;...'] [--overhead] [--no-wrist]
     client decide continue|land|skip|redraw
     client land
     client wake                                          # wake a landed arm back from idle
@@ -42,7 +41,7 @@ from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
 from tatbot_description import names
 from tatbot_interfaces.action import Draw, Land, Touch
-from tatbot_interfaces.msg import Event, Page, SafetyState
+from tatbot_interfaces.msg import Event, SafetyState
 from tatbot_interfaces.srv import Decide
 
 from tatbot_session import config, geometry, rules
@@ -54,8 +53,6 @@ DECISIONS = {"continue": Decide.Request.CONTINUE, "land": Decide.Request.LAND, "
              "redraw": Decide.Request.REDRAW}
 WAKE_S = 0.2   # the longest a signal waits for its handler
 EXIT_SWAPPED = 10   # a draw stopped at a cartridge swap whose new cartridge is in (tatbot_cli.tatbot_ros.DRAW_SWAPPED)
-SHEET_WAIT_S = 120.0  # --sheet-at: how long the overhead may take to measure the chosen sheet (a small print it reads
-                      # by two markers went unread for 47 s with the arm landed, 2026-11-25)
 
 
 def _print_event(msg: Event) -> None:
@@ -164,46 +161,7 @@ def _cancel_all(node: Node, args) -> int:
     return 0
 
 
-def _choose_sheet(node: Node, arm: str, at: str) -> bool:
-    """Make the sheet of the print nearest `at` (x,y mm in <arm>/base_link) the page: the bridge's page_at
-    (tatbot_bridge.page.PageChooser.choose_at). Then wait until the bridge measures it there, so that the session never
-    starts from the page before, whose last pose still counts as current."""
-    from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
-    from rcl_interfaces.srv import SetParameters
-
-    seen = []
-    sub = node.create_subscription(Page, names.PAGE_TOPIC, seen.append, 10)
-    value = ParameterValue(type=ParameterType.PARAMETER_STRING, string_value=f"{arm},{at}")
-    try:
-        answer = _call(node, SetParameters, f"/{names.BRIDGE_NODE}/set_parameters",
-                       SetParameters.Request(parameters=[Parameter(name="page_at", value=value)])).results[0]
-        if not answer.successful:
-            print(f"--sheet-at {at}: {answer.reason}", file=sys.stderr)
-            return False
-        # A frame exposed after the bridge took the choice is drained after it too, so it is chosen anew.
-        since, deadline = time.time_ns(), time.monotonic() + SHEET_WAIT_S
-        while time.monotonic() < deadline:
-            rclpy.spin_once(node, timeout_sec=WAKE_S)
-            if any(msg.source == Page.SOURCE_MEASURED and _stamp_ns(msg.pose.header.stamp) > since for msg in seen):
-                return True
-        print(f"--sheet-at {at}: the overhead read no sheet of the print within page.copies same_m of it in "
-              f"{SHEET_WAIT_S:.0f} s; `tatbot ros page` says where the sheets in view stand (the arm may hide one)",
-              file=sys.stderr)
-        return False
-    except RuntimeError as error:
-        print(f"--sheet-at: {error}", file=sys.stderr)
-        return False
-    finally:
-        node.destroy_subscription(sub)
-
-
-def _stamp_ns(stamp) -> int:
-    return int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
-
-
 def _draw(node: Node, args) -> int:
-    if args.sheet_at and not _choose_sheet(node, args.arm, args.sheet_at):
-        return 2
     program = Path(args.program).read_text() if args.program else ""
     goal = Draw.Goal(program_json=program, arms=[args.arm] if args.arm else [], from_op=args.from_op,
                      run_id=args.run_id)
@@ -296,8 +254,6 @@ def _touch_goal(args) -> Touch.Goal:
 
 
 def _touch(node: Node, args) -> int:
-    if args.sheet_at and not _choose_sheet(node, args.arm, args.sheet_at):
-        return 2
     ok, result, _ = _run_goal(node, Touch, names.TOUCH_ACTION, _touch_goal(args))
     if result is not None:
         print(json.dumps({"ok": ok, "tripped": result.tripped, "plane": list(result.plane),
@@ -653,7 +609,7 @@ def _inspect(node: Node, args) -> int:
     from rclpy.callback_groups import ReentrantCallbackGroup
     from rclpy.executors import MultiThreadedExecutor
     from sensor_msgs.msg import JointState
-    from tatbot_description import repo_root, robot_description
+    from tatbot_description import robot_description
     from tatbot_motion import Kinematics, load_motion
 
     from tatbot_session import config, curved
@@ -672,11 +628,7 @@ def _inspect(node: Node, args) -> int:
         return 2
     used = np.array(page["used"], dtype=float)
     stack_page = config.load_stack().get("page") or {}
-    if str(page.get("pattern_id") or "").startswith("stencil-"):   # the print the run drew on (`ros up --pattern`)
-        stack_page = {**stack_page, "pattern_id": page["pattern_id"]}
-    stack_page = config.print_page(repo_root(None), stack_page)   # that print's page
     clear, size = stack_page["clear_m"], stack_page["size_m"]
-    tile = ins.print_artwork(stack_page.get("pattern_id"))
     if _goal_running(node, args.arm):
         print(f"{args.arm}: a trajectory goal is running (a draw or touch); inspect after it ends", file=sys.stderr)
         return 1
@@ -716,7 +668,7 @@ def _inspect(node: Node, args) -> int:
         if views:   # none reachable (a design on the arm's own side of the page): the close-up still looks
             gate = stack_page.get("inspect") or {}
             # the views aim at the design's centre: the ink's shift is measured there
-            analysis = ins.analyse(views, program, clear, extent, args.px_per_mm, tile=tile,
+            analysis = ins.analyse(views, program, clear, extent, args.px_per_mm,
                                    ink_prior_m=gate.get("ink_prior_m"), ink_gate_m=float(gate.get("ink_gate_m", 0.003)),
                                    centre_m=centre)
             ins.write_inspection(out_dir, views, analysis, program, clear, extent, args.px_per_mm)
@@ -741,64 +693,19 @@ def _inspect(node: Node, args) -> int:
 
 
 def _views_page(args) -> dict:
-    """What the views aim by: {"points" (page m), "pages" (base_from_page each), "run", "page" (its record),
-    "sheets" (the overhead's, recorded)}. With --overhead-pages every sheet of that print the overhead tracker reads
-    is a page (with --sheet-at the one nearest that point), its centre the point unless --points; else --points on the
-    page of the newest set-up (or --run's);
-    no points, no page: the view where the arm stands. ValueError on a bad label, point or page."""
+    """What the views aim by: {"points" (page m), "pages" (base_from_page each), "run", "page" (its record)}.
+    With --points, targets those points on the page of the newest set-up (or --run's); no points, no page: the view
+    where the arm stands. ValueError on a bad label, point or page."""
     from tatbot_session import views
 
     if not views.LABEL.fullmatch(Path(args.out).name):
         raise ValueError(f"--out {args.out}: its last part names the views, letters, digits and _ . - only")
     points = [(x / 1000.0, y / 1000.0) for x, y in views.points_mm(args.points)]
-    if args.sheet_at and not args.overhead_pages:
-        raise ValueError("--sheet-at chooses among the sheets the overhead reads: add --overhead-pages")
-    if args.overhead_pages:
-        sheets = _overhead_sheets(args)
-        if args.sheet_at:
-            sheets = views.sheet_at(sheets, [v / 1000.0 for v in views.points_mm(args.sheet_at, "--sheet-at")[0]],
-                                    float(config.load_stack()["page"]["copies"]["same_m"]))
-        return {"points": points or [(0.0, 0.0)], "pages": [s["base_from_page"] for s in sheets], "run": None,
-                "page": {}, "sheets": sheets}
     if not points:
-        return {"points": [], "pages": [], "run": None, "page": {}, "sheets": []}
+        return {"points": [], "pages": [], "run": None, "page": {}}
     run = views.page_run(Path(args.logs), args.run)
     used, page = views.page_record(run)
-    return {"points": points, "pages": [used], "run": run, "page": page, "sheets": []}
-
-
-def _overhead_sheets(args) -> list[dict]:
-    """Every sheet of --overhead-pages's print in one measured tracker sample, as pages in the arm's base."""
-    import queue as queue_mod
-
-    import stencil_reference
-    from tatbot_bridge import page as bridge_page
-    from tatbot_bridge import stack as bridge_stack
-    from tatbot_cli import nodes
-    from tatbot_description import load_stack, repo_root
-
-    from tatbot_session import views
-
-    pattern = views.resolve_print(stencil_reference.observer_references(), args.overhead_pages)
-    world_from_base = bridge_stack.world_from_arm_base(load_stack(), args.arm)
-    if world_from_base is None:
-        raise ValueError(f"{args.arm}: no adopted registration to the overhead (tatbot ros register)")
-    bus = bridge_stack.open_bus(nodes.bus_endpoint(nodes.load(repo_root(None)), address="lan"))
-    samples: queue_mod.Queue = queue_mod.Queue()
-    sub = bus.declare_subscriber(bridge_page.topic(pattern), lambda sample: samples.put(sample.payload.to_bytes()))
-    try:
-        deadline = time.monotonic() + args.seconds
-        while time.monotonic() < deadline:
-            try:
-                sample = bridge_page.parse(samples.get(timeout=max(0.05, deadline - time.monotonic())), pattern)
-            except queue_mod.Empty:
-                break
-            if sample is not None and sample["source"] == "measured":
-                return views.sheets(sample, world_from_base)
-    finally:
-        sub.undeclare()
-        bus.close()
-    raise ValueError(f"the overhead measured no sheet of {pattern} in {args.seconds:g} s")
+    return {"points": points, "pages": [used], "run": run, "page": page}
 
 
 def _views_overhead(args, out_dir, write) -> dict:
@@ -834,10 +741,7 @@ def _views(node: Node, args) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     write = lambda path, image: cv2.imwrite(str(path), image)   # noqa: E731
     meta = {"label": out_dir.name, "arm": args.arm, "page_run": aim["run"].name if aim["run"] else None,
-            "overhead_pages": args.overhead_pages or None, "sheet_at": args.sheet_at or None,
             "base_from_page": [np.asarray(p).tolist() for p in aim["pages"]], "points_m": [list(p) for p in aim["points"]],
-            "sheets": [{**s, **{key: np.asarray(s[key]).tolist() for key in ("base_from_page", "world_from_page")}}
-                       for s in aim["sheets"]],
             "frames": args.frames, "views": [], "cameras": {}, "overhead": None,
             "taken": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     if args.overhead:
@@ -1021,9 +925,6 @@ def _status(node: Node, args) -> int:
     return 0 if rows else 1
 
 
-SHEET_AT = "x,y mm in <arm>/base_link: the page is the sheet of the print nearest it, from now on"
-
-
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="tatbot_session client")
     sub = parser.add_subparsers(dest="verb", required=True)
@@ -1032,10 +933,8 @@ def main(argv=None) -> int:
     p.set_defaults(arm="xarm")
     p.add_argument("--from-op", default="")
     p.add_argument("--run-id", default="")
-    p.add_argument("--sheet-at", dest="sheet_at", default="", help=SHEET_AT)
     p = sub.add_parser("touch")
     p.set_defaults(arm="xarm")
-    p.add_argument("--sheet-at", dest="sheet_at", default="", help=SHEET_AT)
     p.add_argument("--start", type=float, nargs=3, metavar=("X", "Y", "Z"),
                    help="one touch from this tcp position in <arm>/base_link (m), at the tool's measured orientation")
     p.add_argument("--rpy", type=float, nargs=3, metavar=("R", "P", "Y"),
@@ -1069,8 +968,7 @@ def main(argv=None) -> int:
     p.set_defaults(arm="xarm")
     p.add_argument("--out", required=True, help="where the frames and views.json go; its name labels the views")
     p.add_argument("--points", default="", help="wrist targets in page mm, e.g. '--points=-10,0;10,0'. "
-                                                "Omit for sheet centres with --overhead-pages or one view from the "
-                                                "current pose without it")
+                                                "Omit for one view from the current pose")
     p.add_argument("--run", default="", help="the ros-draw or ros-touch run whose page to aim by "
                                              "(default the newest finished page set-up)")
     p.add_argument("--logs", default="~/tatbot-logs", help="the log root holding ros-draw and ros-touch")
@@ -1082,11 +980,6 @@ def main(argv=None) -> int:
     p.add_argument("--hover", type=float, default=None, help="the pen's height over the page at a hold, m (default "
                                                             "page.inspect.closeup_hover_m, 0.012)")
     p.add_argument("--overhead", action="store_true", help="the overhead D555's view too, taken first")
-    p.add_argument("--overhead-pages", default="", help="aim by the overhead tracker instead of a set-up: every sheet "
-                                                        "of this print it reads (pattern id or its leading hex)")
-    p.add_argument("--seconds", type=float, default=5.0, help="how long to wait for the tracker's sample")
-    p.add_argument("--sheet-at", dest="sheet_at", default="", help="with --overhead-pages, select the sheet nearest "
-                                                                  "x,y in <arm>/base_link (mm) for this capture")
     p.add_argument("--no-wrist", dest="wrist", action="store_false", help="no wrist views: the arm is not used")
     p.add_argument("--depth", action="store_true", help="each wrist view's depth too, beside its frame as the tracker "
                                                        "keeps a hover's (vNN-role.npz)")

@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import tatbot_motion
 from tatbot_description import arm_model
-from tatbot_session import client, ready, views
+from tatbot_session import ready, views
 
 
 def test_points_are_page_millimetres_and_a_negative_x_reads():
@@ -140,67 +140,3 @@ def test_the_overhead_view_is_the_median_of_exposures_each_newer_than_the_last(t
                             now_ns=lambda: 2000)
     assert camera.asked == [2000, 2034, 2068] and record["stamps_ns"] == [2033, 2067, 2101]
     assert list(written) == ["overhead.png"] and record["intrinsics"]["schema"] == "tatbot.camera-intrinsics/1"
-
-
-def _chooser(monkeypatch, stamps_s):
-    """A node whose page topic delivers a measured Page stamped at each of `stamps_s` (wall-clock seconds), one a spin,
-    and a bridge that takes the choice."""
-    from tatbot_interfaces.msg import Page
-
-    callbacks, left = [], list(stamps_s)
-
-    def spin(node, timeout_sec):
-        if left:
-            page = Page(source=Page.SOURCE_MEASURED)
-            page.pose.header.stamp.sec, page.pose.header.stamp.nanosec = int(left[0]), int(left.pop(0) % 1 * 1e9)
-            callbacks[0](page)
-
-    monkeypatch.setattr(client, "_call", lambda *_: SimpleNamespace(results=[SimpleNamespace(successful=True)]))
-    monkeypatch.setattr(client.rclpy, "spin_once", spin)
-    monkeypatch.setattr(client, "SHEET_WAIT_S", 0.5)
-    return SimpleNamespace(create_subscription=lambda _type, _topic, callback, _depth: callbacks.append(callback),
-                           destroy_subscription=lambda _sub: None)
-
-
-def test_a_chosen_sheet_counts_once_the_overhead_measures_it_after_the_choice(monkeypatch, capsys):
-    import time
-
-    now = time.time()
-    assert client._choose_sheet(_chooser(monkeypatch, [now - 5, now + 1]), "xarm", "479,-15")
-    assert not client._choose_sheet(_chooser(monkeypatch, [now - 5, now - 1]), "xarm", "479,-15")
-    assert "read no sheet of the print" in capsys.readouterr().err
-
-
-def test_a_print_is_named_by_its_id_or_its_leading_hex_and_must_name_one(tmp_path):
-    for name in ("stencil-981a6476aa", "stencil-981b00", "stencil-bef888"):
-        (tmp_path / name).mkdir()
-        (tmp_path / name / "tracking.json").write_text("{}")
-    assert views.resolve_print(tmp_path, "981a") == "stencil-981a6476aa"
-    assert views.resolve_print(tmp_path, "stencil-bef888") == "stencil-bef888"
-    with pytest.raises(ValueError, match="names 2"):
-        views.resolve_print(tmp_path, "981")
-
-
-def test_every_sheet_of_a_print_the_overhead_reads_is_a_page_and_holds_go_over_each():
-    """Two mounts carrying one print: the tracker's sample and its copy are two pages; a point a page."""
-    world_from_base = np.eye(4)
-    first, second = np.eye(4), np.eye(4)
-    first[:3, 3], second[:3, 3] = [0.4, 0.1, 0.0], [0.4, -0.1, 0.0]
-    sample = {"world_from_target": first, "translation_sigma_m": 0.001, "rotation_sigma_rad": 0.01, "support": {
-        "markers": {"ids": [1, 2]}, "copies": [{"world_from_target": second.tolist(), "translation_sigma_m": 0.002,
-                                                "rotation_sigma_rad": 0.02, "support": {"markers": {"ids": [1]}}}]}}
-    found = views.sheets(sample, world_from_base)
-    assert [s["sheet"] for s in found] == [0, 1] and [s["sigma_m"] for s in found] == [0.001, 0.002]
-    assert np.allclose(found[1]["world_from_page"][:3, 3], [0.4, -0.1, 0.0])   # the overhead's frame, for lab read
-    assert np.allclose(found[1]["world_from_page"][:3, 2], [0.0, 0.0, -1.0])   # out of the paper, toward the camera
-    aims = views.targets([s["base_from_page"] for s in found], [(0.0, 0.0)])
-    assert len(aims) == 2 and not np.allclose(aims[0][0][:3, 3], aims[1][0][:3, 3])
-
-
-def test_a_chosen_sheet_is_the_one_nearest_the_point_in_the_arms_base():
-    first, second = np.eye(4), np.eye(4)
-    first[:3, 3], second[:3, 3] = [0.4, 0.1, 0.0], [0.4, -0.1, 0.0]
-    found = [{"sheet": 0, "base_from_page": first}, {"sheet": 1, "base_from_page": second}]
-    assert [s["sheet"] for s in views.sheet_at(found, (0.41, -0.09), 0.05)] == [1]
-    with pytest.raises(ValueError, match="at 400,100, 400,-100 mm"):
-        views.sheet_at(found, (0.2, 0.0), 0.05)

@@ -3,7 +3,7 @@
  *  editor's contextual mode is *derived* from it. */
 import type { AnatomyField } from "./core/anatomy.ts";
 import { create } from "zustand";
-import { DEFAULT_TILE_ID, STENCIL_TILES } from "./core/tiles.ts";
+import { DEFAULT_TILE_ID, PAGE_FRAMES } from "./core/tiles.ts";
 
 export type Tray = "collapsed" | "working" | "expanded";
 /** What the person is doing on the body, read off the placement store. */
@@ -12,7 +12,7 @@ export type BodyMode = "choose" | "place" | "adjust" | "ready";
 function loadTile(): string {
   try {
     const id = localStorage.getItem("inkmap.tile");
-    if (id && STENCIL_TILES.some((tile) => tile.id === id)) return id;
+    if (id && PAGE_FRAMES.some((tile) => tile.id === id)) return id;
   } catch { /* no storage */ }
   return DEFAULT_TILE_ID;
 }
@@ -26,7 +26,7 @@ export interface UiState {
   popover: string | null;
   /** A notice beside an action: exports, opens, saves. Cleared by the next action. Advice refused nothing. */
   notice: { action: string; message: string; advice?: boolean } | null;
-  /** The stencil tile a design is judged against and outlined with. */
+  /** The page frame a design is judged against and outlined with. */
   tile: string;
   tissueOverlay: AnatomyField | null;
   setTissueOverlay: (field: AnatomyField | null) => void;

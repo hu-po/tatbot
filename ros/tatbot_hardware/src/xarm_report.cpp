@@ -36,8 +36,9 @@ std::array<double, N> floats(const std::vector<uint8_t> & frame, size_t at)
 constexpr size_t kRtJoints = 32, kRtBlock = 7 * 4, kRtSize = kRtJoints + 8 * kRtBlock;
 // The normal frame: size (4), state and mode (1), command count (2), angles (7 floats), TCP pose (6), torques (7),
 // brakes, enables, error, warning (1 each), TCP offset (6 floats), TCP load (4), collision sensitivity (1), ...
+// The rich frame (port 30002) shares this prefix and places 7 signed int8 motor temperatures (deg C) at byte 245.
 constexpr size_t kNmAngles = 7, kNmBrakes = kNmAngles + 28 + 24 + 28, kNmOffset = kNmBrakes + 4, kNmLoad = kNmOffset + 24,
-  kNmSensitivity = kNmLoad + 16, kNmSize = kNmSensitivity + 1;
+  kNmSensitivity = kNmLoad + 16, kNmSize = kNmSensitivity + 1, kRichTemps = 245, kRichTempsEnd = kRichTemps + kJoints;
 
 }  // namespace
 
@@ -96,6 +97,11 @@ std::optional<Normal> decode_normal(const std::vector<uint8_t> & frame)
   out.tcp_offset = floats<6>(frame, kNmOffset);
   out.tcp_load = floats<4>(frame, kNmLoad);
   out.collision_sensitivity = frame[kNmSensitivity];
+  if (frame.size() >= kRichTempsEnd) {
+    for (size_t i = 0; i < kJoints; ++i) {
+      out.temperatures[i] = static_cast<double>(static_cast<int8_t>(frame[kRichTemps + i]));
+    }
+  }
   return out;
 }
 

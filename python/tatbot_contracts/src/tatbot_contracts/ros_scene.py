@@ -5,7 +5,7 @@ ledger rows as the replay clock reaches them.
   strokes   planned: the program's stroke ops; done: the ledger's done/aborted rows' measured `line` (a partial stroke
             too), over the planned ghost; current: Draw feedback in PHASE_DRAW, the planned stroke cut at arc_m. Never
             from op_sent/op_done events: op_sent fires before a dip, op_done for tool changes too. All three are kept
-            in the print's frame: a measured line through its stroke's sent `print_from_page` (stencil tracking drew
+            in the print's frame: a measured line through its stroke's sent `print_from_page` (page tracking drew
             the stroke there to follow a print that slid and turned, so the ink sits on the print where the design has
             it), and on the page in use by the newest stroke's (DrawState.on_page), where the print is now
   placement while drawing, compose tf world -> <arm>/base_link with the latest ledger page's `used` pose if present.
@@ -15,7 +15,7 @@ ledger rows as the replay clock reaches them.
             height past its extent, where the spline extrapolates along its edge plane
   design    the print's millimetres oriented like drawn.svg (ros_drawn: x right, the print's top up the image); unlike
             drawn.svg, whose lines are on the page each stroke used, a corrected stroke's line here is on the print,
-            whose installed stencil.png lies faintly under the strokes, cut to the design's frame
+            with nearby constellation stickers cut to the design's frame
   palette   the newest eligible station fix, from the draw run or a ros-station run, corrected by the station touch
             when usable. Cap rims use the support frames in urdf/palette.urdf and dimensions in config/palette.yaml.
             Cap states and levels come from the deployed config/palette_load.yaml. The ledger supplies dip counts.
@@ -42,8 +42,6 @@ from tatbot_contracts.ros_progress import counts, next_index
 PLANNED_RGBA = (154, 170, 187, 64)   # drawn.svg's planned #9ab, translucent
 CURRENT_RGB = (255, 60, 60)
 PAGE_RGB, LOST_RGB = (40, 160, 220), (160, 160, 160)
-STENCIL_RGBA = (150, 120, 220, 40)   # the print's black under the design map: a transfer's violet, faint (Rerun blends
-                                     # in linear light, so 40 reads as a mid violet) under a lifted black ink line
 CONSTELLATION_DESIGN_RGBA = (255, 200, 40, 180)   # nearby constellation stickers on the design map
 CONSTELLATION_REF_RGBA = (255, 200, 40, 90)       # muted 3D anchored constellation reference stickers in Scene
 NEXT_RGB = (0, 220, 255)             # the next dip's cap and its label (a cap's own ink colour can be near black)
@@ -185,36 +183,6 @@ def constellation_design_stickers(reference: dict | None, base_from_page, size_m
     return out
 
 
-def stencil_underlay(gray, page_mm, size_m, frame, max_px: int = 640, rgba=STENCIL_RGBA) -> dict | None:
-    """The print under the design map: its stencil.png (greyscale, spanning page_mm) cut to design_frame's rectangle,
-    so the Design view still fits the frame, block-averaged to at most max_px a side, its ink `rgba` with alpha by
-    darkness and its paper clear. {rgba (H, W, 4) uint8, translation, scale}: a Transform3D putting the image's pixel
-    corners in design-map mm. None without a frame or where the frame misses the print."""
-    if any(value is None for value in (frame, gray, page_mm, size_m)):
-        return None
-    gray = np.asarray(gray, float)
-    if gray.ndim != 2 or 0 in gray.shape:
-        return None
-    image_wh = gray.shape[1::-1]
-    mm_per_px = np.asarray(page_mm, float) / image_wh
-    origin = design_mm([[-page_mm[0] / 2000.0, page_mm[1] / 2000.0]], size_m)[0]   # the print's top left
-    lo, hi = np.asarray(frame)[:4].min(0), np.asarray(frame)[:4].max(0)
-    x0, y0 = np.clip(np.ceil((lo - origin) / mm_per_px), 0, image_wh).astype(int)
-    x1, y1 = np.clip(np.floor((hi - origin) / mm_per_px), 0, image_wh).astype(int)
-    block_px = max(1, -(-max(x1 - x0, y1 - y0) // max_px))
-    x1 = x0 + (x1 - x0) // block_px * block_px   # whole blocks, inside the frame
-    y1 = y0 + (y1 - y0) // block_px * block_px
-    if x1 <= x0 or y1 <= y0:
-        return None
-    block = gray[y0:y1, x0:x1].reshape((y1 - y0) // block_px, block_px, (x1 - x0) // block_px, block_px).mean(
-        axis=(1, 3))
-    out = np.empty(block.shape + (4,), np.uint8)
-    out[..., :3] = rgba[:3]
-    out[..., 3] = np.round((1.0 - block / 255.0) * rgba[3])
-    return {"rgba": out, "translation": [*(origin + np.array([x0, y0]) * mm_per_px), 0.0],
-            "scale": [*(mm_per_px * block_px), 1.0]}
-
-
 class TipPath:
     """The measured tip path of one arm, in chunks so each log carries at most `chunk` points: a point is
     added once the tip moved `min_step_m` from the last one; a full chunk is closed and the next starts
@@ -341,6 +309,7 @@ class DrawState:
         self.run_dir, self.arm = Path(run_dir), arm
         self.page_kind = (program.get("page") or {}).get("kind")
         self.page_constellation = (program.get("page") or {}).get("constellation") or None
+        self.placement_site = (program.get("placement") or {}).get("site")
         self.ops = program.get("ops", [])
         self.rinse_first = program.get("rinse_first", False)
         self.by_id = {op["id"]: op for op in self.ops}
@@ -452,11 +421,6 @@ class DrawState:
             self.trim_cap = (row.get("op"), row.get("trim_cap_m"))
         self.hold_sample = (row["sample"], row["samples"]) if self.holding and row.get("samples", 1) > 1 else None
         return set()
-
-    @property
-    def pattern_id(self) -> str | None:
-        """The print the run draws on (its run log's arms.<arm>.pattern_id); None before meta.json says."""
-        return ((self.meta.get("arms") or {}).get(self.arm) or {}).get("pattern_id") or None
 
     def colour(self, op_id: str) -> tuple[int, int, int]:
         """The stroke's ink colour, lifted (black ink reads on a dark view)."""

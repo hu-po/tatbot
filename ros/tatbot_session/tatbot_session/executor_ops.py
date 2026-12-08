@@ -238,7 +238,21 @@ class _OpsMixin:
         reading while a stroke drew. `active`: the stroke drawing now, whose tilt its own ticks judge (_moved_turn).
         `ahead`: the stroke about to go down (_over_start), no try of which draws now: a hard tilt read on an earlier
         try of it is a stop like any finished stroke's, and one within the stop is kept for its ticks."""
-        return self._take_gap_stop() or self._finished_tilt_stop(active, ahead) or self._take_far_stop()
+        return (self._take_gap_stop() or self._finished_tilt_stop(active, ahead)
+                or self._take_far_stop() or self._take_oop_tilt_stop())
+
+    def _take_oop_tilt_stop(self) -> str | None:
+        """Consume a locked constellation solve whose out-of-plane tilt exceeded MOVED_RAD."""
+        oop = getattr(self.tracker, "constellation_oop_tilt", None)
+        if oop is None:
+            return None
+        self.tracker.constellation_oop_tilt = None
+        if not (self.tracker.correcting and self._track_stop_m()):
+            return None
+        self._afresh = True
+        _, tilt, op_id = oop
+        return (f"constellation tracking reads the sheet on {op_id} tilted {np.degrees(tilt):.1f} deg "
+                f"out of plane (past {np.degrees(self.MOVED_RAD):.0f} deg)")
 
     def _take_far_stop(self) -> str | None:
         """Consume the stencil watch's reading that put the print past page.track.stop_m from where the holds read it
@@ -259,16 +273,20 @@ class _OpsMixin:
         if not pending:
             return None
         cfg = curved.config(self.stack)["rigid"]
+        ride = getattr(self, "_ride", ("", 0.0))
         while pending:
             op_id, gaps = pending.popitem()
+            lift = max(0.0, float(ride[1])) if ride and ride[0] == op_id else 0.0
             for gap in gaps:
                 if gap is None:
                     continue
+                excess = max(0.0, gap - lift) if gap > 0 else -gap
                 key = "skin_stop_m" if gap > 0 else "skin_stop_under_m"
                 stop = float(cfg[key])
-                if abs(gap) > stop:
+                if excess > stop:
+                    note = f" ({excess * 1e3:+.1f} mm net of +{lift * 1e3:.1f} mm ride)" if lift > 0 and gap > 0 else ""
                     return (f"the skin under {op_id} reads {abs(gap) * 1e3:.1f} mm "
-                            f"{'over' if gap > 0 else 'under'} the field (past page.surface.rigid.{key} "
+                            f"{'over' if gap > 0 else 'under'} the field{note} (past page.surface.rigid.{key} "
                             f"{stop * 1e3:.1f} mm)")
         return None
 
@@ -504,6 +522,8 @@ class _OpsMixin:
             if remaining <= 0:
                 break
             self.clock.sleep(min(0.05, remaining))
+            if remaining <= 0.05:   # slept to the deadline: a clock may read a float residual as no time at all
+                break
         return not self.stopping() and self._overhead_vouches(points)
 
     def _measured_lately(self, program: dict, op: dict, index: int, from_arc: float) -> bool:
@@ -539,13 +559,30 @@ class _OpsMixin:
     # look_m higher read the tip 3-4 mm off the strokes' own readings (15 mm x tan of the pen's 15 deg lean) and
     # stopped strokes for moves that were not (fake skin, 2026-11-19); a hold then a hover climbed back up between.
     LOOK_CONFIRM_S = 0.2   # pause before a second look read when the skin already sits past skin_m under skin_stop_m
+    # Cap the high look's total tip height above the skin (pen.height_m + approach.standoff_m + look) so the curved
+    # gauge's [CORE_M, CORE_M + RING_M] = [8, 20] mm ring never clips gauge.SUPPORT_M (40 mm): at 39.0 mm (14 mm
+    # rehearsal + 10 mm standoff + 15 mm look) the sphere cap shrinks to sqrt(40^2 - 39^2) = 8.9 mm and drops out on
+    # convex flanks (< CORE_M = 8 mm). 28 mm leaves riding strokes unchanged (1.7 + 10 + 15 = 26.7 mm), keeps 100% of
+    # the [8, 20] mm ring inside SUPPORT_M even on R=40 mm flanks or 5 mm sunk skin, and stays below the >29 mm D405
+    # height-shortening regime while still testing coarse skin_stop_m / skin_stop_under_m stops.
+    LOOK_MAX_HEIGHT_M = 0.028
+
+    def _look_m(self) -> float | None:
+        """Effective look height above hover standoff for `_look_over`, or None when page.track.look_m is disabled."""
+        configured = float((self.stack["page"].get("track") or {}).get("look_m", 0.0))
+        if configured <= 0.0:
+            return None
+        standoff = float((self.motion.get("approach") or {}).get("standoff_m", 0.010))
+        pen_h = max(0.0, float(self.pen.height_m)) if self.pen is not None else 0.0
+        return max(0.0, min(configured, self.LOOK_MAX_HEIGHT_M - (standoff + pen_h)))
 
     def _look_skin(self, cfg: dict) -> tuple[float | None, str]:
         """Return the deciding gap and any tilt or support refusal. Either gap in the positive warning band
         needs a second exposure under power off. A stop on the first exposure stands immediately."""
         for attempt in range(2):
             skin = self.tracker.skin_here()
-            fitted, whole = curved.stopped_gaps(self.surface(), skin)
+            surface = self.setup_surface() or self.surface()
+            fitted, whole = curved.stopped_gaps(surface, skin)
             if fitted is None and whole is None:
                 return None, ""
             if why := self._skin_tilted(skin):
@@ -564,10 +601,10 @@ class _OpsMixin:
             self.clock.sleep(self.LOOK_CONFIRM_S)
 
     def _look_no_skin(self, program: dict, op: dict, look: float, cfg: dict, ledger) -> None:
-        """Handle a high look whose curved gauge ring read no skin: if agreeing stencil markers in that same frame
-        still confirm the page within the height and lateral stop bounds, continue to hover rather than wiping the
-        filter on a dark-ink depth dropout; otherwise reacquire."""
-        seen = self.tracker.print_here(self.surface()) if hasattr(self.tracker, "print_here") else None
+        """Handle a high look whose curved gauge ring read no skin: if agreeing constellation markers in that same
+        frame still confirm the page within the height and lateral stop bounds, continue to hover rather than wiping
+        the filter on a dark-ink depth dropout; otherwise reacquire."""
+        seen = self.tracker.constellation_here(self.surface()) if hasattr(self.tracker, "constellation_here") else None
         if seen is not None:
             stop_z = float(cfg["skin_stop_m" if seen["gap_m"] > 0 else "skin_stop_under_m"])
             stop_xy = float((self.stack["page"].get("track") or {}).get("stop_m", 0.005))
@@ -583,18 +620,19 @@ class _OpsMixin:
                             f"{seen['markers']} markers sit {abs(seen['gap_m']) * 1e3:.2f} mm {side} the field, "
                             f"{seen['off_m'] * 1e3:.2f} mm off", op["id"])
             return
-        # no skin and no confirming print where the field has it: the sheet left
+        # no skin and no confirming constellation markers where the field has it: the sheet left
         self._reacquire(program, ledger, f"{op['id']}'s look, {look * 1e3:.0f} mm over its hover, reads no skin "
                         "where the page has it: the sheet may have left", op["id"])
 
     def _look_over(self, program: dict, op: dict, from_arc: float, ledger) -> None:
-        """Before a curved page's stroke: the look over its start (look_m over the standoff) and the skin read there
-        against the field; past skin_stop_m over it or skin_stop_under_m under it, or no skin read there at all, the
-        skin moved since it was measured, and the page is set up afresh (_reacquire) before anything goes lower.
+        """Before a curved page's stroke: the look over its start (up to look_m over the standoff, capped so total tip
+        height above skin stays within LOOK_MAX_HEIGHT_M when hover is lower) and the skin read there against the field;
+        past skin_stop_m over it or skin_stop_under_m under it, or no skin read there at all, the skin moved since it
+        was measured, and the page is set up afresh (_reacquire) before anything goes lower.
         Nothing without look_m, a field, or the tracker's camera, nor for a stroke that joins its chain pen-down."""
-        look = float((self.stack["page"].get("track") or {}).get("look_m", 0.0))
+        look = self._look_m()
         cam = getattr(self.tracker, "cam", None)
-        if not look or not self._curved() or self.surface() is None or cam is None or self._joins(op, from_arc):
+        if look is None or not self._curved() or self.surface() is None or cam is None or self._joins(op, from_arc):
             return
         snap = self.tracker.snapshot() if self.tracker.correcting else None
         began = self.clock.now()
@@ -1115,7 +1153,7 @@ class _OpsMixin:
             return True
         if not self.marks:
             return False
-        fresh = self.node.measured_marks(state.get("marks_at", self._unseen_since()))
+        fresh = getattr(self.node, "measured_marks", lambda *a: [])(state.get("marks_at", self._unseen_since()))
         if not fresh:
             return False
         state["marks_at"] = max(t for t, _ in fresh)

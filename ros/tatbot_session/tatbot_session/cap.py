@@ -409,9 +409,12 @@ class Cycle:
         self.level_m = level
 
         # When needle_reach_mm was optically measured on the fitted cartridge, derive tube clearance above the ink
-        # directly from measured reach so the needles immerse a consistent 1.5 mm regardless of cartridge hang.
+        # directly from measured reach so the needles immerse a consistent 1.5 mm regardless of cartridge hang,
+        # unless the resource explicitly overrode above_ink_m (e.g. a lab depth-in-cap sweep).
         dip_cfg = dict(resource["dip"])
-        if not on_holder and spec.raw.get("_measured_needle_reach_mm") is not None:
+        datasheet_above = (spec.raw.get("dip") or {}).get("above_ink_m")
+        if (not on_holder and spec.raw.get("_measured_needle_reach_mm") is not None
+                and dip_cfg.get("above_ink_m") == datasheet_above):
             dip_cfg["above_ink_m"] = round(max(0.0, float(reach) / 1000.0 - 0.0015), 5)
 
         # the touches' heading only: there the tip's error across the tool's axis cancels, and at another it moves

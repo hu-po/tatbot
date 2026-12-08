@@ -167,7 +167,7 @@ impl rerun::sink::LogSink for HubSink {
     }
 }
 
-/// Where the subscriber draws trackd's, stencild's and posed's world-frame overlays.
+/// Where the subscriber draws trackd's, posed's, and rigid-target world-frame overlays.
 #[derive(Debug, Clone)]
 enum TrackingPlacement {
     /// As published: the bus's camera world, which on the demo stack is the
@@ -780,12 +780,11 @@ impl RerunViewer {
         })
     }
 
-    /// One entity per print the stencil observer publishes: the page outline
-    /// (the sample's `support.corners_m`, else axes at its pose) at
-    /// `world/tracking/target/<pattern_id>`, in the URDF root or the camera
-    /// world (`TrackingPlacement`), the sample beside it. A lost print clears
-    /// its outline and keeps its status. The axes are the target frame the
-    /// observer publishes, not the page frame (y and z flipped).
+    /// One entity per rigid target published on `tatbot/tracking/target/*`:
+    /// the target outline (the sample's `support.corners_m`, else axes at its
+    /// pose) at `world/tracking/target/<target_id>`, in the URDF root or the
+    /// camera world (`TrackingPlacement`), the sample beside it. A lost target
+    /// clears its outline and keeps its status.
     pub fn log_target(&self, stamp_ns: u64, value: &serde_json::Value) -> Result<()> {
         let (outline_entity, status) = target_entities(value)?;
         let group = format!("print/{}", value["target_id"].as_str().unwrap_or_default());
@@ -1705,6 +1704,16 @@ impl RerunViewer {
         if overhead {
             self.recording
                 .log_static(entity, &rerun::ViewCoordinates::RIGHT_HAND_Z_DOWN())?;
+            // Child frame under the color Pinhole so the Demo tab's vertical D555
+            // pane rotates the image, age label and fiducials in-plane without
+            // disturbing Telemetry/Calibration (rooted at `/color`) or the 3D scene.
+            self.recording.log_static(
+                format!("{entity}/color/upright"),
+                &rerun::Transform3D::from_rotation(rerun::RotationAxisAngle::new(
+                    [0.0, 0.0, 1.0],
+                    rerun::Angle::from_degrees(-DEMO_D555_ROTATION_DEG),
+                )),
+            )?;
         }
         Ok(())
     }
@@ -2324,9 +2333,8 @@ fn tracking_entities(value: &serde_json::Value) -> Result<(String, String)> {
     ))
 }
 
-/// The viewer entities a print's pose lands on: the outline at
-/// `world/tracking/target/<pattern_id>`, the sample beside it. A pattern id
-/// is `stencil-<sha256>`, longer than a tag target's.
+/// The viewer entities a rigid target's pose lands on: the outline at
+/// `world/tracking/target/<target_id>`, the sample beside it.
 fn target_entities(value: &serde_json::Value) -> Result<(String, String)> {
     let target = value["target_id"]
         .as_str()
@@ -2876,22 +2884,19 @@ const DEMO_IMAGE_ASPECT: f32 = 16.0 / 9.0;
 /// The cockpit's wrist frame, pixels (frame_bus `VIEWER_COLOR_MAX`).
 const DEMO_WRIST_FRAME: [f64; 2] = [640.0, 360.0];
 /// The Demo panes' sizes on the station, pixels: the status board's 150 px
-/// canvas under its title bar, the upright wrist images' height (270 wide
-/// each, two beside the design's page: 316 wide), and the D555 image's
-/// width (270 high). The 3D scene takes the rest.
+/// canvas under its title bar, three equal upright 9:16 cameras across the
+/// full 860 px width (D405-1, D405-2, D555 RGB), and a horizontal Design pane
+/// beside TEMP at 270 px tall. The 3D scene takes the rest.
 const DEMO_STATUS_ROW: f32 = 188.0;
-const DEMO_WRIST_HEIGHT: f32 = 480.0;
-const DEMO_D555_WIDTH: f32 = 480.0;
+const DEMO_DESIGN_WIDTH: f32 = 480.0;
+const DEMO_LANDSCAPE_HEIGHT: f32 = 270.0;
+/// In-plane display rotation (degrees clockwise) for the Demo tab's vertical
+/// D555 RGB pane (`orient_camera` logs its inverse on `DEMO_D555_UPRIGHT_ORIGIN`).
+const DEMO_D555_ROTATION_DEG: f32 = 90.0;
+const DEMO_D555_UPRIGHT_ORIGIN: &str = "/cameras/08_overhead_depth/color/upright";
 
-/// A wrist pane's bounds: the cockpit's wrist frame turned by its camera's
-/// `display_rotation_deg` about the image origin (a quarter clockwise is
-/// (x, y) -> (-y, x)). Left to Rerun, the pane's fit kept the union of all
-/// it had shown and drew the frame small in one corner of its pane
-/// (station, 2026-10-21).
-fn upright_bounds(sensor_name: &str, [width, height]: [f64; 2]) -> ([f64; 2], [f64; 2]) {
-    let (sin, cos) = f64::from(display_rotation_deg(sensor_name).unwrap_or(0.0))
-        .to_radians()
-        .sin_cos();
+fn bounds_for_rotation(degrees: f32, [width, height]: [f64; 2]) -> ([f64; 2], [f64; 2]) {
+    let (sin, cos) = f64::from(degrees).to_radians().sin_cos();
     let corners = [[0.0, 0.0], [width, 0.0], [0.0, height], [width, height]]
         .map(|[x, y]| [x * cos - y * sin, x * sin + y * cos]);
     let range = |axis: usize| {
@@ -2903,16 +2908,22 @@ fn upright_bounds(sensor_name: &str, [width, height]: [f64; 2]) -> ([f64; 2], [f
     };
     (range(0), range(1))
 }
-/// The CPU and TEMP panes' sources, each a `system/<entity>/` of
+
+/// A wrist pane's bounds: the cockpit's wrist frame turned by its camera's
+/// `display_rotation_deg` about the image origin (a quarter clockwise is
+/// (x, y) -> (-y, x)). Left to Rerun, the pane's fit kept the union of all
+/// it had shown and drew the frame small in one corner of its pane
+/// (station, 2026-10-21).
+fn upright_bounds(sensor_name: &str, frame: [f64; 2]) -> ([f64; 2], [f64; 2]) {
+    bounds_for_rotation(display_rotation_deg(sensor_name).unwrap_or(0.0), frame)
+}
+/// The TEMP pane's sources, each a `system/<entity>/` of
 /// `scripts/lib/tatbot_sysmon.py`: the palette Pi (read by the station),
 /// the station, the ros node and the arm it drives. Their legends (the
 /// fleet map's `platform`) and colours are logged with the series.
 const DEMO_HOSTS: [&str; 4] = ["estop-relay", "station", "ros", "robot"];
-/// How much history the CPU and TEMP panes show, up to the time cursor.
+/// How much history the TEMP pane shows, up to the time cursor.
 const DEMO_WINDOW_S: i64 = 600;
-/// CPU %'s fixed scale, a little past 0-100 so both end labels are drawn:
-/// its legend sits in the top half, above the lines of a fleet at work.
-const DEMO_CPU_RANGE: [f64; 2] = [-2.0, 102.0];
 
 /// A view property row the Rust 0.36 builders cannot write
 /// (`View::add_property` is crate-private): an archetype at
@@ -2936,14 +2947,14 @@ fn with_property(
 
 /// The Demo tab, laid out top to bottom for the station's 860x1920
 /// portrait window: the status board, the 3D scene in camera world, the
-/// portrait panes side by side (the design map's page and the upright
-/// wrist images), then the landscape D555 image
-/// beside CPU load and temperatures. Rust 0.36 cannot select the active tab,
-/// so it is the first one.
+/// three upright camera panes side by side (D405-1, D405-2 and vertical
+/// D555 RGB), then the horizontal Design map beside temperatures (rpi,
+/// spark, thor, robot). Rust 0.36 cannot select the active tab, so it is
+/// the first one.
 fn demo_tab(properties: &mut Vec<ViewProperty>) -> rerun::blueprint::ContainerLike {
     use rerun::blueprint::{Horizontal, Spatial2DView, Spatial3DView, TimeSeriesView, Vertical};
     use rerun::external::re_sdk_types::blueprint::archetypes::{
-        EyeControls3D, PlotLegend, ScalarAxis, TimeAxis, VisualBounds2D,
+        EyeControls3D, PlotLegend, TimeAxis, VisualBounds2D,
     };
     use rerun::external::re_sdk_types::blueprint::components::{Corner2D, TimeRange};
     use rerun::external::re_sdk_types::datatypes::{
@@ -2985,19 +2996,13 @@ fn demo_tab(properties: &mut Vec<ViewProperty>) -> rerun::blueprint::ContainerLi
         .with_origin("/draw/ros/status_board")
         .with_contents(["$origin/**"]);
     let [width, height] = STATION_PAGE;
-    let wrist_width = DEMO_WRIST_HEIGHT / DEMO_IMAGE_ASPECT;
-    let portrait_row = STATION_TITLE_BAR + DEMO_WRIST_HEIGHT;
-    let landscape_row = STATION_TITLE_BAR + DEMO_D555_WIDTH / DEMO_IMAGE_ASPECT;
+    let cam_count = (DEMO_WRISTS.len() + 1) as f32;
+    let cam_width = (width - (cam_count - 1.0) * STATION_GAP) / cam_count;
+    let portrait_row = STATION_TITLE_BAR + cam_width * DEMO_IMAGE_ASPECT;
+    let landscape_row = STATION_TITLE_BAR + DEMO_LANDSCAPE_HEIGHT;
     let scene_row = height - 3.0 * STATION_GAP - DEMO_STATUS_ROW - portrait_row - landscape_row;
-    // Fitted to the design's frame, not the whole print, so the design sits centred.
-    let mut portrait = vec![
-        Spatial2DView::new("Design")
-            .with_origin("/draw/ros/design")
-            .with_contents(["$origin/**", "- $origin/page/**"])
-            .into(),
-    ];
-    let wrists = DEMO_WRISTS.len() as f32;
-    let mut shares = vec![width - wrists * (STATION_GAP + wrist_width)];
+    let mut portrait = Vec::with_capacity(DEMO_WRISTS.len() + 1);
+    let mut shares = Vec::with_capacity(DEMO_WRISTS.len() + 1);
     for (title, sensor) in DEMO_WRISTS {
         let (x_range, y_range) = upright_bounds(sensor, DEMO_WRIST_FRAME);
         let bounds = VisualBounds2D::new(Range2D {
@@ -3008,41 +3013,40 @@ fn demo_tab(properties: &mut Vec<ViewProperty>) -> rerun::blueprint::ContainerLi
         let image = camera_entity(sensor).1;
         let view = Spatial2DView::new(title).with_contents([format!("/{image}/**")]);
         portrait.push(with_property(view, "VisualBounds2D", &bounds, properties));
-        shares.push(wrist_width);
+        shares.push(cam_width);
     }
+    let (d555_x, d555_y) = bounds_for_rotation(DEMO_D555_ROTATION_DEG, DEMO_WRIST_FRAME);
+    let d555_bounds = VisualBounds2D::new(Range2D {
+        x_range: d555_x.into(),
+        y_range: d555_y.into(),
+    });
+    let d555 = Spatial2DView::new("D555 RGB")
+        .with_origin(DEMO_D555_UPRIGHT_ORIGIN)
+        .with_contents(["/cameras/08_overhead_depth/color/**"]);
+    portrait.push(with_property(d555, "VisualBounds2D", &d555_bounds, properties));
+    shares.push(cam_width);
     let portrait = Horizontal::new(portrait).with_column_shares(shares);
-    // CPU beside TEMP, each the full height of the D555's row: one legend
-    // (the sources keep one colour in both) fits its four rows only there,
-    // above CPU lines held to a fixed 0-100 scale, and both show the last
+    // Horizontal Design map beside TEMP (with its legend visible so all four
+    // sources — rpi, spark, thor, robot — are keyed), showing the last
     // DEMO_WINDOW_S up to the time cursor.
     let window = TimeAxis::new().with_view_range(TimeRange(TimeRangeData {
         start: TimeRangeBoundary::CursorRelative(TimeInt(-DEMO_WINDOW_S * 1_000_000_000)),
         end: TimeRangeBoundary::AT_CURSOR,
     }));
-    let pane = |title: &str, name: &str, legend: bool, properties: &mut Vec<ViewProperty>| {
-        let series = DEMO_HOSTS.map(|host| format!("/system/{host}/{name}"));
-        let view = TimeSeriesView::new(title).with_contents(series);
-        let key = PlotLegend::new()
-            .with_corner(Corner2D::LeftTop)
-            .with_visible(legend);
-        let view = with_property(view, "PlotLegend", &key, properties);
-        with_property(view, "TimeAxis", &window, properties)
-    };
-    let [low, high] = DEMO_CPU_RANGE;
-    let cpu_axis = ScalarAxis::new().with_range(rerun::components::Range1D::new(low, high));
-    let cpu = pane("CPU %", "cpu_percent", true, properties);
-    let system = Horizontal::new(vec![
-        with_property(cpu, "ScalarAxis", &cpu_axis, properties),
-        pane("TEMP", "temp_c", false, properties),
-    ]);
-    let landscape = Horizontal::new(vec![
-        Spatial2DView::new("D555 RGB")
-            .with_origin("/cameras/08_overhead_depth/color")
-            .with_contents(["$origin/**"])
-            .into(),
-        system.into(),
-    ])
-    .with_column_shares([DEMO_D555_WIDTH, width - STATION_GAP - DEMO_D555_WIDTH]);
+    let temp_series = DEMO_HOSTS.map(|host| format!("/system/{host}/temp_c"));
+    let temp = TimeSeriesView::new("TEMP").with_contents(temp_series);
+    let key = PlotLegend::new()
+        .with_corner(Corner2D::LeftTop)
+        .with_visible(true);
+    let temp = with_property(temp, "PlotLegend", &key, properties);
+    let temp = with_property(temp, "TimeAxis", &window, properties);
+    // Fitted to the design's frame, not the whole print, so the design sits centred.
+    let design = Spatial2DView::new("Design")
+        .with_origin("/draw/ros/design")
+        .with_contents(["$origin/**", "- $origin/page/**"])
+        .into();
+    let landscape = Horizontal::new(vec![design, temp])
+        .with_column_shares([DEMO_DESIGN_WIDTH, width - STATION_GAP - DEMO_DESIGN_WIDTH]);
     Vertical::new(vec![
         with_property(status, "VisualBounds2D", &bounds, properties),
         with_property(scene, "EyeControls3D", &eye, properties),
@@ -3169,7 +3173,7 @@ pub fn viewer_blueprint() -> FleetBlueprint {
                 "- /draw/preview/**",
                 "- /draw/path",
                 "- /draw/ros/status_board/**",
-                // The live stencil outlines are under /world/tracking/target.
+                // The live rigid-target outlines are under /world/tracking/target.
                 // Keep them visible beside the calibrated robot.
                 "- /world/tracking/status/**",
             ])
@@ -3397,7 +3401,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let pattern = format!("stencil-{}", "a".repeat(64));
+        let pattern = format!("target-{}", "a".repeat(64));
         let measured = serde_json::json!({
             "target_id": pattern, "target_frame": "world", "source": "measured",
             "calibration_id": "calib",
@@ -3460,9 +3464,9 @@ mod tests {
 
     #[test]
     fn camera_world_overlays_sit_at_identity_without_a_registration() {
-        let pattern = format!("stencil-{}", "b".repeat(64));
+        let pattern = format!("target-{}", "b".repeat(64));
         let corners = [[0.05, 0.1, 0.7], [0.15, 0.1, 0.7], [0.15, 0.3, 0.7], [0.05, 0.3, 0.7]];
-        // stencild's target frame: y and z flipped from the page (paper faces the camera).
+        // The target frame: y and z flipped from the surface (faces the camera).
         let target = serde_json::json!({
             "target_id": pattern, "target_frame": "world", "source": "measured",
             "calibration_id": "any-bundle",
@@ -3928,8 +3932,8 @@ mod tests {
                 _ => None,
             })
             .collect();
-        // One eye (Scene); bounds on the Status board and each wrist pane.
-        for (property, count) in [("/EyeControls3D", 1), ("/VisualBounds2D", 3)] {
+        // One eye (Scene); bounds on the Status board and each vertical camera pane.
+        for (property, count) in [("/EyeControls3D", 1), ("/VisualBounds2D", 4)] {
             assert_eq!(entities.iter().filter(|e| e.ends_with(property)).count(), count);
         }
     }
@@ -4177,28 +4181,32 @@ mod tests {
         assert_eq!(scene.eye, [DEMO_EYE, DEMO_LOOK_AT, [0.0, 0.0, 1.0]]);
         // The cockpit's URDF-root robot never joins the camera-world scene.
         assert!(!scene.query.iter().any(|q| q.contains("/robot")));
-        // The portrait panes side by side: the design's page, then each
-        // upright wrist from `/` (under its camera's display rotation),
-        // framed on its turned frame: D405-1 (`wrist_1`), then D405-2 (`wrist_2`).
+        // The three vertical cameras side by side: D405-1 (`wrist_1`),
+        // D405-2 (`wrist_2`) and the vertical D555 RGB.
         let portrait = &rows[2].children;
         assert_eq!(portrait.len(), 3);
-        assert_eq!(nodes[&portrait[0]].name.as_deref(), Some("Design"));
-        assert_eq!(nodes[&portrait[0]].origin.as_deref(), Some("/draw/ros/design"));
-        assert!(nodes[&portrait[0]].query.iter().any(|q| q.starts_with('-') && q.ends_with("/page/**")));
-        for (pane, (title, image, bounds)) in portrait[1..].iter().zip([
-            ("D405-1", "/cameras/06_realsense1/color/**", [[0.0, 360.0], [-640.0, 0.0]]),
-            ("D405-2", "/cameras/07_realsense2/color/**", [[-360.0, 0.0], [0.0, 640.0]]),
+        for (pane, (title, origin, image, bounds)) in portrait.iter().zip([
+            ("D405-1", "/", "/cameras/06_realsense1/color/**", [[0.0, 360.0], [-640.0, 0.0]]),
+            ("D405-2", "/", "/cameras/07_realsense2/color/**", [[-360.0, 0.0], [0.0, 640.0]]),
+            (
+                "D555 RGB",
+                DEMO_D555_UPRIGHT_ORIGIN,
+                "/cameras/08_overhead_depth/color/**",
+                [[-360.0, 0.0], [0.0, 640.0]],
+            ),
         ]) {
             assert_eq!(nodes[pane].name.as_deref(), Some(title));
             assert_eq!(nodes[pane].query, [image]);
-            assert_eq!(nodes[pane].origin.as_deref().unwrap_or("/"), "/");
+            assert_eq!(nodes[pane].origin.as_deref().unwrap_or("/"), origin);
             assert_eq!(nodes[pane].bounds, bounds);
         }
-        // The landscape D555 beside CPU and TEMP.
+        // Horizontal Design beside TEMP (no CPU % pane).
         let landscape = &rows[3].children;
-        let d555 = &nodes[&landscape[0]];
-        assert_eq!(d555.origin.as_deref(), Some("/cameras/08_overhead_depth/color"));
-        assert_eq!(d555.query, ["$origin/**"]);
+        assert_eq!(landscape.len(), 2);
+        let design = &nodes[&landscape[0]];
+        assert_eq!(design.name.as_deref(), Some("Design"));
+        assert_eq!(design.origin.as_deref(), Some("/draw/ros/design"));
+        assert!(design.query.iter().any(|q| q.starts_with('-') && q.ends_with("/page/**")));
         // Each camera pane is its image's shape on the station: the shares
         // are its pixels, each view less its title bar.
         let split = |shares: &[f32], length: f32| -> Vec<f32> {
@@ -4211,37 +4219,26 @@ mod tests {
         let portrait_px = split(&rows[2].columns, width);
         let landscape_px = split(&rows[3].columns, width);
         let aspect = |w: f32, h: f32| w / (h - STATION_TITLE_BAR);
-        for wrist in &portrait_px[1..] {
-            let wrist = aspect(*wrist, row[2]) * DEMO_IMAGE_ASPECT;
-            assert!((wrist - 1.0).abs() < 0.02, "each wrist pane is 9:16 ({wrist})");
+        for cam in &portrait_px {
+            let cam = aspect(*cam, row[2]) * DEMO_IMAGE_ASPECT;
+            assert!((cam - 1.0).abs() < 0.02, "each vertical camera pane is 9:16 ({cam})");
         }
-        let overhead = aspect(landscape_px[0], row[3]) / DEMO_IMAGE_ASPECT;
-        assert!((overhead - 1.0).abs() < 0.02, "the D555 pane is 16:9 ({overhead})");
-        assert!(aspect(portrait_px[0], row[2]) < 1.0, "the design's page is portrait");
+        assert!(aspect(landscape_px[0], row[3]) > 1.0, "the design pane is horizontal");
         assert!(row[0] - STATION_TITLE_BAR >= 150.0, "the whole board");
         assert!(row[1] > row[2], "the scene is the largest pane");
-        // CPU beside TEMP, the four sources in each; one legend, in CPU,
-        // above its fixed 0-100 scale; both the last ten minutes.
-        let system: Vec<&BlueprintNode> =
-            nodes[&landscape[1]].children.iter().map(|c| &nodes[c]).collect();
+        // TEMP with all four sources (including robot) and its own visible legend.
         let sources = |name: &str| -> Vec<String> {
             ["estop-relay", "station", "ros", "robot"]
                 .map(|host| format!("/system/{host}/{name}"))
                 .to_vec()
         };
-        assert_eq!(system.len(), 2);
-        let (cpu, temp) = (system[0], system[1]);
-        assert_eq!(cpu.name.as_deref(), Some("CPU %"));
-        assert_eq!(cpu.query, sources("cpu_percent"));
-        assert_eq!(cpu.legend, Some(("LeftTop".to_string(), true)));
-        assert_eq!(cpu.y_range, [[-2.0, 102.0]]);
+        let temp = &nodes[&landscape[1]];
         assert_eq!(temp.name.as_deref(), Some("TEMP"));
         assert_eq!(temp.query, sources("temp_c"));
-        assert_eq!(temp.legend.as_ref().map(|l| l.1), Some(false));
+        assert_eq!(temp.legend, Some(("LeftTop".to_string(), true)));
         assert!(temp.y_range.is_empty(), "temperatures scale to their data");
-        for pane in [cpu, temp] {
-            assert_eq!(pane.window, [[-600_000_000_000, 0]]);
-        }
+        assert_eq!(temp.window, [[-600_000_000_000, 0]]);
+        assert!(!nodes.values().any(|n| n.name.as_deref() == Some("CPU %")));
         // The markdown status moved to the Session tab.
         let session = &nodes[&nodes[&root].children[1]];
         assert_eq!(nodes[&session.children[0]].query, ["/draw/ros/status"]);

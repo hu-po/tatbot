@@ -22,7 +22,6 @@ def _replay_args(p) -> None:
     p.add_argument("--surface", help="context surface (config/substrates.yaml)")
     p.add_argument("--site", help="context body site or mount")
     p.add_argument("--contact", choices=("hover", "ink", "probe"), help="context contact")
-    p.add_argument("--stencil", default=None, help="fallback stencil layout, none, or unspecified")
     p.add_argument("--tool", default=None, help="fallback tool kind or unspecified")
     p.add_argument("--run-context", nargs=2, action="append", metavar=("RUN", "FIELD=VALUE"),
                         help="context fallback for one input basename (repeatable)")
@@ -38,7 +37,7 @@ def _replay_args(p) -> None:
 def _forward_args(ns) -> list[str]:
     argv = [*ns.runs, "--out", ns.out, "--seed", str(ns.seed)]
     for flag, val in (("--surface", ns.surface), ("--site", ns.site), ("--contact", ns.contact),
-                      ("--stencil", ns.stencil), ("--tool", ns.tool),
+                      ("--tool", ns.tool),
                       ("--cache-dir", ns.cache_dir), ("--device", ns.device)):
         if val is not None:
             argv.extend((flag, val))
@@ -112,7 +111,6 @@ def _filter_replay_args(p) -> None:
     p.add_argument("--tip", choices=("prefix", "file", "run"), default=None,
                    help="the pen tip in the camera: fitted to the readings logged up to the first anchor and frozen "
                         "(default), the calibration file's, or fitted to the whole run (not held out)")
-    p.add_argument("--refs", help="the prints' stencil references, for a bag-extracted overhead.jsonl")
     p.add_argument("--tracker", default=None, help="the tracker whose motions carry the print (default: skin_dense, the only one --frames makes)")
     p.add_argument("--reset", choices=("move", "setup"), default=None,
                    help="a new anchor at every set-up and recorded move (default), or at set-ups alone")
@@ -166,7 +164,7 @@ def track_filter_replay(ctx, ns, rest):
     for flag in ("motions", "gauge"):
         for value in getattr(ns, flag) or ():
             argv.extend((f"--{flag}", value))
-    for flag in ("camera", "tip", "refs", "tracker", "reset", "max_hops", "min_matches", "good", "filter", "dev", "seed", "device",
+    for flag in ("camera", "tip", "tracker", "reset", "max_hops", "min_matches", "good", "filter", "dev", "seed", "device",
                  "cache_dir"):
         value = getattr(ns, flag)
         if value is not None:
@@ -188,7 +186,6 @@ def _status_args(p) -> None:
     p.add_argument("--surface", help="context surface (config/substrates.yaml)")
     p.add_argument("--site", help="context body site or mount")
     p.add_argument("--contact", choices=("hover", "ink", "probe"), help="context contact")
-    p.add_argument("--stencil", default=None, help="stencil layout or none")
     p.add_argument("--tool", default=None, help="tool datasheet kind")
     p.add_argument("--sim", action="store_true", help="resolve with simulator evidence enabled")
 
@@ -215,7 +212,6 @@ def track_status(ctx, ns, rest):
         surface=ns.surface,
         site=ns.site,
         contact=ns.contact,
-        stencil=ns.stencil,
         tool=ns.tool,
     )
     profiles = catalogue.load_profiles(simulator=ns.sim)
@@ -238,7 +234,7 @@ def track_status(ctx, ns, rest):
         return 0
     lines = [
         f"context: surface={context.surface} site={context.site} contact={context.contact} "
-        f"stencil={context.stencil or 'unspecified'} tool={context.tool or 'unspecified'}",
+        f"tool={context.tool or 'unspecified'}",
         f"rule:    {rule.name} ({'simulator' if ns.sim else 'rig'})",
     ]
     for name, info in payload["modes"].items():
@@ -256,7 +252,6 @@ def _shadow_args(p):
     p.add_argument("--surface", help="legacy substrate fallback (default: unknown)")
     p.add_argument("--site", help="legacy body site or mount (default: unknown)")
     p.add_argument("--contact", choices=("hover", "ink", "probe"), help="contact fallback for ambiguous programs")
-    p.add_argument("--stencil", help="legacy print layout fallback (default: unspecified)")
     p.add_argument("--tool", help="legacy tool kind fallback (default: unspecified)")
 
 
@@ -271,7 +266,7 @@ def _shadow_args(p):
                   "Repeating the same replay returns the existing rows and summary."))
 def track_shadow(ctx, ns, rest):
     argv = ["python3", ctx.path("scripts/vision/track_shadow.py"), ns.run_id, "--seed", str(ns.seed)]
-    for field in ("out", "python", "surface", "site", "contact", "stencil", "tool"):
+    for field in ("out", "python", "surface", "site", "contact", "tool"):
         value = getattr(ns, field)
         if value is not None:
             argv.extend(["--" + field, value])

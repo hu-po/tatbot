@@ -141,38 +141,6 @@ def up_ns(**kw):
     return argparse.Namespace(**{**base, **kw})
 
 
-class _Listing:
-    """A Runner that answers every captured remote step with `out`."""
-    dry = False
-
-    def __init__(self, out=""):
-        self.out, self.commands = out, []
-
-    def step(self, label, argv, *, capture=False, stdin=None):
-        self.commands.append(argv[-1])
-        return 0, self.out
-
-
-def test_pattern_names_one_installed_print_by_the_digits_its_sheet_prints():
-    """`ros up --pattern` resolves the hex digits a print sheet shows against the prints installed on the ros node;
-    none or several is refused before the stack restarts, and the stack gets the full pattern id."""
-    target = argparse.Namespace(node="ros", shell=lambda command: ["ssh", "ros", command])
-    full = "stencil-71f05c95e635" + "0" * 52
-    steps = _Listing(f"{full}/\n")
-    assert backend.installed_pattern(target, steps, "71f05c95e635") == full
-    assert "ls -d stencil-71f05c95e635*/" in steps.commands[0]
-    assert backend.installed_pattern(target, _Listing(f"{full}/\n"), full) == full
-    with pytest.raises(backend.VerbError) as error:
-        backend.installed_pattern(target, _Listing(""), "71f05c95e635")
-    assert error.value.code == backend.EXIT_GATE and "no print is installed" in str(error.value)
-    with pytest.raises(backend.VerbError, match="2 prints"):
-        backend.installed_pattern(target, _Listing(f"{full}/\n{full[:-1]}1/\n"), "71f05c95e635")
-    with pytest.raises(backend.VerbError) as error:
-        backend.installed_pattern(target, _Listing(), "71f0; rm -rf")
-    assert error.value.code == backend.EXIT_USAGE
-    assert backend.launch_args(up_ns(pattern_id=full))[-1] == f"pattern_id:={full}"
-
-
 def test_a_sweep_meters_the_room_but_never_takes_more_light_than_the_dark_rooms_still():
     """2026-10-27: a lit venue's stills at the dark room's 60 ms and gain 8 clipped half of each frame and the park
     read the pen on the ball. The camera's own metering sets a brighter room's exposure; a darker room, or a meter
@@ -270,7 +238,7 @@ def test_the_keypad_takes_keys_from_the_station_alone(monkeypatch):
 def test_effective_settings_merge_flags_over_stack_yaml():
     d = backend.stack_defaults()
     base = {k: v for k, v in d.items() if not k.startswith("machine_") and k != "keypad_from"}
-    assert set(base) == {"hardware", "estop", "relay_gpio", "probe_gpio", "probe_touched", "page", "pattern_id", "arms", "keypad_port",
+    assert set(base) == {"hardware", "estop", "relay_gpio", "probe_gpio", "probe_touched", "page", "arms", "keypad_port",
                          "session_camera"}
     assert all(base.values()) and d["keypad_from"] == ""   # the CLI resolves the station's lan
     assert set(d) - set(base) - {"keypad_from"} == {f"machine_{k}" for k in ("switch", "addr", "gpio", "port", "estop_port",
@@ -354,23 +322,23 @@ def test_land_before_stop_lands_each_arm_that_has_not_landed():
         pytest.skip("this node is not in config/nodes.json")
     hold = argparse.Namespace(hold=False)
     arm = {"landed": False, "latched": False, "latch_reason": "none", "estop_ok": True, "controller_error": False}
-    r = _Steps(_probe("hardware=real estop=udp page=stencil", {"xarm": arm}))
+    r = _Steps(_probe("hardware=real estop=udp page=constellation", {"xarm": arm}))
     backend.land_before_stop(target, r, hold)
     assert r.steps == ["arms", "land xarm"] and any("xarm: landed=False" in t for t in r.said)
-    r = _Steps(_probe("hardware=real estop=udp page=stencil", {"xarm": {**arm, "landed": True}}))
+    r = _Steps(_probe("hardware=real estop=udp page=constellation", {"xarm": {**arm, "landed": True}}))
     backend.land_before_stop(target, r, hold)
     assert r.steps == ["arms"]
     r = _Steps(_probe("hardware=mock estop=none page=fixed", {"xarm": arm}))
     backend.land_before_stop(target, r, hold)
     assert r.steps == ["arms"]
-    r = _Scripts(_probe("hardware=real estop=udp page=stencil", {"xarm": {**arm, "controller_error": True}}))
+    r = _Scripts(_probe("hardware=real estop=udp page=constellation", {"xarm": {**arm, "controller_error": True}}))
     assert backend.land_before_stop(target, r, hold) == ["xarm"]
     assert r.steps == ["arms", "in-cap"] and any("lands after the restart" in t for t in r.said)
     assert "in-cap-xarm.json" in r.scripts["in-cap"] and "in-cap-*.json" not in r.scripts["in-cap"]
     r = _Steps("")  # the stack is not running
     backend.land_before_stop(target, r, hold)
     assert r.steps == ["arms"]
-    r = _Steps(_probe("hardware=real estop=udp page=stencil", {"xarm": arm}), fail_land=True)
+    r = _Steps(_probe("hardware=real estop=udp page=constellation", {"xarm": arm}), fail_land=True)
     with pytest.raises(backend.VerbError, match="still up and holding"):
         backend.land_before_stop(target, r, hold)
     r = _Scripts("")
@@ -398,7 +366,7 @@ def test_a_running_stack_whose_arms_do_not_answer_is_refused_while_a_driver_may_
     except backend.VerbError:
         pytest.skip("this node is not in config/nodes.json")
     hold = argparse.Namespace(hold=False)
-    real = "hardware=real estop=udp page=stencil"
+    real = "hardware=real estop=udp page=constellation"
     for probe in (_unanswered(real, "held"), _unanswered(real, "held", '{"error": "timeout"}'),
                   _unanswered(real, "unknown", ""), _unanswered(real)):   # held, unreadable, or not reported
         r = _Steps(probe)
@@ -483,7 +451,7 @@ def test_an_arm_whose_controller_dropped_is_landed_after_a_restart(monkeypatch):
     monkeypatch.setattr(backend, "restart", lambda t, r: restarts.append(t))
     arm = {"landed": False, "latched": True, "latch_reason": "controller_error", "estop_ok": True,
            "controller_error": True}
-    r = _Steps(_probe("hardware=real estop=udp page=stencil", {"xarm": arm}))
+    r = _Steps(_probe("hardware=real estop=udp page=constellation", {"xarm": arm}))
     backend.recover_controller(target, r, "xarm")
     assert r.steps == ["arms", "arms", "in-cap", "ready", "land xarm"] and len(restarts) == 1
     assert any("withdrawing the pen and landing it" in t for t in r.said)
@@ -491,7 +459,7 @@ def test_an_arm_whose_controller_dropped_is_landed_after_a_restart(monkeypatch):
     with pytest.raises(backend.VerbError, match="drop it into the cap") as refused:
         backend.recover_controller(target, r, "xarm")
     assert refused.value.code == backend.EXIT_GATE and len(restarts) == 1
-    r = _Steps(_probe("hardware=real estop=udp page=stencil", {"xarm": {**arm, "controller_error": False,
+    r = _Steps(_probe("hardware=real estop=udp page=constellation", {"xarm": {**arm, "controller_error": False,
                                                                                     "latch_reason": "estop"}}))
     backend.recover_controller(target, r, "xarm")
     assert r.steps == ["arms"] and len(restarts) == 1
@@ -504,10 +472,10 @@ def test_a_draw_wakes_its_landed_arm_alone_and_waits_for_it():
     except backend.VerbError:
         pytest.skip("this node is not in config/nodes.json")
     arm = {"landed": False, "latched": False, "latch_reason": "none", "estop_ok": True, "controller_error": False}
-    r = _Steps(_probe("hardware=real estop=none page=stencil", {"xarm": arm}))
+    r = _Steps(_probe("hardware=real estop=none page=constellation", {"xarm": arm}))
     backend.wake(target, r, "xarm")
     assert r.steps == ["arms"]
-    r = _Steps(_probe("hardware=real estop=none page=stencil", {"xarm": {**arm, "landed": True}}))
+    r = _Steps(_probe("hardware=real estop=none page=constellation", {"xarm": {**arm, "landed": True}}))
     backend.wake(target, r, "xarm")
     assert r.steps == ["arms", "wake xarm", "ready"] and any("landed and idle" in t for t in r.said)
     assert "restart" not in " ".join(r.said)
@@ -524,10 +492,10 @@ def test_a_calibration_lands_an_awake_arm_first_so_it_starts_from_rest():
     except backend.VerbError:
         pytest.skip("this node is not in config/nodes.json")
     arm = {"landed": False, "latched": False, "latch_reason": "none", "estop_ok": True, "controller_error": False}
-    r = _Steps(_probe("hardware=real estop=udp page=stencil", {"xarm": arm}))
+    r = _Steps(_probe("hardware=real estop=udp page=constellation", {"xarm": arm}))
     backend.wake(target, r, "xarm", page=False, rest=True)
     assert r.steps == ["arms", "land xarm", "wake xarm", "ready"] and any("awake where" in t for t in r.said)
-    r = _Steps(_probe("hardware=real estop=udp page=stencil", {"xarm": {**arm, "landed": True}}))
+    r = _Steps(_probe("hardware=real estop=udp page=constellation", {"xarm": {**arm, "landed": True}}))
     backend.wake(target, r, "xarm", page=False, rest=True)
     assert r.steps == ["arms", "wake xarm", "ready"]
     r = _Steps("")  # no stack answering: the calibration itself reports it
@@ -549,7 +517,7 @@ def test_a_draw_that_cannot_get_ready_lands_the_arm_it_woke():
     except backend.VerbError:
         pytest.skip("this node is not in config/nodes.json")
     arm = {"landed": True, "latched": False, "latch_reason": "none", "estop_ok": True, "controller_error": False}
-    r = _NotReady(_probe("hardware=real estop=none page=stencil", {"xarm": arm}))
+    r = _NotReady(_probe("hardware=real estop=none page=constellation", {"xarm": arm}))
     with pytest.raises(backend.VerbError, match="ready failed"):
         backend.wake(target, r, "xarm")
     assert r.steps == ["arms", "wake xarm", "ready", "land xarm"]
@@ -607,9 +575,9 @@ def test_a_draw_puts_the_viewer_back_on_live_and_goes_on_whatever_it_answers(mon
 
 
 def test_a_fixed_page_is_never_waited_for_on_the_bus():
-    """Waking a landed arm waits for a measured page only when the stencil tracker supplies it: a fixed page
+    """Waking a landed arm waits for a measured page only when constellation supplies it: a fixed page
     never reaches the bus, so waiting for one failed every draw after the first on a fixed-page stack."""
-    assert backend.page_on_bus("hardware=real estop=udp page=stencil")
+    assert backend.page_on_bus("hardware=real estop=udp page=constellation")
     assert not backend.page_on_bus("hardware=real estop=udp page=fixed")
     assert backend.page_on_bus("")   # a stack.env from before TATBOT_ROS_EFFECTIVE waits, as it always did
     assert "page_watch" in backend.ready_wait("~/tatbot-ros", "xarm", True)
@@ -620,7 +588,7 @@ def test_a_fixed_page_is_never_waited_for_on_the_bus():
     except backend.VerbError:
         pytest.skip("this node is not in config/nodes.json")
     arm = {"landed": True, "latched": False, "latch_reason": "none", "estop_ok": True, "controller_error": False}
-    for page, waits in (("fixed", False), ("stencil", True)):
+    for page, waits in (("fixed", False), ("constellation", True)):
         r = _Scripts(_probe(f"hardware=real estop=udp page={page}", {"xarm": arm}))
         backend.wake(target, r, "xarm")
         assert r.steps == ["arms", "wake xarm", "ready"] and ("page_watch" in r.scripts["ready"]) is waits
@@ -655,15 +623,15 @@ def test_a_wake_that_says_the_arm_is_free_is_not_polled_for_again():
         pytest.skip("this node is not in config/nodes.json")
     landed = {"landed": True, "latched": False, "latch_reason": "none", "estop_ok": True, "controller_error": False}
     free = '{"ok": true, "arm": "xarm", "woken": true, "latched": false, "message": "xarm: awake, holding its rest"}'
-    r = _Woken(_probe("hardware=real estop=udp page=stencil", {"xarm": landed}), free)
+    r = _Woken(_probe("hardware=real estop=udp page=constellation", {"xarm": landed}), free)
     backend.wake(target, r, "xarm")
     assert r.steps == ["arms", "wake xarm", "ready"]
     assert "--until-measured" in r.scripts["ready"] and "client status" not in r.scripts["ready"]
-    for effective, kwargs in (("page=fixed", {}), ("page=stencil", {"page": False, "rest": True})):
+    for effective, kwargs in (("page=fixed", {}), ("page=constellation", {"page": False, "rest": True})):
         r = _Woken(_probe(f"hardware=real estop=udp {effective}", {"xarm": landed}), free)
         backend.wake(target, r, "xarm", **kwargs)
         assert r.steps == ["arms", "wake xarm"]
-    r = _Woken(_probe("hardware=real estop=udp page=stencil", {"xarm": landed}), "")
+    r = _Woken(_probe("hardware=real estop=udp page=constellation", {"xarm": landed}), "")
     backend.wake(target, r, "xarm")
     assert r.steps == ["arms", "wake xarm", "ready"] and "client status" in r.scripts["ready"]
 
@@ -712,55 +680,20 @@ def test_the_newest_run_goes_by_its_id_not_the_time_a_prune_left_on_an_old_one(t
     assert f'"run": "{new}"' in page
 
 
-def test_the_page_report_gives_the_set_up_surface_and_says_when_the_stencil_is_not_seen(capsys):
+def test_the_page_report_gives_the_set_up_surface_and_says_when_constellation_is_not_seen(capsys):
     placed = [[0.0, 1.0, 0.0, 0.309], [-1.0, 0.0, 0.0, 0.072], [0.0, 0.0, 1.0, 0.034], [0.0, 0.0, 0.0, 1.0]]
-    sample = {"base_xyz_mm": [306.0, 73.0, 42.0], "base_rpy_deg": [0.0, 0.0, -90.0], "sigma_mm": 4.0}
+    sample = {"base_xyz_mm": [306.0, 73.0, 42.0], "marker_count": 4, "marker_ids": [101, 102, 103, 104], "sigma_mm": 4.0}
     out = "\n".join([f"setup={json.dumps({'run': 'r1', 'used': placed})}", json.dumps(sample),
-                     json.dumps({"summary": {"pattern_id": "p", "seconds": 5.0, "measured": 1, "lost": 0}})])
+                     json.dumps({"summary": {"topic": "tatbot/tracking/constellation/overhead", "seconds": 5.0,
+                                             "measured": 1, "lost": 0}})])
     backend.print_page(backend.page_report(out))
     text = capsys.readouterr().out
+    assert "constellation tracked: 1 of 1" in text and "4 markers [101, 102, 103, 104]" in text
     assert "surface 34 mm up" in text and "overhead alone reads 42" in text and "73 mm left" in text
-    lost = backend.page_report(json.dumps({"summary": {"pattern_id": "p", "seconds": 5.0, "measured": 0, "lost": 5}}))
+    lost = backend.page_report(json.dumps({"summary": {"topic": "tatbot/tracking/constellation/overhead", "seconds": 5.0,
+                                                       "measured": 0, "lost": 5}}))
     backend.print_page(lost)
-    assert capsys.readouterr().out.startswith("stencil NOT seen: 0 of 5")
-
-
-def test_the_page_report_lists_the_prints_other_sheets(capsys):
-    page, spare = {"page": True, "arm_mm": 310, "markers": 19}, {"page": False, "arm_mm": 919, "markers": 20,
-                                                                  "base_xy_mm": [400.4, -830.0]}
-    sample = {"base_xyz_mm": [306.0, 73.0, 42.0], "base_rpy_deg": [0.0, 0.0, -90.0], "sigma_mm": 4.0,
-              "sheets": [spare, page]}
-    summary = {"summary": {"pattern_id": "p", "seconds": 5.0, "measured": 1, "lost": 0}}
-    backend.print_page(backend.page_report("\n".join([json.dumps(sample), json.dumps(summary)])))
-    assert "also in view, not the page: at 400,-830 mm (20 markers)" in capsys.readouterr().out
-    lone = {**sample, "sheets": [page]}
-    backend.print_page(backend.page_report("\n".join([json.dumps(lone), json.dumps(summary)])))
-    assert "also in view" not in capsys.readouterr().out
-
-
-def test_the_page_report_says_when_sheets_are_in_view_but_none_is_the_page(capsys):
-    row = {"source": "lost", "sheets": [{"page": False, "arm_mm": 932, "markers": 21}]}
-    summary = {"summary": {"pattern_id": "p", "seconds": 5.0, "measured": 0, "lost": 1}}
-    backend.print_page(backend.page_report("\n".join([json.dumps(row), json.dumps(summary)])))
-    text = capsys.readouterr().out
-    assert text.startswith("stencil NOT placed: 1 sheet(s) of the print in view, none the page: 932 mm")
-    assert "--sheet-at=X,Y chooses one" in text
-
-
-def test_the_page_report_says_not_the_page_when_the_stacks_bridge_holds_none(capsys):
-    """2026-11-22: page_watch chose the bottle's sheet afresh and said "tracked" while the running bridge still followed
-    a spare that had left the view, and the session refused the page. The bridge's own page sources over the same
-    seconds decide: none measured says the sheet is not the page and names --sheet-at there; any measured, or no
-    reading of the bridge, reads as before."""
-    sample = {"base_xyz_mm": [403.6, -22.4, 35.0], "base_rpy_deg": [0.0, 0.0, 10.0], "sigma_mm": 4.0}
-    summary = json.dumps({"summary": {"pattern_id": "p", "seconds": 5.0, "measured": 1, "lost": 4}})
-    for bridge, expect in (("bridge=2 2 2 2 2 ", "stencil NOT the page"), ("bridge=2 1 2 2 2 ", "stencil tracked"),
-                           ("bridge=", "stencil tracked")):
-        report = backend.page_report("\n".join([bridge, json.dumps(sample), summary]))
-        backend.print_page(report)
-        text = capsys.readouterr().out
-        assert text.startswith(expect), (bridge, text)
-        assert ("--sheet-at=404,-22 makes this sheet the page" in text) == (expect == "stencil NOT the page")
+    assert capsys.readouterr().out.startswith("constellation NOT seen: 0 of 5")
 
 
 def test_a_setup_whose_process_died_reads_as_stopped_at_its_step(tmp_path, capsys):
@@ -1093,7 +1026,7 @@ def test_detach_requires_a_clean_status_for_a_zero_exit(tmp_path):
     assert backend.detach_report(run, "draw") == 1
 
 
-def test_a_setup_resumes_at_the_step_it_names_and_keeps_the_stencil_restart(capsys, monkeypatch, local_target):
+def test_a_setup_resumes_at_the_step_it_names_and_keeps_the_constellation_restart(capsys, monkeypatch, local_target):
     """2026-10-16: three setups re-ran ten minutes of registration for a later step's failure."""
     monkeypatch.setattr(backend, "ros_target", lambda: local_target)
     assert backend.main(["--dry-run", "setup", "--hardware", "real", "--estop", "udp",
@@ -1101,17 +1034,17 @@ def test_a_setup_resumes_at_the_step_it_names_and_keeps_the_stencil_restart(caps
     out = capsys.readouterr().out
     steps = [line.split("# setup: ", 1)[1] for line in out.splitlines()
              if line.startswith("# setup: ") and not line.endswith(" min")]
-    assert steps == ["restart on the stencil", "measure the wrist gauge on the probe's top",
+    assert steps == ["restart on constellation", "measure the wrist gauge on the probe's top",
                      "set the page up"]
     launches = [line for line in out.splitlines() if "ros2 launch tatbot_bringup stack.launch.py" in line]
-    assert len(launches) == 1 and "page_source:=stencil" in launches[0]
+    assert len(launches) == 1 and "page_source:=constellation" in launches[0]
     assert backend.main(["--dry-run", "setup", "--hardware", "real", "--estop", "udp",
                          "--relay-addr", "relay.example", "--from", "page"]) == 0
     out = capsys.readouterr().out   # the page alone: one restart, on the drawing gains
     steps = [line.split("# setup: ", 1)[1] for line in out.splitlines()
              if line.startswith("# setup: ") and not line.endswith(" min")]
     launches = [line for line in out.splitlines() if "ros2 launch tatbot_bringup stack.launch.py" in line]
-    assert steps == ["restart on the stencil", "set the page up"] and len(launches) == 1 and "tuning:=" not in launches[0]
+    assert steps == ["restart on constellation", "set the page up"] and len(launches) == 1 and "tuning:=" not in launches[0]
 
 
 def test_a_setup_keeps_the_wrist_cameras_registration_not_the_tags(capsys, monkeypatch, local_target):
@@ -1122,29 +1055,15 @@ def test_a_setup_keeps_the_wrist_cameras_registration_not_the_tags(capsys, monke
     out = capsys.readouterr().out   # (the height step stops it here: this fleet names no relay node)
     steps = [line.split("# setup: ", 1)[1] for line in out.splitlines()
              if line.startswith("# setup: ") and not line.endswith(" min")]
-    assert steps[:5] == ["restart with a fixed page", "register the arm to the D555", "restart on the stencil",
+    assert steps[:5] == ["restart with a fixed page", "register the arm to the D555", "restart on constellation",
                          "register the D555 through the wrist", "touch the station probe"]
     overhead = next(line for line in out.splitlines() if "tatbot_calib overhead" in line)
-    assert "--adopt" in overhead and "--pattern" in overhead
+    assert "--adopt" in overhead and "--tile" in overhead
     backend.main(["--dry-run", "setup", "--hardware", "real", "--estop", "udp", "--relay-addr", "relay.example",
                   "--from", "overhead"])
     steps = [line.split("# setup: ", 1)[1] for line in capsys.readouterr().out.splitlines()
              if line.startswith("# setup: ") and not line.endswith(" min")]
-    assert steps[:2] == ["restart on the stencil", "register the D555 through the wrist"]
-
-
-def test_a_setup_hands_every_step_the_prints_full_id(capsys, monkeypatch, local_target):
-    """2026-11-10: `setup --pattern 981a6476` restarted the stack on the print (up resolves the digits) but handed calib
-    overhead the digits, which it does not resolve: "no fiducial tile '981a6476' is installed", the setup stopped."""
-    full = "stencil-981a6476" + "0" * 56
-    monkeypatch.setattr(backend, "ros_target", lambda: local_target)
-    monkeypatch.setattr(backend, "installed_pattern", lambda t, r, pattern: full)
-    backend.main(["--dry-run", "setup", "--hardware", "real", "--estop", "udp", "--relay-addr", "relay.example",
-                  "--pattern", "981a6476", "--from", "overhead"])
-    out = capsys.readouterr().out
-    overhead = next(line for line in out.splitlines() if "tatbot_calib overhead" in line)
-    assert f"--pattern {full}" in overhead
-    assert all(f"pattern_id:={full}" in line for line in out.splitlines() if "stack.launch.py" in line)
+    assert steps[:2] == ["restart on constellation", "register the D555 through the wrist"]
 
 
 def test_a_station_fix_asks_a_just_restarted_d555_owner_again(monkeypatch, local_target):
@@ -1492,7 +1411,7 @@ def _views(monkeypatch, tmp_path, **given):
                              step=lambda label, argv, **kw: steps.append((label, argv)) or (0, ""))
     ns = SimpleNamespace(arm="xarm", label="card-p0001-run-01-before", points="-40,52;0,52", run="", frames=None,
                          fetch=str(tmp_path / "before"), land=True, wake=True, overhead=False, wrist=True,
-                         hover_mm=None, overhead_pages="", sheet_at="", depth=False)
+                         hover_mm=None, depth=False)
     for key, value in given.items():
         setattr(ns, key, value)
     return backend.views(ns, runner), ran, steps
@@ -1530,13 +1449,6 @@ def test_views_of_the_overhead_alone_never_wake_or_land_the_arm(monkeypatch, tmp
     assert ran[0].startswith("exec ") and ran[0].endswith("--overhead --no-wrist") and "land" not in ran[0]
     with pytest.raises(backend.VerbError, match="add --overhead"):
         _views(monkeypatch, tmp_path, overhead=False, wrist=False)
-
-
-def test_views_aimed_by_the_overhead_name_the_print(monkeypatch, tmp_path):
-    code, ran, _ = _views(monkeypatch, tmp_path, points="", overhead_pages="981a6476", hover_mm=35.0)
-    assert code == 0 and "--overhead-pages=981a6476" in ran[0] and "--hover=0.035" in ran[0]
-    code, ran, _ = _views(monkeypatch, tmp_path, points="", overhead_pages="981a6476", sheet_at="-40,520")
-    assert code == 0 and "--sheet-at=-40,520" in ran[0]
 
 
 @pytest.mark.parametrize("station_only,stated", [
@@ -1644,7 +1556,7 @@ def _swapping_draw(monkeypatch, local_target, tmp_path, codes, measured=0, resto
     program = tmp_path / filename
     program.write_text("{}")
     ns = argparse.Namespace(program=str(program), arm="xarm", rehearse=False, trim_mm=None, resume=None,
-                            from_op="t0000", sheet_at=None, wake=True, inspect=True, land=True)
+                            from_op="t0000", wake=True, inspect=True, land=True)
     return backend.draw(ns, r), did
 
 
@@ -1867,8 +1779,8 @@ def test_explicit_numeric_flags_at_their_boundaries_reach_ros_clients(monkeypatc
         (["touch", "--start", "0.3", "0", "0.2", "--prior", "0", "--speed", "0", "--max-travel", "0"],
          backend.touch, ["--prior 0.0", "--speed 0.0", "--max-travel 0.0"]),
         (["inspect", "--frames", "1", "--poses", "1"], backend.inspect, ["--frames 1", "--poses 1"]),
-        (["views", "--label", "zero-check", "--frames", "1", "--seconds", "0", "--overhead", "--no-wrist"],
-         backend.views, ["--frames=1", "--seconds=0.0"]),
+        (["views", "--label", "zero-check", "--frames", "1", "--overhead", "--no-wrist"],
+         backend.views, ["--frames=1"]),
     ]
     ctx = Ctx(repo=REPO, node="fixture")
     parser = cli.build_noun_parser("ros")
@@ -1943,9 +1855,9 @@ def test_page_script_reads_setup_page_from_tatbot_log_root(tmp_path):
     assert f'"run": "{run}"' in out
 
 
-def test_draw_program_and_resume_parse_sheet_at_and_assigned_resume(tmp_path, monkeypatch):
-    """`--sheet-at` takes a value in draw_program, and `--resume=RUN_ID` is parsed by setup_state and draw_run_id."""
-    assert backend.draw_program(["ros", "draw", "--sheet-at", "400,-100", "prog.json"]) == "prog.json"
+def test_draw_program_and_resume_parse_assigned_resume(tmp_path, monkeypatch):
+    """`draw_program` parses the program operand, and `--resume=RUN_ID` is parsed by setup_state and draw_run_id."""
+    assert backend.draw_program(["ros", "draw", "--from-op", "s0001", "prog.json"]) == "prog.json"
     monkeypatch.setenv("TATBOT_LOG_ROOT", str(tmp_path))
     ros_cli = tmp_path / "ros-cli"
     ros_cli.mkdir()
@@ -2063,7 +1975,7 @@ def test_program_file_rejects_non_object_json_as_usage_error(tmp_path, payload):
     path = tmp_path / "not-object.json"
     path.write_text(payload)
     with pytest.raises(backend.VerbError) as error:
-        backend.program_file(str(path), argparse.Namespace(at=None, width=None, speed=None, stencil=None), None)
+        backend.program_file(str(path), argparse.Namespace(at=None, width=None, speed=None), None)
     assert error.value.code == backend.EXIT_USAGE
 
 
@@ -2212,3 +2124,24 @@ def test_the_supply_bench_is_refused_while_the_stack_is_up(monkeypatch):
     with pytest.raises(backend.VerbError, match="its session owns the machine switch") as refusal:
         backend.supply_bench(SimpleNamespace(volts="", dwell=""), Up(False))
     assert refusal.value.code == backend.EXIT_BUSY
+
+
+def test_compile_and_draw_forward_site_and_constellation(tmp_path):
+    proc = tatbot("--dry-run", "ros", "compile", "artwork.json", "--site", "forearm", "--constellation", "ref.json")
+    assert proc.returncode == 0, proc.stderr
+    assert "--site forearm --constellation ref.json" in proc.stdout
+    assert "the backend's dry run exits" not in proc.stdout
+
+    artwork = tmp_path / "artwork.json"
+    artwork.write_text(json.dumps({"format": "tatbot-artwork", "version": 2}))
+    if HAS_ROS_NODE:
+        draw_art = tatbot("--dry-run", "ros", "draw", str(artwork), "--site", "forearm", "--constellation", "ref.json")
+        assert draw_art.returncode == 0, draw_art.stderr
+        assert "--site forearm --constellation ref.json" in draw_art.stdout
+        assert "the backend's dry run exits" not in draw_art.stdout
+
+        compiled = tmp_path / "program.json"
+        compiled.write_text(json.dumps(stack_arm_program()))
+        refused = tatbot("--dry-run", "ros", "draw", str(compiled), "--site", "forearm")
+        assert "apply to acquired artwork, not a compiled program" in refused.stdout
+        assert "the backend's dry run exits 2" in refused.stdout

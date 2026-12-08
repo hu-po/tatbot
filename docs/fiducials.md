@@ -26,17 +26,11 @@ cannot enter the wrong target solve. Legacy numeric-only records omit IDs
 that are ambiguous in their frozen inventory.
 Same-family duplicates require an explicit ambiguity group and phase separation.
 
-The skin stencil, the [fiducial tile](stencil-frames.md), uses
-the `apriltag_16h5` family, or for its `apriltag_36h11` layouts (`silicone-ring`,
-`wrist-band`, `forearm-36h11` and `mini-36h11`) codes from 100 up (none of this inventory's), outside the inventory: its codes and printed corners
-are the print's own (`tile.json`, bound to its stencil reference), read by
-`scripts/vision/fiducials/stencil.py` with this module's detector. Its `skin`
-profile corrects each code fully, which is safe only against the print's short
-id list and its printed layout; other 4x4 codes in a scene (an ArUco sheet, a
-36h11 tag's face) can decode as a tile code, so a reading must also agree with
-the layout and, overhead, with the marker's printed size on the depth.
-A pending layout can contain no transforms; generated tag placement and pose
-tracking remain unavailable until a measured layout passes the existing gates.
+Fiducial holders and calibration layouts (used by `tatbot ros calib overhead` and
+`tatbot lab`) are configured with `holder_tile.PRESETS` and `tile.json` records.
+Calibration targets and tag placements for the rig live in `config/fiducials.json`.
+Constellation tracking uses individual `apriltag_36h11` markers anchored on the
+skin or mount (`ros/README.md`).
 
 The palette target is a world anchor, not an end-effector layout: one 36h11 tag
 on a flat seat on the palette's base top, turned 1.48° on that seat against

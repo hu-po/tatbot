@@ -4,7 +4,6 @@ from __future__ import annotations
 import copy
 import json
 import math
-import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from fractions import Fraction
@@ -17,9 +16,9 @@ from tatbot_motion.timelaw import arc_lengths
 
 from tatbot_ink.errors import CompileError
 
-STENCIL_SIZE_M = (0.128, 0.172)
-STENCIL_CLEAR_M = (0.090, 0.134)
-STENCIL_MARGIN_M = 0.005
+PAGE_SIZE_M = (0.128, 0.172)
+PAGE_CLEAR_M = (0.090, 0.134)
+PAGE_MARGIN_M = 0.005
 # A path whose points are all less than this apart is a dot: a DBV3 contour's sub-mm fragments lie on its other
 # lines (one forearm design: 38 of its 103 paths, 24 mm).
 MIN_STROKE_M = 0.001
@@ -74,13 +73,6 @@ def relocate(design, *, at_m=None, width_m=None):
                 raise CompileError("--at requires two finite page coordinates")
             item["placement"]["target"]["anchor_uv_m"] = [float(v) + 0.0 for v in at_m]
     return result
-
-
-def stencil_page() -> dict:
-    """The nominal stencil page, 128 x 172 mm with a 90 x 134 mm clear centre: the page a program is placed on
-    when no generated print is named (print_page)."""
-    return {"kind": "stencil", "size_m": list(STENCIL_SIZE_M), "clear_m": list(STENCIL_CLEAR_M),
-            "margin_m": STENCIL_MARGIN_M}
 
 
 _SITE_PROFILE_KEYWORDS = (
@@ -183,13 +175,13 @@ def resolve_constellation(site: str | None = None, constellation=None, *,
     payload = _load_constellation_payload(constellation)
     resolved_site = _resolve_site(site, payload)
     cfg = _extract_constellation_cfg(payload, resolved_site)
-    resolved_size = _page_extent_pair(size_m if size_m is not None else payload.get("size_m"), STENCIL_SIZE_M, "size_m")
-    resolved_clear = _page_extent_pair(clear_m if clear_m is not None else payload.get("clear_m"), STENCIL_CLEAR_M, "clear_m")
+    resolved_size = _page_extent_pair(size_m if size_m is not None else payload.get("size_m"), PAGE_SIZE_M, "size_m")
+    resolved_clear = _page_extent_pair(clear_m if clear_m is not None else payload.get("clear_m"), PAGE_CLEAR_M, "clear_m")
     if any(c > s for c, s in zip(resolved_clear, resolved_size, strict=True)):
         raise CompileError("constellation clear_m must fit inside size_m")
     band = min((s - c) / 2 for s, c in zip(resolved_size, resolved_clear, strict=True))
     page = {"kind": "constellation", "size_m": resolved_size, "clear_m": resolved_clear,
-            "margin_m": round(min(STENCIL_MARGIN_M, band), 9), "constellation": cfg}
+            "margin_m": round(min(PAGE_MARGIN_M, band), 9), "constellation": cfg}
     return page, resolved_site
 
 
@@ -201,33 +193,6 @@ def constellation_page(site: str | None = None, constellation=None, *, size_m=No
 def drawable_half(page: dict) -> np.ndarray:
     """Half the width and height a canvas may reach about the page centre: its clear centre, off the edge by the margin."""
     return np.minimum(np.asarray(page["clear_m"]) / 2, np.asarray(page["size_m"]) / 2 - page["margin_m"])
-
-
-def print_folder(stencil) -> Path:
-    path = Path(stencil).expanduser()
-    return path.parent if path.is_file() else path
-
-
-def print_page(stencil, repo) -> dict:
-    """The page of a generated stencil print (its directory, or its tracking.json or settings.json): its size and
-    its clear centre, so a program placed on it passes the session's check against the installed print
-    (tatbot_session.geometry.off_print). The margin from the page's edge is STENCIL_MARGIN_M, or the band about
-    that clear centre where that is shallower: a small print with a thin band keeps all of its clear centre."""
-    lib = str(Path(repo) / "scripts" / "lib")
-    if lib not in sys.path:
-        sys.path.insert(0, lib)
-    import stencil_reference
-
-    directory = print_folder(stencil)
-    try:
-        manifest = json.loads((directory / "tracking.json").read_text())
-        page = stencil_reference.page_geometry(manifest)
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        raise CompileError(f"--stencil {stencil}: not a generated stencil print ({error})") from error
-    clear = page["clear_m"]
-    band = min((size - inner) / 2 for size, inner in zip(page["size_m"], clear, strict=True))
-    return {"kind": "stencil", "size_m": page["size_m"], "clear_m": [round(v, 9) for v in clear],
-            "margin_m": round(min(STENCIL_MARGIN_M, band), 9)}
 
 
 def _pen_width(tool_width, tool_widths, key):
@@ -409,11 +374,11 @@ def keep_region(strokes, polygon_m, *, cut_m=KEEP_CUT_M, min_size_m=MIN_STROKE_M
 
 
 def placed_strokes(design, tool_width=None, *, tool_widths=None, page=None):
-    """Check each pen's own physical width, then place paths without editing them, inside `page` (print_page)
-    when given, else the nominal stencil page."""
+    """Check each pen's own physical width, then place paths without editing them, inside `page`
+    when given, else the default constellation page."""
     if tool_width is not None and tool_widths is not None:
         raise CompileError('use either one tool width or exact per-pen widths')
-    strokes, page = [], page or stencil_page()
+    strokes, page = [], page or constellation_page()
     for item in design["placements"]:
         placement = item["placement"]
         artwork = design["artworks"][item["artwork_id"]]

@@ -28,6 +28,7 @@ REPO = Path(__file__).resolve().parents[1]
 ALLOW = REPO / "config" / "deps-audit-allow.tsv"
 OSV = "https://api.osv.dev/v1"
 TOML_LOCKS = (("crates.io", "rust/Cargo.lock"), ("PyPI", "python/tatbot_sim2/uv.lock"),
+              ("PyPI", "python/tatbot_mcp/uv.lock"),
               ("PyPI", "scripts/lib/drawing_python.py.lock"))
 NPM_LOCKS = ("web/inkmap/package-lock.json",)
 PIN_GLOBS = ("docs/requirements.txt", "config/body-models/*.requirements.txt", "web/inkgen/requirements.txt*",

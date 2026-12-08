@@ -130,22 +130,6 @@ def revision(repo: Path) -> dict | None:
     return {"sha": lines[0] if lines else "", "dirty": "dirty=1" in lines}
 
 
-def print_page(repo: Path, page: dict, root=None) -> dict:
-    """stack.yaml's `page` with the geometry of the print it names: size_m and clear_m from the reference installed
-    for page.pattern_id (scripts/lib/stencil_reference.installed_page), so a print of any size is drawn on as it
-    was generated. Without one, stack.yaml's size_m and clear_m stand (the nominal page of a mock or a fixed bench
-    page). `geometry` says which."""
-    if page.get("source") == "constellation" or not page.get("pattern_id"):
-        return {**page, "geometry": "stack.yaml"}
-    capture._lib(Path(repo))
-    import stencil_reference
-
-    found = stencil_reference.installed_page(str(page.get("pattern_id") or ""), root)
-    if found is None:
-        return {**page, "geometry": "stack.yaml"}
-    return {**page, "size_m": found["size_m"], "clear_m": found["clear_m"], "geometry": f"print {found['pattern_id']}"}
-
-
 def page_trim(path: str | None) -> dict | None:
     """page.trim from the stack.yaml the launch was given (`config_path` in the effective one), read again
     at every goal so a trim stored there and deployed applies without a restart. None when unreadable."""

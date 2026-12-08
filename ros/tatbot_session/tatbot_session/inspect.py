@@ -177,35 +177,6 @@ def tool_footprint(kin, q, k, profile, frame: str, tip_cam=None, shape=(720, 128
     return out.astype(bool)
 
 
-SEEN_AT = np.array([(s, t) for s in (0.0, 0.5, 1.0) for t in (0.0, 0.5, 1.0)])   # a marker's corners, edges' midpoints, centre
-
-
-def markers_seen(page, base_from_camera, tile, k, hidden: np.ndarray, min_px: float = MARKER_PX) -> int:
-    """How many of the print's markers (fiducials.stencil.Tile, laid on `page`) a camera at base_from_camera sees: its
-    corners in the frame, none of its corners, edges' midpoints and centre on `hidden` (tool_footprint: the needle across
-    a marker's middle hides it), its sides min_px long on average."""
-    c = np.stack([tile.corners[i] for i in sorted(tile.ids)])   # (N, 4, 2): TL, TR, BR, BL
-    at = c[:, :1] + SEEN_AT[:, :1] * (c[:, 1:2] - c[:, :1]) + SEEN_AT[:, 1:] * (c[:, 3:4] - c[:, :1])   # (N, 9, 2)
-    cam = np.linalg.inv(base_from_camera) @ np.asarray(page, float) @ np.c_[at.reshape(-1, 2), np.zeros(at.size // 2),
-                                                                              np.ones(at.size // 2)].T
-    if (cam[2] < 0.05).any():
-        return 0
-    uv = (cam[:2] / cam[2] * k[[0, 1], [0, 1], None] + k[:2, 2, None]).T.reshape(len(c), len(SEEN_AT), 2)
-    u, v = uv[..., 0].astype(int), uv[..., 1].astype(int)
-    corner = [0, 6, 8, 2]   # SEEN_AT's TL, TR, BR, BL
-    inside = ((u >= 0) & (u < hidden.shape[1]) & (v >= 0) & (v < hidden.shape[0]))[:, corner].all(axis=1)
-    clear = ~hidden[np.clip(v, 0, hidden.shape[0] - 1), np.clip(u, 0, hidden.shape[1] - 1)].any(axis=1)
-    side = np.linalg.norm(uv[:, corner] - np.roll(uv[:, corner], 1, axis=1), axis=2).mean(axis=1)
-    return int((inside & clear & (side >= min_px)).sum())
-
-
-def top_down_distances(tile, fx: float) -> tuple[float, ...]:
-    """top_down's camera distances for a print: TOP_DOWN_M, and as high as its smallest marker keeps MARKER_PX a side
-    (at most TOP_DOWN_MAX_M) when that is higher."""
-    far = min(TOP_DOWN_MAX_M, fx * min(tile.sides_m.values()) / MARKER_PX)
-    return (TOP_DOWN_M, far) if far > TOP_DOWN_M + 0.01 else (TOP_DOWN_M,)
-
-
 def pen_down_reference(kin, solve_ik, page, xy, rest=None, height_m: float = HOVER_M):
     """Joints with the pen straight down over page point xy at `height_m`, at the pen heading (its turn about its
     own axis, free for a round tool) that keeps every joint farthest from its limits, solved from `rest` (None: the
@@ -855,19 +826,6 @@ def print_mask(page_image: np.ndarray, px_per_mm: float, *, darkness: float = 0.
     return dark, valid
 
 
-def print_artwork(pattern_id: str | None):
-    """The installed fiducial-tile print's markers (scripts/vision/fiducials/stencil.Tile, from the tile.json beside
-    its tracking.json); None without one."""
-    from stencil_reference import observer_references
-
-    if not pattern_id:
-        return None
-    sys.path.insert(0, str(repo_root(None) / "scripts/vision"))
-    from fiducials import stencil
-
-    return stencil.load(observer_references() / pattern_id)
-
-
 def snap_to_plane(cam_from_print: np.ndarray, n: np.ndarray, d: float) -> np.ndarray:
     """The pose moved onto a measured plane n.x = d: its origin along its camera ray, its x projected into the plane."""
     o, x = cam_from_print[:3, 3], cam_from_print[:3, 0]
@@ -894,112 +852,6 @@ def tip_on_print(cam_from_print: np.ndarray, tip_cam, axis_cam=None) -> np.ndarr
         if abs(d[2]) >= AXIS_MIN_COS * np.linalg.norm(d):
             tip[:2] -= d[:2] * (tip[2] / d[2])
     return tip
-
-
-def view_fit(page_image: np.ndarray, tile, extent_m, px_per_mm: float) -> dict | None:
-    """One locate view's in-plane correction by the print's markers in its page image (fiducials.stencil.fit); None
-    without a print or when its markers are not accepted."""
-    if tile is None:
-        return None
-    sys.path.insert(0, str(repo_root(None) / "scripts/vision"))
-    from fiducials import stencil
-
-    fit = stencil.fit(page_image, tile, extent_m, px_per_mm)
-    return fit if fit is not None and fit["accepted"] else None
-
-
-def hold_tip(colors, frames, meta: dict, tip_cam, cam_from_page: np.ndarray, page: dict, tile,
-             surface=None, markers: dict | None = None, every=None, axis_cam=None, curved: bool = False,
-             near_m: float = 0.0) -> dict | None:
-    """Where the pen's tip is on the print in one gauge hold's wrist frames, from the camera's own geometry: the
-    surface the gauge fitted (gauge.Frame, the paper's plane by the pen: a whole-frame plane fit takes the mat under
-    a 5 mm silicone skin, 3.8 mm off), the page believed there (`cam_from_page`, FK: it only seeds the fit) carried
-    onto it, the print's markers read in the frames (tile_fit), and the gauge's tip point `tip_cam` carried into the
-    print's frame. Neither FK nor the camera's CAD mount enters. {"tip_m": (x, y, height over the print), "score",
-    "margin", "markers", "ids" (theirs), "rms_m", "accepted", "cam_from_print"}, or None when the gauge saw no surface or no marker
-    of the print keeps its shape. On a curved page (`surface`, a PageSurface: its shape, carried by cam_from_page)
-    the page is the skin in the print's millimetres, moved along its normal onto the skin the gauge measured under
-    the tip, and the tip's place is the print point under it: with `axis_cam` (the pen's axis in the camera) where
-    the pen's axis meets it (tip_on_print). `markers` (a dict) takes every marker read (tile_fit).
-    `every`: every colour frame the hold took, its markers read in all of them (else in the gauge frames' own). A
-    curved hold's 25 frames read in fives (gauge.WristGauge._pooled) left 20 unread: on a faint bicep transfer
-    (2026-10-24) a frame decoded 0-4 of its six markers, a different few each time, and three of five holds read
-    none or one in their five; in all 25 they read 4-5, two of them keeping their printed shape (OpenCV 4.6, the
-    ros node's). `curved` with no `surface` (a curved page's first hold before its skin is fitted): None, since the
-    only map left is the gauge's plane through the tip, 2.9 mm off a 40 mm forearm 15 mm out; the markers' own
-    depth reads that frame (track.trusted_read, lifted_hold). `near_m` (page.track.near_m): the markers' fit weighs
-    each by its distance from the tip's believed page point (fiducials.stencil.near_weight); 0: all alike."""
-    seen = [(c, f) for c, f in zip(colors, frames, strict=True) if f is not None]
-    if not seen or (curved and surface is None):
-        return None
-    measured = seen[0][1]
-    k, dist = (np.asarray(meta["color_intrinsics"][key], float) for key in ("k", "coeffs"))
-    extent = page_extent(page["size_m"])
-    if surface is None:
-        n = -np.asarray(measured.n, float)   # away from the camera
-        snapped = snap_to_plane(np.asarray(cam_from_page, float), n, float(n @ np.asarray(measured.c, float)))
-        skin = None
-    else:   # the skin moved along its normal onto the skin the gauge saw about the tip (else its point under it)
-        from tatbot_session import curved, gauge
-
-        placed = surface.moved(cam_from_page)
-        gap, normal = placed.height_over(measured.c)
-        about = curved.skin_gap(placed, gauge.ring(measured))
-        snapped = np.asarray(cam_from_page, float).copy()
-        snapped[:3, 3] += (gap if about is None else about) * normal
-        skin = surface.moved(snapped)
-    uv = None   # a curved page's point under the tip, in the page believed
-    if skin is not None:
-        uv = skin.foot(tip_cam)[0] if axis_cam is None else skin.along(tip_cam, axis_cam)[0]
-    about = tip_on_print(snapped, tip_cam, axis_cam)[:2] if uv is None else np.asarray(uv, float)[:2]
-    fit = tile_fit(colors=[c for c, _ in seen] if every is None else list(every), tile=tile, cam_from_page=snapped,
-                   k=k, dist=dist, extent_m=extent, surface=skin, markers=markers, about=about, near_m=near_m)
-    if fit is None:
-        return None
-    correction = correction_matrix(fit["tx_m"], fit["ty_m"], fit["theta_rad"])
-    on_print = snapped @ np.linalg.inv(correction)
-    tip = tip_on_print(on_print, tip_cam, axis_cam)
-    if uv is not None:   # the print point under the tip, in the print's frame
-        tip[:2] = (correction @ [uv[0], uv[1], 0.0, 1.0])[:2]
-    return {"tip_m": [float(v) for v in tip], "score": fit["score"], "margin": fit["margin"], "markers": fit["markers"],
-            "ids": fit["ids"], "rms_m": fit["rms_m"], "accepted": fit["accepted"], "cam_from_print": on_print.tolist(),
-            "turn_rad": float(fit["theta_rad"])}
-
-
-def tile_fit(colors, tile, cam_from_page, k, dist, extent_m, surface=None, grid_px_per_mm: float = 2.5,
-             reach_px: float = 12.0, markers: dict | None = None, about=None, near_m: float = 0.0) -> dict | None:
-    """A fiducial-tile print's in-plane correction (fiducials.stencil.fit_points) from its markers found in the
-    camera's own frames, each corner carried onto the page through the map rectify samples by (page_to_pixel, onto
-    a curved page's skin), inverted by an affine fit to the eight map points nearest it. Over the curved holder
-    (2026-10-18) the raw frames held 9 markers a view, the rectified page 5: a curved page's resampling lost the
-    markers its field bends. A corner farther than reach_px from the map (skin facing away) drops its marker.
-    `markers` (a dict) takes every marker read, kept or dropped: id -> its corners' median in the frames' pixels.
-    `about`, `near_m`: fit_points' (the page point the fit is for, and how fast markers away from it weigh less)."""
-    from scipy.spatial import cKDTree
-
-    sys.path.insert(0, str(repo_root(None) / "scripts/vision"))
-    from fiducials import stencil
-
-    _, page, uv = _grid_to_pixel(extent_m, grid_px_per_mm, cam_from_page, np.eye(4), k, dist, surface)
-    ok = np.isfinite(uv).all(axis=1)
-    page, uv = page[ok], uv[ok]
-    if len(uv) < 8:
-        return None
-    tree, det, found = cKDTree(uv), stencil.detector(tile), {}
-    for color in colors:
-        for tag_id, corners in stencil.find(color, tile, det).items():
-            found.setdefault(tag_id, []).append(corners)
-    seen = {}
-    for tag_id, reads in found.items():
-        corners = np.median(np.stack(reads), axis=0)
-        if markers is not None:
-            markers[tag_id] = corners
-        dists, near = tree.query(corners, k=8)
-        if float(dists.max()) > reach_px:
-            continue
-        seen[tag_id] = np.array([np.r_[c, 1.0] @ np.linalg.lstsq(np.c_[uv[j], np.ones(len(j))], page[j], rcond=None)[0]
-                                 for c, j in zip(corners, near, strict=True)])
-    return stencil.fit_points(seen, tile, about=about, near_m=near_m)
 
 
 READ_MARGIN = 0.5   # a reading's margin to be taken: a tile reading's is 1 when its markers were accepted, else 0
@@ -1160,28 +1012,19 @@ def ink_alignment(page_image: np.ndarray, program: dict, extent_m, px_per_mm: fl
             "p50_gap_m": best[4], "p95_gap_m": best[5], "found": bool(not edge and best[3] >= min_coverage)}
 
 
-def analyse(views, program: dict, clear_m, extent_m, px_per_mm: float, *, tile, floor=(0.0, 0.0, 0.0),
+def analyse(views, program: dict, clear_m, extent_m, px_per_mm: float, *, tile=None, floor=(0.0, 0.0, 0.0),
             ink_prior_m=None, ink_gate_m: float = 0.003, centre_m=(0.0, 0.0)) -> dict:
-    """Post-draw analysis of per-pose page images: where the print is against the page the run used (each view's
-    markers of the fiducial `tile`, fiducials.stencil.fit, combined over poses: "border", for its readers), where
-    the ink is against the plan (the shift: camera mount plus arm), the coverage of the plan, and the ink's
-    placement error on the print (shift + the print's correction: what a page trim would take out). The ink's shift
-    is measured about `centre_m`, the page point the views aim at.
+    """Post-draw analysis of per-pose page images: where the ink is against the plan (the shift: camera mount plus
+    arm) and the coverage of the plan.
 
     With `ink_prior_m` (the ink-vs-plan shift this rig draws with; a trim moves the ink and the plan
     together, so it does not change it), a view whose shift lies farther than `ink_gate_m` from it is
     not used: a view the wrist registers off by more than that, or whose search matched other ink,
-    moved the median by 5-15 mm on a page of small drawings. The placement pairs each used view's
-    shift with that view's own print fit, so a view's registration error cancels, and falls back to
-    the combined fit for a view without one. No view near the prior: every found view is used and
-    `ink["gated"]` says so."""
-    sys.path.insert(0, str(repo_root(None) / "scripts/vision"))
-    from fiducials import stencil
-
-    fits = [stencil.fit(v, tile, extent_m, px_per_mm) for v in views]
-    borders = [f if f is not None and f["accepted"] else None for f in fits]
+    moved the median by 5-15 mm on a page of small drawings."""
+    del tile, floor
+    borders = [None for _ in views]
     inks = [ink_alignment(v, program, extent_m, px_per_mm, clear_m) for v in views]
-    border = combine_views(borders, floor)
+    border = None
     found = [i for i, k in enumerate(inks) if k is not None and k.get("found", True)]
     used, gated = found, False
     if ink_prior_m is not None:

@@ -1,30 +1,19 @@
-"""`ros2 run tatbot_bridge bridge`: stencild page poses from the tatbot zenoh bus into ROS.
+"""`ros2 run tatbot_bridge bridge`: overhead constellation, head, body, and EE tracking from zenoh into ROS.
 
-page_source stencil: its own zenoh client session to the tatbot bus router
-(tatbot_cli.nodes.bus_endpoint(address="lan")) subscribes tatbot/tracking/target/<pattern_id>
-(tatbot.target-pose/1) and publishes /tatbot/page (Page, transient local, depth 1) plus the
-tf world -> page/<pattern_id> when page.PageChooser selects a measured sheet. For each registered arm it
-also subscribes to tatbot/tracking/ee/<arm> (trackd tatbot.tracking-pose/1) and publishes /tatbot/ee/<arm>
-(PoseWithCovarianceStamped in <arm>/base_link). A lost sample, or a measurement with no selected sheet,
-republishes the last selected pose, if any, with SOURCE_LOST and no tf. It only reads the bus. While the
-bus router is unreachable it retries every 2 s. Setting `page_at` to `<arm>,<x_mm>,<y_mm>` (`ros2 param
-set`, or the session client's --sheet-at) selects the nearest sheet once its centre falls within
-page.copies.same_m of that XY point in <arm>/base_link. The bridge records the choice in
-page-chosen-<arm>.json in the log root. On startup it keeps each arm's choice and accepted touches as
-page-{chosen,touched}-<arm>-<pattern_id>.json and resumes from the newest record of the requested print.
-page_source fixed: stack.yaml page.fixed.<arm> as a static tf <arm>/base_link -> page/fixed_<arm>
-and a Page per arm at 1 Hz. The arm transforms are the description's (robot_state_publisher),
-never this node's.
+page_source constellation: subscribes to tatbot/tracking/constellation/overhead (`tatbot.overhead-corners/1`),
+transforms 3D corners into the registered arm's base frame, and publishes `/tatbot/constellation_overhead`.
+For each registered arm it also subscribes to `tatbot/tracking/ee/<arm>` and `tatbot/tracking/head` and
+publishes `/tatbot/ee/<arm>` and `/tatbot/head`.
+page_source fixed: stack.yaml `page.fixed.<arm>` as a static tf `<arm>/base_link -> page/fixed_<arm>`
+and a `Page(SOURCE_FIXED)` per arm at 1 Hz on `/tatbot/page`.
 
-An empty config selects the default stack.yaml. Empty page_source, arms and pattern_id take their values
-from that file. An empty bus_endpoint uses the bus router's LAN endpoint from config/nodes.json in
-stencil mode. An empty page_at leaves the chooser as it is.
+An empty config selects the default stack.yaml. Empty page_source and arms take their values from that file.
+An empty bus_endpoint uses the bus router's LAN endpoint from config/nodes.json.
 """
 from __future__ import annotations
 
 import collections
 import json
-import math
 import sys
 import threading
 
@@ -33,19 +22,17 @@ import rclpy
 import rclpy.executors
 from builtin_interfaces.msg import Time
 from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped
-from rcl_interfaces.msg import ParameterDescriptor, SetParametersResult
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import String
 from tatbot_description import names
 from tatbot_description.transforms import matrix_quat, rpy_matrix
 from tatbot_interfaces.msg import Page
-from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
+from tf2_ros import StaticTransformBroadcaster
 
-from tatbot_bridge import body, constellation, head, page, stack
+from tatbot_bridge import body, constellation, head, stack
 
 PAGE_QOS = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
-LOG_BASE_EVERY_S = 10.0
 BUS_RETRY_S = 2.0
 
 
@@ -69,43 +56,29 @@ def _pose_stamped(parent: str, matrix, when: Time, translation_sigma_m: float = 
     p = msg.pose.pose
     p.position.x, p.position.y, p.position.z = (float(v) for v in matrix[:3, 3])
     p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w = matrix_quat(matrix[:3, :3])
-    msg.pose.covariance = page.covariance(translation_sigma_m, rotation_sigma_rad)
+    msg.pose.covariance = stack.covariance(translation_sigma_m, rotation_sigma_rad)
     return msg
 
 
-def page_msg(*, pattern_id, parent, matrix, when, source, sample=None) -> Page:
-    if sample is None:
-        return Page(pattern_id=pattern_id, source=source, pose=_pose_stamped(parent, matrix, when))
-    return Page(
-        pattern_id=pattern_id, source=source,
-        pose=_pose_stamped(parent, matrix, when, sample["translation_sigma_m"], sample["rotation_sigma_rad"]),
-        print_id=sample["print_id"], identity_verified=sample["identity_verified"],
-        translation_sigma_m=sample["translation_sigma_m"], rotation_sigma_rad=sample["rotation_sigma_rad"],
-        support_json=json.dumps(sample["support"], sort_keys=True),
-    )
+def page_msg(*, pattern_id, parent, matrix, when, source) -> Page:
+    return Page(pattern_id=pattern_id, source=source, pose=_pose_stamped(parent, matrix, when))
 
 
 class Bridge(Node):
     def __init__(self):
         super().__init__(names.BRIDGE_NODE)
-        param = stack.string_parameters(self, ("config", "page_source", "arms", "pattern_id", "bus_endpoint"))
+        param = stack.string_parameters(self, ("config", "page_source", "arms", "bus_endpoint"))
         self.stack = stack.load(param["config"])
         cfg = self.stack["page"]
         self.source = param["page_source"] or cfg["source"]
         self.arms = stack.arms(param["arms"], self.stack)
-        self.pattern_id = param["pattern_id"] or cfg.get("pattern_id", "")
         self.pub = self.create_publisher(Page, names.PAGE_TOPIC, PAGE_QOS)
-        self.bus = self.sub = self.constellation_sub = self.constellation_pub = None
+        self.bus = self.constellation_sub = self.constellation_pub = None
         self.registrations = {}
-        self.declare_parameter("page_at", "", ParameterDescriptor(description="<arm>,<x_mm>,<y_mm>: choose the sheet "
-                                                                              "nearest this point as the page"))
-        self.add_on_set_parameters_callback(self._on_parameters)
         if self.source == "fixed":
             self._start_fixed(cfg)
         elif self.source == "constellation":
             self._start_constellation(param["bus_endpoint"] or stack.bus_endpoint())
-        elif self.source == "stencil":
-            self._start_stencil(param["bus_endpoint"] or stack.bus_endpoint())
         else:
             raise ValueError(f"unsupported page.source {self.source!r}")
 
@@ -129,40 +102,7 @@ class Bridge(Node):
             self.pub.publish(page_msg(pattern_id=names.fixed_pattern_id(arm), parent=names.base_frame(arm),
                                       matrix=matrix, when=now, source=Page.SOURCE_FIXED))
 
-    def _on_parameters(self, params):
-        for param in params:
-            if param.name == "page_at" and param.value:
-                try:
-                    self._choose_at(str(param.value))
-                except ValueError as error:
-                    return SetParametersResult(successful=False, reason=str(error))
-        return SetParametersResult(successful=True)
-
-    def _choose_at(self, text: str) -> None:
-        if self.source != "stencil":
-            raise ValueError(f"page.source {self.source}: no stencil sheet to choose")
-        arm, xy = page.parse_at(text)
-        if self.registrations.get(arm) is None:
-            known = [a for a, matrix in self.registrations.items() if matrix is not None]
-            raise ValueError(f"page_at: {arm} is not an arm this bridge has a registration for "
-                             f"({', '.join(known) or 'none'})")
-        self.chooser.choose_at(xy, np.linalg.inv(self.registrations[arm]))
-        self.chosen_arm = arm
-        self.get_logger().info(f"page: the sheet nearest ({xy[0] * 1e3:+.0f}, {xy[1] * 1e3:+.0f}) mm in "
-                               f"{names.base_frame(arm)}, from the turn it is read there on")
-
-    def _record_choice(self, chosen) -> None:
-        arm = self.chosen_arm
-        bfp = page.base_from_page(self.registrations[arm], chosen["world_from_target"])
-        self.get_logger().info(f"page chosen: the sheet at {np.round(bfp[:3, 3] * 1000, 1).tolist()} mm in "
-                               f"{names.base_frame(arm)}")
-        try:
-            stack.chosen_path(arm).write_text(json.dumps({"arm": arm, "pattern_id": self.pattern_id,
-                                                          "camera": bfp.tolist(), "stamp_ns": chosen["stamp_ns"]}) + "\n")
-        except OSError as error:
-            self.get_logger().warning(f"the choice is not recorded ({error}): a restart starts where it stood before")
-
-    # --- stencil & constellation ------------------------------------------------------------
+    # --- constellation ----------------------------------------------------------------------
     def _init_bus_common(self, endpoint):
         self.lock = threading.Lock()
         self.registrations = {a: stack.world_from_arm_base(self.stack, a) for a in self.arms}
@@ -174,23 +114,9 @@ class Bridge(Node):
         self.head_samples = collections.deque(maxlen=64)
         self.head_sub = None
         self.body_turns, self.body_sub = collections.deque(maxlen=16), None
-        self.samples = collections.deque(maxlen=64)
         self.constellation_samples = collections.deque(maxlen=64)
         self.create_timer(0.02, self._drain)
         self.opener = self.create_timer(BUS_RETRY_S, self._open_bus)
-
-    def _start_stencil(self, endpoint):
-        self.tf = TransformBroadcaster(self)
-        self.frame = names.page_frame(self.pattern_id)
-        self.last = None            # the last measured sample
-        self.lost = False
-        self.logged_at = self.refused_at = -math.inf
-        self._init_bus_common(endpoint)
-        for lost in stack.keep_places(self.arms):
-            self.get_logger().warning(f"the page's last place is not kept for its print ({lost})")
-        self.chooser = stack.page_chooser(self.stack, self.registrations, self.pattern_id)
-        self.chosen_arm = None
-        self._open_bus()
 
     def _start_constellation(self, endpoint):
         self.constellation_pub = self.create_publisher(String, names.CONSTELLATION_OVERHEAD_TOPIC, 10)
@@ -198,8 +124,7 @@ class Bridge(Node):
         self._open_bus()
 
     def _open_bus(self):
-        """Open the bus session; while its router is unreachable (rig link down at boot, router restart),
-        retry every BUS_RETRY_S and log the failure once."""
+        """Open the bus session; while its router is unreachable, retry every BUS_RETRY_S and log once."""
         try:
             bus = stack.open_bus(self.endpoint)
         except Exception as error:  # noqa: BLE001  (zenoh raises its own ZError)
@@ -215,18 +140,9 @@ class Bridge(Node):
         self.head_sub = bus.declare_subscriber(head.TOPIC, self._on_head)
         if stack.body_mode(self.stack) != "off":
             self.body_sub = bus.declare_subscriber(body.TOPIC, self._on_body)
-        if self.source == "constellation":
-            self.constellation_sub = bus.declare_subscriber(constellation.TOPIC, self._on_constellation)
-            self.get_logger().info(f"page source constellation: {constellation.TOPIC} on {self.endpoint} -> "
-                                   f"{names.CONSTELLATION_OVERHEAD_TOPIC}")
-        else:
-            self.sub = bus.declare_subscriber(page.topic(self.pattern_id), self._on_sample)
-            self.get_logger().info(f"page source stencil: {page.topic(self.pattern_id)} on {self.endpoint} -> "
-                                   f"{names.PAGE_TOPIC}, tf {names.WORLD} -> {self.frame}")
-
-    def _on_sample(self, sample):  # zenoh's thread: only queue
-        with self.lock:
-            self.samples.append(sample.payload.to_bytes())
+        self.constellation_sub = bus.declare_subscriber(constellation.TOPIC, self._on_constellation)
+        self.get_logger().info(f"page source constellation: {constellation.TOPIC} on {self.endpoint} -> "
+                               f"{names.CONSTELLATION_OVERHEAD_TOPIC}")
 
     def _on_constellation(self, sample):  # zenoh's thread: only queue
         with self.lock:
@@ -244,11 +160,6 @@ class Bridge(Node):
         with self.lock:
             turns = list(self.body_turns)
         return body.recent(turns, self.get_clock().now().nanoseconds)
-
-    def _with_body(self, sample: dict) -> dict:
-        """`sample` with the recent body turns in its support ("body"), for the session's log."""
-        rows = self._recent_body_turns()
-        return {**sample, "support": {**sample["support"], "body": {"turns": rows}}} if rows else sample
 
     def _on_ee(self, arm, sample):  # zenoh's thread: only queue
         with self.lock:
@@ -272,8 +183,7 @@ class Bridge(Node):
                                                 parsed["translation_sigma_m"], parsed["rotation_sigma_rad"]))
 
     def _drain_ee(self, batch):
-        """EE fiducial estimates (trackd tatbot.tracking-pose/1, status measured) -> the arm's base frame,
-        through the same adopted registration as the page (read only on the tatbot bus)."""
+        """EE fiducial estimates (trackd tatbot.tracking-pose/1, status measured) -> the arm's base frame."""
         for arm, data in batch:
             try:
                 est = json.loads(data)["payload"]["estimate"]
@@ -303,72 +213,15 @@ class Bridge(Node):
 
     def _drain(self):
         with self.lock:
-            batch, self.samples = list(self.samples), collections.deque(maxlen=64)
             constellations, self.constellation_samples = list(self.constellation_samples), collections.deque(maxlen=64)
             ee, self.ee_samples = list(self.ee_samples), collections.deque(maxlen=64)
             heads, self.head_samples = list(self.head_samples), collections.deque(maxlen=64)
         self._drain_ee(ee)
         self._drain_head(heads)
-        if self.source == "constellation":
-            self._drain_constellation(constellations)
-            return
-        for data in batch:
-            sample = page.parse(data, self.pattern_id)
-            if sample is None:
-                continue
-            chosen = self._page_of(sample) if sample["source"] == "measured" else None
-            if chosen is not None:
-                self._measured(chosen)
-            elif self.last is not None:
-                if not self.lost:
-                    self.get_logger().info("page lost: the last measured pose stands")
-                self.lost = True
-                wfp = page.world_from_page(self.last["world_from_target"])
-                self.pub.publish(page_msg(pattern_id=self.pattern_id, parent=names.WORLD, matrix=wfp,
-                                          when=stamp(self.last["stamp_ns"]), source=Page.SOURCE_LOST,
-                                          sample=self._with_body(page.held(self.last, sample))))
-
-    def _page_of(self, sample):
-        """The sheet of a measured sample that is the page, how far the others stand from it in its support; None, and
-        a warning every LOG_BASE_EVERY_S, when none is."""
-        sheets, choosing = page.copies(sample), self.chooser.wanted is not None
-        chosen = self.chooser.choose(sheets)
-        if chosen is not None:
-            if choosing:
-                self._record_choice(chosen)
-            return {**chosen, "support": {**chosen["support"], "other_copies_m": page.others_m(chosen, sheets)}}
-        t = self.get_clock().now().nanoseconds / 1e9
-        if t - self.refused_at >= LOG_BASE_EVERY_S:
-            self.refused_at = t
-            self.get_logger().warning(f"{len(sheets)} sheet(s) of the print in view, none the page: "
-                                      f"{self.chooser.why_none()}. `tatbot ros page` lists them, --sheet-at X,Y "
-                                      "chooses one")
-        return None
-
-    def _measured(self, sample):
-        when = stamp(sample["stamp_ns"])
-        wfp = page.world_from_page(sample["world_from_target"])
-        self.pub.publish(page_msg(pattern_id=self.pattern_id, parent=names.WORLD, matrix=wfp, when=when,
-                                  source=Page.SOURCE_MEASURED, sample=self._with_body(sample)))
-        self.tf.sendTransform(transform(names.WORLD, self.frame, wfp, when))
-        if self.lost or self.last is None:
-            self.get_logger().info("page measured")
-        self.last, self.lost = sample, False
-        t = self.get_clock().now().nanoseconds / 1e9
-        if t - self.logged_at >= LOG_BASE_EVERY_S:
-            self.logged_at = t
-            for arm, wfb in self.registrations.items():
-                if wfb is not None:
-                    bfp = page.base_from_page(wfb, sample["world_from_target"])
-                    self.get_logger().info(
-                        f"page in {names.base_frame(arm)}: xyz_mm {np.round(bfp[:3, 3] * 1000, 1).tolist()} "
-                        f"rpy_deg {np.round(page.rpy_deg(bfp[:3, :3]), 1).tolist()} "
-                        f"sigma {sample['translation_sigma_m'] * 1000:.2f} mm")
+        self._drain_constellation(constellations)
 
     def close(self):
         if self.bus is not None:
-            if self.sub is not None:
-                self.sub.undeclare()
             if self.constellation_sub is not None:
                 self.constellation_sub.undeclare()
             for sub in self.ee_subs:

@@ -154,9 +154,10 @@ That is why Inkmap places the image and the brief names the width.
 `tatbot ros compile artwork.json` turns one acquisition, or several drawn as
 layers (one per ink, on one canvas), into the ROS 2 stack's `program.json` and
 a `preview.svg`. By default the canvas is centred on the nominal 128 × 172 mm
-page. `--stencil DIR` uses the generated print's page and clear area.
+constellation page. `--site SITE` or `--constellation FILE` configures the
+page site and constellation reference.
 `--at=X,Y` places the canvas centre at those page coordinates in millimetres,
-with positive X to the right and positive Y toward the top of the print.
+with positive X to the right and positive Y toward the top of the page.
 The compile, its refusals and the program format are in `ros/README.md`
 section 4.2. A preview is not a
 deposition prediction. The simulator's single-ink acquisitions (the 50 × 47 mm

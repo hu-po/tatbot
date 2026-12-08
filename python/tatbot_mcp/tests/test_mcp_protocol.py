@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from tatbot_mcp.backends.mock import MockBackend
@@ -94,6 +95,7 @@ async def test_camera_snapshot_returns_native_image_content_and_clean_metadata()
             assert res.structured_content["ok"] is False
 
 
+@pytest.mark.needs_sim2
 async def test_sim2_backend_over_mcp_runs_real_scenario_and_reports_me_breach():
     backend = Sim2Backend(
         repo_root=REPO_ROOT,

@@ -4,9 +4,9 @@ from __future__ import annotations
 import math
 from collections import Counter
 
-# The dip is a historical full-piece median; rinse and swap are planning allowances.
+# The dip is a historical full-piece median; rinse (30 s dwell + 10 s drain + travel) and swap are planning allowances.
 # None is a measurement of the currently running rig.
-GAPS_S = {"dip": 48.0, "rinse": 40.0, "swap": 180.0}
+GAPS_S = {"dip": 48.0, "rinse": 85.0, "swap": 180.0}
 GAP_BASIS = {"dip": "historical dip-gap median", "rinse": "fixed allowance", "swap": "fixed allowance"}
 
 

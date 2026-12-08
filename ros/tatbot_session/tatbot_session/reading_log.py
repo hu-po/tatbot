@@ -59,10 +59,6 @@ class ReadingLog:
         self.roles = [_camera_role(ex, calibration_path), *(view["role"] for view in views)]
         self.kinds = {}
         self.surface, self.site = _page_context(ex.run_dir)
-        try:
-            self.stencil = ex._print_tile().record.get("layout") or None
-        except Exception:   # tracking can have a usable reading without the layout metadata
-            self.stencil = None
         self.failed = False
         self._closed = False
         self._limit = QUEUE_LIMIT
@@ -111,7 +107,7 @@ class ReadingLog:
     def _append(self, tracker, t, count, value, sigma_m, sigma_rad, mode="fused"):
         entry = MARKERS[tracker]
         contact = "hover" if getattr(getattr(self.ex, "pen", None), "mode", None) == "hover" else "ink"
-        context = {"surface": self.surface, "site": self.site, "stencil": self.stencil, "contact": contact}
+        context = {"surface": self.surface, "site": self.site, "contact": contact}
         row = {"tracker": tracker, "measures": entry.measures, "reference": entry.reference, "mode": mode,
                "ran": "session", "t": t, "count": count, "value": value, "sigma_m": sigma_m,
                "sigma_rad": sigma_rad, "context": context}

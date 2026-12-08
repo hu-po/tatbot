@@ -732,21 +732,42 @@ def stopped_gaps(surface, points) -> tuple[float | None, float | None]:
     return fitted, whole
 
 
+def _fit_skin_plane(xy: np.ndarray, h: np.ndarray, min_points: int = 50) -> tuple[float, float] | None:
+    """Fit a robust plane ``h ≈ c0 + c1*x + c2*y`` over skin residuals ``(xy, h)``.
+
+    Starts with OLS, then trims depth-edge / glossy-sticker outliers beyond ``max(3 * MAD_sigma, 0.5 mm)``
+    and refits when enough well-spread inliers remain. Clean planar patches keep all points identically to OLS.
+    """
+    from tatbot_session import geometry
+
+    if len(xy) < min_points or float(np.min(np.ptp(xy, axis=0))) < geometry.TILT_SPAN_M:
+        return None
+    design = np.column_stack((np.ones(len(xy)), xy))
+    coef = np.linalg.lstsq(design, h, rcond=None)[0]
+    resid = h - design @ coef
+    med = float(np.median(resid))
+    mad = float(np.median(np.abs(resid - med)))
+    thresh = max(3.0 * 1.4826 * mad, 0.0005)
+    keep = np.abs(resid - med) <= thresh
+    n_keep = int(np.count_nonzero(keep))
+    if min_points <= n_keep < len(xy) and float(np.min(np.ptp(xy[keep], axis=0))) >= geometry.TILT_SPAN_M:
+        coef = np.linalg.lstsq(design[keep], h[keep], rcond=None)[0]
+    return float(coef[1]), float(coef[2])
+
+
 def skin_tilt(surface, points) -> float | None:
     """Out-of-plane tilt (rad) of skin `points` against `surface`, from a plane fitted to their heights over
     `surface` inside the field's fitted extent; None without a field, under 50 points inside the extent, or a span
     under geometry.TILT_SPAN_M. Staying inside the extent keeps points past a curved mount's edge from reading as
     tilt."""
-    from tatbot_session import geometry
-
     if getattr(surface, "base", None) is None or (getattr(surface, "extent", None) is None
                                                 and getattr(surface, "height", None) is None):
         return None
     pts, xy = _fitted_skin(surface, points)
     if len(pts) < 50:
         return None
-    if np.min(np.ptp(xy, axis=0)) < geometry.TILT_SPAN_M:
-        return None
     h = surface.heights_over(pts)
-    coef = np.linalg.lstsq(np.c_[np.ones(len(xy)), xy], h, rcond=None)[0]
-    return float(np.arctan(np.hypot(coef[1], coef[2])))
+    slope = _fit_skin_plane(xy, h)
+    if slope is None:
+        return None
+    return float(np.arctan(np.hypot(slope[0], slope[1])))

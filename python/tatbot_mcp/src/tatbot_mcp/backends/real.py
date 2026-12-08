@@ -187,12 +187,6 @@ class RealBackend:
         self._ros_cache, self._ros_cache_err = (data, None) if data else (None, "invalid JSON from ros status")
         return self._ros_cache, self._ros_cache_err
 
-    def _live_stack_flags(self) -> list[str]:
-        status, _ = self._ros_status_json()
-        effective = str((status or {}).get("effective") or "")
-        match = re.search(r"\bpattern=(\S+)", effective)
-        return ["--pattern", match.group(1)] if match else []
-
     def live_state(self, *, force_ros: bool = False) -> LiveState:
         status, err = self._ros_status_json(force=force_ros)
         draw = self._run_progress("draw")
@@ -258,13 +252,13 @@ class RealBackend:
         if len(self._events) > 64:
             self._events = self._events[-64:]
 
-    def robot_state(self, detail: Literal["summary", "hardware", "stencil"] = "summary") -> RobotStateResult:
+    def robot_state(self, detail: Literal["summary", "hardware", "page"] = "summary") -> RobotStateResult:
         state = self.live_state(force_ros=True)
         if detail == "hardware":
             res = self._run([self._tatbot(), "rig", "check"], 120.0)
             ok = res.code == 0
             return RobotStateResult(ok=ok, detail=detail, state=state, report=_tail(res.combined, 24), exit_code=res.code)
-        if detail == "stencil":
+        if detail == "page":
             res = self._run([self._tatbot(), "ros", "page", "--seconds", "5"], 60.0)
             return RobotStateResult(
                 ok=res.code == 0,
@@ -765,7 +759,6 @@ class RealBackend:
             "--estop",
             "udp",
             "--rerun",
-            *self._live_stack_flags(),
         ]
         if resume_from:
             argv.extend(["--from", resume_from])
@@ -915,7 +908,7 @@ def _arm_snapshot_from_status(
         controller_error=bool(safety.get("controller_error", False)),
         landed=landed,
         held_over_skin_reason=held_reason if not landed else None,
-        stencil_visible=page_measured > 0,
+        page_visible=page_measured > 0,
         ready_to_draw=not blockers,
         blockers=blockers,
     )
@@ -942,7 +935,7 @@ def _collect_blockers(
     if held_reason and not landed:
         blockers.append("arm holds over skin after refused landing")
     if page_measured <= 0:
-        blockers.append("overhead camera does not see the stencil")
+        blockers.append("overhead camera does not see the constellation")
     if (draw and draw.status in ("running", "held")) or (cal and cal.status == "running"):
         blockers.append("another run is active")
     return blockers

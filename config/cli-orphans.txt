@@ -9,16 +9,13 @@ scripts/build_body_anatomy.py                   offline builder for web/inkmap/p
 scripts/build_body_lod.py                       offline BodyParts3D 8 mm surface-LoD anatomy builder, with a byte-for-byte rebuild check
 scripts/complexity_budget.py                    Python complexity ratchet against config/complexity-debt.tsv; runs inside `scripts/check complexity`, and by hand with --update
 scripts/deps_audit.py                           locked and pinned dependencies against OSV and config/deps-audit-allow.tsv; runs inside `scripts/check deps-audit` and the scheduled deps-audit workflows
-scripts/rerun_maximized.bash                    ~/.bashrc helper sourced by the operator shell (wraps rerun_session)
 scripts/githooks/pre-commit                     git hook; runs scripts/check --staged
 scripts/githooks/pre-push                       git hook; the public export gate, for a push to main only
 scripts/githooks/post-commit                    git hook; pushes an agent branch after every commit (tatbot work)
 scripts/vision/urdf_kinematics.py               library with a self-test main
 
 scripts/vision/prepare_palette_viewer_asset.py  offline GLB material embed for the palette viewer asset (urdf/meshes/palette/*.glb), run once per print; no robot workflow
-scripts/vision/stencil_observer.py                      the stencil observer (a fiducial tile placed by its markers), supervised by stencild on the camera node; no device access or standalone viewer
 scripts/vision/pose_observer.py                         the body observer (a SOMA skeleton placed by the overhead depth), supervised by posed on the camera node; no device access or standalone viewer
 scripts/vision/head_observer.py                         the head observer (rigid 6-DoF head pose from facial landmarks + overhead depth), supervised by headd on the camera node; no device access or standalone viewer
 scripts/vision/constellation_observer.py                the overhead constellation observer (3D AprilTag 36h11 sticker corners from overhead RGB-D), supervised by constellationd on the camera node; no device access or standalone viewer
-scripts/vision/fiducial_layout_study.py                 a study tool: candidate stencil prints scored in synthetic views of the rig's cameras; offline, no device access
 

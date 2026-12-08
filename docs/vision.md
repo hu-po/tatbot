@@ -350,8 +350,8 @@ the standing `tatbot-cockpit.service` is the camera feed, and an ad hoc
 cockpit is not run. It refuses `--recording-id live-cameras`, whose overlays
 the standing cockpit places in camera world.
 
-For `tatbot-visiond subscribe`, `--camera-world` draws trackd's, stencild's
-and posed's world-frame overlays at identity in the camera world, the ROS
+For `tatbot-visiond subscribe`, `--camera-world` draws `trackd`'s, `posed`'s,
+and overhead overlays at identity in the camera world, the ROS
 `world` the Demo tab shows. `--output FILE.rrd` also writes an offline capture, and `--connect` may
 then be left out. `--duration-seconds 0` runs until SIGINT or SIGTERM. A
 malformed sample is counted, reported on stderr at most every 10 s and skipped;
@@ -480,17 +480,16 @@ print's markers from the wrist and the overhead, the skin itself and existing
 tattoo ink through a learned matcher, and the person's skeleton. Each entry
 says what it measures, one reading's error, how it is confidently wrong, and
 where the error was measured. A context gives the surface, body site or mount,
-contact (`hover`, `ink`, or `probe`), stencil layout ID (or `none` for
-unprinted skin), and the tool datasheet's kind. Older evidence leaves stencil
-and tool unspecified. Error estimates require an exact match on those fields.
-`scripts/lib/tracker_catalogue.py` returns no error estimate for an unmeasured
-context.
+contact (`hover`, `ink`, or `probe`), and the tool datasheet's kind. Older
+evidence leaves tool unspecified. Error estimates require an exact match on
+those fields. `scripts/lib/tracker_catalogue.py` returns no error estimate for
+an unmeasured context.
 
 `tatbot track status` shows the evidence source for the current workspace in
 both text and JSON. Surface, site and contact must all match one measurement.
-An exact stencil and tool take precedence over a row with one or both fields
-unspecified. If the most specific matching rows disagree on the source, or
-there is no applicable row, status shows `baseline/none` (JSON `null`).
+An exact tool takes precedence over a row with tool unspecified. If the most
+specific matching rows disagree on the source, or there is no applicable row,
+status shows `baseline/none` (JSON `null`).
 
 Only the entries marked `fused` steer a stroke: the wrist's and the overhead's
 marker readings, weighed in the page filter, whose defaults the catalogue is
@@ -505,18 +504,16 @@ accept any value. A tracker can be `off`, `shadow` (observe and log), or
 trackers as `fused`, the skeleton as `shadow`, and the rest as `off`.
 
 `load_profiles().resolve(context)` returns the modes and the matched rule.
-Fusing a candidate tracker requires catalogue evidence for the exact context,
-and a tracker that needs a print is refused when `stencil` is `none`. The two
-baseline `fused` marker trackers keep their existing printed-run coverage
-across concrete layouts, tools and sites on surfaces and contacts they hold
-admissible evidence on (`hover` and `ink`, never `probe` or `stencil: none`),
-while `sigma_m` still returns `None` for any context not listed verbatim. `rig`
-and `replay` evidence qualify on the rig; `sim` evidence qualifies only with
-`load_profiles(simulator=True)`. The loader checks the catalogue contexts and
-refuses any fusing rule that resolves no catalogue context; each resolution
-applies the same gate to the requested context. `scripts/check tests` validates
-the shipped profile. The session and simulator still use their existing
-tracking settings.
+Fusing a candidate tracker requires catalogue evidence for the exact context.
+The two baseline `fused` marker trackers keep their existing coverage across
+concrete tools and sites on surfaces and contacts they hold admissible evidence
+on (`hover` and `ink`, never `probe`), while `sigma_m` still returns `None` for
+any context not listed verbatim. `rig` and `replay` evidence qualify on the rig;
+`sim` evidence qualifies only with `load_profiles(simulator=True)`. The loader
+checks the catalogue contexts and refuses any fusing rule that resolves no
+catalogue context; each resolution applies the same gate to the requested
+context. `scripts/check tests` validates the shipped profile. The session and
+simulator still use their existing tracking settings.
 
 ### Tracker reading rows
 
@@ -547,9 +544,8 @@ metres, or `null` when the tracker gives no sigma. An optional `sigma_rad`
 carries the stated angular uncertainty in radians (or `null`) when the
 observation states a turn variance alongside translation, such as overhead
 marker moves. The `context` object contains `surface`, `site`, `contact`,
-`stencil`, and `tool`. `stencil` and `tool` may be `null` when unknown (older
-logs, streams outside a draw, or before a session resolves them). A known
-absence of a print is the string `"none"`.
+and `tool`. `tool` may be `null` when unknown (older logs, streams outside a
+draw, or before a session resolves it).
 
 With `scripts/lib` on the Python path, pass the result of
 `tracker_catalogue.load()` to `track_reading.write_reading(stream, row, trackers)`
@@ -569,7 +565,7 @@ replays stored wrist D405 frames (`track/*.png`, `track/*.npz`, `track.jsonl`, a
 trackers: learned dense matching (LoFTR outdoor weights via `kornia`) on bare skin
 (`skin_dense`) and existing black tattoo ink (`tattoo_ink_dense`), SIFT on bare skin
 (`skin_sift`), and the two scoreboard-only baselines (single-frame AprilTag corners
-`tags1` and SIFT on the stencil transfer `print`) against the session's logged tag
+`tags1` and SIFT on the fiducial print) against the session's logged tag
 fits (`stack`).
 
 Use a dedicated output directory outside the checkout. Replay checks the input
@@ -583,13 +579,12 @@ Replay reads the program substrate, the program resources in the program or run 
 when the datasheet matches the recorded digest. Hover identifies hover, and ride with an ink
 supply (a dip profile or cartridge supply) identifies ink. A dry ride (no dip or cartridge supply, such as contour
 contact or a fitted diagnostic) or a machine-off press cannot identify the task
-contact, so it needs a recorded context or an explicit flag. Recorded values take precedence
-over flags. Supply missing values with `--surface`, `--site`, `--contact`,
-`--stencil` and `--tool`. Use `unspecified` for an unknown stencil or tool and
-`none` for a known absence of a stencil. Contradictory records within a run
-are an error. For mixed legacy copies, `--contact hover --run-context run-b
-contact=ink` supplies different fallbacks in one invocation. The scoreboard
-lists context by run, the OpenCV version, and
+contact, so it needs a recorded context or an explicit flag. Recorded values take precedence over flags. Supply missing values with
+`--surface`, `--site`, `--contact`, and `--tool`. Use `unspecified` for an
+unknown tool. Contradictory records within a run are an error. For mixed legacy
+copies, `--contact hover --run-context run-b contact=ink` supplies different
+fallbacks in one invocation. The scoreboard lists context by run, the OpenCV
+version, and
 the RANSAC seed (`--seed`, default 0). Each run starts its own RNG at that seed.
 
 Each transform maps the observed camera at `t0` to the same camera at `t1`.
@@ -647,7 +642,7 @@ To run the real LoFTR synthetic test, set `TATBOT_LOFTR_TEST_CACHE` to a
 directory containing the pinned checkpoint and run
 `python -m pytest -q scripts/tests/test_track_replay.py -k real_loftr`
 in an environment with the replay and test dependencies. The test uses only
-the preloaded weights. The classical pipeline test shifts the stencil and ink
+the preloaded weights. The classical pipeline test shifts the fiducial and ink
 patches independently of the skin, checks the selected regions against their
 prescribed motions, and applies the serialized transforms to the pen point.
 
@@ -908,9 +903,9 @@ Run `tatbot track shadow <run-id>` to score a finished `ros-draw` on the
 `~/.venvs/tatbot-track-replay/bin/python` there. Use `--python` to select
 another installed CUDA replay environment. For an older run, supply the site
 and surface if known, for example `--site forearm --surface human_skin`.
-Missing surface and site default to `unknown`. Missing tool and stencil
-default to unspecified. Use `--contact` when the program leaves contact
-ambiguous. Recorded context takes precedence.
+Missing surface and site default to `unknown`. Missing tool defaults to
+unspecified. Use `--contact` when the program leaves contact ambiguous.
+Recorded context takes precedence.
 
 With legacy logs, shadow runs `skin_dense` and `tattoo_ink_dense` and scores
 both at the pen against SIFT on the print. The print is a scoreboard reference.
@@ -1038,9 +1033,9 @@ robot model without a measured registration between those frames.
 The installed profile is colour 1280x720 and depth 640x360, both at 30 Hz,
 depth preset 0, laser power 150 and a measured depth scale of 0.001 m per Z16
 unit; librealsense aligns the depth to the colour, so the aligned depth is
-1280x720 too. The colour's 0.86 px/mm on the page decodes skin-stencil
+1280x720 too. The colour's 0.86 px/mm on the page decodes skin-fiducial
 markers (an 18 mm marker's 3 mm cells at ~2.6 px; 12 mm markers, ~1.7 px a
-cell, only upsampled twice: [the skin stencil](stencil-frames.md)), where
+cell, only upsampled twice), where
 640x360's 0.43 px/mm decoded none. The two streams together held 30 sets a
 second with no drop over a 30 s test on the camera node.
 
@@ -1126,137 +1121,14 @@ drain the pending set and flush the recording. During panic unwinding it
 signals the worker to close and lets unwinding continue. If the process exits
 before the flush finishes, the final visualization frame can be lost.
 
-### Stencil observer (`stencild`)
+### Constellation tracking and overhead observer
 
-`stencild` is the same kind of subscriber for printed stencils: one observer
-for the fleet beside the overhead camera's owner, reading its socket under the
-same stamped bundle. Each turn it hands the newest overhead RGB-D set to the
-observer; the D555 is its one view. The wrist camera's readings belong to the
-drawing session. The observer prepares each view's aligned depth and rays once
-per turn. A small-marker print with a previous placement searches its own
-window first. Prints that need a full-frame search, including those whose
-window missed, share a scan when their tag family and overhead detector
-settings match. Each print fits only reads of its own IDs.
-
-Only a [fiducial-tile](stencil-frames.md) print is placed, by its markers
-(`fiducials.stencil.rgbd_pose`). Each one found in the colour has each corner
-lifted along its ray to the depth about its own pixel: the mean of the middle
-half of a 15 x 15 px square (about 7 x 7 of the D555's own depth pixels),
-taken over pixels whose mirror through the corner is valid too, so the arm
-over one side does not shift it. No surface is fitted to the depth, under a
-marker or across the sheet. A read is kept when it spans its printed side
-within 15%, and the most reads, one per code, are kept whose corners all lie
-no farther apart than printed and no nearer than their chord on the tightest
-skin the layout goes on, within 4 mm (`Tile.curve_radius_m`: the forearm tile
-a 35 mm forearm, the silicone tile 100 mm, its mount reading 146-191 mm): a
-false read stands a pitch or more from where the others put it. Of equal
-groups the one nearest its printed distances is kept, never the first by
-code, so two true reads and a stray beside them keep the true pair.
-
-The published pose is the layout laid unstretched round a cylinder through the
-kept corners (`fiducials.stencil.bent`: any axis in the print's plane, convex
-to the camera, no tighter than 0.75 of the layout's skin radius): its origin
-the print's centre on that skin, its z the skin's normal there. Markers along
-one row or column, or fewer than three, cannot show a bend, and the pose is
-then the flat layout's rigid fit, the chord plane of the markers in view,
-whose tilt moves with whatever part the arm leaves visible (a synthetic 40 mm
-forearm, half hidden, turned it 22°). On a live forearm (2026-10-20) the chord
-plane tilted 16.7° median and 25.3° p95; the bent layout read a 59 mm skin and
-put the centre's normal at 14.3° median and 20.0° p95, the centre and turn
-within 0.2 mm and 0.3° of the chord plane's.
-
-The drawing session reads the pose for the page's centre and turn and for its
-wrist locate views (and, where a set-up still makes them, its first gauge
-holds); it judges a moved sheet by the kept markers' rays and measures a
-curved skin at its gauge holds, on the rig one at each stroke's start. A page
-set up after a move is placed by the overhead's fresh pose alone, and an
-overhead that reads none stops the run. The view that reads the most markers
-anchors the pose. Fewer than two agreeing markers is no pose for that turn
-(the arm over the sheet hides most of them), published `lost` with the reason.
-
-Several sheets of one print can stand in the view: other skin mounts and
-spares on the table, the page of the rig beside it. They read the same codes, so nothing in a read says
-which sheet it lies on. Once the largest group is kept, the reads left are
-grouped the same way and each further group is placed too. The target's pose
-is the largest group's, and that is whichever sheet reads the most this turn,
-so with two sheets of about the same size it changes from turn to turn. The
-others ride in `support.copies`, each a pose, its sigmas and a support of its
-own. Which sheet is the page is decided by where it stands, and only a reader
-that knows where its arm is can say: the ROS bridge follows the sheet chosen
-(`--sheet-at`) or set up, and never hands the page to another (`ros/README.md`,
-section 4.3). The viewer draws the target as published. A small-marker tile keeps no read window on a turn that read
-copies, since the window would hide all but one.
-
-The translation sigma is the
-markers' residual floored at 2 mm, and the rotation sigma a fixed 1.5°: the
-depth and registration bias the markers cannot see. For a refused reference
-(including a non-tile print), the observer publishes `lost` with the reason
-if its manifest supplies valid `pattern_id` and `reference_id` values and the
-reply does not already include that pattern. It omits references it cannot
-identify. The service publishes each target as `tatbot.target-pose/1` on
-`tatbot/tracking/target/<pattern_id>` with a `support` block: the anchor
-camera, its marker count, ids and residual, both sigmas, the page corners
-(`corners_m`, the pose's flat outline the viewer draws), the kept markers'
-corners (`markers.ids[k]` names `anchor_points_m[4k:4k+4]`), the print's other
-sheets in view (`copies`), and the observer's metadata. Before publication,
-`stencild` writes the calibration bundle id, observer epoch, and
-`motion_authority: false` into the target's support and each copy's support
-block. A copy with a non-object `support` value causes the observer to
-reject every target in that reply.
-
-A measured target carries a finite 4×4 `world_from_target` matrix and finite,
-nonnegative `translation_sigma_m` and `rotation_sigma_rad`. The observer
-publishes all three fields as `null` for a lost target.
-
-For each capture, `stencild` sends the estimator the manifest path in
-`captures["overhead-depth"]`. Each frame entry records the lowercase SHA-256
-digest of the bytes in its `payload_file`. If writing the capture fails,
-`stencild` sends the reason in `errors["overhead-depth"]` with an empty capture map.
-
-The configured turn period is one second. For the achieved turn rate, divide
-the change in `turns` by elapsed seconds between samples from the same process.
-All three trackers (`trackd`, `stencild` and `posed`) report `processing_p95_ms`
-for the latest 100 processed frame sets (`trackd`) or completed turns
-(`stencild`, `posed`), excluding the wait for the next input or turn. The
-stencil observer's `capture_to_publication_p95_ms` covers the latest 100 target
-messages, from each target's capture stamp to the start of publication.
-
-The observer writes capture scratch to the service's managed memory directory
-and durable estimates to its run log. When `--output` is passed, all three trackers rotate evidence before
-writing a record that would take the current file over `--evidence-bytes`,
-counting the record's final newline. A record larger than that limit is rejected
-before rotation. Archives append `.1`, `.2` and so on to the exact `--output`
-filename. The newest archive is `.1`, and `--evidence-files` counts the
-current file.
-
-Each turn, `stencild` counts directories under `stencils/references/` in the log
-root that contain both `tracking.json` and `stencil.png`. It reloads the estimator
-when the path, size, or mtime of either file or an adjacent `tile.json` changes.
-During a reinstall the installer briefly withdraws `tracking.json`. A scan that
-sees it missing skips that print and keeps the other installed prints available.
-An empty or temporarily absent reference directory leaves the observer idle
-until a later scan finds a print. Other errors opening the directory stop
-the observer and identify the path in its log.
-
-`--max-age-ms` (3 s) gates the input only: a turn whose selected exposure is
-older than that, or more than 5 ms ahead of the host clock (the camera-to-host
-timestamp mapping can read slightly ahead), is skipped before the estimator
-runs and counted as a stale set. A measured result is published as measured
-however long its turn took, stamped with its anchor exposure time. A `lost`
-result uses the selected frame set's timestamp, so its age includes the time
-spent looking for the print. A late pose is never turned into `lost`: the ROS
-bridge holds the last measured pose through a `lost`, which would be older
-still. The observer decides nothing about motion.
-
-Each turn logs capture-write, estimator, publication, and observer-stage
-timings with cumulative per-camera socket and selected frame counts and
-sequence gaps. Each turn logs `ring_overwrites` for arrivals evicted at
-capacity and `unselected_sets` for buffered sets discarded when the turn
-selects an exposure. The service metrics also expose the stale-set count and
-the last capture-to-publication age. The shared Rerun Session view includes
-each measured target's live page outline under
-`/world/tracking/target/<pattern_id>` beside the calibrated robot. A `lost`
-sample clears that outline.
+Constellation tracking places the page directly from detected fiducials in the
+overhead D555 RGB-D stream (`ros/tatbot_calib/` and `rust/trackd`) rather than
+through the retired standalone `stencild` observer. Each frame's aligned depth
+and colour rays deproject the kept marker corners; multi-marker fitting handles
+curved skin geometry (`fiducials` / `holder_tile`) and publishes the page pose
+and confidence bounds to the drawing stack as a prior.
 
 ### Body observer (`posed`)
 
@@ -1354,7 +1226,7 @@ refuses to start when a file is missing or not its pinned size. Its
 interpreter is the release's `pose-venv`
 (`scripts/vision/requirements-pose.txt`), which needs a CUDA device.
 
-Like the stencil observer, `posed` opens no device and holds no motion
+Like the overhead trackers, `posed` opens no device and holds no motion
 authority: a skeleton is a number for a consumer to compare, never a
 permission.
 
@@ -1379,7 +1251,7 @@ are unaffected.
 
 With matching D555 camera and robot-world bundles, consumers deproject
 aligned Z16 using the native color rays and the paired depth-to-color
-transform. Stencil tracking uses this conversion,
+transform. Constellation tracking uses this conversion,
 including the distortion convention and the native-depth-Z to color-Z
 calculation. Camera points, fixed RGB observations and calibrated viewer frustums
 follow [Robot, camera and simulator coordinates](#robot-camera-and-simulator-coordinates)
@@ -1412,7 +1284,7 @@ the bound one by the thermal drift alone. Observed on the installed D555 at
 reported fx 323.392 / fy 322.901 and then fx 323.216 / fy 322.726 (0.17 px,
 5.4e-4 of the focal length) with the principal point and distortion
 coefficients unchanged; the cold camera two days earlier reported fx 321.988
-before warming to 323.129. The scan and stencil-tracking paths report ray
+before warming to 323.129. The scan and constellation-tracking paths report ray
 drift against the bound bundle but use each frame's aligned intrinsics for
 deprojection; thermal focal drift does not hold a session. Image dimensions,
 the lens model and its coefficients, the stream profile, and the device serial
@@ -1423,7 +1295,7 @@ one unchanged native model across its shots.
 
 The D555 grants no motion authority until a measured camera-to-arm
 registration is adopted (`tatbot ros calib overhead`, above). Timestamp alignment is
-not that extrinsic. Even then a stencil page's overhead pose is a prior: the
+not that extrinsic. Even then a constellation page's overhead pose is a prior: the
 drawing stack re-measures the page with the wrist camera and its touches
 before it draws. The present mounting distance also
 places part of the working surface near the lower edge of the camera's

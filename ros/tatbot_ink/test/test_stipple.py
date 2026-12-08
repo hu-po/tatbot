@@ -17,7 +17,7 @@ def _sample_program(ops: list[dict]) -> dict:
         "version": ros_program.VERSION,
         "arm": "xarm",
         "draw_speed_m_s": 0.02,
-        "page": {"kind": "stencil", "size_m": [0.128, 0.172], "clear_m": [0.090, 0.134]},
+        "page": {"kind": "constellation", "size_m": [0.128, 0.172], "clear_m": [0.090, 0.134]},
         "preparation": {"adapter": "smp-stipple/1"},
         "resources": [{
             "id": "r_smp",

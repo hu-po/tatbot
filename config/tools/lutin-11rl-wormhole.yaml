@@ -97,6 +97,7 @@ dip:
   speed_m_s: 0.010         # along the cap's axis, down and up
   wall_margin_m: 0.0015    # the tool's outside keeps this from the bore's wall, beyond the station's uncertainty
   mm_per_dip: 120.0        # the 3RL's first figure until this cartridge's own fade block
+  uptake_ul: 40.0          # what one dip takes out of the cap (tatbot_session.cap took); unmeasured wide-liner estimate
   mm_per_dip_by_ink:       # {ink_id: mm}: measured per ink on this tool's substrate
     # one shallow dip, then 20 mm lines at the 3.0 mm ride on a half-skin: five solid, faint from 100 mm
     # (operator, 2026-10-07)

@@ -691,6 +691,21 @@ def height_record(heights, *, curved: bool) -> dict:
             **({"heights_m": heights} if curved else {})}
 
 
+def pen_confirmed(ex) -> bool:
+    """True once this run's WristGauge or `ex.page_record['gauge']` has genuinely seen the pen on its axis."""
+    if ex is None:
+        return False
+    for attr in ("_sensing", "_stack_sensing", "sensing"):
+        try:
+            sensor = getattr(ex, attr, None)
+        except Exception:
+            sensor = None
+        if getattr(sensor, "_pen_seen_in_run", False):
+            return True
+    return any(
+        read.get("pen_seen", True) for read in (getattr(ex, "page_record", None) or {}).get("gauge", ()))
+
+
 class WristGauge:
     """The real wrist D405 as the executor's sensing (ports.Sensing, wrist real): `count` frames of the executor's
     wrist camera at a hold (ArmExecutor._wrist_frames), their heights over the paper, the point under the tip, and on
@@ -710,8 +725,7 @@ class WristGauge:
         if any(f is not None for f in frames):
             self._pen_seen_in_run = True
             return True
-        return self._pen_seen_in_run or any(
-            read.get("pen_seen", True) for read in (getattr(self.ex, "page_record", None) or {}).get("gauge", []))
+        return self._pen_seen_in_run or pen_confirmed(self.ex)
 
     def ready(self, arm: str) -> bool:
         """True with a gauge fitted for the fitted tool; a fit measured with another tool is refused (RuntimeError)."""

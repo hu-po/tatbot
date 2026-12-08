@@ -14,7 +14,7 @@ import track_reading as reading
 import tracker_catalogue as catalogue
 
 MATRIX = [[0, -1, 0, 0.01], [1, 0, 0, -0.02], [0, 0, 1, 0.03], [0, 0, 0, 1]]
-CONTEXT = catalogue.Context("silicon_skin", "mount", "hover", "mini-36h11", "rotary_pen")
+CONTEXT = catalogue.Context("silicon_skin", "mount", "hover", "rotary_pen")
 POSE = {"frame": "wrist_1", "matrix": MATRIX}
 INTERVAL = {"frame": "base", "t0": 0.5, "t1": 2.75}
 PLANAR = {**INTERVAL, "slide_m": [0.004, -0.002], "turn_rad": 0.03}
@@ -66,7 +66,7 @@ def test_round_trip(trackers, tracker, measures, reference, value, mode, ran):
 
 
 def test_readings_follow_the_source_order_and_accept_optional_fields(trackers):
-    # Slightly rounded SE(3) rotation (4-decimal rounding) and unknown stencil/tool in session rows are accepted.
+    # Slightly rounded SE(3) rotation (4-decimal rounding) and unknown tool in session rows are accepted.
     c, s = round(math.cos(0.3), 4), round(math.sin(0.3), 4)
     rounded = [[c, -s, 0.0, 0.01], [s, c, 0.0, -0.02], [0.0, 0.0, 1.0, 0.03], [0, 0, 0, 1]]
     stream = io.StringIO()

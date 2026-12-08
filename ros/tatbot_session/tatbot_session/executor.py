@@ -51,7 +51,6 @@ from tatbot_session.executor_common import (
     P,
     PlanSlowdowns,
     SheetMoved,  # noqa: F401
-    SheetsInView,  # noqa: F401
     _FlyingStroke,  # noqa: F401
     _HoldPlacement,  # noqa: F401
     _median_move,  # noqa: F401
@@ -309,6 +308,18 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
         m_xy[:2, 3] = delta[:2, 3]
         base_oop = t_print_base @ np.linalg.inv(m_xy)
         return used if np.allclose(base_oop, used, atol=1e-5) else base_oop
+
+    def setup_surface(self):
+        """The setup-time curved page surface over used(), without live constellation warp absorption."""
+        from tatbot_motion.surface import PageSurface, unfold
+
+        if getattr(self, "surface_source", None) is not None:
+            return self.surface_source.snapshot()
+        if self.camera is None or self.surface_field is None:
+            return None
+        if self._surface_chart is None:
+            self._surface_chart = unfold(self.surface_field)
+        return PageSurface(self.used(), self.surface_field, self._surface_chart)
 
     def surface(self):
         """The curved page in use (PageSurface or WarpedSurface over used()), or None: the flat page."""
@@ -643,13 +654,24 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
             raise RuntimeError(f"the program was prepared for {prepared}, but {fitted} is fitted on the {self.arm} "
                                f"arm: compile it for the fitted tool (--ee-tool {fitted}), or fit {prepared} "
                                f"(`tatbot ros cartridge fit {prepared}`)")
-        riding = self.motion["pen"]["mode"] == tatbot_motion.RIDE
-        self.pen = tatbot_motion.pen_down(self.motion, config.tool_datasheet(self.repo, fitted, self.arm) if riding else None)
+        mode = self.motion["pen"]["mode"]
+        riding = mode == tatbot_motion.RIDE
+        hovering = mode == tatbot_motion.HOVER
+        need_spec = riding or (hovering and self.machine is not None)
+        spec = config.tool_datasheet(self.repo, fitted, self.arm) if need_spec else None
+        hover_machine = (
+            hovering and self.machine is not None and spec is not None
+            and getattr(spec, "stroke_m", None) is not None
+            and not bool((getattr(spec, "raw", None) or {}).get("needleless"))
+            and not bool((self.resource or {}).get("needleless"))
+        )
+        self.pen = tatbot_motion.pen_down(self.motion, spec if riding else None,
+                                          run_machine=True if hover_machine else None)
         self._pen_height()
         if riding and self.machine is None:
             raise RuntimeError(f"motion.yaml pen.mode ride runs the tattoo machine, and stack.yaml machine switches "
                                f"none on the {self.arm} arm")
-        if riding and not self.machine.wait(False, self._confirm_s()):
+        if (riding or hover_machine) and not self.machine.wait(False, self._confirm_s()):
             raise RuntimeError(f"the tattoo machine's switch does not answer: {self.machine.why_off()}")
         self.event(Event.KIND_PAGE, f"pen down: {self.pen.describe()}")
 
@@ -1434,7 +1456,6 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
             self._resumed = self._seed_page()
         if page is not None and self.restore_page(page, ledger):
             regauged = self._fresh = self._regauge(program, ledger)   # its first hover's reading on fresh holds or not
-            self._reference_writing_height(program)   # the pen height is motion.yaml's now, not the page's
             if self.pen is not None:
                 self.page_record["pen"] = dataclasses.asdict(self.pen)
             if regauged:
@@ -1444,10 +1465,6 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
 
     def draw(self, program: dict, ledger, *, from_op: str = "", touch: bool) -> str:
         """Draw every op not yet done. Returns 'complete'; raises Landed or Cancelled."""
-        if program.get("writing_height_reference") and self._curved():
-            raise ValueError("a writing-height reference is a flat page's: it measures along the overhead pose's "
-                             "plane, and a curved page's skin is the gauge holds' field (its depth: the ride, "
-                             "trim_stop_m, the depth holds); draw it without the reference")
         self._heading_deg = program.get("page", {}).get("heading_deg")
         goal_start = self.clock.utc()
         self._goal_touch = touch
@@ -1892,8 +1909,12 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
         last = "the cartridge" if resource["id"] == self.resource["id"] else f"{self.resource['ink_id']} out"
         self.event(Event.KIND_PAGE, f"rinsing {last} in {act['slot']} ({act['ink_id']}, "
                    f"{act['dwell_s']:g} s) before {resource['ink_id']}{first}", op_id)
-        while not cap.dip(self, water, op_id, index, ledger, onward=onward):
-            pass
+        self.dipping = True
+        try:
+            while not cap.dip(self, water, op_id, index, ledger, onward=onward):
+                pass
+        finally:
+            self.dipping = False
 
     def dip(self, op_id: str, index: int, ledger) -> None:
         """A palette dip for the resource on the arm; an interrupted one withdraws and dips again (continue) or

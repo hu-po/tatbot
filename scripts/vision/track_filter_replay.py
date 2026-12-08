@@ -446,7 +446,7 @@ def _objects(path: Path) -> list[dict]:
     return rows
 
 
-def inputs(run_dir: Path, refs: Path | None) -> tuple[dict, list[str]]:
+def inputs(run_dir: Path) -> tuple[dict, list[str]]:
     """(what the copy holds, what is missing and what that costs); raises MissingInputError for what cannot be done
     without. A current run records the filter's own inputs in track-readings.jsonl and run.jsonl; a run from
     before them needs events.jsonl and overhead.jsonl extracted from its bag (internal/evidence/page_from_bag.py)."""
@@ -464,14 +464,15 @@ def inputs(run_dir: Path, refs: Path | None) -> tuple[dict, list[str]]:
     for name in ("track.jsonl", "ledger.jsonl", "events.jsonl" if held["events.jsonl"] else "run.jsonl"):
         _objects(run_dir / name)   # the logs every replay of the copy reads, the page events' by the one it reads
     rows = _objects(run_dir / "track-readings.jsonl") if held["track-readings.jsonl"] else ()
-    recorded = any((row.get("ran"), row.get("tracker")) == ("session", "overhead_tags") for row in rows)   # the replay's own test
+    recorded = any(row.get("ran") == "session" and row.get("tracker") in ("overhead_tags", "constellation")
+                   for row in rows)   # the replay's own test
     if recorded:
         held["overhead"] = "track-readings.jsonl"
     elif held["overhead.jsonl"]:
         held["overhead"] = "overhead.jsonl"
-        if not held["page.json"] or refs is None:
+        if not held["page.json"]:
             raise MissingInputError(f"{run_dir}: overhead.jsonl holds marker corners, which read as a move only "
-                                    "against the print's layout: page.json and --refs <stencil references>")
+                                    "against the page layout: page.json")
     else:
         held["overhead"] = None
         missing.append("no overhead marker feed (neither overhead_tags rows in track-readings.jsonl nor a bag's "
@@ -562,12 +563,12 @@ def _placed(pr, tr):
     return Placed
 
 
-def _replayed(run_dir: Path, pr, tr, refs: Path | None):
+def _replayed(run_dir: Path, pr, tr):
     """page_replay's Run of the copy, its failures said as what the copy lacks."""
     import yaml
 
     try:
-        run = _placed(pr, tr)(run_dir, refs or Path())
+        run = _placed(pr, tr)(run_dir, Path())
     except (KeyError, TypeError, AttributeError, IndexError, yaml.YAMLError) as exc:
         raise ValueError(f"{run_dir}: the replay cannot read this copy ({type(exc).__name__}: {exc})") from exc
     if not run.segs:
@@ -769,8 +770,8 @@ def ledger_moves(run, pages: list[dict]) -> tuple[dict, str | None]:
 def read_copy(run_dir: Path, pr, tr, args) -> Copy:
     """One run copy, everything about it that needs no motion: what it holds, its replay, its captures' times,
     what it says of its session camera and the moves its ledger records."""
-    held, missing = inputs(run_dir, args.refs)
-    run = _replayed(run_dir, pr, tr, args.refs)
+    held, missing = inputs(run_dir)
+    run = _replayed(run_dir, pr, tr)
     rows, reasons = tr._read_jsonl(run_dir / "track.jsonl"), {}
     held_to_views(run_dir, run, rows)
     fits = tr.logged_fits(run_dir, rows, reasons)
@@ -1273,7 +1274,7 @@ def _checked(args) -> dict:
     for run_dir in args.runs:
         if not run_dir.is_dir():
             raise MissingInputError(f"{run_dir}: no such run copy")
-        inputs(run_dir, args.refs)
+        inputs(run_dir)
     gauges = {}
     for spec in args.gauge or ():
         camera, sep, path = spec.rpartition("=")
@@ -1371,7 +1372,6 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--tip", choices=tuple(TIPS), default="prefix",
                     help="the pen tip in the camera: fitted to the readings logged up to the first anchor and frozen "
                          "(default), the calibration file's, or fitted to the whole run (not held out)")
-    ap.add_argument("--refs", type=Path, help="the prints' stencil references, for a bag's overhead.jsonl")
     ap.add_argument("--tracker", default="skin_dense",
                     help="the tracker whose motions carry the print (--frames matches skin_dense alone)")
     ap.add_argument("--reset", choices=("move", "setup"), default="move",

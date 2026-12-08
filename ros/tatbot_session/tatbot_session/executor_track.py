@@ -22,7 +22,6 @@ from tatbot_session.executor_common import (
     SheetMoved,
     _dense,
     _median_pose,
-    _page_by_constellation,
     _tracked_path,
     _yaw,
 )
@@ -104,6 +103,10 @@ class _TrackMixin:
                 return None, True
         else:
             self._unread = 0
+        if verdict == "held" and (why := self._overhead_corroborates_held(program)):
+            self._reacquire_move(program, ledger, why, op["id"])
+            self._rehover(program, op, index, start, from_arc, ledger)
+            return None, True
         verdict = self._second_look(op, start, verdict, from_arc, ledger)
         if getattr(self, "_peel_reacquire_why", ""):
             return None, True
@@ -137,14 +140,78 @@ class _TrackMixin:
         self._reacquire(program, ledger, f"{why}: the sheet may be moving under it", op["id"])
         return True
 
+    def _constellation_in_plane_move(self, t_now: np.ndarray, points: np.ndarray) -> tuple[float, float]:
+        """In-plane (shift_m, |yaw_rad|) of overhead constellation pose `t_now` relative to `self.slid` at `points`,
+        projecting out out-of-plane Z/tilt noise so overhead range scatter never false-trips a still forearm."""
+        used = self.used()
+        slid = getattr(self, "slid", np.eye(4, dtype=float))
+        step = t_now @ np.linalg.inv(slid)
+        pts = np.atleast_2d(np.asarray(points, float))[:, :2]
+        at = used @ np.c_[pts, np.zeros(len(pts)), np.ones(len(pts))].T
+        diff_xy = used[:3, :2].T @ (step @ at - at)[:3]
+        shift = float(np.max(np.linalg.norm(diff_xy, axis=0)))
+        turn = abs(_yaw(np.linalg.inv(used) @ step @ used))
+        return shift, turn
+
+    def _overhead_corroborates_held(self, program: dict) -> str:
+        """Reason to retract immediately when a held wrist hover past stop_m is independently corroborated by a fresh
+        overhead in-plane reading past stop_m or MOVED_RAD; empty string otherwise."""
+        stop = self._track_stop_m()
+        if not stop or self.tracker is None:
+            return ""
+        jump = self.tracker.field.jump(self._jump_seen)
+        if jump <= stop:
+            return ""
+        since = max(getattr(self, "overhead_at", 0.0), getattr(self, "_wrist_led", -np.inf),
+                    getattr(self, "_still_from", -np.inf), self.clock.now() - self.WATCH_RECENT_S)
+        points = self._drawing(program)
+        if self._is_constellation_active(program):
+            poses = self._constellation_overhead_poses(since)
+            if not poses:
+                return ""
+            shift, turn = self._constellation_in_plane_move(poses[-1][1], points)
+            source = "fresh constellation overhead"
+        elif self.marks:
+            timed = self._fresh_skin_moves(since)
+            if not timed:
+                return ""
+            followed = self._followed()
+            move = timed[-1][1][2]
+            shift = float(geometry.apart(move, followed, points))
+            turn = abs(_yaw(np.linalg.inv(followed) @ move))
+            source = "fresh overhead"
+        else:
+            return ""
+        if shift <= stop and turn <= self.MOVED_RAD:
+            return ""
+        return (f"the hover read the print {jump * 1e3:.1f} mm off and {source} corroborates a "
+                f"{shift * 1e3:.1f} mm, {np.degrees(turn):.1f} deg sheet move")
+
+    def _second_look_m(self) -> float:
+        """Safe elevated height above hover standoff for a curved page's second view (_second_look): use page.track.look_m
+        (capped by LOOK_MAX_HEIGHT_M) and never descend below current tip clearance above the fitted surface."""
+        if not self._curved():
+            return 0.0
+        look = self._look_m() or 0.0
+        standoff = float((self.motion.get("approach") or {}).get("standoff_m", 0.010))
+        pen_h = max(0.0, float(self.pen.height_m)) if self.pen is not None else 0.0
+        max_look = max(0.0, self.LOOK_MAX_HEIGHT_M - (standoff + pen_h))
+        if self.camera is not None and self.kin is not None:
+            over = self._over(self.tcp(self.io.seed())[:3, 3])
+            if np.isfinite(over):
+                look = max(look, min(max(0.0, over - (standoff + pen_h)), max_look))
+        return look
+
     def _second_look(self, op: dict, start, verdict: str | None, from_arc: float, ledger,
                      first: bool = False) -> str | None:
         """A hover's held reading measured again from the second view (_second_view): its verdict there; any other
-        verdict as it is. `first`: the hover's first view (_look_again)."""
+        verdict as it is. On a curved page, travel at safe elevated height (_second_look_m) so an unconfirmed
+        possibly-moved skin is never approached at nominal standoff. `first`: the hover's first view (_look_again)."""
         if verdict != "held":
             return verdict
         view, at = self._second_view(op, start)
-        return self._measure_over(view, f"{op['id']}-hover2", at, None, from_arc, ledger, at_start=False, first=first)
+        return self._measure_over(view, f"{op['id']}-hover2", at, None, from_arc, ledger,
+                                  at_start=False, first=first, look=self._second_look_m())
 
     def _look_again(self, program: dict, op: dict, start, from_arc: float, ledger) -> bool:
         """A hover with a held reading to confirm looks from the second view first (over the stroke's start it would
@@ -163,56 +230,7 @@ class _TrackMixin:
             self._retracked = None
             self.event(Event.KIND_PAGE, "track: the wrist reads the print on the re-tracked page: it stands", op["id"])
             return False
-        if self._locate_carried(program, ledger, op["id"]):
-            return True
         self._reacquire(program, ledger, "no wrist reading of the print confirmed the re-tracked page", op["id"])
-        return True
-
-    # A re-tracked page no hover's reading confirmed is located again by the set-up's wrist views over it, once, before
-    # it is set up afresh: on a tilted mini stencil the overhead's pose, and the carry by it, stood 10-25 mm off the
-    # print, a hover that far off read one marker of the small tile or none, and each set-up after (1:27) put the print
-    # 9.8-12.8 mm off the overhead's pose by its wrist locate alone (2026-11-18). Its views stand higher than a hover and
-    # look for the markers they will see (wrist_locate): ~10 s.
-    def _locate_carried(self, program: dict, ledger, op_id: str) -> bool:
-        """Locate the re-tracked page with the tracker's wrist camera. Apply the wrist-only XY/yaw correction
-        from wrist_locate to the page and its field. A subsequent hover must confirm the placement.
-        False, and the caller sets the page up afresh, when tried once for this carry already, without the real wrist
-        or page.locate wrist, or when no view read the print."""
-        from tatbot_session import inspect as ins
-
-        locate = self.stack["page"].get("locate") or {}
-        cam = getattr(self.tracker, "cam", None)
-        if self._carry_located or not locate.get("wrist") or self.sensing.wrist != "real" or cam is None:
-            return False
-        self._carry_located = True
-        self.stop_preplan()
-        self.machine_off()
-        self.lift_off("lift before locating the re-tracked page", ledger)
-        self.tracker.drain(wait=True)
-        self._cam = cam   # lent to the views (setup_camera): the tracker keeps it
-        try:
-            _, record = self.wrist_locate(self.used(), locate, ledger, program, surface=self.surface())
-        finally:
-            self._cam = None
-        self.go_ready(ledger)
-        wrist = record.get("wrist")
-        if wrist is None:
-            return False
-        trim = geometry.translation(list(self.stack["page"].get("trim", {}).get(self.arm, [0.0, 0.0])))
-        step = np.linalg.inv(ins.correction_matrix(wrist["tx_m"], wrist["ty_m"], wrist["theta_rad"]))
-        self._drop_skin()
-        self.correction = self.correction @ trim @ step @ np.linalg.inv(trim)
-        self._chain_snap = self._correction = None
-        self._carry_unread = self.motion["pen"]["mode"] == "hover"
-        self.tracker.retracked(self.RETRACK_SHEET_M, self.RETRACK_SHEET_RAD)
-        self.page_record.update(used=self.used().tolist(), correction=self.correction.tolist())
-        if self.page_record.get("retracked"):
-            self.page_record["retracked"][-1]["located"] = [wrist["tx_m"], wrist["ty_m"], wrist["theta_rad"]]
-        ledger.append("page", self.arm, page=self.page_record, workspace=self.workspace())
-        self.event(Event.KIND_PAGE, f"track: no hover's reading confirmed the re-tracked page; the wrist's views over "
-                   f"it read the print {-wrist['tx_m'] * 1e3:+.1f} {-wrist['ty_m'] * 1e3:+.1f} mm "
-                   f"{-np.degrees(wrist['theta_rad']):+.1f} deg from it: the page moves by that, its skin with it, "
-                   "and a hover's reading is to confirm it", op_id)
         return True
 
     # A print the wrist camera has read nowhere in this goal (_hover_stop): an inking pen's hovers go on for the skin
@@ -263,7 +281,6 @@ class _TrackMixin:
         if cleared:   # the arm hides the markers: clear the overhead's view, wait up to MARKS_S for three fresh readings
             self.machine_off()
             self.clear_view(ledger)
-            self._rehome()
             at = self.clock.now()
             while len(self._fresh_skin_moves(at)) < 3 and self.clock.now() < at + self.MARKS_S and not self.stopping():
                 self.clock.sleep(1.0)
@@ -348,8 +365,9 @@ class _TrackMixin:
         raise RuntimeError(f"{op['id']}'s rehover required fresh setup {self.SETUP_MOVES} times: stroke withheld")
 
     def _skin_tilted(self, skin, read=None) -> str:
-        """Why `skin` tilts past SKIN_TILT_RAD off the surface in use (curved.skin_tilt), or ""."""
-        tilt = None if skin is None or self.surface() is None else curved.skin_tilt(self.surface(), skin)
+        """Why `skin` tilts past SKIN_TILT_RAD off the setup surface (curved.skin_tilt), or ""."""
+        surface = self.setup_surface() or self.surface()
+        tilt = None if skin is None or surface is None else curved.skin_tilt(surface, skin)
         if read is not None and self.surface_source is None:
             read["skin_tilt_rad"] = hold_record._finite(tilt)
         if tilt is not None:
@@ -637,7 +655,7 @@ class _TrackMixin:
                         f"the plan, which would carry this stroke {past * 1e3:.1f} mm onto the stencil's border", op["id"])
 
     def _measure_over(self, op: dict, name: str, plan_xy, travel, from_arc: float, ledger,
-                      *, at_start: bool = True, first: bool | None = None) -> str | None:
+                      *, at_start: bool = True, first: bool | None = None, look: float = 0.0) -> str | None:
         """Travel to the hover over op's start (the pre-planned travel first), then the tracker's verdict there; right
         after op's own hold (_stroke_hold), read where the hold left the arm over that start, with no travel: a lift
         then a travel back down to the same place was the owner's "high-low-high-low" (2026-11-19). `first`: the view
@@ -648,7 +666,7 @@ class _TrackMixin:
         if not held:
             snap = self.tracker.snapshot() if self.tracker.correcting else None
             planned = [travel] if travel is not None else []
-            self.move(lambda: planned.pop() if planned else self.plan_hover(op, self.io.seed(), snap, from_arc),
+            self.move(lambda: planned.pop() if planned else self.plan_hover(op, self.io.seed(), snap, from_arc, look),
                       P.PHASE_TRAVEL, f"{op['id']} hover", ledger)
             self.trim_end = 0.0   # a travel carries no pen trim
         first = at_start if first is None else first
@@ -702,7 +720,7 @@ class _TrackMixin:
         setup = self.page_overhead()
         if newest is not None and geometry.stale_page(newest[1], lost) is None:
             return self._past_reach(setup, newest[0])
-        since = self.node.measured_pages(self.arm, max(self.inked_at, self.overhead_at))
+        since = getattr(self.node, "measured_pages", lambda *a: [])(self.arm, max(self.inked_at, self.overhead_at))
         if since:
             return 2 * sum(self._past_reach(setup, pose) for pose in since) > len(since)
         return self._past_reach(setup, None)
@@ -1064,7 +1082,7 @@ class _TrackMixin:
 
     def _recent_poses(self) -> list:
         """The overhead's newest measured poses of the page (WATCH_POSES of them) since the page was set up."""
-        return self.node.measured_pages(self.arm, self.overhead_at)[-self.WATCH_POSES:]
+        return getattr(self.node, "measured_pages", lambda *a: [])(self.arm, self.overhead_at)[-self.WATCH_POSES:]
 
     def _slides(self) -> tuple[np.ndarray | None, list]:
         """(a page frame, the sheet's move since setup by each of the overhead's newest readings in it: the sheet now =
@@ -1112,8 +1130,14 @@ class _TrackMixin:
     def _is_constellation_active(self, program: dict | None = None) -> bool:
         if bool(getattr(getattr(self, "node", None), "page_pose_live", False)):
             return False
+        page = (getattr(self, "stack", None) or {}).get("page") or {}
+        if page.get("source") == "fixed":
+            return False
+        prog_kind = ((program or {}).get("page") or {}).get("kind")
         rec_source = (getattr(self, "page_record", None) or {}).get("source")
-        return _page_by_constellation(self.stack, program) or rec_source == "constellation"
+        return (page.get("source") == "constellation"
+                or prog_kind == "constellation"
+                or rec_source == "constellation")
 
     def _reacquire(self, program: dict, ledger, why: str, op_id: str = "") -> None:
         """Set the page up again mid-draw (the wrist camera is the page setup's while it runs) and start tracking
@@ -1285,6 +1309,8 @@ class _TrackMixin:
         left = max(last) if last else began
         return left if self.clock.now() - left >= retreat else None
 
+    REHOME_S = 5.0
+
     def _while_away(self, program: dict, gone: float, said: float, called: float,
                     reads=()) -> tuple[float, float, float]:
         """One look of the away wait (_settled_moves) at a sheet gone since `gone`: every REHOME_S, while no camera
@@ -1313,32 +1339,9 @@ class _TrackMixin:
         return (float("inf") if not back else back[0] + away["moving_s"]), said, called
 
     def _call_back(self, program: dict) -> bool:
-        """While the sheet is away (_settled_moves), every camera watches for it: the one sheet of the print in the
-        overhead's clear view within page.copies rehome_m of where the page stood is the page (_rehome); else a wrist
-        camera that reads the print from where the arm waits names the sheet at its reading to the bridge (its
-        page_at). True once the bridge was asked. The bridge follows a sheet only while each reading stands within
-        same_m of the last: a sheet put back ~50 mm off stayed lost in the overhead's plain view, and the wait would
-        never have ended (run 0d44, 2026-11-18)."""
-        if self._is_constellation_active(program):
-            return False
-        newest = self.node.camera_page(self.arm)
-        if newest is None or newest[1].get("source") != "lost":
-            return False
-        if self._rehome():
-            return True
-        reach = float((self.stack["page"].get("copies") or {}).get("rehome_m", 0.0))
-        found = self._wrist_sheet(program)
-        if not reach or found is None:
-            return False
-        role, xy, off = found
-        if off > reach:
-            self.event(Event.KIND_PAGE, f"{role} reads the print {off * 1e3:.0f} mm from where the page stood, past "
-                       f"page.copies rehome_m {reach * 1e3:.0f} mm: still waiting")
-            return False
-        self.node.choose_sheet(self.arm, xy)
-        self.event(Event.KIND_PAGE, f"{role} reads the print {off * 1e3:.0f} mm from where the page stood, from where "
-                   "the arm waits: the overhead's sheet there is the page")
-        return True
+        """Legacy multi-sheet stencil rehoming is retired under constellation tracking."""
+        del program
+        return False
 
     AWAY_FRAMES = 2   # each wrist camera's frames for a reading while the sheet is away (_wrist_sheet)
 
@@ -1451,44 +1454,9 @@ class _TrackMixin:
         return None
 
     def _wrist_sheet(self, program: dict) -> tuple[str, np.ndarray, float] | None:
-        """(camera role, the print's centre xy in the arm's base, its distance from the page in use's centre) by the
-        first wrist camera that places the print (_view_read) from where the arm stands; None when none reads it or no
-        wrist camera reads through this draw (tracks). The session camera is the tracker's while it tracks;
-        the further ones page.locate.cameras, as the set-up reads them (track.views)."""
+        """(camera role, the constellation centre in the arm's base, distance from used) from where the arm waits."""
         if self._is_constellation_active(program):
             return self._wrist_sheet_constellation(program)
-        from tatbot_session import inspect as ins
-
-        self._wrist_read = None
-        cam = getattr(self.tracker, "cam", None) if self.tracker is not None else None
-        if cam is None or not self.tracks():
-            return None
-        page, tile, q = self.stack["page"], self._print_tile(self.stack["page"].get("pattern_id")), self.io.measured()
-        if tile is None:
-            return None
-        cameras = [(ins.session_role() or "the session camera", cam, ins.camera_frame(self.arm))]
-        path = gauge.calibration_path(self.arm)
-        roles = (page.get("locate") or {}).get("cameras") or []
-        if roles and path.exists():
-            cameras += [(view["role"], other, view["frame"]) for view in track.views(self, roles, json.loads(
-                path.read_text())) if (other := track.view_camera(cam, view)) is not None]
-        used, grid = self.used(), (ins.page_extent(page["size_m"], 0.010 + self._away()["carry_m"]), 5.0)
-        for role, camera, frame in cameras:
-            if self.stopping():   # a fresh grab waits up to 5 s a frame: a cancel waited ~1 min on three a camera
-                return None       # (run c428, 2026-11-18)
-            try:
-                frames, _ = camera.grab_both(self.AWAY_FRAMES, fresh=True)
-            except RuntimeError:
-                continue
-            _, sol, _ = self._view_read(camera, frames, self.kin.frame(q, frame), used, tile, grid, self._curved(),
-                                        self.surface())
-            if sol is not None and sol.get("accepted", True):
-                at = (used @ np.linalg.inv(ins.correction_matrix(
-                    float(sol["tx_m"]), float(sol["ty_m"]), float(sol.get("theta_rad", 0.0)))))[:3, 3]
-                self._wrist_read = {"turn_rad": float(sol.get("theta_rad", np.nan)),
-                                    "rms_m": None if sol.get("rms_m") is None else float(sol["rms_m"]),
-                                    "markers": int(sol.get("markers") or 0)}
-                return role, at[:2], float(np.hypot(float(sol["tx_m"]), float(sol["ty_m"])))
         return None
 
     WRIST_STILL_READS = 3   # a move's wait: the wrist's reads from where the arm waits that agree on a still sheet

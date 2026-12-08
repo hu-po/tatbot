@@ -9,16 +9,15 @@ MODES = {"off", "shadow", "fused"}
 
 @dataclass(frozen=True)
 class Context:
-    """A tracking context. None records an unspecified stencil or tool in older evidence."""
+    """A tracking context. None records an unspecified tool in older evidence."""
     surface: str
     site: str
     contact: str
-    stencil: str | None = None
     tool: str | None = None
 
 
 CONTEXT_FIELDS = {field.name for field in fields(Context)}
-OPTIONAL_FIELDS = {"stencil", "tool"}
+OPTIONAL_FIELDS = {"tool"}
 
 
 def valid_context_value(key: str, value: object) -> bool:

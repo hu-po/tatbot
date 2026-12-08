@@ -8,24 +8,16 @@ it is absent nothing is imported, and the list's order never moves.
 """
 
 import importlib
+import importlib.util
 import pkgutil
 import sys
 
-from tatbot_cli.verbs import (  # noqa: F401
-    body,
-    core,
-    deploy,
-    drawingbot,
-    hardware,
-    ink,
-    live,
-    rig,
-    ros,
-    viewer,
-    vision,
-    web,
-    work,
-)
+_LISTED = ("body", "core", "deploy", "drawingbot", "hardware", "ink", "live", "rig", "ros", "viewer", "vision", "web",
+           "work")
+
+for _name in _LISTED:   # a checkout that leaves one out (the public export) skips it
+    if importlib.util.find_spec(f"{__name__}.{_name}") is not None:
+        importlib.import_module(f"{__name__}.{_name}")
 
 for _name in sorted(m.name for m in pkgutil.iter_modules(__path__)):
     if not _name.startswith("_") and f"{__name__}.{_name}" not in sys.modules:

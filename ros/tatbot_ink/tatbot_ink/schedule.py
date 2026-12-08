@@ -119,7 +119,7 @@ def line_per_dip(ops, resources) -> dict:
             current.append([])
         elif op['op'] == 'tool_change':
             current = None
-        elif current is not None:
+        elif op['op'] == 'stroke' and current is not None:
             points = np.asarray(op['points_m'], float)
             closing = float(np.linalg.norm(points[0] - points[-1])) if op.get('closed') else 0.0
             length_mm = (float(arc_lengths(points)[-1]) + closing) * 1000

@@ -2,9 +2,11 @@
 bridge. No ROS import: `ament_index_python` is used only when it is importable."""
 from __future__ import annotations
 
+import math
 import sys
 from pathlib import Path
 
+import numpy as np
 import yaml
 from tatbot_description import registration_path as registration_path
 from tatbot_description import repo_root
@@ -88,81 +90,26 @@ def world_from_arm_base(stack: dict, arm: str):
     return np.asarray(registration(path), float)
 
 
-def page_chooser(stack: dict, registrations: dict, pattern_id: str = ""):
-    """Start at this print's newest touch or sheet choice across the registered arms."""
-    from tatbot_bridge import page
-
-    pattern_id = pattern_id or stack["page"].get("pattern_id", "")
-    files = [(arm, matrix, live, chosen) for arm, matrix in registrations.items() if matrix is not None
-             for live, chosen in ((touched_path(arm), False), (chosen_path(arm), True))]
-    other_print, found = False, []
-    for arm, matrix, live, chosen in files:
-        own = print_path(live, pattern_id)
-        for path in (live, own) if own else (live,):
-            record = page.read_place(path)
-            if record is None or record.arm not in ("", arm):
-                continue
-            if pattern_id and record.pattern_id != pattern_id:
-                other_print = other_print or path == live   # a record of no known print counts as another's
-            elif (place := record.place(matrix)) is not None:
-                found.append(((record.mtime_ns, chosen, path != live), place))
-    if pattern_id and not found:
-        other_print = other_print or any(_keeps_another_print(live, arm, pattern_id) for arm, _, live, _ in files)
-    (_, chosen, _), place = max(found, key=lambda item: item[0], default=((0, False, False), None))
-    return page.PageChooser(stack["page"]["copies"], place=place, chosen=chosen, other_print=other_print)
+def rigid(value) -> np.ndarray:
+    """A finite rigid 4x4 matrix, or ValueError."""
+    m = np.asarray(value, float)
+    if (m.shape != (4, 4) or not np.isfinite(m).all() or not np.allclose(m[3], [0, 0, 0, 1], atol=1e-6)
+            or not np.allclose(m[:3, :3].T @ m[:3, :3], np.eye(3), atol=1e-6)
+            or not np.isclose(np.linalg.det(m[:3, :3]), 1.0, atol=1e-6)):
+        raise ValueError("pose is not a finite rigid 4x4 matrix")
+    return m
 
 
-def _keeps_another_print(live, arm: str, pattern_id: str) -> bool:
-    from tatbot_bridge.page import read_place
-
-    for path in live.parent.glob(f"{live.stem}-*{live.suffix}"):
-        record = read_place(path)
-        if record and record.arm in ("", arm) and record.pattern_id != pattern_id \
-                and path == print_path(live, record.pattern_id):
-            return True
-    return False
-
-
-def keep_places(arms) -> list[str]:
-    """Keep whole touch and choice records under their print IDs. Return any write failures."""
-    import os
-
-    from tatbot_bridge.page import read_place
-
-    failed = []
-    for path in (p for arm in arms for p in (touched_path(arm), chosen_path(arm))):
-        record = read_place(path)
-        kept = print_path(path, record.pattern_id) if record else None
-        if kept is None:
-            continue
-        part = kept.with_name(kept.name + ".part")
-        try:
-            previous = read_place(kept)
-            if previous and previous.pattern_id == record.pattern_id and previous.mtime_ns >= record.mtime_ns:
-                continue
-            part.write_bytes(record.data)
-            os.utime(part, ns=(record.mtime_ns, record.mtime_ns))
-            os.replace(part, kept)
-        except OSError as error:
-            failed.append(f"{path.name}: {error}")
-    return failed
-
-
-def print_path(path, pattern_id: str):
-    """One print's own copy of a record of the page's place (keep_places); None for an id no file can be named by."""
-    import re
-
-    return path.with_name(f"{path.stem}-{pattern_id}{path.suffix}") if re.fullmatch(r"[A-Za-z0-9_-]+", pattern_id) else None
-
-
-def touched_path(arm: str):
-    """The session's record of where the last accepted touches found the page in <arm>'s base."""
-    return log_root() / f"page-touched-{arm}.json"
-
-
-def chosen_path(arm: str):
-    """The bridge's record of the sheet last chosen as the page in <arm>'s base."""
-    return log_root() / f"page-chosen-{arm}.json"
+def covariance(translation_sigma_m: float, rotation_sigma_rad: float) -> list[float]:
+    """Row-major 6x6 (x y z rx ry rz): the sigmas squared on the diagonal; -1 when unknown."""
+    cov = [0.0] * 36
+    if not (math.isfinite(translation_sigma_m) and math.isfinite(rotation_sigma_rad)):
+        cov[0] = -1.0
+        return cov
+    for i in range(3):
+        cov[7 * i] = translation_sigma_m ** 2
+        cov[7 * (i + 3)] = rotation_sigma_rad ** 2
+    return cov
 
 
 def open_bus(endpoint: str):

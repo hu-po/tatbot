@@ -216,36 +216,7 @@ def ink_compile_repo(tmp_path):
 # arm goldens, its ink/palette inventory. A public checkout has none of those,
 # and a test that cannot run is a SKIP, not a failure — the same contract
 # scripts/check keeps for a node that lacks a toolchain.
-DEPLOYMENT_FILES: dict[str, tuple[str, ...]] = {
-    "test_estop_launchers": ("config/nodes.json",),
-    "test_evidence_replay": ("internal/evidence/sheet_replay.py", "internal/evidence/page_replay.py",
-                             "internal/evidence/tile_forearm_frames.py"),
-    "test_fiducial_inventory": ("config/fiducials.json",),
-    "test_plans_archive": ("scripts/plans_archive.py",),
-    "test_ink_spec": ("config/palette.yaml",),
-    "test_loop_coord_ctl": ("internal/loop/coord_ctl.py",),
-    "test_loop_coord_health": ("internal/loop/coord_health.py", "internal/loop/coord_ctl.py", "config/nodes.json"),
-    "test_loop_models": ("internal/loop/models.py",),
-    "test_loop_panel": ("internal/loop/panel.py",),
-    "test_loop_quota": ("internal/loop/quota.py",),
-    "test_loop_rig_queue": ("internal/loop/rig_queue.py",),
-    "test_loop_usage_ledger": ("internal/loop/usage_ledger.py",),
-    "test_page_replay": ("internal/evidence/page_replay.py",),
-    "test_station_cli_contract": ("station/.opencode/plugins/tatbot-robot.ts",),
-    "test_fleet_service_units": ("config/nodes.json", "config/systemd/tatbot-trackd.service"),
-    "test_palette_geometry": ("config/palette_geometry.json", "config/palette.yaml"),
-    "test_palette_tag_adopt": ("config/palette_geometry.json",),
-    "test_probe_calibration_adopt": ("config/workspace.yaml",),
-    "test_cartridge_fit": ("config/workspace.yaml",),
-    "test_ros_cartridge": ("config/workspace.yaml",),
-    "test_ros_palette": ("config/palette.yaml",),
-    "test_wrist_mount_geometry": ("rust/visiond/config/vision.toml",),
-    "test_profile": ("config/profiles/tatbot.json",),
-    "test_runlog": ("config/nodes.json",),
-    "test_station_preview": ("station/bin/station-preview",),
-    "test_tool_spec": ("config/workspace.yaml",),
-    "test_wrist_tap": ("config/workspace.yaml",),   # tatbot_session.inspect resolves the repo at import
-}
+DEPLOYMENT_FILES: dict[str, tuple[str, ...]] = {}   # none now: such modules stay out of the export
 
 _unconfigured = {
     stem: absent
@@ -262,8 +233,6 @@ collect_ignore += [f"{stem}.py" for stem in _unconfigured]
 # silently, which is the right direction for that mistake.
 NEEDS_FLEET = {
     "test_dashdash_passthrough_reaches_the_launcher_untouched",
-    "test_hold_and_status_subprocess_exit_5_with_failing_nvidia_smi",
-    "test_every_display_piece_in_the_fleet_map_is_part_station",
     "test_hop_carries_autonomous_motion_over_a_tty",
     "test_hop_refuses_a_node_without_a_checkout",
     "test_hop_uses_the_canonical_ssh_target_and_no_hop",
@@ -286,36 +255,16 @@ NEEDS_FLEET = {
 # that assert those verbs, read private CLI bookkeeping, or read one measured
 # file the rest of their module does not need, only make sense where it exists.
 NEEDS_PRIVATE_TOOLING: dict[str, tuple[str, ...]] = {
-    "test_camera_unit_uses_the_selected_manifest_node": ("config/systemd/tatbot-visiond-d405.service",),
+    "test_service_passes_an_exact_sensor_selection_before_running_capture": ("scripts/fleet_service.sh",),
     "test_live_manifest_puts_both_wrist_cameras_on_the_xarm_under_one_owner": ("rust/visiond/config/vision.toml",),
-    "test_the_ros_node_must_reach_the_controller_of_the_arm_stack_yaml_draws_with": ("config/profiles/tatbot.json",),
     # These compile a bundle or a lab plan against the deployment's palette: its slots and the caps in them. The
     # lab's also place on its measured page (NEEDS_WORKSPACE).
     "test_bundle_carries_each_layer_and_draws_what_the_separation_drew": ("config/palette.yaml",),
     "test_rebundling_clears_stale_layers_program_files_and_previews": ("config/palette.yaml",),
-    "test_read_refuses_incomplete_frame_pairs_before_recording_a_cell": ("config/palette.yaml",),
-    # These check a stencil's codes against the tags the deployment's rig wears.
-    "test_the_packed_sheet_is_an_installable_36h11_reference_clear_of_the_rigs_own_tags": ("config/fiducials.json",),
-    "test_the_36h11_forearm_tile_is_an_installable_grid_read_as_a_forearm": ("config/fiducials.json",),
     "test_position_and_ink_substrate_reach_the_program": ("config/palette.yaml",),
     "test_run_bundles_drawn_designs_and_lists_sketches_as_waiting": ("config/palette.yaml",),
     "test_one_load_gives_every_design_the_same_caps_by_combined_line": ("config/palette.yaml",),
     "test_poses_put_designs_at_their_own_places_on_one_page": ("config/palette.yaml",),
-    "test_a_plan_draws_light_to_dark_one_cell_a_trial": ("config/palette.yaml",),
-    "test_a_trial_dips_at_its_own_cadence_or_the_datasheets": ("config/palette.yaml",),
-    "test_a_trial_drains_its_dips_over_the_cap": ("config/palette.yaml",),
-    "test_the_dip_card_is_one_run_of_the_mark_the_carry_and_a_ladder_of_each_dip_setting": ("config/palette.yaml",),
-    "test_a_sheet_once_spent_sends_trials_to_the_next": ("config/palette.yaml",),
-    "test_a_sheet_is_one_skin_whichever_study_drew_on_it": ("config/palette.yaml",),
-    "test_capture_photographs_every_cell_and_after_aims_by_the_before_page": ("config/palette.yaml",),
-    "test_a_capture_at_a_chosen_sheet_aims_by_the_overhead_and_after_keeps_that_sheet": ("config/palette.yaml",),
-    "test_a_rest_view_capture_sends_no_points": ("config/palette.yaml",),
-    "test_an_overhead_only_capture_touches_no_arm_and_a_dry_one_changes_no_trial": ("config/palette.yaml",),
-    "test_a_lab_run_photographs_draws_with_its_cartridge_stated_photographs_again_and_reads": ("config/palette.yaml",),
-    "test_a_failed_step_stops_the_run_and_from_resumes_it_with_what_came_before": ("config/palette.yaml",),
-    "test_draw_retry_command_keeps_the_sheet_stroke_ends_and_stencil": ("config/palette.yaml",),
-    "test_missing_before_views_records_the_failed_after_step": ("config/palette.yaml",),
-    "test_draw_exception_preserves_recorded_draw_and_omits_retry_command": ("config/palette.yaml",),
     # These shade or fill with a cartridge's needle layout: round liner or magnum is in the simulator's private tool
     # file (named here), and the layout's geometry in its private package (python/tatbot_site, needle/groups.py).
     "test_cli_shade_writes_a_render_a_preview_program_and_a_report": ("config/sim2/tools/lutin-3rl-bugpin.yaml",),
@@ -346,40 +295,16 @@ NEEDS_WORKSPACE = {
     "test_separating_stock_art_after_generated_art_drops_the_previous_prompt",
     "test_plan_without_dbv3_writes_target_jobs_and_report",
     "test_a_brief_with_several_placements_separates_each_in_drawing_order",
-    "test_a_plan_draws_light_to_dark_one_cell_a_trial",
-    "test_a_trial_dips_at_its_own_cadence_or_the_datasheets",
-    "test_a_trial_drains_its_dips_over_the_cap",
-    "test_the_dip_card_is_one_run_of_the_mark_the_carry_and_a_ladder_of_each_dip_setting",
-    "test_a_sheet_once_spent_sends_trials_to_the_next",
-    "test_a_sheet_is_one_skin_whichever_study_drew_on_it",
     "test_one_failing_placement_does_not_stop_the_rest",
-    "test_capture_photographs_every_cell_and_after_aims_by_the_before_page",
     "test_a_design_past_the_page_is_refused_before_dbv3_and_leaves_its_report",
-    "test_a_capture_at_a_chosen_sheet_aims_by_the_overhead_and_after_keeps_that_sheet",
-    "test_a_rest_view_capture_sends_no_points",
-    "test_an_overhead_only_capture_touches_no_arm_and_a_dry_one_changes_no_trial",
-    "test_a_lab_run_photographs_draws_with_its_cartridge_stated_photographs_again_and_reads",
-    "test_a_failed_step_stops_the_run_and_from_resumes_it_with_what_came_before",
-    "test_draw_retry_command_keeps_the_sheet_stroke_ends_and_stencil",
-    "test_missing_before_views_records_the_failed_after_step",
-    "test_draw_exception_preserves_recorded_draw_and_omits_retry_command",
     "test_the_entry_point_reaches_the_page_check",
     "test_planning_past_the_page_only_says_so",
-    "test_separate_fits_a_design_to_the_print",
+    "test_separate_fits_a_design_to_the_frame",
     "test_separate_with_no_drawable_layers_plans_only_without_app_and_refuses_build",
     "test_tiles_separates_a_tile_round_into_the_corpus_at_the_tile",
     "test_tiles_takes_named_designs_and_lists_one_that_fails",
-    "test_a_design_filling_the_tile_is_fitted_down_to_what_its_markers_carry",
-    "test_allow_marker_loss_keeps_the_widest_the_page_holds",
-    "test_the_compiled_programs_count_has_the_last_word",
-    "test_a_design_no_size_of_which_keeps_the_markers_is_refused",
-    "test_a_print_without_markers_is_fitted_to_its_page_alone",
     "test_offset_settings_are_refused_without_the_offset_fill",
     # These resolve the stack's checkout, which is found by its measured page.
-    "test_trials_at_different_voltages_are_different_runs_each_setting_its_supply",
-    "test_a_lab_run_sets_its_voltage_before_the_draw_and_puts_the_studys_back_after",
-    "test_a_failed_draw_still_puts_the_voltage_back",
-    "test_a_supply_that_cannot_be_set_stops_the_run_before_any_ink",
     "test_tip_follows_the_pen_axis_and_a_run_gives_back_its_own_gauge_tip",
 }
 

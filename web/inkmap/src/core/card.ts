@@ -1,4 +1,4 @@
-/** The placement card: one printable page per placement, for whoever lays the stencil. It is where a placement's
+/** The placement card: one printable page per placement, for whoever marks the skin. It is where a placement's
  *  anchor and rotation reach the skin, since the brief's strokes are made flat and the robot draws on a page. */
 import type { PlacementGuide } from "./landmarks.ts";
 
@@ -48,7 +48,7 @@ function section(card: CardSection, index: number, total: number): string {
   const { guide, tile, sizeMm } = card;
   const rows: [string, string][] = [
     ["Size", `${sizeMm[0].toFixed(1)} × ${sizeMm[1].toFixed(1)} mm${card.mirror ? ", mirrored" : ""}`],
-    ["Stencil", `${tile.name} tile, ${tile.sizeMm[0]} × ${tile.sizeMm[1]} mm${tile.fits ? "" : " (the design does not fit it)"}`],
+    ["Page frame", `${tile.name} frame, ${tile.sizeMm[0]} × ${tile.sizeMm[1]} mm${tile.fits ? "" : " (the design does not fit it)"}`],
     ...guide ? [
       ["Lay it", guide.landmarks.map(({ name, distanceMm }) => `about ${distanceMm} mm from the ${name}`).join(", ") || "by eye"],
       ["Turn", turnWords(guide.top)],

@@ -2,8 +2,8 @@
 // (xArm-CPLUS-SDK, BSD-3-Clause, THIRD_PARTY.md) in servo mode: the 400 Hz control thread only writes the latest
 // pose into a slot, and a sender thread one priority below it sends that slot every 4 ms with set_servo_angle_j, a
 // TCP round trip, holding by resending the same pose. State comes from the controller's report streams through our
-// own parser (xarm_report.hpp): the real-time stream for the joints, the normal stream for errors and the stored
-// settings.
+// own parser (xarm_report.hpp): the real-time stream for the joints, the rich stream for errors, stored settings and
+// motor temperatures.
 //
 // Nothing is cleared or powered behind the operator's back. connect() (the stack's start, or a wake after a landing)
 // opens the session and reads, never writes. set_position_mode() (every activation) is the explicit wake: it clears a
@@ -109,7 +109,7 @@ public:
       api_.reset();
       throw std::runtime_error("no xArm controller answering at " + o_.ip);
     }
-    for (auto [port, fd] : {std::pair{xarm::kRealtimePort, &realtime_fd_}, std::pair{xarm::kNormalPort, &normal_fd_}}) {
+    for (auto [port, fd] : {std::pair{xarm::kRealtimePort, &realtime_fd_}, std::pair{xarm::kRichPort, &normal_fd_}}) {
       *fd = open_report(o_.ip, port, kFirstFrameS);
     }
     connected_at_ = Clock::now();
@@ -140,6 +140,7 @@ public:
     fb.q = realtime_.q;
     fb.qd = realtime_.qd;
     fb.effort = realtime_.torque;
+    fb.rotor_temp = normal_.temperatures;
     fb.controller_id = realtime_frames_;
     fb.controller_us = realtime_.timestamp_us;
     return fb;

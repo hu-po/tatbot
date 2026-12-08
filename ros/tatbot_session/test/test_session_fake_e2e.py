@@ -61,6 +61,7 @@ def graph(tmp_path_factory):
     tmp = tmp_path_factory.mktemp("fake_e2e")
     port = sg.free_port(socket.SOCK_DGRAM)
     stack = sg.base_stack(hardware="fake", flight_path=str(tmp))
+    stack["page"]["fixed"]["xarm"]["xyz"][2] = 0.040
     stack["estop"].update(source="udp", udp_port=port, relay_addr="127.0.0.1")
     urdf = _fake_urdf(stack)
     pico = Pico(port)

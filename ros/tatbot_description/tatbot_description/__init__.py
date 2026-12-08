@@ -132,7 +132,7 @@ def robot_description(repo: str | Path | None = None, *, arms, hardware: str | N
 
     registrations: {arm: path to arm-registration-<arm>-current.json, or a 4x4 world_from_arm_base}.
         An arm without one hangs at its nominal URDF mount (world = the URDF root); the
-        launch allows that only when the page is not the camera-tracked stencil (or the arm not real).
+        launch allows that only when the page is not camera-tracked constellation (or the arm not real).
     hardware: None (kinematics only) | "mock" | "fake" | "real" | "sim" -> <ros2_control> per arm via xacro.
     ros2_control: the effective stack.yaml dict (launch overrides applied, plus "flight_path") that
         hardware_params() reads; None = the checkout's stack.yaml.

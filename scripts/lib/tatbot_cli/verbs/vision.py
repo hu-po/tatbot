@@ -1,12 +1,8 @@
-"""vision — cameras, tracking, stencils, deploy."""
+"""vision — cameras, tracking, deploy."""
 
 from __future__ import annotations
 
 import os
-
-import stencil_generate
-import stencil_reference
-import stencil_tile
 
 from tatbot_cli import nodes
 from tatbot_cli.registry import MUTATES_CONFIG, OFFLINE, REMOTE, SENSOR, Plan, RoleFrom, verb
@@ -31,36 +27,8 @@ def depth_compare(ctx, ns, rest):
                       ctx.path('scripts/vision/depth_compare.py'), *args])
 
 
-# The throwaway uv environments' exact pins: the stencil renderer's, which the tests run (Pillow is
-# stencil_tile.PILLOW_REQUIREMENT).
-NUMPY, OPENCV = "numpy==2.5.3", "opencv-python-headless==5.0.0.93"
-
-
-@verb(effects=('read_files', 'write_files', 'start_process'), visibility="public",
-      noun="vision", verb="stencil generate", tier=OFFLINE, output="json",
-      summary="generate the skin stencil: a fiducial tile of AprilTag markers with its 300 dpi print",
-      wraps=("scripts/lib/stencil_generate.py", "scripts/lib/stencil_tile.py"), args=stencil_generate.add_arguments,
-      example=("--preset", "silicone", "--seed", "0", "--output", "~/tatbot-logs/stencils/silicone-tile-0"),
-      doc="docs/stencil-frames.md",
-      invariants=("Writes the artwork (stencil.png, tile.json, settings.json, tracking.json) into --output and the "
-                  "printable PNG into its print/ locally; first use may download the pinned numpy, Pillow and OpenCV "
-                  "environment.",
-                  "Every code on a sheet is distinct; the same layout and seed reproduce the print."))
-def stencil_generate_frame(ctx, ns, rest):
-    stencil_generate.validate(ns)
-    return Plan(argv=["uv", "run", "--no-project", "--python", "3.12", "--with", NUMPY,
-                      "--with", stencil_tile.PILLOW_REQUIREMENT, "--with", OPENCV,
-                      "python", ctx.path("scripts/lib/stencil_generate.py"), *stencil_generate.forward(ns), *rest])
-
-
-@verb(effects=('read_files', 'write_files', 'start_process'), noun="vision", verb="stencil reference", visibility="public",
-      tier=OFFLINE, output="json", args=stencil_reference.add_arguments,
-      summary="write tracking.json beside the stencil artwork. Add --install to copy the reference to this node's observer",
-      wraps=("scripts/lib/stencil_reference.py",), doc="docs/stencil-frames.md",
-      example=("--settings", "stencil/settings.json"))
-def stencil_reference_export(ctx, ns, rest):
-    return py(ctx, "scripts/lib/stencil_reference.py", "--settings", ns.settings,
-              *(["--install"] if ns.install else []))
+# The throwaway uv environments' exact pins for generating the wrist-tag print sheet.
+NUMPY, OPENCV, PILLOW = "numpy==2.5.3", "opencv-python-headless==5.0.0.93", "Pillow==13.0.0"
 
 
 # --- tags ------------------------------------------------------------------------
@@ -82,7 +50,7 @@ def tags_print(ctx, ns, rest):
     # cv2 lives on no operator node (the vision venv has numpy only; cv2 is on the camera node), and the
     # sheet is a tracked file in THIS checkout — so a throwaway uv env, not a hop.
     return Plan(argv=["uv", "run", "--no-project", "--with", OPENCV, "--with", NUMPY,
-                      "--with", stencil_tile.PILLOW_REQUIREMENT, "python", ctx.path("scripts/vision/generate_wrist_tags.py"),
+                      "--with", PILLOW, "python", ctx.path("scripts/vision/generate_wrist_tags.py"),
                       *rest],
                 notes=["renders with a throwaway uv env (opencv-python-headless, Pillow): first run downloads it"])
 

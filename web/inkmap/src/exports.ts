@@ -18,7 +18,7 @@ import { downloadJson, downloadText } from "./core/download.ts";
 import { estimateCost, formatMinutes } from "./core/estimate.ts";
 import { inkById } from "./core/inks.ts";
 import { placementGuide } from "./core/landmarks.ts";
-import { overflowMm, STENCIL_TILES } from "./core/tiles.ts";
+import { overflowMm, PAGE_FRAMES } from "./core/tiles.ts";
 import { parseProject, MAX_PROJECT_BYTES } from "./core/project.ts";
 import { validatePlacementFile } from "./core/schema.ts";
 import type { DesignMeta } from "./core/schema.ts";
@@ -66,13 +66,13 @@ export async function importRenders(input: FileList | readonly File[] | null | u
   } catch (error) { notice("Robot render", error); }
 }
 
-/** One printable page per placement, for whoever lays the stencil: `core/card.ts`. */
+/** One printable page per placement, for whoever marks the skin: `core/card.ts`. */
 export async function exportCard(): Promise<void> {
   useUi.getState().setNotice(null);
   try {
     const state = useStore.getState();
     const brief = await state.toBrief();
-    const tile = STENCIL_TILES.find((item) => item.id === useUi.getState().tile)!;
+    const tile = PAGE_FRAMES.find((item) => item.id === useUi.getState().tile)!;
     const sections = await Promise.all(state.placements.map(async (placement): Promise<CardSection> => {
       const record = brief.art[placement.design_id];
       const profile = await artProfile(record);

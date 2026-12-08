@@ -159,8 +159,8 @@ class MockBackend:
             blockers.append(f"arm is latched ({d.arm_latched_reason})")
         if self.held_over_skin_reason and not self.landed:
             blockers.append("arm holds over skin after refused landing (clear needles before landing)")
-        if d.stencil_lost:
-            blockers.append("overhead camera does not see the stencil")
+        if d.page_lost:
+            blockers.append("overhead camera does not see the constellation")
         if self.active_draw and self.active_draw.status in ("running", "held"):
             blockers.append("a drawing is running")
         if self.active_calibrate and self.active_calibrate.status == "running":
@@ -172,7 +172,7 @@ class MockBackend:
             latch_reason=d.arm_latched_reason or "none",
             landed=self.landed,
             held_over_skin_reason=self.held_over_skin_reason if not self.landed else None,
-            stencil_visible=not d.stencil_lost,
+            page_visible=not d.page_lost,
             ready_to_draw=not blockers and not d.hardware_unreachable,
             blockers=blockers,
         )
@@ -202,7 +202,7 @@ class MockBackend:
             recent_events=self.events[-5:],
         )
 
-    def robot_state(self, detail: Literal["summary", "hardware", "stencil"] = "summary") -> RobotStateResult:
+    def robot_state(self, detail: Literal["summary", "hardware", "page"] = "summary") -> RobotStateResult:
         state = self.live_state()
         if not state.reachable:
             return RobotStateResult(
@@ -217,8 +217,8 @@ class MockBackend:
             report = self._hardware_report(state)
             code = 0 if state.arm.estop_ok and state.arm.stack_up else 1
             return RobotStateResult(ok=code == 0, detail=detail, state=state, report=report, exit_code=code)
-        if detail == "stencil":
-            return self._stencil_report(state)
+        if detail == "page":
+            return self._page_report(state)
         summary = "Ready to draw." if state.arm.ready_to_draw else f"Not ready: {'; '.join(state.arm.blockers)}."
         return RobotStateResult(ok=True, detail=detail, state=state, report=summary, exit_code=0)
 
@@ -226,7 +226,7 @@ class MockBackend:
         lines = [
             f"drawing stack: {'READY' if state.arm.ready_to_draw else 'NOT READY'}",
             f"arm: {'landed' if state.arm.landed else 'awake'} | e-stop: {'ok' if state.arm.estop_ok else 'PRESSED'}",
-            f"overhead camera: {'tracking stencil' if state.arm.stencil_visible else 'stencil NOT visible'}",
+            f"overhead camera: {'tracking constellation' if state.arm.page_visible else 'constellation NOT visible'}",
         ]
         if self.disruptions.wrist_camera_dropped:
             lines.append(f"wrist camera warning: {self.disruptions.wrist_camera_dropped} stream absent")
@@ -236,21 +236,21 @@ class MockBackend:
             )
         return "\n".join(lines)
 
-    def _stencil_report(self, state: LiveState) -> RobotStateResult:
-        if not state.arm.stencil_visible:
+    def _page_report(self, state: LiveState) -> RobotStateResult:
+        if not state.arm.page_visible:
             return RobotStateResult(
                 ok=False,
-                detail="stencil",
+                detail="page",
                 state=state,
-                report="stencil not tracked: 0 of 5 samples in 5 s (check skin placement and lighting)",
+                report="constellation not tracked: 0 of 5 samples in 5 s (check skin placement and lighting)",
                 exit_code=1,
-                error="stencil not visible to overhead camera",
+                error="constellation not visible to overhead camera",
             )
         return RobotStateResult(
             ok=True,
-            detail="stencil",
+            detail="page",
             state=state,
-            report="stencil tracked: 5 of 5 samples in 5 s, steady to 0.1 mm (within normal 1-3 mm setup band)",
+            report="constellation tracked: 5 of 5 samples in 5 s, steady to 0.1 mm (within normal 1-3 mm setup band)",
             exit_code=0,
         )
 

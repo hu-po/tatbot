@@ -13,6 +13,7 @@ from typing import Any
 
 import httpx
 import mcp.types as types
+import pytest
 import uvicorn
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
@@ -295,6 +296,11 @@ async def test_kiosk_scene_stream_keys_chat_stream_and_shared_bodies():
             locked_real = await c.post("/api/key", json={"key": "down"})
             assert locked_real.status_code == 409
 
+            # Display-only reacquire resets cached constellation memory & increments epoch.
+            reacq = await c.post("/api/scene/reacquire")
+            assert reacq.status_code == 200 and reacq.json()["ok"] is True
+            assert reacq.json()["epoch"] >= 2
+
 
 def test_live_scene_bridge_constellation_target_ee_and_ros_streams():
     bridge = LiveSceneBridge(auto_connect=False)
@@ -327,14 +333,12 @@ def test_live_scene_bridge_constellation_target_ee_and_ros_streams():
     f_pruned = bridge.step(now_s=10.0)
     assert f_pruned["fiducials"] == []
 
-    # 3) Stencild world_from_target (raw 4x4 list) applies TARGET_FROM_PAGE diag(1,-1,-1,1),
-    # and trackd EE raw 4x4 pose resolves into page-local fallback TCP.
-    bridge.ingest_target(
+    # 3) Authoritative ROS plan world_from_page and trackd EE raw 4x4 pose resolve into page-local fallback TCP.
+    bridge.ingest_ros_plan(
         {
-            "payload": {
-                "source": "measured",
-                "world_from_target": [[1, 0, 0, 0.2], [0, -1, 0, 0.1], [0, 0, -1, 0.7], [0, 0, 0, 1]],
-            }
+            "version": 1,
+            "run_id": "run-live-0",
+            "world_from_page": [[1, 0, 0, 0.2], [0, 1, 0, 0.1], [0, 0, 1, 0.7], [0, 0, 0, 1]],
         },
         now_s=20.0,
     )
@@ -375,7 +379,123 @@ def test_live_scene_bridge_constellation_target_ee_and_ros_streams():
     assert f_ros["phase"] == "DRAW" and f_ros["telemetry"]["ros_stream_live"] is True
     assert f_ros["controls"]["active"] is True and f_ros["tcp"]["contact"] is True
 
+    # 5) Default site is forearm:left; site_hint updates until operator manually selects a site.
+    fresh = LiveSceneBridge(auto_connect=False)
+    assert fresh.plan_payload()["site"]["id"] == "forearm:left"
+    fresh.ingest_ros_plan({"version": 1, "run_id": "run-w", "site_hint": "wrist:left"}, now_s=1.0)
+    assert fresh.plan_payload()["site"]["id"] == "wrist:left"
+    fresh.set_site("scalp")
+    fresh.ingest_ros_plan({"version": 2, "run_id": "run-w2", "site_hint": "forearm:left"}, now_s=2.0)
+    assert fresh.plan_payload()["site"]["id"] == "scalp"
 
+    # 6) Partially occluded constellation tags stay in nominal memory while outlier table tags are ignored.
+    wfp = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.7], [0.0, 0.0, 0.0, 1.0]]
+    fresh.ingest_ros_plan({"version": 3, "run_id": "run-c", "world_from_page": wfp}, now_s=3.0)
+    left_q = [[-0.07, -0.01, 0.70], [-0.058, -0.01, 0.70], [-0.058, 0.002, 0.70], [-0.07, 0.002, 0.70]]
+    right_q = [[0.06, -0.01, 0.70], [0.072, -0.01, 0.70], [0.072, 0.002, 0.70], [0.06, 0.002, 0.70]]
+    table_q = [[-0.18, 0.04, 0.58], [-0.168, 0.04, 0.58], [-0.168, 0.052, 0.58], [-0.18, 0.052, 0.58]]
+    fresh.ingest_constellation(
+        {"payload": {"source": "measured", "corners_world": {"415": left_q, "470": right_q, "285": table_q}}},
+        now_s=4.0,
+    )
+    nominal_ids = [t["id"] for t in fresh.plan_payload()["fiducials_nominal"]]
+    assert nominal_ids == [415, 470]
+    # Even if tag 415 is occluded for >6s while 470 stays visible, nominal memory keeps both edges.
+    fresh.ingest_constellation({"payload": {"source": "measured", "corners_world": {"470": right_q}}}, now_s=12.0)
+    assert [t["id"] for t in fresh.plan_payload()["fiducials_nominal"]] == [415, 470]
+
+    # 7) Physically impossible false-positive quads (36 mm / 6 mm) are dropped before anchor & tag updates.
+    bogus_big = [[0.0, 0.0, 0.70], [0.036, 0.0, 0.70], [0.036, 0.036, 0.70], [0.0, 0.036, 0.70]]
+    bogus_tiny = [[0.01, 0.01, 0.70], [0.015, 0.01, 0.70], [0.015, 0.015, 0.70], [0.01, 0.015, 0.70]]
+    fresh.ingest_constellation(
+        {
+            "payload": {
+                "source": "measured",
+                "corners_world": {"470": right_q, "901": bogus_big, "902": bogus_tiny},
+            }
+        },
+        now_s=13.0,
+    )
+    live_ids = [t["id"] for t in fresh.step(now_s=13.0)["fiducials"]]
+    assert 470 in live_ids and 901 not in live_ids and 902 not in live_ids
+
+    # 8) Idle stale memory expires after 10 s unseen, coherent arm moves evict ghosts immediately,
+    #    stale IDLE ros_plan nominals are bypassed when live tags diverge, and reacquire() wipes cleanly.
+    b = LiveSceneBridge(auto_connect=False)
+    wfp_id = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.7], [0.0, 0.0, 0.0, 1.0]]
+
+    def _q(cx: float, cy: float, cz: float = 0.70, sz: float = 0.012) -> list[list[float]]:
+        h = sz * 0.5
+        return [[cx - h, cy + h, cz], [cx + h, cy + h, cz], [cx + h, cy - h, cz], [cx - h, cy - h, cz]]
+
+    old_nom = [
+        {"id": 415, "family": "tag36h11", "size_m": 0.02, "center_m": [-0.05, 0.0, 0.0], "corners_m": _q(-0.05, 0.0, 0.0, 0.02)},
+        {"id": 458, "family": "tag36h11", "size_m": 0.012, "center_m": [-0.075, 0.0, 0.0], "corners_m": _q(-0.075, 0.0, 0.0)},
+    ]
+    b.ingest_ros_plan({"version": 1, "run_id": "run-old", "world_from_page": wfp_id, "fiducials_nominal": old_nom}, now_s=1.0)
+    assert [t["id"] for t in b.plan_payload()["fiducials_nominal"]] == [415, 458]
+
+    # Live tags moved 110 mm from the old idle ros_plan -> stale plan bypassed, ghost #458 disappears immediately.
+    b.ingest_constellation(
+        {"payload": {"source": "measured", "corners_world": {"415": _q(0.06, 0.0, 0.70, 0.02), "460": _q(0.04, 0.0, 0.70)}}},
+        now_s=2.0,
+    )
+    assert [t["id"] for t in b.plan_payload()["fiducials_nominal"]] == [415, 460]
+    epoch_after_stale = b.step(now_s=2.1)["telemetry"]["constellation_epoch"]
+    assert epoch_after_stale >= 2
+
+    # Periodic keyframe republish of the SAME idle run_id/version must NOT bring stale ghosts back.
+    b.ingest_ros_plan({"version": 1, "run_id": "run-old", "world_from_page": wfp_id, "fiducials_nominal": old_nom}, now_s=2.5)
+    assert [t["id"] for t in b.plan_payload()["fiducials_nominal"]] == [415, 460]
+
+    # Add tag #469, then hide it for > 10 s while #415/#460 stay live -> #469 evicted from idle nominal memory.
+    b.ingest_constellation(
+        {"payload": {"source": "measured", "corners_world": {"415": _q(0.06, 0.0, 0.70, 0.02), "460": _q(0.04, 0.0, 0.70), "469": _q(-0.08, 0.0, 0.70)}}},
+        now_s=3.0,
+    )
+    assert [t["id"] for t in b.plan_payload()["fiducials_nominal"]] == [415, 460, 469]
+    b.ingest_constellation(
+        {"payload": {"source": "measured", "corners_world": {"415": _q(0.0605, 0.0, 0.70, 0.02), "460": _q(0.0402, 0.0, 0.70)}}},
+        now_s=14.0,
+    )
+    assert [t["id"] for t in b.plan_payload()["fiducials_nominal"]] == [415, 460]
+
+    # Per-tag rolling stability stats report seen_pct and rms_mm.
+    b.ingest_constellation(
+        {"payload": {"source": "measured", "corners_world": {"415": _q(0.061, 0.0, 0.70, 0.02), "460": _q(0.040, 0.0, 0.70)}}},
+        now_s=14.5,
+    )
+    b.ingest_constellation(
+        {"payload": {"source": "measured", "corners_world": {"415": _q(0.060, 0.0, 0.70, 0.02)}}},
+        now_s=15.0,
+    )
+    f_stab = {t["id"]: t for t in b.step(now_s=15.1)["fiducials"]}
+    assert f_stab[415]["seen_pct"] == 100 and f_stab[415]["rms_mm"] is not None
+    assert f_stab[460]["seen_pct"] < 100
+
+    # Coherent arm shift (> 18 mm) immediately evicts occluded tag #460 and bumps epoch.
+    epoch_before_move = b.step(now_s=15.1)["telemetry"]["constellation_epoch"]
+    b.ingest_constellation(
+        {"payload": {"source": "measured", "corners_world": {"415": _q(0.11, 0.0, 0.70, 0.02), "461": _q(0.09, 0.01, 0.70)}}},
+        now_s=15.4,
+    )
+    b.ingest_constellation(
+        {"payload": {"source": "measured", "corners_world": {"415": _q(0.15, 0.0, 0.70, 0.02), "461": _q(0.13, 0.01, 0.70)}}},
+        now_s=15.8,
+    )
+    f_moved = b.step(now_s=15.9)
+    assert f_moved["telemetry"]["constellation_epoch"] > epoch_before_move
+    assert [t["id"] for t in f_moved["fiducials"]] == [415, 461]
+    assert [t["id"] for t in b.plan_payload()["fiducials_nominal"]] == [415, 461]
+
+    # Manual reacquire() clears tags & bumps epoch.
+    res_reacq = b.reacquire()
+    assert res_reacq["ok"] is True and res_reacq["epoch"] > f_moved["telemetry"]["constellation_epoch"]
+    assert b.plan_payload()["fiducials_nominal"] == []
+    assert b.step(now_s=16.0)["fiducials"] == []
+
+
+@pytest.mark.needs_sim2
 def test_sim2_live_cli_multiline_json_and_safety_breach_parsing():
     real_like_stdout = (
         "=== tatbot-run start sim-demo-0001 pid=1 log=/tmp/sim ===\n"

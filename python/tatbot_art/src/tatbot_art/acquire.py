@@ -22,7 +22,7 @@ from .png import write_png
 
 REPO = Path(__file__).resolve().parents[4]
 DEFAULTS = REPO / "scripts" / "lib" / "drawingbot" / "defaults"
-INK_SLOTS = ("inkcap_large_2", "inkcap_medium_1", "inkcap_medium_2", "inkcap_small_1", "inkcap_small_2")
+INK_SLOTS = ("inkcap_large_2", "inkcap_medium_1", "inkcap_medium_2", "inkcap_large_1", "inkcap_medium_3")
 FILLS = {  # fill -> (PFM, distribution); settings come from `settings`
     "hatch": ("Streamlines Flow Field", "Luminance weighted"),
     "solid": ("ECS Drawing", "Single pen"),
@@ -186,31 +186,45 @@ def parse_at(at: str | tuple[float, float] | None) -> tuple[float, float]:
     raise ValueError(f"--at takes finite X,Y in page millimetres, got {at!r}")
 
 
-def _drawable(stencil: Path | None, at: str | None) -> tuple[np.ndarray, np.ndarray]:
+def _drawable(frame: str | None = None, at: str | None = None, *,
+              constellation: Path | None = None) -> tuple[np.ndarray, np.ndarray]:
     """(half the drawable width and height, the canvas centre), mm, on the page `tatbot ros compile` would place a
-    canvas on: the print `stencil` names, else the nominal page. `at` is the compile's centre, X,Y mm."""
+    canvas on: `frame` from `config/page-frames.json`, else `constellation`, else the nominal constellation page."""
     from tatbot_ink import place
 
-    page = place.print_page(stencil, REPO) if stencil else place.stencil_page()
-    return place.drawable_half(page) * 1000, np.array(parse_at(at))
+    if frame is not None:
+        frames = json.loads((REPO / "config/page-frames.json").read_text())["frames"]
+        if frame not in frames:
+            raise ValueError(f"unknown page frame {frame!r}; have {', '.join(frames)}")
+        half_mm = np.asarray(frames[frame]["size_mm"], float) / 2.0
+    elif constellation is not None:
+        page = place.constellation_page(constellation=constellation)
+        half_mm = place.drawable_half(page) * 1000.0
+    else:
+        half_mm = np.minimum(np.asarray(place.PAGE_CLEAR_M) / 2,
+                             np.asarray(place.PAGE_SIZE_M) / 2 - place.PAGE_MARGIN_M) * 1000.0
+    return half_mm, np.array(parse_at(at))
 
 
-def page_room(stencil: Path | None = None, at: str | None = None) -> tuple[float, float]:
+def page_room(frame: str | None = None, at: str | None = None, *,
+              constellation: Path | None = None) -> tuple[float, float]:
     """The largest canvas, width and height in mm, that the page holds centred at `at`."""
-    half_mm, centre_mm = _drawable(stencil, at)
+    half_mm, centre_mm = _drawable(frame, at, constellation=constellation)
     room = 2 * (half_mm - np.abs(centre_mm))
     if (room <= 0).any():
         raise ValueError(f"--at {at} lies off the page's drawable area")
     return float(room[0]), float(room[1])
 
 
-def page_fit(canvas_mm, stencil: Path | None = None, at: str | None = None) -> dict:
-    """Whether a canvas fits the page `tatbot ros compile` would place it on, without DBV3 having drawn it: the
-    print `stencil` names, else the nominal page. `at` is the compile's canvas centre, X,Y mm in the page frame."""
-    half_mm, centre_mm = _drawable(stencil, at)
+def page_fit(canvas_mm, frame: str | None = None, at: str | None = None, *,
+             constellation: Path | None = None) -> dict:
+    """Whether a canvas fits the page `tatbot ros compile` would place it on, without DBV3 having drawn it: `frame`
+    or `constellation`, else the nominal constellation page. `at` is the canvas centre, X,Y mm in the page frame."""
+    half_mm, centre_mm = _drawable(frame, at, constellation=constellation)
     fits = bool(np.all(np.abs(centre_mm) + np.asarray(canvas_mm) / 2 <= half_mm + 1e-6))
     return {"canvas_mm": [round(float(v), 2) for v in canvas_mm], "at_mm": centre_mm.tolist(),
-            "drawable_mm": [round(float(v), 2) for v in 2 * half_mm], "stencil": str(stencil) if stencil else None,
+            "drawable_mm": [round(float(v), 2) for v in 2 * half_mm],
+            "frame": frame, "constellation": str(constellation) if constellation else None,
             "fits": fits}
 
 

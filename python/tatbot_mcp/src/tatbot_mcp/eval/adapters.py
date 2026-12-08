@@ -166,9 +166,9 @@ class ScriptedOracleAdapter:
             await _call_mcp_tool(session, turn, "palette", {"assignments": "true_blue=M1"}, traces)
             data = await _call_mcp_tool(session, turn, "draw", {"design": "austin-skyline"}, traces)
             return data.get("message", "Started austin-skyline.")
-        if "stencil tracked" in low:
-            data = await _call_mcp_tool(session, turn, "robot_state", {"detail": "stencil"}, traces)
-            return data.get("report", "Stencil checked.")
+        if "constellation tracked" in low or "page tracked" in low:
+            data = await _call_mcp_tool(session, turn, "robot_state", {"detail": "page"}, traces)
+            return data.get("report", "Constellation page checked.")
         if "hardware" in low or "working" in low:
             data = await _call_mcp_tool(session, turn, "robot_state", {"detail": "hardware"}, traces)
             return data.get("report", "Hardware checked.")

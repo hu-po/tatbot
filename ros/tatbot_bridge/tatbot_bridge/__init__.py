@@ -1,1 +1,1 @@
-"""tatbot_bridge: stencild page poses from the tatbot zenoh bus into ROS."""
+"""tatbot_bridge: overhead constellation, head, body, and EE tracking from the tatbot zenoh bus into ROS."""

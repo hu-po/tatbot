@@ -23,7 +23,7 @@ sys.path[:0] = [str(REPO / 'scripts/lib'), str(REPO / 'scripts/vision')]
 import view_assets  # noqa: E402
 from fiducials import config as fid_config  # noqa: E402
 from fiducials import detector as fid_det  # noqa: E402
-from fiducials import stencil as tile_stencil  # noqa: E402
+from fiducials import skin_read  # noqa: E402
 from live_inputs import capture as read_capture  # noqa: E402
 from rgbd_geometry import rgbd_frame  # noqa: E402
 
@@ -32,9 +32,23 @@ DEFAULT_SIGMA_M = 0.0012
 ARM_RADIUS_M = 0.08
 ARM_STATE_AGE_S = 1.0
 DUPLICATE_DIST_PX = 12.0
+COLLISION_DIST_PX = 10.0
+MAX_EDGE_ASPECT = 1.75
+LOCAL_CLAHE_CLIP = 4.0
+LOCAL_CLAHE_TILE_PX = 24
+TIGHT_ROI_AREA_FRAC = 0.36
+CONFIRM_TTL_TURNS = 80
+ROI_MEMORY_TURNS = 25
+REDISCOVER_INTERVAL = 12
+BIRTH_WINDOW_TURNS = 4
+BIRTH_DIST_PX = 16.0
 WORKSPACE_ROIS: tuple[tuple[float, float, float, float], ...] = (
     (0.15, 0.15, 0.85, 0.98),
     (0.00, 0.00, 1.00, 1.00),
+)
+_GAMMA_18_LUT = np.array(
+    [min(255, int(round(((i / 255.0) ** 1.8) * 255.0))) for i in range(256)],
+    dtype=np.uint8,
 )
 
 
@@ -115,18 +129,28 @@ def _load_constellation_config(binding: dict) -> tuple[str, frozenset[int], tupl
     for target in (data.get('targets') or {}).values():
         excluded.update(int(i) for i in target.get('ids', ()))
     edge_sizes = [float(v) for v in (constellation.get('edge_sizes_m') or [0.012, 0.020])]
-    edge_bounds = (max(0.004, min(edge_sizes) * 0.45), max(edge_sizes) * 2.0)
+    edge_bounds = (max(0.004, min(edge_sizes) * 0.70), max(edge_sizes) * 1.40)
     return family, frozenset(allowed - excluded), edge_bounds
 
 
-def _build_detector(allowed_ids: frozenset[int], family: str) -> fid_det.FiducialDetector:
+def _build_detector(
+    allowed_ids: frozenset[int],
+    family: str,
+    *,
+    scale: float = 2.0,
+    threshold_constant: float = 4.0,
+) -> fid_det.FiducialDetector:
     config = fid_det.DetectorConfig(
-        adaptive_window_max=53,
+        scale=scale,
+        upsample_interp='lanczos4',
+        adaptive_window_max=43,
         min_side_px=6.0,
         refinement='edges',
         cell_margin=0.25,
         skin=True,
-        **tile_stencil.SMALL,
+        min_perimeter_rate=0.011,
+        threshold_constant=threshold_constant,
+        poly_approx_rate=0.04,
     )
     return fid_det.FiducialDetector(allowed_ids, config, family=family, keep_best_per_id=False)
 
@@ -142,18 +166,54 @@ def _crop_bounds(shape: tuple[int, int], roi_frac: tuple[float, float, float, fl
     return x0, y0, x1, y1
 
 
+def _local_clahe(crop: np.ndarray, *, gamma: bool = False) -> np.ndarray:
+    """Apply green-channel CLAHE sized to ~24 px local tiles so 9-12 px stickers gain crisp contrast."""
+    green = crop if crop.ndim == 2 else crop[:, :, 1]
+    src = _GAMMA_18_LUT[green] if gamma else np.ascontiguousarray(green, np.uint8)
+    tx = max(2, int(round(src.shape[1] / LOCAL_CLAHE_TILE_PX)))
+    ty = max(2, int(round(src.shape[0] / LOCAL_CLAHE_TILE_PX)))
+    return cv2.createCLAHE(LOCAL_CLAHE_CLIP, (tx, ty)).apply(src)
+
+
+def _place_crop(shape_hw: tuple[int, int], roi_xyxy: tuple[int, int, int, int], patch: np.ndarray) -> np.ndarray:
+    x0, y0, x1, y1 = roi_xyxy
+    if x0 == 0 and y0 == 0 and x1 == shape_hw[1] and y1 == shape_hw[0]:
+        return patch
+    canvas = np.empty(shape_hw, dtype=np.uint8)
+    canvas[y0:y1, x0:x1] = patch
+    return canvas
+
+
+def _is_tight_roi(roi_frac: tuple[float, float, float, float] | None) -> bool:
+    if roi_frac is None:
+        return False
+    return (roi_frac[2] - roi_frac[0]) * (roi_frac[3] - roi_frac[1]) <= TIGHT_ROI_AREA_FRAC
+
+
 def _track_roi_from_corners(corners_by_id: dict[int, np.ndarray], shape_hw: tuple[int, int]) -> tuple[float, float, float, float]:
     h, w = shape_hw
     pts = np.vstack(list(corners_by_id.values()))
     u_min, v_min = np.min(pts, axis=0)
     u_max, v_max = np.max(pts, axis=0)
     cx, cy = 0.5 * (u_min + u_max) / w, 0.5 * (v_min + v_max) / h
-    half_w = max(0.15, 1.4 * (u_max - u_min) / w)
-    half_h = max(0.15, 1.4 * (v_max - v_min) / h)
+    half_w = max(0.12, 0.78 * (u_max - u_min) / w + 0.05)
+    half_h = max(0.14, 0.78 * (v_max - v_min) / h + 0.05)
     return (max(0.0, cx - half_w), max(0.0, cy - half_h), min(1.0, cx + half_w), min(1.0, cy + half_h))
 
 
-def _merge_pass_detections(detections: list, seen: dict[int, np.ndarray], duplicates: set[int]) -> None:
+def _colliding_id(center: np.ndarray, seen: dict[int, np.ndarray], tag_id: int) -> int | None:
+    for other_id, other_px in seen.items():
+        if other_id != tag_id and float(np.linalg.norm(center - other_px.mean(axis=0))) <= COLLISION_DIST_PX:
+            return other_id
+    return None
+
+
+def _merge_pass_detections(
+    detections: list,
+    seen: dict[int, np.ndarray],
+    duplicates: set[int],
+    confirmed_ids: frozenset[int] = frozenset(),
+) -> None:
     counts = Counter(int(d.tag_id) for d in detections)
     for tag_id, count in counts.items():
         if count > 1:
@@ -163,11 +223,17 @@ def _merge_pass_detections(detections: list, seen: dict[int, np.ndarray], duplic
         tag_id = int(det.tag_id)
         if tag_id in duplicates:
             continue
+        center = det.corners_px.mean(axis=0)
         if tag_id in seen:
-            dist = float(np.linalg.norm(det.corners_px.mean(axis=0) - seen[tag_id].mean(axis=0)))
-            if dist > DUPLICATE_DIST_PX:
+            if float(np.linalg.norm(center - seen[tag_id].mean(axis=0))) > DUPLICATE_DIST_PX:
                 duplicates.add(tag_id)
                 seen.pop(tag_id, None)
+            continue
+        other = _colliding_id(center, seen, tag_id)
+        if other is not None:
+            if tag_id in confirmed_ids and other not in confirmed_ids:
+                seen.pop(other, None)
+                seen[tag_id] = det.corners_px
             continue
         seen[tag_id] = det.corners_px
 
@@ -179,10 +245,10 @@ def _lift_marker(
     arm_segs: list[tuple[np.ndarray, np.ndarray]],
     edge_bounds: tuple[float, float],
 ) -> tuple[np.ndarray | None, str]:
-    depth = tile_stencil.corner_depth(rgbd['depth_m'], corners_px)
+    depth = skin_read.corner_depth(rgbd['depth_m'], corners_px)
     if depth is None:
         return None, 'no_depth'
-    pts_cam = tile_stencil._ray(rgbd['rays'], corners_px) * depth[:, None]
+    pts_cam = skin_read._ray(rgbd['rays'], corners_px) * depth[:, None]
     if not np.isfinite(pts_cam).all():
         return None, 'nonfinite'
     if arm_segs and bool(_on_arm(pts_cam, arm_segs).any()):
@@ -191,7 +257,7 @@ def _lift_marker(
     edges = np.linalg.norm(np.roll(pts_world, -1, axis=0) - pts_world, axis=1)
     min_e, max_e = float(edges.min()), float(edges.max())
     lo_m, hi_m = edge_bounds
-    if min_e < lo_m or max_e > hi_m or (max_e / max(min_e, 1e-9)) > 2.5:
+    if min_e < lo_m or max_e > hi_m or (max_e / max(min_e, 1e-9)) > MAX_EDGE_ASPECT:
         return None, 'bad_edge'
     return pts_world, 'ok'
 
@@ -207,35 +273,139 @@ class LiveConstellation:
         self.roi_frac = tuple(float(v) for v in raw_roi) if raw_roi else None
         self._track_roi: tuple[float, float, float, float] | None = None
         family, self.allowed_ids, self.edge_bounds = _load_constellation_config(binding)
-        self.detector = detector if detector is not None else _build_detector(self.allowed_ids, family)
+        self._custom_detector = detector is not None
+        self.detector = detector if detector is not None else _build_detector(self.allowed_ids, family, scale=2.0)
+        self._track_det = None if self._custom_detector else _build_detector(self.allowed_ids, family, scale=3.0, threshold_constant=4.0)
+        self._track_gamma_det = None if self._custom_detector else _build_detector(self.allowed_ids, family, scale=3.0, threshold_constant=2.0)
         self.sequence = 0
+        self._turn = 0
+        self._confirmed: dict[int, tuple[np.ndarray, int]] = {}
+        self._pending: dict[int, tuple[np.ndarray, int]] = {}
+        self._pending_outside_roi = False
         self.arm_states: list[dict] = []
         self.capture_reader = read_capture
 
-    def _detect_in_roi(self, bgr: np.ndarray, timestamp_ns: int, roi_frac: tuple[float, float, float, float] | None) -> dict[int, np.ndarray]:
-        roi_xyxy = _crop_bounds(bgr.shape[:2], roi_frac) if roi_frac is not None else None
-        clahe = tile_stencil.skin_gray(bgr, tile_stencil.SMALL_CONTRAST)
-        gray = bgr if bgr.ndim == 2 else cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    def _detect_in_roi(
+        self,
+        bgr: np.ndarray,
+        timestamp_ns: int,
+        roi_frac: tuple[float, float, float, float] | None,
+        *,
+        single_pass: bool = False,
+    ) -> dict[int, np.ndarray]:
+        roi_xyxy = _crop_bounds(bgr.shape[:2], roi_frac)
+        x0, y0, x1, y1 = roi_xyxy
+        crop = bgr[y0:y1, x0:x1]
+        clahe_full = _place_crop(bgr.shape[:2], roi_xyxy, _local_clahe(crop, gamma=False))
+        tight = (not self._custom_detector) and (not single_pass) and _is_tight_roi(roi_frac)
+        if tight and self._track_det is not None and self._track_gamma_det is not None:
+            gamma_full = _place_crop(bgr.shape[:2], roi_xyxy, _local_clahe(crop, gamma=True))
+            passes = ((self._track_det, clahe_full), (self._track_gamma_det, gamma_full))
+        elif single_pass:
+            passes = ((self.detector, clahe_full),)
+        else:
+            gray = bgr if bgr.ndim == 2 else cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+            passes = ((self.detector, clahe_full), (self.detector, gray))
         seen: dict[int, np.ndarray] = {}
         duplicates: set[int] = set()
-        for img in (clahe, gray):
-            detections = [d for d in self.detector.detect('overhead', img, timestamp_ns, roi_xyxy=roi_xyxy)
-                          if int(d.tag_id) in self.allowed_ids]
-            _merge_pass_detections(detections, seen, duplicates)
+        confirmed_ids = frozenset(self._confirmed)
+        for det, img in passes:
+            detections = [
+                d for d in det.detect('overhead', img, timestamp_ns, roi_xyxy=roi_xyxy)
+                if int(d.tag_id) in self.allowed_ids
+            ]
+            _merge_pass_detections(detections, seen, duplicates, confirmed_ids)
         return seen
+
+    def _recent_confirmed_count(self) -> int:
+        return sum(1 for _, last_t in self._confirmed.values() if self._turn - last_t <= ROI_MEMORY_TURNS)
+
+    def _merge_wide_detections(self, found: dict[int, np.ndarray], wide: dict[int, np.ndarray]) -> bool:
+        added_new = False
+        confirmed_ids = frozenset(self._confirmed)
+        for tid, px in wide.items():
+            if tid in found:
+                continue
+            other = _colliding_id(px.mean(axis=0), found, tid)
+            if other is None:
+                found[tid] = px
+                if tid not in confirmed_ids:
+                    added_new = True
+            elif tid in confirmed_ids and other not in confirmed_ids:
+                found.pop(other, None)
+                found[tid] = px
+        return added_new
 
     def _detect_with_fallback(self, bgr: np.ndarray, timestamp_ns: int) -> dict[int, np.ndarray]:
         if self.roi_frac is not None:
             return self._detect_in_roi(bgr, timestamp_ns, self.roi_frac)
-        rois = [self._track_roi, *WORKSPACE_ROIS] if self._track_roi is not None else list(WORKSPACE_ROIS)
-        for roi in rois:
+        if self._track_roi is not None:
+            found = self._detect_in_roi(bgr, timestamp_ns, self._track_roi)
+            if found:
+                need_scan = (
+                    (self._turn % REDISCOVER_INTERVAL == 0)
+                    or (len(found) + 2 <= self._recent_confirmed_count())
+                    or self._pending_outside_roi
+                )
+                if need_scan:
+                    wide = self._detect_in_roi(bgr, timestamp_ns, WORKSPACE_ROIS[0], single_pass=True)
+                    self._pending_outside_roi = self._merge_wide_detections(found, wide)
+                return found
+        self._pending_outside_roi = False
+        for roi in WORKSPACE_ROIS:
             found = self._detect_in_roi(bgr, timestamp_ns, roi)
             if found:
                 return found
         return {}
 
+    def _filter_transients(
+        self,
+        corners_world: dict[int, np.ndarray],
+        kept_pixels: dict[int, np.ndarray],
+    ) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray]]:
+        """Suppress 1-frame AprilTag bit-flip ghosts once a constellation is established."""
+        self._confirmed = {
+            tid: item for tid, item in self._confirmed.items()
+            if self._turn - item[1] <= CONFIRM_TTL_TURNS
+        }
+        self._pending = {
+            tid: item for tid, item in self._pending.items()
+            if self._turn - item[1] <= BIRTH_WINDOW_TURNS
+        }
+        established = len(self._confirmed) >= 2
+        out_world: dict[int, np.ndarray] = {}
+        out_px: dict[int, np.ndarray] = {}
+        for tid, pts_world in corners_world.items():
+            px = kept_pixels[tid]
+            center = px.mean(axis=0)
+            if not established or tid in self._confirmed:
+                self._confirmed[tid] = (center, self._turn)
+                self._pending.pop(tid, None)
+                out_world[tid] = pts_world
+                out_px[tid] = px
+                continue
+            prev = self._pending.get(tid)
+            if prev is not None and float(np.linalg.norm(center - prev[0])) <= BIRTH_DIST_PX:
+                self._confirmed[tid] = (center, self._turn)
+                self._pending.pop(tid, None)
+                out_world[tid] = pts_world
+                out_px[tid] = px
+            else:
+                self._pending[tid] = (center, self._turn)
+        return out_world, out_px
+
+    def _update_track_roi(self, kept_pixels: dict[int, np.ndarray], shape_hw: tuple[int, int]) -> None:
+        if self.roi_frac is not None:
+            return
+        roi_pts = dict(kept_pixels)
+        for tid, (center, last_t) in self._confirmed.items():
+            if tid not in roi_pts and self._turn - last_t <= ROI_MEMORY_TURNS:
+                roi_pts[tid] = center.reshape(1, 2)
+        self._track_roi = _track_roi_from_corners(roi_pts, shape_hw)
+
     def observe(self, frame: dict, root_from_camera: np.ndarray) -> dict:
         """Detect constellation stickers and lift valid 3D world corners from aligned depth."""
+        self._turn += 1
         capture_ns = int(frame['timestamp_ns'])
         rgbd, warnings = rgbd_frame(frame)
         if warnings:
@@ -255,12 +425,12 @@ class LiveConstellation:
             elif pts_world is not None:
                 corners_world[tag_id] = pts_world
                 kept_pixels[tag_id] = corners_px
+        corners_world, kept_pixels = self._filter_transients(corners_world, kept_pixels)
         if not corners_world:
             self._track_roi = None
             reason = 'all detected markers occluded by arm' if on_arm_count else 'no valid 3D marker corners'
             return lost(reason, capture_ns=capture_ns, on_arm_count=on_arm_count)
-        if self.roi_frac is None:
-            self._track_roi = _track_roi_from_corners(kept_pixels, frame['image'].shape[:2])
+        self._update_track_roi(kept_pixels, frame['image'].shape[:2])
         return {
             'source': 'measured',
             'capture_ns': capture_ns,

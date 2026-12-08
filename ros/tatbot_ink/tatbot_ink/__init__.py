@@ -1,7 +1,7 @@
 """Acquired Artwork/2 paths -> tatbot program (ros/README.md section 4.2). Pure Python: numpy, pyyaml.
 
 Units are metres and seconds; points are page-frame (x, y) with the origin at the page centre,
-x along stencil u (right), y toward the top of the print.
+x along page u (right), y toward the top of the page.
 """
 from __future__ import annotations
 

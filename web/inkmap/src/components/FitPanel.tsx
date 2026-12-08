@@ -8,7 +8,7 @@ import { inkById, INKS, MAX_INKS } from "../core/inks.ts";
 import { overlappingPlacements } from "../core/overlap.ts";
 import { renderAtOtherWidth } from "../core/render-record.ts";
 import type { Placement } from "../core/schema.ts";
-import { fitWidthMm, overflowMm, STENCIL_TILES, type StencilTile } from "../core/tiles.ts";
+import { fitWidthMm, overflowMm, PAGE_FRAMES, type PageFrame } from "../core/tiles.ts";
 import { importRenders } from "../exports.ts";
 import { useSettled } from "../settled.ts";
 import { renderFor, useStore } from "../store.ts";
@@ -16,7 +16,7 @@ import { useUi } from "../ui.ts";
 
 const TissuePanel = lazy(() => import("./TissuePanel.tsx").then(module => ({ default: module.TissuePanel })));
 
-function verdict(tile: StencilTile, size: readonly [number, number]): string | null {
+function verdict(tile: PageFrame, size: readonly [number, number]): string | null {
   const [wide, tall] = overflowMm(tile, size);
   const parts = [wide > 0 && `${wide.toFixed(1)} mm too wide`, tall > 0 && `${tall.toFixed(1)} mm too tall`].filter(Boolean);
   return parts.length ? parts.join(", ") : null;
@@ -58,7 +58,7 @@ function InkChips({ designId, inks }: { designId: string; inks: string[] }) {
   );
 }
 
-/** What the chosen size means downstream: which stencil it fits, how far it wraps, roughly what it costs and which
+/** What the chosen size means downstream: which page frame it fits, how far it wraps, roughly what it costs and which
  *  colours it may lose. All of it is advice; the compile is what refuses a design its page cannot hold. */
 export function FitPanel({ placement }: { placement: Placement }) {
   const body = useStore((s) => s.body);
@@ -66,7 +66,7 @@ export function FitPanel({ placement }: { placement: Placement }) {
   const record = useStore((s) => s.designs.find((d) => d.id === placement.design_id)?.embedded);
   const tileId = useUi((s) => s.tile);
   const setTile = useUi((s) => s.setTile);
-  const tile = STENCIL_TILES.find((item) => item.id === tileId)!;
+  const tile = PAGE_FRAMES.find((item) => item.id === tileId)!;
   const size = placement.size_mm;
   const profile = useArtProfile(record);
   const placements = useStore((s) => s.placements);
@@ -99,13 +99,13 @@ export function FitPanel({ placement }: { placement: Placement }) {
   const useWidth = (width: number) => update(placement.id, { size_mm: [width, Number((width * size[1] / size[0]).toFixed(3))] });
   return (
     <section className="fit" aria-label="Fit and cost">
-      <h3>Stencil tile</h3>
-      <fieldset className="fit-tiles" aria-label="Stencil tile">
-        {STENCIL_TILES.map((item) => {
+      <h3>Page frame</h3>
+      <fieldset className="fit-tiles" aria-label="Page frame">
+        {PAGE_FRAMES.map((item) => {
           const over = verdict(item, size);
           return (
             <label key={item.id}>
-              <input type="radio" name="stencil-tile" checked={item.id === tile.id} onChange={() => setTile(item.id)} />
+              <input type="radio" name="page-frame" checked={item.id === tile.id} onChange={() => setTile(item.id)} />
               <span>{item.name}</span>
               <span className="size">{item.size_mm[0]} × {item.size_mm[1]}</span>
               <span className={over ? "verdict over" : "verdict"}>{over ?? "fits"}</span>

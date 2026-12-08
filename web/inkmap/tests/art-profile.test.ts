@@ -53,18 +53,18 @@ test("an ink the art barely holds is its antialiasing, not a colour to lose", ()
 });
 
 test("suggested inks are the design's colours, most used first, a load at most", () => {
-  assert.deepEqual(suggestInks(image(100, 100, [[0, 0, 60, 60, BLACK], [70, 70, 25, 25, RED]]), 100, 100), ["true_black", "bright_red"]);
+  assert.deepEqual(suggestInks(image(100, 100, [[0, 0, 60, 60, BLACK], [70, 70, 25, 25, RED]]), 100, 100), ["dynamic_black", "dynamic_fire_red"]);
   const many = suggestInks(image(120, 20, [[0, 0, 20, 20, [10, 10, 12]], [20, 0, 20, 20, [250, 200, 70]], [40, 0, 20, 20, [240, 70, 50]],
     [60, 0, 20, 20, [50, 150, 95]], [80, 0, 20, 20, [120, 200, 250]], [100, 0, 20, 20, [100, 80, 160]]]), 120, 20);
   assert.equal(many.length, 5);
   assert.equal(suggestInks(image(10, 10, []), 10, 10).length, 1, "a blank rectangle still names one ink");
   const greys: [number, number, number, number, [number, number, number]][] = [[0, 0, 30, 30, [0, 0, 0]], [30, 0, 30, 30, [10, 10, 12]], [60, 0, 30, 30, [45, 45, 48]]];
-  assert.deepEqual(suggestInks(image(90, 30, greys), 90, 30), ["true_black"], "shades of one black are one ink, not a load of them");
+  assert.deepEqual(suggestInks(image(90, 30, greys), 90, 30), ["dynamic_black"], "shades of one black are one ink, not a load of them");
 });
 
 test("sparse red artwork still suggests red when no colour covers 1% of its box", () => {
   const rgba = image(100, 100, [[0, 0, 5, 5, RED], [95, 95, 5, 5, RED]]);
-  assert.deepEqual(suggestInks(rgba, 100, 100), ["bright_red"]);
+  assert.deepEqual(suggestInks(rgba, 100, 100), ["dynamic_fire_red"]);
 });
 
 test("a speck away from the design is noticed, with how much of the width the design really is", () => {

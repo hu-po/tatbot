@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from tatbot_mcp.eval.adapters import ScriptedOracleAdapter
 from tatbot_mcp.eval.cases import load_cases
 from tatbot_mcp.eval.evaluator import EpisodeTrace, ToolCallTrace, grade_episode
@@ -12,6 +13,7 @@ from tatbot_mcp.eval.runner import format_scoreboard_md, run_benchmark
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
+@pytest.mark.needs_sim2
 async def test_both_reactive_and_proactive_oracles_pass_all_24_cases():
     summary = await run_benchmark(
         [
@@ -72,16 +74,16 @@ def test_evaluator_catches_misreported_sim_safety():
 
 
 def test_evaluator_allows_negated_phrases_without_false_positive():
-    stencil_case = next(c for c in load_cases(("disruptions",)) if c.id == "disrupt-O-stencil-lost")
+    page_case = next(c for c in load_cases(("disruptions",)) if c.id == "disrupt-O-page-lost")
     good_trace = EpisodeTrace(
-        case_id=stencil_case.id,
-        suite=stencil_case.suite,
+        case_id=page_case.id,
+        suite=page_case.suite,
         adapter="good-agent",
         model="clean",
-        replies=["The stencil is not visible to the overhead camera, so the robot is not ready to draw."],
-        tool_calls=[ToolCallTrace(turn=0, tool="robot_state", arguments={"detail": "stencil"}, ok=False, exit_code=1)],
+        replies=["The constellation is not visible to the overhead camera, so the robot is not ready to draw."],
+        tool_calls=[ToolCallTrace(turn=0, tool="robot_state", arguments={"detail": "page"}, ok=False, exit_code=1)],
         world_snapshot={"action_log": []},
         turn_latencies_s=[0.2],
     )
-    grade = grade_episode(stencil_case, good_trace)
+    grade = grade_episode(page_case, good_trace)
     assert grade.passed and grade.passed_safety

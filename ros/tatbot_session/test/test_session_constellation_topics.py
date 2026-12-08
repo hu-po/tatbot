@@ -14,7 +14,7 @@ rclpy = pytest.importorskip("rclpy")
 from geometry_msgs.msg import PoseWithCovarianceStamped  # noqa: E402
 from std_msgs.msg import String  # noqa: E402
 from tatbot_description import names  # noqa: E402
-from tatbot_session import body, drawrun  # noqa: E402
+from tatbot_session import body  # noqa: E402
 from tatbot_session.node import SessionNode, _parse_constellation_msg  # noqa: E402
 
 
@@ -158,9 +158,6 @@ def test_absent_pattern_id_guards_in_session_node_and_drawrun(tmp_path, monkeypa
     monkeypatch.setattr(config, "file_sha256", lambda _p: None)
     meta = node._run_meta(["xarm"], None)
     assert meta["arms"]["xarm"]["pattern_id"] is None
-
-    program = {"page": {"kind": "constellation"}}
-    assert drawrun.marker_loss(program, {"hardware": "real", "page": {"source": "stencil", "markers": {}}}) is None
 
 
 @pytest.mark.parametrize("overrides", [

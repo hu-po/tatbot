@@ -29,9 +29,9 @@ This page describes the ROS stack's current design.
    tighter than the robot's own noise is a bug. For example, the arm sags
    1–2 mrad at rest and lags about 70 ms while tracking.
 4. **Page pose and height are fused from every sensor, fresh each run.**
-   - The printed stencil's pose is tracked by the fixed cameras in the camera
+   - The constellation page's pose is tracked by the overhead camera in the camera
      world and crossed into each arm's base through that arm's registration;
-     the wrist camera's read of the print's markers corrects it in the plane.
+     the wrist cameras' read of the page's markers refines it in the plane.
    - The height fuses the overhead page, the wrist depth plane and the
      arm's touches, each weighted by its measured error. A touch's guard
      trips on a force read from the joint torques, which the arm's own
@@ -57,9 +57,13 @@ This page describes the ROS stack's current design.
      swapped, and nothing checks for that yet: the wrist depth that `planes:`
      compares with the gauge rides that link too. A hold whose frames all miss
      the pen (a clean cartridge's clear nozzle against lit skin) is read at
-     the pen's fitted place once a hold of the same setup saw it there; the
-     tip's height is the fitted tip's either way, and on 2026-10-24's holds
-     the two readings agreed within 0.1 mm.
+     the pen's fitted place once a hold of the same setup or run saw it there
+     (`gauge.pen_confirmed`); `track._gauged` (used by `after_lift`, moving
+     curved reads, `skin_here`, and `watch_skin`) applies the same native-first
+     fallback to `fitted_pen=True` once the pen has been confirmed (never
+     before, so an empty grip still fails closed) and records `fitted_pen` and
+     `skin_gap_m` in `track.jsonl`. The tip's height is the fitted tip's either
+     way, and on 2026-10-24's holds the two readings agreed within 0.1 mm.
    - The same frames say where the tip stands on the print (`page.locate.holds`,
      `inspect.hold_tip`): the gauge's surface plane, the print's markers read
      on it, the gauge's tip point carried into the print's frame, again with
@@ -227,23 +231,23 @@ tatbot_calib solves                     ▼
                                       rosbag2 → MCAP (every run)
 palette station: e-stop NC contact (+ probe, M2) ── GPIO ──▶ palette RPi: EST1 relay ── UDP, rig LAN ──▶ tatbot_hardware
                  palette RPi camera (rpicam-still) ── ssh via CLI ──▶ tatbot_calib
-camera node:     visiond (D555) → stencild ── existing zenoh bus ──▶ tatbot_bridge (arm node)
-                 stencil `world_from_target` → bridge selects a sheet and publishes its page pose on /tatbot/page (ROS)
+camera node:     visiond (D555) ── zenoh bus ──▶ tatbot_bridge (arm node)
+                 constellation pose → bridge publishes /tatbot/page (ROS)
 rerun-server:    fleet Rerun hub ◀── tatbot_rerun (in the stack launch; opens its stream only through tatbot_rerun.start())
 tatbot bus:      tatbot_session's wrist tap ── tatbot/vision/d405/<camera> ──▶ tatbot_rerun, the demo cockpit
                                             └─ <camera>/markers (each reading's markers) ──▶ the demo cockpit
 ```
 
-Perception stays where it works for now. The camera services (`visiond`,
-`stencild`) keep running unchanged on today's zenoh bus.
-- `tatbot_bridge` subscribes to their page poses with zenoh-python and
+Perception reads the overhead D555 over the zenoh bus: `visiond` and `trackd`
+keep running on today's zenoh bus.
+- `tatbot_bridge` subscribes to overhead/constellation and EE poses with zenoh-python and
   republishes them in ROS. `rmw_zenoh` cannot talk to plain zenoh
   applications, so the bridge is its own zenoh session to the existing
   router.
 - Porting the cameras themselves is a later step:
   - The D555 is an Ethernet/DDS camera, so any Jazzy host can own it with
     `realsense2_camera`.
-  - The capture and the stencil observer would become composable nodes in
+  - The capture and observer nodes would become composable nodes in
     one process, so full-resolution frames never cross the network.
   - The camera node moves to JetPack 7.2 first.
 
@@ -263,7 +267,7 @@ launch file.
 | `tatbot_motion` | Python, no ROS | Shared station observation geometry; program op → Cartesian samples (time laws, approach/descent/lift, dips) → joints (CLIK on pinocchio) |
 | `tatbot_session` | Python (rclpy) | Orchestrator: per-arm executors, ledger, registration flow, in-cap marker, e-stop continue/land |
 | `tatbot_calib` | Python | Station fix, arm registration, tool tips across the axis (probe touches, or the palette camera's sweep of the last wrist joint); candidate → apply |
-| `tatbot_bridge` | Python | Shared overhead capture/station producer; zenoh → ROS stencil page poses from `stencild` → `/tatbot/page` and tf `world → page/<pattern_id>` |
+| `tatbot_bridge` | Python | Shared overhead capture/station producer; zenoh → ROS constellation page poses → `/tatbot/page` and tf `world → page/...` |
 | `tatbot_bringup` | launch/YAML | Launch files, `rmw_zenoh` config, systemd templates |
 | `tatbot_rerun` | Python | ROS → Rerun bridge for the fleet viewer's demo page: robot, strokes, design map, page, palette, wrist cloud, status board (§13 Graph). Its pure models are in `tatbot_contracts` (`ros_scene`, `ros_status`) |
 
@@ -274,11 +278,11 @@ tests and the arm node all run the same compile and planning code.
 
 | Frame | Meaning | Source |
 |---|---|---|
-| `world` | The fixed-camera world that `stencild` publishes page poses in: on the demo stack the overhead D555's colour optical frame | The camera bundle `tatbot ros register` writes with each arm's registration (docs/vision.md, Calibration) |
+| `world` | The fixed-camera world that overhead tracking publishes page poses in: on the demo stack the overhead D555's colour optical frame | The camera bundle `tatbot ros register` writes with each arm's registration (docs/vision.md, Calibration) |
 | `<arm>/base_link` | Root of the `xarm` subtree | `tatbot_description` places the fixed joint from `world` using the adopted registration, or the nominal URDF mount when registration is optional and absent. `robot_state_publisher` publishes the transform |
 | `<arm>/tool_mount` | Printed tool mount fixed on link 7 | URDF |
 | `<arm>/tcp` | Working point of the fitted tool (a needle cartridge's tube end, its centre; laser working point 10 mm past the nose) | The fitted cartridge's tip (§6, Cartridge swaps), from the probe station or the sweep |
-| `page/<pattern_id>` | The printed stencil page: origin at the page centre, x along its short edge (stencil u, rightward), y along its long edge toward the top of the print (−v), z out of the paper. | `stencild` pose via `tatbot_bridge`, then height and tilt from touches (§4.3). A test pins the u/v conversion, and prints transferred mirrored are declared in `tracking.json`. |
+| `page/...` | The active constellation page (or `page/fixed_<arm>`): origin at the page centre, x along its short edge (rightward), y along its long edge (upward), z out of the surface. | Overhead constellation pose via `tatbot_bridge`, then height and tilt from touches / wrist gauge (§4.3). |
 | `<arm>/station` | Palette station = `palette_root` of `urdf/palette.urdf`, the merged palette v9 CAD frame (`cad/merged-palette-v9`): origin on the probe axis 55.6 mm under the ball centre, +x from the probe toward the camera and the e-stop, +y rearward | Registered per arm (§7), M2 |
 | `rinse_root`, `rinse_cup` | The rinse holder (`urdf/rinse.urdf`, `cad/mini-rinse-palette-v1`): the root on the cup's axis at the holder's underside, +x toward its tag; `rinse_cup` the pocket floor the cup stands on, 4 mm up. | Its own tag (36h11 ID 1), read by each station fix beside the palette's (§6, Rinses) |
 | `station/inkcap_<size>_<n>` | Cap support floors, the `inkcap_*` links of `urdf/palette.urdf`: seventeen caps, `inkcap_large_1`-`3`, `inkcap_medium_1`-`4` and `inkcap_small_1`-`10`, in four front-to-back groups (`config/palette.yaml` `slots`). A rim is the floor plus the cap's outside height and any `seat_m` offset (`config/palette.yaml`): nominally 7 mm over the palette root for the large caps and 6 mm for the medium and small, raised by 2.5 mm `seat_m` to 9.5 mm (large) and 8.5 mm (medium) in `tatbot_motion.dip` and `tatbot_motion.station`. Programs abbreviate a slot by its size's initial and number (`M1` = `inkcap_medium_1`, `S10` = `inkcap_small_10`). | CAD offsets in `urdf/palette.urdf` |
@@ -296,63 +300,26 @@ preparation reads, one `artwork.json` or several (one per pen) drawn as layers.
 Inkmap designs are not compiled. The public SVG tracer is separate from
 production robot preparation.
 
-Preparation centres the artwork's canvas on the nominal stencil page, 128 ×
-172 mm with a 90 × 134 mm clear centre, or at `--at`. Both the canvas and the
-stroke footprint must fit. A fiducial-tile print (docs/stencil-frames.md; the
-silicone layout is 111 × 157.5 mm) is drawn on as it was generated: `--stencil`
-places the artwork inside that print's clear centre, and the session takes the
-page's size and clear centre from the installed print (§4.3, Page) and refuses,
-before the arm moves, a drawing whose lines leave it. Translation reuses the
-acquired paths. Regenerate the artwork to change its size. Generation pen width
-and measured deposited tool width remain separate.
+Preparation centres the artwork's canvas on the configured page (`PAGE_SIZE_M`, 128 ×
+172 mm with `PAGE_CLEAR_M` 90 × 134 mm, or an explicit `site` / `constellation` frame)
+or at `--at`. Both the canvas and the stroke footprint must fit.
+Translation reuses the acquired paths. Regenerate the artwork to change its size.
+Generation pen width and measured deposited tool width remain separate.
 
 ### 4.2 Prepare: `tatbot_ink`
 
 ```sh
 tatbot ros compile artwork.json --at=0,0 --width 20 --speed 3.5 -o prepared
 # Or one acquired artwork per pen, drawn as layers in the order given.
-tatbot ros compile outline.json fill.json --inks resources.yaml --stencil PRINT -o prepared
+tatbot ros compile outline.json fill.json --inks resources.yaml -o prepared
 tatbot ros draw prepared/program.json
 ```
 
 `--at` is the canvas centre in page millimetres (x right, y toward the top of
-the print). `--width` asserts the acquired canvas width in millimetres; it
-does not rescale. `--stencil` accepts a print directory or an existing
-`tracking.json` or `settings.json` inside it. Placement and marker prediction
-use that same print. The artwork must fit its clear centre. Layers share one origin and move
-together. `ros draw` takes `--at`, `--width`, `--stencil` and `--speed` when it prepares one artwork. `--speed`
-sets `draw_speed_m_s` after converting mm/s to m/s.
-On a fiducial-tile print the compile also keeps a **marker budget**
-(`tatbot_ink.markers`, `stack.yaml` `page.markers`). A design drawn over the
-tile covers the markers the cameras track the print by. The compiler draws each
-stroke over the print's `stencil.png` at its mark width plus the ink smeared
-beside it. After each consecutive run of strokes using one resource, it reads
-the image at the overhead's scale with the stack's own detector.
-At each stroke start the compiler counts markers within `wrist_view_m` using
-the latest wrist reading. `page.markers.every` sets the number of strokes between readings.
-`stats.markers` records the overhead count and markers lost since the start of
-the program for each resource run, and the lowest wrist count across strokes.
-Each run needs `overhead_min` markers, including `anchors_min` anchors
-or all the layout's anchors if it has fewer. Each stroke needs `wrist_min`.
-Compile includes the ink of all named earlier programs
-(`--after PROGRAM`, §6), even after a wipe. A tracked draw on the real rig
-checks the current program against the installed tile. That prediction starts
-from the print image. With `page.markers.enforce`, a shortfall stops compile
-or draw and names the stage and the markers lost. With enforcement disabled,
-compile adds a note to `stats.notes` and draw logs the shortfall.
-`--allow-marker-loss` accepts the shortfall and skips the draw check for a
-sheet fixed on its mount (`page.static_run`). The model's values and the
-recorded frames they were fitted to are beside the budget in `stack.yaml`.
-Plain prints can compile without OpenCV. The drawing environment and the ROS
-node provide OpenCV for tile prints. If OpenCV cannot load, or the `tile.json`
-layout declared in `tracking.json` is missing or unreadable, compile refuses
-when enforcement is enabled unless `--allow-marker-loss` is set. A compile
-that proceeds after such an error writes the reason in `stats.notes` and
-omits `stats.markers`.
-`tatbot art separate --fit` first checks fully inked layer masks, sampling
-wrist views at up to 200 inked pixel centres per layer. When it builds a
-program it also checks the stroke paths (`docs/art.md`).
-With `page.markers.order: spare` the compiler reorders paths within each
+the page). `--width` asserts the acquired canvas width in millimetres; it
+does not rescale. Layers share one origin and move together. `--speed` sets
+`draw_speed_m_s` after converting mm/s to m/s. Repeat `--after` once per prior
+program, oldest first (`§6`).
 consecutive run of one resource at the counted mark
 width. A missing or unreadable tile layout keeps the artwork's order. The path
 whose ink reaches the fewest markers not yet reached goes first, the nearest
@@ -552,7 +519,7 @@ Load that resource's cartridge first. A manual cartridge
 exchange lands the arm. A rinse activation changes ink by rinsing, and
 selecting a resource with the same tool and ink can continue directly. For a manual exchange the run stops and names the cartridge to fit.
 Fit it and press Fn+Enter, and `tatbot ros draw` records and measures it and
-resumes the run (§6, Cartridge swaps). On the rig’s curved stencil path, a resume
+resumes the run (§6, Cartridge swaps). On the rig’s curved constellation path, a resume
 requests the overhead page for set-up (§4.4, **Page motion**). A flat page can keep its last measured set-up.
 If the arm hides the sheet, the overhead is asked again from a cleared view.
 The marker check allows 6 mm of combined slide and rise, 3 mm of rise, and
@@ -592,8 +559,8 @@ not physical contact time.
 
 After setting the rig up anywhere, `tatbot ros setup --hardware real --estop udp` runs the steps below in order
 and lands the arm: a restart with a fixed page and the probe, the arm's registration from holds planned off the
-wrist tags the D555 sees at rest (`register --prior rest`, nothing from an earlier layout), a restart on the
-stencil, the D555 registered again through the wrist camera (`calib overhead --adopt`, aimed by the tags' one,
+wrist tags the D555 sees at rest (`register --prior rest`, nothing from an earlier layout), a restart on
+constellation tracking, the D555 registered again through the wrist camera (`calib overhead --adopt`, aimed by the tags' one,
 which it replaces), the station touch (`calib run --station-only`, at the heading `--heading-deg` states, else
 the one §7 scores), the ball's height (`calib height`), the wrist
 gauge (`calib gauge`, after `calib wristcam --adopt` writes a camera's first gauge file) and the page set-up (`touch`). It prints each step's time.
@@ -641,63 +608,14 @@ A hold the wait starts in is waited out.
   `config/workspace.yaml`'s (§6, Cartridge swaps; §7). The stated `--ee-tool`
   must equal the fitted tool, or the run refuses before connecting.
 - **Page** (per run, per arm):
-  - The operator puts a printed fiducial-tile page (docs/stencil-frames.md)
-    in front of the arm and installs its reference (`tatbot vision stencil
-    reference --install`: `tracking.json`, `tile.json` and the generator's
-    `settings.json`) on the overhead camera's node, then points
-    `page.pattern_id` at it, or names it at `tatbot ros up --pattern <id>` (the
-    hex digits its sheet prints are enough). `ros up` reads the page's size and
-    clear centre from that installed print (`tatbot_session.config.print_page`),
-    so a print of any size needs no other configuration; with no print installed
-    under that ID, `page.size_m` and `page.clear_m` stand. It must be where the
-    D555 sees it and the arm reaches, and it may move a little during a run.
-  - `stencild` places it each turn by its markers in the D555's RGB-D
-    (docs/vision.md): every marker names its place on the print, so the pose
-    carries no identity guess and no search region. Spares on the table and the
-    next rig's page read the same markers, so it places every sheet of the print
-    in view, and `tatbot_bridge` publishes the one that is the page by where it
-    stands (`tatbot_bridge.page.PageChooser`, `page.copies` in stack.yaml). That
-    is the sheet within `same_m` of where the page last stood, however few
-    markers the arm leaves it; after a restart, where the newer of the last
-    accepted touches and the last choice put it. With none there the page stands
-    lost, and another sheet never stands in for it: the arm hiding the page
-    never hands it to the next mount. The session, which knows when its arm is
-    clear of the overhead's view, brings such a page back: a lost turn names
-    where each sheet it read stands, and when three turns in a row read one
-    sheet alone within `rehome_m` (150 mm) of where the page stood, the session
-    asks the bridge for it (`ArmExecutor._rehome`, the `page_at` below). A
-    sheet pushed 57 mm under the arm (2026-11-14) had stood lost in plain view
-    while the wrist searched from the old place, 5 min 15 s to the next
-    stroke. Only on a rig with one sheet does the page
-    follow it anywhere: while the chooser has seen at most one sheet at a time
-    and has received no sheet choice. It takes a sheet farther than `same_m` from
-    the page only with `jump_markers` (3) agreeing markers: while the arm hid the
-    page, two of a neighbouring print's codes decoded as this one's, at its pitch,
-    and the page jumped 360 mm onto that print (2026-11-24). On restart the bridge
-    uses this print's newest valid live or kept record by file modification time
-    in nanoseconds. Ties favour an explicit choice, then a kept copy.
-    A newer touch gives the starting location alone. Mounts carry no
-    identity, so any number of them may move, come and go; which one is the page
-    is chosen: `tatbot ros page` says where each sheet in view stands in the
-    arm's base, and `ros draw` or `ros touch --sheet-at=X,Y` makes the sheet
-    nearest that point the page (the bridge's `page_at` parameter, recorded in
-    `page-chosen-<arm>.json`). Both records name their print and place no
-    other; at its start the bridge keeps each as its print's own copy, so a
-    returning print starts where it last stood. If only another print has a valid
-    record, the first automatic lone sheet needs `jump_markers` agreeing markers.
-    An explicit `--sheet-at=X,Y` can select a two-marker sheet at that point.
-    With no records, the first lone sheet still suffices. The client waits for
-    the bridge to measure the chosen sheet before the run starts. With several in
-    view and none ever chosen there is no page. A sheet put down where the page stood is the page,
-    whatever it was before. A set-up's page event says how far the others
-    stand. The wrist camera and the
-    touches then measure it. `tatbot_bridge` publishes the page pose, its
-    covariance, and the print ID. The arm resting over the page after a touch
-    hides most of its markers from the D555. At run start a lost pose can
-    qualify within `page.max_lost_s` of its last measurement. For a stale
-    lost pose the draw waits up to `page.wait_s` (60 s). Curved stencil set-up
-    requests the overhead page and skips wrist locate (§4.4, **Page motion**).
-    A flat page's set-up that
+  - Constellation tracking (`page.source: constellation`, configured via
+    `tatbot ros up --page constellation`) reads the fiducial constellation on
+    the site from the overhead D555's RGB-D stream (`docs/vision.md`), and
+    `tatbot_bridge` publishes `/tatbot/page` with its pose, covariance, and
+    constellation support. `page.size_m` and `page.clear_m` stand from
+    `stack.yaml` or the site frame. It must be where the D555 sees it and the
+    arm reaches.
+  - A flat page's set-up that
     has a page this run placed to start from (a mid-draw set-up, or a resume
     with a retained page) and the gauge's holds to place it (`page.locate.holds`,
     the gauge in use) waits 10 s, then 10 s more from rest, and goes on without
@@ -823,7 +741,7 @@ A hold the wait starts in is waited out.
     locate then maps the
     median-stacked frames onto the page plane through the overhead pose, and
     reads the print's markers there (`inspect.view_fit`): one rigid move that
-    most markers agree with, accepted as docs/stencil-frames.md describes. A
+    most markers agree with, accepted in the page frame. A
     view that reads none adds nothing. Curved set-up skips these locate views.
     Gauge holds and tracker readings can still use `track.lifted_fit` through their depth fallback. In a curved
     locate view, `_view_read` works directly on the camera images: the markers are read in the median frame and in each of the
@@ -896,8 +814,8 @@ A hold the wait starts in is waited out.
     both took ~13 s a hold on the silicone tile's 19 markers a frame, its
     holds 10 s apart, and held the setup 48 s after its holds (2026-10-24);
     the reads are mostly the markers' edge fits under the GIL, so one worker a
-    camera, and the black print's pass fits only the codes the violet one
-    missed (`stencil.find`, 67 to 52 ms a frame). A failed grab closes the
+    camera, and the black print's pass fits only the remaining codes in the frame
+    (67 to 52 ms a frame). A failed grab closes the
     camera, and the next reading opens one afresh.
   - At the start of every run the arm touches three points in the clear
     center, a triangle 20 mm (`touch.spread_m`) about the page centre, slowly (0.2 mm/s), under
@@ -945,7 +863,7 @@ A hold the wait starts in is waited out.
     median about 4 mm, and the two arms disagreed by 8.7 mm / 2.6°. A design
     placed at least 5 mm inside the clear center stays on the print.
 - **Improving lateral accuracy later** (M5): the wrist D405 observes the same
-  stencil at run start, which gives an arm-relative page pose. The fixed
+  constellation at run start, which gives an arm-relative page pose. The fixed
   cameras then track only motion relative to that registration, so their
   constant bias cancels.
 - **Station:** registered only for dipping tools (§6, §7).
@@ -974,11 +892,11 @@ motion. `hover` keeps the machine off and holds the path `pen.hover.height_m`
 
 **Rehearsal in the air.** `--rehearse` runs the program with each stroke
 planned above the surface. It uses the same page setup, gauge holds, hover
-stops, stencil follow and re-setups as an inked run, with every resource hovering
+stops, constellation follow and re-setups as an inked run, with every resource hovering
 (`tatbot_contracts.ros_program.rehearsal`).
 
 ```sh
-tatbot ros up --hardware real --estop udp --page stencil --probe
+tatbot ros up --hardware real --estop udp --page constellation --probe
 tatbot ros draw prepared/program.json --rehearse                    # 6 mm over the skin
 tatbot ros draw prepared/program.json --rehearse --standoff-mm 8    # higher
 for i in 1 2 3; do tatbot ros draw prepared/program.json --rehearse || break; done
@@ -1147,18 +1065,6 @@ before 2026-11-17.
   reader takes its relay's frames alone. The keys are the drawing arm's, the one
   arm `stack.yaml` `arms` drives.
 
-A riding stencil diagnostic can carry `writing_height_reference`: a completed
-run id, the digest of a `page` that run measured and a positive lift of at most
-3 mm. The run still touches its page. The executor holds a minimum writing
-height relative to the tracked overhead pose, then applies the lift to the
-writing buffer, so a lower fresh touch estimate cannot cancel it. The reference
-requires the same fitted tool and calibration and physical print, a target
-within 45 mm, and tracked pose agreement within 3 mm and 0.01 rad. It only raises the ordinary path by at most 3 mm and stays below
-10 mm hover. A curved page refuses it before the arm moves: it measures along the
-overhead pose's plane, and a curved page's depth is its field's. An ordinary path already above the requested minimum stays there.
-Refusal leaves the normal geometry and guards intact. This is a
-local writing experiment, never an adopted TCP or page calibration.
-
 **The tattoo machine** runs during riding strokes, depth holds and powered dip phases (§6). The switch is
 `stack.yaml` `machine`: `pi`, the palette Pi's machine relay (§7), or `sim` on
 mock and fake hardware, for the drawing arm, the one arm `stack.yaml` `arms`
@@ -1184,7 +1090,7 @@ drives more than one arm.
 - The events say `machine on` and `machine off`; `meta.json` records each arm's
   `machine_switch`.
 
-**Run start.** The executor takes the page pose (the stencil's newest
+**Run start.** The executor takes the page pose (the constellation's newest
 `/tatbot/page` crossed into `<arm>/base_link` through tf, or `page.fixed.<arm>`
 with `page.source: fixed`). It then moves in joint space to the tool over the
 page centre at the standoff. The xArm's staged rest pose sits inside every joint
@@ -1230,7 +1136,7 @@ is used as it is.
 **A fitted surface** (`page.surface.mode: fitted`, the default) uses the
 overhead page as the base of a surface (`tatbot_motion.surface.PageSurface`,
 `tatbot_session.curved`):
-- Curved stencil set-up starts from the overhead page and skips wrist locate
+- Curved constellation set-up starts from the overhead page and skips wrist locate
   and set-up holds. Stroke holds aim for a 10 mm stand and read the print
   there. A stroke that lowers the pen gets a hold before its hover when its
   start is more than 20 mm (`HOLD_SHARE_M`) from every hold since the last move (`_stroke_hold`, `_gauge_point`: stand
@@ -1471,11 +1377,11 @@ overhead page as the base of a surface (`tatbot_motion.surface.PageSurface`,
   - Each hover's and lift's reading of the tip on the print is compared with
     what the gauge holds read at that place. Their field carries the arm's
     and the reading's own error there.
-  - A reading within `follow_m` (2 mm) says the stencil stays. One past it is
+  - A reading within `follow_m` (2 mm) says the page stays. One past it is
     held until a second, at least 3 mm away (the hover's second view),
     agrees on one rigid move within 1.5 mm. Both are views at rest.
   - Once two views at rest agree so, the whole page surface, its pose,
-    height field and chart, moves with the stencil
+    height field and chart, moves with the tracked page
     (`ArmExecutor._rigid_follow`, a `page` row `followed: by wrist`). The
     hover over the stroke's start is measured again on the followed page.
     The stroke goes down there on its own points.
@@ -1602,7 +1508,7 @@ overhead page as the base of a surface (`tatbot_motion.surface.PageSurface`,
       on with the page it was read on, and says so
       (`Tracker._retire_far`). A page that follows the sheet (above)
       comes after its own wait and stop check, so it finds none to
-      retire. The moves a hover's reading makes on its own (the stencil
+      retire. The moves a hover's reading makes on its own (the page
       watch's rigid follow, a resume's carried page raised or located by
       the wrist) ask nothing first: a reading the hover's
       wait logged goes with the page they move. Tracking that closes,
@@ -1638,8 +1544,13 @@ overhead page as the base of a surface (`tatbot_motion.surface.PageSurface`,
     judges alike, the first after a set-up too: past its stop the skin is not
     the one its hold read, and the page is set up afresh (the owner, 2026-11-19:
     no threshold with two behaviour paths). One stop over each stroke's start,
-    coming down: the arm first stands `page.track.look_m` (15 mm) over the hover
-    and reads the skin there alone (`_look_over`, nothing into the filter), so a
+    coming down: the arm first stands up to `page.track.look_m` (15 mm) over
+    the hover—capped so `pen.height_m + approach.standoff_m + look` stays
+    within `LOOK_MAX_HEIGHT_M` (28 mm) whenever hover is lower, keeping the
+    `[8, 20] mm` ring inside `gauge.SUPPORT_M` (40 mm) on high-standoff
+    rehearsals while leaving riding strokes (`1.7 + 10 + 15 = 26.7 mm`)
+    unchanged—and reads the skin there alone (`_look_over`, nothing into the
+    filter), so a
     skin raised since it was measured is read before the pen goes near it (overhead
     motion is checked on arrival at the high look and again after wrist confirmation,
     both times including slides since dispatch; a
@@ -1751,9 +1662,8 @@ overhead page as the base of a surface (`tatbot_motion.surface.PageSurface`,
   one hold extrapolated is not trusted lower). Its ink prior and gate were
   measured on flat pages. A curved hold with no skin fitted yet reads its frame
   by the markers' own depth, never on the gauge's plane (`inspect.hold_tip`
-  `curved`); a curved run carries no paper plane to the next run on its print
-  (`_carry_paper`), and refuses a `writing_height_reference` before the arm
-  moves. Holds that read nothing leave the page the last ones placed, moved in
+  `curved`); a curved run carries no paper plane to the next run on its page
+  (`_carry_paper`). Holds that read nothing leave the page the last ones placed, moved in
   its plane by the overhead's readings of the markers kept with it
   (`_placed_moved`), never by its pose; without those markers, or past 4 mm
   along the normal, 5° of tilt or `page.replan_*`, it is not moved. Only this
@@ -1776,14 +1686,18 @@ overhead page as the base of a surface (`tatbot_motion.surface.PageSurface`,
   beside the line, 0.56 mm at a curved mini's edges from ~8 mm up and
   0.90 mm from ~14 mm (two hover drawings, 2026-11-21).
 
-**Stencil tracking** reads the fiducial-tile print (`docs/stencil-frames.md`)
-by its AprilTag markers wherever the wrist sees it (`inspect.tile_fit`: found
-in the raw frames, carried onto the page or a curved page's skin). Each
-decoded marker names its place on the print, so a reading cannot land a
-repeat away and needs no gate against the overhead. A hover that sees no
-whole marker (a view that falls between them) looks again from the second
+**Constellation tracking** reads fiducial markers wherever the wrist sees them
+(`inspect.tile_fit`: found in the raw frames, carried onto the page or a curved
+page's skin). Each decoded marker names its place in the constellation, so a reading
+cannot land a repeat away and needs no gate against the overhead. A hover that sees no whole marker looks again from the second
 view, `second_view_m` (5 mm) toward the page centre, before the sheet is
-taken to have left. A print the wrist camera has read nowhere in a goal is
+taken to have left. A hover reading held past `PageFilter.gate` leaves
+`PageFilter`'s turn state unmutated until confirmed; when its jump passes
+`stop_m` and fresh overhead independently corroborates an in-plane move past
+`stop_m` or `MOVED_RAD`, the executor retracts and reacquires immediately,
+and otherwise takes its curved-page second view at elevated height
+(`_second_look_m`, using `page.track.look_m` capped by `LOOK_MAX_HEIGHT_M`
+and never descending below current clearance over the fitted surface). A print the wrist camera has read nowhere in a goal is
 drawn on the measured page without hover stops, said once; an inking pen on a
 curved page goes on hovering for the skin alone (`_skin_alone`). A tracker
 that fails after a lift is started again there.
@@ -1859,7 +1773,7 @@ depth (`track.trusted_read`, `lifted_hold`).
   its lift, or at an earlier hover over the same stroke says nothing of
   the sheet now, whenever its fit is logged. A hover measured again, after
   the arm cleared the overhead's view, a set-up or a page that followed
-  the stencil, starts again with none.
+  the sheet, starts again with none.
 - Each processed measurement gets a row in `<run>/track.jsonl` with the TCP's
   print coordinates (`tcp_page_m`). A marker fit adds the measured tip, marker
   IDs and RMS, the print pose in the camera (`cam_from_print`), and its heading
@@ -1953,7 +1867,7 @@ depth (`track.trusted_read`, `lifted_hold`).
       reading uses the pose the arm had then. These readings keep no skin patch.
       With `lift_reading` false, the filter's newest accepted moving
       reading with an `added` or `moved` verdict supplies the stroke end, if
-      one exists (never the stencil watch's).
+      one exists (never the overhead watch's).
       A moving reading emits its own page event for `held` or `moved`. After the lift one line
       reports the median distance from the design line. On a stroke with a flying end,
       the count and median use frames captured during the dispatched goal's draw phase.
@@ -2263,7 +2177,7 @@ fired watch onto a page that already followed the sheet, were retired. Only
 when `stop_m` is 0 does a flat page without a prescribed heading still lift
 off and set up again on the kept page (`_kept_page`). A resume's carry
 (`_resume_carry`) is unchanged.
-- **Stroke holds.** Curved stencil set-up starts from the overhead page and
+- **Stroke holds.** Curved constellation set-up starts from the overhead page and
   skips wrist locate and set-up holds. Stroke holds aim for a 10 mm stand and
   read the print there. A stroke that lowers the pen can share a hold within
   20 mm (`HOLD_SHARE_M`) since the last move. The holds place the page and
@@ -2311,6 +2225,10 @@ off and set up again on the kept page (`_kept_page`). A resume's carry
   overhead reference, height measurements and curved field take effect together.
   `surface.npz` holds the last accepted fit’s patches, replaced atomically. A setup
   without a fit uses the plane and leaves that archive available for inspection.
+  Each set-up also keeps its own `surface.npz` and session-camera
+  `touches/<name>.npz` under `touches/setups/<setup_index>/`; the run's paths
+  are hard links to the latest set-up's, so a re-setup no longer erases an
+  earlier one's raw depth (`touches/gauge-*.npz` globs never reach it).
   If the watch sees a move, the retract uses the previous frame and field (the setup
   plane before the first fit). The aborted page records the proposal under
   `refused_surface`. Setup then starts from a fresh overhead reading.
@@ -2372,7 +2290,7 @@ off and set up again on the kept page (`_kept_page`). A resume's carry
   takes (time, camera, the print's centre and turn, rms, markers; an unread
   look too) and the camera that ended the wait are rows of `<run>/wait.jsonl`,
   so `RETRACK_STILL_M` can be measured against the wrist's scatter at rest.
-- **Set-up pose.** On the normal stencil path, the first goal and a resume
+- **Set-up pose.** On the normal constellation path, the first goal and a resume
   request the overhead page. Set-up fails if the wait yields no usable pose.
   A configured static run restores its recorded page, and a fixed source
   supplies its configured pose. A previous in-plane correction can survive a
@@ -2381,11 +2299,11 @@ off and set up again on the kept page (`_kept_page`). A resume's carry
   if its last measurement is within `page.max_lost_s` (10 s).
 - **Constellation pages.** With `page.source: constellation` the stickers of
   `page.constellation`'s reference, laid on its frame
-  (`constellation.page_layout`: id → (4, 2) page metres), are the print's
-  markers: the wrist tracker fits them as it fits a stencil's, and the
+  (`constellation.page_layout`: id → (4, 2) page metres), are the page's
+  markers: the wrist tracker fits them and the
   overhead's marker moves are judged against them. A node whose page follows
-  the sheet (`page_pose_live`: an overhead reading it) sets the page up as on
-  the stencil path, afresh after a move; without one the page stands at the
+  the sheet (`page_pose_live`: an overhead reading it) sets the page up
+  afresh after a move; without one the page stands at the
   configured frame.
 - A sheet moving through five set-ups in a row (`SETUP_MOVES`) is not drawn on.
 
@@ -2398,7 +2316,7 @@ The paths below, as written before 2026-11-19:
   (`_follow_marks`, a page row a resume takes), up to `page.track.stop_m` and
   `MOVED_RAD` (past either with `stop_m` enabled, it retracts and sets up
   afresh instead of following in place). Below `follow_m` the filter carries
-  it: the overhead's marker moves are its readings (**Stencil tracking**). No
+  it: the overhead's marker moves are its readings (**Constellation tracking**). No
   holds, no motion.
 - **A move that lasts is set up again**: the 10 s median (`gate_s`) 7 mm
   (`off_m`) at the drawing from where the page follows the sheet, 2.5 mm
@@ -2547,7 +2465,7 @@ past `page.replan_*`. A set-up:
   went down on the check from before the hover, 18 mm off (the mid-stroke
   stop lifted it at its first reading).
 - **"Moved" is the same markers on the skin, never the overhead's pose.**
-  stencild fits the printed layout to the depth-backed corners of agreeing
+  `constellationd` fits the constellation layout to the depth-backed corners of agreeing
   markers. With at least three markers and at least 5 mm of centre spread
   along the narrower principal axis, it tries a cylindrical fit for the normal
   at the print centre. Otherwise, or if the bend gives no better fit, it keeps
@@ -2578,7 +2496,7 @@ past `page.replan_*`. A set-up:
   move held longer ago still reads off the page). Each later reading carries
   every common marker's corners through the affine that maps that marker's
   setup corners onto its printed square. Only the ray through each corner
-  counts (stencild's world is the D555's colour optical frame), so the depth
+  counts (`constellationd`'s world is the D555's colour optical frame), so the depth
   it was lifted to drops out. A 2-D rigid fit in print metres gives the slide
   and turn (`geometry.marks_moved`), and how far the farthest marker's centre
   stands off it (the bend).
@@ -2634,7 +2552,7 @@ twice while the arm was over the page (2026-09-26).
 - The arm hides the page for up to 105 s. While it is hidden, the last
   measured pose stands. The page subscription processes one callback at a time
   in its own callback group. An older, duplicate or future measured exposure
-  leaves that pattern's last pose and its timestamps in place. The next current
+  leaves the constellation's last pose and its timestamps in place. The next current
   exposure can place the page even after a stream of future stamps. A lost
   observation can report the held pose without adding a measurement to history.
   After clearing the arm, each fresh-pose wait requires a measured
@@ -2649,11 +2567,13 @@ twice while the arm was over the page (2026-09-26).
   cutoff too.
 - Page motion is tracked and followed, and a sheet that moves under a stroke
   past `page.track.stop_m`, turns past `MOVED_RAD` (5°), tilts its skin
-  past `SKIN_TILT_RAD` (20°) against the fitted field (at a moving frame, high look,
-  hover, or stroke hold via `curved.skin_tilt` inside the field's extent), jumps
+  past `SKIN_TILT_RAD` (20°) against the unwarped setup field (at a moving frame, high look,
+  hover, or stroke hold via `curved.skin_tilt` inside the field's extent, without live
+  mid-stroke constellation warp absorption), jumps
   past `SKIN_TILT_STEP_RAD` (4°) between consecutive moving frames within one
   stroke attempt (normal angle between fitted plane slopes, resetting cleanly
-  across stroke attempts, lifts, and page resets), or
+  across stroke attempts, lifts, and page resets), reads an out-of-plane
+  constellation tilt past `MOVED_RAD` (5°, with at least 3 active markers), or
   rises or sinks past `skin_stop_m` / `skin_stop_under_m` (`curved.skin_gap`
   on at least 50 wrist ring points inside the fitted extent) stops it (§4.4).
   Overhead marker checks (`_seen_off`) also run immediately whenever a new
@@ -2737,7 +2657,7 @@ vertices with a corner speed cap below cruise.
   the arm's `workspace.yaml` section). A resume with the same fitted tool and
   calibration uses that page again, after a fresh camera pose shows the sheet
   where it was touched: no new touches. A moved sheet, a stale pose or a changed
-  calibration sets the page up afresh. On the rig’s normal curved stencil path, a
+  calibration sets the page up afresh. On the rig’s normal curved constellation path, a
   resume requests the overhead page for set-up (`_goal_page`, **Page motion**).
 - **Dips** (§6) run through `tatbot_session.cap`. A dipping resource has no ink
   in a new goal: the executor dips before its first stroke, then at the
@@ -2819,7 +2739,7 @@ scale), with 15 mm minimum pen clearance. Its ink share is a coverage check, not
 it counts dark print markers as ink and does not resolve thin or wet lines (53-66%
 on a fade ladder the eye read as 14-21%, 2026-11-03). `analysis.json` holds where the print is against
 the page the run used (`border`, for its readers: each view's tile markers,
-`fiducials.stencil.fit`, combined over poses as §4.3's locate combines them),
+`fiducials.holder_tile`, combined over poses as §4.3's locate combines them),
 the ink's shift against the plan, measured about the design centre the views
 aim at (the camera mount's error plus the arm's), the coverage (the planned
 path with ink within 1 mm) and the ink's placement error on the print (each
@@ -3123,11 +3043,15 @@ palette cap, which holds too little water to stay clear past a few rinses.
   only when the camera or its registration did: a tilt of 1° reads as 4 mm of
   rise over a 230 mm gap. It is a report, read by nothing.
 
-**Palette contents.** `tatbot ros palette load M1=nighthawk_black --level-mm
+**Palette contents.** `tatbot ros palette load M1=dynamic_black --level-mm
 M1=6` records on the ROS owner that cap M1 holds that ink, 6 mm deep over its
 inner floor (`CUP` is the rinse cup) (`none`, `absent` and `unknown` declare an empty cap, no cap,
 unknown contents); `tatbot ros palette status` reads it back. Deploy leaves the
-owner's `config/palette_load.yaml` alone. Nothing records a volume.
+owner's `config/palette_load.yaml` alone. Nothing records a volume. At hover over
+an ink cap, `tatbot_session.cap.measure_meniscus()` optionally reads wrist D405
+depth inside the bore (3 frames, wall/rim margin and MAD gates) and, when valid,
+updates the dip's active `level_m` before `cap.took()` writes the depleted level
+back to `config/palette_load.yaml` atomically.
 
 **Aiming: the station touch.** The overhead fix places the palette through the
 arm's registration, which has put the probe's ball 3-8 mm from where the arm's
@@ -3258,7 +3182,7 @@ program's next dip. The operator answers from the drawing keys while the arm dra
   other, at the station touch's heading, with the in-cap marker and the
   withdrawal on an interruption, under the stroke's op id. The stroke then
   goes on from that arc as a resumed one does, through the hover stop when
-  stencil tracking runs. Between strokes the dip comes before the next one; a
+  constellation tracking runs. Between strokes the dip comes before the next one; a
   pause or latch makes it after `continue`.
 - `+` also shortens the cartridge's line per dip by a step and `-` lengthens
   it: a scale on the datasheet's `mm_per_dip` (0.1 steps, x0.2 to x2.0, from
@@ -3827,10 +3751,10 @@ sightings and S1's search start where that tool met the ball; the search verifie
   cannot read (the 12 mm forearm tile: 0 of the 3 markers its views need)
   has the holder's views aimed at the bridge's page. The holder then rests on
   the wrist's depth there, whatever markers the D555's upsampled reads share,
-  and stencild's page: the wrist's tile corners where that page puts them in
+  and the overhead page: the wrist's tile corners where that page puts them in
   the D555, one rigid observation (its sigma spread over the markers; a
   marker missing by over twice the page's median is the wrist's bad read).
-  With no holder targets (neither shared markers nor stencild's page), at least
+  With no holder targets (neither shared markers nor an overhead page), at least
   three wrist views must match D555 depth at the fitted registration before a
   candidate can be written or adopted.
   Shared targets in both regions also support a fit when the D555 has too few
@@ -3843,9 +3767,9 @@ sightings and S1's search start where that tool met the ball; the search verifie
   stood 1.9 deg and 8.2 mm; the station's depth alone 2.4 deg and 3.6 mm. On
   the forearm tile depth alone stood 0.72-0.82 deg from the silicone tile's
   registration and put the print 7.8 mm from where the wrist found it; with
-  stencild's page 0.42 deg and 4.6 mm, the silicone tile's own 1.9 mm. Good
+  the overhead page 0.42 deg and 4.6 mm, the silicone tile's own 1.9 mm. Good
   enough for the station and the page's prior, short of the silicone tile.
-  On successful adoption the CLI restarts stencild, the EE tracker and the
+  On successful adoption the CLI restarts the EE tracker and the
   stack on the ROS node, and keeps the registration for deploys. The changed
   registration requires a fresh station touch. Setup performs it as its next
   calibration step.
@@ -4204,7 +4128,7 @@ Custom interfaces (`tatbot_interfaces`); everything else is standard:
 | `Decide` | srv | `{arm, decision: CONTINUE\|LAND\|SKIP\|REDRAW}` → `{accepted, reason}` |
 | `Event` | msg | `{stamp, arm, kind, op_id, run_id, text}` |
 | `SafetyState` | msg | Per arm: `{estop_source, estop_ok, estop_age_s, probe_triggered, latched, latch_reason, guard_tripped, guard_mode, trip_joints, landing, landed, controller_error, machine_off, machine_powered, machine_reply_age_s, rt_period_max_ms}`. `machine_off` is true for a passive tool too; `machine_powered` is the newest `MCS1` reply's `powered` (false before one), `machine_reply_age_s` its age (−1 with no machine switch or before the first reply) |
-| `Page` | msg | `{pattern_id, print_id, identity_verified, pose (world, with covariance), translation_sigma_m, rotation_sigma_rad, source, support_json}` from `tatbot_bridge` |
+| `Page` | msg | `{pattern_id, print_id, identity_verified, pose (world, with covariance), translation_sigma_m, rotation_sigma_rad, source, support_json}` from `tatbot_bridge` (`pattern_id` is `"fixed_xarm"` in `fixed` mode, empty for constellation) |
 
 Standard interfaces:
 - `sensor_msgs/JointState`
@@ -4233,8 +4157,8 @@ either: the µL ink model, the fixed-camera world, the per-chunk scan/touch
 overhead, and six other forward-kinematics copies.
 
 Kept running and bridged in:
-- `visiond`, `trackd` and `stencild` on the D555's owner (roles `overhead-depth`, `track`), which track the page
-  and the EE fiducials;
+- `visiond` and `trackd` on the D555's owner (roles `overhead-depth`, `track`), which stream overhead RGB-D and track
+  the EE fiducials;
 - the adopted camera and arm registrations;
 - Inkmap and Inkgen, which place and generate source art.
 
@@ -4242,8 +4166,8 @@ Kept running and bridged in:
 
 | Sensor | Use today | Use here |
 |---|---|---|
-| D555 (overhead) | Inside `stencild`: lifts the tile print's markers onto the depth under them, giving the page pose and kept marker corners. | The session uses the overhead pose and markers to locate the page and watch for movement, including rise. Marker height can raise the first gauge hold. The wrist gauge or touch establishes the drawing surface. |
-| D405 (wrist) | The wrist D405s are this stack's own, on the xArm (no `visiond` unit opens them; the demo viewer sees them only through the session's wrist tap, §13 Graph). A second D405 across the pen (`wrist_2`, turned 180°) is the tap's preview, which the set-up's locate views and gauge holds also read (`page.locate.cameras`). Depth repeats to ~0.1 mm but has a systematic height offset against physical contact, so gauge calibration or touch establishes the surface height. | Not needed for flat paper at M1. Later uses: (a) a page-plane prior in the arm frame, so touches start slow descent 4 mm above the page instead of searching 25 mm, about 8 s per touch instead of up to 50 s; (b) the height for the standoff laser, which should not touch the paper; (c) arm-relative stencil registration (M5); (d) curved-surface scans (M6). |
+| D555 (overhead) | Constellation observer lifts the site's markers onto the depth under them, giving the page pose and kept marker corners. | The session uses the overhead pose and markers to locate the page and watch for movement, including rise. Marker height can raise the first gauge hold. The wrist gauge or touch establishes the drawing surface. |
+| D405 (wrist) | The wrist D405s are this stack's own, on the xArm (no `visiond` unit opens them; the demo viewer sees them only through the session's wrist tap, §13 Graph). A second D405 across the pen (`wrist_2`, turned 180°) is the tap's preview, which the set-up's locate views and gauge holds also read (`page.locate.cameras`). Depth repeats to ~0.1 mm but has a systematic height offset against physical contact, so gauge calibration or touch establishes the surface height. | Not needed for flat paper at M1. Later uses: (a) a page-plane prior in the arm frame, so touches start slow descent 4 mm above the page instead of searching 25 mm, about 8 s per touch instead of up to 50 s; (b) the height for the standoff laser, which should not touch the paper; (c) arm-relative constellation registration (M5); (d) curved-surface scans (M6). |
 
 ## 12. Build and run
 
@@ -4264,7 +4188,7 @@ checkout, so the verbs declare no role and never hop.
   inbox/       programs sent by `tatbot ros draw`
   env.sh       from tatbot_bringup/scripts/env.sh.in: ROS, install/setup.bash, TATBOT_REPO, rmw_zenoh
   stack.env    TATBOT_ROS_ARGS=hardware:=... estop_source:=... and TATBOT_ROS_EFFECTIVE (the merged
-               hardware/estop/page, plus pattern and surface when supplied to up, shown by `tatbot ros status`), written by `tatbot ros up`
+               hardware/estop/page shown by `tatbot ros status`), written by `tatbot ros up`
   runtime.json the running tatbot_session's runtime identity, written at its start (the launch's
                `runtime_record`); `tatbot ros evidence` reads it
   .build-pending  packages synced but not yet built (deploy writes it right after rsync)
@@ -4351,7 +4275,7 @@ that ran them; `tatbot ros logs --workflow ros-cli` reads them there.
 Sessions connect with `ZENOH_CONFIG_OVERRIDE='connect/endpoints=["tcp/127.0.0.1:<port>"];scouting/multicast/enabled=false'`;
 the router gets `listen/endpoints=[...]` (same multicast setting) instead. The
 explicit endpoint and multicast off keep the graph on 127.0.0.1. The tatbot zenoh bus (7447 on
-the bus router) is a different network: `tatbot_bridge` reads stencild's page poses from it,
+the bus router) is a different network: `tatbot_bridge` reads overhead constellation and EE poses from it,
 `tatbot_session`'s wrist tap publishes the wrist D405's frames on it (and a blind set-up's search
 queries the D555 owner's capture from it), and `tatbot_rerun` reads them (§13 Graph). A
 parallel graph on the same host (a lane, the integration run) takes its own
@@ -4398,16 +4322,15 @@ Test file basenames are unique across `ros/`.
 - `world`: the root of the description. `<arm>/world_joint` (fixed) places
   `<arm>/base_link` from `stack.yaml registration.<arm>`
   (`world_from_arm_base`); without one, at the nominal mount of its model's URDF,
-  which the launch refuses for a real arm on the stencil page (see Launch).
+  which the launch refuses for a real arm on a constellation page (see Launch).
 - Arm subtree: every link and joint below `<arm>/base_link` in its model's URDF
   (`urdf/xarm7.urdf`),
   meshes as `file://<repo>/urdf/meshes/…`.
 - `<arm>/tcp`: fixed joint `<arm>/tcp_joint` from `workspace.yaml` `<arm>.tip_frame`
   (`<arm>/tool_mount`) at `pen_tip_offset_{x,y,z}`, identity rotation. Its +z points
   along the tool toward the paper, so drawing holds tcp z = −page z.
-- `page/<pattern_id>`: §3. `tatbot_bridge.page.TARGET_FROM_PAGE = diag(1, −1, −1, 1)`:
-  `world_from_page = world_from_target · TARGET_FROM_PAGE`. With `page.source: fixed`, the
-  pattern id is `fixed_<arm>` and the parent is `<arm>/base_link`.
+- `page/<id>`: §3. With `page.source: fixed`, the
+  id is `fixed_<arm>` and the parent is `<arm>/base_link`.
 - Controlled joints, in controller order, are the arm's model's:
   `config/arms.json` names each physical arm's model, and
   `config/arm-models/<model>.yaml` lists its joints, each one's kind and role,
@@ -4694,7 +4617,7 @@ timeout is cancelled at once.
    arm stays landed), and the controllers come back, the JTC from the measured
    pose. The next `tatbot ros draw` or `calib
    run` wakes its landed arm this way and waits for it and, when the page comes
-   from the stencil tracker, a measured page (a fixed page is never on the bus).
+   from the constellation tracker, a measured page (a fixed page is never on the bus).
    `tatbot ros up` restarts the whole stack. Its JTC would still report every goal a
    success with the arm at rest, so the session refuses a Draw or Touch goal for
    a landed arm at acceptance, before any run opens, and sends it no trajectory
@@ -4748,8 +4671,7 @@ leaves two). Empty overrides keep their configured values.
 | `probe_relay_addr` | the probe relay's source address |
 | `machine_addr` | the machine relay's address (`tatbot ros up` resolves it for a `pi` switch) |
 | `keypad_from` | the only address the keypad takes keys from |
-| `page_source` | `stencil` or `fixed` |
-| `pattern_id` | the installed print to draw on (`tatbot ros up --pattern`) |
+| `page_source` | `constellation` or `fixed` |
 | `page_surface` | `plane` or `fitted` |
 | `touch` | `true` or `false` |
 | `rerun` | `true` or `false` |
@@ -4781,7 +4703,7 @@ It opens a `ros-stack` run (`tatbot_runlog`, finalized on shutdown) holding:
 - the driver's flight rings (`flight_path` is the run directory).
 
 An arm whose `registration.<arm>` file is missing hangs at its nominal mount
-and the launch logs it, except that `hardware:=real` with `page_source:=stencil`
+and the launch logs it, except that `hardware:=real` with `page_source:=constellation`
 is a configuration error: the page arrives in the camera's world, so the launch
 raises and names the missing file (`tatbot ros deploy` copies it; `fixed` still
 runs without one). When `rt.cpus` is set, `ros2_control_node` also gets
@@ -4841,7 +4763,7 @@ fake SDK. The session's runtime record always goes into its logs directory. `col
 | `/tatbot/keys/<arm>` | `std_msgs/String`: `up`, `down`, `reset`, `dip`, `fewer_dips`, `enter` per drawing-key press (§4.4, §6) | tatbot_keypad |
 | `/tatbot/page` | `Page` | tatbot_bridge |
 | `/tatbot/ee/<arm>` | `geometry_msgs/PoseWithCovarianceStamped`: the overhead-tracked EE fiducial pose in `<arm>/base_link` | tatbot_bridge |
-| tf `world → page/<pattern_id>` | dynamic tf | tatbot_bridge |
+| tf `world → page/...` | dynamic tf | tatbot_bridge |
 | `/joint_states`, `/robot_description`, `/tf_static` | standard | JSB, RSP |
 
 `tatbot_arm_state` is the stack's one publisher of arm state on the tatbot bus.
@@ -4863,20 +4785,15 @@ carries `motion_authority: false`.
 
 The bridge dials the bus router's `lan` address, `tcp/<lan>:7447`
 (`tatbot_cli.nodes.bus_endpoint(address="lan")`) as a zenoh client.
-It subscribes `tatbot/tracking/target/<pattern_id>` (`tatbot.target-pose/1`)
-and `tatbot/tracking/ee/<arm>`, which it republishes on `/tatbot/ee/<arm>`.
-- When `PageChooser` selects a sheet from a `measured` sample, the bridge
+It subscribes overhead constellation tracking and `tatbot/tracking/ee/<arm>`,
+which it republishes on `/tatbot/ee/<arm>`.
+- When constellation tracking supplies a `measured` sample, the bridge
   publishes its page pose as `SOURCE_MEASURED` and broadcasts the tf
-  `world → page/<pattern_id>`. Both use the sample's capture stamp. The pose
+  `world → page/...` using the sample's capture stamp. The pose
   covariance has the squared translation and rotation sigmas on its diagonal
-  (first entry `-1` for unknown covariance). The chosen sheet's `support_json`
-  omits the top-level `copies` list and adds distances to the other sheets in
-  metres (`other_copies_m`).
-- On a `lost` sample or a measurement from which the chooser selects no sheet,
-  the bridge publishes a `SOURCE_LOST` page only if it has previously published
-  a measured page. It retains that pose and capture stamp, sends no tf, and
-  adds `in_view_m` to the retained support. This lists the current sheet centres
-  in world coordinates in metres and is empty on a `lost` sample.
+  (first entry `-1` for unknown covariance).
+- On a `lost` sample, the bridge publishes a `SOURCE_LOST` page only if it has
+  previously published a measured page, retaining that pose and capture stamp.
 - `/tatbot/page` is reliable and transient-local with depth 1, so a late
   subscriber gets the newest page.
 - `page_source: fixed` publishes `stack.yaml page.fixed.<arm>` as a static tf
@@ -4888,26 +4805,18 @@ and `tatbot/tracking/ee/<arm>`, which it republishes on `/tatbot/ee/<arm>`.
 - While the bus router is unreachable (the rig link not up at boot, a router
   restart), the bridge logs it once and retries every 2 s.
 - An empty `config` selects the installed `stack.yaml`, with the checkout
-  copy as fallback when the package lookup is unavailable. Empty `page_source`,
-  `arms` and `pattern_id` use that file's values. In stencil mode an empty
+  copy as fallback when the package lookup is unavailable. Empty `page_source`
+  and `arms` use that file's values. In constellation mode an empty
   `bus_endpoint` resolves the bus router's `lan` address from `config/nodes.json`.
-- In stencil mode, setting `page_at` to `<arm>,<x_mm>,<y_mm>` requests the
-  nearest sheet in the registered arm's base XY plane. The request waits until
-  a sheet centre is within `page.copies.same_m` of that point. An empty
-  `page_at` leaves the chooser as it is.
 
-`ros2 run tatbot_bridge page_watch [--seconds 30] [--json]` reads the stencil
-target topic directly from the bus. When its chooser selects a sheet, the watch
-prints its world position and, if the xArm registration is available, its
-`base_xyz_mm` and `base_rpy_deg` in `xarm/base_link`. The angles use URDF
-roll, pitch and yaw, with yaw set to zero at gimbal lock. A sample with no
-selected sheet is reported as lost. For a refused measurement, the row keeps
-the sequence, age, calibration ID and sheets in view. Its two sigmas are
-`null`, `print_id` is empty and `identity_verified` is false. For a registered measurement,
-`--json` also includes `base_z_axis`, the page normal in the base frame
-(near `[0, 0, 1]` on a level, face-up page). The summary's `last` contains
-the latest measured row if there was one, else the latest row or `null`.
-`same_camera_bundle` compares the latest sample's calibration ID with the
+`ros2 run tatbot_bridge page_watch [--seconds 30] [--json]` reads overhead
+constellation tracking directly from the bus, printing its world position and,
+if the xArm registration is available, its `base_xyz_mm` and `base_rpy_deg` in
+`xarm/base_link` (roll, pitch, yaw with yaw zeroed at gimbal lock). `--json`
+also includes `base_z_axis`, the page normal in the base frame (near `[0, 0, 1]`
+on a level, face-up page). The summary's `last` contains the latest measured row
+if there was one, else the latest row or `null`. `same_camera_bundle` compares
+the latest sample's calibration ID with the
 registration's ID and is `null` without a sample or registration ID.
 
 `tatbot_session`'s end-effector light (`tatbot_session/light.py`;
@@ -5018,30 +4927,26 @@ it dials the `rerun-server` node's proxy. Everything is in `world` under
   ledger's done and aborted rows) in its ink, and the stroke being drawn (Draw
   feedback in `PHASE_DRAW`, cut at `arc_m`). They sit on the page in use: tf
   `world → <arm>/base_link` composed with the latest ledger page's `used` pose,
-  or the live `page/<pattern_id>` frame if that pose is absent. The bridge lifts
+  or the live `page/...` frame if that pose is absent. The bridge lifts
   the strokes onto a fitted surface when available and applies the newest
-  stroke's stencil-tracking correction, so the ghost follows the print and a
+  stroke's tracking correction, so the ghost follows the page and a
   done line sits on it (each line is kept on the
-  print: through its own stroke's sent `print_from_page`, the correction's
+  page: through its own stroke's sent `print_from_page`, the correction's
   slide and turn; the tip dot through the newest stroke's). The design map
-  is the print's own frame, so a sheet that moves changes nothing on it:
-  planned and done strokes stay where they are on the print, and the tip dot
-  follows the measured pen position relative to the print, even when the pen
+  is the page's own frame, so a page that moves changes nothing on it:
+  planned and done strokes stay where they are on the page, and the tip dot
+  follows the measured pen position relative to the page, even when the pen
   stands still and the page pose or tracking correction changes. On a fitted
   page the dot uses the surface chart to convert page-plane coordinates to
-  print distances before applying the tracking correction. Both views show
+  page distances before applying the tracking correction. Both views show
   the planned return to the first vertex for strokes marked `closed`. The
   3D view places the current feedback segment with the plan when the page
   pose arrives or changes, even if stroke feedback has not advanced.
-- `design/`: the same strokes on the design map in the print's millimetres
+- `design/`: the same strokes on the design map in page millimetres
   (oriented as `drawn.svg`, whose lines stay on the page each stroke used),
   with `frame`, the design's strokes bounded with an 8% margin,
-  which the Demo view fits; the tip dot shows only inside it. `stencil` is
-  the print the run draws on (the run log's `pattern_id`, or on a fixed page
-  the stack's `page.pattern_id`, whose geometry that page takes; its installed
-  `stencil.png`) under the strokes, its black a faint violet, cut to the
-  frame so the fit stays the design's; none with no print installed.
-  The plan (`design/page`, `planned`, `frame`, `stencil` and
+  which the Demo view fits; the tip dot shows only inside it.
+  The plan (`design/page`, `planned`, `frame` and
   `strokes/planned`) is logged static, which the hub drops only after every
   temporal row, and each of those entities gets its own static Clear between
   draws and when the bridge follows another run. Rerun ranks a static row
@@ -5132,10 +5037,8 @@ Its parameters are `config`, `arms`, `max_hz`, `connect` and `output`.
 - `estop.{source, serial_device, serial_timeout_s 0.10, udp_port 7640, udp_timeout_s 0.15, relay_addr, relay_gpio, debounce_frames}`;
 - `probe.{enabled, relay_gpio, touched, udp_port, relay_addr, timeout_s}`, the station probe's relay (PRB1);
 - `safety.*`, which the driver takes;
-- `page.markers.{enforce, overhead_min, anchors_min, wrist_min, wrist_view_m, every, order, model}`: the marker budget (§4.2);
-- `page.{source, pattern_id, size_m, clear_m, copies, replan_*, carry_*, max_lost_s, wait_s, static_run, fixed.<arm>, locate, track, inspect, surface, height, trim.<arm>}`;
-  the launch replaces `size_m` and `clear_m` with the installed print's and adds
-  `geometry`, the print or `stack.yaml`;
+`tatbot_ink` & `tatbot_session`:
+- `page.{source, size_m, clear_m, copies, replan_*, carry_*, max_lost_s, wait_s, static_run, fixed.<arm>, locate, track, inspect, surface, height, trim.<arm>}`;
 - `registration.<arm>`;
 - `machine.{switch none|pi|sim, addr, gpio, port 7642, estop_port 7643, period_s 0.02, timeout_s 0.2, confirm_s 2.0, sim_endpoint}`, the tattoo machine's switch (§4.4, §7); a `sim` switch also tells `sim_endpoint` (`udp://host:port`, a simulator) each change;
 - `keypad.{port 7644, from_addr}`, the operator's drawing keys from the station keyboard (§4.4); `port: 0` runs no keypad node; `from_addr` "" = the station's `lan`, resolved by the CLI;
@@ -5167,7 +5070,7 @@ on real hardware when the arm carries a wrist camera in `vision.toml`, and
 `none` on `mock`, `fake`, `sim` or a real arm without wrist cameras; `real` is
 the D405
 (`gauge.WristGauge`: the wrist locate, the gauge holds, the trip frames and
-stencil tracking); `none` reads nothing; `sim` is a simulator's gauge on the
+constellation tracking); `none` reads nothing; `sim` is a simulator's gauge on the
 truth surface `sensing.truth` (`tatbot_session.sim`, private). A curved page
 (`page.surface.mode fitted`) needs a wrist that is not `none`. Real hardware
 takes only `auto` or `real`: the session refuses `sim` or `none` there when it
@@ -5183,10 +5086,10 @@ starts.
   `ros2_control_xml(repo, arm, hardware, stack)`. `python3 -m tatbot_description
   [--hardware mock|fake|real] [--registration ARM=PATH] [-o FILE]` prints it
   (for `check_urdf`).
-- `tatbot_ink.compile(design_path, *, arm="xarm", tool_id=None, repo=None, speed_m_s=0.0035, inks_path=None, max_segment_s=60.0, at_m=None, width_m=None, stencil=None, ...) -> dict`
+- `tatbot_ink.compile(design_path, *, arm="xarm", tool_id=None, repo=None, speed_m_s=0.0035, inks_path=None, max_segment_s=60.0, at_m=None, width_m=None, site=None, constellation=None, ...) -> dict`
   takes one acquired `artwork.json` path, or a list of them drawn as layers, and returns §4.2's program and raises `tatbot_ink.CompileError` with the reason. Also
   `write_program(program, path)`, `write_preview(program, path)`, and
-  `python -m tatbot_ink compile ARTWORK [ARTWORK ...] [--ee-tool ID] [--speed MM_S] [--inks FILE] [--max-segment-s S] [--max-stroke-mm MM] [--join-mm MM] [--repo DIR] [--at X,Y] [--width MM] [--stencil DIR] [--min-stroke-mm MM] [--mark-width-mm MM] [--keep-region='X,Y;X,Y;...'] [--after PROGRAM]... [--wiped] [--allow-borrowed-dip] [--allow-marker-loss] [-o DIR]`
+  `python -m tatbot_ink compile ARTWORK [ARTWORK ...] [--ee-tool ID] [--speed MM_S] [--inks FILE] [--max-segment-s S] [--max-stroke-mm MM] [--join-mm MM] [--repo DIR] [--at X,Y] [--width MM] [--site SITE] [--constellation JSON] [--min-stroke-mm MM] [--mark-width-mm MM] [--keep-region='X,Y;X,Y;...'] [--after PROGRAM]... [--wiped] [--allow-borrowed-dip] [-o DIR]`
   → `DIR/program.json`, `DIR/preview.svg`, the stats as one JSON line on stdout; exit 1 on a refusal.
   Repeat `--after` once per prior program, oldest first. `--wiped` applies to the last one and requires `--after`. `--out` is an alias for `-o`.
 - `tatbot_motion.load_motion(path=None) -> dict` reads `motion.yaml`, format `tatbot-motion`, version 1.
@@ -5416,7 +5319,7 @@ private the same way. An unmarked session test over 60 seconds fails the job.
 (`init(workflow, attach_logging=False, prune_first=False)`, `finalize`). It lives at
 `~/tatbot-logs/ros-draw/<run-id>/` and holds:
 - `meta.json`, with the deployed `revision` (`repo/REVISION`: sha and dirty
-  flag), the program sha, tool, TCP, trim, page pattern id, registration sha,
+  flag), the program sha, tool, TCP, trim, page source, registration sha,
   e-stop source and hardware (the `ros-stack` run records the same revision);
 - `console.log`, `run.jsonl` (each attempt, a resume included, logs a `stack_run` row naming the ros-stack run whose flight log and controller read-back it ran under);
 - `program.json`;
@@ -5477,7 +5380,8 @@ entries and the stop reason in a `page_aborted` ledger row. The row carries
 the stop time. It is appended with the next placed page, or at run export
 after releasing the arm. Resume and progress readers use placed pages and
 stroke progress rows. The draw bag omits wrist colour and depth. The
-`touches/gauge-*` camera bursts still contain the latest write for each touch.
+`touches/gauge-*` camera bursts still contain the latest write for each touch;
+each set-up's own `gauge-*.npz` depth stays under `touches/setups/<setup_index>/`.
 
 ### Camera-to-controller pipeline timing
 
@@ -5544,22 +5448,22 @@ comes up, never as a draw or touch starts. A `KEEP` file in a run directory pins
 | Verb | Tier | Does |
 |---|---|---|
 | `tatbot ros deploy [--no-build] [--units] [--clean]` | remote | rsync + incremental colcon on the `ros` node, and the Rerun bridge's isolated SDK in `rerun-sdk/` (§12); `--units` installs the systemd units; a build of tatbot_interfaces, or a clean one, lands and stops a running stack first (exit 6 while a draw, touch or calibration runs) |
-| `tatbot ros up [--hardware] [--config] [--estop] [--relay-addr] [--page] [--pattern ID] [--surface] [--no-touch] [--rerun] [--hold] [--probe]` | remote | `--pattern` names the print to draw on by its pattern id or the hex digits its sheet prints, resolved against the prints installed on the ros node (refused when none or several match); lands a running stack's arms (as `down`), writes `stack.env`, restarts the router and the stack, prints the effective hardware, e-stop and page (flags over `stack.yaml`) plus pattern and surface when supplied, and a note when a real arm runs with `estop none`; refused (exit 3) when the running stack sends no SafetyState while a driver may hold an arm (§8); a lane on the ros node runs the Rerun bridge only with `--rerun`. A sim lane starts its container with Rerun off and writes `hardware=sim lane=<lane> config=<path>` to `TATBOT_ROS_EFFECTIVE` |
+| `tatbot ros up [--hardware] [--config] [--estop] [--relay-addr] [--page] [--surface] [--no-touch] [--rerun] [--hold] [--probe]` | remote | lands a running stack's arms (as `down`), writes `stack.env`, restarts the router and the stack, prints the effective hardware, e-stop and page (flags over `stack.yaml`) plus surface when supplied, and a note when a real arm runs with `estop none`; refused (exit 3) when the running stack sends no SafetyState while a driver may hold an arm (§8); a lane on the ros node runs the Rerun bridge only with `--rerun`. A sim lane starts its container with Rerun off and writes `hardware=sim lane=<lane> config=<path>` to `TATBOT_ROS_EFFECTIVE` |
 | `tatbot ros down [--router] [--hold]` | remote | prints each arm's landed/latched state, lands every arm that has not landed and reports no controller error (`client land`; hardware fake or real), then stops the stack; a failed landing leaves it up; refused (exit 3) when the running stack sends no SafetyState while a driver may hold an arm (§8); `--hold` stops without landing |
 | `tatbot ros status` | sensor | revision, what the stack runs with (`TATBOT_ROS_EFFECTIVE`), the xArm (`arm`), units, `stack.env`, newest run, 2 s of the page on the bus (`page_watch`), `SafetyState` per arm (`client status`) |
 | `tatbot ros station [--against]` | sensor | the station in an arm's frame, measured now from the palette's palette tag, never a stored pose |
-| `tatbot ros page [--seconds]` | sensor | the stencil page as the overhead tracker sees it now: measured or lost, its pose in the arm's base, and how far it stands from the page the newest set-up placed; moves nothing |
+| `tatbot ros page [--seconds]` | sensor | the constellation page as the overhead tracker sees it now: measured or lost, its pose in the arm's base, and how far it stands from the page the newest set-up placed; moves nothing |
 | `tatbot ros cartridge status\|fit [TOOL] [--instance]` | remote | record the cartridge in an arm's mount on the ROS owner, or show it and what was measured with it |
 | `tatbot ros register [--adopt] [--plan-only] ...` | motion-auto | register an arm to the overhead D555: wrist-tag holds the stack drives, one PnP, gated adoption |
-| `tatbot ros setup [--pattern ID] [--surface] [--from STEP] [--heading-deg] ...` | motion-auto | register, the D555 again through the wrist, station touch, page set-up, then land |
+| `tatbot ros setup [--surface] [--from STEP] [--heading-deg] ...` | motion-auto | register, the D555 again through the wrist, station touch, page set-up, then land |
 | `tatbot ros chain RUN [RUN ...]` | offline | what an arm's registrations leave: the wrist tags' seat and the joints' offsets, scored held out |
-| `tatbot [--ee-tool ID] ros calib cartridge\|run\|sweep\|height\|wristcam\|gauge\|overhead\|swap\|apply [--run ID] [--attitudes LIST] [--heading-deg DEG] [--station-only] [--across-only] [--derive-gauges] [--pattern ID] [--camera ROLE] [--adopt]` | motion-auto | `run` checks the fitted tool's probe model before the opening station fix and wake. It fits a tip candidate from station touches. `run --station-only` takes the station touch alone. `apply --run ID` adopts a candidate. `sweep` measures the tip from joint-7 turns and tilts under the palette camera (§7). After a cartridge change, `swap` measures the tip with the wrist cameras. `cartridge` first adopts the palette sweep's across-axis tip, then calibrates the wrist gauges at that tip (§6). |
-| `tatbot [--ee-tool ID] ros compile ARTWORK [ARTWORK ...] [--speed MM_S] [--inks FILE] [--at X,Y] [--width MM] [--stencil DIR] [--max-segment-s S] [--max-stroke-mm MM] [--min-stroke-mm MM] [--join-mm MM] [--mark-width-mm MM] [--keep-region='X,Y;X,Y;...'] [--after PROGRAM]... [--wiped] [--allow-borrowed-dip] [--allow-marker-loss] [-o DIR]` | offline | Prepares acquired Artwork/2 files as layers. `--stencil` places them on the generated print and counts the markers left readable (§4.2). Repeat `--after` once per prior program, oldest first. `--wiped` applies to the last one and requires `--after`. `--out` is an alias for `-o`. |
-| `tatbot ros draw PROGRAM [--from-op] [--resume RUN] [--sheet-at=X,Y] [--no-inspect] [--hold] [--no-wake]` | motion-auto | `--sheet-at` makes the sheet of the print nearest that point (mm in the arm's base) the page first (§4.3); wakes a landed arm with `client wake` unless `--no-wake`; copies the program to `inbox/` and runs `client draw` there; a complete draw is inspected, then landed (controller idle) unless `--hold` |
-| `tatbot ros touch [--start X Y Z] [--direction] [--probe] [--move] [--sheet-at=X,Y]` | motion-auto | Set up the page. A flat page uses five gauge positions or three contact positions. A curved stencil page uses the overhead, returns a plane with no contacts (`tripped=false`), and requests a move to rest. Its holds occur during drawing. `--sheet-at` selects the nearest sheet. `--start` requests one touch or move. |
+| `tatbot [--ee-tool ID] ros calib cartridge\|run\|sweep\|height\|wristcam\|gauge\|overhead\|swap\|apply [--run ID] [--attitudes LIST] [--heading-deg DEG] [--station-only] [--across-only] [--derive-gauges] [--camera ROLE] [--adopt]` | motion-auto | `run` checks the fitted tool's probe model before the opening station fix and wake. It fits a tip candidate from station touches. `run --station-only` takes the station touch alone. `apply --run ID` adopts a candidate. `sweep` measures the tip from joint-7 turns and tilts under the palette camera (§7). After a cartridge change, `swap` measures the tip with the wrist cameras. `cartridge` first adopts the palette sweep's across-axis tip, then calibrates the wrist gauges at that tip (§6). |
+| `tatbot [--ee-tool ID] ros compile ARTWORK [ARTWORK ...] [--speed MM_S] [--inks FILE] [--at X,Y] [--width MM] [--site SITE] [--constellation JSON] [--max-segment-s S] [--max-stroke-mm MM] [--min-stroke-mm MM] [--join-mm MM] [--mark-width-mm MM] [--keep-region='X,Y;X,Y;...'] [--after PROGRAM]... [--wiped] [--allow-borrowed-dip] [-o DIR]` | offline | Prepares acquired Artwork/2 files as layers onto the configured page, site or constellation frame (§4.2). Repeat `--after` once per prior program, oldest first. `--wiped` applies to the last one and requires `--after`. `--out` is an alias for `-o`. |
+| `tatbot ros draw PROGRAM [--from-op] [--resume RUN] [--no-inspect] [--hold] [--no-wake]` | motion-auto | wakes a landed arm with `client wake` unless `--no-wake`; copies the program to `inbox/` and runs `client draw` there; a complete draw is inspected, then landed (controller idle) unless `--hold` |
+| `tatbot ros touch [--start X Y Z] [--direction] [--probe] [--move]` | motion-auto | Set up the page. A flat page uses five gauge positions or three contact positions. A curved constellation page uses the overhead, returns a plane with no contacts (`tripped=false`), and requests a move to rest. Its holds occur during drawing. `--start` requests one touch or move. |
 | `tatbot ros jog --joint N --delta D [--speed]` | motion-auto | `client jog`: a quintic move of one joint in controller order (rad) from its measured position through the JTC, 0.02 rad/s peak by default; prints the tip displacement and the latch state; returns 1 if the trajectory controller reports an accepted, executing or canceling goal. |
 | `tatbot ros inspect [--run] [--frames] [--poses]` | motion-auto | hover the wrist camera over the newest drawing and write page-frame views with the plan overlaid |
-| `tatbot ros views --label NAME [--points='X,Y;...'] [--run ID] [--frames N] [--depth] [--fetch DIR] [--hold] [--no-wake] [--overhead] [--no-wrist] [--hover-mm MM] [--overhead-pages PRINT [--sheet-at=X,Y]]` | motion-auto | `--overhead` captures the D555 image first. Wrist cameras photograph points on the named or newest finished page set-up. With `--overhead-pages`, they use every detected sheet of that print, or just the one nearest `--sheet-at` for this capture. Omitting `--points` targets sheet centres in that mode and takes a wrist view from the current pose otherwise. Both page sources use `page.inspect.closeup_hover_m` unless `--hover-mm` is given. Each approach pose and wrist range is checked before motion. Wrist captures land afterward unless `--hold`. Use `--overhead --no-wrist` for the D555 alone. Frames and `views.json` go to `~/tatbot-logs/ros-views/NAME`, copied locally with `--fetch` (docs/lab.md). |
+| `tatbot ros views --label NAME [--points='X,Y;...'] [--run ID] [--frames N] [--depth] [--fetch DIR] [--hold] [--no-wake] [--overhead] [--no-wrist] [--hover-mm MM]` | motion-auto | `--overhead` captures the D555 image first. Wrist cameras photograph points on the named or newest finished page set-up. Omitting `--points` takes a wrist view from the current pose. Both page sources use `page.inspect.closeup_hover_m` unless `--hover-mm` is given. Each approach pose and wrist range is checked before motion. Wrist captures land afterward unless `--hold`. Use `--overhead --no-wrist` for the D555 alone. Frames and `views.json` go to `~/tatbot-logs/ros-views/NAME`, copied locally with `--fetch` (docs/lab.md). |
 | `tatbot ros decide continue\|land\|skip\|redraw` | remote | `client decide` |
 | `tatbot ros cancel` | remote | cancel draw/touch goals with the arm holding |
 | `tatbot ros palette status\|load [SLOT=INK ...] [--level-mm SLOT=MM]` | remote | read or declare what each palette cap holds and its measured ink level (§6) |

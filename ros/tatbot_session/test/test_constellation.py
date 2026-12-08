@@ -17,6 +17,7 @@ from tatbot_session.constellation import (
     OverheadObservation,
     WristObservation,
     calibrate_overhead_bias,
+    fit_constellation_frame,
     pool_reference_seeds,
     project_points,
     triangulate_reference,
@@ -528,13 +529,13 @@ def test_constellation_page_with_a_live_overhead_is_set_up_from_its_fresh_page()
     ex = _constellation_executor(SimpleNamespace(page_pose_live=True))
     calls = []
 
-    def stencil(program, touch, ledger=None):   # the stencil flow places the page at the overhead's fresh pose
+    def fixed(program, touch, ledger=None):
         calls.append((touch, ledger))
         ex.camera = ex.overhead = moved.copy()
         ex.overhead_at = 12.0
         ex.page_record = {"setup_index": 1, "source": "measured"}
 
-    ex._setup_stencil_page = stencil
+    ex._setup_fixed_page = fixed
     program = {"page": {"size_m": [0.06, 0.08], "constellation": {"frame": frame.tolist(), "reference": ref.to_dict(),
                                                                    "profile": "scalp_rigid"}}}
     ex.setup_page(program, touch=True, ledger="ledger")
@@ -543,8 +544,8 @@ def test_constellation_page_with_a_live_overhead_is_set_up_from_its_fresh_page()
     assert ex.page_record["page_source"] == "constellation" and ex.page_record["markers"] == [414, 415, 444, 445]
     printed = ex._layout()
     assert sorted(printed) == [414, 415, 444, 445] and all(c.shape == (4, 2) for c in printed.values())
-    assert ex._print_tile() is ex._constellation_layout
-    ex.setup_page(program, touch=False, ledger="ledger")   # a set-up again (after a move): the stencil flow again
+    assert ex._layout() == ex._constellation_layout.corners
+    ex.setup_page(program, touch=False, ledger="ledger")   # a set-up again (after a move): the fixed/live flow again
     assert calls == [(True, "ledger"), (False, "ledger")]
     np.testing.assert_allclose(ex.camera, moved)
 
@@ -556,7 +557,7 @@ def test_constellation_page_without_a_live_overhead_stands_at_its_frame():
     frame = np.eye(4, dtype=float)
     frame[:3, 3] = [0.31, 0.09, 0.06]
     ex = _constellation_executor(SimpleNamespace(page_pose_live=False))
-    ex._setup_stencil_page = lambda *a, **k: pytest.fail("no overhead follows the page")
+    ex._setup_fixed_page = lambda *a, **k: pytest.fail("no overhead follows the page")
     program = {"page": {"constellation": {"frame": frame.tolist(), "reference": ref.to_dict()}}}
     ex.setup_page(program, touch=False)
     np.testing.assert_allclose(ex.camera, frame)
@@ -707,7 +708,7 @@ def test_setup_constellation_page_auto_and_reference_only_with_dual_camera(tmp_p
     ex.arm = "xarm"
     ex.run_dir = tmp_path
     ex.tool_id = "lutin-3rl-bugpin"
-    ex.stack = {"page": {"source": "stencil", "locate": {"wrist": True, "camera": "wrist_1", "cameras": ["wrist_2"]},
+    ex.stack = {"page": {"source": "constellation", "locate": {"wrist": True, "camera": "wrist_1", "cameras": ["wrist_2"]},
                          "height": {"warn_m": 0.003}}}
     ex.clock = SimpleNamespace(now=lambda: 20.0, utc=lambda: 1700000020.0, sleep=lambda s: None)
     ex.sensing = SimpleNamespace(wrist="real")
@@ -2279,9 +2280,9 @@ def test_four_and_six_marker_n_minus_1_alternating_peels_leave_lt_two_clean(prof
     assert len([m for m in ids6 if m not in w6.peel_flags]) < 2
 
 
-def test_constellation_program_under_stencil_stack_routes_tile_and_submit(tmp_path):
-    """When stack.page.source=='stencil' and program.page.kind=='constellation', _print_tile and Tracker._submit
-    still serve _constellation_layout when page_pose_live=True."""
+def test_constellation_program_with_live_page_routes_layout_and_submit(tmp_path):
+    """When stack.page.source=='constellation' and page_pose_live=True, _layout and Tracker._submit
+    serve _constellation_layout and constellation_ids."""
     from types import SimpleNamespace
 
     from tatbot_session.page_filter import PageFilter
@@ -2291,7 +2292,7 @@ def test_constellation_program_under_stencil_stack_routes_tile_and_submit(tmp_pa
     frame = np.eye(4, dtype=float)
     frame[:3, 3] = [0.31, 0.09, 0.06]
     ex = _constellation_executor(SimpleNamespace(page_pose_live=True))
-    ex.stack = {"page": {"source": "stencil", "size_m": [0.06, 0.08], "clear_m": [0.04, 0.06]}}
+    ex.stack = {"page": {"source": "constellation", "size_m": [0.06, 0.08], "clear_m": [0.04, 0.06]}}
     ex.run_dir = tmp_path
     ex.used = lambda: frame
     ex._curved = lambda: True
@@ -2300,18 +2301,18 @@ def test_constellation_program_under_stencil_stack_routes_tile_and_submit(tmp_pa
     ex._followed = lambda: np.eye(3)
     ex.kin = SimpleNamespace(fk=lambda q: np.eye(4), frame=lambda q, f: np.eye(4))
 
-    def fake_stencil(program, touch, ledger=None):
-        assert ex._print_tile() is ex._constellation_layout
+    def fake_fixed(program, touch, ledger=None):
+        assert ex._layout() == ex._constellation_layout.corners
         ex.camera = ex.overhead = frame.copy()
         ex.overhead_at = 12.0
         ex.page_record = {"setup_index": 0, "source": "measured"}
 
-    ex._setup_stencil_page = fake_stencil
+    ex._setup_fixed_page = fake_fixed
     ex.setup_page({"page": {"kind": "constellation", "size_m": [0.06, 0.08],
                             "constellation": {"frame": frame.tolist(), "reference": ref.to_dict(),
                                               "profile": "scalp_rigid"}}}, touch=False)
     assert ex.page_record["page_source"] == "constellation"
-    assert ex._print_tile() is ex._constellation_layout
+    assert ex._layout() == ex._constellation_layout.corners
 
     submitted = []
 
@@ -2329,7 +2330,7 @@ def test_constellation_program_under_stencil_stack_routes_tile_and_submit(tmp_pa
     trk.tip_cam = np.zeros(3)
     trk.cal = {}
     trk.constellation = ex._constellation_tracker
-    trk.tracker_modes = {"constellation": "shadow"}
+    trk.tracker_modes = {"constellation": "fused"}
     trk.pending = []
     trk.field = PageFilter()
     trk._pending_meta = None
@@ -2338,7 +2339,443 @@ def test_constellation_program_under_stencil_stack_routes_tile_and_submit(tmp_pa
     trk.ex.pipeline_trace = None
     trk._submit("s0001-hover", "s0001", np.zeros((4, 4, 3), np.uint8), None, {}, np.zeros(7), keep=False)
     assert len(submitted) == 1
-    assert submitted[0].get("tile") is ex._constellation_layout
     assert submitted[0].get("constellation_ids") == {414, 415, 444, 445}
 
 
+def test_aruco_detector_prefers_the_parameters_factory_when_opencv_has_both(monkeypatch):
+    """OpenCV 4.6 has DetectorParameters_create() and a bare DetectorParameters() whose object wraps a null
+    pointer (setting a field segfaults): the factory first; 4.7+ has only the constructor."""
+    import sys
+    from types import SimpleNamespace
+
+    from tatbot_session import track
+
+    made = []
+
+    def factory():
+        made.append("create")
+        return SimpleNamespace()
+
+    def bare():
+        pytest.fail("OpenCV 4.6's bare DetectorParameters() is a null pointer")
+
+    seen_old = []
+    old = SimpleNamespace(DICT_APRILTAG_36h11=20, CORNER_REFINE_SUBPIX=1, getPredefinedDictionary=lambda d: ("dict", d),
+                          DetectorParameters=bare, DetectorParameters_create=factory,
+                          detectMarkers=lambda img, dictionary, parameters: seen_old.append(parameters) or ((), None, ()))
+    monkeypatch.setitem(sys.modules, "cv2", SimpleNamespace(aruco=old))
+    detect = track._aruco_36h11_detector(min_perimeter=0.015)
+    assert made == ["create"] and detect(np.zeros((4, 4), np.uint8)) == ((), None, ())
+    assert seen_old[0].minMarkerPerimeterRate == pytest.approx(0.015) and seen_old[0].cornerRefinementMethod == 1
+
+    new = SimpleNamespace(DICT_APRILTAG_36h11=20, CORNER_REFINE_SUBPIX=1, getPredefinedDictionary=lambda d: ("dict", d),
+                          DetectorParameters=lambda: made.append("ctor") or SimpleNamespace(),
+                          ArucoDetector=lambda d, p: SimpleNamespace(detectMarkers=lambda img: (p, d)))
+    monkeypatch.setitem(sys.modules, "cv2", SimpleNamespace(aruco=new))
+    params, _ = track._aruco_36h11_detector(min_perimeter=0.015)(None)
+    assert made == ["create", "ctor"] and params.minMarkerPerimeterRate == pytest.approx(0.015)
+
+
+def test_a_fixed_page_is_set_up_as_fixed_even_for_a_constellation_program():
+    """page.source fixed (the simulator's kinematic lane) stands the page where the stack says: a program whose
+    page kind is constellation never reaches the sticker set-up, and nothing treats the page as tracked."""
+    from types import SimpleNamespace
+
+    from tatbot_session.executor_track import _TrackMixin
+
+    ex = _constellation_executor(SimpleNamespace(page_pose_live=False))
+    ex.stack = {"page": {"source": "fixed"}}
+    ex._constellation_layout = "stale"
+    calls = []
+    ex._setup_fixed_page = lambda program, touch, ledger=None: calls.append((touch, ledger))
+    ex._setup_constellation_page = lambda *a, **k: pytest.fail("a fixed page reads no stickers")
+    program = {"page": {"kind": "constellation", "size_m": [0.06, 0.08]}}
+    ex.setup_page(program, touch=True, ledger="ledger")
+    assert calls == [(True, "ledger")] and ex._constellation_layout is None
+    ex.page_record = {}
+    assert _TrackMixin._is_constellation_active(ex, program) is False
+    ex.stack = {"page": {"source": "constellation"}}
+    assert _TrackMixin._is_constellation_active(ex, program) is True
+
+
+@pytest.mark.parametrize(
+    ("profile", "max_fps"),
+    [("forearm_medium", 0), ("scalp_rigid", 1)],
+)
+def test_monocular_three_marker_noisy_subsets_avoid_false_peels(profile: str, max_fps: int):
+    """Monocular LOO subsets on 3-marker observations use _oop_conditioning, suppressing noisy false peels."""
+    ref_all = _make_scalp_constellation()
+    ref3 = ConstellationReference({m: ref_all[m] for m in (414, 415, 444)})
+    intr = _make_intrinsics()
+    t_bc = _make_cam_pose((0.31, 0.09, 0.16), tuple(ref3.centers().mean(axis=0)))
+    fps = 0
+    for seed in range(25):
+        rng = np.random.default_rng(seed)
+        w_obs = [WristObservation("wrist_1", t_bc, intr, {
+            m: project_points(c4, t_bc, intr) + rng.normal(0.0, 1.2, (4, 2))
+            for m, c4 in ref3.corners_base.items()
+        })]
+        if ConstellationTracker(ref3, profile=profile).update(wrist=w_obs).peel_flags:
+            fps += 1
+    assert fps <= max_fps
+
+
+def test_constellation_resetup_rejects_disjoint_stray_tags_and_unreachable_single_marker():
+    """Re-setup refuses disjoint stray tags (e.g. table tag 312 when prior target was {444, 445}), filters
+    mixed overhead detections to overlapping IDs, and refuses single-marker unreachable wrist fallbacks."""
+    from types import SimpleNamespace
+
+    from tatbot_session.executor_page import _PageMixin
+
+    scalp = _make_scalp_constellation()
+    prior_corners = {444: scalp[444], 445: scalp[445]}
+    stray_312 = {312: scalp[444] + np.array([0.0, -0.45, -0.25])}
+
+    ex = _PageMixin.__new__(_PageMixin)
+    ex.stack = {"page": {"source": "constellation"}}
+    ex.clock = SimpleNamespace(now=lambda: 100.0)
+    ex._setup_index = 1
+    ex.tracker = None
+    ex.event = lambda *a, **k: None
+    ex._constellation_ref = ConstellationReference(prior_corners)
+    ex._constellation_fiducial_cfg = lambda: (set(range(100, 587)), [0.012, 0.020], 0.012)
+    ex._constellation_head_anchor = lambda: None
+    ex._constellation_wrist_active = lambda: False
+
+    # 1) Disjoint stray tag {312} on re-setup raises instead of jumping to table height.
+    ex._again = True
+    ex._capture_constellation_overhead = lambda *a, **k: stray_312
+    with pytest.raises(RuntimeError, match="unrelated markers"):
+        ex._setup_constellation_page({"page": {"kind": "constellation"}}, touch=False)
+
+    # 2) Mixed {444, 445, 312} on re-setup filters out stray 312 before scanning.
+    seen_ov = {}
+
+    def _capture_scan(cam, ov_corners, *a, **k):
+        seen_ov.update(ov_corners)
+        return ConstellationReference(ov_corners), dict.fromkeys(ov_corners, 0.012)
+
+    ex._again = True
+    ex._capture_constellation_overhead = lambda *a, **k: {**prior_corners, **stray_312}
+    ex._scan_constellation_views = _capture_scan
+    ex._apply_constellation_page = lambda *a, **k: None
+    ex._setup_constellation_page({"page": {"kind": "constellation"}}, touch=False)
+    assert sorted(seen_ov) == [444, 445]
+
+    # 3) Single-marker unreachable wrist view target raises instead of declaring page ready.
+    ex._constellation_wrist_active = lambda: True
+    ex._ensure_constellation_camera = lambda: object()
+    ex._plan_constellation_view_targets = lambda *a, **k: []
+    with pytest.raises(RuntimeError, match="no reachable wrist view targets"):
+        _PageMixin._scan_constellation_views(ex, np.eye(4), stray_312, set(range(100, 587)), [0.012], 0.012, {}, None)
+
+
+def test_live_constellation_resetup_carries_reference_into_shoved_page_frame():
+    """When live overhead re-setup shifts self.used() after a 30 mm shove, _sync_live_constellation_ref
+    shifts the reference corners into the new page frame so tracker residuals stay ~0 instead of 30 mm."""
+    from types import SimpleNamespace
+
+    from tatbot_session.executor_page import _PageMixin
+
+    scalp = _make_scalp_constellation()
+    ref0 = ConstellationReference(scalp)
+    cam0 = np.eye(4)
+    cam0[:3, 3] = [0.31, 0.09, 0.05]
+    c, s = np.cos(0.1), np.sin(0.1)
+    shove = np.eye(4)
+    shove[:3, :3] = [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
+    shove[:3, 3] = [0.030, -0.020, 0.0]
+    cam1 = shove @ cam0
+
+    ex = _PageMixin.__new__(_PageMixin)
+    ex.stack = {"page": {"source": "constellation", "size_m": [0.08, 0.08]}}
+    ex.camera = cam1
+    ex.used = lambda: cam1
+    ex.overhead_at = 50.0
+    ex.page_record = {}
+    ex.event = lambda *a, **k: None
+    ex.node = SimpleNamespace(page_pose_live=True)
+    set_refs = []
+    ex.tracker = SimpleNamespace(set_constellation=lambda r, **k: set_refs.append(r))
+    ex._setup_fixed_page = lambda *a, **k: None
+
+    program = {
+        "page": {
+            "kind": "constellation",
+            "constellation": {"frame": cam0.tolist(), "reference": ref0.to_dict(), "profile": "rigid"},
+        }
+    }
+    ex._setup_constellation_page(program, touch=False)
+    assert len(set_refs) == 1
+    expected = {m: pts @ shove[:3, :3].T + shove[:3, 3] for m, pts in scalp.items()}
+    for m, pts in expected.items():
+        assert np.allclose(set_refs[0].corners_base[m], pts, atol=1e-9)
+
+
+def _locked_lifted_warp(corners: dict[int, np.ndarray], lift_m: float):
+    """A locked rigid warp whose markers all read `lift_m` above the reference: a pre-move lift's lock."""
+    ref = ConstellationReference(corners, {m: np.zeros((4, 3)) for m in corners})
+    centre = ref.centers().mean(axis=0)
+    t_bc = _make_cam_pose(tuple(centre + [0.0, 0.0, 0.13]), tuple(centre))
+    lifted = {m: c4 + [0.0, 0.0, lift_m] for m, c4 in corners.items()}
+    w_px = {m: project_points(c4, t_bc, _make_intrinsics()) for m, c4 in lifted.items()}
+    warp = ConstellationTracker(ref, profile="rigid").update(
+        wrist=[WristObservation("wrist_1", t_bc, _make_intrinsics(), w_px)], overhead=OverheadObservation(lifted),
+    )
+    assert warp.locked and warp.se3[2, 3] == pytest.approx(lift_m, abs=5e-4)
+    return warp
+
+
+def _warp_leak_executor(stack: dict, cam: np.ndarray, warp):
+    """An ArmExecutor shell standing on `cam` with a locked `warp` left over from before a move."""
+    from types import SimpleNamespace
+
+    from tatbot_session.executor import ArmExecutor
+
+    ex = ArmExecutor.__new__(ArmExecutor)
+    ex.stack = stack
+    ex.node = SimpleNamespace(page_pose_live=True)
+    ex.clock = SimpleNamespace(now=lambda: 10.0)
+    ex.tracker = None
+    ex._printed = {}
+    ex.snag_guard = lambda active: None
+    ex.event = lambda *a, **k: None
+    ex.surface_source, ex.surface_field, ex._surface_chart = None, None, None
+    ex.arm = "xarm"
+    ex.stack["page"]["trim"] = {"xarm": [0.0, 0.0]}
+    ex.camera, ex.correction, ex.slid, ex.overhead_at, ex.page_record = cam.copy(), np.eye(4), np.eye(4), 10.0, {}
+    ex._constellation_warp = ex._preplan_warp = warp
+    ex._peel_reacquire_why = "a peel read before the move"
+    return ex
+
+
+@pytest.mark.parametrize("shoved", [False, True], ids=["in-place", "shoved"])
+def test_live_constellation_resetup_drops_the_pre_move_warp(shoved: bool):
+    """A live (fused) constellation re-setup after a move starts from fresh tracking: the lock the old tracker held
+    before the move (here the sheet read 6.5 mm higher, as a lift leaves it) is never laid over the freshly set-up
+    page, neither while the set-up's holds run nor after it, whether or not the page itself moved."""
+    from tatbot_session.executor import ArmExecutor
+
+    scalp = _make_scalp_constellation()
+    cam0 = np.eye(4)
+    cam0[:3, 3] = [0.31, 0.09, 0.05]
+    shove = np.eye(4)
+    if shoved:
+        c, s = np.cos(0.1), np.sin(0.1)
+        shove[:3, :3] = [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
+        shove[:3, 3] = [0.030, -0.020, 0.0]
+    cam1 = shove @ cam0
+    ex = _warp_leak_executor({"page": {"source": "constellation", "size_m": [0.08, 0.08]}}, cam0,
+                             _locked_lifted_warp(scalp, 0.0065))
+    stale = ArmExecutor.surface(ex)
+    assert stale is not None and stale.surface.base[2, 3] - cam0[2, 3] == pytest.approx(0.0065, abs=5e-4)
+
+    during = []
+
+    def fixed(program, touch, ledger=None):
+        during.append((ex._constellation_warp, ArmExecutor.surface(ex)))
+        ex.camera, ex.slid, ex.overhead_at, ex.page_record = cam1.copy(), np.eye(4), 12.0, {}
+
+    ex._setup_fixed_page = fixed
+    program = {"page": {"kind": "constellation", "constellation": {
+        "frame": cam0.tolist(), "reference": ConstellationReference(scalp).to_dict(), "profile": "rigid"}}}
+    ex.setup_page(program, touch=False)
+    assert during == [(None, None)]
+    assert ex._constellation_warp is None and ex._preplan_warp is None and ex._peel_reacquire_why == ""
+    assert ArmExecutor.surface(ex) is None
+    np.testing.assert_allclose(ArmExecutor.used(ex), cam1)
+
+
+def test_fixed_page_setup_drops_a_constellation_warp():
+    """A fixed page (the simulator's kinematic lane) is never warped by a constellation lock an earlier page held."""
+    from tatbot_session.executor import ArmExecutor
+
+    cam = np.eye(4)
+    cam[:3, 3] = [0.31, 0.09, 0.05]
+    ex = _warp_leak_executor({"page": {"source": "fixed"}}, cam, _locked_lifted_warp(_make_scalp_constellation(), 0.0065))
+    ex._setup_fixed_page = lambda program, touch, ledger=None: None
+    ex.setup_page({"page": {"size_m": [0.06, 0.08]}}, touch=False)
+    assert ex._constellation_warp is None and ex._preplan_warp is None
+    assert ArmExecutor.surface(ex) is None
+
+
+def _nonlive_warp_executor(corners: dict[int, np.ndarray], warp, observed: dict[int, np.ndarray]):
+    """An ArmExecutor shell after a move on a non-live (wrist-scanned) constellation page: the overhead reads the
+    stickers at `observed`, while the lock the old tracker held before the move (`warp`) is still on it."""
+    from types import SimpleNamespace
+
+    from tatbot_session.executor import ArmExecutor
+
+    ex = ArmExecutor.__new__(ArmExecutor)
+    ex.arm = "xarm"
+    ex.stack = {"page": {"source": "constellation", "trim": {"xarm": [0.0, 0.0]}}}
+    ex.node = SimpleNamespace()
+    ex.clock = SimpleNamespace(now=lambda: 10.0, sleep=lambda s: None)
+    ex.io = SimpleNamespace(seed=lambda: None, measured=lambda: None)
+    ex.move = lambda *a, **k: None
+    ex.tracker = None
+    ex.event = lambda *a, **k: None
+    ex.snag_guard = lambda active: None
+    ex._curved = lambda: True
+    ex.page_record = {}
+    ex._constellation_ref = ConstellationReference(corners)
+    ex._constellation_warp = ex._preplan_warp = warp
+    ex._peel_reacquire_why = "a peel read before the move"
+    ex.overhead = ex.camera = fit_constellation_frame(corners)
+    ex.correction = ex.prior_correction = ex.slid = np.eye(4)
+    ex.surface_source = ex.surface_field = ex._surface_chart = None
+    ex._constellation_fiducial_cfg = lambda: (set(corners), [0.012, 0.019], 0.012)
+    ex._capture_constellation_overhead = lambda *a, **k: observed
+    ex._constellation_wrist_active = lambda: True
+    ex._ensure_constellation_camera = lambda: None
+    return ex
+
+
+def _clearance_at_view_planning(ex, seen: list, reachable: bool = True):
+    """A view planner that reads, as the tucked transit's _no_lower does, a tip 2 mm over the frame it plans for
+    against a 7.5 mm floor (a straight move at 12 mm): the clearance must come from that fresh frame alone."""
+    from types import SimpleNamespace
+
+    def plan(cam, cfg, max_views=3):
+        origin, up = cam[:3, 3], cam[:3, 2]
+        way, straight = SimpleNamespace(tip=[origin + up * 0.002]), SimpleNamespace(tip=[origin + up * 0.012])
+        seen.append((ex._constellation_warp, ex.lowest_over_page(way), ex._no_lower(way, straight, 0.0075)))
+        return [("over_centre", np.zeros(6))] if reachable else []
+    return plan
+
+
+def _stale_lowered_lock():
+    """Stickers raised to 60 mm, and a locked warp that read them 6.5 mm lower before the move."""
+    corners = _make_scalp_constellation()
+    for c4 in corners.values():
+        c4[:, 2] = 0.06
+    observed = {m: c4 + [0.03, 0.0, 0.01] for m, c4 in corners.items()}
+    return corners, observed, _locked_lifted_warp(corners, -0.0065)
+
+
+def test_nonlive_constellation_resetup_plans_wrist_views_without_the_pre_move_warp():
+    """A non-live constellation re-setup after a move plans its wrist views (and their transits) over the frame the
+    overhead reads now: the pre-move lock is retired before, not after, the scan, so a tip 2 mm over that frame
+    reads 2 mm (not 8.5 mm through a -6.5 mm stale warp) and the tuck that would take it there is refused."""
+    corners, observed, stale = _stale_lowered_lock()
+    ex = _nonlive_warp_executor(corners, stale, observed)
+    seen = []
+    ex._plan_constellation_view_targets = _clearance_at_view_planning(ex, seen)
+    ex._capture_constellation_view = lambda *a, **k: ([], [])
+    ex._again, ex._afresh = True, True
+    ex.setup_page({}, touch=False)
+    assert len(seen) == 1
+    warp, gap, tucked = seen[0]
+    assert warp is None
+    assert gap == pytest.approx(0.002, abs=1e-6) and not tucked
+    assert ex._constellation_warp is None and ex._preplan_warp is None and ex._peel_reacquire_why == ""
+
+
+@pytest.mark.parametrize("confirmed", [True, False], ids=["relocked", "unconfirmed"])
+def test_fast_relock_confirms_without_the_pre_move_warp_and_installs_only_its_own(confirmed: bool):
+    """A fast re-lock plans its wrist confirmation over the predicted frame with the pre-move lock already retired
+    (the same 2 mm over the frame, refused tuck). Confirmed, it installs the warp it has just solved, the move it
+    measured; unconfirmed (no reachable view), it fails with no lock at all for the full set-up that follows."""
+    from tatbot_session.executor import ArmExecutor
+
+    corners, observed, stale = _stale_lowered_lock()
+    ex = _nonlive_warp_executor(corners, stale, observed)
+    seen = []
+    ex._plan_constellation_view_targets = _clearance_at_view_planning(ex, seen, reachable=confirmed)
+    centre = np.mean([c4.mean(axis=0) for c4 in observed.values()], axis=0)
+    t_bc = _make_cam_pose(tuple(centre + [0.0, 0.0, 0.13]), tuple(centre))
+    w_px = {m: project_points(c4, t_bc, _make_intrinsics()) for m, c4 in observed.items()}
+    ex._capture_constellation_view = lambda *a, **k: ([WristObservation("wrist_1", t_bc, _make_intrinsics(), w_px)], [])
+    assert ex._try_fast_relock_constellation({}, None) is confirmed
+    assert len(seen) == 1
+    warp, gap, tucked = seen[0]
+    assert warp is None
+    assert gap == pytest.approx(0.002, abs=1e-6) and not tucked
+    if not confirmed:
+        assert ex._constellation_warp is None and ex._preplan_warp is None and ex._peel_reacquire_why == ""
+        return
+    fresh = ex._constellation_warp
+    assert fresh is not None and fresh is not stale and fresh.locked
+    np.testing.assert_allclose(fresh.se3[:3, 3], [0.03, 0.0, 0.01], atol=5e-4)
+    np.testing.assert_allclose(ex.camera[:3, 3], ex.overhead[:3, 3] + [0.03, 0.0, 0.01], atol=5e-4)
+    np.testing.assert_allclose(ArmExecutor.used(ex), ex.camera, atol=1e-9)
+
+
+def test_check_strokes_clear_of_stickers_flags_overlap_and_allows_clear_skin():
+    from tatbot_session.constellation import check_strokes_clear_of_stickers
+
+    corners = _make_scalp_constellation()
+    ref = ConstellationReference(corners)
+    frame = fit_constellation_frame(corners)
+    page_from_base = np.linalg.inv(frame)
+    # Center of sticker 414 in page 2D coordinates
+    c414_page = (corners[414].mean(axis=0) @ page_from_base[:3, :3].T + page_from_base[:3, 3])[:2]
+
+    # Stroke passing directly across sticker 414 -> refused
+    bad_prog = {
+        "ops": [
+            {"op": "stroke", "id": "s0002", "points_m": [[c414_page[0] - 0.03, c414_page[1]], [c414_page[0] + 0.03, c414_page[1]]]},
+        ]
+    }
+    err = check_strokes_clear_of_stickers(bad_prog, ref, frame)
+    assert err is not None
+    assert "s0002" in err and "414" in err
+
+    # Stroke in clear bare skin at page origin (0, 0) (all 4 stickers are >25 mm away) -> passes
+    good_prog = {
+        "ops": [
+            {"op": "stroke", "id": "s0002", "points_m": [[-0.005, -0.005], [0.005, 0.005]]},
+        ]
+    }
+    assert check_strokes_clear_of_stickers(good_prog, ref, frame) is None
+
+
+def test_apply_constellation_page_refuses_stroke_overlapping_sticker():
+    corners = _make_scalp_constellation()
+    ex = _nonlive_warp_executor(corners, None, corners)
+    frame = fit_constellation_frame(corners)
+    page_from_base = np.linalg.inv(frame)
+    c414_page = (corners[414].mean(axis=0) @ page_from_base[:3, :3].T + page_from_base[:3, 3])[:2]
+    bad_prog = {
+        "ops": [
+            {"op": "stroke", "id": "s0002", "points_m": [[c414_page[0], c414_page[1]], [c414_page[0] + 0.005, c414_page[1]]]},
+        ]
+    }
+    with pytest.raises(RuntimeError, match="constellation placement refused: stroke s0002 overlaps fiducial sticker 414"):
+        ex._apply_constellation_page(frame, ConstellationReference(corners), "forearm_medium", {}, again=False, ledger=None, program=bad_prog)
+
+
+def test_reference_only_constellation_stays_anchored_on_again_and_keeps_page_layout_in_base_frame():
+    corners = _make_scalp_constellation()
+    ref = ConstellationReference(corners)
+    base_frame = fit_constellation_frame(corners)
+    shift = np.array([0.04, -0.02, 0.01])
+    shifted_ov = {m: c + shift for m, c in corners.items()}
+
+    ex = _nonlive_warp_executor(corners, None, shifted_ov)
+    ex._again = True
+    ex._afresh = False
+    program = {"page": {"kind": "constellation", "constellation": {"profile": "forearm_medium", "reference": ref.to_dict()}}}
+    ex._setup_constellation_page(program, touch=False, ledger=None)
+
+    # Kept the anchored reference markers instead of running an ad-hoc rescan
+    assert ex._constellation_ref.marker_ids() == ref.marker_ids()
+    # Layout corners are in base_frame (invariant under the 40 mm limb shift)
+    page_from_base = np.linalg.inv(base_frame)
+    for mid, pts in corners.items():
+        expected_2d = (pts @ page_from_base[:3, :3].T + page_from_base[:3, 3])[:, :2]
+        np.testing.assert_allclose(ex._constellation_layout.corners[mid], expected_2d, atol=1e-6)
+
+
+def test_apply_constellation_page_clears_stale_hover_skins_from_prior_run():
+    corners = _make_scalp_constellation()
+    ref = ConstellationReference(corners)
+    frame = fit_constellation_frame(corners)
+    ex = _nonlive_warp_executor(corners, None, corners)
+    ex._skins = [(1.0, np.array([0.0, 0.0]), 0.00157, "s0003")]
+    ex._ride = ("s0003", 0.00157)
+    ex._ridden = ({"s0003"}, np.zeros((2, 2)), np.array([0.001, 0.001]))
+    ex._apply_constellation_page(frame, ref, "forearm_medium", {}, again=False, ledger=None, program=None)
+    assert ex._skins == []
+    assert ex._ride == ("", 0.0)
+    assert ex._ridden is None

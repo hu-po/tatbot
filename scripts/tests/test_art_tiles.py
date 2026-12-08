@@ -1,4 +1,4 @@
-"""python/tatbot_art at a stencil tile's size: rounds composed for the tile, fitted to its print, and what the size
+"""python/tatbot_art at a page frame's size: rounds composed for the frame, fitted to it, and what the size
 costs in detail."""
 import json
 from pathlib import Path
@@ -16,14 +16,6 @@ from tatbot_art.tone import load as load_tone
 YELLOW, BLACK = (253, 201, 73), (20, 20, 22)
 LOOKS = [InkLook("golden_yellow", "golden_yellow", tuple(from_8bit(YELLOW)), "nominal", False),
          InkLook("true_black", "true_black", tuple(from_8bit(BLACK)), "nominal", False)]
-
-
-def _print(root: Path, page_mm=(40, 62)) -> Path:
-    """A generated print's manifest, as much of it as the page check reads."""
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "tracking.json").write_text(json.dumps(
-        {"pattern_id": "stencil-tile", "page_mm": list(page_mm), "clear_center_uv": [0, 0, 1, 1]}))
-    return root
 
 
 def _art(path: Path, size=(300, 200)) -> Path:
@@ -57,13 +49,12 @@ def test_fit_accepts_the_widest_canvas_whose_height_rounds_into_the_room(tmp_pat
     assert (w, h) == canvas
 
 
-def test_the_room_is_the_print_less_the_offset_of_the_centre(tmp_path):
-    tile = _print(tmp_path / "print")
-    assert acquire.page_room(tile) == (40.0, 62.0)
-    assert acquire.page_room(tile, "5,-1") == (30.0, 60.0)
+def test_the_room_is_the_frame_less_the_offset_of_the_centre():
+    assert acquire.page_room("forearm18") == (40.0, 62.0)
+    assert acquire.page_room("forearm18", "5,-1") == (30.0, 60.0)
     assert acquire.page_room() == (90.0, 134.0)
     with pytest.raises(ValueError, match="off the page"):
-        acquire.page_room(tile, "25,0")
+        acquire.page_room("forearm18", "25,0")
 
 
 def _sep(img):
@@ -92,10 +83,10 @@ def test_a_plain_design_has_no_narrow_detail_and_no_gaps():
     assert d["inks"]["golden_yellow"]["share"] < 0.05 and d["gaps_mm2"] < 0.5
 
 
-def test_separate_fits_a_design_to_the_print(tmp_path, capsys):
-    tile, src = _print(tmp_path / "print"), _art(tmp_path / "a.png", (200, 600))
+def test_separate_fits_a_design_to_the_frame(tmp_path, capsys):
+    src = _art(tmp_path / "a.png", (200, 600))
     out = tmp_path / "sep"
-    assert cli.main(["separate", str(src), "--inks", "golden_yellow,true_black", "--fit", "--stencil", str(tile),
+    assert cli.main(["separate", str(src), "--inks", "golden_yellow,true_black", "--fit", "--frame", "forearm18",
                      "--out", str(out)]) == 0
     report = json.loads((out / "separation.json").read_text())
     assert report["fit"] == {"room_mm": [40.0, 62.0]} and report["page"]["fits"]
@@ -151,7 +142,7 @@ def test_a_design_over_the_tile_budget_is_flagged_not_dropped(tmp_path):
 
 def test_tile_summary_averages_the_middle_times_for_an_even_number_of_drawn_designs():
     rows = [{"minutes": minutes, "over_budget": minutes > 51, "lost": []} for minutes in (72, 18)]
-    index = {"tiles": [*rows, {"lost": []}], "tile": "forearm18", "stencil": {"pattern_id": "test"},
+    index = {"tiles": [*rows, {"lost": []}], "tile": "forearm18", "frame": {"id": "forearm18", "size_mm": [40, 62]},
              "minutes_budget": 51, "failed": []}
     assert "median 45)" in tiles.summary(index)
 
@@ -177,10 +168,10 @@ def _tile_round(tmp_path: Path, tile="forearm18") -> tuple[Path, Path]:
 def test_tiles_separates_a_tile_round_into_the_corpus_at_the_tile(tmp_path, capsys):
     corpus, plan = _tile_round(tmp_path)
     out = corpus / "tiles-r6.json"
-    assert cli.main(["tiles", "--plan", str(plan), "--corpus", str(corpus), "--stencil", str(_print(tmp_path / "p")),
+    assert cli.main(["tiles", "--plan", str(plan), "--corpus", str(corpus), "--frame", "forearm18",
                      "--out", str(out)]) == 0
     index = json.loads(out.read_text())
-    assert index["tile"] == "forearm18" and index["stencil"]["page_mm"] == [40, 62] and not index["acquired"]
+    assert index["tile"] == "forearm18" and index["frame"] == {"id": "forearm18", "size_mm": [40.0, 62.0]} and not index["acquired"]
     assert index["minutes_budget"] == 51
     assert [r["id"] for r in index["tiles"]] == ["r6-01-comic-a-koi-1", "r6-01-comic-a-koi-2", "r6-02-comic-a-koi-1",
                                                   "r6-02-comic-a-koi-2"]
@@ -190,7 +181,7 @@ def test_tiles_separates_a_tile_round_into_the_corpus_at_the_tile(tmp_path, caps
         assert report["generation"]["prompt_id"] == r["prompt_id"]   # the sidecar travels with the separation
     assert max(r["canvas_mm"][1] for r in index["tiles"]) == pytest.approx(62, abs=0.15)
     assert max(r["canvas_mm"][0] for r in index["tiles"]) == pytest.approx(40, abs=0.15)
-    assert "4 designs on forearm18 print" in capsys.readouterr().out
+    assert "4 designs on forearm18 frame" in capsys.readouterr().out
 
 
 def test_tiles_takes_named_designs_and_lists_one_that_fails(tmp_path, capsys):
@@ -198,27 +189,27 @@ def test_tiles_takes_named_designs_and_lists_one_that_fails(tmp_path, capsys):
     Image.new("RGB", (64, 64), "white").save(corpus / "flow" / "r6-02-comic-a-koi" / "r6-02-comic-a-koi-1.jpg")
     out = tmp_path / "tiles.json"
     assert cli.main(["tiles", "r6-02-comic-a-koi-1", "r6-02-comic-a-koi-2", "--plan", str(plan), "--corpus",
-                     str(corpus), "--stencil", str(_print(tmp_path / "p")), "--out", str(out)]) == 1
+                     str(corpus), "--frame", "forearm18", "--out", str(out)]) == 1
     index = json.loads(out.read_text())
     assert [r["id"] for r in index["tiles"]] == ["r6-02-comic-a-koi-2"]
     assert index["failed"][0]["id"] == "r6-02-comic-a-koi-1" and "no artwork" in index["failed"][0]["reason"]
 
 
-@pytest.mark.parametrize("tile, page, message", [(None, (40, 62), "not composed for a tile"),
-                                                 ("forearm18", (45, 63), "composed for the forearm18 tile")])
-def test_tiles_never_fits_a_design_to_another_size(tmp_path, capsys, tile, page, message):
+@pytest.mark.parametrize("tile, frame, message", [(None, "forearm18", "not composed for a tile"),
+                                                  ("forearm18", "forearm", "composed for the forearm18 tile")])
+def test_tiles_never_fits_a_design_to_another_size(tmp_path, capsys, tile, frame, message):
     corpus, plan = _tile_round(tmp_path, tile)
-    assert cli.main(["tiles", "--plan", str(plan), "--corpus", str(corpus), "--stencil",
-                     str(_print(tmp_path / "p", page)), "--out", str(tmp_path / "tiles.json")]) == 2
+    assert cli.main(["tiles", "--plan", str(plan), "--corpus", str(corpus), "--frame", frame,
+                     "--out", str(tmp_path / "tiles.json")]) == 2
     assert message in capsys.readouterr().err and not (corpus / "separations").exists()
 
 
-def test_promote_draws_a_design_at_the_size_and_on_the_print_it_was_sketched(tmp_path):
+def test_promote_draws_a_design_at_the_size_and_on_the_frame_it_was_sketched(tmp_path):
     sep = tmp_path / "separations" / "r6-01-comic-a-koi-1"
     assert pyramid.sketched_at(sep) == (pyramid.WIDTH_MM, None)
     sep.mkdir(parents=True)
-    (sep / "separation.json").write_text(json.dumps({"canvas_mm": [38.7, 62.0], "page": {"stencil": "/prints/f18"}}))
-    assert pyramid.sketched_at(sep) == (38.7, Path("/prints/f18"))
+    (sep / "separation.json").write_text(json.dumps({"canvas_mm": [38.7, 62.0], "page": {"frame": "forearm18"}}))
+    assert pyramid.sketched_at(sep) == (38.7, "forearm18")
 
 
 def test_the_summary_line_names_colour_mostly_under_the_fine_width():

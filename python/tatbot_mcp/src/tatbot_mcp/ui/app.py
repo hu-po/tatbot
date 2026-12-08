@@ -165,6 +165,13 @@ class _UIHandlers:
         res = self.scene.set_demo(site_id=site_id)
         return JSONResponse(res)
 
+    async def post_scene_reacquire(self, _request: Request) -> JSONResponse:
+        """Display-only reset of cached constellation memory & epoch so moved tags re-acquire immediately."""
+        assert self.scene is not None
+        if isinstance(self.scene, LiveSceneBridge):
+            return JSONResponse(self.scene.reacquire())
+        return JSONResponse({"ok": True, "epoch": 1})
+
     async def post_scene_demo(self, request: Request) -> JSONResponse:
         if self.backend_kind != "mock" or not isinstance(self.scene, MockSceneEngine):
             return JSONResponse({"ok": False, "error": "Demo scene controls are disabled on the real hardware backend."}, status_code=403)
@@ -309,6 +316,7 @@ def create_ui_app(
             Route("/api/scene/plan", h.get_scene_plan, methods=["GET"]),
             Route("/api/scene/stream", h.get_scene_stream, methods=["GET"]),
             Route("/api/scene/site", h.post_scene_site, methods=["POST"]),
+            Route("/api/scene/reacquire", h.post_scene_reacquire, methods=["POST"]),
             Route("/api/scene/demo", h.post_scene_demo, methods=["POST"]),
             Route("/api/key", h.post_key, methods=["POST"]),
             Route("/api/approvals", h.get_approvals, methods=["GET"]),

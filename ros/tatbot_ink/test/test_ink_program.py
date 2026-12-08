@@ -19,21 +19,6 @@ def line_art(*, width=.0005, closed=False):
     return artwork(program([("pen-1", [element([[.002, .01], [.018, .01]], width=width, closed=closed)])]))
 
 
-def test_a_plain_print_compiles_without_opencv_when_marker_counts_are_enforced(tmp_path, monkeypatch):
-    import sys
-
-    from tatbot_ink import markers
-
-    (tmp_path / "tracking.json").write_text(json.dumps({
-        "pattern_id": "stencil-plain", "page_mm": [83, 127], "clear_center_uv": [0.2, 0.2, 0.8, 0.8]}))
-    enforced = {**markers.settings(REPO), "enforce": True}
-    monkeypatch.setattr(markers, "settings", lambda repo: enforced)
-    monkeypatch.setitem(sys.modules, "cv2", None)
-    result = tatbot_ink.compile(write(tmp_path, line_art()), repo=REPO, stencil=tmp_path)
-    assert "markers" not in result["stats"]
-    assert not any(note.startswith("marker budget") for note in result["stats"]["notes"])
-
-
 def test_a_fading_path_keeps_its_deposition_cut_by_arc(tmp_path):
     """A whip (deposition 1 to 0 over its last 6 mm) keeps its deposition through every chunk, continuous at each
     cut, drawn only by a tool whose datasheet records its fade lift; a path at full ink carries none."""
@@ -185,7 +170,7 @@ def test_at_moves_the_acquired_artwork_rigidly_and_only_artwork_compiles(tmp_pat
     np.testing.assert_allclose(np.subtract(moved["ops"][1]["points_m"], centred["ops"][1]["points_m"]),
                                [[.01, .01], [.01, .01]], atol=1e-15)
     assert moved["design"]["at_m"] == [.01, .01] and moved["design"]["width_m"] == .02
-    assert moved["page"] == centred["page"] and moved["page"]["kind"] == "stencil"
+    assert moved["page"] == centred["page"] and moved["page"]["kind"] == "constellation"
     with pytest.raises(CompileError, match="acquired DBV3 artwork"):   # an Inkmap design is no input
         tatbot_ink.compile(write(tmp_path, {"schema": "tatbot.inkmap-design/1"}, "design.json"), repo=REPO)
 
@@ -274,15 +259,8 @@ def test_an_unusable_design_path_is_refused_before_the_repository_is_resolved(mo
         tatbot_ink.compile(None)
 
 
-def test_compile_with_site_or_constellation_emits_constellation_program_and_skips_marker_budget(tmp_path, monkeypatch):
-    import sys
-
+def test_compile_with_site_or_constellation_emits_constellation_program(tmp_path):
     from tatbot_contracts.ros_program import validate_for_execution
-    from tatbot_ink import markers
-
-    enforced = {**markers.settings(REPO), "enforce": True}
-    monkeypatch.setattr(markers, "settings", lambda repo: enforced)
-    monkeypatch.setitem(sys.modules, "cv2", None)
 
     art_path = write(tmp_path, line_art())
     by_site = tatbot_ink.compile(art_path, repo=REPO, site="forearm")
@@ -309,8 +287,3 @@ def test_compile_with_site_or_constellation_emits_constellation_program_and_skip
     assert compiled["page"]["constellation"]["reference"] == ref
     assert compiled["placement"] == {"site": "scalp"}
     assert (out_dir / "preview.svg").is_file()
-
-    with pytest.raises(CompileError, match="cannot be combined"):
-        tatbot_ink.compile(art_path, repo=REPO, stencil=tmp_path, site="scalp")
-    with pytest.raises(CompileError, match="cannot be combined"):
-        tatbot_ink.compile(art_path, repo=REPO, stencil=tmp_path, constellation=ref_path)

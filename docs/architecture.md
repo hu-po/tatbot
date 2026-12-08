@@ -23,10 +23,10 @@ motif/style text ── Inkgen ── source PNG ── DrawingBot V3 ── art
 TattooProgram ── SurfacePlacement ── InkProgram
  body-free art      target address     tool intent
 
-acquired artwork + tool bindings + nominal or generated stencil dimensions
+acquired artwork + tool bindings + page/constellation dimensions
       └── tatbot ros compile ── program.json (paths in page coordinates)
                                       │
-measured stencil pose at draw time ───┴── tatbot ros draw
+measured page pose at draw time ──────┴── tatbot ros draw
 body placement ── measured address mapping still required (refused)
 ```
 

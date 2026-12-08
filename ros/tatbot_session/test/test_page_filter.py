@@ -510,3 +510,46 @@ def test_between_ties_anchored_sheet_state_across_motion():
         f.between(100.0, 90.0, move, cov)
     f.retracked(0.003, 0.05)
     assert f.n == f._base_n
+
+
+def test_add_with_yaw_does_not_leak_turn_when_held_and_applies_on_confirm():
+    """A held reading past the gate must not mutate x[2] before a second view confirms the move;
+    once confirmed (or accepted directly as added), the turn is applied before the residual update so
+    sheet slide and turn stay consistent."""
+    u1 = np.array([-0.022317, -0.017689])
+    r1 = np.array([-0.023651, -0.023754])
+    u2 = np.array([-0.022287, -0.010041])
+    r2 = np.array([-0.023524, -0.023807])
+
+    # 1) Held reading leaves x[2] untouched (no state leak into snapshot/second-look travel).
+    f = PageFilter(centre=(0.00012, 0.00005), hold_m=0.0015)
+    assert f.add(17.125, u1, r1, True, rms=0.000206, markers=5, yaw=-0.20545) == "held"
+    assert not f.last_turned
+    assert f.x[2] == pytest.approx(0.0, abs=1e-12)
+
+    # 2) Single-frame outlier on a still skin: second view reads still -> added, x[2] stays ~0.
+    f_still = copy.deepcopy(f)
+    assert f_still.add(19.0, u2, [0.0001, -0.0001], True, rms=0.0002, markers=5, yaw=0.001) == "added"
+    assert not f_still.last_turned
+    assert abs(f_still.x[2]) < 1e-3 and f_still.held is None
+
+    # 3) Confirming second view with yaw: moved, turn applied before 2-point update -> consistent slide & turn.
+    f_confirm = copy.deepcopy(f)
+    assert f_confirm.add(19.120, u2, r2, True, rms=0.00019, markers=4, yaw=-0.20966) == "moved"
+    assert f_confirm.last_turned
+    assert f_confirm.x[2] == pytest.approx(-0.21, abs=0.02)
+    assert f_confirm.x[0] == pytest.approx(0.0255, abs=0.003)
+    assert f_confirm.x[1] == pytest.approx(0.0119, abs=0.003)
+
+    # 4) Confirming second view with fewer than TURN_MARKERS (yaw=None) still applies the held view's turn.
+    f_fallback = copy.deepcopy(f)
+    assert f_fallback.add(19.120, u2, r2, True, rms=0.00019, markers=2, yaw=None) == "moved"
+    assert f_fallback.last_turned
+    assert f_fallback.x[2] == pytest.approx(-0.205, abs=0.02)
+
+    # 5) Pure turn in-place accepted directly as added still applies turn cleanly.
+    f_turn = PageFilter(centre=(0.0, 0.0), hold_m=0.0015)
+    assert f_turn.add(10.0, [0.0, 0.0], [0.0, 0.0], True, rms=0.0002, markers=4, yaw=-0.20) == "added"
+    assert f_turn.last_turned
+    assert f_turn.x[2] == pytest.approx(-0.20, abs=0.02)
+

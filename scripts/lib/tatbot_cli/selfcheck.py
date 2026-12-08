@@ -291,7 +291,9 @@ def check_registry(repo: Path) -> list[str]:
 
     problems = []
     names = {v.name for v in all_verbs(include_unavailable=True)}
-    for listed in sorted(set(DISPOSITION) - names):
+    # A public export leaves the operations verb modules out; their lines in the audience table stay behind.
+    exported = not (repo / "internal").is_dir()
+    for listed in sorted(set() if exported else set(DISPOSITION) - names):
         problems.append(f"tatbot_cli/audience.py lists {listed!r}, which is not a command")
     verbs = all_verbs()
     counts = Counter(v.name for v in verbs)

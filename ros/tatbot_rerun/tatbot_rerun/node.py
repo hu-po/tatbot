@@ -47,7 +47,7 @@ RUN_LAYERS = frozenset({"plan", "design", "planned", "done"})   # shown only whi
 LAYERS = RUN_LAYERS | {"page", "table", "palette"}
 # The plan's entities, logged static so the hub's GC never drops them mid-draw, and cleared one by one: Rerun ranks a
 # static row above every time, so a static Clear on strokes/ or design/ would hide their done and current strokes for good
-PLAN_STATIC = ("design/page", "design/planned", "design/frame", "design/stencil",
+PLAN_STATIC = ("design/page", "design/planned", "design/frame",
                "design/constellation", "design/constellation/id", "strokes/planned")
 KEYFRAME_S = 60.0   # every layer and link again this often: a viewer joining the hub's buffer late still gets them
 
@@ -383,7 +383,7 @@ class RerunBridge(Node):
 
     @shown
     def _log_plan(self):
-        """Log the print outline, clear centre, planned strokes and stencil in design-map millimetres."""
+        """Log the print outline, clear centre, planned strokes and constellation in design-map millimetres."""
         if self.drawing:
             outline = [scene.design_mm(scene.rectangle(*s)[:, :2], self.size) for s in (self.size, self.clear)]
             self.rr.log(f"{ROOT}/design/page", self.rr.LineStrips2D(outline, colors=[scene.PAGE_RGB], radii=0.2),
@@ -395,7 +395,6 @@ class RerunBridge(Node):
             if self.frame is not None:   # what the Demo's Design view fits to (it leaves the print outline out)
                 self.rr.log(f"{ROOT}/design/frame", self.rr.LineStrips2D([self.frame], colors=[(70, 76, 84)], radii=0.1),
                             static=True)
-            self._log_stencil()
             self._log_design_constellation()
 
     def _is_constellation(self) -> bool:
@@ -406,10 +405,12 @@ class RerunBridge(Node):
         if not self._is_constellation():
             return None, None
         page = (getattr(self, "stack", None) or {}).get("page") or {}
+        run_page = getattr(self.run, "page", None) or {}
         cfg = {**(page.get("constellation") or {}),
-               **(getattr(self.run, "page_constellation", None) or {})}
+               **(getattr(self.run, "page_constellation", None) or {}),
+               **(run_page.get("constellation") or {})}
         ref = cfg.get("reference")
-        base_from_page = cfg.get("frame") or ((getattr(self.run, "page", None) or {}).get("used"))
+        base_from_page = run_page.get("used") or cfg.get("frame")
         return ref, base_from_page
 
     @shown
@@ -419,6 +420,8 @@ class RerunBridge(Node):
         if not ref or base_from_page is None or self.frame is None:
             return
         stickers = scene.constellation_design_stickers(ref, base_from_page, self.size, self.frame)
+        if not stickers:
+            stickers = scene.constellation_design_stickers(ref, base_from_page, self.size, self.frame, pad_mm=150.0)
         if not stickers:
             return
         self.rr.log(f"{ROOT}/design/constellation",
@@ -430,31 +433,6 @@ class RerunBridge(Node):
                                      labels=[s["id"] for s in stickers], show_labels=True,
                                      colors=[scene.CONSTELLATION_DESIGN_RGBA], radii=0.4),
                     static=True)
-
-    @shown
-    def _log_stencil(self):
-        """The print the run draws on (its installed stencil.png) under the design map, cut to the frame: the run's
-        own, or on a fixed page the stack's, whose geometry that page takes (`stack.launch.py` logs
-        `page geometry from print ...`); none with no print installed."""
-        import cv2
-        import stencil_reference as ref
-
-        if getattr(self.run, "page_kind", None) == "constellation" or self.stack["page"].get("source") == "constellation":
-            return
-        pattern = self.run.pattern_id
-        if pattern in (None, names.fixed_pattern_id(self.run.arm)):
-            pattern = self.stack["page"].get("pattern_id")
-        if not pattern:
-            return
-        path = ref.observer_references(self.log_root) / str(pattern) / "tracking.json"
-        manifest, image = ref.load(path) if path.is_file() else (None, None)
-        under = manifest and scene.stencil_underlay(cv2.imread(str(image), cv2.IMREAD_GRAYSCALE), manifest["page_mm"],
-                                                    self.size, self.frame)
-        if under:
-            png = cv2.imencode(".png", cv2.cvtColor(under["rgba"], cv2.COLOR_RGBA2BGRA))[1].tobytes()
-            self.rr.log(f"{ROOT}/design/stencil", self.rr.Transform3D(translation=under["translation"], scale=under["scale"]),
-                        self.rr.EncodedImage(contents=png, media_type="image/png", draw_order=-20.0,   # under every line
-                                             magnification_filter="Linear"), static=True)
 
     @shown
     def _log_design(self):
@@ -499,6 +477,7 @@ class RerunBridge(Node):
         self.rr.log(f"{ROOT}/page", self.rr.LineStrips3D([scene.transform(page, line) for line in lines],
                     colors=[scene.LOST_RGB if lost else scene.PAGE_RGB], radii=[0.0004] * 2 + [0.0001] * (len(lines) - 2)))
         self._log_page_constellation()
+        self._log_design_constellation()
         return True
 
     @shown
@@ -635,13 +614,12 @@ class RerunBridge(Node):
         if pub is None:
             return
         page = self._page_pose()
-        pattern_id = getattr(self.page_msg, "pattern_id", None) if self.page_msg is not None else None
         sig = (
             self.run.run_dir.name if (self.run is not None and getattr(self.run, "run_dir", None)) else None,
             bool(self.drawing),
             len(getattr(self.run, "planned", None) or ()),
             self.surface is not None,
-            pattern_id,
+            bool((getattr(self.run, "page", None) or {}).get("constellation")),
         )
         changed = sig != getattr(self, "kiosk_plan_sig", None)
         if not changed and (now - getattr(self, "kiosk_plan_at", 0.0)) < 5.0:
@@ -660,7 +638,6 @@ class RerunBridge(Node):
             clear_m=self.clear,
             surface=self.surface,
             world_from_page=page,
-            pattern_id=pattern_id,
         )
         pub.put(json.dumps(msg, separators=(",", ":")).encode("utf-8"))
 

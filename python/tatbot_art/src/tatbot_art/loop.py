@@ -9,7 +9,7 @@ The owner can also ask for more of something: more like one design, its subject 
 designs blended, or more of one neighbourhood of the map. An open ask takes the first prompts of the next
 round. Every prompt names the kept designs it builds on, its `parents`, which the map draws as lineage.
 
-A round may be composed for a stencil tile (`tile_round`): every prompt asks for a small tattoo on the tile, mostly
+A round may be composed for a page frame (`tile_round`): every prompt asks for a small tattoo on the frame, mostly
 outline and bare skin, its load at most TILE_INKS inks and its style one the tile can draw, so the design is made for
 that size rather than shrunk to it.
 
@@ -143,8 +143,9 @@ SEPARATION = {"american-traditional": "flash", "neo-traditional": "flash", "stai
 # textures (curves, superformula, waves, sweep, maze) cross into neighbouring regions until a layer is
 # clipped to its own, so the loop neither proposes nor studies them.
 FILLS = ["packed", "contour", "flow", "squares"]
-COLOUR_INKS = ["rose_pink", "bright_red", "bright_orange", "golden_yellow", "lemon_yellow", "lime_green", "light_green",
-               "blue_sky", "light_purple", "brown", "silver"]
+COLOUR_INKS = ["dynamic_magenta", "dynamic_fire_red", "dynamic_chinese_red", "dynamic_burgundy_red",
+               "dynamic_orange", "dynamic_canary_yellow", "dynamic_green", "dynamic_blue",
+               "dynamic_violet", "dynamic_brown"]
 SUBJECTS = [
     "a sea lion barking on a rock", "a San Francisco cable car", "a swallow over California poppies",
     "an old shipyard gantry crane at a pier", "a Golden Gate Bridge tower in fog", "a Dungeness crab",
@@ -160,17 +161,17 @@ SUBJECTS = [
     "a quadruped robot dog",
 ]
 PALETTES = {  # every load ends in black; at most five inks
-    "trad-primaries": ["golden_yellow", "bright_red", "light_green", "blue_sky", "true_black"],
-    "warm": ["lemon_yellow", "golden_yellow", "bright_orange", "bright_red", "true_black"],
-    "cool": ["lime_green", "light_green", "blue_sky", "light_purple", "true_black"],
-    "orange-violet": ["bright_orange", "light_purple", "true_black"],
-    "red-green": ["bright_red", "light_green", "true_black"],
-    "sky-gold": ["blue_sky", "golden_yellow", "true_black"],
-    "earth": ["brown", "golden_yellow", "bright_orange", "true_black"],
-    "pink-violet": ["rose_pink", "light_purple", "true_black"],
-    "red-black": ["bright_red", "true_black"],
-    "orange-black": ["bright_orange", "true_black"],
-    "sky-black": ["blue_sky", "true_black"],
+    "trad-primaries": ["dynamic_canary_yellow", "dynamic_fire_red", "dynamic_green", "dynamic_blue", "dynamic_black"],
+    "warm": ["dynamic_canary_yellow", "dynamic_orange", "dynamic_fire_red", "dynamic_burgundy_red", "dynamic_black"],
+    "cool": ["dynamic_green", "dynamic_blue", "dynamic_violet", "dynamic_black"],
+    "orange-violet": ["dynamic_orange", "dynamic_violet", "dynamic_black"],
+    "red-green": ["dynamic_fire_red", "dynamic_green", "dynamic_black"],
+    "blue-gold": ["dynamic_blue", "dynamic_canary_yellow", "dynamic_black"],
+    "earth": ["dynamic_brown", "dynamic_canary_yellow", "dynamic_orange", "dynamic_black"],
+    "magenta-violet": ["dynamic_magenta", "dynamic_violet", "dynamic_black"],
+    "red-black": ["dynamic_fire_red", "dynamic_black"],
+    "orange-black": ["dynamic_orange", "dynamic_black"],
+    "blue-black": ["dynamic_blue", "dynamic_black"],
 }
 
 
@@ -186,13 +187,13 @@ FLOW_ASPECTS = {"16:9": 16 / 9, "4:3": 4 / 3, "1:1": 1.0, "3:4": 3 / 4, "9:16": 
 
 
 def tile_round(layout: str) -> dict:
-    """What a round composed for a stencil tile asks of Flow: the tile's size and how little of it to ink in each
-    prompt, the aspect nearest the tile's, at most TILE_INKS inks a load, no style the tile cannot draw, and the
-    minutes a design may model before `tatbot art tiles` flags it. `config/stencil-tiles.json` gives the tile."""
-    tiles = json.loads((REPO / "config/stencil-tiles.json").read_text())["tiles"]
-    if layout not in tiles:
-        raise ValueError(f"unknown tile {layout!r}; have {', '.join(tiles)}")
-    w, h = tiles[layout]["tile_mm"]
+    """What a round composed for a page frame asks of Flow: the frame's size and how little of it to ink in each
+    prompt, the aspect nearest the frame's, at most TILE_INKS inks a load, no style the frame cannot draw, and the
+    minutes a design may model before `tatbot art tiles` flags it. `config/page-frames.json` gives the frame."""
+    frames = json.loads((REPO / "config/page-frames.json").read_text())["frames"]
+    if layout not in frames:
+        raise ValueError(f"unknown tile {layout!r}; have {', '.join(frames)}")
+    w, h = frames[layout]["size_mm"]
     aspect = min(FLOW_ASPECTS, key=lambda a: abs(math.log(FLOW_ASPECTS[a] * h / w)))
     shape = "upright" if h > w else "wide" if w > h else "square"
     sentence = (f"Designed as a small tattoo inside an {shape} {w:g} by {h:g} mm area, mostly outline and bare skin: "
@@ -305,7 +306,7 @@ def prompt_text(style: str, subject: str, inks: list[str], catalog: dict) -> str
 
 def random_palette(rng: random.Random, max_inks: int = 5) -> list[str]:
     """One to four colour inks from everything owned (fewer under `max_inks`), black last: a palette nobody chose."""
-    return sorted(rng.sample(COLOUR_INKS, rng.randint(1, min(4, max_inks - 1)))) + ["true_black"]
+    return sorted(rng.sample(COLOUR_INKS, rng.randint(1, min(4, max_inks - 1)))) + ["dynamic_black"]
 
 
 def parents_for(style: str, subject: str, palette: str, designs: dict[str, dict], totals: dict[str, int],

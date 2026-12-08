@@ -36,7 +36,7 @@ interface ClipVertex {
  * disagree by more than this fraction of the design diagonal. Closing around a
  * limb disagrees by the limb's girth, which is at least the design's reach;
  * curvature alone reaches this only when the patch encloses about a radian of
- * angle defect, at which point no flat stencil represents the skin either.
+ * angle defect, at which point no flat transfer represents the skin either.
  */
 export const CHART_CLOSURE_LIMIT = 0.5;
 
@@ -47,7 +47,7 @@ export const CHART_CLOSURE_LIMIT = 0.5;
  * to its angle defect, so the sum tracks the curvature the design encloses:
  * about 1% for a 50 mm design on the chest, 12-14% at the worst forearm and
  * wrist spots of the SOMA body at 100 mm, and 33% for a cap larger than a
- * hemisphere, which no flat stencil represents.
+ * hemisphere, which no flat transfer represents.
  */
 export const CHART_AREA_BUDGET = 0.2;
 

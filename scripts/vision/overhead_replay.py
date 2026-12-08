@@ -70,7 +70,7 @@ def replay_burst(
     }
     worker = head_observer.LiveHead(binding)
     catalogue = tracker_catalogue.load()
-    context = {'surface': surface, 'site': site, 'contact': contact, 'stencil': 'none', 'tool': None}
+    context = {'surface': surface, 'site': site, 'contact': contact, 'tool': None}
 
     out_dir.mkdir(parents=True, exist_ok=True)
     readings_path = out_dir / 'readings.jsonl'

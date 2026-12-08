@@ -344,23 +344,26 @@ class PenDown:
     stroke_m: float | None = None   # ride: the fitted tool's stroke
     reach_m: float | None = None    # ride, a needle cartridge: how far its needles pass its tube's end at the bottom
     fade_m: float | None = None     # the resource's tool's fade_lift_mm: deposition 0 rides this much higher
+    run_machine: bool | None = None # explicit machine override (e.g. hover rehearsal with a powered cartridge)
 
     @property
     def machine(self) -> bool:
         """The tattoo machine runs while this pen draws."""
-        return self.mode == RIDE
+        return self.mode == RIDE if self.run_machine is None else bool(self.run_machine)
 
     def describe(self) -> str:
         where = f"{abs(self.height_m) * 1e3:.2f} mm {'into' if self.height_m < 0 else 'over'} the touched page"
         if self.machine:
-            needles = ("" if self.reach_m is None else
-                       f", nominal needle depth {(self.reach_m - self.height_m) * 1e3:+.2f} mm at full extension")
-            return (f"{self.mode}: the path {where}, {self.height_m / self.stroke_m:.2f} of the "
-                    f"{self.stroke_m * 1e3:.1f} mm stroke{needles}, the tattoo machine running")
+            if self.mode == RIDE and self.stroke_m is not None:
+                needles = ("" if self.reach_m is None else
+                           f", nominal needle depth {(self.reach_m - self.height_m) * 1e3:+.2f} mm at full extension")
+                return (f"{self.mode}: the path {where}, {self.height_m / self.stroke_m:.2f} of the "
+                        f"{self.stroke_m * 1e3:.1f} mm stroke{needles}, the tattoo machine running")
+            return f"{self.mode}: the path {where}, the tattoo machine running"
         return f"{self.mode}: the path {where}, the tattoo machine off"
 
 
-def pen_down(motion: dict, tool=None) -> PenDown:
+def pen_down(motion: dict, tool=None, *, run_machine: bool | None = None) -> PenDown:
     """The pen of motion.yaml pen.mode for the fitted `tool` (a tool_spec.ToolSpec; only ride reads it).
 
     hover: the machine stays off and the path holds pen.hover.height_m over the page, touching nothing: the
@@ -380,7 +383,7 @@ def pen_down(motion: dict, tool=None) -> PenDown:
     if mode == PRESS:
         return PenDown(PRESS, float(cfg["lift_m"]), float(cfg["settle_s"]))
     if mode == HOVER:
-        return PenDown(HOVER, float(cfg["height_m"]), float(cfg["settle_s"]))
+        return PenDown(HOVER, float(cfg["height_m"]), float(cfg["settle_s"]), run_machine=run_machine)
     name = getattr(tool, "tool_id", "the fitted tool")
     raw = getattr(tool, "raw", None) or {}
     tube = (raw.get("calibration") or {}).get("contact_reference") == "tube_end"
@@ -1135,7 +1138,7 @@ def plan_hover(op: dict, *, base_from_page: np.ndarray, q_seed: np.ndarray, kin:
                heading_rad: float | None = None) -> Trajectory:
     """Pen-up travel to `look_m` over the standoff above a stroke's start (from `from_arc_m`) with the drawing
     rotation, at rest: where plan_op's approach would turn down to the page, raised by look_m so that a skin risen
-    since it was measured is read before the pen goes near it. Stencil tracking stops there to measure, then plans the
+    since it was measured is read before the pen goes near it. Constellation tracking stops there to measure, then plans the
     stroke from it. A tip below the standoff lifts straight off the page first. A curved `surface`: on it, along the
     start's normal and PenLean axis."""
     curved = surface is not None and not surface.flat

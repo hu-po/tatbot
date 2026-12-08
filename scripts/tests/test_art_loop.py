@@ -30,7 +30,7 @@ def test_propose_makes_new_prompts_that_name_their_inks():
     seen = {(d["genes"]["style"], d["genes"]["subject"], d["genes"]["palette"]) for d in designs.values()}
     for p in prompts:
         assert (p["style"], p["subject"], p["palette"]) not in seen
-        assert p["style"] in TEMPLATES and p["inks"][-1] == "true_black"
+        assert p["style"] in TEMPLATES and p["inks"][-1] == "dynamic_black"
         assert p["inks"] == PALETTES.get(p["palette"], p["inks"]) and palette_key(p["inks"]) == p["palette"]
         assert "#" in p["text"] and p["subject"] in p["text"]
     exploit = propose(designs, {"u1": {"a": 1, "b": 1, "c": -1, "e": -1}}, load_catalog(), round_no=2, n=8,
@@ -40,7 +40,7 @@ def test_propose_makes_new_prompts_that_name_their_inks():
 
 
 def test_palette_key_names_a_known_load():
-    assert palette_key(["bright_red", "true_black"]) == "red-black"
+    assert palette_key(["dynamic_fire_red", "dynamic_black"]) == "red-black"
     assert palette_key(["silver", "true_black"]) == "silver+true_black"
 
 
@@ -53,5 +53,5 @@ def test_exploring_rounds_spread_over_styles_fills_and_free_palettes():
     assert len(set(styles)) >= 8 and max(styles.count(s) for s in styles) <= 2
     assert len({p["fill"] for p in prompts}) >= 4 and all(p["fill"] in FILLS for p in prompts)
     for p in prompts:
-        assert p["separation"] == SEPARATION[p["style"]] and p["inks"][-1] == "true_black" and len(p["inks"]) <= 5
+        assert p["separation"] == SEPARATION[p["style"]] and p["inks"][-1] == "dynamic_black" and len(p["inks"]) <= 5
         assert "#000000 black" in p["text"] and "#3C3C3F" not in p["text"]

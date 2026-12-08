@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { chromium } from "playwright";
 
-// What a chosen size means, read in the real editor: the stencil tiles, the fit action and the wrap.
+// What a chosen size means, read in the real editor: the page frames, the fit action and the wrap.
 const url = process.argv[2] ?? "http://127.0.0.1:4186/";
 const browser = await chromium.launch({ channel: "chrome", headless: true, args: ["--use-gl=swiftshader"] });
 const errors = [];

@@ -145,8 +145,8 @@ def test_a_holder_no_d555_read_places_is_fitted_by_the_wrists_depth_alone():
     assert turn < 0.05 and shift < 0.0005 and report["holder_by"] == "depth alone", (turn, shift)
 
 
-def test_stencilds_page_places_the_wrists_tile_corners_where_the_d555_sees_them():
-    """The forearm tile's corners in the base (the wrist's) against stencild's page in the world: under the true
+def test_page_bridge_places_the_wrists_tile_corners_where_the_d555_sees_them():
+    """The forearm tile's corners in the base (the wrist's) against the page bridge's page in the world: under the true
     registration each lands where the D555 sees it; the page counts as one rigid observation kept whole when offset
     together, while a single wrist marker far off its median is left out."""
     from types import SimpleNamespace
@@ -164,7 +164,7 @@ def test_stencilds_page_places_the_wrists_tile_corners_where_the_d555_sees_them(
     scene, clouds = scene_and_clouds(TRUE, rng)
     roof = [t for t in targets(TRUE, rng) if t.region == "station"]
     off = overhead.page_targets(tile, corners, TRUE @ overhead.pose(np.r_[0, 0, 0, 0.003, 0, 0]) @ base_from_page, 0.002,
-                                K, DIST)   # stencild 3 mm off: past OUTLIER_M, yet kept whole
+                                K, DIST)   # page bridge 3 mm off: past OUTLIER_M, yet kept whole
     fitted, report = overhead.solve(START, roof + off, clouds, scene, K, DIST)
     assert report["dropped"] == [] and report["holder_by"] == "page"
     assert turn_and_shift(fitted, TRUE)[0] < 0.2
@@ -299,13 +299,13 @@ def test_the_tiles_frame_is_the_pages_whatever_the_target_frame():
                                 [x - 0.009, y - 0.009]]) for i, (x, y) in enumerate(((-0.03, -0.04), (0.03, -0.04),
                                                                                     (0.0, 0.05)))}
 
-    from fiducials import stencil
+    from fiducials import holder_tile
 
     world = TRUE
     depth = np.zeros((720, 1280), np.float32)
     reads = {}
     for i in Tile.corners:
-        layout = stencil.target_corners(Tile, i)
+        layout = holder_tile.target_corners(Tile, i)
         seen = (world @ target @ np.c_[layout, np.ones(4)].T).T[:, :3]
         reads[i] = overhead.project(seen, K, DIST)
         for (u, v), z in zip(np.round(reads[i]).astype(int), seen[:, 2], strict=True):
@@ -439,7 +439,7 @@ def test_overhead_run_closes_camera_and_finalizes_when_rig_fails(tmp_path, monke
     monkeypatch.setattr(register, "STACK_CALIB", reg_dir)
     monkeypatch.setattr(tool, "fitted_tool",
                         lambda repo, arm, stated: (SimpleNamespace(tool_id="lutin-7rl"), halo.Halo(0.001, 0.0003, 0.0006, 0.002)))
-    monkeypatch.setattr(ins, "print_artwork", lambda pattern: SimpleNamespace())
+    monkeypatch.setattr(overhead, "load_holder_tile", lambda spec: SimpleNamespace())
     monkeypatch.setattr(tatbot_description, "robot_description", lambda *a, **k: "")
     monkeypatch.setattr(tatbot_motion, "Kinematics", lambda *a, **k: SimpleNamespace(n=7))
     monkeypatch.setattr(tatbot_motion, "load_motion", lambda: {})
@@ -455,7 +455,7 @@ def test_overhead_run_closes_camera_and_finalizes_when_rig_fails(tmp_path, monke
     fake_run = SimpleNamespace(dir=run_dir, finalize=lambda code, status="ok": finalized.append((code, status)))
     monkeypatch.setitem(sys.modules, "tatbot_runlog", SimpleNamespace(init=lambda *a, **k: fake_run))
     args = SimpleNamespace(arm="xarm", tool=None, station=str(station_file),
-                           run_started=station.parse_utc(fix.measured_utc), max_age_s=1e12, pattern="tile", adopt=False)
+                           run_started=station.parse_utc(fix.measured_utc), max_age_s=1e12, tile="tile", adopt=False)
     assert overhead.run(args) == 1
     assert closed == [True] and finalized == [(1, "fail")]
     assert json.loads(capsys.readouterr().out.strip().splitlines()[-1])["ok"] is False
@@ -514,13 +514,12 @@ def test_overhead_run_finalizes_run_log_when_registration_is_missing(tmp_path, m
     import tatbot_description
     import tatbot_motion
     from tatbot_calib import halo, program, station, sweep, tool
-    from tatbot_session import inspect as ins
 
     fix = station.StationFix("xarm", np.eye(4), np.array([0.3, 0.2, 0.08]), "2026-11-21T18:00:00Z", "overhead_tag")
     (station_file := tmp_path / "station.json").write_text(json.dumps(fix.as_dict()))
     monkeypatch.setattr(register, "STACK_CALIB", tmp_path / "missing-calib")
     monkeypatch.setattr(tool, "fitted_tool", lambda *a: (SimpleNamespace(tool_id="lutin-7rl"), halo.Halo(0.001, 0.0003, 0.0006, 0.002)))
-    monkeypatch.setattr(ins, "print_artwork", lambda pattern: SimpleNamespace())
+    monkeypatch.setattr(overhead, "load_holder_tile", lambda spec: SimpleNamespace())
     monkeypatch.setattr(tatbot_description, "robot_description", lambda *a, **k: "")
     monkeypatch.setattr(tatbot_motion, "Kinematics", lambda *a, **k: SimpleNamespace(n=7))
     monkeypatch.setattr(tatbot_motion, "load_motion", lambda: {})
@@ -531,7 +530,7 @@ def test_overhead_run_finalizes_run_log_when_registration_is_missing(tmp_path, m
     fake_run = SimpleNamespace(dir=tmp_path, finalize=lambda code, status="ok": finalized.append((code, status)))
     monkeypatch.setitem(sys.modules, "tatbot_runlog", SimpleNamespace(init=lambda *a, **k: fake_run))
     args = SimpleNamespace(arm="xarm", tool=None, station=str(station_file), run_started=station.parse_utc(fix.measured_utc),
-                           max_age_s=1e12, pattern="tile", adopt=False)
+                           max_age_s=1e12, tile="tile", adopt=False)
     with pytest.raises(FileNotFoundError):
         overhead.run(args)
     assert finalized == [(1, "fail")]

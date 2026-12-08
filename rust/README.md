@@ -7,7 +7,7 @@ fixtures, without access to the Tatbot deployment.
 |---|---|
 | `visiond` | camera ingestion: the wrist D405s and the overhead D555 (feature `realsense`), timestamped recording, synchronization, AprilTag detection (`fiducials`), the frame socket, bus publication and cockpit subscription (`zenoh`), and Rerun replay (`rerun`) |
 | `tatbot-bus` | the versioned bus envelope and its Zenoh transport. Role lookup returns the first matching node in `config/nodes.json` order, using its nonempty hostname or its node name. |
-| `trackd` | the wrist-cube tracker (`trackd`), stencil observer (`stencild`) and body observer (`posed`) all read from a camera owner's frame socket |
+| `trackd` | the wrist-cube tracker (`trackd`), body observer (`posed`), head-pose observer (`headd`), and overhead constellation observer (`constellationd`) all read from a camera owner's frame socket |
 | `fleetctl` | service presence on the bus: `advertise` while a unit runs, `services` to list and check them |
 
 ## Build and test

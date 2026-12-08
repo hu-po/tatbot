@@ -32,7 +32,8 @@ def _run(directory, writer, monkeypatch):
     monkeypatch.setattr(track, "ProcessPoolExecutor", lambda *args, **kwargs: Mock())
     filters = {"k": 1.7, "floor_m": 0.00042, "moving_m": 0.002, "hold_m": 0.001, "turn_rad": 0.04,
                "overhead_p": 1.3, "overhead_m": 0.0012, "overhead_rad": 0.007}
-    ex.stack = {"page": {"pattern_id": "p", "track": {"mode": "log", "filter": filters}}}
+    ex.stack = {"page": {"track": {"mode": "log", "filter": filters,
+                                   "trackers": {"wrist_tags": "fused", "overhead_tags": "fused"}}}}
     tracker = _start(ex, writer, monkeypatch)
     log = tracker.readings
 
@@ -83,7 +84,7 @@ def test_readings_match_the_filter_inputs_and_preserve_the_session(tmp_path, mon
     trace, verdicts, *_ = baseline
     assert verdicts == ["added", "added", "held", None, "apart"]
     inputs = [(name, *json.loads(data)) for name, data in trace if name != "event"]
-    assert [name for name, *_ in inputs] == ["overhead", "overhead", "turn", "add", "add", "overhead", "add"]
+    assert [name for name, *_ in inputs] == ["overhead", "overhead", "add", "turn", "add", "overhead", "add"]
     with (tmp_path / "enabled" / "track-readings.jsonl").open() as stream:
         rows = list(read_readings(stream, load(), allow_truncated_tail=False))
     expected = [(name, args, kw) for name, args, kw in inputs if name == "add" or name == "overhead" and args[2] >= 2]
@@ -92,7 +93,7 @@ def test_readings_match_the_filter_inputs_and_preserve_the_session(tmp_path, mon
     frames = ["wrist_2", "wrist_1", "wrist_2"]
     for row, (name, args, kw) in zip(rows, expected, strict=True):
         assert (row["mode"], row["ran"], row["t"]) == ("fused", "session", args[0])
-        context = {"surface": "silicon_skin", "site": "mount", "stencil": "mini-36h11",
+        context = {"surface": "silicon_skin", "site": "mount",
                    "tool": "rotary_pen" if args[0] <= 6 else None, "contact": "ink" if args[0] <= 6 else "hover"}
         assert row["context"] == context
         if name == "overhead":
@@ -122,7 +123,7 @@ def test_a_busy_writer_keeps_the_capture_context_and_leaves_the_tick_free(tmp_pa
 
     ex = SimpleNamespace(repo=REPO, arm="xarm", run_dir=tmp_path, wrist_port=SimpleNamespace(session_role="wrist_2"),
                          pen=SimpleNamespace(mode="press"), tool_id="", overhead_at=6., _print_tile=lambda: None)
-    # The program's location can be known even when the installed stencil and tool are unknown.
+    # The program's location can be known even when the tool is unknown.
     (tmp_path / "program.json").write_text(json.dumps({"substrate": "human_skin", "placement": {"site": "forearm"}}))
     log = track.ReadingLog.start(ex, Path("wrist-gauge-xarm-wrist_1.json"), [])
     entered, release = Event(), Event()
@@ -148,7 +149,7 @@ def test_a_busy_writer_keeps_the_capture_context_and_leaves_the_tick_free(tmp_pa
     with log.path.open() as stream:
         wrist, overhead = read_readings(stream, load())
     assert wrist["value"]["frame"] == "wrist_2"
-    assert wrist["context"] == {"surface": "human_skin", "site": "forearm", "contact": "ink", "tool": None, "stencil": None}
+    assert wrist["context"] == {"surface": "human_skin", "site": "forearm", "contact": "ink", "tool": None}
     assert overhead["value"]["t0"] == 6. and overhead["t"] == 8.
     assert overhead["context"] == {**wrist["context"], "contact": "hover", "tool": "rotary_pen"}
 
@@ -265,7 +266,7 @@ def test_correcting_tracker_records_its_seed_and_continues_after_an_incomplete_r
         rows = list(read_readings(stream, load(), allow_truncated_tail=False))
     assert [r["t"] for r in rows] == [1., 4.]
     assert all(r["value"]["frame"] == "wrist_2" for r in rows)
-    assert rows[0]["context"] == {"surface": "unknown", "site": "unknown", "contact": "hover", "tool": None, "stencil": None}
+    assert rows[0]["context"] == {"surface": "unknown", "site": "unknown", "contact": "hover", "tool": None}
 
 
 def test_stalled_writer_bounds_queue_and_teardown_and_unwinds_start(tmp_path, monkeypatch):
@@ -319,7 +320,7 @@ def test_stalled_writer_bounds_queue_and_teardown_and_unwinds_start(tmp_path, mo
                                _settle=lambda: None, take_camera=lambda: cam, _curved=lambda: False,
                                _print_tile=lambda: None, pen=None, overhead_at=0., event=Mock(),
                                _timed_moves=lambda since: [],
-                               stack={"page": {"pattern_id": "p", "track": {"mode": "correct"}}})
+                               stack={"page": {"track": {"mode": "correct"}}})
     stuck = Event()
     abort_log = []
 
@@ -339,7 +340,7 @@ def test_stalled_writer_bounds_queue_and_teardown_and_unwinds_start(tmp_path, mo
     abort_log[0].worker.join(3)
 
     order.clear()
-    ex_start.stack = {"page": {"pattern_id": "p", "track": {"mode": "log"}}}
+    ex_start.stack = {"page": {"track": {"mode": "log"}}}
     tracker = track.Tracker.start(ex_start)
     real_close = tracker.readings.close
     tracker.readings.close = lambda *a, **kw: (order.append("readings"), real_close(*a, **kw))
@@ -394,10 +395,10 @@ def test_session_honours_shadow_and_off_tracker_modes(tmp_path, monkeypatch):
         monkeypatch.setattr(track, "ProcessPoolExecutor", lambda *a, **kw: Mock())
         ex = SimpleNamespace(repo=REPO, arm="xarm", run_dir=d, overhead_at=4.0,
                              sensing=SimpleNamespace(wrist="real"), _settle=lambda: None, take_camera=Mock,
-                             _curved=lambda: False, _print_tile=lambda: None, pen=SimpleNamespace(mode="hover"),
+                             _curved=lambda: False, pen=SimpleNamespace(mode="hover"),
                              tool_id="lutin-3rl-bugpin", surface=lambda: None, event=Mock(),
                              _timed_moves=lambda since: [(t, m) for t, m in moves if t > since],
-                             stack={"page": {"pattern_id": "p", "track": {"mode": "log", "trackers": modes}}})
+                             stack={"page": {"track": {"mode": "log", "trackers": modes}}})
         tracker = track.Tracker.start(ex)
         verdict = tracker._sample(6.0, np.zeros(2), np.array([0.002, 0.001]), row, None, True)
         tracker.close()

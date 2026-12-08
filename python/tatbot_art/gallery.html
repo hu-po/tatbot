@@ -198,7 +198,6 @@ dialog::backdrop { background: #1d1615b3; }
 #request { width: min(460px, calc(100% - 28px)); }
 @media (max-width: 600px) {
   .comparison { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 8px; }
-  .stencil-view { grid-column: 1 / -1; width: min(100%, 280px); }
   .dialog-foot .control { min-height: 38px; padding-inline: 8px; }
 }
 </style>
@@ -278,10 +277,6 @@ dialog::backdrop { background: #1d1615b3; }
         <h3>Robot rendition</h3><div id="design-rendition"></div>
         <figcaption id="rendition-caption"></figcaption>
         <button type="button" class="control" id="review-study" hidden>Review this version</button>
-      </figure>
-      <figure class="stencil-view">
-        <h3>On stencil</h3><div id="design-stencil"></div>
-        <figcaption id="stencil-caption"></figcaption>
       </figure>
     </div>
     <details id="design-details">
@@ -832,19 +827,13 @@ dialog::backdrop { background: #1d1615b3; }
     setOptions($("rendition-choice"), options.map((rendition) => [rendition.id, recipeLabel(rendition) || "Recorded rendition"]), selected.id);
     $("rendition-control").hidden = options.length < 2;
     const subject = design.subject;
-    const stencil = selected.stencil;
     const drawn = selected.views?.drawn;
     $("design-original").replaceChildren(previewImage(source.views?.flow || design.views?.flow, `${subject}, original`, "Original unavailable"));
     $("design-rendition").replaceChildren(previewImage(drawn || selected.views?.ours, `${subject}, ${drawn ? "robot paths" : "ink separation"}`, "Rendition unavailable"));
-    $("design-stencil").replaceChildren(previewImage(stencil?.url, `${subject} on the stencil`, "No stencil preview yet"));
     const setup = selected.recipe?.inks?.map(({ name, cartridge }) => cartridge ? `${name} · ${cartridge}` : name).join(", ");
     const strokes = selected.recipe?.strokes?.map(strokeName).join(" + ") || (selected.fill && strokeName(selected.fill));
     setText("rendition-caption", [drawn ? drawingTime(selected) : selected.views?.ours ? "Ink separation · paths pending" : "Paths pending",
       strokes, setup || selected.inks?.map(({ name, id }) => name || id).join(", ")].filter(Boolean).join(" · "));
-    const size = dimensions(selected.canvas_mm);
-    const page = dimensions(stencil?.page_mm);
-    setText("stencil-caption", [size && `${size} design`, page && `${page} stencil`,
-      stencil?.url && (stencil.view === "ours" ? "Ink separation" : "Robot paths")].filter(Boolean).join(" · "));
     const study = state.byId.get(selected.id);
     $("review-study").hidden = !study || study.id === design.id;
   }

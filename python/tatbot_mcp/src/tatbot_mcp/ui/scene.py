@@ -58,6 +58,23 @@ SITE_PRESETS: dict[str, dict[str, Any]] = {
             "nerve_depth_mm": 4.6,
         },
     },
+    "forearm:right": {
+        "id": "forearm:right",
+        "label": "Right Forearm",
+        "authority": "prior_only",
+        "radius_m": 0.048,
+        "pose_id": "reclined-right-arm-supported",
+        "anchor": {"face": 25804, "barycentric": [1 / 3, 1 / 3, 1 / 3], "rotation_rad": 0.0},
+        "prior": {
+            "backing": "muscle",
+            "bone_depth_mm": 15.5,
+            "dermis_mm": 1.8,
+            "fat_mm": 4.2,
+            "nerve_corridor": True,
+            "nerve_offset_x_mm": -12.0,
+            "nerve_depth_mm": 4.6,
+        },
+    },
     "wrist:left": {
         "id": "wrist:left",
         "label": "Left Wrist (Shallow Bone / Nerve)",
@@ -107,23 +124,6 @@ SITE_PRESETS: dict[str, dict[str, Any]] = {
             "nerve_corridor": True,
             "nerve_offset_x_mm": 9.0,
             "nerve_depth_mm": 5.0,
-        },
-    },
-    "silicone": {
-        "id": "silicone",
-        "label": "Practice Pad",
-        "authority": "practice_pad",
-        "radius_m": 0.0,
-        "pose_id": None,
-        "anchor": None,
-        "prior": {
-            "backing": "unmapped",
-            "bone_depth_mm": None,
-            "dermis_mm": 1.8,
-            "fat_mm": 3.2,
-            "nerve_corridor": False,
-            "nerve_offset_x_mm": 0.0,
-            "nerve_depth_mm": None,
         },
     },
 }
@@ -240,10 +240,10 @@ class MockSceneEngine:
     site_id: str = "forearm:left"
     design: str = "tatbot-emblem"
     sim_mode: SimMode = "drawing"
-    width_m: float = 0.092
-    height_m: float = 0.092
-    clear_width_m: float = 0.064
-    clear_height_m: float = 0.064
+    width_m: float = 0.088
+    height_m: float = 0.136
+    clear_width_m: float = 0.062
+    clear_height_m: float = 0.098
     trim_m: float = -0.00125
     dip_scale: float = 1.0
     depth_hold_idx: int = 1

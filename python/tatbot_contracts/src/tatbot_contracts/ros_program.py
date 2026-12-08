@@ -24,7 +24,7 @@ VERSION = 2
 OPS = ('tool_change', 'dip', 'stroke', 'stipple')
 ARMS = ('xarm',)   # the arms the ROS stack drives (tatbot_description.names.ARMS; a test keeps them equal)
 DIAGNOSTIC = 'native-diagnostic-to-ros/2'   # directly authored calibration shapes, not DBV3 artwork
-PAGE_KINDS = ('constellation', 'stencil')
+PAGE_KINDS = ('constellation',)
 COMPLIANCE_PROFILES = ('rigid', 'scalp_rigid', 'forearm_medium', 'abdomen_spongy')
 
 
@@ -38,9 +38,9 @@ NEEDLELESS_HOVER_M = (0.0005, 0.020)   # passive non-needle probes (ultrasound, 
 def rehearsal(program, height_m=None, dip_slot=None, real_dips=False):
     """The same program drawn in the air: every resource's pen held `height_m` (else motion.yaml pen.hover.height_m)
     over the measured page with the tattoo machine off (pen_mode hover), no palette cap and no dip op, so the page
-    setup, the gauge holds, the hover stops, the stencil's follow and every stroke run as they will with ink, and
+    setup, the gauge holds, the hover stops, the page's tracking and every stroke run as they will with ink, and
     nothing touches the skin. Resources of one tool become one ink (it carries none), so their tool changes go on
-    without landing, and no tool change carries a wipe; a writing height reference is dropped. With `dip_slot` (a
+    without landing, and no tool change carries a wipe. With `dip_slot` (a
     palette cap) every dip op stays and every dipping resource dips at that cap, dry (tatbot_session.cap: to its
     hover and back, the machine off). With `real_dips` every resource keeps its own cap, ink and rinse, and each dip
     and rinse goes into its cap as it will with ink (`dip_in_cap`), the machine off: the dips practised over empty
@@ -58,7 +58,6 @@ def rehearsal(program, height_m=None, dip_slot=None, real_dips=False):
             _without_ink(resource, first_ink, dip_slot)
     if not real_dips:
         out.pop('rinse_first', None)
-    out.pop('writing_height_reference', None)   # a writing reference sets the pen's height from a run: not a hover's
     out['ops'] = _rehearsal_ops(out['ops'], out['resources'], dip_slot=dip_slot, real_dips=real_dips)
     if isinstance(out.get('stats'), dict):
         out['stats'] = {**out['stats'], 'dips': sum(op['op'] == 'dip' for op in out['ops'])}
@@ -264,14 +263,12 @@ def _page(page):
     clear, size = page['clear_m'], page['size_m']
     valid_seq = isinstance(clear, (list, tuple)) and isinstance(size, (list, tuple)) and len(clear) == len(size) == 2
     if page['kind'] not in PAGE_KINDS or not valid_seq:
-        raise ValueError('the page must be a stencil print or constellation with its clear area inside it: prepare it again')
+        raise ValueError('the page must be a constellation with its clear area inside it: prepare it again')
     for value in (*clear, *size):
         _number(value, 'page extent')
     if any(c > s for c, s in zip(clear, size, strict=True)):
-        raise ValueError('the page must be a stencil print or constellation with its clear area inside it: prepare it again')
+        raise ValueError('the page must be a constellation with its clear area inside it: prepare it again')
     if page.get('constellation') is not None:
-        if page['kind'] != 'constellation':
-            raise ValueError('page.constellation is only allowed when page.kind is constellation')
         _constellation_page(page['constellation'])
 
 
@@ -283,7 +280,6 @@ def _validate(program):
     _page(page)
     _placement(program)
     resources = _resources(program['resources'])
-    _writing_reference(program)
     if 'start_trim_m' in program:
         start = program['start_trim_m']
         if type(start) not in (int, float) or not math.isfinite(start):
@@ -349,7 +345,7 @@ def _ops(ops, resources, page):
 
 
 def _wipe(op, resource, previous):
-    """A tool change may carry `wipe: true`, the operator wiping the print before the resource draws: only where the
+    """A tool change may carry `wipe: true`, the operator wiping the skin before the resource draws: only where the
     arm lands for it, a manual exchange to another tool or ink."""
     if 'wipe' not in op:
         return
@@ -437,17 +433,6 @@ def _deposition(op, resource):
             type(v) not in (int, float) or not 0 <= v <= 1 for v in shares):
         raise ValueError(f"stroke {op['id']} needs one deposition in [0, 1] per point")
     _number(resource['tool'].get('fade_lift_mm'), f"{resource['id']}: the fade_lift_mm of a tool drawing deposition")
-
-
-def _writing_reference(program):
-    reference = program.get('writing_height_reference')
-    if reference is None:
-        return
-    if set(reference) != {'run_id', 'page_sha256', 'lift_m'} or not re.fullmatch('[0-9a-f]{64}', reference['page_sha256']):
-        raise ValueError('writing_height_reference needs run_id, page_sha256 and lift_m')
-    _id(reference['run_id'], 'writing reference run')
-    if _number(reference['lift_m'], 'writing reference lift') > .003:
-        raise ValueError('a writing reference lifts the pen at most 3 mm')
 
 
 def _edge(start, end) -> tuple[float, float]:

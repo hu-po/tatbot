@@ -58,7 +58,7 @@ def program():
         'version': 2,
         'arm': 'xarm',
         'substrate': None,
-        'page': {'kind': 'stencil', 'size_m': [.1, .15], 'clear_m': [.062, .112]},
+        'page': {'kind': 'constellation', 'size_m': [.1, .15], 'clear_m': [.062, .112]},
         'resources': [resource],
         'draw_speed_m_s': .0035,
         'preparation': preparation,

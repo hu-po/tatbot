@@ -203,9 +203,10 @@ class Detection:
 
 @dataclasses.dataclass(frozen=True)
 class DetectorConfig:
-    # The image is resized by `scale` before detection, (0, 2]: under 1 to save time on large tags, over 1 to give
+    # The image is resized by `scale` before detection, (0, 4]: under 1 to save time on large tags, over 1 to give
     # tags of under 2 px a cell more pixels to threshold and decode.
     scale: float = 1.0
+    upsample_interp: str = "cubic"
     adaptive_window_max: int = 45
     min_side_px: float = 12.0
     corner_refinement: bool = True
@@ -223,7 +224,7 @@ class DetectorConfig:
     # read the tag in 0 of 10 frames, 0.30 in 10 of 10; in a dimmed room 2 and 8 of 10; in daylight both read it
     # (2026-09-30).
     cell_margin: float = 0.13
-    # A faint, bled transfer on skin (the fiducial-tile stencil): each code corrected as far as its dictionary's
+    # A faint, bled transfer on skin (a fiducial layout): each code corrected as far as its dictionary's
     # distance allows (which only a short id allowlist and a check against the printed layout make safe), its bits
     # read from 8 px a cell and its outline fitted looser; an edge fit that fails keeps the contour's corners
     # instead of dropping the tag. On the 2026-10-17 forearm frames: 174 distinct markers against 87 over 24
@@ -236,6 +237,7 @@ class DetectorConfig:
     # adaptiveThreshConstant; OpenCV's 0.03 of the image detected in and 7 when None.
     min_perimeter_rate: float | None = None
     threshold_constant: float | None = None
+    poly_approx_rate: float | None = None
 
     @classmethod
     def from_profile(cls, profile: DetectorProfile) -> "DetectorConfig":
@@ -274,6 +276,8 @@ class FiducialDetector:
             params.errorCorrectionRate = 1.0
             params.perspectiveRemovePixelPerCell = 8
             params.polygonalApproxAccuracyRate = 0.06
+        if self.config.poly_approx_rate is not None:
+            params.polygonalApproxAccuracyRate = self.config.poly_approx_rate
         if self.config.threshold_constant is not None:
             params.adaptiveThreshConstant = self.config.threshold_constant
         self.params = params
@@ -305,8 +309,8 @@ class FiducialDetector:
     def _image(self, frame: np.ndarray, roi_xyxy) -> tuple[np.ndarray, np.ndarray]:
         """(the grey image detected in: roi_xyxy cut from the frame and resized by `scale`, the cut's offset)."""
         scale = self.config.scale
-        if not 0 < scale <= 2.0:
-            raise ValueError("detector scale must be in (0, 2]")
+        if not 0 < scale <= 4.0:
+            raise ValueError("detector scale must be in (0, 4]")
         offset = np.zeros(2, dtype=np.float64)
         work = frame
         if roi_xyxy is not None:
@@ -316,9 +320,10 @@ class FiducialDetector:
                 raise ValueError(f"invalid detector ROI {roi_xyxy} for {width}x{height}")
             work = frame[y0:y1, x0:x1]
             offset[:] = (x0, y0)
-        if scale != 1.0:   # bicubic up: on the overhead's 10 px stencil markers it read more than bilinear
+        if scale != 1.0:
+            up_interp = cv2.INTER_LANCZOS4 if self.config.upsample_interp == "lanczos4" else cv2.INTER_CUBIC
             work = cv2.resize(work, None, fx=scale, fy=scale,
-                              interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC)
+                              interpolation=cv2.INTER_AREA if scale < 1.0 else up_interp)
         gray = work if work.ndim == 2 else cv2.cvtColor(work, cv2.COLOR_BGR2GRAY)
         if self.config.min_perimeter_rate is not None:
             self.params.minMarkerPerimeterRate = (self.config.min_perimeter_rate * max(frame.shape[:2]) * scale

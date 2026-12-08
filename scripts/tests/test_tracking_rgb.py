@@ -27,7 +27,7 @@ def fixture(tmp_path):
               'world_from_camera': {'rotation': np.eye(3).ravel().tolist(), 'translation_m': [.1, .2, .3]}}
     robot = {'calibration_id': 'measured', 'world_from_base': np.eye(4).tolist()}
     robot['world_from_base'][0][3] = .4
-    manifest = {'schema': 'tatbot.stencil-tracking-capture/1', 'producer': {'node': 'capture-owner', 'run_id': 'test'},
+    manifest = {'schema': 'tatbot.tracking-capture/1', 'producer': {'node': 'capture-owner', 'run_id': 'test'},
                 'geometry_calibration_id': 'measured', 'wrist_capture_window': {'after_ns': 90, 'before_ns': 110},
                 'frames': {'fixed': entry}}
     (tmp_path/'overhead-calibration.json').write_text(json.dumps({'bundle_id': 'measured', 'cameras': {'fixed': camera}}))

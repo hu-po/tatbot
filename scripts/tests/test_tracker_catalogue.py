@@ -14,21 +14,13 @@ from tracker_catalogue import Context
 REPO = Path(__file__).resolve().parents[2]
 FOREARM_HOVER = Context("human_skin", "forearm", "hover")
 DEFAULT_MODES = {
-    "wrist_tags": "fused", "overhead_tags": "fused", "body_pose": "shadow", "head_pose": "shadow",
-    "constellation": "shadow",
+    "wrist_tags": "off", "overhead_tags": "off", "body_pose": "shadow", "head_pose": "shadow",
+    "constellation": "fused",
     "skin_dense": "off", "tattoo_ink_dense": "off", "skin_sift": "off",
 }
+HUMAN_SKIN_MODES = {**DEFAULT_MODES, "constellation": "shadow"}
+HUMAN_SKIN_RULE = {"name": "human_skin", "match": {"surface": "human_skin"}, "modes": HUMAN_SKIN_MODES}
 DEFAULT_RULE = {"name": "default", "match": {}, "modes": DEFAULT_MODES}
-CONSTELLATION_SCALP_RULE = {
-    "name": "constellation_scalp",
-    "match": {"surface": "silicon_skin", "site": "scalp", "stencil": "none"},
-    "modes": {
-        **dict.fromkeys(DEFAULT_MODES, "off"),
-        "body_pose": "shadow",
-        "head_pose": "shadow",
-        "constellation": "fused",
-    },
-}
 
 
 def _page_filter():
@@ -51,27 +43,20 @@ def test_the_catalogue_loads_and_every_entry_is_measured_somewhere():
 
 def test_status_evidence_prefers_specific_rows_and_needs_an_unambiguous_source():
     generic = FOREARM_HOVER
-    layout = replace(generic, stencil="mini-36h11")
     pen = replace(generic, tool="rotary_pen")
-    both = replace(layout, tool=pen.tool)
-    rows = {generic: "replay", layout: "rig", pen: "sim", both: "sim"}
+    rows = {generic: "replay", pen: "rig"}
     tracker = replace(catalogue.load()["wrist_tags"], evidence_in=rows)
-    assert tracker.evidence_for(both) == "sim"
-    assert tracker.evidence_for(replace(both, tool="other")) == "rig"
-    assert tracker.evidence_for(replace(both, stencil="other")) == "sim"
-    assert tracker.evidence_for(replace(both, stencil="other", tool="other")) == "replay"
-    assert tracker.evidence_for(replace(both, stencil="none")) is None
-    del rows[both]
-    assert tracker.evidence_for(both) is None
-    rows[pen] = "rig"
-    assert tracker.evidence_for(both) == "rig"
+    assert tracker.evidence_for(pen) == "rig"
+    assert tracker.evidence_for(replace(pen, tool="other")) == "replay"
+    del rows[pen]
+    assert tracker.evidence_for(pen) == "replay"
 
 
 @pytest.mark.parametrize("fields", [
     {"surface": "silicon_skin"}, {"site": "mount"}, {"contact": "probe"},
 ])
 def test_status_evidence_requires_surface_site_and_contact_on_one_row(fields):
-    context = replace(FOREARM_HOVER, stencil="mini-36h11", tool="rotary_pen", **fields)
+    context = replace(FOREARM_HOVER, tool="rotary_pen", **fields)
     assert catalogue.load()["wrist_tags"].evidence_for(context) is None
 
 
@@ -81,9 +66,6 @@ def test_track_status_reports_workspace_evidence_in_text_and_json(tmp_path, monk
     tools.mkdir(parents=True)
     (config / "workspace.yaml").write_text("page: {substrate: human_skin}\nxarm: {tool_id: test-pen}\n")
     (tools / "test-pen.yaml").write_text("kind: rotary_pen\n")
-    bringup = tmp_path / "ros/tatbot_bringup/config"
-    bringup.mkdir(parents=True)
-    (bringup / "stack.yaml").write_text("page: {pattern_id: test-layout}\n")
     monkeypatch.setenv("TATBOT_REPO", str(tmp_path))
 
     for args, expected in [([], "rig"), (["--site", "unknown"], None)]:
@@ -92,7 +74,7 @@ def test_track_status_reports_workspace_evidence_in_text_and_json(tmp_path, monk
         lines = capsys.readouterr().out.splitlines()
         assert cli.main([*command, "--json"]) == 0
         payload = json.loads(capsys.readouterr().out)
-        assert payload["context"]["stencil"] == "test-layout"
+        assert "stencil" not in payload["context"]
         assert payload["context"]["tool"] == "rotary_pen"
         for name in ("wrist_tags", "overhead_tags"):
             line = next(line for line in lines if line.lstrip().startswith(name))
@@ -127,10 +109,10 @@ def test_a_median_is_not_offered_as_a_sigma():
     assert catalogue.load()["body_pose"].sigma_m(FOREARM_HOVER) is None
 
 
-def test_a_markless_session_is_offered_no_tracker_that_needs_a_print():
-    offered = catalogue.offered(FOREARM_HOVER, print_allowed=False)
-    assert "wrist_tags" not in offered and "overhead_tags" not in offered
+def test_offered_returns_per_axis_sigmas_for_measured_contexts():
+    offered = catalogue.offered(FOREARM_HOVER)
     assert offered["skin_dense"] == pytest.approx(0.0002)
+    assert offered["wrist_tags"] == pytest.approx(0.0006)
 
 
 @pytest.mark.parametrize("edit, why", [
@@ -163,21 +145,9 @@ def test_an_entry_that_claims_more_than_the_schema_allows_is_refused(tmp_path, e
         catalogue.load(path)
 
 
-def test_load_refuses_stencil_none_measurement_for_print_tracker(tmp_path):
-    raw = yaml.safe_load(catalogue.PATH.read_text())
-    raw["wrist_tags"]["measured_on"].append({
-        "surface": "human_skin", "site": "forearm", "contact": "hover",
-        "stencil": "none", "tool": "rotary_pen", "evidence": "rig",
-    })
-    path = tmp_path / "trackers.yaml"
-    path.write_text(yaml.safe_dump(raw))
-    with pytest.raises(ValueError, match=r"needs a print"):
-        catalogue.load(path)
-
-
 def _profile_file(tmp_path, *rules):
     path = tmp_path / "tracking-profiles.yaml"
-    path.write_text(yaml.safe_dump({"schema_version": 1, "rules": [CONSTELLATION_SCALP_RULE, *rules]}))
+    path.write_text(yaml.safe_dump({"schema_version": 1, "rules": list(rules)}))
     return path
 
 
@@ -187,24 +157,19 @@ def test_shipped_default_resolves_every_catalogue_context():
     contexts = {context for tracker in trackers.values() for context in tracker.measured_on}
     for context in contexts:
         modes, rule = profiles.resolve(context)
-        if context.surface == "silicon_skin" and context.site == "scalp" and context.stencil == "none":
-            assert rule.name == "constellation_scalp"
-            assert modes == {
-                **dict.fromkeys(DEFAULT_MODES, "off"),
-                "body_pose": "shadow",
-                "head_pose": "shadow",
-                "constellation": "fused",
-            }
+        if context.surface == "human_skin":
+            assert rule.name == "human_skin"
+            assert modes == HUMAN_SKIN_MODES
         else:
             assert rule is profiles.rules[-1]
             assert rule.match == {}
             assert modes == DEFAULT_MODES
 
 
-def test_constellation_scalp_profile_fuses_without_a_stencil_for_concrete_tools():
+def test_default_profile_fuses_constellation_on_silicon_skin_for_concrete_tools():
     profiles = catalogue.load_profiles()
-    modes, rule = profiles.resolve(Context("silicon_skin", "scalp", "ink", "none", "rotary_pen"))
-    assert rule.name == "constellation_scalp"
+    modes, rule = profiles.resolve(Context("silicon_skin", "scalp", "ink", "rotary_pen"))
+    assert rule.name == "default"
     assert modes["constellation"] == "fused"
     assert modes["wrist_tags"] == "off"
     assert modes["overhead_tags"] == "off"
@@ -213,13 +178,13 @@ def test_constellation_scalp_profile_fuses_without_a_stencil_for_concrete_tools(
 def test_first_matching_rule_can_fuse_replay_evidence(tmp_path):
     hover = {
         "name": "hover", "match": {"site": "forearm", "contact": "hover"},
-        "modes": {**DEFAULT_MODES, "skin_dense": "fused"},
+        "modes": {**HUMAN_SKIN_MODES, "skin_dense": "fused"},
     }
-    profiles = catalogue.load_profiles(_profile_file(tmp_path, hover, DEFAULT_RULE))
+    profiles = catalogue.load_profiles(_profile_file(tmp_path, hover, HUMAN_SKIN_RULE, DEFAULT_RULE))
     modes, rule = profiles.resolve(FOREARM_HOVER)
     assert rule.name == "hover"
     assert modes == hover["modes"]
-    assert profiles.resolve(Context("human_skin", "forearm", "ink"))[0] == DEFAULT_MODES
+    assert profiles.resolve(Context("human_skin", "forearm", "ink"))[0] == HUMAN_SKIN_MODES
 
 
 def test_load_refuses_fusion_rule_for_unmeasured_probe(tmp_path):
@@ -228,46 +193,42 @@ def test_load_refuses_fusion_rule_for_unmeasured_probe(tmp_path):
         "modes": {**dict.fromkeys(DEFAULT_MODES, "off"), "skin_dense": "fused"},
     }
     with pytest.raises(ValueError, match=r"probe: no measured context .*skin_dense"):
-        catalogue.load_profiles(_profile_file(tmp_path, probe, DEFAULT_RULE))
+        catalogue.load_profiles(_profile_file(tmp_path, probe, HUMAN_SKIN_RULE, DEFAULT_RULE))
 
 
 def test_load_refuses_fusion_when_the_context_has_only_other_trackers_evidence(tmp_path):
-    too_broad = {**DEFAULT_RULE, "modes": {**DEFAULT_MODES, "skin_dense": "fused"}}
+    too_broad = {**HUMAN_SKIN_RULE, "match": {}, "modes": {**HUMAN_SKIN_MODES, "skin_dense": "fused"}}
     with pytest.raises(ValueError, match=r"skin_dense has no measurement .*mount"):
         catalogue.load_profiles(_profile_file(tmp_path, too_broad))
 
 
-def test_resolve_refuses_fusion_for_unprinted_or_unmeasured_baseline_context():
+def test_resolve_refuses_fusion_for_unmeasured_baseline_context(tmp_path):
     profiles = catalogue.load_profiles()
-    with pytest.raises(ValueError, match=r"wrist_tags needs a print"):
-        profiles.resolve(Context("human_skin", "forearm", "probe", "none", "ultrasound_probe"))
-    with pytest.raises(ValueError, match=r"wrist_tags needs a print"):
-        profiles.resolve(Context("human_skin", "forearm", "hover", "none", "rotary_pen"))
-    with pytest.raises(ValueError, match=r"wrist_tags has no measurement .*probe"):
-        profiles.resolve(Context("human_skin", "forearm", "probe", "mini-36h11", "ultrasound_probe"))
-    with pytest.raises(ValueError, match=r"wrist_tags has no measurement .*paper"):
-        profiles.resolve(Context("paper", "mount", "hover", "mini-36h11", "rotary_pen"))
+    with pytest.raises(ValueError, match=r"constellation has no measurement .*probe"):
+        profiles.resolve(Context("silicon_skin", "scalp", "probe", "ultrasound_probe"))
+    with pytest.raises(ValueError, match=r"constellation has no measurement .*paper"):
+        profiles.resolve(Context("paper", "mount", "hover", "rotary_pen"))
 
 
-@pytest.mark.parametrize("context", [
-    Context("human_skin", "forearm", "hover", "mini-36h11", "rotary_pen"),
-    Context("human_skin", "forearm", "ink", "mini-36h11", "rotary_pen"),
-    Context("silicon_skin", "mount", "hover", "mini-36h11", "rotary_pen"),
-    Context("silicon_skin", "mount", "ink", "silicone", "rotary_pen"),
-    Context("silicon_skin", "bottle", "hover", "mini-36h11", "rotary_pen"),
-    Context("human_skin", "forearm", "hover", "mini-36h11", "ipl_handpiece"),
-    Context("human_skin", "unknown", "hover", "mini-36h11", "rotary_pen"),
+@pytest.mark.parametrize("context,expected_rule,expected_modes", [
+    (Context("human_skin", "forearm", "hover", "rotary_pen"), "human_skin", HUMAN_SKIN_MODES),
+    (Context("human_skin", "forearm", "ink", "rotary_pen"), "human_skin", HUMAN_SKIN_MODES),
+    (Context("silicon_skin", "mount", "hover", "rotary_pen"), "default", DEFAULT_MODES),
+    (Context("silicon_skin", "mount", "ink", "rotary_pen"), "default", DEFAULT_MODES),
+    (Context("silicon_skin", "bottle", "hover", "rotary_pen"), "default", DEFAULT_MODES),
+    (Context("human_skin", "forearm", "hover", "ipl_handpiece"), "human_skin", HUMAN_SKIN_MODES),
+    (Context("human_skin", "unknown", "hover", "rotary_pen"), "human_skin", HUMAN_SKIN_MODES),
 ], ids=[
     "forearm-hover", "forearm-ink", "mount-hover", "mount-ink",
     "bottle-hover", "contour-handpiece", "unknown-site",
 ])
-def test_default_resolves_concrete_printed_session_contexts_without_inventing_sigma(context):
+def test_default_resolves_concrete_session_contexts_without_inventing_sigma(context, expected_rule, expected_modes):
     trackers = catalogue.load()
     profiles = catalogue.load_profiles(trackers=trackers)
     modes, rule = profiles.resolve(context)
-    assert rule.name == "default"
-    assert modes == DEFAULT_MODES
-    assert trackers["wrist_tags"].sigma_m(context) is None
+    assert rule.name == expected_rule
+    assert modes == expected_modes
+    assert trackers["constellation"].sigma_m(context) is None
 
 
 def test_load_refuses_shadowed_fusing_rule(tmp_path):
@@ -276,51 +237,54 @@ def test_load_refuses_shadowed_fusing_rule(tmp_path):
         "modes": {**dict.fromkeys(DEFAULT_MODES, "off"), "skin_dense": "fused"},
     }
     with pytest.raises(ValueError, match=r"shadowed_mount_skin: no measured context .*skin_dense"):
-        catalogue.load_profiles(_profile_file(tmp_path, DEFAULT_RULE, shadowed))
+        catalogue.load_profiles(_profile_file(tmp_path, HUMAN_SKIN_RULE, DEFAULT_RULE, shadowed))
 
 
 def test_concrete_candidate_measurement_does_not_break_default_profile(tmp_path):
     raw = yaml.safe_load(catalogue.PATH.read_text())
     raw["skin_dense"]["measured_on"].append({
         "surface": "human_skin", "site": "forearm", "contact": "hover",
-        "stencil": "mini-36h11", "tool": "rotary_pen", "evidence": "replay",
+        "tool": "rotary_pen", "evidence": "replay",
     })
     path = tmp_path / "trackers.yaml"
     path.write_text(yaml.safe_dump(raw))
     trackers = catalogue.load(path)
     modes, rule = catalogue.load_profiles(trackers=trackers).resolve(
-        Context("human_skin", "forearm", "hover", "mini-36h11", "rotary_pen"),
+        Context("human_skin", "forearm", "hover", "rotary_pen"),
     )
-    assert rule.name == "default"
-    assert modes == DEFAULT_MODES
+    assert rule.name == "human_skin"
+    assert modes == HUMAN_SKIN_MODES
 
 
 def test_baseline_sim_only_tracker_still_requires_simulator_opt_in(tmp_path):
     raw = yaml.safe_load(catalogue.PATH.read_text())
-    for row in raw["wrist_tags"]["measured_on"]:
+    for row in raw["constellation"]["measured_on"]:
         row["evidence"] = "sim"
     path = tmp_path / "trackers.yaml"
     path.write_text(yaml.safe_dump(raw))
     trackers = catalogue.load(path)
-    with pytest.raises(ValueError, match=r"wrist_tags has only sim evidence"):
-        catalogue.load_profiles(trackers=trackers)
-    modes, _ = catalogue.load_profiles(trackers=trackers, simulator=True).resolve(
-        Context("silicon_skin", "mount", "hover", "mini-36h11", "rotary_pen"),
+    scalp_rule = {"name": "scalp", "match": {"site": "scalp"}, "modes": DEFAULT_MODES}
+    fallback = {"name": "default", "match": {}, "modes": HUMAN_SKIN_MODES}
+    profile_path = _profile_file(tmp_path, scalp_rule, fallback)
+    with pytest.raises(ValueError, match=r"constellation has only sim evidence"):
+        catalogue.load_profiles(profile_path, trackers=trackers)
+    modes, _ = catalogue.load_profiles(profile_path, trackers=trackers, simulator=True).resolve(
+        Context("silicon_skin", "scalp", "hover", "rotary_pen"),
     )
-    assert modes["wrist_tags"] == "fused"
+    assert modes["constellation"] == "fused"
 
 
 def test_baseline_sim_only_contact_does_not_carry_over_to_rig(tmp_path):
     raw = yaml.safe_load(catalogue.PATH.read_text())
     raw["wrist_tags"]["measured_on"].append({
         "surface": "human_skin", "site": "forearm", "contact": "probe",
-        "stencil": "mini-36h11", "tool": "ultrasound_probe", "evidence": "sim",
+        "tool": "ultrasound_probe", "evidence": "sim",
     })
     path = tmp_path / "trackers.yaml"
     path.write_text(yaml.safe_dump(raw))
     trackers = catalogue.load(path)
     probe_shadow = {
-        "name": "probe_shadow", "match": {"contact": "probe", "stencil": "mini-36h11"},
+        "name": "probe_shadow", "match": {"contact": "probe", "site": "forearm"},
         "modes": {**dict.fromkeys(DEFAULT_MODES, "off"), "wrist_tags": "shadow"},
     }
     probe_fuse = {
@@ -335,27 +299,27 @@ def test_baseline_sim_only_contact_does_not_carry_over_to_rig(tmp_path):
         _profile_file(tmp_path, probe_shadow, wrist_only_default), trackers=trackers,
     )
     assert rig_profiles.resolve(
-        Context("human_skin", "forearm", "probe", "mini-36h11", "ultrasound_probe"),
+        Context("human_skin", "forearm", "probe", "ultrasound_probe"),
     )[0]["wrist_tags"] == "shadow"
     with pytest.raises(ValueError, match=r"wrist_tags has no measurement"):
-        rig_profiles.resolve(Context("human_skin", "forearm", "probe", "forearm-36h11", "ultrasound_probe"))
+        rig_profiles.resolve(Context("human_skin", "scalp", "probe", "ultrasound_probe"))
     with pytest.raises(ValueError, match=r"wrist_tags has only sim evidence"):
-        catalogue.load_profiles(_profile_file(tmp_path, probe_fuse, DEFAULT_RULE), trackers=trackers)
+        catalogue.load_profiles(_profile_file(tmp_path, probe_fuse, HUMAN_SKIN_RULE, DEFAULT_RULE), trackers=trackers)
     sim_profiles = catalogue.load_profiles(
-        _profile_file(tmp_path, probe_fuse, DEFAULT_RULE), trackers=trackers, simulator=True,
+        _profile_file(tmp_path, probe_fuse, HUMAN_SKIN_RULE, DEFAULT_RULE), trackers=trackers, simulator=True,
     )
-    assert sim_profiles.resolve(Context("human_skin", "forearm", "probe", "forearm-36h11", "ultrasound_probe"))[0]["wrist_tags"] == "fused"
+    assert sim_profiles.resolve(Context("human_skin", "scalp", "probe", "ultrasound_probe"))[0]["wrist_tags"] == "fused"
 
 
 def test_load_refuses_a_catalogue_context_with_no_matching_rule(tmp_path):
-    forearm = {**DEFAULT_RULE, "match": {"site": "forearm"}}
+    forearm = {**HUMAN_SKIN_RULE, "match": {"site": "forearm"}}
     with pytest.raises(ValueError, match=r"no rule matches .*mount"):
         catalogue.load_profiles(_profile_file(tmp_path, forearm))
 
 
 def test_resolve_refuses_a_requested_context_with_no_matching_rule(tmp_path):
-    ink = {**DEFAULT_RULE, "name": "ink", "match": {"contact": "ink"}}
-    hover = {**DEFAULT_RULE, "name": "hover", "match": {"contact": "hover"}}
+    ink = {**HUMAN_SKIN_RULE, "name": "ink", "match": {"contact": "ink"}}
+    hover = {**HUMAN_SKIN_RULE, "name": "hover", "match": {"contact": "hover"}}
     profiles = catalogue.load_profiles(_profile_file(tmp_path, ink, hover))
     with pytest.raises(ValueError, match=r"no rule matches .*probe"):
         profiles.resolve(Context("human_skin", "forearm", "probe"))
@@ -363,11 +327,11 @@ def test_resolve_refuses_a_requested_context_with_no_matching_rule(tmp_path):
 
 def test_shadow_needs_no_measurement(tmp_path):
     probe = {
-        "name": "probe", "match": {"contact": "probe", "stencil": "none", "tool": "ultrasound_probe"},
+        "name": "probe", "match": {"contact": "probe", "tool": "ultrasound_probe"},
         "modes": {**dict.fromkeys(DEFAULT_MODES, "off"), "skin_dense": "shadow"},
     }
-    profiles = catalogue.load_profiles(_profile_file(tmp_path, probe, DEFAULT_RULE))
-    modes, rule = profiles.resolve(Context("human_skin", "forearm", "probe", "none", "ultrasound_probe"))
+    profiles = catalogue.load_profiles(_profile_file(tmp_path, probe, HUMAN_SKIN_RULE, DEFAULT_RULE))
+    modes, rule = profiles.resolve(Context("human_skin", "forearm", "probe", "ultrasound_probe"))
     assert rule.name == "probe"
     assert modes == probe["modes"]
 
@@ -409,7 +373,7 @@ def measured_probe(tmp_path):
     raw = yaml.safe_load(catalogue.PATH.read_text())
     raw["skin_dense"]["measured_on"].append({
         "surface": "human_skin", "site": "forearm", "contact": "probe",
-        "stencil": "none", "tool": "ultrasound_probe", "evidence": "sim",
+        "tool": "ultrasound_probe", "evidence": "sim",
     })
     path = tmp_path / "trackers.yaml"
     path.write_text(yaml.safe_dump(raw))
@@ -417,7 +381,7 @@ def measured_probe(tmp_path):
         "name": "probe", "match": {"contact": "probe"},
         "modes": {**dict.fromkeys(DEFAULT_MODES, "off"), "skin_dense": "fused"},
     }
-    return catalogue.load(path), _profile_file(tmp_path, probe, DEFAULT_RULE)
+    return catalogue.load(path), _profile_file(tmp_path, probe, HUMAN_SKIN_RULE, DEFAULT_RULE)
 
 
 def test_sim_measurement_requires_simulator_opt_in(measured_probe):
@@ -425,34 +389,28 @@ def test_sim_measurement_requires_simulator_opt_in(measured_probe):
     with pytest.raises(ValueError, match=r"skin_dense has only sim evidence"):
         catalogue.load_profiles(path, trackers=trackers)
     modes, rule = catalogue.load_profiles(path, trackers=trackers, simulator=True).resolve(
-        Context("human_skin", "forearm", "probe", "none", "ultrasound_probe"),
+        Context("human_skin", "forearm", "probe", "ultrasound_probe"),
     )
     assert rule.name == "probe"
     assert modes["skin_dense"] == "fused"
 
 
-@pytest.mark.parametrize("stencil, tool", [
-    ("mini-36h11", "ultrasound_probe"),
-    ("none", "rotary_pen"),
-])
-def test_fusion_matches_the_measured_stencil_and_tool(measured_probe, stencil, tool):
+def test_fusion_matches_the_measured_tool(measured_probe):
     trackers, path = measured_probe
     profiles = catalogue.load_profiles(path, trackers=trackers, simulator=True)
     with pytest.raises(ValueError, match=r"skin_dense has no measurement"):
-        profiles.resolve(Context("human_skin", "forearm", "probe", stencil, tool))
+        profiles.resolve(Context("human_skin", "forearm", "probe", "rotary_pen"))
 
 
 @pytest.mark.parametrize("extra", [
-    {"stencil": "none"},
     {"tool": "rotary_pen"},
-    {"stencil": "mini-36h11", "tool": "rotary_pen"},
-], ids=["stencil-none", "tool-rotary-pen", "concrete-pair"])
+], ids=["tool-rotary-pen"])
 def test_unspecified_evidence_does_not_authorize_new_tracker_on_concrete_fields(tmp_path, extra):
     hover_skin = {
         "name": "hover_skin", "match": {"site": "forearm", "contact": "hover"},
         "modes": {**dict.fromkeys(DEFAULT_MODES, "off"), "skin_dense": "fused"},
     }
-    profiles = catalogue.load_profiles(_profile_file(tmp_path, hover_skin, DEFAULT_RULE))
+    profiles = catalogue.load_profiles(_profile_file(tmp_path, hover_skin, HUMAN_SKIN_RULE, DEFAULT_RULE))
     context = Context("human_skin", "forearm", "hover", **extra)
     with pytest.raises(ValueError, match=r"skin_dense has no measurement"):
         profiles.resolve(context)

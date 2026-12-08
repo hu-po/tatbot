@@ -67,9 +67,8 @@ def _separation(root: Path, did="gx-1", *, drawn=True, line=None) -> Path:
 def _compile(artworks, inks, out, extra, *, repo=REPO):
     """`tatbot ros compile` in process, with the arguments the bundle passes it."""
     out.mkdir(parents=True, exist_ok=True)
-    stencil = extra[extra.index("--stencil") + 1] if "--stencil" in extra else None
     at_m = [float(v) / 1000 for a in extra if a.startswith("--at=") for v in a[5:].split(",")]
-    program = tatbot_ink.compile(list(artworks), repo=repo, inks_path=inks, stencil=stencil, at_m=at_m)
+    program = tatbot_ink.compile(list(artworks), repo=repo, inks_path=inks, at_m=at_m)
     tatbot_ink.write_program(program, out / "program.json")
     return program["stats"]
 

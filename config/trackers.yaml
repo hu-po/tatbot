@@ -29,13 +29,12 @@
 #   (scripts/lib/tracker_catalogue.py) gives no error for it. A context may
 #   carry a sigma_m of its own, where the method measured differently there.
 #   contact is what touched the skin: hover (nothing), ink (a needle, ink and
-#   wiping), probe (a pressed head and gel). Stencil is the print layout ID
-#   or "none" and tool is the datasheet kind. The existing rows leave these
-#   fields unspecified because their errors were not recorded at that
-#   granularity: sigma_m and fusion of non-baseline trackers match an
+#   wiping), probe (a pressed head and gel). tool is the datasheet kind. The
+#   existing rows leave tool unspecified because their errors were not recorded
+#   at that granularity: sigma_m and fusion of non-baseline trackers match an
 #   unspecified field only to another unspecified field. Trackers already
-#   marked status: fused keep their printed-run coverage on surfaces and
-#   contacts they hold admissible evidence on (never probe or stencil "none").
+#   marked status: fused keep their coverage on surfaces and contacts they hold
+#   admissible evidence on (never probe).
 #   Evidence is rig (live measurements), replay (recorded rig data), or sim.
 # - wrong_when names how the method is confidently wrong, which no weight
 #   repairs, and gate what refuses such a reading.
@@ -49,7 +48,6 @@ wrist_tags:
   measures: print_pose
   reference: absolute
   sensor: wrist
-  needs_print: true
   status: fused
   # the filter's variance: floor_m^2 + (k * rms)^2 / markers, rms the fit's own
   error: {sigma_m: 0.0006, per: markers}
@@ -74,7 +72,6 @@ overhead_tags:
   measures: print_motion
   reference: since_setup
   sensor: overhead
-  needs_print: true
   status: fused
   # the filter's: overhead_m at four markers read, growing as
   # (4 / read)^overhead_p, over a slow error of bias_m that decays in bias_s
@@ -93,7 +90,6 @@ skin_dense:
   measures: skin_motion
   reference: between_frames
   sensor: wrist
-  needs_print: false
   status: replayed
   # 2026-11-24, 294 frame pairs of one forearm at 4 px/mm: 0.2 mm an axis
   # with 300 or more agreeing matches, from how three methods disagree. With
@@ -138,7 +134,6 @@ tattoo_ink_dense:
   measures: skin_motion
   reference: between_frames
   sensor: wrist
-  needs_print: false
   status: replayed
   # 2026-11-24: at the ink, a median miss of 0.14 mm (0.09 mm an axis); at the
   # point under the pen 35-75 mm from the ink, 0.6 mm an axis. Tattoos of a
@@ -155,7 +150,6 @@ skin_sift:
   measures: skin_motion
   reference: between_frames
   sensor: wrist
-  needs_print: false
   status: replayed
   # 2026-11-24: 11 agreeing matches a pair (median), 24 of 228 pairs unsolved
   error: {sigma_m: 0.0004, per: matches}
@@ -170,7 +164,6 @@ body_pose:
   measures: limb_pose
   reference: absolute
   sensor: overhead
-  needs_print: false
   status: published
   # a sleeved forearm's surface against the posed body, one recorded clip
   error: {median_m: 0.0145}
@@ -185,7 +178,6 @@ head_pose:
   measures: head_pose
   reference: absolute
   sensor: overhead
-  needs_print: false
   status: published
   # 2026-12-04: 10-frame stationary silicone-head D555 burst (19 rigid landmarks, 0.36-0.45 mm std, 0.37 deg std)
   error: {sigma_m: 0.0012, per: landmarks, min_count: 8}
@@ -200,7 +192,6 @@ constellation:
   measures: print_motion
   reference: since_setup
   sensor: wrist
-  needs_print: false
   status: fused
   # 2026-12-06: 10-pose curved silicone-scalp survey (3-view triangulated 4-sticker constellation,
   # 0.93 mm / 0.28 deg median needle-tip repeatability; 0.66 mm / 0.25 deg live mid-session re-lock)
@@ -209,8 +200,6 @@ constellation:
   measured_on:
     - {surface: silicon_skin, site: scalp, contact: hover, evidence: rig}
     - {surface: silicon_skin, site: scalp, contact: ink, evidence: rig}
-    - {surface: silicon_skin, site: scalp, contact: hover, stencil: "none", evidence: rig}
-    - {surface: silicon_skin, site: scalp, contact: ink, stencil: "none", evidence: rig}
   wrong_when: a sticker peels or detaches without triggering the compliance peel gate, or all cameras lose sight
   gate: at least 2 markers or a valid coarse prior; compliance warp z-score flags peeled stickers
   cost: {gpu: false, seconds: 0.04}

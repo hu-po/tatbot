@@ -94,6 +94,8 @@ AXIS_TOLERANCE_DEG = 5.0
 
 def _strip_comment(line: str) -> str:
     """Drop a trailing ``#`` comment, respecting double quotes."""
+    if "#" not in line:
+        return line  # most lines: nothing to drop, so skip the character walk
     quoted = False
     chars = enumerate(line)
     for i, ch in chars:

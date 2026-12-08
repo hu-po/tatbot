@@ -30,65 +30,104 @@ def _footprints(points, width, origin, cell, nx):
     return row[sample, r, 0] * nx + col[sample, 0, c], sample
 
 
+def _moved(points):
+    """Whether each point is not a repeat of the one before it."""
+    return np.concatenate(([True], np.linalg.norm(np.diff(points, axis=0), axis=1) > 0))
+
+
 def _sweep(points, arc, s, width, origin, cell, nx):
-    xy = np.c_[np.interp(s, arc, points[:, 0]), np.interp(s, arc, points[:, 1])]
+    # np.r_ and np.c_ cost more than the arrays of a short line: join them directly
+    xy = np.column_stack((np.interp(s, arc, points[:, 0]), np.interp(s, arc, points[:, 1])))
     flat, sample = _footprints(xy, width, origin, cell, nx)
     order = np.lexsort((sample, flat))
     flat, sample = flat[order], sample[order]
-    again = np.r_[True, (np.diff(flat) != 0) | (np.diff(s[sample]) > width)]
+    again = np.concatenate(([True], (np.diff(flat) != 0) | (np.diff(s[sample]) > width)))
     return flat, sample, again
 
 
-def grid(lines):
-    """(passes [row y, column x], the grid's lower-left corner (x, y), its cell) of (points m, pen width m) lines, or
-    None without one."""
+def _passed(lines):
+    """(the flat index of the cell each pass passed, the grid's lower-left corner (x, y), its cell, nx, ny) of (points
+    m, pen width m) lines, or None without one."""
     # Each line is walked at its width on cells a sixth of the narrowest. A cell is passed again each time a pen's
     # disc comes back over its centre after going more than a pen width along the line: a retrace, another stroke.
     lines = [(np.asarray(points, float).reshape(-1, 2), float(width)) for points, width in lines if len(points)]
     if not lines:
         return None
     origin, cell, nx, ny = _bounds(lines)
-    counts = np.zeros(nx * ny, np.int32)
+    passed = []
     for points, width in lines:
-        points = points[np.r_[True, np.linalg.norm(np.diff(points, axis=0), axis=1) > 0]]
+        points = points[_moved(points)]
         arc = arc_lengths(points)
         s = np.linspace(0.0, arc[-1], int(np.ceil(arc[-1] / cell)) + 2)
         flat, _, again = _sweep(points, arc, s, width, origin, cell, nx)
-        np.add.at(counts, flat[again], 1)
-    return counts.reshape(ny, nx), origin, cell
+        passed.append(flat[again])
+    return np.concatenate(passed), origin, cell, nx, ny
 
 
-def _hotspots(score, origin, cell, offset=0.5):
-    """Up to HOTSPOTS peaks of `score > 1.0`, at least HOTSPOT_APART_M apart: [(row, col, at_mm, value)]."""
-    rows, cols = np.nonzero(score > 1.0)
-    order = np.argsort(-score[rows, cols], kind="stable")
-    rows, cols = rows[order], cols[order]
-    at = (np.c_[cols, rows] + offset) * cell + origin
+def grid(lines):
+    """(passes [row y, column x], the grid's lower-left corner (x, y), its cell) of (points m, pen width m) lines, or
+    None without one."""
+    passed = _passed(lines)
+    if passed is None:
+        return None
+    flat, origin, cell, nx, ny = passed
+    return np.bincount(flat, minlength=nx * ny).astype(np.int32).reshape(ny, nx), origin, cell
+
+
+def _hotspots(rows, cols, score, origin, cell, offset=0.5):
+    """Up to HOTSPOTS peaks of the cells (rows, cols, row-major) whose score is over 1.0, at least HOTSPOT_APART_M
+    apart: [(the peak's index in rows, at_mm, value)]."""
+    over = np.flatnonzero(score > 1.0)
+    order = over[np.argsort(-score[over], kind="stable")]
+    at = (np.column_stack((cols[order], rows[order])) + offset) * cell + origin
     hotspots = []
-    while len(rows) and len(hotspots) < HOTSPOTS:
-        r, c = int(rows[0]), int(cols[0])
+    while len(order) and len(hotspots) < HOTSPOTS:
         # + 0.0: a spot just under the axis rounds to -0.0, which no program may hold (canonical numbers)
-        hotspots.append((r, c, [round(float(v) * 1000, 1) + 0.0 for v in at[0]], float(score[r, c])))
+        hotspots.append((int(order[0]), [round(float(v) * 1000, 1) + 0.0 for v in at[0]], float(score[order[0]])))
         keep = np.linalg.norm(at - at[0], axis=1) >= HOTSPOT_APART_M
-        rows, cols, at = rows[keep], cols[keep], at[keep]
+        order, at = order[keep], at[keep]
     return hotspots
+
+
+def _squares(flat, counts, nx, ny, k):
+    """(rows, cols, mean passes) of the k x k squares, by lower-left cell in row-major order and clipped to the
+    raster on an axis it spans in full, whose mean passes are over one: a square's passes over k * k cells."""
+    h, w = min(k, ny), min(k, nx)
+    row, col = np.divmod(flat, nx)
+    # A square passes no more than the 2 x 2 blocks of its size its lower-left block starts: sum the squares only
+    # over the blocks whose neighbourhood passes more than k * k, which a sparse design's few lines rarely do.
+    bx, by = -(-nx // w), -(-ny // h)
+    block = np.zeros((by + 1, bx + 1))
+    block[:by, :bx] = np.bincount(row // h * bx + col // w, counts, minlength=by * bx).reshape(by, bx)
+    near = np.argwhere(block[:-1, :-1] + block[1:, :-1] + block[:-1, 1:] + block[1:, 1:] > k * k)
+    if not len(near):
+        return np.zeros(0, int), np.zeros(0, int), np.zeros(0)
+    r0, c0 = min(near[:, 0].min() * h, ny - h), min(near[:, 1].min() * w, nx - w)
+    r1, c1 = min((near[:, 0].max() + 2) * h, ny), min((near[:, 1].max() + 2) * w, nx)
+    inside = (row >= r0) & (row < r1) & (col >= c0) & (col < c1)
+    crop = np.zeros((r1 - r0, c1 - c0), np.int64)
+    crop[row[inside] - r0, col[inside] - c0] = counts[inside]
+    total = np.pad(crop, ((1, 0), (1, 0))).cumsum(0).cumsum(1)
+    sums = total[h:, w:] - total[:-h, w:] - total[h:, :-w] + total[:-h, :-w]
+    # an integer's quotient by k * k is over 1.0 exactly when it is over k * k
+    rows, cols = np.nonzero(sums > k * k)
+    return rows + r0, cols + c0, sums[rows, cols] / (k * k)
 
 
 def summary(lines) -> dict:
     """The most and the 95th percentile of passes per inked cell, the mm2 at AT_LEAST passes and the hotspots."""
-    raster = grid(lines)
-    if raster is None:
+    passed = _passed(lines)
+    if passed is None:
         return {"cell_mm": None, "inked_mm2": 0.0, "max": 0, "p95": 0, "mm2_at_least": {str(n): 0.0 for n in AT_LEAST},
                 "hotspots": []}
-    counts, origin, cell = raster
-    inked, area = counts[counts > 0], cell * cell * 1e6
-    k = max(1, round(HOTSPOT_M / cell))
+    flat, origin, cell, nx, ny = passed
+    flat, inked = np.unique(flat, return_counts=True)
+    area, k = cell * cell * 1e6, max(1, round(HOTSPOT_M / cell))
     # Cells beyond the raster have zero passes. Centre the square on any axis it spans in full.
-    h, w = (min(k, size) for size in counts.shape)
-    total = np.pad(counts, ((1, 0), (1, 0))).cumsum(0).cumsum(1)
-    mean = (total[h:, w:] - total[:-h, w:] - total[h:, :-w] + total[:-h, :-w]) / (k * k)
+    rows, cols, mean = _squares(flat, inked, nx, ny, k)
+    offset = (min(k, nx) / 2, min(k, ny) / 2)
     hotspots = [{"at_mm": spot, "mean_passes": round(value, 2)}
-                for _, _, spot, value in _hotspots(mean, origin, cell, (w / 2, h / 2))]
+                for _, spot, value in _hotspots(rows, cols, mean, origin, cell, offset)]
     return {"cell_mm": round(cell * 1000, 4), "inked_mm2": round(inked.size * area, 2), "max": int(inked.max()),
             "p95": int(np.percentile(inked, 95)),
             "mm2_at_least": {str(n): round(float((inked >= n).sum() * area), 2) for n in AT_LEAST}, "hotspots": hotspots}

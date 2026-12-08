@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 import queue
+import shutil
 import tempfile
 import threading
 from pathlib import Path
@@ -91,14 +93,6 @@ def motion_result(status, text, activity, allowed=('ok',)):
         raise RuntimeError(f'{activity}: {status}: {text}')
 
 
-def _page_by_constellation(stack: dict, program: dict | None) -> bool:
-    """Whether the page is placed by its stickers: the stack says so, or the program's page is a constellation.
-    A fixed page stands where the stack states, whatever the program's kind, and no sticker is read for it."""
-    source = stack["page"].get("source")
-    prog_kind = ((program or {}).get("page") or {}).get("kind")
-    return source == "constellation" or (prog_kind == "constellation" and source != "fixed")
-
-
 def _rinses(resource: dict) -> bool:
     """The resource takes the cartridge from the last ink by a rinse in a cap of water, not a landing."""
     return (resource.get("activation") or {}).get("method") == "rinse"
@@ -106,11 +100,6 @@ def _rinses(resource: dict) -> bool:
 
 class Landed(Exception):  # noqa: N818 - control flow, not an error
     """The arm landed (a decision, a Land request, or the resume timeout); the goal ends."""
-
-
-class SheetsInView(RuntimeError):  # noqa: N818 - says what the overhead reads, for the operator
-    """The page is lost while the overhead reads sheets of the print the stack's bridge takes none of as the page:
-    waiting changes nothing, and --sheet-at names the one to draw on."""
 
 
 class Cancelled(Exception):  # noqa: N818 - control flow, not an error
@@ -144,11 +133,45 @@ class _SurfaceFit:
     field: HeightField
     report: dict
 
-    def save_patches(self, directory: Path) -> None:
-        with tempfile.TemporaryDirectory(dir=directory) as staging:
+    def save_patches(self, directory: Path, kept: Path | None = None) -> None:
+        """directory/surface.npz, the latest set-up's; with `kept` (the set-up's own directory, setup_dir) written
+        there first and published as the latest beside it, so an earlier set-up's stays readable."""
+        into = directory if kept is None else kept
+        into.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=into) as staging:
             path = Path(staging) / "surface.npz"
             np.savez_compressed(path, **{f"hold{k}": h["patch"] for k, h in enumerate(self.holds)})
-            path.replace(directory / path.name)
+            path.replace(into / path.name)
+        if kept is not None:
+            publish(kept / "surface.npz", directory / "surface.npz")
+
+
+# Each page set-up keeps its own surface.npz and session-camera touches/<name>.npz under touches/setups/<setup_index>/
+# (setup_dir); the run's surface.npz and touches/<name>.npz stay the latest set-up's, the same file by a hard link.
+# A re-setup used to overwrite them, and 3 of 6 holds of a run had no raw depth patch left (2026-12). Under touches/,
+# runlog's media prune takes them with the rest, and no reader's glob (touches/gauge-*.npz, touches/*.npz,
+# */surface.npz) reaches two directories down.
+SETUPS = Path("touches") / "setups"
+
+
+def setup_dir(run_dir: Path | None, page_record: dict | None) -> Path | None:
+    """The set-up page_record names its own directory in run_dir (SETUPS), or None without a run or a set-up."""
+    index = (page_record or {}).get("setup_index")
+    if run_dir is None or not isinstance(index, int) or index < 0:
+        return None
+    return Path(run_dir) / SETUPS / f"{index:03d}"
+
+
+def publish(kept: Path, latest: Path) -> None:
+    """Make `latest` the file `kept` is: a hard link (a copy where the filesystem has none), renamed into place, so a
+    reader of `latest` meets the old file or the new one whole, and `kept` is never written through it."""
+    staged = latest.with_name(f".{latest.name}.tmp")
+    staged.unlink(missing_ok=True)
+    try:
+        os.link(kept, staged)
+    except OSError:
+        shutil.copy2(kept, staged)
+    staged.replace(latest)
 
 
 def _median_pose(base: np.ndarray, poses) -> np.ndarray:

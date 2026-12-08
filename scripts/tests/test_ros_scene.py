@@ -230,26 +230,6 @@ def test_hold_diagnostics_and_a_discarded_page_do_not_move_the_viewer(tmp_path, 
     assert run.page == page and run.next_op() == 0 and not run.lines
 
 
-def test_draw_state_constellation_program_normalizes_missing_or_empty_pattern_id(tmp_path):
-    run = scene.DrawState(tmp_path, {"page": {"kind": "constellation"}, "ops": []}, "xarm")
-    assert run.page_kind == "constellation"
-    assert run.pattern_id is None
-    (tmp_path / "meta.json").write_text(json.dumps({"arms": {"xarm": {"pattern_id": ""}}}))
-    run.poll()
-    assert run.pattern_id is None
-
-
-@pytest.mark.parametrize(("gray", "page_mm", "size_m", "frame"), [
-    (None, [80.0, 80.0], [0.1, 0.1], np.array([[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]])),
-    (np.zeros((8, 8)), None, [0.1, 0.1], np.array([[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]])),
-    (np.zeros((8, 8)), [80.0, 80.0], None, np.array([[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]])),
-    (np.zeros(8), [80.0, 80.0], [0.1, 0.1], np.array([[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]])),
-    (np.zeros((0, 0)), [80.0, 80.0], [0.1, 0.1], np.array([[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]])),
-])
-def test_stencil_underlay_returns_none_when_inputs_are_missing_or_empty(gray, page_mm, size_m, frame):
-    assert scene.stencil_underlay(gray, page_mm, size_m, frame) is None
-
-
 def test_constellation_design_stickers_transforms_and_medium_frames():
     base_from_page = np.eye(4)
     base_from_page[:3, 3] = [0.4, 0.1, 0.2]

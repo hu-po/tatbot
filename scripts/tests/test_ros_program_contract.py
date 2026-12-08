@@ -61,15 +61,13 @@ CHANGES = {
     'duplicate_op': ('twice', lambda value: value['ops'][1].update(id=value['ops'][0]['id'])),
     'nonfinite': ('finite 2D polyline', lambda value: value['ops'][1]['points_m'][0].__setitem__(0, float('nan'))),
     'off_page': ('clear area', lambda value: value['ops'][1]['points_m'][0].__setitem__(0, 1.)),
-    'plane_page': ('stencil print', lambda value: value['page'].update(kind='plane')),
+    'plane_page': ('constellation', lambda value: value['page'].update(kind='plane')),
     'dip_without_profile': ('dips at no cap', lambda value: value['ops'].insert(
         1, {'op': 'dip', 'id': 'd0001', 'resource_id': 'fitted', 'slot': 'cap'})),
     'pause': ('only tool_change, dip, stroke, stipple', lambda value: value['ops'].insert(
         1, {'op': 'pause', 'id': 'p0001', 'resource_id': 'fitted'})),
     'ride_without_stroke': ("riding tool's stroke_mm", lambda value: value['resources'][0].update(pen_mode='ride')),
     'slot_without_dipping': ('only a dipping tool', lambda value: value['resources'][0].update(slot='inkcap_medium_1')),
-    'lift': ('at most 3 mm', lambda value: value.update(
-        writing_height_reference={'run_id': 'run', 'page_sha256': 'a'*64, 'lift_m': .004})),
 }
 
 
@@ -402,7 +400,7 @@ def _sample_constellation():
 def test_a_constellation_page_and_placement_site_are_admitted_and_preserved_by_rehearsal():
     from tatbot_contracts.ros_program import COMPLIANCE_PROFILES, PAGE_KINDS, rehearsal
 
-    assert PAGE_KINDS == ('constellation', 'stencil')
+    assert PAGE_KINDS == ('constellation',)
     assert COMPLIANCE_PROFILES == ('rigid', 'scalp_rigid', 'forearm_medium', 'abdomen_spongy')
 
     minimal = program()
@@ -433,7 +431,7 @@ def test_a_constellation_page_and_placement_site_are_admitted_and_preserved_by_r
 
 
 @pytest.mark.parametrize('mutate', [
-    lambda p: p['page'].update(constellation={'profile': 'scalp_rigid'}),
+    lambda p: p['page'].update(kind='stencil', constellation={'profile': 'scalp_rigid'}),
     lambda p: p['page'].update(kind='constellation', constellation={'profile': 'spongy'}),
     lambda p: p['page'].update(kind='constellation', constellation={'extra': 1}),
     lambda p: p['page'].update(kind='constellation', constellation={'frame': [[1.0] * 4] * 3}),

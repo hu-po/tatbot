@@ -174,12 +174,12 @@ def test_posture_target_seed_eliminates_curved_mount_bifurcation_and_clears_rig_
     clear_m = stack["page"]["clear_m"]
     standoff_m = float(motion["approach"]["standoff_m"])
 
-    # Confirm the bifurcation exists when seeding from side-tucked rest at dz = -5 mm.
+    # Confirm the branch-flip guard keeps even side-tucked rest seeding off the backwards-shoulder branch (|j1| > 2, j2 < 0).
     bifurcated_page = CURVED_MOUNT_PAGE.copy()
     bifurcated_page[2, 3] -= 0.005
     h_rest = ready.pen_heading(kin, bifurcated_page, clear_m, standoff_m, REST, prefer=DIP_ROTATION, lean_rad=ready.LEAN_RAD)
     q60_rest = ready.solve_ik_seeded(kin, geometry.tool_down_pose(bifurcated_page, [0.0, 0.0], 0.060, h_rest), REST)
-    assert abs(float(q60_rest[0])) > 2.0 and float(q60_rest[1]) < 0.0
+    assert abs(float(q60_rest[0])) < 1.5 and float(q60_rest[1]) > 0.0
 
     # Verify Guard with all 17 calibrated rig keep-outs (measured mode) + tuck stays folded at rest.
     keepouts_path = root / "config/sim2/rig-scene-obstacles.yaml"

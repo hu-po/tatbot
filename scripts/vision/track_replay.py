@@ -6,7 +6,7 @@ wrist frames:
 
   stack   the session's own logged tag fit at each hold (four or more markers)
   tags1   single-frame AprilTag corners lifted with depth (scoreboard baseline)
-  print   SIFT on the stencil transfer (scoreboard baseline)
+  print   SIFT on a purple/violet transfer (scoreboard baseline)
   skin    learned dense matcher (LoFTR outdoor) on bare skin (``skin_dense``)
   ink     learned dense matcher (LoFTR outdoor) on black tattoo ink (``tattoo_ink_dense``)
   sift    SIFT on bare skin (``skin_sift``)
@@ -107,7 +107,7 @@ class Frame:
     tag_px: dict                # id -> (4, 2) corners
     tag_xyz: dict               # id -> (4, 3) corners, metres
     skin_mask: np.ndarray       # bool HxW bare skin, no print
-    print_mask: np.ndarray      # bool HxW stencil print and ink, tags excluded
+    print_mask: np.ndarray      # bool HxW transfer print and ink, tags excluded
     ink: np.ndarray             # bool HxW dark non-violet ink on arm
     kp: list
     desc: np.ndarray
@@ -328,14 +328,14 @@ def rigid_matrix(fit: tuple[np.ndarray, np.ndarray]) -> list[list[float]]:
 def read_tags(bgr: np.ndarray, detectors) -> dict[int, np.ndarray]:
     """Read AprilTag corners via violet then CLAHE green views, keeping widest per ID."""
     _ensure_repo_paths()
-    from fiducials import stencil
+    from fiducials import skin_read
 
     best: dict[int, tuple[np.ndarray, float]] = {}
     for det in detectors:
-        reads = list(det.detect("wrist", stencil.violet_gray(bgr), 0))
+        reads = list(det.detect("wrist", skin_read.violet_gray(bgr), 0))
         seen = {d.tag_id for d in reads}
-        for contrast in (stencil.SKIN_CONTRAST, stencil.SMALL_CONTRAST):
-            extra = [d for d in det.detect("wrist", stencil.skin_gray(bgr, contrast), 0) if d.tag_id not in seen]
+        for contrast in (skin_read.SKIN_CONTRAST, skin_read.SMALL_CONTRAST):
+            extra = [d for d in det.detect("wrist", skin_read.skin_gray(bgr, contrast), 0) if d.tag_id not in seen]
             reads.extend(extra)
         for d in reads:
             if d.tag_id not in best or d.side_px > best[d.tag_id][1]:
@@ -831,7 +831,7 @@ def load_run_frames(run_dir: Path, *, min_markers: int = MIN_MARKERS, hide_print
     """Group usable frames by camera and count every discarded stored stem once."""
     _ensure_repo_paths()
     import wrist_cameras
-    from fiducials import stencil
+    from fiducials import skin_read
 
     track_rows = _read_jsonl(run_dir / "track.jsonl")
     reasons = {}
@@ -839,7 +839,7 @@ def load_run_frames(run_dir: Path, *, min_markers: int = MIN_MARKERS, hide_print
     roles = {c["serial"]: c["role"] for c in wrist_cameras.registry(REPO)}
     ids = frozenset(tag for row in track_rows if isinstance(row.get("ids"), list)   # a row's ids that are ids
                     for tag in row["ids"] if isinstance(tag, int) and not isinstance(tag, bool))
-    detectors = [stencil._detector("apriltag_36h11", ids, upsample=up) for up in (False, True)]
+    detectors = [skin_read._detector("apriltag_36h11", ids, upsample=up) for up in (False, True)]
     directory = run_dir / "track"
     stems = {p.stem for p in directory.glob("*") if p.suffix in (".png", ".npz")}
     by_camera = defaultdict(list)
@@ -1360,7 +1360,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--surface", help="context surface (config/substrates.yaml)")
     parser.add_argument("--site", help="context body site or mount")
     parser.add_argument("--contact", choices=("hover", "ink", "probe"), help="context contact")
-    parser.add_argument("--stencil", default=None, help="fallback stencil layout, none, or unspecified")
     parser.add_argument("--tool", default=None, help="fallback tool kind or unspecified")
     parser.add_argument("--run-context", nargs=2, action="append", metavar=("RUN", "FIELD=VALUE"),
                         help="context fallback for one input basename (repeatable)")

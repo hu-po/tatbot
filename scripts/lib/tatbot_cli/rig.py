@@ -40,7 +40,7 @@ from pathlib import Path
 
 SCHEMA = "tatbot.rig-state/1"
 SLEEP_MODES = ("services", "window")
-# Roles whose verbs need what sleep switches off (the D555 owner, the stencil and
+# Roles whose verbs need what sleep switches off (the D555 owner, the page and
 # tool trackers); the CLI refuses them while the marker says asleep (motion tiers
 # are refused regardless).
 SLEEPING_ROLES = ("overhead-depth", "track")

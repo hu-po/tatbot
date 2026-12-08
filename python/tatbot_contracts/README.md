@@ -22,7 +22,7 @@ nonnegative timing and dip/rinse counts, valid `lost_inks` ids, and a nonempty
 source image for separation.
 
 Execution validation (`ros_program.validate_for_execution`) requires finite
-positive 2D stencil `size_m` and `clear_m` extents (with `clear_m` inside
+positive 2D page `size_m` and `clear_m` extents (with `clear_m` inside
 `size_m`), a finite positive `generation_width_m` per stroke, and a finite
 positive `line_width_m` whenever a resource's tool declares one. Rehearsal
 validates the source program before changing its resources and validates the

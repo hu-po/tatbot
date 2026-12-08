@@ -153,11 +153,11 @@ def _register_operator_routes(
 def _register_observe_tools(server: MCPServer, backend: RobotBackend, log: list[dict[str, Any]]) -> None:
     @server.tool(
         name="robot_state",
-        description="Read arm/e-stop/stencil/run state ('summary'), full hardware check ('hardware'), or 5s stencil track ('stencil'). Moves nothing.",
+        description="Read arm/e-stop/constellation/run state ('summary'), full hardware check ('hardware'), or 5s constellation page track ('page'). Moves nothing.",
         annotations=READ_ONLY,
         structured_output=True,
     )
-    def robot_state(detail: Literal["summary", "hardware", "stencil"] = "summary") -> RobotStateResult:
+    def robot_state(detail: Literal["summary", "hardware", "page"] = "summary") -> RobotStateResult:
         return _record_call(log, "robot_state", {"detail": detail}, backend.robot_state(detail=detail))
 
     @server.tool(

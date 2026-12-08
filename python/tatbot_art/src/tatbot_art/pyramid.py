@@ -114,26 +114,26 @@ def images(corpus: Path) -> dict[str, Path]:
     return {p.stem: p for p in corpus.glob("flow/*/*.jpg")}
 
 
-def sketched_at(sep_dir: Path) -> tuple[float, Path | None]:
-    """The drawn width and print of a design's sketch, so it is drawn at the size it was shown at: a tile round's
-    on its tile's print, anything else at WIDTH_MM on the nominal page."""
+def sketched_at(sep_dir: Path) -> tuple[float, str | None]:
+    """The drawn width and page frame of a design's sketch, so it is drawn at the size it was shown at: a tile
+    round's on its frame, anything else at WIDTH_MM on the nominal constellation page."""
     path = sep_dir / "separation.json"
     if not path.exists():
         return WIDTH_MM, None
     report = json.loads(path.read_text())
-    stencil = (report.get("page") or {}).get("stencil")
-    return float(report["canvas_mm"][0]), Path(stencil) if stencil else None
+    frame = (report.get("page") or {}).get("frame")
+    return float(report["canvas_mm"][0]), str(frame) if frame else None
 
 
 def run(item: dict, doc: dict, corpus: Path, catalog: dict, app: Path, log=print) -> list[Path]:
-    """Acquire one promotion through DBV3, at the size and on the print of the design's sketch. A study variant starts
+    """Acquire one promotion through DBV3, at the size and on the frame of the design's sketch. A study variant starts
     from its source's acquisitions, so only the solid layers, the ones the fill changes, go back to DBV3."""
     from . import pipeline
 
     image = images(corpus)[item["id"]]
     inks = [i["id"] for i in doc["inks"]]
     base = corpus / "separations" / item["id"]
-    width_mm, stencil = sketched_at(base)
+    width_mm, frame = sketched_at(base)
     outs = []
     for fill in item["fills"]:
         out = base if item["kind"] == "draw" else corpus / "separations" / f"{item['id']}~{fill}"
@@ -142,7 +142,7 @@ def run(item: dict, doc: dict, corpus: Path, catalog: dict, app: Path, log=print
         sep, _looks, jobs, canvas, report = pipeline.plan(
             image, inks, catalog, out, width_mm=width_mm, style=separation_of(doc), px_per_mm=10.0,
             line_width_mm=0.6, mixes=True, seed=42, tone_path=None, solid_fill=fill)
-        report = pipeline.build(sep, catalog, jobs, canvas, report, out, app=app, substrate="silicone", stencil=stencil)
+        report = pipeline.build(sep, catalog, jobs, canvas, report, out, app=app, substrate="silicone", frame=frame)
         (out / "separation.json").write_text(json.dumps(report, indent=1) + "\n")
         if item["kind"] == "study":
             (out / "study.json").write_text(json.dumps(

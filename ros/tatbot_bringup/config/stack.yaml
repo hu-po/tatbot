@@ -100,23 +100,9 @@ safety:                         # tatbot_hardware parameters; README section 8
                                 # took a fixed 7.5 s, 3 s of it a wait at the staged pose (2026-11-18). 0: fixed, as before
 
 page:
-  source: stencil               # stencil | fixed | constellation
-  pattern_id: stencil-bef888b81444c2cf68caf2b043ef009ebe08f1ab4afa5347c94243b9b5f2c490   # the fiducial tile,
-  # silicone layout, seed 0 (`tatbot vision stencil generate --design fiducial-tile --preset silicone --seed 0`):
-  # 111 x 157.5 mm, AprilTag 16h5 markers with four corner anchors (2026-10-18).
-  size_m: [0.128, 0.172]        # the page, a fallback: `ros up` takes the page's size and clear area from the print
-  clear_m: [0.090, 0.134]       # installed as pattern_id (tracking.json under <log root>/stencils/references), so a
-                                # print of any size is drawn on as generated. These hold only when none is (a mock, a
-                                # bench)
-  copies:                       # several sheets of the print in the overhead's view (tatbot_bridge.page.PageChooser)
-    same_m: 0.050               # the sheet this near where the page stood, or a point chosen (--sheet-at), is the
-                                # page: under half the silicone tile
-    rehome_m: 0.150             # a page lost to that rule (pushed farther between two readings, the arm over it) is
-                                # the one sheet the overhead reads once the arm is clear of its view, this near where
-                                # the page stood (ArmExecutor._rehome); 0: never, the wrist searches from the old place
-    jump_markers: 3             # a lone sheet farther than same_m from the page is it (one sheet on the table) only
-                                # with this many agreeing markers: two of a neighbouring print's codes decoded as
-                                # this one's, at its pitch, and the page jumped 360 mm onto it (2026-11-24)
+  source: constellation         # fixed | constellation
+  size_m: [0.128, 0.172]        # nominal page size fallback when a program or constellation omits one
+  clear_m: [0.090, 0.134]       # nominal drawable area fallback inside size_m
   body:                         # the body observer's arm and hand joints beside a wait's own verdict, in the run's
     mode: shorten               # events and the page's bag ("body (log only, moves nothing)", tatbot_session.body).
                                 # shorten: a wait for a still sheet also ends once they have said the arm still and
@@ -171,46 +157,10 @@ page:
     overhead_sigma_rad: 0.026   # 1.5 deg: the two arms' registrations disagreed by 2.6 deg
     wrist_floor_m: 0.002        # the wrist camera's CAD mount pose, not yet measured (the post-draw
     wrist_floor_rad: 0.0175     # inspect's ink-vs-plan shift measures it); floors on the fit's sigma
-  markers:                      # the marker budget (README 4.2, tatbot_ink.markers): a design drawn over a fiducial-tile
-                                # print covers the markers it is tracked by. The compile draws the program's ink over
-                                # the print's stencil.png, reads it with the stack's detector and writes what is
-                                # left into the program (stats.markers)
-    enforce: false              # true: a program under this budget is refused by the compile, and by the draw against
-                                # the installed print; --allow-marker-loss prepares it anyway (a sheet fixed on its
-                                # mount: page.static_run). false: both only say so. Off until the demo station's own
-                                # compile passes that flag for its default designs: of the two, one is under the
-                                # budget (2 markers of 23 left) and the other just inside it (2026-11-11)
-    overhead_min: 4             # markers the overhead must still read once each ink is drawn ...
-    anchors_min: 2              # ... this many of them corner anchors, on a layout that has anchors
-    wrist_min: 3                # readable markers within wrist_view_m of every stroke's start, read with the ink of
-    wrist_view_m: 0.070         # the strokes before it. The view: of the chicano black's hover readings on the
-                                # silicone tile (2026-11-10, both cameras) this radius gave the counts they read
-    every: 4                    # the wrist's reading is predicted again after this many strokes
-    order: source               # source: each ink's paths are drawn in the artwork's order. spare: on a print with
-                                # markers the compile draws first the paths whose ink reaches the fewest markers
-                                # not yet reached, the nearest among equals (markers.spare_order), so the markers a
-                                # design must cover are covered late. The chicano black's strokes with under 3
-                                # markers in view: 14 in source order, 5 spared (the model's), for 0.9 m more travel
-    model:                      # the picture read, fitted to the chicano TATBOT's black (3RL, 129 strokes, a 0.9 mm
-                                # path width, 2026-11-10): the overhead read 20 of the tile's 23 markers before and 1
-                                # after, the model 23 and 2; the wrist's markers a hover fell from 9-10 to 1-2, the
-                                # model's within 1.3 of them (mean), 25-29 strokes under 3 against 34 recorded. The
-                                # same on OpenCV 4.6 (the distribution's) and 5.0 (the fleet pin every stack process loads)
-      skin_rgb: [170, 158, 135]       # the silicone skin and the violet transfer as the cameras saw them
-      transfer_rgb: [116, 100, 95]
-      ink_bleed_m: 0.001        # a stroke hides its mark and this much beside it: ink smeared and wiped along it
-      ink_opacity: 0.95
-      overhead: {px_per_mm: 1.15, blur_px: 0.3}   # the D555's colour from 0.62 m shows an 18 mm marker at 14 px
-                                # (0.78 px/mm): at that scale the flat picture's clean markers read or not by the
-                                # OpenCV version, so it is read larger, where both read all of a clean print
-      wrist: {px_per_mm: 2.0, blur_px: 1.2}       # a D405 at a hover, across the print: nearer markers read larger
-  track:                        # stencil tracking (README 4.4, tatbot_session.track): off | log | correct
-    mode: correct               # log: the wrist D405 stays open through a draw's strokes and finds the pen tip on the
-                                # print after every lift (an event and <run>/track.jsonl). correct: also moves each
-                                # stroke's points by the residual field those fits and the gauge holds give
-    trackers:                   # per-tracker mode: off | shadow | fused (tracker-modes-current.md TRK7)
-      wrist_tags: fused         # fused: feed PageFilter + log; shadow: log only; off: neither
-      overhead_tags: fused
+  track:                        # constellation tracking (README 4.4, tatbot_session.track): off | log | correct
+    mode: correct               # log: the wrist D405 stays open through a draw's strokes and records readings
+                                # correct: also warps each stroke's points by the solved WarpField / PageFilter
+    trackers: {}                # per-tracker mode overrides (off | shadow | fused); default resolved via tracking-profiles.yaml
     near_m: 0.0                 # a wrist reading's markers weigh 1 / (1 + (d / near_m)^2) in its fit of the print, d
                                 # each one's distance from the pen; 0: all alike. Unproven: fitted alike, a curved
                                 # silicone print's markers miss one rigid move by 0.8-1.6 mm rms and ink lay 0.6-2 mm
@@ -310,7 +260,7 @@ page:
     stroke_s: 0.5               # the filter's wrist reading while a stroke draws, every this many seconds besides its
                                 # stops (0: at the stops alone): the session camera's frame, the joints as it arrived,
                                 # weighed filter.moving_m (3 mm) more than a stop's and no stop's. A curved page's
-                                # stencil watch (page.surface.track_correct off) takes them too, to stop a stroke only
+                                # tracking watch (page.surface.track_correct off) takes them too, to stop a stroke only
     lift_reading: true          # a fresh frame at each stroke's lifted end, fitted before the arm goes on (~1.7 s a
                                 # stroke with D405-2 the session's at 5 fps). false: the stroke's last reading while it
                                 # drew stands for its end (track.off_plan). Replayed over the E1 run of 2026-11-16 (503

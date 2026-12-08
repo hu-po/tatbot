@@ -74,7 +74,7 @@ function FileMenu() {
       {file("Load robot render…", "application/json,.json", (f) => void importRenders(f ? [f] : []), !ready)}
       <hr />
       <button type="button" className="menu-item" data-closes disabled={!ready || !hasBody} onClick={() => void exportBrief()}>Tattoo brief (JSON) — each design's art and size, for the art pipeline</button>
-      <button type="button" className="menu-item" data-closes disabled={!ready || !hasBody} onClick={() => void exportCard()}>Placement card (HTML) — one page per design, to print and lay the stencil by</button>
+      <button type="button" className="menu-item" data-closes disabled={!ready || !hasBody} onClick={() => void exportCard()}>Placement card (HTML) — one page per design, to mark and align the skin by</button>
       <button type="button" className="menu-item" data-closes disabled={!ready} onClick={exportMockup}>Mockup image (JPEG) — this view of the body</button>
       <button type="button" className="menu-item" data-closes disabled={!artwork} onClick={() => { if (artwork) exportArtImage(artwork); }}>{artwork ? `Source image — ${artwork.name}` : "Source image (choose or select art first)"}</button>
       <button type="button" className="menu-item" data-closes disabled={!ready} onClick={() => void exportProjectBackup()}>Project backup (JSON) — placements and history</button>

@@ -26,7 +26,6 @@ from tatbot_ink.place import (
     drop_dots,
     keep_region,
     placed_strokes,
-    print_page,
     relocate,
     resolve_constellation,
 )
@@ -134,16 +133,6 @@ def _width_notes(resources: list[dict], strokes: list, bindings: dict) -> list[s
     return notes
 
 
-def _compile_page(stencil, site: str | None, constellation, root) -> tuple[dict | None, str | None]:
-    if stencil is not None and (site is not None or constellation is not None):
-        raise CompileError("--stencil cannot be combined with --site or --constellation")
-    if site is not None or constellation is not None:
-        return resolve_constellation(site=site, constellation=constellation)
-    if stencil is not None:
-        return print_page(stencil, root), None
-    return None, None
-
-
 def _page_record(page: dict) -> dict:
     record = {k: page[k] for k in ("kind", "size_m", "clear_m")}
     if "constellation" in page:
@@ -154,13 +143,13 @@ def _page_record(page: dict) -> dict:
 def compile(design_path: str | Path | Mapping, *, arm: str = "xarm", tool_id: str | None = None,
             repo: str | Path | None = None, speed_m_s: float = DEFAULT_SPEED_M_S,
             inks_path: str | Path | None = None, max_segment_s: float = MAX_SEGMENT_S,
-            at_m=None, width_m: float | None = None, stencil=None, site: str | None = None,
+            at_m=None, width_m: float | None = None, site: str | None = None,
             constellation: str | Path | Mapping | None = None, min_stroke_m: float = MIN_STROKE_M,
             mark_width_m: float | None = None, keep_region_m=None, max_stroke_m: float | None = None,
-            after=(), wiped: bool = False, allow_borrowed_dip: bool = False, allow_marker_loss: bool = False,
+            after=(), wiped: bool = False, allow_borrowed_dip: bool = False,
             join_m: float | None = None, allow_sim_design: bool = False) -> dict:
-    """Prepare acquired artwork at its original metric size; --width is an assertion; `stencil` (a generated
-    print's directory) places it on that print's page instead of the nominal 128 x 172 mm one. A path whose points
+    """Prepare acquired artwork at its original metric size; --width is an assertion; constellation page
+    settings come from `--site` and/or `--constellation` (defaulting to the nominal constellation page). A path whose points
     are all less than `min_stroke_m` apart and that lies within a pen width of full-deposition segments from larger
     paths of its own resource is dropped (place.drop_dots). The pen's passes are counted at
     `mark_width_m`, else each tool's line width, else each path's generation width (passes.mark), and its pokes over
@@ -168,15 +157,10 @@ def compile(design_path: str | Path | Mapping, *, arm: str = "xarm", tool_id: st
     machine.rate_hz). `keep_region_m` is a polygon in page metres (place.keep_region). A crossing path stays
     whole when at least half its length is inside, or is dropped otherwise. When both sides exceed 20 mm,
     only qualifying inside pieces remain. `max_stroke_m` draws a longer path as strokes of at most that length,
-    each lifted (schedule_ops). `after` names the programs already drawn on this print, oldest first, and `wiped`
-    says the print was wiped since the last of them: a lighter ink is refused over a darker one's mark, in this
+    each lifted (schedule_ops). `after` names the programs already drawn on this page, oldest first, and `wiped`
+    says the page was wiped since the last of them: a lighter ink is refused over a darker one's mark, in this
     program or after those (tatbot_ink.order). A resource that dips using borrowed settings requires
     `allow_borrowed_dip`.
-    On a marker tile, `stats.markers` counts readable markers over the ink of the `after` programs.
-    A measured shortfall raises `CompileError` when enforcement is enabled. With enforcement disabled it adds
-    a note. Passing `allow_marker_loss` always records `preparation.allow_marker_loss` and accepts a shortfall or
-    an unavailable marker count. On a marker tile, `order: spare` reorders paths within each consecutive run of one
-    resource before joining and scheduling.
 
     `join_m` (tatbot_ink.join, preparation.join):
     Join consecutive open paths with scalar full deposition and matching resource, artwork, pen,
@@ -186,7 +170,7 @@ def compile(design_path: str | Path | Mapping, *, arm: str = "xarm", tool_id: st
 
     The compiler accepts frozen, unfilled metric paths from a supported Artwork/2 acquisition adapter.
     Supply one file or several drawn as layers in the order given, centred on the page or at `at_m`.
-    Source order and direction (unless reordered by `spare` or reversed when joined by `join_m`),
+    Source order and direction (unless reversed when joined by `join_m`),
     pen IDs and repeats survive rigid placement and timed chunking.
     Computational chunks continue in contact and do not imply dips.
     """
@@ -205,7 +189,7 @@ def compile(design_path: str | Path | Mapping, *, arm: str = "xarm", tool_id: st
     table = {resource["id"]: resource for resource in resources}
     widths = {key: table[value]["tool"]["line_width_m"] for key, value in bindings.items()}
 
-    page, resolved_site = _compile_page(stencil, site, constellation, root)
+    page, resolved_site = resolve_constellation(site=site, constellation=constellation)
     strokes, page = placed_strokes(design, tool_widths=widths, page=page)
     strokes, dots, alone = drop_dots(
         strokes, lambda s: widths[_pen_key(s)] or s.generation_width_m,
@@ -213,7 +197,6 @@ def compile(design_path: str | Path | Mapping, *, arm: str = "xarm", tool_id: st
     region = None
     if keep_region_m is not None:   # after the dots: one on a line of the whole design is ink the skin already has
         strokes, region = keep_region(strokes, keep_region_m, min_size_m=min_stroke_m)
-    strokes, stroke_order = _ordered(strokes, bindings, widths, stencil, root, mark_width_m=mark_width_m)
     strokes, joined = join_paths(strokes, join_m)
     ops = schedule_ops(strokes, bindings, resources, speed=speed_m_s, max_seconds=max_segment_s, motion=motion,
                        max_stroke_m=max_stroke_m)
@@ -231,7 +214,6 @@ def compile(design_path: str | Path | Mapping, *, arm: str = "xarm", tool_id: st
                    "implementation": _implementation(), "min_stroke_m": min_stroke_m + 0, "max_stroke_m": max_stroke_m,
                    "dropped_dots": [{k: s.src[k] for k in ("placement", "layer", "path")} for s in dots],
                    **({} if region is None else {"keep_region": region}),
-                   **({} if stroke_order == "source" else {"stroke_order": stroke_order}),
                    **({} if joined is None else {"join": joined}),
                    "pen_bindings": [{"artwork_sha256": a, "pen_id": p, "resource_id": resource}
                                     for (a, p), resource in bindings.items()]}
@@ -254,7 +236,6 @@ def compile(design_path: str | Path | Mapping, *, arm: str = "xarm", tool_id: st
     _ink_order(result, earlier)
     result["stats"]["line_per_dip"] = line_per_dip(ops, resources)
     result["stats"]["dose"] = dose.summary(result, motion, doses)
-    _marker_budget(result, stencil, root, [prior for prior, _, _ in earlier], allow_marker_loss)
     validate_for_execution(result)
     return result
 
@@ -284,68 +265,6 @@ def _earlier(after, wiped: bool) -> list:
     if wiped and not earlier:
         raise CompileError("--wiped says the print was wiped after an earlier run: name its program with --after")
     return earlier
-
-
-def _ordered(strokes, bindings, widths, stencil, root, *, mark_width_m=None):
-    """(the placed paths in the order they are drawn, that order's name): source order, or, on a print with
-    markers and stack.yaml page.markers.order `spare`, paths reordered within each consecutive run of one resource
-    (markers.spare_order)."""
-    from tatbot_ink import markers, place
-
-    config = None if stencil is None else markers.settings(root)
-    if config is None or config["order"] == "source":
-        return strokes, "source"
-    if config["order"] != "spare":
-        raise CompileError(f"stack.yaml page.markers.order is source or spare, not {config['order']!r}")
-    try:
-        tile = markers._fiducials(root).load(place.print_folder(stencil))
-    except (OSError, KeyError, ValueError):
-        return strokes, "source"
-    if tile is None:
-        return strokes, "source"
-
-    return markers.spare_order(strokes, lambda s: bindings[_pen_key(s)],
-                               lambda s: mark_width_m or widths[_pen_key(s)] or s.generation_width_m,
-                               stencil, root, config, tile=tile), "spare"
-
-
-def _marker_budget(program: dict, stencil, root, earlier: list, allow: bool) -> None:
-    """stats.markers: what the program's ink leaves of the print's markers for the cameras (markers.predict), over
-    the ink of the programs drawn there before (`earlier`, wiped since or not: a wipe takes off wet ink, not a
-    line). Under stack.yaml's page.markers budget, with page.markers.enforce, it is refused, each line naming the
-    stage and the markers lost, unless `allow` (recorded as preparation.allow_marker_loss, which the draw
-    honours): a sheet fixed on its mount is drawn without them
-    (page.static_run). Not enforced, the lines go into stats.notes. Nothing is counted without a print (`stencil`
-    None) or on a print without markers. If prediction fails to load OpenCV or read the marker layout, compile
-    raises CompileError when enforce is enabled and allow is false. Otherwise it records the reason in stats.notes
-    and omits stats.markers."""
-    from tatbot_ink import markers
-
-    if program["page"]["kind"] == "constellation":
-        return
-    if allow:
-        program["preparation"]["allow_marker_loss"] = True
-    if stencil is None:
-        return
-    config = markers.settings(root)
-    try:
-        report = markers.predict(program, stencil, root, config, drawn=earlier)
-    except (ImportError, OSError, KeyError, ValueError) as error:
-        why = "this Python has no OpenCV" if isinstance(error, ImportError) else f"the print's markers did not load ({error!r})"
-        if config["enforce"] and not allow:
-            raise CompileError(f"the marker budget could not be counted: {why}") from error
-        program["stats"]["notes"].append(f"marker budget not counted: {why}")
-        return
-    if report is None:
-        return
-    lost = markers.refusals(report)
-    program["stats"]["markers"] = {**report, "within_budget": not lost}
-    if lost and not allow:
-        if config["enforce"]:
-            raise CompileError("the design covers the markers its print is tracked by: " + "; ".join(lost)
-                               + ". Draw it smaller or off the markers it covers, or pass --allow-marker-loss to draw "
-                                 "it anyway (a sheet fixed on its mount: stack.yaml page.static_run)")
-        program["stats"]["notes"] += [f"marker budget (not enforced, stack.yaml page.markers.enforce): {line}" for line in lost]
 
 
 def write_program(program: dict, path: str | Path) -> Path:

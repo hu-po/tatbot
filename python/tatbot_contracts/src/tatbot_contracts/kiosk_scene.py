@@ -72,6 +72,76 @@ def _stroke_entries(run: Any) -> list[dict[str, Any]]:
     return entries
 
 
+def _site_hint(run: Any) -> str | None:
+    """Infer an anatomical site preset id from a run's constellation profile or placement metadata."""
+    if run is None:
+        return None
+    page_row = getattr(run, "page", None) or {}
+    const_row = page_row.get("constellation") if isinstance(page_row, dict) else None
+    const_cfg = getattr(run, "page_constellation", None) or {}
+    tokens = " ".join(
+        str(v or "").lower()
+        for v in (
+            (const_row or {}).get("profile") if isinstance(const_row, dict) else None,
+            const_cfg.get("profile") if isinstance(const_cfg, dict) else None,
+            getattr(run, "placement_site", None),
+        )
+    )
+    for keyword, site_id in (
+        ("wrist", "wrist:left"),
+        ("forearm:right", "forearm:right"),
+        ("forearm", "forearm:left"),
+        ("bicep", "bicep:left"),
+        ("scalp", "scalp"),
+        ("calf", "calf:right"),
+    ):
+        if keyword in tokens:
+            return site_id
+    return None
+
+
+def constellation_fiducials_nominal(run: Any) -> list[dict[str, Any]]:
+    """Express a constellation run's reference sticker quads in page-local coordinates."""
+    if run is None:
+        return []
+    page_row = getattr(run, "page", None) or {}
+    const_row = page_row.get("constellation") if isinstance(page_row, dict) else None
+    const_cfg = getattr(run, "page_constellation", None) or {}
+    merged = {**(const_cfg if isinstance(const_cfg, dict) else {}), **(const_row if isinstance(const_row, dict) else {})}
+    ref = merged.get("reference")
+    corners_base = ref.get("corners_base") if isinstance(ref, dict) else None
+    base_from_page = page_row.get("used") if isinstance(page_row, dict) else None
+    if base_from_page is None:
+        base_from_page = merged.get("frame")
+    if not isinstance(corners_base, dict) or base_from_page is None:
+        return []
+    try:
+        page_from_base = np.linalg.inv(np.asarray(base_from_page, float))
+    except np.linalg.LinAlgError:
+        return []
+    sizes = merged.get("marker_sizes_m") if isinstance(merged.get("marker_sizes_m"), dict) else {}
+    out: list[dict[str, Any]] = []
+    for raw_id, raw_pts in sorted(corners_base.items(), key=lambda kv: (int(kv[0]) if str(kv[0]).isdigit() else 10**9, str(kv[0]))):
+        try:
+            tid = int(raw_id)
+            pts = np.asarray(raw_pts, float)
+        except (TypeError, ValueError):
+            continue
+        if pts.shape != (4, 3) or not np.all(np.isfinite(pts)):
+            continue
+        local = scene.transform(page_from_base, pts)
+        center = local.mean(axis=0)
+        size_m = float(sizes.get(str(tid), sizes.get(tid, 0.012)))
+        out.append({
+            "id": tid,
+            "family": "tag36h11",
+            "size_m": round(size_m, 5),
+            "center_m": [round(float(v), 5) for v in center],
+            "corners_m": [[round(float(v), 5) for v in pt] for pt in local],
+        })
+    return out
+
+
 def build_plan_message(
     *,
     version: int,
@@ -81,25 +151,28 @@ def build_plan_message(
     clear_m: list[float] | tuple[float, float],
     surface: Any = None,
     world_from_page: np.ndarray | None = None,
-    pattern_id: str | None = None,
     fiducials_nominal: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build a ``tatbot/display/kiosk/plan`` snapshot from ``RerunBridge`` state."""
     run_id = run.run_dir.name if (run is not None and getattr(run, "run_dir", None)) else "idle"
     design = str(getattr(run, "design", "") or run_id)
     wfp = [[round(float(v), 6) for v in row] for row in world_from_page.tolist()] if world_from_page is not None else None
-    return {
+    nominal = list(fiducials_nominal) if fiducials_nominal is not None else constellation_fiducials_nominal(run)
+    msg: dict[str, Any] = {
         "schema": SCHEMA,
         "version": int(version),
         "source": "live",
         "run_id": run_id,
         "design": design,
-        "pattern_id": pattern_id,
         "world_from_page": wfp,
         "page": sample_page_grid(size_m, clear_m, surface),
         "strokes": _stroke_entries(run) if drawing else [],
-        "fiducials_nominal": list(fiducials_nominal or []),
+        "fiducials_nominal": nominal,
     }
+    site_hint = _site_hint(run)
+    if site_hint:
+        msg["site_hint"] = site_hint
+    return msg
 
 
 def _tcp_in_page(
