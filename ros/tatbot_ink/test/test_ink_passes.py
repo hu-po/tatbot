@@ -152,7 +152,7 @@ def test_a_dot_on_another_inks_line_stays_and_one_on_its_own_inks_line_goes(tmp_
 
 
 def test_passes_are_counted_at_the_generation_width_or_a_given_mark_and_the_stats_say_which(tmp_path):
-    from resource_fixtures import manifest, resource
+    from resource_fixtures import capped_repo, manifest, resource
     from tatbot_ink.input import read_input
 
     # two 0.3 mm paths 0.5 mm apart: apart at the 3RL's path width (no line width: its mark on skin is not
@@ -163,10 +163,11 @@ def test_passes_are_counted_at_the_generation_width_or_a_given_mark_and_the_stat
                     [resource("black", tool="lutin-3rl-bugpin", ink="nighthawk_black", mode="ride", slot="inkcap_medium_1")],
                     [("pen-1", "black")], substrate="silicon_skin")
     path = write(tmp_path, art)
-    sheet = tatbot_ink.compile(path, repo=REPO, inks_path=inks)["stats"]["passes"]
+    repo = capped_repo(tmp_path / "repo")
+    sheet = tatbot_ink.compile(path, repo=repo, inks_path=inks)["stats"]["passes"]
     assert sheet["marks"] == {"black": {"width_mm": None, "from": "generation width"}}
     assert sheet["max"] == 1 and sheet["cell_mm"] == pytest.approx(W * 1000 / 6, abs=1e-4)
-    given = tatbot_ink.compile(path, repo=REPO, inks_path=inks, mark_width_m=0.0008)["stats"]["passes"]
+    given = tatbot_ink.compile(path, repo=repo, inks_path=inks, mark_width_m=0.0008)["stats"]["passes"]
     assert given["marks"] == {"black": {"width_mm": 0.8, "from": "given"}}
     assert given["max"] == 2 and given["mm2_at_least"]["2"] > 4 and given["cell_mm"] == pytest.approx(0.8 / 6, abs=1e-4)
     # a tool with a line width is counted at it: a measured 0.5 mm
@@ -176,4 +177,4 @@ def test_passes_are_counted_at_the_generation_width_or_a_given_mark_and_the_stat
     old = {"resources": [{"id": "black", "tool": {"line_width_m": None}}], "ops": [], "stats": {}}
     assert passes.marks(old) == {"black": {"width_mm": None, "from": "generation width"}}
     with pytest.raises(tatbot_ink.CompileError, match="mark_width_m"):
-        tatbot_ink.compile(path, repo=REPO, inks_path=inks, mark_width_m=float("inf"))
+        tatbot_ink.compile(path, repo=repo, inks_path=inks, mark_width_m=float("inf"))

@@ -4,28 +4,3 @@
 # exemption -- the number may only go down.
 #
 # path	function	complexity
-cad/palette-v2/build.py	build	24
-python/tatbot_contracts/src/tatbot_contracts/body.py	bootstrap	15
-python/tatbot_contracts/src/tatbot_contracts/body.py	verify_cache	12
-python/tatbot_surface/src/tatbot_surface/contracts.py	validate_placement	13
-python/tatbot_surface/src/tatbot_surface/gltf_surface.py	load_canonical_surface	12
-python/tatbot_surface/src/tatbot_surface/rig.py	load_body_rig	12
-python/tatbot_surface/src/tatbot_surface/surface_trace.py	unfold_body_patch	14
-scripts/export_scan.py	cmd_build	12
-scripts/export_scan.py	cmd_check_drift	11
-scripts/export_scan.py	cmd_self_test	13
-scripts/inkmap_release.py	audit_packet	20
-scripts/lib/ink_spec.py	replay	12
-scripts/lib/tatbot_cli/cli.py	_main	13
-scripts/lib/tatbot_cli/cli.py	dispatch	18
-scripts/lib/tatbot_cli/cli.py	parse_globals	18
-scripts/lib/tatbot_cli/completion.py	bash	13
-scripts/lib/tatbot_cli/status.py	_systemd_services	11
-scripts/lib/tatbot_cli/status.py	_validate_remote	11
-scripts/lib/tatbot_runlog.py	why_not_deletable	12
-scripts/lib/tool_spec.py	_validate	14
-scripts/lib/tool_spec.py	parse_simple_yaml	11
-scripts/tests/test_body_shared.py	test_bootstrap_and_audit_refuse_bad_cache_bytes	11
-scripts/tests/test_inklang.py	test_no_phrase_resolves_to_two_things	12
-scripts/vision/export_wrist_tags.py	validate_record	13
-scripts/vision/fiducials/config.py	load_inventory	19

@@ -895,3 +895,43 @@ TEST(HwCore, AFakeWithACommandDelayAnswersItsCommandsThatLate)
   for (int i = 0; i < 33; ++i) {fake.command(back, Vec7{});}
   EXPECT_NEAR(fake.read().q[0], 0.1, 1e-3);   // the new commands still in flight; none of the old ones replayed
 }
+
+TEST(HwCore, StopDuringMotionHoldsTheLatchTargetWhileDelayedFeedbackCanOvershoot)
+{
+  // A synthetic stroke, no instrument. Distinguish the hold setpoint from where the plant goes.
+  for (bool press : {false, true}) {
+    for (int delay_ticks : {0, 8, 38}) {
+      SCOPED_TRACE(::testing::Message() << "press=" << press << " ticks=" << delay_ticks);
+      FakeOptions options;
+      options.delay_s = delay_ticks * kDt;
+      Rig r(arm_config(), options);
+      r.activate();
+      r.step(5);
+      r.cmd.qd[0] = 0.1;
+      for (int i = 0; i < 200; ++i) {r.cmd.q[0] += 0.1 * kDt; r.step();}
+      ASSERT_EQ(r.s("latched"), 0);
+      r.estop.source = names::kEstopUdp;
+      r.estop.ok = false;
+      r.estop.pressed = press;
+      r.estop.age_s = press ? 0.001 : 0.151;
+      r.step();
+      const Vec7 at_latch = r.fb.q;
+      ASSERT_EQ(r.s("latch_reason"), press ? names::kLatchEstop : names::kLatchEstopStale);
+      double peak = 0;
+      for (int i = 0; i < 400; ++i) {
+        if (i == 200) {r.release();}
+        r.cmd.q[0] += 0.1 * kDt;
+        r.step();
+        ASSERT_EQ(r.s("latched"), 1);
+        ASSERT_TRUE(r.out.send);
+        expect_near(r.out.q, at_latch, 1e-12);
+        expect_near(r.out.qd, Vec7{}, 1e-12);
+        peak = std::max(peak, r.fb.q[0] - at_latch[0]);
+      }
+      EXPECT_NEAR(peak, options.delay_s * 0.1, 1e-7);
+      expect_near(r.fb.q, at_latch, 1e-9);
+      r.unlatch(1);
+      EXPECT_EQ(r.s("latched"), 0);
+    }
+  }
+}

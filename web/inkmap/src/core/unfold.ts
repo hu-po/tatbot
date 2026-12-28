@@ -8,7 +8,6 @@
 import * as THREE from "three";
 import { faceCount, faceVertexIndices, frameAt, type Anchor } from "./anchor.ts";
 
-export const UNFOLD_VERSION = 2;
 export const WALK_TOLERANCE = 2e-7;
 export const VERTEX_WELD_M = 1e-6;
 

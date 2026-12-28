@@ -793,8 +793,8 @@ pub struct ViewBusOutput<'a> {
     pub camera_world: bool,
     /// The D555 depth shown reaches this far, metres; 0 shows all of it.
     pub overhead_depth_max_m: f64,
-    /// A fiducial inventory whose scene targets (`SCENE_TARGETS`: the palette,
-    /// the rinse holder, the xArm's cube) the cockpit reads in the overhead
+    /// A fiducial inventory whose scene targets (`SCENE_ROLES`: the world
+    /// anchors and the wrist targets) the cockpit reads in the overhead
     /// colour itself (`SceneTags`; a `fiducials` build).
     pub fiducials: Option<&'a std::path::Path>,
 }
@@ -870,22 +870,35 @@ const RETIRED_ROWS: [&str; 3] = [
     "cameras/06_realsense1/depth",
 ];
 
-/// The inventory targets whose tags the cockpit reads in the overhead colour
-/// itself ([`SceneTags`]): the palette's base-seat tag and the rinse
-/// holder's tag (a station fix reads them only before a dip), and the
-/// xArm's end-effector cube (shown even when trackd is idle or has no
-/// solved pose). Outlines labelled with their ids only: no pose is solved
+/// The inventory roles whose targets' tags the cockpit reads in the overhead
+/// colour itself ([`SceneTags`]): the world anchors (the palette's base-seat
+/// tag and the rinse holder's, which a station fix reads only before a dip)
+/// and the wrist and removable tool modules (even when trackd is idle or has no
+/// solved pose). The module label names the holder. No pose is solved
 /// from them.
 #[cfg(all(feature = "rerun", feature = "fiducials"))]
-const SCENE_TARGETS: [&str; 3] = ["palette", "rinse", "xarm_cube"];
+const SCENE_ROLES: [&str; 3] = ["world_anchor", "rigid_ee", "tool_module"];
+
+/// The inventory's targets in [`SCENE_ROLES`], by name.
+#[cfg(all(feature = "rerun", feature = "fiducials"))]
+fn scene_targets(inventory: &std::path::Path) -> Result<Vec<String>> {
+    let inventory = crate::fiducials::FiducialInventory::load(inventory)?;
+    Ok(inventory
+        .targets
+        .into_iter()
+        .filter(|(_, spec)| SCENE_ROLES.contains(&spec.role.as_str()))
+        .map(|(name, _)| name)
+        .collect())
+}
 
 /// The cockpit's own reading of a scene target's tags in the overhead
-/// colour ([`SCENE_TARGETS`]), at most once every `PERIOD`, on the full
+/// colour ([`SCENE_ROLES`]), at most once every `PERIOD`, on the full
 /// frame its owner sent: the 640x360 the cockpit logs puts a 46 mm tag
 /// ~20 px wide. Drawn by `RerunViewer::log_scene_tags`.
 #[cfg(all(feature = "rerun", feature = "fiducials"))]
 pub struct SceneTags {
     target: String,
+    tool_module: bool,
     detector: crate::fiducials::AprilTagDetector,
     gate: RateGate,
 }
@@ -898,6 +911,7 @@ impl SceneTags {
         let inventory = crate::fiducials::FiducialInventory::load(inventory)?;
         Ok(Self {
             target: target.to_owned(),
+            tool_module: inventory.target(target)?.role == "tool_module",
             detector: crate::fiducials::AprilTagDetector::new(&inventory, Some(target), None)?,
             gate: RateGate::new(Self::PERIOD),
         })
@@ -914,7 +928,7 @@ impl SceneTags {
             return Ok(());
         };
         let detections = self.detector.detect_frame(&camera, &frame)?;
-        viewer.log_scene_tags(&self.target, u64::try_from(set.timestamp_ns)?, &detections)
+        viewer.log_scene_tags(&self.target, self.tool_module, u64::try_from(set.timestamp_ns)?, &detections)
     }
 }
 
@@ -1391,7 +1405,7 @@ pub fn view_bus(
     let overhead_clip = (out.overhead_depth_max_m > 0.0).then_some(out.overhead_depth_max_m);
     #[cfg(feature = "fiducials")]
     let mut scene_tags = match out.fiducials {
-        Some(path) => SCENE_TARGETS.iter().map(|target| SceneTags::new(path, target)).collect::<Result<Vec<_>>>()?,
+        Some(path) => scene_targets(path)?.iter().map(|target| SceneTags::new(path, target)).collect::<Result<Vec<_>>>()?,
         None => Vec::new(),
     };
     #[cfg(not(feature = "fiducials"))]
@@ -2649,15 +2663,22 @@ mod tests {
     #[cfg(all(feature = "rerun", feature = "fiducials"))]
     #[test]
     fn the_cockpit_outlines_a_scene_targets_tag_it_reads_in_the_overhead_colour_once_a_second() {
-        // The cockpit reads the xArm cube
-        // target in the overhead colour's full frame (here the fixture's
-        // tag 5, 240 px a side at (1000, 40) pasted 200 px down), and
-        // outlines it in the logged 640x360's pixels, labelled with the tag's id.
+        // The cockpit reads a scene target in the overhead colour's full frame
+        // (here a world anchor holding the fixture's tag 5, 240 px a side at
+        // (1000, 40) pasted 200 px down: no mounted target carries the
+        // fixture's tags), and outlines it in the logged 640x360's pixels,
+        // labelled with the tag's id.
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let inventory = root.join("config/fiducials.json");
         if !inventory.exists() {
             return; // the deployment's inventory
         }
+        let mut file: serde_json::Value = serde_json::from_slice(&std::fs::read(&inventory).unwrap()).unwrap();
+        file["targets"]["fixture"] = serde_json::json!({
+            "family": "apriltag_36h11", "role": "world_anchor", "ids": [5], "edge_m": 0.046});
+        let dir = tempfile::tempdir().unwrap();
+        let with_fixture = dir.path().join("fiducials.json");
+        std::fs::write(&with_fixture, serde_json::to_vec(&file).unwrap()).unwrap();
         let tags = image::open(root.join("scripts/tests/fixtures/fiducials/mixed.png")).unwrap().to_rgb8();
         let mut canvas = image::RgbImage::from_pixel(1280, 720, image::Rgb([200, 200, 200]));
         image::imageops::replace(&mut canvas, &tags, 0, 200);
@@ -2673,7 +2694,7 @@ mod tests {
             crate::transport::encode_frame_set(&overhead_set("overhead_depth_color", payload, &intrinsics), None).unwrap()
         };
         let (viewer, storage) = cockpit_recording();
-        let mut reader = SceneTags::new(&inventory, "xarm_cube").unwrap();
+        let mut reader = SceneTags::new(&with_fixture, "fixture").unwrap();
         let (seen, blank) = (wire(&canvas), wire(&image::RgbImage::from_pixel(1280, 720, image::Rgb([200, 200, 200]))));
         let start = std::time::Instant::now();
         log_frame_sample(&viewer, OVERHEAD_COLOR_KEY, &seen, None).unwrap();
@@ -2681,7 +2702,7 @@ mod tests {
         reader.read(&viewer, &blank, start + std::time::Duration::from_millis(100)).unwrap(); // not due
         viewer.finish().unwrap();
         let chunks: Vec<_> = sized_chunks(&storage).into_iter().map(|(chunk, _)| chunk).collect();
-        let entity = "/cameras/08_overhead_depth/color/fiducials/xarm_cube";
+        let entity = "/cameras/08_overhead_depth/color/fiducials/fixture";
         let strips: Vec<Vec<[f32; 2]>> = of(&chunks, entity)
             .iter()
             .flat_map(|chunk| {
@@ -2706,10 +2727,12 @@ mod tests {
             })
             .collect();
         assert_eq!(labels, ["5"]);
-        // The cockpit reads the palette, the rinse holder and the xArm's cube:
-        // all are inventory targets.
-        for target in SCENE_TARGETS {
-            SceneTags::new(&inventory, target).unwrap();
+        // Removable modules are visible even without a wrist pose.
+        let targets = scene_targets(&inventory).unwrap();
+        assert_eq!(targets, ["inkcap_palette", "marker", "palette", "probe", "rinse", "xarm_hub"]);
+        for target in &targets {
+            let module = matches!(target.as_str(), "marker" | "probe");
+            assert_eq!(SceneTags::new(&inventory, target).unwrap().tool_module, module);
         }
         // A due sample without the tag clears its outline.
         let (viewer, storage) = cockpit_recording();

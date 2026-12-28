@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from palette_fixtures import observed_record
 from tatbot_calib import halo, program, reach, wristcam
 from tatbot_description import arm_model
 
@@ -71,7 +72,7 @@ def test_candidates_stand_clear_of_what_rows_check_refuses_and_see_the_tag_most_
     from tatbot_session import ready
 
     for name, value in (("HEIGHTS_M", (0.08,)), ("OFFSETS_M", (0.0, 0.05)), ("AZIMUTHS", 4),
-                        ("HEADINGS_DEG", (-75, -45, -15, 15)), ("TILTS_DEG", ((0, 0), (15, 90)))):
+                        ("HEADINGS_DEG", (-75, -45, 15, 30)), ("TILTS_DEG", ((0, 0), (15, 90)))):
         monkeypatch.setattr(wristcam, name, value)
     cal = Cal(kin)
     hand = hand_eye(cal)
@@ -84,17 +85,22 @@ def test_candidates_stand_clear_of_what_rows_check_refuses_and_see_the_tag_most_
         assert reach.wrist_clearance(kin, q, cal.bodies, [POST]) >= reach.CLEARANCE_M
         assert hand.unseen(np.linalg.inv(pose @ tcp_from_mount @ cad), None, None) is None
     headings = {round(math.degrees(math.atan2(p[1, 0], p[0, 0]))) for p in found}
-    assert -75 not in headings and len(headings) >= 2   # the post stands where -75 turns the wrist
+    # The session's D405 rides the hub's +Y camera module: -75 turns joint 7 to its limit to show it the tag, inside
+    # the margin, and -45 shows it none here. The post refused a hold at +30: the D405 on the -Y camera module stands in
+    # it there, upright over the tag's centre.
+    assert headings == {15, 30}
     assert wristcam.spread(found) == list(range(len(found)))
 
 
 def test_candidates_keep_every_joint_a_working_margin_inside_its_guarded_limits(kin, monkeypatch):
     """The swap's pass of 2026-11-20 took 9 of its 24 holds with joint 7 at its guarded 1.4502 rad, the last of them
     too, and the retreat's lift from there was refused every run: each candidate's joints, IK from rest as the pass
-    would reach them, stand HOLD_MARGIN_RAD inside those limits, where without the margin some stand at them."""
+    would reach them, stand HOLD_MARGIN_RAD inside those limits, where without the margin some stand at them. On the
+    hub the session's D405 rides the +Y camera module, and at -90 and -45 deg joint 7 stands at its guarded limit to
+    show it the tag 25 mm off its centre, clear of the post."""
     from tatbot_session import ready
 
-    for name, value in (("HEIGHTS_M", (0.08,)), ("OFFSETS_M", (0.0, 0.05)), ("AZIMUTHS", 4),
+    for name, value in (("HEIGHTS_M", (0.08,)), ("OFFSETS_M", (0.0, 0.025)), ("AZIMUTHS", 4),
                         ("HEADINGS_DEG", (-90, -45, 0, 30)), ("TILTS_DEG", ((0, 0), (15, 0), (15, 90), (15, 180),
                                                                              (15, 270)))):
         monkeypatch.setattr(wristcam, name, value)
@@ -113,7 +119,7 @@ def test_wanted_candidates_are_the_most_varied_views_that_pass_their_checks_and_
     """calib swap's pass asks for a few: the poses that see the tag, most varied first, checked until that many pass;
     each is one the whole grid's candidates hold too."""
     for name, value in (("HEIGHTS_M", (0.08,)), ("OFFSETS_M", (0.0, 0.05)), ("AZIMUTHS", 4),
-                        ("HEADINGS_DEG", (-75, -45, -15, 15)), ("TILTS_DEG", ((0, 0), (15, 90)))):
+                        ("HEADINGS_DEG", (-75, -45, 15, 30)), ("TILTS_DEG", ((0, 0), (15, 90)))):
         monkeypatch.setattr(wristcam, name, value)
 
     class Counted(Cal):
@@ -174,6 +180,27 @@ def test_a_gauge_derived_from_a_moved_tip_is_the_hand_eyes_gauge_for_that_tip():
     assert derived["measured_with"] == "b-tool" and derived["derived"][0]["run"] == "a-sweep"
 
 
+def test_a_gauge_measured_on_another_mount_does_not_plan_the_holds():
+    """A camera moved to another mount (the dual-D405 bracket to the hub's camera modules, 2026-12-18) keeps the old
+    mount's gauge until wristcam measures it again: a gauge standing OTHER_MOUNT_M or OTHER_MOUNT_DEG off the robot
+    model's mount is not used to plan holds, and one within them is."""
+    from scipy.spatial.transform import Rotation
+
+    cad = np.eye(4)
+    cad[:3, 3] = [0.009, 0.09, -0.034]
+    near = cad.copy()
+    near[:3, 3] += [0.004, -0.003, 0.002]
+    near[:3, :3] = Rotation.from_euler("z", 3.0, degrees=True).as_matrix()
+    assert wristcam.on_another_mount({"mount_from_camera": near.tolist()}, cad) is None
+    moved = cad.copy()
+    moved[:3, 3] = [0.142, -0.033, 0.0]
+    why = wristcam.on_another_mount({"mount_from_camera": moved.tolist()}, cad)
+    assert why is not None and "another mount" in why
+    turned = cad.copy()
+    turned[:3, :3] = Rotation.from_euler("x", 20.0, degrees=True).as_matrix()
+    assert wristcam.on_another_mount({"mount_from_camera": turned.tolist()}, cad) is not None
+    assert wristcam.on_another_mount({"tip_cam_m": [0.0, 0.0, 0.14]}, cad) is None   # no hand-eye recorded: kept
+
 def test_the_tag_is_hidden_by_the_image_edge_a_steep_view_the_pen_and_the_e_stops_cap():
     hand, centre = hand_eye(Cal(None)), TAG[:3, 3]
     over = looking_at(centre + [0.0, 0.0, 0.2], centre)
@@ -207,7 +234,7 @@ def test_a_refused_way_costs_a_check_not_a_hold_and_the_run_stops_after_tries(mo
                           go_to=go_to, say=lambda text: None,
                           log=lambda name, row: None)
     hand = hand_eye(cal)
-    hand.candidates = lambda: [halo.tool_pose([0.2, 0.3, 0.1 + 1e-3 * i], 0.0) for i in range(500)]
+    hand.candidates = lambda wanted: [halo.tool_pose([0.2, 0.3, 0.1 + 1e-3 * i], 0.0) for i in range(500)]
     hand.grab = lambda label, q: {"label": label, "q": [0.0] * 7, "frames": 5, "camera_from_tag": np.eye(4)} \
         if sees else None
     holds = hand.run()
@@ -282,13 +309,14 @@ def test_wristcam_run_closes_camera_and_finalizes_when_rig_fails(tmp_path, monke
 
     fix = station.StationFix("xarm", np.eye(4), np.array([0.3, 0.2, 0.08]), "2026-11-21T18:00:00Z", "overhead_tag")
     station_file = tmp_path / "station.json"
-    station_file.write_text(json.dumps(fix.as_dict()))
+    station_file.write_text(json.dumps(observed_record(fix)))
     monkeypatch.setattr(wristcam, "fitted_tool",
                         lambda repo, arm, stated: (SimpleNamespace(tool_id="lutin-7rl"), halo.Halo(0.001, 0.0003, 0.0006, 0.002)))
     monkeypatch.setattr(tatbot_description, "robot_description", lambda *a, **k: "")
     monkeypatch.setattr(tatbot_motion, "Kinematics", lambda *a, **k: SimpleNamespace(n=7))
     monkeypatch.setattr(tatbot_motion, "load_motion", lambda: {})
-    monkeypatch.setattr(sweep, "equip", lambda cal, fix, motion: None)
+    equipped = []
+    monkeypatch.setattr(sweep, "equip", lambda cal, fix, motion, inflate=False: equipped.append(inflate))
     monkeypatch.setattr(program, "touched_fix", lambda cal, fix, tid: fix.posed(np.eye(4), fix.ball))
     monkeypatch.setattr(program, "place_station", lambda cal, touched: None)
     monkeypatch.setattr(program, "wrist_camera", lambda repo, arm, cam: ("123", "frame", tmp_path / "missing-gauge.json"))
@@ -303,6 +331,7 @@ def test_wristcam_run_closes_camera_and_finalizes_when_rig_fails(tmp_path, monke
     args = SimpleNamespace(arm="xarm", tool=None, station=str(station_file),
                            run_started=station.parse_utc(fix.measured_utc), max_age_s=1e12, camera="", adopt=False)
     assert wristcam.run(args) == 1
+    assert equipped == [True]   # its ways keep each keep-out's safety margin as well
     assert closed == [True] and finalized == [(1, "fail")]
     assert json.loads(capsys.readouterr().out.strip().splitlines()[-1])["ok"] is False
 
@@ -317,12 +346,12 @@ def test_wristcam_run_finalizes_run_log_when_camera_lookup_fails(tmp_path, monke
     from tatbot_calib import station, sweep
 
     fix = station.StationFix("xarm", np.eye(4), np.array([0.3, 0.2, 0.08]), "2026-11-21T18:00:00Z", "overhead_tag")
-    (station_file := tmp_path / "station.json").write_text(json.dumps(fix.as_dict()))
+    (station_file := tmp_path / "station.json").write_text(json.dumps(observed_record(fix)))
     monkeypatch.setattr(wristcam, "fitted_tool", lambda *a: (SimpleNamespace(tool_id="lutin-7rl"), halo.Halo(0.001, 0.0003, 0.0006, 0.002)))
     monkeypatch.setattr(tatbot_description, "robot_description", lambda *a, **k: "")
     monkeypatch.setattr(tatbot_motion, "Kinematics", lambda *a, **k: SimpleNamespace(n=7))
     monkeypatch.setattr(tatbot_motion, "load_motion", lambda: {})
-    monkeypatch.setattr(sweep, "equip", lambda *a: None)
+    monkeypatch.setattr(sweep, "equip", lambda *a, **k: None)
     monkeypatch.setattr(program, "touched_fix", lambda *a: fix.posed(np.eye(4), fix.ball))
     monkeypatch.setattr(program, "place_station", lambda *a: None)
     monkeypatch.setattr(program, "wrist_camera", lambda *a: (_ for _ in ()).throw(ValueError("no wrist camera")))
@@ -353,7 +382,7 @@ def test_hand_eye_grab_flushes_queued_frames_before_reading_a_hold(tmp_path):
         SimpleNamespace(tag_id=0, corners_px=stale_px if int(img[0, 0, 0]) < 100 else settled_px)])
     cal = SimpleNamespace(arm="xarm", run=SimpleNamespace(dir=tmp_path),
                           kin=SimpleNamespace(frame=lambda q, name: np.eye(4)))
-    hand = wristcam.HandEye(cal, TAG, cam, detector, MODEL, "xarm/realsense1_color_optical_frame")
+    hand = wristcam.HandEye(cal, TAG, cam, detector, MODEL, "xarm/realsense1_color_optical_frame", tag_ids=(0,))
     row = hand.grab("hold00", np.zeros(7))
     assert row is not None
     assert int(hand.frames[0][0, 0, 0]) == 200 and int(hand.shots[0][0][0, 0]) == 2000
@@ -371,15 +400,33 @@ def test_a_wide_ends_gauge_keeps_its_ring_and_body_radii_and_a_pens_keeps_none()
     assert "end_radius_m" not in wristcam.gauge_record(np.eye(4), [0.0, 0.0, 0.07], "xarm", "a-pen")
 
 
-@pytest.mark.parametrize(("apart", "depth", "wide", "reason"), [
-    (0.5, None, False, "depth"),
-    (6.1, 0.1553, False, "6.1 px"),
-    (None, 0.1553, False, "halves"),
-    (0.5, 0.1553, False, ""),
-    (1.5, 0.1553, False, ""),
-    (None, None, True, ""),
+def _wristcam_flags(reference, mount_only, rig_only, tmp_path, fix, monkeypatch):
+    if reference:
+        from tatbot_session import gauge
+
+        monkeypatch.setattr(gauge, "CALIB", tmp_path)
+        fix.measured_utc = "2026-01-01T00:00:00Z"
+        fix.detail.update(registration_sha256="reg", palette_identity="small")
+        monkeypatch.setattr(wristcam.convex_reference.time, "time", lambda: wristcam.station.parse_utc(fix.measured_utc))
+        flag = ["--ball-reference"]
+    else:
+        flag = ["--mount-only"] if mount_only else ["--rig-only"] if rig_only else []
+    return flag
+
+
+@pytest.mark.parametrize(("apart", "depth", "kind", "reason"), [
+    (0.5, None, "pen", "depth"),
+    (6.1, 0.1553, "pen", "6.1 px"),
+    (None, 0.1553, "pen", "halves"),
+    (0.5, 0.1553, "pen", ""),
+    (1.5, 0.1553, "pen", ""),
+    (None, None, "ring", ""),
+    (None, None, "lens", ""),
+    (None, None, "optical-lens", ""),
+    (None, None, "ball-reference", ""),
+    (0.5, 0.1553, "marker", ""),
 ])
-def test_wristcam_adopt_preserves_or_replaces_installed_gauge(tmp_path, monkeypatch, capsys, apart, depth, wide, reason):
+def test_wristcam_adopt_preserves_or_replaces_installed_gauge(tmp_path, monkeypatch, capsys, apart, depth, kind, reason):
     import json
 
     from tatbot_calib import sweep
@@ -388,32 +435,87 @@ def test_wristcam_adopt_preserves_or_replaces_installed_gauge(tmp_path, monkeypa
     path = tmp_path / "installed.json"
     path.write_text("{}\n")
     tip = np.array([0.0, 0.0, 0.15144])
-    tool = halo.Halo(0.009, 0.006 if wide else 0.0003, 0.001, 0.002)
+    reference = kind == "ball-reference"
+    mount_only = reference or kind == "optical-lens"
+    kind = "lens" if mount_only else kind
+    rig_only = kind in ("lens", "marker")
+    tool = halo.Halo(0.009, 0.006 if kind == "ring" else 0.0003, 0.001, 0.002)
+    if kind == "lens":
+        tool = wristcam.convex_lens.ConvexLens(.045, .038, .014, .025, .015)
+    fix = wristcam.station.StationFix("xarm", np.eye(4), np.zeros(3), "now", "overhead_tag")
     touched = SimpleNamespace(base_from_palette=np.eye(4), ball=np.array([0.0, 0.0, 0.05]))
-    monkeypatch.setattr(wristcam, "fitted_tool", lambda *a: (SimpleNamespace(tool_id="tool"), tool))
-    monkeypatch.setattr(program, "opening_fix", lambda args: None)
+    monkeypatch.setattr(wristcam, "fitted_tool", lambda *a: (SimpleNamespace(tool_id="tool", kind=kind), tool))
+    monkeypatch.setattr(program, "opening_fix", lambda args, hover=False: fix)
     monkeypatch.setattr(program, "open_run_log", lambda *a: SimpleNamespace(dir=tmp_path))
-    monkeypatch.setattr(program, "Calibration", lambda *a: SimpleNamespace(run=a[1], tip0=tip, kin=None, say=print))
-    monkeypatch.setattr(sweep, "equip", lambda *a: None)
-    monkeypatch.setattr(program, "touched_fix", lambda *a: touched)
+    monkeypatch.setattr(program, "Calibration", lambda *a: SimpleNamespace(run=a[1], repo=a[2], arm=a[3],
+                                                                        tip0=tip, kin=None, say=print,
+                                                                        world_parts=lambda: [object()]))
+    monkeypatch.setattr(sweep, "equip", lambda *a, **k: None)
+
+    def touch(*a):
+        assert kind != "marker" and not mount_only
+        return touched
+
+    monkeypatch.setattr(program, "touched_fix", touch)
     monkeypatch.setattr(program, "place_station", lambda *a: None)
-    monkeypatch.setattr(program, "wrist_camera", lambda *a: ("", "", path))
-    monkeypatch.setattr(ins, "open_wrist_camera", lambda *a, **kw: SimpleNamespace(k=K, dist=np.zeros(5)))
+    monkeypatch.setattr(program, "wrist_camera", lambda *a: ("serial", "", path))
+    monkeypatch.setattr(ins, "open_wrist_camera", lambda *a, **kw: SimpleNamespace(k=K, dist=np.zeros(5), depth_metadata={}))
     monkeypatch.setattr(program, "Rig", lambda *a: None)
     monkeypatch.setattr(program, "close_run", lambda *a: None)
-    monkeypatch.setattr(wristcam.HandEye, "run", lambda self: [None] * wristcam.MIN_HOLDS)
+    holds = [{"base_from_mount": np.eye(4), "pixels": np.zeros((4, 2))} for _ in range(wristcam.MIN_HOLDS)]
+    holds[0]["base_from_mount"][:3, :3] = halo.axis_rotation(np.array([1., 0., 0.]), 0.2)
+    def tour(self, opening=None):
+        if reference:
+            assert opening is not None and self.cal.ball_reference
+            self.cal.reference_schedule = [[0, 100, 12]]
+        return holds
+
+    monkeypatch.setattr(wristcam.HandEye, "run", tour)
+    monkeypatch.setattr(wristcam.HandEye, "cad_mount", lambda self: np.eye(4))
     monkeypatch.setattr(wristcam, "solve", lambda holds, *a: (holds, {
-        "base_from_tag": TAG.tolist(), "mount_from_camera": np.eye(4).tolist(), "tip_spread_m": 0.00052}, []))
+        "base_from_tag": TAG.tolist(), "mount_from_camera": np.eye(4).tolist(), "tip_spread_m": 0.00052,
+        "median_px": 0.45, "held_out_rms_px": 0.55}, []))
     end = np.array([680., 355.])
     halves = [end, None if apart is None else end + [apart, 0.]]
     monkeypatch.setattr(wristcam.seen, "read", lambda *a: (end, halves))
     monkeypatch.setattr(wristcam.seen, "depth", lambda *a: depth)
 
-    code = wristcam.main(["--station", "station.json", "--run-started", "0", "--camera", "wrist_2", "--adopt"])
+    args = ["--station", "station.json", "--run-started", "0", "--camera", "wrist_2", "--adopt"]
+    flag = _wristcam_flags(reference, mount_only, rig_only, tmp_path, fix, monkeypatch)
+    code = wristcam.main(args + flag)
 
     assert code == (3 if reason else 0)
     candidate = json.loads((tmp_path / "candidate.json").read_text())
-    if reason:
+    assert candidate["final_alignment"]["held_out_rms_px"] == 0.55
+    if reference:
+        assert "hand_eye" not in candidate and "gauge" not in candidate
+        assert path.read_text() == "{}\n" and not wristcam.hand_eye_path(path).exists()
+        row = json.loads((tmp_path / "optical-ball-xarm-wrist_2.json").read_text())
+        assert row == candidate["reference"] and row["measured_with"] == "tool"
+        assert row["optical_ball"]["serial"] == "serial" and "mount_from_camera" not in row
+        return
+    saved = candidate["hand_eye" if kind == "lens" else "gauge"]
+    assert saved["independent_hand_eye"] and saved["serial"] == "serial"
+    assert np.array_equal(saved["mount_from_camera"], np.eye(4))
+    if depth and kind in ("marker", "pen") and not reason:
+        assert saved["tip_cam_m"] == pytest.approx(wristcam.seen.point(end, K, np.zeros(5), depth))
+        assert candidate["final_alignment"]["tip_residual_px"] > 0
+    if rig_only:
+        assert json.loads((tmp_path / "optics.json").read_text())["role"] == "wrist_2"
+        assert ("tag_seat" in candidate) == (kind == "lens" and not mount_only)
+        assert (candidate["rig_check"]["touch_minus_overhead_m"] is None) == (kind == "marker" or mount_only)
+    _check_install(path, candidate, kind, reason, capsys, depth, end)
+
+
+def _check_install(path, candidate, kind, reason, capsys, depth, end):
+    import json
+
+    tmp_path = path.parent
+    if kind == "lens":
+        assert path.read_text() == "{}\n"
+        assert json.loads(wristcam.hand_eye_path(path).read_text()) == candidate["hand_eye"]
+        assert "tip_seen_depth_m" not in candidate
+    elif reason:
         assert path.read_text() == "{}\n"
         assert not list(tmp_path.glob("installed.json.replaced-*"))
         for output in (capsys.readouterr().out, (tmp_path / "report.md").read_text()):
@@ -421,9 +523,103 @@ def test_wristcam_adopt_preserves_or_replaces_installed_gauge(tmp_path, monkeypa
     else:
         assert json.loads(path.read_text()) == candidate["gauge"]
         gauge = candidate["gauge"]
-        if wide:
+        if kind == "marker":
+            assert gauge["optical_ball"]["serial"] == "serial"
+            assert gauge["optical_ball"]["role"] == "wrist_2"
+            assert len(gauge["optical_ball"]["pixels"]) == wristcam.MIN_HOLDS
+        if kind == "ring":
             assert np.array_equal(gauge["mount_from_camera"], np.eye(4))
         else:
             assert gauge["tip_cam_m"][2] == pytest.approx(depth)
             assert gauge["depth_seen_m"] == depth
             assert wristcam.seen.image([gauge["tip_cam_m"]], K, np.zeros(5))[0] == pytest.approx(end)
+
+
+def test_rig_comparison_keeps_optical_and_station_references_separate():
+    fix = SimpleNamespace(base_from_palette=np.eye(4), ball=np.zeros(3), measured_utc="now",
+                          detail={"registration_sha256": "camera"})
+    measured = TAG.copy()
+    measured[:3, 3] += [0.003, 0.004, 0]
+    check = wristcam.rig_comparison(fix, fix, TAG, measured)
+    assert check["distance_m"] == pytest.approx(.005)
+    assert check["touch_minus_overhead_m"] is None
+    touched = SimpleNamespace(ball=np.array([.001, 0, .002]))
+    assert wristcam.rig_comparison(fix, touched, TAG, measured)["touch_minus_overhead_m"] == [.001, 0, .002]
+
+
+def test_unchanged_inclination_cannot_measure_mount_and_tag_height():
+    holds = [{"base_from_mount": np.eye(4)}] * wristcam.MIN_HOLDS
+    with pytest.raises(RuntimeError, match="inclination"):
+        wristcam._rig_fit_check(holds, {}, None)
+
+
+def test_lens_mount_does_not_replace_or_inherit_pen_depth(tmp_path):
+    import json
+
+    path = tmp_path / "wrist-gauge.json"
+    path.write_text('{"measured_with":"pen"}')
+    cal = SimpleNamespace(run=SimpleNamespace(dir=tmp_path), say=lambda *a: None)
+    record = {"mount_only": True, "measured_with": "lens", "mount_from_camera": np.eye(4).tolist()}
+    assert wristcam._finish(cal, path, {"tip_spread_m": 0.0002}, record, [], True) == 0
+    assert json.loads(path.read_text()) == {"measured_with": "pen"}
+    assert json.loads(wristcam.hand_eye_path(path).read_text()) == record
+    assert np.array_equal(wristcam.gauge_mount(record, None, [1, 2, 3]), np.eye(4))
+    assert "gauge" not in json.loads((tmp_path / "candidate.json").read_text())
+
+def test_full_turn_reaches_views_outside_the_old_sector(kin, monkeypatch):
+    assert sorted(h % 360 for h in wristcam.HEADINGS_DEG) == list(range(0, 360, 15))
+    monkeypatch.setattr(wristcam, "HEIGHTS_M", (0.08,))
+    monkeypatch.setattr(wristcam, "OFFSETS_M", (0.0, 0.05))
+    hand = hand_eye(Cal(kin))
+    # Simulate a setup where only the other side of the palette is clear.
+    checked = []
+    def available(pose):
+        heading = math.degrees(math.atan2(pose[1, 0], pose[0, 0]))
+        checked.append(heading)
+        return 60 < heading < 135
+    monkeypatch.setattr(hand, "holds_at", available)
+    poses = hand.candidates(wanted=3)
+    assert len(poses) == 3
+    assert sum(60 < h < 135 for h in checked) == 3
+    assert all(60 < math.degrees(math.atan2(p[1, 0], p[0, 0])) < 135 for p in poses)
+
+
+def test_final_projection_scores_use_camera_record_not_tip_observation():
+    hand = hand_eye(Cal(None))
+    tag = np.eye(4)
+    tag[2, 3] = .2
+    pixels = wristcam.seen.image(MODEL + tag[:3, 3], K, np.zeros(5))
+    hold = {"pixels": pixels, "base_from_mount": np.eye(4)}
+    other = dict(hold, pixels=pixels + 2.)
+    tip = [0., 0., .15]
+    record = wristcam.gauge_record(np.eye(4), tip, "xarm", "pen", observed_tip=[.002, 0., .151])
+    record["independent_hand_eye"] = True
+    result = {"base_from_tag": tag, "held_out_rms_px": .7, "tip_seen_depth_m": .151, "tip_seen_px": [1, 2], "tip_fit_px": [4, 6]}
+    wristcam.final_alignment([hold, other], [hold], hand, result, record, [])
+    check = result["final_alignment"]
+    assert check["tip_residual_px"] == 5.
+    assert check["tip_minus_tcp_mount_m"] == pytest.approx([.002, 0., .001])
+    assert check["retained_rms_px"] == pytest.approx(0., abs=1e-8)
+    assert check["all_rms_px"] == pytest.approx(np.sqrt(2.))
+    assert np.array_equal(wristcam.gauge_mount(record, None, tip), np.eye(4))
+
+
+def test_mount_only_skips_blocked_views_and_stops_on_trip(monkeypatch):
+    from tatbot_calib import approach_plan
+
+    rig = SimpleNamespace(joints=lambda: np.zeros(7), safety=SimpleNamespace(machine_off=True))
+    hand = object.__new__(wristcam.HandEye)
+    hand.cal = SimpleNamespace(rig=rig, say=lambda line: None)
+    monkeypatch.setattr(wristcam.reach, "rest", lambda kin: np.zeros(7))
+    hand.cal.kin = None
+    monkeypatch.setattr(wristcam.station, "require_fresh", lambda *a: 0.)
+
+    def blocked(*args):
+        raise RuntimeError("blocked landing")
+
+    monkeypatch.setattr(approach_plan, "checked", blocked)
+    assert not hand._move("test", np.eye(4), (None, 0.))
+    monkeypatch.setattr(approach_plan, "checked", lambda *a: np.zeros(7))
+    rig.goal = lambda pose, view: {"tripped": view}
+    with pytest.raises(RuntimeError, match="probe trip"):
+        hand._move("test", np.eye(4), (None, 0.))

@@ -71,8 +71,10 @@ def _jpeg_size(data: bytes) -> tuple[int, int]:
 def image_size(data: bytes, media_type: str) -> tuple[int, int]:
     """(width, height) from a PNG's IHDR or a JPEG's frame header, without decoding the image."""
     if media_type == "image/png":
-        if data[:8] != b"\x89PNG\r\n\x1a\n" or len(data) < 24:
+        if data[:8] != b"\x89PNG\r\n\x1a\n" or len(data) < 29 or data[12:16] != b"IHDR":
             raise ValueError("art image: not a PNG")
+        if struct.unpack(">I", data[8:12])[0] != 13:
+            raise ValueError("art image: PNG IHDR is not 13 bytes")
         return struct.unpack(">II", data[16:24])
     return _jpeg_size(data)
 

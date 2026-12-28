@@ -2,44 +2,61 @@
 
 Anti-bloat guarantees:
 - ``observe`` profile: 4 read-only tools (including multimodal ``camera_snapshot``).
-- ``station`` profile: 12 compact, intent-driven tools (~1.2k schema tokens total).
+- ``station`` profile: 14 compact, intent-driven tools (about 1.8k schema tokens).
 - ``sim`` profile: adds 2 simulation tools; architecture-blocked on ``backend=real``.
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
+from pydantic import WithJsonSchema
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from tatbot_mcp import __version__
+from tatbot_mcp import __version__, calibration
 from tatbot_mcp.approval import ApprovalGate
-from tatbot_mcp.backend import RobotBackend
+from tatbot_mcp.backend import (
+    RobotBackend,
+    closeup_failed,
+)
 from tatbot_mcp.guide import build_interface_guide
 from tatbot_mcp.models import (
+    CalibrateAction,
     CalibrateResult,
+    CalibrateWhat,
     CameraKind,
-    DesignsResult,
+    CameraSnapshotResult,
+    ConstellationAction,
+    ConstellationResult,
     DrawResult,
+    LiveState,
     MakeDesignResult,
     MilestoneResult,
     PaletteResult,
+    PictureKind,
     PowerOffResult,
     ProfileKind,
     RigPowerAction,
     RigPowerResult,
+    RobotEvent,
     RobotStateResult,
     SimRunResult,
     SimScenariosResult,
     StopOrLandResult,
     TaskStatusResult,
+    ToolSwapTarget,
+    UltrasoundScanAction,
+    UltrasoundScanResult,
 )
+from tatbot_mcp.scan_desk import ScanDesk
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 MUTATING = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
@@ -88,31 +105,101 @@ def build_mcp_server(
         name="tatbot",
         title="Tatbot Robot MCP Server",
         description="Compact, safety-gated MCP interface for Tatbot robot operations and simulation.",
-        instructions=build_interface_guide(profile),
+        instructions=operator_guide(backend, profile),
         version=__version__,
     )
     _register_resources(server, backend, profile)
     _register_operator_routes(server, backend, gate, profile)
     _register_observe_tools(server, backend, tool_calls)
+    _register_camera_tool(server, backend, gate, tool_calls, profile)
     if profile in ("station", "sim"):
-        _register_station_tools(server, backend, gate, tool_calls)
+        desk = ScanDesk(backend, gate)
+        _register_ultrasound_scan_route(server, desk)
+        _register_station_tools(server, backend, gate, tool_calls, desk)
     if profile == "sim":
         _register_sim_tools(server, backend, tool_calls)
     return TatbotMCPBundle(server=server, backend=backend, approval=gate, profile=profile, tool_calls=tool_calls)
 
 
+def _repo_root() -> Any:
+    from pathlib import Path
+
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        if (parent / "config" / "body-site-setup-index.json").is_file():
+            return parent
+    raise FileNotFoundError("config/body-site-setup-index.json not found")
+
+
+def _contracts_modules() -> tuple[Any, Any]:
+    import sys
+
+    root = _repo_root()
+    src = str(root / "python" / "tatbot_contracts" / "src")
+    if src not in sys.path:
+        sys.path.insert(0, src)
+    from tatbot_contracts import body_sites, surface_task  # type: ignore[import-not-found]
+
+    return body_sites, surface_task
+
+
+def _load_site_setup_index() -> dict[str, Any]:
+    body_sites, _ = _contracts_modules()
+    return body_sites.load_site_setup_index(_repo_root())
+
+
+def _lookup_site_setup(site_id: str) -> dict[str, Any] | None:
+    body_sites, _ = _contracts_modules()
+    return body_sites.lookup_site_setup(site_id, repo=_repo_root())
+
+
+def operator_guide(backend: RobotBackend, profile: ProfileKind) -> str:
+    return build_interface_guide(profile, getattr(backend, "scan_sites", None))
+
+
 def _register_resources(server: MCPServer, backend: RobotBackend, profile: ProfileKind) -> None:
     @server.resource("tatbot://guide", name="interface_guide", description="Shared model-agnostic operator guide", mime_type="text/markdown")
     def read_guide() -> str:
-        return build_interface_guide(profile)
+        return operator_guide(backend, profile)
 
     @server.resource("tatbot://state/live", name="live_state", description="Canonical live robot and task state", mime_type="application/json")
     def read_live_state() -> str:
         return backend.live_state().model_dump_json(indent=2)
 
+    @server.resource("tatbot://state/fresh", name="fresh_state",
+                     description="The live state read from the arm now, not its last reading (about 5 s)", mime_type="application/json")
+    def read_fresh_state() -> str:
+        return backend.robot_state().state.model_dump_json(indent=2)
+
     @server.resource("tatbot://profile", name="active_profile", description="Active capability profile and backend type", mime_type="application/json")
     def read_profile() -> str:
         return json.dumps({"version": __version__, "profile": profile, "backend": backend.kind}, indent=2)
+
+    @server.resource(
+        "tatbot://body-sites/setup-index",
+        name="body_site_setup_index",
+        description="Sim-optimized body-site to resting-pose, camera-pole, and constellation setup index (40 sites)",
+        mime_type="application/json",
+    )
+    def read_body_site_setup_index() -> str:
+        return json.dumps(_load_site_setup_index(), indent=2)
+
+
+class _SharedStateRead:
+    """The robot's state for every page that polls it. A read takes seconds on the rig (ssh and subprocesses), so it
+    runs off the event loop, and a request that comes while one is under way takes that one's answer."""
+
+    def __init__(self, backend: RobotBackend) -> None:
+        self._backend = backend
+        self._reading: asyncio.Task[tuple[LiveState, tuple[list[RobotEvent], int]]] | None = None
+
+    async def read(self) -> tuple[LiveState, tuple[list[RobotEvent], int]]:
+        if self._reading is None or self._reading.done():
+            self._reading = asyncio.create_task(asyncio.to_thread(self._read))
+        return await asyncio.shield(self._reading)   # one page giving up does not cancel the others' read
+
+    def _read(self) -> tuple[LiveState, tuple[list[RobotEvent], int]]:
+        return self._backend.live_state(), self._backend.unread_events()
 
 
 def _register_operator_routes(
@@ -122,6 +209,8 @@ def _register_operator_routes(
     profile: ProfileKind,
 ) -> None:
     """Mount localhost health & out-of-band operator approval routes alongside ``/mcp``."""
+
+    reader = _SharedStateRead(backend)
 
     @server.custom_route("/health", methods=["GET"])
     async def health(_request: Request) -> JSONResponse:
@@ -140,6 +229,20 @@ def _register_operator_routes(
     async def list_approvals(_request: Request) -> JSONResponse:
         return JSONResponse({"pending": gate.broker.list_pending()})
 
+    @server.custom_route("/operator/state", methods=["GET"])
+    async def operator_state(request: Request) -> JSONResponse:
+        raw_since = request.query_params.get("events_since", "0")
+        events_since = int(raw_since) if raw_since.isdigit() else 0
+        live, (events, cursor) = await reader.read()
+        return JSONResponse(
+            {
+                "live": live.model_dump(mode="json"),
+                "events": [e.model_dump(mode="json") for e in events if e.seq > events_since],
+                "event_cursor": cursor or events_since,
+                "pending_approvals": gate.broker.list_pending(),
+            }
+        )
+
     @server.custom_route("/operator/approvals/{approval_id}", methods=["POST"])
     async def decide_approval(request: Request) -> JSONResponse:
         approval_id = request.path_params["approval_id"]
@@ -148,6 +251,100 @@ def _register_operator_routes(
         note = str(body.get("note") or "")
         ok = gate.broker.resolve(approval_id, approve=approve, note=note)
         return JSONResponse({"ok": ok, "id": approval_id, "approved": approve}, status_code=200 if ok else 404)
+
+    @server.custom_route("/api/site-setup", methods=["GET"])
+    async def list_site_setups(_request: Request) -> JSONResponse:
+        idx = _load_site_setup_index()
+        return JSONResponse({"schema": idx["schema"], "site_count": idx["site_count"], "summary": idx["summary"], "site_ids": sorted(idx["sites"])})
+
+    @server.custom_route("/api/site-setup/{site_id}", methods=["GET"])
+    async def get_site_setup(request: Request) -> JSONResponse:
+        rec = _lookup_site_setup(request.path_params["site_id"])
+        if rec is None:
+            return JSONResponse({"ok": False, "error": f"unknown body site: {request.path_params['site_id']}"}, status_code=404)
+        return JSONResponse(rec)
+
+    @server.custom_route("/api/surface-task/evaluate", methods=["POST"])
+    async def evaluate_surface_task_route(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+            _, surface_task = _contracts_modules()
+            result = surface_task.evaluate_surface_task(body, repo=_repo_root())
+            return JSONResponse(result)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+
+def _register_ultrasound_scan_route(server: MCPServer, desk: ScanDesk) -> None:
+    """Same start/status/stop contract as the MCP tool, for the kiosk button."""
+
+    @server.custom_route("/operator/ultrasound-scan", methods=["POST"])
+    async def operator_ultrasound_scan(request: Request) -> JSONResponse:
+        body = await _json_body(request)
+        action = str(body.get("action") or "status")
+        if action not in ("start", "status", "stop"):
+            return JSONResponse({"ok": False, "error": "action must be start, status, or stop"}, status_code=400)
+        site_id = body.get("site_id")
+        if action == "start":
+            result = await desk.start(None if site_id is None else str(site_id), by_button=True)
+        else:
+            result = await (desk.stop(by_button=True) if action == "stop" else desk.status())
+        return JSONResponse(result.model_dump(mode="json"))
+
+
+async def _json_body(request: Request) -> dict[str, Any]:
+    try:
+        body = await request.json()
+    except Exception:
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def _picture_result(meta: CameraSnapshotResult, raw: bytes | None) -> CallToolResult:
+    content: list[TextContent | ImageContent] = [TextContent(type="text", text=meta.model_dump_json())]
+    if meta.ok and raw:
+        b64 = base64.b64encode(raw).decode("ascii")
+        content.append(ImageContent(type="image", data=b64, mime_type=meta.mime_type))
+    return CallToolResult(content=content, structured_content=meta.model_dump(), is_error=not meta.ok)
+
+
+def _register_camera_tool(
+    server: MCPServer, backend: RobotBackend, gate: ApprovalGate, log: list[dict[str, Any]], profile: ProfileKind,
+) -> None:
+    """`camera_snapshot`: passive for an observer. Where the arm may move it also takes 'drawing', the wrist camera
+    flown over the newest drawing, behind the approval gate; one tool either way, for the schema budget."""
+    def snapshot(camera: PictureKind, max_width: int) -> CallToolResult:
+        meta, raw = (backend.drawing_closeup() if camera == "drawing" else
+                     backend.camera_snapshot(camera=camera, max_width=max_width))
+        _record_call(log, "camera_snapshot", {"camera": camera, "max_width": max_width}, meta)
+        return _picture_result(meta, raw)
+
+    if profile == "observe":
+        @server.tool(
+            name="camera_snapshot",
+            description="Capture one passive camera image ('overhead', 'wrist_1', or 'wrist_2') for visual inspection. Moves nothing.",
+            annotations=READ_ONLY,
+        )
+        def passive(camera: CameraKind = "overhead", max_width: int = 768) -> CallToolResult:
+            return snapshot(camera, max_width)
+        return
+
+    @server.tool(
+        name="camera_snapshot",
+        description="One camera image: 'overhead', 'wrist_1' or 'wrist_2' move nothing; 'drawing' flies the arm's camera "
+                    "over the newest drawing for a close-up and lands (~1 min).",
+        annotations=MUTATING,
+    )
+    async def with_closeup(
+        camera: PictureKind = "overhead", max_width: int = 768, ctx: Context | None = None,
+    ) -> CallToolResult:
+        if camera == "drawing":
+            decision = await gate.request("camera_snapshot", "move the arm's camera over the drawing for a picture", ctx)
+            if not decision.approved:
+                refused = closeup_failed(decision.reason, 3)
+                _record_call(log, "camera_snapshot", {"camera": camera}, refused)
+                return _picture_result(refused, None)
+        return await asyncio.to_thread(snapshot, camera, max_width)
 
 
 def _register_observe_tools(server: MCPServer, backend: RobotBackend, log: list[dict[str, Any]]) -> None:
@@ -161,27 +358,37 @@ def _register_observe_tools(server: MCPServer, backend: RobotBackend, log: list[
         return _record_call(log, "robot_state", {"detail": detail}, backend.robot_state(detail=detail))
 
     @server.tool(
-        name="camera_snapshot",
-        description="Capture one passive camera image ('overhead', 'wrist_1', or 'wrist_2') for visual inspection. Moves nothing.",
-        annotations=READ_ONLY,
-    )
-    def camera_snapshot(camera: CameraKind = "overhead", max_width: int = 768) -> CallToolResult:
-        meta, raw = backend.camera_snapshot(camera=camera, max_width=max_width)
-        _record_call(log, "camera_snapshot", {"camera": camera, "max_width": max_width}, meta)
-        content: list[TextContent | ImageContent] = [TextContent(type="text", text=meta.model_dump_json())]
-        if meta.ok and raw:
-            b64 = base64.b64encode(raw).decode("ascii")
-            content.append(ImageContent(type="image", data=b64, mime_type=meta.mime_type))
-        return CallToolResult(content=content, structured_content=meta.model_dump(), is_error=not meta.ok)
-
-    @server.tool(
         name="designs",
-        description="List available event and generated designs ('list'), or preview a named design on screen ('show').",
+        description="List designs ('list'), show a design's strokes ('show'), or render an advisory on-skin visual preview ('preview_skin').",
         annotations=READ_ONLY,
-        structured_output=True,
     )
-    def designs(action: Literal["list", "show"] = "list", design: str | None = None) -> DesignsResult:
-        return _record_call(log, "designs", {"action": action, "design": design}, backend.designs(action=action, design=design))
+    def designs(
+        action: Literal["list", "show", "preview_skin"] = "list",
+        design: str | None = None,
+        placement: str = "center of the inner forearm",
+        width_mm: int = 50,
+        site_id: str | None = None,
+    ) -> CallToolResult:
+        if action == "preview_skin":
+            meta, raw = backend.preview_on_skin(
+                design=design or "", placement=placement, width_mm=width_mm, site_id=site_id
+            )
+            _record_call(
+                log, "designs",
+                {"action": action, "design": design, "placement": placement, "width_mm": width_mm, "site_id": site_id},
+                meta,
+            )
+            content: list[TextContent | ImageContent] = [TextContent(type="text", text=meta.model_dump_json())]
+            if meta.ok and raw:
+                b64 = base64.b64encode(raw).decode("ascii")
+                content.append(ImageContent(type="image", data=b64, mime_type=meta.mime_type))
+            return CallToolResult(content=content, structured_content=meta.model_dump(), is_error=not meta.ok)
+        res = _record_call(log, "designs", {"action": action, "design": design}, backend.designs(action=action, design=design))
+        return CallToolResult(
+            content=[TextContent(type="text", text=res.model_dump_json())],
+            structured_content=res.model_dump(),
+            is_error=not res.ok,
+        )
 
     @server.tool(
         name="task_status",
@@ -198,9 +405,10 @@ def _register_station_tools(
     backend: RobotBackend,
     gate: ApprovalGate,
     log: list[dict[str, Any]],
+    desk: ScanDesk,
 ) -> None:
     _register_design_and_palette_tools(server, backend, log)
-    _register_motion_tools(server, backend, gate, log)
+    _register_motion_tools(server, backend, gate, log, desk)
 
 
 def _register_design_and_palette_tools(
@@ -210,17 +418,38 @@ def _register_design_and_palette_tools(
 ) -> None:
     @server.tool(
         name="make_design",
-        description="Generate a new tattoo design from a short subject description (20-60 mm; colour=True uses palette inks).",
+        description="Generate a new tattoo design (20-60 mm, default 35, an edit keeps its size; colour=True uses palette inks; decompose=True uses AI layer separation), or set edit_design to tweak an existing generated design without starting over. subject is the visitor's own few words (e.g. 'parrot', or the change they want): the station adds a simple drawable style, and added detail only makes the drawing denser and slower. A new design may come as several `options`, shown side by side for the person to pick from.",
         annotations=MUTATING,
         structured_output=True,
     )
-    def make_design(subject: str, size_mm: int = 35, colour: bool = False) -> MakeDesignResult:
-        res = backend.make_design(subject=subject, size_mm=size_mm, colour=colour)
-        return _record_call(log, "make_design", {"subject": subject, "size_mm": size_mm, "colour": colour}, res)
+    def make_design(
+        subject: str,
+        size_mm: int | None = None,
+        colour: bool = False,
+        decompose: bool = False,
+        edit_design: str | None = None,
+        site_id: str | None = None,
+    ) -> MakeDesignResult:
+        if edit_design:
+            res = backend.edit_design(design=edit_design, instruction=subject, size_mm=size_mm, colour=colour or None)
+        else:
+            res = backend.make_design(
+                subject=subject, size_mm=35 if size_mm is None else size_mm, colour=colour, decompose=decompose, site_id=site_id
+            )
+        return _record_call(
+            log, "make_design",
+            {"subject": subject, "size_mm": size_mm, "colour": colour, "decompose": decompose,
+             "edit_design": edit_design, "site_id": site_id},
+            res,
+        )
 
     @server.tool(
         name="palette",
-        description="Read palette ink caps (no args) or update changed caps (e.g. assignments='water=CUP black=L2 red=M2@6', drop='S1').",
+        description=(
+            "Read palette ink caps (no args) or update changed caps. Caps are L1–L3, M1–M4, S1–S10 and CUP "
+            "(e.g. assignments='water=CUP black=L2 red=M2@6', drop='S1'). "
+            "drop is for a cap taken off the rig; the ink none marks a cap left in place but empty."
+        ),
         annotations=MUTATING,
         structured_output=True,
     )
@@ -238,15 +467,58 @@ def _register_design_and_palette_tools(
         res = backend.milestone(name=name, note=note, at=at)
         return _record_call(log, "milestone", {"name": name, "note": note, "at": at}, res)
 
+    @server.tool(
+        name="constellation",
+        description=(
+            "The sticker patches on the person's arm or leg at the chosen body site, which the robot learns by itself "
+            "(the robot state's limb); moves nothing. An operator's: 'status' for what is learned and in view, "
+            "'forget' when the person changes; 'enroll' (about 20 s) and 'measure' (about 5 s, the arm landed) "
+            "redo the learning by hand."
+        ),
+        annotations=MUTATING,
+        structured_output=True,
+    )
+    def constellation(action: ConstellationAction = "status") -> ConstellationResult:
+        return _record_call(log, "constellation", {"action": action}, backend.constellation(action=action))
+
 
 def _register_motion_tools(
     server: MCPServer,
     backend: RobotBackend,
     gate: ApprovalGate,
     log: list[dict[str, Any]],
+    desk: ScanDesk,
 ) -> None:
-    _register_draw_and_stop_tools(server, backend, gate, log)
+    _register_draw_and_stop_tools(server, backend, gate, log, desk)
+    _register_ultrasound_scan_tool(server, desk, log)
     _register_calibrate_and_power_tools(server, backend, gate, log)
+
+
+def _register_ultrasound_scan_tool(server: MCPServer, desk: ScanDesk, log: list[dict[str, Any]]) -> None:
+    async def ultrasound_scan(
+        action: UltrasoundScanAction = "status",
+        site_id: str | None = None,
+        ctx: Context | None = None,
+    ) -> UltrasoundScanResult:
+        if action == "start":
+            result = await desk.start(site_id, ctx=ctx)
+        else:
+            result = await (desk.stop() if action == "stop" else desk.status())
+        return _record_call(log, "ultrasound_scan", {"action": action, "site_id": site_id}, result)
+
+    # The schema lists the sites that have a scan plan. The desk checks them, so a wrong one is refused in plain words.
+    ultrasound_scan.__annotations__["site_id"] = Annotated[
+        str | None, WithJsonSchema({"anyOf": [{"type": "string", "enum": list(desk.sites)}, {"type": "null"}]}),
+    ]
+    server.tool(
+        name="ultrasound_scan",
+        description=(
+            "Start (site_id required: the part the person named; the probe presses it; operator approval), narrate, or "
+            "stop an ultrasound scan. It takes minutes: read the status once, then answer. No medical claims."
+        ),
+        annotations=MUTATING,
+        structured_output=True,
+    )(ultrasound_scan)
 
 
 def _register_draw_and_stop_tools(
@@ -254,6 +526,7 @@ def _register_draw_and_stop_tools(
     backend: RobotBackend,
     gate: ApprovalGate,
     log: list[dict[str, Any]],
+    desk: ScanDesk,
 ) -> None:
     @server.tool(
         name="draw",
@@ -278,17 +551,25 @@ def _register_draw_and_stop_tools(
             "resume": resume,
             "from_stroke": from_stroke,
         }
-        early, summary = backend.prepare_draw(
-            design, in_air=in_air, dry_dips=dry_dips, long_ok=long_ok, resume=resume, from_stroke=from_stroke
+        early, summary, plan = await asyncio.to_thread(
+            backend.prepare_draw, design, in_air=in_air, dry_dips=dry_dips, long_ok=long_ok, resume=resume,
+            from_stroke=from_stroke,
         )
         if early is not None:
             return _record_call(log, "draw", args, early)
+        if plan is None:
+            unprepared = DrawResult(
+                ok=False, status="refused", design=design, message="The drawing was not prepared.", exit_code=3,
+            )
+            return _record_call(log, "draw", args, unprepared)
         decision = await gate.request("draw", summary, ctx)
         if not decision.approved:
+            backend.discard_draw_plan(plan)
             refused = DrawResult(ok=False, status=decision.status, design=design, message=decision.reason, exit_code=3)  # type: ignore[arg-type]
             return _record_call(log, "draw", args, refused)
-        res = backend.execute_draw(
-            design, in_air=in_air, dry_dips=dry_dips, long_ok=long_ok, resume=resume, from_stroke=from_stroke
+        res = await asyncio.to_thread(
+            backend.execute_draw, design, in_air=in_air, dry_dips=dry_dips, long_ok=long_ok, resume=resume,
+            from_stroke=from_stroke, plan=plan,
         )
         return _record_call(log, "draw", args, res)
 
@@ -299,7 +580,9 @@ def _register_draw_and_stop_tools(
         structured_output=True,
     )
     async def stop_or_land(ctx: Context | None = None) -> StopOrLandResult:
-        early, needs_approval, summary = backend.prepare_stop_or_land()
+        if desk.starting:
+            return _record_call(log, "stop_or_land", {}, await desk.stop_start())
+        early, needs_approval, summary = await asyncio.to_thread(backend.prepare_stop_or_land)
         if early is not None:
             return _record_call(log, "stop_or_land", {}, early)
         if needs_approval:
@@ -307,7 +590,8 @@ def _register_draw_and_stop_tools(
             if not decision.approved:
                 refused = StopOrLandResult(ok=False, status=decision.status, message=decision.reason, exit_code=3)  # type: ignore[arg-type]
                 return _record_call(log, "stop_or_land", {}, refused)
-        return _record_call(log, "stop_or_land", {}, backend.execute_stop_or_land(land=needs_approval))
+        res = await asyncio.to_thread(backend.execute_stop_or_land, land=needs_approval)
+        return _record_call(log, "stop_or_land", {}, res)
 
 
 def _register_calibrate_and_power_tools(
@@ -316,26 +600,87 @@ def _register_calibrate_and_power_tools(
     gate: ApprovalGate,
     log: list[dict[str, Any]],
 ) -> None:
+    refused = calibration.LastRefusal()
+
     @server.tool(
         name="calibrate",
-        description="Run full rig calibration (~45 min) or resume from a failed step. Requires operator approval.",
+        description=(
+            "Calibrate. By default it runs only what is due and says why; what= names one part to redo. check: what is "
+            "due and when each was measured, moving nothing. Self-service: explain_fault, restart_stack, guide_tool_swap "
+            "(target marker or ultrasound_probe; apply=True records it: do so once they say the tool is on). "
+            "resume_from: a tattoo pen's own steps. Motion needs approval."
+        ),
         annotations=MUTATING,
         structured_output=True,
     )
-    async def calibrate(resume_from: CALIBRATE_STEPS | None = None, ctx: Context | None = None) -> CalibrateResult:
-        label = f"resume calibration from {resume_from}" if resume_from else "full calibration (~45 min)"
-        decision = await gate.request("calibrate", label, ctx)
+    async def calibrate(
+        action: CalibrateAction = "calibrate",
+        what: CalibrateWhat = "due",
+        resume_from: CALIBRATE_STEPS | None = None,
+        target: ToolSwapTarget | None = None,
+        apply: bool = False,
+        ctx: Context | None = None,
+    ) -> CalibrateResult:
+        args = {"action": action, "what": what, "resume_from": resume_from, "target": target, "apply": apply}
+        ready = await asyncio.to_thread(_calibrate_or_answer, backend, refused, action, what, resume_from, target, apply)
+        if isinstance(ready, CalibrateResult):
+            return _record_call(log, "calibrate", args, ready)
+        decision = await gate.request("calibrate", ready[0], ctx)
         if not decision.approved:
-            refused = CalibrateResult(
+            declined = CalibrateResult(
                 ok=False,
                 status=decision.status,  # type: ignore[arg-type]
                 resume_from=resume_from,
+                action=action,
                 message=decision.reason,
+                spoken=decision.reason,
                 exit_code=3,
             )
-            return _record_call(log, "calibrate", {"resume_from": resume_from}, refused)
-        return _record_call(log, "calibrate", {"resume_from": resume_from}, backend.execute_calibrate(resume_from=resume_from))
+            return _record_call(log, "calibrate", args, declined)
+        return _record_call(log, "calibrate", args, await asyncio.to_thread(ready[1]))
 
+    _register_rig_power_and_off_tools(server, gate, backend, log)
+
+
+def _calibrate_or_answer(
+    backend: RobotBackend,
+    refused: calibration.LastRefusal,
+    action: CalibrateAction,
+    what: CalibrateWhat,
+    resume_from: str | None,
+    target: ToolSwapTarget | None,
+    apply: bool,
+) -> CalibrateResult | tuple[str, Callable[[], CalibrateResult]]:
+    """The answer, when nothing is to be approved; else what a person approves, and what then runs."""
+    if action == "explain_fault":
+        return refused.explained() or backend.explain_fault()
+    if action == "restart_stack":
+        return "restart the drawing software", backend.restart_stack
+    if action == "guide_tool_swap":
+        return _tool_swap(backend, target, apply)
+    chosen = calibration.plan(backend, action, what, resume_from)
+    return chosen if isinstance(chosen, CalibrateResult) else (chosen.label, lambda: refused.note(calibration.run(backend, chosen)))
+
+
+def _tool_swap(
+    backend: RobotBackend, target: ToolSwapTarget | None, apply: bool,
+) -> CalibrateResult | tuple[str, Callable[[], CalibrateResult]]:
+    if target is None:
+        spoken = "Say whether to fit the marker or the ultrasound probe."
+        return CalibrateResult(
+            ok=False, status="refused", action="guide_tool_swap", spoken=spoken, message=spoken, exit_code=2,
+        )
+    if not apply:
+        return backend.guide_tool_swap(target, apply=False)
+    return f"record the fitted {target} after the swap", lambda: backend.guide_tool_swap(target, apply=True)
+
+
+def _register_rig_power_and_off_tools(
+    server: MCPServer,
+    gate: ApprovalGate,
+    backend: RobotBackend,
+    log: list[dict[str, Any]],
+) -> None:
     @server.tool(
         name="rig_power",
         description=(
@@ -357,7 +702,7 @@ def _register_calibrate_and_power_tools(
                     exit_code=3,
                 )
                 return _record_call(log, "rig_power", {"action": action}, refused)
-        return _record_call(log, "rig_power", {"action": action}, backend.rig_power(action=action))
+        return _record_call(log, "rig_power", {"action": action}, await asyncio.to_thread(backend.rig_power, action=action))
 
     @server.tool(
         name="power_off",
@@ -370,7 +715,7 @@ def _register_calibrate_and_power_tools(
         if not decision.approved:
             refused = PowerOffResult(ok=False, status=decision.status, message=decision.reason, exit_code=3)  # type: ignore[arg-type]
             return _record_call(log, "power_off", {}, refused)
-        return _record_call(log, "power_off", {}, backend.execute_power_off())
+        return _record_call(log, "power_off", {}, await asyncio.to_thread(backend.execute_power_off))
 
 
 def _register_sim_tools(server: MCPServer, backend: RobotBackend, log: list[dict[str, Any]]) -> None:
@@ -402,7 +747,7 @@ def _register_sim_tools(server: MCPServer, backend: RobotBackend, log: list[dict
 
 def inspect_schema_budget(bundle: TatbotMCPBundle) -> dict[str, Any]:
     """Measure tool count, exact serialized JSON bytes, and approximate schema token cost."""
-    tools = bundle.server._tool_manager.list_tools()  # noqa: SLF001
+    tools = bundle.server._tool_manager.list_tools()
     specs = [
         {
             "name": t.name,

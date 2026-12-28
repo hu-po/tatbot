@@ -1,21 +1,20 @@
 ---
 summary: Public safety scope for the hardware e-stop interface
 tags: [safety, hardware]
-updated: 2026-11-19
+updated: 2026-12-10
 audience: [dev, contributor]
 ---
 
 # E-stop
 
-The e-stop is a fail-safe input shared by motion-capable components. A valid
-heartbeat is required before a production motion entry point may command an
-arm; a pressed, disconnected, malformed, or timed-out signal must stop motion.
+The e-stop is a fail-safe input shared by motion-capable components. The
+drawing driver reads the heartbeat over serial or UDP.
 
 ## Public contract
 
-- The stop path fails closed: loss of signal is treated as a stop.
-- Motion consumers must hold or safely retract according to their local
-  hardware contract; they must not continue stale targets.
+- The driver requires a fresh heartbeat with a stable released state for motion.
+- On a stable press or heartbeat timeout, the driver latches a hold at the
+  arm's measured joint positions. Releasing the button alone leaves the hold in place.
 - Recovery must re-seed command state from measured state before resuming.
 - The e-stop is a motion stop, not a guarantee that power is removed.
 
@@ -31,10 +30,10 @@ uses, without opening the serial device or UDP port a second time. It reports
 `ok` only when the stack runs a live e-stop reader (`serial` or `udp`), a valid
 heartbeat has been heard and is fresh (`estop_ok` true, `estop_age_s >= 0`),
 and the drawing arm is not latched. A stopped or silent e-stop (`estop_ok`
-false) or a latched drawing arm is reported as `failed`. When the stack is
-down, publishes no `SafetyState` for the drawing arm, or runs with
-`estop=none`, the row is reported as `unknown` (`no stack: e-stop unknown` when
-the stack is down), never `ok`. On nodes without the `ros` role,
+false) or a latched drawing arm is reported as `failed`, even with
+`estop=none`. With `estop=none`, an unlatched arm reporting `estop_ok` true
+is `unknown`. A missing stack or drawing-arm `SafetyState` also gives
+`unknown`. On nodes without the `ros` role,
 `estop_heartbeat` is `not_applicable`. This row is observability only and is
 never an input to the motion safety path.
 
@@ -43,16 +42,13 @@ never an input to the motion safety path.
 A single button can stop more than one arm. The palette Raspberry Pi reads the
 button's normally-closed contact and sends the same `EST1 <seq> <state>` frame,
 one per UDP datagram at 100 Hz, to every reader, including the ROS 2 drawing
-driver. Each reader:
-
-- accepts datagrams only from the relay's address; anything else is silence,
-  never a release;
-- drops a reordered or replayed frame while the stream is fresh, and re-seeds
-  the sequence after silence;
-- decides on three agreeing frames, like the serial path;
-- treats silence longer than the relay path's budget (0.15 s) as a stop.
-
-A datagram lost on the way to a reader stops that reader's arm.
+driver. The driver accepts well-formed frames from the relay's address. While
+the stream is fresh, it accepts increasing sequence numbers, including gaps.
+It changes the button state after three agreeing accepted frames. A lost,
+malformed or reordered datagram leaves the freshness timer running from the
+last accepted frame. Once that frame is more than 0.15 s old, the driver
+reports a stop. After a timeout it accepts a new sequence and needs three
+agreeing frames to establish the button state again.
 
 The tattoo machine's power switch on the same Pi is a reader too, over the
 Pi's loopback. The e-stop freezes the arms but never cuts power, and a machine

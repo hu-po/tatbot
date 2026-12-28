@@ -54,6 +54,39 @@ fn gray_frame(width: u32, height: u32, bytes: Vec<u8>) -> (CameraCalibration, cr
 }
 
 #[test]
+fn each_tag_of_a_two_edge_target_gets_a_planar_pose_at_its_own_edge() {
+    let mut file = inventory::inventory_file();
+    file["targets"]["marker"]["ids"] = serde_json::json!([3, 5]);
+    file["targets"]["marker"]["edge_m_by_id"] = serde_json::json!({"5": 0.015});
+    let inventory = inventory::load(&file).unwrap();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/tests/fixtures/fiducials/mixed.png");
+    let image = image::open(path).unwrap().to_luma8();
+    let (camera, frame) = gray_frame(image.width(), image.height(), image.into_raw());
+    let mut detector = AprilTagDetectorFactory::new(&inventory, None, Some(1.0))
+        .unwrap()
+        .build(1)
+        .unwrap();
+    let found = detector.detect_frame(&camera, &frame).unwrap();
+    assert_eq!(
+        found.iter().map(|d| d.tag_id).collect::<BTreeSet<_>>(),
+        BTreeSet::from([3, 5])
+    );
+    for detection in found {
+        // Each tag spans 240 px at fx 900: its planar pose stands 900 * edge / 240 away.
+        let edge = inventory.target("marker").unwrap().edge_of(detection.tag_id);
+        assert!(
+            detection
+                .camera_from_tag_candidates
+                .iter()
+                .any(|pose| (pose.translation.z - 900.0 * edge / 240.0).abs() < 0.002),
+            "tag {} at {edge} m",
+            detection.tag_id
+        );
+    }
+}
+
+#[test]
 fn invalid_byte_count_precedes_invalid_roi_and_valid_payload_checks_each_axis() {
     let mut detector = detector();
     let (camera, mut frame) = gray_frame(16, 12, vec![0; 191]);

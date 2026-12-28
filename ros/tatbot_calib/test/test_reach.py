@@ -43,13 +43,15 @@ def test_the_wrist_detects_a_post_at_the_second_camera(kin):
     assert reach.wrist_clearance(kin, q, bodies, []) == math.inf
 
 
-def test_the_xarms_wrist_bodies_are_its_cube_its_cameras_and_its_models_links():
+def test_the_xarms_wrist_bodies_are_its_hubs_tags_its_cameras_and_its_models_links():
     from tatbot_description import robot_description
 
     xarm = tatbot_motion.Kinematics(robot_description(None, arms=("xarm",)), "xarm")
     bodies = dict(reach.wrist_bodies(xarm, "xarm"))
-    assert {"xarm/wrist_tag5", "xarm/wrist_tag30", "xarm/wrist_tag4", "xarm/realsense1_link", "xarm/realsense2_link",
-            "xarm/link7", "xarm/link6", "xarm/link5", "xarm/link4"} == set(bodies)
+    tags = {f"xarm/wrist_tag{tag}" for tag in (466, 467, 468, 418, 254, 264, 255, 263)}
+    assert tags | {"xarm/realsense1_link", "xarm/realsense2_link",
+                   "xarm/link7", "xarm/link6", "xarm/link5", "xarm/link4"} == set(bodies)
+    assert {bodies[name] for name in tags} == {reach.TAG_RADIUS_M}
     for name in bodies:   # every one is a frame of its description
         xarm.frame(reach.rest(xarm), name)
 
@@ -172,7 +174,7 @@ def test_a_hold_clear_of_the_stylus_goes_by_one_joint_move_and_one_near_it_by_th
                               halo.Halo(0.00135, 0.0004, 0.0007, 0.002), 0.0, kin)
     cal.motion, cal.bodies, cal.say = load_motion(), reach.wrist_bodies(kin, "xarm"), lambda text: None
     cal.clearance_m = float(cal.motion["probe"]["clearance_m"])
-    cal.ball_in_palette = station.ball_in_palette(repo_root(None) / "urdf" / "palette.urdf")
+    cal.ball_in_palette = station.ball_in_palette(repo_root(None) / "urdf" / "merged_palette_v9.urdf")
     cal.station_pose = np.eye(4)
     cal.station_pose[:3, 3] = MOVED_BALL - cal.ball_in_palette
     cal.ball, cal.floor_z = MOVED_BALL.copy(), float(MOVED_BALL[2]) - 0.007
@@ -237,19 +239,16 @@ def test_a_heading_whose_way_from_rest_does_not_plan_is_not_chosen(kin, motion, 
 
 def test_the_heading_keeps_the_widest_clearance_to_the_post_before_the_widest_joint_margin(kin, motion):
     """2026-11-21, the rearranged rig: heading 0 kept the widest joint margin and cleared the overhead post, 23 mm
-    from the wrist, so it was chosen; -45 kept 103 mm. The clearance on the way and over the ball comes first."""
+    from the dual-D405 bracket, so it was chosen; -45 kept 103 mm. The clearance on the way and over the ball comes
+    first. On the hub the margin's own choice, -22.5, keeps the D405 on its -Y camera module 54 mm off the post; 45
+    keeps every wrist body 101 mm off it, at a narrower margin."""
     post, bodies = reach.overhead_post(REARRANGED_CAMERA), reach.wrist_bodies(kin, "xarm")
     free = reach.choose_heading(kin, "xarm", motion, REARRANGED_BALL, [], 0.0333)
-    upright = reach._standing(kin, halo.tool_pose(REARRANGED_BALL, 0.0), bodies, [post])
-    way = reach.approach_clearance(kin, motion, REARRANGED_BALL, 0.0, bodies, [post])
-    assert upright is not None and upright[0] > 1.0 and way is not None   # 0 deg still qualifies, as near as it is
-    at_zero = min(upright[1], way)
-    assert at_zero < 0.040
+    upright = reach._standing(kin, halo.tool_pose(REARRANGED_BALL, math.radians(free.deg)), bodies, [post])
+    way = reach.approach_clearance(kin, motion, REARRANGED_BALL, free.deg, bodies, [post])
+    assert upright is not None and way is not None   # the margin's choice still qualifies, as near as it is
+    near = min(upright[1], way)
+    assert near < 0.060
     chosen = reach.choose_heading(kin, "xarm", motion, REARRANGED_BALL, [], 0.0333, [post])
-    assert -75.0 <= chosen.deg <= -30.0 and chosen.clearance_m > at_zero + 0.050
+    assert chosen.deg == pytest.approx(45.0) and chosen.clearance_m > near + 0.040
     assert chosen.margin_rad < free.margin_rad
-    # The best joint margin depends on the URDF. Compare both ways past the same post.
-    upright_free = reach._standing(kin, halo.tool_pose(REARRANGED_BALL, math.radians(free.deg)), bodies, [post])
-    way_free = reach.approach_clearance(kin, motion, REARRANGED_BALL, free.deg, bodies, [post])
-    assert upright_free is not None and way_free is not None
-    assert chosen.clearance_m > min(upright_free[1], way_free) + 0.050

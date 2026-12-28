@@ -26,17 +26,17 @@ cannot enter the wrong target solve. Legacy numeric-only records omit IDs
 that are ambiguous in their frozen inventory.
 Same-family duplicates require an explicit ambiguity group and phase separation.
 
-Fiducial holders and calibration layouts (used by `tatbot ros calib overhead` and
-`tatbot lab`) are configured with `holder_tile.PRESETS` and `tile.json` records.
+Fiducial holders and calibration layouts (used by `tatbot ros calib overhead`)
+are configured with `holder_tile.PRESETS` and `tile.json` records.
 Calibration targets and tag placements for the rig live in `config/fiducials.json`.
 Constellation tracking uses individual `apriltag_36h11` markers anchored on the
 skin or mount (`ros/README.md`).
 
-The palette target is a world anchor, not an end-effector layout: one 36h11 tag
-on a flat seat on the palette's base top, turned 1.48° on that seat against
-the palette body. The `palette_tag_joint` in `urdf/palette.urdf` carries that
-measured turn, and the palette pose solve crosses it rather than assuming the
-tag is aligned with the body. See [palette](palette.md).
+The small palette (ultrasound palette v1) uses `palette` and the capped palette
+(merged palette v9) uses `inkcap_palette`. Each world anchor has its own ID.
+Each palette's URDF supplies the full `palette_tag_joint` transform, including
+the measured seat orientation. See [palette](palette.md) for the sticker
+assignments.
 
 The rinse target is a second world anchor: one 36h11 tag on the freestanding
 rinse holder. Each station fix reads it in the same frames as the palette's
@@ -54,3 +54,24 @@ The inventory is the source for tracking and station tags; see
 Given a wrist solve, `scripts/vision/export_wrist_tags.py` previews the layout
 JSON and the URDF block that carries its SHA-256 digest. With `--write`, it
 writes the displayed layout and block, then checks that the files agree.
+
+## Removable tool modules
+
+The outside sticker on the V8 paint marker holder is the `marker` target.
+A `tool_module` target takes its name from the tool datasheet's `hub_module`
+and belongs to the removable `xarm/hub_module` link. Its ID is reserved
+from the skin sticker pool and stays out of the fixed hub pose solve.
+Leave a sticker that carries a reserved ID off the skin: the trackers
+ignore it.
+
+Use `tatbot ros cartridge observe` for a fresh overhead reading. The JSON
+output includes the exposure timestamp and tag corners in image pixels.
+Rerun labels the module on the overhead image while its tag is visible.
+A loose module can also be in view, and an attached one can be hidden.
+Both the felt marker and UV paint stick use this holder. The observation
+leaves the fitted cartridge, tip calibration and wrist pose unchanged.
+
+The ultrasound probe's holder carries four 15 mm tags, the `probe` target.
+The robot model and the simulator draw them where `MODULE_TAGS` in
+`scripts/lib/hub_layout.py` places them. Every tag on the arm is drawn
+0.8 mm out of its measured pose, so it stands clear of the print under it.

@@ -115,9 +115,6 @@ export const DEFAULT_LEXICON = createLexicon(sitesJson as unknown as RawLexiconD
 export const INKLANG_VERSION: string = DEFAULT_LEXICON.version;
 export const SITES = DEFAULT_LEXICON.sites;
 export const ZONES = DEFAULT_LEXICON.zones;
-export const ASPECT_WORDS = DEFAULT_LEXICON.aspectWords;
-export const LATERALITY_WORDS = DEFAULT_LEXICON.lateralityWords;
-export const LEVEL_WORDS = DEFAULT_LEXICON.levelWords;
 
 export function isZone(id: string, lexicon: InkLangLexicon = DEFAULT_LEXICON): boolean {
   return id in lexicon.zones;

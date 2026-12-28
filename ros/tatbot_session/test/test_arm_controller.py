@@ -28,7 +28,7 @@ class Handle:
 def controller():
     io = ArmIO.__new__(ArmIO)
     sent, asked = [], []
-    io.arm, io.safety, io.goals = 'xarm', {}, None
+    io.arm, io.safety, io.goals, io._handoff = 'xarm', {}, None, None
     io.joint_names, io.measured = [f"xarm/joint{i}" for i in range(1, 8)], lambda: np.zeros(7)
     io.goal = lambda traj, first=0: traj
     io.clearance = lambda arm, q: asked.append(q) or None
@@ -126,7 +126,7 @@ def test_no_acceptance_fails_after_five_seconds_and_cancels_a_later_one(controll
                 r.io.clock.sleep(seconds)
             return done.is_set()
 
-        return SimpleNamespace(wait=wait), box
+        return SimpleNamespace(wait=wait, is_set=done.is_set), box
 
     monkeypatch.setattr(r.io, "_send", clocked_send)
     thread, result = run(r)
@@ -181,3 +181,126 @@ def test_every_safety_command_carries_the_guard_level_asked_last():
     io.write(guard_mode=3)
     io.write(unlatch=6.0)
     assert newest() == {'guard_mode': 3.0, 'unlatch': 6.0}
+
+
+def test_joint_state_and_gpio_callbacks_cache_indices_and_skip_idle_wakeups():
+    import threading
+
+    io = ArmIO.__new__(ArmIO)
+    io.arm = 'xarm'
+    io.joint_names = [f'xarm/joint{i}' for i in range(1, 8)]
+    io._cv = threading.Condition()
+    io.q, io.q_time, io._recording, io.safety, io._on_change = None, 0.0, None, {}, None
+
+    notifies = 0
+    real_notify_all = io._cv.notify_all
+
+    def counting_notify():
+        nonlocal notifies
+        notifies += 1
+        real_notify_all()
+
+    io._cv.notify_all = counting_notify
+    msg = SimpleNamespace(
+        name=['extra', *reversed(io.joint_names)],
+        position=[99.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0],
+        effort=[],
+        header=SimpleNamespace(stamp=SimpleNamespace(sec=1, nanosec=0)),
+    )
+    io.on_joint_state(msg)
+    assert np.allclose(io.q, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    assert io._joint_indices == (7, 6, 5, 4, 3, 2, 1)
+    assert notifies == 0  # no waiter: idle 400 Hz callback does not broadcast
+
+    # Reordered joint names invalidate and refresh the cached mapping.
+    msg2 = SimpleNamespace(
+        name=list(io.joint_names),
+        position=[10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0],
+        effort=[],
+        header=SimpleNamespace(stamp=SimpleNamespace(sec=2, nanosec=0)),
+    )
+    io.on_joint_state(msg2)
+    assert np.allclose(io.q, [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0])
+    assert io._joint_indices == (0, 1, 2, 3, 4, 5, 6)
+    assert notifies == 0
+
+    # Active waiter gets woken by _on_gpio and on_joint_state.
+    from tatbot_description import names
+
+    changes = []
+    io._on_change = lambda arm, before, state: changes.append((arm, state.get('latched')))
+    group = names.safety_gpio('xarm')
+    gpio_msg = SimpleNamespace(
+        interface_groups=['other', group],
+        interface_values=[
+            SimpleNamespace(interface_names=['x'], values=[0.0]),
+            SimpleNamespace(interface_names=['latched'], values=[1.0]),
+        ],
+    )
+    io._on_gpio(gpio_msg)
+    assert io._gpio_idx == 1 and io.safety == {'latched': 1.0}
+    assert changes == [('xarm', 1.0)] and notifies == 0
+
+    # With a real waiter, notify_all fires and wakes it cleanly.
+    woken = []
+    t = Thread(target=lambda: woken.append(io.wait(lambda: io.safety.get('latched') == 0.0, timeout=2.0)))
+    t.start()
+    while io._waiters == 0:
+        pass
+    gpio_msg2 = SimpleNamespace(
+        interface_groups=[group],
+        interface_values=[SimpleNamespace(interface_names=['latched'], values=[0.0])],
+    )
+    io._on_gpio(gpio_msg2)
+    t.join(2.0)
+    assert woken == [True] and notifies >= 1 and io._gpio_idx == 0 and io._waiters == 0
+
+
+def test_track_jsonl_writes_offload_to_executor_pool_and_flush(tmp_path):
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tatbot_session.track import Tracker
+
+    tracker = Tracker.__new__(Tracker)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        tracker.ex = SimpleNamespace(run_dir=tmp_path, _writes=pool)
+        tracker._write_track_row({"op": "s1", "rms_m": 0.00012})
+        tracker._write_track_row({"op": "s2", "rms_m": 0.00015})
+        tracker.flush_track_log()
+    rows = [json.loads(line) for line in (tmp_path / "track.jsonl").read_text().splitlines()]
+    assert rows == [{"op": "s1", "rms_m": 0.00012}, {"op": "s2", "rms_m": 0.00015}]
+
+
+def test_arm_io_q_at_interpolates_joint_history_and_bounds_ring():
+    import collections
+    import threading
+
+    io = ArmIO.__new__(ArmIO)
+    io.arm = 'xarm'
+    io.joint_names = [f'xarm/joint{i}' for i in range(1, 8)]
+    io._cv = threading.Condition()
+    io._q_history = collections.deque(maxlen=400)
+    io.q, io.q_time, io._recording, io.safety, io._on_change = None, 0.0, None, {}, None
+
+    now = [10.0]
+    io.clock = SimpleNamespace(now=lambda: now[0])
+    assert io.q_at(10.0) is None
+
+    for k in range(5):
+        now[0] = 10.0 + 0.01 * k
+        msg = SimpleNamespace(
+            name=list(io.joint_names),
+            position=[float(k) * (j + 1) for j in range(7)],
+            effort=[],
+            header=SimpleNamespace(stamp=SimpleNamespace(sec=10, nanosec=k * 10_000_000)),
+        )
+        io.on_joint_state(msg)
+
+    # Exact midpoint interpolation between k=1 (t=10.01) and k=2 (t=10.02)
+    q_mid = io.q_at(10.015)
+    assert np.allclose(q_mid, [1.5 * (j + 1) for j in range(7)])
+    # Clamps to newest when t >= latest
+    assert np.allclose(io.q_at(10.50), [4.0 * (j + 1) for j in range(7)])
+    # Returns None when t predates oldest sample
+    assert io.q_at(9.99) is None

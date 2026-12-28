@@ -32,7 +32,10 @@ def test_borrowed_dip_values_are_refused_for_a_design_and_drawn_only_when_allowe
     plain = tatbot_ink.compile(path, repo=repo, inks_path=inks)
     assert 'dip_card' not in plain['resources'][0]
     card(repo, {'status': 'borrowed', 'from': ['round-5']})
-    with pytest.raises(CompileError, match=r"round-3: the dip values .* are another cartridge's.*--dip-card"):
+    with pytest.raises(
+        CompileError,
+        match=r"round-3: the dip values .* are another cartridge's.*Measure its dip card first.*--allow-borrowed-dip",
+    ):
         tatbot_ink.compile(path, repo=repo, inks_path=inks)
     allowed = tatbot_ink.compile(path, repo=repo, inks_path=inks, allow_borrowed_dip=True)
     assert allowed['resources'][0]['dip_card'] == 'borrowed' and allowed['resources'][0]['dip'] == plain['resources'][0]['dip']

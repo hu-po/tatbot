@@ -1,15 +1,18 @@
 """Page setup, wrist locate, gauge holds, and surface fitting mixin for ArmExecutor."""
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import json
 import math
 import numbers
 import os
+import threading
 from pathlib import Path
 
 import numpy as np
+from tatbot_contracts.ros_program import works_on_person
 from tatbot_description import names
 
 from tatbot_session import (
@@ -19,8 +22,10 @@ from tatbot_session import (
     gauge,
     geometry,
     hold_record,
+    limb_constellation,
     ready,
     rules,
+    state,
     track,
 )
 from tatbot_session.executor_common import (
@@ -42,6 +47,7 @@ from tatbot_session.ports import Event
 class _PageMixin:
     # --- page ----------------------------------------------------------------------------------
     PAGE_FIRST_WAIT_S = 10.0   # a page message after a stack restart; page.wait_s extends it for a lost print
+    LIMB_PATCH_WAIT_S = 60.0   # a person turning a limb until the overhead sees its other sticker patch
 
     def _wait_page(self, ledger=None, clear: bool = False, last: dict | None = None, *,
                    after_retract: bool = False) -> tuple[np.ndarray, dict] | None:
@@ -78,6 +84,16 @@ class _PageMixin:
             raise RuntimeError(f"{stale}; give the overhead cameras a clear view of the page, then draw again")
         return camera
 
+    # A gel pad on the skin (`pad_m`, ros_program.pad_m) puts the lens that much over what the cameras and the stickers
+    # place. The page in use is its top, so every standoff, ready pose, touch start and the plan-time depth bound count
+    # from there; self.overhead and the stickers stay on the skin. A page measured by touches has its pad in it already.
+    def _on_pad(self, skin: np.ndarray) -> np.ndarray:
+        """The page on top of the goal's gel pad, from the page on the skin."""
+        return skin @ geometry.translation([0.0, 0.0, self.pad_m]) if self.pad_m else skin
+
+    def _pad_record(self) -> dict:
+        return {"pad_m": self.pad_m} if self.pad_m else {}
+
     # A curved page starts on the overhead's pose of it, and its tilt is read from the print's markers: under
     # geometry.TILT_MARKERS that tilt is noise. Round a bottle the overhead read two 12 px markers in one frame of five:
     # one set-up's page 35 deg from the base's z put the first hold's skin 72 deg off it, its first hover 5.1 mm off and
@@ -110,21 +126,10 @@ class _PageMixin:
         """Load constellation AprilTag 36h11 ID pool and edge sizes from config/fiducials.json."""
         from tatbot_description import repo_root
 
+        from tatbot_session.wrist_alignment import fiducial_config
+
         repo = Path(getattr(self, "repo", None) or repo_root(None))
-        cfg_path = repo / "config" / "fiducials.json"
-        if not cfg_path.is_file():
-            cfg_path = Path(repo_root(None)) / "config" / "fiducials.json"
-        data = json.loads(cfg_path.read_text())
-        cfg = data.get("constellation") or {}
-        allowed: set[int] = set()
-        for lo, hi in cfg.get("id_ranges") or [[100, 586]]:
-            allowed.update(range(max(0, int(lo)), int(hi) + 1))
-        excluded = {int(i) for i in cfg.get("excluded_ids") or (0, 1, 4, 5, 30)}
-        for target in (data.get("targets") or {}).values():
-            excluded.update(int(i) for i in target.get("ids") or ())
-        edge_sizes = [float(v) for v in (cfg.get("edge_sizes_m") or [0.012, 0.020])]
-        default_edge = float(cfg.get("default_edge_m", 0.012))
-        return allowed - excluded, edge_sizes, default_edge
+        return fiducial_config(repo if (repo / "config" / "fiducials.json").is_file() else Path(repo_root(None)))
 
     @staticmethod
     def _detect_overhead_rgbd(
@@ -193,6 +198,57 @@ class _PageMixin:
                 out[int(mid)] = pts_b
         return out
 
+    OVERHEAD_MAX_RANGE_M = 1.0
+
+    def _overhead_max_range_m(self) -> float:
+        const = ((getattr(self, "stack", None) or {}).get("page") or {}).get("constellation") or {}
+        return float(const.get("max_overhead_range_m", self.OVERHEAD_MAX_RANGE_M))
+
+    def _filter_overhead_corners(
+        self,
+        corners: dict,
+        allowed_ids: set[int] | None,
+        *,
+        enrolled_ids: set[int] | None = None,
+        log_drops: bool = True,
+    ) -> dict[int, np.ndarray]:
+        """Keep overhead markers within allowed/enrolled IDs and the arm workspace range."""
+        valid_ids = allowed_ids
+        if enrolled_ids:
+            valid_ids = (valid_ids & enrolled_ids) if valid_ids else set(enrolled_ids)
+        max_range_m = self._overhead_max_range_m()
+        kept: dict[int, np.ndarray] = {}
+        dropped: list[tuple[int, str]] = []
+        for mid, c in corners.items():
+            key = int(mid)
+            if valid_ids is not None and key not in valid_ids:
+                dropped.append((key, "unenrolled" if enrolled_ids else "unallowed"))
+                continue
+            arr = np.asarray(c, float)
+            if arr.shape != (4, 3) or not np.all(np.isfinite(arr)):
+                dropped.append((key, "nonfinite"))
+                continue
+            dist = float(np.linalg.norm(arr.mean(axis=0)))
+            if dist > max_range_m:
+                dropped.append((key, f"{dist:.2f}m>{max_range_m:.2f}m"))
+                continue
+            kept[key] = arr
+        if dropped and log_drops and hasattr(self, "event"):
+            sig = tuple(sorted(dropped))
+            if self._overhead_strays_said != sig:
+                self._overhead_strays_said = sig
+                desc = ", ".join(f"{m} ({why})" for m, why in sig)
+                self.event(Event.KIND_PAGE, f"constellation overhead dropped stray marker(s): {desc}")
+        return kept
+
+    def _either_reader(self, obs) -> dict[int, np.ndarray]:
+        """An overhead reading's stickers as its detector or its curved-sticker model read them, the model at any
+        page.track.curved_weight and weighed by it where both did: the detector alone read a still forearm's elbow
+        sticker in 1 of 37 messages, and its wrist sticker under a window's reflection in none of 71, the model both in
+        all (2026-12-26)."""
+        weight = float((self.stack["page"].get("track") or {}).get("curved_weight", 0.0))
+        return dataclasses.replace(obs, curved_weight=weight).blended().corners_base
+
     def _pool_constellation_overhead(
         self,
         node,
@@ -206,22 +262,40 @@ class _PageMixin:
         deadline = self.clock.now() + pool_s
         while True:
             rows = node.measured_constellations(self.arm, poll_since)
-            seen_ids = {
-                int(m)
+            filtered_rows = [
+                self._filter_overhead_corners(self._either_reader(row_obs), allowed_ids, log_drops=False)
                 for _, row_obs in rows
-                for m in row_obs.corners_base
-                if int(m) in allowed_ids
-            }
+            ]
+            seen_ids = {m for frame in filtered_rows for m in frame}
             if self.clock.now() >= deadline or (len(rows) >= 3 and len(seen_ids) >= 6):
                 break
             self.clock.sleep(0.1)
         buckets: dict[int, list[np.ndarray]] = {}
+        together: set[tuple[int, int]] = set()
         for _, row_obs in rows:
-            for m, c in row_obs.corners_base.items():
-                mid = int(m)
-                if mid in allowed_ids:
-                    buckets.setdefault(mid, []).append(np.asarray(c, float).reshape(4, 3))
-        return {m: np.median(np.stack(vals, axis=0), axis=0) for m, vals in sorted(buckets.items())}
+            kept = self._filter_overhead_corners(self._either_reader(row_obs), allowed_ids)
+            together |= {(a, b) for a in kept for b in kept}
+            for m, c in kept.items():
+                buckets.setdefault(m, []).append(c)
+        found = {m: np.median(np.stack(vals, axis=0), axis=0) for m, vals in sorted(buckets.items())}
+        for m, (true, apart) in self._misread_ids(found, {k: len(v) for k, v in buckets.items()}, together).items():
+            del found[m]
+            self.event(Event.KIND_PAGE, f"constellation overhead dropped {m}: it stands {apart * 1e3:.1f} mm from {true}, "
+                       "read more often: one sticker misread")
+        return found
+
+    @staticmethod
+    def _misread_ids(found: dict[int, np.ndarray], reads: dict[int, int],
+                     together: set[tuple[int, int]]) -> dict[int, tuple[int, float]]:
+        """`{id: (true id, metres apart)}`: ids read on another's sticker, nearer its centre than half its edge, less
+        often than it and never in one picture with it (`together`: that is two stickers on skin that moved). Two stickers cannot overlap so; a misread code does (a neck's 210 read as 401, 2026-12-24)."""
+        out = {}
+        for m, c in found.items():
+            for true, at in found.items():
+                apart = float(np.linalg.norm(c.mean(axis=0) - at.mean(axis=0)))
+                if reads[true] > reads[m] and (m, true) not in together and apart < 0.5 * float(np.linalg.norm(at[1] - at[0])):
+                    out[m] = (true, apart)
+        return out
 
     def _capture_constellation_overhead(
         self,
@@ -241,7 +315,7 @@ class _PageMixin:
                     pooled = self._pool_constellation_overhead(node, allowed_ids, since=since, pool_s=pool_s)
                     if pooled:
                         return pooled
-                filtered = {int(m): np.asarray(c, float) for m, c in obs.corners_base.items() if int(m) in allowed_ids}
+                filtered = self._filter_overhead_corners(self._either_reader(obs), allowed_ids)
                 if filtered:
                     return filtered
         if not hasattr(self, "repo") or node is None or not hasattr(node, "base_from_world"):
@@ -254,14 +328,15 @@ class _PageMixin:
                 shot = camera.capture(int(self.clock.utc() * 1e9), timeout_s=max(2.0, timeout_s))
             finally:
                 camera.close()
-        except Exception:  # noqa: BLE001 - overhead RGB-D fallback unavailable
+        except Exception:
             return {}
         base = node.base_from_world(self.arm)
-        return {} if base is None else self._detect_overhead_rgbd(shot, base, allowed_ids, edge_sizes_m)
+        raw = {} if base is None else self._detect_overhead_rgbd(shot, base, allowed_ids, edge_sizes_m)
+        return self._filter_overhead_corners(raw, allowed_ids) if raw else {}
 
     def _constellation_wrist_active(self) -> bool:
-        """Whether wrist camera capture is available for constellation setup / re-lock."""
-        if getattr(self, "_cam", None) is not None or getattr(self, "wrist_port", None) is not None:
+        """Whether wrist camera capture is available for constellation setup (including peripheral cameras on probes)."""
+        if self._cam is not None or getattr(self, "wrist_port", None) is not None:
             return True
         return bool(hasattr(self, "wrist_on") and self.wrist_on())
 
@@ -278,7 +353,7 @@ class _PageMixin:
         """Load session camera gauge calibration if present and matching the fitted tool, else `{}`."""
         try:
             path = gauge.calibration_path(self.arm)
-        except Exception:  # noqa: BLE001
+        except Exception:
             return {}
         if not path.exists():
             return {}
@@ -286,14 +361,14 @@ class _PageMixin:
             cal = json.loads(path.read_text())
         except (OSError, ValueError):
             return {}
-        fitted = getattr(self, "tool_id", "") or ""
+        fitted = self.tool_id or ""
         if not fitted and hasattr(self, "repo"):
             try:
                 fitted = config.fitted_tool(self.repo, self.arm)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 fitted = ""
         if fitted and cal.get("measured_with") and cal.get("measured_with") != fitted:
-            return {}
+            return track.hand_eye_only_cal(cal) or {}
         return cal
 
     @staticmethod
@@ -311,19 +386,24 @@ class _PageMixin:
             }
         return meta
 
+    def _constellation_primary_role(self):
+        from tatbot_session import inspect as ins
+
+        return (self.stack["page"].get("locate") or {}).get("camera") or ins.session_role() or "wrist_1"
+
     def _capture_constellation_camera_set(self, cam_dev, q: np.ndarray, frames_n: int) -> list[tuple]:
         """Grab primary (`wrist_1`) and optional further (`wrist_2`) frames at pose `q`."""
         from tatbot_session import inspect as ins
 
         entries: list[tuple] = []
-        primary_role = (self.stack["page"].get("locate") or {}).get("camera") or ins.session_role() or "wrist_1"
+        primary_role = self._constellation_primary_role()
         try:
             colors, depths = cam_dev.grab_both(frames_n, fresh=True)
             raw_depth = list(getattr(cam_dev, "raw_depth", []) or [])
             depth = raw_depth[-1] if raw_depth else (depths[-1] if depths else None)
             meta = self._constellation_cam_meta(cam_dev, getattr(cam_dev, "depth_metadata", None))
             entries.append((primary_role, self._constellation_primary_cal(),
-                            self.kin.frame(q, ins.camera_frame(self.arm)), colors[-1], depth, meta))
+                            self.kin.frame(q, ins.camera_frame(self.arm, role=primary_role)), colors[-1], depth, meta))
         except RuntimeError as error:
             self.event(Event.KIND_PAGE, f"constellation {primary_role} capture failed: {error}")
         for view, _other, (colors, depths, meta) in self._further_frames(None, q, frames_n, allow_uncalibrated=True):
@@ -353,7 +433,17 @@ class _PageMixin:
             shown = track._detect_constellation_markers(bgr, allowed_ids)
             if not shown:
                 continue
-            cam_pose = track._constellation_camera_pose({"tcp": tcp, "cal": cal, "base_from_camera": urdf_pose})
+            job = {"tcp": tcp, "cal": cal, "base_from_camera": urdf_pose}
+            if curved.mount_from_camera(cal) is not None:
+                mount = curved.tool_mount_pose(self.kin, self.arm, q)
+                if mount is not None:
+                    job["base_from_mount"] = mount
+            if (role == self._constellation_primary_role() and cal.get("tip_cam_m") is not None
+                    and curved.mount_from_camera(cal) is None and self._curved()):
+                # Setup views establish a fresh page, so apply only the mounting calibration turn here,
+                # not the surface fit's tilt.
+                job.update(curved=True, read_turn_cam=curved.load_turn(self.arm, role=role))
+            cam_pose = track._constellation_camera_pose(job)
             ci = (meta or {}).get("color_intrinsics") or {}
             if cam_pose is None or "k" not in ci:
                 continue
@@ -372,8 +462,8 @@ class _PageMixin:
         if not ins.view_clear(self.kin, q_t, cam, margin_rad=0.0667, clearance_m=clear,
                               body=body, body_clearance_m=ins.BODY_CLEARANCE_M, side=[], max_y=None):
             return False
-        prev_camera = getattr(self, "camera", None)
-        prev_surface = getattr(self, "surface_field", None)
+        prev_camera = self.camera
+        prev_surface = self.surface_field
         self.camera, self.surface_field = cam.copy(), None
         try:
             traj = self._transit(q_from, q_t, 0.5 * clear)
@@ -409,7 +499,7 @@ class _PageMixin:
         return ins.pen_down_reference(self.kin, solve_ik, plan, (0.0, 0.0), ready.default_seed(self.kin))
 
     def _constellation_heading_seed(self, cam: np.ndarray) -> tuple[np.ndarray | None, np.ndarray]:
-        if hasattr(self, "_ready_for") and hasattr(self, "motion") and hasattr(self, "run_dir"):
+        if hasattr(self, "_ready_for") and hasattr(self, "motion") and hasattr(self, "clock"):
             return self._ready_for(cam, None)
         q_upright = ready.default_seed(self.kin)
         heading = ready.pen_heading(self.kin, cam, (0.04, 0.04), 0.060, q_upright)
@@ -483,7 +573,7 @@ class _PageMixin:
         aim0 = ins.aim(self.kin, solve_ik, cam, (0.0, 0.0), seed, frame=frame, clearance_m=clear,
                        self_gap=self_gap, tilts_deg=(0, 10, 15, 20), distances_m=dists,
                        azimuths=np.radians(range(0, 360, 45)), rolls_deg=rolls,
-                       reference=ref, max_pen_tilt_deg=60.0, cube_up_m=0.0)
+                       reference=ref, max_pen_tilt_deg=60.0, tags_up_m=0.0)
         if aim0 is not None and self._constellation_view_ok(q_prev, aim0[0], cam, clear):
             return aim0[0]
         return None
@@ -605,11 +695,61 @@ class _PageMixin:
             aimed = ins.aim(self.kin, solve_ik, cam, (0.0, 0.0), q_prev, frame=frame, clearance_m=clear,
                             self_gap=self_gap, tilts_deg=(25, 30, 35, 40, 45, 50), distances_m=dists,
                             azimuths=np.radians([az]), rolls_deg=rolls,
-                            reference=ref, max_pen_tilt_deg=60.0, cube_up_m=0.0)
+                            reference=ref, max_pen_tilt_deg=60.0, tags_up_m=0.0)
             if aimed is not None and self._constellation_view_ok(q_prev, aimed[0], cam, clear):
                 planned.append((f"tilt-{az}", aimed[0]))
                 q_prev = aimed[0]
         return planned
+
+    def _scan_targets(self, cam: np.ndarray, cfg: dict, ov_corners: dict[int, np.ndarray]) -> list[tuple[str, np.ndarray]]:
+        """The wrist views a set-up scans the sheet from (_plan_constellation_view_targets); none when no view of it
+        can be reached, the overhead's stickers then placing it alone, two at least. A draw's set-up reads the
+        overhead again once they are planned, before the arm goes in for them (_stickers_left): they take seconds
+        to plan, and the sheet may have left."""
+        targets = self._plan_constellation_view_targets(cam, cfg, max_views=3)
+        if not targets:
+            if len(ov_corners) < 2:
+                raise RuntimeError(
+                    f"constellation setup: no reachable wrist view targets and only {len(ov_corners)} "
+                    f"overhead marker(s) ({sorted(ov_corners)})"
+                )
+            self.event(Event.KIND_PAGE,
+                       "constellation setup: no reachable wrist view targets; falling back to overhead corners")
+        elif self._watching and (why := self._stickers_left(ov_corners)):
+            raise SheetMoved(why)
+        return targets
+
+    def _views_of_this_sheet(self, wrist_obs: list, seeds_3d: list, ov_corners: dict) -> tuple[list, list]:
+        """The scan's wrist views and their seeds, or none of them when they share no sticker with the overhead's:
+        they read another sheet, and the overhead's stickers place this one alone, two at least. Stickers in a row on
+        a scalp's far flank: one view read none of the overhead's five, the next read a sticker of something else on
+        the table, and the page was set up on that one alone (2026-12-13)."""
+        wrist_ids = {int(m) for o in wrist_obs for m in o.corners_px}
+        if not wrist_ids or not wrist_ids.isdisjoint(int(m) for m in ov_corners):
+            return wrist_obs, seeds_3d
+        if len(ov_corners) < 2:
+            raise RuntimeError(f"constellation setup: the wrist views read {sorted(wrist_ids)}, not the overhead's "
+                               f"only marker {sorted(ov_corners)}")
+        self.event(Event.KIND_PAGE, f"scan: the wrist views read {sorted(wrist_ids)}, none of the overhead's "
+                   f"{sorted(ov_corners)}: another sheet's stickers, left out")
+        return [], []
+
+    def _missed_by_overhead(self, ref, ov_corners: dict, sizes: dict, wrist_obs: list, page: np.ndarray,
+                            enrolled: dict | None) -> dict:
+        """On an enrolled limb, the stickers only the wrist read that the overhead would have read and its record does
+        not hold (constellation.missed_by_overhead), seen from where the adopted registration puts the overhead. None
+        on a page with no limb record, whose stickers no other reading vouches for, or without a registration."""
+        from tatbot_description import registration, registration_path
+
+        from tatbot_session.constellation import missed_by_overhead
+
+        path = registration_path(self.stack, self.arm)
+        if enrolled is None or not wrist_obs or path is None or not path.is_file():
+            return {}
+        world_from_base = np.asarray(registration(path), float)
+        eye = -world_from_base[:3, :3].T @ world_from_base[:3, 3]
+        return missed_by_overhead(ref, ov_corners, sizes, wrist_obs, eye, np.asarray(page, float)[:3, 2],
+                                  enrolled.get("stickers") or {})
 
     def _scan_constellation_views(
         self,
@@ -620,13 +760,22 @@ class _PageMixin:
         default_edge_m: float,
         cfg: dict,
         ledger,
+        *,
+        enrolled: dict | None = None,
     ):
-        """Run pole-safe 3-view wrist scan (`wrist_1` + optional `wrist_2`) and triangulate reference."""
+        """Run pole-safe 3-view wrist scan (`wrist_1` + optional `wrist_2`) and triangulate reference. A draw's
+        set-up holds the views' stickers against the overhead's (_scan_apart): SheetMoved when they read two sheets.
+        Views that read none of the overhead's stickers read another sheet, and the overhead's place this one alone.
+        On an enrolled limb (`enrolled`, its record), a sticker the overhead would have read is left out
+        (_missed_by_overhead)."""
         from tatbot_session.constellation import (
+            extend_reference_with_overhead,
             infer_marker_sizes_m,
+            one_view_markers,
             reference_reproj_rms_px,
             triangulate_reference,
             triangulate_reference_aligned,
+            without_markers,
         )
 
         if not self._constellation_wrist_active():
@@ -638,19 +787,11 @@ class _PageMixin:
         frames_n = int(cfg.get("frames", 3))
         settle_s = float(cfg.get("settle_s", 0.5))
         wrist_obs, seeds_3d = [], []
-        prev_camera = getattr(self, "camera", None)
-        prev_surface = getattr(self, "surface_field", None)
+        prev_camera = self.camera
+        prev_surface = self.surface_field
         self.camera, self.surface_field = cam.copy(), None
         try:
-            targets = self._plan_constellation_view_targets(cam, cfg, max_views=3)
-            if not targets:
-                if len(ov_corners) < 2:
-                    raise RuntimeError(
-                        f"constellation setup: no reachable wrist view targets and only {len(ov_corners)} "
-                        f"overhead marker(s) ({sorted(ov_corners)})"
-                    )
-                self.event(Event.KIND_PAGE,
-                           "constellation setup: no reachable wrist view targets; falling back to overhead corners")
+            targets = self._scan_targets(cam, cfg, ov_corners)
             for idx, (label, q_t) in enumerate(targets):
                 self.move(lambda q=q_t: self._transit(self.io.seed(), q, 0.5 * clear), P.PHASE_TRAVEL,
                           f"constellation view {idx} ({label})", ledger)
@@ -658,6 +799,8 @@ class _PageMixin:
                 obs, s3d = self._capture_constellation_view(cam_dev, self.io.measured(), allowed_ids, frames_n)
                 obs = [dataclasses.replace(o, pose_group=idx) if getattr(o, "pose_group", None) is None else o
                        for o in obs]
+                seen = {o.camera_id: sorted(o.corners_px) for o in obs}
+                self.event(Event.KIND_PAGE, f"scan view {idx} ({label}) wrist markers={seen}")
                 wrist_obs.extend(obs)
                 seeds_3d.extend(s3d)
             if len(targets) > 1:
@@ -669,8 +812,9 @@ class _PageMixin:
                     self.clear_view(ledger)
         finally:
             self.camera, self.surface_field = prev_camera, prev_surface
-        sizes = infer_marker_sizes_m([*seeds_3d, ov_corners], edge_sizes_m, default_edge_m)
+        wrist_obs, seeds_3d = self._views_of_this_sheet(wrist_obs, seeds_3d, ov_corners)
         wrist_ids = {int(m) for o in wrist_obs for m in o.corners_px}
+        sizes = infer_marker_sizes_m([*seeds_3d, ov_corners], edge_sizes_m, default_edge_m)
         ov_seed = {m: c for m, c in ov_corners.items() if not wrist_ids or int(m) in wrist_ids}
         ref, self._constellation_setup_rms_px = triangulate_reference_aligned(
             seeds_3d or ov_seed or ov_corners,
@@ -678,6 +822,15 @@ class _PageMixin:
             overhead_corners=ov_corners,
             marker_sizes_m=sizes,
         )
+        if missed := self._missed_by_overhead(ref, ov_corners, sizes, wrist_obs, cam, enrolled):
+            ref, wrist_ids = without_markers(ref, missed), wrist_ids - set(missed)
+            wrist_obs = [dataclasses.replace(o, corners_px={m: px for m, px in o.corners_px.items() if m not in missed})
+                         for o in wrist_obs]
+            sizes = {m: s for m, s in sizes.items() if m not in missed}
+            self.event(Event.KIND_PAGE, "scan: " + "; ".join(
+                f"the wrist alone read {m}, {size * 1e3:.0f} mrad to the overhead, which read {low} at "
+                f"{floor * 1e3:.0f} and not it" for m, (size, low, floor) in sorted(missed.items()))
+                + ": no sticker, left out")
         if self._constellation_setup_rms_px is not None and self._constellation_setup_rms_px > 2.0:
             roles = sorted({o.camera_id for o in wrist_obs})
             parts = [
@@ -687,6 +840,15 @@ class _PageMixin:
             ]
             if parts:
                 self.event(Event.KIND_PAGE, f"constellation setup rms breakdown: {', '.join(parts)}")
+        if self._watching and (why := self._scan_apart(ref)):
+            raise SheetMoved(why)
+        fitted = sorted(set(ref.corners_base) & wrist_ids)
+        ref = extend_reference_with_overhead(ref, ov_corners)
+        overhead_only = sorted(set(ref.corners_base) - set(fitted))
+        seated = [m for m in one_view_markers(wrist_obs) if m in ov_corners and m in fitted]
+        self.event(Event.KIND_PAGE, f"scan wrist-supported={fitted} overhead-only={overhead_only}"
+                   + (f" one-view, laid on the overhead's corners={seated}" if seated else ""))
+        self._constellation_setup_seen = {m: c for m, c in ov_corners.items() if m in ref.corners_base}
         return ref, sizes
 
     def _constellation_size(self, program: dict | None, ref, cam: np.ndarray) -> tuple[float, float]:
@@ -719,29 +881,30 @@ class _PageMixin:
         align: tuple[np.ndarray, np.ndarray] | None = None,
         program: dict | None = None,
     ) -> None:
-        """Persist constellation setup state, page_record, and attach live tracker."""
-        from tatbot_session.constellation import (
-            ConstellationTracker,
-            check_strokes_clear_of_stickers,
-            page_layout,
-        )
+        """Persist constellation setup state, page_record, and attach live tracker. `cam` and `overhead` are the page
+        where its stickers are, on the skin; the page in use is the top of any pad on it (_on_pad)."""
+        from tatbot_session.constellation import ConstellationTracker, page_layout
 
         base_frame = cam.copy() if overhead is None else np.asarray(overhead, float).copy()
+        page = self._on_pad(cam)
         t_align = np.eye(4, dtype=float)
         if align is not None:
             t_align[:3, :3], t_align[:3, 3] = np.asarray(align[0], float), np.asarray(align[1], float)
-        self.camera = cam.copy()
+        self.camera = page.copy()
         self.overhead = base_frame
         self.overhead_at = self.clock.now()
         self.slid = t_align
+        self._overhead_held = np.eye(4, dtype=float)   # laid on the overhead's own alignment, or scanned afresh
         self._setup_slid = t_align.copy()
         self.correction = np.eye(4, dtype=float)
         self.prior_correction = np.eye(4, dtype=float)
         self._constellation_ref = ref
+        self._constellation_watch_corners = None
         self._constellation_profile = profile
         self._constellation_overhead_bias = dict(ref.overhead_bias)
         self._constellation_tracker = ConstellationTracker(ref, profile=profile)
         self._constellation_layout = page_layout(ref, base_frame, self._constellation_size(program, ref, base_frame))
+        self._constellation_seed_sheet = None
         self._printed = None
         self._drop_constellation_lock()
         self._wrist_rots = []
@@ -750,18 +913,24 @@ class _PageMixin:
         node = getattr(self, "node", None)
         head = node.head_pose(self.arm, max_age_s=5.0) if node is not None and hasattr(node, "head_pose") else None
         self._constellation_head_ref = None if head is None else (np.linalg.inv(t_align) @ np.asarray(head[0], float))
-        self._setup_index = getattr(self, "_setup_index", -1) + 1
-        self._hold_fit = None
+        self._setup_index = self._setup_index + 1
         self._approach_high = bool((hasattr(self, "_curved") and self._curved()) or again)
-        reproj_rms_px = getattr(self, "_constellation_setup_rms_px", None)
+        reproj_rms_px = self._constellation_setup_rms_px
         self._constellation_setup_rms_px = None
+        seen, self._constellation_setup_seen = self._constellation_setup_seen, None
+        self._constellation_watch_corners = (
+            {int(m): np.asarray(c, float).reshape(4, 3).copy() for m, c in seen.items()} if seen else None
+        )
+        node = getattr(self, "node", None)
+        ov_rej = node.constellation_rejected_counts() if hasattr(node, "constellation_rejected_counts") else {}
         self.page_record = {
             "setup_index": self._setup_index,
             "source": "constellation",
             "profile": profile,
             "markers": ref.marker_ids(),
-            "camera_at_setup": cam.tolist(),
+            "camera_at_setup": page.tolist(),
             "overhead": base_frame.tolist(),
+            **self._pad_record(),
             **({"slid": t_align.tolist()} if align is not None else {}),
             "touches": [],
             "prior_correction": self.prior_correction.tolist(),
@@ -776,36 +945,74 @@ class _PageMixin:
                 **({"marker_sizes_m": {str(k): float(v) for k, v in sorted(marker_sizes.items())}}
                    if marker_sizes else {}),
                 **({"reproj_rms_px": round(float(reproj_rms_px), 4)} if reproj_rms_px is not None else {}),
+                **({"overhead_rejected": ov_rej} if ov_rej else {}),
             },
         }
-        self.surface_field, self._surface_chart, self._patches = None, None, {}
-        self._hold_low, self._provisional, self._start = 0.0, None, None
-        if hasattr(self, "_page_fresh") and hasattr(self, "_lone_holds"):
+        state.reset(self, state.HOLDS)
+        if hasattr(self, "_page_fresh"):
             self._page_fresh()
         else:
             self._skins, self._ride, self._ridden = [], ("", 0.0), None
         cfg_h = (self.stack.get("page") or {}).get("height") or {}
         self._placing = {
-            "cam": cam,
+            "cam": page,
             "info": {"source": "constellation"},
             "sources": [],
             "cfg": cfg_h,
             "warn_m": float(cfg_h.get("warn_m", 0.003)),
-            "prior": cam.copy(),
+            "prior": page.copy(),
             "kept": None,
             "found": True,
         }
-        if getattr(self, "tracker", None) is not None and hasattr(self.tracker, "set_constellation"):
+        if self.tracker is not None and hasattr(self.tracker, "set_constellation"):
             self.tracker.set_constellation(ref, profile=profile, t0=self.overhead_at)
             if align is not None and getattr(self.tracker, "constellation", None) is not None:
                 self.tracker.constellation.set_seed_pose(align[0], align[1])
         rms_note = "" if reproj_rms_px is None else f", rms={reproj_rms_px:.2f}px"
         self.event(Event.KIND_PAGE, f"constellation page ready ({profile}, markers={ref.marker_ids()}{rms_note})")
-        if not again and program is not None and (overlap := check_strokes_clear_of_stickers(program, ref, base_frame)):
+        self._refuse_strokes_on_stickers(program, ref, base_frame)
+        if ledger is not None and not (not again and self._starts_with_dip(program)):
+            self._prewarm_camera()
+            if self._watching and seen:   # a draw's set-up: the sheet read once more as the ready move leaves for it
+                self.go_ready(ledger, before=self._ready_guard(seen, ref))
+            else:
+                self.go_ready(ledger)
+
+    def _starts_with_dip(self, program: dict | None) -> bool:
+        """True when `program`'s first motion op is a dip (no manual tool swap or rinse before it)."""
+        ops = (program or {}).get("ops") or []
+        for op in ops:
+            kind = op.get("op")
+            if kind == "tool_change":
+                if op.get("initial") and not (program or {}).get("rinse_first"):
+                    continue
+                return False
+            return kind == "dip"
+        return False
+
+    def _refuse_strokes_on_stickers(self, program: dict | None, ref, ref_page: np.ndarray) -> None:
+        """Refuse a constellation placement whose planned strokes enter a sticker's quiet zone + margin.
+
+        `ref` holds the stickers as measured on `ref_page`. They ride with the page set up (camera · correction,
+        which the tracker carries them by), and the strokes are drawn on used(), that page moved by page.trim in its
+        plane: so, relative to the stickers, the strokes land on `ref_page · T(trim)`, whatever the correction."""
+        from tatbot_session.constellation import ConstellationReference, check_strokes_clear_of_stickers
+
+        guarded = ref
+        if (limb := self._limb_prior) is not None:   # the measured limb's stickers no camera read
+            hidden = limb_constellation.hidden_stickers(limb[0], np.asarray(ref_page, float) @ limb[1], ref.corners_base)
+            guarded = ConstellationReference({**hidden, **dict(ref.corners_base)}) if hidden else ref
+        drawn_on = np.asarray(ref_page, dtype=float) @ geometry.translation(self._page_trim())
+        if (overlap := check_strokes_clear_of_stickers(program, guarded, drawn_on)) is not None:
             self.event(Event.KIND_PAGE, f"constellation placement refused: {overlap}")
             raise RuntimeError(f"constellation placement refused: {overlap}")
-        if ledger is not None:
-            self.go_ready(ledger)
+
+    def _page_trim(self) -> list[float]:
+        """page.trim for this arm: the design's offset in the page's plane that used() draws at, [x, y] metres."""
+        trim = (((getattr(self, "stack", None) or {}).get("page") or {}).get("trim") or {}).get(
+            getattr(self, "arm", "xarm"), [0.0, 0.0],
+        )
+        return [float(trim[0]), float(trim[1])]
 
     def _constellation_head_anchor(self) -> np.ndarray | None:
         node = getattr(self, "node", None)
@@ -814,18 +1021,125 @@ class _PageMixin:
         res = node.head_pose(self.arm, max_age_s=5.0)
         return None if res is None else np.asarray(res[0], float)[:3, 3]
 
+    @staticmethod
+    def _ref_align_settled(prev: tuple[np.ndarray, np.ndarray], cur: tuple[np.ndarray, np.ndarray]) -> bool:
+        """True when two consecutive reference-overhead alignments agree within 8 mm and 5 deg."""
+        if float(np.linalg.norm(cur[1] - prev[1])) > 0.008:
+            return False
+        trace = float(np.trace(prev[0].T @ cur[0]))
+        angle = float(np.arccos(np.clip((trace - 1.0) * 0.5, -1.0, 1.0)))
+        return angle <= np.radians(5.0)
+
+    def _wait_reference_overhead_lock(
+        self,
+        ref,
+        allowed_ids: set[int],
+        edge_sizes_m: list[float],
+        wait_s: float,
+        *,
+        since: float | None = None,
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """Lock `ref` from overhead, optionally waiting with `waiting_sheet=True` (blinking the EE light)
+        until the fiducials enter the scene, lie still (_try_reference_overhead_lock) and settle for two
+        consecutive reads."""
+        aligned = self._try_reference_overhead_lock(ref, allowed_ids, edge_sizes_m, since=since)
+        if aligned is not None or wait_s <= 0.0:
+            return aligned
+        self.waiting_sheet = True
+        try:
+            self.event(
+                Event.KIND_PAGE,
+                f"searching for fiducials {ref.marker_ids()}: waiting up to {wait_s:.0f} s for limb to enter the scene",
+            )
+            t0 = self.clock.now()
+            said = t0
+            prev = None
+            while not self.stopping() and (self.clock.now() - t0) < wait_s:
+                aligned = self._try_reference_overhead_lock(ref, allowed_ids, edge_sizes_m, since=since)
+                if aligned is not None:
+                    if prev is not None and self._ref_align_settled(prev, aligned):
+                        return aligned
+                    prev = aligned
+                else:
+                    prev = None
+                now = self.clock.now()
+                if now - said >= 15.0:
+                    said = now
+                    self.event(Event.KIND_PAGE, f"still waiting for fiducials {ref.marker_ids()} ({now - t0:.0f} s)"
+                               + self._overhead_reads_now(ref))
+                self.clock.sleep(0.25)
+            return None
+        finally:
+            self.waiting_sheet = False
+
+    # A page is placed from the overhead alone on a still sheet read by two of its stickers, as a move's wait reads
+    # one (_settled_moves), never on the newest exposure whatever it shows. The newest exposure of a limb coming into
+    # view showed one sticker, 28 mm over and 47 mm from where it came to rest: the page was laid on that sticker's
+    # four corners, the arm went to its ready pose there, and the watch then read the sheet 62.8 mm and 10.2 deg off
+    # (2026-12-10; that day's other first set-ups 21.7 and 24.0 mm). A limb taken out of the work showed one sticker
+    # a quarter metre from the page in eleven exposures running.
     def _try_reference_overhead_lock(
         self,
         ref,
         allowed_ids: set[int],
         edge_sizes_m: list[float],
+        *,
+        since: float | None = None,
     ) -> tuple[np.ndarray, np.ndarray] | None:
-        from tatbot_session.constellation import align_reference_to_overhead
+        """`ref` laid on the overhead's stickers (rot, trans), or None: on two of its reference stickers at least,
+        read still where the node keeps its exposures (_still_constellation_overhead), else on the port's one reading.
+        The still read is by two of the stickers whose overhead bias `ref` holds (constellation.overhead_markers),
+        its other stickers coming with them, and by one of them only while none of its pair is in view."""
+        from tatbot_session.constellation import align_reference_to_overhead, overhead_markers
 
-        ov_corners = self._capture_constellation_overhead(allowed_ids, edge_sizes_m)
-        if not ov_corners:
-            return None
-        return align_reference_to_overhead(ref, ov_corners)
+        wanted = set(ref.corners_base)
+        need = min(2, len(wanted))
+        if hasattr(getattr(self, "node", None), "measured_constellations") and hasattr(self, "clock"):
+            ov_corners = self._still_constellation_overhead(wanted, since, need=need,
+                                                            calibrated=set(overhead_markers(ref)))
+        else:
+            ov_corners = self._capture_constellation_overhead(allowed_ids, edge_sizes_m, since=since)
+        aligned = align_reference_to_overhead(ref, ov_corners, min_markers=need, transfer_bias=True) if ov_corners else None
+        if aligned is not None:
+            self._constellation_setup_seen = {m: ov_corners[m] for m in sorted(wanted) if m in ov_corners}
+        return aligned
+
+    STILL_LOCK_S = 3.0   # how long one look for a still sheet lasts (_still_constellation_overhead)
+
+    def _still_constellation_overhead(self, wanted: set[int], since: float | None, *, need: int = 2,
+                                      timeout_s: float | None = None,
+                                      calibrated: set[int] | None = None) -> dict[int, np.ndarray]:
+        """The `wanted` stickers where the overhead reads a still sheet since `since` (the last 5 s without one):
+        constellation.still_overhead_corners over its exposures, by what a move's wait asks of one (RETRACK_POSES of
+        them showing `need` of the `calibrated` stickers, all `wanted` when None, none RETRACK_STILL_M off its
+        median); {} when `timeout_s` (STILL_LOCK_S) passes without it."""
+        from tatbot_session.constellation import still_overhead_corners
+        from tatbot_session.executor_track import _TrackMixin
+
+        began = self.clock.now()
+        since = began - 5.0 if since is None else since
+        patience = self.STILL_LOCK_S if timeout_s is None else timeout_s
+        while True:
+            corners = still_overhead_corners(self._fresh_constellation_obs(since), wanted, need=need,
+                                             reads=_TrackMixin.RETRACK_POSES, tol_m=_TrackMixin.RETRACK_STILL_M,
+                                             calibrated=calibrated)
+            if corners or self.clock.now() - began >= patience or self.stopping():
+                return corners
+            self.clock.sleep(0.1)
+
+    def _overhead_reads_now(self, ref) -> str:
+        """What the overhead shows of `ref`'s stickers in its last second, for a wait's console line; "" on a port
+        that keeps no exposures."""
+        if not hasattr(getattr(self, "node", None), "measured_constellations"):
+            return ""
+        from tatbot_session.constellation import overhead_markers
+
+        wanted = set(ref.corners_base)
+        ids = sorted({int(m) for _, obs in self._fresh_constellation_obs(self.clock.now() - 1.0)
+                      for m in obs.corners_base if int(m) in wanted})
+        by = f", at least one of them calibrated ({overhead_markers(ref)})" if ref.overhead_bias else ""
+        return (f": the overhead reads {ids or 'none of them'}, and the page is placed on "
+                f"{'two' if len(wanted) > 1 else 'one'} lying still{by}")
 
     def _filter_resetup_constellation_corners(
         self,
@@ -834,7 +1148,7 @@ class _PageMixin:
         afresh: bool,
     ) -> dict[int, np.ndarray]:
         """On mid-run re-setup, keep only markers overlapping the prior constellation to reject stray table tags."""
-        prior_ref = getattr(self, "_constellation_ref", None)
+        prior_ref = self._constellation_ref
         if not (again or afresh) or prior_ref is None:
             return ov_corners
         prior_ids = {int(m) for m in prior_ref.marker_ids()}
@@ -849,14 +1163,21 @@ class _PageMixin:
         return overlap
 
     def _sync_live_constellation_ref(self, cam: np.ndarray, ref, profile: str, program: dict | None):
-        """After a live overhead re-setup shifts ``self.used()``, carry the reference into the new page frame."""
+        """After a live overhead re-setup moves the page from the configured frame `cam`, carry the reference with it.
+
+        The stickers ride with the page set up (camera · correction), not with page.trim, the design's offset that
+        used() adds: so the carry is used() · T(-trim) against `cam`, the trim applied once, by used(), to the
+        strokes, as the set-up's sticker guard checked them (`_refuse_strokes_on_stickers`). Every shift is carried,
+        however small (the tracker would otherwise read it again on top of used()); only a 1 pm residue, binary64
+        roundoff of an unmoved page, keeps the configured reference."""
         from tatbot_session.constellation import ConstellationTracker, page_layout
 
-        if getattr(self, "camera", None) is None or not hasattr(self, "used"):
+        if self.camera is None or not hasattr(self, "used"):
             return ref
-        new_cam = np.asarray(self.used(), dtype=float).reshape(4, 4)
+        trim_x, trim_y = self._page_trim()
+        new_cam = np.asarray(self.used(), dtype=float).reshape(4, 4) @ geometry.translation([-trim_x, -trim_y])
         delta = new_cam @ np.linalg.inv(cam)
-        if np.allclose(delta, np.eye(4), atol=1e-6):
+        if np.allclose(delta, np.eye(4), rtol=0.0, atol=1e-12):
             return ref
         shifted = ref.transformed(delta[:3, :3], delta[:3, 3])
         self._constellation_ref = shifted
@@ -866,58 +1187,109 @@ class _PageMixin:
         self._printed = None
         return shifted
 
+    def _setup_live_constellation_page(self, program: dict | None, cfg: dict, profile: str, touch: bool, ledger,
+                                       *, again: bool) -> None:
+        """Set up a constellation page whose pose the overhead follows: the configured frame and reference place
+        the stickers, and the page itself is set up as a stencil's is (`_setup_fixed_page`)."""
+        from tatbot_session.constellation import ConstellationReference, ConstellationTracker, page_layout
+
+        if "frame" not in cfg or "reference" not in cfg:
+            raise RuntimeError("page.source constellation requires page.constellation.frame (4x4) and reference")
+        cam = np.asarray(cfg["frame"], dtype=float).reshape(4, 4)
+        ref = ConstellationReference.from_dict(cfg["reference"])
+        if not again:   # the configured frame and reference place the stickers: refuse before the page's moves
+            self._refuse_strokes_on_stickers(program, ref, cam)
+        self._constellation_ref = ref
+        self._constellation_watch_corners = None
+        self._constellation_profile = profile
+        self._constellation_tracker = ConstellationTracker(ref, profile=profile)
+        self._constellation_layout = page_layout(ref, cam, self._constellation_size(program, ref, cam))
+        self._printed = None   # _layout(): the stickers, read again from this set-up's layout
+        self._setup_fixed_page(program, touch, ledger)
+        ref = self._sync_live_constellation_ref(cam, ref, profile, program)
+        self.page_record.update(page_source="constellation", profile=profile, markers=ref.marker_ids())
+        if self.tracker is not None:
+            self.tracker.set_constellation(ref, profile=profile, t0=self.overhead_at)
+        self.event(Event.KIND_PAGE, f"constellation page ready ({profile}, markers={ref.marker_ids()})")
+
+    def _clear_overhead_for_setup(self, ledger) -> None:
+        if ledger is not None and hasattr(self, "io") and hasattr(self, "kin"):
+            self.clear_view(ledger)
+
+    def _reanchor_setup_ref(self, ref):
+        """Re-anchor `ref.overhead_bias` against the still setup markers when a stored reference locked from overhead."""
+        from tatbot_session.constellation import reanchor_reference_bias
+
+        seen = self._constellation_setup_seen
+        return reanchor_reference_bias(ref, seen) if seen else ref
+
     def _setup_constellation_page(self, program: dict | None, touch: bool = False, ledger=None) -> None:
         """Set up a sticker-only curved or compliant page from a 3D fiducial constellation."""
         from tatbot_session.constellation import (
             ConstellationReference,
-            ConstellationTracker,
-            cluster_constellation_corners,
             fit_constellation_frame,
             infer_marker_sizes_m,
-            page_layout,
         )
 
-        again = bool(getattr(self, "_again", False))
-        afresh = bool(getattr(self, "_afresh", False))
+        again = bool(self._again)
+        afresh = bool(self._afresh)
         self._again, self._afresh = False, False
-        self._constellation_setup_rms_px = None
+        self._constellation_setup_rms_px = self._constellation_setup_seen = None
         self._drop_constellation_lock()   # before its holds and wrist views: surface() lays it over the new page
         cfg = self._constellation_cfg(program)
         profile = str(cfg.get("profile", "scalp_rigid"))
         live = bool(getattr(getattr(self, "node", None), "page_pose_live", False))
         if live:
-            if "frame" not in cfg or "reference" not in cfg:
-                raise RuntimeError("page.source constellation requires page.constellation.frame (4x4) and reference")
-            cam = np.asarray(cfg["frame"], dtype=float).reshape(4, 4)
-            ref = ConstellationReference.from_dict(cfg["reference"])
-            self._constellation_ref = ref
-            self._constellation_profile = profile
-            self._constellation_tracker = ConstellationTracker(ref, profile=profile)
-            self._constellation_layout = page_layout(ref, cam, self._constellation_size(program, ref, cam))
-            self._printed = None   # _layout(): the stickers, read again from this set-up's layout
-            self._constellation_live_setup = True
-            try:
-                self._setup_fixed_page(program, touch, ledger)
-            finally:
-                self._constellation_live_setup = False
-            ref = self._sync_live_constellation_ref(cam, ref, profile, program)
-            self.page_record.update(page_source="constellation", profile=profile, markers=ref.marker_ids())
-            if getattr(self, "tracker", None) is not None:
-                self.tracker.set_constellation(ref, profile=profile, t0=self.overhead_at)
-            self.event(Event.KIND_PAGE, f"constellation page ready ({profile}, markers={ref.marker_ids()})")
+            self._setup_live_constellation_page(program, cfg, profile, touch, ledger, again=again)
             return
 
-        if not again and not afresh and "frame" in cfg and "reference" in cfg:
-            cam = np.asarray(cfg["frame"], dtype=float).reshape(4, 4)
+        has_live_overhead = (
+            getattr(self, "node", None) is not None
+            and hasattr(self.node, "wait_constellation_overhead")
+        )
+        wait_s = float(((self.stack.get("page") or {}).get("constellation") or {}).get("wait_for_entry_s", 0.0))
+        if "frame" in cfg and "reference" in cfg and ((not again and not afresh) or (has_live_overhead and wait_s > 0.0)):
+            base_frame = np.asarray(cfg["frame"], dtype=float).reshape(4, 4)
             ref = ConstellationReference.from_dict(cfg["reference"])
             sizes = {int(k): float(v) for k, v in (cfg.get("marker_sizes_m") or {}).items()}
+            if has_live_overhead:
+                if again or afresh:
+                    self._clear_overhead_for_setup(ledger)
+                allowed_ids, edge_sizes_m, _ = self._constellation_fiducial_cfg()
+                since = self.clock.now() if (again or afresh) and hasattr(self, "clock") else None
+                aligned = self._wait_reference_overhead_lock(ref, allowed_ids, edge_sizes_m, wait_s, since=since)
+                if aligned is None:
+                    self.event(
+                        Event.KIND_PAGE,
+                        f"constellation setup refused: overhead could not lock reference markers {ref.marker_ids()}; "
+                        "not moving to a stale frame",
+                    )
+                    raise RuntimeError(
+                        f"constellation setup: overhead could not lock configured reference markers "
+                        f"{ref.marker_ids()}; refusing to move to a stale pose"
+                    )
+                rot, trans = aligned
+                ref = self._reanchor_setup_ref(ref)
+                ref_frame = (
+                    np.asarray(cfg["overhead"], dtype=float).reshape(4, 4)
+                    if "overhead" in cfg
+                    else base_frame
+                )
+                t_align = np.eye(4, dtype=float)
+                t_align[:3, :3], t_align[:3, 3] = rot, trans
+                cam = t_align @ ref_frame
+                self._apply_constellation_page(
+                    cam, ref, profile, sizes, again=again, ledger=ledger,
+                    overhead=ref_frame, align=(rot, trans), program=program,
+                )
+                return
             overhead = np.asarray(cfg["overhead"], dtype=float).reshape(4, 4) if "overhead" in cfg else None
             align = None
             if overhead is not None:
                 t_align = (np.asarray(cfg["slid"], dtype=float).reshape(4, 4) if "slid" in cfg
-                           else cam @ np.linalg.inv(overhead))
+                           else base_frame @ np.linalg.inv(overhead))
                 align = (t_align[:3, :3], t_align[:3, 3])
-            self._apply_constellation_page(cam, ref, profile, sizes, again=False, ledger=ledger,
+            self._apply_constellation_page(base_frame, ref, profile, sizes, again=False, ledger=ledger,
                                            overhead=overhead, align=align, program=program)
             return
 
@@ -926,6 +1298,7 @@ class _PageMixin:
             ref = ConstellationReference.from_dict(cfg["reference"])
             if (aligned := self._try_reference_overhead_lock(ref, allowed_ids, edge_sizes_m)) is not None:
                 rot, trans = aligned
+                ref = self._reanchor_setup_ref(ref)
                 base_frame = fit_constellation_frame(ref.corners_base)
                 t_align = np.eye(4, dtype=float)
                 t_align[:3, :3], t_align[:3, 3] = rot, trans
@@ -937,267 +1310,472 @@ class _PageMixin:
                 )
                 return
 
-        if ledger is not None and hasattr(self, "io") and hasattr(self, "kin"):
-            self.clear_view(ledger)
+        self._scan_constellation_page(program, cfg, profile, again, afresh, ledger)
+
+    @staticmethod
+    def _program_site(program: dict | None) -> str | None:
+        """The body site a program is drawn on (placement.site, else its site or its page's), or None."""
+        if not isinstance(program, dict):
+            return None
+        page = program.get("page") or {}
+        for site in ((program.get("placement") or {}).get("site"), program.get("site"), page.get("site"),
+                     (page.get("constellation") or {}).get("site")):
+            if isinstance(site, str) and site.strip():
+                return site.strip()
+        return None
+
+    def _site_is_limb(self, program: dict | None) -> bool | None:
+        """Whether the program's body site is a limb (tatbot_contracts.body_sites.is_limb), None when it names none."""
+        site = self._program_site(program)
+        if site is None:
+            return None
+        from tatbot_contracts import body_sites
+
+        try:
+            return body_sites.is_limb(site, getattr(self, "repo", None))
+        except (OSError, ValueError):
+            return None
+
+    def _enrolled_constellation(self, program: dict | None) -> dict | None:
+        """The program's site's constellation as `tatbot ros constellation enroll` kept it, or None."""
+        site = self._program_site(program)
+        return limb_constellation.load(site) if site else None
+
+    def _enrolled_patches(self, record: dict, cfg: dict, allowed_ids, edge_sizes_m, ov_corners, *,
+                          resetup: bool = False) -> tuple[dict, tuple]:
+        """`(clustered, pair)` from an enrolled limb: its stickers in view, strays left out, and the largest in view at
+        each end to centre the page between. Waits (LIMB_PATCH_WAIT_S, cancellable) until each end patch shows; a
+        limb bends, so the page is never placed from one end. A re-setup (`resetup`) carries the page it had, so any
+        two of the limb's stickers do."""
+        from tatbot_session import limb_constellation
+
+        def enough() -> bool:
+            return not missing or (resetup and len(seen) >= 2)
+
+        seen, pair, missing = limb_constellation.setup_view(record, ov_corners)
+        if enough():
+            return seen, pair
+        wait_s = float(cfg.get("limb_patch_wait_s", self.LIMB_PATCH_WAIT_S))
+        absent = "; ".join(", ".join(map(str, p)) for p in missing)
+        self.event(Event.KIND_PAGE, f"waiting for the limb's other sticker patch: the overhead sees "
+                   f"{', '.join(map(str, sorted(seen))) or 'none of its stickers'} but none of {absent}; turn the limb "
+                   f"so the overhead sees a patch at each end (up to {wait_s:.0f} s)")
+        deadline = self.clock.now() + wait_s
+        others: set[int] = set()
+        while self.clock.now() < deadline:
+            if self.stopping():
+                raise Cancelled()
+            fresh = self._capture_constellation_overhead(allowed_ids, edge_sizes_m, since=self.clock.now(),
+                                                         pool_s=1.2)
+            seen, pair, missing = limb_constellation.setup_view(record, fresh)
+            others |= {int(m) for m in fresh} - {int(m) for m in record["stickers"]}
+            if enough():
+                self.event(Event.KIND_PAGE, f"sticker patches in view: {', '.join(map(str, sorted(seen)))}"
+                           + (f", the page between {pair[0]} and {pair[1]}" if pair else ""))
+                return seen, pair
+        hint = (f"; the overhead reads {', '.join(map(str, sorted(others)))}, which {record['site']}'s record does not "
+                "hold: is this another person's limb? (tatbot ros constellation enroll)" if others and not seen else "")
+        raise RuntimeError(f"constellation setup: the overhead saw none of the limb's patch {absent} for {wait_s:.0f} s: "
+                           f"turn the limb so the overhead sees a patch at each end, then draw again{hint}")
+
+    def _wait_for_limb_patches(self, program, cfg, profile, size, edge_sizes_m, anchor, allowed_ids, ov_corners,
+                               clustered):
+        """`(ov_corners, clustered, pair)` once the overhead sees a limb's stickers so that the design can be placed.
+
+        A limb carries a sticker patch at each end of the drawing. With one in view the page is centred on it, and the
+        stroke guard refuses a design that covers one of its stickers, after the scan. Wait instead, for the other
+        patch or a view whose centred design is clear (page.constellation.limb_patch_wait_s, LIMB_PATCH_WAIT_S by
+        default), saying what to turn; refuse saying so when it never shows (2026-12-16: a forearm turned so its
+        elbow-side patch faced away, and the sun was centred on the wrist-side one)."""
+        from tatbot_session.constellation import (
+            ConstellationReference,
+            check_strokes_clear_of_stickers,
+            fit_constellation_frame,
+            scan_cluster,
+        )
+
+        def covers(stickers) -> str | None:
+            if not program or not stickers:
+                return None
+            return check_strokes_clear_of_stickers(program, ConstellationReference(dict(stickers)),
+                                                   fit_constellation_frame(stickers))
+
+        if covers(clustered) is None:
+            return ov_corners, clustered, ()
+        wait_s = float(cfg.get("limb_patch_wait_s", self.LIMB_PATCH_WAIT_S))
+        seen = ", ".join(str(m) for m in sorted(clustered))
+        self.event(Event.KIND_PAGE, f"waiting for the limb's other sticker patch: the overhead sees one ({seen}) and "
+                   f"the design centred on it would cover a sticker; turn the limb so the overhead sees a patch at "
+                   f"each end (up to {wait_s:.0f} s)")
+        deadline = self.clock.now() + wait_s
+        while self.clock.now() < deadline:
+            if self.stopping():
+                raise Cancelled()
+            fresh = self._capture_constellation_overhead(allowed_ids, edge_sizes_m, since=self.clock.now(),
+                                                         pool_s=1.2)
+            if not fresh:
+                continue
+            found, pair = scan_cluster(fresh, profile, size, edge_sizes_m, anchor, limb=True)
+            if pair or covers(found) is None:
+                self.event(Event.KIND_PAGE, f"sticker patches in view: {', '.join(str(m) for m in sorted(found))}"
+                           + (f", the page between {pair[0]} and {pair[1]}" if pair else ""))
+                return fresh, found, pair
+        raise RuntimeError(f"constellation setup: the overhead saw one sticker patch of the limb ({seen}) for "
+                           f"{wait_s:.0f} s and the design centred on it would cover a sticker: turn the limb so the "
+                           "overhead sees a patch at each end, then draw again")
+
+    def _prior_constellation_anchor(
+        self,
+        cfg: dict,
+        again: bool,
+        afresh: bool,
+    ) -> tuple[object | None, np.ndarray | None]:
+        """Prior established `(ref, frame)` to carry across re-setup when `"reference"` is not configured."""
+        if not (again or afresh) or "reference" in cfg or self._constellation_ref is None:
+            return None, None
+        anchor = self._constellation_anchor
+        if anchor is not None:
+            a_ref, a_frame = anchor
+            filtered = self._filter_active_constellation_ref(a_ref)
+            if filtered is not None and a_frame is not None:
+                return filtered, np.asarray(a_frame, dtype=float).copy()
+        prior_ref = self._active_constellation_ref()
+        if prior_ref is None:
+            return None, None
+        frame = self.overhead if self.overhead is not None else self.camera
+        return (None, None) if frame is None else (prior_ref, np.asarray(frame, dtype=float).copy())
+
+    def _enrolled_setup_scan(self, program: dict | None, allowed_ids: set[int]) -> tuple[dict | None, set[int]]:
+        """Return `(enrolled_record, narrowed_allowed_ids)` when an enrolled site applies to `program`."""
+        enrolled = self._enrolled_constellation(program)
+        if enrolled and enrolled.get("stickers"):
+            enrolled_ids = {int(m) for m in enrolled["stickers"]}
+            allowed_ids = (allowed_ids & enrolled_ids) if allowed_ids else enrolled_ids
+        return enrolled, allowed_ids
+
+    def _scan_constellation_page(self, program: dict | None, cfg: dict, profile: str, again: bool, afresh: bool,
+                                 ledger) -> None:
+        """A constellation page with no usable stored reference: the overhead's stickers selected, the wrist's views
+        of them triangulated into its reference (_scan_constellation_views), and the page applied: fitted to the
+        stickers, carried from the configured or prior reference on re-setup, or kept where the program places it
+        (_placed_page_frame)."""
+        from tatbot_session.constellation import scan_cluster
+
+        allowed_ids, edge_sizes_m, default_edge_m = self._constellation_fiducial_cfg()
+        enrolled, allowed_ids = self._enrolled_setup_scan(program, allowed_ids)
+        self._clear_overhead_for_setup(ledger)
         setup_since = self.clock.now() if hasattr(self, "clock") else None
-        ov_corners = self._capture_constellation_overhead(allowed_ids, edge_sizes_m, since=setup_since, pool_s=1.2)
-        if not ov_corners:
-            raise RuntimeError("constellation setup: no overhead constellation stickers detected")
-        ov_corners = self._filter_resetup_constellation_corners(ov_corners, again, afresh)
-        anchor = self._constellation_head_anchor()
-        clustered = cluster_constellation_corners(ov_corners, anchor_point=anchor)
-        cam = fit_constellation_frame(clustered)
-        ref, sizes = self._scan_constellation_views(cam, clustered, allowed_ids, edge_sizes_m,
-                                                    default_edge_m, cfg, ledger)
-        cam = fit_constellation_frame(cluster_constellation_corners(ref.corners_base, anchor_point=anchor))
-        self._apply_constellation_page(cam, ref, profile, sizes, again=again, ledger=ledger, program=program)
+        try:
+            ov_corners = self._capture_constellation_overhead(allowed_ids, edge_sizes_m, since=setup_since, pool_s=1.2)
+            if not ov_corners:
+                raise RuntimeError("constellation setup: no overhead constellation stickers detected")
+            ov_corners = self._filter_resetup_constellation_corners(ov_corners, again, afresh)
+            anchor = self._constellation_head_anchor()
+            size = ((program or {}).get("page") or {}).get("size_m")
+            limb = self._site_is_limb(program)
+            placed = None if again or afresh else self._placed_page_frame(cfg)
+            first = placed is None and not (again or afresh)
+            record = enrolled if first else None
+            if enrolled is not None and placed is None:
+                # the person's limb, enrolled: its stickers only, a patch at each end in view. After a move too: the
+                # nearest cluster is one end of a limb whose two ends carry stickers of different sizes, and one
+                # sticker sets no page up (2026-12-26: five set-ups refused after a bump, both ends in view)
+                clustered, pair = self._enrolled_patches(enrolled, cfg, allowed_ids, edge_sizes_m, ov_corners,
+                                                         resetup=not first)
+            else:
+                clustered, pair = scan_cluster(ov_corners, profile, size, edge_sizes_m, anchor, limb=limb)
+                on_limb = profile == "forearm_medium" if limb is None else limb
+                if on_limb and not pair and first:
+                    ov_corners, clustered, pair = self._wait_for_limb_patches(
+                        program, cfg, profile, size, edge_sizes_m, anchor, allowed_ids, ov_corners, clustered)
+            measured = self._measured_limb(record, clustered, resetup=again or afresh)
+            prior_ref, prior_frame = self._prior_constellation_anchor(cfg, again, afresh)
+            pre_carried = (
+                self._pre_scan_constellation_frame(cfg, clustered, prior_ref=prior_ref, prior_frame=prior_frame)
+                if placed is None
+                else None
+            )
+            cam = (
+                placed
+                if placed is not None
+                else (
+                    pre_carried
+                    if pre_carried is not None
+                    else self._first_page_frame(measured, clustered, pair)
+                )
+            )
+            note = (
+                "; the page where the program places it, the views from over it"
+                if placed is not None
+                else (
+                    "; pre-scan views anchored from configured reference"
+                    if pre_carried is not None and "reference" in cfg
+                    else ("; pre-scan views anchored from prior frame" if pre_carried is not None else "")
+                )
+            )
+            self.event(Event.KIND_PAGE, f"scan overhead={sorted(ov_corners)} selected={sorted(clustered)} anchors={pair}{note}")
+            ref, sizes = self._scan_constellation_views(self._on_pad(cam), clustered, allowed_ids, edge_sizes_m,
+                                                        default_edge_m, cfg, ledger, enrolled=enrolled)
+        except Exception:
+            if not (again or afresh):
+                self._constellation_ref = None
+                self._constellation_anchor = None
+            raise
+        if placed is None:
+            cam = self._carry_configured_constellation_frame(
+                cfg, ref, anchor, pair,
+                overhead_only=(self._constellation_setup_rms_px is None),
+                prior_ref=prior_ref,
+                prior_frame=prior_frame,
+                limb=measured,
+            )
+        self._limb_prior = self._limb_on_page(measured, ref, cam)
+        prev_tracker = self._constellation_tracker
+        prev_watch_corners = self._constellation_watch_corners
+        try:
+            self._apply_constellation_page(cam, ref, profile, sizes, again=again, ledger=ledger, program=program)
+        except SheetMoved:
+            if prior_ref is not None and prior_frame is not None:
+                self._constellation_ref = prior_ref
+                self.overhead = prior_frame
+                self._constellation_tracker = prev_tracker
+                self._constellation_watch_corners = prev_watch_corners
+                self._constellation_anchor = (prior_ref, prior_frame)
+            raise
+        if "reference" not in cfg:
+            self._update_constellation_anchor(ref, again=again, afresh=afresh, prior_ref=prior_ref, prior_frame=prior_frame)
+
+    def _update_constellation_anchor(
+        self,
+        ref,
+        *,
+        again: bool,
+        afresh: bool,
+        prior_ref,
+        prior_frame: np.ndarray | None,
+    ) -> None:
+        """Keep the goal's initial wrist-triangulated `(ref, frame)` anchor across unconfigured-reference re-setups,
+        never downgrading it to an intermediate overhead-only detour while keeping peeled markers excluded."""
+        has_wrist = bool(set(ref.corners_base) - set(getattr(ref, "overhead_only", ())))
+        prev_anchor = self._constellation_anchor
+        prev_has_wrist = (
+            prev_anchor is not None
+            and bool(set(prev_anchor[0].corners_base) - set(getattr(prev_anchor[0], "overhead_only", ())))
+        )
+        if not (again or afresh) or prev_anchor is None or (has_wrist and not prev_has_wrist):
+            self._constellation_anchor = (ref, np.asarray(self.overhead, dtype=float).copy())
+        elif prior_ref is not None and prior_frame is not None:
+            self._constellation_anchor = (prior_ref, prior_frame)
+
+    @staticmethod
+    def _placed_page_frame(cfg: dict) -> np.ndarray | None:
+        """A program's page.constellation.frame given with no reference: where the page is, in the arm's base, as the
+        program's author measured it. The scan then reads the stickers from over that page and keeps it, instead of
+        fitting the page to the stickers. Stickers in a row on a scalp's flank lie beside the drawing area, not in it:
+        the page fitted to them faced the camera mast, its views were refused and its ready pose had no IK
+        (2026-12-13). Good for a first set-up alone: a sheet that moves is followed by its stickers."""
+        if "frame" in cfg and "reference" not in cfg:
+            return np.asarray(cfg["frame"], dtype=float).reshape(4, 4)
+        return None
+
+    @staticmethod
+    def _is_raw_overhead_reference(ref) -> bool:
+        """True when `ref` came from a raw overhead fallback (no wrist triangulation): non-empty all-zero bias."""
+        return bool(ref.overhead_bias) and all(
+            np.allclose(np.asarray(b, float), 0.0, rtol=0.0, atol=1e-12) for b in ref.overhead_bias.values()
+        )
+
+    @staticmethod
+    def _carry_constellation_frame_from_ref(
+        src_ref,
+        src_frame: np.ndarray | None,
+        dst_corners: dict[int, np.ndarray],
+        *,
+        raw_overhead: bool,
+        dst_ref=None,
+    ) -> np.ndarray | None:
+        """Carry `src_frame` rigidly onto `dst_corners` via `src_ref` within the 0.25 m sanity radius."""
+        from tatbot_session.constellation import (
+            align_reference_to_overhead,
+            align_wrist_references,
+            fit_constellation_frame,
+        )
+
+        if src_ref is None or src_frame is None or not src_ref.corners_base or not dst_corners:
+            return None
+        frame = np.asarray(src_frame, dtype=float).reshape(4, 4)
+        if not np.all(np.isfinite(frame)):
+            return None
+        ref_centroid = fit_constellation_frame(src_ref.corners_base)[:3, 3]
+        if float(np.linalg.norm(frame[:3, 3] - ref_centroid)) > 0.25:
+            return None
+        aligned = (
+            align_reference_to_overhead(src_ref, dst_corners, transfer_bias=True)
+            if raw_overhead
+            else align_wrist_references(src_ref, dst_ref if dst_ref is not None else dst_corners)
+        )
+        if aligned is None:
+            return None
+        rot, trans = aligned
+        t_align = np.eye(4, dtype=float)
+        t_align[:3, :3], t_align[:3, 3] = rot, trans
+        return t_align @ frame
+
+    @staticmethod
+    def _anchor_source_for_constellation_carry(
+        cfg: dict,
+        *,
+        prior_ref=None,
+        prior_frame: np.ndarray | None = None,
+    ) -> tuple[object | None, np.ndarray | None]:
+        """Return `(src_ref, src_frame)` for carrying design-to-sticker geometry onto freshly seen stickers.
+
+        Configured `"frame"` + `"reference"` is authoritative when present; otherwise use the prior established
+        `(prior_ref, prior_frame)` when `"reference"` is not configured."""
+        from tatbot_session.constellation import ConstellationReference
+
+        if "frame" in cfg and "reference" in cfg:
+            cfg_ref = ConstellationReference.from_dict(cfg["reference"])
+            cfg_frame = np.asarray(
+                cfg["overhead"] if "overhead" in cfg else cfg["frame"], dtype=float
+            ).reshape(4, 4)
+            return cfg_ref, cfg_frame
+        if "reference" not in cfg and prior_ref is not None and prior_frame is not None:
+            return prior_ref, np.asarray(prior_frame, dtype=float).reshape(4, 4)
+        return None, None
+
+    @staticmethod
+    def _pre_scan_constellation_frame(
+        cfg: dict,
+        ov_corners: dict[int, np.ndarray],
+        *,
+        prior_ref=None,
+        prior_frame: np.ndarray | None = None,
+    ) -> np.ndarray | None:
+        """Anchor pre-scan view planning onto raw overhead corners via configured or prior reference, else None."""
+        src_ref, src_frame = _PageMixin._anchor_source_for_constellation_carry(
+            cfg, prior_ref=prior_ref, prior_frame=prior_frame,
+        )
+        return _PageMixin._carry_constellation_frame_from_ref(
+            src_ref, src_frame, ov_corners, raw_overhead=True,
+        )
+
+    @staticmethod
+    def _carry_configured_constellation_frame(
+        cfg: dict,
+        ref,
+        anchor,
+        pair=(),
+        *,
+        overhead_only: bool | None = None,
+        prior_ref=None,
+        prior_frame: np.ndarray | None = None,
+        limb=None,
+    ) -> np.ndarray:
+        """Carry a configured or prior established frame offset onto freshly scanned stickers when they match; else
+        the measured limb's page (`limb`, `_measured_limb`) placed by the stickers the scan read; else a frame fitted
+        to the stickers around the end pair.
+
+        When `ref` was wrist-triangulated (`overhead_only=False`), the source reference's overhead bias is stripped so
+        unbiased wrist corners align directly to unbiased wrist corners. When the scan fell back to raw overhead D555
+        corners (`overhead_only=True`, or inferred from a non-empty all-zero `ref.overhead_bias`), calibrated overhead
+        bias is preserved via `transfer_bias=True`."""
+        from tatbot_session.constellation import (
+            cluster_constellation_corners,
+            fit_constellation_frame,
+        )
+
+        src_ref, src_frame = _PageMixin._anchor_source_for_constellation_carry(
+            cfg, prior_ref=prior_ref, prior_frame=prior_frame,
+        )
+        raw_overhead = _PageMixin._is_raw_overhead_reference(ref) if overhead_only is None else bool(overhead_only)
+        carried = _PageMixin._carry_constellation_frame_from_ref(
+            src_ref, src_frame, ref.corners_base, raw_overhead=raw_overhead, dst_ref=ref,
+        )
+        if carried is not None:
+            return carried
+        if limb is not None:
+            return limb_constellation.page_frame(limb[0], _PageMixin._limb_now(limb, ref))
+        if pair and all(m in ref.corners_base for m in pair):
+            anchor = np.mean([ref.corners_base[m] for m in pair], axis=(0, 1))
+        return fit_constellation_frame(cluster_constellation_corners(ref.corners_base, anchor_point=anchor))
+
+    @staticmethod
+    def _limb_now(limb, ref) -> np.ndarray:
+        """base_from_limb from the stickers the scan read (`ref`), where they place the prior; else the overhead's."""
+        placed = limb_constellation.register(limb[0], ref.corners_base)
+        fits = placed is not None and placed[1] <= limb_constellation.PRIOR_FIT_MAX_RMS_M
+        return placed[0] if fits else limb[1]
+
+    def _measured_limb(self, record: dict | None, corners: dict, *, resetup: bool) -> tuple[dict, np.ndarray] | None:
+        """`(prior, base_from_limb)` when the person's limb was measured (`tatbot ros constellation measure`) and the
+        stickers in view place its prior (limb_constellation.register, within PRIOR_FIT_MAX_RMS_M): the enrolled
+        record's at a first set-up, the one the first set-up placed at a re-setup. None otherwise, saying why when
+        there was a prior it could not place."""
+        kept = self._limb_prior
+        prior = ((record.get("measured") or {}).get("prior") if record is not None
+                 else (kept[0] if resetup and kept else None))
+        if not prior:
+            return None
+        placed = limb_constellation.register(prior, corners)
+        if placed is None or placed[1] > limb_constellation.PRIOR_FIT_MAX_RMS_M:
+            why = ("fewer than two of its stickers are in view" if placed is None else
+                   f"the stickers in view fit it to {placed[1] * 1000:.1f} mm rms: re-stuck, or another limb")
+            self.event(Event.KIND_PAGE, f"the limb's measured prior is left out ({why}); the page is fitted to the "
+                       "stickers in view")
+            return None
+        base_from_limb, rms, used = placed
+        hidden = sorted(int(m) for m in prior["stickers"] if int(m) not in {int(k) for k in corners})
+        self.event(Event.KIND_PAGE, f"the limb's measured prior places the page: stickers {', '.join(map(str, used))} "
+                   f"fit it to {rms * 1000:.1f} mm rms"
+                   + (f"; {', '.join(map(str, hidden))} out of view, kept clear where it puts them" if hidden else ""))
+        return prior, base_from_limb
+
+    @staticmethod
+    def _first_page_frame(measured, clustered: dict, pair) -> np.ndarray:
+        """The page the scan reads the stickers from: the measured limb's (limb_constellation.page_frame), else one
+        fitted to the end pair, else to all the stickers in view."""
+        from tatbot_session.constellation import fit_constellation_frame
+
+        if measured is not None:
+            return limb_constellation.page_frame(*measured)
+        return fit_constellation_frame({m: clustered[m] for m in pair} or clustered)
+
+    @staticmethod
+    def _limb_on_page(measured, ref, cam: np.ndarray) -> tuple[dict, np.ndarray] | None:
+        """`(prior, page_from_limb)` for the page set up: where the measured limb lies on it, from the stickers the
+        scan read where they place it. Fixed from here: the tracker carries the page with the limb, so the stroke
+        guard's hidden stickers and the curved fit's prior skin ride with it."""
+        if measured is None:
+            return None
+        return measured[0], np.linalg.inv(np.asarray(cam, float)) @ _PageMixin._limb_now(measured, ref)
 
     def _relock_constellation_priors(self) -> list:
         node = getattr(self, "node", None)
-        head_ref = getattr(self, "_constellation_head_ref", None)
+        head_ref = self._constellation_head_ref
         if node is None or not hasattr(node, "head_prior") or head_ref is None:
             return []
-        prior = node.head_prior(self.arm, head_ref)
+        # A probe scans a neck, which moves without the face: beside its stickers the face put the page 4-47 mm off
+        # (2026-12-24). And over a silicone part the face seen is a bystander's.
+        if getattr(self.tracker, "ungaugeable", False) or not self._on_person:
+            return []
+        max_age = float(((getattr(self, "stack", None) or {}).get("page") or {}).get("max_lost_s", 5.0))
+        prior = node.head_prior(self.arm, head_ref, max_age_s=max_age)
         return [prior] if prior.valid else []
 
-    def _relock_wrist_confirm(self, pred_cam: np.ndarray, allowed_ids: set[int], cfg: dict, ledger) -> list | None:
-        """Capture 1 quick wrist confirmation frame over `pred_cam`; None if view is unreachable."""
-        if not self._constellation_wrist_active():
-            return []
-        prev_camera = getattr(self, "camera", None)
-        prev_surface = getattr(self, "surface_field", None)
-        self.camera, self.surface_field = pred_cam.copy(), None
-        try:
-            targets = self._plan_constellation_view_targets(pred_cam, cfg, max_views=1)
-            if not targets:
-                self.event(Event.KIND_PAGE, "constellation fast re-lock: no reachable wrist confirmation view")
-                return None
-            cam_dev = self._ensure_constellation_camera()
-            clear = float(cfg.get("clearance_m", 0.015))
-            self.move(lambda q=targets[0][1]: self._transit(self.io.seed(), q, 0.5 * clear),
-                      P.PHASE_TRAVEL, "constellation fast re-lock confirm", ledger)
-            self.clock.sleep(float(cfg.get("settle_s", 0.5)))
-            obs, _ = self._capture_constellation_view(cam_dev, self.io.measured(), allowed_ids,
-                                                      int(cfg.get("frames", 2)))
-            return obs
-        finally:
-            self.camera, self.surface_field = prev_camera, prev_surface
-
-    def _relock_quality_ok(self, warp, wrist_obs: list, ref, tracker, cfg: dict) -> bool:
-        if not warp.locked or warp.peel_flags:
-            return False
-        if wrist_obs:
-            confirmed = {int(m) for o in wrist_obs for m in o.corners_px if int(m) in ref.corners_base}
-            max_rms = float(cfg.get("relock_max_rms_px", 5.0))
-            if not confirmed or warp.reproj_rms_px is None or warp.reproj_rms_px > max_rms:
-                return False
-        return True
-
-    def _recheck_seen_excluded(self, tracker, warp, seen_prev: list[int], wrist_obs: list, ov_obs, priors: list, cfg: dict):
-        """Keep observed previously excluded markers excluded unless re-inclusion fits cleanly (z<=2, |noff|<=1.5mm)."""
-        obs_ids = {int(m) for m in ov_obs.corners_base} | {int(m) for o in wrist_obs for m in o.corners_px}
-        if not seen_prev or len((obs_ids & set(tracker.active_marker_ids())) - set(seen_prev)) < 2:
-            return warp
-        prev_excl = set(tracker._excluded)
-        prev_state = (tracker._last_rot.copy(), tracker._last_trans.copy(), tracker._prev_rot.copy())
-        tracker.exclude_markers(seen_prev)
-        sub_warp = tracker.update(wrist=wrist_obs, overhead=ov_obs, priors=priors)
-        if not self._relock_quality_ok(sub_warp, wrist_obs, tracker.reference, tracker, cfg):
-            tracker._excluded = prev_excl
-            tracker._rebuild_marker_index()
-            tracker._last_rot, tracker._last_trans, tracker._prev_rot = prev_state
-            return warp
-        still_bad = [
-            m for m in seen_prev
-            for z_m, noff_m in (tracker.marker_relock_residual(m, sub_warp, wrist_obs, ov_obs, priors),)
-            if z_m > 2.0 or (noff_m is not None and abs(noff_m) > 0.0015)
-        ]
-        if len(still_bad) == len(seen_prev):
-            return sub_warp
-        tracker._excluded = prev_excl | set(still_bad)
-        tracker._rebuild_marker_index()
-        tracker._last_rot, tracker._last_trans, tracker._prev_rot = prev_state
-        return tracker.update(wrist=wrist_obs, overhead=ov_obs, priors=priors) if still_bad else warp
-
-    def _relock_solve_constellation(self, ref, ov_corners, wrist_obs: list, rot_seed, trans_seed, profile: str, cfg: dict):
-        from tatbot_session.constellation import ConstellationTracker, OverheadObservation
-
-        ov_obs = OverheadObservation(ov_corners)
-        priors = self._relock_constellation_priors()
-        tracker = ConstellationTracker(ref, profile=profile)
-        tracker.set_seed_pose(rot_seed, trans_seed)
-        warp = tracker.update(wrist=wrist_obs, overhead=ov_obs, priors=priors)
-        if warp.locked and warp.peel_flags:
-            clean_warp, peel_why = self._evaluate_constellation_peel(
-                tracker, warp, wrist=wrist_obs, overhead=ov_obs, priors=priors, commit=False,
-            )
-            if clean_warp is None:
-                self.event(Event.KIND_PAGE, f"constellation fast re-lock rejected: {peel_why}")
-                return None, None
-            warp = clean_warp
-        if not self._relock_quality_ok(warp, wrist_obs, ref, tracker, cfg):
-            return None, None
-        obs_ids = {int(m) for m in ov_corners} | {int(m) for o in wrist_obs for m in o.corners_px}
-        prev_excl = [int(m) for m in (self.page_record.get("excluded_markers") or ()) if int(m) in ref.corners_base]
-        unseen_prev = [m for m in prev_excl if m not in obs_ids]
-        if unseen_prev and len(set(tracker.active_marker_ids()) - set(unseen_prev)) >= 2:
-            tracker.exclude_markers(unseen_prev)
-            warp = tracker.update(wrist=wrist_obs, overhead=ov_obs, priors=priors)
-            if not self._relock_quality_ok(warp, wrist_obs, ref, tracker, cfg):
-                return None, None
-        seen_prev = [m for m in prev_excl if m in obs_ids and m not in tracker._excluded]
-        warp = self._recheck_seen_excluded(tracker, warp, seen_prev, wrist_obs, ov_obs, priors, cfg)
-        if not self._relock_quality_ok(warp, wrist_obs, ref, tracker, cfg):
-            return None, None
-        return tracker, warp
-
-    @staticmethod
-    def _shift_hold_fit(hold_fit, step_rel: np.ndarray):
-        if not (isinstance(hold_fit, tuple) and len(hold_fit) == 2):
-            return hold_fit
-        rot, trans = step_rel[:3, :3], step_rel[:3, 3]
-        base_hf, holds_hf = hold_fit
-        shifted = []
-        for h in holds_hf:
-            entry = dict(h)
-            for key in ("point", "tip"):
-                if entry.get(key) is not None:
-                    entry[key] = rot @ np.asarray(entry[key], float) + trans
-            if entry.get("patch") is not None:
-                entry["patch"] = np.asarray(entry["patch"], float) @ rot.T + trans
-            shifted.append(entry)
-        return step_rel @ np.asarray(base_hf, float), shifted
-
-    def _shift_constellation_holds(self, step_rel: np.ndarray) -> None:
-        """Carry Setup 0 hold/touch geometry into a fast re-locked frame and drop stale transient hover skin caches."""
-        self._hop_from = None
-        self._skins, self._ride, self._ridden = [], ("", 0.0), None
-        if np.allclose(step_rel, np.eye(4, dtype=float), atol=1e-9):
-            return
-        rot, trans = step_rel[:3, :3], step_rel[:3, 3]
-        patches = getattr(self, "_patches", None)
-        if isinstance(patches, dict):
-            self._patches = {k: np.asarray(v, float) @ rot.T + trans for k, v in patches.items()}
-        self._hold_fit = self._shift_hold_fit(getattr(self, "_hold_fit", None), step_rel)
-        rec = getattr(self, "page_record", None)
-        if not isinstance(rec, dict):
-            return
-        for touch in rec.get("touches") or ():
-            if touch.get("contact") is not None:
-                touch["contact"] = (rot @ np.asarray(touch["contact"], float) + trans).tolist()
-        for read in rec.get("gauge") or ():
-            if read.get("point") is not None:
-                read["point"] = (rot @ np.asarray(read["point"], float) + trans).tolist()
-            if read.get("tcp") is not None:
-                read["tcp"] = (step_rel @ np.asarray(read["tcp"], float)).tolist()
-            if read.get("normal") is not None:
-                read["normal"] = (rot @ np.asarray(read["normal"], float)).tolist()
-
-    def _relock_used_frame(self) -> np.ndarray:
-        if hasattr(self, "used"):
-            return self.used()
-        trim = (((getattr(self, "stack", None) or {}).get("page") or {}).get("trim") or {}).get(
-            getattr(self, "arm", "xarm"), [0.0, 0.0],
-        )
-        return geometry.page_used(self.camera, self.correction, trim)
-
-    def _commit_fast_relock(self, tracker, warp, base_ref: np.ndarray, t_warp: np.ndarray, ledger) -> None:
-        self._constellation_tracker = tracker
-        self._constellation_warp = warp
-        self._peel_reacquire_why = ""
-        self._wrist_rots = []
-        self._approach_high = bool(hasattr(self, "_curved") and self._curved())
-        self._setup_index = getattr(self, "_setup_index", -1) + 1
-        if warp.excluded_markers:
-            self.page_record["excluded_markers"] = list(warp.excluded_markers)
-        else:
-            self.page_record.pop("excluded_markers", None)
-        used_now = self._relock_used_frame()
-        if getattr(self, "placed", None) is not None and hasattr(self, "_place"):
-            self.placed = self._place(used_now)
-        self.page_record.update({
-            "setup_index": self._setup_index,
-            "camera_at_setup": self.camera.tolist(),
-            "slid": t_warp.tolist(),
-            "correction": self.correction.tolist(),
-            "prior_correction": self.prior_correction.tolist(),
-            "used": used_now.tolist(),
-        })
-        if "touched" in self.page_record:
-            self.page_record["touched"] = (self.camera @ self.correction).tolist()
-        if isinstance(self.page_record.get("surface"), dict):
-            self.page_record["surface"]["base_from_page"] = used_now.tolist()
-        if getattr(self, "pen", None) is not None and dataclasses.is_dataclass(self.pen):
-            self.page_record["pen"] = dataclasses.asdict(self.pen)
-        if isinstance(self.page_record.get("constellation"), dict):
-            self.page_record["constellation"].update({
-                "frame": self.camera.tolist(), "overhead": base_ref.tolist(), "slid": t_warp.tolist(),
-            })
-        if ledger is not None:
-            aborted = getattr(self, "_aborted_pages", ())
-            ledger.append("page", self.arm, page=self.page_record, workspace=self.workspace(), preceding=aborted)
-            if isinstance(aborted, list):
-                aborted.clear()
-            self.go_ready(ledger)
-        self.event(Event.KIND_PAGE, f"constellation fast re-lock succeeded (rms={warp.reproj_rms_px})")
-
-    def _try_fast_relock_constellation(self, program: dict | None, ledger) -> bool:
-        """Attempt fast Kabsch SE(3) + 1-view wrist-confirmed re-lock of `self._constellation_ref`."""
-        from tatbot_session.constellation import align_reference_to_overhead, fit_constellation_frame
-
-        ref = getattr(self, "_constellation_ref", None)
-        if ref is None:
-            return False
-        self._drop_constellation_lock()   # before the confirmation view: only the warp it measures is installed
-        cfg = self._constellation_cfg(program)
-        allowed_ids, edge_sizes_m, _ = self._constellation_fiducial_cfg()
-        ov_corners = self._capture_constellation_overhead(allowed_ids, edge_sizes_m,
-                                                          since=self.clock.now(), timeout_s=2.0)
-        aligned = align_reference_to_overhead(ref, ov_corners) if ov_corners else None
-        if aligned is None:
-            return False
-        rot_seed, trans_seed = aligned
-        t_seed = np.eye(4, dtype=float)
-        t_seed[:3, :3], t_seed[:3, 3] = rot_seed, trans_seed
-        base_ref = self.overhead if self.overhead is not None else fit_constellation_frame(ref.corners_base)
-        wrist_obs = self._relock_wrist_confirm(t_seed @ base_ref, set(ref.marker_ids()), cfg, ledger)
-        if wrist_obs is None or (self._constellation_wrist_active() and not wrist_obs):
-            return False
-        profile = getattr(self, "_constellation_profile", None) or str(cfg.get("profile", "scalp_rigid"))
-        tracker, warp = self._relock_solve_constellation(ref, ov_corners, wrist_obs, rot_seed, trans_seed, profile, cfg)
-        if tracker is None:
-            return False
-        t_warp = np.eye(4, dtype=float)
-        t_warp[:3, :3], t_warp[:3, 3] = warp.rot, warp.trans
-        old_slid_raw = getattr(self, "slid", None)
-        old_slid = np.eye(4, dtype=float) if old_slid_raw is None else np.asarray(old_slid_raw, float)
-        old_camera = getattr(self, "camera", None)
-        old_corr = np.asarray(getattr(self, "correction", np.eye(4, dtype=float)), float)
-        preserved_corr = (
-            np.linalg.inv(base_ref) @ np.linalg.inv(old_slid) @ np.asarray(old_camera, float) @ old_corr
-            if old_camera is not None else np.eye(4, dtype=float)
-        )
-        self.slid = t_warp
-        self._setup_slid = t_warp.copy()
-        self.camera = t_warp @ base_ref
-        self.overhead_at = self.clock.now()
-        self.correction = preserved_corr
-        self.prior_correction = preserved_corr.copy()
-        self._shift_constellation_holds(t_warp @ np.linalg.inv(old_slid))
-        if isinstance(getattr(self, "_placing", None), dict):
-            self._placing["cam"] = self.camera.copy()
-            self._placing["prior"] = self.camera @ self.correction
-        self._commit_fast_relock(tracker, warp, base_ref, t_warp, ledger)
-        return True
-
     def _sync_constellation_exclude(self, marker_ids) -> None:
-        for trk in (getattr(self, "_constellation_tracker", None),
-                    getattr(getattr(self, "tracker", None), "constellation", None)):
+        for trk in (self._constellation_tracker,
+                    getattr(self.tracker, "constellation", None)):
             if trk is not None and hasattr(trk, "exclude_markers"):
                 trk.exclude_markers(marker_ids)
+        anchor = self._constellation_anchor
+        if anchor is not None:
+            a_ref, a_frame = anchor
+            filtered = self._filter_active_constellation_ref(a_ref, extra_excluded=marker_ids)
+            self._constellation_anchor = None if filtered is None else (filtered, a_frame)
 
     def _take_peel_stop(self) -> str | None:
-        why = getattr(self, "_peel_reacquire_why", "")
+        why = self._peel_reacquire_why
         if not why:
             return None
         self._peel_reacquire_why = ""
@@ -1211,10 +1789,6 @@ class _PageMixin:
                            if int(m) in active and m in tracker.reference.overhead_bias)
         pool = obs_ids if obs_ids else active
         return sorted(pool - set(peel_flags))
-
-    @staticmethod
-    def _constellation_clean_obs_count(tracker, wrist, overhead, active: set[int], peel_flags: dict) -> int:
-        return len(_PageMixin._constellation_clean_obs_ids(tracker, wrist, overhead, active, peel_flags))
 
     @staticmethod
     def _two_marker_tilt_why(tracker, clean_warp, clean_ref: list[int], pre_rot, full_rot, sigma_w: float) -> str:
@@ -1257,7 +1831,7 @@ class _PageMixin:
                                         *, wrist=None, overhead=None, pre_rot=None, full_rot=None) -> str:
         """Verify remaining 2 markers against reference + outward peel normal before allowing n=3 exclusion."""
         if wrist and clean_warp.reproj_rms_px is not None:
-            max_rms = max(4.0 * max((float(o.sigma_px) for o in wrist), default=0.8), 3.5)
+            max_rms = max(5.5 * max((float(o.sigma_px) for o in wrist), default=0.8), 5.5)
             if clean_warp.reproj_rms_px > max_rms:
                 return f"remaining 2-marker reprojection RMS {clean_warp.reproj_rms_px:.2f}px > {max_rms:.2f}px"
         sigma_w = float(getattr(tracker.profile, "sigma_warp_m", 0.0))
@@ -1299,28 +1873,38 @@ class _PageMixin:
             tracker, clean_warp, peeled_id, wrist=wrist, overhead=overhead,
         )
 
+    def _active_peel_flags(self, raw_flags: dict) -> dict:
+        stack = getattr(self, "stack", None) or {}
+        min_gate = float(((stack.get("page") or {}).get("constellation") or {}).get("peel_sigma_gate", 0.0))
+        return {m: z for m, z in raw_flags.items() if float(z) > min_gate} if min_gate > 0.0 else raw_flags
+
     def _evaluate_constellation_peel(self, tracker, warp, *, wrist=None, overhead=None, priors=None, op_id: str = "",
                                      commit: bool = True):
         """Isolate a single peeled sticker when >= 2 clean reference & observed markers remain under extreme gate."""
-        if not warp.peel_flags:
+        from tatbot_session.constellation import fused_priors
+
+        peel_flags = self._active_peel_flags(warp.peel_flags) if warp.peel_flags else {}
+        if not peel_flags:
             return warp, ""
-        max_z = max(float(v) for v in warp.peel_flags.values())
+        max_z = max(float(v) for v in peel_flags.values())
         extreme_gate = float(getattr(tracker.profile, "peel_extreme_sigma_gate",
                                      6.0 * tracker.profile.peel_sigma_gate))
         active = set(tracker.active_marker_ids() if hasattr(tracker, "active_marker_ids")
                      else tracker.reference.marker_ids())
-        clean_ref = sorted(active - set(warp.peel_flags))
-        clean_obs_ids = self._constellation_clean_obs_ids(tracker, wrist, overhead, active, warp.peel_flags)
+        clean_ref = sorted(active - set(peel_flags))
+        clean_obs_ids = self._constellation_clean_obs_ids(tracker, wrist, overhead, active, peel_flags)
         clean_obs = len(clean_obs_ids)
-        if len(warp.peel_flags) != 1 or len(clean_ref) < 2 or clean_obs < 2 or max_z > extreme_gate:
-            return None, (f"constellation sticker peel gate ({dict(warp.peel_flags)}, "
+        if len(peel_flags) != 1 or len(clean_ref) < 2 or clean_obs < 2 or max_z > extreme_gate:
+            return None, (f"constellation sticker peel gate ({dict(peel_flags)}, "
                           f"clean_ref={len(clean_ref)}, clean_obs={clean_obs}, max_z={max_z:.2f}/{extreme_gate:.1f})")
-        peeled_id = next(iter(warp.peel_flags))
+        peeled_id = next(iter(peel_flags))
         prev_excluded = set(getattr(tracker, "_excluded", ()))
         prev_rot = tracker._last_rot.copy() if hasattr(tracker, "_last_rot") else None
         prev_trans = tracker._last_trans.copy() if hasattr(tracker, "_last_trans") else None
         pre_update_rot = tracker._prev_rot.copy() if hasattr(tracker, "_prev_rot") else None
-        prior_rot = next((p.rot for p in (priors or ())
+        # The smaller subset may leave a tilt free that the full frame could check.
+        priors = fused_priors(warp, priors)
+        prior_rot = next((p.rot for p in priors
                           if getattr(p, "valid", False) and getattr(p, "sigma_rot_rad", 0.0) > 0), None)
         tracker.exclude_markers([peeled_id])
         clean_warp = tracker.update(wrist=wrist, overhead=overhead, priors=priors)
@@ -1341,7 +1925,7 @@ class _PageMixin:
             return None, f"constellation peel re-solve failed after excluding {peeled_id} ({detail})"
         if commit:
             self._sync_constellation_exclude([peeled_id])
-            if isinstance(getattr(self, "page_record", None), dict):
+            if isinstance(self.page_record, dict):
                 self.page_record["excluded_markers"] = sorted(
                     set(self.page_record.get("excluded_markers") or ()) | {peeled_id}
                 )
@@ -1352,7 +1936,7 @@ class _PageMixin:
     def update_constellation(self, t: float, *, wrist=None, overhead=None, priors=None,
                              program=None, ledger=None, op_id: str = ""):
         """Update live constellation pose and enforce the peel-gate safety policy."""
-        tracker = getattr(self, "_constellation_tracker", None)
+        tracker = self._constellation_tracker
         if tracker is None:
             return None
         warp = tracker.update(wrist=wrist, overhead=overhead, priors=priors)
@@ -1378,17 +1962,26 @@ class _PageMixin:
                 return warp
             warp = clean_warp
         self._constellation_warp = warp
-        trk = getattr(self, "tracker", None)
+        trk = self.tracker
         fused = trk is not None and (getattr(trk, "tracker_modes", None) or {}).get("constellation") == "fused"
         if not fused:
             t_warp = warp.se3
             self.slid = t_warp
-            self.camera = t_warp @ self.overhead
+            self.camera = self._on_pad(t_warp @ self.overhead)
         return warp
 
+    def _take_heading(self, program: dict | None) -> None:
+        """The direction a program asks the tool to face on the page, if any, and how far it may turn from it."""
+        page = (program or {}).get("page", {})
+        self._heading_deg = page.get("heading_deg")
+        self._heading_tolerance_deg = float(page.get("heading_tolerance_deg", 0.0))
+        self._worked_m = ready.worked_m(program)
+        self._on_person = works_on_person(program)
+
     def setup_page(self, program: dict | None, touch: bool, ledger=None) -> None:
-        self._heading_deg = (program or {}).get("page", {}).get("heading_deg")
+        self._take_heading(program)
         self.snag_guard(False)
+        state.reset(self, state.SETUP)
         source = self.stack["page"]["source"]
         if source == "constellation":
             self._setup_constellation_page(program, touch, ledger)
@@ -1403,8 +1996,6 @@ class _PageMixin:
     def _setup_fixed_page(self, program: dict | None, touch: bool, ledger=None) -> None:
         (again, self._again), (afresh, self._afresh) = (self._again, False), (self._afresh, False)
         afresh = afresh or self._curved()   # a curved page: every page from fresh tracking (_goal_page)
-        self._carried_yaw, self._over_skin, self._located_heading = None, [], None
-        self._retracked, self._carry_unread, self._carry_located = None, False, False
         self._page_fresh()
         kept = self._kept_page() if again and not afresh else None   # after a move in a set-up, none (_set_up)
         if afresh:   # no page an earlier set-up or run placed: holds that read nothing leave this one's (_placed_moved)
@@ -1427,8 +2018,9 @@ class _PageMixin:
         self._marks_seen = [] if kept is not None else [
             m for _, m in getattr(self.node, "measured_marks", lambda *a: [])(
                 self.clock.now() - float(self.stack["page"].get("max_lost_s", 5.0)))]
-        cam = self.camera = self._level_start(cam, found, kept)
-        self.overhead_at, self.slid = self.clock.now(), np.eye(4)
+        cam = self._level_start(cam, found, kept)
+        cam = self.camera = self._on_pad(cam) if found else cam   # an older page's height has its pad in it
+        self.overhead_at, self.slid, self._overhead_held = self.clock.now(), np.eye(4), np.eye(4)
         self._setup_slid = np.eye(4)
         self._watch_from(program)
         if found is None:   # the last page, raised, is the prior: no correction from an overhead pose
@@ -1443,18 +2035,16 @@ class _PageMixin:
         warn_m = float(cfg.get("warn_m", 0.002))
         sources = [("overhead", 0.0, float(cfg.get("overhead_sigma_m", 0.002)))]
         depth = (info.get("locate") or {}).get("depth")
-        if depth is not None:
+        if depth is not None and not self.pad_m:   # a depth camera sees through clear gel, or into it
             sources.append(("wrist depth", float(depth["offset_m"]), float(depth["sigma_m"])))
         carried = self._page_prior(cam, info, sources, warn_m, carry=not again)
         if kept is not None:
             self.prior_correction = np.eye(4)
         self.correction = self.prior_correction
         self._setup_index += 1
-        self._hold_fit = None
         self.page_record = {"setup_index": self._setup_index, "camera_at_setup": cam.tolist(),
-                            "overhead": self.overhead.tolist(), **info, "touches": [], "prior_correction": self.prior_correction.tolist(), "carried": carried}
-        self.surface_field, self._surface_chart, self._patches = None, None, {}
-        self._hold_low, self._provisional, self._start = 0.0, None, None
+                            "overhead": self.overhead.tolist(), **self._pad_record(), **info, "touches": [], "prior_correction": self.prior_correction.tolist(), "carried": carried}
+        state.reset(self, state.HOLDS)
         self.go_ready(ledger)
         self._turn_carried()
         contacts, prior = [], cam @ self.prior_correction   # the page the gauge holds are made on
@@ -1475,7 +2065,10 @@ class _PageMixin:
         overhead = self._steady_overhead()
         measured = {}
         n, o = cam[:3, 2], cam[:3, 3]
-        normal, d = self._page_plane(contacts, cam, a["sources"], a["cfg"], a["warn_m"], measured)
+        # No colour of a scan has to land on another's page. The plane through the stickers round an ankle stood 57 deg
+        # off the skin over its tendon, and from square to that plane no turn of the wrist reached it (2026-12-27).
+        normal, d = self._page_plane(contacts, cam, a["sources"], a["cfg"], a["warn_m"], measured,
+                                     to_skin=ready.worked_m(program) is not None)
         self._compare_planes(contacts, n, o, measured)
         placement = self._hold_page(geometry.touched_page(cam, normal, d), a["prior"], keep_prior=kept is not None)
         placed_at = self.clock.now()
@@ -1486,6 +2079,8 @@ class _PageMixin:
         correction = np.linalg.inv(cam) @ placement.page
         base = self.used(correction)
         fit = self._fit_surface(program, base)
+        if self.surface_field is None and fit is not None:
+            self._check_setup_surface_agreement(fit, base)
         # The watch measures rise, marker reach and followed motion in the proposed frame.
         try:
             self._setup_watch(page=base)
@@ -1530,6 +2125,209 @@ class _PageMixin:
     # 2026-11-22).
     HOLD_SHARE_M = 0.020
     FAR_HOLD_M = 0.008
+    DOME_RIM_FIRST_M = 0.050       # wide dome rim radius past which a crown-side start is held first
+    DOME_START_INNER_M = 0.015     # how much closer to the page origin start must lie to precede wide rim warmups
+    SETUP_HOLD_AGREE_BASE_M = 0.005  # pairwise initial-hold height allowance at zero lateral separation (5 mm)
+    SETUP_HOLD_AGREE_SLOPE = 1.25    # max pairwise |dz| / d_xy chord slope (~51.3 deg; catches gross height outliers)
+    SETUP_HOLD_LOO_BASE_M = 0.008    # max leave-one-out hold residual at zero neighbor gap (8 mm)
+    SETUP_HOLD_LOO_SLOPE = 0.35      # additional LOO allowance per metre to the nearest other gauged hold
+
+    @staticmethod
+    def _setup_hold_quorum(planned_count: int) -> int:
+        """Minimum valid gauge holds required to accept an initial curved-page set-up.
+
+        - 1 planned hold (design within FAR_HOLD_M): 1/1.
+        - 2 planned holds ([far, start]): 2/2 — never silently collapse to a single-hold fit that
+          cannot separate camera tilt from skin slope.
+        - 3 planned holds: 2/3 — tolerates one missed flank/edge hold while refusing a 1-hold fit.
+        - 4+ planned holds: max(3, ceil(0.6 * planned_count)) (3/4, 3/5, 4/6, ...), requiring both
+          strict majority (>50%) of planned holds and the 3-hold minimum for a 2D surface + both tilt axes.
+        """
+        if planned_count <= 2:
+            return max(0, planned_count)
+        if planned_count == 3:
+            return 2
+        return max(3, math.ceil(0.6 * planned_count))
+
+    @staticmethod
+    def _xy_spans(xy: list[np.ndarray] | np.ndarray) -> tuple[float, float]:
+        """Principal (major_m, minor_m) point-to-point spans of 2D page points (m)."""
+        pts = np.asarray(xy, float).reshape(-1, 2)
+        if len(pts) < 2:
+            return 0.0, 0.0
+        centered = pts - pts.mean(axis=0)
+        _, _, vt = np.linalg.svd(centered, full_matrices=False)
+        return float(np.ptp(centered @ vt[0])), float(np.ptp(centered @ vt[1]))
+
+    @classmethod
+    def _order_initial_holds(cls, extras: list[np.ndarray], start: np.ndarray) -> tuple[list[np.ndarray], int]:
+        """Order initial curved-page holds from the crown (nearest the page origin) outward by nearest-neighbor
+        chaining so flank/rim holds are seeded by closer holds instead of starting unseeded 30-60 mm above a dome.
+        Keeps `start` last so the arm finishes over the stroke start unless every warmup hold sits on a wide dome
+        rim (> DOME_RIM_FIRST_M) and `start` lies at least DOME_START_INNER_M closer to the origin."""
+        start_xy = np.asarray(start, float)[:2]
+        if not extras:
+            return [start_xy], 0
+        remaining = [np.asarray(p, float)[:2] for p in extras]
+        min_extra_r = min(float(np.linalg.norm(p)) for p in remaining)
+        start_r = float(np.linalg.norm(start_xy))
+        start_first = min_extra_r > cls.DOME_RIM_FIRST_M and (start_r + cls.DOME_START_INNER_M) < min_extra_r
+        ordered: list[np.ndarray] = []
+        if start_first:
+            ordered.append(start_xy)
+        else:
+            first_i = min(range(len(remaining)), key=lambda k: (float(np.linalg.norm(remaining[k])), k))
+            ordered.append(remaining.pop(first_i))
+        while remaining:
+            next_i = min(
+                range(len(remaining)),
+                key=lambda k: (
+                    min(float(np.linalg.norm(remaining[k] - prev)) for prev in ordered),
+                    float(np.linalg.norm(remaining[k])),
+                    k,
+                ),
+            )
+            ordered.append(remaining.pop(next_i))
+        if start_first:
+            return ordered, 0
+        ordered.append(start_xy)
+        return ordered, len(ordered) - 1
+
+    def _refuse_under_gauged_setup(self, op_id: str, reason: str, planned_xy: list[np.ndarray],
+                                   valid_xy: list[np.ndarray], required: int, *,
+                                   extra: dict | None = None) -> None:
+        self.placed = None
+        self.page_record["touches"] = []
+        self._patches.clear()
+        self.page_record["refused_surface"] = {
+            "reason": reason,
+            "planned_holds": len(planned_xy),
+            "valid_holds": len(valid_xy),
+            "quorum": required,
+            "planned_xy_m": [p.tolist() for p in planned_xy],
+            "valid_xy_m": [p.tolist() for p in valid_xy],
+            **(extra or {}),
+        }
+        self.event(Event.KIND_PAGE, reason, op_id)
+        raise RuntimeError(reason)
+
+    def _check_setup_hold_agreement(self, op_id: str, planned_xy: list[np.ndarray], touches: list[dict],
+                                    required: int) -> None:
+        """Refuse initial curved-page holds whose measured heights contradict each other past physical surface slope."""
+        if len(touches) < 2 or self.camera is None:
+            return
+        prior = np.asarray(self.camera, float) @ np.asarray(self.prior_correction, float)
+        inv = np.linalg.inv(prior)
+        pts_local: list[tuple[int, np.ndarray]] = []
+        for idx, t in enumerate(touches):
+            contact = t.get("contact")
+            if contact is None or len(contact) < 3:
+                continue
+            arr = np.asarray(contact, float)[:3]
+            if not np.all(np.isfinite(arr)):
+                continue
+            pts_local.append((idx, (inv @ np.r_[arr, 1.0])[:3]))
+        if len(pts_local) < 2:
+            return
+        worst: tuple[float, int, int, float, float, float] | None = None
+        for a in range(len(pts_local)):
+            i, pi = pts_local[a]
+            for b in range(a + 1, len(pts_local)):
+                j, pj = pts_local[b]
+                dxy = float(np.hypot(pi[0] - pj[0], pi[1] - pj[1]))
+                dz = abs(float(pi[2] - pj[2]))
+                lim = self.SETUP_HOLD_AGREE_BASE_M + self.SETUP_HOLD_AGREE_SLOPE * dxy
+                excess = dz - lim
+                if excess > 0.0 and (worst is None or excess > worst[0]):
+                    worst = (excess, i, j, dz, dxy, lim)
+        if worst is None:
+            return
+        _, i, j, dz, dxy, lim = worst
+        valid_xy = [np.asarray(t["xy"], float)[:2] for t in touches]
+        reason = (
+            f"{op_id}: under-gauged set-up refused — holds {i} and {j} disagree in height by "
+            f"{dz * 1e3:.1f} mm over {dxy * 1e3:.1f} mm lateral separation (limit {lim * 1e3:.1f} mm): "
+            "not drawn; check lighting/exposure or give the wrist camera a clear view of the skin, then draw again"
+        )
+        self._refuse_under_gauged_setup(
+            op_id, reason, planned_xy, valid_xy, required,
+            extra={"disagreement_m": round(dz, 5), "separation_m": round(dxy, 5), "limit_m": round(lim, 5)},
+        )
+
+    def _check_setup_surface_agreement(self, fit: _SurfaceFit, base: np.ndarray) -> None:
+        """Fail closed when an initial multi-hold surface fit reveals a severe single-hold LOO height outlier."""
+        loos = (fit.report or {}).get("loo_m") or ()
+        if len(loos) < 3 or len(fit.holds) < 3:
+            return
+        inv = np.linalg.inv(np.asarray(base, float))
+        gauged: list[tuple[int, np.ndarray, float]] = []
+        for k, (hold, loo) in enumerate(zip(fit.holds, loos, strict=True)):
+            pt = hold.get("point")
+            if pt is None or loo is None or not math.isfinite(float(loo)):
+                continue
+            loc = (inv @ np.r_[np.asarray(pt, float)[:3], 1.0])[:3]
+            gauged.append((k, loc[:2], float(loo)))
+        if len(gauged) < 3:
+            return
+        worst: tuple[float, int, float, float, float] | None = None
+        for k, xy_k, loo in gauged:
+            d_near = min(float(np.linalg.norm(xy_k - xy_j)) for j, xy_j, _ in gauged if j != k)
+            lim = self.SETUP_HOLD_LOO_BASE_M + self.SETUP_HOLD_LOO_SLOPE * d_near
+            excess = abs(loo) - lim
+            if excess > 0.0 and (worst is None or excess > worst[0]):
+                worst = (excess, k, loo, d_near, lim)
+        if worst is None:
+            return
+        _, k, loo, d_near, lim = worst
+        reason = (
+            f"under-gauged set-up refused — hold {k} disagrees with the remaining holds by "
+            f"{loo * 1e3:+.1f} mm leave-one-out (nearest neighbor {d_near * 1e3:.1f} mm, limit {lim * 1e3:.1f} mm): "
+            "not drawn; check lighting/exposure or give the wrist camera a clear view of the skin, then draw again"
+        )
+        self.placed = None
+        self.page_record["touches"] = []
+        self._patches.clear()
+        self.page_record["refused_surface"] = {
+            "reason": reason,
+            "outlier_hold": k,
+            "loo_m": round(loo, 5),
+            "nearest_neighbor_m": round(d_near, 5),
+            "limit_m": round(lim, 5),
+            "report": fit.report,
+        }
+        self.event(Event.KIND_PAGE, reason)
+        raise RuntimeError(reason)
+
+    def _check_setup_quorum(self, op_id: str, planned: list[np.ndarray], touches: list[dict]) -> None:
+        """Fail closed when an initial multi-hold curved-page set-up reads too few holds, loses 2D spread,
+        or contains holds whose measured heights contradict each other."""
+        n_planned, n_valid = len(planned), len(touches)
+        if n_planned <= 1:
+            return
+        planned_xy = [np.asarray(p, float)[:2] for p in planned]
+        valid_xy = [np.asarray(t["xy"], float)[:2] for t in touches]
+        required = self._setup_hold_quorum(n_planned)
+        why = f" ({self._gauge_why})" if self._gauge_why else ""
+        if n_valid < required:
+            reason = (
+                f"{op_id}: under-gauged set-up refused — read only {n_valid} of {n_planned} planned holds "
+                f"(need at least {required}){why}: not drawn; check lighting/exposure or give the wrist "
+                "camera a clear view of the skin, then draw again"
+            )
+            self._refuse_under_gauged_setup(op_id, reason, planned_xy, valid_xy, required)
+        _, planned_minor = self._xy_spans(planned_xy)
+        if n_valid < n_planned and n_valid >= 3 and planned_minor >= self.FLANK_HOLD_M:
+            _, valid_minor = self._xy_spans(valid_xy)
+            min_minor = min(curved.TILT_SPREAD_M, 0.5 * planned_minor)
+            if valid_minor < min_minor:
+                reason = (
+                    f"{op_id}: under-gauged set-up refused — {n_valid} of {n_planned} holds collapsed to "
+                    f"{valid_minor * 1e3:.1f} mm lateral spread (planned {planned_minor * 1e3:.1f} mm, "
+                    f"need >= {min_minor * 1e3:.1f} mm){why}: not drawn; check lighting/exposure or give the "
+                    "wrist camera a clear view of the skin, then draw again"
+                )
+                self._refuse_under_gauged_setup(op_id, reason, planned_xy, valid_xy, required)
+        self._check_setup_hold_agreement(op_id, planned_xy, touches, required)
 
     def _stroke_hold(self, program: dict, op: dict, from_arc: float, ledger) -> None:
         """One hold at op's start before it descends (above), unless one since the last move stands within
@@ -1537,34 +2335,65 @@ class _PageMixin:
         across the design first (_far_hold)."""
         from tatbot_motion import timelaw
 
-        if not self._hold_due(op, from_arc):
+        if not self._hold_due(op, from_arc) or (self._probe_hovering and self.page_record.get("touches")):
             return
         start = timelaw.trim_polyline(geometry.stroke_points(op), from_arc)[0]
         self.stop_preplan()
         self.machine_off()
+        start_last = True
         for _ in range(self.SETUP_MOVES):
             since, extras = self.clock.utc(), self._initial_holds(program, op, start)   # afresh after a move's set-up
+            initial = not self.page_record.get("touches")
+            planned, start_idx = self._order_initial_holds(extras, start)
+            start_last = start_idx == len(planned) - 1
             try:
-                reads = [self._hold_once(self._next_touch(), xy, ledger) for xy in [*extras, start]]
-                if not reads[-1]:
+                reads = [self._hold_once(self._next_touch(), xy, ledger) for xy in planned]
+                touches = self.page_record.get("touches") or []
+                if not reads[start_idx] and not ((self.stack.get("page") or {}).get("allow_surface_extrapolation")
+                                                 and len(touches) >= 3):
                     raise RuntimeError(f"{op['id']}'s hold read no skin at its start: not drawn there; "
                                        + (f"{self._gauge_why}; " if self._gauge_why else "")
                                        + "give the wrist camera a clear view of the skin, then draw again")
-                self._place_by_holds(program, ledger,
-                                     [np.asarray(t["contact"], float) for t in self.page_record["touches"]])
+                if initial:
+                    self._check_setup_quorum(op["id"], planned, touches)
+                if not reads[start_idx]:
+                    self.event(Event.KIND_PAGE, f"{op['id']}'s start hold read no skin; placing on "
+                               f"{len(touches)} measured holds", op["id"])
+                if self._force_probe_hold and self._ungaugeable():
+                    self.page_record["touches"] = touches = self._carried_touches(touches, len(planned))
+                self._force_probe_hold, self._probe_peak_lines = False, {}
+                self._place_by_holds(program, ledger, [np.asarray(t["contact"], float) for t in touches])
                 break
             except SheetMoved as moved:
                 hold_record.aborted(self, moved, op["id"])
                 self._reacquire(program, ledger, f"the sheet moved at {op['id']}'s hold: {moved}", op["id"])
         else:
             raise RuntimeError(f"the sheet moved at each of {self.SETUP_MOVES} holds at {op['id']}'s start: not drawn")
-        self._held_for = op["id"]   # its hover reads where the hold stands (_measure_over)
+        self._held_for = op["id"] if start_last else ""   # its hover reads where the hold stands (_measure_over)
         if self.tracker is not None:
             self.tracker.seed(since, self._lone_holds)
+            if (self._is_constellation_active()
+                    and self._constellation_seed_sheet is None
+                    and getattr(self.tracker, "field", None) is not None):
+                self._constellation_seed_sheet = curved.in_plane(self.tracker.field.sheet())
         ledger.append("page", self.arm, op["id"], page=self.page_record, workspace=self.workspace())
         across = self._describe_initial_holds(extras)
         self.event(Event.KIND_PAGE, f"{op['id']}: its hold at its start (none within {self.HOLD_SHARE_M * 1e3:.0f} mm "
                    f"since the last move){across}; the page placed on {len(self.page_record['touches'])} holds", op["id"])
+
+    def _carried_touches(self, touches: list[dict], new: int) -> list[dict]:
+        """A probe's older touches met skin that has moved since the last `new` were made: moved along the page's normal
+        by as much as those stand off the older ones nearest them, so the page keeps the skin's relief and skin that
+        stayed keeps its page. One made again at its spot is replaced."""
+        page, older, fresh = self.used(), touches[:-new], touches[-new:]
+        if not older:
+            return fresh
+        def apart(t, f):
+            return float(np.linalg.norm(np.subtract(t["xy"], f["xy"])))
+        off = float(np.median([np.subtract(f["contact"], min(older, key=lambda t: apart(t, f))["contact"]) @ page[:3, 2]
+                               for f in fresh]))
+        kept = [t for t in older if all(apart(t, f) > 0.003 for f in fresh)]
+        return [{**t, "contact": (np.asarray(t["contact"], float) + off * page[:3, 2]).tolist()} for t in kept] + fresh
 
     def _hold_due(self, op: dict, from_arc: float) -> bool:
         """Whether op gets a hold of its own before it goes down (_stroke_hold): a curved page's stroke that lowers
@@ -1573,6 +2402,8 @@ class _PageMixin:
 
         if not self._curved() or self._joins(op, from_arc):
             return False
+        if self._force_probe_hold:
+            return True
         start = timelaw.trim_polyline(geometry.stroke_points(op), from_arc)[0]
         return not any(np.linalg.norm(start - np.asarray(t["xy"], float)) <= self.HOLD_SHARE_M
                        for t in self.page_record.get("touches", []))
@@ -1593,7 +2424,7 @@ class _PageMixin:
     def _stroke_points(ops: list[dict]) -> np.ndarray | None:
         points = []
         for o in ops:
-            if o.get("op") != "stroke":
+            if o.get("op") not in ("stroke", "stipple", "probe_fan"):
                 continue
             raw = o.get("points_m")
             if raw is None or len(raw) == 0:
@@ -1607,6 +2438,13 @@ class _PageMixin:
         if self.page_record.get("touches"):
             return None
         ops = program.get("ops", [])
+        if self._preparing_depth_series:
+            resource_id = op.get("resource_id")
+            if resource_id:
+                points = self._stroke_points([o for o in ops if o.get("resource_id") == resource_id])
+                if points is not None:
+                    return points
+            return self._program_stroke_points(program)
         at = next((k for k, o in enumerate(ops) if o.get("id") == op["id"]), len(ops))
         return self._stroke_points(ops[at:])
 
@@ -1617,6 +2455,17 @@ class _PageMixin:
     FLANK_SEP_M = 0.008           # minimum separation between flank warmup holds on narrow designs
     COLLINEAR_HOLD_M = 0.0015     # perpendicular spread below which remaining strokes lack 2D spread
     FLANK_CLEAR_MARGIN_M = 0.005  # inset from page clear_m edges for off-line wide-body flanking holds
+
+    @staticmethod
+    def _fill_uncovered_holds(points: np.ndarray, start: np.ndarray, extras: list[np.ndarray],
+                              limit: int, threshold_m: float) -> None:
+        """Append farthest uncovered stroke points exceeding `threshold_m` from all chosen holds up to `limit`."""
+        while len(extras) < limit:
+            nearest = np.min([np.linalg.norm(points - p, axis=1) for p in (start, *extras)], axis=0)
+            idx = int(np.argmax(nearest))
+            if float(nearest[idx]) <= threshold_m:
+                break
+            extras.append(points[idx])
 
     def _select_initial_holds(self, points: np.ndarray, start: np.ndarray,
                               limit: int) -> tuple[list[np.ndarray], float, float]:
@@ -1639,6 +2488,15 @@ class _PageMixin:
                 cand = points[idx]
                 if all(float(np.linalg.norm(cand - p)) > self.FLANK_SEP_M for p in (start, *extras)):
                     extras.append(cand)
+        if len(extras) < limit and perp_spread >= self.COLLINEAR_HOLD_M:   # a 1-D stroke's centre is on its line
+            # Prioritize uncovered vertices past the gauge's spatial support radius (gauge.SUPPORT_M = 40 mm).
+            self._fill_uncovered_holds(points, start, extras, limit, gauge.SUPPORT_M)
+            if len(extras) < limit:
+                centre = points.mean(axis=0)
+                cand = points[int(np.argmin(np.linalg.norm(points - centre, axis=1)))]
+                if all(float(np.linalg.norm(cand - p)) > self.FLANK_SEP_M for p in (start, *extras)):
+                    extras.append(cand)
+            self._fill_uncovered_holds(points, start, extras, limit, self.HOLD_SHARE_M)
         return extras, span, perp_spread
 
     @staticmethod
@@ -1709,7 +2567,8 @@ class _PageMixin:
             prog_clear = self._valid_clear_m(prog_page["clear_m"])
             if prog_clear is None:
                 return None
-            clear = np.minimum(inst_clear, prog_clear)
+            # Constellation programs carry their own physical mount clear_m; paper-print stack.yaml clear_m does not apply.
+            clear = prog_clear if prog_page.get("source") == "constellation" else np.minimum(inst_clear, prog_clear)
         else:
             clear = inst_clear
         retry_x = max((abs(float(step)) for step in self.GAUGE_STEPS_M), default=0.0)
@@ -1757,17 +2616,68 @@ class _PageMixin:
                 best = (key, cand)
         return None if best is None else best[1]
 
+    def _widen_depth_series_holds(self, program: dict, points: np.ndarray, full: np.ndarray, start_xy: np.ndarray,
+                                  extras: list[np.ndarray], span: float, limit: int) -> list[np.ndarray]:
+        """Cover the active depth series along its chord and reserve one slot for an available flank."""
+        axis = (extras[0] - start_xy) / span
+        perp = np.array([-axis[1], axis[0]])
+        signed = (full - start_xy) @ perp
+        collinear = np.max(np.abs(signed)) < self.COLLINEAR_HOLD_M
+        flank = self._wide_body_flank_hold(program, start_xy, extras[0]) if collinear else None
+        merged = list(extras)
+        active_limit = limit if collinear and flank is None else limit - 1
+        self._fill_uncovered_holds(points, start_xy, merged, active_limit, gauge.SUPPORT_M)
+        self._fill_uncovered_holds(points, start_xy, merged, active_limit, self.HOLD_SHARE_M)
+        if collinear:
+            if flank is not None:
+                merged.append(flank)
+            return merged
+        sides = (1.0, -1.0) if float(np.max(signed)) >= float(np.max(-signed)) else (-1.0, 1.0)
+        for sign in sides:
+            if len(merged) >= limit:
+                break
+            idx = int(np.argmax(sign * signed))
+            if float(sign * signed[idx]) > self.FLANK_HOLD_M:
+                cand = full[idx]
+                if all(float(np.linalg.norm(cand - p)) > self.FLANK_SEP_M for p in (start_xy, *merged)):
+                    merged.append(cand)
+        if len(merged) < limit and max(abs(float((p - start_xy) @ perp)) for p in merged) < self.COLLINEAR_HOLD_M:
+            order = np.argsort(-np.abs(signed))
+            chosen = next(
+                (full[int(i)] for i in order
+                 if abs(float(signed[int(i)])) >= self.COLLINEAR_HOLD_M
+                 and all(float(np.linalg.norm(full[int(i)] - p)) > self.FLANK_SEP_M for p in (start_xy, *merged))),
+                full[int(order[0])],
+            )
+            merged.append(chosen)
+        self._fill_uncovered_holds(full, start_xy, merged, limit, gauge.SUPPORT_M)
+        if len(merged) < limit:
+            centre = full.mean(axis=0)
+            cand = full[int(np.argmin(np.linalg.norm(full - centre, axis=1)))]
+            if all(float(np.linalg.norm(cand - p)) > self.FLANK_SEP_M for p in (start_xy, *merged)):
+                merged.append(cand)
+        self._fill_uncovered_holds(full, start_xy, merged, limit, self.HOLD_SHARE_M)
+        return merged
+
     def _initial_holds(self, program: dict, op: dict, start) -> list[np.ndarray]:
         """Extra warmup holds before `start` on an unplaced curved page. With page.surface.warmup_holds <= 2 (default
         when omitted), returns [far] as before. With warmup_holds > 2, also adds up to two perpendicular flank points
         past FLANK_HOLD_M of the start->far axis so PageSurface and PageFilter's 2x2 spatial gradient are seeded across
-        both left and right flanks even on narrow (~24 mm) designs. When remaining strokes from `op` onward lack 2D
-        spread (span <= FAR_HOLD_M or max perpendicular distance from start->far < COLLINEAR_HOLD_M, e.g. a mid-stroke
-        re-setup on a collinear lane or short tail), widens selection to all stroke points in `program` so the surface
-        fit does not collapse to a 1-hold or collinear 2-hold setup while leaving genuinely curved remaining arcs
-        unchanged. When even the full program is genuinely 1D and the fitted real wrist gauge in use has a wide body
-        (finite end_radius_m > 0), appends one off-line flanking hold inside both installed and program clear_m so the
-        shadowed midpoint lies strictly beyond CORE_M + end_radius_m in the nominal sampling annulus."""
+        both left and right flanks even on narrow (~24 mm) designs. With holds still to spare on non-collinear designs,
+        first covers any stroke vertex past the gauge's spatial support radius (gauge.SUPPORT_M = 40 mm) of all chosen
+        holds (actual patch extent and ring coverage still depend on the accepted wrist patches), then adds the vertex
+        nearest the design's centroid (its crest) past FLANK_SEP_M of the rest, and fills any remaining slot with the
+        farthest vertex past HOLD_SHARE_M. During multi-point depth-hold preparation (which visits strokes out of op
+        order before drawing with the active resource), selection scopes to the active resource's strokes (falling back
+        to all program strokes if untagged or lacking stroke points; if collinear, preserves active-resource coverage
+        while incorporating off-axis program points for 2D spread). When remaining strokes from `op` onward (or the
+        active resource during depth-series preparation) lack 2D spread (span <= FAR_HOLD_M or max perpendicular
+        distance from start->far < COLLINEAR_HOLD_M, e.g. a mid-stroke re-setup on a collinear lane or short tail),
+        widens selection to all stroke points in `program` so the surface fit does not collapse to a 1-hold or
+        collinear 2-hold setup while leaving genuinely curved remaining arcs unchanged. When even the full program is
+        genuinely 1D and the fitted real wrist gauge in use has a wide body (finite end_radius_m > 0), appends one
+        off-line flanking hold inside both installed and program clear_m so the shadowed midpoint lies strictly beyond
+        CORE_M + end_radius_m in the nominal sampling annulus."""
         points = self._remaining_stroke_points(program, op)
         if points is None:
             return []
@@ -1778,10 +2688,12 @@ class _PageMixin:
             eligible_perp = perp_spread
             full = self._program_stroke_points(program)
             if full is not None and len(full) > len(points):
-                wide, wide_span, wide_perp = self._select_initial_holds(full, start_xy, limit)
+                if self._preparing_depth_series and extras:
+                    return self._widen_depth_series_holds(program, points, full, start_xy, extras, span, limit)
+                wide, _, wide_perp = self._select_initial_holds(full, start_xy, limit)
                 eligible_perp = max(eligible_perp, wide_perp)
                 if len(wide) > len(extras):
-                    extras, span, perp_spread = wide, wide_span, wide_perp
+                    extras = wide
             if len(extras) == 1 and eligible_perp < self.COLLINEAR_HOLD_M:
                 flank = self._wide_body_flank_hold(program, start_xy, extras[0])
                 if flank is not None:
@@ -1800,7 +2712,11 @@ class _PageMixin:
 
     def _hold_once(self, touch: int, xy, ledger) -> list:
         """One gauge hold at page point `xy` (_gauge_point) under the move watch, the tracker's camera lent to it; its
-        contacts ([] with no steady reading)."""
+        contacts ([] with no steady reading). For a tool the gauge cannot pin (_ungaugeable) the hold is a guarded
+        touch there with the tool itself (page_touches), its contact a point of the page's plane and no skin patch; with
+        touches off, a hover's is read off the measured limb (_limb_hold)."""
+        if self._ungaugeable():
+            return [self._limb_hold(touch, xy)] if self._untouched_hover() else self.page_touches([xy], ledger, first=touch)
         self._watching, lent = True, self._cam is None and self.tracker is not None
         if lent:
             self._cam = self.tracker.cam
@@ -1812,6 +2728,31 @@ class _PageMixin:
             self._watching = False
             if lent:
                 self._cam = None
+
+    def _untouched_hover(self) -> bool:
+        """Whether a tool the gauge cannot pin is held over the skin in a run whose touches are off (touch.enabled false,
+        `tatbot ros up --no-touch`): its page stands on the measured limb's skin, and nothing meets the limb."""
+        return (not (self.stack.get("touch") or {}).get("enabled", True) and self._draw_goal
+                and self.motion["pen"]["mode"] == "hover" and self._ungaugeable())
+
+    def _limb_hold(self, touch: int, xy) -> np.ndarray:
+        """A hold read off the measured limb's skin where its stickers place it, the arm staying where it is. Over a
+        silicone forearm that skin stood within 0.4 mm of the wrist gauge's in the median, 4 mm at its flanks
+        (2026-12-26): enough to hover over, never to press by."""
+        xy, site = np.asarray(xy, float)[:2], self._measured_site_prior()
+        x0, y0, x1, y1 = (0.0,) * 4 if site is None else site.field.measured_extent
+        if not (x0 < xy[0] < x1 and y0 < xy[1] < y1):
+            raise RuntimeError(f"touch {touch}: touches are off and no measured limb gives the skin at ({xy[0] * 1e3:+.1f} "
+                               f"{xy[1] * 1e3:+.1f}) mm: not hovered; measure the limb (`tatbot ros constellation measure`) "
+                               "or bring the stack up with touches on")
+        point = (self.used() @ np.r_[xy, float(site.field(xy[None])[0]), 1.0])[:3]
+        pose = self.tcp().copy()
+        pose[:3, 3] = point
+        self.page_record["touches"].append({"xy": xy.tolist(), "tcp": pose.tolist(), "q": self.io.measured().tolist(),
+                                            "contact": point.tolist(), "method": "measured limb"})
+        self.event(Event.KIND_TOUCH, "touch {} at ({:.4f} {:.4f} {:.4f}) m read off the measured limb: touches are off, "
+                   "nothing met the skin".format(touch, *point))
+        return point
 
     # A set-up the overhead places no page for (an inked print it no longer reads: 2026-10-20, a forearm's tattoo ended
     # waiting for it while the wrist read 4-7 of its markers at every hold) starts from the last page, raised this far
@@ -1946,18 +2887,23 @@ class _PageMixin:
     # not when they were done: a sheet slid 41 mm during the last of five holds, which read no print, was placed by the
     # four before it, and the reference taken after the slide read the slid sheet as the page's; the overhead measured
     # the whole move, the watch saw none, and both strokes drew 40 mm off the print (ros-draw run c265, 2026-11-19).
+    def _latest_gauge_reads(self) -> list[dict]:
+        """Latest gauge reading per touch (preserving unnumbered entries), excluding reads marked unused."""
+        last = {r.get("touch", -1 - k): r for k, r in enumerate((self.page_record or {}).get("gauge") or ())}
+        return [r for r in last.values() if not r.get("unused")]
+
     def _placed_at(self, done: float) -> float:
         """When the sheet stood where the holds placed the page: the newest of the holds whose reading of the print
         placed it (_hold_page used them), else `done`."""
         if not (self.page_record.get("holds") or {}).get("used"):
             return done
-        return max((r["t"] for r in self.page_record.get("gauge", []) if "t" in r and not r.get("unused")
+        return max((r["t"] for r in self._latest_gauge_reads() if "t" in r
                     and (r.get("print") or {}).get("accepted")), default=done)
 
     def _layout(self) -> dict:
         """The active constellation or port sticker corners, loaded once; {} without one."""
         if self._printed is None:
-            tile = getattr(self.wrist_port, "tile", None) or getattr(self, "_constellation_layout", None)
+            tile = getattr(self.wrist_port, "tile", None) or self._constellation_layout
             self._printed = {} if tile is None else tile.corners
         return self._printed
 
@@ -2029,20 +2975,86 @@ class _PageMixin:
             return self._surface_fit(holds, program, base)
         return None
 
+    def _constellation_corners_base(self) -> dict[int, np.ndarray] | None:
+        """Known constellation sticker corners in the arm's base frame (tag id -> (4, 3) m), or None."""
+        tracker = self._constellation_tracker
+        ref = None if tracker is None else getattr(tracker, "reference", None)
+        corners = None if ref is None else getattr(ref, "corners_base", None)
+        if not corners or len(corners) < 2:
+            return None
+        return {int(m): np.asarray(c, float) for m, c in corners.items()}
+
     def _surface_hold(self, read: dict) -> dict:
         """A gauge reading as a hold of curved.fit. Too few frames or disagreement past gauge_spread_m gives no
         point, as on the plane, but its skin: on the forearm's far side from the camera (2026-10-07) such holds read the
         skin under the tip 1-3 mm off, while their patches were the field's only long baseline across the arm."""
-        return {"xy": read["xy"], "point": read["point"] if self._gauge_held(read) else None,
+        return {"xy": read["xy"], "point": read["point"] if not read.get("unused") and self._gauge_held(read) else None,
                 "patch": self._patches.get(read["touch"], np.zeros((0, 3))),
-                "tip": np.asarray(read["tcp"], float)[:3, 3] if "tcp" in read else None}
+                "tip": np.asarray(read["tcp"], float)[:3, 3] if "tcp" in read else None,
+                "pnp_turned": bool(read.get("pnp_turn")),
+                "hand_eye_turned": bool(read.get("hand_eye_turned")),
+                "spread_m": float(read.get("spread_m", 0.0) or 0.0)}
+
+    def _site_prior_name(self, program: dict | None) -> str | None:
+        """Site name for the anatomical surface prior (page.surface.site_prior, else program's site), or None."""
+        cfg_site = curved.config(self.stack).get("site_prior")
+        if cfg_site is not None:
+            return str(cfg_site) if cfg_site else None
+        if not isinstance(program, dict):
+            return None
+        for cand in (program.get("site"), (program.get("page") or {}).get("site"),
+                     ((program.get("page") or {}).get("constellation") or {}).get("site")):
+            if isinstance(cand, dict):
+                cand = cand.get("id") or cand.get("site_id")
+            if isinstance(cand, str) and cand.strip():
+                return cand.strip()
+        return None
+
+    def _measured_site_prior(self):
+        """The measured limb's skin (its prior's height field) as a SitePrior in the page's frame, which the curved fit
+        aligns to the holds and fits only the residual over; None without a measured limb placed."""
+        limb = self._limb_prior
+        if limb is None:
+            return None
+        kept = self._limb_site_prior
+        if kept is not None and kept[0] is limb:
+            return kept[1]
+        from tatbot_motion.site_prior import SitePrior
+        from tatbot_motion.surface import fit_height
+
+        points = limb_constellation.surface_points(limb[0])
+        site = None
+        if len(points) >= 30:
+            on_page = points @ limb[1][:3, :3].T + limb[1][:3, 3]
+            try:
+                site = SitePrior(site_id="measured-limb", principal_curvatures_m_inv=(0.0, 0.0), anchor_face=-1,
+                                 field=fit_height(on_page, stiffness=1.0, min_points=30, reject_m=0.003, rounds=2),
+                                 source="tatbot ros constellation measure")
+            except ValueError:
+                site = None
+        self._limb_site_prior = (limb, site)
+        return site
 
     def _surface_fit(self, holds: list, program: dict | None, base: np.ndarray) -> _SurfaceFit:
         """Fit in the proposed page frame, before the move watch accepts the placement."""
         size, drawing = self.stack["page"]["size_m"], self._stroke_uv(program) if program else np.zeros((0, 2))
+        surface_cfg = curved.config(self.stack)
+        patched = [h for h in holds if len(h.get("patch", ()))]
+        has_hand_eye = (self.sensing.wrist == "real"
+                        and curved.mount_from_camera(getattr(self.sensing, "cal", None)) is not None)
+        holds_turned = bool(patched) and all(
+            h.get("hand_eye_turned") or h.get("pnp_turned") or (has_hand_eye and "hand_eye_turned" not in h)
+            for h in patched
+        )
+        turned = self.sensing.wrist == "real" and (
+            curved.load_turn(self.arm) is not None or holds_turned or (not patched and has_hand_eye)
+        )
         field, report = curved.fit(base, holds, bounds=(size[0] / 2 - 0.002, size[1] / 2 - 0.002),
-                                   turned=self.sensing.wrist == "real" and curved.load_turn(self.arm) is not None,
-                                   drawing=drawing if len(drawing) else None)
+                                   turned=turned,
+                                   drawing=drawing if len(drawing) else None,
+                                   min_stiffness=surface_cfg.get("min_stiffness"),
+                                   site_prior=self._measured_site_prior() or self._site_prior_name(program),
+                                   dome_fit=bool(surface_cfg.get("dome", True)))
         return _SurfaceFit(base, holds, field, report)
 
     def _install_surface(self, fit: _SurfaceFit | None) -> None:
@@ -2059,20 +3071,48 @@ class _PageMixin:
                                        "base_from_page": base.tolist()}
         relief = (f"{report['relief_m'] * 1e3:.2f} mm of relief along the strokes, " if report["drawing_m"] else "") + (
             f"{report['relief_extent_m'] * 1e3:.2f} mm over all the skin fitted")
+        tilts = report.get("stroke_tilt_deg")
+        n_errs = report.get("hold_normal_err_deg") or ()
+        dropped = report.get("dropped_noisy_patches") or ()
+        dome_info = report.get("dome")
+        dome_note = ""
+        if isinstance(dome_info, dict) and dome_info.get("radii_m"):
+            radii_mm = "/".join(f"{float(r) * 1e3:.1f}" for r in dome_info["radii_m"])
+            dome_note = f"; {dome_info.get('model', 'dome')} R={radii_mm} mm (rms {float(dome_info.get('rms_m', 0.0)) * 1e3:.2f} mm)"
+        normal_note = (
+            f"; stroke tilts med/p90/max {tilts[0]:.1f}/{tilts[1]:.1f}/{tilts[2]:.1f} deg"
+            if tilts else ""
+        ) + (
+            f"; hold normal err {', '.join(f'{v:.1f}' if v is not None else 'unread' for v in n_errs)} deg"
+            if n_errs else ""
+        ) + (f"; dropped noisy patches {list(dropped)}" if dropped else "") + dome_note
         self.event(Event.KIND_PAGE, "surface: a field (stiffness {:g}) over {} points from {} gauge holds ({} under the tip), "
                    "{}; the wrist camera's turn {}, {:+.1f} {:+.1f} mrad {} about "
                    "their tips; each hold's skin off it {} mm (rms); without a hold the rest put its point {} mm "
-                   "off".format(field.stiffness, report["points"], len(holds), report["gauged"], relief,
+                   "off{}".format(field.stiffness, report["points"], len(holds), report["gauged"], relief,
                        report["turn"], *(v * 1e3 for v in report["camera_tilt_rad"]),
                        "left in the patches" if report["turn"] == "calibrated" else "taken out of the patches",
                        ", ".join(f"{v * 1e3:.2f}" if v is not None else "unread" for v in report["patch_rms_m"]),
-                       ", ".join(f"{v * 1e3:+.2f}" if v is not None else "unread" for v in report["loo_m"])))
+                       ", ".join(f"{v * 1e3:+.2f}" if v is not None else "unread" for v in report["loo_m"]),
+                       normal_note))
 
     def skin_tilt(self):
         """The camera tilt the surface's fit took out of its holds' skin (curved.fit, its turn fitted per setup): the
         skin every later hover reads is turned by it alike (curved.untilt). None otherwise."""
         report = (self.page_record.get("surface") or {}).get("report") or {}
         return report.get("camera_tilt_rad") if report.get("turn") == "fitted" else None
+
+    def skin_camera_turn(self, tilt, tcp, camera):
+        """Carry the fitted page rotation through a primary gauge hold's TCP into the rigid wrist camera."""
+        if self.sensing.wrist != "real":   # a truth gauge's patches did not come through the camera
+            return None
+        hold = next((r for r in self._latest_gauge_reads()
+                     if not r.get("by") and r.get("tcp") is not None), None)
+        if hold is None:
+            return None
+        page = np.asarray(self.page_record["surface"]["base_from_page"], float)
+        turn_tcp = np.asarray(hold["tcp"], float)[:3, :3].T @ page[:3, :2] @ tilt
+        return camera[:3, :3].T @ tcp[:3, :3] @ turn_tcp
 
     def _pen_height(self) -> None:
         """The pen's path over the field, its resource's (tatbot_motion.pen_down), rebuilt with the pen (a resource
@@ -2099,27 +3139,78 @@ class _PageMixin:
             return geometry.touch_layout(program, spread)
         return geometry.gauge_layout(program, spread, self.stack["page"]["clear_m"], self.stack["page"].get("inset_m"))
 
-    def _page_plane(self, contacts, cam, sources, cfg, warn_m, measured) -> tuple[np.ndarray, float]:
+    def _page_plane(self, contacts, cam, sources, cfg, warn_m, measured, *, to_skin=False) -> tuple[np.ndarray, float]:
         """The page's plane (normal, d): through the wrist gauge's points when they made it (_gauge_plane); the
-        touches' plane with touch.fit_tilt; else the cameras' tilt at the fused height of every source."""
+        touches' plane with touch.fit_tilt; else the cameras' tilt at the fused height of every source. `to_skin`: a
+        constellation's page takes the skin's normal under its holds (_skin_normal) as every other page does."""
         from tatbot_session import inspect as ins
 
         n, o = cam[:3, 2], cam[:3, 3]
+        # On a curved constellation page, keep the 2D (x, y) projection frame locked to the
+        # constellation's rigid normal `n` (pure Z height offset; the surface field models the
+        # limb's 3D curvature and local pen normals). Re-tilting the page frame to each color's
+        # first gauge holds shears/shifts multi-color passes differently across a curved limb.
+        constellation_curved = self._constellation_ref is not None and self._curved()
         gauged = [t for t in self.page_record["touches"] if t.get("method") == "wrist gauge"]
-        plane = self._gauge_plane(contacts, n, cfg, measured) if len(gauged) == len(contacts) >= 3 else None
+        plane = (None if constellation_curved
+                 else (self._gauge_plane(contacts, n, cfg, measured) if len(gauged) == len(contacts) >= 3 else None))
         if plane is not None:
             return plane
-        if contacts and self.stack.get("touch", {}).get("fit_tilt", False):
+        if contacts and not constellation_curved and self.stack.get("touch", {}).get("fit_tilt", False):
             return geometry.fit_plane(contacts, n)
-        n = self._skin_normal(n)
-        fused = ins.fuse_heights(self._height_sources(sources, contacts, n, o, cfg), warn_m=warn_m)
+        if to_skin or not constellation_curved:
+            n = self._skin_normal(n)
+        height_sources = self._height_sources(sources, contacts, n, o, cfg)
+        fused = ins.fuse_heights(height_sources, warn_m=warn_m)
+        if self._curved():
+            height_msg, warns = self._curved_height_diagnostics(height_sources, fused, warn_m)
+            fused = {**fused, "warn": warns}
+        else:
+            summary = ", ".join(f"{x['name']} {x['offset_m'] * 1e3:+.1f}" for x in fused["sources"])
+            height_msg = "page height {:+.1f} mm over the overhead page (sigma {:.1f} mm) from {}".format(
+                fused["offset_m"] * 1e3, fused["sigma_m"] * 1e3, summary)
         measured["height"] = fused
-        self.event(Event.KIND_PAGE, "page height {:+.1f} mm over the overhead page (sigma {:.1f} mm) from {}".format(
-            fused["offset_m"] * 1e3, fused["sigma_m"] * 1e3,
-            ", ".join(f"{x['name']} {x['offset_m'] * 1e3:+.1f}" for x in fused["sources"])))
+        self.event(Event.KIND_PAGE, height_msg)
         if fused["warn"]:
             self.event(Event.KIND_PAGE, "page height sources disagree: " + ", ".join(fused["warn"]))
         return n, -(float(n @ o) + fused["offset_m"])
+
+    @staticmethod
+    def _curved_height_diagnostics(
+        height_sources: list[tuple[str, float, float]],
+        fused: dict,
+        warn_m: float,
+    ) -> tuple[str, list[str]]:
+        """Format curved-page height log and non-hold-vs-holds warnings without altering fused height."""
+        from tatbot_session import inspect as ins
+
+        non_touch = [s for s in height_sources if not s[0].startswith("touch ")]
+        touches = [s for s in height_sources if s[0].startswith("touch ")]
+        summary = ", ".join(f"{x['name']} {x['offset_m'] * 1e3:+.1f}" for x in fused["sources"])
+        if not touches:
+            msg = "page height {:+.1f} mm over the overhead page (sigma {:.1f} mm) from {}".format(
+                fused["offset_m"] * 1e3, fused["sigma_m"] * 1e3, summary)
+            return msg, list(fused["warn"])
+        holds_fused = ins.fuse_heights(touches, warn_m=warn_m)
+        lo_mm = min(v for _, v, _ in touches) * 1e3
+        hi_mm = max(v for _, v, _ in touches) * 1e3
+        warns = (
+            ins.fuse_heights([*non_touch, ("curved holds", holds_fused["offset_m"], holds_fused["sigma_m"])],
+                             warn_m=warn_m)["warn"]
+            if non_touch else []
+        )
+        if not non_touch:
+            msg = (
+                "page height — curved holds stand {:+.1f} mm mean ({:+.1f}..{:+.1f} mm relief) "
+                "against the overhead page (sigma {:.1f} mm) from {}"
+            ).format(fused["offset_m"] * 1e3, lo_mm, hi_mm, fused["sigma_m"] * 1e3, summary)
+        else:
+            msg = (
+                "page height {:+.1f} mm against the overhead page "
+                "(curved holds {:+.1f} mm mean, {:+.1f}..{:+.1f} mm relief; sigma {:.1f} mm) from {}"
+            ).format(fused["offset_m"] * 1e3, holds_fused["offset_m"] * 1e3, lo_mm, hi_mm,
+                     fused["sigma_m"] * 1e3, summary)
+        return msg, warns
 
     # A curved page placed by fewer holds than a plane needs kept the tilt it started with: the overhead's (35 deg off a
     # bottle's skin from two markers) or level (_level_start; 25-30 deg off it, the skin under the print facing that far
@@ -2137,8 +3228,7 @@ class _PageMixin:
         if not self._curved():
             return hint
         # A stepped hold reads again at the same touch. Unnumbered reads each have their own vote.
-        last = {r.get("touch", -1 - k): r for k, r in enumerate(self.page_record.get("gauge", []))}
-        reads = [r for r in last.values() if r.get("normal") is not None and not r.get("unused")]
+        reads = [r for r in self._latest_gauge_reads() if r.get("normal") is not None]
         good = [np.asarray(r["normal"], float) for r in reads
                 if np.radians(r.get("normal_spread_deg", 0.0)) <= self.SKIN_NORMAL_SPREAD_RAD]
         if not good:
@@ -2168,9 +3258,8 @@ class _PageMixin:
     def _curved_plane_off_skin(self, normal: np.ndarray, hint: np.ndarray) -> float | None:
         """Angle (deg) by which a curved-page 3-point plane disagrees with the holds' own measured skin normals,
         when past CURVED_PLANE_MAX_SKIN_TILT_DEG (e.g. two flank holds and one crest hold chording a cylinder)."""
-        last = {r.get("touch", -1 - k): r for k, r in enumerate(self.page_record.get("gauge") or [])}
-        good = [np.asarray(r["normal"], float) for r in last.values()
-                if r.get("normal") is not None and not r.get("unused")
+        good = [np.asarray(r["normal"], float) for r in self._latest_gauge_reads()
+                if r.get("normal") is not None
                 and np.radians(r.get("normal_spread_deg", 0.0)) <= self.SKIN_NORMAL_SPREAD_RAD]
         if not good:
             return None
@@ -2257,6 +3346,8 @@ class _PageMixin:
         if not record or record.get("arm") != self.arm or record.get("pattern_id") != info.get("pattern_id"):
             return None
         then, age = np.asarray(record["camera"], float), self.clock.utc() - float(record["utc_s"])
+        if float(record.get("pad_m", 0.0)) != self.pad_m:   # another pad's top, or the bare skin
+            return None
         carry_max_s = float(page.get("carry_max_s", 43200.0))   # 0: never (a simulator's runs share one clock)
         if carry_max_s <= 0.0 or age > carry_max_s or \
                 np.linalg.norm(then[:3, 3] - cam[:3, 3]) > float(page.get("carry_move_m", 0.015)):
@@ -2284,7 +3375,7 @@ class _PageMixin:
             return
         locate = self.page_record.get("locate") or {}
         first = next((v["azimuth_deg"] for v in locate.get("views") or () if "azimuth_deg" in v), None)
-        self.carried = {"arm": self.arm, "pattern_id": info.get("pattern_id"), "camera": cam.tolist(),
+        self.carried = {"arm": self.arm, "pattern_id": info.get("pattern_id"), "camera": cam.tolist(), **self._pad_record(),
                         "plane": None if self._curved() else [*n.tolist(), -float(np.mean(trips))],
                         "utc_s": self.clock.utc(),
                         "run": self.run_dir.name if self.run_dir is not None else "",
@@ -2351,29 +3442,35 @@ class _PageMixin:
             self.event(Event.KIND_PAGE, "planes: " + "; ".join(words))
 
     def _constellation_active_ids(self) -> set[int]:
-        for trk in (getattr(self, "_constellation_tracker", None),
-                    getattr(getattr(self, "tracker", None), "constellation", None)):
+        for trk in (self._constellation_tracker,
+                    getattr(self.tracker, "constellation", None)):
             if trk is not None and hasattr(trk, "active_marker_ids"):
                 return set(trk.active_marker_ids())
-        ref = getattr(self, "_constellation_ref", None)
+        ref = self._constellation_ref
         if ref is None:
             return set()
-        excluded = set((getattr(self, "page_record", None) or {}).get("excluded_markers") or ())
-        return set(ref.marker_ids()) - excluded
+        excluded = set((self.page_record or {}).get("excluded_markers") or ())
+        ids = ref.marker_ids() if hasattr(ref, "marker_ids") else (getattr(ref, "corners_base", None) or {}).keys()
+        return set(ids) - excluded
 
-    def _active_constellation_ref(self):
-        from tatbot_session.constellation import ConstellationReference
+    def _filter_active_constellation_ref(self, ref, *, extra_excluded=()):
+        from tatbot_session.constellation import without_markers
 
-        ref = getattr(self, "_constellation_ref", None)
         if ref is None:
             return None
-        active = self._constellation_active_ids()
-        if not active or len(active) == len(ref.corners_base):
+        excluded = set((self.page_record or {}).get("excluded_markers") or ()) | {int(m) for m in extra_excluded}
+        corners = getattr(ref, "corners_base", None) or {}
+        if not excluded:
             return ref
-        return ConstellationReference(
-            corners_base={m: ref.corners_base[m] for m in sorted(active) if m in ref.corners_base},
-            overhead_bias={m: ref.overhead_bias[m] for m in sorted(active) if m in ref.overhead_bias},
-        )
+        active = sorted(m for m in corners if m not in excluded)
+        if not active:
+            return ref if not extra_excluded else None
+        if len(active) == len(corners):
+            return ref
+        return without_markers(ref, excluded)
+
+    def _active_constellation_ref(self):
+        return self._filter_active_constellation_ref(self._constellation_ref)
 
     def _fresh_constellation_obs(self, since: float) -> list:
         node = getattr(self, "node", None)
@@ -2388,27 +3485,104 @@ class _PageMixin:
         if callable(cutoff_fn):
             first = cutoff_fn()
             rows = [(t, obs) for t, obs in rows if t >= first]
-        return rows
+        sanitized = []
+        for t, obs in rows:
+            clean = self._filter_overhead_corners(obs.corners_base, None, log_drops=False)
+            if clean or not obs.corners_base:
+                updated = (dataclasses.replace(obs, corners_base=clean)
+                           if len(clean) != len(obs.corners_base) else obs)
+                sanitized.append((t, updated))
+        return sanitized
+
+    def _constellation_watch_refs(self, ref, *, min_markers: int = 2) -> list[tuple[object, np.ndarray | None]]:
+        """Ordered `(align_ref, base_slide)` candidates for per-exposure overhead alignment.
+
+        Prefer bias-free physical setup-seen corners paired with their calibrated `overhead_bias` when setup
+        recorded them (preserving stationary-subset stability AND exact calibrated rotation without identity-slide
+        discontinuities), falling back per exposure to the full active calibrated reference so markers occluded at
+        setup remain active in the move watch."""
+        from tatbot_session.constellation import ConstellationReference, overhead_markers
+
+        cal_ids = set(overhead_markers(ref))
+        candidates: list[tuple[object, np.ndarray | None]] = []
+        watch_corners = self._constellation_watch_corners
+        if watch_corners:
+            watch_ids = [m for m in sorted(watch_corners) if m in cal_ids]
+            if len(watch_ids) >= min_markers:
+                if ref.overhead_bias:
+                    phys_watch = {
+                        m: np.asarray(watch_corners[m], float).reshape(4, 3)
+                        - np.asarray(ref.overhead_bias[m], float).reshape(4, 3)
+                        for m in watch_ids
+                    }
+                    watch_bias = {m: np.asarray(ref.overhead_bias[m], float).reshape(4, 3) for m in watch_ids}
+                else:
+                    phys_watch = {m: np.asarray(watch_corners[m], float).reshape(4, 3) for m in watch_ids}
+                    watch_bias = {}
+                setup_slid = np.asarray(self._setup_slid, float).reshape(4, 4)
+                candidates.append((ConstellationReference(corners_base=phys_watch, overhead_bias=watch_bias), setup_slid))
+        slid = self._slid_overhead() if hasattr(self, "_slid_overhead") else np.eye(4, dtype=float)
+        if np.allclose(slid, np.eye(4), rtol=0.0, atol=1e-12):
+            candidates.append((ref, None))
+        else:
+            candidates.append((
+                ConstellationReference(
+                    corners_base={m: c @ slid[:3, :3].T + slid[:3, 3] for m, c in ref.corners_base.items()},
+                    overhead_bias=ref.overhead_bias,
+                ),
+                slid,
+            ))
+        return candidates
+
+    @staticmethod
+    def _align_constellation_exposure(
+        watch_refs: list[tuple[object, np.ndarray | None]],
+        obs,
+        plane_normal: np.ndarray | None,
+        *,
+        min_markers: int = 2,
+    ) -> np.ndarray | None:
+        """The exposure `obs` laid by the watch candidates that place it by the most of its calibrated stickers.
+
+        A smaller candidate never shadows a larger one: two setup stickers cannot speak for a sheet whose other
+        calibrated stickers, on this same exposure, show it rolled about their baseline. Among candidates using
+        equally many, the first in order (the setup-seen corners) decides; a refused alignment of those leaves the
+        exposure unplaced rather than falling back to fewer stickers."""
+        from tatbot_session.constellation import align_reference_to_overhead, overhead_markers
+
+        sharing = []
+        for align_ref, base_slide in watch_refs:
+            shared = {m: obs.corners_base[m] for m in overhead_markers(align_ref) if m in obs.corners_base}
+            if len(shared) >= min_markers:
+                sharing.append((align_ref, base_slide, shared))
+        most = max((len(shared) for *_, shared in sharing), default=0)
+        deciding = next(((r, s, shared) for r, s, shared in sharing if len(shared) == most), None)
+        if deciding is None:
+            return None
+        align_ref, base_slide, shared = deciding
+        aligned = align_reference_to_overhead(
+            align_ref, shared, plane_normal=plane_normal, min_markers=min_markers,
+        )
+        if aligned is None:
+            return None
+        t_mat = np.eye(4, dtype=float)
+        t_mat[:3, :3], t_mat[:3, 3] = aligned
+        return (t_mat @ base_slide) if base_slide is not None else t_mat
 
     def _constellation_overhead_poses(self, since: float, *, min_markers: int = 2) -> list[tuple[float, np.ndarray]]:
-        from tatbot_session.constellation import align_reference_to_overhead
+        rows = self._fresh_constellation_obs(since)
+        return [(t, p) for t, p in self._constellation_exposure_poses(rows, min_markers=min_markers) if p is not None]
 
+    def _constellation_exposure_poses(self, rows: list, *, min_markers: int = 2) -> list[tuple[float, np.ndarray | None]]:
+        """Each exposure of `rows` laid on the active reference, None where it cannot be: one read of the history
+        decides, so an exposure arriving meanwhile is never paired with an older one's pose."""
         ref = self._active_constellation_ref()
         if ref is None:
-            return []
-        plane_normal = self.used()[:3, 2] if getattr(self, "camera", None) is not None else None
-        poses: list[tuple[float, np.ndarray]] = []
-        for t, obs in self._fresh_constellation_obs(since):
-            shared = {m: obs.corners_base[m] for m in ref.corners_base if m in obs.corners_base}
-            if len(shared) < min_markers:
-                continue
-            aligned = align_reference_to_overhead(ref, shared, plane_normal=plane_normal)
-            if aligned is None:
-                continue
-            t_mat = np.eye(4, dtype=float)
-            t_mat[:3, :3], t_mat[:3, 3] = aligned
-            poses.append((t, t_mat))
-        return poses
+            return [(t, None) for t, _ in rows]
+        watch_refs = self._constellation_watch_refs(ref, min_markers=min_markers)
+        plane_normal = self.used()[:3, 2] if self.camera is not None else None
+        return [(t, self._align_constellation_exposure(watch_refs, obs, plane_normal, min_markers=min_markers))
+                for t, obs in rows]
 
     @staticmethod
     def _median_se3(poses: list[np.ndarray]) -> np.ndarray:
@@ -2423,7 +3597,7 @@ class _PageMixin:
 
     def _constellation_delta(self, t_now: np.ndarray, points: np.ndarray) -> tuple[float, float, float]:
         used = self.used()
-        slid = getattr(self, "slid", np.eye(4, dtype=float))
+        slid = self._slid_overhead()   # the overhead's alignment now against its own as the page was set
         step = t_now @ np.linalg.inv(slid)
         pts = np.atleast_2d(np.asarray(points, float))[:, :2]
         at = used @ np.c_[pts, np.zeros(len(pts)), np.ones(len(pts))].T
@@ -2434,8 +3608,8 @@ class _PageMixin:
         return shift, rise, turn
 
     def _moved_by_constellation(self, points: np.ndarray) -> str:
-        since = max(getattr(self, "overhead_at", 0.0), getattr(self, "_wrist_led", -np.inf),
-                    getattr(self, "_still_from", -np.inf))
+        since = max(self.overhead_at, self._wrist_led,
+                    self._still_from)
         poses = self._constellation_overhead_poses(since)
         if not poses:
             return ""
@@ -2517,7 +3691,7 @@ class _PageMixin:
         page = self.stack["page"]
         if page["source"] == "fixed" or self.camera is None or self._static():
             return ""
-        if peel_why := getattr(self, "_peel_reacquire_why", ""):
+        if peel_why := self._peel_reacquire_why:
             return peel_why
         if self._is_constellation_active():
             pts = self._watch_pts if self._watch_pts is not None else np.zeros((1, 2))
@@ -2596,7 +3770,7 @@ class _PageMixin:
     # The move the page has followed since setup (slid), 3 x 3 in its plane: the markers' moves' frame.
     def _followed(self, page=None) -> np.ndarray:
         page = self.used() if page is None else page
-        setup_slid = np.asarray(getattr(self, "_setup_slid", np.eye(4)), float)
+        setup_slid = np.asarray(self._setup_slid, float)
         slid_rel = self.slid @ np.linalg.inv(setup_slid)
         return (np.linalg.inv(page) @ slid_rel @ page)[np.ix_([0, 1, 3], [0, 1, 3])]
 
@@ -2621,7 +3795,7 @@ class _PageMixin:
         ledger.append("page", self.arm, page=self.page_record, workspace=self.workspace())
         self.event(Event.KIND_PAGE, f"track: {why}: its watch starts from the sheet as it reads it now", op_id)
 
-    def guarded(self, traj, guard: int = names.GUARD_TIP_LAG) -> tuple[str, str, np.ndarray | None]:
+    def guarded(self, traj, guard: int = names.GUARD_TIP_LAG, should_stop=None, *, on_cancel=None) -> tuple[str, str, np.ndarray | None]:
         """Run a touch plan under a driver guard; returns (status, text, trip joints when it tripped). The
         tip-lag guard is armed at the first TOUCH knot, after the fast leg's own lag has decayed. The probe
         has no such false trips: its guard is armed at rest before the plan starts, so a probe that is silent
@@ -2646,7 +3820,9 @@ class _PageMixin:
                 self.io.write(guard_mode=guard)
                 self.io.wait(lambda: self.io.latched or self.io.safety.get("guard_mode") == guard, 1.0)
             status, _, text = (("latched", 0, self.io.latch_text()) if self.io.latched
-                               else self.io.execute(traj, should_stop=self.stopping, on_tick=tick))
+                               else self.io.execute(traj, should_stop=should_stop or self.stopping, on_tick=tick))
+            if on_cancel is not None and status == "cancelled" and not self.stopping() and not self.io.latched:
+                status, text = self._stationary_comparison(on_cancel)
         finally:
             stopped = self.io.latched and self.io.latch_reason == ours
             tripped = stopped and (not probe or self.io.flag("guard_tripped"))
@@ -2661,6 +3837,17 @@ class _PageMixin:
         if tripped:
             return "tripped", text, self.io.measured() if q_trip is None else q_trip
         return ("refused", refusal, None) if stopped else (status, text, None)
+
+    def _stationary_comparison(self, hold):
+        if not self.io.cancel_confirmed:
+            return "failed", "trajectory cancellation was not confirmed"
+        try:
+            hold()
+        except Exception as error:
+            if self.io.latched:
+                return "latched", self.io.latch_text()
+            return "incomplete", str(error)
+        return "held", "comparison recorded"
 
     def probe_refusal(self) -> str:
         """Why the probe guard held without a touch (the driver's log line has it too)."""
@@ -2713,7 +3900,7 @@ class _PageMixin:
                 "force": force, "fiducial": fid, "method": "+".join(n for n, _, _ in estimates),
                 "stiffness_n_m": (force or {}).get("stiffness_n_m", 0.0), "rise_n": (force or {}).get("rise_n", 0.0)}
 
-    def page_touches(self, points_xy, ledger=None, known: bool = False) -> list[np.ndarray]:
+    def page_touches(self, points_xy, ledger=None, known: bool = False, first: int = 0) -> list[np.ndarray]:
         """A guarded descent at each point; a trip counts once another meets it. The guard's contact force,
         read from the joint torques, also trips with nothing under the pen (a joint's stiction winding up
         at 0.2 mm/s ramps it like the paper does: two of three touches, 13 mm over the page, 2026-10-03).
@@ -2723,7 +3910,9 @@ class _PageMixin:
         confirming descent turns the tool confirm_turn_deg about its axis, alternating sides: every joint and
         the cables' pull change, the page does not. Once the paper is known (`known`: the prior is where the
         last accepted touches tripped; or this run's first accepted touch), a descent starts known_above_m over
-        it and a trip more than known_band_m over it is in the air and not counted. A flat page's: a curved page's holds
+        it and a trip more than known_band_m over it is in the air and not counted. An ultrasound probe's own picture
+        says which trips met skin (_picture_skin): one it shows in the air is not counted, and two it shows on the skin
+        are enough, or the spot's first alone (_one_is_enough). A flat page's: a curved page's holds
         are its strokes' own (_stroke_hold)."""
         from tatbot_motion import plan_touch
 
@@ -2732,46 +3921,109 @@ class _PageMixin:
         cam = self.camera
         touch = self.motion["touch"]
         above = float(touch.get("start_above_m", 0.010))
-        heading, contacts, self._hop_from = self.tcp(), [], None   # every touch's heading: the turns never add up
+        face = self._ungaugeable()
+        slow = touch.get("face_slow_m_s") if face else None   # None: touch.slow_m_s
+        recorded = ((self.page_record or {}).get("ready") or {}).get("heading")
+        heading = self.tcp() if recorded is None else np.asarray(recorded, float)
+        contacts, self._hop_from = [], None   # every touch's heading: the turns never add up across holds either
         paper = {"known": known, "level": 0.0}   # the paper's trip height over the prior page, once known
         points = [np.asarray(p, float) for p in points_xy]
-        for i, xy in enumerate(points):
+        for i, xy in enumerate(points, start=first):
             trips, seen = [], []   # the trips that count, and every trip, as tip heights over the prior page (m)
+            shown = {True: [], False: []}   # the trips the probe's picture shows on the skin, and in the air
             gauged = self._gauge_point(i, xy, paper, above, heading, ledger)
             if gauged is not None:   # page.height.gauge use: the gauge is the touch ([]: no steady reading there)
                 contacts += gauged
-                if i == len(points) - 1:   # the holds before it lift on the way to the next (_hold_travel)
+                if i == first + len(points) - 1:   # the holds before it lift on the way to the next (_hold_travel)
                     self.lift(f"touch {i} lift", ledger)
                 continue
             while True:
                 prior = cam @ self.prior_correction
-                start_above, start = self._touch_start(prior, xy, trips, len(seen), paper, heading)
+                paper["start"] = self._face_start(prior) if face else None
+                start_above, start = self._touch_start(prior, xy, trips + shown[False], len(seen), paper, heading)
                 traj = self.knots(plan_touch(q_seed=self.io.seed(), start_base_from_tcp=start,
-                                             direction=-prior[:3, 2], max_travel_m=float(touch["max_travel_m"]),
-                                             kin=self.kin, motion=self.motion, prior_distance_m=start_above))
-                self.io.record(True)
-                try:
-                    status, text, q_trip = self.guarded(traj)
-                finally:
-                    samples = self.io.record(False)
+                                             direction=-prior[:3, 2], max_travel_m=self._touch_travel(start_above),
+                                             kin=self.kin, motion=self.motion, prior_distance_m=start_above,
+                                             speed_m_s=slow))
+                status, text, q_trip, samples, skin = self._descend(traj, i, len(seen) + 1, ledger)
                 if status == "tripped":
                     q_arr = self.io.measured() if q_trip is None else q_trip
                     contact = self.kin.fk(q_arr)
                     seen.append(float((contact[:3, 3] - prior[:3, 3]) @ prior[:3, 2]))
-                    self._trip_snapshot(f"{i}-{len(seen)}", q_arr)
-                    if not self._trip_met(i, trips, seen, paper):
+                    if skin is not None:
+                        shown[skin].append(seen[-1])
+                    if not self._spot_met(i, trips, seen, paper, shown, prior):
                         self.lift(f"touch {i} lift", ledger)   # never plan the next descent from a loaded trip
                         continue
                     contacts.append(self._record_touch(i, xy, q_arr, contact, samples, prior[:3, 2], trips,
                                                        paper["level"] - seen[-1]))
+                    self._face_skin.append(contact[:3, 3].copy())
                     self.lift(f"touch {i} lift", ledger)
                     break
                 self._touch_held(i, status, text, ledger)
         return contacts
 
+    def _descend(self, traj, i: int, n: int, ledger) -> tuple:
+        """Touch i's descent n: guarded's answer, its recorded samples, and whether the probe's picture showed skin at the
+        trip (_picture_skin), once a trip has its pictures (_await_picture, _trip_snapshot). A scan whose pictures stopped by then lifts off and ends the run; it does not start without."""
+        self._touch_pictures(ledger, i)
+        skin = None
+        self.io.record(True)
+        try:
+            status, text, q_trip = self.guarded(traj, should_stop=self._touch_blind)
+        finally:
+            samples = self.io.record(False)
+        if status == "tripped":
+            self._await_picture()
+            skin = self._picture_skin()
+            if not self._pictures_stopped():
+                self._trip_snapshot(f"{i}-{n}", self.io.measured() if q_trip is None else q_trip)
+        if status != "latched":
+            self._touch_pictures(ledger, i, down=True)
+        return status, text, q_trip, samples, skin
+
+    def _face_start(self, prior) -> float:
+        """Where a probe's descent at a new spot starts, over the prior page: touch.face_next_above_m over the highest
+        skin this page's holds have met, never over the first hold's touch.face_start_above_m. A touch made because the
+        skin may have moved comes down from the hover's height: risen skin may stand near the old page's 5 mm."""
+        if self._force_probe_hold:
+            return float(self.motion["approach"]["standoff_m"])
+        touch = self.motion["touch"]
+        first = float(touch.get("face_start_above_m", touch.get("start_above_m", 0.010)))
+        met = [float((p - prior[:3, 3]) @ prior[:3, 2]) for p in self._face_skin]
+        return min([first, *([max(met) + float(touch["face_next_above_m"])] if met else [])])
+
+    # The overhead reads skin 3.5-9.3 mm high, and a pad on it as high again: the pad's top lies that far under the page
+    # and the bare skin a pad's thickness lower. A touch stops half way between them, and does not take one for the other.
+    OVERHEAD_HIGH_M = 0.0064
+
+    def _touch_travel(self, above: float) -> float:
+        """How far a descent from `above` over the prior page goes at most: touch.max_travel_m, less over a gel pad."""
+        most = float(self.motion["touch"]["max_travel_m"])
+        return min(most, above + self.OVERHEAD_HIGH_M + 0.5 * self.pad_m) if self.pad_m else most
+
+    def _spot_met(self, i: int, trips: list, seen: list, paper: dict, shown: dict, prior) -> bool:
+        """_trip_met, or a probe's first trip alone (_one_is_enough)."""
+        if not self._one_is_enough(seen, shown, prior):
+            return self._trip_met(i, trips, seen, paper, shown)
+        trips.append(seen[-1])
+        paper["known"], paper["level"] = True, seen[-1]
+        return True
+
+    def _one_is_enough(self, seen: list, shown: dict, prior) -> bool:
+        """Whether a spot's first trip is its skin with no second: the picture shows skin, and it stands within
+        touch.known_band_m of every other hold's on this page. After a trip in the air it takes two: a forearm's first on
+        the skin after three in the air read 2.4 mm under the next two (2026-12-22)."""
+        band = float(self.motion["touch"].get("known_band_m", 0.003))
+        met = [float((p - prior[:3, 3]) @ prior[:3, 2]) for p in self._face_skin]
+        return len(seen) == 1 and seen[0] in shown[True] and all(abs(seen[0] - h) <= band for h in met)
+
     def _touch_held(self, i: int, status: str, text: str, ledger=None) -> None:
         """A descent that ended without a trip: none within max_travel_m is an error, a cancel stops the run, a
         latch waits for the operator's decision (a LAND lands); the descent is then tried again."""
+        if status == "ok" and self.pad_m:
+            raise RuntimeError(f"touch {i} did not meet the {self.pad_m * 1e3:g} mm gel pad where its top should be: lay it "
+                               "on the skin under the probe, or prepare the scan again with the pad that is there")
         if status == "ok":
             raise RuntimeError(f"touch {i} did not trip within {self.motion['touch']['max_travel_m'] * 1000:.0f} mm")
         if status == "cancelled" and not self.land_requested:
@@ -2781,25 +4033,106 @@ class _PageMixin:
         if self.wait_decision("latched", ledger=ledger) == rules.LAND:
             self.land()
 
+    def _touch_pose_in_limits(self, prior, xy, above: float, heading, yaw_rad: float, max_travel_m: float) -> bool:
+        """Check whether a confirming touch descent at `yaw_rad` stays clear of revolute guarded limits."""
+        kin = getattr(self, "kin", None)
+        if kin is None or not (hasattr(kin, "evaluate") or hasattr(kin, "jacobian")):
+            return True
+        margin = max(float((self.motion.get("clik") or {}).get("joint_limit_margin_rad", 0.0)) + 0.03, ready.MARGIN_RAD)
+        r = kin.revolute
+        lower, upper = np.asarray(kin.lower, float)[r], np.asarray(kin.upper, float)[r]
+        q_seed = np.asarray(self.io.seed(), float)
+        turn = geometry.rpy_matrix([0.0, 0.0, 0.0], [0.0, 0.0, yaw_rad])
+        for h in (above, above - max_travel_m):
+            pose = geometry.tool_down_pose(prior, xy, h, heading) @ turn
+            try:
+                q = ready.solve_ik_seeded(kin, pose, q_seed)
+            except ValueError:
+                return False
+            if float(np.min(np.minimum(q[r] - lower, upper - q[r]))) < margin:
+                return False
+            q_seed = q
+        return True
+
     def _touch_start(self, prior, xy, trips: list, tries: int, paper: dict, heading) -> tuple[float, np.ndarray]:
         """Where a descent starts, over the prior page: confirm_back_m over the lowest trip that counts, else
         known_above_m over the known paper, else start_above_m; turned confirm_turn_deg about the tool's axis,
-        alternating sides, from the second descent on."""
+        alternating sides, from the second descent on. If the nominal confirming turn would crowd a guarded joint
+        limit during the descent, pick a distinct turn toward the open side instead."""
         touch = self.motion["touch"]
         if trips:
             above = min(trips) + float(touch.get("confirm_back_m", 0.003))
         elif paper["known"]:
             above = paper["level"] + float(touch.get("known_above_m", 0.004))
+        elif paper.get("start") is not None:
+            above = paper["start"]
         else:
             above = float(touch.get("start_above_m", 0.010))
-        side = 0.0 if not tries else (1.0 if tries % 2 else -1.0)
-        turn = geometry.rpy_matrix([0.0, 0.0, 0.0], [0.0, 0.0, side * np.radians(float(touch.get("confirm_turn_deg", 20.0)))])
+        turn_rad = np.radians(float(touch.get("confirm_turn_deg", 20.0)))
+        if not tries or turn_rad == 0.0:
+            yaw_rad = 0.0
+        else:
+            side = 1.0 if tries % 2 else -1.0
+            max_travel = float(touch.get("max_travel_m", 0.025))
+            candidates = (
+                side * turn_rad,
+                -side * 1.5 * turn_rad,
+                -side * 0.5 * turn_rad,
+                side * 0.5 * turn_rad,
+                -side * 2.0 * turn_rad,
+                -side * turn_rad,
+                0.0,
+            )
+            yaw_rad = next(
+                (a for a in candidates if self._touch_pose_in_limits(prior, xy, above, heading, a, max_travel)),
+                candidates[0],
+            )
+        turn = geometry.rpy_matrix([0.0, 0.0, 0.0], [0.0, 0.0, yaw_rad])
         return above, geometry.tool_down_pose(prior, xy, above, heading) @ turn
 
-    def _trip_met(self, i: int, trips: list, seen: list, paper: dict) -> bool:
+    PICTURE_S = 2.5          # the ultrasound status is 1 Hz: older than this it says nothing of the trip
+    PICTURE_SKIN = 8         # coupled lines at least, for a trip the probe's picture shows on the skin
+
+    PICTURE_LAG_S = 0.25     # a status this long after the trip counts lines the probe acquired after it
+
+    def _await_picture(self) -> None:
+        """Holds at the trip until the streaming probe's status is newer than it. The status is 1 Hz, and a descent at
+        touch.face_slow_m_s covers a millimetre between two: an older one shows the air over the skin it met
+        (2026-12-23). Returns at once with no live picture to wait for."""
+        def newest() -> float:
+            return (getattr(self, "ultrasound_status", None) or (0.0, {}))[0]
+
+        tripped = self.clock.now()
+        if self._picture_skin() is None and tripped - newest() > self.PICTURE_S:
+            return
+        while (newest() < tripped + self.PICTURE_LAG_S and self.clock.now() - tripped < self.PICTURE_S
+               and not self._touch_blind()):
+            self.clock.sleep(0.05)
+
+    def _picture_skin(self) -> bool | None:
+        """Whether the ultrasound probe's own picture shows its face on something at this trip: True on it, False in
+        the air (no line coupled), None when it cannot say (no real probe streaming, no air reference, or a few lines
+        only). The descent is slow: a face on the skin reads so seconds before the guard trips. It judges trips
+        only; the guard stops the arm as ever."""
+        at, status = getattr(self, "ultrasound_status", None) or (0.0, {})
+        contact, link = status.get("contact") or {}, status.get("link") or {}
+        frame_s = link.get("frame_s_ago")
+        if (self._pad_up or status.get("source") != "probe" or not status.get("fitted") or status.get("head_mismatch")
+                or self.clock.now() - at > self.PICTURE_S or frame_s is None or frame_s > 1.0
+                or not contact.get("reference") or contact.get("coupled_lines") is None):
+            return None
+        lines = int(contact["coupled_lines"])
+        return True if lines >= self.PICTURE_SKIN else (False if lines == 0 else None)
+
+    REPEATS = 4              # trips the picture shows in the air that stand this close are a surface all the same: on a
+    REPEAT_TOL_M = 0.001     # calf's flank six stood within 0.9 mm with no line coupled (2026-12-23). Wrong, it is too
+                             # high: the lens then stays off the skin
+
+    def _trip_met(self, i: int, trips: list, seen: list, paper: dict, shown: dict | None = None) -> bool:
         """Judges the newest trip (seen[-1]); True once enough trips lie within touch.confirm_tol_m of the
         lowest that counts: two when the paper is known, three otherwise (two trips in the air met within
-        1.3 mm, 2026-10-03). Refuses the touch after touch.confirm_trips."""
+        1.3 mm, 2026-10-03), or two the probe's picture shows on the skin (`shown`, _picture_skin). One it shows in the
+        air does not count. Refuses the touch after touch.confirm_trips."""
         touch = self.motion["touch"]
         tol, band = float(touch.get("confirm_tol_m", 0.0025)), float(touch.get("known_band_m", 0.003))
         over = seen[-1] - paper["level"]
@@ -2807,12 +4140,21 @@ class _PageMixin:
             paper["known"] = False
             self.event(Event.KIND_PAGE, f"touch {i}: a trip {over * 1e3:+.2f} mm under the known paper: it is not "
                        "where the last touches found it; searching for it")
-        counted = not paper["known"] or over <= band
+        shown = shown or {True: [], False: []}
+        in_air = seen[-1] in shown[False]
+        counted = not in_air and (not paper["known"] or over <= band)
         if counted:
             trips.append(seen[-1])
         near = [h for h in trips if h - min(trips) <= tol] if trips else []
-        if len(near) >= (2 if paper["known"] else 3):
+        if len(near) >= (2 if paper["known"] or sum(h in shown[True] for h in near) >= 2 else 3):
             paper["known"], paper["level"] = True, float(np.mean(near))
+            return True
+        unseen = [h for h in shown[False] if h - min(shown[False]) <= self.REPEAT_TOL_M]
+        if in_air and len(unseen) >= self.REPEATS:
+            trips[:] = unseen
+            paper["known"], paper["level"] = True, float(np.mean(unseen))
+            self.event(Event.KIND_TOUCH, f"touch {i}: {len(unseen)} trips within {self.REPEAT_TOL_M * 1e3:.0f} mm and no "
+                       "line of the picture coupled: something solid the lens does not face (its housing on a slope); taken")
             return True
         heights = ", ".join(f"{h * 1e3:+.2f}" for h in seen)
         if len(seen) >= int(touch.get("confirm_trips", 6)):
@@ -2820,7 +4162,8 @@ class _PageMixin:
                                + (f", the known paper at {paper['level'] * 1e3:+.2f}" if paper["known"] else "")
                                + "): the guard is tripping in the air")
         self.event(Event.KIND_TOUCH, f"touch {i}: trips at {heights} mm over the page prior"
-                   + ("" if counted else f" (the last {over * 1e3:+.2f} over the known paper {paper['level'] * 1e3:+.2f}: in "
+                   + ("" if counted else " (the last with the probe's picture showing no skin: in the air, not counted)"
+                      if in_air else f" (the last {over * 1e3:+.2f} over the known paper {paper['level'] * 1e3:+.2f}: in "
                       "the air, not counted)") + "; again")
         return False
 
@@ -2830,7 +4173,7 @@ class _PageMixin:
         hardware with the wrist camera only; a failed capture is reported and the touches go on."""
         self._wrist_frames(name, q, 1)
 
-    def wrist_camera(self, serial: str):
+    def wrist_camera(self, serial: str, *, profile: str = "precision"):
         """The wrist D405 with depth; stack.yaml wrist_tap republishes each grab_both's last frames on the tatbot bus
         for the demo viewer, and opens its preview cameras while this one is open (scripts/lib/wrist_tap.py: display
         only, off at its first error)."""
@@ -2844,8 +4187,9 @@ class _PageMixin:
                   "run_id": getattr(self.run_dir, "name", "")}
         tap = ins.wrist_tap.factory(self.stack.get("wrist_tap"), frames=(ins.camera_frame(self.arm),
                                     ins.camera_frame(self.arm, "depth")), **shared)
-        opener = functools.partial(ins.open_wrist_camera, stack=self.stack, depth=True)
-        preview = ins.wrist_tap.previews(self.stack.get("wrist_tap"), **shared, open_camera=opener)
+        opener = functools.partial(ins.open_wrist_camera, stack=self.stack, depth=True, profile=profile)
+        secondary = functools.partial(ins.open_wrist_camera, stack=self.stack, depth=True, profile="live")
+        preview = ins.wrist_tap.previews(self.stack.get("wrist_tap"), **shared, open_camera=secondary)
         return opener(serial, tap=tap, preview=preview)
 
     def idle_feed(self):
@@ -2861,8 +4205,8 @@ class _PageMixin:
 
         tap = self.stack.get("wrist_tap") or {}
         idle = tap.get("idle") or {}
-        if (self.stack["hardware"] != "real" or not tap.get("enabled") or not idle.get("enabled")
-                or ins.wrist_source(self.stack)["mode"] == "owner"):
+        source = ins.wrist_source(self.stack)
+        if self.stack["hardware"] != "real" or not tap.get("enabled") or not idle.get("enabled") or source["mode"] == "owner":
             return None
         mounted = {camera["role"] for camera in wrist_cameras.mounted_for_arm(self.repo, self.arm)}
         cameras = [role for role in idle.get("cameras") or () if role in mounted]
@@ -2871,7 +4215,8 @@ class _PageMixin:
         start = ins.wrist_tap.previews(
             {"enabled": True, "preview": {**(tap.get("preview") or {}), "cameras": cameras}},
             repo=self.repo, arm=self.arm, open_bus=lambda: stack.open_bus(stack.bus_endpoint()),
-            open_camera=functools.partial(ins.WristCamera, depth=True, claim=False))
+            open_camera=functools.partial(ins.open_wrist_camera, stack=self.stack, profile="live",
+                                          depth=True, claim=False, exposure=source.get("exposure")))
         return ins.wrist_claim.IdleFeed(start, quiet_s=float(idle.get("quiet_s", ins.wrist_claim.QUIET_S)),
                                         asleep=lambda: rig.asleep() is not None)
 
@@ -2879,17 +4224,97 @@ class _PageMixin:
     # (track.Tracker.start). Opened at each one it cost ~2 s (the pipeline and 30 frames of auto exposure) at each of a
     # setup's 14-23 readings, and writing a reading's 50 files 1.0-1.3 s more (2026-10-20).
     def setup_camera(self):
-        if self._cam is None:
-            self._cam = self.wrist_camera("")   # stack.yaml's (ins.configured_serial)
-        return self._cam
+        with self._cam_lock:
+            self._finish_camera_prewarm()
+            if self._cam is None:
+                self._cam = self.wrist_camera("")   # stack.yaml's (ins.configured_serial)
+            return self._cam
+
+    def _prewarm_camera(self) -> None:
+        """Open and warm up the wrist D405 in the background while go_ready flies (~2 s saved)."""
+        if not hasattr(self, "_sensing"):
+            return
+        if self._sensing is None and not (hasattr(self, "stack") and hasattr(self, "arm")):
+            return
+
+        def _open():
+            with contextlib.suppress(OSError, RuntimeError):  # an unavailable camera is retried at its first reading
+                self._cam = self.wrist_camera("")
+
+        with self._cam_lock:
+            if self._cam is None and self._cam_prewarm is None and getattr(self.sensing, "wrist", None) == "real":
+                worker = threading.Thread(target=_open, name="prewarm-d405", daemon=True)
+                worker.start()
+                self._cam_prewarm = worker
+
+    def _finish_camera_prewarm(self) -> None:
+        """Called under the camera lock. Only the scheduled worker can open the camera until it finishes."""
+        if self._cam_prewarm is not None:
+            self._cam_prewarm.join()
+            self._cam_prewarm = None
 
     def take_camera(self):
-        cam, self._cam = self._cam, None
-        return cam
+        with self._cam_lock:
+            self._finish_camera_prewarm()
+            cam, self._cam = self._cam, None
+            return cam
 
     def _close_camera(self) -> None:
         if (cam := self.take_camera()) is not None:
             cam.close()
+
+    def track_pool(self):
+        """Return a node-scoped warm FramePool(ProcessPoolExecutor(3)) reused across goals."""
+        with self._cam_lock:
+            if self._track_pool is None or getattr(self._track_pool, "_closed", False):
+                import multiprocessing
+                from concurrent.futures import ProcessPoolExecutor
+
+                from tatbot_session import frame_slots
+
+                self._track_pool = frame_slots.FramePool(
+                    ProcessPoolExecutor(3, mp_context=multiprocessing.get_context("spawn"))
+                )
+            return self._track_pool
+
+    def depth_pool(self):
+        """Return a node-scoped warm FramePool(ProcessPoolExecutor(1)) for supplemental depth-gap reads."""
+        with self._cam_lock:
+            if self._depth_pool is None or getattr(self._depth_pool, "_closed", False):
+                import multiprocessing
+                from concurrent.futures import ProcessPoolExecutor
+
+                from tatbot_session import frame_slots
+
+                self._depth_pool = frame_slots.FramePool(
+                    ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")),
+                    slots=2,
+                    prefix="tatbot-depth",
+                )
+            return self._depth_pool
+
+    def plan_pool(self):
+        """Return a node-scoped warm ProcessPoolExecutor(1) for off-GIL stroke planning."""
+        with self._cam_lock:
+            if self._plan_pool is None:
+                import multiprocessing
+                from concurrent.futures import ProcessPoolExecutor
+
+                self._plan_pool = ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn"))
+            return self._plan_pool
+
+    def _close_track_pool(self) -> None:
+        """Shut down the node-scoped warm tracking, depth, and planning pools when the session node exits."""
+        with self._cam_lock:
+            pool, self._track_pool = self._track_pool, None
+            dpool, self._depth_pool = self._depth_pool, None
+            ppool, self._plan_pool = self._plan_pool, None
+        if pool is not None:
+            pool.shutdown(wait=True)
+        if dpool is not None:
+            dpool.shutdown(wait=True)
+        if ppool is not None:
+            ppool.shutdown(wait=True)
 
     # The setup's work in the background (frames written, _wrist_frames; readings' prints, _hold_tip), waited for and
     # each print put into its reading before the holds place the page, the tracker reads their frames, or the goal ends.
@@ -2928,22 +4353,40 @@ class _PageMixin:
             return None
         try:
             cam = self.setup_camera()
-            colors, _ = cam.grab_both(count, fresh=True)
+            from tatbot_session import inspect as ins
+
+            frames = ins.grab_frames(cam, count, fresh=True)
+            colors = frames.colors
         except RuntimeError as error:
             self._close_camera()
             self.event(Event.KIND_ERROR, f"wrist frames {name}: {error}")
             return None
-        depths, meta = list(cam.raw_depth), cam.depth_metadata
+        depths, meta = list(frames.raw_depth), frames.meta
+        if (sample := ins.exposure_sample(meta, frames.timestamps)) is not None:
+            self.wrist_exposure.append(sample)
         kept = setup_dir(self.run_dir, self.page_record)
         self._later.append((None, [self._writes.submit(self._write_frames, self.run_dir / "touches", name, colors,
                                                        depths, np.asarray(q, float), meta, every, self.clock.utc(),
-                                                       kept)]))
+                                                       kept, frames.timestamps)]))
         return colors, depths, meta
 
     def wrist_on(self) -> bool:
         """Whether the setup reads the real wrist D405 (page.locate.wrist, a run directory to keep its frames)."""
         return (self.run_dir is not None and self.sensing.wrist == "real"
                 and bool((self.stack["page"].get("locate") or {}).get("wrist")))
+
+    @staticmethod
+    def _tag_view_exposure(sample: dict, view: dict) -> None:
+        view_role = str(view["role"]).strip() if view.get("role") else ""
+        view_serial = str(view["serial"]).strip() if view.get("serial") else ""
+        targets = sample["epochs"] if isinstance(sample.get("epochs"), list) else [sample]
+        for entry in targets:
+            if view_role:
+                if entry.get("role") and entry["role"] != view_role:
+                    entry["owner_role"] = entry["role"]
+                entry["role"] = view_role
+            if view_serial and not entry.get("serial"):
+                entry["serial"] = view_serial
 
     def _further_frames(self, name: str | None, q, count: int, every: bool = False, *,
                         allow_uncalibrated: bool = False) -> list:
@@ -2961,21 +4404,27 @@ class _PageMixin:
             if (other := track.view_camera(self._cam, view)) is None:
                 continue
             try:
-                colors, _ = other.grab_both(count, fresh=True)
+                from tatbot_session import inspect as ins
+
+                frames = ins.grab_frames(other, count, fresh=True)
+                colors = frames.colors
             except RuntimeError as error:
                 self.event(Event.KIND_PAGE, f"{view['role']} frames {name or ''}: {error}; the session camera's alone")
                 continue
-            depths, meta = list(getattr(other, "raw_depth", []) or []), getattr(other, "depth_metadata", None)
+            depths, meta = list(frames.raw_depth), frames.meta
+            if (sample := ins.exposure_sample(meta, frames.timestamps)) is not None:
+                self._tag_view_exposure(sample, view)
+                self.wrist_exposure.append(sample)
             if name is not None and self.run_dir is not None:
                 self._later.append((None, [self._writes.submit(
                     self._write_frames, self.run_dir / "touches" / view["role"], name, colors, depths,
-                    np.asarray(q, float), meta, every, self.clock.utc())]))
+                    np.asarray(q, float), meta, every, self.clock.utc(), stamps=frames.timestamps)]))
             out.append((view, other, (colors, depths, meta)))
         return out
 
     @staticmethod
     def _write_frames(out, name: str, colors, depths, q, meta, every: bool, utc: float | None = None,
-                      kept: Path | None = None) -> None:
+                      kept: Path | None = None, stamps=()) -> None:
         """The frames as _wrist_frames says; the .npz renamed into place whole (stamped `utc` first), written in
         `kept`, the set-up's own directory, when given and published from there as out/<name>.npz."""
         import cv2
@@ -2986,7 +4435,8 @@ class _PageMixin:
         npz.parent.mkdir(parents=True, exist_ok=True)
         staged = npz.with_name(f".{npz.name}.tmp")
         with open(staged, "wb") as file:
-            np.savez_compressed(file, depth_raw=depths[0], q=q, meta=json.dumps(meta))
+            np.savez_compressed(file, depth_raw=depths[0], q=q, meta=json.dumps(meta),
+                                stamps=json.dumps(stamps), bgr=colors[0])
         if utc is not None:
             os.utime(staged, (utc, utc))
         staged.replace(npz)
@@ -2996,9 +4446,26 @@ class _PageMixin:
             (out / name).mkdir(exist_ok=True)
             for k in range(1, len(colors)):
                 cv2.imwrite(str(out / name / f"{k}.jpg"), colors[k], [cv2.IMWRITE_JPEG_QUALITY, 92])
-                np.savez_compressed(out / name / f"{k}.npz", depth_raw=depths[k], q=q, meta=json.dumps(meta))
+                np.savez_compressed(out / name / f"{k}.npz", depth_raw=depths[k], q=q, meta=json.dumps(meta),
+                                    stamps=json.dumps(stamps[k:k+1]))
+
+    def _ungaugeable(self) -> bool:
+        """Whether the fitted tool's datasheet says the wrist gauge cannot pin it (`wrist_gauge: false`: a probe's lens
+        has no tip on an axis for the cameras to see, and its body hides the skin under it)."""
+        from tatbot_session import config
+
+        if not hasattr(self, "repo") or not hasattr(self, "arm"):
+            return False
+        fitted = config.fitted_tool(self.repo, self.arm)
+        datasheet = Path(self.repo) / "config" / "tools" / f"{fitted}.yaml"   # a test's made-up tool has none
+        return datasheet.is_file() and (config.tool_datasheet(self.repo, fitted, self.arm).raw or {}).get(
+            "wrist_gauge") is False
 
     def _gauge_mode(self) -> str:
+        """stack.yaml page.height.gauge, or off for a tool the gauge cannot pin (_ungaugeable): its page and its
+        strokes' holds come from touches."""
+        if self._ungaugeable():
+            return "off"
         return str((self.stack["page"].get("height") or {}).get("gauge", "off"))
 
     def _gauge_limit(self) -> float:   # page.height.gauge_spread_m: a reading whose frames disagree past it is no point
@@ -3034,6 +4501,7 @@ class _PageMixin:
                 self._seed_hold(prior, xy)
                 margin = self._overhead_height_margin()
             hover = self._hold_start(prior, xy, above, bool(first_read), i) + margin
+            self._hold_seed = None
         for side, step in enumerate(self.GAUGE_STEPS_M):
             at = np.asarray(xy, float) + [step, 0.0]
             read, hover = self._gauge_try(i, at, hover, above, prior, heading, ledger,
@@ -3124,17 +4592,89 @@ class _PageMixin:
                 return float(np.median(near)) + float(tcp[2] - tip[2]), len(near)
         return None
 
+    CONSTELLATION_SEED_R_M = 0.025       # constellation sticker corners this near a hold seed its dome height
+    CONSTELLATION_SEED_MARGIN_M = 0.010  # upward cushion above nearby flank stickers before lowering on a dome
+    CONSTELLATION_SEED_INWARD_M = 0.008  # allow lowering from flank stickers only at/outside (r_sticker - 8 mm)
+    HOLD_TANGENT_MAX_M = 0.080           # max lateral reach for outward dome-tangent seeding from a firm hold
+    HOLD_TANGENT_FRAC = 0.65             # conservative fraction of downward tangent slope applied to outward holds
+    HOLD_TANGENT_DROP_MAX_M = 0.025      # max downward tangent shift relative to the nearest firm hold
+
+    def _constellation_skin_seed(self, prior: np.ndarray, xy) -> tuple[float, int] | None:
+        """Upper-envelope height (m over `prior`) of active fresh constellation stickers within
+        CONSTELLATION_SEED_R_M of `xy`.
+
+        Requires an active constellation page and refuses any seed when `xy` sits radially inward of the nearby
+        stickers past CONSTELLATION_SEED_INWARD_M (crown-side holds must not treat flank stickers as measuring the
+        crown). A positive seed (`>= 0`) raises the hold while keeping CONSTELLATION_DOME_MARGIN_M intact; a lowering
+        seed (`< 0`) keeps CONSTELLATION_SEED_MARGIN_M of upward cushion above the highest nearby sticker corner."""
+        if not self._is_constellation_active():
+            return None
+        ref = self._active_constellation_ref()
+        corners_map = getattr(ref, "corners_base", None) if ref is not None else None
+        if not corners_map:
+            return None
+        excluded = set((self.page_record or {}).get("excluded_markers") or ())
+        usable = [np.asarray(c, float).reshape(-1, 3) for m, c in corners_map.items() if m not in excluded]
+        if not usable:
+            return None
+        slid = np.asarray(self.slid, float)
+        pts_ref = np.concatenate(usable)
+        pts_base = pts_ref @ slid[:3, :3].T + slid[:3, 3]
+        local = (np.c_[pts_base, np.ones(len(pts_base))] @ np.linalg.inv(prior).T)[:, :3]
+        xy_arr = np.asarray(xy, float)[:2]
+        near = local[np.hypot(*(local[:, :2] - xy_arr).T) < self.CONSTELLATION_SEED_R_M]
+        if len(near) < 4:
+            return None
+        hold_r = float(np.linalg.norm(xy_arr))
+        min_sticker_r = float(np.min(np.linalg.norm(near[:, :2], axis=1)))
+        if hold_r < min_sticker_r - self.CONSTELLATION_SEED_INWARD_M:
+            return None
+        max_z = float(np.max(near[:, 2]))
+        if max_z >= 0.0:
+            return max_z, len(near)
+        lowered = max_z + self.CONSTELLATION_SEED_MARGIN_M
+        if lowered >= 0.0:
+            return None
+        return lowered, len(near)
+
+    def _skin_tangent_seed(self, prior: np.ndarray, xy) -> tuple[float, float, int] | None:
+        """Conservative outward dome-tangent height seed (z_page, dist_m, touch) from the nearest firm hold within
+        HOLD_TANGENT_MAX_M when moving radially outward down a steady convex flank (`normal_spread_deg <= 5 deg`)."""
+        inv = np.linalg.inv(prior)
+        xy_arr = np.asarray(xy, float)[:2]
+        hold_r = float(np.linalg.norm(xy_arr))
+        best: tuple[float, float, int] | None = None
+        for read in self._latest_gauge_reads():
+            if not self._firm(read) or read.get("normal") is None:
+                continue
+            if float(read.get("normal_spread_deg", 0.0)) > float(np.degrees(self.SKIN_NORMAL_SPREAD_RAD)):
+                continue
+            r_xy = np.asarray(read["xy"], float)[:2]
+            dist = float(np.hypot(*(xy_arr - r_xy)))
+            if dist >= self.HOLD_TANGENT_MAX_M or hold_r <= float(np.linalg.norm(r_xy)) + 0.005:
+                continue
+            n_page = inv[:3, :3] @ np.asarray(read["normal"], float)
+            if float(n_page[2]) < 0.7:
+                continue
+            pt_page = (inv @ np.r_[np.asarray(read["point"], float), 1.0])[:3]
+            dx, dy = float(xy_arr[0] - pt_page[0]), float(xy_arr[1] - pt_page[1])
+            dz_tan = -(float(n_page[0]) * dx + float(n_page[1]) * dy) / float(n_page[2])
+            if dz_tan >= -0.002:
+                continue
+            seed_z = float(pt_page[2]) + max(-self.HOLD_TANGENT_DROP_MAX_M, self.HOLD_TANGENT_FRAC * dz_tan)
+            if best is None or dist < best[1]:
+                best = (seed_z, dist, int(read["touch"]))
+        return best
+
     def _seed_hold(self, prior: np.ndarray, xy) -> None:
         """A first setup's first curved hold stands touch.start_above_m over the higher of `prior` and the skin under
         it: as the locate's over-centre views' depth puts it (_skin_over), the gauge's own camera from 40-90 mm higher
-        in the hold's arm configuration; else as the overhead's markers put it (_marks_over), less the offset the last
-        setup's first hold read between them and the skin. Over a skin the depth reads more than HOLD_STEP_M under
-        `prior` it starts HOLD_STEP_M over where the depth puts the hold, and comes down by its readings: never lowered,
-        a forearm put back 20-30 mm lower (2026-11-18) left every hold out of the gauge's reach at all its places. The
-        markers' height never lowers it, and the holds measure and are held again as before (_step). On 2026-10-19 the markers read silicone 8.1-9.3 mm over the gauge's skin, then a
-        live forearm 6.1: the silicone's page, still the prior, stood the forearm's first hold 7.6 mm over its skin, the
-        markers would have 8.0; round a bottle (2026-10-24) the first hold stood 4.2 mm over the skin and was held again
-        6.0 mm higher, 9 s."""
+        in the hold's arm configuration; else as nearby fresh constellation stickers put it (_constellation_skin_seed);
+        else as the overhead's markers put it (_marks_over), less the offset the last setup's first hold read between
+        them and the skin. Over a skin the depth reads more than HOLD_STEP_M under `prior` it starts HOLD_STEP_M over
+        where the depth puts the hold, and comes down by its readings: never lowered, a forearm put back 20-30 mm lower
+        (2026-11-18) left every hold out of the gauge's reach at all its places."""
+        self._hold_seed = None
         if (wrist := self._skin_over(prior, xy)) is not None:
             low = -wrist[0] - self.HOLD_STEP_M   # a skin under the prior: down to HOLD_STEP_M over the depth's hold
             self._hold_low = max(self._hold_low, low) if low > 0 else min(self._hold_low, -wrist[0])
@@ -3142,6 +4682,13 @@ class _PageMixin:
                        f"mm over the page under the first hold ({wrist[1]} points): it stands "
                        + (f"{self._hold_low * 1e3:.1f} mm lower" if self._hold_low > 0 else
                           f"{-self._hold_low * 1e3:.1f} mm higher"))
+            return
+        if (cseed := self._constellation_skin_seed(prior, xy)) is not None:
+            self._hold_seed = (np.asarray(xy, float)[:2].copy(), float(cseed[0]))
+            self.event(Event.KIND_PAGE, f"fresh constellation stickers put the flank skin near {cseed[0] * 1e3:+.1f} "
+                       f"mm over the page under the first hold ({cseed[1]} corners): it stands "
+                       + (f"{-cseed[0] * 1e3:.1f} mm lower" if cseed[0] < 0 else
+                          f"{cseed[0] * 1e3:.1f} mm higher"))
             return
         over = self._marks_over(prior, xy)
         if over is None or self.anchor_offset is None:
@@ -3155,8 +4702,8 @@ class _PageMixin:
     # The holds after a curved page's first fly there open-loop and unguarded: inside the patch of the first hold that
     # read firm, each starts touch.start_above_m and HOLD_SKIN_M over that hold's own skin (_first_skin, a quadric
     # through its patch) along its normal there, and steps as any hold (_step); elsewhere HOLD_SKIN_M over the skin the
-    # locate's over-centre views' depth puts there (_skin_over), else HOLD_STEP_M over the stand the last firm reading
-    # needed no step at. Replayed over the last set-up of 63 curved runs (2026-10-13..20) no later hold started under
+    # locate's over-centre views' depth puts there (_skin_over), else touch.start_above_m plus up to 5 mm over the
+    # last firm hold's skin. Replayed over the last set-up of 63 curved runs (2026-10-13..20) no later hold started under
     # 9.1 mm over its field (by the stand alone 8.1), and 940 readings became 799 (1.0 mm: 766 and 9.0 mm; 2.0 mm:
     # 853). On the silicone tile (2026-10-24) the hold outside the first's patch stood 16.2 mm by the stand and was held
     # again, where the first hold, by that depth, read 9.96 mm.
@@ -3171,27 +4718,63 @@ class _PageMixin:
     HOLD_NEAR_SKIN_M = 0.0005
 
     def _skin_near(self, prior: np.ndarray, xy) -> tuple[float, float, int] | None:
-        """(skin height over `prior`, distance, touch) of this setup's firm reading nearest xy within HOLD_NEAR_M, before
-        the hold the pen stands at when one is: as the hop planned ahead from it saw (else replanned, ~1.2 s, 10-25)."""
+        """(skin height over `prior`, distance, touch) of this setup's latest non-unused firm reading per touch
+        nearest xy within HOLD_NEAR_M, before the hold the pen stands at when one is: as the hop planned ahead from it
+        saw (else replanned, ~1.2 s, 10-25)."""
         inv, best, at = np.linalg.inv(prior), {}, self._hop_from[0] if self._hop_from else None
-        for read in self.page_record.get("gauge") or []:
+        for read in self._latest_gauge_reads():
             far, own = float(np.hypot(*(np.asarray(read["xy"], float)[:2] - np.asarray(xy, float)[:2]))), read["touch"] == at
             if far < self.HOLD_NEAR_M and far < best.get(own, (0, 1.0))[1] and self._firm(read):
                 best[own] = (float((inv @ np.r_[read["point"], 1.0])[2]), far, int(read["touch"]))
         return best.get(False) or best.get(True)
 
+    CONSTELLATION_DOME_MARGIN_M = 0.015  # flank stickers on a curved head/limb sit below the dome crown inside them
+
     def _overhead_height_margin(self) -> float:
         """Margin (m) added above touch.start_above_m on the first curved hold when the page's height rests on the
-        overhead alone (no wrist depth or prior touch yet), else 0: one wrist-gauge step (HOLD_STEP_M), capped at the
-        overhead's stated sigma_m, so overhead height error cannot bring the tool inside the clearance bound before
-        the wrist reads the skin."""
+        overhead alone (no wrist depth or prior touch yet), or on a constellation page whose flank markers can sit
+        below a curved dome crown: keeps the tool clear before the wrist gauge reads the skin. Suppressed on a
+        constellation page only when a valid lowering seed (< 0) lowers the hold."""
+        margin = 0.0
         height = self.page_record.get("height") or {}
         sources = height.get("sources") or []
-        if [s.get("name") for s in sources] != ["overhead"]:
-            return 0.0
-        return min(self.HOLD_STEP_M, max(0.0, float(height.get("sigma_m", 0.0))))
+        if [s.get("name") for s in sources] == ["overhead"]:
+            margin = min(self.HOLD_STEP_M, max(0.0, float(height.get("sigma_m", 0.0))))
+        is_constellation = (
+            self.page_record.get("source") == "constellation"
+            or self.page_record.get("page_source") == "constellation"
+            or "constellation" in self.page_record
+        )
+        lowering_seed = self._hold_low > 0.0 or (self._hold_seed is not None and self._hold_seed[1] < 0.0)
+        if is_constellation and not lowering_seed:
+            margin = max(margin, self.CONSTELLATION_DOME_MARGIN_M)
+        return margin
+
+    def _fallback_hold_low(self, prior: np.ndarray, xy, later: bool) -> float:
+        """Fallback skin offset for `_hold_start`, preventing a positive rim `_hold_low` from carrying inward
+        toward a higher dome crown."""
+        low = self._hold_low
+        if not later or low <= 0.0:
+            return low
+        firm = [r for r in self._latest_gauge_reads() if self._firm(r) and r.get("xy") is not None]
+        if not firm:
+            return low
+        hold_r = float(np.linalg.norm(np.asarray(xy, float)[:2]))
+        last_r = float(np.linalg.norm(np.asarray(firm[-1]["xy"], float)[:2]))
+        if hold_r >= last_r - 0.005:
+            return low
+        inv = np.linalg.inv(prior)
+        inner_z = [
+            float((inv @ np.r_[np.asarray(r["point"], float)[:3], 1.0])[2])
+            for r in firm
+            if r.get("point") is not None and float(np.linalg.norm(np.asarray(r["xy"], float)[:2])) <= hold_r + 0.015
+        ]
+        return min(low, max(0.0, -max(inner_z))) if inner_z else 0.0
 
     def _hold_start(self, prior: np.ndarray, xy, above: float, later: bool, touch: int) -> float:
+        if (not later and self._hold_seed is not None
+                and np.allclose(self._hold_seed[0], np.asarray(xy, float)[:2], atol=1e-6)):
+            return above + self._hold_seed[1]
         if later and (near := self._skin_near(prior, xy)) is not None:
             self.event(Event.KIND_PAGE, f"touch {touch}: starts over the skin touch {near[2]} read "
                        f"{near[1] * 1e3:.1f} mm from it, {near[0] * 1e3:+.1f} mm over the page")
@@ -3200,7 +4783,15 @@ class _PageMixin:
             return curved.over_field(self._start[0], prior, xy, above + self.HOLD_SKIN_M)
         if later and (wrist := self._skin_over(prior, xy)) is not None:
             return above + wrist[0] + self.HOLD_SKIN_M
-        return above - self._hold_low + self.HOLD_STEP_M * later   # the next skin's unread
+        if later and (cseed := self._constellation_skin_seed(prior, xy)) is not None:
+            self.event(Event.KIND_PAGE, f"touch {touch}: starts over fresh constellation flank stickers "
+                       f"({cseed[1]} corners), {cseed[0] * 1e3:+.1f} mm over the page")
+            return above + cseed[0] + (min(self.HOLD_STEP_M, 0.005) if cseed[0] >= 0.0 else 0.0)
+        if later and (tan := self._skin_tangent_seed(prior, xy)) is not None:
+            self.event(Event.KIND_PAGE, f"touch {touch}: starts along touch {tan[2]}'s outward dome tangent "
+                       f"({tan[1] * 1e3:.1f} mm away), {tan[0] * 1e3:+.1f} mm over the page")
+            return above + tan[0] + self.HOLD_NEAR_SKIN_M
+        return above - self._fallback_hold_low(prior, xy, later) + min(self.HOLD_STEP_M, 0.005) * later   # the next skin's unread
 
     @staticmethod
     def _hull(prior: np.ndarray, patch):   # the patch's convex hull over `prior`'s plane (scipy Delaunay)
@@ -3213,60 +4804,192 @@ class _PageMixin:
     HOLD_AIM_M = 0.0015     # where the last aimed (141 agreeing steps' readings landed -0.67 to +1.13 mm off it)
     HOLD_DOWN_STEPS = 3     # firm readings may step toward the skin this many times, plus the first hold's margin
 
+    def _high_noisy_hold(self, obs: dict | None, above: float) -> bool:
+        """True when a balanced/fast curved hold stands high (> above + 6 mm) with stereo spread <= 6 mm:
+        stepping down to `above` before judging spread avoids false retract loops from far-range D405 noise."""
+        if obs is None or not self._curved() or self.MOVED_SPREAD_M < 0.0025:
+            return False
+        heights = self._strip_phantom_negative(list(obs.get("heights_m") or [obs["height_m"]]), above)
+        return len(heights) >= 2 and min(heights) > above + 0.006 and (max(heights) - min(heights)) <= 0.006
+
+    @staticmethod
+    def _is_collar_reflection(prev_read: dict | None, read: dict | None, prior: np.ndarray, lift_m: float) -> bool:
+        """True when consecutive near-tip gauge reads (<= 5 mm) both track a surface point that rose along the page
+        normal by > 40% of `lift_m` — the D405 is tracking the pen's own collar, not stationary skin."""
+        if prev_read is None or read is None or lift_m < 0.004:
+            return False
+        if prev_read.get("height_m", 1.0) > 0.005 or read.get("height_m", 1.0) > 0.005:
+            return False
+        if "point" not in prev_read or "point" not in read:
+            return False
+        normal = np.asarray(prior, float)[:3, 2]
+        rise = float((np.asarray(read["point"], float) - np.asarray(prev_read["point"], float)) @ normal)
+        return rise > 0.4 * lift_m
+
+    def _purge_hold_patch(self, i) -> None:
+        """Discard stale depth patches and mark gauge records unused for a failed or collar-reflection hold."""
+        if isinstance(self._patches, dict):
+            self._patches.pop(i, None)
+        for rec in (self.page_record or {}).get("gauge") or ():
+            if rec.get("touch") == i:
+                rec["unused"] = True
+
+    def _skip_hold_watch(self, height_step: int, obs: dict | None, above: float) -> bool:
+        """Skip setup-watch on a curved hold's initial read when it is too close or too high and about to step."""
+        if height_step != 0 or obs is None or not self._curved():
+            return False
+        too_close = min(obs.get("heights_m") or [obs["height_m"]]) < above - self.HOLD_HEIGHT_M
+        return too_close or self._high_noisy_hold(obs, above)
+
+    def _gauge_step_budget(self, margin: float) -> list[float]:
+        """Downward step caps for _gauge_try, plus a trailing 0.0 slot allowing one final away step."""
+        steps = [self.HOLD_STEP_M] * self.HOLD_DOWN_STEPS
+        rem = margin
+        while rem > 1e-9:
+            chunk = min(self.HOLD_STEP_M, rem)
+            steps.append(chunk)
+            rem -= chunk
+        steps.append(0.0)
+        return steps
+
+    def _overhead_still_for_hold(self, at) -> bool:
+        """True when a balanced/fast constellation run's overhead camera confirms the limb is still at `at`."""
+        if not self._is_constellation_active() or self.MOVED_SPREAD_M < 0.0025:
+            return False
+        since = self.clock.now() - 3.0 if getattr(self, "clock", None) is not None else 0.0
+        return self._constellation_overhead_vouches(np.asarray([at], float), since)
+
+    def _gauge_try_hold(self, i, at, stand: float, above: float, prior, heading, ledger, *,
+                        side: int, height_step: int, expect, prev=None, lift_m: float = 0.0):
+        """Execute one gauge hold inside _gauge_try, running setup watch and rejecting collar reflections."""
+        read = self._gauge_hold(i, at, stand, prior, heading, ledger)
+        obs = read.get("motion_gauge", read) if read is not None else None
+        reflection = self._is_collar_reflection(prev, read, prior, lift_m)
+        skip_watch = reflection or self._skip_hold_watch(height_step, obs, above)
+        try:
+            if not skip_watch:
+                self._setup_watch(read, expect)
+            if self._watching and side == 0 and height_step == 0 and read is not None and not skip_watch:
+                tilt = self._hold_overlap_tilt(read)
+                if tilt is not None and tilt > self.HOLD_OVERLAP_TILT_RAD:
+                    raise SheetMoved(f"touch {i}: the skin reads tilted {np.degrees(tilt):.1f} deg on the fitted "
+                                     f"overlap, past {np.degrees(self.HOLD_OVERLAP_TILT_RAD):g} deg")
+        except SheetMoved as moved:
+            if "gauge frames" in str(moved) and self._overhead_still_for_hold(at):
+                hold_record.observe(self, read, i, at, side, height_step, prior=prior)
+                self.event(Event.KIND_PAGE, f"touch {i}: {moved}, but overhead sees the limb still: trying flank instead of retracting")
+                return None
+            moved.finish_hold = hold_record.observe(self, read, i, at, side, height_step, prior=prior, defer=True)
+            raise
+        hold_record.observe(self, read, i, at, side, height_step, prior=prior)
+        if reflection:
+            self._purge_hold_patch(i)
+            self.event(Event.KIND_PAGE, f"touch {i}: consecutive near-tip readings rose with the tip after a "
+                       f"{lift_m * 1e3:.1f} mm lift: collar reflection ignored")
+            return None
+        return read
+
     def _gauge_try(self, i, at, hover: float, above: float, prior, heading, ledger=None, *, margin=0.0, side=0):
         """(one hold's reading at `at`, the hover its next try starts at): `hover` over `prior`; a curved hold held
-        again by _step. The holds after it start HOLD_STEP_M over where a firm reading needed no step (_hold_low).
+        again by _step. A firm reading that needs no step sets the fallback skin offset for later holds (_hold_low).
         Its skin is watched (_setup_watch) against where the wrist's readings before put it: a try after a step,
         where the step aimed; a hold's first try, by nothing."""
         stand, aim, down = hover, None, 0
-        steps = [self.HOLD_STEP_M] * self.HOLD_DOWN_STEPS
-        if margin:
-            steps.append(margin)
-        steps.append(0.0)   # an away step remains possible after all downward steps
-
-        def hold(height_step, expect):
-            read = self._gauge_hold(i, at, stand, prior, heading, ledger)
-            try:
-                self._setup_watch(read, expect)
-                if self._watching and side == 0 and height_step == 0 and read is not None:
-                    tilt = self._hold_overlap_tilt(read)
-                    if tilt is not None and tilt > self.HOLD_OVERLAP_TILT_RAD:
-                        raise SheetMoved(f"touch {i}: the skin reads tilted {np.degrees(tilt):.1f} deg on the fitted "
-                                         f"overlap, past {np.degrees(self.HOLD_OVERLAP_TILT_RAD):g} deg")
-            except SheetMoved as moved:
-                moved.finish_hold = hold_record.observe(self, read, i, at, side, height_step, prior=prior, defer=True)
-                raise
-            hold_record.observe(self, read, i, at, side, height_step, prior=prior)
-            return read
-
-        read = hold(0, None)
+        steps = self._gauge_step_budget(margin)
+        read = self._gauge_try_hold(i, at, stand, above, prior, heading, ledger, side=side, height_step=0, expect=None)
         for height_step, _ in enumerate(steps, 1):
             observed = read.get("motion_gauge", read) if read is not None else None
             step = self._step(observed, above, aim, steps[down]) if observed is not None and self._curved() else 0.0
             if not step:
                 break
-            stand, aim, down = stand - step, observed["height_m"] - step, down + (step > 0)
-            read = hold(height_step, aim)
-        if not step and observed is not None and self._firm(observed):
-            self._hold_low = above - stand
+            prev_read = read
+            prev_read["unused"] = True
+            stand, aim, down = stand - step, (None if step < 0 else observed["height_m"] - step), down + (step > 0)
+            read = self._gauge_try_hold(i, at, stand, above, prior, heading, ledger, side=side,
+                                        height_step=height_step, expect=aim, prev=prev_read, lift_m=max(0.0, -step))
+            if read is None and step < 0:
+                if prev_read is not None and prev_read.get("height_m", 1.0) <= 0.005:
+                    stand = hover - 0.008   # near-tip reflection -> lift -> no skin/reflection: step below hover once
+                    read = self._gauge_try_hold(i, at, stand, above, prior, heading, ledger, side=side,
+                                                height_step=height_step, expect=None)
+                    if read is None:
+                        self._purge_hold_patch(i)
+                        return None, hover
+                else:
+                    stand += 0.5 * step   # stepped too high out of D405 range after a glitch: step halfway back down once
+                    read = self._gauge_try_hold(i, at, stand, above, prior, heading, ledger, side=side,
+                                                height_step=height_step, expect=None)
+        if read is None:
+            self._purge_hold_patch(i)
+        elif not step and observed is not None and self._firm(observed):
+            self._hold_low = observed["height_m"] - stand
         return read, stand
 
     def _firm(self, read: dict) -> bool:   # frames that agree, three pooled groups at least (one "agrees" with itself)
         return len(read.get("heights_m") or []) >= 3 and curved.disagree(read) <= self._gauge_limit()
 
+    @staticmethod
+    def _strip_phantom_negative(heights: list[float], above: float) -> list[float]:
+        """Drop a lone negative (<0) or phantom-low reflection outlier when >=2 remaining frames agree tightly
+        safely above `above` (preventing false upward steps into collar reflections on a single glitch frame)."""
+        if len(heights) < 3:
+            return heights
+        negs = [v for v in heights if v < 0.0]
+        pos = [v for v in heights if v >= 0.0]
+        if len(negs) == 1 and len(pos) >= 2:
+            med = float(np.median(pos))
+            if min(pos) >= above + 0.010 and (max(pos) - min(pos)) <= 0.002 and (med - negs[0]) > 0.020:
+                return pos
+        ordered = sorted(heights)
+        lo, rest = ordered[0], ordered[1:]
+        if min(rest) >= above + 0.004 and (max(rest) - min(rest)) <= 0.003 and (min(rest) - lo) >= 0.010:
+            return rest
+        return heights
+
     def _step(self, read: dict, above: float, aim, max_down_m: float) -> float:
         """How far a curved hold's tip goes toward the skin (negative: away) to stand `above` over it by `read`: away
         by the nearest frame on any reading, toward by it and HOLD_STEP_M at most on a firm one. On 2026-10-20's
         forearm flank frames 7.9-19.7 mm apart took the tip 8.7 mm down by their median, to 4.8-7.1 mm over the skin."""
-        near, apart, h = min(read.get("heights_m") or [read["height_m"]]), curved.disagree(read), read["height_m"]
-        toward = (max_down_m > 0 and near > above and h - above > self.HOLD_HEIGHT_M and self._firm(read)
+        heights = self._strip_phantom_negative(list(read.get("heights_m") or [read["height_m"]]), above)
+        near, apart, h = min(heights), curved.disagree(read), read["height_m"]
+        firm = len(heights) >= 3 and (max(heights) - min(heights)) <= self._gauge_limit()
+        height_cfg = ((getattr(self, "stack", None) or {}).get("page") or {}).get("height") or {}
+        high_accept = float(height_cfg.get("hold_high_accept_m") or 0.0)
+        if firm and near >= above - self.HOLD_HEIGHT_M and high_accept > 0.0 and h <= high_accept:
+            return 0.0
+        high_ok = self._high_noisy_hold(read, above)
+        toward = (max_down_m > 0 and near > above and h - above > self.HOLD_HEIGHT_M and (firm or high_ok)
                   and (aim is None or abs(h - aim) <= self.HOLD_AIM_M))
-        step = near - above if near < above - self.HOLD_HEIGHT_M else min(near - above, max_down_m) * toward
+        away = max(near - above, -0.006) if (len(heights) == 1 and near < 0.0) else near - above
+        step = away if near < above - self.HOLD_HEIGHT_M else min(near - above, max_down_m) * toward
         if step:
             self.event(Event.KIND_PAGE, f"touch {read['touch']}: the tip stood {h * 1e3:.1f} mm over the skin (its "
                        f"frames {apart * 1e3:.2f} mm apart, the nearest {near * 1e3:.1f}); held again "
                        f"{abs(step) * 1e3:.1f} mm {'lower' if step > 0 else 'higher'}")
         return step
+
+    @staticmethod
+    def _first_skin_probe_points(skin, read: dict, radius_m: float = 0.012) -> np.ndarray:
+        """Four +/-radius_m probe points around `read['xy']`, clamped inside `skin.height.extent` when present."""
+        raw_extent = getattr(getattr(skin, "height", None), "extent", None)
+        extent = None
+        if raw_extent is not None and len(raw_extent) == 4:
+            vals = tuple(float(v) for v in raw_extent)
+            if all(math.isfinite(v) for v in vals) and vals[0] <= vals[2] and vals[1] <= vals[3]:
+                extent = vals
+        raw_xy = read.get("xy")
+        if raw_xy is not None and len(raw_xy) >= 2 and all(math.isfinite(float(v)) for v in raw_xy[:2]):
+            x0, y0 = float(raw_xy[0]), float(raw_xy[1])
+        elif extent is not None:
+            x0, y0 = 0.5 * (extent[0] + extent[2]), 0.5 * (extent[1] + extent[3])
+        else:
+            x0, y0 = 0.0, 0.0
+        xs, ys = (x0 - radius_m, x0 + radius_m), (y0 - radius_m, y0 + radius_m)
+        if extent is not None:
+            xmin, ymin, xmax, ymax = extent
+            xs = (float(np.clip(xs[0], xmin, xmax)), float(np.clip(xs[1], xmin, xmax)))
+            ys = (float(np.clip(ys[0], ymin, ymax)), float(np.clip(ys[1], ymin, ymax)))
+        return np.array([[x, y] for x in xs for y in ys], dtype=float)
 
     def _first_skin(self, prior: np.ndarray, read: dict):
         """A curved page's first hold's skin as a surface over `prior` (tatbot_motion.surface.PageSurface): a quadric
@@ -3279,11 +5002,11 @@ class _PageMixin:
         if skin is None:
             return None
         self._start = (skin, self._hull(prior, self._patches[read["touch"]])) if self._firm(read) else None
-        tilt = max(np.degrees(np.arccos(np.clip(skin.normals_page([[x, y]])[0, 2], -1.0, 1.0)))
-                   for x in (-0.012, 0.012) for y in (-0.012, 0.012))
-        roll_note = " — steep roll (>15 deg): consider flattening the limb for uniform depth" if tilt > 15.0 else ""
+        pts = self._first_skin_probe_points(skin, read)
+        tilt = float(np.max(np.degrees(np.arccos(np.clip(skin.normals_page(pts)[:, 2], -1.0, 1.0)))))
+        roll_note = " — steep local curvature (>15 deg)" if tilt > 15.0 else ""
         self.event(Event.KIND_PAGE, f"touch {read['touch']}: its skin turns up to {tilt:.1f} deg from the page 12 mm "
-                   f"from the centre{roll_note}")
+                   f"around touch {read['touch']}{roll_note}")
         return skin
 
     @staticmethod
@@ -3310,6 +5033,17 @@ class _PageMixin:
                     f"{limit * 1e3:.2f} mm")
         return (f"{off * 1e3:+.2f} mm from the session camera's, but its frames would spread the hold's past "
                 f"page.height.gauge_spread_m {limit * 1e3:.2f} mm")
+
+    def _record_pnp_turn(self, i: int, read: dict, pnp_turn: dict | None, *, hand_eye_turned: bool = False) -> None:
+        if hand_eye_turned:
+            read["hand_eye_turned"] = True
+        if not pnp_turn:
+            return
+        read["pnp_turn"] = pnp_turn
+        delta = pnp_turn.get("tip_pnp_minus_tcp_m")
+        tip_note = (f", tip_pnp-tcp z={delta[2] * 1e3:+.2f} mm" if delta and len(delta) == 3 else "")
+        self.event(Event.KIND_PAGE, f"touch {i}: sticker PnP anchored camera turn {pnp_turn['turn_deg']:.2f} deg "
+                   f"({len(pnp_turn['stickers'])} stickers, {pnp_turn['rms_px']:.2f} px{tip_note})")
 
     def _gauge_hold(self, i: int, xy, hover: float, prior, heading, ledger=None, frame=None) -> dict | None:
         """The pen held hover over page point xy, its wrist gauge's heights (sensing.gauge): the paper's point under the
@@ -3341,8 +5075,26 @@ class _PageMixin:
         read = {"touch": i, "t": self.clock.now(), "xy": [float(v) for v in xy], "tcp": tcp.tolist(), "q": q.tolist(),
                 "point": point.tolist(), **stats,
                 **({} if getattr(sensed, "pen_seen", True) else {"pen_seen": False})}
+        sat_share = gauge._parse_finite_share(getattr(sensed, "skin_saturated_share", None))
+        no_depth_share = gauge._parse_finite_share(getattr(sensed, "skin_no_depth_share", None))
+        if sat_share is not None and no_depth_share is not None:
+            read["skin_saturated_share"] = round(sat_share, 4)
+            read["skin_no_depth_share"] = round(no_depth_share, 4)
+            self.wrist_gauge_skin.append({
+                "setup_index": self.page_record.get("setup_index", 0), "touch": i,
+                "skin_saturated_share": read["skin_saturated_share"],
+                "skin_no_depth_share": read["skin_no_depth_share"],
+            })
+            if sat_share >= 0.35:
+                self.event(Event.KIND_PAGE, f"touch {i}: warning: wrist skin patch saturation "
+                           f"{100.0 * sat_share:.1f}% (>= 35%) — check room lighting or wrist_source.exposure")
+            if no_depth_share >= 0.60:
+                self.event(Event.KIND_PAGE, f"touch {i}: warning: wrist skin patch missing depth "
+                           f"{100.0 * no_depth_share:.1f}% (>= 60%) — surface fit may be sparse")
         if getattr(sensed, "motion_heights_m", None) is not None:
             read["motion_gauge"] = {"touch": i, **gauge.height_record(sensed.motion_heights_m, curved=local)}
+        self._record_pnp_turn(i, read, getattr(sensed, "pnp_turn", None),
+                              hand_eye_turned=bool(getattr(sensed, "hand_eye_turned", False)))
         for other in sensed.further:   # the further cameras' heights: in the hold's when they agree with its own
             hs, role = other["heights_m"], other["view"]["role"]
             read.setdefault("cameras", {})[role] = {"height_m": float(np.median(hs)) if hs else None, "used": other["used"]}
@@ -3421,10 +5173,12 @@ class _PageMixin:
         if gap is None:
             return ""
         cfg = curved.config(self.stack)["rigid"]
-        if not self._gap_stop(gap, cfg):
+        sup = getattr(gap, "supported_gap", None)
+        hit = gap if self._gap_stop(gap, cfg) else (sup if sup is not None and self._gap_stop(sup, cfg) else None)
+        if hit is None:
             return ""
-        key = "skin_stop_m" if gap > 0 else "skin_stop_under_m"
-        return (f"the skin {where} reads {abs(gap) * 1e3:.1f} mm {'over' if gap > 0 else 'under'} the field "
+        key = "skin_stop_m" if hit > 0 else "skin_stop_under_m"
+        return (f"the skin {where} reads {abs(hit) * 1e3:.1f} mm {'over' if hit > 0 else 'under'} the field "
                 f"(past page.surface.rigid.{key} {float(cfg[key]) * 1e3:.1f} mm)")
 
     def _hold_wrist_moved(self, surface) -> str:
@@ -3467,6 +5221,7 @@ class _PageMixin:
             if overhead:
                 since = self._hold_overhead_moved(since, check_existing)
             if wrist and not check_existing and (why := self._hold_wrist_moved(surface)):
+                self._afresh = True
                 raise SheetMoved(why)
             return False
 
@@ -3565,8 +5320,9 @@ class _PageMixin:
         "give the overhead cameras a clear view" over a clear view."""
         if holds is not None:
             return f"{holds['holds']} holds put it {np.hypot(*holds['shift_m']) * 1e3:.1f} mm off, past the limit: not taken"
-        last = {r.get("touch", k): r for k, r in enumerate(self.page_record.get("gauge", []))}
-        read = [r["print"].get("markers", 0) for r in last.values() if (r.get("print") or {}).get("accepted")]
+        last = {r.get("touch", -1 - k): r for k, r in enumerate((self.page_record or {}).get("gauge") or ())}
+        read = [r["print"].get("markers", 0) for r in last.values()
+                if not r.get("unused") and (r.get("print") or {}).get("accepted")]
         return (f"{len(read)} of {len(last)} holds read it, {sum(m >= 2 for m in read)} by two markers or more; "
                 "three must agree")
 
@@ -3588,10 +5344,10 @@ class _PageMixin:
         # mm of stand on a forearm (2026-10-20); counted, one hold read three times moved a page and set its turn, and
         # those readings put agreeing holds past HOLD_AGREE_M.
         back = np.linalg.inv(prior)
-        last = {r.get("touch", k): r for k, r in enumerate(self.page_record.get("gauge", [])) if not r.get("unused")}
         holds = [{"xy": (back @ [*r["point"], 1.0])[:2], "tip_m": place[0], "margin": r["print"].get("margin"),
                   "turn_rad": place[1], "markers": r["print"].get("markers", 0)}
-                 for r in last.values() if r.get("print") and (place := self._print_place(r, back)) is not None]
+                 for r in self._latest_gauge_reads()
+                 if r.get("print") and (place := self._print_place(r, back)) is not None]
         # A curved page's first strokes' holds place it on the print by their shift alone (no turn from so few: one
         # hold's marker turn carries the camera's yaw): with no locate views, the overhead's few mm off the print were
         # the filter's "move since setup", and past page.track.stop_m the first hover would set the page up again,
@@ -3689,9 +5445,10 @@ class _PageMixin:
     def _record_touch(self, i: int, xy, q_arr, contact, samples, normal, trips, shift: float = 0.0) -> np.ndarray:
         """The confirmed touch's contact point, recorded: the last trip moved `shift` along the normal to the mean
         of the trips that agreed (the turns' own offsets, +-1 mm, cancel there), then its first contact refined
-        from the last trip's recordings."""
+        from the last trip's recordings. A probe's stands at its trips (_ungaugeable): its presses are measured from
+        there, and the approach's friction, read as contact, raised some 3 mm, so the press met only air (2026-12-25)."""
         point = contact[:3, 3] + shift * normal
-        refined = self.refine_contact(samples, normal)
+        refined = None if self._ungaugeable() else self.refine_contact(samples, normal)
         if refined is not None:
             point = point + refined["offset_m"] * normal
         ee = len(getattr(self.io, "ee_samples", []))

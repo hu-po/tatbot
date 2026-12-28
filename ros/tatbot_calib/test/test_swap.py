@@ -1,5 +1,5 @@
 """A cartridge swap's calibration (tatbot_calib.swap): the pen's end each wrist camera sees moves the tcp across its
-axis through that camera's hand-eye, its length kept, and each camera's gauge is pinned to its own end there. A camera
+axis through that camera's hand-eye, its length kept, and each gauge records its own end. A camera
 that moved on the bracket, an end not made out, or halves of the frames that disagree adopt nothing."""
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from palette_fixtures import observed_record
 from pen_frames import CONE, END, K, color_frames, depth_shots
 from tatbot_calib import halo, seen, swap, wristcam
 from tatbot_description import arm_model
@@ -68,21 +69,31 @@ def test_a_camera_that_made_out_no_end_is_named():
         swap.measure(GAUGES, readings, TCP)
 
 
-def test_each_gauge_is_pinned_to_its_own_end_at_the_new_tcp_its_turn_kept():
+def test_legacy_swap_keeps_the_tip_anchor_for_the_next_swap():
+    end = TCP + [0.0004, -0.0003, 0.0005]
+    role = "wrist_1"
+    tcp = np.array([*end[:2], TCP[2]])
+    record = swap.swapped_gauge(GAUGES[role], reading(role, end), tcp, K, DIST, arm="xarm",
+                                tool=TOOL, run="a-run", holds=24)
+    assert not record.get("independent_hand_eye")
+    assert swap.in_mount(record, record["tip_cam_m"]) == pytest.approx(tcp)
+
+
+def test_swap_preserves_scene_hand_eye_and_observes_the_tip_separately():
     end = TCP + [0.0004, -0.0003, 0.0005]
     readings = {role: reading(role, end) for role in MOUNTS}
     tcp, _, _ = swap.measure(GAUGES, readings, TCP)
     for role, mount in MOUNTS.items():
-        record = swap.swapped_gauge(GAUGES[role], readings[role], tcp, K, DIST, arm="xarm", tool=TOOL, run="a-run",
-                                    holds=24)
+        previous = dict(GAUGES[role], independent_hand_eye=True, serial="camera")
+        record = swap.swapped_gauge(previous, readings[role], tcp, K, DIST, arm="xarm", tool=TOOL, run="a-run", holds=24)
         assert record["tip_cam_m"] == pytest.approx(readings[role]["tip_cam_m"], abs=1e-9)
-        pinned = np.asarray(record["mount_from_camera"])
-        assert np.allclose(pinned[:3, :3], mount[:3, :3])
-        assert pinned[:3, :3] @ record["tip_cam_m"] + pinned[:3, 3] == pytest.approx(tcp, abs=1e-9)
+        assert np.array_equal(record["mount_from_camera"], mount)
+        assert record["independent_hand_eye"] and record["serial"] == "camera"
         assert record["tip_mount_m"] == pytest.approx(tcp) and record["measured_with"] == TOOL
         assert record["depth_seen_m"] == readings[role]["depth_m"] and record["hand_eye_run"] is None
-        # the camera stands along the pen where it sees the longer tube's end at the kept length
-        assert pinned[:3, 3] - mount[:3, 3] == pytest.approx(tcp - end, abs=1e-9)
+        assert swap.in_mount(record, record["tip_cam_m"]) == pytest.approx(tcp)
+        assert swap.in_mount(record, readings[role]["tip_cam_m"] + np.array([0, 0, .001])) == pytest.approx(
+            tcp + mount[:3, 2] * .001)
 
 
 def test_the_touch_carries_as_far_as_the_cartridge_status_says():
@@ -202,7 +213,7 @@ def test_swap_run_closes_cameras_and_finalizes_on_rig_or_unexpected_failure(tmp_
 
     fix = station.StationFix("xarm", np.eye(4), np.array([0.3, 0.2, 0.08]), "2026-11-21T18:00:00Z", "overhead_tag")
     station_file = tmp_path / "station.json"
-    station_file.write_text(json.dumps(fix.as_dict()))
+    station_file.write_text(json.dumps(observed_record(fix)))
     monkeypatch.setattr(swap, "fitted_tool",
                         lambda repo, arm, stated: (SimpleNamespace(tool_id=TOOL), halo.Halo(0.001, 0.0003, 0.0006, 0.002)))
     monkeypatch.setattr(swap, "tip_measured", lambda repo, arm: None)
@@ -256,7 +267,7 @@ def test_swap_run_finalizes_on_startup_failure_and_closes_all_cameras_if_one_clo
     from tatbot_session import inspect as ins
 
     fix = station.StationFix("xarm", np.eye(4), np.array([0.3, 0.2, 0.08]), "2026-11-21T18:00:00Z", "overhead_tag")
-    (station_file := tmp_path / "station.json").write_text(json.dumps(fix.as_dict()))
+    (station_file := tmp_path / "station.json").write_text(json.dumps(observed_record(fix)))
     monkeypatch.setattr(swap, "fitted_tool", lambda *a: (SimpleNamespace(tool_id=TOOL), halo.Halo(0.001, 0.0003, 0.0006, 0.002)))
     monkeypatch.setattr(swap, "tip_measured", lambda *a: None)
     before = {r: (f"s{i}", f"f{i}", tmp_path / f"g{i}.json", GAUGES[r]) for i, r in enumerate(("wrist_1", "wrist_2"), 1)}

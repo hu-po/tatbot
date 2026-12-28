@@ -2,7 +2,7 @@ NOTICE — Derived Per-Face Body Anatomy Asset
 ============================================
 
 Asset files: mhr-soma-v1.anatomy.bin, mhr-soma-v1.anatomy.json
-Payload SHA-256: 67bb336ebb1026fc78039fa53e6707cb519cf4d2d61a2c83b87bf78639baaef9
+Payload SHA-256: f5becd80013e83f638ecd25224ffbf320a820e076fde115e29fc41f8e853bd33
 Authority: prior_only (starting-settings and measurement prior; never a motion limit)
 
 Upstream Attribution
@@ -10,10 +10,14 @@ Upstream Attribution
 Credit: BodyParts3D, © The Database Center for Life Science licensed under CC Attribution 4.0 International
 Source: BodyParts3D 4.0 (isa_BP3D_4.0_obj_99)
 URL: https://dbarchive.biosciencedbc.jp/data/bodyparts3d/LATEST/isa_BP3D_4.0_obj_99.zip
-Archive SHA-256: 40665852c49f218326590e204db91064a1ecfc3c6f8cbd7bbbcaac62c7cd409e
+Archive SHA-256: ac7d9ab0b3d75b4c75445f0f39e3782f309bbb321d2191f449773107ae504793
 Element files used: 499 (individual SHA-256 digests recorded in manifest)
 License: CC-BY-4.0 (https://dbarchive.biosciencedbc.jp/en/bodyparts3d/lic.html)
-License verified: 2026-11-22
+License verified: 2026-12-13
+
+Distal Arm Registration
+-----------------------
+After joint alignment and spline fitting, the forearm and hand donor tissues were deformed toward the inside of the skin. Treat backing class and vein distance here as low-confidence priors even on faces with a confident bone estimate. See the canonical validation record.
 
 Cutaneous Nerve Corridors (Authored Prior)
 ------------------------------------------

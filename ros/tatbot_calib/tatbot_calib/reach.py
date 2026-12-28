@@ -12,12 +12,13 @@ from typing import NamedTuple
 
 import numpy as np
 from tatbot_motion.collision import PALETTE_BODY_MARGIN_M
-from tatbot_motion.station import overhead_post  # noqa: F401 -- existing calibration API
+from tatbot_motion.station import overhead_post, overhead_posts  # noqa: F401 -- existing calibration API
 
 from tatbot_calib import halo
 
-# The wrist's bodies as spheres (wrist_bodies): each face of the wrist tag cube (46 mm tags on a 72 mm cube),
-# each wrist D405 with its case, and the wrist's links as its arm model states them (wrist_spheres).
+# The wrist's bodies as spheres (wrist_bodies): one about each of the wrist's tags (the hub's stickers on its rim
+# and its camera modules' tags), each wrist D405 with its case, and the wrist's links as its arm model states them
+# (wrist_spheres).
 TAG_RADIUS_M = 0.035
 CAMERA_RADIUS_M = 0.040
 CLEARANCE_M = 0.011          # a wrist body's surface keeps this far from the post's (15 mm until 2026-11-02: at the
@@ -31,11 +32,11 @@ def rest(kin) -> np.ndarray:
 
 
 def wrist_bodies(kin, arm: str) -> list[tuple[str, float]]:
-    """(frame, radius) for each of the wrist's bodies: the tag cube's faces and the wrist cameras its description
-    has (tatbot_session.inspect), and the links its model names."""
+    """(frame, radius) for each of the wrist's bodies: its tags and the wrist cameras its description has
+    (tatbot_session.inspect), and the links its model names."""
     from tatbot_session import inspect
 
-    return ([(name, TAG_RADIUS_M) for name in inspect.cube_frames(kin)]
+    return ([(name, TAG_RADIUS_M) for name in inspect.tag_frames(kin)]
             + [(name, CAMERA_RADIUS_M) for name in inspect.camera_links(kin)]
             + [(f"{arm}/{link}", radius) for link, radius in kin.arm_model.wrist_spheres])
 

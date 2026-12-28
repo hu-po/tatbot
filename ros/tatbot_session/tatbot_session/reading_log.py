@@ -12,7 +12,10 @@ from types import SimpleNamespace
 # These producers have fixed semantics. The session tests read their output against the full catalogue.
 MARKERS = {"wrist_tags": SimpleNamespace(measures="print_pose", reference="absolute"),
            "overhead_tags": SimpleNamespace(measures="print_motion", reference="since_setup"),
-           "constellation": SimpleNamespace(measures="print_motion", reference="since_setup")}
+           "constellation": SimpleNamespace(measures="print_motion", reference="since_setup"),
+           "skin_dense": SimpleNamespace(measures="skin_motion", reference="between_frames"),
+           "tattoo_ink_dense": SimpleNamespace(measures="skin_motion", reference="between_frames"),
+           "skin_sift": SimpleNamespace(measures="skin_motion", reference="between_frames")}
 QUEUE_LIMIT = 1024
 CLOSE_TIMEOUT_S = 2.0
 
@@ -159,3 +162,13 @@ class ReadingLog:
         sigma_rad = 0.015 if count >= 2 else 0.05
         value = {"frame": frame, "t0": float(t0), "t1": float(t), "matrix": mat}
         self._append("constellation", t, int(count), value, sigma_m, sigma_rad, mode=mode)
+
+    def relative(self, field, tracker, t0, t1, move, sigma_m, sigma_rad, count, *, frame="setup_page", mode="shadow"):
+        value = {
+            "frame": frame,
+            "t0": float(t0),
+            "t1": float(t1),
+            "slide_m": [float(move[0, 2]), float(move[1, 2])],
+            "turn_rad": math.atan2(float(move[1, 0]), float(move[0, 0])),
+        }
+        self._append(tracker, float(t1), int(count), value, float(sigma_m), float(sigma_rad), mode=mode)

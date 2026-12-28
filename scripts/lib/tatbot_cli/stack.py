@@ -10,9 +10,8 @@ REPO = Path(__file__).resolve().parents[3]
 STACK_YAML = "ros/tatbot_bringup/config/stack.yaml"
 
 # stack.yaml's nested settings stack_defaults reads, by (top-level block, key): the name it gives each
-STACK_KEYS = {("estop", "source"): "estop", ("estop", "relay_gpio"): "relay_gpio", ("page", "source"): "page",
-              ("probe", "relay_gpio"): "probe_gpio",
-              ("probe", "touched"): "probe_touched", ("keypad", "port"): "keypad_port",
+STACK_KEYS = {("estop", "source"): "estop", ("page", "source"): "page",
+              ("keypad", "port"): "keypad_port",
               ("keypad", "from_addr"): "keypad_from", ("page", "camera"): "session_camera"}
 
 

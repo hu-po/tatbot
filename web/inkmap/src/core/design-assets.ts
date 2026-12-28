@@ -3,7 +3,6 @@
 import { bytesToBase64, makeArtRecord, sha256Bytes, validateArtRecord, type ArtPalette, type ArtRecord, type ArtSource } from "./art.ts";
 import { artSizeMm } from "./art.ts";
 import { artThumbnail } from "./art-image.ts";
-import { validateRender, type InkmapRender } from "./render-record.ts";
 import type { DesignMeta } from "./schema.ts";
 
 export interface StockArt {
@@ -44,14 +43,6 @@ export async function loadStockArt(entry: StockArt, signal?: AbortSignal): Promi
   const response = await fetch(entry.image, { signal });
   if (!response.ok) throw new Error(`design_asset_unavailable: ${entry.id} (HTTP ${response.status})`);
   return libraryEntry(entry.id, await stockRecord(entry, new Uint8Array(await response.arrayBuffer())), { sourcePath: entry.image, renderPaths: entry.renders });
-}
-
-/** A render the collection ships. */
-export async function loadStockRender(path: string): Promise<InkmapRender> {
-  if (!/^designs\/renders\/[a-z0-9.-]+\.json$/.test(path)) throw new Error(`design_asset_unsupported: ${path}`);
-  const response = await fetch(path);
-  if (!response.ok) throw new Error(`design_asset_unavailable: ${path} (HTTP ${response.status})`);
-  return validateRender(await response.json());
 }
 
 /** Re-admit a held entry (a restored project's art): validate its record, rebuild its thumbnail. */

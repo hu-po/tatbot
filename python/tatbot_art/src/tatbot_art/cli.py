@@ -127,7 +127,9 @@ def _built(ns, catalog: dict, planned) -> dict:
 
 def _needs_dbv3(ns, sep) -> bool:
     """Whether any layer requires DBV3 acquisition (an all-offset fill builds without --app)."""
-    return ns.fill != "offset" or any(lay.fill != "solid:offset" for lay in sep.layers)
+    from .pipeline import OFFSET_FILLS, OFFSET_LAYER_FILLS
+
+    return ns.fill not in OFFSET_FILLS or any(lay.fill not in OFFSET_LAYER_FILLS for lay in sep.layers)
 
 
 def _write_separation(ns, catalog: dict, canvas_mm, report: dict) -> None:
@@ -239,6 +241,8 @@ def cmd_palette(ns) -> int:
                 or entry.get("set") == ink_set
             )
         ]
+    if not pool:
+        raise ValueError("no catalogue inks match the requested palette pool (--set or --inks)")
     if not math.isfinite(ns.width_mm) or ns.width_mm <= 0:
         raise ValueError("palette needs a finite, positive drawn width")
     names = [p.stem for p in ns.images]
@@ -289,7 +293,8 @@ def cmd_shade(ns) -> int:
     out = _out(ns.out)
     write_png(out / "render.png", to_8bit(rendering.srgb))
     (out / "preview-program.json").write_text(json.dumps(program) + "\n")
-    art = artwork(strokes, size_mm, ns.ink, info, name=f"{ns.image.stem}-{ns.technique}",
+    colour = look(load_catalog(ns.catalog), ns.ink).srgb
+    art = artwork(strokes, size_mm, ns.ink, colour, info, name=f"{ns.image.stem}-{ns.technique}",
                   source_sha256=sha256_file(ns.image), identifier=ns.image.name)
     (out / "artwork.json").write_text(json.dumps(art, indent=1) + "\n")
     report = {"image": str(ns.image), "size_mm": [round(v, 2) for v in size_mm], "ink": ns.ink, "shading": info,
@@ -480,7 +485,7 @@ def _add_preview_parsers(sub) -> None:
     rd.add_argument("--substrate", default="silicone", choices=sorted(SUBSTRATES))
     rd.add_argument("--width-mm", type=float, help="deposited width where the tool has no measured one")
     rd.add_argument("--spread-mm", type=float, default=0.0, help="ink spread blur (skin; larger to preview ageing)")
-    rd.add_argument("--no-fade", action="store_true", help="draw every stroke at full strength")
+    rd.add_argument("--no-fade", action="store_true", help="disable fading with distance since the last dip")
     rd.add_argument("--px-per-mm", type=float, default=10.0)
     rd.add_argument("--out", type=Path, required=True)
     rd.set_defaults(func=cmd_render)
@@ -510,17 +515,20 @@ def _add_separate_parser(sub) -> None:
                                              "those jobs or to build a design made entirely of offset layers")
     sp.add_argument("--substrate", default="silicone", choices=sorted(SUBSTRATES))
     sp.add_argument("--no-mixes", action="store_true", help="single-ink tints only, no two-ink hatch mixes")
-    sp.add_argument("--fill", default="packed", choices=(*SOLID_FILLS, "offset"),
-                    help="the DBV3 texture for regions an ink covers fully (default: ECS packing), or offset: passes "
-                         "one mark apart along their edges, made by tatbot_art.offset, which needs no DBV3")
+    sp.add_argument("--fill", default="packed", choices=(*SOLID_FILLS, "offset", "offset-solid"),
+                    help="the DBV3 texture for regions an ink covers fully (default: ECS packing), offset: passes "
+                         "at the chosen pitch along their edges, or offset-solid: inward contour-spiral solid fill with "
+                         "tip-clipped core spines (both made by tatbot_art.offset without DBV3)")
     sp.add_argument("--tool", action="append", metavar="INK=TOOL",
                     help="the cartridge an ink is drawn with (default: the fitted one); another cartridge is a manual "
                          "exchange, the arm landed, where an ink on the same one is a rinse")
     sp.add_argument("--pitch-mm", action="append", metavar="INK=MM",
-                    help="with --fill offset: an ink's passes this far apart (default: its cartridge's mark)")
+                    help="with --fill offset or offset-solid: an ink's passes this far apart (default: its "
+                         "cartridge's mark, or 0.74x mark for offset-solid)")
     sp.add_argument("--overlap-mm", type=float, default=0.0,
-                    help="with --fill offset: a lighter ink reaches this far under the inks drawn after it; negative "
-                         "separates for the darkest ink drawn first, each lighter ink kept that far clear of it")
+                    help="with --fill offset or offset-solid: a lighter ink reaches this far under the inks drawn "
+                         "after it; negative separates for the darkest ink drawn first, each lighter ink kept that far "
+                         "clear of it")
     sp.add_argument("--px-per-mm", type=float, default=10.0)
     sp.add_argument("--line-width-mm", type=float, default=0.6)
     sp.add_argument("--seed", type=int, default=42)

@@ -30,7 +30,9 @@ os.environ.pop("SPACE_ID", None)
 
 import app  # noqa: E402
 import gradio as gr  # noqa: E402
+import klein  # noqa: E402
 import providers  # noqa: E402
+from contracts import RequestError  # noqa: E402
 from fastapi import FastAPI  # noqa: E402
 from provider_http import ProviderError  # noqa: E402
 
@@ -458,3 +460,79 @@ def test_huge_integer_guidance_returns_400_instead_of_overflow_500():
             assert "guidance" in reply.json()["error"]
 
     run(scenario())
+
+
+def test_the_server_offers_klein_where_it_is_set_up_and_draws_with_it(klein_install, monkeypatch):
+    assert "klein" not in app.health_document()["providers"]
+    with pytest.raises(RequestError, match="not set up"):
+        app.prepare_request({"provider": "klein", "subject": "a fox"})
+    setup, _ = klein_install()
+    monkeypatch.setattr(app, "KLEIN", setup)
+    assert app.health_document()["providers"][:2] == ["inkgen", "klein"]
+    assert app.provider_controls("klein")[1]["visible"] is False  # no key field
+
+    async def scenario():
+        async with client() as c:
+            reply = await c.post("/api/generate", json={"provider": "klein", "subject": "a fox", "seed": 3})
+            assert reply.status_code == 200, reply.text
+            body = reply.json()
+            assert body["provider"] == "klein" and body["seed"] == 3 and "source_base64" not in body
+            assert base64.b64decode(body["png_base64"]).startswith(b"\x89PNG")
+
+    run(scenario())
+    (setup.models / klein.WEIGHTS["vae"]).unlink()
+    with pytest.raises(RequestError, match="missing .*flux2-vae.safetensors"):
+        app.prepare_request({"provider": "klein", "subject": "a fox"})
+
+
+def _white_png_base64() -> str:
+    import io
+
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), "white").save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+def test_a_klein_edit_redraws_the_picture_on_this_machine(klein_install, monkeypatch):
+    setup, record = klein_install()
+    monkeypatch.setattr(app, "KLEIN", setup)
+
+    async def scenario():
+        async with client() as c:
+            reply = await c.post("/api/edit", json={"provider": "klein", "image_base64": _white_png_base64(),
+                                                    "instruction": "add a crown"})
+            assert reply.status_code == 200, reply.text
+            body = reply.json()
+            assert body["provider"] == "klein" and body["edit_instruction"] == "add a crown"
+            assert body["parent_png_sha256"] == json.loads(record.read_text())["reference_sha256"]
+            assert "source_base64" not in body
+
+    run(scenario())
+
+
+@pytest.mark.parametrize("route, call, payload, ip", [
+    ("/api/edit", "edit", {"provider": "gemini", "instruction": "add a crown"}, "198.51.100.71"),
+    ("/api/decompose", "decompose", {"provider": "gemini", "inks": [{"id": "black", "role": "outline"}, {"id": "red"}]},
+     "198.51.100.72"),
+    ("/api/preview-skin", "preview_skin", {"provider": "gemini"}, "198.51.100.73"),
+])
+def test_edit_decompose_and_skin_preview_reach_their_provider(monkeypatch, route, call, payload, ip):
+    """Each used to call admission methods that never existed and answered 500 before reaching Gemini."""
+    png = base64.b64decode(_white_png_base64())
+    meta = {"schema": "tatbot.inkgen-result/2", "provider": "gemini"}
+    result = (providers.DecomposeResult(layers=(("black", png),), metadata=meta) if call == "decompose"
+              else providers.RemoteResult(png, png, meta))
+    calls = []
+    monkeypatch.setattr(providers, call, lambda request, key: calls.append(key) or result)
+    image_field = "design_image_base64" if call == "preview_skin" else "image_base64"
+
+    async def scenario():
+        async with client() as c:
+            reply = await c.post(route, json={**payload, image_field: _white_png_base64()},
+                                 headers={"x-provider-key": "test-key", "x-forwarded-for": ip})
+            assert reply.status_code == 200, reply.text
+            assert reply.json()["provider"] == "gemini"
+
+    run(scenario())
+    assert calls == ["test-key"]

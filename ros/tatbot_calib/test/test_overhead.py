@@ -7,6 +7,7 @@ import json
 
 import numpy as np
 import pytest
+from palette_fixtures import observed_record
 from tatbot_calib import overhead, register
 
 K = np.array([[645.7, 0.0, 647.3], [0.0, 644.8, 363.2], [0.0, 0.0, 1.0]])   # the D555's colour, 2026-10-18
@@ -432,7 +433,7 @@ def test_overhead_run_closes_camera_and_finalizes_when_rig_fails(tmp_path, monke
 
     fix = station.StationFix("xarm", np.eye(4), np.array([0.3, 0.2, 0.08]), "2026-11-21T18:00:00Z", "overhead_tag")
     station_file = tmp_path / "station.json"
-    station_file.write_text(json.dumps(fix.as_dict()))
+    station_file.write_text(json.dumps(observed_record(fix)))
     reg_dir = tmp_path / "calib"
     reg_dir.mkdir()
     (reg_dir / "arm-registration-xarm-current.json").write_text(json.dumps({"world_from_arm_base": np.eye(4).tolist()}))
@@ -516,7 +517,7 @@ def test_overhead_run_finalizes_run_log_when_registration_is_missing(tmp_path, m
     from tatbot_calib import halo, program, station, sweep, tool
 
     fix = station.StationFix("xarm", np.eye(4), np.array([0.3, 0.2, 0.08]), "2026-11-21T18:00:00Z", "overhead_tag")
-    (station_file := tmp_path / "station.json").write_text(json.dumps(fix.as_dict()))
+    (station_file := tmp_path / "station.json").write_text(json.dumps(observed_record(fix)))
     monkeypatch.setattr(register, "STACK_CALIB", tmp_path / "missing-calib")
     monkeypatch.setattr(tool, "fitted_tool", lambda *a: (SimpleNamespace(tool_id="lutin-7rl"), halo.Halo(0.001, 0.0003, 0.0006, 0.002)))
     monkeypatch.setattr(overhead, "load_holder_tile", lambda spec: SimpleNamespace())
@@ -545,7 +546,7 @@ def test_report_uses_the_ball_placed_after_a_cartridge_swap_and_palette_shift(tm
     from tatbot_motion import station as model
 
     repo = repo_root(None)
-    urdf = repo / "urdf" / "palette.urdf"
+    urdf = repo / "urdf" / "merged_palette_v9.urdf"
     ball_in_p = station.ball_in_palette(urdf)
     true_ball = np.array([0.30, 0.20, 0.080])
     # Through the installed registration START, the overhead fix sees the true physical ball off in base coordinates.

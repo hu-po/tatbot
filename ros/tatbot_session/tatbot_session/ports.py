@@ -82,6 +82,13 @@ class GaugeRead:
     normal_spread_rad: float = 0.0   # the frames' normals' largest angle from normal_base (their mean)
     # (role, how far the session camera's frames disagreed, m): the further camera this hold was read by instead
     by: tuple | None = None
+    # diagnostic shares over skin pixels inside the hold's gauge patch (gauge.hold_skin_stats); None when unavailable
+    skin_saturated_share: float | None = None
+    skin_no_depth_share: float | None = None
+    # sticker-anchored PnP orientation turn applied when no calibrated wrist-turn file is present
+    pnp_turn: dict | None = None
+    # calibrated hand-eye mount_from_camera orientation applied when no explicit wrist-turn file is present
+    hand_eye_turned: bool = False
 
 
 class Sensing(Protocol):
@@ -92,13 +99,12 @@ class Sensing(Protocol):
 
 
 class WristPort(Protocol):
-    """A wrist camera that is not the rig's D405, for stencil tracking (track.Tracker): a simulator's, rendered
-    where its arm stands. `open` gives a camera with inspect.WristCamera's members a tracker uses (grab_both,
-    raw_depth, depth_metadata, capture_timestamps, close); `calibration` the wrist gauge's for that camera, as
-    gauge.calibration_path's file holds it (None: no tracking); `readers` an executor (submit, shutdown) that runs
-    track._measure on its frames, the print's tile loaded; `grabber` one that grabs a frame while a stroke draws.
-    `turn` is the camera's calibrated turn (curved.load_turn's), None for a camera standing where its model says.
-    When absent, the rig's camera, files and worker processes are used, with sensing.wrist real."""
+    """A simulator or other session-camera provider for track.Tracker.
+    `open` supplies grab_frames and close. Single-threaded ports can supply grab_both with raw_depth,
+    depth_metadata and capture_timestamps. `calibration` supplies the wrist gauge calibration for that camera.
+    `readers` and `grabber` supply executors for the full fit and moving camera capture. The optional
+    `depth_reader` supplies a separate executor for the RGB-masked skin gauge without sticker decoding.
+    `turn` is the camera's calibrated turn, or None at the modelled pose."""
     turn: object
     def open(self, ex): ...
     def calibration(self, arm: str) -> dict | None: ...
@@ -234,6 +240,39 @@ def stop_reason(io, watch_latch: bool, should_stop) -> str | None:
     return "cancelled" if should_stop and should_stop() else None
 
 
+def splice_trajectory(active, next_traj, splice_idx: int, t_offset: float = 0.0):
+    """Build a single Trajectory on `active`'s timebase (+ `t_offset`) that follows `active` up to
+    `splice_idx` (exclusive) and then seamlessly continues along `next_traj` starting at `active.t[splice_idx]`."""
+    from tatbot_motion import Trajectory
+
+    t_splice = float(active.t[splice_idx])
+    t_a = np.asarray(active.t[:splice_idx], float) + t_offset
+    t_b = np.asarray(next_traj.t, float) + t_offset + t_splice
+    t = np.concatenate([t_a, t_b])
+    q = np.vstack([np.asarray(active.q[:splice_idx], float), np.asarray(next_traj.q, float)])
+    qd = np.vstack([np.asarray(active.qd[:splice_idx], float), np.asarray(next_traj.qd, float)])
+    tip = np.vstack([np.asarray(active.tip[:splice_idx], float), np.asarray(next_traj.tip, float)])
+    arc = np.concatenate([np.asarray(active.arc_m[:splice_idx], float), np.asarray(next_traj.arc_m, float)])
+    phase = np.concatenate([np.asarray(active.phase[:splice_idx], np.uint8), np.asarray(next_traj.phase, np.uint8)])
+    axis = (np.vstack([np.asarray(active.axis[:splice_idx], float), np.asarray(next_traj.axis, float)])
+            if active.axis is not None and next_traj.axis is not None else None)
+    dq_dh = (np.vstack([np.asarray(active.dq_dh[:splice_idx], float), np.asarray(next_traj.dq_dh, float)])
+             if active.dq_dh is not None and next_traj.dq_dh is not None else None)
+    return Trajectory(active.joint_names, t, q, qd, tip, arc, phase, axis=axis, dq_dh=dq_dh)
+
+
+def shift_trajectory(traj, t_offset: float):
+    """Return a shallow copy of `traj` with its timestamps shifted by `+t_offset` (for same-stamp JTC replacements)."""
+    if t_offset == 0.0:
+        return traj
+    from tatbot_motion import Trajectory
+
+    out = Trajectory(traj.joint_names, np.asarray(traj.t, float) + t_offset, traj.q, traj.qd, traj.tip,
+                     traj.arc_m, traj.phase, axis=traj.axis, dq_dh=traj.dq_dh)
+    out.info = traj.info
+    return out
+
+
 def execute(io, traj, run, refused=None):
     """ArmPort.execute around `run()`, the goal itself: a landed arm is sent nothing (failed; its driver would ignore
     the goal and JTC report a success), nor a way io.clearance refuses (the node's collision guard; `refused(why)`
@@ -244,7 +283,12 @@ def execute(io, traj, run, refused=None):
     io.active = traj
     if io.flag("landed"):
         return "failed", 0, rules.landed_refusal(io.arm)
-    why = None if io.clearance is None else io.clearance(io.arm, traj.q)
+    if io.clearance is None:
+        why = None
+    elif hasattr(guard := getattr(io.clearance, "__self__", None), "refusal_for_trajectory"):
+        why = guard.refusal_for_trajectory(io.arm, traj)
+    else:
+        why = io.clearance(io.arm, traj.q)
     if why is not None:
         if refused is not None:
             refused(why)

@@ -89,13 +89,15 @@ def previews(config, *, repo, arm: str, open_camera, open_bus, run_id: str = '',
     preview = config.get('preview') or {}
     if not config.get('enabled') or not preview.get('cameras'):
         return None
-    roles, profile = tuple(preview['cameras']), {key: int(preview[key]) for key in ('width', 'height', 'fps')}
+    roles = tuple(preview['cameras'])
+    # The ROS session opener supplies the live profile. Explicit sizes are for legacy callers.
+    profile = {key: int(preview[key]) for key in ('width', 'height', 'fps')} if 'width' in preview else {}
 
     def open_preview(serial, tap):
         try:
             return open_camera(serial, tap=tap, **profile)
         except RuntimeError as error:   # "Couldn't resolve requests": no such stream on this camera's link
-            if (profile['width'], profile['height']) == ANY_LINK_SIZE:
+            if not profile or (profile['width'], profile['height']) == ANY_LINK_SIZE:
                 raise
             width, height = ANY_LINK_SIZE
             log(f"preview D405 {serial}: {profile['width']}x{profile['height']} not opened ({error}); {width}x{height}")

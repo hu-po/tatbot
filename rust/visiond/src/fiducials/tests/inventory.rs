@@ -98,10 +98,45 @@ fn target_limits_report_the_field_group_that_failed() {
         ("max_calibration_corner_px", json!(0), quality),
         ("max_calibration_residual_mm", json!(0), quality),
         ("max_calibration_parent_distance_mm", json!(0), quality),
+        (
+            "edge_m_by_id",
+            json!({"6": 0.015}),
+            "edge_m_by_id of marker names 6, which is not one of its ids",
+        ),
+        (
+            "edge_m_by_id",
+            json!({"5": 0}),
+            "edge_m_by_id of marker gives 5 an edge that is not a positive length",
+        ),
+        (
+            "edge_m_by_id",
+            json!({"5": -0.015}),
+            "edge_m_by_id of marker gives 5 an edge that is not a positive length",
+        ),
     ] {
         let mut file = inventory_file();
         file["targets"]["marker"][field] = value;
         assert_error(&file, reason);
+    }
+}
+
+#[test]
+fn edge_m_by_id_gives_its_decimal_ids_their_own_edge() {
+    let mut file = inventory_file();
+    file["targets"]["marker"]["ids"] = json!([5, 6]);
+    file["targets"]["marker"]["edge_m_by_id"] = json!({"6": 0.015});
+    let inventory = load(&file).unwrap();
+    let marker = inventory.target("marker").unwrap();
+    assert_eq!((marker.edge_of(5), marker.edge_of(6)), (0.05, 0.015));
+    // A key the Python loader refuses as no decimal id fails to parse here.
+    for key in ["six", "6.0", "-6", "06", "+6", " 6", ""] {
+        file["targets"]["marker"]["edge_m_by_id"] = json!({key: 0.015});
+        let error = load(&file).unwrap_err();
+        assert!(format!("{error:#}").starts_with("parsing "), "{key:?}: {error:#}");
+    }
+    for edge in [json!("0.015"), json!(true), json!(null)] {
+        file["targets"]["marker"]["edge_m_by_id"] = json!({"6": edge});
+        assert!(load(&file).is_err(), "{edge}");
     }
 }
 

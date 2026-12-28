@@ -187,11 +187,16 @@ class Camera:
 
 
 def nominal_camera(base_from_palette, urdf: Path) -> Camera:
-    """The palette camera where the station fix and urdf/palette.urdf put its lens frame (+x along its line of sight,
-    +z up): the optical frame looks along +x, image right along -y, image down along -z."""
+    """The palette camera where the station fix and the palette's URDF put its lens frame (+x along its line of sight,
+    +z up): the optical frame looks along +x, image right along -y, image down along -z. ValueError on a palette that
+    carries no camera (only merged palette v9 does)."""
     import xml.etree.ElementTree as ET
 
-    joint = next(j for j in ET.parse(urdf).getroot().iter("joint") if j.find("child").get("link") == "palette_camera")
+    joint = next((j for j in ET.parse(urdf).getroot().iter("joint") if j.find("child").get("link") == "palette_camera"),
+                 None)
+    if joint is None:
+        raise ValueError(f"{Path(urdf).name}: this palette carries no camera; the camera sweep needs one that does "
+                         "(tatbot ros palette fit merged_palette_v9)")
     origin = joint.find("origin")
     lens = np.asarray(base_from_palette, float) @ rpy_matrix([float(v) for v in origin.get("xyz").split()],
                                                              [float(v) for v in origin.get("rpy", "0 0 0").split()])
@@ -409,7 +414,17 @@ def measure_needle_reach(still_off, still_on, tip_px, down, px: float) -> float 
             break
         last = int(idx)
     reach = float(s_m[last])
-    return reach if REACH_RANGE_M[0] <= reach <= REACH_RANGE_M[1] else None
+    if not (REACH_RANGE_M[0] <= reach <= REACH_RANGE_M[1]):
+        return None
+    # Reject dark-background truncation: if the stopped background right below the detected end is dark (matching dark
+    # steel needles), the needle signal vanished into the background rather than physically ending.
+    mid_c = b.shape[1] // 2
+    band_half = max(2, int(0.0004 * px))
+    c0, c1 = max(0, mid_c - band_half), min(b.shape[1], mid_c + band_half + 1)
+    r_end = min(b.shape[0], last + max(6, int(0.0004 * px)))
+    if r_end > last + 1 and float(np.median(b[last + 1:r_end, c0:c1].mean(axis=2))) < 75.0:
+        return None
+    return reach
 
 
 def find_end_wide(image, empty, near, down, px, rim_m: float) -> np.ndarray | None:
@@ -727,7 +742,7 @@ class Sweep:
         self.overhead = overhead or fix   # the fresh fix, before program.touched_fix moved it onto the touch
         self.stated_yaw = yaw_deg
         self.kin = cal.kin
-        self.camera = nominal_camera(fix.base_from_palette, cal.repo / "urdf" / "palette.urdf")
+        self.camera = nominal_camera(fix.base_from_palette, station.fitted_palette_urdf(cal.repo))
         self.tip0 = np.asarray(cal.tip0, float)
         self.turns_deg = turn_set(self.kin, self.tip0)
         self.holds: list[dict] = []
@@ -740,7 +755,9 @@ class Sweep:
         envelope = cal.halo.envelope   # ((h, r), ...) up from the end: its first radius is the end's own
         self.end_m = END_FRACTION * 2.0 * (envelope[0][1] if envelope else cal.halo.wall_radius_m)
         # a wide end is read by its silhouette, its ring's radius about the tip (find_end_wide, seen_end)
-        self.rim_m = cal.halo.wall_radius_m if cal.halo.hole_takes_ball else 0.0
+        wide_end = (cal.halo.hole_takes_ball or cal.halo.wall_radius_m >= 0.002
+                    or (cal.halo.calibration.get("tip_finder") == "silhouette" if hasattr(cal.halo, "calibration") else False))
+        self.rim_m = cal.halo.wall_radius_m if wide_end else 0.0
         self.trusted = SILHOUETTE if self.rim_m else "focus"   # the finder the sightings, the park and the fit take
         # A tilt takes a wide end's rim down by its radius times the tilt's sine, under the tip's own drop, and the
         # sightings read the park a millimetre or two high (the wand's 6 mm park stood 4.1 mm over the ball, and no
@@ -1408,12 +1425,13 @@ def _report(run: str, out: dict, held: dict, moved: dict, tip0) -> str:
     return "\n".join([*lines, "", f"Adopt with `tatbot ros calib apply --run {run}`."]) + "\n"
 
 
-def equip(cal: program.Calibration, fix: station.StationFix, motion: dict) -> None:
+def equip(cal: program.Calibration, fix: station.StationFix, motion: dict, *, inflate: bool = False) -> None:
     """The way checks' inputs as `calib run` sets them: the executor's motion settings, the wrist's bodies, the
-    overhead camera's post, the collision guard, the arm's registration, the installed tip, and the station."""
+    overhead camera's post, the collision guard (its keep-outs grown by their safety margins when `inflate`), the
+    arm's registration, the installed tip, and the station."""
     cal.motion, cal.bodies = motion, reach.wrist_bodies(cal.kin, cal.arm)
-    cal.posts = [reach.overhead_post(fix.detail["overhead_camera_m"])] if fix.detail.get("overhead_camera_m") else []
-    cal.guard, text = program._guard(cal.repo, motion, cal.arm)
+    cal.posts = program.overhead_posts(cal.repo, fix)
+    cal.guard, text = program._guard(cal.repo, motion, cal.arm, inflate=inflate)
     cal.world_from_base = program.world_from_base(cal.repo, cal.arm)
     cal.clearance_m = float(motion["probe"]["clearance_m"])
     zero = np.zeros(cal.kin.n)

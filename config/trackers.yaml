@@ -200,6 +200,10 @@ constellation:
   measured_on:
     - {surface: silicon_skin, site: scalp, contact: hover, evidence: rig}
     - {surface: silicon_skin, site: scalp, contact: ink, evidence: rig}
+  # The overhead's stickers are read twice, by the tag detector and by the curved-sticker model, weighed by
+  # page.track.curved_weight. On still silicone limbs (2026-12-26, 419 pictures of four stickers) a sticker hidden
+  # from the detector stood 0.38 mm off (median, p95 1.91) without the model and 0.24 (p95 0.74) with it at 0.1; a
+  # weight of 1 did no better. Not measured on a person, nor on a limb that moves.
   wrong_when: a sticker peels or detaches without triggering the compliance peel gate, or all cameras lose sight
   gate: at least 2 markers or a valid coarse prior; compliance warp z-score flags peeled stickers
   cost: {gpu: false, seconds: 0.04}

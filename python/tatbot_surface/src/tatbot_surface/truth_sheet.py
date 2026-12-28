@@ -134,6 +134,50 @@ def _scatter_min(qi, d2, c2, sgn, best_d2, best_c2, best_sign):
         best_sign[wq] = ws[better]
 
 
+def _sheet_frame(vertices, faces):
+    """Drop vertices no face uses, and express the rest in the sheet's principal frame."""
+    used, remapped = np.unique(faces, return_inverse=True)
+    vertices = np.asarray(vertices, float)[used]
+    faces = remapped.reshape(np.shape(faces))
+    origin = vertices.mean(axis=0)
+    axes = np.linalg.eigh(np.cov(vertices.T))[1]
+    return origin, axes, (vertices - origin) @ axes, faces
+
+
+def _unit_or_zero(vectors):
+    """Unit rows. A cancelled sum, from opposing faces on one edge or vertex, stays zero."""
+    norm = np.linalg.norm(vectors, axis=1, keepdims=True)
+    return np.where(norm > 0, vectors / np.where(norm > 0, norm, 1.0), 0.0)
+
+
+def _face_geometry(vertices, faces, axes):
+    """Per-face edge vectors, their cross product's length, and the outward unit normal.
+
+    ``det(axes)`` flips that normal when the principal frame is a reflection, which reflects the winding.
+    """
+    tri = vertices[faces]
+    u, v = tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]
+    cross = np.cross(u, v)
+    area2 = np.linalg.norm(cross, axis=1)
+    if np.any(area2 == 0):
+        raise ValueError("degenerate triangle in truth skin")
+    normal = cross / area2[:, None] * np.linalg.det(axes)
+    return tri, u, v, cross, area2, normal
+
+
+def _edge_and_vertex_normals(vertices, faces, tri, normal):
+    """Unit edge normals (mean of the incident faces) and angle-weighted vertex normals."""
+    sides = tri[:, [1, 2, 0]] - tri
+    edge_ids, inverse = _unique_edges(faces, len(vertices))
+    edge_normal = np.zeros((len(edge_ids), 3))
+    np.add.at(edge_normal, inverse, np.repeat(normal, 3, axis=0))
+    vertex_normal = np.zeros_like(vertices)
+    prev = -sides[:, [2, 0, 1]]
+    angles = np.arctan2(np.linalg.norm(np.cross(sides, prev), axis=-1), _dot(sides, prev))
+    np.add.at(vertex_normal, faces.ravel(), (angles[..., None] * normal[:, None]).reshape(-1, 3))
+    return edge_ids, inverse, _unit_or_zero(edge_normal), _unit_or_zero(vertex_normal)
+
+
 class TruthSheet:
     """Index the interiors, edges and vertices of a truth sheet for exact closest-feature queries.
 
@@ -148,33 +192,9 @@ class TruthSheet:
         cell_size = float(cell_size_m)
         if not math.isfinite(cell_size) or cell_size <= 0.0:
             raise ValueError("cell_size_m must be finite and positive")
-        # Align the spatial index with the sheet even when the page is tilted in base.
-        used, remapped = np.unique(faces, return_inverse=True)
-        vertices = np.asarray(vertices, float)[used]
-        faces = remapped.reshape(np.shape(faces))
-        self.origin = vertices.mean(axis=0)
-        self.axes = np.linalg.eigh(np.cov(vertices.T))[1]
-        vertices = (vertices - self.origin) @ self.axes
-        tri = vertices[faces]
-        u, v = tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]
-        cross = np.cross(u, v)
-        area2 = np.linalg.norm(cross, axis=1)
-        if np.any(area2 == 0):
-            raise ValueError("degenerate triangle in truth skin")
-        # Reflections of the coordinate frame also reflect the winding.
-        normal = cross / area2[:, None] * np.linalg.det(self.axes)
-        sides = tri[:, [1, 2, 0]] - tri
-        edge_ids, inverse = _unique_edges(faces, len(vertices))
-        edge_normal = np.zeros((len(edge_ids), 3))
-        np.add.at(edge_normal, inverse, np.repeat(normal, 3, axis=0))
-        edge_norm = np.linalg.norm(edge_normal, axis=1, keepdims=True)
-        edge_normal = np.where(edge_norm > 0, edge_normal / np.where(edge_norm > 0, edge_norm, 1.0), 0.0)
-        vertex_normal = np.zeros_like(vertices)
-        prev = -sides[:, [2, 0, 1]]
-        angles = np.arctan2(np.linalg.norm(np.cross(sides, prev), axis=-1), _dot(sides, prev))
-        np.add.at(vertex_normal, faces.ravel(), (angles[..., None] * normal[:, None]).reshape(-1, 3))
-        vertex_norm = np.linalg.norm(vertex_normal, axis=1, keepdims=True)
-        vertex_normal = np.where(vertex_norm > 0, vertex_normal / np.where(vertex_norm > 0, vertex_norm, 1.0), 0.0)
+        self.origin, self.axes, vertices, faces = _sheet_frame(vertices, faces)
+        tri, u, v, cross, area2, normal = _face_geometry(vertices, faces, self.axes)
+        edge_ids, inverse, edge_normal, vertex_normal = _edge_and_vertex_normals(vertices, faces, tri, normal)
         centres = tri.mean(axis=1)
         edges = vertices[edge_ids]
         self.centres = np.concatenate([vertices, edges.mean(axis=1), centres])

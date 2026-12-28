@@ -75,15 +75,3 @@ export async function loadRenders(): Promise<InkmapRender[]> {
     return await Promise.all((saved as unknown[]).map(validateRender));
   } finally { db.close(); }
 }
-
-export async function saveRenders(renders: InkmapRender[]): Promise<void> {
-  const db = await open();
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const transaction = db.transaction("projects", "readwrite");
-      transaction.objectStore("projects").put(renders, "renders");
-      transaction.oncomplete = () => resolve();
-      transaction.onabort = () => reject(transaction.error ?? new Error("Render save aborted"));
-    });
-  } finally { db.close(); }
-}

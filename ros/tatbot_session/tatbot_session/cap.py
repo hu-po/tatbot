@@ -32,7 +32,7 @@ import time
 import numpy as np
 from tatbot_description import registration_path
 from tatbot_motion import dip as cap_motion
-from tatbot_motion import rinse, station
+from tatbot_motion import rinse, station, to_knots
 from tatbot_motion.collision import PALETTE_BODY_MARGIN_M
 
 from tatbot_session import config, machine, rules
@@ -120,7 +120,7 @@ class Needles:
         return self.reach_m * np.maximum(0.0, -cosine) + self.radius_m * across + RIM_HEIGHT_REPEAT_M
 
 
-def dip(ex, resource: dict, op_id: str, index: int, ledger, *, onward: bool = False) -> bool:
+def dip(ex, resource: dict, op_id: str, index: int, ledger, *, onward: bool = False, return_tcp=None) -> bool:
     """True when the dip completes, including a dry dip to the hover or a dip that stays over the cap after
     a sheet move. False after withdrawal when the caller should retry. Raises Landed or Cancelled as requested.
 
@@ -133,8 +133,10 @@ def dip(ex, resource: dict, op_id: str, index: int, ledger, *, onward: bool = Fa
     ex.require_off("a dip")
     rinse_keepout = ex.rinse_keepout
     ex.rinse_keepout = None   # this dip takes the posts even if its station read or setup fails
-    cycle = Cycle(ex, resource, op_id, index, ledger, return_tcp=ex.cup_return, onward=onward,
-                  rinse_keepout=rinse_keepout)
+    from_cap = ex.cup_return is not None
+    target_return = ex.cup_return if from_cap else return_tcp
+    cycle = Cycle(ex, resource, op_id, index, ledger, return_tcp=target_return, onward=onward,
+                  rinse_keepout=rinse_keepout, from_cap=from_cap)
     ex.cup_return = None   # taken: a dip withdrawn to the page, or made again, leaves from the page
     done = cycle.run()
     if done and cycle.onward:
@@ -177,27 +179,33 @@ def station_inputs(ex, directory):
     from tatbot_bridge.station import observe
 
     fix = observe(ex.repo, ex.arm, 8, directory, registration_path(ex.stack, ex.arm))
-    return fix, station.load_touch(ex.arm), ink_spec.load_palette_load(ex.repo)
+    try:
+        return fix, station.load_touch(ex.arm), ink_spec.load_palette_load(ex.repo)
+    except (RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError):
+        # This sighting supersedes the older one even when the dip cannot use its inputs.
+        ex._station_fix = ex._station_primed_at = None
+        _guard_overhead_fix(ex, fix, None)
+        raise
 
 
-def overhead_fix(ex, directory):
+def overhead_fix(ex, directory, *, shots: int = 8):
     """The fresh overhead fix and the caps' declarations without the touch, for the read before page setup
     (prime_station): the fix alone places the parts the guard keeps every goal off (fix_parts), so an untouched
     station or a pen-only rig is still kept off. Each dip reads the touch itself (station_inputs) and refuses without
     it. Declarations that cannot be read count every cap present at full height (station.inkcap_rims, load=None)."""
     from tatbot_bridge.station import observe
 
-    fix = observe(ex.repo, ex.arm, 8, directory, registration_path(ex.stack, ex.arm))
+    fix = observe(ex.repo, ex.arm, shots, directory, registration_path(ex.stack, ex.arm))
     return fix, None, _declared_loads(ex)
 
 
-def _declared_loads(ex):
-    import ink_spec
+def _overhead_fix_quick(ex, directory):
+    """Use two overhead shots to place the guard's parts for a goal without dips."""
+    return overhead_fix(ex, directory, shots=2)
 
-    try:
-        return ink_spec.load_palette_load(ex.repo)
-    except (OSError, ValueError, KeyError):
-        return None
+
+def _declared_loads(ex):
+    return station.guard_loads(ex.repo)
 
 
 def _is_tag_unseen(error: BaseException) -> bool:
@@ -214,7 +222,7 @@ def _cached_station(ex, read):
         import ink_spec
 
         return cached, station.load_touch(ex.arm), ink_spec.load_palette_load(ex.repo)
-    if read is overhead_fix:
+    if read in (overhead_fix, _overhead_fix_quick):
         return cached, None, _declared_loads(ex)
     return cached
 
@@ -222,37 +230,58 @@ def _cached_station(ex, read):
 def _cache_station(ex, read, result) -> None:
     fix = result[0]
     if fix is not None:
-        ex._station_fix = fix if read in (station_inputs, overhead_fix) else result
-        guard_station(ex, fix_parts(ex, fix, result[2]))
+        _guard_overhead_fix(ex, fix, result[2])
+        ex._station_fix = fix if read in (station_inputs, overhead_fix, _overhead_fix_quick) else result
 
 
-def guard_station(ex, parts: list) -> None:
-    """Replace the station's parts the collision guard keeps every goal of the arm off (collision.Guard.set_station),
-    when the stack has a guard."""
-    guard = getattr(getattr(ex, "node", None), "guard", None)
+def _real_station(ex) -> bool:
+    return ex.stack.get("hardware") == "real" and registration_path(ex.stack, ex.arm) is not None
+
+
+def _station_guard(ex):
+    """The station reader can also run without a node or collision scene."""
+    return getattr(getattr(ex, "node", None), "guard", None)
+
+
+def _guard_overhead_fix(ex, fix, loads) -> None:
+    guard = _station_guard(ex)
     if guard is not None:
-        guard.set_station(parts)
+        guard.set_station(fix_parts(ex, fix, loads))
+        if _real_station(ex):
+            ex.event(Event.KIND_PAGE, guard.remember_station(ex.arm, fix))
 
 
-def _guarded_parts(ex) -> int:
-    """How many station parts the collision guard holds now (0 without a guard)."""
-    guard = getattr(getattr(ex, "node", None), "guard", None)
-    return len(getattr(guard, "_station", ()))
+def guard_station(ex, parts: list | None = None) -> None:
+    """Install this goal's station geometry, or restore guard-only protection when a goal starts."""
+    guard = _station_guard(ex)
+    if guard is None:
+        return
+    if parts is None and _real_station(ex):
+        ex.event(Event.KIND_PAGE, guard.restore_station(ex.repo, ex.arm))
+    else:
+        guard.set_station([] if parts is None else parts)
+
+
+def _station_protection(ex) -> str:
+    guard = _station_guard(ex)
+    if guard is not None and _real_station(ex) and guard.station_stand_in:
+        return guard.station_stand_in
+    held = len(getattr(guard, "_station", ()))
+    if held:
+        return f"the collision guard keeps the arm off the {held} station parts measured this goal"
+    return "the collision guard keeps the arm off no station part until a station read places them"
 
 
 def fix_parts(ex, fix, loads=None) -> list:
     """The palette's parts where the overhead's fix places it (station.parts: the e-stop, tag, camera and its mount,
     probe, every cap present) and the rinse holder's by the same fix, in the guard's world, the table at the palette's
     base height as a dip places them; [] without a guard. A dip replaces them with its own, placed by the touch."""
-    guard = getattr(ex.node, "guard", None)
+    guard = _station_guard(ex)
     if guard is None:
         return []
     with guard._lock:
         base = guard.scene.base_pose(ex.arm)
-    urdf, pose = ex.repo / "urdf/palette.urdf", np.asarray(fix.base_from_palette, float)
-    rims = station.inkcap_rims(urdf, ex.repo / "config/palette.yaml", load=loads, base_from_palette=pose)
-    return station.station_world_parts(station.parts(pose, rims, urdf) + rinse.parts(ex.repo, fix.rinse), base,
-                                       float(pose[2, 3]))
+    return station.fix_world_parts(ex.repo, fix, base, loads)
 
 
 def _program_uses_station(program: dict) -> bool:
@@ -261,15 +290,56 @@ def _program_uses_station(program: dict) -> bool:
     )
 
 
-def read_station(ex, directory, *, op_id: str = "", allow_cached: bool = True, read=None):
+STATION_CACHE_FRESH_S = 10.0   # a station read this soon after prime_station's takes its fix (_take_primed_fix)
+
+
+def _now(ex) -> float:
+    return ex.clock.now() if hasattr(ex, "clock") else time.monotonic()
+
+
+def _take_primed_fix(ex, op_id: str, *, allow_cached: bool, read):
+    """The palette fix prime_station read, with a dip's fresh touch and cap declarations (_cached_station), when
+    this read comes within STATION_CACHE_FRESH_S of it: the dip right after page setup skips a second overhead
+    capture of a palette nothing has moved. Else None.
+
+    Once only: the first station read after the prime takes the fix or lets it go, whatever it asks, so every later
+    dip reads the overhead afresh (its onward rinse's holder, a palette the arm shadowed or someone moved). A dip's
+    own read never arms it, a simulator's reader never takes it, and neither does a read that refuses the cached
+    fix (allow_cached=False: a restart's withdrawal, a re-read from rest)."""
+    primed_at, ex._station_primed_at = getattr(ex, "_station_primed_at", None), None
+    if (primed_at is None or not allow_cached or read is not station_inputs
+            or getattr(ex, "station_reader", None) is not None):
+        return None
+    age = _now(ex) - float(primed_at)
+    if not 0.0 <= age <= STATION_CACHE_FRESH_S:
+        return None
+    cached = _cached_station(ex, read)
+    if cached is not None:
+        ex.event(Event.KIND_PAGE, f"using the palette pose measured earlier in this run, before page setup "
+                 f"{age:.1f} s ago, without a new overhead read", op_id)
+    return cached
+
+
+def _is_palette_moved(error: BaseException) -> bool:
+    return "the palette moved" in str(error)
+
+
+def read_station(ex, directory, *, op_id: str = "", allow_cached: bool = True, read=None, prime: bool = False):
     """Read the overhead palette fix and station inputs, caching the latest unobstructed fix for this run and
     giving the guard the station's parts where it places them (fix_parts).
 
     When the arm itself hides the palette tag during a run (`allow_cached=True`), reuse the palette fix measured
-    earlier in this run with fresh touch and cap-level declarations. `read` is the real rig's reader when there is
+    earlier in this run with fresh touch and cap-level declarations; the first read within STATION_CACHE_FRESH_S
+    of prime_station's takes its fix without reading (_take_primed_fix). `read` is the real rig's reader when there is
     no simulator's (station_inputs, a dip's, by default; overhead_fix before page setup).
+
+    `prime` (prime_station's reads only) arms that reuse once the fix is cached and in the guard, stamped when the
+    reader returned: the window counts the palette's age, not the time the guard took to place its parts.
     """
     read = getattr(ex, "station_reader", None) or read or station_inputs
+    primed = _take_primed_fix(ex, op_id, allow_cached=allow_cached, read=read)
+    if primed is not None:
+        return primed
     try:
         result = read(ex, directory)
     except Exception as error:
@@ -281,7 +351,10 @@ def read_station(ex, directory, *, op_id: str = "", allow_cached: bool = True, r
         ex.event(Event.KIND_PAGE, "palette tag unseen while the arm is over the work; using the palette pose "
                  "measured earlier in this run", op_id)
         return cached
+    read_at = _now(ex)
     _cache_station(ex, read, result)
+    if prime and result[0] is not None:
+        ex._station_primed_at = read_at   # the next station read may take it (_take_primed_fix)
     return result
 
 
@@ -292,8 +365,12 @@ def _clear_and_reread_station(ex, where, ledger, read):
     ex.clear_view(ledger)
     if float(np.max(np.abs(np.asarray(ex.io.measured(), float) - before))) <= 1e-4:
         return None
+    from tatbot_bridge.station import PaletteMismatchError
+
     try:
-        return read_station(ex, where, allow_cached=False, read=read)[0]
+        return read_station(ex, where, allow_cached=False, read=read, prime=True)[0]
+    except PaletteMismatchError:
+        raise
     except (RuntimeError, OSError, KeyError, ValueError):
         return None
 
@@ -312,10 +389,11 @@ def prime_station(ex, program: dict, ledger=None) -> None:
     the station's parts where it stands (read_station, fix_parts): the e-stop, tag, camera, probe and caps.
 
     Keeps the fix in memory for this draw goal only so later dips can reuse it if the arm itself occludes the
-    palette tag. If the arm of a goal that dips is already out over the work (for example after a cancelled run) and
+    palette tag, and the first station read after it takes it without reading when it comes soon enough
+    (_take_primed_fix). If the arm of a goal that dips is already out over the work (for example after a cancelled run) and
     hides the tag, retracts to rest once and re-reads; a goal that does not dip reads once and moves nothing for
-    it. A station that cannot be read is a line in the run, and the guard keeps no station parts until a read
-    places them; the first dip or depth hold refuses as usual. A stack with no station to read reads nothing.
+    it. An unreadable station leaves the guard on its stand-in or this goal's withdrawal geometry. Only a fix
+    from this run can aim a dip or depth hold. A stack with no station to read reads nothing.
 
     On the real rig this read needs no touch (overhead_fix), whether the goal dips or not: the touch aims a dip,
     not the parts, and every dip reads it afresh (station_inputs) and refuses without it, as before.
@@ -323,13 +401,21 @@ def prime_station(ex, program: dict, ledger=None) -> None:
     dips = _program_uses_station(program)
     if not _station_to_prime(ex, dips):
         return
+    guard = _station_guard(ex)
+    if guard is not None and _real_station(ex) and not guard._station:
+        guard_station(ex)  # also protect a direct caller's retract before the second read
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     where = None if ex.run_dir is None else ex.run_dir / "station" / f"prime-{stamp}"
     if where is None and getattr(ex, "station_reader", None) is None:
         fix, why = None, "no run directory to keep the overhead's shots in"
     else:
+        from tatbot_bridge.station import PaletteMismatchError
+
+        reader = overhead_fix if dips else _overhead_fix_quick
         try:
-            fix, why = read_station(ex, where, allow_cached=False, read=overhead_fix)[0], "no fix"
+            fix, why = read_station(ex, where, allow_cached=False, read=reader, prime=True)[0], "no fix"
+        except PaletteMismatchError:
+            raise
         except (RuntimeError, OSError, KeyError, ValueError) as error:
             fix = _clear_and_reread_station(ex, where, ledger, overhead_fix) if dips and _is_tag_unseen(error) else None
             why = str(error)
@@ -337,10 +423,7 @@ def prime_station(ex, program: dict, ledger=None) -> None:
         ex.event(Event.KIND_PAGE, "palette pose measured before page setup for this run; the arm is kept off its "
                  "e-stop, tag, camera, probe and caps")
         return
-    held = _guarded_parts(ex)   # a restart's withdrawal (withdraw_after_restart) placed its dip's parts this goal
-    kept = (f"the collision guard keeps the arm off the {held} station parts this goal's withdrawal placed" if held
-            else "the collision guard keeps the arm off no station part until a station read places them")
-    ex.event(Event.KIND_PAGE, f"the palette was not measured before page setup ({why}); {kept}")
+    ex.event(Event.KIND_PAGE, f"the palette was not measured before page setup ({why}); {_station_protection(ex)}")
 
 
 def station_seen(ex, op_id: str) -> None:
@@ -355,7 +438,7 @@ def station_seen(ex, op_id: str) -> None:
 
 class Cycle:
     def __init__(self, ex, resource: dict, op_id: str, index: int, ledger, *, return_tcp=None, onward=False,
-                 rinse_keepout=None, allow_cached: bool = True):
+                 rinse_keepout=None, allow_cached: bool = True, from_cap: bool | None = None):
         self.ex, self.resource, self.op_id, self.index, self.ledger = ex, resource, op_id, index, ledger
         self.guard = ex.node.guard
         if self.guard is None:
@@ -363,13 +446,23 @@ class Cycle:
         slot = resource["slot"]
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
         read = getattr(ex, "station_reader", None) or station_inputs
-        fix, touch, loads = read_station(ex, ex.run_dir / "station" / f"{op_id}-{stamp}",
-                                         op_id=op_id, allow_cached=allow_cached)
+        where = ex.run_dir / "station" / f"{op_id}-{stamp}"
+        try:
+            fix, touch, loads = read_station(ex, where, op_id=op_id, allow_cached=allow_cached)
+        except RuntimeError as error:
+            if not (_is_palette_moved(error) and ledger is not None and hasattr(ex, "clear_view")):
+                raise
+            before = np.asarray(ex.io.measured(), float).copy()
+            ex.clear_view(ledger)
+            if float(np.max(np.abs(np.asarray(ex.io.measured(), float) - before))) <= 1e-4:
+                raise
+            ex.event(Event.KIND_PAGE, f"dip {slot}: re-reading palette from rest after shadowed fix ({error})", op_id)
+            fix, touch, loads = read_station(ex, where, op_id=op_id, allow_cached=False)
         self.declared = read is station_inputs   # the caps' levels are the owner's declarations (took lowers them)
         self.state_dir = getattr(ex, "cap_state_dir", None)
         q = ex.io.measured()
         tcp_m = (np.linalg.inv(ex.kin.frame(q, f"{ex.arm}/tool_mount")) @ ex.kin.fk(q))[:3, 3]
-        urdf, palette = ex.repo / "urdf/palette.urdf", ex.repo / "config/palette.yaml"
+        urdf, palette = station.palette_files(ex.repo)
         base_from_palette = station.touched_palette(touch, fix, tool_id=resource["tool"]["id"], tcp_m=tcp_m,
                                                     joint_offsets=station.joint_offsets(ex.repo, ex.arm),
                                                     palette_urdf=urdf,
@@ -377,12 +470,9 @@ class Cycle:
                                                                                    resource["tool"]["id"]))
         with self.guard._lock:
             base = self.guard.scene.base_pose(ex.arm)
-        import yaml
-
         zones = station.parts(base_from_palette, station.inkcap_rims(urdf, palette, load=loads,
                                                                      base_from_palette=base_from_palette), urdf)
-        sizes = yaml.safe_load(palette.read_text())
-        on_holder = cap_motion.station_of(sizes, slot) == "rinse"
+        on_holder = cap_motion.station_of(palette, slot) == "rinse"
         base_from_rinse = rinse.carried(fix, base_from_palette) if on_holder or fix.rinse is not None else None
         table_z = float(base_from_palette[2, 3])
         holder_zones, holder_table_z = rinse.parts(ex.repo, base_from_rinse), table_z
@@ -394,8 +484,8 @@ class Cycle:
                 ex.event(Event.KIND_PAGE, "rinse holder tag unseen; keeping the cup and tag posts from the rinse", op_id)
         self.station_top = max(float(centre[2]) + (0.0 if post else radius)
                                for _, centre, radius, post in zones + holder_zones)
-        post = station.overhead_post(np.linalg.inv(base)[:3, 3])
-        zones.append(("overhead_post", np.array([*post.xy, post.top_m]), post.radius_m, True))
+        zones += [("overhead_post", np.array([*post.xy, post.top_m]), post.radius_m, True)
+                  for post in station.overhead_posts(np.linalg.inv(base)[:3, 3], ex.repo, ex.stack)]
         self.parts = station.station_world_parts(zones, base, table_z)
         self.parts += station.station_world_parts(holder_zones, base, holder_table_z)
         guard_station(ex, self.parts)   # the guard keeps every goal off the parts this dip checks its own against
@@ -415,7 +505,12 @@ class Cycle:
         datasheet_above = (spec.raw.get("dip") or {}).get("above_ink_m")
         if (not on_holder and spec.raw.get("_measured_needle_reach_mm") is not None
                 and dip_cfg.get("above_ink_m") == datasheet_above):
-            dip_cfg["above_ink_m"] = round(max(0.0, float(reach) / 1000.0 - 0.0015), 5)
+            derived = round(max(0.0, float(reach) / 1000.0 - 0.0015), 5)
+            if derived != dip_cfg.get("above_ink_m"):
+                ex.event(Event.KIND_PAGE, f"dip {slot}: above_ink_m overridden from datasheet "
+                         f"{float(dip_cfg.get('above_ink_m') or 0.0) * 1000:.2f} mm to {derived * 1000:.2f} mm "
+                         f"from measured needle_reach_mm={float(reach):.2f} mm", op_id)
+            dip_cfg["above_ink_m"] = derived
 
         # the touches' heading only: there the tip's error across the tool's axis cancels, and at another it moves
         # the tool off the cap's axis by twice that error times the sine of half the turn (2026-10-08: the 3RL's tip
@@ -430,11 +525,11 @@ class Cycle:
                                else (float(stroke) / 1000.0 if stroke is not None else 0.0))
         self.needles = Needles.from_tool(ex.kin, q, spec, self.needle_reach_m) if self.needle_reach_m else None
         self.rims = [(name, centre, radius) for name, centre, radius, _ in zones + holder_zones
-                     if name in sizes["slots"]]
+                     if name in palette["slots"]]
         self.heading_deg = float(np.degrees(np.arctan2(touch.rotation[1][0], touch.rotation[0][0])))
         self.machine = not hover and self.dip.reach_m is not None and ex.machine is not None
         self.return_tcp, self.onward = return_tcp, onward and not self.dry   # a dry dip never left the hover's way
-        self.from_cap = return_tcp is not None   # the approach starts over another cap: the page standoff is given
+        self.from_cap = (return_tcp is not None) if from_cap is None else bool(from_cap)
         self.marker = {"run": ex.run_dir.name, "op": op_id, "slot": slot, "resource": resource}
         ex.event(Event.KIND_PAGE, f"dip {slot} at heading {self.heading_deg:+.0f} deg, the touch's: the ball "
                  f"{np.round((touch.ball - fix.ball) * 1000, 1).tolist()} mm "
@@ -490,6 +585,10 @@ class Cycle:
 
     def plan(self, phase: str, q):
         args = {"q_seed": q, "kin": self.ex.kin, "motion": self.ex.motion, "check": self.check}
+        clearance = getattr(self.ex.io, "clearance", None)
+        if phase in ("approach", "return") and clearance is not None and self.dip.cap.slot == rinse.SLOT:
+            # Choose rinse transit routes using the same knots and guard as dispatch.
+            args["refusal"] = lambda traj: clearance(self.ex.arm, to_knots(traj, self.ex.knot_rate).q)
         if phase == "approach":
             try:
                 traj = self._approach(args)
@@ -497,9 +596,12 @@ class Cycle:
                 raise RuntimeError(f"the touch's heading {self.heading_deg:+.0f} deg does not reach cap "
                                    f"{self.dip.cap.slot} ({error}); a dip goes only at the heading the station was "
                                    "touched at: touch it at one that reaches the cap") from error
-            if not self.from_cap:
+            if not self.from_cap and self.return_tcp is None:
                 self.return_tcp = np.asarray(traj.info["return_tcp"])
             self.from_cap = False   # a dip withdrawn to the page and made again leaves from the page
+            if "rinse_offset_m" in traj.info:
+                self.ex.event(Event.KIND_PAGE, f"rinse entry {traj.info['rinse_offset_m'] * 1000:.1f} mm "
+                              "toward the arm from the cup centre after the centred approach was refused", self.op_id)
             return traj
         if phase == "return":
             return cap_motion.plan_return(self.dip, return_tcp=self.return_tcp, station_top_m=self.station_top, **args)
@@ -512,6 +614,8 @@ class Cycle:
         try:
             return cap_motion.plan_approach(self.dip, **page)
         except (RuntimeError, ValueError) as error:
+            if self.from_cap:
+                raise   # a station-to-station trip must not detour over a page that may have moved
             self.ex.event(Event.KIND_PAGE, f"dip {self.dip.cap.slot} from where the pen stands: {error}; it goes from "
                           "over the page's centre", self.op_id)
             return cap_motion.plan_approach(self.dip, via_xy=(0.0, 0.0), **page)

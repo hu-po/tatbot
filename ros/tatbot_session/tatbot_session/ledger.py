@@ -11,6 +11,7 @@
     {"t": ...,            "event": "pen_trim", "arm": "xarm", "cartridge": "tool", "resource": "r1", "trim_m": -0.0002}
     {"t": ...,            "event": "dip_scale", "arm": "xarm", "op": "s0123", "resource": "r1", "scale": 0.9, "key": "+"}
     {"t": ...,            "event": "depth_hold", "arm": "xarm", "op": "s0001", "cartridge": "tool", "state": "taken", "trim_m": -0.0015, "held_m": -0.0015}
+    {"t": ...,            "event": "aim",     "arm": "xarm", "op": "f0001", "rock_deg": 12.0, "fan_deg": 0.0, "lines": 64, "curve": [...]}
 
 `t` is Unix seconds (the session clock's utc), `t_clock` the session clock's own seconds. `arc_m` is the stroke arc position (m): the start arc on `sent`, the reached arc
 on `done`/`aborted` (the planned arc nearest the measured tip at the latch or failure); `line` the measured
@@ -26,8 +27,10 @@ or resume eased back carries `eased_from_m`; a needle stroke's `sent` row carrie
 the dip scale for one resource (tatbot_session.charge), a `+` row also an operator-requested dip (Fn+E), which the goal it was pressed in makes
 or drops: a resumed goal dips before its first stroke anyway, so none is made again. A compiled dip the charge still
 covered is `skipped`. `depth_hold` rows follow a cartridge's depth hold: `holding` when it
-starts, then `taken` with the depth the operator took (the keys' trim, and `held_m`, where the pen held it), which a
-resume does not ask for again, or `left` when it ended untaken. A hold at several samples writes `holding` and
+starts, then `taken` with the selected wet trim, which a
+resume does not ask for again, or `left` when it ended untaken. Each row names its mode. In preview,
+`held_m` is the capped wet trim and `preview_target_height_m` is the dry tube target over the fit.
+In tactile mode `held_m` is the trim reached. Rows predating `mode` were tactile. A series writes `holding` and
 `sampled` per sample (`sample` of `samples`, its print place `xy_m`), which a resume keeps, then `taken` with the
 `layer` the strokes ride; a `pen_trim` row that eases the trim carries the layer it eased too. Pure Python, no ROS; the readers are tatbot_contracts.ros_progress, shared with the CLI.
 
@@ -58,7 +61,7 @@ from tatbot_contracts.ros_progress import (  # noqa: F401 -- the session's ledge
 
 from tatbot_session.ports import WALL
 
-EVENTS = (*PROGRESS, "decision", "page", "page_aborted", "dip_phase", "pen_trim", "dip_scale", "depth_hold")
+EVENTS = (*PROGRESS, "decision", "page", "page_aborted", "dip_phase", "pen_trim", "dip_scale", "depth_hold", "aim")
 
 
 class Ledger:

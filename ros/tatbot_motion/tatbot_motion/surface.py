@@ -22,14 +22,22 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+try:
+    from . import _native as _native_mod
+except ImportError:
+    _native_mod = None
+
 CHART_STEP_M = 0.001      # the chart's grid spacing
 CHART_MARGIN_M = 0.005    # the chart covers the fitted region and this much around it
 FOOT_ITERATIONS = 30      # PageSurface.foot's fixed point, until it moves less than FOOT_TOL_M: three left a point 10 mm
 FOOT_TOL_M = 1e-7         # over a 35 mm forearm's flank, 10 mm off the crest, 0.2 mm from its foot
 ALONG_MIN_COS = 0.2       # PageSurface.along's slant floor: floors -normal @ d at 0.2 (~78 deg from the normal, ~12 deg from the surface)
 KNOT_M = 0.004            # the field's knots are at most this far apart: a bend of 10 mm radius is met within 0.01 mm
-STIFFNESS = tuple(10.0 ** e for e in range(1, -7, -1))   # the bending penalties a fit chooses among, stiffest first
+STIFFNESS = tuple(10.0 ** e for e in range(4, -7, -1))   # the bending penalties a fit chooses among, stiffest first
 STIFF_ENOUGH = 1.1        # ... the stiffest whose held-out error is within this of the best one's
+TWO_HOLDS_STIFFNESS = 1.0   # ... and two holds choose none softer: each is predicted from the other's ring alone, the
+                            # rings overlap so a few decades predict them alike, and neither holds the skin between the
+                            # tips that the strokes are drawn on (fit_fields)
 FOLDS = 5                 # the parts the points are held out in, one at a time, to choose it
 EXTENT = (-0.05, -0.08, 0.05, 0.08)
 
@@ -55,9 +63,15 @@ class HeightField:
     """h(x, y) in page metres: a cubic spline whose (ny + 3, nx + 3) coefficients stand on a regular grid of knots
     over `extent`. Past the extent it runs on as the plane it left along."""
 
-    extent: tuple[float, float, float, float] = EXTENT   # xmin, ymin, xmax, ymax it was fitted over
+    extent: tuple[float, float, float, float] = EXTENT   # xmin, ymin, xmax, ymax of the spline grid
     coeffs: np.ndarray = field(default_factory=lambda: np.zeros((4, 4)))
     stiffness: float = 0.0   # the bending penalty its fit chose (STIFFNESS); 0: not fitted
+    support_extent: tuple[float, float, float, float] | None = None   # measured-data support when wider grid is used
+
+    @property
+    def measured_extent(self) -> tuple[float, float, float, float]:
+        """Measured-data support rectangle (xmin, ymin, xmax, ymax); defaults to `extent` when not separately bounded."""
+        return self.extent if self.support_extent is None else self.support_extent
 
     @property
     def flat(self) -> bool:
@@ -126,15 +140,21 @@ class HeightField:
                 + np.kron(squared(rows, 2), np.eye(columns)) / step[1] ** 4)
 
     def as_dict(self) -> dict:
-        return {"extent": [float(v) for v in self.extent], "coeffs": self.coeffs.tolist(), "stiffness": self.stiffness}
+        out = {"extent": [float(v) for v in self.extent], "coeffs": self.coeffs.tolist(), "stiffness": self.stiffness}
+        if self.support_extent is not None:
+            out["support_extent"] = [float(v) for v in self.support_extent]
+        return out
 
     @classmethod
     def from_dict(cls, data: dict) -> HeightField:
         """A field as_dict wrote. A page recorded before the spline holds a polynomial ("degree"): it is read as
         the spline through that polynomial over its extent."""
         extent = tuple(float(v) for v in data["extent"])
+        raw_support = data.get("support_extent")
+        support_extent = None if raw_support is None else tuple(float(v) for v in raw_support)
         if "degree" not in data:
-            return cls(extent, np.asarray(data["coeffs"], float), float(data.get("stiffness", 0.0)))
+            return cls(extent, np.asarray(data["coeffs"], float), float(data.get("stiffness", 0.0)),
+                       support_extent=support_extent)
         xy = np.stack(np.meshgrid(np.arange(extent[0], extent[2] + CHART_STEP_M, CHART_STEP_M),
                                   np.arange(extent[1], extent[3] + CHART_STEP_M, CHART_STEP_M)), -1).reshape(-1, 2)
         x, y = (xy / float(data["scale"])).T
@@ -212,7 +232,8 @@ class _Normal:
 
 
 def fit_fields(z, weights, fields, extra=None, *, groups=None, stiffness: float | None = None,
-               reject_m: float = 0.0008, rounds: int = 4, extra_penalty=None) -> tuple[list[HeightField], np.ndarray]:
+               min_stiffness: float | None = None, reject_m: float = 0.0008, rounds: int = 4,
+               extra_penalty=None) -> tuple[list[HeightField], np.ndarray]:
     """Height fields through measured heights `z` (N,), robustly, with any unknowns that are linear in them.
 
     `fields`: [(rows, xy, extent)], one field per entry over the points `rows` (indices into z) at page (x, y).
@@ -224,7 +245,10 @@ def fit_fields(z, weights, fields, extra=None, *, groups=None, stiffness: float 
     The bending penalty is `stiffness`, or chosen: the points are held out a part at a time (`groups` (N,), the
     hold each came from, so that what one hold saw is predicted from the others; else at random) and the stiffest
     penalty that predicts them within STIFF_ENOUGH of the best is kept. With only one populated hold the fit
-    holds out points within that hold. One penalty serves every field."""
+    holds out points within that hold. Two holds keep no softer penalty than TWO_HOLDS_STIFFNESS: what they chose
+    below it was one hair's landing, not the skin's bend (a hold 0.07 mm later took a set-up from 1 to 0.1 and the skin
+    between the tips 0.4 degrees, 2026-12-09); on the simulator's mounts it fitted two holds no further from the true
+    skin. One penalty serves every field."""
     eq = _Normal(z, weights, fields, extra, extra_penalty=extra_penalty)
     z = eq.z
     fold = (np.random.default_rng(0).integers(0, FOLDS, len(z)) if groups is None
@@ -243,17 +267,21 @@ def fit_fields(z, weights, fields, extra=None, *, groups=None, stiffness: float 
             fits = [(eq.solve(gram - g, rhs - r, rho), g, r, zz) for g, r, zz in parts]
             # On a level skin the three terms of a squared residual can cancel to just below zero.
             missed.append(sum(max(zz - 2.0 * c @ r + c @ g @ c, 0.0) for c, g, r, zz in fits))
-        return next(rho for rho, miss in zip(STIFFNESS, missed, strict=True) if miss <= STIFF_ENOUGH ** 2 * min(missed))
+        rho = next(rho for rho, miss in zip(STIFFNESS, missed, strict=True) if miss <= STIFF_ENOUGH ** 2 * min(missed))
+        floor = max(TWO_HOLDS_STIFFNESS if groups is not None and len(parts) == 2 else 0.0,
+                    float(min_stiffness or 0.0))
+        return max(rho, floor) if floor > 0.0 else rho
 
     keep = np.ones(len(z), bool)
     coeffs = np.zeros(eq.size)
-    for _ in range(rounds):
-        if stiffness is None:
-            stiffness = choose(keep)
+    chosen = stiffness
+    for r in range(rounds):
+        if stiffness is None and (r == 0 or (r == 1 and chosen > 10.0 and not keep.all())):
+            chosen = choose(keep)
         gram, rhs, _ = eq.normal(keep)
-        coeffs = eq.solve(gram, rhs, stiffness)
+        coeffs = eq.solve(gram, rhs, chosen)
         keep = eq.kept(coeffs, keep, reject_m)
-    out = [HeightField(f.extent, coeffs[eq.start[k]:eq.start[k + 1]].reshape(f.coeffs.shape), float(stiffness))
+    out = [HeightField(f.extent, coeffs[eq.start[k]:eq.start[k + 1]].reshape(f.coeffs.shape), float(chosen))
            for k, f in enumerate(eq.blank)]
     return out, coeffs[eq.start[-1]:]
 
@@ -283,7 +311,8 @@ def held_out(points, weights, groups, height: HeightField, reject_m: float = 0.0
 
 
 def fit_height(points, weights=None, *, extent=None, groups=None, stiffness: float | None = None,
-               min_points: int = 30, reject_m: float = 0.0008, rounds: int = 4) -> HeightField:
+               min_stiffness: float | None = None, min_points: int = 30, reject_m: float = 0.0008,
+               rounds: int = 4) -> HeightField:
     """The height field through page-frame points (N, 3: x, y, height over the base plane): fit_fields with one
     field and nothing else unknown. Raises ValueError with too few points."""
     pts = np.asarray(points, float).reshape(-1, 3)
@@ -293,7 +322,7 @@ def fit_height(points, weights=None, *, extent=None, groups=None, stiffness: flo
         extent = (*pts[:, :2].min(axis=0), *pts[:, :2].max(axis=0))
     w = np.ones(len(pts)) if weights is None else weights
     return fit_fields(pts[:, 2], w, [(np.arange(len(pts)), pts[:, :2], extent)], groups=groups, stiffness=stiffness,
-                      reject_m=reject_m, rounds=rounds)[0][0]
+                      min_stiffness=min_stiffness, reject_m=reject_m, rounds=rounds)[0][0]
 
 
 @dataclass
@@ -332,25 +361,9 @@ class Chart:
         return xy
 
 
-def unfold(height: HeightField, step: float = CHART_STEP_M, margin: float = CHART_MARGIN_M) -> Chart:
-    """The chart by unfolding the surface over a grid from the vertex nearest the page's origin: the seed's first
-    triangle laid flat with its first edge along +x, then breadth first every triangle across a placed edge, its
-    third vertex placed from the edge's two by its 3D edge lengths, on the far side from the triangle already there.
-    A vertex keeps the first place it got (nearest the seed). Exact on a developable surface; on a doubly curved one
-    the walk's paths disagree by the curvature they enclose (millimetres over a palm), which is the print's own
-    stretch there."""
-    xmin, ymin, xmax, ymax = height.extent
-    xs = np.arange(min(xmin, 0.0) - margin, max(xmax, 0.0) + margin + step / 2, step)
-    ys = np.arange(min(ymin, 0.0) - margin, max(ymax, 0.0) + margin + step / 2, step)
-    gx, gy = np.meshgrid(xs, ys)
-    if height.flat:
-        return Chart(float(xs[0]), float(ys[0]), step, gx.copy(), gy.copy())
-    ny, nx = gx.shape
-    z = height(np.stack([gx.ravel(), gy.ravel()], axis=1)).reshape(ny, nx)
-    p3 = np.stack([gx, gy, z], axis=-1)
+def _unfold_grid_py(p3: np.ndarray, si: int, sj: int) -> np.ndarray:
+    ny, nx = p3.shape[:2]
     placed = np.full((ny, nx, 2), np.nan)
-    si, sj = int(np.argmin(np.abs(ys))), int(np.argmin(np.abs(xs)))
-    si, sj = min(si, ny - 2), min(sj, nx - 2)
 
     def dist(a, b):
         return float(np.linalg.norm(p3[a] - p3[b]))
@@ -375,6 +388,31 @@ def unfold(height: HeightField, step: float = CHART_STEP_M, margin: float = CHAR
                     side = -np.sign(_cross(placed[e1] - placed[e0], placed[other] - placed[e0])) or 1.0
                     placed[new] = _apex(placed[e0], placed[e1], dist(e0, new), dist(e1, new), side=side)
                 queue.append((ni, nj, nk))
+    return placed
+
+
+def unfold(height: HeightField, step: float = CHART_STEP_M, margin: float = CHART_MARGIN_M) -> Chart:
+    """The chart by unfolding the surface over a grid from the vertex nearest the page's origin: the seed's first
+    triangle laid flat with its first edge along +x, then breadth first every triangle across a placed edge, its
+    third vertex placed from the edge's two by its 3D edge lengths, on the far side from the triangle already there.
+    A vertex keeps the first place it got (nearest the seed). Exact on a developable surface; on a doubly curved one
+    the walk's paths disagree by the curvature they enclose (millimetres over a palm), which is the print's own
+    stretch there."""
+    xmin, ymin, xmax, ymax = height.extent
+    xs = np.arange(min(xmin, 0.0) - margin, max(xmax, 0.0) + margin + step / 2, step)
+    ys = np.arange(min(ymin, 0.0) - margin, max(ymax, 0.0) + margin + step / 2, step)
+    gx, gy = np.meshgrid(xs, ys)
+    if height.flat:
+        return Chart(float(xs[0]), float(ys[0]), step, gx.copy(), gy.copy())
+    ny, nx = gx.shape
+    z = height(np.stack([gx.ravel(), gy.ravel()], axis=1)).reshape(ny, nx)
+    p3 = np.ascontiguousarray(np.stack([gx, gy, z], axis=-1), dtype=np.float64)
+    si, sj = int(np.argmin(np.abs(ys))), int(np.argmin(np.abs(xs)))
+    si, sj = min(si, ny - 2), min(sj, nx - 2)
+    if _native_mod is not None and hasattr(_native_mod, "unfold_grid"):
+        placed = _native_mod.unfold_grid(p3, si, sj)
+    else:
+        placed = _unfold_grid_py(p3, si, sj)
     # the seed vertex sits at the grid point nearest the origin: shift so that (0, 0) maps to (0, 0)
     offset = np.array([xs[sj], ys[si]])
     u = placed[..., 0] + offset[0]
@@ -421,6 +459,10 @@ class PageSurface:
 
     def __init__(self, base_from_page, height: HeightField | None = None, chart: Chart | None = None):
         self.base = np.asarray(base_from_page, float)
+        r = self.base[:3, :3]
+        self._page_from_base = np.eye(4)
+        self._page_from_base[:3, :3] = r.T
+        self._page_from_base[:3, 3] = -(r.T @ self.base[:3, 3])
         self.height = height or HeightField()
         self.chart = chart if chart is not None else unfold(self.height)
 
@@ -454,11 +496,17 @@ class PageSurface:
             local = local + np.asarray(offset_m, float).reshape(-1, 1) * n
         return (local @ self.base[:3, :3].T + self.base[:3, 3]), n @ self.base[:3, :3].T
 
+    def contains(self, point_base) -> bool:
+        """True when `point_base` lies over the fitted height field's measured support extent."""
+        local = self._page_from_base @ np.r_[np.asarray(point_base, float), 1.0]
+        x0, y0, x1, y1 = self.height.measured_extent
+        return bool(np.isfinite(local[:3]).all() and x0 <= local[0] <= x1 and y0 <= local[1] <= y1)
+
     def height_over(self, point_base) -> tuple[float, np.ndarray]:
         """(a base point's height over the surface along the normal under it, that unit normal in the base). A point
         over the page's plane past the field's extent is measured from that plane: nothing was measured
         there, and at the arm's rest it put the pen under the standoff of a skin on a holder (2026-10-08)."""
-        local = np.linalg.inv(self.base) @ np.r_[np.asarray(point_base, float), 1.0]
+        local = self._page_from_base @ np.r_[np.asarray(point_base, float), 1.0]
         x0, y0, x1, y1 = self.height.extent
         if not self.flat and not (x0 <= local[0] <= x1 and y0 <= local[1] <= y1):
             return float(local[2]), self.base[:3, 2].copy()
@@ -472,6 +520,29 @@ class PageSurface:
         on = self.flat | ((x0 <= local[:, 0]) & (local[:, 0] <= x1) & (y0 <= local[:, 1]) & (local[:, 1] <= y1))
         gaps = local[:, 2].copy()
         gaps[on] = self._feet(local[on])[1]
+        return gaps
+
+    def heights_over_extrapolated(self, points_base) -> np.ndarray:
+        """Normal heights over the surface for base points (N, 3): identical to `heights_over` inside
+        `self.height.extent`, and outside `extent` evaluates normal height over the spline's linear tangent
+        continuation `(local[:, 2] - h) / sqrt(1 + ||grad||^2)` instead of falling back to the flat `z = 0` plane."""
+        pts = np.asarray(points_base, float)
+        if pts.size == 0:
+            return np.zeros(0, dtype=float)
+        local = self._local(pts)
+        finite = np.isfinite(local).all(axis=1)
+        gaps = np.full(len(local), np.nan, dtype=float)
+        if not np.any(finite):
+            return gaps
+        x0, y0, x1, y1 = self.height.extent
+        on = finite & (self.flat | ((x0 <= local[:, 0]) & (local[:, 0] <= x1)
+                                    & (y0 <= local[:, 1]) & (local[:, 1] <= y1)))
+        if np.any(on):
+            gaps[on] = self._feet(local[on])[1]
+        off = finite & ~on
+        if np.any(off):
+            h, g = self.height.value_and_gradient(local[off, :2])
+            gaps[off] = (local[off, 2] - h) / np.sqrt(1.0 + np.sum(g ** 2, axis=1))
         return gaps
 
     def along(self, point_base, direction_base) -> tuple[np.ndarray, float]:
@@ -503,8 +574,7 @@ class PageSurface:
         return self.chart.to_chart(xy)[0], float(gap[0]), n[0] @ self.base[:3, :3].T
 
     def _local(self, points_base) -> np.ndarray:   # base points, (N, 3) or one, in the page frame
-        page_from_base = np.linalg.inv(self.base)
-        return np.atleast_2d(np.asarray(points_base, float)) @ page_from_base[:3, :3].T + page_from_base[:3, 3]
+        return np.atleast_2d(np.asarray(points_base, float)) @ self._page_from_base[:3, :3].T + self._page_from_base[:3, 3]
 
     def _feet(self, local: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """foot's fixed point for page-frame points (N, 3), each iterated until its own end: ((N, 2) the base-plane
@@ -530,8 +600,10 @@ class PageSurface:
                 if not going.any():
                     break
                 at, last = local[going], xy[going]
-                n = self.normals_page(last)
-                step = at[:, :2] - (at[:, 2] - self.height(last))[:, None] * n[:, :2] / np.maximum(n[:, 2], 1e-6)[:, None]
+                h, g = self.height.value_and_gradient(last)
+                n = np.column_stack([-g[:, 0], -g[:, 1], np.ones(len(g))])
+                n /= np.linalg.norm(n, axis=1, keepdims=True)
+                step = at[:, :2] - (at[:, 2] - h)[:, None] * n[:, :2] / np.maximum(n[:, 2], 1e-6)[:, None]
                 moved = np.linalg.norm(step - last, axis=1)
                 xy[going] = step
                 settled[going] = moved < FOOT_TOL_M

@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
+from scipy.spatial import cKDTree
 
 
 @dataclass(frozen=True)
@@ -433,3 +434,115 @@ class RayBVH:
                 lim,
             )
             best_slice[ray_ids] = np.minimum(best_slice[ray_ids], hits)
+
+
+def _unit_rows(vectors: np.ndarray) -> np.ndarray:
+    return vectors / np.maximum(1e-15, np.linalg.norm(vectors, axis=-1, keepdims=True))
+
+
+def _row_dot(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    return np.einsum("ij,ij->i", a, b)
+
+
+class SkinDistance:
+    """Nearest triangle distance and outward direction on an oriented skin.
+
+    Use the angle-weighted pseudonormal sign rule of Bærentzen and Aanæs
+    (2005). Interior is positive here. Requires nondegenerate, consistently
+    oriented triangles with a closed, nonintersecting surface in the query
+    region. A point query alone cannot certify containment of whole facets.
+    """
+
+    def __init__(self, mesh: TriMesh):
+        self.faces = faces = mesh.faces
+        self.tri = tri = mesh.triangles
+        centers, self.normals, areas = face_geometry(mesh)
+        if not len(faces) or np.any(areas <= 0):
+            raise ValueError("skin requires nondegenerate faces")
+        self.tree = cKDTree(mesh.vertices[np.unique(faces)])
+        self.edge = np.roll(tri, -1, axis=1) - tri
+        directions = _unit_rows(self.edge)
+        cosine = -(directions * np.roll(directions, 1, axis=1)).sum(axis=2)
+        angles = np.arccos(np.clip(cosine, -1, 1))
+        vertex_n = np.zeros_like(mesh.vertices, dtype=np.float64)
+        np.add.at(vertex_n, faces, angles[:, :, None] * self.normals[:, None])
+        self.vertex_n = _unit_rows(vertex_n)
+        edges = np.stack([faces, np.roll(faces, -1, axis=1)], axis=2).reshape(-1, 2)
+        _, labels = np.unique(np.sort(edges, axis=1), axis=0, return_inverse=True)
+        labels = labels.reshape(faces.shape)
+        edge_n = np.zeros((labels.max() + 1, 3))
+        np.add.at(edge_n, labels, np.broadcast_to(self.normals[:, None], tri.shape))
+        self.edge_n = _unit_rows(edge_n)[labels]
+
+        self.low, self.high = tri.min(axis=1), tri.max(axis=1)
+        radii = np.linalg.norm(tri - centers[:, None], axis=2).max(axis=1)
+        sizes = np.ceil(np.log2(radii.clip(.5)))
+        self.groups = []
+        for size in np.unique(sizes):
+            ids = np.flatnonzero(sizes == size)
+            self.groups.append((cKDTree(centers[ids]), ids, radii[ids].max()))
+
+    def _project(self, points: np.ndarray, ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Closest point and sign normal for each (point, candidate face) pair."""
+        normals = self.normals[ids]
+        tri = self.tri[ids]
+        projected = points - _row_dot(points - tri[:, 0], normals)[:, None] * normals
+        edges = self.edge[ids]
+        side = np.einsum("ijk,ik->ij", np.cross(edges, projected[:, None] - tri), normals)
+        # Outside or on an edge, project onto all three closed segments.
+        rows = np.flatnonzero(side.min(axis=1) <= 1e-10)
+        segments = edges[rows]
+        off = points[rows, None] - tri[rows]
+        t = np.clip((off * segments).sum(axis=2) / (segments**2).sum(axis=2), 0., 1.)
+        vectors = off - t[:, :, None] * segments
+        edge_id = np.argmin((vectors**2).sum(axis=2), axis=1)
+        local = np.arange(len(rows))
+        projected[rows] = points[rows] - vectors[local, edge_id]
+        normals[rows] = self.edge_n[ids[rows], edge_id]
+        param = t[local, edge_id]
+        endpoint = (param <= 1e-10) | (param >= 1. - 1e-10)
+        corners = (edge_id + (param > .5)) % 3
+        vertices = self.faces[ids[rows[endpoint]], corners[endpoint]]
+        normals[rows[endpoint]] = self.vertex_n[vertices]
+        return projected, normals
+
+    def _candidates(self, points: np.ndarray) -> np.ndarray:
+        # Any indexed skin vertex bounds the nearest surface distance from above.
+        # Add each size group's maximum radius to admit every possible closest face.
+        bound = self.tree.query(points)[0] + 1e-9
+        near = []
+        for tree, ids, radius in self.groups:
+            lists = tree.query_ball_point(points, bound + radius, return_sorted=False)
+            sizes = np.fromiter(map(len, lists), dtype=np.intp)
+            if not sizes.any():
+                continue
+            row = np.repeat(np.arange(len(points)), sizes)
+            face = ids[np.fromiter((j for group in lists for j in group), dtype=np.intp)]
+            gap = np.maximum(np.maximum(self.low[face] - points[row], points[row] - self.high[face]), 0.)
+            keep = _row_dot(gap, gap) <= bound[row]**2
+            near.append(np.stack((row[keep], face[keep])))
+        return np.hstack(near)
+
+    def _query(self, points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        row, face = self._candidates(points)
+        projected, normal = self._project(points[row], face)
+        delta = points[row] - projected
+        squared = _row_dot(delta, delta)
+        order = np.lexsort((face, squared, row))
+        best = order[np.r_[True, np.diff(row[order]) != 0]]
+        if len(best) != len(points):
+            raise ValueError("missing skin projection")
+        distance = np.sqrt(squared[best])
+        signed = np.where(_row_dot(delta[best], normal[best]) > 0, -distance, distance)
+        outward = normal[best]
+        clear = distance > 1e-10
+        outward[clear] = -delta[best[clear]] / signed[clear, None]
+        return signed, outward
+
+    def query(self, points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Signed distances in mm and outward unit vectors, in input order."""
+        depth, outward = np.empty(len(points)), np.empty_like(points, dtype=np.float64)
+        for start in range(0, len(points), 512):
+            chunk = slice(start, start + 512)
+            depth[chunk], outward[chunk] = self._query(points[chunk])
+        return depth, outward

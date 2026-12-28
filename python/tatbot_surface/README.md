@@ -53,7 +53,11 @@ A trace placement takes an integer face, three normalized finite numeric weights
 and a finite rotation in radians. Optional `size_mm` gives width and height in
 that order. Both dimensions and the trace step must be positive and finite.
 Boolean values in a placement's coordinates or dimensions raise
-`SurfaceTraceError`. `Developable.rays` evaluates section coordinates in float64
+`SurfaceTraceError`. The face, weights and rotation are checked before the
+patch cache is read, so a boolean or non-integer face is not served the chart
+of the integer it truncates to, and an oversized rotation is still
+`SurfaceTraceError` after that anchor has been unfolded.
+`Developable.rays` evaluates section coordinates in float64
 and `Developable.curvature` accepts array-like offsets alongside `wrap`.
 
 The ten-byte anatomy record stores inward-ray depth in `depth_to_bone_ray_01mm`

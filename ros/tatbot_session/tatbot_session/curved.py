@@ -4,9 +4,8 @@ A stroke that lowers the pen gets a start hold unless it can share one within 20
 XY vertices of the current and subsequent stroke ops. If the farthest lies more than 8 mm from the start being held,
 the executor holds that point first.
 Each hold reads the skin under the tip (gauge.measure with curved=True) and keeps the fitted patch (Frame.patch).
-Those patches, carried
-into the arm's base by the hold's pose and pinned at the tip (the camera's mounting moves them, the tip's place does
-not), are the surface's samples; the gauge's own points under the tips weigh most. tatbot_motion.surface fits the
+The hand-eye places patches in the arm base independently of the gauge's observed tip.
+Legacy gauges and explicit wrist turns anchor patches at the tip. The gauge's own points under the tips weigh most. tatbot_motion.surface fits the
 height field over the page set up through them. A flat page gives a flat field, which plans as the plane did.
 
 The wrist camera's mounting is turned a few degrees from its CAD pose, which turns every patch about its tip: it is
@@ -35,6 +34,8 @@ RIGID = {"skin_m": 0.002,         # the hover's skin about the tip this far off 
          "skin_stop_m": 0.0025,   # rise): a warning; its skin's part this far over it (deeper) or skin_stop_under_m
          "skin_stop_under_m": 0.005,   # under it: set up again (ArmExecutor._skin_watch: keys its way never count)
          "hover_frames": 5,       # depth frames at a curved hover stop, pooled (gauge.pool)
+         "skin_follow_m": 0.0,    # a drawing pen lifts by what its moving readings put the skin over the field past
+                                  # this band (ArmExecutor._follow_gap); 0: it keeps its plan
          # A stroke rides the skin its hover reads along its own path (skin_along, ride_profile), not one number: the
          # tiny heart's skin sank 1.2-1.3 mm on one lobe against the other under one field (2026-10-21)
          "profile_lower_m": 0.001,   # it goes at most this much under its plan where the skin reads under
@@ -52,6 +53,8 @@ RIGID = {"skin_m": 0.002,         # the hover's skin about the tip this far off 
 PATCH_POINTS = 1500       # each hold's surface points kept for the fit (a random subset, fixed seed)
 POINT_WEIGHT = 50.0       # a gauge point's weight against one patch point's
 TILT_SPREAD_M = 0.004     # hold-tip span along a principal axis below which its conjugate camera_tilt axis is
+TILT_MIN_ASPECT = 0.15    # minor/major hold-tip span ratio below which the conjugate tilt axis is regularized
+MAX_CAMERA_TILT_RAD = float(np.radians(5.0))   # physical bound on fitted camera_tilt (bench max ~3.7 deg)
                           # rank-deficient and ridge-regularized toward zero (at or above it: zero penalty)
 
 
@@ -68,6 +71,7 @@ def config(stack: dict) -> dict:
                          "normal (turn_pen true), 90 holds it square to the page (turn_pen false)")
     cfg.setdefault("pen_lean_deg", 90.0)
     cfg.setdefault("pen_lean_smooth_m", 0.0)
+    cfg.setdefault("dome", True)
     cfg.setdefault("source_replan_m", 0.0003)
     cfg.setdefault("source_follow", "goal")
     for key, value in WATCH.items():
@@ -132,17 +136,91 @@ def rotation(vector) -> np.ndarray:
     return np.eye(3) + np.sin(angle) * skew + (1.0 - np.cos(angle)) * skew @ skew
 
 
-def turn_path(arm: str) -> Path:
+def turn_path(arm: str, role: str = "") -> Path:
     """The session camera's calibrated turn, named by its role as its gauge file is (gauge.calibration_path)."""
     from tatbot_session import gauge
 
-    return gauge.camera_calibration("wrist-turn", arm)
+    return gauge.camera_calibration("wrist-turn", arm, role)
 
 
-def load_turn(arm: str) -> np.ndarray | None:
+def load_turn(arm: str, *, role: str = "") -> np.ndarray | None:
     """The wrist camera's calibrated turn (a rotation vector in its frame, rad), or None before one is adopted."""
-    path = turn_path(arm)
+    path = turn_path(arm, role)
     return np.asarray(json.loads(path.read_text())["turn_cam_rad"], float) if path.exists() else None
+
+
+def mount_from_camera(cal: dict | None) -> np.ndarray | None:
+    """Validated finite rigid 4x4 `tool_mount <- camera` from a wrist gauge calibration, or None."""
+    if not isinstance(cal, dict) or not ({"mount_from_camera", "tip_mount_m"} <= cal.keys()):
+        return None
+    raw = cal.get("mount_from_camera")
+    if raw is None or cal.get("tip_mount_m") is None:
+        return None
+    try:
+        mat = np.asarray(raw, float)
+    except (TypeError, ValueError):
+        return None
+    if mat.shape != (4, 4) or not np.isfinite(mat).all():
+        return None
+    rot = mat[:3, :3]
+    if not (np.allclose(rot.T @ rot, np.eye(3), atol=1e-3) and np.isclose(np.linalg.det(rot), 1.0, atol=1e-3)):
+        return None
+    if not np.allclose(mat[3], [0.0, 0.0, 0.0, 1.0], atol=1e-3):
+        return None
+    return mat
+
+
+def tool_mount_pose(kin, arm: str, q) -> np.ndarray | None:
+    """Finite 4x4 `base <- <arm>/tool_mount` from `kin.frame`, or None when unavailable."""
+    if kin is None or not arm or not hasattr(kin, "frame"):
+        return None
+    try:
+        mount = np.asarray(kin.frame(q, f"{arm}/tool_mount"), float)
+    except Exception:
+        return None
+    return mount if mount.shape == (4, 4) and np.isfinite(mount).all() else None
+
+
+def hand_eye_camera_pose(kin, arm: str, q, cal: dict | None, *, tcp=None) -> np.ndarray | None:
+    """Calibrated `base <- camera` from `<arm>/tool_mount` FK and `cal['mount_from_camera']`, or None.
+
+    Uses `kin.frame(q, f'{arm}/tool_mount') @ mount_from_camera` (exact even for angled tools whose TCP
+    rotation differs from `tool_mount`), falling back to `tcp[:3, :3]` orientation when `tool_mount`
+    is unavailable on a stub kinematics object.
+    """
+    mfc = mount_from_camera(cal)
+    if mfc is None:
+        return None
+    mount = tool_mount_pose(kin, arm, q)
+    if mount is not None:
+        return mount @ mfc
+    if tcp is None and kin is not None and hasattr(kin, "fk"):
+        try:
+            tcp = kin.fk(q)
+        except Exception:
+            tcp = None
+    if tcp is None:
+        return None
+    tcp_arr = np.asarray(tcp, float)
+    if tcp_arr.shape != (4, 4) or not np.isfinite(tcp_arr).all():
+        return None
+    out = np.eye(4, dtype=float)
+    out[:3, :3] = tcp_arr[:3, :3] @ mfc[:3, :3]
+    if cal.get("independent_hand_eye"):
+        return camera_from_tcp(tcp_arr, mfc, cal["tip_mount_m"])
+    tip_cam = None if cal is None else cal.get("tip_cam_m")
+    if tip_cam is not None:
+        out[:3, 3] = tcp_arr[:3, 3] - out[:3, :3] @ np.asarray(tip_cam, float)
+    else:
+        out[:3, 3] = tcp_arr[:3, 3] + tcp_arr[:3, :3] @ mfc[:3, 3]
+    return out
+
+
+def camera_from_tcp(tcp, mount_from_camera, tip_mount):
+    """Translation-only TCP offset fallback when the full tool mount FK is unavailable."""
+    mount = np.array(tcp, dtype=float, copy=True)
+    mount[:3, 3] -= mount[:3, :3] @ np.asarray(tip_mount, float)
+    return mount @ mount_from_camera
 
 
 def camera_pose(base_from_camera: np.ndarray, tip_cam, turn) -> np.ndarray:
@@ -168,9 +246,7 @@ def sample_patch(frame, most: int = 0) -> np.ndarray:
 
 def hold_patch(frame, cal: dict, base_from_camera: np.ndarray, tcp: np.ndarray, turn=None,
                most: int = 0) -> np.ndarray:
-    """A hold's surface points in the arm's base: the camera's frame carried by the hold's pose (FK and the camera's
-    mounting), then moved so that the gauge's tip lands on the arm's tip, where the gauge's points are pinned. With
-    the camera's calibrated `turn` (load_turn) the points are first turned by it about the tip, in the camera's frame."""
+    """Transform scene points by the hand-eye, or use the tip pivot for a legacy or explicit turn calibration."""
     pts = sample_patch(frame, most)
     if not len(pts):
         return np.zeros((0, 3))
@@ -178,6 +254,10 @@ def hold_patch(frame, cal: dict, base_from_camera: np.ndarray, tcp: np.ndarray, 
     if turn is not None:
         pts = (pts - tip) @ rotation(turn).T + tip
     rot, origin = base_from_camera[:3, :3], base_from_camera[:3, 3]
+    # An independent hand-eye places scene points directly. Explicit turns and old gauges
+    # still use the tip as their pivot. Gauge height always uses the observed tool tip.
+    if turn is None and cal.get("independent_hand_eye") and mount_from_camera(cal) is not None:
+        return pts @ rot.T + origin
     shift = np.asarray(tcp, float)[:3, 3] - (rot @ tip + origin)
     return pts @ rot.T + origin + shift
 
@@ -277,18 +357,19 @@ def _tilt_penalty(tips, hold, weights, spread_m: float = TILT_SPREAD_M) -> np.nd
     centered = xy - xy.mean(axis=0)
     _, _, vt = np.linalg.svd(centered, full_matrices=False)
     spans = (float(np.ptp(centered @ vt[0])), float(np.ptp(centered @ vt[1])))
-    if spans[0] >= spread_m and spans[1] >= spread_m:
+    min_spans = (spread_m, max(spread_m, TILT_MIN_ASPECT * spans[0]))
+    if spans[0] >= min_spans[0] and spans[1] >= min_spans[1]:
         return None
     penalty = np.zeros((2, 2))
     for k in (0, 1):
-        span = spans[1 - k]
-        if span < spread_m:
-            penalty += (w_sum * (spread_m - span) ** 2) * np.outer(vt[k], vt[k])
+        span, req = spans[1 - k], min_spans[1 - k]
+        if span < req:
+            penalty += (w_sum * (req - span) ** 2) * np.outer(vt[k], vt[k])
     return penalty
 
 
 def camera_tilt(points, patches, tips, extent=None, reject_m: float = 0.0008, rounds: int = 4,
-                spread_m: float = TILT_SPREAD_M):
+                spread_m: float = TILT_SPREAD_M, hold_turned: list[bool] | None = None):
     """The wrist camera's tilt (x, y rad, page frame) that brings the holds' skins together: each hold's patch is
     carried into the base by the camera's mounting and pinned at the tip, so a mounting turned by w turns every patch
     by w about its own tip, and two holds' skins then disagree where they overlap by w across their tips. Fitted with
@@ -296,52 +377,286 @@ def camera_tilt(points, patches, tips, extent=None, reject_m: float = 0.0008, ro
     (2026-10-07) the patches agreed on the skin's shape (radius 49-54 mm) and put its crest 3 mm off where the gauge
     points under the tips put it: a 3.4-3.7 deg turn about page y. When holds lack 2D spread (< spread_m along a
     principal axis, e.g. 2 or N collinear holds on a 1D program), the conjugate tilt axis is unidentifiable against
-    the spline's plane nullspace and is ridge-regularized toward zero (_tilt_penalty)."""
+    the spline's plane nullspace and is ridge-regularized toward zero (_tilt_penalty).
+
+    When `hold_turned` marks a subset of holds as already orientation-calibrated (e.g. per-hold PnP or hand-eye
+    turns), their tilt regressor columns are zeroed so `camera_tilt` only estimates the uncalibrated tilt on
+    unturned holds and never double-turns already-calibrated holds."""
     from tatbot_motion.surface import fit_fields
 
     pts, weights, hold = _gathered(points, patches)
     if len(np.unique(hold)) < 2:
         return np.zeros(2)
+    turned_mask = None
+    if hold_turned is not None:
+        turned_mask = np.asarray([bool(hold_turned[int(k)]) for k in hold], dtype=bool)
+        if turned_mask.all() or not any(not bool(hold_turned[k]) and len(p) for k, p in enumerate(patches)):
+            return np.zeros(2)
     d = pts[:, :2] - np.asarray(tips)[hold, :2]
+    extra = np.c_[-d[:, 1], d[:, 0]]
+    if turned_mask is not None and turned_mask.any():
+        extra[turned_mask] = 0.0
     if extent is None:
         extent = (*pts[:, :2].min(axis=0), *pts[:, :2].max(axis=0))
     penalty = _tilt_penalty(tips, hold, weights, spread_m)
-    return fit_fields(pts[:, 2], weights, [(np.arange(len(pts)), pts[:, :2], extent)], np.c_[-d[:, 1], d[:, 0]],
+    tilt = fit_fields(pts[:, 2], weights, [(np.arange(len(pts)), pts[:, :2], extent)], extra,
                       groups=hold, reject_m=reject_m, rounds=rounds, extra_penalty=penalty)[1]
+    if spread_m > 0.0 and (norm := float(np.linalg.norm(tilt))) > MAX_CAMERA_TILT_RAD:
+        tilt = tilt * (MAX_CAMERA_TILT_RAD / norm)
+    return tilt
 
 
-def fit(page: np.ndarray, holds: list[dict], extent=None, bounds=None, turned: bool = False, drawing=None):
+NOISY_PATCH_RMS_M = 0.0035   # local 12 mm plane RMS above which a hold's raw patch is dropped if >=2 cleaner holds exist
+
+
+def _patch_local_plane(patch: np.ndarray, radius_m: float = 0.012) -> tuple[np.ndarray | None, float]:
+    """(unit normal in page frame, local plane RMS m) for points within `radius_m` of `patch`'s median XY."""
+    if len(patch) < 20:
+        return None, float("nan")
+    med_xy = np.median(patch[:, :2], axis=0)
+    near = patch[np.linalg.norm(patch[:, :2] - med_xy, axis=1) < radius_m]
+    if len(near) < 20:
+        near = patch
+    mat = np.c_[near[:, 0], near[:, 1], np.ones(len(near))]
+    coef, _, _, _ = np.linalg.lstsq(mat, near[:, 2], rcond=None)
+    n = np.array([-float(coef[0]), -float(coef[1]), 1.0], dtype=float)
+    n /= float(np.linalg.norm(n))
+    rms = float(np.sqrt(np.mean((mat @ coef - near[:, 2]) ** 2)))
+    return n, rms
+
+
+def _prior_extent(pts: np.ndarray, extent, bounds, drawing):
+    if extent is not None:
+        return extent
+    pts_xy = pts[:, :2]
+    lo, hi = pts_xy.min(axis=0), pts_xy.max(axis=0)
+    if drawing is not None and len(drawing):
+        draw_xy = np.asarray(drawing, float).reshape(-1, 2)
+        lo = np.minimum(lo, draw_xy.min(axis=0) - 0.004)
+        hi = np.maximum(hi, draw_xy.max(axis=0) + 0.004)
+    if bounds is not None:
+        b = np.asarray(bounds, float)
+        lo, hi = np.maximum(lo, -b), np.minimum(hi, b)
+    return (float(lo[0]), float(lo[1]), float(hi[0]), float(hi[1]))
+
+
+def _fit_with_site_prior(prior, gathered, n_holds: int, extent, bounds, drawing, min_stiffness):
+    """Align `prior` to `gathered` points, fit a damped residual spline, and return (field, alone, aligned)."""
+    from tatbot_motion.site_prior import align_site_prior, fit_damped_residual
+    from tatbot_motion.surface import HeightField
+
+    fit_ext = _prior_extent(gathered[0], extent, bounds, drawing)
+    aligned = align_site_prior(prior, gathered[0], gathered[1])
+    prior_field = aligned.project(fit_ext)
+    res_pts = gathered[0].copy()
+    res_pts[:, 2] -= prior_field(res_pts[:, :2])
+    res_stiff = max(float(min_stiffness), 100.0) if min_stiffness is not None else 100.0
+    res_field = fit_damped_residual(res_pts, gathered[1], fit_ext, stiffness=res_stiff)
+    field = HeightField(res_field.extent, prior_field.coeffs + res_field.coeffs, res_field.stiffness)
+    alone = {}
+    if n_holds > 1:
+        for k in np.unique(gathered[2]):
+            rest = gathered[2] != k
+            if rest.any():
+                ak = fit_damped_residual(res_pts[rest], gathered[1][rest], fit_ext, stiffness=res_field.stiffness)
+                alone[int(k)] = HeightField(ak.extent, prior_field.coeffs + ak.coeffs, ak.stiffness)
+    return field, alone, aligned
+
+
+MAX_HOLD_SPREAD_M = 0.005   # failed gauge holds with frame spread past this are dropped when >= 2 clean holds exist
+
+
+def _fit_with_dome_prior(gathered, n_holds: int, extent, bounds, drawing, min_stiffness):
+    """Fit a robust sphere prior + stiff damped residual for curved dome surfaces (e.g. scalp) with sparse holds."""
+    from scipy.optimize import least_squares
+    from tatbot_motion.site_prior import fit_damped_residual
+    from tatbot_motion.surface import HeightField, fit_height
+
+    pts, weights = gathered[0], gathered[1]
+    fit_ext = _prior_extent(pts, extent, bounds, drawing)
+    p0 = pts.mean(axis=0)
+    x0 = np.array([float(p0[0]), float(p0[1]), float(p0[2]) - 0.085, 0.085], dtype=float)
+    sw = np.sqrt(np.maximum(weights, 1e-12))
+
+    def _res(x: np.ndarray) -> np.ndarray:
+        return sw * (np.linalg.norm(pts - x[:3], axis=1) - x[3])
+
+    sol = least_squares(
+        _res, x0, bounds=([-0.15, -0.15, -0.35, 0.055], [0.15, 0.15, 0.05, 0.25]),
+        loss="soft_l1", f_scale=0.002,
+    )
+    centre, radius = sol.x[:3], float(sol.x[3])
+    gx = np.linspace(fit_ext[0], fit_ext[2], 15)
+    gy = np.linspace(fit_ext[1], fit_ext[3], 15)
+    xx, yy = np.meshgrid(gx, gy)
+    zz = centre[2] + np.sqrt(np.maximum(1e-6, radius * radius - (xx - centre[0]) ** 2 - (yy - centre[1]) ** 2))
+    prior_field = fit_height(np.column_stack([xx.ravel(), yy.ravel(), zz.ravel()]), extent=fit_ext, stiffness=1.0)
+    res_pts = pts.copy()
+    res_pts[:, 2] -= prior_field(res_pts[:, :2])
+    res_stiff = max(float(min_stiffness), 200.0) if min_stiffness is not None else 200.0
+    res_field = fit_damped_residual(res_pts, weights, fit_ext, stiffness=res_stiff)
+    field = HeightField(res_field.extent, prior_field.coeffs + res_field.coeffs, res_field.stiffness)
+    alone = {}
+    if n_holds > 1:
+        for k in np.unique(gathered[2]):
+            rest = gathered[2] != k
+            if rest.any():
+                ak = fit_damped_residual(res_pts[rest], weights[rest], fit_ext, stiffness=res_field.stiffness)
+                alone[int(k)] = HeightField(ak.extent, prior_field.coeffs + ak.coeffs, ak.stiffness)
+    report = {"site": "dome", "radius_m": round(radius, 5), "centre_page_m": [round(float(v), 5) for v in centre]}
+    return field, alone, report
+
+
+def _resolve_prior(site_prior):
+    from tatbot_motion.site_prior import SitePrior, load_site_prior
+
+    if isinstance(site_prior, str) and site_prior.strip().lower() == "dome":
+        return "dome", None
+    if isinstance(site_prior, SitePrior):
+        return None, site_prior
+    if isinstance(site_prior, str):
+        return None, load_site_prior(site_prior)
+    return None, None
+
+
+def _dropped_hold_indices(hold_plane_rms: list[float], holds: list[dict]) -> list[int]:
+    hold_spreads = [float(h.get("spread_m", 0.0) or 0.0) for h in holds]
+    clean_count = sum(
+        1 for rms, sp in zip(hold_plane_rms, hold_spreads, strict=True)
+        if np.isfinite(rms) and rms <= NOISY_PATCH_RMS_M and sp <= MAX_HOLD_SPREAD_M
+    )
+    if clean_count < 2:
+        return []
+    return [
+        k for k, (rms, sp) in enumerate(zip(hold_plane_rms, hold_spreads, strict=True))
+        if (np.isfinite(rms) and rms > NOISY_PATCH_RMS_M) or sp > MAX_HOLD_SPREAD_M
+    ]
+
+
+def _fit_field_with_mode(dome_mode, prior, gathered, n_holds, extent, bounds, drawing, min_stiffness):
+    from tatbot_motion.surface import fit_height, held_out
+
+    if dome_mode == "dome" and len(gathered[0]):
+        return _fit_with_dome_prior(gathered, n_holds, extent, bounds, drawing, min_stiffness)
+    if prior is not None and len(gathered[0]):
+        field, alone, aligned = _fit_with_site_prior(prior, gathered, n_holds, extent, bounds, drawing, min_stiffness)
+        return field, alone, aligned.as_report()
+    field = fit_height(gathered[0], gathered[1], extent=extent,
+                       groups=gathered[2] if n_holds > 1 else None, min_stiffness=min_stiffness)
+    alone = held_out(*gathered, field) if n_holds > 1 else {}
+    return field, alone, None
+
+
+def _dome_extent(pts_xy: np.ndarray, drawing, extent, bounds) -> tuple[float, float, float, float]:
+    """Target `(xmin, ymin, xmax, ymax)` for a dome HeightField covering measured points and drawing."""
+    if extent is not None:
+        return tuple(float(v) for v in extent)
+    xy = pts_xy
+    if drawing is not None and len(drawing):
+        xy = np.vstack([xy, np.asarray(drawing, float).reshape(-1, 2)])
+    lo = xy.min(axis=0) - 0.003
+    hi = xy.max(axis=0) + 0.003
+    if bounds is not None:
+        bx, by = float(bounds[0]), float(bounds[1])
+        lo = np.maximum(lo, [-bx, -by])
+        hi = np.minimum(hi, [bx, by])
+    return float(lo[0]), float(lo[1]), float(hi[0]), float(hi[1])
+
+
+def _fit_field_and_loo(gathered, points, holds, extent, bounds, drawing, min_stiffness, dome_fit: bool):
+    """Fit an analytic dome cap when the skin is a convex dome, else fall back to the thin-plate spline."""
+    from tatbot_motion import dome
+    from tatbot_motion.surface import fit_height, held_out
+
+    pts, weights, hold_ids = gathered
+    cap = dome.fit_dome_cap(pts, weights) if dome_fit else None
+    if cap is not None:
+        measured_ext = (tuple(float(v) for v in extent) if extent is not None
+                        else (*map(float, pts[:, :2].min(axis=0)), *map(float, pts[:, :2].max(axis=0))))
+        field = cap.to_height_field(
+            _dome_extent(pts[:, :2], drawing, extent, bounds),
+            support_extent=measured_ext,
+        )
+        loo = []
+        for k, p in enumerate(points):
+            if not len(p) or len(holds) <= 1:
+                loo.append(float("nan"))
+                continue
+            rest = hold_ids != k
+            cap_k = dome.fit_dome_cap(pts[rest], weights[rest]) if rest.any() else None
+            loo.append(float(p[0, 2] - cap_k.height(p[0, :2])[0]) if cap_k is not None else float("nan"))
+        return field, loo, cap
+    field = fit_height(pts, weights, extent=extent,   # one hold's skin: its stiffness by points held out
+                       groups=hold_ids if len(holds) > 1 else None, min_stiffness=min_stiffness)
+    alone = held_out(*gathered, field) if len(holds) > 1 else {}   # each hold's point as the rest of them put it
+    loo = [float(p[0, 2] - alone[k](p[0, :2])[0]) if len(p) and k in alone else float("nan")
+           for k, p in enumerate(points)]
+    return field, loo, None
+
+
+def fit(page: np.ndarray, holds: list[dict], extent=None, bounds=None, turned: bool = False, drawing=None,
+        min_stiffness: float | None = None, site_prior=None, dome_fit: bool = True):
     """(HeightField over `page`, report) from holds [{"xy", "point" (base, or None), "patch" (N, 3 base), "tip" (base,
     or None)}]. A hold whose gauge point is None (its frames disagreed under the tip) gives its skin alone: the patch
     is the depth carried by the hold's pose, the point a quadric carried across the tip, and on the forearm's far
     flank the patches of the holds there were the field's only long baseline across the arm (2026-10-07).
     The wrist camera's turn: with `turned` the patches were turned by its calibration (hold_patch), and the turn left
     in them is fitted and reported, never applied; else (no calibration) it is fitted and taken out of each hold's
-    point and patch about its tip (camera_tilt). The report holds the turn, the field's stiffness (the bending
+    point and patch about its tip (camera_tilt). When `dome_fit` is True and the measured skin passes the convex
+    dome-cap screen (`tatbot_motion.dome.fit_dome_cap`), an analytic spherical/ellipsoidal dome cap is sampled onto
+    the `HeightField` over the drawing footprint so sparse holds do not flatten or extrapolate linearly over a curved
+    rim; flat, cylindrical, saddle, or under-constrained geometry falls back identically to the thin-plate spline.
+    The report holds the turn, the field's stiffness (the bending
     penalty the holds chose, tatbot_motion.surface: each hold held out in turn), each hold's skin's rms off the field
-    and its leave-one-out residual (the field fitted without that hold, held_out, at its point: at a corner an
-    extrapolation, so it is reported, never refused on).
+    and its leave-one-out residual (the field fitted without that hold, held_out, at its point: `curved.fit` itself
+    reports it without refusing, while initial curved-page set-up refuses gross single-hold outliers past
+    `SETUP_HOLD_LOO_BASE_M + SETUP_HOLD_LOO_SLOPE * d_near`).
     `bounds` (half width, half height): skin points past the print are left out, the mat beyond a skin's edge among
-    them. Its relief is along `drawing` ((N, 2) page points, the strokes'), else over the extent (relief_extent_m)."""
-    from tatbot_motion.surface import fit_height, held_out
-
+    them. Its relief is along `drawing` ((N, 2) page points, the strokes'), else over the extent (relief_extent_m).
+    With `site_prior` (a `SitePrior`, `"dome"`, or a body-site name resolved via `config/body-site-priors.json`),
+    the prior surface is aligned to the holds and the height field fits only the smooth residual over it,
+    preserving anatomical curvature where holds are sparse or one-sided."""
+    dome_mode, prior = _resolve_prior(site_prior)
     points = [_local(page, [h["point"]]) if h.get("point") is not None else np.zeros((0, 3)) for h in holds]
     patches = [_local(page, h["patch"]) if len(h["patch"]) else np.zeros((0, 3)) for h in holds]
     if bounds is not None:
         patches = [patch[(np.abs(patch[:, 0]) <= bounds[0]) & (np.abs(patch[:, 1]) <= bounds[1])] for patch in patches]
+    local_planes = [_patch_local_plane(patch) for patch in patches]
+    hold_plane_rms = [rms for _, rms in local_planes]
+    dropped_noisy = _dropped_hold_indices(hold_plane_rms, holds)
+    fit_patches = [np.zeros((0, 3)) if k in dropped_noisy else patch for k, patch in enumerate(patches)]
+    hold_turned = [bool(turned or h.get("turned") or h.get("pnp_turned") or h.get("hand_eye_turned"))
+                   for h in holds]
+    all_turned = bool(turned) or (
+        any(len(patch) for patch in fit_patches)
+        and all(ht for ht, patch in zip(hold_turned, fit_patches, strict=True) if len(patch))
+    )
     tilt = np.zeros(2)
     if len(holds) > 1 and all(h.get("tip") is not None for h in holds):   # one hold's skin turns with no other's
         tips = [_local(page, [h["tip"]])[0] for h in holds]
-        tilt = camera_tilt(points, patches, tips, extent)
-        if not turned:
-            points = [_turned(p, t, tilt) for p, t in zip(points, tips, strict=True)]
-            patches = [_turned(patch, t, tilt) for patch, t in zip(patches, tips, strict=True)]
-    gathered = _gathered(points, patches)
-    field = fit_height(gathered[0], gathered[1], extent=extent,   # one hold's skin: its stiffness by points held out
-                       groups=gathered[2] if len(holds) > 1 else None)
-    alone = held_out(*gathered, field) if len(holds) > 1 else {}   # each hold's point as the rest of them put it
-    loo = [float(p[0, 2] - alone[k](p[0, :2])[0]) if len(p) and k in alone else float("nan")
-           for k, p in enumerate(points)]
+        if all_turned:
+            tilt = camera_tilt(points, fit_patches, tips, extent)
+        else:
+            tilt = camera_tilt(points, fit_patches, tips, extent, hold_turned=hold_turned)
+            points = [p if ht else _turned(p, t, tilt) for p, t, ht in zip(points, tips, hold_turned, strict=True)]
+            fit_patches = [patch if ht else _turned(patch, t, tilt)
+                           for patch, t, ht in zip(fit_patches, tips, hold_turned, strict=True)]
+            patches = [patch if ht else _turned(patch, t, tilt)
+                       for patch, t, ht in zip(patches, tips, hold_turned, strict=True)]
+            local_planes = [_patch_local_plane(patch) for patch in patches]
+    gathered = _gathered(points, fit_patches)
+    prior_report = None
+    dome_cap = None
+    if (dome_mode == "dome" or prior is not None) and len(gathered[0]):
+        field, alone, prior_report = _fit_field_with_mode(
+            dome_mode, prior, gathered, len(holds), extent, bounds, drawing, min_stiffness,
+        )
+        loo = [float(p[0, 2] - alone[k](p[0, :2])[0]) if len(p) and k in alone else float("nan")
+               for k, p in enumerate(points)]
+    else:
+        field, loo, dome_cap = _fit_field_and_loo(
+            gathered, points, holds, extent, bounds, drawing, min_stiffness, dome_fit,
+        )
     residual = [float(p[0, 2] - field(p[0, :2])[0]) if len(p) else float("nan") for p in points]
     patch_rms = [float(np.sqrt(np.mean((patch[:, 2] - field(patch[:, :2])) ** 2))) if len(patch) else float("nan")
                  for patch in patches]
@@ -349,13 +664,38 @@ def fit(page: np.ndarray, holds: list[dict], extent=None, bounds=None, turned: b
                                 np.linspace(field.extent[1], field.extent[3], 9)), -1).reshape(-1, 2)
     heights = field(grid)
     along, gauged = None if drawing is None else field(drawing), [float(p[0, 2]) for p in points if len(p)]
-    report = {"stiffness": field.stiffness, "points": int(sum(len(p) + len(q) for p, q in zip(points, patches, strict=True))),
+    sample_xy = grid if drawing is None or not len(drawing) else np.asarray(drawing, float).reshape(-1, 2)
+    sample_grad = field.gradient(sample_xy)
+    sample_tilts = np.degrees(np.arctan(np.hypot(sample_grad[:, 0], sample_grad[:, 1])))
+    stroke_tilt_deg = [
+        round(float(np.median(sample_tilts)), 2),
+        round(float(np.percentile(sample_tilts, 90)), 2),
+        round(float(np.max(sample_tilts)), 2),
+    ]
+    hold_normal_err = []
+    for patch, (raw_n, _) in zip(patches, local_planes, strict=True):
+        if raw_n is None or not len(patch):
+            hold_normal_err.append(float("nan"))
+            continue
+        med_xy = np.median(patch[:, :2], axis=0).reshape(1, 2)
+        g = field.gradient(med_xy)[0]
+        fit_n = np.array([-float(g[0]), -float(g[1]), 1.0], dtype=float)
+        fit_n /= float(np.linalg.norm(fit_n))
+        hold_normal_err.append(float(np.degrees(np.arccos(np.clip(float(np.dot(raw_n, fit_n)), -1.0, 1.0)))))
+    surface_model = "site_prior" if prior_report is not None else ("spline" if dome_cap is None else dome_cap.model)
+    report = {"stiffness": field.stiffness, "surface_model": surface_model,
+              "dome": None if dome_cap is None else dome_cap.as_dict(),
+              "points": int(sum(len(p) + len(q) for p, q in zip(points, fit_patches, strict=True))),
               "holds": len(holds), "gauged": int(sum(len(p) for p in points)), "residual_m": _read(residual),
-              "loo_m": _read(loo), "patch_rms_m": _read(patch_rms), "relief_extent_m": float(np.ptp(heights)),
+              "loo_m": _read(loo), "patch_rms_m": _read(patch_rms), "hold_plane_rms_m": _read(hold_plane_rms),
+              "hold_normal_err_deg": _read(hold_normal_err), "stroke_tilt_deg": stroke_tilt_deg,
+              "dropped_noisy_patches": dropped_noisy,
+              "relief_extent_m": float(np.ptp(heights)),
               "relief_m": float(np.ptp(heights if along is None else along)), "extent": list(field.extent),
               "drawing_m": None if along is None else [float(along.min()), float(along.max())],
               "gauged_m": gauged and [min(gauged), max(gauged)], "camera_tilt_rad": [float(v) for v in tilt],
-              "turn": "calibrated" if turned else "fitted"}
+              "turn": "calibrated" if all_turned else "fitted",
+              **({"site_prior": prior_report} if prior_report is not None else {})}
     return field, report
 
 
@@ -413,26 +753,44 @@ def _over(surface, skin_base) -> tuple[np.ndarray, np.ndarray]:
     return local[:, :2], (local[:, 2] - surface.height(local[:, :2])) / np.sqrt(1.0 + np.sum(grad ** 2, axis=1))
 
 
+def _skin_at_over(at: np.ndarray, over: np.ndarray, xy: np.ndarray, near_m: float, *, tree=None) -> np.ndarray:
+    """Median of `over` within `near_m` of each 2D point in `xy` using a cKDTree over `at`."""
+    from scipy.spatial import cKDTree
+
+    xy = np.atleast_2d(np.asarray(xy, float))
+    out = np.full(len(xy), np.nan)
+    if not len(at) or not len(xy):
+        return out
+    kd = cKDTree(at) if tree is None else tree
+    radius = float(np.nextafter(float(near_m), 0.0))
+    for k, idx in enumerate(kd.query_ball_point(xy, radius)):
+        if len(idx) >= PROFILE_POINTS:
+            out[k] = float(np.median(over[idx]))
+    return out
+
+
 def _skin_at(surface, skin_base, xy, near_m: float) -> np.ndarray:
     out = np.full(len(xy), np.nan)
     if not len(np.reshape(skin_base, (-1, 3))) or not len(xy):
         return out
     at, over = _over(surface, skin_base)
-    for k, p in enumerate(xy):
-        near = np.sum((at - p) ** 2, axis=1) < near_m ** 2
-        if near.sum() >= PROFILE_POINTS:
-            out[k] = float(np.median(over[near]))
-    return out
+    return _skin_at_over(at, over, xy, near_m)
 
 
-def lent_off(surface, own_base, lent_base, near_m: float) -> float | None:
+def lent_off(surface, own_base, lent_base, near_m: float, *, own_over=None, lent_over=None, lent_tree=None) -> float | None:
     """How far a borrowed frame's skin stands off the stroke's own hover's skin where both read it (the median, over
     up to 300 of the own skin's points, of the borrowed skin within near_m less the own point's); None with under 20
     compared. The own views always read the 8-20 mm ring about the tip the skin watch reads."""
-    own = np.asarray(own_base, float).reshape(-1, 3)
-    own = own[np.linspace(0, len(own) - 1, min(300, len(own))).astype(int)] if len(own) else own
-    xy, mine = _over(surface, own)
-    diff = _skin_at(surface, lent_base, xy, near_m) - mine
+    if own_over is None:
+        own = np.asarray(own_base, float).reshape(-1, 3)
+        own = own[np.linspace(0, len(own) - 1, min(300, len(own))).astype(int)] if len(own) else own
+        xy, mine = _over(surface, own)
+    else:
+        xy, mine = own_over
+    if lent_over is None:
+        diff = _skin_at(surface, lent_base, xy, near_m) - mine
+    else:
+        diff = _skin_at_over(lent_over[0], lent_over[1], xy, near_m, tree=lent_tree) - mine
     return float(np.nanmedian(diff)) if np.isfinite(diff).sum() >= 20 else None
 
 
@@ -468,7 +826,10 @@ class Ridden:
     surface's own, so only the strokes it is planned for lift by it (ArmExecutor._ridden)."""
 
     def __init__(self, surface, path, extra):
+        from scipy.spatial import cKDTree
+
         self.surface, self.path, self.extra = surface, np.asarray(path, float), np.asarray(extra, float)
+        self._tree = cKDTree(self.path) if len(self.path) else None
 
     def __getattr__(self, name: str):
         if name.startswith("__") and name.endswith("__"):
@@ -484,7 +845,9 @@ class Ridden:
 
     def at(self, uv) -> np.ndarray:
         uv = np.atleast_2d(np.asarray(uv, float))
-        return self.extra[np.argmin(np.sum((uv[:, None, :] - self.path[None, :, :]) ** 2, axis=2), axis=1)]
+        if self._tree is None:
+            return np.zeros(len(uv), float)
+        return self.extra[self._tree.query(uv)[1]]
 
     def lift(self, uv, offset_m: float = 0.0):
         points, normals = self.surface.lift(uv, offset_m)
@@ -607,7 +970,7 @@ class WarpedSurface:
 
     @property
     def extent(self):
-        return self.surface.height.extent
+        return _support_extent(self.surface)
 
     @property
     def flat(self) -> bool:
@@ -634,6 +997,9 @@ class WarpedSurface:
         n_live = n_s[0]
         return uv, float((p - pt_s[0]) @ n_live), n_live
 
+    def contains(self, point_base) -> bool:
+        return self.surface.contains(self.warp.unapply_nonrigid_over_rigid(point_base))
+
     def height_over(self, point_base) -> tuple[float, np.ndarray]:
         if self.warp._alpha is None:
             return self.surface.height_over(self.warp.unapply_nonrigid_over_rigid(point_base))
@@ -654,6 +1020,39 @@ class WarpedSurface:
             xy, _, _ = self.surface._feet(local[on])
             pt_s, n_s = self.lift(self.surface.chart.to_chart(xy), 0.0)
             gaps[on] = np.einsum("ij,ij->i", pts[on] - pt_s, n_s)
+        return gaps
+
+    def heights_over_extrapolated(self, points_base) -> np.ndarray:
+        pts = np.asarray(points_base, float)
+        if pts.size == 0:
+            return np.zeros(0, dtype=float)
+        pts = np.atleast_2d(pts)
+        p_rigid = self.warp.unapply_nonrigid_over_rigid(pts)
+        if self.warp._alpha is None:
+            return self.surface.heights_over_extrapolated(p_rigid)
+        local = self.surface._local(p_rigid)
+        finite = np.isfinite(local).all(axis=1) & np.isfinite(pts).all(axis=1)
+        gaps = np.full(len(local), np.nan, dtype=float)
+        if not np.any(finite):
+            return gaps
+        x0, y0, x1, y1 = self.surface.height.extent
+        on = finite & (self.surface.flat | ((x0 <= local[:, 0]) & (local[:, 0] <= x1)
+                                            & (y0 <= local[:, 1]) & (local[:, 1] <= y1)))
+        if np.any(on):
+            xy, _, _ = self.surface._feet(local[on])
+            pt_s, n_s = self.lift(self.surface.chart.to_chart(xy), 0.0)
+            gaps[on] = np.einsum("ij,ij->i", pts[on] - pt_s, n_s)
+        off = finite & ~on
+        if np.any(off):
+            h, g = self.surface.height.value_and_gradient(local[off, :2])
+            n_loc = np.column_stack([-g[:, 0], -g[:, 1], np.ones(len(g))])
+            n_loc /= np.linalg.norm(n_loc, axis=1, keepdims=True)
+            pt_loc = np.column_stack([local[off, :2], h])
+            rot = self.surface.base[:3, :3]
+            pt_rigid = pt_loc @ rot.T + self.surface.base[:3, 3]
+            n_rigid = n_loc @ rot.T
+            pt_live, n_live = self.warp.apply_nonrigid_over_rigid(pt_rigid, n_rigid)
+            gaps[off] = np.einsum("ij,ij->i", pts[off] - pt_live, n_live)
         return gaps
 
     def along(self, point_base, direction_base) -> tuple[np.ndarray, float]:
@@ -695,22 +1094,33 @@ def page_skin(page: dict, used: np.ndarray):
     return PageSurface(np.asarray(used, float), HeightField.from_dict(field))
 
 
+def _support_extent(surface):
+    """Measured-data support rectangle for `surface`, independent of any drawing-extended evaluation grid."""
+    height = getattr(surface, "height", None)
+    if height is not None:
+        measured = getattr(height, "measured_extent", None)
+        if measured is not None:
+            return measured
+        return height.extent
+    return getattr(surface, "extent", None)
+
+
 def _fitted_skin(surface, points):
-    """Base points and page-plane coordinates supported by the fitted height field."""
+    """Base points and page-plane coordinates supported by the fitted height field's measured extent."""
     pts = np.asarray(points, float).reshape(-1, 3)
     xy = _local(surface.base, pts)[:, :2]
-    extent = getattr(surface, "extent", None)
-    if extent is None:
-        extent = surface.height.extent
+    extent = _support_extent(surface)
     inside = np.all((xy >= extent[:2]) & (xy <= extent[2:]), axis=1)
     return pts[inside], xy[inside]
 
 
-def _ring_gap(surface, pts) -> float | None:
+def _ring_gap(surface, pts, *, extrapolated: bool = False) -> float | None:
     if len(pts) < 50:
         return None
     pts = pts[np.linspace(0, len(pts) - 1, min(200, len(pts))).astype(int)]
-    return float(np.median(surface.heights_over(pts)))
+    eval_fn = (getattr(surface, "heights_over_extrapolated", surface.heights_over)
+               if extrapolated else surface.heights_over)
+    return float(np.median(eval_fn(pts)))
 
 
 def skin_gap(surface, points) -> float | None:
@@ -722,22 +1132,23 @@ def skin_gap(surface, points) -> float | None:
 def stopped_gaps(surface, points) -> tuple[float | None, float | None]:
     """Fitted gap and an independent whole-ring stop check on the same exposure.
     When the entire ring is in extent, the fitted median already covers every point.
+    The whole-ring check evaluates out-of-extent points against the extrapolated surface rather than
+    the flat base plane.
     """
     if surface is None or points is None:
         return None, None
     ring = np.asarray(points, float).reshape(-1, 3)
     inside, _ = _fitted_skin(surface, ring)
     fitted = _ring_gap(surface, inside)
-    whole = None if len(inside) == len(ring) else _ring_gap(surface, ring)
+    whole = None if len(inside) == len(ring) else _ring_gap(surface, ring, extrapolated=True)
     return fitted, whole
 
 
-def _fit_skin_plane(xy: np.ndarray, h: np.ndarray, min_points: int = 50) -> tuple[float, float] | None:
-    """Fit a robust plane ``h ≈ c0 + c1*x + c2*y`` over skin residuals ``(xy, h)``.
-
-    Starts with OLS, then trims depth-edge / glossy-sticker outliers beyond ``max(3 * MAD_sigma, 0.5 mm)``
-    and refits when enough well-spread inliers remain. Clean planar patches keep all points identically to OLS.
-    """
+def _fit_skin_plane_inliers(
+    xy: np.ndarray, h: np.ndarray, min_points: int = 50
+) -> tuple[tuple[float, float], np.ndarray] | None:
+    """Fit a robust plane ``h ≈ c0 + c1*x + c2*y`` over skin residuals ``(xy, h)``, returning
+    ``((c1, c2), used_mask)`` where ``used_mask`` marks the exact points retained by the final fit."""
     from tatbot_session import geometry
 
     if len(xy) < min_points or float(np.min(np.ptp(xy, axis=0))) < geometry.TILT_SPAN_M:
@@ -752,7 +1163,20 @@ def _fit_skin_plane(xy: np.ndarray, h: np.ndarray, min_points: int = 50) -> tupl
     n_keep = int(np.count_nonzero(keep))
     if min_points <= n_keep < len(xy) and float(np.min(np.ptp(xy[keep], axis=0))) >= geometry.TILT_SPAN_M:
         coef = np.linalg.lstsq(design[keep], h[keep], rcond=None)[0]
-    return float(coef[1]), float(coef[2])
+        used = keep
+    else:
+        used = np.ones(len(xy), dtype=bool)
+    return (float(coef[1]), float(coef[2])), used
+
+
+def _fit_skin_plane(xy: np.ndarray, h: np.ndarray, min_points: int = 50) -> tuple[float, float] | None:
+    """Fit a robust plane ``h ≈ c0 + c1*x + c2*y`` over skin residuals ``(xy, h)``.
+
+    Starts with OLS, then trims depth-edge / glossy-sticker outliers beyond ``max(3 * MAD_sigma, 0.5 mm)``
+    and refits when enough well-spread inliers remain. Clean planar patches keep all points identically to OLS.
+    """
+    fitted = _fit_skin_plane_inliers(xy, h, min_points=min_points)
+    return None if fitted is None else fitted[0]
 
 
 def skin_tilt(surface, points) -> float | None:

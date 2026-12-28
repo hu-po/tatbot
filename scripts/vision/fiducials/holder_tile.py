@@ -81,24 +81,6 @@ def detector(t: Tile, min_side_px: float = 10.0, *, upsample: bool = False):
     return _detector(t.family, t.ids, min_side_px, upsample=upsample)
 
 
-def small_markers(t: Tile) -> bool:
-    """Whether the overhead reads this tile upsampled."""
-    return min(t.sides_m.values()) < SMALL_MARKER_M
-
-
-def overhead_group_reading(family: str, ids: frozenset[int], *, small: bool):
-    """Detector and contrast for overhead reads of these IDs at the same marker scale."""
-    return {
-        "det": _detector(family, ids, min_side_px=6.0, upsample=small),
-        "contrast": SMALL_CONTRAST if small else SKIN_CONTRAST,
-    }
-
-
-def overhead_reading(t: Tile) -> dict:
-    """Detector and contrast settings for overhead reads of this tile."""
-    return overhead_group_reading(t.family, t.ids, small=small_markers(t))
-
-
 def find_all(image: np.ndarray, t: Tile, det=None, roi_xyxy=None, *, contrast=SKIN_CONTRAST, only=None) -> list:
     """Detect all reads of this tile's codes in `image`."""
     return (det or detector(t)).detect("tile", skin_gray(image, contrast), 0, roi_xyxy, only=only)

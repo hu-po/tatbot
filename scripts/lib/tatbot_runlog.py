@@ -80,12 +80,6 @@ DEFAULT_CONFIG = {
     "prune_budget_s": 20,
     "default": {"class": "text", "keep_days": 90, "keep_runs": 500},
     "workflows": {
-        "rollout": {"class": "text", "keep_days": 90, "keep_runs": 500},
-        "rollout_async": {"class": "text", "keep_days": 90, "keep_runs": 500},
-        "teleop": {"class": "text", "keep_days": 90, "keep_runs": 500},
-        "record": {"class": "text", "keep_days": 90, "keep_runs": 200},
-        "tune": {"class": "text", "keep_days": 30, "keep_runs": 100},
-        "train": {"class": "text", "keep_days": 180, "keep_runs": 200},
         "vision": {"class": "media", "keep_days": 7, "keep_runs": 5},
         "calib": {"class": "media", "keep_days": 30, "keep_runs": 20},
         "selftest": {"class": "text", "keep_days": 1, "keep_runs": 5},
@@ -992,24 +986,36 @@ def _inside_run(run_dir: Path, path: Path) -> bool:
             and not any((run_dir / p).is_symlink() for p in rel.parents))
 
 
-def _strip_media(run_dir: Path, workflow: str, policy: dict, meta: dict, dry_run: bool,
-                 verbose: bool) -> dict | None:
-    """Delete one run's `media` paths and keep the rest of it. The marker goes in last, so a crash
-    part way leaves the remainder for the next prune and never claims a strip that did not finish."""
+def _pattern_matches(run_dir: Path, pattern: str):
+    """The pattern's matches in the run. One that ends in `/` selects directories only, so `*/` takes a
+    run's directories and leaves the files beside them. Stated here: pathlib honours it from 3.11 on."""
+    found = run_dir.glob(pattern.rstrip("/"))
+    return (path for path in found if path.is_dir()) if pattern.endswith("/") else found
+
+
+def _strip_stage(run_dir: Path, workflow: str, policy: dict, meta: dict, dry_run: bool,
+                 verbose: bool, stage: str, taken: set[Path]) -> dict | None:
+    """Delete the paths one stage names in one run (`media`, or later its `record`) and keep the rest of it.
+    The marker goes in last, so a crash part way leaves the remainder for the next prune and never claims
+    a strip that did not finish. `taken` is what another stage took from this run in the same pass: a dry
+    run, which deletes nothing, must not count those bytes again."""
     # A glob can descend through a linked chunk or scenario, or step out with `..`. Never unlink through it.
     matches = dict.fromkeys(
-        path for pattern in policy.get("media", ()) if _safe_media_pattern(pattern)
-        for path in run_dir.glob(pattern) if _inside_run(run_dir, path))
+        path for pattern in policy.get(stage, ()) if _safe_media_pattern(pattern)
+        for path in _pattern_matches(run_dir, pattern) if _inside_run(run_dir, path))
     # A selected directory already covers every match beneath it.
-    paths = [path for path in matches if matches.keys().isdisjoint(path.parents)]
+    covered = matches.keys() | taken
+    paths = [path for path in matches if path not in taken and covered.isdisjoint(path.parents)]
     if not paths:
         return None
+    taken.update(paths)
     size = sum(_dir_size(path) if path.is_dir() and not path.is_symlink() else path.lstat().st_size for path in paths)
     entry = {"run_id": run_dir.name, "workflow": workflow, "bytes": size,
              "status": meta.get("status"), "ended_at": meta.get("ended_at")}
     if dry_run:
         if verbose:
-            print(f"prune: WOULD strip {run_dir.name} ({workflow}, {_human(size)} of media)", file=sys.stderr)
+            print(f"prune: WOULD strip {run_dir.name} ({workflow}, {_human(size)} of {stage})",
+                  file=sys.stderr)
         return entry
     try:
         for path in paths:
@@ -1018,12 +1024,12 @@ def _strip_media(run_dir: Path, workflow: str, policy: dict, meta: dict, dry_run
             else:
                 path.unlink()
         _atomic_write_json(run_dir / "meta.json",
-                           {**meta, "media_pruned_at": _iso(), "media_bytes_freed": size})
+                           {**meta, f"{stage}_pruned_at": _iso(), f"{stage}_bytes_freed": size})
     except Exception as exc:
         print(f"prune: failed to strip {run_dir}: {exc}", file=sys.stderr)
         return None
     if verbose:
-        print(f"prune: stripped {run_dir.name} ({workflow}, {_human(size)} of media, "
+        print(f"prune: stripped {run_dir.name} ({workflow}, {_human(size)} of {stage}, "
               f"ended {entry['ended_at']}, status {entry['status']})", file=sys.stderr)
     return entry
 
@@ -1064,8 +1070,10 @@ def _remove_run(run_dir: Path, workflow: str, meta: dict | None, cfg: dict, dry_
     return entry
 
 
-def _media_retention_days(policy: dict, meta: dict) -> float:
-    days = float(policy["media_days"])
+def _stage_days(policy: dict, meta: dict, stage: str) -> float:
+    """The age at which a run loses this stage's paths; 0 keeps them. Under `media_only` a run that failed or
+    did not complete waits for `failed_media_days` at either stage, and for good where that is unset."""
+    days = float(policy[f"{stage}_days"])
     if not policy.get("media_only"):
         return days
     status = meta.get("status")
@@ -1079,7 +1087,7 @@ def _media_retention_days(policy: dict, meta: dict) -> float:
 
 
 def _strip_if_aged(run_dir: Path, root: Path, workflow: str, policy: dict, cfg: dict,
-                   dry_run: bool, verbose: bool) -> dict | None:
+                   dry_run: bool, verbose: bool, stage: str, taken: set[Path]) -> dict | None:
     if _path_not_deletable(run_dir, root, workflow):
         return None
     with contextlib.ExitStack() as stack:
@@ -1097,26 +1105,38 @@ def _strip_if_aged(run_dir: Path, root: Path, workflow: str, policy: dict, cfg: 
         meta = _read_meta(run_dir)
         if _meta_not_deletable(meta, cfg):
             return None
-        days = _media_retention_days(policy, meta)
+        days = _stage_days(policy, meta, stage)
         if not days or _age_days(meta) < days:
             return None
-        return _strip_media(run_dir, workflow, policy, meta, dry_run, verbose)
+        return _strip_stage(run_dir, workflow, policy, meta, dry_run, verbose, stage, taken)
 
 
-def _strip_aged_media(runs: list[Path], root: Path, workflow: str, policy: dict, cfg: dict, deadline: float,
-                      dry_run: bool, verbose: bool, references: set[str]) -> list[dict]:
-    """Strip unpinned media past its age window and outside the newest media_keep_runs."""
-    if policy.get("enabled") is False or not policy.get("media_days"):
+STRIP_STAGES = ("record", "media")
+"""What a run loses before the run itself goes, each at its own `<stage>_days` and outside the newest
+`<stage>_keep_runs`: its `media` early (frames, bags), its `record` later (what its scores were computed
+from). The later stage is tried first: a record usually holds its media, and one pass then takes both."""
+
+
+def _strip_aged(runs: list[Path], root: Path, workflow: str, policy: dict, cfg: dict, deadline: float,
+                dry_run: bool, verbose: bool, references: set[str]) -> list[dict]:
+    """Strip each stage's paths from unpinned runs past its age window and outside its count window."""
+    if policy.get("enabled") is False:
         return []
+    outside = {stage: {run.name for run in runs[:-int(policy.get(f"{stage}_keep_runs", 0)) or None]}
+               for stage in STRIP_STAGES if policy.get(f"{stage}_days")}
     stripped = []
-    for run_dir in runs[:-int(policy.get("media_keep_runs", 0)) or None]:
+    for run_dir in runs:
         if time.time() > deadline:
             break
         if run_dir.name in references:
             continue
-        entry = _strip_if_aged(run_dir, root, workflow, policy, cfg, dry_run, verbose)
-        if entry:
-            stripped.append(entry)
+        taken: set[Path] = set()
+        for stage, names in outside.items():
+            if run_dir.name not in names:
+                continue
+            entry = _strip_if_aged(run_dir, root, workflow, policy, cfg, dry_run, verbose, stage, taken)
+            if entry:
+                stripped.append(entry)
     return stripped
 
 
@@ -1125,10 +1145,10 @@ def prune(workflow: str, cfg: dict | None = None, dry_run: bool = True,
           *, root: Path | None = None, references: set[str] | None = None) -> list[dict]:
     """Delete the oldest runs of one workflow past its retention policy.
 
-    `media_days` takes a run's heavy `media` paths long before keep_days takes the run, so the small
-    files a citation or a debug session reads outlive them. keep_days and keep_runs stay the whole-run
-    rule on purpose: a config lands under a stack still running older code, which ignores the media
-    keys and must find nothing new to delete.
+    `media_days` takes a run's heavy `media` paths long before keep_days takes the run, and `record_days`
+    what its results were computed from, so the small files a citation or a debug session reads outlive
+    them. keep_days and keep_runs stay the whole-run rule on purpose: a config lands under a stack still
+    running older code, which ignores the media and record keys and must find nothing new to delete.
 
     Runs `adopt` moved in from another log root (an ADOPTED marker) are held to
     the "adopted" policy among themselves, never counted against the
@@ -1174,7 +1194,7 @@ def prune(workflow: str, cfg: dict | None = None, dry_run: bool = True,
             removed.append(entry)
     excluded = adopted | {entry["run_id"] for entry in removed}
     own = [p for p in candidates if p.name not in excluded]
-    return removed + _strip_aged_media(own, root, workflow, policies[False], cfg, deadline, dry_run, verbose, cited)
+    return removed + _strip_aged(own, root, workflow, policies[False], cfg, deadline, dry_run, verbose, cited)
 
 
 ADOPTED = "ADOPTED"

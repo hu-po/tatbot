@@ -39,7 +39,7 @@ def read_report(directory: Path) -> dict:
     return json.loads(path.read_text()) if path.is_file() else {}
 
 
-def describe(directory: Path, report: dict, catalog: dict) -> dict:
+def describe(report: dict, catalog: dict) -> dict:
     return {"recipe": recipe(report, catalog), "canvas_mm": report.get("canvas_mm")}
 
 
@@ -49,7 +49,7 @@ def enrich(designs: dict, corpus: Path, catalog: dict, assets: dict) -> None:
     reports = {did: read_report(root / did) for did in designs}
     for did, design in designs.items():
         if report := reports[did]:
-            design.update(describe(root / did, report, catalog))
+            design.update(describe(report, catalog))
 
     # Non-study alternates are opt-in via the uploaded asset and must come from the same original image.
     for directory in sorted(root.glob("*~*")):
@@ -64,5 +64,5 @@ def enrich(designs: dict, corpus: Path, catalog: dict, assets: dict) -> None:
         designs[did].setdefault("renditions", []).append({
             "id": directory.name, "label": label.replace("-", " "),
             "views": {"drawn": f"/_blob/{assets[key]}"}, **measured(report),
-            **describe(directory, report, catalog),
+            **describe(report, catalog),
         })

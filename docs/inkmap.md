@@ -1,7 +1,7 @@
 ---
 summary: Inkmap places tattoo source art on an MHR/SOMA body and exports a brief for the art pipeline
 tags: [web, design, preview]
-updated: 2026-11-23
+updated: 2026-12-17
 audience: [artist, dev, contributor]
 ---
 
@@ -97,54 +97,43 @@ body assets no longer match the source cannot be uploaded:
 
 ## The editor
 
-The editor is canvas-first: the body fills the stage, and one contextual panel beside it — a dock on desktop, a stacked tray
-on touch screens up to 768 px; a desktop window dragged narrow keeps
-its dock — shows only the step at hand:
+Inkmap opens directly into **Chat Studio** (`/`), combining the 3D studio scene (body, support furniture, and synced sim2 rig geometry with Rig QA / Setup Guide overlays) with conversational InkLang placement, manual click-to-place, design import, and brief/card/backup export. Secondary views are `/?showcase=1` (procedural pose gallery) and `/?replay=1` (local body-pose replay).
 
-- **Choose** — the library (six recent or curated thumbnails, **Browse all**,
-  **Import art**). Art imported in this session comes first; a fresh project
-  shows the stock collection in manifest order, not an invented recency.
-- **Place** — the chosen art and one instruction: click or tap the body,
-  or describe a location. The ghost under the pointer is judged by the same
-  atlas and geometry rules commit applies, and turns red where a spot is
-  unsupported, so nothing looks placeable and is then refused.
-- **Adjust** — width in mm, rotation in degrees, mirror, **Accept** and
-  **Cancel** in one toolbar (under the body on desktop, in the tray on
-  phones), beside dragging and the on-body ↻ ↔ handles. Reopening an accepted
-  tattoo is the same state; Cancel restores its accepted values exactly and
-  one Accept is one undo step. **Draw earlier** and **Draw later** set the
-  order, and **Download source image** returns the art's own bytes.
-- **Ready** — the placement list, **Add artwork**, **Export brief**, **Placement card**.
+Placements use the same InkLang and atlas rules whether entered by phrase ("on the left forearm") or clicked on the body; ambiguous phrases present concrete candidates before committing. Width in mm, rotation, mirror, and draw order are adjustable before accepting; accepted placements export as a **Tattoo brief (JSON)**, **Placement card (HTML)**, **Project backup (JSON)**, or v7 **placement file**. Inkmap holds no robot strokes (see [fit and cost](#fit-and-cost)).
 
-**Adjust** also says what the chosen size means downstream ([below](#fit-and-cost)).
+Keyboard shortcuts: `Enter` accepts (outside inputs/buttons), `Escape` cancels placement, `Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` undoes/redoes.
 
-Either order works: art first and then a place, or a location sentence
-first ("on the left forearm") and then art. An ambiguous sentence ("on the
-thigh") lists concrete candidates and waits for a choice; nothing places until
-one is taken. The stock body path is three primary actions — choose, place,
-accept — with the body and the primary action on screen together at every
-tested viewport (390×844, 522×900, 1440×900, and short heights).
+### Rig QA evidence
 
-**File** holds the project (name, local save status, **Open project…**) and
-every download, named by what it holds: **Tattoo brief (JSON)**, each placed
-design's art and size for the art pipeline; **Source image**, the selected
-design's original file; **Placement card (HTML)**; **Mockup image (JPEG)**, the
-current view of the body; **Project backup (JSON)**; and, under *Advanced*, the
-v7 **placement file** and loading one. A refusal is reported beside the action
-that produced it, in the stage's one message region and in the menu. **View**
-holds **Inspect simulated stroke**, the camera presets, pose, skin tone, atlas,
-neutral light and the quality overlay; Undo/Redo and Fit/Focus stay in the bar. **New project**
-under File replaces the current project with an empty one after a confirmation
-that names what it holds; the library, pose and skin tone stay.
+The Rig QA badge counts completed, failed, and incomplete practice-skin draws
+as well as sticker-clearance refusals. Expand it for the evidence ID and the
+reasons the runs were flagged. The count describes the recorded setups and tools. The adjacent
+feasibility grade describes the simulator's recommended setup.
 
-Inkmap edits body placements only. The paper pad and cylinder editors were
-removed (2026-11-02), and so were stroke artwork, layer sets, Generate and the
-study review: Inkmap holds no strokes.
+On a development checkout, ingest a directory of retained draw runs:
 
-Keyboard: Enter accepts (never from inside a field or on a focused button),
-Escape closes a menu first, then an expanded tray, then cancels the edit;
-A/D rotate and W/S resize; Ctrl/Cmd+Z undoes. Closing a menu returns focus to
-its button.
+```sh
+tatbot art studio-scene --empirical-logs "$draw_runs"
+```
+
+The command accepts finished physical constellation draws compiled with a known
+site and the `silicon_skin` substrate. The public aggregate carries an evidence
+ID. The matching private bundle lives under `rig-qa-evidence/<evidence ID>` in
+the run-log root and records each source run and input file digest. It includes
+the program, recorded setup and available telemetry used for scoring. Keep the
+bundle with the rest of the private run evidence. Preserve the original run
+directory names when gathering the input logs.
+
+To reproduce a published count, open that bundle and score its saved inputs:
+
+```sh
+tatbot art studio-scene --empirical-logs "$bundle/runs" \
+  --empirical-out "$scratch/summary.json" --out "$scratch/studio-scene.json"
+cmp "$bundle/summary.json" "$scratch/summary.json"
+```
+
+This replays the badge scoring offline. A full robot or camera replay uses its
+own run inputs and calibration.
 
 ### Source art
 
@@ -356,15 +345,6 @@ refusals still decide whether an edit can be accepted. The yellow ruler is the
 authored physical width, not a pixel scale or a claim about reachable tool
 motion.
 
-On phones and tablets up to 768 px the panel is a tray stacked under the stage
-rather than a drawer over it, so the two never overlap: its working height
-follows its content up to about 45% of the viewport, it expands to most of the
-screen for browsing a full library, and it collapses to a handle to give the
-body the room. Each new step reopens it to its working size, so Accept is never
-behind a collapsed handle. The body stands alone in the viewport: no floor
-grid and no bed, chair or armrest props. Neutral inspection lighting is a view
-toggle.
-
 ### Pose showcase
 
 The guided view uses the production Three.js renderer and the tracked
@@ -393,7 +373,8 @@ status` is the health probe from any node (`--space` for the hosted one); and
 image is art Inkmap can import; the editor does not call the service itself.
 
 Inkgen is also a small product of its own, with optional fal, Google Gemini
-and OpenAI providers. Its page, providers, key handling, local configuration
+and OpenAI providers, and FLUX.2 [klein] on the serving machine itself through
+stable-diffusion.cpp. Its page, providers, key handling, local configuration
 and response format are in `web/inkgen/README.md`, which is also the Space's
 landing page.
 
@@ -458,7 +439,7 @@ tatbot inkgen deploy -- --artifact-dir ~/tatbot-release/inkgen-rc
 ```
 
 Preparation copies exactly the payload the Space runs — `app.py`, `contracts.py`,
-`configuration.py`, `provider_http.py`, `providers.py`, `engine.py`,
+`configuration.py`, `provider_http.py`, `providers.py`, `klein.py`, `engine.py`,
 `serving.py`, `fake_engine.py`, `batch.py`, `idle.py`,
 `requirements.txt`, `README.md` — stamps it
 with `build.json` naming the source commit, imports the model-free half from the
@@ -515,13 +496,14 @@ on SOMA's indexed mid topology. Standing neutral (arms hanging at the sides) is
 the editor default; the palms-down T-pose in the GLB is the canonical
 rest-surface reference. The tattoo-session pose set is supine on a bed, prone on a bed,
 reclined with the legs on the chair rest, and reclined with either arm lowered
-onto an armrest. The
+onto an armrest. `supine-leg-externally-rotated-left` and `-right` turn one hip
+outward over a small knee roll with the shoulders raised, for an ultrasound scan
+of the groin, inner thigh and inner shin. The area behind the knee needs a prone pose. The
 pose control bakes the pose into the geometry used for display, raycasts, and
-decals. The editor's pose picker, in the body panel and under View, offers
-standing, reclined seated and reclined with either arm supported, the session pose
-for an arm tattoo; supine, prone and `left-fist-reference` stay in the catalog for
-the showcase and offline consumers, and a project that already holds one keeps it.
-Skin tone sits beside the pose picker. No support prop is drawn. InkLang resolution and region
+decals. The pose picker offers standing and all poses with fitted supports.
+The fist reference remains available for offline work and existing projects.
+Studio draws the same fitted pads the simulator uses. Named ultrasound views
+share the same pose catalog (`config/inkmap/body-poses.json`). InkLang resolution and region
 charts remain tied to the canonical rest surface. Placement anchors name that
 unchanged rest-surface face and barycentric coordinates; the preview applies
 the same anchor to the posed geometry.
@@ -530,10 +512,8 @@ Named joint/support constraints live in
 `config/body-models/mhr-soma-v1/poses.json`. The deterministic reference GLB,
 expanded posed-face cache, upstream not-skin exclusion mask, and
 `config/inkmap/body-poses.json` catalog are checked in so normal browser
-development does not need licensed source assets. There is no regeneration
-tool in the tree: the bake (`web/inkmap/tools/export-soma.py`) ran on the
-deleted ManiSkill simulator's body model and is in git history, and
-`scripts/check body-single-path` still refuses an authoring-sheet edit the
+development does not need licensed source assets. The body bake writes them, and
+`scripts/check body-single-path` refuses an authoring-sheet edit the
 catalog does not carry. The browser renders
 chart-clipped triangles from an intrinsic rest-surface unfold and replays the
 same face/barycentric addresses on posed vertices; a chart overlap or

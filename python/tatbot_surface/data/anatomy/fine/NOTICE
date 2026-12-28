@@ -3,7 +3,7 @@ NOTICE — Derived Per-Face Body Anatomy Asset
 
 Asset files: mhr-soma-v1.lod-8mm.anatomy.bin, mhr-soma-v1.lod-8mm.lod.npz, mhr-soma-v1.lod-8mm.lod.json
 Mesh SHA-256: 34381914ced0baf51b6720730c57e1bf694ae28740b9b27782e94599e4f3ee64
-Payload SHA-256: bdcb9ea3b70e4d76cbd0a93b6e84814966f76cb0282236911accb58bc96b3b8c
+Payload SHA-256: c82b2fa984ec8a4cea35ef7a14bdd6fb08bfe13713d4515a4b8d5644f29d8f50
 Authority: prior_only (starting-settings and measurement prior; never a motion limit)
 
 Upstream Attribution
@@ -11,10 +11,14 @@ Upstream Attribution
 Credit: BodyParts3D, © The Database Center for Life Science licensed under CC Attribution 4.0 International
 Source: BodyParts3D 4.0 (isa_BP3D_4.0_obj_99)
 URL: https://dbarchive.biosciencedbc.jp/data/bodyparts3d/LATEST/isa_BP3D_4.0_obj_99.zip
-Archive SHA-256: 40665852c49f218326590e204db91064a1ecfc3c6f8cbd7bbbcaac62c7cd409e
+Archive SHA-256: ac7d9ab0b3d75b4c75445f0f39e3782f309bbb321d2191f449773107ae504793
 Element files used: 499 (individual SHA-256 digests recorded in canonical manifest mhr-soma-v1.anatomy.json)
 License: CC-BY-4.0 (https://dbarchive.biosciencedbc.jp/en/bodyparts3d/lic.html)
-License verified: 2026-11-22
+License verified: 2026-12-13
+
+Distal Arm Registration
+-----------------------
+After joint alignment and spline fitting, the forearm and hand donor tissues were deformed toward the inside of the skin. Treat backing class and vein distance here as low-confidence priors even on faces with a confident bone estimate. See the canonical validation record.
 
 Cutaneous Nerve Corridors (Authored Prior)
 ------------------------------------------

@@ -3,7 +3,7 @@
 
 New calibration (the target names the physical arm's tag set):
 
-    python scripts/vision/export_wrist_tags.py SESSION/robot_world.json --write --target xarm_cube
+    python scripts/vision/export_wrist_tags.py SESSION/robot_world.json --write --target xarm_hub
 
 Repository consistency, every target that declares a layout:
 
@@ -31,11 +31,12 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/lib"))
-from tatbot_paths import bootstrap  # noqa: E402
+from tatbot_paths import bootstrap
 
 bootstrap()
 import arm_model  # noqa: E402
-from fiducials import load_inventory  # noqa: E402
+import hub_layout  # noqa: E402
+from fiducials import load_inventory, viewer_asset_stem  # noqa: E402
 from urdf_wrist_blocks import (  # noqa: E402
     DEFAULT_TARGET,
     END_MARKER,
@@ -73,11 +74,21 @@ def target_urdf(inventory, target: str) -> Path:
 
 
 def marker_asset_relpath(family: str, tag_id: int, edge_m: float) -> str:
-    edge_mm = edge_m * 1000
-    if not float(edge_mm).is_integer():
-        raise ValueError(f"viewer assets require an integer-mm black edge, got {edge_mm:g}")
-    short_family = family.removeprefix("apriltag_")
-    return f"meshes/tags/{short_family}_{tag_id:03d}_{int(edge_mm)}mm/tag.glb"
+    return f"meshes/tags/{viewer_asset_stem(family, tag_id, edge_m)}/tag.glb"
+
+
+def layout_tag(wrist, tag_id: int, ee_from_tag: list) -> dict:
+    """One tag's layout entry: its transform from the parent frame, and its own black edge when the inventory gives
+    it one (edge_m_by_id). Every other tag's edge is the layout's edge_m, the target's."""
+    entry = {"ee_from_tag": ee_from_tag}
+    if tag_id in wrist.edge_m_by_id:
+        entry["edge_m"] = wrist.edge_m_by_id[tag_id]
+    return entry
+
+
+def layout_tag_edge_m(record: dict, entry: dict) -> float:
+    """A layout tag's black edge: its own edge_m, else the layout's."""
+    return float(entry.get("edge_m", record["edge_m"]))
 
 
 def utcnow() -> str:
@@ -101,6 +112,21 @@ def _empty_pending_layout(record, require_calibrated):
             and not record.get("tags"))
 
 
+def _validate_tag_transform(tag_id, entry: dict) -> None:
+    transform = np.asarray(entry.get("ee_from_tag"), dtype=np.float64)
+    if transform.shape != (4, 4) or not np.isfinite(transform).all():
+        raise ValueError(f"tag {tag_id} parent_from_tag must be a finite 4x4 matrix")
+    if not np.allclose(transform[3], [0, 0, 0, 1], atol=1e-9):
+        raise ValueError(f"tag {tag_id} parent_from_tag has an invalid homogeneous row")
+    if not np.allclose(transform[:3, :3].T @ transform[:3, :3], np.eye(3), atol=1e-5):
+        raise ValueError(f"tag {tag_id} parent_from_tag rotation is not orthonormal")
+
+
+def _validate_tag_edge(tag_id, entry: dict, record: dict, wrist) -> None:
+    if abs(layout_tag_edge_m(record, entry) - wrist.edge_of(int(tag_id))) > 1e-9:
+        raise ValueError(f"wrist layout edge of tag {tag_id} does not match canonical inventory")
+
+
 def validate_record(record: dict, inventory, *, require_calibrated: bool, target: str = DEFAULT_TARGET,
                     allow_stale_hash: bool = False) -> None:
     wrist = inventory.target(target)
@@ -111,9 +137,7 @@ def validate_record(record: dict, inventory, *, require_calibrated: bool, target
     if not wrist.parent_frame:
         raise ValueError("canonical wrist target has no parent_frame")
     if record.get("parent_frame") != wrist.parent_frame:
-        raise ValueError(
-            f"wrist layout parent_frame must be {wrist.parent_frame}"
-        )
+        raise ValueError(f"wrist layout parent_frame must be {wrist.parent_frame}")
     if abs(float(record.get("edge_m", 0)) - wrist.edge_m) > 1e-9:
         raise ValueError("wrist layout edge does not match canonical inventory")
     declared = tuple(int(tag_id) for tag_id in record.get("target_ids", ()))
@@ -125,13 +149,8 @@ def validate_record(record: dict, inventory, *, require_calibrated: bool, target
     if tag_ids != set(declared) and not _empty_pending_layout(record, require_calibrated):
         raise ValueError(f"wrist layout tag transforms must be exactly {list(declared)}")
     for tag_id, entry in record.get("tags", {}).items():
-        transform = np.asarray(entry.get("ee_from_tag"), dtype=np.float64)
-        if transform.shape != (4, 4) or not np.isfinite(transform).all():
-            raise ValueError(f"tag {tag_id} parent_from_tag must be a finite 4x4 matrix")
-        if not np.allclose(transform[3], [0, 0, 0, 1], atol=1e-9):
-            raise ValueError(f"tag {tag_id} parent_from_tag has an invalid homogeneous row")
-        if not np.allclose(transform[:3, :3].T @ transform[:3, :3], np.eye(3), atol=1e-5):
-            raise ValueError(f"tag {tag_id} parent_from_tag rotation is not orthonormal")
+        _validate_tag_transform(tag_id, entry)
+        _validate_tag_edge(tag_id, entry, record, wrist)
 
 
 def quality_gate(solved: dict, wrist) -> None:
@@ -207,7 +226,7 @@ def record_from_solve(solved: dict, source: Path, inventory, target: str = DEFAU
             )
         # The schema-2 key is retained for Python/Rust wire compatibility;
         # parent_frame defines what the historical `ee` token means.
-        tags[str(tag_id)] = {"ee_from_tag": parent_from_tag.tolist()}
+        tags[str(tag_id)] = layout_tag(wrist, int(tag_id), parent_from_tag.tolist())
     record = {
         "schema_version": 2,
         "calibration_status": "calibrated",
@@ -250,7 +269,7 @@ def normalize_existing(record: dict, inventory, target: str = DEFAULT_TARGET) ->
         # which the remaining checks establish.
         validate_record(record, inventory, require_calibrated=True, target=target, allow_stale_hash=True)
     tags = {
-        str(tag_id): {"ee_from_tag": record["tags"][str(tag_id)]["ee_from_tag"]}
+        str(tag_id): layout_tag(wrist, tag_id, record["tags"][str(tag_id)]["ee_from_tag"])
         for tag_id in wrist.ids
     } if record.get("tags") else {}
     normalized = {
@@ -289,7 +308,7 @@ def render_urdf_block(
         lines.append(END_MARKER)
         return "\n".join(lines) + "\n"
     for tag_id, entry in sorted(record["tags"].items(), key=lambda item: int(item[0])):
-        numeric_id = int(tag_id)
+        mesh = marker_asset_relpath(family, int(tag_id), layout_tag_edge_m(record, entry))
         transform = np.asarray(entry["ee_from_tag"], dtype=np.float64)
         roll, pitch, yaw = rpy_extrinsic_xyz(transform[:3, :3])
         x, y, z = transform[:3, 3]
@@ -297,8 +316,8 @@ def render_urdf_block(
             [
                 f'  <link name="{prefix}/wrist_tag{tag_id}">',
                 '    <visual>',
-                '      <origin rpy="0 0 0" xyz="0 0 0.0002"/>',
-                f'      <geometry><mesh filename="{marker_asset_relpath(family, numeric_id, record["edge_m"])}"/></geometry>',
+                f'      <origin rpy="0 0 0" xyz="0 0 {hub_layout.TAG_LIFT_M:g}"/>',
+                f'      <geometry><mesh filename="{mesh}"/></geometry>',
                 f'      <material name="fiducial_{tag_id}"><color rgba="1 1 1 1"/></material>',
                 '    </visual>',
                 '  </link>',
@@ -332,7 +351,7 @@ def check(layout_path: Path, urdf_path: Path, inventory, target: str = DEFAULT_T
         # candidate copy (<capture>/candidate-config/urdf/<arm>.urdf) names
         # them by the same relative path and is only ever adopted onto that
         # URDF, so the repository's assets satisfy it too.
-        relpath = marker_asset_relpath(spec.family, tag_id, spec.edge_m)
+        relpath = marker_asset_relpath(spec.family, tag_id, spec.edge_of(tag_id))
         if not any((base / relpath).is_file() for base in (urdf_path.parent, REPO / "urdf")):
             raise ValueError(f"missing viewer marker asset {urdf_path.parent / relpath}")
     expected = replace_urdf_block(
@@ -361,7 +380,7 @@ def main() -> int:
     parser.add_argument("robot_world", nargs="?", type=Path)
     parser.add_argument("--inventory", type=Path, default=REPO / "config" / "fiducials.json")
     parser.add_argument("--target", default=DEFAULT_TARGET,
-                        help="fiducial target (physical arm's tag set); default: `xarm_cube`")
+                        help="fiducial target (physical arm's tag set); default: `xarm_hub`")
     parser.add_argument("--layout", type=Path, default=None,
                         help="layout file (default: the target's declared layout)")
     parser.add_argument("--urdf", type=Path, default=None, help="URDF (default: the target's arm's)")

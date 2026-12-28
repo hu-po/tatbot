@@ -1,7 +1,7 @@
 """Joint centres (metres, Tatbot axes) from the pinned MHR reference identity.
 
 SOMA 0.3.0 mid, zero catalogue rotations, Hips at the origin.
-Generated from the rest joints of bake_env/s06_soma_bake.py with the catalogue
+Generated from the rest joints of the body bake with the catalogue
 identity.json. Pair public_joint_names[1:] with the Tatbot-axis joint rows
 and round to seven decimal places. The first name omitted is the virtual Root.
 """

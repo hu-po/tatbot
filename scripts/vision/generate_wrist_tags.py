@@ -14,7 +14,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from fiducials import load_inventory
+from fiducials import load_inventory, viewer_asset_stem
 from fiducials.detector import tag_dictionary
 from PIL import Image
 
@@ -24,19 +24,23 @@ VIEWER_TEXTURE_MODULE_PX = 100
 
 
 def render_sheet(target, ids):
+    """One row per tag, each at its own black edge (a spare at the target's edge_m), its label under it."""
     dictionary = tag_dictionary(target.family)
     modules = dictionary.markerSize + 2
-    tag_mm = target.edge_m * 1000
-    tag_px = round(tag_mm * MM)
-    margin_px = round(tag_px / modules)
     label_px = round(10 * MM)
-    cell = tag_px + 2 * margin_px
-    sheet = np.full((len(ids) * (cell + label_px) + label_px,
-                     cell + 2 * label_px), 255, np.uint8)
-    for row, tag_id in enumerate(ids):
+    rows = []
+    for tag_id in ids:
+        tag_mm = target.edge_of(tag_id) * 1000
+        tag_px = round(tag_mm * MM)
+        rows.append((tag_id, tag_mm, tag_px, round(tag_px / modules)))
+    widest = max(tag_px + 2 * margin_px for _, _, tag_px, margin_px in rows)
+    height = sum(tag_px + 2 * margin_px + label_px for _, _, tag_px, margin_px in rows) + label_px
+    sheet = np.full((height, widest + 2 * label_px), 255, np.uint8)
+    top = label_px
+    for tag_id, tag_mm, tag_px, margin_px in rows:
         marker = cv2.aruco.generateImageMarker(dictionary, tag_id, modules * 120)
         marker = cv2.resize(marker, (tag_px, tag_px), interpolation=cv2.INTER_NEAREST)
-        y = label_px + row * (cell + label_px) + margin_px
+        y = top + margin_px
         x = label_px + margin_px
         sheet[y:y + tag_px, x:x + tag_px] = marker
         label = f"{target.family.removeprefix('apriltag_')} {tag_id} | black {tag_mm:g} mm | 100%"
@@ -44,15 +48,17 @@ def render_sheet(target, ids):
                          cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 1, 2)[0][0])
         cv2.putText(sheet, label, (label_px, y + tag_px + margin_px + round(4 * MM)),
                     cv2.FONT_HERSHEY_SIMPLEX, font_scale, 0, 2)
+        top += tag_px + 2 * margin_px + label_px
     return sheet
 
 
+def edges_mm(target, ids) -> str:
+    """The tags' distinct black edges in millimetres, for a message: 46, or 15/19.5 for a target of two sizes."""
+    return "/".join(f"{edge * 1000:g}" for edge in sorted({target.edge_of(tag_id) for tag_id in ids}))
+
+
 def viewer_asset_name(target, tag_id):
-    family = target.family.removeprefix("apriltag_")
-    edge_mm = target.edge_m * 1000
-    if not float(edge_mm).is_integer():
-        raise ValueError(f"viewer assets require an integer-mm black edge, got {edge_mm:g}")
-    return f"{family}_{tag_id:03d}_{int(edge_mm)}mm"
+    return viewer_asset_stem(target.family, tag_id, target.edge_of(tag_id))
 
 
 def render_viewer_texture(target, tag_id):
@@ -75,7 +81,8 @@ def write_viewer_asset(target, tag_id, assets_dir):
     texture, black_modules = render_viewer_texture(target, tag_id)
     output = assets_dir / viewer_asset_name(target, tag_id)
     output.mkdir(parents=True, exist_ok=True)
-    full_edge_m = target.edge_m * (black_modules + 2) / black_modules
+    edge_m = target.edge_of(tag_id)
+    full_edge_m = edge_m * (black_modules + 2) / black_modules
     half = full_edge_m / 2
     encoded = BytesIO()
     Image.fromarray(texture).save(encoded, format="PNG")
@@ -145,13 +152,13 @@ def write_viewer_asset(target, tag_id, assets_dir):
     )
     (output / "tag.glb").write_bytes(glb)
     (output / "tag.png").write_bytes(png)
-    print(f"wrote {output}: {target.family} id {tag_id}, black edge {target.edge_m * 1000:g} mm")
+    print(f"wrote {output}: {target.family} id {tag_id}, black edge {edge_m * 1000:g} mm")
 
 
 def main():
     inventory = load_inventory()
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('--target', choices=sorted(inventory.targets), default='xarm_cube')
+    ap.add_argument('--target', choices=sorted(inventory.targets), default='xarm_hub')
     ap.add_argument('--ids', help='comma-separated configured target or spare ids')
     ap.add_argument('--output', type=Path)
     ap.add_argument(
@@ -176,7 +183,7 @@ def main():
         f'{args.target}-tags-{target.family.removeprefix("apriltag_")}.png')
     output.parent.mkdir(parents=True, exist_ok=True)
     Image.fromarray(render_sheet(target, ids)).save(output, dpi=(DPI, DPI))
-    print(f'wrote {output}: 300 DPI / 100%, caliper black square {target.edge_m * 1000:g} mm')
+    print(f'wrote {output}: 300 DPI / 100%, caliper black square {edges_mm(target, ids)} mm')
 
 
 if __name__ == '__main__':

@@ -299,13 +299,9 @@ def _face_smooth_normals(
     return face_keys, smooth
 
 
-def anchor_frame(vertices: np.ndarray, face: int, barycentric, rotation_rad: float = 0.0):
-    face = _validate_face(face, len(vertices))
-    bary = _validate_barycentric(barycentric)
-    rotation_rad = _validate_rotation(rotation_rad)
-    verts = np.asarray(vertices)
+def _unit_anchor_normal(verts: np.ndarray, face: int, bary: np.ndarray) -> np.ndarray:
+    """Smooth normal at the barycentric point, or the face normal when that sum cancels."""
     face_keys, vertex_normals = _face_smooth_normals(verts, face)
-    point = bary @ verts[face]
     normal = sum(bary[i] * vertex_normals[face_keys[i]] for i in range(3))
     if np.dot(normal, normal) < 1e-12:
         triangle = verts[face]
@@ -314,6 +310,11 @@ def anchor_frame(vertices: np.ndarray, face: int, barycentric, rotation_rad: flo
     if not math.isfinite(normal_length) or normal_length <= 1e-20:
         raise SurfaceTraceError("surface_coordinate_invalid: degenerate face normal")
     normal /= normal_length
+    return normal
+
+
+def _chart_axes(normal: np.ndarray, rotation_rad: float) -> tuple[np.ndarray, np.ndarray]:
+    """Unit chart axes. World +z, then +x, then +y, rotated about the normal."""
     up = np.array([0.0, 0.0, 1.0])
     v = up - np.dot(up, normal) * normal
     if np.dot(v, v) < 1e-8:
@@ -325,6 +326,17 @@ def anchor_frame(vertices: np.ndarray, face: int, barycentric, rotation_rad: flo
          + normal * np.dot(normal, v) * (1 - np.cos(rotation_rad)))
     u = np.cross(v, normal)
     u /= np.linalg.norm(u)
+    return u, v
+
+
+def anchor_frame(vertices: np.ndarray, face: int, barycentric, rotation_rad: float = 0.0):
+    face = _validate_face(face, len(vertices))
+    bary = _validate_barycentric(barycentric)
+    rotation_rad = _validate_rotation(rotation_rad)
+    verts = np.asarray(vertices)
+    point = bary @ verts[face]
+    normal = _unit_anchor_normal(verts, face, bary)
+    u, v = _chart_axes(normal, rotation_rad)
     return point, normal, u, v
 
 
@@ -454,18 +466,21 @@ def unfold_body_patch(
     """Unfold connected SOMA faces around an anchor into an isometric chart."""
     if not _positive_finite(radius_m):
         raise SurfaceTraceError("patch radius must be positive")
+    face = _validate_face(anchor.face, len(rig.rest_vertices))
+    bary = _validate_barycentric(anchor.barycentric)
+    rotation = _validate_rotation(rotation_rad)
+    radius = float(radius_m)
     rig_key = _rig_cache_key(rig)
-    patch_key = (rig_key, int(anchor.face), tuple(float(b) for b in anchor.barycentric),
-                 float(rotation_rad), float(radius_m)) if rig_key is not None else None
+    bary_key = (float(bary[0]), float(bary[1]), float(bary[2]))
+    patch_key = (rig_key, face, bary_key, rotation, radius) if rig_key is not None else None
     if patch_key is not None and patch_key in _PATCH_CACHE:
         _PATCH_CACHE.move_to_end(patch_key)
         return _PATCH_CACHE[patch_key]
     vertices = np.asarray(rig.rest_vertices, dtype=np.float64)
-    face = _validate_face(anchor.face, len(vertices))
     keys, adjacent = _cached_topology(vertices, rig_key)
-    seed_uv = _seed_triangle_uv(vertices, face, anchor.barycentric, rotation_rad)
+    seed_uv = _seed_triangle_uv(vertices, face, bary_key, rotation)
     unfolded, seams = _unfold_disk(
-        keys, vertices, adjacent, face, seed_uv, radius_m,
+        keys, vertices, adjacent, face, seed_uv, radius,
     )
 
     ordered_faces = sorted(unfolded)

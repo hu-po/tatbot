@@ -28,14 +28,30 @@ import { artTexture, renderTexture } from "../core/art-image.ts";
 import type { Placement } from "../core/schema.ts";
 import { AtlasIndex, parseAtlas, validateExclusionMask, type RegionRef } from "../core/atlas.ts";
 import type { OrbitControls as OrbitControlsImpl } from "three/examples/jsm/controls/OrbitControls.js";
+import type { StudioSetupOverlaySpec } from "../../../shared/studio-scene/contract.ts";
 
 const TissueOverlay = lazy(() => import("./TissueOverlay.tsx").then(module => ({ default: module.TissueOverlay })));
+const StudioEnvironment = lazy(() => import("./StudioEnvironment.tsx").then(module => ({ default: module.StudioEnvironment })));
 function PlacementTissueOverlay() {
   const field = useUi(s => s.tissueOverlay);
   return field && <Suspense fallback={null}><TissueOverlay field={field}/></Suspense>;
 }
 
-export function Scene({ inspection }: { inspection?: ReactNode } = {}) {
+export function Scene({
+  inspection,
+  studioFraming = false,
+  environment = false,
+  lighting = "low-key",
+  setupOverlay = null,
+  showQa = true,
+}: {
+  inspection?: ReactNode;
+  studioFraming?: boolean;
+  environment?: boolean;
+  lighting?: "low-key" | "studio";
+  setupOverlay?: StudioSetupOverlaySpec | null;
+  showQa?: boolean;
+} = {}) {
   const spec = BODY_SPEC;
   const poseId = useStore((s) => s.poseId);
   const neutralLight = useStore((s) => s.neutralLight);
@@ -56,6 +72,7 @@ export function Scene({ inspection }: { inspection?: ReactNode } = {}) {
       <CanvasErrorBoundary>
         <Suspense fallback={null}>
           <Body key={`${spec.id}:${poseId}`} spec={spec} poseId={poseId} />
+          {environment && <StudioEnvironment lighting={lighting} setupOverlay={setupOverlay} showQa={showQa} />}
         </Suspense>
         {inspection !== undefined ? inspection : <>
           <AtlasOverlay />
@@ -63,7 +80,7 @@ export function Scene({ inspection }: { inspection?: ReactNode } = {}) {
           <RegionHighlight />
           <Placements />
           <ShowcaseSiteMarker />
-          <ShowcaseCamera />
+          <ShowcaseCamera studioFraming={studioFraming} />
           <ProjectCamera />
           <ViewCapture />
           <SelectionControls />
@@ -154,7 +171,6 @@ function ProjectCamera() {
     orbit.update();
     invalidate();
     useStore.setState({ cameraSnapshot: { position: camera.position.toArray(), target: target.toArray(), fov: camera instanceof THREE.PerspectiveCamera ? camera.fov : 38 } });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [body, camera, command, controls, invalidate, showcase]);
   useEffect(() => {
     if (!controls || showcase) return;
@@ -170,7 +186,7 @@ function ProjectCamera() {
   return null;
 }
 
-function ShowcaseCamera() {
+function ShowcaseCamera({ studioFraming }: { studioFraming: boolean }) {
   const body = useStore((s) => s.body);
   const slide = useStore((s) => s.showcaseSlide);
   const focus = useStore((s) => s.showcaseFocus);
@@ -192,13 +208,18 @@ function ShowcaseCamera() {
       const center = body.skin.bbox.getCenter(new THREE.Vector3());
       const size = body.skin.bbox.getSize(new THREE.Vector3());
       const radius = Math.max(size.x, size.y, size.z);
-      camera.position.copy(center).add(new THREE.Vector3(radius * 0.95, -radius * 1.55, radius * 0.55));
+      // Frame the standing studio from near the front so the hand and wrist camera
+      // have distinct silhouettes. Keep the body and its surface anchors in place.
+      const standingStudio = studioFraming && body.poseId === "standing-neutral";
+      if (standingStudio) center.x += radius * 0.16;
+      const offset = standingStudio ? new THREE.Vector3(0.35, -1.85, 0.44) : new THREE.Vector3(0.95, -1.55, 0.55);
+      camera.position.copy(center).addScaledVector(offset, radius);
       orbit?.target.copy(center);
     }
     camera.lookAt(orbit?.target ?? body.skin.bbox.getCenter(new THREE.Vector3()));
     camera.updateProjectionMatrix();
     orbit?.update();
-  }, [body, slide, focus, camera, controls]);
+  }, [body, slide, focus, camera, controls, studioFraming]);
   return null;
 }
 
@@ -514,7 +535,12 @@ function SelectionControls() {
       <div className="surface-handles" onPointerDown={event => event.stopPropagation()}>
         <span className="ruler" aria-label={`Tattoo width ${placement.size_mm[0].toFixed(0)} millimeters`}>{placement.size_mm[0].toFixed(0)} mm</span>
         <button type="button" className={interaction === "rotate" ? "active" : ""} aria-label="Drag to rotate tattoo; A and D keys also rotate" title="Drag horizontally to rotate" {...drag("rotate")}>↻</button>
-        <button type="button" className={interaction === "size" ? "active" : ""} aria-label="Drag to resize tattoo; W and S keys also resize" title="Drag horizontally to resize" {...drag("size")}>↔</button>
+        <button type="button" className={interaction === "size" ? "active" : ""} aria-label="Drag to resize tattoo; W and S keys also resize" title="Drag to resize" {...drag("size")}>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M12 3v18M3 12h18" />
+            <path d="m8 7 4-4 4 4M8 17l4 4 4-4M7 8l-4 4 4 4M17 8l4 4-4 4" />
+          </svg>
+        </button>
       </div>
     </Html>
   </>;

@@ -39,6 +39,7 @@ subset (two-space indent, scalars, and inline JSON arrays) exactly like
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import math
@@ -132,7 +133,28 @@ def parse_simple_yaml(text: str) -> dict:
 
     Anything outside that subset raises. Silently misreading a datasheet is
     the one outcome worse than refusing to read it.
+
+    A text read before is not parsed again: one resolve reads the 94 kB
+    ``config/sim2/priors.yaml`` and a dozen smaller files, and a process
+    resolves many times. Each call gets its own copy of every map and list,
+    so no caller sees another's edits; a refusal is never remembered, so the
+    same text is refused again with the same words.
     """
+    return _copied(_parsed_document(text))
+
+
+def _copied(value):
+    """A fresh copy of every dict and list in a parsed document; scalars are immutable."""
+    if isinstance(value, dict):
+        return {key: _copied(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_copied(item) for item in value]
+    return value
+
+
+@functools.lru_cache(maxsize=128)
+def _parsed_document(text: str) -> dict:
+    """The document ``text`` reads as, shared: only ``parse_simple_yaml`` hands it out, copied."""
     lines = text.splitlines()
     root: dict = {}
     stack: list[tuple[int, dict]] = [(-2, root)]
@@ -168,16 +190,24 @@ def parse_simple_yaml(text: str) -> dict:
     return root
 
 
-def _refuse_non_finite(value, path: str = "") -> None:
-    """NaN compares false, so it would pass every range check downstream."""
-    if isinstance(value, dict):
-        for key, item in value.items():
-            _refuse_non_finite(item, f"{path}.{key}" if path else key)
-    elif isinstance(value, list):
-        for index, item in enumerate(value):
-            _refuse_non_finite(item, f"{path}[{index}]")
-    elif isinstance(value, float) and not math.isfinite(value):
-        raise ValueError(f"{path}: {value} is not a finite number")
+def _refuse_non_finite(value: dict | list, path: str = "") -> None:
+    """NaN compares false, so it would pass every range check downstream.
+
+    A child's path is spelled only for a map or list to walk into, or for the
+    number refused: most children are scalars that need no path at all.
+    """
+    items = value.items() if isinstance(value, dict) else enumerate(value)
+    for key, item in items:
+        if isinstance(item, (dict, list)):
+            _refuse_non_finite(item, _child_path(value, path, key))
+        elif isinstance(item, float) and not math.isfinite(item):
+            raise ValueError(f"{_child_path(value, path, key)}: {item} is not a finite number")
+
+
+def _child_path(parent: dict | list, path: str, key) -> str:
+    if isinstance(parent, dict):
+        return f"{path}.{key}" if path else key
+    return f"{path}[{key}]"
 
 
 def _unique_key(parent, key, line):

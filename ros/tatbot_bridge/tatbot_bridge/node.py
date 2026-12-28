@@ -26,6 +26,7 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import String
 from tatbot_description import names
+from tatbot_description.lifecycle import run_until_stopped
 from tatbot_description.transforms import matrix_quat, rpy_matrix
 from tatbot_interfaces.msg import Page
 from tf2_ros import StaticTransformBroadcaster
@@ -127,7 +128,7 @@ class Bridge(Node):
         """Open the bus session; while its router is unreachable, retry every BUS_RETRY_S and log once."""
         try:
             bus = stack.open_bus(self.endpoint)
-        except Exception as error:  # noqa: BLE001  (zenoh raises its own ZError)
+        except Exception as error:
             if str(error) != self.bus_error:
                 self.get_logger().warning(f"tatbot bus {self.endpoint} unreachable ({error}); retrying every "
                                           f"{BUS_RETRY_S:.0f} s")
@@ -206,10 +207,11 @@ class Bridge(Node):
             parsed = constellation.parse(data)
             if parsed is None:
                 continue
-            corners = (constellation.base_from_world_corners(self.registrations[arm], parsed["corners_world"])
-                       if arm is not None and parsed["corners_world"] else parsed["corners_world"])
+            corners, curved = parsed["corners_world"], parsed["curved_world"]
+            if arm is not None:
+                corners, curved = (constellation.base_from_world_corners(self.registrations[arm], c) for c in (corners, curved))
             self.constellation_pub.publish(String(data=constellation.encode_ros_payload(
-                parsed, frame=frame, corners=corners, body_turns=body_turns)))
+                parsed, frame=frame, corners=corners, curved=curved, body_turns=body_turns)))
 
     def _drain(self):
         with self.lock:
@@ -236,12 +238,5 @@ class Bridge(Node):
 def main(argv=None) -> int:
     rclpy.init(args=argv if argv is not None else sys.argv)
     node = Bridge()
-    try:
-        rclpy.spin(node)
-    except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
-        pass
-    finally:
-        node.close()
-        node.destroy_node()
-        rclpy.try_shutdown()
+    run_until_stopped(lambda: rclpy.spin(node), node.close, node.destroy_node)
     return 0

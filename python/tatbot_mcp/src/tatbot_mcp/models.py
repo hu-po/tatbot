@@ -1,7 +1,8 @@
 """Structured Pydantic v2 models for the Tatbot MCP contract.
 
-Every tool returns a typed model so MCP 2.x emits strict ``outputSchema`` definitions
-and clients never parse brittle terminal strings.
+A tool whose return annotation is one of these models gets a strict MCP ``outputSchema``.
+``camera_snapshot`` and ``designs`` put the same models in ``structured_content`` and may
+attach an image, so they advertise no ``outputSchema``.
 """
 
 from __future__ import annotations
@@ -14,9 +15,17 @@ ProfileKind = Literal["observe", "station", "sim"]
 BackendKind = Literal["mock", "real", "sim2"]
 ApprovalMode = Literal["elicit", "operator", "auto", "deny"]
 CameraKind = Literal["overhead", "wrist_1", "wrist_2"]
+PictureKind = Literal["overhead", "wrist_1", "wrist_2", "drawing"]   # drawing: the wrist camera flown over it
 RigPowerAction = Literal["status", "sleep", "wake"]
-TaskVerb = Literal["draw", "calibrate", "sim_run"]
+ConstellationAction = Literal["status", "enroll", "measure", "forget"]
+UltrasoundScanAction = Literal["start", "status", "stop"]
+UltrasoundScanRefusal = Literal["probe_not_fitted", "probe_not_linked", "probe_not_touching"]
+CalibrateAction = Literal["calibrate", "check", "explain_fault", "restart_stack", "guide_tool_swap"]
+CalibrateWhat = Literal["due", "tool", "overhead_camera", "wrist_cameras", "cameras", "everything"]
+ToolSwapTarget = Literal["marker", "ultrasound_probe"]
+TaskVerb = Literal["draw", "calibrate", "sim_run", "ultrasound_scan"]
 TaskStatusKind = Literal["none", "running", "held", "completed", "cancelled", "failed"]
+ToolKind = Literal["rotary_pen", "marker", "ultrasound_probe", "laser", "unknown"]
 
 
 class MotionApproval(BaseModel):
@@ -49,8 +58,16 @@ class ArmSafetySnapshot(BaseModel):
     landed: bool = True
     held_over_skin_reason: str | None = None
     page_visible: bool = True
-    ready_to_draw: bool = True
-    blockers: list[str] = Field(default_factory=list)
+    ready_to_draw: bool = False  # only a computed snapshot says ready
+    blockers: list[str] = Field(default_factory=list)   # what stops a drawing
+    calibration_blockers: list[str] = Field(default_factory=list)   # what stops a calibration: it needs no stickers
+    # in view, and starts a stack that is down
+
+    @classmethod
+    def unreachable(cls, reason: str) -> ArmSafetySnapshot:
+        """The robot did not answer: nothing about the arm is known, so it is not ready."""
+        why = [f"robot unreachable ({reason}); the arm's state is unknown"]
+        return cls(blockers=why, calibration_blockers=list(why))
 
 
 class TaskSnapshot(BaseModel):
@@ -69,6 +86,7 @@ class TaskSnapshot(BaseModel):
     held_reason: str | None = None
     error: str | None = None
     not_landed_reason: str | None = None
+    refused: bool = False   # it failed before it did anything it was asked to: declined, not broken
 
 
 class RobotEvent(BaseModel):
@@ -92,6 +110,10 @@ class LiveState(BaseModel):
     arm: ArmSafetySnapshot = Field(default_factory=ArmSafetySnapshot)
     active_draw: TaskSnapshot | None = None
     active_calibrate: TaskSnapshot | None = None
+    fitted_tool: str | None = None
+    fitted_tool_kind: ToolKind = "unknown"
+    faults: list[str] = Field(default_factory=list)
+    active_scan: TaskSnapshot | None = None
     palette: dict[str, str] = Field(default_factory=dict)
     event_cursor: int = 0
     recent_events: list[RobotEvent] = Field(default_factory=list)
@@ -112,7 +134,7 @@ class CameraSnapshotResult(BaseModel):
     """Structured metadata paired with native MCP ``ImageContent`` from ``camera_snapshot``."""
 
     ok: bool = True
-    camera: CameraKind = "overhead"
+    camera: PictureKind = "overhead"
     sensor: str = ""
     width: int = 0
     height: int = 0
@@ -160,6 +182,21 @@ class MakeDesignResult(BaseModel):
     minutes: int | None = None
     inks: list[str] = Field(default_factory=list)
     missing_inks: list[str] = Field(default_factory=list)
+    # A new design's pictures to pick from, each a design of its own (the first is `design`); empty for one.
+    options: list[str] = Field(default_factory=list)
+    message: str = ""
+    exit_code: int = 0
+
+
+class SkinPreviewResult(BaseModel):
+    """Structured output for ``preview_on_skin`` (advisory visual preview only)."""
+
+    ok: bool = True
+    design: str | None = None
+    placement: str = "center of the inner forearm"
+    width_mm: int = 50
+    mime_type: str = "image/png"
+    advisory_only: bool = True
     message: str = ""
     exit_code: int = 0
 
@@ -217,13 +254,41 @@ class StopOrLandResult(BaseModel):
     exit_code: int = 0
 
 
+class CalibrationPart(BaseModel):
+    """One part of the rig's calibration, as `tatbot ros setup --due` reports it."""
+
+    part: Literal["overhead", "wrist", "tool"]
+    name: str
+    state: Literal["due", "current", "blocked"]
+    why: str
+    minutes: int
+
+
 class CalibrateResult(BaseModel):
-    """Structured output for ``calibrate``."""
+    """Structured output for ``calibrate``, including kiosk self-service actions."""
 
     ok: bool
-    status: Literal["started", "approval_declined", "approval_required", "refused", "failed"]
+    status: Literal[
+        "started",
+        "explained",
+        "restarted",
+        "up_to_date",
+        "guided",
+        "swapped",
+        "approval_declined",
+        "approval_required",
+        "refused",
+        "failed",
+    ]
     task: TaskSnapshot | None = None
     resume_from: str | None = None
+    action: CalibrateAction = "calibrate"
+    spoken: str = ""
+    ran_steps: list[str] = Field(default_factory=list)
+    skipped_steps: list[str] = Field(default_factory=list)
+    checklist: list[str] = Field(default_factory=list)
+    fitted_tool: str | None = None
+    target: ToolSwapTarget | None = None
     message: str = ""
     exit_code: int = 0
 
@@ -234,9 +299,31 @@ class TaskStatusResult(BaseModel):
     ok: bool = True
     draw: TaskSnapshot | None = None
     calibrate: TaskSnapshot | None = None
+    scan: TaskSnapshot | None = None
     event_cursor: int = 0
     events: list[RobotEvent] = Field(default_factory=list)
     message: str = ""
+
+
+class UltrasoundScanResult(BaseModel):
+    """Structured output for ``ultrasound_scan`` (start, narrate, or stop a scan)."""
+
+    ok: bool
+    action: UltrasoundScanAction = "status"
+    status: Literal["idle", "started", "running", "completed", "stopped", "refused", "failed"]
+    site_id: str | None = None
+    refusal_reason: UltrasoundScanRefusal | None = None
+    narration: str = ""
+    fitted_tool: str | None = None
+    link: str | None = None
+    contact: float | None = None
+    bone_visible: bool | None = None
+    progress: float | None = None
+    source: str | None = None
+    task: TaskSnapshot | None = None
+    events: list[RobotEvent] = Field(default_factory=list)
+    message: str = ""
+    exit_code: int = 0
 
 
 class MilestoneResult(BaseModel):
@@ -271,6 +358,20 @@ class RigPowerResult(BaseModel):
     exit_code: int = 0
 
 
+class ConstellationResult(BaseModel):
+    """Structured output for ``constellation``: the sticker patches kept for the kiosk's body site."""
+
+    ok: bool
+    action: ConstellationAction = "status"
+    status: Literal["enrolled", "measured", "kept", "not_enrolled", "forgotten", "refused", "failed"]
+    site: str | None = None
+    patches: list[list[int]] = Field(default_factory=list)
+    in_view: list[int] | None = None   # None: not read (a refusal's empty list read as "no sticker in view")
+    clear_mm: float | None = None
+    message: str = ""
+    exit_code: int = 0
+
+
 class PowerOffResult(BaseModel):
     """Structured output for ``power_off``."""
 
@@ -297,7 +398,7 @@ class SimScenariosResult(BaseModel):
     ok: bool = True
     scenarios: list[SimScenarioEntry] = Field(default_factory=list)
     count: int = 0
-    sim_mode: Literal["offline_fixture", "live_cli"] = "offline_fixture"
+    sim_mode: Literal["offline_fixture", "live_cli", "replay"] = "offline_fixture"
 
 
 class SimMetrics(BaseModel):
@@ -308,7 +409,7 @@ class SimMetrics(BaseModel):
     lateral_p50_mm: float | None = None
     lateral_p90_mm: float | None = None
     depth_p50_mm: float | None = None
-    false_stops: int = 0
+    false_stops: int | None = 0
     recovered_move: bool | None = None
     safety_breaches: list[str] = Field(default_factory=list)
     passed_safety: bool = True
@@ -320,10 +421,9 @@ class SimRunResult(BaseModel):
     ok: bool
     scenario: str
     runspec: str
-    sim_mode: Literal["offline_fixture", "live_cli"]
+    sim_mode: Literal["offline_fixture", "live_cli", "replay"]
     run_id: str | None = None
-    disruptions_active: dict[str, Any] = Field(default_factory=dict)
-    metrics: SimMetrics = Field(default_factory=SimMetrics)
+    metrics: SimMetrics | None = Field(default_factory=SimMetrics)
     message: str = ""
     exit_code: int = 0
 
@@ -344,7 +444,8 @@ class DisruptionConfig(BaseModel):
     camera_offline: bool = False
     # E (Execution / interlock / command faults)
     estop_pressed: bool = False
+    control_box_stop: bool = False  # the arm's own red button is in: no live field shows it, and a start is refused
     arm_latched_reason: str | None = None
-    draw_exit_code: int = 0
-    draw_error_message: str | None = None
+    draw_fails_with: str | None = None  # a started drawing fails with this cause, found at the next look at the robot
+    design_error: str | None = None  # the picture service is down: making or editing a design fails with this
     command_delay_s: float = 0.0

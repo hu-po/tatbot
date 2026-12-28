@@ -333,10 +333,12 @@ def _report(report: dict, ball_gap: dict | None) -> str:
 class Capture:
     """One run's views: the static D555 frame, the wrist's holds over the palette tag and its views of the tile."""
 
-    def __init__(self, cal: program.Calibration, camera, detector, model, tile, gauge: dict | None = None):
+    def __init__(self, cal: program.Calibration, camera, detector, model, tile, gauge: dict | None = None,
+                 tag_ids: tuple[int, ...] = ()):
         from tatbot_session import inspect as ins
 
         self.cal, self.camera, self.detector, self.model, self.tile = cal, camera, detector, model, tile
+        self.tag_ids = tuple(int(i) for i in tag_ids)
         self.kin, self.frame = cal.kin, ins.camera_frame(cal.arm)
         self.depth_frame = ins.camera_frame(cal.arm, "depth")
         self.mount_frame, self.gauge = f"{cal.arm}/tool_mount", gauge
@@ -489,10 +491,10 @@ def wrist_cloud(depth_raw, meta: dict, base_from_depth: np.ndarray, seed: int) -
     return points @ base_from_depth[:3, :3].T + base_from_depth[:3, 3]
 
 
-def roof_tag_px(detector, image) -> np.ndarray | None:
-    """The palette tag's (ID 0) corners in an image, or None."""
-    seen = [d for d in detector.detect("tag", image, 0) if int(d.tag_id) == 0]
-    return np.asarray(seen[0].corners_px, float).reshape(4, 2) if seen else None
+def roof_tag_px(detector, image, tag_ids: tuple[int, ...] = ()) -> np.ndarray | None:
+    """The palette tag's corners in an image, or None."""
+    seen = [d for d in detector.detect("tag", image, 0) if int(d.tag_id) in tag_ids]
+    return np.asarray(seen[0].corners_px, float).reshape(4, 2) if len(seen) == 1 else None
 
 
 def page_targets(tile, corners: dict, world_from_page, sigma_m: float, k, dist) -> list[Target]:
@@ -538,10 +540,11 @@ def tile_targets(capture: Capture, d555: dict, meta, page=None) -> tuple[list[Ta
 
 def targets_from(capture: Capture, prior_tag, static_image, d555: dict, meta, page=None) -> tuple[list[Target], list, dict]:
     """The run's targets and clouds from its holds and static frame, and what they said along the way."""
+    tag_ids = getattr(capture, "tag_ids", ())
     roof = [(capture.camera_pose(h["q"]), capture.camera.k, capture.camera.dist, px)
             for h in capture.holds if h["region"] == "station"
-            and (px := roof_tag_px(capture.detector, h["color"])) is not None]
-    seen = roof_tag_px(capture.detector, static_image)
+            and (px := roof_tag_px(capture.detector, h["color"], tag_ids)) is not None]
+    seen = roof_tag_px(capture.detector, static_image, tag_ids)
     if roof:
         base_from_tag, per_view = tag_in_base(roof, capture.model, prior_tag)
         targets = [] if seen is None else [
@@ -579,10 +582,11 @@ def measured_mount(cal, tool_id: str) -> dict | None:
     height along the pen calib gauge set, which place the camera on the tool mount; None, and the robot model's mount,
     without one."""
     _, _, path = program.wrist_camera(cal.repo, cal.arm)
-    gauge = json.loads(path.read_text()) if path.is_file() else None
-    if gauge is not None and gauge.get("measured_with") == tool_id:
-        cal.say(f"the wrist camera stands where {path.name} measured it")
-        return gauge
+    for source in (wristcam.hand_eye_path(path), path):
+        gauge = json.loads(source.read_text()) if source.is_file() else None
+        if gauge is not None and gauge.get("measured_with") == tool_id:
+            cal.say(f"the wrist camera stands where {source.name} measured it")
+            return gauge
     cal.say(f"the wrist camera stands where the robot model mounts it: {path.name} holds no hand-eye for {tool_id}")
     return None
 
@@ -688,8 +692,7 @@ def run(args) -> int:
     from fiducials import load_inventory, tag_model_corners
     from fiducials.detector import DetectorConfig, FiducialDetector
 
-    fix = station.StationFix.from_dict(json.loads(Path(args.station).expanduser().read_text()))
-    station.require_fresh(fix, args.run_started, max_age_s=args.max_age_s)
+    fix = program.opening_fix(args)
     spec = getattr(args, "tile", None) or ""
     tile = load_holder_tile(spec)
     if tile is None:
@@ -703,7 +706,7 @@ def run(args) -> int:
     camera, code = None, 1
     try:
         sweep.equip(cal, fix, load_motion())
-        urdf = repo / "urdf" / "palette.urdf"
+        urdf = station.fitted_palette_urdf(repo)
         touched = placed_station(cal, fix, tool.tool_id, urdf)
         placed = touched or fix
         program.place_station(cal, placed)
@@ -711,9 +714,9 @@ def run(args) -> int:
         installed = json.loads(registration.read_text())
         world_from_base0 = np.asarray(installed["world_from_arm_base"], float)
         inventory = load_inventory(repo / "config" / "fiducials.json")
-        roof = inventory.target("palette")
+        roof = inventory.target(station.palette_target(urdf))
         detector = FiducialDetector.from_inventory(inventory, DetectorConfig(min_side_px=8.0, refinement="edges",
-                                                                            cell_margin=0.30), target="palette")
+                                                                            cell_margin=0.30), target=roof.name)
         camera = ins.open_wrist_camera(depth=True)
         camera.size = (1280, 720)   # wristcam.HandEye's margins
         cal.rig = program.Rig(args.arm)
@@ -724,7 +727,7 @@ def run(args) -> int:
         base_from_tile = tile_frame(tile, reads, shot["depth_m"], k, dist, world_from_base0)
         prior_tag = placed.base_from_palette @ station.palette_from_tag(urdf, require_confirmed=True)
         gauge = measured_mount(cal, tool.tool_id)
-        capture = Capture(cal, camera, detector, tag_model_corners(roof.edge_m), tile, gauge)
+        capture = Capture(cal, camera, detector, tag_model_corners(roof.edge_m), tile, gauge, tag_ids=tuple(roof.ids))
         capture.station(prior_tag)
         seen = None   # constellationd's page, the D555's sight of the print whole: the holder's lateral place
         if base_from_tile is None and (page := cal.rig.page()) is not None:

@@ -14,36 +14,6 @@
     "keep_runs": 500
   },
   "workflows": {
-    "rollout": {
-      "class": "text",
-      "keep_days": 90,
-      "keep_runs": 500
-    },
-    "rollout_async": {
-      "class": "text",
-      "keep_days": 90,
-      "keep_runs": 500
-    },
-    "teleop": {
-      "class": "text",
-      "keep_days": 90,
-      "keep_runs": 500
-    },
-    "record": {
-      "class": "text",
-      "keep_days": 90,
-      "keep_runs": 200
-    },
-    "tune": {
-      "class": "text",
-      "keep_days": 30,
-      "keep_runs": 100
-    },
-    "train": {
-      "class": "text",
-      "keep_days": 180,
-      "keep_runs": 200
-    },
     "vision": {
       "class": "media",
       "keep_days": 7,
@@ -61,7 +31,7 @@
       "keep_runs": 500,
       "media_days": 14,
       "media_keep_runs": 20,
-      "media": ["bag*", "touches", "track", "locate", "station", "inspect"]
+      "media": ["bag*", "touches", "track", "locate", "station", "inspect", "replay.rrd"]
     },
     "ros-touch": {
       "class": "media",
@@ -69,7 +39,7 @@
       "keep_runs": 500,
       "media_days": 14,
       "media_keep_runs": 100,
-      "media": ["bag*", "touches", "locate"]
+      "media": ["bag*", "touches", "locate", "replay.rrd"]
     },
     "ros-stack": {
       "class": "media",
@@ -77,7 +47,7 @@
       "keep_runs": 500,
       "media_days": 14,
       "media_keep_runs": 10,
-      "media": ["*-flight.bin", "bag*"]
+      "media": ["*-flight.bin*", "bag*"]
     },
     "selftest": {
       "class": "text",

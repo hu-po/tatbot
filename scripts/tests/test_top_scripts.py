@@ -55,6 +55,24 @@ def test_deps_audit_handles_empty_summary_null_fields_and_pypi_case():
     assert rows[0]["verdict"] == "accepted"
 
 
+def test_deps_audit_reports_stale_allowances():
+    """Allowances that match no current advisory are flagged; alias and PyPI-normalized matches are kept."""
+    records = {
+        ("PyPI", "typing-extensions", "4.0.0"): [{
+            "id": "GHSA-0000-0000-0001",
+            "aliases": ["PYSEC-2026-0001"],
+            "affected": None,
+            "summary": "active",
+        }],
+    }
+    allowed = [
+        {"id": "PYSEC-2026-0001", "package": "Typing_Extensions", "review_by": datetime.date(2099, 1, 1), "reason": "a"},
+        {"id": "GHSA-9999-9999-9999", "package": "pillow", "review_by": datetime.date(2099, 1, 1), "reason": "old"},
+    ]
+    stale = deps_audit.stale_allowances(records, allowed)
+    assert [entry["id"] for entry in stale] == ["GHSA-9999-9999-9999"]
+
+
 @pytest.mark.parametrize(("idle_minutes", "expected_s"), [("08", "480"), ("09", "540"), ("010", "600")])
 def test_inkgen_ctl_parses_leading_zero_idle_minutes_as_decimal(tmp_path, idle_minutes, expected_s):
     """Leading zeros in --idle-minutes must not fail or convert as octal."""

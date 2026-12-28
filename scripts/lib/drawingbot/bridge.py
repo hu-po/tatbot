@@ -16,6 +16,8 @@ from drawingbot.artifacts import digest, write_json
 from drawingbot.pens import verify_pen_readback
 from drawingbot.recipe import DEFAULTS, read_json, runtime_project, save_bundle, verify_bundle
 
+LOCK_WAIT_S = 120.0
+
 
 class Bridge:
     def __init__(self, app: Path, work: Path):
@@ -30,11 +32,23 @@ class Bridge:
         lock.parent.mkdir(parents=True, exist_ok=True)
         self.lock = lock.open("a")
         try:
-            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self._take_lock()
             self._start(app, jar)
         except BaseException:
             self.close()
             raise
+
+    def _take_lock(self):
+        """Wait for the acquisition running now: the kiosk makes its two picture options side by side, and the second
+        one's trace may come while the first is still going."""
+        deadline = time.monotonic() + LOCK_WAIT_S
+        while True:
+            try:
+                return fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"another DrawingBotV3 job has been running for {LOCK_WAIT_S:.0f} s") from None
+                time.sleep(.2)
 
     def _start(self, app, jar):
         source = Path(__file__).with_name("Dbv3Bridge.java")

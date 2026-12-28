@@ -5,7 +5,7 @@ import http.client
 import json
 import urllib.error
 import urllib.request
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 
@@ -21,6 +21,22 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _decoded_host(hostname: str) -> str | None:
+    """The host a client decodes and resolves, or None when it is not a hostname.
+
+    The suffix check has to run on this spelling. `urlsplit` leaves `%00` in the
+    host, so `127.0.0.1%00.fal.media` still ends with `.fal.media` while the
+    resolver stops at the null and connects to `127.0.0.1`.
+    """
+    host = unquote(hostname).lower()
+    labels = host.split(".")
+    for label in labels:
+        if (not label or len(label) > 63 or label.startswith("-") or label.endswith("-")
+                or not all(c.isascii() and (c.isalnum() or c == "-") for c in label)):
+            return None
+    return host
+
+
 def checked_url(url: str, hosts: tuple[str, ...], *, subdomains: bool = False) -> str:
     if not isinstance(url, str) or any(ord(c) <= 0x20 or ord(c) >= 0x7F for c in url):
         raise ProviderError("provider returned an unsupported result URL")
@@ -29,10 +45,10 @@ def checked_url(url: str, hosts: tuple[str, ...], *, subdomains: bool = False) -
         port = parsed.port
     except ValueError:
         raise ProviderError("provider returned an unsupported result URL") from None
-    host = parsed.hostname or ""
-    allowed = host in hosts or (
-        subdomains and all(host.split(".")) and any(host.endswith("." + item) for item in hosts)
-    )
+    host = _decoded_host(parsed.hostname or "")
+    allowed = host is not None and (host in hosts or (
+        subdomains and any(host.endswith("." + item) for item in hosts)
+    ))
     if (parsed.scheme != "https" or not allowed or parsed.username is not None
             or parsed.password is not None or port is not None):
         raise ProviderError("provider returned an unsupported result URL")

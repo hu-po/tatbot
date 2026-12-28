@@ -4,8 +4,7 @@ A façade over the launchers and tools in this repo. It adds a noun-verb
 grammar, safety tiers, node routing, ``--dry-run``/``--explain``/``--json``
 and a machine-readable schema; every hardware verb ``exec``s its launcher,
 so the launcher runs exactly as it does when called by path. The CLI's own
-e-stop override gate (``gates.py``) mirrors the patterns of
-``scripts/lib/estop_guard.sh``, which no launcher sources any more.
+e-stop override gate lives in ``gates.py``.
 
 Standard library only, Python >= 3.10 (the oldest system interpreter in the fleet).
 """

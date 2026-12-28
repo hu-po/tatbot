@@ -12,6 +12,7 @@ or just `scripts/check tests`, which does that for you.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from functools import cache
@@ -44,7 +45,6 @@ _repo_root = Path(__file__).resolve().parents[2]
 _SOURCE_ROOTS = [
     _repo_root / "python/tatbot_contracts/src",
     _repo_root / "python/tatbot_art/src",
-    _repo_root / "python/tatbot_lab/src",
     *(_repo_root / "ros" / name for name in ("tatbot_ink", "tatbot_motion", "tatbot_description", "tatbot_session")),
 ]
 for root in _SOURCE_ROOTS:
@@ -204,9 +204,60 @@ def ink_compile_repo(tmp_path):
     for name in ("inks.yaml", "substrates.yaml", "tools"):
         (config / name).symlink_to(_repo_root / "config" / name)
     (root / "ros").symlink_to(_repo_root / "ros")
-    (config / "palette.yaml").write_text(
-        "slots:\n  inkcap_large_2: {}\n  inkcap_medium_1: {}\n  rinse_cup: {station: rinse}\n"
+    (config / "palette.yaml").write_text(   # block style: ink_spec's reader takes no flow maps
+        "slots:\n  inkcap_large_2: {}\n  inkcap_medium_1: {}\n  rinse_cup:\n    station: rinse\n"
     )
+    return root
+
+
+@pytest.fixture
+def capped_palette_repo(tmp_path):
+    """A synthetic ink palette with matching pocket floors and a separate rinse cup."""
+    import xml.etree.ElementTree as ET
+
+    import yaml
+
+    root = tmp_path / "capped-palette"
+    config, urdf = root / "config", root / "urdf"
+    config.mkdir(parents=True)
+    urdf.mkdir()
+    palette = yaml.safe_load((_repo_root / "config/examples/palette.yaml").read_text())
+    palette["sizes"]["large"]["seat_m"] = 0.002
+    palette["sizes"]["medium"] = {**palette["sizes"]["small"], "product": "example 11 mm ink cap",
+                                  "diameter_m": 0.011, "capacity_ul": 746.13}
+    pockets = [
+        ("large", 1, "-0.01 -0.13 -0.007"),
+        ("large", 2, "-0.01 -0.10 -0.007"),
+        ("large", 3, "-0.01 -0.07 -0.007"),
+        ("medium", 1, "0.02 -0.13 -0.004"),
+        ("medium", 4, "0.02 -0.07 -0.004"),
+        ("small", 1, "0.04 -0.13 -0.004"),
+    ]
+    slots = {}
+    robot = ET.Element("robot", name="test_palette")
+    ET.SubElement(robot, "link", name="palette_root")
+    for size, number, xyz in pockets:
+        name = f"inkcap_{size}_{number}"
+        slots[name] = {"size": size}
+        ET.SubElement(robot, "link", name=name)
+        joint = ET.SubElement(robot, "joint", name=f"{name}_joint", type="fixed")
+        ET.SubElement(joint, "parent", link="palette_root")
+        ET.SubElement(joint, "child", link=name)
+        ET.SubElement(joint, "origin", xyz=xyz)
+    slots["rinse_cup"] = {"size": "small", "station": "rinse"}
+    palette["slots"] = slots
+    ET.ElementTree(robot).write(urdf / "palette.urdf")
+    (urdf / "rinse.urdf").symlink_to(_repo_root / "urdf/rinse.urdf")
+    (config / "palette.yaml").write_text(yaml.safe_dump(palette, sort_keys=False))
+    (config / "palette_load.yaml").write_text("# palette_load.yaml — test contents\nschema_version: 1\nslots: {}\n")
+    (config / "inks.yaml").symlink_to(_repo_root / "config/inks.yaml")
+    import palette_fit
+
+    (config / "palette_geometry.json").write_text(json.dumps({"schema_version": 3, "palettes": {"test_palette": {
+        "urdf": "urdf/palette.urdf", "frame": "palette_root", "cad_design": "", "serves": [],
+        "relay": {"role": "station", "estop": "usb", "probe": "usb", "probe_touched": "low", "machine": None,
+                  "camera": False}}}}))
+    palette_fit.fit(root, "test_palette")   # in tmp_path/calib, as the ROS owner's beside its repo
     return root
 
 
@@ -241,7 +292,6 @@ NEEDS_FLEET = {
     "test_live_cockpit_requires_viewer_role_and_passes_flags",
     "test_viewer_view_streams_locally",
     "test_offline_verbs_run_anywhere",
-    "test_pattern_names_one_installed_print_by_the_digits_its_sheet_prints",
     "test_remote_motion_json_refusal_is_one_object_before_any_exec",
     "test_tool_from_environment_is_accepted",
     "test_unknown_on_node_is_exit_2",
@@ -257,19 +307,12 @@ NEEDS_FLEET = {
 NEEDS_PRIVATE_TOOLING: dict[str, tuple[str, ...]] = {
     "test_service_passes_an_exact_sensor_selection_before_running_capture": ("scripts/fleet_service.sh",),
     "test_live_manifest_puts_both_wrist_cameras_on_the_xarm_under_one_owner": ("rust/visiond/config/vision.toml",),
-    # These compile a bundle or a lab plan against the deployment's palette: its slots and the caps in them. The
-    # lab's also place on its measured page (NEEDS_WORKSPACE).
-    "test_bundle_carries_each_layer_and_draws_what_the_separation_drew": ("config/palette.yaml",),
-    "test_rebundling_clears_stale_layers_program_files_and_previews": ("config/palette.yaml",),
-    "test_position_and_ink_substrate_reach_the_program": ("config/palette.yaml",),
-    "test_run_bundles_drawn_designs_and_lists_sketches_as_waiting": ("config/palette.yaml",),
-    "test_one_load_gives_every_design_the_same_caps_by_combined_line": ("config/palette.yaml",),
-    "test_poses_put_designs_at_their_own_places_on_one_page": ("config/palette.yaml",),
     # These shade or fill with a cartridge's needle layout: round liner or magnum is in the simulator's private tool
     # file (named here), and the layout's geometry in its private package (python/tatbot_site, needle/groups.py).
     "test_cli_shade_writes_a_render_a_preview_program_and_a_report": ("config/sim2/tools/lutin-3rl-bugpin.yaml",),
     "test_a_shade_artwork_compiles_to_strokes_that_rise_as_they_fade": ("config/sim2/tools/lutin-3rl-bugpin.yaml",),
     "test_the_offset_fill_separates_without_dbv3_and_draws_each_ink_with_its_cartridge": ("config/sim2/tools/lutin-11rl-wormhole.yaml",),
+    "test_offset_solid_fill_cli_and_pipeline_wire_through_without_dbv3": ("config/sim2/tools/lutin-3rl-bugpin.yaml",),
     "test_a_negative_overlap_separates_for_the_dark_ink_first_with_a_gap_and_compiles_in_that_order": ("config/sim2/tools/lutin-11rl-wormhole.yaml",),
     "test_each_cartridge_lays_its_own_mark": ("config/sim2/tools/lutin-3rl-bugpin.yaml",),
     "test_whips_begin_dark_fade_out_and_follow_the_tone": ("config/sim2/tools/lutin-3rl-bugpin.yaml",),
@@ -283,6 +326,9 @@ NEEDS_PRIVATE_TOOLING: dict[str, tuple[str, ...]] = {
     "test_simplify_with_zero_tolerance_keeps_interior_deposition_changes": ("config/sim2/tools/lutin-3rl-bugpin.yaml",),
     "test_zero_tolerance_ramps_freeze_as_acquired_artwork": ("config/sim2/tools/lutin-3rl-bugpin.yaml",),
     "test_descent_angle_and_generate_handle_one_pixel_strip_tone_arrays": ("config/sim2/tools/lutin-3rl-bugpin.yaml",),
+    "test_full_strength_magnum_whips_compile_with_the_acquired_pen_binding": ("config/sim2/tools/lutin-9m-ex.yaml",),
+    "test_shade_artwork_records_the_catalogue_ink_colour": ("config/sim2/tools/lutin-3rl-bugpin.yaml",),
+    "test_the_probe_modules_tags_are_its_inventory_targets_and_turn_with_it": ("config/fiducials.json",),
 }
 
 # These compare generated paths or compiled constants with the deployment's
@@ -317,7 +363,7 @@ _missing_tooling = {
 _missing_tooling = {name: paths for name, paths in _missing_tooling.items() if paths}
 
 
-def pytest_collection_modifyitems(config, items):  # noqa: ANN001 - pytest hook
+def pytest_collection_modifyitems(config, items):
     fleet_skip = pytest.mark.skip(reason="needs a described fleet (config/nodes.json)")
     workspace_skip = pytest.mark.skip(reason="needs a measured touch-off (config/workspace.yaml)")
     for item in items:
@@ -351,7 +397,7 @@ os.environ["TATBOT_RIG_STATE"] = "/nonexistent/tatbot-rig-state.json"
 
 
 
-def pytest_report_header(config) -> str | None:  # noqa: ANN001 - pytest hook signature
+def pytest_report_header(config) -> str | None:
     """Name what was not checked, so a green run is never mistaken for a full one."""
     def selected(stem):
         target = _repo_root / "scripts" / "tests" / f"{stem}.py"
@@ -403,7 +449,7 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config) -> None:
 _OWNED_LOG_ROOT = "_TATBOT_TEST_LOG_ROOT"
 
 
-def pytest_configure(config) -> None:  # noqa: ANN001 - pytest hook
+def pytest_configure(config) -> None:
     config.addinivalue_line(
         "markers", "slow: over the per-test budget; the fast tier (bare scripts/check) skips it")
     # Tests that drive real scripts (the calibration driver, the run-log
@@ -453,11 +499,11 @@ TEST_BUDGET_S = float(os.environ.get("TATBOT_TEST_BUDGET_S", "60"))
 _over_budget: list[tuple[float, str]] = []
 
 
-def _is_worker(config) -> bool:  # noqa: ANN001 - pytest config
+def _is_worker(config) -> bool:
     return hasattr(config, "workerinput")
 
 
-def pytest_runtest_logreport(report) -> None:  # noqa: ANN001 - pytest hook
+def pytest_runtest_logreport(report) -> None:
     if (TEST_BUDGET_S > 0 and report.when == "call" and report.passed
             and report.duration > TEST_BUDGET_S and "slow" not in report.keywords):
         _over_budget.append((report.duration, report.nodeid))
@@ -472,6 +518,6 @@ def _budget_lines() -> list[str]:
     return lines
 
 
-def pytest_sessionfinish(session, exitstatus) -> None:  # noqa: ANN001 - pytest hook
+def pytest_sessionfinish(session, exitstatus) -> None:
     if _over_budget and not _is_worker(session.config):
         session.exitstatus = max(int(exitstatus), 1)

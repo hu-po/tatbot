@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -38,8 +39,19 @@ def _earlier(value: str, runs: Path):
     return fix
 
 
-def measure(repo: Path, arm: str, shots: int, run_dir: Path):
-    return observe(repo, arm, shots, run_dir, stack.registration_path(_stack(repo), arm))
+def measure(repo: Path, arm: str, shots: int, run_dir: Path, *, save_depth=False, hover=False):
+    from tatbot_motion import station
+
+    config = _stack(repo)
+    found = observe(repo, arm, shots, run_dir, stack.registration_path(config, arm), save_depth=save_depth, hover=hover)
+    effective = os.environ.get("TATBOT_ROS_EFFECTIVE", "").split()
+    hardware = next((v.partition("=")[2] for v in effective if v.startswith("hardware=")), config.get("hardware"))
+    if hardware == "real":
+        try:
+            station.save_guard_fix(arm, found)
+        except OSError as error:
+            raise RuntimeError(f"could not publish station collision geometry: {error}") from error
+    return found
 
 
 def fix(args) -> int:
@@ -55,7 +67,7 @@ def fix(args) -> int:
                              argv=["tatbot_calib", "station", "fix"])
     out, code = {"ok": False, "run_dir": str(run.dir)}, 1
     try:
-        found = measure(repo, args.arm, args.shots, run.dir)
+        found = measure(repo, args.arm, args.shots, run.dir, hover=args.hover)
         out["station"] = found.as_dict()
         if args.against:
             moved = station.station_moved(_earlier(args.against, run.dir.parent), found)
@@ -85,6 +97,9 @@ def main(argv=None) -> int:
     p.add_argument("--shots", type=int, default=8,
                    help="initial D555 capture count (default 8, at least 2). The fix tries up to three times this "
                         "many captures to obtain max(2, shots // 2) usable palette poses")
+    p.add_argument("--hover", action="store_true",
+                   help="for a run that touches nothing or a lens that feels its way down: accept a palette whose two "
+                        "overhead ranges disagree, at the higher one")
     p.add_argument("--against", default="", help="an earlier station.json or ros-station run id to compare with")
     args = parser.parse_args(argv)
     return fix(args)

@@ -2,13 +2,13 @@
 
 The palette tag is a sticker placed by hand on the printed palette's flat base seat; the station fix reads the
 palette's yaw and place from it through its seat in the palette's design (cad/<palette>/design.json
-`runtime.installed_tag`, emitted into urdf/palette.urdf as `palette_tag_joint`). A sticker turned on its seat turns
+`runtime.installed_tag`, emitted into the palette's URDF as `palette_tag_joint`). A sticker turned on its seat turns
 the whole palette about the probe ball by as much: on the xArm rig the ID-0 sticker stood 1.29 deg turned and 0.9 mm
 aside of its CAD seat, which moved the tag 3.6 mm about the ball and the caps 1-2 mm (both wrist D405s, five runs,
 2026-11-09).
 
 `calib wristcam` solves the tag's pose in the arm's base and, against the station touch's palette, records the seat:
-its turn about its normal and its shift on the palette, and the seat they are measured against, palette.urdf's on the
+its turn about its normal and its shift on the palette, and the seat they are measured against, the palette URDF's on the
 node that ran it (candidate.json `tag_seat`, its `against`). This sets design.json's seat to that seat turned and
 shifted by them and rewrites the URDF's joint to match, as cad/<palette>/build.py emits it. The seat adopted is the
 one the run measured, whatever seat the design holds now: a run applied twice, or after another, gives the same seat.
@@ -62,7 +62,7 @@ def apply(candidate: dict, design_text: str, urdf_text: str) -> tuple[str, str, 
     origin = f'xyz="{metres}" rpy="0.000000000 0.000000000 {math.radians(yaw):.9f}"'
     edited, n = JOINT.subn(lambda m: m.group(1) + origin + m.group(2), urdf_text)
     if n != 1:
-        raise ValueError("palette.urdf has no palette_tag_joint off palette_root to rewrite")
+        raise ValueError("the palette URDF has no palette_tag_joint off palette_root to rewrite")
     edited_design = json.dumps(design, indent=1) + "\n"
     if (edited_design, edited) == (design_text, urdf_text):
         return design_text, urdf_text, [f"already adopted: the design's seat is the one run {run} measured"]

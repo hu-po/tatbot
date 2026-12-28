@@ -375,6 +375,20 @@ def test_stock_renders_separate_with_the_catalogue_it_was_given(tmp_path, monkey
     assert seen[0][:2] == ["--catalog", str(catalog)]
 
 
+def test_png_size_is_the_ihdr_not_whatever_follows_the_signature():
+    """A chunk that is not IHDR must not supply the art's pixel size."""
+    import struct
+
+    from tatbot_contracts.art import image_size
+
+    payload = struct.pack(">IIBBBBB", 8, 8, 8, 2, 0, 0, 0)
+    bogus = struct.pack(">I", len(payload)) + b"jHDR" + payload
+    with pytest.raises(ValueError, match="PNG"):
+        image_size(b"\x89PNG\r\n\x1a\n" + bogus, "image/png")
+    ihdr = struct.pack(">I", len(payload)) + b"IHDR" + payload
+    assert image_size(b"\x89PNG\r\n\x1a\n" + ihdr, "image/png") == (8, 8)
+
+
 def test_art_contract_jpeg_fill_bytes_boolean_width_and_non_string_base64(tmp_path):
     from tatbot_contracts.art import image_bytes, image_size, validate_brief
 

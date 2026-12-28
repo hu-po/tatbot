@@ -196,6 +196,48 @@ def test_a_curved_pages_heading_leaves_the_last_wrist_joint_room_with_the_pen_le
         assert min(q[roll] - kin.lower[roll], kin.upper[roll] - q[roll]) >= ready.ROLL_MARGIN_RAD
 
 
+def test_a_scan_reaches_for_the_places_it_presses_not_the_corners_of_its_page(kin):
+    """A large forearm 0.6 m out: reached at the spot with 0.5 rad to spare, refused for the stickers' page corners."""
+    page, clear = np.eye(4), [0.090, 0.134]
+    page[:3, 3] = [0.6, 0.0, -0.013]
+    tap = {"op": "probe_fan", "points_m": [[0.0, 0.0], [0.010, -0.005]]}
+    asked = {"heading_deg": 3.4, "heading_tolerance_deg": 30.0, "joint_margin_rad": 0.0333, "lean_rad": ready.LEAN_RAD}
+    worked = ready.worked_m({"ops": [tap, {"op": "wait"}]})
+    np.testing.assert_allclose(worked, [0.025 / 0.45, 0.020 / 0.45])
+    with pytest.raises(ValueError, match="nor does any turned up to 30 deg"):   # with the roll room asked for first
+        ready.pen_heading(kin, page, clear, 0.010, STAGED, **asked, min_roll_rad=0.0)
+    heading = ready.pen_heading(kin, page, worked, 0.010, STAGED, **asked)
+    assert np.degrees(ready.heading_yaw(page, heading)) == pytest.approx(3.4)
+    # A drawing goes all over its page, and a page with no program yet may: both keep the whole of it.
+    for program in (None, {"ops": []}, {"ops": [tap, {"op": "stroke", "points_m": [[0.0, 0.0]]}]}):
+        assert ready.worked_m(program) is None
+
+
+@pytest.mark.parametrize(("tolerance_deg", "min_roll_rad", "taken"), [
+    (30.0, None, True),    # leans are a guess at skin not yet touched: they choose a heading, and refuse none
+    (30.0, 0.0, False),    # a first pass, asking for the last joint's room too, still wants the leans
+    (0.0, None, False),    # a heading that may not turn is the one asked for, leans and all
+])
+def test_leans_no_heading_reaches_do_not_refuse_one_that_may_turn(kin, monkeypatch, tolerance_deg, min_roll_rad, taken):
+    page, tried = np.eye(4), []
+    page[:3, 3] = [0.4, 0.0, -0.013]
+
+    def margins(kin, page, points, standoff_m, q_seed, lean_rad, **_):
+        tried.append(lean_rad)
+        return lambda heading: (-np.inf, -np.inf) if lean_rad else (0.5, 0.5)
+
+    monkeypatch.setattr(ready, "_heading_margins", margins)
+    options = {"heading_deg": 3.4, "heading_tolerance_deg": tolerance_deg, "joint_margin_rad": 0.0333,
+               "lean_rad": ready.LEAN_RAD, "min_roll_rad": min_roll_rad}
+    if taken:
+        assert ready.pen_heading(kin, page, [0.05, 0.05], 0.010, STAGED, **options) is not None
+        assert tried == [ready.LEAN_RAD, 0.0]
+    else:
+        with pytest.raises(ValueError, match="prescribed page heading"):
+            ready.pen_heading(kin, page, [0.05, 0.05], 0.010, STAGED, **options)
+        assert tried == [ready.LEAN_RAD]
+
+
 def test_the_dips_heading_steps_to_the_nearest_heading_that_keeps_the_margin(kin, monkeypatch):
     page = geometry.rpy_matrix([0.40, 0.013, 0.15], [0.0, 0.0, 0.0])
     preferred = _touch(-75.0)
@@ -346,11 +388,153 @@ def test_leaned_heading_prefers_overhead_clear_yaw_and_respects_clear_dip_prefer
                                       overhead_base=near_zenith)
     assert np.degrees(ready.heading_yaw(page, chosen_zenith)) == pytest.approx(0.0)
 
-    # When leaned roll collapses below ROLL_MARGIN_RAD (and best < PREFER_MARGIN_RAD), roll headroom takes precedence.
+    # When leaned roll collapses below ROLL_MARGIN_RAD (and best < PREFER_MARGIN_RAD), roll headroom takes precedence
+    # whenever the overhead-clear heading falls outside HEADING_TIE_RAD.
     monkeypatch.setattr(ready, "solve_ik_seeded", make_solver({90: 0.40, 270: 0.25}))
     chosen_collapsed = ready.pen_heading(kin, page, [0.05, 0.07], 0.01, STAGED, lean_rad=ready.LEAN_RAD,
                                          overhead_base=oh_pos_y)
     assert np.degrees(ready.heading_yaw(page, chosen_collapsed)) == pytest.approx(90.0)
+
+
+def _mock_leaned_margins(kin, page, monkeypatch, spec_by_yaw: dict[int, tuple[float, float, float, float]]):
+    """Monkeypatch solve_ik_seeded / solve_ik so each 15-deg yaw bin reports exact (least, roll, sq_least, sq_roll)."""
+    pitch, roll = kin.arm_model.wrist[-2], kin.arm_model.wrist[-1]
+
+    def _yaw_bin(target) -> int:
+        return (round(np.degrees(ready.heading_yaw(page, target)) / 15.0) * 15) % 360
+
+    def square(_kin, target, _seed):
+        _, _, sq_least, sq_roll = spec_by_yaw.get(_yaw_bin(target), (0.033, 0.033, 0.033, 0.033))
+        q = STAGED.copy()
+        q[kin.revolute] = np.clip(q[kin.revolute], kin.lower[kin.revolute] + 1.0, kin.upper[kin.revolute] - 1.0)
+        q[pitch] = kin.lower[pitch] + sq_least
+        q[roll] = kin.lower[roll] + sq_roll
+        return q
+
+    def leaned(_kin, target, seed):
+        least, rolled, _, _ = spec_by_yaw.get(_yaw_bin(target), (0.033, 0.033, 0.033, 0.033))
+        q = seed.copy()
+        q[pitch] = kin.lower[pitch] + least
+        q[roll] = kin.lower[roll] + rolled
+        return q
+
+    monkeypatch.setattr(ready, "solve_ik_seeded", square)
+    monkeypatch.setattr(ready, "solve_ik", leaned)
+
+
+def test_leaned_heading_breaks_low_margin_ties_toward_overhead_clear_without_sacrificing_roll(kin, monkeypatch):
+    """Below both ROLL_MARGIN_RAD and PREFER_MARGIN_RAD, overhead-clear headings already tied within
+    HEADING_TIE_RAD on all-joint and roll headroom are preferred, while non-tied roll or square-margin
+    differences still pick the safer heading."""
+    page = geometry.rpy_matrix([0.40, 0.02, 0.15], [0.0, 0.0, 0.0])
+    # Overhead sits toward 135 deg in page plane: 135 deg has align ~1.0 (occluded), 45 deg has align ~0.0 (clear).
+    oh_135 = np.array([0.40 - 0.30, 0.02 + 0.30, 0.85])
+
+    def set_margins(spec_by_yaw: dict[int, tuple[float, float, float, float]]):
+        _mock_leaned_margins(kin, page, monkeypatch, spec_by_yaw)
+
+    # 1. Half-v5 cut-tilt 56 s regime: 45 deg (0.162, clear) and 135 deg (0.167, occluded) tie within HEADING_TIE_RAD.
+    set_margins({
+        45: (0.162, 0.162, 0.402, 0.853),
+        135: (0.167, 0.167, 0.416, 0.900),
+    })
+    chosen_tied = ready.pen_heading(kin, page, [0.05, 0.07], 0.01, STAGED, lean_rad=ready.LEAN_RAD,
+                                    overhead_base=oh_135)
+    assert np.degrees(ready.heading_yaw(page, chosen_tied)) == pytest.approx(45.0)
+    # Without overhead_base, the slightly larger roll margin (135 deg) still wins.
+    chosen_no_oh = ready.pen_heading(kin, page, [0.05, 0.07], 0.01, STAGED, lean_rad=ready.LEAN_RAD)
+    assert np.degrees(ready.heading_yaw(page, chosen_no_oh)) == pytest.approx(135.0)
+
+    # 2. Clear heading outside HEADING_TIE_RAD on all-joint margin (0.112 vs 0.167): must keep 135 deg.
+    set_margins({
+        45: (0.112, 0.112, 0.402, 1.117),
+        135: (0.167, 0.167, 0.416, 0.900),
+    })
+    chosen_far_least = ready.pen_heading(kin, page, [0.05, 0.07], 0.01, STAGED, lean_rad=ready.LEAN_RAD,
+                                         overhead_base=oh_135)
+    assert np.degrees(ready.heading_yaw(page, chosen_far_least)) == pytest.approx(135.0)
+
+    # 3. Tied on all-joint margin (0.38 vs 0.40), but NOT tied on leaned roll (0.38 vs 0.55): must keep 135 deg.
+    set_margins({
+        45: (0.38, 0.38, 0.42, 0.90),
+        135: (0.40, 0.55, 0.42, 0.90),
+    })
+    chosen_far_roll = ready.pen_heading(kin, page, [0.05, 0.07], 0.01, STAGED, lean_rad=ready.LEAN_RAD,
+                                        overhead_base=oh_135)
+    assert np.degrees(ready.heading_yaw(page, chosen_far_roll)) == pytest.approx(135.0)
+
+    # 4. Tied on leaned margins, but clear heading has degraded square roll below ROLL_MARGIN_RAD: must keep 135 deg.
+    set_margins({
+        45: (0.162, 0.162, 0.402, 0.35),
+        135: (0.167, 0.167, 0.416, 0.90),
+    })
+    chosen_bad_sq = ready.pen_heading(kin, page, [0.05, 0.07], 0.01, STAGED, lean_rad=ready.LEAN_RAD,
+                                      overhead_base=oh_135)
+    assert np.degrees(ready.heading_yaw(page, chosen_bad_sq)) == pytest.approx(135.0)
+
+
+def test_leaned_heading_low_margin_preserves_no_overhead_invariance_and_handles_sq_roll_and_prefer(kin, monkeypatch):
+    """Low-margin overhead banding leaves selection identical to main whenever overhead_dir is None, kept is
+    already clear, or all banded headings are occluded; covers most_sq < ROLL_MARGIN_RAD and prefer interactions."""
+    page = geometry.rpy_matrix([0.40, 0.02, 0.15], [0.0, 0.0, 0.0])
+    oh_0 = np.array([0.40 + 0.30, 0.02, 0.85])
+    oh_180 = np.array([0.40 - 0.30, 0.02, 0.85])
+    oh_90 = np.array([0.40, 0.02 + 0.30, 0.85])
+    oh_135 = np.array([0.40 - 0.30, 0.02 + 0.30, 0.85])
+
+    def pick(**kw) -> float:
+        chosen = ready.pen_heading(kin, page, [0.05, 0.07], 0.01, STAGED, lean_rad=ready.LEAN_RAD, **kw)
+        return float(np.degrees(ready.heading_yaw(page, chosen))) % 360.0
+
+    # 1. No-overhead invariance (B1 repro case A): higher sq_least on a lower leaned-roll heading (90 deg) must NOT
+    #    displace 0 deg when overhead is absent or 0 deg is already overhead-clear; only when 0 deg is occluded.
+    _mock_leaned_margins(kin, page, monkeypatch, {
+        0: (0.20, 0.20, 0.30, 0.90),
+        90: (0.16, 0.16, 0.40, 0.90),
+    })
+    assert pick() == pytest.approx(0.0)
+    assert pick(overhead_base=oh_180) == pytest.approx(0.0)
+    assert pick(overhead_base=oh_0) == pytest.approx(90.0)
+
+    # 2. No-overhead invariance (B1 repro case B): equal sq_least with prefer=90 deg and no overhead must keep 0 deg.
+    _mock_leaned_margins(kin, page, monkeypatch, {
+        0: (0.20, 0.20, 0.30, 0.90),
+        90: (0.16, 0.16, 0.30, 0.90),
+    })
+    assert pick(prefer=ready._heading(page, np.radians(90.0))) == pytest.approx(0.0)
+    assert pick(prefer=ready._heading(page, np.radians(90.0)), overhead_base=oh_180) == pytest.approx(0.0)
+
+    # 3. most_sq < ROLL_MARGIN_RAD band: clear 45 deg (sq_roll 0.32) beats occluded 135 deg (0.35) only when
+    #    overhead occludes 135 deg and 45 deg is clear within HEADING_TIE_RAD; all-occluded (oh_90) keeps 135 deg.
+    _mock_leaned_margins(kin, page, monkeypatch, {
+        45: (0.16, 0.16, 0.20, 0.32),
+        135: (0.16, 0.16, 0.20, 0.35),
+    })
+    assert pick() == pytest.approx(135.0)
+    assert pick(overhead_base=oh_135) == pytest.approx(45.0)
+    assert pick(overhead_base=oh_90) == pytest.approx(135.0)
+    _mock_leaned_margins(kin, page, monkeypatch, {
+        45: (0.16, 0.16, 0.20, 0.25),
+        135: (0.16, 0.16, 0.20, 0.35),
+    })
+    assert pick(overhead_base=oh_135) == pytest.approx(135.0)
+
+    # 4. prefer together with low-margin overhead fallback: occluded prefer=135 deg yields to clear 45 deg,
+    #    keeps 135 deg when all banded headings are occluded or overhead_base is None, and ranks multiple clear hits.
+    _mock_leaned_margins(kin, page, monkeypatch, {
+        45: (0.162, 0.162, 0.402, 0.853),
+        135: (0.167, 0.167, 0.416, 0.900),
+    })
+    assert pick(prefer=ready._heading(page, np.radians(135.0)), overhead_base=oh_135) == pytest.approx(45.0)
+    assert pick(prefer=ready._heading(page, np.radians(135.0)), overhead_base=oh_90) == pytest.approx(135.0)
+    assert pick(prefer=ready._heading(page, np.radians(45.0))) == pytest.approx(135.0)
+    _mock_leaned_margins(kin, page, monkeypatch, {
+        45: (0.162, 0.162, 0.402, 0.853),
+        135: (0.167, 0.167, 0.416, 0.900),
+        315: (0.155, 0.155, 0.400, 0.850),
+    })
+    assert pick(prefer=ready._heading(page, np.radians(315.0)), overhead_base=oh_135) == pytest.approx(315.0)
+    assert pick(overhead_base=oh_135) == pytest.approx(45.0)
 
 
 def test_ready_branch_margins_solves_high_and_center_at_explicit_origin(kin, monkeypatch):

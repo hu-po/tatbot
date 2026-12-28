@@ -86,3 +86,29 @@ def test_a_lift_plans_from_a_pose_a_radian_off_the_posture(xarm, motion):
         assert traj.info["max_joint_speed_rad_s"] < bound + 0.05 < motion["joint_speed"]["pen_up_rad_s"]
         line = traj.tip - traj.tip[0]
         assert np.linalg.norm(line[-1]) == pytest.approx(distance, abs=2e-5)
+
+
+def test_null_space_project_matches_lstsq_on_regular_and_singular_jacobians():
+    """Direct solve in _Solve.project matches SVD lstsq on regular Jacobians and falls back cleanly on rank deficiency."""
+    from tatbot_motion.clik import _omega_ff_all, _Solve, orientation_error
+
+    rng = np.random.default_rng(11)
+    for rows in (6, 5):
+        jac = rng.normal(size=(rows, 7))
+        z = rng.normal(size=7)
+        expected = z - jac.T @ np.linalg.lstsq(jac @ jac.T, jac @ z, rcond=None)[0]
+        np.testing.assert_allclose(_Solve.project(jac, z), expected, atol=1e-12, rtol=0.0)
+        np.testing.assert_allclose(_Solve.project(jac, z, jac @ jac.T), expected, atol=1e-12, rtol=0.0)
+        # Rank-deficient Jacobian (duplicate row -> singular J J^T) falls back cleanly to lstsq.
+        singular = jac.copy()
+        singular[-1] = singular[0]
+        expected_sing = z - singular.T @ np.linalg.lstsq(singular @ singular.T, singular @ z, rcond=None)[0]
+        np.testing.assert_allclose(_Solve.project(singular, z), expected_sing, atol=1e-12, rtol=0.0)
+        assert np.linalg.norm(singular @ _Solve.project(singular, z)) < 1e-11
+    # Vectorized omega_ff matches per-tick orientation_error / period_s.
+    angs = np.linspace(0.0, 0.5, 20)
+    rot = np.stack([tm.timelaw.axis_rotation([0.0, 0.6, 0.8], a) for a in angs])
+    ff = _omega_ff_all(rot, PERIOD)
+    for k in range(len(rot) - 1):
+        np.testing.assert_allclose(ff[k], orientation_error(rot[k], rot[k + 1]) / PERIOD, atol=1e-12, rtol=0.0)
+    np.testing.assert_array_equal(ff[-1], np.zeros(3))

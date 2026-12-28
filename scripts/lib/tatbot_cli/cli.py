@@ -857,13 +857,32 @@ def dispatch(ctx: Ctx, v: Verb, ns: argparse.Namespace, passthrough: list[str]) 
     return _execute(ctx, v, ns, passthrough, profile_env)
 
 
+class _ResultStream:
+    """stdout stand-in that records whether the handler wrote a result."""
+
+    def __init__(self, raw):
+        self._raw = raw
+        self.wrote = False
+
+    def write(self, data):
+        if data:
+            self.wrote = True
+        return self._raw.write(data)
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
 def _call_native(ctx, name, action):
     if not ctx.json:
         return action()
     # Only CLI-owned handlers run here. No workflow subprocess is captured or
     # interposed in the signal path. Existing domain JSON refusals pass through.
+    # A result already on stdout stays the result: an incomplete status exits 1
+    # with that report, and an empty stderr is not rewritten into a failure.
     stderr = io.StringIO()
-    with contextlib.redirect_stderr(stderr):
+    stdout = _ResultStream(sys.stdout)
+    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
         try:
             result = action()
         except SystemExit as exc:
@@ -871,7 +890,7 @@ def _call_native(ctx, name, action):
             if not isinstance(exc.code, int) and exc.code is not None:
                 print(str(exc.code), file=sys.stderr)
     message = stderr.getvalue()
-    if isinstance(result, int) and result != 0:
+    if isinstance(result, int) and result != 0 and not stdout.wrote:
         try:
             error = json.loads(message)
             assert isinstance(error, dict)

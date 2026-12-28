@@ -31,7 +31,7 @@ def install_sensing(stack):
     sensor = sim.TruthGauge(*cylinder(drawrun.fixed_page(stack, "xarm")[0], step_m=0.002)[:2])
     sensor.wrist = "real"   # include camera locate as well as the simulator gauge's real ray casts
     gauge.sensing = lambda stack, ex: sensor
-    ArmExecutor.wrist_camera = lambda self, serial: Camera()
+    ArmExecutor.wrist_camera = lambda self, serial, **kw: Camera()
     ros_depth.retain = lambda *args, **kwargs: (None, {"reason": "fixture depth supplied by TruthGauge"}, None)
     ros_depth.base_points = lambda cam, depths, base_from_depth: (np.empty((0, 3)), None)   # nor seeds the first hold
     aim = ins.aim

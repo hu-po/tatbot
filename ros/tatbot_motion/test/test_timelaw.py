@@ -206,12 +206,37 @@ def test_nonpositive_angular_speed_leaves_the_angular_acceleration_limit_active(
         np.testing.assert_array_equal(a, b)
 
 
+def _boxcar_along(v, arc, half_m):
+    """The straight line through the rows within half_m of each row's arc length, there: the pen-lean smoother the
+    planner had until 2026-12-17. Its line jumps where a row crosses the window's edge, so a vertex placed just
+    inside it turns the pen on a chord as short as the test likes: the short-chord turns these tests give the time
+    law. The planner's kernel no longer makes them, but a time law must still bear one."""
+    def window(x):
+        c = np.cumsum(x, axis=0)
+        return np.concatenate([np.zeros((1, *c.shape[1:])), c])
+
+    s = arc - arc[0]
+    lo = np.searchsorted(arc, arc - half_m, side="left")
+    hi = np.searchsorted(arc, arc + half_m, side="right")
+    n, s1, s2 = ((c[hi] - c[lo]) for c in (window(x) for x in (np.ones_like(s), s, s * s)))
+    sv, ssv = ((c[hi] - c[lo]) for c in (window(v), window(s[:, None] * v)))
+    t1, t2 = s1 - n * s, s2 - 2.0 * s * s1 + n * s * s
+    det = n * t2 - t1 * t1
+    flat = det <= 1e-18 * np.maximum(n * n, 1.0)
+    out = (sv * t2[:, None] - t1[:, None] * (ssv - s[:, None] * sv)) / np.where(flat, 1.0, det)[:, None]
+    return np.where(flat[:, None], sv / n[:, None], out)
+
+
 def _bottle_flank_stroke(ys):
+    """A pressed stroke over the bottle fixture's flank at y in `ys`, the pen leaned 9 deg past its normals smoothed
+    5 mm either side by _boxcar_along: (polyline, pen axes, the first axis's pen rotation)."""
     fixture = json.loads((Path(__file__).parent / "data/bottle-r33-ring.json").read_text())
     surface = PageSurface(fixture["base_from_page"], HeightField.from_dict(fixture["field"]))
     xy = [[0.018, y] for y in ys]
-    poly, _, axes = plan._surface_stroke({"points_m": xy}, surface, plan.PenDown(plan.PRESS, 0., 0.),
-                                         0., 0., plan.PenLean(9., 0.005))
+    poly, normals, _ = plan._surface_stroke({"points_m": xy}, surface, plan.PenDown(plan.PRESS, 0., 0.),
+                                            0., 0., plan.PenLean(9.))   # at height 0 the path is the skin itself
+    smoothed = _boxcar_along(normals, tl.arc_lengths(poly), 0.005)
+    axes = plan.PenLean(9.).axes(smoothed, np.asarray(surface.base, float)[:3, 2])
     r_pen = plan._pen_rotation(axes[0], np.diag([1., -1., -1.]))
     return poly, axes, r_pen
 

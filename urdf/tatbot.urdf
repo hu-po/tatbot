@@ -19,7 +19,7 @@
     <child link="rig_center"/>
   </joint>
 
-  <!-- Movable palette is a separate scene asset: palette.urdf. -->
+  <!-- Movable palette is a separate scene asset: the fitted palette's URDF (config/palette_geometry.json). -->
 
   <!-- horizontal aluminum framing -->
   <link name="600mm_front_horizontal">

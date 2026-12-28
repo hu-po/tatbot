@@ -30,16 +30,29 @@ def solve_ik(kin, target: np.ndarray, q_seed: np.ndarray, *, iterations: int = 4
              tolerance_m: float = 1e-5, tolerance_rad: float = 1e-4) -> np.ndarray:
     """Solve for a base_from_tcp pose by damped least squares. Start from q_seed with its revolute joints
     clipped MARGIN_RAD inside their limits. Raise ValueError if the solve does not converge."""
+    native = getattr(kin, "_native", None)
+    if native is not None:
+        res = native.solve_ik(np.ascontiguousarray(target, float), np.ascontiguousarray(q_seed, float),
+                              int(iterations), float(damping), float(tolerance_m), float(tolerance_rad), MARGIN_RAD)
+        if res.ok:
+            return np.array(res.q, dtype=float, copy=True)
+        raise ValueError(f"no IK solution for the ready pose (residual {res.err_m * 1000:.2f} mm)")
     lower, upper, r = np.asarray(kin.lower), np.asarray(kin.upper), kin.revolute
     q = np.asarray(q_seed, dtype=float).copy()
     q[r] = np.clip(q[r], lower[r] + MARGIN_RAD, upper[r] - MARGIN_RAD)
+    eye6 = np.eye(6)
+    has_eval = hasattr(kin, "evaluate")
     for _ in range(iterations):
-        now = kin.fk(q)
-        err = np.concatenate([target[:3, 3] - now[:3, 3], _rotation_error(target[:3, :3], now[:3, :3])])
+        if has_eval:
+            pos, rot, jac_full = kin.evaluate(q)
+        else:
+            now = kin.fk(q)
+            pos, rot, jac_full = now[:3, 3], now[:3, :3], None
+        err = np.concatenate([target[:3, 3] - pos, _rotation_error(target[:3, :3], rot)])
         if np.linalg.norm(err[:3]) < tolerance_m and np.linalg.norm(err[3:]) < tolerance_rad:
             return q
-        jac = np.asarray(kin.jacobian(q))[:, r]
-        step = jac.T @ np.linalg.solve(jac @ jac.T + damping**2 * np.eye(6), err)
+        jac = (jac_full if has_eval else np.asarray(kin.jacobian(q)))[:, r]
+        step = jac.T @ np.linalg.solve(jac @ jac.T + damping**2 * eye6, err)
         q[r] = np.clip(q[r] + step, lower[r] + MARGIN_RAD / 2, upper[r] - MARGIN_RAD / 2)
     raise ValueError(f"no IK solution for the ready pose (residual {np.linalg.norm(err[:3]) * 1000:.2f} mm)")
 
@@ -55,18 +68,55 @@ def solve_ik_seeded(kin, target: np.ndarray, q_seed: np.ndarray) -> np.ndarray:
         return solve_ik(kin, target, mid)
 
 
+EASY_SWING = 2.1
+
+
+def look_reach(kin, page, fan: dict, yaw_rad: float, q_seed) -> tuple[np.ndarray, bool] | None:
+    """(the joints where `fan` tilts farthest at its first place, upright first; whether the wrist follows it easily)
+    at this heading over the page; None where the arm cannot stand there, or not tilt that far from there.
+
+    Milliseconds, where a full plan takes seconds and one through the wrist's singularity, where joints turn many
+    times the angle the lens does, half a minute: to fail, or to fly a look nine times slower than asked. Of 153
+    random pages and headings, none of the 95 it called easy flew slowly, and none it called out of reach planned
+    (2026-12-27)."""
+    from tatbot_motion.plan import tilt_extremes
+
+    from tatbot_session.geometry import tool_down_pose
+
+    stand = tool_down_pose(page, fan["points_m"][0], 0.0, _heading(page, yaw_rad))
+    try:
+        joints, swing = [solve_ik_seeded(kin, stand, q_seed)], 0.0
+        for pose in tilt_extremes(fan, stand):
+            joints.append(solve_ik(kin, pose, joints[0]))
+            tilt = float(np.linalg.norm(_rotation_error(pose[:3, :3], stand[:3, :3])))
+            if tilt > 1e-3:
+                swing = max(swing, float(np.abs(joints[-1] - joints[0]).max()) / tilt)
+    except ValueError:
+        return None
+    return np.array(joints), swing <= EASY_SWING
+
+
 def solve_ik_5dof(kin, target: np.ndarray, q_seed: np.ndarray, *, iterations: int = 400, damping: float = 0.02,
                   tolerance_m: float = 1e-5, tolerance_rad: float = 1e-4,
                   posture_target: np.ndarray | None = None, posture_step: float = 0.15) -> np.ndarray:
     """5-DOF damped-least-squares IK matching TCP position and tool +z axis while freeing tool-axis yaw.
     Spends the 2-DOF null space (elbow swivel + pen yaw) pulling toward `posture_target` (default_seed(kin)
     by default) so non-reading clear_view/rest transits keep the elbow high and j7 centered within cable limits."""
+    pt_full = np.asarray(default_seed(kin) if posture_target is None else posture_target, float)
+    native = getattr(kin, "_native", None)
+    if native is not None:
+        res = native.solve_ik_5dof(np.ascontiguousarray(target, float), np.ascontiguousarray(q_seed, float),
+                                   np.ascontiguousarray(pt_full, float), int(iterations), float(damping),
+                                   float(tolerance_m), float(tolerance_rad), MARGIN_RAD, float(posture_step))
+        if res.ok:
+            return np.array(res.q, dtype=float, copy=True)
+        raise ValueError(f"no 5-DOF IK solution (residual {res.err_m * 1000:.2f} mm, tilt {res.err_rad:.4f} rad)")
     lower, upper, r = np.asarray(kin.lower), np.asarray(kin.upper), kin.revolute
     q = np.asarray(q_seed, dtype=float).copy()
     q[r] = np.clip(q[r], lower[r] + MARGIN_RAD, upper[r] - MARGIN_RAD)
     target = np.asarray(target, float)
     tp, tz = target[:3, 3], target[:3, 2] / np.linalg.norm(target[:3, 2])
-    pt = np.asarray(default_seed(kin) if posture_target is None else posture_target, float)[r]
+    pt = pt_full[r]
     eye5 = np.eye(5)
     for _ in range(iterations):
         if hasattr(kin, "evaluate"):
@@ -135,15 +185,17 @@ LEAN_RAD = np.radians(20.0)
 ROLL_MARGIN_RAD = np.radians(35.0)
 
 
-# TCP +x carries the dual-D405 wrist bracket (~116 mm ahead of the pen tip). On a curved mount, pointing TCP +x within
-# ~50 deg of the in-plane direction toward the overhead camera puts the bracket inside the overhead camera's view cone
-# over the print, blinding overhead tracking during drawing.
+# TCP +x carries the hub's V8 marker holder, of the end effector's parts the one reaching nearest the skin (55 mm over
+# the marker's tip). On a curved mount, pointing TCP +x within ~50 deg of the in-plane direction toward the overhead
+# camera puts the holder inside the overhead camera's view cone over the print, blinding overhead tracking during
+# drawing.
 OVERHEAD_CLEAR_DOT = 0.65
 # Minimum sin(off-zenith) angle (~8.6 deg off the page normal) before an overhead camera pose defines an in-plane
 # occlusion direction; near-zenith overhead positions leave no meaningful horizontal occlusion axis.
 OVERHEAD_MIN_SIN_ZENITH = 0.15
 # High ready approach height (shared with ArmExecutor.READY_HIGH_M) for tracing the continuous go_ready IK branch.
 READY_HIGH_M = 0.060
+READY_LOWER_M = (0.045, 0.030)   # tried in turn where READY_HIGH_M is out of reach or under something overhead
 # Maximum base/shoulder/elbow joint excursion from q_seed before a ready IK solution is treated as a flipped branch.
 BRANCH_FLIP_RAD = 1.5
 
@@ -172,8 +224,12 @@ def _leaned(page: np.ndarray, toward, lean_rad: float) -> np.ndarray:
 
 def pen_heading(kin, page: np.ndarray, clear_m, standoff_m: float, q_seed: np.ndarray,
                 prefer: np.ndarray | None = None, lean_rad: float = 0.0, *, heading_deg: float | None = None,
+                heading_tolerance_deg: float = 0.0,
                 joint_margin_rad: float = MARGIN_RAD, overhead_base: np.ndarray | None = None,
-                low_roll: Callable[[float, float], None] | None = None) -> np.ndarray | None:
+                low_roll: Callable[[float, float], None] | None = None,
+                pose_ok: Callable[[np.ndarray], bool] | None = None,
+                step_deg: float = 15.0,
+                min_roll_rad: float | None = None) -> np.ndarray | None:
     """A tcp pose whose x axis is the pen heading (its turn about its own axis) that keeps every joint farthest
     from its limits with the tool down at the standoff over five points of the page's clear area: 24 headings
     15 deg apart, the first tied (HEADING_TIE_RAD) with the best. None when no heading reaches all five. With
@@ -182,49 +238,55 @@ def pen_heading(kin, page: np.ndarray, clear_m, standoff_m: float, q_seed: np.nd
     searches a new page's heading with it, and the simulator its sampled page's.
 
     With `lean_rad` (a curved page: LEAN_RAD) each point is also solved with the pen leaned that far toward the
-    page's +x, -x, +y and -y, from its square solution. Of the headings tied with the best leaned margin,
-    those leaving the wrist's last joint ROLL_MARGIN_RAD over those poses are kept; only when leaned roll
-    collapses below ROLL_MARGIN_RAD are ties then filtered by square all-joint and last-joint headroom. When
-    `overhead_base` is supplied (off-zenith by at least OVERHEAD_MIN_SIN_ZENITH) and either leaned roll clears
-    ROLL_MARGIN_RAD or the best margin reaches PREFER_MARGIN_RAD, headings keeping TCP +x clear of the overhead
-    camera's view cone (dot <= OVERHEAD_CLEAR_DOT) are preferred while strictly preserving ROLL_MARGIN_RAD: first
-    from the tied headings when leaned roll clears ROLL_MARGIN_RAD, else widening to headings clearing both
-    PREFER_MARGIN_RAD and ROLL_MARGIN_RAD, and when neither finds an overhead-clear heading, re-evaluating clear
-    headings along the continuous go_ready branch (READY_HIGH_M -> standoff -> corners -> leans) under the same
-    PREFER_MARGIN_RAD and ROLL_MARGIN_RAD bounds (matching go_ready(high=True), which records the standoff ready
-    reference along the reached READY_HIGH_M branch so later ready moves stay on that branch). When `prefer` is None
-    and the first tied heading is already overhead-clear with ROLL_MARGIN_RAD, it is kept; otherwise clear headings
-    tied within HEADING_TIE_RAD of the best clear margin are ranked by margin, leaned roll, then smallest overhead
-    alignment (or nearest `prefer` when given). When no overhead-clear heading clears those limits, the tied `kept`
-    pool stands unchanged (nearest `prefer`, else first, or greatest roll headroom when leaned roll collapsed below
-    ROLL_MARGIN_RAD). A prescribed `heading_deg` checks only its two axial directions.
+    page's +x, -x, +y and -y, from its square solution, keeping the branch within BRANCH_FLIP_RAD of `q_seed`
+    when any heading qualifies:
+    1. Keep headings tied within HEADING_TIE_RAD of the best leaned all-joint margin that leave the wrist's last
+       joint at least min(ROLL_MARGIN_RAD, most) leaned. Only when leaned roll falls below ROLL_MARGIN_RAD are
+       ties then narrowed by square all-joint headroom (HEADING_TIE_RAD) and square last-joint roll
+       (min(ROLL_MARGIN_RAD, most_sq)).
+    2. When `overhead_base` is supplied and off-zenith by at least OVERHEAD_MIN_SIN_ZENITH (`overhead_dir` is
+       defined), prefer headings keeping TCP +x clear of the overhead view cone (dot <= OVERHEAD_CLEAR_DOT):
+       a. When `most >= ROLL_MARGIN_RAD`: keep `kept[0]` if `prefer` is None and it is already clear; else take
+          clear headings from `kept`; else widen to `scored`, then the continuous go_ready branch
+          (READY_HIGH_M -> standoff -> corners -> leans, matching go_ready(high=True) which records the standoff
+          reference along that branch), strictly requiring both PREFER_MARGIN_RAD and ROLL_MARGIN_RAD.
+       b. When `most < ROLL_MARGIN_RAD`: only when `best >= PREFER_MARGIN_RAD`, attempt the same widening across
+          `scored` and the go_ready branch (requiring both PREFER_MARGIN_RAD and ROLL_MARGIN_RAD). If widening
+          does not run or finds nothing, take clear headings from `kept`, else from a low-margin tied band
+          (within HEADING_TIE_RAD of `most`, narrowed by square all-joint margin and ROLL_MARGIN_RAD or
+          HEADING_TIE_RAD of best square roll) without altering `kept` when `overhead_dir` is None or all
+          candidates are occluded.
+    3. Rank the resulting pool: nearest `prefer` when given; else for widened/high-margin clear headings
+       (within HEADING_TIE_RAD of the best clear margin), by all-joint margin, leaned roll, then smallest
+       overhead alignment; else when `most < ROLL_MARGIN_RAD`, by greatest leaned then square roll headroom;
+       else first in `kept`.
+
+    A prescribed `heading_deg` checks its two axial directions, and with `heading_tolerance_deg` those turned from it,
+    the least turn first (heading_turns), until one qualifies, leaned or else square to the page.
     Both must be evaluated on the current page. Of those inside `joint_margin_rad`, when `overhead_base` is supplied
     and both signs clear ROLL_MARGIN_RAD, choose the sign pointing TCP +x away from the overhead camera; otherwise
     choose the greatest worst-case last-joint headroom, then the greatest all-joint margin. Refuse if neither
     qualifies. A locate direction in `prefer` takes precedence over the overhead preference among signs clearing
     ROLL_MARGIN_RAD, or tied on headroom below it. Report (selected yaw, remaining roll) in radians to `low_roll` below that margin."""
-    from tatbot_session.geometry import tool_down_pose
-
-    hx, hy = (0.45 * v for v in clear_m)
+    hx, hy = (_CORNER * v for v in clear_m)
     points = [(0.0, 0.0), (-hx, -hy), (hx, -hy), (-hx, hy), (hx, hy)]
-    r = kin.revolute
-    lower, upper = np.asarray(kin.lower)[r], np.asarray(kin.upper)[r]
-
-    def margin(heading) -> float:
-        least = np.inf
-        for xy in points:
-            try:
-                q = solve_ik_seeded(kin, tool_down_pose(page, xy, standoff_m, heading), q_seed)
-            except ValueError:
-                return -np.inf
-            least = min(least, float(np.min(np.minimum(q[r] - lower, upper - q[r]))))
-        return least
-
     if heading_deg is not None:
-        margins = _heading_margins(kin, page, points, standoff_m, q_seed, lean_rad)
-        return _axial_heading(page, heading_deg, margins, joint_margin_rad, overhead_base, prefer, low_roll)
+        # The leans are a guess at skin not yet touched, and near a limit the solve fails at one place and not at
+        # another further out: a heading that may turn takes one that reaches the page square before it is refused.
+        for lean in (lean_rad, 0.0) if heading_tolerance_deg and lean_rad and min_roll_rad is None else (lean_rad,):
+            margins = _heading_margins(kin, page, points, standoff_m, q_seed, lean, pose_ok=pose_ok)
+            if heading_tolerance_deg:
+                margins = _with_a_start(margins, kin, page, q_seed, standoff_m)
+            try:
+                return _turned_heading(page, heading_deg, heading_tolerance_deg, margins, joint_margin_rad,
+                                       overhead_base, prefer, low_roll, min_roll_rad=min_roll_rad)
+            except ValueError as error:
+                refused = error
+        raise refused
     if lean_rad:
-        return _leaned_heading(kin, page, points, standoff_m, q_seed, prefer, lean_rad, overhead_base)
+        return _leaned_heading(kin, page, points, standoff_m, q_seed, prefer, lean_rad, overhead_base,
+                               pose_ok=pose_ok, step_deg=step_deg, min_roll_rad=min_roll_rad)
+    margin = _flat_heading_margin(kin, page, points, standoff_m, q_seed, pose_ok)
     if prefer is not None:
         yaw = heading_yaw(page, prefer)
         for k in range(13):
@@ -233,11 +295,86 @@ def pen_heading(kin, page: np.ndarray, clear_m, standoff_m: float, q_seed: np.nd
                                  key=lambda scored: scored[0])
             if score >= PREFER_MARGIN_RAD:
                 return heading
-    scored = [(margin(h), h) for h in (_heading(page, yaw) for yaw in np.radians(np.arange(0.0, 360.0, 15.0)))]
+    scored = [(margin(h), h) for h in (_heading(page, yaw) for yaw in np.radians(np.arange(0.0, 360.0, float(step_deg))))]
     best = max(m for m, _ in scored)
     if not np.isfinite(best):
         return None
     return next(h for m, h in scored if m >= best - HEADING_TIE_RAD)
+
+
+WORKED_SLACK_M = 0.015   # past the outermost place a probe presses: what following the skin may move it
+
+
+def worked_m(program: dict | None) -> list[float] | None:
+    """The area about the page's middle that a heading must reach when a program only presses a probe: the places it
+    presses. None for any other, whose heading must reach the page's whole clear area. A scan of a large forearm was refused at every heading for corners of
+    the stickers' page it never goes to, with 0.5 rad to spare where it does (2026-12-27)."""
+    ops = [op for op in (program or {}).get("ops") or [] if op.get("points_m")]
+    if not ops or any(op.get("op") != "probe_fan" for op in ops):
+        return None
+    out = np.abs(np.vstack([np.asarray(op["points_m"], float)[:, :2] for op in ops])).max(axis=0) + WORKED_SLACK_M
+    return (out / _CORNER).tolist()
+
+
+def solve_over(kin, page, height_m: float, heading, q_seed, standoff_m: float) -> np.ndarray:
+    """The joints that hold the tool this high over the page's middle: from `q_seed`, else rising from the standoff,
+    where a pose near the edge of the arm's reach is on a branch the seed does not lead to."""
+    from tatbot_session.geometry import tool_down_pose
+
+    target = tool_down_pose(page, (0.0, 0.0), height_m, heading)
+    try:
+        return solve_ik_seeded(kin, target, q_seed)
+    except ValueError:
+        return solve_ik(kin, target, solve_ik_seeded(kin, tool_down_pose(page, (0.0, 0.0), standoff_m, heading), q_seed))
+
+
+def _can_start(kin, page, heading, q_seed, standoff_m: float) -> bool:
+    """Whether the arm can stand over the page at this heading, at any height a ready move takes."""
+    for height_m in (READY_HIGH_M, *READY_LOWER_M):
+        try:
+            solve_over(kin, page, height_m, heading, q_seed, standoff_m)
+        except ValueError:
+            continue
+        return True
+    return False
+
+
+def _high_clear(kin, page, standoff_m: float, heading, q_seed,
+                pose_ok: Callable[[np.ndarray], bool] | None) -> bool:
+    """When `pose_ok` is set, verify the go_ready(high=True) pose at READY_HIGH_M over page center also clears."""
+    if pose_ok is None:
+        return True
+    from tatbot_session.geometry import tool_down_pose
+
+    try:
+        q_high = solve_ik_seeded(kin, tool_down_pose(page, (0.0, 0.0), max(READY_HIGH_M, standoff_m), heading), q_seed)
+    except ValueError:
+        return False
+    return bool(pose_ok(q_high))
+
+
+def _flat_heading_margin(kin, page, points, standoff_m: float, q_seed,
+                         pose_ok: Callable[[np.ndarray], bool] | None = None):
+    from tatbot_session.geometry import tool_down_pose
+
+    r = kin.revolute
+    lower, upper = np.asarray(kin.lower)[r], np.asarray(kin.upper)[r]
+
+    def margin(heading) -> float:
+        if not _high_clear(kin, page, standoff_m, heading, q_seed, pose_ok):
+            return -np.inf
+        least = np.inf
+        for xy in points:
+            try:
+                q = solve_ik_seeded(kin, tool_down_pose(page, xy, standoff_m, heading), q_seed)
+            except ValueError:
+                return -np.inf
+            if pose_ok is not None and not pose_ok(q):
+                return -np.inf
+            least = min(least, float(np.min(np.minimum(q[r] - lower, upper - q[r]))))
+        return least
+
+    return margin
 
 
 def _overhead_plane_dir(page: np.ndarray, overhead_base: np.ndarray | None) -> np.ndarray | None:
@@ -254,13 +391,48 @@ def _overhead_plane_dir(page: np.ndarray, overhead_base: np.ndarray | None) -> n
     return None if norm < OVERHEAD_MIN_SIN_ZENITH * dist else proj / norm
 
 
-def _axial_heading(page, heading_deg, margins, joint_margin_rad, overhead_base, located_heading, low_roll):
+HEADING_TURN_DEG = 10.0
+_CORNER = 0.45   # of the clear area each way from its middle: where a heading is tried
+
+
+def heading_turns(tolerance_deg: float) -> list[float]:
+    """Turns (deg) from a prescribed heading in the order to try them: none, then either way, the least first."""
+    steps = np.arange(HEADING_TURN_DEG, float(tolerance_deg) + 1e-9, HEADING_TURN_DEG).tolist()
+    if tolerance_deg > 0 and (not steps or steps[-1] < tolerance_deg):
+        steps.append(float(tolerance_deg))
+    return [0.0, *(turn for step in steps for turn in (step, -step))]
+
+
+def _with_a_start(margins, kin, page, q_seed, standoff_m: float):
+    """`margins`, none for a heading the arm cannot come down to the page at."""
+    def checked(heading) -> tuple[float, float]:
+        least, roll = margins(heading)
+        if np.isfinite(least) and not _can_start(kin, page, heading, q_seed, standoff_m):
+            return -np.inf, -np.inf
+        return least, roll
+    return checked
+
+
+def _turned_heading(page, heading_deg, tolerance_deg, margins, *rest, **more):
+    """The prescribed heading, or the one turned least from it within its tolerance that qualifies (_axial_heading)."""
+    for turn in heading_turns(tolerance_deg):
+        try:
+            return _axial_heading(page, heading_deg + turn, margins, *rest, **more)
+        except ValueError as error:
+            refused = error
+    if tolerance_deg:
+        raise ValueError(f"{refused}, nor does any turned up to {tolerance_deg:g} deg from {heading_deg:g} deg") from None
+    raise refused
+
+
+def _axial_heading(page, heading_deg, margins, joint_margin_rad, overhead_base, located_heading, low_roll, *,
+                   min_roll_rad: float | None = None):
     """Score both prescribed directions on this page and report limited headroom on the chosen one."""
     scored = []
     for degrees in (heading_deg % 180, heading_deg % 180 + 180):
         heading = _heading(page, np.radians(degrees))
         least, roll = margins(heading)
-        if least >= joint_margin_rad:
+        if least >= joint_margin_rad and (min_roll_rad is None or roll >= min_roll_rad):
             scored.append((roll, least, heading))
     if not scored:
         raise ValueError(f"prescribed page heading {heading_deg:g} deg: neither axial direction reaches "
@@ -285,15 +457,17 @@ def _select_axial_sign(scored, page, overhead_base, located_heading):
     return best
 
 
-def _pose_margins(q: np.ndarray, r, roll: int, lower: np.ndarray, upper: np.ndarray) -> tuple[float, float] | None:
-    if not np.isfinite(q[r]).all():
+def _pose_margins(q: np.ndarray, r, roll: int, lower: np.ndarray, upper: np.ndarray,
+                  pose_ok: Callable[[np.ndarray], bool] | None = None) -> tuple[float, float] | None:
+    if not np.isfinite(q[r]).all() or (pose_ok is not None and not pose_ok(q)):
         return None
     return (float(np.min(np.minimum(q[r] - lower[r], upper[r] - q[r]))),
             float(min(q[roll] - lower[roll], upper[roll] - q[roll])))
 
 
 def _heading_margins_split(kin, page, points, standoff_m, q_seed, lean_rad, *,
-                           max_branch_rad: float | None = None):
+                           max_branch_rad: float | None = None,
+                           pose_ok: Callable[[np.ndarray], bool] | None = None):
     """Score a directed heading at each page point, returning (least, rolled, sq_least, sq_roll)."""
     from tatbot_session.geometry import tool_down_pose
 
@@ -303,13 +477,15 @@ def _heading_margins_split(kin, page, points, standoff_m, q_seed, lean_rad, *,
     leans = [_leaned(page, toward, lean_rad) for toward in directions]
 
     def margins(heading) -> tuple[float, float, float, float]:
+        if not _high_clear(kin, page, standoff_m, heading, q_seed, pose_ok):
+            return -np.inf, -np.inf, -np.inf, -np.inf
         least = rolled = sq_least = sq_roll = np.inf
         for xy in points:
             try:
                 square = solve_ik_seeded(kin, tool_down_pose(page, xy, standoff_m, heading), q_seed)
                 if not _near_branch(kin, square, q_seed, max_branch_rad):
                     return -np.inf, -np.inf, -np.inf, -np.inf
-                sq_m = _pose_margins(square, r, roll, lower, upper)
+                sq_m = _pose_margins(square, r, roll, lower, upper, pose_ok)
                 if sq_m is None:
                     return -np.inf, -np.inf, -np.inf, -np.inf
                 sq_least, sq_roll = min(sq_least, sq_m[0]), min(sq_roll, sq_m[1])
@@ -317,7 +493,7 @@ def _heading_margins_split(kin, page, points, standoff_m, q_seed, lean_rad, *,
                 for lean in leans:
                     target = tool_down_pose(lean, (0.0, 0.0), standoff_m, heading)
                     target[:3, 3] = (page @ np.array([xy[0], xy[1], 0.0, 1.0]))[:3] + standoff_m * lean[:3, 2]
-                    lean_m = _pose_margins(solve_ik(kin, target, square), r, roll, lower, upper)
+                    lean_m = _pose_margins(solve_ik(kin, target, square), r, roll, lower, upper, pose_ok)
                     if lean_m is None:
                         return -np.inf, -np.inf, -np.inf, -np.inf
                     least, rolled = min(least, lean_m[0]), min(rolled, lean_m[1])
@@ -328,9 +504,10 @@ def _heading_margins_split(kin, page, points, standoff_m, q_seed, lean_rad, *,
     return margins
 
 
-def _heading_margins(kin, page, points, standoff_m, q_seed, lean_rad):
+def _heading_margins(kin, page, points, standoff_m, q_seed, lean_rad, *,
+                     pose_ok: Callable[[np.ndarray], bool] | None = None):
     """Score a directed heading at each page point, square and at each requested lean."""
-    split = _heading_margins_split(kin, page, points, standoff_m, q_seed, lean_rad)
+    split = _heading_margins_split(kin, page, points, standoff_m, q_seed, lean_rad, pose_ok=pose_ok)
 
     def margins(heading) -> tuple[float, float]:
         """(every joint's least margin, the last wrist joint's) over the points, square and leaned."""
@@ -340,7 +517,8 @@ def _heading_margins(kin, page, points, standoff_m, q_seed, lean_rad):
 
 
 def _ready_branch_margins(kin, page, points, standoff_m: float, q_seed, lean_rad: float,
-                          heading: np.ndarray, *, max_branch_rad: float | None = None) -> tuple[float, float, float, float]:
+                          heading: np.ndarray, *, max_branch_rad: float | None = None,
+                          pose_ok: Callable[[np.ndarray], bool] | None = None) -> tuple[float, float, float, float]:
     """Score `heading` along the continuous go_ready IK branch (READY_HIGH_M -> standoff_m -> corners -> leans)."""
     from tatbot_session.geometry import tool_down_pose
 
@@ -353,7 +531,7 @@ def _ready_branch_margins(kin, page, points, standoff_m: float, q_seed, lean_rad
         q_high = solve_ik_seeded(kin, tool_down_pose(page, center, max(READY_HIGH_M, standoff_m), heading), q_seed)
         if not _near_branch(kin, q_high, q_seed, max_branch_rad):
             return -np.inf, -np.inf, -np.inf, -np.inf
-        high_m = _pose_margins(q_high, r, roll, lower, upper)
+        high_m = _pose_margins(q_high, r, roll, lower, upper, pose_ok)
         q_center = solve_ik_seeded(kin, tool_down_pose(page, center, standoff_m, heading), q_high)
         if not _near_branch(kin, q_center, q_seed, max_branch_rad):
             return -np.inf, -np.inf, -np.inf, -np.inf
@@ -367,7 +545,7 @@ def _ready_branch_margins(kin, page, points, standoff_m: float, q_seed, lean_rad
         try:
             square = (q_center if xy == center
                       else solve_ik_seeded(kin, tool_down_pose(page, xy, standoff_m, heading), q_center))
-            sq_m = _pose_margins(square, r, roll, lower, upper)
+            sq_m = _pose_margins(square, r, roll, lower, upper, pose_ok)
             if sq_m is None:
                 return -np.inf, -np.inf, -np.inf, -np.inf
             sq_least, sq_roll = min(sq_least, sq_m[0]), min(sq_roll, sq_m[1])
@@ -375,7 +553,7 @@ def _ready_branch_margins(kin, page, points, standoff_m: float, q_seed, lean_rad
             for lean in leans:
                 target = tool_down_pose(lean, (0.0, 0.0), standoff_m, heading)
                 target[:3, 3] = (page @ np.array([xy[0], xy[1], 0.0, 1.0]))[:3] + standoff_m * lean[:3, 2]
-                lean_m = _pose_margins(solve_ik(kin, target, square), r, roll, lower, upper)
+                lean_m = _pose_margins(solve_ik(kin, target, square), r, roll, lower, upper, pose_ok)
                 if lean_m is None:
                     return -np.inf, -np.inf, -np.inf, -np.inf
                 least, rolled = min(least, lean_m[0]), min(rolled, lean_m[1])
@@ -384,50 +562,146 @@ def _ready_branch_margins(kin, page, points, standoff_m: float, q_seed, lean_rad
     return least, rolled, sq_least, sq_roll
 
 
+def _clear_widened_headings(kin, page: np.ndarray, points, standoff_m: float, q_seed, lean_rad: float,
+                            scored: list, align, *, max_branch_rad: float | None = None,
+                            pose_ok: Callable[[np.ndarray], bool] | None = None) -> list:
+    """Overhead-clear headings from `scored` or the continuous go_ready branch clearing PREFER_MARGIN_RAD and
+    ROLL_MARGIN_RAD."""
+    clear = [
+        row for row in scored
+        if align(row) <= OVERHEAD_CLEAR_DOT
+        and row[0] >= PREFER_MARGIN_RAD
+        and row[1] >= ROLL_MARGIN_RAD
+    ]
+    if clear:
+        return clear
+    for row in scored:
+        if align(row) > OVERHEAD_CLEAR_DOT:
+            continue
+        bm = _ready_branch_margins(kin, page, points, standoff_m, q_seed, lean_rad, _heading(page, row[4]),
+                                   max_branch_rad=max_branch_rad, pose_ok=pose_ok)
+        if bm[0] >= PREFER_MARGIN_RAD and bm[1] >= ROLL_MARGIN_RAD:
+            clear.append((*bm, row[4]))
+    return clear
+
+
+def _low_margin_banded(tied: list, most: float) -> list:
+    """Headings within HEADING_TIE_RAD of the best leaned roll, narrowed by square all-joint headroom and
+    square last-joint roll (ROLL_MARGIN_RAD, or within HEADING_TIE_RAD of best square roll below it)."""
+    banded = [row for row in tied if row[1] >= most - HEADING_TIE_RAD]
+    best_sq = max(row[2] for row in banded)
+    banded = [row for row in banded if row[2] >= best_sq - HEADING_TIE_RAD]
+    most_sq = max(row[3] for row in banded)
+    sq_roll_floor = ROLL_MARGIN_RAD if most_sq >= ROLL_MARGIN_RAD else most_sq - HEADING_TIE_RAD
+    return [row for row in banded if row[3] >= sq_roll_floor]
+
+
+def _clear_low_margin(kept: list, banded: list | None, align) -> list:
+    """Overhead-clear headings from `kept`, else from the low-margin `banded` pool."""
+    for pool in (kept, banded or ()):
+        clear_pool = [row for row in pool if align(row) <= OVERHEAD_CLEAR_DOT]
+        if clear_pool:
+            return clear_pool
+    return []
+
+
 def _overhead_clear_headings(kin, page: np.ndarray, points, standoff_m: float, q_seed, lean_rad: float,
-                             scored: list, kept: list, most: float, prefer,
+                             scored: list, kept: list, best: float, most: float, prefer,
                              overhead_dir: np.ndarray, *,
-                             max_branch_rad: float | None = None) -> tuple[list, bool]:
-    """Filter curved-page headings to keep TCP +x (the wrist bracket) clear of the overhead camera's view cone
-    while preserving ROLL_MARGIN_RAD. Returns (pool, rerank_clear)."""
+                             banded: list | None = None,
+                             max_branch_rad: float | None = None,
+                             pose_ok: Callable[[np.ndarray], bool] | None = None) -> tuple[list, bool]:
+    """Filter curved-page headings to keep TCP +x (the marker holder) clear of the overhead camera's view cone
+    while preserving ROLL_MARGIN_RAD, or within the low-margin tied pool when margins fall below it.
+    Returns (pool, rerank_clear)."""
     def align(row) -> float:
         return float(_heading(page, row[4])[:3, 0] @ overhead_dir)
 
     if prefer is None and most >= ROLL_MARGIN_RAD and align(kept[0]) <= OVERHEAD_CLEAR_DOT:
         return kept, False
     clear = [row for row in kept if align(row) <= OVERHEAD_CLEAR_DOT] if most >= ROLL_MARGIN_RAD else []
-    if not clear:
-        clear = [
-            row for row in scored
-            if align(row) <= OVERHEAD_CLEAR_DOT
-            and row[0] >= PREFER_MARGIN_RAD
-            and row[1] >= ROLL_MARGIN_RAD
-        ]
-    if not clear:
-        for row in scored:
-            if align(row) > OVERHEAD_CLEAR_DOT:
-                continue
-            bm = _ready_branch_margins(kin, page, points, standoff_m, q_seed, lean_rad, _heading(page, row[4]),
-                                       max_branch_rad=max_branch_rad)
-            if bm[0] >= PREFER_MARGIN_RAD and bm[1] >= ROLL_MARGIN_RAD:
-                clear.append((*bm, row[4]))
-    if not clear:
-        return kept, False
-    best_clear = max(row[0] for row in clear)
-    return [row for row in clear if row[0] >= best_clear - HEADING_TIE_RAD], True
+    if not clear and (most >= ROLL_MARGIN_RAD or best >= PREFER_MARGIN_RAD):
+        clear = _clear_widened_headings(
+            kin, page, points, standoff_m, q_seed, lean_rad, scored, align,
+            max_branch_rad=max_branch_rad, pose_ok=pose_ok,
+        )
+    if clear:
+        best_clear = max(row[0] for row in clear)
+        return [row for row in clear if row[0] >= best_clear - HEADING_TIE_RAD], True
+    if most < ROLL_MARGIN_RAD:
+        clear_low = _clear_low_margin(kept, banded, align)
+        if clear_low:
+            return clear_low, False
+    return kept, False
+
+
+def _high_roll_ok(kin, page, standoff_m: float, heading, q_seed, min_roll_rad: float) -> bool:
+    """Verify the go_ready(high=True) pose at READY_HIGH_M keeps at least `min_roll_rad` of last-joint roll margin."""
+    from tatbot_session.geometry import tool_down_pose
+
+    roll = kin.arm_model.wrist[-1]
+    try:
+        q_high = solve_ik_seeded(kin, tool_down_pose(page, (0.0, 0.0), max(READY_HIGH_M, standoff_m), heading), q_seed)
+    except ValueError:
+        return False
+    margin = float(min(q_high[roll] - kin.lower[roll], kin.upper[roll] - q_high[roll]))
+    return np.isfinite(margin) and margin >= min_roll_rad
+
+
+def _pick_clear_heading(kin, page, points, standoff_m: float, q_seed, lean_rad: float,
+                        kept: list, scored: list, branch_limit: float | None,
+                        pose_ok: Callable[[np.ndarray], bool], *,
+                        min_roll_rad: float | None = None) -> np.ndarray | None:
+    """Lazily verify candidate headings against `pose_ok` in priority order (`kept`, then finite `scored`),
+    returning the first heading that clears without running collision checks on all 24 headings.
+
+    When `min_roll_rad` is set (e.g. during an optional extra-clearance guard pass), headings that sacrifice
+    last-joint roll headroom below `min(min_roll_rad, best_roll - HEADING_TIE_RAD)` (leaned, square, or at
+    READY_HIGH_M) are skipped so the caller falls back to the standard clearance pass instead of accepting a
+    limit-pinned joint-7 branch."""
+    check = _heading_margins_split(kin, page, points, standoff_m, q_seed, lean_rad,
+                                   max_branch_rad=branch_limit, pose_ok=pose_ok)
+    finite = [r for r in scored if np.isfinite(r[0])]
+    roll_floor = sq_roll_floor = -np.inf
+    if min_roll_rad is not None and finite:
+        roll_floor = min(min_roll_rad, max(0.0, max(r[1] for r in finite) - HEADING_TIE_RAD))
+        sq_roll_floor = min(min_roll_rad, max(0.0, max(r[3] for r in finite) - HEADING_TIE_RAD))
+    rest = sorted(
+        finite,
+        key=lambda r: (r[1] < ROLL_MARGIN_RAD, r[3] < ROLL_MARGIN_RAD, -r[0], -r[1], -r[2], -r[3]),
+    )
+    seen: set[float] = set()
+    for row in (*kept, *rest):
+        yaw = row[4]
+        if yaw in seen:
+            continue
+        seen.add(yaw)
+        if row[1] < roll_floor or row[3] < sq_roll_floor:
+            continue
+        heading = _heading(page, yaw)
+        if min_roll_rad is not None and not _high_roll_ok(kin, page, standoff_m, heading, q_seed, sq_roll_floor):
+            continue
+        if np.isfinite(check(heading)[0]):
+            return heading
+    return None
 
 
 def _leaned_heading(kin, page, points, standoff_m: float, q_seed, prefer, lean_rad: float,
-                    overhead_base: np.ndarray | None = None) -> np.ndarray | None:
+                    overhead_base: np.ndarray | None = None, *,
+                    pose_ok: Callable[[np.ndarray], bool] | None = None,
+                    step_deg: float = 15.0,
+                    min_roll_rad: float | None = None) -> np.ndarray | None:
     """pen_heading's choice for a curved page (its `lean_rad`)."""
-    yaws = np.radians(np.arange(0.0, 360.0, 15.0))
+    yaws = np.radians(np.arange(0.0, 360.0, float(step_deg)))
     branch_limit: float | None = BRANCH_FLIP_RAD
-    margins = _heading_margins_split(kin, page, points, standoff_m, q_seed, lean_rad, max_branch_rad=branch_limit)
+    margins = _heading_margins_split(kin, page, points, standoff_m, q_seed, lean_rad,
+                                     max_branch_rad=branch_limit)
     scored = [(*margins(_heading(page, yaw)), yaw) for yaw in yaws]
     best = max(least for least, _, _, _, _ in scored)
     if not np.isfinite(best):
         branch_limit = None
-        margins = _heading_margins_split(kin, page, points, standoff_m, q_seed, lean_rad, max_branch_rad=None)
+        margins = _heading_margins_split(kin, page, points, standoff_m, q_seed, lean_rad,
+                                         max_branch_rad=None)
         scored = [(*margins(_heading(page, yaw)), yaw) for yaw in yaws]
         best = max(least for least, _, _, _, _ in scored)
     if not np.isfinite(best):
@@ -442,10 +716,11 @@ def _leaned_heading(kin, page, points, standoff_m: float, q_seed, prefer, lean_r
         kept = [row for row in kept if row[3] >= min(ROLL_MARGIN_RAD, most_sq)]
     overhead_dir = _overhead_plane_dir(page, overhead_base)
     rerank_clear = False
-    if overhead_dir is not None and (most >= ROLL_MARGIN_RAD or best >= PREFER_MARGIN_RAD):
+    if overhead_dir is not None:
+        banded = _low_margin_banded(tied, most) if most < ROLL_MARGIN_RAD else None
         kept, rerank_clear = _overhead_clear_headings(
-            kin, page, points, standoff_m, q_seed, lean_rad, scored, kept, most, prefer, overhead_dir,
-            max_branch_rad=branch_limit,
+            kin, page, points, standoff_m, q_seed, lean_rad, scored, kept, best, most, prefer, overhead_dir,
+            banded=banded, max_branch_rad=branch_limit,
         )
     if prefer is not None:
         dips = heading_yaw(page, prefer)
@@ -454,7 +729,10 @@ def _leaned_heading(kin, page, points, standoff_m: float, q_seed, prefer, lean_r
         kept.sort(key=lambda row: (-row[0], -row[1], float(_heading(page, row[4])[:3, 0] @ overhead_dir)))
     elif most < ROLL_MARGIN_RAD:
         kept.sort(key=lambda row: (row[1], row[3]), reverse=True)
-    return _heading(page, kept[0][4])
+    if pose_ok is None:
+        return _heading(page, kept[0][4])
+    return _pick_clear_heading(kin, page, points, standoff_m, q_seed, lean_rad, kept, scored, branch_limit, pose_ok,
+                               min_roll_rad=min_roll_rad)
 
 
 def station_way(kin, motion: dict, q: np.ndarray, start: np.ndarray) -> tuple[np.ndarray | None, list]:

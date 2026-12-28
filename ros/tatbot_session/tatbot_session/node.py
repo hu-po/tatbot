@@ -22,6 +22,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import traceback
 from pathlib import Path
 
@@ -32,17 +33,20 @@ from rclpy.action import ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
-from sensor_msgs.msg import JointState
+from rclpy.parameter import Parameter
+from rclpy.parameter_client import AsyncParameterClient
+from sensor_msgs.msg import CompressedImage, JointState
 from std_msgs.msg import String
-from std_srvs.srv import SetBool
+from std_srvs.srv import SetBool, Trigger
 from tatbot_description import names, registration_path, repo_root
+from tatbot_description.lifecycle import run_until_stopped
 from tatbot_interfaces.action import Draw, Land, Touch
 from tatbot_interfaces.msg import Event, Page, SafetyState
 from tatbot_interfaces.srv import Decide
 from tf2_ros import Buffer, TransformListener
 from trajectory_msgs.msg import JointTrajectory
 
-from tatbot_session import body, config, drawrun, geometry, light, machine, timing
+from tatbot_session import acoustic, body, config, drawrun, geometry, light, machine, timing
 from tatbot_session.arm import ArmIO, RosClock
 from tatbot_session.constellation import CoarsePosePrior, OverheadObservation
 from tatbot_session.executor import ArmExecutor, Cancelled, Landed
@@ -120,7 +124,9 @@ def _parse_constellation_stamp(payload: dict) -> int | None:
     return raw if raw >= 0 else None
 
 
-def _parse_constellation_msg(raw_data: str) -> tuple[str, str, dict[int, np.ndarray], float, int, dict | None] | None:
+def _parse_constellation_msg(
+    raw_data: str,
+) -> tuple[str, str, dict[int, np.ndarray], float, int, dict | None, dict[int, np.ndarray]] | None:
     try:
         payload = json.loads(raw_data)
     except (ValueError, TypeError):
@@ -138,16 +144,18 @@ def _parse_constellation_msg(raw_data: str) -> tuple[str, str, dict[int, np.ndar
         return None
     frame = str(payload.get("frame") or names.WORLD)
     body_block = payload.get("body") if isinstance(payload.get("body"), dict) else None
-    return source, frame, corners, sigma_m, stamp_ns, body_block
+    curved = (_parse_constellation_corners(payload.get("curved"), source) if source == "measured" else None) or {}
+    return source, frame, corners, sigma_m, stamp_ns, body_block, curved
 
 
 class Bag:
-    """`ros2 bag record` (MCAP) of the run's topics into <run_dir>/<name>, stopped with SIGINT."""
+    """`ros2 bag record` (MCAP, zstd-compressed chunks: 2.5-3.7x smaller on draw bags) of the run's topics into
+    <run_dir>/<name>, stopped with SIGINT."""
 
     def __init__(self, path: Path, topics: list[str]):
         self.log = open(path.parent / f"{path.name}.log", "w")  # noqa: SIM115 - lives as long as the recorder
-        self.proc = subprocess.Popen(["ros2", "bag", "record", "-s", "mcap", "--include-hidden-topics",
-                                      "-o", str(path), *topics], stdout=self.log, stderr=subprocess.STDOUT,
+        self.proc = subprocess.Popen(["ros2", "bag", "record", "-s", "mcap", *names.BAG_STORAGE,
+                                      "--include-hidden-topics", "-o", str(path), *topics], stdout=self.log, stderr=subprocess.STDOUT,
                                      start_new_session=True)
 
     def stop(self) -> None:
@@ -171,7 +179,7 @@ def _note_body_turns(node, msg: Page) -> None:
         at = msg.pose.pose.pose.position
         near = [at.x, at.y, at.z] if msg.pose.header.frame_id == names.WORLD else None
         watch.add(node.clock.now(), msg.support_json, near)
-    except Exception as error:  # noqa: BLE001 - a log that fails is only a log that fails
+    except Exception as error:
         with contextlib.suppress(Exception):
             if not getattr(node, "body_warned", False):
                 node.body_warned = True
@@ -198,6 +206,8 @@ class SessionNode(Node):
         if record:
             runtime.publish(record, self.runtime_identity)
         self.cb = ReentrantCallbackGroup()
+        self.probe_parameters = AsyncParameterClient(self, names.ULTRASOUND_NODE, callback_group=self.cb)
+        self.probe_air = self.create_client(Trigger, names.ULTRASOUND_CAPTURE_AIR_SERVICE, callback_group=self.cb)
         self.events = self.create_publisher(Event, names.EVENTS_TOPIC, 50)
         self.safety_pub = self.create_publisher(SafetyState, names.SAFETY_TOPIC, 20)
         self.goals_pub = self.create_publisher(JointTrajectory, GOALS_TOPIC, 10)
@@ -214,16 +224,26 @@ class SessionNode(Node):
         self._constellation_source: str = ""
         self._constellation_frame: str = names.WORLD
         self._constellation_corners: dict[int, np.ndarray] = {}
+        self._constellation_curved: dict[int, np.ndarray] = {}
         self._constellation_sigma_m: float = 0.0012
         self._constellation_stamp_ns: int = 0
         self._constellation_measured_at: float = -math.inf
         self._constellation_history: collections.deque = collections.deque(maxlen=120)
         self._retired_constellation_stamp_ns: int = 0
+        self._constellation_rejected: dict[str, int] = {}
         self.create_subscription(Page, names.PAGE_TOPIC, self._on_page, 10,
                                  callback_group=MutuallyExclusiveCallbackGroup())
         self.create_subscription(PoseWithCovarianceStamped, names.HEAD_TOPIC, self._on_head, 10,
                                  callback_group=MutuallyExclusiveCallbackGroup())
+        self.create_subscription(CompressedImage, names.OVERHEAD_IMAGE_TOPIC, self._on_comparison_image, 2,
+                                 callback_group=MutuallyExclusiveCallbackGroup())
         self.create_subscription(String, names.CONSTELLATION_OVERHEAD_TOPIC, self._on_constellation_overhead, 10,
+                                 callback_group=MutuallyExclusiveCallbackGroup())
+        self.create_subscription(String, names.ULTRASOUND_STATUS_TOPIC, self._on_ultrasound_status, 5,
+                                 callback_group=MutuallyExclusiveCallbackGroup())
+        self.create_subscription(String, names.ULTRASOUND_BONE_TOPIC, self._on_ultrasound_bone, 5,
+                                 callback_group=MutuallyExclusiveCallbackGroup())
+        self.create_subscription(String, names.ULTRASOUND_PROFILE_TOPIC, self._on_ultrasound_profile, 20,
                                  callback_group=MutuallyExclusiveCallbackGroup())
         self.runs: dict[str, object] = {}  # arm -> the RunLog it writes events to
 
@@ -241,12 +261,13 @@ class SessionNode(Node):
                 machine=machine.from_stack(self.stack, clock=self.clock))
         # the wrist D405s on the demo viewer between readings; any reading's camera takes them back (wrist_claim)
         self.idle_feeds = [feed for ex in self.executors.values() if (feed := ex.idle_feed()) is not None]
-        # the end-effector light (config/lights.json session): white through goals, colours while stopped or waiting
+        # what the light service on this node is told (light.py): it shows the lamps the looks its rules choose
         try:
-            self.light = light.from_stack(self.repo, self.stack, self.executors.values(), self._light_note)
-        except (KeyError, ValueError) as exc:
+            self.light = light.from_stack(self.repo, self.stack, self.executors, self.runs)
+        except (OSError, KeyError, ValueError) as exc:
             self.light = None
-            self.get_logger().warning(f"no end-effector light: config/lights.json: {exc}")
+            self.get_logger().warning(f"the light service is told nothing: config/lights.json or "
+                                      f"{light.ADDR_ENV}: {exc}")
         self.guard, text = drawrun.wire_guard(self.repo, self.stack, motion, self.io)
         self.get_logger().info(text)
         self.create_subscription(JointState, names.JOINT_STATES_TOPIC, self._on_joints, 20,
@@ -363,7 +384,7 @@ class SessionNode(Node):
                 tf = tf_buf.lookup_transform(names.WORLD, frame, rclpy.time.Time()).transform
                 return geometry.quat_matrix((tf.translation.x, tf.translation.y, tf.translation.z),
                                             (tf.rotation.x, tf.rotation.y, tf.rotation.z, tf.rotation.w))
-            except Exception:  # noqa: BLE001 - fall back to base_from_world if TF is unavailable
+            except Exception:
                 pass
         arms = (getattr(self, "stack", None) or {}).get("arms") or names.ARMS
         for arm in arms:
@@ -380,17 +401,63 @@ class SessionNode(Node):
                 centroid = np.mean(np.vstack(list(corners.values())), axis=0)
                 near = (wff[:3, :3] @ centroid + wff[:3, 3]).tolist()
             self.body.add(self.clock.now(), json.dumps({"body": body_block}), near)
-        except Exception as error:  # noqa: BLE001 - a log that fails is only a log that fails
+        except Exception as error:
             with contextlib.suppress(Exception):
                 if not getattr(self, "body_warned", False):
                     self.body_warned = True
                     self.get_logger().warning(f"the body turns are not logged ({error})")
 
+    def _on_ultrasound_status(self, msg: String) -> None:
+        """The probe's newest status, for the arm it is on: a touch's trips read its contact (_picture_skin)."""
+        try:
+            status = json.loads(msg.data)
+            ex = self.executors.get(str(status.get("frame_id", "")).split("/")[0])
+        except (AttributeError, ValueError):
+            return
+        if ex is not None:
+            ex.ultrasound_status = (self.clock.now(), status)
+
+    def _on_comparison_image(self, msg: CompressedImage) -> None:
+        for ex in getattr(self, "executors", {}).values():
+            trial = getattr(ex, "comparison", None)
+            if trial is not None and trial.watch is not None:
+                trial.overhead(msg)
+
+    def _on_ultrasound_bone(self, msg: String) -> None:
+        """Dates each picture by its bone record, found or not: the one message sent with every picture. It counts from the
+        stamp of its acquisition, however long it waited. The 1 Hz status made a 1.6 s dropout of the probe's Wi-Fi read
+        2.2 s. A mirrored screen's is never `traced`: it may show a frozen picture."""
+        try:
+            record = json.loads(msg.data)
+            ex = self.executors.get(str(record["frame_id"]).split("/")[0]) if record["traced"] else None
+            age_s = max(0.0, (time.time_ns() - int(record["stamp_ns"])) / 1e9)
+        except (KeyError, TypeError, ValueError):
+            return
+        if ex is not None:
+            trial = getattr(ex, "comparison", None)
+            if trial is not None and (row := record.get("comparison")):
+                trial.rows.append(row)
+            now = self.clock.now()
+            if ex.PICTURE_LOST_S < now - age_s - ex.pictured_at < math.inf:   # not the first
+                ex.pictures_back_at = now
+            ex.pictured_at = max(ex.pictured_at, now - age_s)
+
+    def _on_ultrasound_profile(self, msg: String) -> None:
+        """A picture's echo by depth, kept while its arm's op looks for the best angle (tatbot_session.aim)."""
+        try:
+            record = json.loads(msg.data)
+            ex = self.executors.get(str(record["frame_id"]).split("/")[0])
+            row = (record["stamp_ns"] / 1e9, record["lines"], float(record["band_mm"]), record.get("confidence"))
+        except (KeyError, TypeError, ValueError):
+            return
+        if ex is not None:
+            ex.echo_profiles.append(row)
+
     def _on_constellation_overhead(self, msg: String) -> None:
         parsed = _parse_constellation_msg(msg.data)
         if parsed is None:
             return
-        source, frame, corners, sigma_m, stamp_ns, body_block = parsed
+        source, frame, corners, sigma_m, stamp_ns, body_block, curved = parsed
         self._note_constellation_body(body_block, frame, corners)
         with self._obs_lock:
             min_at = -math.inf if source == "lost" else self._constellation_measured_at
@@ -399,15 +466,36 @@ class SessionNode(Node):
                 return
             if stamp_ns > 0:
                 self._constellation_stamp_ns = stamp_ns
+            self._accumulate_constellation_rejected(msg.data)
             if source == "lost":
                 self._constellation_source = "lost"
                 return
             self._constellation_source = "measured"
             self._constellation_frame = frame
             self._constellation_corners = corners
+            self._constellation_curved = curved
             self._constellation_sigma_m = sigma_m
             self._constellation_measured_at = captured
-            self._constellation_history.append((captured, frame, corners, sigma_m, stamp_ns))
+            self._constellation_history.append((captured, frame, corners, sigma_m, stamp_ns, curved))
+
+    def _accumulate_constellation_rejected(self, raw_data: str) -> None:
+        try:
+            rej = json.loads(raw_data).get("rejected")
+        except (ValueError, TypeError, AttributeError):
+            return
+        if not isinstance(rej, dict):
+            return
+        counts = getattr(self, "_constellation_rejected", None)
+        if counts is None:
+            counts = self._constellation_rejected = {}
+        for key, val in rej.items():
+            if isinstance(val, int) and val > 0:
+                counts[str(key)] = counts.get(str(key), 0) + val
+
+    def constellation_rejected_counts(self) -> dict[str, int]:
+        """Return cumulative overhead lift rejection counts (`nonplanar`, `on_arm`, `bad_edge`, `no_depth`)."""
+        with self._obs_lock:
+            return dict(getattr(self, "_constellation_rejected", {}) or {})
 
     def head_pose(self, arm: str, *, max_age_s: float | None = None) -> tuple[np.ndarray, dict] | None:
         """Latest overhead head pose in `arm` base frame as `(4x4, info)` or None if missing/stale."""
@@ -439,9 +527,11 @@ class SessionNode(Node):
             )
         live_pose, info = res
         delta = live_pose @ np.linalg.inv(np.asarray(reference_pose, dtype=float))
+        sigma_pos = float(info["sigma_pos_m"])
+        sigma_rot = max(float(info["sigma_rot_rad"]), sigma_pos / 0.05)
         return CoarsePosePrior(
             source="headd", rot=delta[:3, :3], trans=delta[:3, 3],
-            sigma_pos_m=info["sigma_pos_m"], sigma_rot_rad=info["sigma_rot_rad"], valid=True,
+            sigma_pos_m=sigma_pos, sigma_rot_rad=sigma_rot, valid=True,
         )
 
     def constellation_overhead(self, arm: str, *, max_age_s: float | None = None) -> OverheadObservation | None:
@@ -450,6 +540,7 @@ class SessionNode(Node):
             source = self._constellation_source
             frame = self._constellation_frame
             corners = dict(self._constellation_corners)
+            curved = dict(self._constellation_curved)
             sigma_m = self._constellation_sigma_m
             measured_at = self._constellation_measured_at
         if source != "measured" or not corners:
@@ -461,9 +552,9 @@ class SessionNode(Node):
         if tf is None:
             return None
         rot, trans = tf[:3, :3], tf[:3, 3]
-        corners_base = {mid: pts @ rot.T + trans for mid, pts in corners.items()}
+        corners_base, curved_base = ({mid: pts @ rot.T + trans for mid, pts in c.items()} for c in (corners, curved))
         return OverheadObservation(corners_base=corners_base, sigma_m=sigma_m, source="overhead",
-                                   captured_at=measured_at)
+                                   captured_at=measured_at, curved_base=curved_base)
 
     def wait_constellation_overhead(
         self,
@@ -494,7 +585,7 @@ class SessionNode(Node):
         now = self.clock.now()
         stamp_ns = self.get_clock().now().nanoseconds
         with self._obs_lock:
-            for at, _, _, _, s_ns in list(self._constellation_history):
+            for at, _, _, _, s_ns, _ in list(self._constellation_history):
                 if s_ns > 0:
                     stamp_ns = max(stamp_ns, s_ns + math.ceil(max(0.0, now - at) * 1e9))
             self._retired_constellation_stamp_ns = max(
@@ -508,7 +599,7 @@ class SessionNode(Node):
             if not cutoff:
                 return -math.inf
             rows = list(self._constellation_history)
-        return next((t for t, _, corners, _, s_ns in rows if corners and s_ns > cutoff), math.inf)
+        return next((t for t, _, corners, _, s_ns, _ in rows if corners and s_ns > cutoff), math.inf)
 
     def constellation_last_seen_at(self, since: float = -math.inf, *, active_ids=None,
                                    min_markers: int = 1) -> float | None:
@@ -516,7 +607,7 @@ class SessionNode(Node):
         ids = None if active_ids is None else {int(m) for m in active_ids}
         with self._obs_lock:
             times = [
-                t for t, _, corners, _, _ in self._constellation_history
+                t for t, _, corners, _, _, _ in self._constellation_history
                 if t > since and sum(1 for m in corners if ids is None or m in ids) >= min_markers
             ]
         return max(times) if times else None
@@ -524,20 +615,21 @@ class SessionNode(Node):
     def measured_constellations(self, arm: str, since: float) -> list[tuple[float, OverheadObservation]]:
         """Oldest-first `(captured_t, OverheadObservation)` in `<arm>/base_link` captured after `since`."""
         with self._obs_lock:
-            rows = [(t, frame, dict(corners), sigma_m)
-                    for t, frame, corners, sigma_m, _ in self._constellation_history
+            rows = [(t, frame, corners, curved, sigma_m)
+                    for t, frame, corners, sigma_m, _, curved in self._constellation_history
                     if corners and t > since]
         out: list[tuple[float, OverheadObservation]] = []
         tf_cache: dict[str, np.ndarray | None] = {}
-        for t, frame, corners, sigma_m in rows:
+        for t, frame, corners, curved, sigma_m in rows:
             if frame not in tf_cache:
                 tf_cache[frame] = self.base_from_world(arm, frame)
             tf = tf_cache[frame]
             if tf is None:
                 continue
             rot, trans = tf[:3, :3], tf[:3, 3]
-            corners_base = {mid: pts @ rot.T + trans for mid, pts in corners.items()}
-            out.append((t, OverheadObservation(corners_base=corners_base, sigma_m=sigma_m, source="overhead")))
+            corners_base, curved_base = ({mid: pts @ rot.T + trans for mid, pts in c.items()} for c in (corners, curved))
+            out.append((t, OverheadObservation(corners_base=corners_base, sigma_m=sigma_m, source="overhead",
+                                               curved_base=curved_base)))
         return out
 
     def camera_page(self, arm: str):
@@ -578,7 +670,7 @@ class SessionNode(Node):
             return np.eye(4)
         try:
             tf = self.tf.lookup_transform(names.base_frame(arm), frame, rclpy.time.Time()).transform
-        except Exception:  # noqa: BLE001 - no transform yet: no page yet
+        except Exception:
             return None
         return geometry.quat_matrix((tf.translation.x, tf.translation.y, tf.translation.z),
                                     (tf.rotation.x, tf.rotation.y, tf.rotation.z, tf.rotation.w))
@@ -628,12 +720,6 @@ class SessionNode(Node):
         if run is not None:
             run.event("ros_event", arm=arm, event=kind, op=op_id, text=text)
             drawrun.console(run.dir, line)
-
-    def _light_note(self, text: str) -> None:
-        """The end-effector light's reachability: the stack's log and any open run's, never an operator event."""
-        self.get_logger().warning(text)
-        for run in list(self.runs.values()):
-            run.event("light", text=text)
 
     def _safety_msg(self, arm: str) -> SafetyState:
         io = self.io[arm]
@@ -796,7 +882,7 @@ class SessionNode(Node):
         opened: dict = {}
         try:
             self._draw_run(goal_handle, execs, arms, result, outcomes, opened)
-        except Exception as exc:  # noqa: BLE001 - reported in the result and the run
+        except Exception as exc:
             outcomes.setdefault("_", f"error: {exc}")
             self.get_logger().error(traceback.format_exc())
         finally:
@@ -815,6 +901,14 @@ class SessionNode(Node):
             self.get_logger().info(drawrun.record_plan_slowdowns(opened["run"], goal))
             if posture_line := drawrun.record_ready_posture(opened["run"], goal):
                 self.get_logger().info(posture_line)
+            if decode_line := drawrun.record_wrist_decode(opened["run"], goal):
+                self.get_logger().info(decode_line)
+            if depth_line := drawrun.record_wrist_depth(opened["run"], goal):
+                self.get_logger().info(depth_line)
+            for skin_line in drawrun.record_wrist_gauge_skin(opened["run"], goal):
+                self.get_logger().info(skin_line)
+            if exposure_line := drawrun.record_wrist_exposure(opened["run"], goal):
+                self.get_logger().info(exposure_line)
             self._close_run(opened["run"], arms, "ok" if complete else ("interrupted" if cancelled else "fail"),
                             int(not complete))
         (goal_handle.succeed if complete else goal_handle.canceled if cancelled else goal_handle.abort)()
@@ -827,11 +921,52 @@ class SessionNode(Node):
         if stack_param:
             run.event("stack_run", stack_run=Path(stack_param).parent.name, stack_dir=str(Path(stack_param).parent))
 
+    def preset_request(self, request):
+        return self.probe_parameters.set_parameters_atomically([Parameter("scan_request", value=json.dumps(request))])
+
+    def capture_air(self) -> bool:
+        """Asks the probe to read its next second of pictures as its lens in the air; whether it said it would."""
+        if not self.probe_air.wait_for_service(timeout_sec=1.):
+            return False
+        done = threading.Event()
+        future = self.probe_air.call_async(Trigger.Request())
+        future.add_done_callback(lambda _: done.set())
+        return done.wait(5.) and future.exception() is None and future.result().success
+
+    def _prepare_imaging(self, program, run, resume):
+        """Select one receiver setting before the bag and the first touch.
+        Older stacks retain their settings. This is advisory, never a motion gate."""
+        if resume or not any(op["op"] == "probe_fan" for op in program["ops"]):
+            return
+        if acoustic.requested(program):
+            if not self.probe_parameters.wait_for_services(timeout_sec=1.):
+                raise RuntimeError("comparison requires the receiver service")
+            return
+        from tatbot_contracts.ros_program import pad_m
+
+        target, pad_mm = program["preparation"].get("target_mm", 0.), pad_m(program) * 1e3
+        client = self.probe_parameters
+        decision = {"requested_mm": target, "pad_mm": pad_mm, "accepted": False, "result": "No imaging service. Retained existing controls."}
+        if client.wait_for_services(timeout_sec=1.):
+            done = threading.Event()
+            request = json.dumps({"target_mm": target, "pad_mm": pad_mm, "expires": time.time() + 4.})
+            future = client.set_parameters_atomically([Parameter("scan_request", value=request)],
+                                                       callback=lambda _: done.set())
+            if done.wait(5.) and future.exception() is None:
+                result = future.result().result
+                decision["accepted"] = result.successful
+                decision["result"] = result.reason or ("Requested" if result.successful else "Declined")
+                if result.successful:
+                    time.sleep(0.7)  # flush in-flight frames before recording the new air reference
+            else:
+                decision["result"] = "No acknowledgement. Check recorded settings."
+        (run.dir / "imaging.json").write_text(json.dumps(decision) + "\n")
+
     def _draw_run(self, goal_handle, execs, arms, result, outcomes, opened) -> None:
         """Open (or resume) the run, record the bag, draw on every arm in parallel, fill the result."""
         req = goal_handle.request
         from tatbot_contracts.canonical import parse_json
-        from tatbot_contracts.ros_program import program_sha256
+        from tatbot_contracts.ros_program import resume_matches
 
         if req.run_id:
             program = parse_json((self._run_dir("ros-draw", req.run_id) / "program.json").read_bytes())
@@ -840,7 +975,7 @@ class SessionNode(Node):
 
         if lost := drawrun.check_program(program, self.stack, arms):
             self.get_logger().warning(lost)
-        if req.run_id and req.program_json and program_sha256(program) != program_sha256(parse_json(req.program_json)):
+        if req.run_id and req.program_json and not resume_matches(program, parse_json(req.program_json)):
             raise ValueError(f'run {req.run_id} drew another program: resume it with the program it started with')
         run = opened["run"] = self._open_run("ros-draw", arms, program, req.run_id)
         opened['timing'] = timing.begin(run)
@@ -859,6 +994,7 @@ class SessionNode(Node):
         for ex in execs:
             ex.io.goal_log = log
             ex.pipeline_trace = ex.io.pipeline_trace = opened['pipeline']
+        self._prepare_imaging(program, run, req.run_id)
         bag = self._start_bag(run, arms)
         try:
             total = len(program["ops"])
@@ -867,7 +1003,7 @@ class SessionNode(Node):
             surface_mode = (page_cfg.get("surface") or {}).get("mode", "fitted")
             ends_mode = program.get("draw_ends") or (motion_cfg.get("draw") or {}).get("ends", "fly")
             pen_mode = (motion_cfg.get("pen") or {}).get("mode", "ride")
-            gauge_mode = (page_cfg.get("height") or {}).get("gauge", "use")
+            gauge_mode = execs[0]._gauge_mode() if execs else (page_cfg.get("height") or {}).get("gauge", "use")
             track_mode = (page_cfg.get("track") or {}).get("mode", "correct")
             self.event(Event.KIND_RUN_START, text=f"{run.run_id} {total} ops arms {arms} motion.yaml "
                                                   f"{hashlib.sha256(motion_text.encode()).hexdigest()[:12]} "
@@ -967,7 +1103,7 @@ class SessionNode(Node):
             result.message = f"landed ({exc})"
         except Cancelled:
             result.message = "cancelled"
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             result.message = f"error: {exc}"
             self.event(Event.KIND_ERROR, arm=arm, text=str(exc))
             self.get_logger().error(traceback.format_exc())
@@ -1061,23 +1197,23 @@ class SessionNode(Node):
 
 
 def main(argv=None) -> int:
+    try:
+        import cv2
+        cv2.setNumThreads(int(os.environ.get("TATBOT_CV_THREADS", "2")))
+    except Exception:
+        pass
     rclpy.init(args=argv)
     node = SessionNode()
     executor = MultiThreadedExecutor(num_threads=8)
     executor.add_node(node)
-    try:
-        executor.spin()
-    except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
-        pass
-    finally:
-        for ex in node.executors.values():
-            if ex.machine is not None:
-                ex.machine.close()
-        for feed in node.idle_feeds:
-            feed.close()
-        if node.light is not None:
-            node.light.close()
-        node.destroy_node()
-        with contextlib.suppress(Exception):  # the SIGINT handler may have shut the context down already
-            rclpy.try_shutdown()
+    closers = []
+    for ex in node.executors.values():
+        if ex.machine is not None:
+            closers.append(ex.machine.close)
+        if hasattr(ex, "_close_track_pool"):
+            closers.append(ex._close_track_pool)
+    closers += [feed.close for feed in node.idle_feeds]
+    if node.light is not None:
+        closers.append(node.light.close)
+    run_until_stopped(executor.spin, *closers, node.destroy_node)
     return 0

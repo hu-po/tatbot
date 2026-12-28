@@ -7,6 +7,7 @@ import math
 
 import numpy as np
 import pytest
+from palette_fixtures import observed_record
 from tatbot_calib import gaugecal, station
 
 
@@ -190,7 +191,7 @@ def test_measure_ball_stores_the_balls_z_in_the_touchs_tcp_frame_when_the_tip_mo
     from tatbot_calib import halo
     from tatbot_description import repo_root
 
-    urdf = repo_root(None) / "urdf" / "palette.urdf"
+    urdf = repo_root(None) / "urdf" / "merged_palette_v9.urdf"
     ball_in_p = station.ball_in_palette(urdf)
     palette = np.eye(4)
     palette[:3, 3] = np.array([0.617, 0.028, 0.0261]) - ball_in_p
@@ -224,7 +225,7 @@ def test_gaugecal_run_refuses_cleanly_when_no_station_touch_exists(tmp_path, mon
 
     fix = station.StationFix("xarm", np.eye(4), np.array([0.3, 0.2, 0.08]), "2026-11-21T18:00:00Z", "overhead_tag")
     station_file = tmp_path / "station.json"
-    station_file.write_text(json.dumps(fix.as_dict()))
+    station_file.write_text(json.dumps(observed_record(fix)))
     monkeypatch.setattr(model, "touch_path", lambda arm: tmp_path / "missing-touch.json")
     monkeypatch.setattr(gaugecal, "fitted_tool",
                         lambda repo, arm, stated: (SimpleNamespace(tool_id="lutin-7rl"), halo.Halo(0.001, 0.0003, 0.0006, 0.002)))
@@ -291,7 +292,7 @@ def test_gaugecal_run_closes_camera_and_finalizes_when_rig_fails(tmp_path, monke
 
     fix = station.StationFix("xarm", np.eye(4), np.array([0.3, 0.2, 0.08]), "2026-11-21T18:00:00Z", "overhead_tag")
     station_file = tmp_path / "station.json"
-    station_file.write_text(json.dumps(fix.as_dict()))
+    station_file.write_text(json.dumps(observed_record(fix)))
     gauge_file = tmp_path / "gauge.json"
     gauge_file.write_text(json.dumps({"measured_with": "lutin-7rl", "tip_cam_m": [0.0, 0.0, 0.15]}))
     touch = station.StationTouch("xarm", "lutin-7rl", np.array([0.3, 0.2, 0.08]), np.eye(3), np.zeros(3), [0.0] * 7,
@@ -332,7 +333,7 @@ def test_gaugecal_run_finalizes_run_log_when_camera_lookup_fails(tmp_path, monke
     from tatbot_calib import halo, program, sweep
 
     fix = station.StationFix("xarm", np.eye(4), np.array([0.3, 0.2, 0.08]), "2026-11-21T18:00:00Z", "overhead_tag")
-    (station_file := tmp_path / "station.json").write_text(json.dumps(fix.as_dict()))
+    (station_file := tmp_path / "station.json").write_text(json.dumps(observed_record(fix)))
     monkeypatch.setattr(gaugecal, "fitted_tool", lambda *a: (SimpleNamespace(tool_id="lutin-7rl"), halo.Halo(0.001, 0.0003, 0.0006, 0.002)))
     monkeypatch.setattr(tatbot_description, "robot_description", lambda *a, **k: "")
     monkeypatch.setattr(tatbot_motion, "Kinematics", lambda *a, **k: SimpleNamespace(n=7))
@@ -348,6 +349,52 @@ def test_gaugecal_run_finalizes_run_log_when_camera_lookup_fails(tmp_path, monke
     with pytest.raises(ValueError, match="no wrist camera"):
         gaugecal.run(args)
     assert finalized == [(1, "fail")]
+
+
+@pytest.mark.parametrize(("ink", "reuses"), [(None, True), ({"mode": "none"}, True), ({"mode": "cartridge"}, True),
+                                              ({"mode": "dip"}, False)])
+def test_gaugecal_run_places_a_non_dipping_tool_on_the_prior_station_touch(tmp_path, monkeypatch, ink, reuses):
+    """No touch speaks for the fitted tool: a tool that never dips takes the station's prior touch (its tool and tcp),
+    while a dipping tool keeps the bare fix and so must touch the station itself first."""
+    import sys
+    from types import SimpleNamespace
+
+    import tatbot_description
+    import tatbot_motion
+    from tatbot_calib import halo, program, sweep
+
+    fix = station.StationFix("xarm", np.eye(4), np.array([0.3, 0.2, 0.08]), "2026-11-21T18:00:00Z", "overhead_tag")
+    (station_file := tmp_path / "station.json").write_text(json.dumps(observed_record(fix)))
+    prior_tcp = np.array([0.0, 0.0, 0.21])
+    touch = station.StationTouch("xarm", "lutin-7rl", np.array([0.3, 0.2, 0.08]), np.eye(3), prior_tcp, [0.0] * 7,
+                                 fix, "touch", "2026-11-21T18:05:00Z")
+    raw = {} if ink is None else {"ink": ink}
+    monkeypatch.setattr(gaugecal, "fitted_tool", lambda *a: (SimpleNamespace(tool_id="uv-paint-stick", raw=raw),
+                                                             halo.Halo(0.001, 0.0003, 0.0006, 0.002)))
+    monkeypatch.setattr(tatbot_description, "robot_description", lambda *a, **k: "")
+    monkeypatch.setattr(tatbot_motion, "Kinematics", lambda *a, **k: SimpleNamespace(n=7))
+    monkeypatch.setattr(tatbot_motion, "load_motion", lambda: {})
+    monkeypatch.setattr(sweep, "equip", lambda *a: None)
+    placed = []
+
+    def touched_fix(cal, fix, tool_id, camera_height=False, tcp_m=None):
+        placed.append((tool_id, tcp_m))
+        return fix if tool_id == "uv-paint-stick" else fix.posed(np.eye(4), fix.ball)
+
+    monkeypatch.setattr(program, "touched_fix", touched_fix)
+    monkeypatch.setattr(station, "load_touch", lambda arm: touch)
+    monkeypatch.setattr(program, "wrist_camera", lambda *a: (_ for _ in ()).throw(ValueError("stop here")))
+    fake_run = SimpleNamespace(dir=tmp_path, finalize=lambda code, status="ok": None)
+    monkeypatch.setitem(sys.modules, "tatbot_runlog", SimpleNamespace(init=lambda *a, **k: fake_run))
+    args = SimpleNamespace(arm="xarm", tool=None, station=str(station_file), run_started=station.parse_utc(fix.measured_utc),
+                           max_age_s=1e12, camera="", adopt=False, ball_height=False)
+    with pytest.raises(ValueError, match="stop here"):
+        gaugecal.run(args)
+    assert placed[0] == ("uv-paint-stick", None)
+    if reuses:
+        assert len(placed) == 2 and placed[1][0] == "lutin-7rl" and np.array_equal(placed[1][1], prior_tcp)
+    else:
+        assert len(placed) == 1
 
 
 def test_corrected_absorbs_nonzero_offset_m_when_zeroing_it():
@@ -448,7 +495,7 @@ def test_gaugecal_run_reports_adopted_flag_in_json_output(tmp_path, monkeypatch,
 
     fix = station.StationFix("xarm", np.eye(4), np.array([0.3, 0.2, 0.08]), "2026-11-21T18:00:00Z", "overhead_tag")
     station_file = tmp_path / "station.json"
-    station_file.write_text(json.dumps(fix.as_dict()))
+    station_file.write_text(json.dumps(observed_record(fix)))
     prior = {"tip_cam_m": [0.0, 0.0, 0.155], "depth_seen_m": 0.15586, "measured_with": "lutin-3rl-bugpin"}
     gauge_file = tmp_path / "wrist-gauge-xarm-wrist_2.json"
     gauge_file.write_text(json.dumps(prior))

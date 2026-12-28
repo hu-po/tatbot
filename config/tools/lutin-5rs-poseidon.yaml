@@ -57,7 +57,7 @@ tip_tolerance_m: 0.025
 seat_tolerance_deg: 15.0
 
 dip:
-  above_ink_m: 0.0015      # keep the plastic tube end 1.5 mm clear of the declared ink level so only the needles dip
+  above_ink_m: 0.0         # hold the plastic tube end at the declared ink level so short-hang needles (~1 mm reach) immerse reliably
   dwell_s: 2.0
   drain_s: 1.0             # hold over the rim with machine running so excess ink falls back into the cap, not onto skin
   drain_above_rim_m: 0.002

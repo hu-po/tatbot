@@ -4,6 +4,7 @@ lookup is the only ROS touch.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import importlib.util
 import re
@@ -34,6 +35,13 @@ def workspace_arm(repo: Path, arm: str) -> dict:
 
 def fitted_tool(repo: Path, arm: str) -> str:
     return str(workspace_arm(repo, arm).get("tool_id") or "")
+
+
+@functools.lru_cache(maxsize=16)
+def ultrasound_tool(repo: Path, tool_id: str) -> bool:
+    """Whether config/tools/<tool_id>.yaml is an ultrasound probe's (its `ultrasound` block); a tool with none is not."""
+    return (Path(repo) / "config" / "tools" / f"{tool_id}.yaml").is_file() and bool(
+        tool_datasheet(repo, tool_id).raw.get("ultrasound"))
 
 
 def tool_datasheet(repo: Path, tool_id: str, arm: str | None = None):

@@ -27,6 +27,7 @@ def main(argv=None) -> int:
     from rclpy.node import Node
     from std_msgs.msg import String
     from tatbot_description import names
+    from tatbot_description.lifecycle import run_until_stopped
 
     from tatbot_session import config
 
@@ -41,7 +42,8 @@ def main(argv=None) -> int:
     sock.settimeout(0.5)
     station = sender_ok(cfg)
     log.info(f"UDP :{cfg['port']}: the station keyboard's keys for the {arm} arm, from {station} only")
-    try:   # a stop signal can arrive anywhere
+
+    def listen():
         while rclpy.ok():
             try:
                 data, sender = sock.recvfrom(MAX_FRAME)
@@ -56,9 +58,6 @@ def main(argv=None) -> int:
                 log.info(f"{key} from {sender[0]}")
             else:
                 log.warning(f"{sender[0]}: not a key frame: {data[:MAX_FRAME]!r}")
-    except KeyboardInterrupt:
-        pass
-    sock.close()
-    node.destroy_node()
-    rclpy.try_shutdown()
+
+    run_until_stopped(listen, sock.close, node.destroy_node)
     return 0

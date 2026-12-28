@@ -15,8 +15,10 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from palette_fixtures import observed_record
 from tatbot_calib import halo, program
 from tatbot_description import repo_root
+from tatbot_motion.testing import palette_checkout
 
 BALL_R = 0.001
 CAP_LATERAL, CAP_AXIAL = 0.0025, 0.0010
@@ -180,14 +182,13 @@ class FakeRig(program.Rig):
         return {"tripped": False, "joints": [], "run_dir": "", "message": "no trip", "contact": [self.here.tolist()]}
 
 
-def calibration(tmp_path, rig, prior, base_from_palette=None, inkcaps=(), tool=None):
-    from tatbot_description import repo_root
-    (tmp_path / "urdf").mkdir(exist_ok=True)
-    (tmp_path / "urdf" / "palette.urdf").write_text((repo_root(None) / "urdf" / "palette.urdf").read_text())
+def calibration(tmp_path, rig, prior, base_from_palette=None, inkcaps=(), tool=None, palette="ultrasound_palette_v1"):
+    """A calibration on a checkout with `palette` fitted, in tmp_path/repo, its run in tmp_path."""
+    repo = palette_checkout(tmp_path, palette)
     kin = SimpleNamespace(fk=lambda q: np.block([[np.eye(3), np.asarray(q[:3]).reshape(3, 1)],
                                                  [np.zeros((1, 3)), 1]]))
     nose = datasheet_halo(tool) if tool else WIDE_HALO
-    cal = program.Calibration(rig, SimpleNamespace(dir=tmp_path), tmp_path, "xarm", nose, 30.0, kin)
+    cal = program.Calibration(rig, SimpleNamespace(dir=tmp_path), repo, "xarm", nose, 30.0, kin)
     cal.ball = np.asarray(prior, float)
     cal.floor_z = float(prior[2]) + BALL_R - program.FLOOR_UNDER_TOP_M + program.FIX_HEIGHT_M   # as place_station sets it
     if base_from_palette is not None:
@@ -294,12 +295,10 @@ def test_a_probe_that_never_fires_stops_the_search_without_retries(tmp_path):
 
 
 def test_the_search_starts_clear_of_the_inkcaps_and_the_camera(tmp_path):
-    from pathlib import Path
-
     from tatbot_calib import station as station_mod
 
-    repo = Path(__file__).resolve().parents[3]
-    inkcaps = station_mod.inkcap_rims(repo / "urdf" / "palette.urdf", repo / "config" / "palette.yaml")
+    palette_urdf, caps = station_mod.palette_files(repo_root(None), "merged_palette_v9")
+    inkcaps = station_mod.inkcap_rims(palette_urdf, caps)
     assert len(inkcaps) == 17 and {round(rim[2], 6) for _, rim, _ in inkcaps} == {0.0095, 0.0085, 0.006}   # merged v9, large and medium seat_m up
     base_from_palette = palette_at(TRUTH)
     caps = [((base_from_palette @ np.append(rim, 1.0))[:2], radius, (base_from_palette @ np.append(rim, 1.0))[2])
@@ -307,7 +306,7 @@ def test_the_search_starts_clear_of_the_inkcaps_and_the_camera(tmp_path):
     world = Station(TRUTH, caps)
     rig = FakeRig(world)
     prior = TRUTH + [-0.006, 0.004, 0.004]               # high: the search goes lowest over the caps
-    cal = calibration(tmp_path, rig, prior, palette_at(prior), inkcaps)
+    cal = calibration(tmp_path, rig, prior, palette_at(prior), inkcaps, palette="merged_palette_v9")
     assert cal.s1(), world.events
     assert not [event for event in world.events if event[0] != "rode over"]
 
@@ -803,6 +802,8 @@ def test_another_tools_camera_measured_touch_seeds_the_search_at_its_ball(monkey
     moved = station.StationFix("xarm", np.eye(4), fix.ball, fix.measured_utc, "overhead_tag",
                                {"registration_sha256": "b" * 64})
     assert program.other_tool_seed(cal, moved, "picosecond-laser-pen") is None   # another registration
+    swapped = replace(fix, detail={**detail, "palette_identity": {"target": "inkcap_palette"}})
+    assert program.other_tool_seed(cal, swapped, "picosecond-laser-pen") is None
     touch.height_source = ""
     assert program.other_tool_seed(cal, fix, "picosecond-laser-pen") is None     # its height is the overhead's
 
@@ -866,6 +867,7 @@ def test_the_guard_is_the_calibrated_arms_own_and_reads_the_palette_round_it(tmp
     from tatbot_motion import load_motion
 
     repo = repo_root(None)
+    monkeypatch.setenv("HOME", str(tmp_path))
     registration = tmp_path / "arm-registration-xarm-current.json"
     registration.write_text(json.dumps({"world_from_arm_base": np.eye(4).tolist()}))
     stack = cli._stack(repo)
@@ -886,13 +888,15 @@ def test_the_calibrations_guard_keeps_the_rigs_keepouts_as_a_real_stack_does(tmp
 
     pytest.importorskip("coal")
     repo = repo_root(None)
+    monkeypatch.setenv("HOME", str(tmp_path))
     registration = tmp_path / "arm-registration-xarm-current.json"
     registration.write_text(json.dumps({"world_from_arm_base": np.eye(4).tolist()}))
     stack = {**cli._stack(repo), "registration": {"xarm": str(registration)}}
     assert stack["hardware"] == "mock" and "keepouts" not in stack
     monkeypatch.setattr(cli, "_stack", lambda _repo: stack)
     guard, text = program._guard(repo, load_motion(), "xarm")
-    assert len(guard._keepouts) == 17 and "17 workspace keep-outs (rig-scene-obstacles.yaml)" in text, text
+    assert "overhead/panel_back" in {p[0] for p in guard._keepouts}
+    assert "workspace keep-outs (rig-scene-obstacles.yaml)" in text, text
     monkeypatch.setattr(cli, "_stack", lambda _repo: {**stack, "keepouts": None})
     guard, text = program._guard(repo, load_motion(), "xarm")
     assert guard._keepouts == [] and "keepouts says none" in text, text
@@ -1027,7 +1031,7 @@ def test_program_run_finalizes_run_log_when_heading_or_rig_fails(tmp_path, monke
 
     fix = station_mod.StationFix("xarm", np.eye(4), np.array([0.3, 0.2, 0.08]), "2026-11-21T18:00:00Z", "overhead_tag")
     station_file = tmp_path / "station.json"
-    station_file.write_text(json.dumps(fix.as_dict()))
+    station_file.write_text(json.dumps(observed_record(fix)))
     monkeypatch.setattr(program, "fitted_tool",
                         lambda repo, arm, stated: (SimpleNamespace(tool_id="lutin-7rl"), WIDE_HALO))
     monkeypatch.setattr(tatbot_description, "robot_description", lambda *a, **k: "")
@@ -1146,6 +1150,12 @@ def test_search_and_across_seed_handle_uninitialized_tip0_without_nan(tmp_path, 
     across = program.across_seed(cal, other, "lutin-3rl-bugpin")
     assert across is not None and np.isfinite(across).all() and np.allclose(across, [*ball[:2], other.ball[2]])
 
+    swapped = replace(same, detail={**same.detail, "palette_identity": {"target": "inkcap_palette"}})
+    assert program.search_seed(cal, swapped, touch.tool_id) is None
+    assert program.across_seed(cal, swapped, touch.tool_id) is None
+    with pytest.raises(station.StaleStationError, match="observed palette"):
+        station.touched_palette(touch, swapped, tool_id=touch.tool_id, tcp_m=touch.tcp_m,
+                                joint_offsets=touch.joint_offsets, palette_urdf=station.fitted_palette_urdf(cal.repo))
     for dx in (0.021, np.nan):
         touch.ball = old_fix.ball + [dx, 0.0, 0.0]
         assert program.search_seed(cal, same, touch.tool_id) is None
@@ -1181,7 +1191,7 @@ def test_program_run_closes_rig_and_finalizes_when_retreat_fails(tmp_path, monke
 
     fix = station_mod.StationFix("xarm", np.eye(4), np.array([0.3, 0.2, 0.08]), "2026-11-21T18:00:00Z", "overhead_tag")
     station_file = tmp_path / "station.json"
-    station_file.write_text(json.dumps(fix.as_dict()))
+    station_file.write_text(json.dumps(observed_record(fix)))
     monkeypatch.setattr(program, "fitted_tool", lambda *a: (SimpleNamespace(tool_id="lutin-7rl"), WIDE_HALO))
     monkeypatch.setattr(tatbot_description, "robot_description", lambda *a, **k: "")
     monkeypatch.setattr(tatbot_motion, "Kinematics",
@@ -1220,12 +1230,20 @@ def test_calibration_checks_the_land_actions_result(monkeypatch, status, landed)
                              send_goal_async=lambda goal: SimpleNamespace(result=lambda: handle))
     ros = SimpleNamespace(spin_until_future_complete=lambda *args: None,
                           action=SimpleNamespace(ActionClient=lambda *args: client))
-    rig = SimpleNamespace(node=None, arm="xarm", names=SimpleNamespace(LAND_ACTION="land"), rclpy=ros)
+    rig = SimpleNamespace(node=None, arm="xarm", names=SimpleNamespace(LAND_ACTION="land"), rclpy=ros,
+                          safety=SimpleNamespace(estop_ok=True))
     if status == 4 and landed == [True]:
         assert program.Rig.land(rig) == "controller result"
     else:
         with pytest.raises(RuntimeError, match="controller result"):
             program.Rig.land(rig)
+
+
+def test_no_landing_is_asked_of_an_arm_a_pressed_stop_holds():
+    """The driver refuses it, and the action then waits out its whole budget."""
+    rig = SimpleNamespace(arm="xarm", safety=SimpleNamespace(estop_ok=False))
+    with pytest.raises(RuntimeError, match="the emergency stop is pressed"):
+        program.Rig.land(rig)
 
 
 @pytest.mark.parametrize("fault", ["stuck", "latched", "shutdown"])
@@ -1268,3 +1286,29 @@ def test_world_from_base_reads_the_registration_beside_the_stack(tmp_path, monke
     assert program.world_from_base(tmp_path, "xarm") is None
     stack.pop("registration")
     assert program.world_from_base(tmp_path, "xarm") is None
+
+
+def test_opening_fix_requires_current_palette_and_seat(tmp_path):
+    from tatbot_calib import station
+
+    stamp = "2026-11-21T18:00:00Z"
+    fix = station.StationFix("xarm", np.eye(4), np.array([0.3, 0.2, 0.08]), stamp, "overhead_tag")
+    path = tmp_path / "station.json"
+    args = SimpleNamespace(station=path, run_started=station.parse_utc(stamp), max_age_s=1e12)
+    legacy = fix.as_dict()
+    path.write_text(json.dumps(legacy))
+    with pytest.raises(station.StaleStationError, match="palette ID"):
+        program.opening_fix(args)
+    record = observed_record(fix)
+    path.write_text(json.dumps(record))
+    assert program.opening_fix(args).detail == fix.detail
+    record["detail"]["range_check"] = {"placement": "corners", "depth_minus_corners_m": [0., 0., -.011], "settled": False}
+    path.write_text(json.dumps(record))
+    with pytest.raises(station.StaleStationError, match="or a lens"):
+        program.opening_fix(args)
+    assert station.unsettled(program.opening_fix(args, hover=True))
+    record["detail"].pop("range_check")
+    record["detail"]["palette_identity"]["seat"][0][3] += .001
+    path.write_text(json.dumps(record))
+    with pytest.raises(station.StaleStationError, match="tag seat"):
+        program.opening_fix(args)

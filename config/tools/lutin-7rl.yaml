@@ -101,7 +101,7 @@ dip:
   mm_per_dip_by_ink: {}    # {ink_id: mm}: measured per ink on this tool's substrate; none yet
   # The dip height and mm_per_dip are the owner's corrections of 2026-11-21, by eye.
   # The 7RL's dip settings await its own measurements. Until its dip card is read
-  # (docs/lab.md, `tatbot lab propose STUDY --dip-card lutin-7rl`) the compile refuses it for a design; set the
+  # the compile refuses it for a design until measured; set the
   # measured values above and `status: read` with the study when it is.
   card:
     status: borrowed       # borrowed | read

@@ -1,15 +1,20 @@
 """Operator pen trim, ink dips/charge, depth holds, and stroke tick/read mixin for ArmExecutor."""
 from __future__ import annotations
 
+import dataclasses
 import functools
+import math
 
 import numpy as np
 from tatbot_contracts.ros_program import cartridge
 from tatbot_description import names
 
 from tatbot_session import (
+    aim,
     charge,
+    config,
     curved,
+    depth_evidence,
     geometry,
     rules,
     track,
@@ -18,11 +23,18 @@ from tatbot_session import ledger as ledger_mod
 from tatbot_session.executor_common import (
     Cancelled,
     P,
+    SheetMoved,
     _FlyingStroke,
     _layer_row,
     _yaw,
 )
 from tatbot_session.ports import Event
+
+
+def _sample_place(k: int, n: int, arc: float, xy) -> dict:
+    """Where depth sample `k` of `n` stands, for its ledger rows; nothing for a hold of one."""
+    return {} if n == 1 else {"sample": k, "samples": n, "along_m": round(float(arc), 6),
+                              "xy_m": [round(float(v), 6) for v in xy]}
 
 
 class _OpsMixin:
@@ -36,9 +48,13 @@ class _OpsMixin:
         start = program.get("start_trim_m")
         if start is None:
             return
-        limit = float(self.motion["pen"]["trim"]["limit_m"])
-        if abs(start) > limit + 1e-9:
-            raise RuntimeError(f"--trim-mm {start * 1e3:+.2f} is past the trim's limit of ±{limit * 1e3:.1f} mm")
+        trim_cfg = self.motion["pen"]["trim"]
+        limit = float(trim_cfg["limit_m"])
+        hold_up = float((trim_cfg.get("hold") or {}).get("up_limit_m") or 0.0)
+        hi_limit = max(limit, hold_up) if program.get("depth_hold") else limit
+        if start < -limit - 1e-9 or start > hi_limit + 1e-9:
+            bounds = f"±{limit * 1e3:.1f}" if abs(hi_limit - limit) < 1e-9 else f"-{limit * 1e3:.1f}/+{hi_limit * 1e3:.1f}"
+            raise RuntimeError(f"--trim-mm {start * 1e3:+.2f} is past the trim's limit of {bounds} mm")
         for cart in sorted({cartridge(resource) for resource in program["resources"]} - set(self.trims)):
             self.trims[cart] = float(start)
             ledger.append("pen_trim", self.arm, cartridge=cart, trim_m=round(float(start), 7), start=True)
@@ -99,32 +115,55 @@ class _OpsMixin:
                 self.event(Event.KIND_PEN_TRIM, f"{cart} {trim * 1e3:+.2f} mm eased back to {most * 1e3:+.2f} mm: {why}, "
                            "and a deeper trim reaches only where the hovers read the skin sunk")
 
+    def _plan_trim(self, plan) -> float:
+        target = self.trim_in_use() + self._fold + self._rise + self._gap_lift
+        if plan.info.get("probe_fan"):   # planned pressed in: no trim takes it past the depth bound it was checked at
+            target = max(target, -self._probe_room_m(plan))
+        if "preview_base_trim_m" in plan.info:
+            # The IK plan includes the initial clipped trim. Ease only the change from
+            # that height, including on replacement and subsequent dwell windows.
+            floor = plan.info.get("preview_floor_trim_m", target)
+            return max(floor, target) - plan.info["preview_base_trim_m"]
+        return target
+
     def trimmed(self, traj, start_m: float):
         """traj with the pen trim (and its pre-plan's ride fold: _ride_fold), easing from start_m (where the arm is) to
         the cartridge's, and there before a descent enters its slow stretch (tatbot_motion.slow_from_s)."""
         from tatbot_motion import Trim, compose, slow_from_s
 
-        trim, target = Trim(start_m), self.trim_in_use() + self._fold + self._rise
+        trim, target = Trim(start_m), self._plan_trim(traj)
         if abs(target - start_m) < 1e-9:
             return compose(traj, trim)
         by = slow_from_s(traj, self.motion["approach"]["final_m"])
         return compose(traj, trim.to(0.0, target, self.motion["pen"]["trim"], by))
 
-    def _retarget(self, plan):
+    def _retarget(self, plan, stop=None):
         """ArmIO.execute's retarget: the goal again, easing to a changed trim from pen.trim.lead_s ahead; None while
-        a change still eases in, or when it would not settle before the goal ends (the next goal starts at it)."""
+        a change still eases in, when it would not settle before the goal ends (the next goal starts at it), or once
+        the goal's own `stop` (its should_stop) holds: ArmIO offers the replacement after the tick's watch and before
+        it reads the stop, and a goal stopping for a moved sheet must not first be sent again with a new trim."""
         from tatbot_motion import compose
 
         cfg = self.motion["pen"]["trim"]
 
         def retarget(elapsed: float, active):
-            trim, target = active.info["trim"], self.trim_in_use() + self._fold + self._rise
+            if stop is not None and stop():
+                return None
+            trim, target = active.info["trim"], self._plan_trim(plan)
             if abs(trim.end_m - target) < 1e-9 or elapsed < trim.settled_s():
                 return None
             new = trim.to(elapsed + float(cfg["lead_s"]), target, cfg)
             return compose(plan, new) if new.settled_s() < plan.t[-1] else None
 
         return retarget
+
+    def _trim_up_limit(self) -> float:
+        trim_cfg = self.motion["pen"]["trim"]
+        limit = float(trim_cfg["limit_m"])
+        hold_up = float((trim_cfg.get("hold") or {}).get("up_limit_m") or 0.0)
+        if hold_up > limit and (self.depth_holding or self.trim_target() > limit + 1e-9):
+            return hold_up
+        return limit
 
     def on_key(self, key: str) -> None:
         """A numpad key: up/down move the cartridge's trim a step within its limit, each change a ledger
@@ -143,20 +182,24 @@ class _OpsMixin:
         if self.ledger is None or self.resource is None:
             return self.event(Event.KIND_PEN_TRIM, f"{key}: no draw is running, so no cartridge to trim")
         step, limit = (float(self.motion["pen"]["trim"][name]) for name in ("step_m", "limit_m"))
+        hi_limit = self._trim_up_limit()
         res, cart = self.resource["id"], cartridge(self.resource)
-        old, most, of = self.trim_target(), int(limit / step + 1e-6), f" of ±{limit * 1e3:.1f}"
+        old, lo_most, hi_most = self.trim_target(), int(limit / step + 1e-6), int(hi_limit / step + 1e-6)
+        of = (f" of ±{limit * 1e3:.1f}" if abs(hi_limit - limit) < 1e-9
+              else f" of -{limit * 1e3:.1f}/+{hi_limit * 1e3:.1f}")
         # Fn+X resets the requested trim to zero, or to the nearest key step to the starting trim in a depth hold.
         # _cap_for separately limits the trim applied to a needle stroke using the skin readings along its path.
         back = key == "reset" and self.depth_holding
         steps = (round(self._hold_from / step) if back else 0) if key == "reset" else round(old / step) + (1 if key == "up" else -1)
-        new = max(-most, min(most, steps)) * step
+        new = max(-lo_most, min(hi_most, steps)) * step
         if abs(new - old) < 1e-12:
             return self.event(Event.KIND_PEN_TRIM, f"{cart} stays {new * 1e3:+.2f} mm" + (f": its limit{of}" if steps else ""))
         self.trims[cart] = new
         self.ledger.append("pen_trim", self.arm, resource=res, cartridge=cart, trim_m=round(new, 7))
         used = self.trim_in_use()
         held = f", held at {used * 1e3:+.2f} mm by the skin read along the stroke" if used > new + 1e-9 else ""
-        over = f": the path {(self.pen.height_m + used) * 1e3:.2f} mm over the page" if self.pen else ""
+        path = "wet path" if self.depth_holding and self._hold_mode() == "preview" else "path"
+        over = f": the {path} {(self.pen.height_m + used) * 1e3:.2f} mm over the page" if self.pen else ""
         on = f" ({res} on it)" if res != cart else ""
         self.event(Event.KIND_PEN_TRIM, f"{cart} {new * 1e3:+.2f} mm{of}{on}{held}{over}"
                    + (": back where the depth hold started" if back else ""))
@@ -171,7 +214,8 @@ class _OpsMixin:
         ledger row a resume starts the resource at. Nothing changes without a running draw, for a resource that
         takes no dips, or on + while a dip runs or is asked."""
         if key == "dip" and self.depth_holding:
-            self._depth_taken = True   # depth_hold says what it took
+            if self._depth_keyed_m is None:
+                self._depth_keyed_m = self.trim_target()
             return
         res, ledger, sign = self.resource, self.ledger, "+" if key == "dip" else "-"
         with self._lock:
@@ -193,13 +237,36 @@ class _OpsMixin:
                    f"(x{new:.1f}{', its limit' if new == old else ''})" + ("; dipping now" if key == "dip" else ""),
                    self.op_now)
 
-    def _stopped(self, status: str, text: str) -> tuple[str, bool]:
+    def _take_pending_gap_rise(self, why: str | None) -> float | None:
+        pending, self._pending_gap_rise = self._pending_gap_rise, None
+        return pending[1] if why and pending is not None and pending[0] == why else None
+
+    def _accept_stop(self, why: str | None) -> None:
+        """Accept `why` as this attempt's winning stop decision, binding wrist-rise credit only to it."""
+        rise = self._take_pending_gap_rise(why)
+        if why and self._stop_why is None:
+            self._stop_why = why
+            self._stop_skin_rise_m = rise
+
+    def _owns_gap_rise(self, op_id: str, active: str | None, gap_attempt: int | None) -> bool:
+        if not active or op_id != active:
+            return False
+        cur = getattr(self.tracker, "_attempt", None)
+        return True if cur is None else gap_attempt == cur
+
+    def _stopped(self, status: str, text: str, depth_stop: str | None = None) -> tuple[str, bool]:
         """Why a stroke goal ended short, and whether it stopped for a dip (_stroke_stop), the machine then off at once."""
+        if status == "cancelled" and not self.stopping():
+            self._accept_stop(depth_stop)
+        else:
+            self._stop_skin_rise_m = self._pending_gap_rise = None
         if status == "cancelled" and self._stop_why is not None:
             self.machine_off()
             return f"the sheet moved: {self._stop_why}", False
         if status == "cancelled" and not self.stopping():
             self.machine_off()
+            if self._blind_why:
+                return self._blind_why, False
             return ("numpad dip" if self.dip_asked else "charge spent"), True
         return {"latched": f"latched: {text}", "cancelled": "cancelled"}.get(status, f"failed: {text}"), False
 
@@ -238,7 +305,7 @@ class _OpsMixin:
         reading while a stroke drew. `active`: the stroke drawing now, whose tilt its own ticks judge (_moved_turn).
         `ahead`: the stroke about to go down (_over_start), no try of which draws now: a hard tilt read on an earlier
         try of it is a stop like any finished stroke's, and one within the stop is kept for its ticks."""
-        return (self._take_gap_stop() or self._finished_tilt_stop(active, ahead)
+        return (self._take_gap_stop(active=active) or self._finished_tilt_stop(active, ahead)
                 or self._take_far_stop() or self._take_oop_tilt_stop())
 
     def _take_oop_tilt_stop(self) -> str | None:
@@ -267,28 +334,190 @@ class _OpsMixin:
         return (f"a reading while {op_id} drew puts the print {off * 1e3:.1f} mm from where the holds read it, past "
                 f"page.track.stop_m {self._stop_m() * 1e3:.0f} mm")
 
-    def _take_gap_stop(self) -> str | None:
+    def _finish_depth_stop(self, *, lifting=False, active: str | None = None) -> str | None:
+        """Judge a ready supplemental fit on the outgoing ride, before a lift, join or interruption."""
+        finish = getattr(self.tracker, "finish_depth", None)
+        if finish is None:
+            return None
+        finish(lifting=lifting)
+        why = self._take_gap_stop(active=active)
+        if why:
+            self.machine_off()
+        return why
+
+    @property
+    def hold_tip_clearance_m(self) -> float | None:
+        """Baseline wrist gauge tip clearance (m) recorded at depth-hold take for the current cartridge, or None."""
+        if self.resource is None:
+            return None
+        return self.depth_clearances.get(cartridge(self.resource))
+
+    def _take_hold_tip_clearance(
+        self, trim_m: float | None, *, cartridge_id: str | None, attempt: int | None,
+    ) -> float | None:
+        take = getattr(self.tracker, "take_hold_clearance", None)
+        if take is None:
+            return None
+        return take(trim_m, cartridge_id=cartridge_id, attempt=attempt)
+
+    def _rows_hold_clearance(self, rows: list) -> float | None:
+        vals = [float(r["hold_tip_clearance_m"]) for r in rows
+                if r.get("hold_tip_clearance_m") is not None and np.isfinite(float(r["hold_tip_clearance_m"]))]
+        return float(np.median(vals)) if vals else None
+
+    def _draw_only_gaps(self, gaps) -> list:
+        tracker = self.tracker
+        has_attempt = hasattr(tracker, "_attempt")
+        cur_attempt = getattr(tracker, "_attempt", None)
+        out = []
+        for g in gaps:
+            if isinstance(g, track.GapSample):
+                if g.phase == P.PHASE_DRAW and (not has_attempt or g.attempt == cur_attempt):
+                    out.append(float(g))
+            elif not has_attempt:
+                out.append(float(g))
+        return out
+
+    def _take_gap_stop(self, *, active: str | None = None) -> str | None:
         """Consume moving wrist gaps, including late frames from the previous stroke in a chain."""
+        self._pending_gap_rise = None
         pending = getattr(self.tracker, "drawing_gap", None)
-        if not pending:
+        take_depth = getattr(self.tracker, "take_depth_gaps", None)
+        depth_attempt = getattr(self.tracker, "_depth_attempt", None) if take_depth else None
+        depth = take_depth() if take_depth else None
+        if not (depth or pending):
             return None
         cfg = curved.config(self.stack)["rigid"]
-        ride = getattr(self, "_ride", ("", 0.0))
+        if depth and (why := self._judge_gap_batch(cfg, *depth, active=active, attempts=depth_attempt)):
+            return why
+        gap_attempts = getattr(self.tracker, "_gap_attempts", None)
         while pending:
-            op_id, gaps = pending.popitem()
-            lift = max(0.0, float(ride[1])) if ride and ride[0] == op_id else 0.0
-            for gap in gaps:
-                if gap is None:
-                    continue
-                excess = max(0.0, gap - lift) if gap > 0 else -gap
-                key = "skin_stop_m" if gap > 0 else "skin_stop_under_m"
-                stop = float(cfg[key])
-                if excess > stop:
-                    note = f" ({excess * 1e3:+.1f} mm net of +{lift * 1e3:.1f} mm ride)" if lift > 0 and gap > 0 else ""
-                    return (f"the skin under {op_id} reads {abs(gap) * 1e3:.1f} mm "
-                            f"{'over' if gap > 0 else 'under'} the field{note} (past page.surface.rigid.{key} "
-                            f"{stop * 1e3:.1f} mm)")
+            key, gaps = pending.popitem()
+            attempts = gap_attempts.pop(key, None) if gap_attempts is not None else None
+            if why := self._judge_gap_batch(cfg, key[0], gaps, key[1], active=active, attempts=attempts):
+                return why
         return None
+
+    def _judge_gap_batch(self, cfg, op_id, gaps, lift, *, active: str | None = None,
+                         attempts=None) -> str | None:
+        hit = self._gap_stop_hit(cfg, op_id, gaps, lift, attempts=attempts)
+        if hit is None:
+            if op_id == active and (draw_gaps := self._draw_only_gaps(gaps)):
+                self._keep_gap_reads(draw_gaps, lift)
+            return None
+        why, gap, hit_attempt = hit
+        if self._owns_gap_rise(op_id, active, hit_attempt) and (rise := self._finite_rise(gap)) is not None:
+            self._pending_gap_rise = (why, rise)
+        return why
+
+    def _gap_reason(self, cfg, op_id, gaps, lift):
+        hit = self._gap_stop_hit(cfg, op_id, gaps, lift)
+        return None if hit is None else hit[0]
+
+    @staticmethod
+    def _gap_stop_breach(cfg, gap: float, lift: float) -> tuple[str, float, float, float] | None:
+        """Check `gap` (and any qualified `supported_gap` on the same exposure) against signed limits,
+        returning the worst breach `(cfg_key, hit_gap, excess, stop)` or None."""
+        sup = getattr(gap, "supported_gap", None)
+        best = None
+        for val in ((float(gap),) if sup is None else (float(gap), float(sup))):
+            excess = max(0.0, val - lift) if val > 0 else -val
+            key = "skin_stop_m" if val > 0 else "skin_stop_under_m"
+            stop = float(cfg[key])
+            if excess > stop and (best is None or (excess - stop) > (best[2] - best[3])):
+                best = (key, val, excess, stop)
+        return best
+
+    def _gap_stop_hit(self, cfg, op_id, gaps, lift, *, attempts=None):
+        min_hits = max(1, int(cfg.get("skin_stop_frames", 1)))
+        state = self._gap_stop_streak
+        streak_op, streak = state[0], state[1]
+        last_gap = state[2] if len(state) > 2 else None
+        if streak_op != op_id:
+            streak, last_gap = 0, None
+        per_gap = attempts if isinstance(attempts, list) and len(attempts) == len(gaps) else None
+        fixed_attempt = None if isinstance(attempts, list) else attempts
+        for idx, gap in enumerate(gaps):
+            if gap is None:
+                continue
+            breach = self._gap_stop_breach(cfg, gap, lift)
+            if breach is not None:
+                key, hit_gap, excess, stop = breach
+                # Supplemental and full depth readers can report the same exposure to the micron (_keep_gap_reads).
+                if min_hits > 1 and last_gap is not None and abs(hit_gap - last_gap) < 2e-6:
+                    continue
+                streak += 1
+                last_gap = hit_gap
+                if streak >= min_hits:
+                    self._gap_stop_streak = (None, 0, None)
+                    # Aligned stickers cannot vouch for skin that moved locally beneath the pen.
+                    self._afresh = True
+                    depth_evidence.trigger(self, op_id, key, gap_m=hit_gap, limit_m=stop, lift_m=lift)
+                    note = (f" ({excess * 1e3:+.1f} mm net of +{lift * 1e3:.1f} mm ride)"
+                            if lift > 0 and hit_gap > 0 else "")
+                    why = (f"the skin under {op_id} reads {abs(hit_gap) * 1e3:.1f} mm "
+                           f"{'over' if hit_gap > 0 else 'under'} the field{note} (past page.surface.rigid.{key} "
+                           f"{stop * 1e3:.1f} mm)")
+                    sample_attempt = getattr(gap, "attempt", None)
+                    hit_attempt = (sample_attempt if sample_attempt is not None
+                                   else (per_gap[idx] if per_gap is not None else fixed_attempt))
+                    return why, float(hit_gap), hit_attempt
+            else:
+                streak, last_gap = 0, None
+        self._gap_stop_streak = (op_id, streak, last_gap)
+        return None
+
+    # A pen's plan lies on the fitted field, and a person's skin does not stay on it: the first felt-marker layer on a
+    # forearm (2026-12-13) read the skin a median 0.7 mm and up to 4.7 mm over the field while the pen was down, five
+    # strokes in a row at 3.6 to 4.4 mm, and the owner called the lines "too deep, strokes just pushed skin around".
+    # The readings that judge a stop (_gap_stop_hit) said so all along, and nothing between "fine" and "stop" used them.
+    # Silicone forearm runs read 0.4 to 0.5 mm over, a silicone scalp within -0.4 to +0.5 mm (p10, p90).
+    GAP_READS = 3            # the moving readings whose median is the skin's level under the pen
+    GAP_SEEN = 8             # the readings a new one is held against as another reader's copy of an exposure
+    GAP_LIFT_NEAR_M = 0.020  # a stroke starting this near where the lift was last read starts with it,
+    GAP_LIFT_KEEP_S = 10.0   # when that reading is this young; any other starts on its plan
+
+    def _keep_gap_reads(self, gaps, ride: float) -> None:
+        """The running stroke's moving readings for _follow_gap, one an exposure. The supplemental depth read and the
+        full read can take the same exposure and both report its gap, the same to the micron: of 913 supplemental
+        readings over a scalp 474 were a full read's own, and one frame's +2.7 mm, told twice, lifted a hovering pen
+        1.7 mm for a second (2026-12-13). A value already among the last GAP_SEEN is the other reader's copy."""
+        now = self.clock.now()
+        for gap in gaps:
+            if gap is None or any(abs(gap - seen) < 2e-6 for seen in self._gap_seen):
+                continue
+            self._gap_seen = (self._gap_seen + [gap])[-self.GAP_SEEN:]
+            self._gap_reads = (self._gap_reads + [(now, gap - ride)])[-self.GAP_READS:]
+
+    def _follow_gap(self, op: dict) -> None:
+        """page.surface.rigid.skin_follow_m: the pen lifted, through the trim's retarget, by what the wrist reads the
+        skin under the running stroke over the field past that band. Never under its plan: skin that reads sunk is
+        the depth layers' and the ride's to follow. The level is the median of the last GAP_READS exposures' readings
+        (the lower of two, _keep_gap_reads), net of the ride's lift as the stop judges them, so one frame's glare lifts
+        nothing."""
+        band = float(curved.config(self.stack)["rigid"]["skin_follow_m"])
+        reads = self._gap_reads
+        if band <= 0.0 or len(reads) < 2 or (self._gap_lift_at is not None and reads[-1][0] <= self._gap_lift_at[0]):
+            return
+        level = float(np.median([gap for _, gap in reads])) if len(reads) > 2 else min(gap for _, gap in reads)
+        cfg = self.motion["pen"]["trim"]
+        room = float(cfg["limit_m"]) - (self.trim_in_use() + self._fold + self._rise)
+        lift = float(np.clip(level - band, 0.0, max(0.0, room)))
+        self._gap_lift_at = (reads[-1][0], track.point_at(op, self._arc_now))
+        if abs(lift - self._gap_lift) < float(cfg["step_m"]) and (lift > 0.0 or not self._gap_lift):
+            return
+        self.event(Event.KIND_PAGE, f"track: the skin reads {level * 1e3:+.1f} mm over the field: its pen "
+                   f"{lift * 1e3:+.2f} mm over its plan (was {self._gap_lift * 1e3:+.2f}; "
+                   f"page.surface.rigid.skin_follow_m {band * 1e3:.1f} mm)", op["id"])
+        self._gap_lift = lift
+
+    def _carry_gap_lift(self, op: dict, from_arc: float) -> None:
+        """What _follow_gap's lift a stroke starts with: the last one read when the stroke starts within
+        GAP_LIFT_NEAR_M of where and GAP_LIFT_KEEP_S of when; else none, and its own readings as it comes down lift it."""
+        at = self._gap_lift_at
+        if at is not None and (self.clock.now() - at[0] > self.GAP_LIFT_KEEP_S
+                               or np.linalg.norm(track.point_at(op, from_arc) - at[1]) > self.GAP_LIFT_NEAR_M):
+            self._gap_lift, self._gap_reads, self._gap_seen, self._gap_lift_at = 0.0, [], [], None
 
     def _finished_tilt_stop(self, active: str | None, ahead: str | None = None) -> str | None:
         tilts = getattr(self.tracker, "drawing_tilt", None)
@@ -298,7 +527,7 @@ class _OpsMixin:
         watching = (self.tracker.correcting
                     and float((self.stack["page"].get("track") or {}).get("stop_m", 0.)))
         for op_id in tuple(tilts or ()):
-            hard = watching and tilts[op_id][1] > self.SKIN_TILT_RAD
+            hard = watching and self._tilt_confirmed(op_id, tilts[op_id])
             if op_id == active or (op_id == ahead and not hard):
                 continue
             _, tilt = tilts.pop(op_id)
@@ -339,16 +568,44 @@ class _OpsMixin:
                 self._skin_level = (-np.inf, 0.0)
         return reading
 
+    def _tilt_confirmed(self, op_id: str, reading) -> bool:
+        """Require `page.surface.rigid.skin_stop_frames` distinct over-threshold timestamps before aborting on
+        moving skin tilt (default 1 for needle/strict; 2 for non-needle balanced/fast)."""
+        if reading is None or reading[1] <= self.SKIN_TILT_RAD:
+            if self._tilt_stop_seen[0] == op_id:
+                self._tilt_stop_seen = (None, None, 0)
+            return False
+        cfg = curved.config(self.stack)["rigid"] if getattr(self, "stack", None) else {}
+        min_hits = max(1, int(cfg.get("skin_stop_frames", 1)))
+        if min_hits <= 1:
+            return True
+        prev_op, prev_t, hits = self._tilt_stop_seen
+        if prev_op != op_id:
+            prev_t, hits = None, 0
+        if reading[0] != prev_t:
+            hits += 1
+            self._tilt_stop_seen = (op_id, reading[0], hits)
+        if hits >= min_hits:
+            self._tilt_stop_seen = (None, None, 0)
+            return True
+        return False
+
     def _moved_turn(self, snap, op_id: str) -> str | None:
         """Whether the filter's sheet turned past MOVED_RAD or moving frames read a skin tilt past SKIN_TILT_RAD
         or a single-step tilt jump past SKIN_TILT_STEP_RAD."""
         if hasattr(snap, "sheet") and hasattr(self._chain_snap, "sheet"):
-            turn = abs(float(np.angle(np.exp(1j * (_yaw(snap.sheet()) - _yaw(self._chain_snap.sheet()))))))
+            chain_yaw = _yaw(self._chain_snap.sheet())
+            turn = abs(float(np.angle(np.exp(1j * (_yaw(snap.sheet()) - chain_yaw)))))
+            # a turn a fast DESCEND/SETTLE reading saw, watched and not fused (PageFilter.watch): judged once
+            field = getattr(self.tracker, "field", None)
+            if (seen := getattr(field, "loose_turn", None)) is not None:
+                field.loose_turn = None
+                turn = max(turn, abs(float(np.angle(np.exp(1j * (seen[1] - chain_yaw))))))
             if turn > self.MOVED_RAD:
                 return (f"the print turned {np.degrees(turn):.1f} deg from where {op_id} draws "
                         f"(past {np.degrees(self.MOVED_RAD):.0f} deg)")
         reading = self._sync_skin_level(op_id)
-        if reading is not None and reading[1] > self.SKIN_TILT_RAD:
+        if self._tilt_confirmed(op_id, reading):
             return self._tilt_reason(op_id, reading[1])
         step = self._stroke_tilt_step(op_id)
         if step is not None:
@@ -387,13 +644,42 @@ class _OpsMixin:
             sd = "" if predict is None else f", its sigma there {float(predict(at['points_m'])[1][0]) * 1e3:.1f} mm"
             return (f"the print's correction at the pen moved {moved * 1e3:.1f} mm from the one {op['id']} draws with "
                     f"(page.track.stop_m {stop * 1e3:.0f} mm{sd})")
-        reads = (getattr(self.tracker, "drawing", None) or {}).get(op["id"], [])[-self.UNREAD_STOP:]
-        if self.UNREAD_STOP and len(reads) == self.UNREAD_STOP and not any(self._print_under(op, r) for r in reads):
-            if self._unread_in_place(op, reads[0].captured_at):
+        unread = self._unread_frames(op)
+        if self.UNREAD_STOP and len(unread) >= self.UNREAD_STOP:
+            first_op, first_at = unread[-self.UNREAD_STOP]
+            if self._unread_in_place(op, first_at):
                 return self._jumped(op)
-            return (f"the last {self.UNREAD_STOP} readings while {op['id']} draws read no print under the pen: the "
+            if self._is_constellation_active():
+                self._afresh = True
+            drawn = f"{op['id']} draws" if first_op == op["id"] else f"{first_op} to {op['id']} draw"
+            return (f"the last {self.UNREAD_STOP} readings while {drawn} read no print under the pen: the "
                     "sheet may have left it")
         return self._jumped(op)
+
+    # The unread frames are counted in a row across strokes. Counted within one stroke alone they never reached
+    # UNREAD_STOP under short strokes: a forearm taken out from under the pen (ros-draw run 1c92, 2026-12-13, a hover
+    # at the balanced pace, UNREAD_STOP 8) left ten strokes of 2 to 6 frames each, every one reading no print and no
+    # skin, and the arm traced on for 46 s until a stroke long enough for eight frames of its own. A stroke's frames
+    # carry to the next only while none of the next one's has read the print, and only this close to its first.
+    UNREAD_CARRY_S = 10.0
+
+    def _unread_frames(self, op: dict) -> list[tuple[str, float]]:
+        """The frames in a row up to now that read no print under the pen (_print_under), each (its stroke's id,
+        when it was taken): this stroke's since its last frame that read it, and, while none of this stroke's has,
+        the ones the strokes before it ended on within UNREAD_CARRY_S. A fresh set-up starts the count again
+        (state.FRESH)."""
+        reads = (getattr(self.tracker, "drawing", None) or {}).get(op["id"], [])
+        own: list[tuple[str, float]] = []
+        for read in reversed(reads):
+            if self._print_under(op, read):
+                break
+            own.append((op["id"], float(read.captured_at)))
+        own.reverse()
+        before = [] if len(own) < len(reads) else [frame for frame in self._unread_run if frame[0] != op["id"]]
+        if before and (own[0][1] if own else self.clock.now()) - before[-1][1] > self.UNREAD_CARRY_S:
+            before = []
+        self._unread_run = (before + own)[-2 * max(int(self.UNREAD_STOP), 1):]
+        return self._unread_run
 
     # Frames that read no print mean a sheet that left, or a print the wrist can no longer read. A second pass over an
     # inked mini print (2026-11-22, ros-draw run 2b30, the sheet never touched) read 1-2 of its markers at each stop
@@ -410,15 +696,24 @@ class _OpsMixin:
     # under 1 mm from the stroke. A sheet that left reads no marker, or one far from the line.
     def _print_under(self, op: dict, read) -> bool:
         """A moving frame counts as print present if the vision fit was accepted (even if held by PageFilter),
-        if it placed the tip within page.track.stop_m of the stroke's XY polyline, or if a gauge-less frame's
-        depth-lifted print read still puts the print within page.track.stop_m of the goal's gauge holds."""
+        if it placed the tip within page.track.stop_m of the stroke's XY polyline, if a gauge-less frame's
+        depth-lifted print read still puts the print within page.track.stop_m of the goal's gauge holds, or
+        on a constellation page where the wrist gauge still reads skin within WATCH_RISE_M of the fitted field."""
         if read.accepted:
             return True
         line = geometry.stroke_points(op)
         if read.found and track.off_line(line, np.asarray(read.tip_xy, float)) <= self._stop_m():
             return True
         moved = getattr(read, "print_moved_m", None)
-        return moved is not None and moved <= self._stop_m()
+        if moved is not None and moved <= self._stop_m():
+            return True
+        if self._is_constellation_active():
+            # bare skin vouches only when every qualified estimate of it lies near the field: the full ring's and
+            # the in-extent median the surface was measured over (a ring reaching past it cannot clear the latter)
+            gaps = [getattr(read, "skin_gap_m", None), getattr(read, "skin_gap_supported_m", None)]
+            if gaps[0] is not None and all(abs(float(g)) <= self.WATCH_RISE_M for g in gaps if g is not None):
+                return True
+        return False
 
     def _unread_in_place(self, op: dict, first_unread: float) -> bool:
         """Whether a stroke whose frames read no print draws on: the overhead read the print's markers within
@@ -462,6 +757,8 @@ class _OpsMixin:
         # behind a stroke that joins on waited for that stroke's first tick. What finishes later the page's checks
         # below wait for (not for a stroke the program joins on, `continues`), then the hover, and each tick of the
         # stroke (_read_under).
+        self._hover_op = ""   # a hover from an earlier pass (a pause, a dip, a depth hold, a retry) speaks for no approach
+        self._stop_skin_rise_m = self._pending_gap_rise = None
         self._read_and_stop(program, ledger, op, getattr(self.tracker, "log_ready", lambda: None), op["id"])
         if peel_why := self._take_peel_stop():
             self._afresh = True
@@ -474,13 +771,34 @@ class _OpsMixin:
         if why := self._take_skin_stop(ahead=op["id"]):
             self._reacquire(program, ledger, why, op["id"])
         self._watch_sheet(program, op, from_arc, ledger)
-        lately = self._measured_lately(program, op, index, from_arc)
+        watched, page = self._probe_watched(op, from_arc), self.page_record
+        lately = not watched and self._measured_lately(program, op, index, from_arc)
         if not lately:
             self._look_over(program, op, from_arc, ledger)
-        self._stroke_hold(program, op, from_arc, ledger)
+        placed = watched and bool(page.get("touches"))   # its touch waits for the hover (_probe_retouch)
+        if placed and not self._probe_in_reach(program, op, ledger, self._probe_warp(self._hover_at), travels=True):
+            return False
+        if self._probe_lost_stickers(op, from_arc):   # no camera will say whether the skin moved: every part touches it
+            if not self._probe_in_reach(program, op, ledger, self._probe_warp(-math.inf), travels=True):
+                return False
+            self._ask_probe_touch(op, ledger, "no camera reads the stickers")
+        if not placed:
+            self._stroke_hold(program, op, from_arc, ledger)
         began = self.clock.now()
-        if not lately:
-            self._hover_stop(program, op, from_arc, ledger, index)
+        if not self._hover_clears(program, op, index, from_arc, ledger, lately):
+            return False
+        if watched and not self._probe_retouch(program, op, index, from_arc, ledger, placed and self.page_record is page):
+            return False
+        return not (judge and self._moved_meanwhile(program, began, op["id"]))
+
+    def _hover_clears(self, program: dict, op: dict, index: int, from_arc: float, ledger, lately: bool = False) -> bool:
+        """The hover over op's start (none when read `lately`), and whether no stop it found set the page up again."""
+        self._probe_hovering = self._probe_watched(op, from_arc)
+        try:
+            if not lately:
+                self._hover_stop(program, op, from_arc, ledger, index)
+        finally:
+            self._probe_hovering = False
         if peel_why := self._take_peel_stop():
             self._afresh = True
             self._reacquire_move(program, ledger, peel_why, op["id"])
@@ -488,7 +806,7 @@ class _OpsMixin:
         if why := self._take_skin_stop(ahead=op["id"]):   # the hover also drains outstanding moving frames
             self._reacquire(program, ledger, why, op["id"])
             return False
-        return not (judge and self._moved_meanwhile(program, began, op["id"]))
+        return True
 
     # The look and the hover stop took ~6 s of every ~14 s stroke on a still silicone print (a 162-stroke koi,
     # 2026-11-21), and the owner asked for them every few strokes, by how long the strokes take, not at each one.
@@ -558,7 +876,7 @@ class _OpsMixin:
     # hold, if one is due, and its hover at the standoff, where the print is read as ever. Standing the hover itself
     # look_m higher read the tip 3-4 mm off the strokes' own readings (15 mm x tan of the pen's 15 deg lean) and
     # stopped strokes for moves that were not (fake skin, 2026-11-19); a hold then a hover climbed back up between.
-    LOOK_CONFIRM_S = 0.2   # pause before a second look read when the skin already sits past skin_m under skin_stop_m
+    LOOK_CONFIRM_S = 0.2   # pause before a fresh look when the first is unreadable or in the warning band
     # Cap the high look's total tip height above the skin (pen.height_m + approach.standoff_m + look) so the curved
     # gauge's [CORE_M, CORE_M + RING_M] = [8, 20] mm ring never clips gauge.SUPPORT_M (40 mm): at 39.0 mm (14 mm
     # rehearsal + 10 mm standoff + 15 mm look) the sphere cap shrinks to sqrt(40^2 - 39^2) = 8.9 mm and drops out on
@@ -600,11 +918,8 @@ class _OpsMixin:
             self.require_off("high look confirmation")
             self.clock.sleep(self.LOOK_CONFIRM_S)
 
-    def _look_no_skin(self, program: dict, op: dict, look: float, cfg: dict, ledger) -> None:
-        """Handle a high look whose curved gauge ring read no skin: if agreeing constellation markers in that same
-        frame still confirm the page within the height and lateral stop bounds, continue to hover rather than wiping
-        the filter on a dark-ink depth dropout; otherwise reacquire."""
-        seen = self.tracker.constellation_here(self.surface()) if hasattr(self.tracker, "constellation_here") else None
+    def _look_no_skin(self, program: dict, op: dict, look: float, cfg: dict, ledger, seen: dict | None) -> None:
+        """Use agreeing markers within the stop bounds when the gauge ring reads no skin, or reacquire."""
         if seen is not None:
             stop_z = float(cfg["skin_stop_m" if seen["gap_m"] > 0 else "skin_stop_under_m"])
             stop_xy = float((self.stack["page"].get("track") or {}).get("stop_m", 0.005))
@@ -620,39 +935,48 @@ class _OpsMixin:
                             f"{seen['markers']} markers sit {abs(seen['gap_m']) * 1e3:.2f} mm {side} the field, "
                             f"{seen['off_m'] * 1e3:.2f} mm off", op["id"])
             return
-        # no skin and no confirming constellation markers where the field has it: the sheet left
+        # Two unreadable looks leave the skin's height unknown.
         self._reacquire(program, ledger, f"{op['id']}'s look, {look * 1e3:.0f} mm over its hover, reads no skin "
                         "where the page has it: the sheet may have left", op["id"])
 
     def _look_over(self, program: dict, op: dict, from_arc: float, ledger) -> None:
         """Before a curved page's stroke: the look over its start (up to look_m over the standoff, capped so total tip
         height above skin stays within LOOK_MAX_HEIGHT_M when hover is lower) and the skin read there against the field;
-        past skin_stop_m over it or skin_stop_under_m under it, or no skin read there at all, the skin moved since it
-        was measured, and the page is set up afresh (_reacquire) before anything goes lower.
+        Reacquire on evidence of motion or when two looks cannot locate the skin. An unreadable look gets a fresh
+        capture at the same height with the machine off.
         Nothing without look_m, a field, or the tracker's camera, nor for a stroke that joins its chain pen-down."""
         look = self._look_m()
         cam = getattr(self.tracker, "cam", None)
-        if look is None or not self._curved() or self.surface() is None or cam is None or self._joins(op, from_arc):
+        if (look is None or not self._curved() or self.surface() is None or cam is None
+                or self._joins(op, from_arc) or self._ungaugeable()):
             return
         snap = self.tracker.snapshot() if self.tracker.correcting else None
         began = self.clock.now()
-        slide = self._approach_slide(op)
+        slide = self._approach_slide(op, from_hover=False)   # the look goes before this pass's hover
         self.move(lambda: self.plan_hover(op, self.io.seed(), snap, from_arc, look), P.PHASE_TRAVEL,
                   f"{op['id']} look", ledger)
         self.trim_end = 0.0   # a travel carries no pen trim
-        # Keep the dispatch cursor for the post-wrist check, including earlier readings now in view.
-        if overhead_move := self._overhead_moved(since=began) or slide(advance=False):
-            self._reacquire(program, ledger, overhead_move, op["id"])
-            return
         cfg = curved.config(self.stack)["rigid"]
-        gap, why = self._look_skin(cfg)
-        # Read the overhead's fresh marker moves again after the high look (including any confirmation pause).
-        if overhead_move := self._overhead_moved(since=began) or slide():
-            self._reacquire(program, ledger, overhead_move, op["id"])
-            return
-        if gap is None:
-            self._look_no_skin(program, op, look, cfg, ledger)
-            return
+        for attempt in range(2):
+            # Keep the dispatch cursor for the post-wrist check, including earlier readings now in view.
+            if overhead_move := self._overhead_moved(since=began) or slide(advance=False):
+                self._reacquire_move(program, ledger, overhead_move, op["id"])
+                return
+            gap, why = self._look_skin(cfg)
+            if overhead_move := self._overhead_moved(since=began) or slide():
+                self._reacquire_move(program, ledger, overhead_move, op["id"])
+                return
+            if gap is not None:
+                break
+            marks = getattr(self.tracker, "constellation_here", None)
+            seen = marks(self.surface()) if marks is not None else None
+            if seen is not None or attempt:
+                self._look_no_skin(program, op, look, cfg, ledger, seen)
+                return
+            self.require_off("unread high look")
+            self.event(Event.KIND_PAGE, f"track: {op['id']}'s look reads no skin or markers; retrying at the same height",
+                       op["id"])
+            self.clock.sleep(self.LOOK_CONFIRM_S)
         if why:
             self._reacquire(program, ledger, f"{op['id']}'s look, {look * 1e3:.0f} mm over its hover: {why}", op["id"])
             return
@@ -662,39 +986,52 @@ class _OpsMixin:
         if abs(gap) <= stop:
             self.event(Event.KIND_PAGE, text, op["id"])
             return
+        self._afresh = True
         self._reacquire(program, ledger, f"{text}, past page.surface.rigid.{key} {stop * 1e3:.1f}: the skin rose or "
                         "sank since it was measured", op["id"])
 
     # --- the depth hold (ros/README.md 4.4) -------------------------------------------------------------
-    # On a person the depth is the operator's to see, not the gauge's to guess: the heart of 2026-11-07 was finished
-    # 2.7 mm from where the skin was felt, after a first stroke 2 mm too deep. So before a needle cartridge's first dip
-    # the pen goes to a stroke as that stroke would (page checks, hover, ride and the trim's cap alike, so the depth
-    # taken is one the strokes reach), the machine running and no ink on the needles, and holds there while the keys
-    # trim it; + takes it. With pen.trim.hold.samples past 1 it holds at that many places on the cartridge's own lines
-    # (curved.depth_points: the drawing's centre, its outer limits, then between them), the first from hold.start_m and
-    # each after it lead_m over the depths held before it: a forearm takes the needle differently over its crest and its
-    # flank, and the arm's error turns with its pose, which no hover reads (2026-11-17). The cartridge's trim is then the
-    # deepest sample's, and the strokes ride the others' lift over it between them (curved.Sampled); the keys still move
-    # the trim. Its rows (holding, sampled, then taken or left) are what a resume keeps and the viewer's trim cell shows.
+    # A felt marker's stored tip is one marker's, and each nib stands out of the holder by its own length: on
+    # 2026-12-13 a brush nib 2.25 mm longer than the stored tip drew its first two spirals as blobs at the planned
+    # 0.5 mm press, and a clean thin line once the keys had lifted it. A pen with no machine has nothing to run or
+    # preview: it holds at its own stroke height (`touch`) and the keys bring its tip to the skin.
+    def _hold_mode(self) -> str:
+        if self.pen is not None and not self.pen.machine:
+            return "touch"
+        return self.motion["pen"]["trim"]["hold"].get("mode", "preview")
+
+    def _holds(self, program: dict, cfg: dict) -> bool:
+        """Whether the cartridge on the arm holds for its depth before it draws: any pen that meets the skin when the
+        run asks (the program's depth_hold, `tatbot ros draw --depth-hold`), else a needle cartridge on the substrates
+        pen.trim.hold names. A pen held over the page (a rehearsal) has no depth to take."""
+        from tatbot_motion import HOVER
+
+        if self.pen is None or self.pen.mode == HOVER or self._ultrasound(self.resource):   # a probe inks nothing
+            return False
+        if program.get("depth_hold"):
+            return True
+        return program.get("substrate") in cfg["substrates"] and self._cap_for([]) is not None
+
     def _depth_due(self, program: dict, index: int, ledger) -> bool:
         ops, cfg = program["ops"], self.motion["pen"]["trim"].get("hold")
-        if not cfg or program.get("substrate") not in cfg["substrates"] or index >= len(ops):
+        if not cfg or index >= len(ops) or not self._holds(program, cfg):
             return False
         op, res = ops[index], self.resource
         return (op["op"] == "stroke" and op["resource_id"] == res["id"] and not op.get("continues")
-                and self._cap_for([]) is not None and cartridge(res) not in self.depth_held
+                and cartridge(res) not in self.depth_held
                 and ledger_mod.resume_arc(ledger.rows(), self.arm, op["id"]) <= 0)
 
     def _depth_first(self, program: dict, index: int, ledger) -> None:
         """The depth hold at the stroke at `index`, until its depth is taken, when one is due there. The station is
         read first, as the dip after the hold will read it (cap.station_seen): unread, the run ends with no needle on
-        the skin."""
+        the skin. A pen that takes no dips reads none."""
         if not self._depth_due(program, index, ledger):
             return
         from tatbot_session import cap
 
         try:
-            cap.station_seen(self, program["ops"][index]["id"])
+            if self._hold_mode() != "touch" or self.resource.get("dip") is not None:
+                cap.station_seen(self, program["ops"][index]["id"])
         except RuntimeError as error:
             raise RuntimeError(f"{error}: read before the depth hold, so no needle has touched the skin; give the "
                                "overhead a clear view of the palette's tag, then draw again") from error
@@ -721,26 +1058,31 @@ class _OpsMixin:
 
     def _check_depth_stop(self) -> None:
         if self.land_requested:
+            self._stop_skin_rise_m = self._pending_gap_rise = None
             self.land()
         if self.cancelled():
+            self._stop_skin_rise_m = self._pending_gap_rise = None
             raise Cancelled()
 
     def _depth_places(self, program: dict, index: int) -> list:
         """The depth hold's samples for the stroke at `index`'s cartridge, [(op index, arc, print xy)]: that stroke's
-        start alone with hold.samples 1, else curved.depth_points (that start when they find none)."""
-        op, count = program["ops"][index], int(self.motion["pen"]["trim"]["hold"].get("samples", 1))
+        start alone with hold.samples 1 and for a pen's touch, else curved.depth_points (that start when they find
+        none)."""
+        op = program["ops"][index]
+        count = 1 if self._hold_mode() == "touch" else int(self.motion["pen"]["trim"]["hold"].get("samples", 1))
         first = [(index, 0.0, np.asarray(op["points_m"], float).reshape(-1, 2)[0])]
         return first if count <= 1 else curved.depth_points(program, op["resource_id"], count) or first
 
     def depth_hold(self, program: dict, index: int, ledger) -> int | None:
-        """Take the remaining samples at this cartridge's stroke. Return the sample number if a post-hover
-        move forced a fresh setup. Completion or an operator interruption ends the series of automatic retries."""
+        """Take the remaining samples at this cartridge's stroke. Return the sample number if a move after the hover
+        or during the hold forced a fresh setup. Completion or an operator interruption ends the series of automatic
+        retries."""
         cart, places = cartridge(self.resource), self._depth_places(program, index)
         self.depth_layers.pop(cart, None)   # its samples are held without the last layer
-        saved = {(row["op"], row["along_m"], tuple(row["xy_m"])): row for row in ledger.rows()
-                 if row.get("event") == "depth_hold"
-                 and row.get("arm") == self.arm and row.get("cartridge") == cart and row.get("state") == "sampled"
-                 and row.get("samples") == len(places)}
+        self.depth_clearances.pop(cart, None)
+        saved, restart = self._saved_samples(ledger, cart, len(places))
+        if restart:
+            self._restart_series(ledger)
         taken = {}
         for k, (at, arc, xy) in enumerate(places, 1):
             address = program["ops"][at]["id"], round(float(arc), 6), tuple(round(float(v), 6) for v in xy)
@@ -752,14 +1094,71 @@ class _OpsMixin:
             op = program["ops"][at]
             self.op_now = op["id"]
             self._sample_from(self.motion["pen"]["trim"]["hold"], taken, ledger, k)
-            if not self._over_start(program, op, at, arc, ledger, judge=False):
+            place = _sample_place(k, len(places), arc, xy)
+            if not self._prepare_depth_sample(program, at, arc, place, ledger):
                 return k
             row = self._depth_sample(program, at, arc, xy, (k, len(places)), ledger)
             if row is None:
-                return None
+                return None if self._stop_why is None else k
             taken[k] = row
         if len(places) > 1:
             self._depth_take(program["ops"][index], [taken[k] for k in range(1, len(places) + 1)], ledger)
+
+    def _prepare_depth_sample(self, program, index, arc, place, ledger) -> bool:
+        """A multi-point series owns any move detected on the way to its sample. Journal it before the retract."""
+        op = program["ops"][index]
+        reason = None
+        self._preparing_depth_series = bool(place)
+        try:
+            if self._over_start(program, op, index, arc, ledger, judge=False):
+                return True
+        except SheetMoved as moved:
+            if not place:
+                raise
+            reason = str(moved)
+        finally:
+            self._preparing_depth_series = False
+        if place:
+            self.machine_off()
+            why = reason or f"the page was set up again at depth sample {place['sample']}'s hover"
+            self._depth_left(op, place, why, ledger)
+        if reason is not None:
+            self._afresh = True
+            self._reacquire_move(program, ledger, reason, op["id"])
+        return False
+
+    def _saved_samples(self, ledger, cart: str, n: int) -> tuple[dict, bool]:
+        """The ledger's samples of `n` this cartridge holds to resume from, by (op, along_m, xy_m): those `sampled`
+        since the newest row that says the sheet moved under a sample or at its hover, which stood on the old setup.
+        And whether the series starts again from hold.start_m: a series' `moved` row that no restart's pen_trim row
+        has answered yet (_restart_series), whether a stop, a cancel or a crash came between."""
+        saved, restart = {}, False
+        for row in ledger.rows():
+            if row.get("arm") != self.arm or row.get("cartridge") != cart:
+                continue
+            if row.get("event") == "pen_trim":
+                restart = restart and not row.get("moved")
+            elif row.get("event") != "depth_hold":
+                continue
+            elif row.get("moved"):
+                saved, restart = {}, row.get("samples") == n
+            elif row.get("mode", "tactile") != self._hold_mode():
+                saved.clear()  # a partial series may not label a preview as a tactile sample on resume
+            elif row.get("state") == "sampled" and row.get("samples") == n:
+                saved[(row["op"], row["along_m"], tuple(row["xy_m"]))] = row
+        return saved, restart
+
+    def _restart_series(self, ledger) -> None:
+        """A series of several samples the sheet moved under starts again as a new one, from hold.start_m, not from a
+        lead over depths held on the old setup. The row says so, and answers the move's (_saved_samples). A single
+        sample keeps its keyed trim: it mixes no setups."""
+        res, start = self.resource, float(self.motion["pen"]["trim"]["hold"]["start_m"])
+        cart = cartridge(res)
+        self.trims[cart] = start
+        ledger.append("pen_trim", self.arm, resource=res["id"], cartridge=cart, trim_m=round(start, 7), start=True,
+                      moved=True)
+        self.event(Event.KIND_PEN_TRIM, f"{cart} starts its depth samples again at {start * 1e3:+.2f} mm: the sheet "
+                   "moved under the series, so none held before counts")
 
     def _sample_from(self, cfg: dict, taken: dict, ledger, k: int) -> None:
         """Where a sample's keys start: the first at the cartridge's trim, or hold.start_m when it has none; a later
@@ -780,79 +1179,262 @@ class _OpsMixin:
         self.trims[cart] = start
         ledger.append("pen_trim", self.arm, resource=res["id"], cartridge=cart, trim_m=round(start, 7), sample=k)
         self.event(Event.KIND_PEN_TRIM, f"{cart} starts depth sample {k} at {start * 1e3:+.2f} mm: {lead * 1e3:.2f} mm over "
-                   f"the {len(taken)} taken (held {held * 1e3:+.2f} mm, their median)")
+                   f"the median wet trim of the {len(taken)} accepted samples ({held * 1e3:+.2f} mm)")
+
+    def _depth_plan(self, program, op, arc, snap):
+        pen = self._ride_pen()
+        preview = {}
+        if self._hold_mode() == "preview":
+            cfg = self.motion["pen"]["trim"]["hold"]
+            height = pen.height_m + cfg["preview_lift_m"]
+            trim = self.trim_in_use()
+            if pen.reach_m is not None:
+                floor = pen.reach_m + cfg["preview_clearance_m"] - height
+                preview["preview_floor_trim_m"] = floor
+                trim = max(trim, floor)
+            preview["preview_base_trim_m"] = trim
+            pen = dataclasses.replace(pen, height_m=height + trim)
+        traj = self.plan({**program, "draw_ends": "stop"}, op, arc, False, self.io.seed(), snap=snap, pen=pen)
+        traj.info.update(preview)
+        return traj
+
+    def _depth_prompt(self, op, cart, of, arc, xy):
+        k, n = of
+        where = (f"depth hold at the start of {op['id']}" if n == 1 else
+                 f"depth sample {k} of {n}, {arc * 1e3:.1f} mm along {op['id']} at "
+                 f"({xy[0] * 1e3:+.1f} {xy[1] * 1e3:+.1f}) mm on the print")
+        if self._hold_mode() == "preview":
+            how = "preview, machine stays off"
+            keys = "Fn+S deepens the wet trim, Fn+W raises it, Fn+E takes the wet trim"
+        elif self._hold_mode() == "touch":
+            how = "touch, the pen at its stroke height"
+            keys = "Fn+S lowers it until the tip touches, Fn+W lifts it, Fn+E takes the depth"
+        else:
+            how = "tactile, the needle runs with no ink"
+            keys = "Fn+S presses it, Fn+W lifts it, Fn+E takes the depth"
+        self.event(Event.KIND_PEN_TRIM, f"{where}: {how}, {cart} at {self.trim_target() * 1e3:+.2f} mm; {keys}", op["id"])
 
     def _depth_sample(self, program: dict, index: int, arc: float, xy, of: tuple[int, int],
                       ledger) -> dict | None:
         """One sample of the depth hold, `arc` along the stroke at `index` (of: its number and how many): the pen there
-        as the stroke would go down, the machine running, held while the keys trim it until + takes it. Its row
+        in the configured hold mode until + takes the wet trim. Its row
         (`sampled`, or `taken` for a hold of one); None when it was left."""
-        from tatbot_motion import dwell
-
         op, res, cfg, (k, n) = program["ops"][index], self.resource, self.motion["pen"]["trim"]["hold"], of
         cart = cartridge(res)
+        self._stop_why = None   # this hold's own: a moved sheet stops it (_hold_ticker), and depth_hold reads it
+        self._stop_skin_rise_m = self._pending_gap_rise = None
         self._ride_over(program, index, arc)
         self.snag_guard(True)
-        if not self.machine_running(op["id"], index, ledger, again=False):
+        mode = self._hold_mode()
+        if mode != "tactile":
+            self.require_off(f"{op['id']} dry depth {mode}")
+        elif not self.machine_running(op["id"], index, ledger, again=False):
             self.lift_off(f"{op['id']} lift to measure the skin again", ledger)
             return None
         snap = self._snap(op)
         self._preplan, self._fold, self._rise = None, 0.0, 0.0
-        traj = self.plan({**program, "draw_ends": "stop"}, op, arc, False, self.io.seed(), snap=snap)
+        traj = self._depth_plan(program, op, arc, snap)
         self._use_snap(op, snap)
         down = int(np.flatnonzero(np.asarray(traj.phase) == P.PHASE_DRAW)[0])
-        keys = "Fn+S presses it, Fn+W lifts it, Fn+E takes the depth"
-        if n == 1:
-            self.event(Event.KIND_PEN_TRIM, f"depth hold at the start of {op['id']}: the needle runs with no ink, {cart} at "
-                       f"{self.trim_target() * 1e3:+.2f} mm; {keys} and dips", op["id"])
-        else:
-            self.event(Event.KIND_PEN_TRIM, f"depth sample {k} of {n}, {arc * 1e3:.1f} mm along {op['id']} at "
-                       f"({xy[0] * 1e3:+.1f} {xy[1] * 1e3:+.1f}) mm on the print: the needle runs with no ink, {cart} at "
-                       f"{self.trim_target() * 1e3:+.2f} mm; {keys} there", op["id"])
-        place = {} if n == 1 else {"sample": k, "samples": n, "along_m": round(float(arc), 6),
-                                   "xy_m": [round(float(v), 6) for v in xy]}
-        ledger.append("depth_hold", self.arm, op=op["id"], resource=res["id"], cartridge=cart, state="holding", **place,
+        self._depth_prompt(op, cart, of, arc, xy)
+        place = _sample_place(k, n, arc, xy)
+        ledger.append("depth_hold", self.arm, op=op["id"], resource=res["id"], cartridge=cart, state="holding", mode=mode, **place,
                       **({"trim_cap_m": round(self._trim_cap, 6)} if self._trim_cap is not None else {}))
         self.feedback(phase=P.PHASE_SETTLE, op_id=op["id"], index=index)
-        start, at, self._depth_taken, self.depth_holding = 0, 0.0, False, True
-        self._hold_from, began = self.trim_target(), self.clock.now()
+        self._depth_keyed_m, self.depth_holding = None, True
+        self._hold_from, began, self._arc_now = self.trim_target(), self.clock.now(), float(arc)
+        status, hold_attempt = None, None
         try:
-            while True:
-                plan = dwell(traj, start, down, float(cfg["window_s"]), 1.0 / self.knot_rate)
-                status, reached, _ = self.io.execute(self.trimmed(plan, at), retarget=self._retarget(plan),
-                                                     should_stop=lambda: self.stopping() or self._depth_taken)
-                sent = self.io.active   # a key press replaced it
-                at = self.trim_end = float(sent.info["trim"].value(sent.t[reached]))
-                if status != "ok" or self._depth_taken:
-                    break
-                start = down   # nobody took it: another window, from where it holds
+            status, at = self._hold_windows(program, op, traj, down, float(cfg["window_s"]))
+            hold_attempt = getattr(self.tracker, "_attempt", None)
         finally:
             self.depth_holding = False
             self.machine_off()
-        dry = round(float(self.clock.now() - began), 1)   # the machine ran there this long, the descent with it
-        ok = self._depth_taken and status in ("ok", "cancelled") and not self.stopping()
-        state = ("taken" if n == 1 else "sampled") if ok else "left"
-        row = ledger.append("depth_hold", self.arm, op=op["id"], resource=res["id"], cartridge=cart, state=state,
-                            trim_m=round(self.trim_target(), 7), held_m=round(at, 7), dry_s=dry, **place,
-                            **({"ride_m": round(self._ride[1], 6), "trim_cap_m": round(self._trim_cap, 6)}
-                               if n > 1 and self._trim_cap is not None else {}))
-        if ok and n == 1:
-            self._depth_trips.pop(k, None)
-            self.depth_held.add(cart)
-            self.event(Event.KIND_PEN_TRIM, f"depth taken: {cart} draws at {at * 1e3:+.2f} mm; dipping", op["id"])
-        elif ok:
-            self._depth_trips.pop(k, None)
-            keyed = self.trim_target()
-            self.event(Event.KIND_PEN_TRIM, f"depth sample {k} of {n} taken at {keyed * 1e3:+.2f} mm"
-                       + (f", held at {at * 1e3:+.2f} mm by the skin read along the stroke" if at > keyed + 1e-9 else "")
-                       + f"; the machine ran {dry:.0f} s there", op["id"])
-        elif status == "cancelled" and not self.land_requested:
+            allow_rise = status in ("ok", "cancelled") and not self.stopping()
+            if not allow_rise:
+                self._stop_skin_rise_m = self._pending_gap_rise = None
+            self._retire_hold(op, wait=False, allow_rise=allow_rise)
+        dry = round(float(self.clock.now() - began), 1)   # elapsed dry descent and dwell
+        lift = f"{op['id']} lift after the depth hold" if n == 1 else f"{op['id']} lift after depth sample {k} of {n}"
+        keyed = self._depth_keyed_m
+        wet_trim = self.trim_target() if keyed is None else keyed
+        height = {}
+        accepted_trim = at
+        if mode == "preview":
+            at = wet_trim if self._trim_cap is None else max(wet_trim, self._trim_cap)
+            accepted_trim = max(at, float(traj.info.get("preview_floor_trim_m", at)))
+            lifted = self._ride_pen().height_m + cfg["preview_lift_m"]
+            height["preview_target_height_m"] = round(lifted + max(at, traj.info.get("preview_floor_trim_m", at)), 7)
+        record = functools.partial(
+            ledger.append, "depth_hold", self.arm, op=op["id"], resource=res["id"], cartridge=cart,
+            mode=mode, trim_m=round(wet_trim, 7), held_m=round(at, 7), dry_s=dry, **height, **place,
+            **({"ride_m": round(self._ride[1], 6), "trim_cap_m": round(self._trim_cap, 6)}
+               if n > 1 and self._trim_cap is not None else {}))
+        take = keyed is not None and status in ("ok", "cancelled") and not self.stopping()
+        self._finish_depth_sample(op, index, k, ledger, status, lift, take, record)
+        if self._stop_why is not None:
+            self._check_depth_stop()
+            self._afresh = True
+            self._reacquire_move(program, ledger, f"{self._stop_why} during the depth hold at {op['id']}", op["id"])
+        elif take:
+            hold_clr = self._take_hold_tip_clearance(accepted_trim, cartridge_id=cart, attempt=hold_attempt)
+            extra = {} if hold_clr is None else {"hold_tip_clearance_m": round(hold_clr, 6)}
+            row = record(state="taken" if n == 1 else "sampled", **extra)
+            self._depth_kept(op, of, keyed, at, dry, hold_clearance_m=hold_clr)
+            return row
+        elif status == "cancelled":
             raise Cancelled()
+        return None
+
+    def _finish_depth_sample(self, op, index, k, ledger, status, lift, take, record) -> None:
+        """Journal a known move before any withdrawal. Otherwise finish the outgoing fits after the lift,
+        including when a latch decision or a cancellation ends the attempt."""
+        moved = self._stop_why
+        if moved:
+            record(state="left", moved=moved)
+        second_snag = False
+        interrupted = status not in ("ok", "cancelled")
+        try:
+            if interrupted:
+                self._depth_trips[k], second_snag = self._answer_latch(
+                    op, index, ledger, status, self._depth_trips.get(k, 0))
+            self._check_depth_stop()
+            if (take or interrupted) and not (moved or second_snag):
+                self.lift_off(lift, ledger)
+        finally:
+            if not moved:
+                self._retire_hold(op, wait=True, allow_rise=False)
+                if second_snag and self._stop_why is None:
+                    self._stop_why = f"the snag guard tripped twice on {op['id']}"
+                if self._stop_why is not None:
+                    record(state="left", moved=self._stop_why)
+                elif not take:
+                    record(state="left")
+
+    def _depth_left(self, op: dict, place: dict, moved: str, ledger) -> None:
+        """A `left` row that says the sheet moved at a sample (`place`) with no hold of its own to say it: the samples
+        held before it stood on the old setup (_saved_samples)."""
+        ledger.append("depth_hold", self.arm, op=op["id"], resource=self.resource["id"], cartridge=cartridge(self.resource),
+                      state="left", mode=self._hold_mode(), moved=moved, **place)
+
+    def _depth_kept(self, op: dict, of: tuple[int, int], keyed: float, at: float, dry: float, *,
+                    hold_clearance_m: float | None = None) -> None:
+        """A sample + took and no late frame moved (_retire_hold): it counts, and its trip count ends."""
+        (k, n), cart = of, cartridge(self.resource)
+        self._depth_trips.pop(k, None)
+        if n == 1:
+            self.depth_held.add(cart)
+            if hold_clearance_m is not None:
+                self.depth_clearances[cart] = float(hold_clearance_m)
+            draws = (f"draws at {at * 1e3:+.2f} mm, where its tip touched" if self._hold_mode() == "touch" else
+                     f"draws at wet trim {at * 1e3:+.2f} mm; dipping")
+            self.event(Event.KIND_PEN_TRIM, f"{self._hold_mode()} taken: {cart} {draws}", op["id"])
+            return
+        power = "stayed off" if self._hold_mode() == "preview" else "ran"
+        self.event(Event.KIND_PEN_TRIM, f"{self._hold_mode()} sample {k} of {n} selected wet trim {keyed * 1e3:+.2f} mm"
+                   + (f", held at {at * 1e3:+.2f} mm by the skin read along the stroke" if at > keyed + 1e-9 else "")
+                   + f"; the machine {power} for {dry:.0f} s", op["id"])
+
+    def _goal_end_s(self, start_s: float | None, sent, reached: int, *, status: str = "",
+                    stopped_s: float | None = None) -> float | None:
+        """Effective end timestamp (on the session clock) for a goal ended early by take, cancel, stop, or chain: a
+        chain's splice knot, where its successor starts; otherwise when the stop was asked (`stopped_s`, else now),
+        never past the knot reached. The drivers' `reached` is the first knot at or after the elapsed time, so the knot
+        alone can lie past the take and admit a later exposure into the hold's DRAW."""
+        if start_s is None:
+            return None
+        knot = None
+        if reached > 0 and sent is not None and hasattr(sent, "t") and len(sent.t):
+            knot = float(start_s) + float(sent.t[min(int(reached), len(sent.t) - 1)])
+        if status == "chained" and knot is not None:
+            return knot
+        seen = stopped_s
+        if seen is None and (clock := getattr(self, "clock", None)) is not None and hasattr(clock, "now"):
+            seen = float(clock.now())
+        if seen is None or not np.isfinite(seen):
+            return float(start_s) if knot is None else knot
+        seen = max(float(seen), float(start_s))
+        return seen if knot is None else min(seen, knot)
+
+    def _seen_stop(self, should_stop):
+        """`should_stop` and a list that receives the session-clock time it first asked for the stop."""
+        seen: list[float] = []
+
+        def stop() -> bool:
+            asked = bool(should_stop())
+            if asked and not seen:
+                seen.append(float(self.clock.now()))
+            return asked
+
+        return stop, seen
+
+    def _record_goal_done(self, sent, reached: int, *, ended: bool, status: str = "",
+                          stopped_s: float | None = None) -> None:
+        """Record the final trajectory and (if ended early) effective cutoff timestamp on the tracker."""
+        if self.tracker is None or not hasattr(self.tracker, "_record_goal_sent"):
+            return
+        start_s = getattr(self.io, "active_start_s", None)
+        end_s = self._goal_end_s(start_s, sent, reached, status=status, stopped_s=stopped_s) if ended else None
+        self.tracker._record_goal_sent(start_s, sent, end_s=end_s)
+
+    def _hold_windows(self, program: dict, op: dict, traj, down: int, window_s: float) -> tuple[str, float]:
+        """The hold's goals, `traj` down to its knot `down` and then window_s at a time there, until + takes it, a stop
+        or a move stops it (its watch: _hold_ticker) or a goal ends otherwise. Returns (the last goal's status, the trim
+        it held at)."""
+        from tatbot_motion import dwell
+
+        slide = self._approach_slide(op)   # one for the whole hold: each overhead exposure once, across its windows
+
+        def stop():
+            return self.stopping() or self._depth_keyed_m is not None or self._stop_why is not None
+
+        stop, stopped = self._seen_stop(stop)
+        if self.tracker is not None and hasattr(self.tracker, "start_stroke"):
+            self.tracker.start_stroke(op["id"])
+        start, at = 0, 0.0
+        while True:
+            plan = dwell(traj, start, down, window_s, 1.0 / self.knot_rate)
+            status, reached, _ = self.io.execute(
+                self.trimmed(plan, at), retarget=self._retarget(plan, stop),
+                on_tick=self._hold_ticker(program, op, plan, slide), should_stop=stop)
+            sent = self.io.active   # a key press replaced it
+            ended = status != "ok" or stop()
+            self._record_goal_done(sent, reached, ended=ended, status=status,
+                                   stopped_s=stopped[0] if stopped else None)
+            at = float(sent.info["trim"].value(sent.t[reached]))
+            if ended:
+                self.trim_end = 0.0 if self._hold_mode() == "preview" else at   # a preview stood over its trim
+                return status, at
+            start = down   # nobody took it: another window, from where it holds
+
+    def _retire_hold(self, op: dict, wait: bool, *, allow_rise: bool = False) -> None:
+        """Poll ready evidence with power off. After lift or interruption, finish and retire this attempt."""
+        if self.tracker is None or not hasattr(self.tracker, "end_hold"):
+            return
+        judge = functools.partial(self._late_hold_stop, op, allow_rise=allow_rise)
+        try:
+            why = self.tracker.end_hold(op["id"], wait=wait, judge=judge)
+        except Exception as error:
+            self._pending_gap_rise = None
+            self.event(Event.KIND_ERROR, f"track: the depth hold at {op['id']} ended: {error}", op["id"])
+            return
+        if why and self._stop_why is None:
+            if not allow_rise:
+                self._pending_gap_rise = None
+            self._accept_stop(why)
+            self.event(Event.KIND_PAGE, f"track: {why}: read as the hold at {op['id']} ended, so it is held again",
+                       op["id"])
         else:
-            self._depth_trips[k] = self._latched(program, op, index, ledger, status, self._depth_trips.get(k, 0))
-        self.lift_off(f"{op['id']} lift after the depth hold" if n == 1 else
-                      f"{op['id']} lift after depth sample {k} of {n}", ledger)
-        return row if ok else None
+            self._pending_gap_rise = None
+
+    def _late_hold_stop(self, op: dict, *, allow_rise: bool = False) -> str | None:
+        """What the hold's last frames, read after its last tick, say of a moved sheet: a peel, a gap or a hard tilt
+        (_take_skin_stop), or the watch the hold's ticks keep under the pen (_moved_under)."""
+        if peel_why := self._take_peel_stop():
+            self._afresh = True
+            return peel_why
+        return (self._take_gap_stop(active=op["id"] if allow_rise else None) or self._take_skin_stop()
+                or (self._moved_under(op, self._arc_now) if self._reads_strokes() else None))
 
     def _depth_advisory(self, base: float) -> str:
         """Advise when the taken depth leaves < 0.75 mm nominal needle penetration (stationary samples feel deeper)."""
@@ -870,79 +1452,601 @@ class _OpsMixin:
         flat page plans on no surface for a layer to lift: it draws at their median, in the keys' steps."""
         trim_cfg = self.motion["pen"]["trim"]
         res, step, limit = self.resource, float(trim_cfg["step_m"]), float(trim_cfg["limit_m"])
-        draw_offset = float((trim_cfg.get("hold") or {}).get("draw_offset_m", 0.0))
+        mode = self._hold_mode()
+        draw_offset = float(trim_cfg["hold"].get("draw_offset_m", 0.0)) if mode == "tactile" else 0.0
         cart, keys, curved_page = cartridge(res), np.array([row["trim_m"] for row in rows], float), self._curved()
         at = np.array([row["xy_m"] for row in rows], float)
         raw_base = float(keys.min()) if curved_page else round(float(np.median(keys)) / step) * step
-        base = max(-limit, min(limit, raw_base + draw_offset))
+        up_limit = max(limit, float((trim_cfg.get("hold") or {}).get("up_limit_m") or limit))
+        base = max(-limit, min(up_limit, raw_base + draw_offset))
         if abs(base - self.trim_target()) > 1e-12:
             self.trims[cart] = base
             ledger.append("pen_trim", self.arm, resource=res["id"], cartridge=cart, trim_m=round(base, 7))
         self.depth_held = self.depth_held | {cart}
         if curved_page:
             self.depth_layers[cart] = (at, keys - raw_base)
+        hold_clr = self._rows_hold_clearance(rows)
+        if hold_clr is not None:
+            self.depth_clearances[cart] = hold_clr
         held = [row["held_m"] for row in rows]
-        ledger.append("depth_hold", self.arm, op=op["id"], resource=res["id"], cartridge=cart, state="taken",
+        ledger.append("depth_hold", self.arm, op=op["id"], resource=res["id"], cartridge=cart, state="taken", mode=mode,
                       trim_m=round(base, 7), held_m=rows[int(np.argmin(np.abs(keys - raw_base)))]["held_m"],
-                      samples=len(rows), **({"layer": _layer_row(at, keys - raw_base)} if curved_page else {}))
+                      samples=len(rows), **({"layer": _layer_row(at, keys - raw_base)} if curved_page else {}),
+                      **({"hold_tip_clearance_m": round(hold_clr, 6)} if hold_clr is not None else {}))
         ride = (f"where the deepest was taken and up to {(keys - raw_base).max() * 1e3:.2f} mm over it toward the others"
                 if curved_page else "at their median: a flat page has no surface for the samples to lift")
-        self.event(Event.KIND_PEN_TRIM, f"depth taken at {len(rows)} samples (keyed {keys.min() * 1e3:+.2f}.."
-                   f"{keys.max() * 1e3:+.2f} mm, held {min(held) * 1e3:+.2f}..{max(held) * 1e3:+.2f}): {cart} draws at "
+        selected = "wet trims selected in preview" if mode == "preview" else "tactile depth taken"
+        applied = "capped wet trim" if mode == "preview" else "held"
+        self.event(Event.KIND_PEN_TRIM, f"{selected} at {len(rows)} samples (keyed {keys.min() * 1e3:+.2f}.."
+                   f"{keys.max() * 1e3:+.2f} mm, {applied} {min(held) * 1e3:+.2f}..{max(held) * 1e3:+.2f}): {cart} draws at "
                    f"{base * 1e3:+.2f} mm {ride}{self._depth_advisory(base)}; dipping", op["id"])
 
+    def _take_chained(self, op: dict, from_arc: float):
+        """Pop and return `(traj, sent)` if `op` was already spliced onto JTC by the previous stroke."""
+        chained = self._chained_next
+        if chained is not None and chained[0] == op["id"] and from_arc <= 0.0:
+            self._chained_next = None
+            _, traj, sent, snap = chained
+            self._use_snap(op, snap)
+            return traj, sent
+        if chained is not None:
+            self._chained_next = None
+            if hasattr(self.io, "cancel_handoff"):
+                self.io.cancel_handoff()
+        return None
+
+    def _finish_stroke_ok(self, program: dict, op: dict, index: int, traj, length: float, from_arc: float,
+                          status: str, ledger) -> None:
+        self._stop_skin_rise_m = self._pending_gap_rise = None
+        self.inked_m += length - from_arc
+        ledger.append("done", self.arm, op=op["id"], index=index, arc_m=length, **self._drawn_row(op["id"], traj))
+        self.event(Event.KIND_OP_DONE, "chained" if status == "chained" else "", op["id"])
+        if status == "chained":
+            if self.tracker is not None and hasattr(self.tracker, "after_chained_lift"):
+                self.tracker.after_chained_lift(op)
+        else:
+            self._chained_next = None
+            self._track_lift(program, op, ledger)
+
+    def _prepare_stroke(self, program: dict, op: dict, index: int, from_arc: float, ledger, judged: bool):
+        """Prepare a non-chained stroke: hover/dip/ride/machine checks and dispatch_plan.
+        Returns `('ready', traj, sent)`, `('retry', None, None)`, or `('dip', None, None)`."""
+        if not self._over_start(program, op, index, from_arc, ledger, judge=not judged):
+            return "retry", None, None
+        if self._dip_first(program["ops"], index, from_arc):
+            return "dip", None, None
+        self._ride_over(program, index, from_arc)
+        self.snag_guard(True)   # a riding pen's only
+        if self.pen and self.pen.machine and not self.machine_running(op["id"], index, ledger, again=False):
+            # going on after a pause or a latch (below): the needle off the skin along its normal first, and the
+            # skin measured again before it goes back in (a person may have moved while the arm waited)
+            self.lift_off(f"{op['id']} lift to measure the skin again", ledger)
+            return "retry", None, None
+        traj, sent = self._dispatched(program, op, from_arc, ledger)
+        return "ready", traj, sent
+
     def stroke(self, program: dict, index: int, ledger) -> None:
-        op = program["ops"][index]
+        op = self._aimed(program["ops"][index], ledger)
         length = geometry.stroke_length(op["points_m"], closed=bool(op.get("closed")))
         from_arc, trips, judged = ledger_mod.resume_arc(ledger.rows(), self.arm, op["id"]), 0, False
+        self._blind_why = self._await_pictures()   # off the skin: a pressed probe lifts between ops (lift_at_end)
+        self._end_blind(op, ledger)
         while True:
-            if not self._over_start(program, op, index, from_arc, ledger, judge=not judged):
-                judged = True   # once a stroke: refresh_page judges it, the hover measures again
-                continue
-            if self._dip_first(program["ops"], index, from_arc):
-                return   # _run_ops dips, and the stroke goes on from from_arc
-            self._ride_over(program, index, from_arc)
-            self.snag_guard(True)   # a riding pen's only
-            if self.pen and self.pen.machine and not self.machine_running(op["id"], index, ledger, again=False):
-                # going on after a pause or a latch (below): the needle off the skin along its normal first, and the
-                # skin measured again before it goes back in (a person may have moved while the arm waited)
-                self.lift_off(f"{op['id']} lift to measure the skin again", ledger)
-                continue
-            traj, sent = self.dispatch_plan(program, op, from_arc, ledger.rows())
+            self._carry_gap_lift(op, from_arc)
+            handed = self._take_chained(op, from_arc)
+            if handed is not None:
+                traj, sent = handed
+            else:
+                state, traj, sent = self._prepare_stroke(program, op, index, from_arc, ledger, judged)
+                if state == "retry":
+                    judged = True
+                    continue
+                if state == "dip":
+                    return   # _run_ops dips, and the stroke goes on from from_arc
+            self._blind_why, self._down_from = "", self.clock.now()   # an earlier goal's, latched and continued
             ledger.append("sent", self.arm, op=op["id"], index=index, arc_m=from_arc, **self._correction_row(),
                           **({"ride_m": round(self._ride[1], 6)} if self._ride[1] else {}),
                           **({"trim_cap_m": round(self._trim_cap, 6)} if self._trim_cap is not None else {}),
                           **({"fold_m": round(self._fold, 6)} if self._fold else {}),
-                          **({"rise_m": round(self._rise, 6)} if self._rise else {}))
+                          **({"rise_m": round(self._rise, 6)} if self._rise else {}),
+                          **({"gap_lift_m": round(self._gap_lift, 6)} if self._gap_lift else {}))
             self.event(Event.KIND_OP_SENT, f"{len(traj.t)} knots, {traj.t[-1]:.1f} s from arc {from_arc * 1000:.1f} mm"
-                       + self._ends_text(traj), op["id"])
-            self._arc_now, self._stop_why = from_arc, None
-            status, reached, text = self.io.execute(sent, should_stop=functools.partial(self._stroke_stop, from_arc),
-                                                    on_tick=self._ticker(program, index, op, traj, ledger),
-                                                    retarget=self._retarget(traj))
+                       + self._ends_text(traj) + (" [chained]" if handed is not None else ""), op["id"])
+            self._arc_from, self._arc_now, self._stop_why = from_arc, from_arc, None
+            self._stop_skin_rise_m = self._pending_gap_rise = None
+            stop, stopped = self._seen_stop(functools.partial(self._scan_stop, from_arc))
+            exec_kw = ({"handoff": self._handoff_offer(program, index, op, traj)}
+                       if hasattr(self.io, "cancel_handoff") else {})
+            ticker, spots = self._spot_ticks(op, traj, self._ticker(program, index, op, traj, ledger))
+            ticker, ticks = self._tilt_ticks(op, ticker)
+            status, reached, text = self.io.execute(sent, should_stop=stop, on_tick=ticker,
+                                                    retarget=self._retarget(traj, stop), **exec_kw)
             self.inked_at = self.clock.now()
             sent = self.io.active   # a trim change mid-goal replaced it
+            self._record_goal_done(sent, reached, ended=status != "ok", status=status,
+                                   stopped_s=stopped[0] if stopped else None)
             self.trim_end = float(sent.info["trim"].value(sent.t[reached]))
-            if status == "ok":
-                self.inked_m += length - from_arc
-                ledger.append("done", self.arm, op=op["id"], index=index, arc_m=length, **self._drawn_row(op["id"], traj))
-                self.event(Event.KIND_OP_DONE, "", op["id"])
-                self._track_lift(program, op, ledger)
+            status = self._seen_through(status)
+            if status in ("ok", "chained"):
+                self._judge_probe_contact(op, spots)
+                self._find_aim(op, traj, ticks, ledger)
+                self._finish_stroke_ok(program, op, index, traj, length, from_arc, status, ledger)
                 return
-            self._preplan = None
-            reason, for_dip = self._stopped(status, text)
+            self._preplan = self._preplan_splice = self._chained_next = None
+            depth_stop = self._finish_depth_stop(active=op["id"])
+            reason, for_dip = self._stopped(status, text, depth_stop)
             arc, finished = self._ended_short(op, index, traj, reached, from_arc, reason, ledger)
             if for_dip:
                 return   # _run_ops lifts and dips, and the stroke goes on from its arc
+            self._end_blind(op, ledger, status)
             if status == "cancelled" and not self.land_requested and self._stop_why is None:
                 raise Cancelled()
             if self._stop_why is None:   # a moved sheet waits for no decision: the checks between strokes take it
-                trips = self._latched(program, op, index, ledger, status, trips)
+                trips = self._latched(program, op, index, ledger, status, trips,
+                                      pre_refusal=(status in ("error", "failed") and "not sent" in text
+                                                   and arc == from_arc))
+                self._stop_why = self._stop_why or depth_stop
             self._stuck(op, from_arc, arc, finished, ledger)
             self._leave_stopped(program, op, arc, finished, ledger)
             if finished:
                 return
             from_arc = arc
+
+    def _probe_room_m(self, plan) -> float:
+        """How much deeper a planned `probe_fan` may be trimmed before its deepest knot meets the plan-time depth bound,
+        which is measured along the page's normal and the trim along the plan's own axis, less what the joints' first
+        order of a trim is off by (6 um at 4 mm)."""
+        bound = (self.motion.get("safety") or {}).get("max_depth_below_surface_m")
+        lowest = plan.info.get("min_height_m")
+        if bound is None or lowest is None:
+            return 0.0
+        along = float(np.min(np.asarray(plan.axis, float) @ self.used()[:3, 2]))
+        return max(0.0, float(bound) + float(lowest) - 5e-5) * max(0.0, along)
+
+    # A probe's contact is held by its picture: how many lines hear anything CONTACT_BAND_MM deep at each spot, against
+    # the most since the last touch. Too few, and the skin is touched again before the next part, which puts the page
+    # back on it; nothing presses deeper than planned. The status's coupled lines cannot say: on a neck (2026-12-24)
+    # they read 160 of 160 to the end of a 4 min scan, in the air between spots too, while the lines that heard deep
+    # fell from 158 to 98. Shallower than this band the lens's ringing still counts lines in the air.
+    CONTACT_BAND_MM = (25.0, 45.0)
+    CONTACT_KEEP = 0.85        # of the most lines since the last touch
+    STATUS_KEEP = 0.5          # of all lines, by the status: on skin it wandered down to 113 of 160
+    CONTACT_LAST = 12          # pictures, a second of them: a spot that ends in the air is no better for its start
+    CONTACT_PICTURES = 5       # fewer pictures of a spot say nothing
+
+    def _spot_ticks(self, op: dict, traj, tick):
+        """(on_tick, [[from, to, coupled]]): when the lens stood on each spot of a pressed `probe_fan`, by the pictures'
+        clock, and the contact the probe's status last gave there (None: none came)."""
+        spots: list[list[float]] = []
+        if op.get("op") != "probe_fan" or (self.resource or {}).get("pen_mode") != "press":
+            return tick, spots
+        at, pressed_at, came = None, None, (getattr(self, "ultrasound_status", None) or (0.0,))[0]
+
+        def wrapped(i: int) -> None:
+            nonlocal at, pressed_at, came
+            tick(i)
+            phase = int(traj.phase[i])
+            if phase not in (P.PHASE_SETTLE, P.PHASE_DRAW):   # a settle presses on the first spot already
+                at = pressed_at = None
+                return
+            pressed_at = self.clock.now() if pressed_at is None else pressed_at
+            if phase != P.PHASE_DRAW:
+                return
+            if float(traj.arc_m[i]) != at:
+                at = float(traj.arc_m[i])
+                spots.append([self.clock.utc(), 0.0, None])
+            spots[-1][1] = self.clock.utc()
+            newest, status = getattr(self, "ultrasound_status", None) or (came, {})
+            if newest > came:
+                came, contact = newest, status.get("contact") or {}   # its lines go unsaid at a gain with no air reference
+                frame_s = (status.get("link") or {}).get("frame_s_ago")
+                if (contact.get("coupled_lines") is not None and self._probe_head(status) and frame_s is not None
+                        and newest - float(frame_s) - float(status.get("latency_s") or 0.0) >= pressed_at):   # not from the way here
+                    spots[-1][2] = contact
+
+        return wrapped, spots
+
+    @staticmethod
+    def _probe_head(status: dict) -> bool:
+        """Whether a status tells of the fitted head of the real probe."""
+        return status.get("source") == "probe" and bool(status.get("fitted")) and not status.get("head_mismatch")
+
+    @staticmethod
+    def _fan_ranges(op: dict) -> tuple[tuple[float, float], tuple[float, float]]:
+        """The (fan, rock) ranges of a `probe_fan` as plan_probe_fan flies them (deg): a sweep turns from level, so one of
+        no width is not flown, nor is a wobble whose both have none."""
+        ranges = tuple(op.get("fan_deg", (-20.0, 20.0))), tuple(op.get("rock_deg", (0.0, 0.0)))
+        kind, wide = op.get("motion", "sweep"), [r[0] != r[1] for r in ranges]
+        if kind == "sweep" or (kind == "wobble" and not any(wide)):
+            return tuple(r if w else (0.0, 0.0) for r, w in zip(ranges, wide, strict=True))
+        return ranges
+
+    def _judge_probe_contact(self, op: dict, spots: list) -> None:
+        """A finished part with a spot whose pictures heard deep on fewer lines than CONTACT_KEEP of the most: the next
+        part touches the skin again first (_hold_due). Nothing for a head that hears skin but never this deep."""
+        read_at, status = getattr(self, "ultrasound_status", None) or (-math.inf, {})
+        if op.get("op") != "probe_fan" or (self.resource or {}).get("pen_mode") != "press":
+            return
+        if not spots:   # a fan that neither dwells nor rolls: too short to judge
+            self._force_probe_hold = True
+            return
+        rows = list(self.echo_profiles)
+        band = self._under_pad(self.CONTACT_BAND_MM)
+        seen = [[aim.lines_in(row[1], row[2], band) for row in rows if a <= row[0] <= b] for a, b, _ in spots]
+        dark = any(len(counts) < self.CONTACT_PICTURES and not spot[2] for counts, spot in zip(seen, spots, strict=True))
+        seen = [counts for counts in seen if len(counts) >= self.CONTACT_PICTURES]
+        n, medians = self.CONTACT_LAST, lambda parts: [int(np.median(part)) for part in parts]
+        lines, first, last = medians(seen), medians(c[:n] for c in seen), medians(c[-n:] for c in seen)
+        said = min((c for *_, c in spots if c), key=lambda c: c["coupled_lines"], default={})   # the worst spot's
+        coupled, of = said.get("coupled_lines", math.inf), said.get("lines") or 0
+        if coupled < max(self.PICTURE_SKIN, self.STATUS_KEEP * of):
+            self._force_probe_hold = True
+            self.event(Event.KIND_PAGE, f"{op['id']}: the probe says {coupled} lines touch skin: the skin is touched again before "
+                       "the next part", op["id"])
+        if not self._probe_head(status) or (not said and self.clock.now() - read_at > self.PICTURE_S):
+            return   # which head is on is not known: not now, nor as it pressed
+        self._force_probe_hold |= dark   # a spot with neither pictures nor a status enough to judge by
+        if not lines:
+            return
+        # a lens rolled further hears deep on fewer lines; the ranges left out are plan_probe_fan's
+        tilts = self._fan_ranges(op)
+        tilts = (op.get("motion", "sweep"), *tilts) if any(map(any, tilts)) else "level"
+        # whole spots against whole spots, and their ends, where a roll stands level, against ends; a first second is
+        # never the low one: the lens still settles
+        for part, heard, best in (("a spot", lines, lines), ("a spot's end", last, first + last)):
+            most = self._probe_peak_lines[tilts, part] = max(self._probe_peak_lines.get((tilts, part), 0), *best)
+            if most >= self.PICTURE_SKIN and min(heard) < self.CONTACT_KEEP * most:
+                self._force_probe_hold = True
+                self.event(Event.KIND_PAGE, f"{op['id']}: {part} heard deep on {min(heard)} lines, {most} at most since the "
+                           "touch: the skin is touched again before the next part", op["id"])
+
+    # A probe hides the skin it is over from the wrist cameras, but not the stickers beside it. They time the touches:
+    # on a neck they read it sink 7-8 mm in 4 min under a page that stood still (2026-12-24). They set no height
+    # themselves, since their place drifts up to 3 mm with the arm's posture: the guarded touch measures it.
+    # Their tilt wandered 2-4 deg between that scan's hovers and came back: only a larger one is acted on.
+    PROBE_MOVED_M = 0.0015
+    PROBE_TILT_RAD = math.radians(5.0)
+    PROBE_ROSE_M = 0.005    # a touch starts approach.standoff_m, 10 mm, over the page: skin this much higher is set up again
+    PROBE_SANK_M = 0.010    # and so is skin this much lower: a touch reaches 15 mm under the page
+
+    def _probe_skin_moves(self, op: dict, then: np.ndarray | None, now: np.ndarray | None) -> np.ndarray | None:
+        """How far the stickers read the skin under each spot of `op` move along the page's normal from `then` to `now`
+        (_probe_warp; m, + up); None with either unread."""
+        if now is None or then is None:
+            return None
+        page, xy = self.used(), np.asarray(op["points_m"], float)[:, :2]
+        at = np.c_[xy, np.zeros(len(xy)), np.ones(len(xy))] @ page.T
+        return (at @ (now @ np.linalg.inv(then)).T - at)[:, :3] @ page[:3, 2]
+
+    def _probe_warp(self, since: float) -> np.ndarray | None:
+        """The stickers' move since the set-up (base 4 x 4) as any camera last read it on two or more, None if not since
+        `since`."""
+        read_at, warp = self._sticker_warp or (-math.inf, None)
+        return None if warp is None or read_at < since else warp.se3
+
+    def _probe_out_of_reach(self, op: dict, now: np.ndarray | None) -> str:
+        """Why the skin under a placed probe's `op` cannot be measured by a touch at its start, or "": the stickers read
+        it tilted since the page was set up, which no later touch measures, or moved since the last touch by more than
+        one can start over or reach."""
+        moved = self._probe_skin_moves(op, self._probe_touch_warp, now)
+        if moved is not None and not -self.PROBE_SANK_M <= np.min(moved) <= np.max(moved) <= self.PROBE_ROSE_M:
+            return f"the stickers read the skin {moved[np.argmax(np.abs(moved))] * 1e3:+.1f} mm from where the last touch met it"
+        set_up = np.asarray(self._setup_slid, float)
+        turned = self._probe_skin_moves(op, set_up, now)
+        if turned is None:
+            return ""
+        normal = self.used()[:3, 2]
+        tilt = math.acos(min(1.0, float(normal @ (now @ np.linalg.inv(set_up))[:3, :3] @ normal)))
+        if tilt <= self.PROBE_TILT_RAD and np.ptp(turned) <= self.PROBE_MOVED_M:
+            return ""
+        return (f"the stickers read the skin tilted {math.degrees(tilt):.1f} deg since the set-up, "
+                f"{np.ptp(turned) * 1e3:.1f} mm over the spots")
+
+    def _probe_lost_stickers(self, op: dict, from_arc: float) -> bool:
+        """Whether op goes on a probe's touched page whose stickers no camera reads any more (its tracker closed)."""
+        return (self.tracker is None and self._constellation_tracker is not None and len(op.get("points_m") or ()) > 0
+                and bool((self.page_record or {}).get("touches")) and self._ungaugeable() and not self._joins(op, from_arc))
+
+    def _probe_left(self, op: dict) -> bool:
+        """Whether the stickers read the skin move under a probe since the last touch: a sweep in parts does not go on
+        pressed there."""
+        if self._sticker_warp is self._constellation_warp is None or not self._ungaugeable():
+            return False
+        now = self._probe_warp(-math.inf)
+        solved = now if self._constellation_warp is None else self._constellation_warp.se3   # the newest, on one sticker even
+        moves = [self._probe_skin_moves(op, self._probe_touch_warp, read) for read in (now, solved)]
+        return bool(self._probe_out_of_reach(op, now)) or moves[0] is None or bool(np.max(np.abs(moves)) > self.PROBE_MOVED_M)   # None: unread at the touch, so not known
+
+    def _probe_watched(self, op: dict, from_arc: float) -> bool:
+        """Whether op's hover reads the stickers beside a probe to say if the skin moved: a rehearsal's too, 1 mm over it."""
+        return (self.tracker is not None and len(op.get("points_m") or ()) > 0 and self._ungaugeable()
+                and self._hover_on() and not self._joins(op, from_arc))
+
+    def _probe_retouch(self, program: dict, op: dict, index: int, from_arc: float, ledger, placed: bool) -> bool:
+        """At a tracked probe's hover: the skin touched before `op` on a page touched before (`placed`; else its own touches
+        were made just now, and the skin may have moved since the set-up read it) when one is due (_hold_due), or the
+        stickers read the skin moved, or read too little to say, and the hover made again, since it may move as the probe
+        lifts. False when they read it where a touch here cannot measure it, or still moving: the page was set up again."""
+        now = self._probe_warp(self._hover_at)
+        if not placed:
+            self._probe_touch_warp = np.array(self._setup_slid, float)
+        if not self._probe_in_reach(program, op, ledger, now, travels=True):
+            return False
+        why = self._probe_touch_due(op, from_arc, now) if placed or now is not None else ""
+        if not why:
+            return True
+        self._ask_probe_touch(op, ledger, why)
+        page = self.page_record
+        touched_at = self.clock.now()
+        self._stroke_hold(program, op, from_arc, ledger)
+        if self.page_record is page:
+            self._probe_touch_warp = now   # the hover that follows is judged against this one; None: no reading says how it stood
+        if not self._hover_clears(program, op, index, from_arc, ledger):
+            return False
+        after = self._probe_warp(touched_at)
+        renewed = self.page_record is not page   # set up afresh meanwhile, on its own touches
+        if renewed:
+            return self._probe_retouch(program, op, index, from_arc, ledger, False)
+        return after is None or self._probe_stayed(program, op, ledger, now, after)
+
+    def _probe_stayed(self, program: dict, op: dict, ledger, now: np.ndarray | None, after: np.ndarray) -> bool:
+        """Whether the skin stands at the hover `after` a touch as it did `now`, before it, which stays what later moves
+        are measured from. The page is set up again if not, or when nothing read it before (_probe_in_reach)."""
+        if not self._probe_in_reach(program, op, ledger, after, travels=True):
+            return False
+        moves = self._probe_skin_moves(op, now, after)
+        if np.max(np.abs(moves)) > self.PROBE_MOVED_M:
+            self._probe_set_up(program, op, ledger, f"the stickers read the skin move {np.max(np.abs(moves)) * 1e3:.1f} mm "
+                               "while it was touched")
+            return False
+        return True
+
+    def _ask_probe_touch(self, op: dict, ledger, why: str) -> None:
+        """The next hold touches the skin at op's start, a rehearsal's too; never without a picture to tell skin from air
+        by."""
+        self._blind_why = self._await_pictures() or self._pictures_lost()
+        self._end_blind(op, ledger)
+        self.event(Event.KIND_PAGE, f"{op['id']}: {why}: touching the skin again", op["id"])
+        self._force_probe_hold = True
+
+    def _probe_in_reach(self, program: dict, op: dict, ledger, now: np.ndarray | None, *, travels: bool = False) -> bool:
+        """Whether a touch at op's start can measure the skin (_probe_out_of_reach); the page is set up again if not. An
+        arm that `travels` there or down from there needs to know how high the skin stands: read since, but not at the last
+        touch, it may stand anywhere."""
+        why = self._probe_out_of_reach(op, now)
+        if travels and not why and now is not None and self._probe_touch_warp is None:
+            why = "the stickers read the skin again, and were not read when the last touch met it"
+        if why:
+            self._probe_set_up(program, op, ledger, why)
+        return not why
+
+    def _probe_set_up(self, program: dict, op: dict, ledger, why: str) -> None:
+        """The page set up again for skin that moved under a probe, SETUP_MOVES times for one op: skin that shifts at
+        every touch would be touched without end."""
+        self._probe_setups[op["id"]] = times = self._probe_setups.get(op["id"], 0) + 1
+        if times > self.SETUP_MOVES:
+            raise RuntimeError(f"{op['id']}: {why}. The page was set up {self.SETUP_MOVES} times for it and the skin still "
+                               "moves: not scanned. Steady it, then scan again")
+        self._reacquire_move(program, ledger, why, op["id"])
+
+    def _probe_touch_due(self, op: dict, from_arc: float, now: np.ndarray | None) -> str:
+        """Why the skin is touched again before a placed probe's `op`, or "": never in a hover whose touches are off, its
+        page being the whole limb's (_untouched_hover); one that moved out of reach is set up again all the same."""
+        if self._untouched_hover():
+            return ""
+        moves = self._probe_skin_moves(op, self._probe_touch_warp, now)
+        if moves is None:
+            return "the cameras read under two stickers"
+        if np.max(np.abs(moves)) > self.PROBE_MOVED_M:
+            return f"the stickers read the skin {np.mean(moves) * 1e3:+.1f} mm from where the last touch met it"
+        if self._hold_due(op, from_arc):
+            return "the last part lost contact" if self._force_probe_hold else "no touch stands near its start"
+        return ""
+
+    def _aimed(self, op: dict, ledger) -> dict:
+        """A `probe_fan` op with `aim_from`: its tilts moved to the one that op found (tatbot_session.aim). As
+        written when it found none."""
+        source = op.get("aim_from")
+        if source is None:
+            return op
+        found = [row for row in ledger.rows() if row.get("event") == "aim" and row.get("op") == source]
+        rock = found[-1]["rock_deg"] if found else None
+        if rock is None:
+            self.event(Event.KIND_REPLAN, f"{source} found no best angle: tilted as written", op["id"])
+            return op
+        fan = found[-1].get("fan_deg") or 0.0
+        self.event(Event.KIND_REPLAN, f"tilted to {aim.words(rock, fan)}, where {source} saw the most", op["id"])
+        return aim.aimed(op, rock, fan)
+
+    # A probe that dies or leaves its Wi-Fi mid-scan left the arm pressing on through a roll nobody could see, and the
+    # run read complete (2026-12-23). The owner: "Stop and lift off." Over 18 scans a live probe never paused longer
+    # than 0.2 s between pictures; on one its Wi-Fi dropped out for up to 1.6 s and came back (2026-12-22). A picture is
+    # 0.1 s old by the stamp it is dated by when it comes.
+    PICTURE_LOST_S = 2.0
+    PICTURE_WAIT_S = 8.0     # before a scan goes down: time for a sleeping probe to wake or rejoin
+    STATUS_LOST_S = 1.5      # the 1 Hz status this old: its node is gone
+    HEARD_S = 0.25           # a frozen probe still sends its own status, 0.04 s ago at most: silent this long, its link is
+
+    def _ultrasound(self, resource: dict | None) -> bool:
+        tool = ((resource or {}).get("tool") or {}).get("id")
+        return bool(tool and config.ultrasound_tool(self.repo, tool))
+
+    def _pressed_probe(self) -> bool:
+        """Whether this goal draws with an ultrasound tool pressed. A Touch goal of its own does not, whatever the draw
+        before it left fitted."""
+        return self._draw_goal and (self.resource or {}).get("pen_mode") == "press" and self._ultrasound(self.resource)
+
+    def _blind(self) -> str:
+        """Why a scan in contact has no pictures, or "": only for a pressed ultrasound tool, whatever the op. A rehearsal
+        and any other tool go on. A real arm never presses by simulated pictures, however fresh, nor by those of the
+        probe's end that is not on the skin."""
+        if not self._pressed_probe():
+            return ""
+        status = (getattr(self, "ultrasound_status", None) or (0.0, {}))[1]
+        if self.stack.get("hardware") != "real":
+            return self._pictures_lost()
+        if status.get("source") in ("sim", "fake"):
+            return "the ultrasound source is set to simulated pictures, not the real probe"
+        return self._pictures_lost() or self._wrong_end(status)
+
+    @staticmethod
+    def _wrong_end(status: dict) -> str:
+        """Why the pictures of the probe's end away from the skin are none, or "". An end not reported yet is no mismatch
+        and is not waited for: the probe says it with every status, some 25 a second, and the check goes on all the way
+        down."""
+        if not status.get("head_mismatch"):
+            return ""
+        fitted = (status.get("fitted") or {}).get("head")
+        active = "convex" if fitted == "linear" else "linear"
+        return (f"the ultrasound probe's {active} end is active, but its {fitted} end is the one fitted to the skin (hold "
+                "the probe's button about 3 s to switch, then press it once if the picture freezes)")
+
+    def _pictures_stopped(self) -> bool:
+        """Whether this scan's pictures have stopped since it last had to wait for them; why stays in _blind_why."""
+        self._blind_why = self._blind_why or self._blind()
+        return bool(self._blind_why)
+
+    def _pictures_lost(self) -> str:
+        """Why no ultrasound pictures come, or "". Any source counts while it sends them, but a mirrored screen, which
+        shows a frozen picture as a live one. A stack off real hardware may run without the ultrasound node, which presses on
+        nobody. A rehearsal's touches ask it of the real probe alone."""
+        at, status = getattr(self, "ultrasound_status", None) or (-math.inf, {})
+        now = self.clock.now()
+        if not self._pressed_probe() and not (status.get("source") == "probe" and status.get("fitted")):
+            return ""
+        if now - self.pictured_at <= self.PICTURE_LOST_S:   # it may have stopped and come again as the arm waited pressed
+            return "the ultrasound pictures stopped on the skin" if self.pictures_back_at > self._down_from else ""
+        if now - at > self.STATUS_LOST_S:
+            return "the ultrasound software is not running" if self.stack.get("hardware") == "real" else ""
+        if status.get("source") == "mirror":
+            return "the ultrasound picture is a mirrored screen's, which cannot show that it is live"
+        link = status.get("link") or {}
+        if link.get("state") in ("not joined", "connecting", "no model") or (
+                heard := link.get("heard_s_ago", 0.0)) is None or heard > self.HEARD_S:
+            return "the ultrasound probe is not linked (it is off, or off its Wi-Fi)"
+        return "the ultrasound probe's picture is frozen"
+
+    def _seen_through(self, status: str) -> str:
+        """A goal's end; one that ended as its pictures stopped, past its last poll, is cancelled for them."""
+        return "cancelled" if status in ("ok", "cancelled") and self._pictures_stopped() else status
+
+    def _await_pictures(self) -> str:
+        """`_blind`, once the probe has had PICTURE_WAIT_S to send one."""
+        until, self._down_from = self.clock.now() + self.PICTURE_WAIT_S, math.inf
+        while (why := self._blind()) and self.clock.now() < until and not self.stopping():
+            self.clock.sleep(0.1)
+        return why
+
+    # Over a gel pad the picture proves less. The lens rings in the air until it meets the pad, so the touch that finds
+    # the pad's top is as sure as one on skin. A pad stuck to the lens takes that away: its far side answers from the
+    # pad's own depth, in the air and on the skin alike. The lens alone rings no further than 15.6 mm (convex) or 4.6 mm
+    # (flat) in nine recorded runs, so an air picture that rings to within PAD_CLEAR_M of the pad's thickness is refused
+    # as not known to be bare. What the status never says is whether the pad's far side is on the skin: that is read off
+    # the echoes under it.
+    PAD_CLEAR_M = 0.002
+
+    def _await_bare_lens(self) -> str:
+        """Why a pressed scan over a gel pad does not start, or "": the picture taken now, the arm still clear of the
+        skin, must show the bare lens in the air (_lens_covered), for which the probe has PICTURE_WAIT_S. It is asked
+        for: the flat head's air never passes for air on its own, and one read with a pad on the lens would stay. A
+        stack off real hardware has no lens to ring."""
+        if not self.pad_m or self.stack.get("hardware") != "real" or not self._pressed_probe():
+            return ""
+        if not self.node.capture_air():
+            return "the ultrasound software did not take a picture of the probe's lens in the air"
+        since = self.clock.now() + self.PICTURE_LAG_S
+        until = since + self.PICTURE_WAIT_S
+        while (why := self._lens_covered(since)) and self.clock.now() < until and not self.stopping():
+            self.clock.sleep(0.1)
+        return why
+
+    def _lens_covered(self, since: float = -math.inf) -> str:
+        """Why no status later than `since` shows a bare lens in the air, or "" when the newest does."""
+        at, status = getattr(self, "ultrasound_status", None) or (-math.inf, {})
+        contact = status.get("contact") or {}
+        air = contact.get("reference") or {}
+        rings, pad_mm, clear_mm = air.get("ringdown_mm"), self.pad_m * 1e3, self.PAD_CLEAR_M * 1e3
+        if at < since or contact.get("asked") or rings is None or contact.get("coupled_lines") is None:
+            return "the probe's picture has not shown its lens in the air; hold it clear of everything, wiped dry"
+        if contact["coupled_lines"]:
+            return "something is on the probe's lens; take it off, and lay the gel pad on the skin"
+        if float(air.get("searched_mm") or 0) < pad_mm + clear_mm:
+            return f"the picture is too shallow to show a {pad_mm:g} mm pad stuck to the lens; set it deeper"
+        if float(rings) > pad_mm - clear_mm:
+            return (f"the picture cannot tell the bare lens from one with a {pad_mm:g} mm pad stuck to it (it rings to "
+                    f"{float(rings):g} mm); lay the pad on the skin, not on the probe")
+        return ""
+
+    def _scan_stop(self, from_arc: float) -> bool:
+        """_stroke_stop, or a scan that lost its pictures."""
+        return self._pictures_stopped() or self._stroke_stop(from_arc)
+
+    def _end_blind(self, op: dict, ledger, status: str = "") -> None:
+        """A scan stopped for its lost pictures (_blind_why): off the skin and back to rest, and the run ends. One whose
+        goal had begun (`status`) lifts first however high it stands, as after a trip: skin that rose meets it over the
+        page. Nothing for any other end: a latch, a land or a cancel is answered as ever."""
+        why = self._blind_why
+        if not why or status not in ("", "cancelled") or self.stopping():
+            return
+        self.event(Event.KIND_OP_ABORTED, f"{why}: lifting off, the scan ends", op["id"])
+        if status:
+            self.lift(f"{op['id']} lift", ledger)
+        self.clear_view(ledger)
+        raise RuntimeError(f"{op['id']}: {why}. The scan stopped and the arm lifted off. {self.PICTURE_ADVICE}")
+
+    PICTURE_ADVICE = "Get a live picture on the screen, then scan again"
+
+    def _touch_blind(self) -> bool:
+        """stopping, or a scan's touch that lost its pictures."""
+        return self._pictures_stopped() or self.stopping()
+
+    def _touch_pictures(self, ledger, i: int, *, down: bool = False) -> None:
+        """A scan's touch `i` goes on only with pictures: before its descent the probe has its time to wake; one that lost
+        them on its way `down` lifts off as after a trip, and the scan ends."""
+        if not down:
+            self._blind_why, self._down_from = self._await_pictures(), self.clock.now()
+            self._pad_up = bool(self.pad_m and self._lens_covered())
+        else:
+            self._pictures_stopped()
+        self._end_blind({"id": f"touch {i}"}, ledger, "cancelled" if down else "")
+
+    def _under_pad(self, band_mm):
+        """A band of depths under the skin as the lens sees it, a gel pad further off ("auto" has none)."""
+        return [v + self.pad_m * 1e3 for v in band_mm] if self.pad_m and band_mm != "auto" else band_mm
+
+    def _tilt_ticks(self, op: dict, tick):
+        """(on_tick, [(time, knot)]): the ticks kept for an op that looks for the best angle."""
+        ticks: list[tuple[float, int]] = []
+        if op.get("find_band_mm") is None:
+            return tick, ticks
+        self.echo_profiles.clear()
+
+        def kept(i: int) -> None:
+            ticks.append((self.clock.utc(), i))
+            tick(i)
+
+        return kept, ticks
+
+    def _find_aim(self, op: dict, traj, ticks: list, ledger) -> None:
+        """The best angle of a finished roll with `find_band_mm`, in the ledger for the ops that aim from it."""
+        if op.get("find_band_mm") is None:
+            return
+        if op.get("cross_plane"):  # the perpendicular hold is not a level sample of the finder
+            ticks = [(t, i) for t, i in ticks if traj.arc_m[i] != len(op["points_m"])]
+        tilts = aim.tilts(ticks, traj, lambda q: self.kin.fk(q)[:3, :3])
+        found = aim.best_tilt(tilts, list(self.echo_profiles), self._under_pad(op["find_band_mm"]))
+        ledger.append("aim", self.arm, op=op["id"], **found)
+        if found["rock_deg"] is None:
+            said = f"no best angle: {found['why']}"
+        elif found.get("mode") == "confidence":
+            said = (f"best acoustic window at {aim.words(found['rock_deg'], found['fan_deg'])}: confidence {found['score']:.2f} there, "
+                    f"{found['score_level']:.2f} standing level"
+                    + (", at the end of its range: the best may lie past it" if found["edge"] else ""))
+        else:
+            said = (f"sees the most at {aim.words(found['rock_deg'], found['fan_deg'])}: {found['lines']} lines there, "
+                    f"{found['lines_level']} standing level"
+                    + (", at the end of its range: the best may lie past it" if found["edge"] else ""))
+        self.event(Event.KIND_REPLAN, said, op["id"])
 
     # A stroke that stops for a moved sheet goes on from its arc once the page is set up again; nothing ended that. Round
     # a 33 mm bottle (ros-draw 68f5, 2026-11-23) s0003 stopped at arc 43.4 mm on the skin tilted 5.1 deg off the field,
@@ -976,7 +2080,7 @@ class _OpsMixin:
 
     def _leave_stopped(self, program: dict, op: dict, arc: float, finished: bool, ledger) -> None:
         """Reacquire a curved or constellation page after a move/peel stop. Other interrupted goals lift along the local normal."""
-        if self._stop_why is not None and (self._curved() or getattr(self, "_afresh", False)
+        if self._stop_why is not None and (self._curved() or self._afresh
                                            or self._is_constellation_active(program)):
             return self._reacquire(program, ledger, f"{self._stop_why} at arc {arc * 1e3:.1f} mm", op["id"])
         self.lift_off(f"{op['id']} lift" + ("" if finished else " to measure the skin again"), ledger)
@@ -984,14 +2088,23 @@ class _OpsMixin:
     # A stroke goal that latched or failed waits for a decision (land lands), but a snag-guard trip takes the needle out
     # at once (_withdraw) and goes on by itself, measured again; its second on the stroke sets the page up again first,
     # its third waits for a decision with the needle out. Returns the stroke's snag trips.
-    def _latched(self, program: dict, op: dict, index: int, ledger, status: str, trips: int) -> int:
+    def _latched(self, program: dict, op: dict, index: int, ledger, status: str, trips: int, *,
+                 pre_refusal: bool = False) -> int:
+        if pre_refusal and not self.io.latched:
+            self.event(Event.KIND_DECISION, f"{op['id']}: pre-motion refusal; landing immediately", op["id"])
+            self.land()
+        trips, second_snag = self._answer_latch(op, index, ledger, status, trips)
+        if second_snag:
+            self._reacquire(program, ledger, f"the snag guard tripped twice on {op['id']}", op["id"])
+        return trips
+
+    def _answer_latch(self, op: dict, index: int, ledger, status: str, trips: int) -> tuple[int, bool]:
+        """Withdraw a snag and honour any required decision. A second withdrawal requires a new page setup."""
         trips += (snag := status == "latched" and self.io.latch_reason == names.LATCH_GUARD_SNAG)
         out = snag and self._withdraw(op["id"], trips > 2)
         if not (out and trips < 3) and self.wait_decision("latched", op["id"], index, ledger) == rules.LAND:
             self.land()
-        if out and trips == 2:
-            self._reacquire(program, ledger, f"the snag guard tripped twice on {op['id']}", op["id"])
-        return trips
+        return trips, out and trips == 2
 
     # A snag-guard trip (reason 11) takes the needle out at once, a standoff along the pen from wherever it stopped and
     # under the guard (its level outlives the latch), the latch released as a continue releases it (refused alike), the
@@ -1039,7 +2152,10 @@ class _OpsMixin:
         finish_knot = sent.info.get("finish_knot")
         near_end = (witness >= finish_knot if finish_knot is not None
                     else arc >= length - float(self.motion["resume_reapproach_m"]))
-        finished = bool((len(drawn) and reached > drawn[-1]) or near_end)
+        # one that lost its pictures went its last PICTURE_LOST_S unseen: not done, though its final lift had begun, and
+        # scanned again from where this goal began
+        finished = bool(not self._blind_why and ((len(drawn) and reached > drawn[-1]) or near_end))
+        arc = from_arc if self._blind_why else arc
         self.inked_m += max(0.0, (length if finished else arc) - from_arc)
         if finished:
             ledger.append("done", self.arm, op=op["id"], index=index, arc_m=length, reason=reason, **samples)
@@ -1050,11 +2166,70 @@ class _OpsMixin:
         return arc, finished
 
     MOVED_EVERY_S = 0.5   # a stroke's correction checked against the filter's this often (its readings' stroke_s)
+    PREPLAN_LEAD_S = 0.5  # defer next-stroke pre-plan until this far before goal end (or post-draw lift)
+
+    SPLICE_WINDOW_S = 0.35   # earliest before t_splice to offer a chained JTC handoff
+    SPLICE_MIN_LEAD_S = 0.08  # latest before t_splice to offer a chained JTC handoff
+    SPLICE_JOIN_RAD = 0.005   # max joint mismatch allowed at splice_idx
+
+    def _handoff_ready_for_adaptive(self, op_id: str) -> bool:
+        """In adaptive lift_reading mode, only splice if while_drawing already logged an accepted reading."""
+        if self.tracker is None or getattr(self.tracker, "_lift_mode", lambda: "always")() != "adaptive":
+            return True
+        if hasattr(self.tracker, "_take"):
+            self.tracker._take(wait=False)
+        if hasattr(self.tracker, "drain"):
+            self.tracker.drain(wait=False)
+        return op_id in (getattr(self.tracker, "_drawn_end", None) or {})
+
+    def _handoff_offer(self, program: dict, index: int, op: dict, traj):
+        """ArmIO.execute handoff callback: when a fly-to-fly pre-plan is ready and valid inside the
+        splice window before fly_end_t, return `(splice_idx, next_sent)` for seamless JTC splicing."""
+        ops = program["ops"]
+
+        def offer(elapsed: float, active):
+            pre, splice_idx = self._preplan, self._preplan_splice
+            if pre is None or splice_idx is None or not pre[1].done():
+                return None
+            if self._stop_why is not None or self.land_requested:
+                return None
+            t_splice = float(active.t[splice_idx])
+            rem = t_splice - elapsed
+            if rem > self.SPLICE_WINDOW_S or rem < self.SPLICE_MIN_LEAD_S:
+                return None
+            if not self._handoff_ready_for_adaptive(op["id"]):
+                return None
+            next_op = next((o for o in ops[index + 1:] if o.get("id") == pre[0]), None)
+            if next_op is None or not self._same_field(next_op, pre[3], self._snap(next_op)):
+                return None
+            try:
+                next_traj = pre[1].result()[1]
+            except Exception:
+                return None
+            if next_traj is None or next_traj.info.get("ends", {}).get("start") != "fly":
+                return None
+            trim_at = (float(active.info["trim"].value(t_splice))
+                       if "trim" in getattr(active, "info", {}) else self.trim_end)
+            next_sent = self.trimmed(next_traj, trim_at)
+            if float(np.max(np.abs(next_sent.q[0] - active.q[splice_idx]))) > self.SPLICE_JOIN_RAD:
+                return None
+            self._chained_next = (next_op["id"], next_traj, next_sent, pre[3])
+            self._preplan = self._preplan_splice = None
+            return splice_idx, next_sent
+
+        return offer
+
+    def _fly_splice_idx(self, traj) -> int | None:
+        if traj.info.get("ends", {}).get("end") != "fly" or "fly_end_t" not in traj.info:
+            return None
+        idx = int(np.searchsorted(traj.t, float(traj.info["fly_end_t"])))
+        return idx if 0 < idx < len(traj.t) - 1 else None
 
     def _ticker(self, program, index, op, traj, ledger):
         """on_tick for a stroke goal: the arc reached, feedback at 10 Hz, drawn samples at 20 Hz and one when the pen-down
-        knots end (the stroke's last instant, for its drawn dose), the pre-plan once, the tracker's frames while it
-        draws."""
+        knots end (the stroke's last instant, for its drawn dose), the pre-plan once (deferred until the ending lift or
+        PREPLAN_LEAD_S before fly_end_t / goal end so in-stroke tracking updates feed into the next plan), the tracker's
+        frames while it draws."""
         state = {"fb": 0.0, "drawn": 0.0, "pre": False, "line": [], "line_t": [], "line_arc": [], "t0": 0.0,
                  "ended": False, "moved": -np.inf, "rise": -np.inf, "marks_at": self._unseen_since()}
         if self.tracker is not None and hasattr(self.tracker, "start_stroke"):
@@ -1068,17 +2243,27 @@ class _OpsMixin:
         slide = self._approach_slide(op)
         ends = traj.info.get("ends", {})
         flight = _FlyingStroke(self, op) if "fly" in (ends.get("start"), ends.get("end")) else None
+        splice_idx = self._fly_splice_idx(traj) if hasattr(self.io, "cancel_handoff") else None
+        target_end_t = float(traj.t[splice_idx]) if splice_idx is not None else float(traj.t[-1])
 
         sample = (functools.partial(self._stopping_sample, traj, state, last_draw, inv_page) if flight is None
                   else self._flying_samples(traj, state, last_draw, flight))
+
+        lead_s = 0.75 if splice_idx is not None else self.PREPLAN_LEAD_S
 
         def tick(i: int) -> None:
             now = self.clock.now()
             if np.isfinite(traj.arc_m[i]):
                 self._arc_now = max(self._arc_now, float(traj.arc_m[i]))
-            if not state["pre"]:
+            if not state["pre"] and (float(target_end_t - traj.t[i]) <= lead_s
+                                     or (i > last_draw and int(traj.phase[i]) == P.PHASE_LIFT)
+                                     or i >= len(traj.t) - 1):
                 state["pre"] = True
-                self.preplan(program, index, np.asarray(traj.q[-1]), ledger.rows())
+                if splice_idx is not None:
+                    self.preplan(program, index, np.asarray(traj.q[-1]), ledger.rows(),
+                                 splice_idx=splice_idx, splice_seed=np.asarray(traj.q[splice_idx]))
+                else:
+                    self.preplan(program, index, np.asarray(traj.q[-1]), ledger.rows())
             if now - state["fb"] >= 0.1:
                 state["fb"] = now
                 arc = float(traj.arc_m[i]) if np.isfinite(traj.arc_m[i]) else 0.0
@@ -1087,19 +2272,61 @@ class _OpsMixin:
             if self._planned_on and i <= last_draw and traj.t[i] - state["rise"] >= self.FOLLOW_EVERY_S:
                 state["rise"] = float(traj.t[i])
                 self._follow_surface(op, self._arc_now)   # over its start through the approach, then under the pen
-            if (self._stop_why is None and traj.phase[i] in (P.PHASE_TRAVEL, P.PHASE_DESCEND)
-                    and (why := slide())):
-                self._stop_why = why
-                self.machine_off()
-                self.event(Event.KIND_PAGE, f"track: {why}: stopping the approach", op["id"])
-            if traj.phase[i] in self.READ_PHASES and self.tracker is not None:
-                read = self.tracker.while_drawing
-                if flight is not None:
-                    plan_at = functools.partial(flight.frame_at, self.io.active, self.io.active_start_s)
-                    read = functools.partial(read, plan_at=plan_at)
-                self._read_under(op, traj, i, state, read=read)
+            self._watch_tick(program, op, traj, i, state, slide, flight, last_draw)
 
         return tick
+
+    def _watch_tick(self, program, op, traj, i, state, slide, flight=None, last_draw=-1, *, held=False) -> None:
+        """A goal's watch for a sheet that moved, at its tick `i`: the overhead's slide while it comes in (and, `held`,
+        while it holds there), then the wrist's reading and the checks under the pen (_read_stroke_phase), each setting
+        _stop_why with the machine off."""
+        if (self._stop_why is None and (held or traj.phase[i] in (P.PHASE_TRAVEL, P.PHASE_DESCEND))
+                and (why := slide())):
+            self._accept_stop(why)
+            if self._is_constellation_active(program) or self._track_stop_m():
+                self._afresh = True
+            self.machine_off()
+            self.event(Event.KIND_PAGE, f"track: {why}: stopping the approach", op["id"])
+        if self.tracker is not None:
+            self._read_stroke_phase(op, traj, i, state, flight, last_draw)
+
+    def _hold_ticker(self, program, op, traj, slide):
+        """on_tick for one window of a depth hold's goal (`traj`, its dwell): the stroke's watch for a moved sheet
+        (_watch_tick) as the pen comes down and while it holds there, nothing drawn. Its last knot is the hold's, so
+        nothing reads as a lift. The overhead's `slide` is the hold's, read all the while: each new exposure on its
+        own, so a late shove is not outvoted by the still ones before it, and with no wrist tracker it is the watch."""
+        state = {"moved": -np.inf, "marks_at": self._unseen_since(), "risen": -np.inf}
+        last = len(traj.t) - 1
+
+        def watch():
+            return slide() or self._held_overhead_moved(state)
+
+        return lambda i: self._watch_tick(program, op, traj, i, state, watch, last_draw=last, held=True)
+
+    def _held_overhead_moved(self, state: dict) -> str:
+        """The overhead's watch of a depth hold for what its slide (a lateral offset) cannot read: a sheet risen along
+        its normal past WATCH_RISE_M, turned or tilted past MOVED_RAD, which the set-up and the look stop on when its
+        newest exposures since the hover all read it (_overhead_moved). Asked every MOVED_EVERY_S."""
+        now = self.clock.now()
+        if now - state["risen"] < self.MOVED_EVERY_S:
+            return ""
+        state["risen"] = now
+        return self._overhead_moved(since=self._unseen_since())
+
+    def _read_stroke_phase(self, op, traj, i, state, flight, last_draw):
+        if traj.phase[i] in self.READ_PHASES:
+            read = self.tracker.while_drawing
+            if flight is not None:
+                plan_at = functools.partial(flight.frame_at, self.io.active, self.io.active_start_s)
+                read = functools.partial(read, plan_at=plan_at)
+            self._read_under(op, traj, i, state, read=read)
+        elif i > last_draw and getattr(self.tracker, "depth_pending", False):
+            why = self._finish_depth_stop(lifting=self._stop_why is None, active=op["id"])
+            if why and self._stop_why is None:
+                self._accept_stop(why)
+                self.event(Event.KIND_PAGE, f"track: {why}: stopping at lift", op["id"])
+            else:
+                self._pending_gap_rise = None
 
     @staticmethod
     def _append_drawn(traj, state, stamp, xy, arc):
@@ -1175,10 +2402,10 @@ class _OpsMixin:
         arc = float(traj.arc_m[i]) if np.isfinite(traj.arc_m[i]) else self._arc_now
         check_move = (read or self.tracker.while_drawing)(op, arc)
         if peel_why := self._take_peel_stop():
-            self._stop_why = peel_why
             self._afresh = True
+            self._accept_stop(peel_why)
         elif why := self._take_skin_stop(op["id"]):
-            self._stop_why = why
+            self._accept_stop(why)
         elif self._stop_why is not None:
             return
         else:
@@ -1190,10 +2417,12 @@ class _OpsMixin:
                     or (tilt is not None and tilt[1] > self.SKIN_TILT_RAD)
                     or tilt_step is not None):
                 state["moved"] = float(traj.t[i])
-                self._stop_why = self._moved_under(op, arc)
+                self._accept_stop(self._moved_under(op, arc))
             else:
-                self._stop_why = (self._seen_off_under(op) if new_marks else None) or self._jumped(op)
+                self._accept_stop((self._seen_off_under(op) if new_marks else None) or self._jumped(op))
         if self._stop_why is not None:
             self.machine_off()
             self.event(Event.KIND_PAGE, f"track: {self._stop_why}: stopping it, lifted", op["id"])
+        else:
+            self._follow_gap(op)
 

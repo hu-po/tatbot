@@ -1,12 +1,13 @@
 """Acquired Artwork/2 pens bound to physical resources (tatbot-inks/3): which tool and ink draws each pen, and for a
 dipping tool its palette cap, the dip settings coming from the tool's datasheet. A resource may set its own
 `dip: {mm_per_dip, dwell_s, above_ink_m, drain_s, drain_above_rim_m}` (any of them) over the datasheet's, so a trial
-can draw at another dip cadence, dwell, depth in the cap or drain (tatbot lab); the rest of the dip stays the
+can draw at another dip cadence, dwell, depth in the cap or drain; the rest of the dip stays the
 datasheet's. A one-pen drawing needs
 no file: the arm's fitted tool draws it (ros_fitted). `wipe_before: true` on a resource has the operator wipe the print
 while the arm is landed for its exchange, which lets a lighter ink follow a darker one (tatbot_ink.order)."""
 from __future__ import annotations
 
+import functools
 import hashlib
 import math
 import re
@@ -67,7 +68,9 @@ def fitted_bindings(design, *, repo, arm, tool_id, pen_mode):
     if len(pens) != 1:
         raise CompileError('multiple acquired pens require explicit tatbot-inks/3 resource bindings')
     tool = load_tool(repo, arm, tool_id)
-    tool.pop('dip_block')
+    tool.pop('dip_block'), tool.pop('kind')
+    if pen_mode == 'ride' and tool['ink'] == 'cartridge' and tool['stroke_mm'] is None:
+        pen_mode = 'press'
     _check_riding(tool, pen_mode)
     resource = fitted_resource(tool, pen_mode)
     return [resource], {next(iter(pens)): resource['id']}, {'mode': 'owner_fitted', 'file_sha256': None, 'substrate': None}
@@ -120,7 +123,7 @@ def _dip(block, ink_id, override):
 
 def _card(block) -> dict:
     """{'dip_card': 'borrowed'} for a cartridge whose datasheet says its dip values are another's (`dip.card.status:
-    borrowed`), until its dip card is read (docs/lab.md); nothing for one that says `read` or nothing."""
+    borrowed`), until its dip card is read; nothing for one that says `read` or nothing."""
     card = block.get('card')
     if card is None:
         return {}
@@ -135,7 +138,7 @@ def borrowed_dips(resources, *, allowed: bool = False) -> None:
     if borrowed and not allowed:
         raise CompileError(
             f"{', '.join(borrowed)}: the dip values (depth in the cap, dwell, mm_per_dip) are another cartridge's, not "
-            "measured on this one. Read its dip card first (tatbot lab propose STUDY --dip-card CARTRIDGE, docs/lab.md) "
+            "measured on this one. Measure its dip card first "
             "and record it in the datasheet's dip.card, or draw on the borrowed values with --allow-borrowed-dip")
 
 
@@ -155,12 +158,24 @@ def _supply(identity, value, tool, block, ink_id, palette):
     return None, None, {}
 
 
-def _resource(value, repo, arm, substrate, catalog, palette):
+def _palettes(repo):
+    """tool kind -> config/palette.yaml as the palette serving that kind sees it (scripts/lib/palette_fit.py), so a
+    program compiles against the caps it will dip in, whichever palette is on the rig now."""
+    import tatbot_description  # noqa: F401 - puts scripts/lib on the path
+
+    # isort: split
+    import ink_spec
+
+    return functools.cache(lambda kind: ink_spec.palette_doc(repo, kind=kind))
+
+
+def _resource(value, repo, arm, substrate, catalog, palettes):
     base = {'id', 'tool_id', 'ink_id', 'pen_mode', 'activation'}
     if not isinstance(value, dict) or not base <= value.keys() or value.keys() - base - {'slot', 'dip', 'wipe_before'}:
         raise CompileError('resource requires id, tool_id, ink_id, pen_mode and activation')
     identity = _id(value['id'], 'resource id')
     tool = load_tool(repo, arm, _id(value['tool_id'], 'tool id'))
+    palette = palettes(tool.pop('kind'))
     block = tool.pop('dip_block')
     supported = tool['substrates']
     if not isinstance(supported, list) or any(not isinstance(name, str) for name in supported) or substrate not in supported:
@@ -251,12 +266,12 @@ def bind_resources(path, design, *, repo, arm, speed_m_s):
     if not isinstance(substrates.get(substrate), dict):
         raise CompileError(f'substrate {substrate} is not configured in config/substrates.yaml')
     catalog = yaml.safe_load((repo / 'config/inks.yaml').read_text())
-    palette = yaml.safe_load((repo / 'config/palette.yaml').read_text())
+    palettes = _palettes(repo)
     if not isinstance(document['resources'], list) or not 1 <= len(document['resources']) <= 100:
         raise CompileError('expected 1..100 physical resources')
     resources = {}
     for value in document['resources']:
-        resource = _resource(value, repo, arm, substrate, catalog, palette)
+        resource = _resource(value, repo, arm, substrate, catalog, palettes)
         if resource['id'] in resources:
             raise CompileError('resource IDs must be unique')
         resources[resource['id']] = resource

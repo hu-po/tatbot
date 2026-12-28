@@ -1,55 +1,11 @@
 # Advisories scripts/deps_audit.py accepts: id, package, review-by date, reason (tab-separated).
 # Past its date an advisory fails the audit again. Accept only what is capped upstream or unreachable here,
 # and say which; fix everything else. RustSec 'unmaintained' notices are listed by the audit, never failed on.
-GHSA-4j2p-28q2-5m79	accelerate	2027-01-01	1.14.0: no fixed release; the sharded-checkpoint traversal needs a crafted checkpoint and inkgen loads one pinned model revision
-PYSEC-2026-3804	accelerate	2027-01-01	1.14.0: no fixed release; the sharded-checkpoint traversal needs a crafted checkpoint and inkgen loads one pinned model revision
 GHSA-vvp9-7p8x-rfvv	lz4_flex	2027-01-01	0.10.0: zenoh 1.10 requires ^0.10; reached only through transport compression, which the fleet bus never enables
 RUSTSEC-2026-0041	lz4_flex	2027-01-01	0.10.0: zenoh 1.10 requires ^0.10; reached only through transport compression, which the fleet bus never enables
 RUSTSEC-2026-0186	memmap2	2027-01-01	0.5.10: unsound notice for a crate in Cargo.lock that no Linux build compiles
-GHSA-22hg-r758-rrw9	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-24rc-8hj2-v98c	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-254f-3936-288h	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-27h8-gf7j-v5hc	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-332p-7hrc-92wf	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-3j72-p6qg-6xp7	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-4558-3h8r-v8xp	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-462x-pgg6-55fp	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-4rm8-3hmm-39fg	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-4rr5-89j8-mwwm	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-58r4-6rv3-gfh8	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-5x8w-8jj5-q52h	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-5xm2-6676-qcp9	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-654x-cwwv-5j9c	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-65qm-jvmh-6pqg	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-74r2-7ff9-mjj2	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-78g4-xqwv-q3g8	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-7mwm-ghpf-9vrm	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-8g5g-8vmr-9782	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-9v9v-9qvf-h2hj	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-c6hw-5grf-ff96	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-cp9v-662q-vvx9	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-f2g6-542v-9j58	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-fc9g-5qg7-mf45	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-g4qv-2jxx-769h	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-g7cr-3p24-7wf7	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-g842-9rc4-69pw	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-gg2r-wvfm-q9rx	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-j4m9-6w36-pw47	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-jg86-v3jv-hrpm	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-mrfp-p49p-3hf2	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-p4wg-p73j-c528	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-p8hx-v2p6-rp84	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-pchr-8j38-3x4p	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-q45j-58j2-45rg	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-rfgq-q3w2-pmv2	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-v9pv-5gc8-w2m6	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-vx6w-vv9f-6gvg	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-w889-685w-c8fh	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-xgh8-jp6q-p5x8	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
-GHSA-xvh5-g6gv-559v	pillow	2027-01-01	12.3.0: gradio releases cap pillow below 13, where these are fixed; the fleet decodes its own frames and stencils, and inkgen decodes no upload
 RUSTSEC-2026-0194	quick-xml	2027-01-01	0.36.2: urdf-rs under rerun 0.36 needs ^0.36; a parsing DoS, and only our own URDF is parsed
 RUSTSEC-2026-0195	quick-xml	2027-01-01	0.36.2: urdf-rs under rerun 0.36 needs ^0.36; a parsing DoS, and only our own URDF is parsed
-GHSA-rrmf-rvhw-rf47	torch	2027-01-01	2.11.0: fixed in 2.13; inkgen pins torch 2.11.0; torch.jit.script on our own code, locally
 RUSTSEC-2026-0367	zip	2027-01-01	8.6.0: in Cargo.lock but compiled by no Linux build of any feature set; fixed in 9, a major
 RUSTSEC-2026-0368	zip	2027-01-01	8.6.0: in Cargo.lock but compiled by no Linux build of any feature set; fixed in 9, a major
 RUSTSEC-2026-0369	zip	2027-01-01	8.6.0: in Cargo.lock but compiled by no Linux build of any feature set; fixed in 9, a major
@@ -72,4 +28,8 @@ RUSTSEC-2026-0404	zstd-safe	2027-01-01	7.2.4: built into visiond's rerun feature
 RUSTSEC-2026-0405	zstd-safe	2027-01-01	7.2.4: built into visiond's rerun feature only through rerun 0.36's re_importer (mcap 0.25, parquet 58.4): Rerun's MCAP/Parquet file importers, which no workspace code calls (it logs and records its own streams); the fix needs a rerun upgrade made together with the fleet viewer (zstd-safe 8.2.0)
 RUSTSEC-2026-0406	zstd-safe	2027-01-01	7.2.4: built into visiond's rerun feature only through rerun 0.36's re_importer (mcap 0.25, parquet 58.4): Rerun's MCAP/Parquet file importers, which no workspace code calls (it logs and records its own streams); the fix needs a rerun upgrade made together with the fleet viewer (zstd-safe 8.2.0)
 RUSTSEC-2026-0410	zstd-sys	2027-01-01	2.0.16+zstd.1.5.7: the WebAssembly allocator shim, and no tatbot build targets wasm; built into visiond's rerun feature only through rerun 0.36's re_importer (mcap 0.25, parquet 58.4): Rerun's MCAP/Parquet file importers, which no workspace code calls (it logs and records its own streams); the fix needs a rerun upgrade made together with the fleet viewer (zstd-sys 2.1.2)
-RUSTSEC-2026-0414	pulldown-cmark	2027-01-01	0.13.4: rust lock only, never built: its dependents are egui_commonmark(_backend) under the rerun viewer, which no workspace crate enables (`cargo tree -i pulldown-cmark --workspace --all-features --target all` prints nothing); the semver-compatible fix 0.13.5 is held back because any rust/Cargo.lock edit stales the deployed arm guide until it is rebuilt on the arm node
+GHSA-c3cf-rq9c-2hg9	docutils	2027-02-01	0.22.4/0.23: docs/requirements.txt build-time Sphinx dependency; LaTeX writer is never invoked and docs only build HTML from trusted repository markdown
+GHSA-v94f-35v7-v735	docutils	2027-02-01	0.22.4/0.23: docs/requirements.txt build-time Sphinx dependency; HTML docs only render trusted repository markdown, never untrusted user input
+GHSA-rr9w-vmjp-9cg9	pillow	2027-02-01	13.0.0: ImageMath integer division/modulo hardware exception; no tatbot code imports or calls PIL.ImageMath
+GHSA-p9cj-vqc4-6qf6	transformers	2027-02-01	5.23.0: transformers serve CLI model-pin bypass; no tatbot code invokes transformers serve
+RUSTSEC-2026-0724	zbus	2027-02-01	5.19.0: in rust/Cargo.lock only, never compiled by any workspace crate (`cargo tree -i zbus` matches no package)

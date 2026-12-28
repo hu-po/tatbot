@@ -128,17 +128,18 @@ def test_multicolour_requires_exact_bindings_and_keeps_colour_sequence(tmp_path)
 
 
 def test_the_3rl_tattoos_human_skin_exactly_as_it_does_silicone(tmp_path):
-    from resource_fixtures import manifest, resource
+    from resource_fixtures import capped_repo, manifest, resource
     from tatbot_ink.input import read_input
 
     art = line_art()
     path = write(tmp_path, art)
+    repo = capped_repo(tmp_path/'repo')
     results = {}
     for substrate in ('silicon_skin', 'human_skin'):
         inkfile = manifest(tmp_path/f'{substrate}.yaml', read_input(art),
                            [resource('black', tool='lutin-3rl-bugpin', ink='nighthawk_black', mode='ride',
                                      slot='inkcap_medium_1')], [('pen-1', 'black')], substrate=substrate)
-        results[substrate] = tatbot_ink.compile(path, repo=REPO, inks_path=inkfile)
+        results[substrate] = tatbot_ink.compile(path, repo=repo, inks_path=inkfile)
     skin, human = results['silicon_skin'], results['human_skin']
     assert human['substrate'] == 'human_skin' and human['preparation']['ink_binding']['substrate'] == 'human_skin'
     assert human['resources'] == skin['resources'] and human['resources'][0]['dip'] is not None
@@ -287,3 +288,12 @@ def test_compile_with_site_or_constellation_emits_constellation_program(tmp_path
     assert compiled["page"]["constellation"]["reference"] == ref
     assert compiled["placement"] == {"site": "scalp"}
     assert (out_dir / "preview.svg").is_file()
+
+
+def test_cartridge_marker_fitted_compile_uses_press_mode_without_dips(tmp_path):
+    art_path = write(tmp_path, line_art())
+    for tool_id in ("uv-paint-stick", "kasimir-felt-marker"):
+        prog = tatbot_ink.compile(art_path, repo=REPO, tool_id=tool_id)
+        assert prog["resources"][0]["tool"]["id"] == tool_id
+        assert prog["resources"][0]["pen_mode"] == "press"
+        assert prog["stats"]["dips"] == 0

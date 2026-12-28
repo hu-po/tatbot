@@ -8,7 +8,7 @@ sdk_version: 6.32.0
 python_version: "3.12"
 app_file: app.py
 pinned: false
-short_description: Tattoo art with Inkgen, fal, Gemini or OpenAI.
+short_description: Tattoo art with Inkgen, FLUX.2 klein, fal, Gemini or OpenAI.
 ---
 
 # inkgen
@@ -19,7 +19,7 @@ acquisition. Model:
 [Z-Image-Turbo](https://huggingface.co/Tongyi-MAI/Z-Image-Turbo)
 (Apache-2.0), 8 steps, no guidance, on ZeroGPU. The page keeps the last image
 while another draws. **New variation** submits the current subject again.
-For Inkgen and fal, the app chooses a random seed by default and for every
+For Inkgen, klein and fal, the app chooses a random seed by default and for every
 variation. To repeat an Inkgen image on the same runtime, turn off **Random
 seed** and enter the seed shown under the image. Keep the subject and settings
 the same. Zero is valid.
@@ -27,9 +27,14 @@ the same. Zero is valid.
 ## Choose a provider
 
 **Inkgen** requires no paid-provider key. The page also offers **fal**,
-**Google Gemini** and **OpenAI**, with a reviewed model picker.
-This interface generates one source image from a subject; image editing,
-reference-image uploads and arbitrary model endpoints are not part of this API.
+**Google Gemini** and **OpenAI**, with a reviewed model picker. A server that
+has stable-diffusion.cpp and FLUX.2 [klein] 4B (Apache-2.0) on its own disk
+also offers **klein**, which needs no key either: see *Local configuration*.
+The page generates one source image from a subject. The HTTP API also edits
+a picture (`POST /api/edit`): `gemini-nano-banana-3`, or klein when that
+provider is set up, with the picture sent as base64 rather than a file
+upload. `POST /api/decompose` and `POST /api/preview-skin` use the same
+Gemini model. Arbitrary model endpoints are not part of this API.
 Inkmap places source images as they are; the art pipeline makes their strokes with DrawingBot V3.
 
 For a cloud provider, paste the key itself into **Your provider API key**.
@@ -51,8 +56,9 @@ Supported models:
 
 | Provider | Models |
 | --- | --- |
+| klein (this machine) | `flux-2-klein-4b` |
 | fal | `fal-ai/flux/schnell`, `fal-ai/flux-2-pro` |
-| Google Gemini | `gemini-3.1-flash-image`, `gemini-3-pro-image` |
+| Google Gemini | `gemini-3.1-flash-image`, `gemini-3-pro-image`, `gemini-nano-banana-3` |
 | OpenAI | `gpt-image-2.5-flare`, `gpt-image-2.5-sunburst` |
 
 fal requests one 1024 × 1024 PNG with a seed. Inkgen polls the fal queue
@@ -60,9 +66,12 @@ after submission. If polling times out, check the request in fal's history
 before submitting again. The job can still finish and incur a charge.
 
 OpenAI requests one 1024 × 1024 PNG at medium quality.
-Gemini requests a square 1K JPEG through Interactions,
-with server-side interaction storage disabled; its original JPEG is retained
-alongside the PNG preview. Availability, billing and content
+Gemini requests a 1K image through Interactions, with server-side interaction
+storage disabled. The default frame is a square JPEG. A listed aspect ratio
+(`1:1`, `3:4`, `4:3`, `9:16`, `16:9`) changes that frame; fal and OpenAI refuse
+any ratio other than `1:1`. A transparent background is only
+`gemini-nano-banana-3`, and that request asks for a PNG. The original bytes
+are retained alongside the PNG preview. Availability, billing and content
 rules belong to the selected provider and account. Seed and immutable model
 revision are reported as unavailable when the service does not provide them.
 The returned image's actual dimensions are recorded.
@@ -78,10 +87,29 @@ Process environment variables take precedence over both files.
 
 Off the Hub, `INKGEN_PROVIDER` on the serving node sets the page's initial
 selection and the provider used when an API request omits `provider`. It
-defaults to `inkgen`. With `fal`, `gemini` or `openai` as the default, the
+defaults to `inkgen`. With `klein`, `fal`, `gemini` or `openai` as the default, the
 launcher uses `requirements.txt.api` and the service skips loading local model
 weights at startup. To serve the local Inkgen model, install
 `requirements.txt.local`.
+
+`INKGEN_KLEIN_CLI` (stable-diffusion.cpp's `sd-cli`) and `INKGEN_KLEIN_MODELS`
+(a directory with `flux-2-klein-4b-Q4_0.gguf`, `Qwen3-4B-Q4_K_M.gguf` and
+`flux2-vae.safetensors`) set up provider `klein`; without both it is not
+offered. Each klein request runs `sd-cli` once: it loads the 4-bit weights,
+draws four steps at about a megapixel with the seed you give (or a random one)
+and exits, so the model holds its 5 GB or so of memory only while it draws.
+A klein request takes `subject`, `style`, `seed` and any of the aspect ratios
+Gemini takes. Its prompt also asks for one large design filling most of the
+frame: without it klein drew its subjects small, so a design came out smaller
+than its stated size. It answers in the cloud providers' `tatbot.inkgen-result/2`,
+with the seed and the three weight files it used. The file it writes has to
+be a complete PNG; a header that only says IHDR is an error, and so is a
+chunk-valid file whose image data does not inflate. Its log is
+accepted even when the bytes are not UTF-8, so one stray byte cannot drop a
+finished picture or hide a failure. `POST /api/edit` with
+`provider: klein`, `image_base64` and `instruction` (and optionally `seed` and
+`aspect_ratio`) redraws a picture with one change, the picture itself as klein's
+reference, on a white background.
 
 On a Space, the backend reads its process environment, skips both `.env`
 files and always uses Inkgen as the default provider. Keep keys out of
@@ -183,7 +211,8 @@ at once. A local Inkgen request naming a different model or revision returns 400
 Each health probe reads the idle countdown, last completion time and number
 of active requests together. A probe leaves the countdown untouched.
 
-When `TURNSTILE_SECRET` is set, `POST /api/generate` requires a nonblank
+When `TURNSTILE_SECRET` is set, `POST /api/generate`, `POST /api/edit`,
+`POST /api/decompose` and `POST /api/preview-skin` each require a nonblank
 `turnstile` string. A missing or malformed token returns 400. A negative
 verification returns 403. A verifier outage or unreadable verdict returns
 503. Each response includes the JSON error and the API's CORS headers.

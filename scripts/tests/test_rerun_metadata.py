@@ -6,7 +6,7 @@ import hashlib
 import json
 import sys
 
-from tatbot_rerun import log_producer_metadata  # noqa: E402
+from tatbot_rerun import log_producer_metadata
 
 
 class FakeRerun:

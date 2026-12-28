@@ -1,25 +1,26 @@
-"""Dip headings at a fixed palette placement, with the wrist cameras and their bracket in the collision scene."""
+"""Dip headings at a fixed palette placement, with the hub and the parts on its ports in the collision scene."""
 import numpy as np
 import pytest
 
 pytest.importorskip("coal")
 
-from tatbot_description import repo_root
 from tatbot_description.transforms import rpy_matrix
 from tatbot_motion import Kinematics, load_motion, plan_travel, station
 from tatbot_motion.collision import PALETTE_BODY_MARGIN_M, Guard
 from tatbot_motion.dip import read_cap
 
+pytestmark = pytest.mark.usefixtures("use_capped_palette")
+
 
 @pytest.fixture(scope="module")
-def palette_scene():
-    repo = repo_root()
+def palette_scene(capped_repo):
+    repo = capped_repo
     kin, motion = Kinematics.from_repo(repo), load_motion()
     guard = Guard.from_registrations(repo, {"xarm": np.eye(4)}, motion, {"xarm": kin.arm_model.rest})
     # A fixed base-to-palette pose from the heading study. Each cap's seat and the camera mount come from CAD.
     palette = rpy_matrix([0.3294, 0.2805, -0.0311], [0, 0, -0.1297])
-    urdf = repo / "urdf/palette.urdf"
-    rims = station.inkcap_rims(urdf, repo / "config/palette.yaml", base_from_palette=palette)
+    urdf = repo / "urdf/merged_palette_v9.urdf"
+    rims = station.inkcap_rims(urdf, station.palette_files(repo, "merged_palette_v9")[1], base_from_palette=palette)
     parts = station.station_world_parts(station.parts(palette, rims, urdf), np.eye(4), palette[2, 3])
     caps = [read_cap(repo, name, palette) for name, *_ in rims]
     assert len(caps) == 17
@@ -46,7 +47,6 @@ def test_caps_that_clear_the_station_from_hover_to_rim(palette_scene, heading):
                                           max_step_rad=guard.step_rad)
         if gap.distance_m < PALETTE_BODY_MARGIN_M:
             refused.add(cap.slot)
-    # With the wrist square to this palette its camera case and bracket approach the palette camera mount.
-    square_refusals = {"inkcap_large_3", "inkcap_medium_3", "inkcap_medium_4",
-                       *(f"inkcap_small_{n}" for n in (3, 4, 5, 8, 9, 10))}
-    assert refused == (square_refusals if heading == 0 else set())
+    # The tool port's module is the fitted tool's (hub_layout), and git's seed, the Lutin, names none: the hub, its
+    # camera modules and its light clear the station on every dip at each of these headings.
+    assert refused == set()

@@ -207,6 +207,11 @@ def camera_intrinsics(intrinsics: dict, width: int, height: int) -> dict:
 
 
 # Wrist page-plane fitting and clearance checks (ROS session, capture replay, sim evaluation).
+# A fit needs this many points on the page rectangle, and this many agreeing with one plane.
+_PAGE_POINTS = 200
+_PLANE_INLIERS = 100
+
+
 def depth_points(depth_m: np.ndarray, k: np.ndarray, *, stride: int = 4, near_m: float = 0.07,
                  far_m: float = 0.5, intrinsics: dict | None = None) -> np.ndarray:
     """Sampled in-range pixels as native depth optical points (N, 3)."""
@@ -220,6 +225,59 @@ def depth_points(depth_m: np.ndarray, k: np.ndarray, *, stride: int = 4, near_m:
     return np.c_[(u[ok] - k[0, 2]) * z / k[0, 0], (v[ok] - k[1, 2]) * z / k[1, 1], z]
 
 
+def _page_points(points_base, base_from_page):
+    """Depth points in the page frame, and the base-from-page transform that put them there."""
+    page = np.asarray(base_from_page, dtype=float)
+    local = (np.linalg.inv(page) @ np.c_[points_base, np.ones(len(points_base))].T)[:3].T
+    return page, local
+
+
+def _page_band(local, half_m, band_m):
+    """Points inside the page rectangle, and the subset whose height is inside the prior band."""
+    on_page = (np.isfinite(local).all(axis=1)
+               & (np.abs(local[:, 0]) < half_m[0]) & (np.abs(local[:, 1]) < half_m[1]))
+    return on_page, on_page & (np.abs(local[:, 2]) < band_m)
+
+
+def _record_band(observation, local, on_page, in_band, band_m):
+    observation.update(
+        points=int(len(local)), page_xy_points=int(on_page.sum()), prior_band_points=int(in_band.sum()),
+        prior_band_m=band_m, minimum_points=_PAGE_POINTS, minimum_inliers=_PLANE_INLIERS, best_inliers=0,
+        page_xy_height_quantiles_m=(np.percentile(local[on_page, 2], [5, 50, 95]).tolist()
+                                    if on_page.any() else None))
+
+
+def _ransac_inliers(pts, *, iterations, inlier_m, seed):
+    """The largest set of points within `inlier_m` of a plane near the page normal, or None."""
+    rng = np.random.default_rng(seed)
+    best = None
+    for _ in range(iterations):
+        a, b, c = pts[rng.choice(len(pts), 3, replace=False)]
+        normal = np.cross(b - a, c - a)
+        if np.linalg.norm(normal) < 1e-9:
+            continue
+        normal /= np.linalg.norm(normal)
+        if abs(normal[2]) < 0.9:   # within ~25 deg of the prior normal
+            continue
+        inliers = np.abs((pts - a) @ normal) < inlier_m
+        if best is None or inliers.sum() > best.sum():
+            best = inliers
+    return best
+
+
+def _least_squares_plane(pts, inliers, page):
+    """Centre-normal offset, base-frame normal, RMS and the inliers' xy extent."""
+    support = pts[inliers]
+    centre = support.mean(axis=0)
+    normal = np.linalg.svd(support - centre)[2][-1]
+    normal = normal if normal[2] > 0 else -normal
+    offset = float(centre @ normal / normal[2])   # z at the page centre (x = y = 0), page frame
+    residual = (support - centre) @ normal
+    return {"offset_m": offset, "normal": (page[:3, :3] @ normal).tolist(),
+            "rms_m": float(np.sqrt(np.mean(residual ** 2))), "inliers": int(inliers.sum()),
+            "support_xy_m": np.percentile(support[:, :2], [5, 95], axis=0).tolist()}
+
+
 def page_height_from_depth(points_base: np.ndarray, base_from_page: np.ndarray, *, half_m=(0.050, 0.075),
                            band_m: float = 0.030, inlier_m: float = 0.001, iterations: int = 200,
                            seed: int = 0, diagnostics: dict | None = None) -> dict | None:
@@ -228,44 +286,54 @@ def page_height_from_depth(points_base: np.ndarray, base_from_page: np.ndarray, 
     page it is centred on is a camera's guess: on 2026-10-02 the wrist depth plane sat +18.6 mm over the
     overhead page (0.5 mm RMS, two views within 0.5 mm) and a 15 mm band threw it away.
     """
-    page = np.asarray(base_from_page, dtype=float)
-    local = (np.linalg.inv(page) @ np.c_[points_base, np.ones(len(points_base))].T)[:3].T
-    xy = np.isfinite(local).all(axis=1) & (np.abs(local[:, 0]) < half_m[0]) & (np.abs(local[:, 1]) < half_m[1])
-    sel = xy & (np.abs(local[:, 2]) < band_m)
+    page, local = _page_points(points_base, base_from_page)
+    on_page, in_band = _page_band(local, half_m, band_m)
     observation = {} if diagnostics is None else diagnostics
-    observation.update(points=int(len(local)), page_xy_points=int(xy.sum()), prior_band_points=int(sel.sum()),
-                       prior_band_m=band_m, minimum_points=200, minimum_inliers=100, best_inliers=0,
-                       page_xy_height_quantiles_m=(np.percentile(local[xy, 2], [5, 50, 95]).tolist()
-                                                   if xy.any() else None))
-    pts = local[sel]
-    if len(pts) < 200:
-        observation["reason"] = "insufficient_page_xy_depth" if xy.sum() < 200 else "depth_outside_prior_band"
+    _record_band(observation, local, on_page, in_band, band_m)
+    pts = local[in_band]
+    if len(pts) < _PAGE_POINTS:
+        observation["reason"] = ("insufficient_page_xy_depth" if on_page.sum() < _PAGE_POINTS
+                                 else "depth_outside_prior_band")
         return None
-    rng = np.random.default_rng(seed)
-    best = None
-    for _ in range(iterations):
-        a, b, c = pts[rng.choice(len(pts), 3, replace=False)]
-        n = np.cross(b - a, c - a)
-        if np.linalg.norm(n) < 1e-9:
-            continue
-        n /= np.linalg.norm(n)
-        if abs(n[2]) < 0.9:   # within ~25 deg of the prior normal
-            continue
-        inl = np.abs((pts - a) @ n) < inlier_m
-        if best is None or inl.sum() > best.sum():
-            best = inl
-    if best is None or best.sum() < 100:
-        observation.update(reason="no_supported_plane", best_inliers=0 if best is None else int(best.sum()))
+    inliers = _ransac_inliers(pts, iterations=iterations, inlier_m=inlier_m, seed=seed)
+    if inliers is None or inliers.sum() < _PLANE_INLIERS:
+        observation.update(reason="no_supported_plane",
+                           best_inliers=0 if inliers is None else int(inliers.sum()))
         return None
-    p = pts[best]
-    c = p.mean(axis=0)
-    n = np.linalg.svd(p - c)[2][-1]
-    n = n if n[2] > 0 else -n
-    offset = float(c @ n / n[2])   # z of the plane at the page centre (x = y = 0), page frame
-    res = (p - c) @ n
-    observation.update(reason="accepted", best_inliers=int(best.sum()))
-    return {"offset_m": offset, "normal": (page[:3, :3] @ n).tolist(), "rms_m": float(np.sqrt(np.mean(res ** 2))),
-            "inliers": int(best.sum()), "support_xy_m": np.percentile(p[:, :2], [5, 95], axis=0).tolist()}
+    observation.update(reason="accepted", best_inliers=int(inliers.sum()))
+    return _least_squares_plane(pts, inliers, page)
+
+
+def _capture_is_fresh(age_s) -> bool:
+    return bool(np.isfinite(age_s) and 0 <= age_s <= 0.5)
+
+
+def _clearance_refusal(systematic_sigma_m, reason):
+    """A clearance that was not measured: the mount floor stays, and nothing is adopted for drawing."""
+    return {'used_for_drawing': False, 'adoption_supported': False, 'reason': reason,
+            'systematic_sigma_m': float(systematic_sigma_m), 'uncertainty_scope':
+            'nominal camera-to-tool floor; not calibrated tip accuracy; shared arm FK is not independent'}
+
+
+def _unit(vector):
+    vector = np.asarray(vector, float)
+    return vector / np.linalg.norm(vector)
+
+
+def _plane_through_page(page, normal, offset_m):
+    """Homogeneous base-frame plane through the page origin lifted `offset_m` along the page's +z."""
+    point = page[:3, 3] + page[:3, 2] * offset_m
+    return np.r_[normal, -normal @ point]
+
+
+def _height_on_plane(offset_m, normal_page, point_xy):
+    """Page-frame z of the fitted plane at `point_xy`. `offset_m` is that z at the page centre."""
+    return offset_m - normal_page[:2] @ point_xy / normal_page[2]
+
+
+def _tip_on_support(point_xy, support_xy_m):
+    support = np.asarray(support_xy_m)
+    return bool(np.all(point_xy >= support[0]) and np.all(point_xy <= support[1]))
 
 
 def wrist_clearance(fit, base_from_page, base_from_depth, base_from_tcp, *, frame_age_s, joint_age_s,
@@ -276,33 +344,29 @@ def wrist_clearance(fit, base_from_page, base_from_depth, base_from_tcp, *, fram
     unmeasured mount floor is kept separate from plane residual; no inverse-variance posterior is claimed.
     The fit comes from a prior-bounded ROI, so even relative clearance still depends on ROI identity.
     """
-    out = {'used_for_drawing': False, 'adoption_supported': False, 'reason': 'camera_to_tool_unqualified',
-           'systematic_sigma_m': float(systematic_sigma_m), 'uncertainty_scope':
-           'nominal camera-to-tool floor; not calibrated tip accuracy; shared arm FK is not independent'}
-    if not np.isfinite(frame_age_s) or not 0 <= frame_age_s <= 0.5:
-        return {**out, 'reason': 'stale_depth'}
-    if not np.isfinite(joint_age_s) or not 0 <= joint_age_s <= 0.5:
-        return {**out, 'reason': 'stale_joints'}
+    if not _capture_is_fresh(frame_age_s):
+        return _clearance_refusal(systematic_sigma_m, 'stale_depth')
+    if not _capture_is_fresh(joint_age_s):
+        return _clearance_refusal(systematic_sigma_m, 'stale_joints')
     if fit is None:
-        return {**out, 'reason': 'rejected_page_plane'}
-    page, depth, tcp = (np.asarray(t, float) for t in (base_from_page, base_from_depth, base_from_tcp))
-    n = np.asarray(fit['normal'], float)
-    n /= np.linalg.norm(n)
-    plane_base = np.r_[n, -n @ (page[:3, 3] + page[:3, 2]*fit['offset_m'])]
-    plane_depth = depth.T @ plane_base
-    tip_depth = (np.linalg.inv(depth) @ tcp)[:, 3]
+        return _clearance_refusal(systematic_sigma_m, 'rejected_page_plane')
+    page, depth, tcp = (np.asarray(frame, float) for frame in (base_from_page, base_from_depth, base_from_tcp))
+    normal = _unit(fit['normal'])
+    camera_from_tcp = np.linalg.inv(depth) @ tcp
     point_page = (np.linalg.inv(page) @ tcp)[:3, 3]
-    normal_page = page[:3, :3].T @ n
-    local_height = fit['offset_m'] - normal_page[:2] @ point_page[:2] / normal_page[2]
-    support = np.asarray(fit['support_xy_m'])
-    supported = bool(np.all(point_page[:2] >= support[0]) and np.all(point_page[:2] <= support[1]))
-    out.update(relative_clearance_m=float(plane_depth @ tip_depth), fk_clearance_m=float(point_page[2]),
-               local_paper_height_m=float(local_height), tip_xy_m=point_page[:2].tolist(),
-               local_supported=supported, plane_depth=plane_depth.tolist(), camera_from_tcp=(np.linalg.inv(depth) @ tcp).tolist(),
-               plane_rms_m=fit['rms_m'], normal_page=normal_page.tolist())
+    normal_page = page[:3, :3].T @ normal
+    supported = _tip_on_support(point_page[:2], fit['support_xy_m'])
+    plane_depth = depth.T @ _plane_through_page(page, normal, fit['offset_m'])
+    report = _clearance_refusal(systematic_sigma_m, 'camera_to_tool_unqualified')
+    report.update(relative_clearance_m=float(plane_depth @ camera_from_tcp[:, 3]),
+                  fk_clearance_m=float(point_page[2]),
+                  local_paper_height_m=float(_height_on_plane(fit['offset_m'], normal_page, point_page[:2])),
+                  tip_xy_m=point_page[:2].tolist(), local_supported=supported,
+                  plane_depth=plane_depth.tolist(), camera_from_tcp=camera_from_tcp.tolist(),
+                  plane_rms_m=fit['rms_m'], normal_page=normal_page.tolist())
     if not supported:
-        out['reason'] = 'tip_outside_plane_support'
-    return out
+        report['reason'] = 'tip_outside_plane_support'
+    return report
 
 
 def wrist_frame_age(timestamps, evaluated_monotonic_s):

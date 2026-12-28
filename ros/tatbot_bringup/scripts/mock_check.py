@@ -16,7 +16,8 @@ against it, then:
 Extra NAME:=VALUE arguments override the launch's (later wins), e.g. `hardware:=fake` runs the same
 checks on TatbotArm with its fake SDK. The session's runtime record always goes to the logs
 directory, never beside $TATBOT_REPO, where a deployed workspace keeps its live stack's. It prints one
-JSON line and stops everything it started (process groups, SIGINT then SIGKILL).
+JSON line and stops everything it started (process groups, SIGINT then SIGKILL); a check that is killed
+first leaves nothing running either (scripts/lib/lifeline.py).
 Exit 0 only when every check passed. Needs a sourced workspace holding tatbot_bringup.
 """
 from __future__ import annotations
@@ -217,11 +218,14 @@ def main(argv: list[str]) -> int:
     endpoint = f'["tcp/127.0.0.1:{port}"]'
     logs = Path(ns.logs or tempfile.mkdtemp(prefix="tatbot-mock-check-"))
     logs.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, RMW_IMPLEMENTATION="rmw_zenoh_cpp", ROS_DOMAIN_ID=str(ns.domain))
+    import tatbot_description  # noqa: F401 - it puts scripts/lib, lifeline's home, on the path
+    from ament_index_python.packages import get_package_prefix
+    from lifeline import Lifeline
+
+    lifeline = Lifeline(logs / "lifeline.log")   # the router and the launch end with this check, also when it is killed
+    env = dict(os.environ, RMW_IMPLEMENTATION="rmw_zenoh_cpp", ROS_DOMAIN_ID=str(ns.domain), **lifeline.env)
     env["ZENOH_CONFIG_OVERRIDE"] = f"connect/endpoints={endpoint};scouting/multicast/enabled=false"
     router_env = dict(env, ZENOH_CONFIG_OVERRIDE=f"listen/endpoints={endpoint};scouting/multicast/enabled=false")
-    from ament_index_python.packages import get_package_prefix
-
     zenohd = Path(get_package_prefix("rmw_zenoh_cpp")) / "lib" / "rmw_zenoh_cpp" / "rmw_zenohd"
     arms = ["xarm"]
     router = start([str(zenohd)], router_env, logs / "router.log")
@@ -241,6 +245,7 @@ def main(argv: list[str]) -> int:
         if launch is not None:
             stop(launch)
         stop(router, signal.SIGTERM, 2.0)
+        lifeline.cut()
     for line in (logs / "launch.log").read_text(errors="replace").splitlines():
         if "ros-stack run " in line:
             result["ros_stack_run"] = line.split("ros-stack run ", 1)[1].split(":", 1)[0]

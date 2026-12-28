@@ -13,7 +13,7 @@ refused when its mark overlaps an earlier run's darker one, unless
   landed for it), or an earlier program stated as wiped after.
 
 Marks are the strokes at the width `passes` counts them at. Lightness is CIE L* of the catalogue colour, the lab's
-rule for which ink goes first (tatbot_lab.plan.lightness).
+rule for which ink goes first (lightest to darkest).
 """
 from __future__ import annotations
 

@@ -17,6 +17,7 @@ from tatbot_surface.anatomy import (
     FLAG_DEPTH_TO_BONE_VALID,
     FLAG_INTEROSSEOUS_GAP,
     FLAG_MAPPED,
+    RECORD_DTYPE,
     default_anatomy_manifest,
     load_anatomy_field,
     pack_anatomy_records,
@@ -334,6 +335,8 @@ def test_default_lod_asset_is_trimmed_and_outside_inkmap_public():
     header = json.loads(text)
     assert "file_sha256s" not in header["sources"][0]
     assert "structures_used" not in header["sources"][0]
+    canonical = json.loads(default_anatomy_manifest().read_bytes())
+    assert header["validation"]["distal_arm_soft_tissue"] == canonical["validation"]["distal_arm_soft_tissue"]
     assert all("branches" not in c for c in header["cutaneous_nerves"]["corridors"])
     assert {"source_sha256", "canonical_manifest_sha256", "canonical_builder_source_sha256"} <= header["builder"].keys()
     for key in ("source_sha256", "canonical_manifest_sha256", "canonical_builder_source_sha256"):
@@ -377,3 +380,19 @@ def test_compact_bundle_checks_the_referenced_canonical_manifest(tmp_path, monke
     monkeypatch.setenv("TATBOT_REPO", str(tmp_path))
     with pytest.raises(SurfaceLodError, match="canonical anatomy manifest"):
         load_lod_bundle(fine, canonical=surface)
+
+
+
+def test_fine_distal_arm_containment_preserves_pre_correction_bone_and_nerve_channels():
+    manifest = default_lod_manifest()
+    header = json.loads(manifest.read_bytes())
+    regions = json.loads((default_anatomy_manifest().parents[1] / "mhr-soma-v1.regions.json").read_bytes())
+    sites = header["validation"]["distal_arm_soft_tissue"]["sites"]
+    mask = np.array([code >= 0 and regions["sites"][code // 4] in sites for code in regions["faces"]])
+    with np.load(manifest.parent / header["lod"]["mesh_path"], allow_pickle=False) as mesh:
+        distal = mask[mesh["parent_face"]]
+    stable = np.frombuffer((manifest.parent / header["payload"]["path"]).read_bytes(), dtype=RECORD_DTYPE).copy()
+    stable["backing_class"][distal] = 0
+    stable["dist_to_superficial_vein_01mm"][distal] = 0
+    stable["flags"][distal] &= 255 ^ FLAG_BACKING_CLASS_VALID
+    assert hashlib.sha256(stable.tobytes()).hexdigest() == "fadd2a68ffdcf01990215dbe977a8533555e4bbd8cb329896c1bfb1752bf3457"

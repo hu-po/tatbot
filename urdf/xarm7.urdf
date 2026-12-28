@@ -3,7 +3,8 @@
      THIRD_PARTY.md): the xArm 7 (1305 series) as the arm `xarm`, with its own kinematics
      (config/xarm-kinematics.yaml). Do not edit; regenerate, then run
      scripts/gen_tool_urdf.py for the tool block (scripts/vision/export_wrist_tags.py's fiducial blocks carry
-     over). xarm/tool_mount, xarm/end_effector and joint7's limits are R7's (see the script). -->
+     over). xarm/tool_mount is R7's datum, xarm/end_effector the hub and its ports' parts, joint7's limits the
+     wrist cameras' cables' (see the script). -->
 <robot name="tatbot_xarm7">
   <material name="xarm/Black">
     <color rgba="0.0 0.0 0.0 1.0" />
@@ -42,6 +43,15 @@
       </geometry>
       <origin rpy="0 0 0" xyz="0 0 0" />
     </collision>
+    <visual>
+      <origin rpy="-0.00499995833 -0 2.42646916" xyz="-0.0312948 -0.0360176 0.132" />
+      <geometry>
+        <mesh filename="meshes/cable_rings/base.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="cable_ring_base">
+        <color rgba="0.2 0.2 0.22 1" />
+      </material>
+    </visual>
   </link>
   <link name="xarm/link1">
     <inertial>
@@ -146,6 +156,15 @@
       </geometry>
       <origin rpy="0 0 0" xyz="0 0 0" />
     </collision>
+    <visual>
+      <origin rpy="1.65045709 -0.340757048 0.523660073" xyz="0.0108255 -0.0504049 0.1047719" />
+      <geometry>
+        <mesh filename="meshes/cable_rings/elbow.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="cable_ring_elbow">
+        <color rgba="0.2 0.2 0.22 1" />
+      </material>
+    </visual>
   </link>
   <joint name="xarm/joint4" type="revolute">
     <origin rpy="1.5665415525436401 0.002972787246108055 -6.32420415058732e-06" xyz="0.05364134535193443 0.002413881942629814 -1.0257394933432806e-05" />
@@ -174,6 +193,15 @@
       </geometry>
       <origin rpy="0 0 0" xyz="0 0 0" />
     </collision>
+    <visual>
+      <origin rpy="-0.107509834 -0 0.000199999997" xyz="-0 0.0852144 -0.062" />
+      <geometry>
+        <mesh filename="meshes/cable_rings/forearm.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="cable_ring_forearm">
+        <color rgba="0.2 0.2 0.22 1" />
+      </material>
+    </visual>
   </link>
   <joint name="xarm/joint5" type="revolute">
     <origin rpy="1.5707963705062866 -0.0 0.0" xyz="0.07748399674892426 -0.3428489863872528 -2.5086310101034596e-17" />
@@ -202,6 +230,15 @@
       </geometry>
       <origin rpy="0 0 0" xyz="0 0 0" />
     </collision>
+    <visual>
+      <origin rpy="-0.000399999979 -0 -1.57039633" xyz="0.1147702 0.0477 0" />
+      <geometry>
+        <mesh filename="meshes/cable_rings/wrist.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="cable_ring_wrist">
+        <color rgba="0.2 0.2 0.22 1" />
+      </material>
+    </visual>
   </link>
   <joint name="xarm/joint6" type="revolute">
     <origin rpy="1.5707963705062866 -0.0 0.0" xyz="0.0006469999789260328 -0.0014149999478831887 -1.732875270145028e-19" />
@@ -241,90 +278,93 @@
   </joint>
   <link name="xarm/end_effector">
     <visual>
-      <origin rpy="-1.57079633 -0 0" xyz="0 0 0" />
+      <origin rpy="-1.57079633 0 0" xyz="0 0 0" />
       <geometry>
-        <mesh filename="meshes/ee/r7/wrist-adapter.stl" scale="0.001 0.001 0.001" />
+        <mesh filename="meshes/ee/xarm-ee-hub-v1/hub.stl" scale="0.001 0.001 0.001" />
       </geometry>
-      <material name="r7_wrist-adapter">
-        <color rgba="0.13 0.36 0.78 1" />
+      <material name="hub">
+        <color rgba="0.2 0.2 0.22 1" />
       </material>
     </visual>
     <visual>
-      <origin rpy="-1.57079633 -0 0" xyz="0 0 0" />
+      <origin rpy="-1.57079633 -0 1.57079633" xyz="0 0 0" />
       <geometry>
-        <mesh filename="meshes/ee/r7/pen-bracket.stl" scale="0.001 0.001 0.001" />
+        <mesh filename="meshes/ee/xarm-ee-hub-v1/camera-module.stl" scale="0.001 0.001 0.001" />
       </geometry>
-      <material name="r7_pen-bracket">
-        <color rgba="0.13 0.36 0.78 1" />
+      <material name="camera-module+y">
+        <color rgba="0.2 0.2 0.22 1" />
       </material>
     </visual>
     <visual>
-      <origin rpy="-1.57079633 -0 0" xyz="0 0 0" />
+      <origin rpy="-1.57079633 -0 1.57079633" xyz="0 0 0" />
       <geometry>
-        <mesh filename="meshes/ee/r7/pen-cap.stl" scale="0.001 0.001 0.001" />
+        <mesh filename="meshes/ee/xarm-ee-hub-v1/light-module.stl" scale="0.001 0.001 0.001" />
       </geometry>
-      <material name="r7_pen-cap">
-        <color rgba="0.13 0.36 0.78 1" />
+      <material name="light-module-x">
+        <color rgba="0.2 0.2 0.22 1" />
       </material>
     </visual>
     <visual>
-      <origin rpy="-1.57079633 -0 0" xyz="0 0 0" />
+      <origin rpy="-1.57079633 -0 1.57079633" xyz="0 0 0" />
       <geometry>
-        <mesh filename="meshes/ee/xarm-dual-d405-v5/camera-cube-bracket.stl" scale="0.001 0.001 0.001" />
+        <mesh filename="meshes/ee/xarm-ee-hub-v1/rgb62.stl" scale="0.001 0.001 0.001" />
       </geometry>
-      <material name="dual_d405_bracket">
-        <color rgba="0.93 0.93 0.91 1" />
+      <material name="rgb62-x">
+        <color rgba="0.08 0.08 0.09 1" />
       </material>
     </visual>
     <visual>
-      <origin rpy="1.57079633 1.01219701 0" xyz="-0.0225998724 0.001936 0.0512879476" />
+      <origin rpy="-1.57079633 -0 1.57079633" xyz="0 0 0" />
       <geometry>
-        <mesh filename="meshes/ee/r7/fiducial-cube.stl" scale="0.001 0.001 0.001" />
+        <mesh filename="meshes/ee/xarm-ee-hub-v1/rgb62-face.stl" scale="0.001 0.001 0.001" />
       </geometry>
-      <material name="r7_fiducial-cube">
-        <color rgba="0.13 0.36 0.78 1" />
+      <material name="rgb62-face-x">
+        <color rgba="0.96 0.97 0.99 1" />
       </material>
     </visual>
-    <collision>
-      <origin rpy="0 0 0" xyz="0 0 0.04765" />
+    <visual>
+      <origin rpy="-1.57079633 -0 -1.57079633" xyz="0 0 0" />
       <geometry>
-        <cylinder radius="0.04" length="0.0953" />
+        <mesh filename="meshes/ee/xarm-ee-hub-v1/camera-module.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="camera-module-y">
+        <color rgba="0.2 0.2 0.22 1" />
+      </material>
+    </visual>
+    <collision name="xarm/hub">
+      <origin rpy="-1.57079633 0 0" xyz="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/ee/xarm-ee-hub-v1/hub.stl" scale="0.001 0.001 0.001" />
       </geometry>
     </collision>
-    <collision>
-      <origin rpy="0 0 0" xyz="0.0559929 -0.004532 0.00656895" />
+    <collision name="xarm/camera-module+y">
+      <origin rpy="-1.57079633 -0 1.57079633" xyz="0 0 0" />
       <geometry>
-        <box size="0.0299857 0.059064 0.069114" />
+        <mesh filename="meshes/ee/xarm-ee-hub-v1/camera-module.stl" scale="0.001 0.001 0.001" />
       </geometry>
     </collision>
-    <collision>
-      <origin rpy="0 0 0" xyz="0.0759786 -0.00981401 0.00689895" />
+    <collision name="xarm/light-module-x">
+      <origin rpy="-1.57079633 -0 1.57079633" xyz="0 0 0" />
       <geometry>
-        <box size="0.0299857 0.0485 0.108425" />
+        <mesh filename="meshes/ee/xarm-ee-hub-v1/light-module.stl" scale="0.001 0.001 0.001" />
       </geometry>
     </collision>
-    <collision>
-      <origin rpy="0 0 0" xyz="0.0959643 -0.000564003 0.0122928" />
+    <collision name="xarm/rgb62-x">
+      <origin rpy="-1.57079633 -0 1.57079633" xyz="0 0 0" />
       <geometry>
-        <box size="0.0299857 0.067 0.137609" />
+        <mesh filename="meshes/ee/xarm-ee-hub-v1/rgb62.stl" scale="0.001 0.001 0.001" />
       </geometry>
     </collision>
-    <collision>
-      <origin rpy="0 0 0" xyz="0.11595 -0.000564003 0.0178336" />
+    <collision name="xarm/rgb62-face-x">
+      <origin rpy="-1.57079633 -0 1.57079633" xyz="0 0 0" />
       <geometry>
-        <box size="0.0299857 0.067 0.148691" />
+        <mesh filename="meshes/ee/xarm-ee-hub-v1/rgb62-face.stl" scale="0.001 0.001 0.001" />
       </geometry>
     </collision>
-    <collision>
-      <origin rpy="0 0 0" xyz="0.135936 -0.000563999 0.0469756" />
+    <collision name="xarm/camera-module-y">
+      <origin rpy="-1.57079633 -0 -1.57079633" xyz="0 0 0" />
       <geometry>
-        <box size="0.0299857 0.067 0.0839126" />
-      </geometry>
-    </collision>
-    <collision>
-      <origin rpy="0 0 0" xyz="0.155922 -0.000563999 0.0454598" />
-      <geometry>
-        <box size="0.0299857 0.067 0.0469728" />
+        <mesh filename="meshes/ee/xarm-ee-hub-v1/camera-module.stl" scale="0.001 0.001 0.001" />
       </geometry>
     </collision>
   </link>
@@ -338,86 +378,6 @@
     <origin rpy="0 0 0" xyz="0 0 0.0953" />
     <parent link="xarm/link7" />
     <child link="xarm/tool_mount" />
-  </joint>
-  <link name="xarm/realsense2_mount_d405">
-    <visual>
-      <origin rpy="0 0 0" xyz="0 0 0" />
-      <geometry>
-        <mesh filename="meshes/wxai/camera_mount_d405.stl" scale="1 1 1" />
-      </geometry>
-      <material name="realsense2_case">
-        <color rgba="0.12 0.12 0.13 1" />
-      </material>
-    </visual>
-    <collision>
-      <origin rpy="0 0 0" xyz="0 0 0" />
-      <geometry>
-        <mesh filename="meshes/wxai/camera_mount_d405.stl" />
-      </geometry>
-    </collision>
-  </link>
-  <joint name="xarm/realsense2_mount_joint" type="fixed">
-    <origin rpy="-1.57079633 -0.785398163 3.14159265" xyz="0.142494744 -0.000564 0.0334390132" />
-    <parent link="xarm/link7" />
-    <child link="xarm/realsense2_mount_d405" />
-  </joint>
-  <link name="xarm/realsense2_bottom_screw_frame" />
-  <joint name="xarm/realsense2_joint" type="fixed">
-    <origin rpy="0 0.34906585 0" xyz="0.029272078 0 0.038249512" />
-    <parent link="xarm/realsense2_mount_d405" />
-    <child link="xarm/realsense2_bottom_screw_frame" />
-  </joint>
-  <link name="xarm/realsense2_link">
-    <visual>
-      <origin rpy="1.57079633 0 1.57079633" xyz="0.0038 -0.009 0" />
-      <geometry>
-        <mesh filename="meshes/cameras/d405.stl" scale="0.001 0.001 0.001" />
-      </geometry>
-      <material name="realsense2_body">
-        <color rgba="0.12 0.12 0.13 1" />
-      </material>
-    </visual>
-    <collision>
-      <origin rpy="0 0 0" xyz="-0.0077 -0.009045 0" />
-      <geometry>
-        <box size="0.023 0.04209 0.042" />
-      </geometry>
-    </collision>
-    <collision>
-      <origin rpy="1.5708 0 0" xyz="-0.0185355 0.05355 0.000249999" />
-      <geometry>
-        <cylinder radius="0.013" length="0.05" />
-      </geometry>
-    </collision>
-  </link>
-  <joint name="xarm/realsense2_link_joint" type="fixed">
-    <origin rpy="0 0 0" xyz="0.01085 0.009 0.021" />
-    <parent link="xarm/realsense2_bottom_screw_frame" />
-    <child link="xarm/realsense2_link" />
-  </joint>
-  <link name="xarm/realsense2_color_frame" />
-  <joint name="xarm/realsense2_color_joint" type="fixed">
-    <origin rpy="0 0 0" xyz="0 0 0" />
-    <parent link="xarm/realsense2_link" />
-    <child link="xarm/realsense2_color_frame" />
-  </joint>
-  <link name="xarm/realsense2_color_optical_frame" />
-  <joint name="xarm/realsense2_color_optical_joint" type="fixed">
-    <origin rpy="-1.57079633 0 -1.57079633" xyz="0 0 0" />
-    <parent link="xarm/realsense2_color_frame" />
-    <child link="xarm/realsense2_color_optical_frame" />
-  </joint>
-  <link name="xarm/realsense2_depth_frame" />
-  <joint name="xarm/realsense2_depth_joint" type="fixed">
-    <origin rpy="0 0 0" xyz="0 0 0" />
-    <parent link="xarm/realsense2_link" />
-    <child link="xarm/realsense2_depth_frame" />
-  </joint>
-  <link name="xarm/realsense2_depth_optical_frame" />
-  <joint name="xarm/realsense2_depth_optical_joint" type="fixed">
-    <origin rpy="-1.57079633 0 -1.57079633" xyz="0 0 0" />
-    <parent link="xarm/realsense2_depth_frame" />
-    <child link="xarm/realsense2_depth_optical_frame" />
   </joint>
   <link name="xarm/realsense1_mount_d405">
     <visual>
@@ -437,7 +397,7 @@
     </collision>
   </link>
   <joint name="xarm/realsense1_mount_joint" type="fixed">
-    <origin rpy="1.57079633 -0.785398163 3.14159265" xyz="0.142494744 -0.000564 0.0334390132" />
+    <origin rpy="0 -1.22160646 -1.57079633" xyz="3.36509217e-18 0.0549561256 -0.00134866151" />
     <parent link="xarm/link7" />
     <child link="xarm/realsense1_mount_d405" />
   </joint>
@@ -499,47 +459,187 @@
     <parent link="xarm/realsense1_depth_frame" />
     <child link="xarm/realsense1_depth_optical_frame" />
   </joint>
-  <!-- BEGIN GENERATED WRIST FIDUCIALS target=xarm_cube layout_sha256=43b7f0651916f7dfd6139992445d49ebe2a1c2c460ab1b45e3824ba45d1ed2b3 -->
+  <link name="xarm/realsense2_mount_d405">
+    <visual>
+      <origin rpy="0 0 0" xyz="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/wxai/camera_mount_d405.stl" scale="1 1 1" />
+      </geometry>
+      <material name="realsense2_case">
+        <color rgba="0.12 0.12 0.13 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin rpy="0 0 0" xyz="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/wxai/camera_mount_d405.stl" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="xarm/realsense2_mount_joint" type="fixed">
+    <origin rpy="0 -1.22160646 1.57079633" xyz="-1.00952765e-17 -0.0549561256 -0.00134866151" />
+    <parent link="xarm/link7" />
+    <child link="xarm/realsense2_mount_d405" />
+  </joint>
+  <link name="xarm/realsense2_bottom_screw_frame" />
+  <joint name="xarm/realsense2_joint" type="fixed">
+    <origin rpy="0 0.34906585 0" xyz="0.029272078 0 0.038249512" />
+    <parent link="xarm/realsense2_mount_d405" />
+    <child link="xarm/realsense2_bottom_screw_frame" />
+  </joint>
+  <link name="xarm/realsense2_link">
+    <visual>
+      <origin rpy="1.57079633 0 1.57079633" xyz="0.0038 -0.009 0" />
+      <geometry>
+        <mesh filename="meshes/cameras/d405.stl" scale="0.001 0.001 0.001" />
+      </geometry>
+      <material name="realsense2_body">
+        <color rgba="0.12 0.12 0.13 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin rpy="0 0 0" xyz="-0.0077 -0.009045 0" />
+      <geometry>
+        <box size="0.023 0.04209 0.042" />
+      </geometry>
+    </collision>
+    <collision>
+      <origin rpy="1.5708 0 0" xyz="-0.0185355 0.05355 0.000249999" />
+      <geometry>
+        <cylinder radius="0.013" length="0.05" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="xarm/realsense2_link_joint" type="fixed">
+    <origin rpy="0 0 0" xyz="0.01085 0.009 0.021" />
+    <parent link="xarm/realsense2_bottom_screw_frame" />
+    <child link="xarm/realsense2_link" />
+  </joint>
+  <link name="xarm/realsense2_color_frame" />
+  <joint name="xarm/realsense2_color_joint" type="fixed">
+    <origin rpy="0 0 0" xyz="0 0 0" />
+    <parent link="xarm/realsense2_link" />
+    <child link="xarm/realsense2_color_frame" />
+  </joint>
+  <link name="xarm/realsense2_color_optical_frame" />
+  <joint name="xarm/realsense2_color_optical_joint" type="fixed">
+    <origin rpy="-1.57079633 0 -1.57079633" xyz="0 0 0" />
+    <parent link="xarm/realsense2_color_frame" />
+    <child link="xarm/realsense2_color_optical_frame" />
+  </joint>
+  <link name="xarm/realsense2_depth_frame" />
+  <joint name="xarm/realsense2_depth_joint" type="fixed">
+    <origin rpy="0 0 0" xyz="0 0 0" />
+    <parent link="xarm/realsense2_link" />
+    <child link="xarm/realsense2_depth_frame" />
+  </joint>
+  <link name="xarm/realsense2_depth_optical_frame" />
+  <joint name="xarm/realsense2_depth_optical_joint" type="fixed">
+    <origin rpy="-1.57079633 0 -1.57079633" xyz="0 0 0" />
+    <parent link="xarm/realsense2_depth_frame" />
+    <child link="xarm/realsense2_depth_optical_frame" />
+  </joint>
+  <!-- BEGIN GENERATED WRIST FIDUCIALS target=xarm_hub layout_sha256=1dec9c8ce4621fa1bd443ca49a667ab16a9efb3f160f3faadc4eb57f93c97d28 -->
   <!-- status=calibrated; generated by scripts/vision/export_wrist_tags.py -->
-  <link name="xarm/wrist_tag4">
+  <link name="xarm/wrist_tag254">
     <visual>
-      <origin rpy="0 0 0" xyz="0 0 0.0002"/>
-      <geometry><mesh filename="meshes/tags/36h11_004_46mm/tag.glb"/></geometry>
-      <material name="fiducial_4"><color rgba="1 1 1 1"/></material>
+      <origin rpy="0 0 0" xyz="0 0 0.0008"/>
+      <geometry><mesh filename="meshes/tags/36h11_254_14.6mm/tag.glb"/></geometry>
+      <material name="fiducial_254"><color rgba="1 1 1 1"/></material>
     </visual>
   </link>
-  <joint name="xarm/wrist_tag4_joint" type="fixed">
-    <origin rpy="1.36259273 1.55170659 -0.20768990" xyz="0.14732408 -0.03496717 -0.03089947"/>
+  <joint name="xarm/wrist_tag254_joint" type="fixed">
+    <origin rpy="3.13311908 -0.35214664 1.56185332" xyz="-0.01262252 0.06171710 -0.00205705"/>
     <parent link="xarm/end_effector"/>
-    <child link="xarm/wrist_tag4"/>
+    <child link="xarm/wrist_tag254"/>
   </joint>
-  <link name="xarm/wrist_tag5">
+  <link name="xarm/wrist_tag255">
     <visual>
-      <origin rpy="0 0 0" xyz="0 0 0.0002"/>
-      <geometry><mesh filename="meshes/tags/36h11_005_46mm/tag.glb"/></geometry>
-      <material name="fiducial_5"><color rgba="1 1 1 1"/></material>
+      <origin rpy="0 0 0" xyz="0 0 0.0008"/>
+      <geometry><mesh filename="meshes/tags/36h11_255_14.6mm/tag.glb"/></geometry>
+      <material name="fiducial_255"><color rgba="1 1 1 1"/></material>
     </visual>
   </link>
-  <joint name="xarm/wrist_tag5_joint" type="fixed">
-    <origin rpy="3.12291508 0.00394567 1.57127318" xyz="0.14797933 0.00089084 -0.06703496"/>
+  <joint name="xarm/wrist_tag255_joint" type="fixed">
+    <origin rpy="2.79937652 0.02102613 -0.00438789" xyz="0.01285470 -0.06259606 -0.00166074"/>
     <parent link="xarm/end_effector"/>
-    <child link="xarm/wrist_tag5"/>
+    <child link="xarm/wrist_tag255"/>
   </joint>
-  <link name="xarm/wrist_tag30">
+  <link name="xarm/wrist_tag263">
     <visual>
-      <origin rpy="0 0 0" xyz="0 0 0.0002"/>
-      <geometry><mesh filename="meshes/tags/36h11_030_46mm/tag.glb"/></geometry>
-      <material name="fiducial_30"><color rgba="1 1 1 1"/></material>
+      <origin rpy="0 0 0" xyz="0 0 0.0008"/>
+      <geometry><mesh filename="meshes/tags/36h11_263_14.6mm/tag.glb"/></geometry>
+      <material name="fiducial_263"><color rgba="1 1 1 1"/></material>
     </visual>
   </link>
-  <joint name="xarm/wrist_tag30_joint" type="fixed">
-    <origin rpy="1.55211877 0.00394567 1.57127318" xyz="0.18330062 0.00105235 -0.03036916"/>
+  <joint name="xarm/wrist_tag263_joint" type="fixed">
+    <origin rpy="3.14053492 -0.33854720 -1.57083699" xyz="-0.01347253 -0.06253672 -0.00245408"/>
     <parent link="xarm/end_effector"/>
-    <child link="xarm/wrist_tag30"/>
+    <child link="xarm/wrist_tag263"/>
+  </joint>
+  <link name="xarm/wrist_tag264">
+    <visual>
+      <origin rpy="0 0 0" xyz="0 0 0.0008"/>
+      <geometry><mesh filename="meshes/tags/36h11_264_14.6mm/tag.glb"/></geometry>
+      <material name="fiducial_264"><color rgba="1 1 1 1"/></material>
+    </visual>
+  </link>
+  <joint name="xarm/wrist_tag264_joint" type="fixed">
+    <origin rpy="-3.12872370 0.33970563 -1.56484284" xyz="0.01362623 0.06254799 -0.00194833"/>
+    <parent link="xarm/end_effector"/>
+    <child link="xarm/wrist_tag264"/>
+  </joint>
+  <link name="xarm/wrist_tag418">
+    <visual>
+      <origin rpy="0 0 0" xyz="0 0 0.0008"/>
+      <geometry><mesh filename="meshes/tags/36h11_418_19.5mm/tag.glb"/></geometry>
+      <material name="fiducial_418"><color rgba="1 1 1 1"/></material>
+    </visual>
+  </link>
+  <joint name="xarm/wrist_tag418_joint" type="fixed">
+    <origin rpy="-2.02068593 0.00476956 -2.36119213" xyz="0.03354078 -0.03432742 0.01352980"/>
+    <parent link="xarm/end_effector"/>
+    <child link="xarm/wrist_tag418"/>
+  </joint>
+  <link name="xarm/wrist_tag466">
+    <visual>
+      <origin rpy="0 0 0" xyz="0 0 0.0008"/>
+      <geometry><mesh filename="meshes/tags/36h11_466_19.5mm/tag.glb"/></geometry>
+      <material name="fiducial_466"><color rgba="1 1 1 1"/></material>
+    </visual>
+  </link>
+  <joint name="xarm/wrist_tag466_joint" type="fixed">
+    <origin rpy="-2.02338762 0.01008706 -0.78835365" xyz="0.03479031 0.03377679 0.01307934"/>
+    <parent link="xarm/end_effector"/>
+    <child link="xarm/wrist_tag466"/>
+  </joint>
+  <link name="xarm/wrist_tag467">
+    <visual>
+      <origin rpy="0 0 0" xyz="0 0 0.0008"/>
+      <geometry><mesh filename="meshes/tags/36h11_467_19.5mm/tag.glb"/></geometry>
+      <material name="fiducial_467"><color rgba="1 1 1 1"/></material>
+    </visual>
+  </link>
+  <joint name="xarm/wrist_tag467_joint" type="fixed">
+    <origin rpy="-1.99207725 0.00678042 0.79084614" xyz="-0.03366128 0.03472172 0.01365018"/>
+    <parent link="xarm/end_effector"/>
+    <child link="xarm/wrist_tag467"/>
+  </joint>
+  <link name="xarm/wrist_tag468">
+    <visual>
+      <origin rpy="0 0 0" xyz="0 0 0.0008"/>
+      <geometry><mesh filename="meshes/tags/36h11_468_19.5mm/tag.glb"/></geometry>
+      <material name="fiducial_468"><color rgba="1 1 1 1"/></material>
+    </visual>
+  </link>
+  <joint name="xarm/wrist_tag468_joint" type="fixed">
+    <origin rpy="-2.01721213 0.00729584 2.35096458" xyz="-0.03479427 -0.03393221 0.01344401"/>
+    <parent link="xarm/end_effector"/>
+    <child link="xarm/wrist_tag468"/>
   </joint>
   <!-- END GENERATED WRIST FIDUCIALS -->
   <!-- BEGIN generated tool block — scripts/gen_tool_urdf.py, do not edit -->
-  <!-- Ambition Lutin + 7RL (lutin-7rl), datasheet config/tools/lutin-7rl.yaml sha256 02a8bef4b2c5.
+  <!-- Ambition Lutin + 7RL (lutin-7rl), datasheet config/tools/lutin-7rl.yaml sha256 42d216e31588.
        Body profile and TCP resolve from the same measured touch-off,
        71.04 mm out along an axis 3.2 deg
        off the mount's nominal +z (datasheet nominal 73 mm;

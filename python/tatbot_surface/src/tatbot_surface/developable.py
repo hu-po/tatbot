@@ -67,9 +67,11 @@ class Developable:
     def curvature(self, flat, offset=0):
         """Signed nonzero principal curvature at the requested face (convex positive, inverse length units; m⁻¹ when ``unit=1e-3``).
 
-        For the cone X(t,x) = apex + t*r(x), trace of the shape operator in the outward-normal
-        convention is -apex * profile''(x) * |r|² / (t * |r × dr/dx|³). The other curvature is zero.
-        A parallel face at normal distance h from the mid-surface has curvature k/(1+h*k).
+        ``r(x) = (x, -apex, z(x))`` is the non-unit section ray and ``t`` is distance from the apex
+        along ``r/|r|``. The nonzero principal curvature is
+        ``-apex * z''(x) * |r|³ / (t * |r × dr/dx|³)``. The other curvature is zero.
+        A parallel face at normal distance ``h`` from the mid-surface has curvature ``k/(1+h*k)``,
+        with ``h = offset - thickness/2``.
         """
         radius, x = self._section(flat)
         rays, cross = self.rays(x)

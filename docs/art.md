@@ -47,7 +47,8 @@ The command writes:
 ## Choosing a load
 
 `tatbot art palette IMAGE... --width-mm W --out DIR` chooses which catalogue inks to load, at most five, for each
-piece and for all of them together. Image file stems must be distinct. The report reserves `collection` for the shared load.
+piece and for all of them together. Use `--set dynamic_og` for the Dynamic OG set or `--inks a,b,c` to supply
+the search pool explicitly. Image file stems must be distinct. The report reserves `collection` for the shared load.
 
 - **Score.** Each pixel snaps to the nearest colour the load can draw over white by `separate`'s rule: paper, a
   tint, or a two-ink mix that beats the nearest single ink by 4 ΔE00. `separate` first drops recipes within 2 ΔE00
@@ -174,13 +175,15 @@ whose deposition follows the tone along each stroke:
   edge) is trimmed rather than ramped.
 
 It writes `render.png` (no dip fade), `shade.json` (the settings, the angle used, the strokes and the
-render's report), `artwork.json` and `preview-program.json`. The artwork's
-`tatbot-art-shade/1` recipe digest binds the settings to the tone image's bytes. Both the shade and offset adapters write
-floating-point zero as positive zero when freezing geometry and hashing settings.
+render's report), `artwork.json` and `preview-program.json`. A combined inks draft binds each layer by its recorded
+pen ID and artwork digest. The artwork's `tatbot-art-shade/1` recipe digest binds the settings to the tone image's bytes.
+`artwork.json` records `--ink`'s catalogue sRGB, rounded the same way an offset fill records its colour, and the review preview is drawn in it.
+Both the shade and offset adapters write floating-point zero as positive zero when freezing geometry and hashing settings.
 `tatbot ros compile artwork.json --ee-tool lutin-3rl-bugpin` writes `program.json` and
 `preview.svg` offline. At draw time the planner raises each point by
 `(1 - deposition) * fade_lift_mm`. The compiler requires a fade lift for a fading
-stroke. The 3RL is the only shipped cartridge with one. See [the tool registry](tools.md).
+stroke. The 3RL is the only shipped cartridge with one.
+Full-strength whips (for example, a binary mask with `--floor 1`) compile as solid strokes. See [the tool registry](tools.md).
 For Inkmap, import the source image. `preview-program.json` uses the artwork's
 canvas for the preview. Its minutes are the planner's estimate. On a 30 x 15 mm block fading
 left to right, 3RL whips model 5.2 min and one 3RL pendulum 3.7 min,
@@ -299,13 +302,22 @@ widths.
 
 Its regions are neither eroded nor traced: the outer pass is set in from each region's own edge. It needs no DBV3,
 so an all-offset separation compiles and renders without `--app`. The artwork's adapter is `tatbot-art-offset/1`.
+Each path records its cartridge's physical mark width (`width_m`), separate from the inter-pass spacing (`pitch_mm`),
+and residual coverage is evaluated with `tatbot_art.raster`'s exact swept-disc model.
 
-- `--tool INK=TOOL` draws an ink with another cartridge than the fitted one (available with any fill). With `--fill offset`,
+- `--fill offset-solid` opts into solid-fill core closing on top of `tatbot_art.offset`: default pass spacing tightens
+  to `0.74×` the physical mark (with the outer pass still inset half a mark from the edge), inner ring openings tighten
+  so tapered shapes keep their inner passes, bare interior cores get tip-clipped medial spines (`>= 1.0 mm`), and each
+  component's nested rings and core spine chain into a continuous inward contour spiral when connectors stay inside the
+  region. Each ring is drawn once; the pen steps inward from where that loop ends.
+- `--tool INK=TOOL` draws an ink with another cartridge than the fitted one (available with any fill). With `--fill offset`
+  or `--fill offset-solid`,
   each cartridge's inks are drawn together (lightest first, or darkest first with a negative `--overlap-mm`); DBV3 fills
   keep lightest-first ink order without grouping by cartridge. When a separation uses more than one cartridge, an ink
   immediately following another on the same cartridge is a rinse in the inks draft, and every other ink is a manual
   exchange (the arm landed while the operator swaps it); a single-cartridge load rinses every ink.
-- `--pitch-mm INK=MM` spaces an ink's passes. The default is its cartridge's simulated mark (`tatbot_art.cartridge`):
+- `--pitch-mm INK=MM` spaces an ink's passes without changing the physical mark width stamped onto the artwork. The
+  default is its cartridge's simulated mark (`tatbot_art.cartridge`, or `0.74×` mark for `offset-solid`):
   the 3RL's 0.567 mm and the 11RL's 1.122 mm. Pass the mark at the depth you will draw at: the 3RL laid about 0.9 mm
   at a -2.5 mm trim on silicone (lab, 2026-11-09). A magnum lays its row only across a stroke, so it is refused.
 - `--overlap-mm MM` grows a lighter ink's regions that far under the inks drawn after it, never into paper. A small

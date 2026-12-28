@@ -1,0 +1,143 @@
+# EagleView dual-head wireless ultrasound probe with its CONVEX head (3.5/5 MHz, with a phased-array mode)
+# facing the skin, in the xArm ultrasound probe module (cad/xarm-ultrasound-mount-v2). The same probe turned
+# end for end is eagleview-dual-linear: one body, two tools, the way two cartridges of one machine are. Fit the
+# one whose head faces out (`tatbot ros cartridge fit`).
+#
+# NOMINAL, NOT MEASURED. The probe is SonoStar's CProbe type CL housing as EagleView sells it. Its geometry
+# here is the seller's 156 x 60 x 20 mm and 260 g plus a planform traced from the maker's FCC photographs,
+# and the holder's CAD places the face. The holder README lists every source; replace the numbers with
+# the bench measurements when the probe is fitted.
+#
+# Wireless: no cable to route. The stack has no switch on it: the robot only carries and places it, and the
+# images come from the probe's own Wi-Fi link.
+schema_version: 2
+mount: tool_mount
+hub_module: probe   # cad/xarm-ultrasound-mount-v2 on the hub's tool port, in this tool's URDF block
+wrist_gauge: false   # the wrist gauge pins a pen's tip; the lens has none: the page height comes from touches
+tool_id: eagleview-dual-convex
+kind: ultrasound_probe
+substrate: silicon_skin
+display_name: "EagleView dual-head wireless ultrasound, convex head"
+body: "EagleView dual-head wireless ultrasound probe in the hub's ultrasound probe module"
+cartridge: "convex head, 3.5/5 MHz with a phased mode, R45"
+prompt_phrase: "with the ultrasound probe's convex head"
+
+# [z_m, radius_m] along the tool axis, z = 0 at the tool mount frame, +z toward the face. Not the probe's
+# outline but the radius about the axis that encloses the probe and the holder's jaws and plate, from the
+# holder generator's tool_profile_m (2026-12-18): the planner's capsules sweep this. The linear end is
+# behind the mount frame, the widest stretch is the jaws and plate around the probe's waist, and the profile
+# ends at the convex lens's apex, 193 mm from the flange, after the nose narrows to it.
+profile: [
+  [-0.0583, 0.0255],
+  [-0.0513, 0.0288],
+  [-0.0453, 0.0320],
+  [-0.0353, 0.0339],
+  [-0.0223, 0.0497],
+  [-0.0043, 0.0565],
+  [-0.0033, 0.0622],
+  [ 0.0467, 0.0305],
+  [ 0.0547, 0.0331],
+  [ 0.0907, 0.0293],
+  [ 0.0927, 0.0252],
+  [ 0.0947, 0.0201],
+  [ 0.0957, 0.0168],
+  [ 0.0967, 0.0126],
+  [ 0.0977, 0.0126]
+]
+tip_mesh: null
+segment_colors: [
+  "0.03 0.03 0.035 1",
+  "0.03 0.03 0.035 1",
+  "0.03 0.03 0.035 1",
+  "0.03 0.03 0.035 1",
+  "0.2 0.2 0.22 1",
+  "0.2 0.2 0.22 1",
+  "0.2 0.2 0.22 1",
+  "0.03 0.03 0.035 1",
+  "0.03 0.03 0.035 1",
+  "0.03 0.03 0.035 1",
+  "0.03 0.03 0.035 1",
+  "0.03 0.03 0.035 1",
+  "0.03 0.03 0.035 1",
+  "0.07 0.07 0.08 1"
+]
+
+# The module itself (spine, plate, jaws, root) is `hub_module`'s meshes, in this tool's URDF block on the hub's
+# tool port (scripts/lib/hub_layout.py). NOT MODELLED: the flat probe's real outline.
+
+# The working point is the apex of the convex lens on the probe's end face: the middle of its arc, on the
+# probe's mid-plane. The arc curves in the mount frame's x-z plane, its centre of curvature 45 mm back along
+# -z; the elevation runs along y (the probe's thickness). The probe shows the model code SX-8CT, whose convex
+# head the vendor's model table gives as R45 over a 49.9-degree sector: a 38 mm chord, 4.2 mm deep. The
+# seller's "45 mm" is that radius. Unmeasured. A traced photograph fits R60 across the head's full width: the
+# housing's end, which encloses an R45 lens through the same apex. The probe sits back face out: on the
+# hub's +x port, as fitted 2026-12-19 (a half turn from the -x port it was drawn on), its label and charging
+# coil face -y, so its charging pad lies on it in the module, and its front face (button, LEDs, display)
+# faces +y, onto the module's plate, the button over the plate's slot. Turning the probe end for end
+# puts this head's array along x with its ends swapped relative to the linear head's: which end carries the
+# image's left (the probe's orientation mark) is read at the bench fit.
+contact: true
+
+body_color: "0.03 0.03 0.035 1"
+tip_color: "0.07 0.07 0.08 1"
+
+# The seller's figure for the probe alone; other listings give 230-308 g. Not weighed.
+mass_kg: 0.260
+com_z_m: null
+
+# The whole load on the xArm's flange with the probe fitted (tatbot_description.tool_payload), link 7 frame: the
+# marker's hub estimate (kasimir-felt-marker, 577 g) less the V8 frame and jaw (56 g on +x) and the marker (20 g),
+# plus the probe module and its jaw at 60% of solid PETG, their screws and inserts, and the probe (0.38 kg
+# together, its middle 106 mm from the flange, on the hub's +x port as fitted 2026-12-19). Not weighed or identified.
+payload:
+  mass_kg: 0.878
+  com_m: [-0.0075, 0.0008, 0.067]
+collision_sensitivity: 1   # firm skin press + RCM fanning without false C31 trips (still active, never 0)
+
+# Wide: the face is CAD, not a measured seat, and the probe sits in compliant liner strips.
+tip_tolerance_m: 0.030
+seat_tolerance_deg: 20.0
+
+# --- ink supply -------------------------------------------------------------
+# An ultrasound probe deposits nothing and never dips. Work that needs an ink supply is refused with this
+# tool fitted (ink_spec.require_supply).
+ink:
+  mode: none
+
+# Vertical station-probe touch model for the curved convex acoustic lens (tatbot_calib.convex_lens):
+# touches the 2 mm station ball from above along the R45 scan-plane arc and elevation width to solve
+# the lens apex (x, y, z) in the tool mount frame and verify the scan-plane curvature.
+calibration:
+  contact_reference: lens_apex
+  accuracy_profile: convex-lens
+  face_kind: convex_lens
+  lens_radius_x_m: 0.045
+  lens_chord_x_m: 0.038
+  lens_width_y_m: 0.014
+  lens_radius_y_m: 0.025
+  apex_clearance_m: 0.015
+  side_touch_height_m: 0.012
+  housing_width_x_m: 0.0573
+  housing_width_y_m: 0.0266
+
+# --- ultrasound -------------------------------------------------------------
+# For the ultrasound node (tatbot_ultrasound_node.fitted): the head this tool puts on the skin (its
+# phased-array mode is the same head), and the side of the mount frame's x axis the probe's orientation mark
+# faces ("+x" or "-x"). The node's picture frame hangs under xarm/tcp: line 0 is at the mark, so a mark on +x
+# turns it a half turn about z and -x leaves it; the bench confirms with a touch at the mark end showing in
+# column 0. Null until the fit reads it.
+ultrasound:
+  head: convex
+  mark_side: null
+  model: SX-8CT     # the model code the probe shows (its SSID's first word), which picks the link the node speaks
+
+measured:
+  status: assumed
+  utc: 2026-12-14
+  method: "holder CAD (cad/xarm-ultrasound-mount-v2) around the published envelope and an FCC-photo planform"
+  note: |
+    Nothing here has touched the probe. The holder grips the waist between two V-jaws whose flanks
+    set the probe along its axis, so the apex's distance from the flange follows from the waist's
+    position on the body; the photographs put the waist's middle 76 mm from the convex apex. Measure
+    the fitted apex from the flange, the arc's radius, the assembly's mass and its balance point, then
+    replace the profile's last rows, the payload and this record.

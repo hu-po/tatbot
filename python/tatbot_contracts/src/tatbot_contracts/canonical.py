@@ -64,7 +64,9 @@ def parse_json(data: str | bytes) -> Any:
 
 def _walk_unicode(value: Any, path: str = "$") -> None:
     if isinstance(value, str):
-        if any(0xD800 <= ord(char) <= 0xDFFF for char in value):
+        # A surrogate (U+D800..U+DFFF) is never ASCII, so an ASCII string (nearly
+        # every key and value) is passed without walking its characters.
+        if not value.isascii() and any(0xD800 <= ord(char) <= 0xDFFF for char in value):
             raise ContractError("invalid_json", path, "lone Unicode surrogate")
     elif isinstance(value, (list, tuple)):
         for index, item in enumerate(value):

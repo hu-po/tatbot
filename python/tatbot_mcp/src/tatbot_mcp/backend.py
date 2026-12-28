@@ -8,13 +8,25 @@ simulation, and the live rig with zero prompt or tool-schema changes.
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import math
+import re
+import threading
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Literal, Protocol
 
 from tatbot_mcp.models import (
     BackendKind,
+    CalibrateAction,
     CalibrateResult,
+    CalibrationPart,
     CameraKind,
     CameraSnapshotResult,
+    ConstellationAction,
+    ConstellationResult,
     DesignEntry,
     DesignsResult,
     DrawResult,
@@ -26,14 +38,61 @@ from tatbot_mcp.models import (
     ProfileKind,
     RigPowerAction,
     RigPowerResult,
+    RobotEvent,
     RobotStateResult,
     SimRunResult,
     SimScenariosResult,
+    SkinPreviewResult,
     StopOrLandResult,
+    TaskSnapshot,
     TaskStatusResult,
+    ToolKind,
+    ToolSwapTarget,
+    UltrasoundScanAction,
+    UltrasoundScanResult,
 )
+from tatbot_mcp.scan_sites import site_words
+
+_TOOL_KIND_RE = re.compile(r"^kind:\s*([a-z_]+)\s*$", re.MULTILINE)
+_KNOWN_TOOL_KINDS: frozenset[str] = frozenset({"rotary_pen", "marker", "ultrasound_probe", "laser"})
+
+
+def tool_kind_for(tool_id: str | None, repo_root: Path | None = None) -> ToolKind:
+    """Resolve a fitted tool's canonical kind from ``config/tools/<id>.yaml`` (with safe fallback)."""
+    if not tool_id:
+        return "unknown"
+    if repo_root is not None:
+        datasheet = repo_root / "config" / "tools" / f"{tool_id}.yaml"
+        if datasheet.is_file():
+            with contextlib.suppress(OSError):
+                match = _TOOL_KIND_RE.search(datasheet.read_text(encoding="utf-8"))
+                if match and match.group(1) in _KNOWN_TOOL_KINDS:
+                    return match.group(1)  # type: ignore[return-value]
+    low = tool_id.lower()
+    if "marker" in low or "paint-stick" in low or "paint_stick" in low:
+        return "marker"
+    if "ultrasound" in low or "eagleview" in low:
+        return "ultrasound_probe"
+    if "laser" in low:
+        return "laser"
+    if low.startswith("lutin-"):
+        return "rotary_pen"
+    return "unknown"
 
 LIVE_DEMO_MIN = 10
+# Same share the kiosk uses: below this the probe reads as in air.
+IN_AIR_CONTACT = 0.05
+SCAN_PASSES = 4
+DEFAULT_SCAN_SITE = "forearm:right"
+LIFTED = " The probe is off the skin and the arm has moved away."
+
+CALIB_STEPS: tuple[str, ...] = ("register", "overhead", "station", "height", "gauge", "page")
+SWAP_TOOL_IDS: dict[str, str] = {
+    "marker": "kasimir-felt-marker",
+    "ultrasound_probe": "eagleview-dual-convex",   # the head the rig scans with
+}
+CARTRIDGE_STEP = "cartridge"   # `tatbot ros setup --cartridge-only`: the fitted pen's short contact-free calibration
+SWAP_STALE_STEPS: dict[str, tuple[str, ...]] = {"marker": (CARTRIDGE_STEP,), "ultrasound_probe": ()}   # a probe has no wrist gauge
 
 DEFAULT_PALETTE: dict[str, str] = {
     "CUP": "water",
@@ -45,16 +104,18 @@ DEFAULT_PALETTE: dict[str, str] = {
     "S2": "none",
 }
 
-SLOT_TO_CAP: dict[str, str] = {
-    "L1": "inkcap_large_1",
-    "L2": "inkcap_large_2",
-    "M1": "inkcap_medium_1",
-    "M2": "inkcap_medium_2",
-    "S1": "inkcap_small_1",
-    "S2": "inkcap_small_2",
-    "CUP": "rinse_cup",
-}
+# Short names of the installed palette (config/palette.yaml): three large, four medium,
+# ten small, and the rinse cup. A dip names the same caps, without the cup.
+_PALETTE_CAP_RE = re.compile(r"L[1-3]|M[1-4]|S(?:[1-9]|10)")
 
+
+def is_palette_slot(name: str) -> bool:
+    """True for a cap the palette has, or the rinse cup (CUP)."""
+    token = name.strip().upper()
+    return token == "CUP" or _PALETTE_CAP_RE.fullmatch(token) is not None
+
+# Short names in the mock world. The real palette write does not use this table:
+# ``station-inks`` maps the same words onto catalog ids in config/inks.yaml.
 INK_ALIASES: dict[str, str] = {
     "black": "true_black",
     "kuro": "kuro_sumi_black",
@@ -157,30 +218,63 @@ def normalize_design_key(name: str) -> str:
 
 
 def resolve_ink_id(raw: str) -> str:
-    """Resolve friendly ink alias into canonical catalog ink ID."""
-    key = raw.strip().lower().replace("-", "_").replace(" ", "_")
-    return INK_ALIASES.get(key, key)
+    """Map a short ink name through ``INK_ALIASES``. A name that is not listed is returned as typed."""
+    return INK_ALIASES.get(_ink_key(raw), _ink_key(raw))
 
 
-def parse_palette_updates(assignments: str | None, drop: str | None) -> tuple[dict[str, str], dict[str, float]]:
-    """Parse ``black=L2 red=M2@6`` (or ``L2=black M2=red@6``) and ``drop="M2 S1"`` into slot and level maps."""
+def station_ink_word(raw: str) -> str:
+    """One ink word for ``station-inks``.
+
+    Plain colour words stay words, because that command maps them onto catalog ids.
+    ``none`` is the empty cap it spells ``empty``. A catalog id only has its case,
+    spaces and hyphens folded.
+    """
+    key = _ink_key(raw)
+    return "empty" if key == "none" else key
+
+
+def _ink_key(raw: str) -> str:
+    return raw.strip().lower().replace("-", "_").replace(" ", "_")
+
+
+def parse_palette_updates(
+    assignments: str | None,
+    drop: str | None,
+    *,
+    resolve_inks: bool = True,
+) -> tuple[dict[str, str], dict[str, float]]:
+    """Parse ``black=L2 red=M2@6`` (or ``L2=black M2=red@6``) and ``drop="M2 S1"`` into slot and level maps.
+
+    ``resolve_inks`` stores the mock world's ids. The real backend leaves words for ``station-inks``.
+    """
     updates: dict[str, str] = {}
     levels: dict[str, float] = {}
+    failed = False
     for token in (assignments or "").replace(",", " ").split():
         if "=" not in token:
+            failed = True
             continue
         left, right = token.split("=", 1)
         slot, ink_raw, level_part = _split_slot_and_ink(left, right)
         if slot is None:
+            failed = True
             continue
-        updates[slot] = resolve_ink_id(ink_raw)
+        updates[slot] = resolve_ink_id(ink_raw) if resolve_inks else station_ink_word(ink_raw)
         if level_part:
-            with contextlib.suppress(ValueError):
-                levels[slot] = float(level_part)
+            fill = _parse_fill_mm(level_part)
+            if fill is None:
+                failed = True
+                continue
+            levels[slot] = fill
     for token in (drop or "").replace(",", " ").split():
         slot = token.strip().upper()
-        if slot in SLOT_TO_CAP and slot not in updates:
+        if not is_palette_slot(slot):
+            failed = True
+            continue
+        if slot not in updates:
             updates[slot] = "absent"
+    if failed:
+        return {}, {}
     return updates, levels
 
 
@@ -188,9 +282,9 @@ def _split_slot_and_ink(left: str, right: str) -> tuple[str | None, str, str | N
     """Accept both canonical ``ink=SLOT[@mm]`` and reversed ``SLOT[@mm]=ink`` or ``SLOT=ink[@mm]``."""
     left_base, left_lvl = _split_level(left)
     right_base, right_lvl = _split_level(right)
-    if right_base.upper() in SLOT_TO_CAP:
+    if is_palette_slot(right_base):
         return right_base.upper(), left_base, right_lvl or left_lvl
-    if left_base.upper() in SLOT_TO_CAP:
+    if is_palette_slot(left_base):
         return left_base.upper(), right_base, left_lvl or right_lvl
     return None, "", None
 
@@ -200,6 +294,21 @@ def _split_level(raw: str) -> tuple[str, str | None]:
         base, lvl = raw.split("@", 1)
         return base.strip(), lvl.strip() or None
     return raw.strip(), None
+
+
+def _parse_fill_mm(raw: str) -> float | None:
+    """A fill depth ``station-inks`` accepts: a finite millimetre count above zero."""
+    try:
+        mm = float(raw)
+    except ValueError:
+        return None
+    return mm if math.isfinite(mm) and mm > 0 else None
+
+
+def unreadable_from_stroke(from_stroke: str | None) -> bool:
+    """True when a resume names a stroke and that name holds no stroke number."""
+    text = (from_stroke or "").strip()
+    return bool(text) and re.search(r"\d+", text) is None
 
 
 class RobotBackend(Protocol):
@@ -215,8 +324,30 @@ class RobotBackend(Protocol):
         camera: CameraKind = "overhead",
         max_width: int = 768,
     ) -> tuple[CameraSnapshotResult, bytes | None]: ...
+    def drawing_closeup(self) -> tuple[CameraSnapshotResult, bytes | None]: ...
     def designs(self, action: Literal["list", "show"] = "list", design: str | None = None) -> DesignsResult: ...
-    def make_design(self, subject: str, size_mm: int = 35, colour: bool = False) -> MakeDesignResult: ...
+    def make_design(
+        self,
+        subject: str,
+        size_mm: int = 35,
+        colour: bool = False,
+        decompose: bool = False,
+        site_id: str | None = None,
+    ) -> MakeDesignResult: ...
+    def edit_design(
+        self,
+        design: str,
+        instruction: str,
+        size_mm: int | None = None,
+        colour: bool | None = None,
+    ) -> MakeDesignResult: ...
+    def preview_on_skin(
+        self,
+        design: str,
+        placement: str = "center of the inner forearm",
+        width_mm: int = 50,
+        site_id: str | None = None,
+    ) -> tuple[SkinPreviewResult, bytes | None]: ...
     def palette(self, assignments: str | None = None, drop: str | None = None) -> PaletteResult: ...
     def prepare_draw(
         self,
@@ -227,7 +358,13 @@ class RobotBackend(Protocol):
         long_ok: bool = False,
         resume: bool = False,
         from_stroke: str | None = None,
-    ) -> tuple[DrawResult | None, str]: ...
+    ) -> tuple[DrawResult | None, str, DrawPlan | None]: ...
+    def discard_draw_plan(self, plan: DrawPlan | None = None) -> None:
+        """Drop a draw prepared for approval so a declined call cannot be executed later.
+
+        The plan is the one ``prepare_draw`` returned for this call. Another call's plan stays.
+        """
+        ...
     def execute_draw(
         self,
         design: str | None = None,
@@ -237,13 +374,29 @@ class RobotBackend(Protocol):
         long_ok: bool = False,
         resume: bool = False,
         from_stroke: str | None = None,
+        plan: DrawPlan | None = None,
     ) -> DrawResult: ...
     def prepare_stop_or_land(self) -> tuple[StopOrLandResult | None, bool, str]: ...
     def execute_stop_or_land(self, *, land: bool) -> StopOrLandResult: ...
-    def execute_calibrate(self, resume_from: str | None = None) -> CalibrateResult: ...
+    def execute_calibrate(self, resume_from: str | None = None, *, parts: Sequence[str] = ()) -> CalibrateResult:
+        """Start a pen's own chain, whole or from `resume_from`, or `parts` alone (calibration_parts' names)."""
+        ...
+    def calibration_parts(self) -> tuple[list[CalibrationPart], str | None]:
+        """Each part of the rig's calibration and whether it is due, or why that could not be read."""
+        ...
+    def explain_fault(self) -> CalibrateResult: ...
+    def restart_stack(self) -> CalibrateResult: ...
+    def stale_calibration_steps(self) -> list[str]: ...
+    def calibrate_stale(self) -> CalibrateResult: ...
+    def guide_tool_swap(self, target: ToolSwapTarget, *, apply: bool = False) -> CalibrateResult: ...
     def task_status(self, events_since: int = 0) -> TaskStatusResult: ...
+    def unread_events(self, events_since: int = 0) -> tuple[list[RobotEvent], int]:
+        """The events after `events_since`, and the newest one's number. `live_state` records them, so a caller that
+        has just read that needs no second look at the runs."""
+        ...
     def milestone(self, name: str | None = None, note: str | None = None, at: str | None = None) -> MilestoneResult: ...
     def rig_power(self, action: RigPowerAction = "status") -> RigPowerResult: ...
+    def constellation(self, action: ConstellationAction = "status") -> ConstellationResult: ...
     def execute_power_off(self) -> PowerOffResult: ...
     def sim_list_scenarios(self, query: str | None = None, limit: int = 25) -> SimScenariosResult: ...
     def sim_run_scenario(
@@ -254,3 +407,532 @@ class RobotBackend(Protocol):
         seed: int | None = None,
         driver: Literal["batch", "ros"] = "batch",
     ) -> SimRunResult: ...
+    def ultrasound_scan(
+        self,
+        action: UltrasoundScanAction = "status",
+        site_id: str | None = None,
+    ) -> UltrasoundScanResult: ...
+    def prepare_scan(self, site_id: str | None) -> tuple[UltrasoundScanResult | None, str, ScanPlan | None]: ...
+    def execute_scan(self, plan: ScanPlan) -> UltrasoundScanResult: ...
+
+
+@dataclass(frozen=True)
+class DrawPlan:
+    """One draw ``prepare_draw`` resolved, passed back into that call's ``execute_draw``.
+
+    Approval waits between the two. The MCP tool holds this object for its own call: another
+    ``draw`` can clear the backend's slot and still cannot unbind it. The call that runs has to
+    be this one — the same arguments, the same design (that key must still resolve to it), the
+    same program, the same fitted tool, and the same resume target. A swap in that wait is a refusal.
+    """
+
+    design: str | None
+    in_air: bool
+    dry_dips: str | None
+    long_ok: bool
+    resume: bool
+    from_stroke: str | None
+    resolved_design: str | None
+    program: str | None
+    program_sha256: str | None
+    site_id: str | None
+    resume_task: str | None
+    rehearse: bool
+    ops_done: int
+    drew_nothing: bool
+    fitted_tool: str | None = None
+    stop_mark: tuple[int, float | None] | None = None   # the real backend's stops and clears when it was prepared
+
+
+def program_sha256(path: str | None) -> str | None:
+    """SHA-256 of a compiled program file, or None when there is nothing on disk to pin."""
+    if not path:
+        return None
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return None
+    return hashlib.sha256(data).hexdigest()
+
+
+def _blank(value: str | None) -> str | None:
+    if value is None:
+        return None
+    text = value.strip()
+    return text or None
+
+
+def same_draw_request(
+    plan: DrawPlan,
+    design: str | None,
+    *,
+    in_air: bool,
+    dry_dips: str | None,
+    long_ok: bool,
+    resume: bool,
+    from_stroke: str | None,
+) -> bool:
+    """Whether ``execute_draw`` was asked for the same call ``prepare_draw`` bound."""
+
+    def dip(value: str | None) -> str | None:
+        text = _blank(value)
+        return text.upper() if text else None
+
+    return (
+        _blank(plan.design) == _blank(design)
+        and plan.in_air == bool(in_air)
+        and dip(plan.dry_dips) == dip(dry_dips)
+        and plan.long_ok == bool(long_ok)
+        and plan.resume == bool(resume)
+        and _blank(plan.from_stroke) == _blank(from_stroke)
+    )
+
+
+def take_draw_plan(slot: DrawPlan | None, explicit: DrawPlan | None) -> tuple[DrawPlan | None, DrawPlan | None]:
+    """The plan this call must match, and the slot left for other calls.
+
+    An explicit plan stays bound after another call clears the slot. The slot is cleared only
+    when this call was the one using it, so a declined call cannot drop someone else's plan.
+    """
+    if explicit is not None:
+        return explicit, None if slot is explicit else slot
+    return slot, None
+
+
+@dataclass
+class ScanPlan:
+    """One scan ``prepare_scan`` checked, passed into ``execute_scan`` once approved. ``stopped`` reaches a scan whose
+    command is still starting it."""
+
+    site: str
+    fitted_tool: str | None = None
+    limb_deg: float = 0.0
+    note: str = ""   # what the person should know of how it was laid out
+    checked_at: float = field(default_factory=time.monotonic)
+    stopped: threading.Event = field(default_factory=threading.Event)
+
+
+def scan_site_id(requested: str | None, active: str | None) -> str:
+    """The site a scan uses: the caller's, else the active site, else the right forearm."""
+    for value in (requested, active, DEFAULT_SCAN_SITE):
+        text = (value or "").strip()
+        if text:
+            return text
+    return DEFAULT_SCAN_SITE
+
+
+def probe_link_streaming(link: str | None, *, phantom: bool = False) -> bool:
+    """True when pictures are arriving. The phantom source has no Wi-Fi link and still streams."""
+    if phantom:
+        return True
+    return (link or "") == "streaming"
+
+
+def probe_touching(contact: float | None) -> bool:
+    """True when the coupled share of the face is at least the kiosk's in-air line."""
+    return contact is not None and float(contact) >= IN_AIR_CONTACT
+
+
+def scan_refusal(
+    *,
+    action: UltrasoundScanAction,
+    fitted_tool: str | None,
+    fitted_kind: str,
+    link: str | None,
+    contact: float | None,
+    phantom: bool = False,
+    must_touch: bool = True,
+) -> UltrasoundScanResult | None:
+    """Plain-word refusal before any arm motion, or None when a start may proceed. `must_touch` is for a probe no arm
+    will bring to the skin."""
+    if fitted_kind != "ultrasound_probe":
+        tool = fitted_tool or "no tool"
+        return UltrasoundScanResult(
+            ok=False, action=action, status="refused", refusal_reason="probe_not_fitted",
+            fitted_tool=fitted_tool, link=link, contact=contact, exit_code=2,
+            message=f"An ultrasound probe must be fitted first; the fitted tool is {tool}.",
+            narration=f"An ultrasound probe must be fitted first; the fitted tool is {tool}.",
+        )
+    if not probe_link_streaming(link, phantom=phantom):
+        why = _link_refusal_words(link)
+        return UltrasoundScanResult(
+            ok=False, action=action, status="refused", refusal_reason="probe_not_linked",
+            fitted_tool=fitted_tool, link=link, contact=contact, exit_code=2,
+            message=why, narration=why,
+        )
+    if must_touch and not probe_touching(contact):
+        msg = "The ultrasound probe is not touching the skin yet."
+        return UltrasoundScanResult(
+            ok=False, action=action, status="refused", refusal_reason="probe_not_touching",
+            fitted_tool=fitted_tool, link=link, contact=contact, exit_code=2,
+            message=msg, narration=msg,
+        )
+    return None
+
+
+def _link_refusal_words(link: str | None) -> str:
+    if link == "connected":
+        return "The ultrasound probe is frozen: press its button, or turn it back on."
+    if link == "connecting":
+        return "The ultrasound probe is not linked yet: it is still connecting over Wi-Fi."
+    return "The ultrasound probe is off, not connected over Wi-Fi, or frozen."
+
+
+def scan_narration(
+    *,
+    site_id: str,
+    status: str,
+    pass_n: int,
+    contact: float | None,
+    bone_visible: bool | None,
+) -> str:
+    """Plain-word scan progress. Names what the picture shows; makes no medical claim."""
+    coupled = "unknown" if contact is None else f"{round(float(contact) * 100)}%"
+    bone = " Bone line visible." if bone_visible else (" Bone line not visible." if bone_visible is False else "")
+    where = site_words(site_id)
+    if status == "started":
+        return f"Probe ready. Starting the scan of the {where}."
+    if status == "completed":
+        return f"The scan of the {where} is finished. Face on skin {coupled}.{bone}"
+    if status == "stopped":
+        after = f" after pass {pass_n} of {SCAN_PASSES}" if pass_n > 0 else ""
+        return f"Stopped the scan of the {where}{after}.{LIFTED}"
+    if pass_n <= 0:
+        return f"Scanning the {where}: live probe active. Face on skin {coupled}.{bone}"
+    return f"Scanning the {where}: pass {pass_n} of {SCAN_PASSES}. Face on skin {coupled}.{bone}"
+
+
+def live_faults(state: LiveState) -> list[str]:
+    """Fault names from live arm state and the latest failed run, without inventing extras."""
+    found: list[str] = []
+    arm = state.arm
+    if not state.reachable:
+        found.append("unreachable")
+    if not arm.stack_up:
+        found.append("stack_down")
+    if not arm.estop_ok:
+        found.append("estop")
+    if arm.latched:
+        found.append(arm.latch_reason or "latched")
+    if arm.controller_error:
+        found.append("controller_error")
+    if not arm.page_visible:
+        found.append("tracking_loss")
+    if arm.held_over_skin_reason:
+        found.append("held_over_skin")
+    for task in (state.active_draw, state.active_calibrate, state.active_scan):
+        if task is not None and task.status == "failed" and task.error:
+            found.append(task.error)
+    return found
+
+
+def explain_fault_from_state(state: LiveState) -> CalibrateResult:
+    """Plain-language last-fault explanation suitable for speaking aloud."""
+    faults = list(state.faults) or live_faults(state)
+    if not faults:
+        spoken = "There is no fault. The arm is idle."
+        return CalibrateResult(ok=True, status="explained", action="explain_fault", spoken=spoken, message=spoken)
+    arm = state.arm
+    landable = arm.latched and arm.estop_ok and not arm.controller_error
+    spoken, nxt = _latch_words(arm.latch_reason or "latched") if landable else _fault_words(faults[0], state)
+    text = f"{spoken} {nxt}".strip()
+    return CalibrateResult(
+        ok=True, status="explained", action="explain_fault", spoken=text, message=text, fitted_tool=state.fitted_tool,
+    )
+
+
+def _latch_words(reason: str) -> tuple[str, str]:
+    """A safety latch with the emergency stop out: landing the arm is what clears it."""
+    low = reason.lower()
+    if low.startswith("estop"):
+        cause = "The emergency stop was used and is released now, and the arm is still latched."
+    elif "collision" in low or low == "stall":
+        cause = "The arm stopped because it hit something, and it is latched."
+    else:
+        cause = f"The arm stopped itself and is latched ({reason.replace('_', ' ')})."
+    return cause, LAND_NEXT
+
+
+LAND_NEXT = "Move clear of the arm, then press LAND on the screen."
+
+_FAULT_WORDS: tuple[tuple[tuple[str, ...], str, str], ...] = (
+    (("unreachable",), "I cannot reach the robot right now.", "Wait a moment and ask again."),
+    (("estop", "e-stop"), "The palette's emergency stop button is pressed.", "Release it, then tell me."),
+    (("collision",), "The arm stopped because it hit something.",
+     "Clear the space around the arm; a person must reset the safety latch."),
+    (("joint", "limit"), "The arm stopped at a joint limit.",
+     "Ask to land the arm, then restart the drawing software."),
+    (("overlaps fiducial",), "The design would cover one of the stickers.",
+     "Choose a smaller design, or move the stickers farther apart."),
+    (("tracking_loss", "constellation", "track"), "The overhead camera lost the stickers.",
+     "Hold still so both sticker patches show."),
+    (("stale", "calib"), "A calibration step is out of date.",
+     "Ask me to calibrate, and I will run only what is due."),
+    (("stack_down",), "The drawing software is not running.", "Ask to restart the drawing software."),
+    (("controller_error",), "The arm controller reported an error.",
+     "It cannot land until the operator brings the arm back up; I cannot do that from this screen."),
+)
+
+
+def calibration_stopped(error: str, which: str = "The calibration") -> str:
+    """A failed calibration's error as a sentence. One that is a sentence of its own ("the overhead camera can't ...")
+    needs no more than that said before it."""
+    return f"{which} {error}." if error.startswith("could not ") else f"{which} stopped: {error}."
+
+
+def _fault_words(fault: str, state: LiveState) -> tuple[str, str]:
+    low = fault.lower()
+    if state.active_calibrate is not None and fault == state.active_calibrate.error:   # its cause may say "probe"
+        return calibration_stopped(fault, "The last calibration"), "Ask me to calibrate again when that is put right."
+    for needles, spoken, nxt in _FAULT_WORDS:
+        if any(needle in low or fault == needle for needle in needles):
+            return spoken, nxt
+    if "probe" in low:
+        return "The ultrasound probe is not linked.", "Turn the probe on and wait until it connects."
+    if fault == "held_over_skin":
+        reason = state.arm.held_over_skin_reason or "it is holding over the skin"
+        return f"The arm is holding still over the skin ({reason}).", "Move clear of the needles, then ask to land."
+    if fault == "latched" or state.arm.latched:
+        return f"The arm is latched ({fault}).", "A person must clear the latch; I will not reset it."
+    return f"The last fault was {fault}.", "Ask to restart the drawing software if the arm is landed and idle."
+
+
+def restart_refusal(state: LiveState) -> CalibrateResult | None:
+    """Refuse a stack restart in plain words; never clears an e-stop or latch."""
+    if run_busy(state.active_draw):
+        return _restart_refused("A drawing is running, so I will not restart the drawing software.")
+    if run_busy(state.active_scan):
+        return _restart_refused("A scan is running, so I will not restart the drawing software.")
+    if state.active_calibrate is not None and state.active_calibrate.status == "running":
+        return _restart_refused("A calibration is running, so I will not restart the drawing software.")
+    if not state.arm.estop_ok:
+        return _restart_refused("The emergency stop is pressed. I will not restart or clear it.")
+    if state.arm.latched:
+        reason = state.arm.latch_reason or "latched"
+        nxt = LAND_NEXT if not state.arm.controller_error else "The operator must bring the arm back up."
+        return _restart_refused(f"The arm is latched ({reason}). I will not clear a safety latch. {nxt}")
+    return None
+
+
+def run_busy(task: TaskSnapshot | None) -> bool:
+    return task is not None and task.status in ("running", "held")
+
+
+def _restart_refused(spoken: str) -> CalibrateResult:
+    return CalibrateResult(
+        ok=False, status="refused", action="restart_stack", spoken=spoken, message=spoken, exit_code=3,
+    )
+
+
+def closeup_refusal(state: LiveState) -> CameraSnapshotResult | None:
+    """Why the arm does not take a picture of the drawing now, in plain words, or None."""
+    if any(run_busy(task) for task in (state.active_draw, state.active_scan, state.active_calibrate)):
+        why = "The robot is busy. I can take the picture once it has finished."
+    elif not state.reachable:
+        why = "I cannot reach the robot to take the picture."
+    elif not state.arm.estop_ok:
+        why = "The emergency stop is pressed, so the arm cannot take the picture."
+    elif state.arm.latched or state.arm.held_over_skin_reason:
+        why = "The arm has stopped and needs help before it can take a picture."
+    else:
+        return None
+    return closeup_failed(why, 6 if why.startswith("The robot is busy") else 3)
+
+
+def closeup_failed(why: str, code: int) -> CameraSnapshotResult:
+    return CameraSnapshotResult(ok=False, camera="drawing", message=why, error=why, exit_code=code)
+
+
+def swap_busy_refusal(state: LiveState) -> CalibrateResult | None:
+    """Refuse a tool-swap guide while a draw, scan, or calibration is running."""
+    if run_busy(state.active_draw):
+        return _swap_refused("A drawing is running, so I will not guide a tool swap.")
+    if run_busy(state.active_scan):
+        return _swap_refused("A scan is running, so I will not guide a tool swap.")
+    if state.active_calibrate is not None and state.active_calibrate.status == "running":
+        return _swap_refused("A calibration is running, so I will not guide a tool swap.")
+    return None
+
+
+def _swap_refused(spoken: str) -> CalibrateResult:
+    return CalibrateResult(
+        ok=False, status="refused", action="guide_tool_swap", spoken=spoken, message=spoken, exit_code=6,
+    )
+
+
+def already_fitted_swap(state: LiveState, target: ToolSwapTarget) -> CalibrateResult | None:
+    if state.fitted_tool_kind == target:
+        spoken = f"The {target.replace('_', ' ')} is already fitted."
+        return CalibrateResult(
+            ok=True, status="guided", action="guide_tool_swap", spoken=spoken, message=spoken,
+            fitted_tool=state.fitted_tool, target=target,
+        )
+    return None
+
+
+def swap_checklist(state: LiveState, target: ToolSwapTarget) -> list[str]:
+    """Numbered speakable steps for a marker/probe swap. No shell commands."""
+    current = (state.fitted_tool_kind or "unknown").replace("_", " ")
+    wanted = target.replace("_", " ")
+    gel = " Do not put gel on the ultrasound probe." if target == "ultrasound_probe" else ""
+    park = "Confirm the arm is parked and idle." if state.arm.landed else "Park and land the arm, then confirm it is idle."
+    after = ("After the swap the marker keeps its last calibration and can draw; I can measure it again if you ask."
+             if target == "marker" else
+             "After the swap the probe can scan; I can calibrate it on the palette's touch probe if you ask.")
+    return [
+        f"1. {park}",
+        f"2. Swap the {current} for the {wanted} on the wrist mount.{gel}",
+        "3. Tell me when the new tool is on so I can record it.",
+        f"4. {after}",
+    ]
+
+
+def guided_swap_result(state: LiveState, target: ToolSwapTarget) -> CalibrateResult:
+    steps = swap_checklist(state, target)
+    spoken = " ".join(steps)
+    return CalibrateResult(
+        ok=True, status="guided", action="guide_tool_swap", spoken=spoken, message=spoken,
+        checklist=steps, fitted_tool=state.fitted_tool, target=target, skipped_steps=list(SWAP_STALE_STEPS[target]),
+    )
+
+
+def swapped_result(tool_id: str, target: ToolSwapTarget) -> CalibrateResult:
+    if target == "marker":   # as a draw's own marker swap: the type's last calibration, and the depth set by hand
+        spoken = ("The marker is fitted and its last calibration is kept. It is ready to draw: each drawing starts by "
+                  "setting the pen's depth by hand.")
+    else:
+        spoken = (f"The {target.replace('_', ' ')} is fitted. I can calibrate it on the palette's touch probe if you "
+                  "ask.")
+    return CalibrateResult(
+        ok=True, status="swapped", action="guide_tool_swap", spoken=spoken, message=spoken,
+        fitted_tool=tool_id, target=target, ran_steps=[], skipped_steps=list(SWAP_STALE_STEPS[target]),
+    )
+
+
+def stale_up_to_date() -> CalibrateResult:
+    spoken = "There is no calibration for me to run now. I ran nothing."
+    return CalibrateResult(
+        ok=True, status="up_to_date", spoken=spoken, message=spoken, skipped_steps=list(CALIB_STEPS),
+    )
+
+
+def stale_started(task_result: CalibrateResult, ran: list[str], skipped: list[str]) -> CalibrateResult:
+    ran_txt = ", ".join(ran)
+    skip_txt = ", ".join(skipped) if skipped else "none"
+    started_spoken = f"I started only the out-of-date calibration steps: {ran_txt}. Skipped as current: {skip_txt}."
+    spoken = started_spoken if task_result.ok else (task_result.spoken or task_result.message or "Starting calibration failed.")
+    return task_result.model_copy(update={
+        "spoken": spoken,
+        "message": spoken if task_result.ok else task_result.message,
+        "ran_steps": ran if task_result.ok else [],
+        "skipped_steps": skipped,
+        "resume_from": ran[0] if ran else task_result.resume_from,
+    })
+
+
+def steps_from_cartridge_next(todo: list[str]) -> list[str]:
+    """The steps `cartridge status`'s next lines ask for a pen: setup's step names, or CARTRIDGE_STEP alone when the
+    short contact-free step is all it takes. That line's own words ("sweep", "gauge") once mapped onto the whole
+    45-minute chain."""
+    others = [line for line in todo if not line.startswith("tatbot ros calib cartridge")]
+    text = " ".join(others).lower()
+    found: list[str] = []
+    mapping = (
+        ("sweep", "register"),
+        ("never measured", "register"),
+        ("overhead", "overhead"),
+        ("station", "station"),
+        ("height", "height"),
+        ("wristcam", "gauge"),
+        ("gauge", "gauge"),
+        ("page", "page"),
+    )
+    for needle, step in mapping:
+        if needle in text and step not in found:
+            found.append(step)
+    if len(others) < len(todo):
+        if not found:
+            return [CARTRIDGE_STEP]
+        if "gauge" not in found:
+            found.append("gauge")
+    if todo and not found:
+        found.append("gauge")
+    return found
+
+
+def cartridge_step_result(started: CalibrateResult) -> CalibrateResult:
+    """The short step's answer in plain words, for `calibrate_stale` on either backend."""
+    if started.ok:
+        spoken = "I started the pen's own short calibration. It takes a few minutes and touches nothing."
+    elif "carries no camera" in started.message:
+        spoken = ("The ink palette on the table has no camera, and the pen is measured with it, so I cannot measure the "
+                  "pen again now. Its last calibration is kept, and it can draw.")
+    else:
+        spoken = started.message or "Starting the pen's calibration failed."
+    return started.model_copy(update={
+        "spoken": spoken, "message": spoken, "resume_from": CARTRIDGE_STEP,
+        "ran_steps": [CARTRIDGE_STEP] if started.ok else [], "skipped_steps": list(CALIB_STEPS),
+    })
+
+
+# Reasons not to draw that do not stop a calibration: setup starts a stack that is down, measures against the palette
+# with no page, and lands an arm that a stop, released since, left latched. With the stack down `estop_ok` is only its
+# default, which a visitor was told as a reading.
+STACK_DOWN = "drawing stack is down, so the emergency stop is not being read: it may be pressed or not"
+ESTOP_LATCHES = ("estop", "estop_stale")   # tatbot_session arm.py LATCH_TEXT
+DRAWING_ONLY = (STACK_DOWN, "overhead camera does not see the constellation",
+                *(f"arm is latched ({reason})" for reason in ESTOP_LATCHES))
+
+
+def calibration_refusal(state: LiveState) -> CalibrateResult | None:
+    """Why the fitted tool cannot be calibrated now, or None. Stickers out of view and a stopped stack are no reason."""
+    if not state.arm.calibration_blockers:
+        return None
+    busy = any(run_busy(task) for task in (state.active_draw, state.active_scan, state.active_calibrate))
+    if not state.arm.estop_ok and not busy:
+        return stop_pressed_result("calibrate", BUTTON_PRESSED)
+    spoken = f"I cannot calibrate now: {'; '.join(state.arm.calibration_blockers)}."
+    return CalibrateResult(
+        ok=False, status="refused", spoken=spoken, message=spoken, fitted_tool=state.fitted_tool,
+        exit_code=6 if busy else 3 if state.reachable else 5,
+    )
+
+
+def pen_step_refusal(state: LiveState, resume_from: str) -> CalibrateResult:
+    """A step of the full setup asked for with another tool fitted: those steps measure a tattoo pen."""
+    fitted = {"marker": "the marker", "ultrasound_probe": "the ultrasound probe"}.get(state.fitted_tool_kind or "", "another tool")
+    spoken = f"The {resume_from} step is for a tattoo pen, and {fitted} is fitted. I can calibrate {fitted} on the palette."
+    return CalibrateResult(
+        ok=False, status="refused", resume_from=resume_from, spoken=spoken, message=spoken,
+        fitted_tool=state.fitted_tool, exit_code=3,
+    )
+
+
+# tatbot_cli tatbot_ros.py STOP_PRESSED, BUTTON_PRESSED: what a start is refused with while a stop is in. There are two.
+STOP_PRESSED = "the emergency stop on the arm's control box is pressed"
+BUTTON_PRESSED = "the palette's emergency stop button is pressed"
+
+
+def stop_pressed_result(action: CalibrateAction, said: str, resume_from: str | None = None) -> CalibrateResult | None:
+    """Ask for the release of each stop a refused start names in `said`, in the first sentence, the one the voice reads
+    ("release the emergency stop" was answered by releasing the other one); None when it names none. Both are looked at
+    again on every start, so the person only has to say that it is out."""
+    ask = {(True, False): "Can you twist out the red button on the arm's control box?",
+           (False, True): "Can you release the palette's emergency stop button?",
+           (True, True): "Can you release both emergency stops, on the arm's control box and the palette?",
+           }.get((STOP_PRESSED in said, BUTTON_PRESSED in said))
+    if ask is None:
+        return None
+    spoken = f"{ask} An emergency stop is pressed, so I have not started anything. Tell me when it is out, and I will start."
+    return CalibrateResult(ok=False, status="refused", action=action, resume_from=resume_from, spoken=spoken,
+                           message=spoken, exit_code=3)
+
+
+def draw_changed_while_waiting() -> DrawResult:
+    """Refusal when the draw that would run is not the one prepared for approval."""
+    return DrawResult(
+        ok=False,
+        status="refused",
+        message="The drawing changed while waiting for approval; it was not started.",
+        exit_code=3,
+    )

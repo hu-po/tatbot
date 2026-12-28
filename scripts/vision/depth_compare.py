@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/lib"))
-from tatbot_paths import bootstrap  # noqa: E402
+from tatbot_paths import bootstrap
 
 bootstrap()
 from depth_quality import filter_depth  # noqa: E402

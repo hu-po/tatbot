@@ -9,7 +9,8 @@ from pathlib import Path
 from contracts import RequestError
 
 KEY_VARIABLES = {"fal": "FAL_KEY", "gemini": "GEMINI_API_KEY", "openai": "OPENAI_API_KEY"}
-PROVIDER_NAMES = ("inkgen", *KEY_VARIABLES)
+# klein is local like inkgen (no key), drawn by stable-diffusion.cpp where INKGEN_KLEIN_* set it up.
+PROVIDER_NAMES = ("inkgen", "klein", *KEY_VARIABLES)
 
 
 def _dotenv(path: Path) -> dict[str, str]:
@@ -51,7 +52,7 @@ def default_provider(env: dict[str, str]) -> str:
     """An operator can choose a local default; hosted visitors start with Inkgen."""
     provider = "inkgen" if env.get("SPACE_ID") else (env.get("INKGEN_PROVIDER") or "").strip() or "inkgen"
     if provider not in PROVIDER_NAMES:
-        raise RequestError("INKGEN_PROVIDER must be inkgen, fal, gemini or openai")
+        raise RequestError("INKGEN_PROVIDER must be inkgen, klein, fal, gemini or openai")
     return provider
 
 

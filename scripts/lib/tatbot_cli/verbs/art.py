@@ -100,13 +100,13 @@ def _separate_args(p):
     p.add_argument("--substrate", default="silicone", choices=SUBSTRATES)
     p.add_argument("--no-mixes", action="store_true", help="single-ink tints only")
     p.add_argument("--fill", default="packed",
-                   help="DBV3 texture for regions an ink covers fully, or offset: passes one mark apart along their "
-                        "edges, made without DBV3; the art CLI lists the choices")
+                   help="DBV3 texture for regions an ink covers fully, offset (passes one mark apart), or offset-solid "
+                        "(inward contour-spiral solid fill with tip-clipped core spines), both made without DBV3")
     p.add_argument("--tool", action="append", metavar="INK=TOOL",
                    help="the cartridge an ink is drawn with (default: the fitted one); another is a manual exchange")
     p.add_argument("--pitch-mm", action="append", metavar="INK=MM",
-                   help="with --fill offset: an ink's passes this far apart (default: its cartridge's mark)")
-    p.add_argument("--overlap-mm", help="with --fill offset: a lighter ink reaches this far under the inks drawn after it; negative "
+                   help="with --fill offset or offset-solid: an ink's passes this far apart (default: mark, or 0.74x mark for offset-solid)")
+    p.add_argument("--overlap-mm", help="with --fill offset or offset-solid: a lighter ink reaches this far under the inks drawn after it; negative "
                                           "(--overlap-mm=-0.3) separates for the darkest ink first, lighter inks kept that far clear")
     p.add_argument("--frame", help="page frame id from config/page-frames.json (e.g. forearm18)")
     p.add_argument("--site", help="passed to tatbot ros compile: constellation target site or mount")
@@ -257,6 +257,8 @@ def art_shade(ctx, ns, rest):
 def _palette_args(p):
     p.add_argument("images", nargs="+", help="flat-colour source images, one piece each")
     p.add_argument("--width-mm", required=True, help="drawn width of every piece")
+    p.add_argument("--set", help="catalogue ink set to search (default: active)")
+    p.add_argument("--inks", help="comma-separated catalogue ink ids to search (overrides --set)")
     p.add_argument("--out", required=True, help="output directory for palette.json")
 
 
@@ -270,7 +272,8 @@ def _palette_args(p):
       example=("/tmp/wave.png", "/tmp/starry.png", "--width-mm", "100", "--out", "/tmp/palette"),
       invariants=("Minutes are predicted from coverage to rank loads; `tatbot art render` times a compiled program.",))
 def art_palette(ctx, ns, rest):
-    return sh(ctx, SCRIPT, "palette", *ns.images, "--width-mm", ns.width_mm, "--out", ns.out, *rest)
+    pool = [arg for name in ("set", "inks") if (value := getattr(ns, name)) for arg in (f"--{name}", value)]
+    return sh(ctx, SCRIPT, "palette", *ns.images, "--width-mm", ns.width_mm, "--out", ns.out, *pool, *rest)
 
 
 def _wall_args(p):
@@ -407,3 +410,132 @@ def art_bundle(ctx, ns, rest):
         if getattr(ns, flag):
             args.append(f"--{flag.replace('_', '-')}")
     return sh(ctx, SCRIPT, *args, *rest)
+
+
+def _decompose_args(p):
+    p.add_argument("image", help="source PNG or JPEG image to decompose")
+    p.add_argument("--inks", required=True, help="comma-separated catalogue ink ids (2 to 5)")
+    p.add_argument("--out", required=True, help="output directory for layers/ and optional jobs/ + acq/")
+    p.add_argument("--width-mm", default="60", help="square size in mm when acquiring DBV3 jobs")
+    p.add_argument("--app", help="optional DrawingBotV3 path to acquire jobs/ and acq/ per layer")
+    p.add_argument("--model", default="gemini-nano-banana-3", help="Gemini model ID")
+    p.add_argument("--inkgen-url", help="optional running inkgen HTTP base URL")
+
+
+@verb(noun="art", verb="decompose", tier=OFFLINE, visibility="public", audience="primary",
+      disposition="splits an image into pixel-registered RGBA ink layers via Nano Banana 3",
+      effects=("read_files", "write_files", "start_process", "network"),
+      summary="native AI layer decomposition into pixel-registered RGBA ink layers (and optional DBV3 jobs)",
+      args=_decompose_args, wraps=("scripts/nb3_art.py", "web/inkgen/providers.py"), doc="docs/art.md",
+      example=("source.png", "--inks", "dynamic_black,dynamic_blue,dynamic_fire_red", "--out", "/tmp/decomposed"),
+      invariants=("Calls the paid Gemini API (or local inkgen) with GEMINI_API_KEY; never commands a robot.",
+                  "Writes layers/layerN-<ink>.png and layers/recomposed.png; acquires DBV3 jobs only with --app."))
+def art_decompose(ctx, ns, rest):
+    args = ["decompose", ns.image, "--inks", ns.inks, "--out", ns.out,
+            "--width-mm", ns.width_mm, "--model", ns.model]
+    if ns.app:
+        args += ["--app", ns.app]
+    if ns.inkgen_url:
+        args += ["--inkgen-url", ns.inkgen_url]
+    return sh(ctx, "scripts/nb3_art.py", *args, *rest)
+
+
+def _preview_skin_args(p):
+    p.add_argument("design", help="source design PNG or JPEG")
+    p.add_argument("--photo", help="optional skin/arm photo or 3D SOMA viewport capture; omit for studio preview")
+    p.add_argument("--soma-render", action="store_true",
+                   help="treat --photo as a 3D SOMA pose render and relight it into a photorealistic studio photo")
+    p.add_argument("--site", help="optional 40-site ID or alias from config/body-site-setup-index.json")
+    p.add_argument("--width-mm", default="60", help="approximate tattoo width in mm (default 60)")
+    p.add_argument("--placement", default="", help="body location phrase (defaults to --site label or inner forearm)")
+    p.add_argument("--size", default="1K", choices=("1K", "2K"), help="output resolution (default 1K)")
+    p.add_argument("--out", required=True, help="output PNG path")
+    p.add_argument("--model", default="gemini-nano-banana-3", help="Gemini model ID")
+    p.add_argument("--inkgen-url", help="optional running inkgen HTTP base URL")
+
+
+@verb(noun="art", verb="preview-skin", tier=OFFLINE, visibility="public", audience="primary",
+      disposition="generates a realistic on-skin visual preview of a tattoo design via Nano Banana 3",
+      effects=("read_files", "write_files", "start_process", "network"),
+      summary="realistic on-skin visual preview (site/pose-aware or SOMA-render-grounded; advisory only)",
+      args=_preview_skin_args, wraps=("scripts/nb3_art.py", "web/inkgen/providers.py"), doc="docs/art.md",
+      example=("source.png", "--site", "forearm.inner", "--width-mm", "55", "--out", "/tmp/preview.png"),
+      invariants=("Advisory visual preview only; web/inkmap and tatbot ros compile own geometry and safety.",
+                  "Calls the paid Gemini API (or local inkgen) with GEMINI_API_KEY; never commands a robot."))
+def art_preview_skin(ctx, ns, rest):
+    args = ["preview-skin", ns.design, "--width-mm", ns.width_mm, "--size", ns.size,
+            "--out", ns.out, "--model", ns.model]
+    if ns.placement:
+        args += ["--placement", ns.placement]
+    if ns.site:
+        args += ["--site", ns.site]
+    if ns.photo:
+        args += ["--photo", ns.photo]
+    if ns.soma_render:
+        args.append("--soma-render")
+    if ns.inkgen_url:
+        args += ["--inkgen-url", ns.inkgen_url]
+    return sh(ctx, "scripts/nb3_art.py", *args, *rest)
+
+
+def _setup_cards_args(p):
+    p.add_argument("--sites", help="comma-separated body-site IDs or aliases from config/body-site-setup-index.json")
+    p.add_argument("--all", action="store_true", help="include all 40 sites in config/body-site-setup-index.json")
+    p.add_argument("--out", required=True, help="output directory for <site_id>.png and manifest.json")
+    p.add_argument("--source-dir", help="optional directory of <site_id>.png SOMA/QA renders to condition on")
+    p.add_argument("--style", default="illustration", choices=("illustration", "photo"),
+                   help="card visual style (default illustration)")
+    p.add_argument("--batch-jsonl", help="write Gemini Batch API JSONL here instead of calling synchronously")
+    p.add_argument("--model", default="gemini-nano-banana-3", help="Gemini model ID")
+
+
+@verb(noun="art", verb="setup-cards", tier=OFFLINE, visibility="public", audience="primary",
+      disposition="generates visitor-facing studio setup & sticker cards for the 40-site index via Nano Banana 3",
+      effects=("read_files", "write_files", "start_process", "network"),
+      summary="visitor studio setup & clear-canvas sticker cards (live or Gemini Batch JSONL; advisory only)",
+      args=_setup_cards_args, wraps=("scripts/nb3_art.py", "web/inkgen/providers.py"), doc="docs/art.md",
+      example=("--all", "--out", "/tmp/setup-cards", "--batch-jsonl", "/tmp/setup-cards/batch.jsonl"),
+      invariants=("Advisory visual guide only; web/kiosk PlacementGuide and config/body-site-setup-index.json own geometry.",
+                  "With --batch-jsonl writes a 40-site Batch API JSONL offline with zero API calls."))
+def art_setup_cards(ctx, ns, rest):
+    args = ["setup-cards", "--out", ns.out, "--style", ns.style, "--model", ns.model]
+    if ns.all:
+        args.append("--all")
+    if ns.sites:
+        args += ["--sites", ns.sites]
+    if ns.source_dir:
+        args += ["--source-dir", ns.source_dir]
+    if ns.batch_jsonl:
+        args += ["--batch-jsonl", ns.batch_jsonl]
+    return sh(ctx, "scripts/nb3_art.py", *args, *rest)
+
+
+def _studio_scene_args(p):
+    p.add_argument("--out", default="config/studio-scene.json", help="output contract JSON path")
+    p.add_argument("--check", action="store_true", help="verify config/studio-scene.json is up to date")
+    p.add_argument("--assets", action="store_true", help="also rebuild low-poly GLB assets from urdf/ meshes")
+    p.add_argument("--empirical-logs", default=None, help="ingest ros-draw logs from DIR into config/body-site-empirical.json")
+    p.add_argument("--empirical-out", help="output aggregate JSON path (default: config/body-site-empirical.json)")
+    p.add_argument("--empirical-evidence-root", default=None, help="private replay snapshot root, defaults under the run log root")
+
+
+@verb(noun="art", verb="studio-scene", tier=OFFLINE, visibility="public", audience="advanced",
+      disposition="compiles canonical sim2 supports, URDF arm links, palette, lights and GLB assets into config/studio-scene.json",
+      effects=("read_files", "write_files", "start_process"),
+      summary="compile shared studio-scene contract, fitted supports, and low-poly URDF GLBs for web/inkmap and web/kiosk",
+      args=_studio_scene_args, wraps=("scripts/export_studio_scene.py", "scripts/build_studio_assets.py", "scripts/build_pose_supports.py"), doc="docs/art.md",
+      example=("--check",),
+      invariants=("Reads config/sim2/supports/*.yaml, config/sim2/rig-scene-obstacles.yaml, urdf/*.urdf, config/palette_geometry.json, config/lights.json.",))
+def art_studio_scene(ctx, ns, rest):
+    args = ["--out", ns.out]
+    if ns.assets:
+        args.append("--assets")
+    if ns.empirical_logs:
+        args.extend(["--empirical-logs", ns.empirical_logs])
+    if ns.empirical_out:
+        args.extend(["--empirical-out", ns.empirical_out])
+    if ns.empirical_evidence_root:
+        args.extend(["--empirical-evidence-root", ns.empirical_evidence_root])
+    if ns.check:
+        args.append("--check")
+    return sh(ctx, "scripts/export_studio_scene.py", *args, *rest)

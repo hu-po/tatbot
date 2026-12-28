@@ -129,6 +129,21 @@ def test_random_strokes_match_the_loop(seed):
         _assert_bits(arc, caps, accel, v_start, v_end, jerk)
 
 
+def test_falling_cap_runs_are_jumped_and_bit_identical():
+    """Decreasing finite caps (e.g. rotary caps along a curved stroke) stay at their cap in the forward
+    pass without scalar integration and match the reference loop bit for bit."""
+    n = 2000
+    arc = _knots(n)
+    caps = np.linspace(0.02, 0.002, n)
+    ds = np.diff(arc)
+    accel = np.full(n - 1, 0.010)
+    jerk = accel / 0.2
+    assert tl._cruise_steps(ds, caps, accel, jerk).all()
+    _assert_bits(arc, caps, accel, v_start=None, v_end=0.0, jerk=jerk)
+    _assert_bits(arc, caps, accel, v_start=0.0, v_end=0.0, jerk=jerk)
+    _assert_bits(arc, caps, accel, v_start=0.0, v_end=0.0, jerk=None)
+
+
 def test_corner_time_law_on_a_dense_stroke_is_unchanged():
     """The stroke law end to end over the pass: a polyline of many corners at the real knot step."""
     rng = np.random.default_rng(3)

@@ -12,6 +12,7 @@ if(BUILD_TESTING)
   ament_add_pytest_test(test_config test/test_config.py ENV ${_env})
   ament_add_pytest_test(test_stack_launch test/test_stack_launch.py ENV ${_env})
   ament_add_pytest_test(test_flight_summary test/test_flight_summary.py ENV ${_env})
+  ament_add_pytest_test(test_stop_report test/test_stop_report.py ENV ${_env})
   # The whole launch on mock hardware, in its own zenoh router on a free port (scripts/mock_check.py).
   ament_add_pytest_test(test_mock_stack test/test_mock_stack.py ENV ${_env} TATBOT_CHECK_HARDWARE=mock TIMEOUT 240)
   # The same checks on TatbotArm with its fake SDK: the driver's interlocks wired through the launch.

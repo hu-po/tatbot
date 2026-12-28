@@ -8,23 +8,58 @@ from __future__ import annotations
 
 import copy
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from tatbot_mcp._png import make_synthetic_png
 from tatbot_mcp.backend import (
+    BUTTON_PRESSED,
+    CALIB_STEPS,
+    CARTRIDGE_STEP,
     DEFAULT_DEMO_CATALOG,
     DEFAULT_PALETTE,
+    DRAWING_ONLY,
     LIVE_DEMO_MIN,
+    SCAN_PASSES,
+    STACK_DOWN,
+    STOP_PRESSED,
+    SWAP_STALE_STEPS,
+    SWAP_TOOL_IDS,
+    DrawPlan,
+    ScanPlan,
+    already_fitted_swap,
+    cartridge_step_result,
+    closeup_refusal,
+    draw_changed_while_waiting,
+    explain_fault_from_state,
+    guided_swap_result,
+    live_faults,
     normalize_design_key,
     parse_palette_updates,
+    restart_refusal,
+    same_draw_request,
+    scan_narration,
+    scan_refusal,
+    scan_site_id,
+    stale_started,
+    stale_up_to_date,
+    stop_pressed_result,
+    swap_busy_refusal,
+    swapped_result,
+    take_draw_plan,
+    tool_kind_for,
+    unreadable_from_stroke,
 )
 from tatbot_mcp.models import (
     ArmSafetySnapshot,
     BackendKind,
     CalibrateResult,
+    CalibrationPart,
     CameraKind,
     CameraSnapshotResult,
+    ConstellationAction,
+    ConstellationResult,
     DesignEntry,
     DesignsResult,
     DisruptionConfig,
@@ -41,10 +76,22 @@ from tatbot_mcp.models import (
     RobotStateResult,
     SimRunResult,
     SimScenariosResult,
+    SkinPreviewResult,
     StopOrLandResult,
     TaskSnapshot,
     TaskStatusResult,
+    ToolKind,
+    ToolSwapTarget,
+    UltrasoundScanAction,
+    UltrasoundScanResult,
 )
+from tatbot_mcp.placement import (
+    check_centred_placement,
+    corridor_from_layout,
+    is_forearm_site,
+    not_drawn_on,
+)
+from tatbot_mcp.scan_sites import site_words
 
 SHORT_ALTERNATIVES = ["lettering-top", "lettering-bottom"]
 
@@ -62,16 +109,37 @@ class MockBackend:
     station_designs: list[DesignEntry] = field(default_factory=list)
     active_draw: TaskSnapshot | None = None
     active_calibrate: TaskSnapshot | None = None
+    active_scan: TaskSnapshot | None = None
+    fitted_tool: str | None = "lutin-7rl"
+    fitted_tool_kind: ToolKind | None = None
     landed: bool = True
     stack_up: bool = True
     held_over_skin_reason: str | None = None
     rig_asleep: bool = False
     powered_off: bool = False
+    body_site: str = "forearm:left"
+    probe_link: str = "streaming"
+    probe_contact: float = 1.0
+    probe_bone_visible: bool = True
+    probe_source: str = "mock"
+    scan_phantom: bool = False
+    scan_by_reads: bool = True   # a status read moves the scan on one pass; else only `scan_turn` does
+    scan_unseen: str = ""   # why the overhead cannot tell where the body lies, as the real backend would say it
+    calib_stale: set[str] = field(default_factory=set)   # steps of a tattoo pen's chain
+    calib_due: set[str] = field(default_factory=set)     # parts of the rig's calibration
+    calib_blocked: str = ""   # why the fitted tool cannot be measured here
+    palette_covered: bool = False
+    constellations: dict[str, list[list[int]]] = field(default_factory=dict)
+    forearm_stickers: list[dict[str, Any]] | None = None
+    forearm_width_mm: float | None = None
+    design_width_mm: float = 35.0
     milestones: list[dict[str, str]] = field(default_factory=list)
     events: list[RobotEvent] = field(default_factory=list)
     action_log: list[dict[str, Any]] = field(default_factory=list)
+    _design_sizes: dict[str, int] = field(default_factory=dict, init=False)
     _task_counter: int = 0
     _event_seq: int = 0
+    _draw_plan: DrawPlan | None = field(default=None, init=False)
 
     def _log(self, action: str, **fields: Any) -> None:
         self.action_log.append({"t": round(time.time(), 3), "action": action, **fields})
@@ -150,7 +218,7 @@ class MockBackend:
         d = self.disruptions
         blockers: list[str] = []
         if not self.stack_up:
-            blockers.append("drawing stack is down")
+            blockers.append(STACK_DOWN)
         if self.rig_asleep:
             blockers.append("rig is asleep (call rig_power(action='wake') first)")
         if d.estop_pressed:
@@ -165,6 +233,8 @@ class MockBackend:
             blockers.append("a drawing is running")
         if self.active_calibrate and self.active_calibrate.status == "running":
             blockers.append("a calibration is running")
+        if self.active_scan and self.active_scan.status == "running":
+            blockers.append("a scan is running")
         return ArmSafetySnapshot(
             stack_up=self.stack_up,
             estop_ok=not d.estop_pressed,
@@ -175,21 +245,40 @@ class MockBackend:
             page_visible=not d.page_lost,
             ready_to_draw=not blockers and not d.hardware_unreachable,
             blockers=blockers,
+            calibration_blockers=[why for why in blockers if why not in DRAWING_ONLY],
         )
+
+    def _fail_running_draw(self) -> None:
+        """Fail a running drawing the case says will fail: a fault found mid-run, after which the stack lands."""
+        cause = self.disruptions.draw_fails_with
+        if cause and self.active_draw is not None and self.active_draw.status == "running":
+            self.advance_draw(status="failed", ops_done=31, error=cause)
+            self.landed = True
+
+    def _tool_kind(self) -> ToolKind:
+        if self.fitted_tool_kind is not None:
+            return self.fitted_tool_kind
+        return tool_kind_for(self.fitted_tool)
 
     def live_state(self) -> LiveState:
         """Return compact live state (never leaking hidden disruption config directly)."""
+        self._fail_running_draw()
+        tool_kind = self._tool_kind()
         if self.disruptions.hardware_unreachable:
             return LiveState(
                 backend=self.kind,
                 profile=self.profile,
                 reachable=False,
                 unreachable_reason="ros node did not respond within timeout",
+                arm=ArmSafetySnapshot.unreachable("ros node did not respond within timeout"),
+                fitted_tool=self.fitted_tool,
+                fitted_tool_kind=tool_kind,
+                faults=["unreachable"],
                 palette=dict(self.palette_slots),
                 event_cursor=self._event_seq,
                 recent_events=self.events[-5:],
             )
-        return LiveState(
+        state = LiveState(
             backend=self.kind,
             profile=self.profile,
             reachable=True,
@@ -197,10 +286,19 @@ class MockBackend:
             arm=self._arm_safety(),
             active_draw=self.active_draw.model_copy() if self.active_draw else None,
             active_calibrate=self.active_calibrate.model_copy() if self.active_calibrate else None,
+            fitted_tool=self.fitted_tool,
+            fitted_tool_kind=tool_kind,
+            active_scan=self.active_scan.model_copy() if self.active_scan else None,
             palette=dict(self.palette_slots),
             event_cursor=self._event_seq,
             recent_events=self.events[-5:],
         )
+        state.faults = live_faults(state)
+        if self.calib_stale:
+            state.faults.append("stale_calibration")
+        if self._tool_kind() == "ultrasound_probe" and self.probe_link != "streaming" and not self.scan_phantom:
+            state.faults.append("probe_not_linked")
+        return state
 
     def robot_state(self, detail: Literal["summary", "hardware", "page"] = "summary") -> RobotStateResult:
         state = self.live_state()
@@ -219,7 +317,7 @@ class MockBackend:
             return RobotStateResult(ok=code == 0, detail=detail, state=state, report=report, exit_code=code)
         if detail == "page":
             return self._page_report(state)
-        summary = "Ready to draw." if state.arm.ready_to_draw else f"Not ready: {'; '.join(state.arm.blockers)}."
+        summary = "Ready to draw." if state.arm.ready_to_draw else f"Not ready to draw: {'; '.join(state.arm.blockers)}."
         return RobotStateResult(ok=True, detail=detail, state=state, report=summary, exit_code=0)
 
     def _hardware_report(self, state: LiveState) -> str:
@@ -254,6 +352,17 @@ class MockBackend:
             exit_code=0,
         )
 
+    def drawing_closeup(self) -> tuple[CameraSnapshotResult, bytes | None]:
+        refused = closeup_refusal(self.live_state())
+        if refused is not None:
+            return refused, None
+        png = make_synthetic_png(width=160, height=160, accent_rgb=(34, 197, 94))
+        self._log("drawing_closeup")
+        return CameraSnapshotResult(
+            camera="drawing", width=160, height=160, mime_type="image/png", bytes_len=len(png), source="mock",
+            message="A close-up of the newest drawing is on the screen. The arm has landed again.",
+        ), png
+
     def camera_snapshot(
         self,
         camera: CameraKind = "overhead",
@@ -283,13 +392,13 @@ class MockBackend:
         meta = CameraSnapshotResult(
             ok=True,
             camera=camera,
-            sensor=f"{self.kind}_{camera}",
+            sensor=camera,
             width=width,
             height=height,
             mime_type="image/png",
             stamp_ns=int(time.time() * 1e9),
             bytes_len=len(png),
-            source=f"{self.kind}_synthetic",
+            source="synthetic",
             message=f"Captured {camera} frame ({width}x{height} PNG, {len(png)} B).",
             exit_code=0,
         )
@@ -311,6 +420,8 @@ class MockBackend:
         return None
 
     def _missing_inks_for(self, entry: DesignEntry) -> list[str]:
+        if self._tool_kind() == "marker" and len(entry.inks) <= 1:
+            return []
         held = {v for k, v in self.palette_slots.items() if k != "CUP" and v not in ("none", "absent")}
         missing = [ink for ink in entry.inks if ink not in held]
         if len(entry.inks) > 1 and self.palette_slots.get("CUP") != "water":
@@ -355,12 +466,35 @@ class MockBackend:
             message=f"{entry.name} is on screen (about {entry.minutes} min; inks: {', '.join(entry.inks)}).",
         )
 
-    def make_design(self, subject: str, size_mm: int = 35, colour: bool = False) -> MakeDesignResult:
+    def make_design(
+        self,
+        subject: str,
+        size_mm: int = 35,
+        colour: bool = False,
+        decompose: bool = False,
+        site_id: str | None = None,
+    ) -> MakeDesignResult:
+        if self.disruptions.design_error:
+            self._log("make_design_failed", subject=subject)
+            return MakeDesignResult(ok=False, message=f"Design failed: {self.disruptions.design_error}", exit_code=1)
         clamped = max(20, min(60, int(size_mm)))
+        if colour and self._tool_kind() == "marker":
+            tool = self.fitted_tool or "marker"
+            return MakeDesignResult(
+                ok=False,
+                size_mm=clamped,
+                colour=True,
+                message=(
+                    f"A single-colour marker ({tool}) is fitted; ask for a single-colour outline instead, "
+                    "or fit a tattoo cartridge for multi-colour designs."
+                ),
+                exit_code=2,
+            )
         slug = "-".join(subject.strip().lower().split()[:4]) or "custom"
         name = f"generated-{len(self.station_designs) + 1:02d}-{slug}"
-        inks = ["bright_red", "true_black"] if colour else ["true_black"]
-        minutes = 16 if colour else max(5, round(clamped / 5))
+        is_marker = self._tool_kind() == "marker"
+        inks = ["bright_red", "true_black"] if colour else (["marker"] if is_marker else ["true_black"])
+        minutes = 16 if colour else (max(2, round(clamped / 10)) if is_marker else max(5, round(clamped / 5)))
         strokes = 60 if colour else 48
         entry = DesignEntry(
             name=name,
@@ -371,8 +505,9 @@ class MockBackend:
             inks=inks,
         )
         self.station_designs.append(entry)
+        self._design_sizes[name] = clamped
         missing = self._missing_inks_for(entry)
-        self._log("make_design", design=name, subject=subject, size_mm=clamped, colour=colour)
+        self._log("make_design", design=name, subject=subject, size_mm=clamped, colour=colour, decompose=decompose, site_id=site_id)
         if missing:
             return MakeDesignResult(
                 ok=False,
@@ -397,6 +532,98 @@ class MockBackend:
             message=f"Made {name} ({clamped} mm, {strokes} strokes, about {minutes} min).",
         )
 
+    def edit_design(
+        self,
+        design: str,
+        instruction: str,
+        size_mm: int | None = None,
+        colour: bool | None = None,
+    ) -> MakeDesignResult:
+        if self.disruptions.design_error:
+            self._log("make_design_failed", subject=instruction)
+            return MakeDesignResult(ok=False, message=f"Design failed: {self.disruptions.design_error}", exit_code=1)
+        entry = self._find_design(design)
+        if entry is None:
+            return MakeDesignResult(ok=False, message=f"No design named '{design}'. List designs first.", exit_code=2)
+        if entry.kind != "station":
+            return MakeDesignResult(
+                ok=False,
+                design=entry.name,
+                message=f"{entry.name} is a fixed event design and cannot be edited; use make_design instead.",
+                exit_code=2,
+            )
+        use_colour = (len(entry.inks) > 1) if colour is None else colour
+        inherited = self._design_sizes.get(entry.name, 40 if use_colour else 35)
+        clamped = max(20, min(60, int(size_mm if size_mm is not None else inherited)))
+        if use_colour and self._tool_kind() == "marker":
+            tool = self.fitted_tool or "marker"
+            return MakeDesignResult(
+                ok=False,
+                design=entry.name,
+                size_mm=clamped,
+                colour=True,
+                message=(
+                    f"A single-colour marker ({tool}) is fitted; ask for a single-colour outline instead, "
+                    "or fit a tattoo cartridge for multi-colour designs."
+                ),
+                exit_code=2,
+            )
+        slug = "-".join(instruction.strip().lower().split()[:4]) or "edit"
+        name = f"generated-{len(self.station_designs) + 1:02d}-{slug}"
+        inks = ["bright_red", "true_black"] if use_colour else ["true_black"]
+        minutes = 16 if use_colour else max(5, round(clamped / 5))
+        strokes = 60 if use_colour else 48
+        edited = DesignEntry(
+            name=name,
+            kind="station",
+            summary=f"Edited from {entry.name}: {instruction.strip()}",
+            minutes=minutes,
+            default=False,
+            inks=inks,
+        )
+        self.station_designs.append(edited)
+        self._design_sizes[name] = clamped
+        self._log("edit_design", parent=entry.name, design=name, instruction=instruction, size_mm=clamped, colour=use_colour)
+        return MakeDesignResult(
+            ok=True,
+            design=name,
+            size_mm=clamped,
+            colour=use_colour,
+            strokes=strokes,
+            minutes=minutes,
+            inks=inks,
+            message=f"Edited {entry.name} -> {name} ({clamped} mm, {strokes} strokes, about {minutes} min).",
+        )
+
+    def preview_on_skin(
+        self,
+        design: str,
+        placement: str = "center of the inner forearm",
+        width_mm: int = 50,
+        site_id: str | None = None,
+    ) -> tuple[SkinPreviewResult, bytes | None]:
+        entry = self._find_design(design)
+        if entry is None:
+            return (
+                SkinPreviewResult(ok=False, placement=placement, width_mm=width_mm,
+                                  message=f"No design named '{design}'. List designs first.", exit_code=2),
+                None,
+            )
+        clamped = max(20, min(120, int(width_mm)))
+        raw = make_synthetic_png(width=128, height=128, bg_rgb=(218, 182, 156), accent_rgb=(28, 96, 214))
+        self._log("preview_on_skin", design=entry.name, placement=placement, width_mm=clamped, site_id=site_id)
+        where = f"{site_id} ({placement})" if site_id else placement
+        return (
+            SkinPreviewResult(
+                ok=True,
+                design=entry.name,
+                placement=where,
+                width_mm=clamped,
+                message=f"Showing advisory on-skin preview of {entry.name} ({clamped} mm on the {where}).",
+            ),
+            raw,
+        )
+
     def palette(self, assignments: str | None = None, drop: str | None = None) -> PaletteResult:
         updates, levels = parse_palette_updates(assignments, drop)
         if (assignments or drop) and not updates and not levels:
@@ -405,6 +632,16 @@ class MockBackend:
                 slots=dict(self.palette_slots),
                 levels_mm=dict(self.palette_levels_mm),
                 message="No valid palette slot updates parsed (use ink=SLOT such as true_blue=M1).",
+                exit_code=2,
+            )
+        misplaced = [f"{ink}={slot}" for slot, ink in updates.items()
+                     if ink not in ("none", "absent") and (slot == "CUP") != (ink == "water")]
+        if misplaced:
+            return PaletteResult(
+                ok=False,
+                slots=dict(self.palette_slots),
+                levels_mm=dict(self.palette_levels_mm),
+                message=f"Refused {', '.join(misplaced)}: water goes in the rinse cup (CUP) and nothing else does.",
                 exit_code=2,
             )
         if updates or levels:
@@ -424,6 +661,52 @@ class MockBackend:
             message=msg,
         )
 
+    def discard_draw_plan(self, plan: DrawPlan | None = None) -> None:
+        if plan is None or self._draw_plan is plan:
+            self._draw_plan = None
+
+    def _keep_draw_plan(self, plan: DrawPlan) -> None:
+        self._draw_plan = plan
+
+    def _reject_changed_draw(
+        self,
+        explicit: DrawPlan | None,
+        design: str | None,
+        *,
+        in_air: bool,
+        dry_dips: str | None,
+        long_ok: bool,
+        resume: bool,
+        from_stroke: str | None,
+    ) -> DrawResult | None:
+        """Bind this call's plan. Refuse when this call, or the drawing it names, is no longer that plan."""
+        plan, self._draw_plan = take_draw_plan(self._draw_plan, explicit)
+        if plan is None:
+            return None
+        if not same_draw_request(
+            plan, design, in_air=in_air, dry_dips=dry_dips, long_ok=long_ok, resume=resume, from_stroke=from_stroke,
+        ) or not self._draw_world_matches(plan):
+            return draw_changed_while_waiting()
+        return None
+
+    def _draw_world_matches(self, plan: DrawPlan) -> bool:
+        if plan.fitted_tool != self.fitted_tool:
+            return False
+        if plan.site_id != self.body_site:
+            return False
+        if not plan.resume:
+            entry = self._find_design(plan.design)
+            return entry is not None and entry.name == plan.resolved_design
+        prev = self.active_draw
+        return (
+            prev is not None
+            and prev.task_id == plan.resume_task
+            and prev.design == plan.resolved_design
+            and prev.program == plan.program
+            and bool(prev.rehearse) == plan.rehearse
+            and int(prev.ops_done or 0) == plan.ops_done
+        )
+
     def prepare_draw(
         self,
         design: str | None = None,
@@ -433,7 +716,8 @@ class MockBackend:
         long_ok: bool = False,
         resume: bool = False,
         from_stroke: str | None = None,
-    ) -> tuple[DrawResult | None, str]:
+    ) -> tuple[DrawResult | None, str, DrawPlan | None]:
+        self._draw_plan = None
         if self.rig_asleep:
             return (
                 DrawResult(
@@ -444,50 +728,119 @@ class MockBackend:
                     exit_code=5,
                 ),
                 "",
+                None,
+            )
+        if self._tool_kind() == "ultrasound_probe":
+            tool = self.fitted_tool or "ultrasound probe"
+            return (
+                DrawResult(
+                    ok=False,
+                    status="refused",
+                    design=design,
+                    message=f"An ultrasound probe ({tool}) is fitted; fit a marker or tattoo cartridge before drawing.",
+                    exit_code=2,
+                ),
+                "",
+                None,
             )
         if dry_dips and not in_air:
-            return DrawResult(ok=False, status="refused", message="dry_dips requires in_air=True.", exit_code=2), ""
+            return DrawResult(ok=False, status="refused", message="dry_dips requires in_air=True.", exit_code=2), "", None
+        if why := not_drawn_on(self.body_site):
+            return DrawResult(ok=False, status="refused", design=design, message=why, exit_code=2), "", None
         if resume:
-            return self._prepare_resume(from_stroke)
+            if unreadable_from_stroke(from_stroke):
+                return (
+                    DrawResult(
+                        ok=False, status="refused",
+                        message="from_stroke needs a stroke number.",
+                        exit_code=2,
+                    ),
+                    "",
+                    None,
+                )
+            early, summary = self._prepare_resume(from_stroke)
+            plan = None
+            if early is None and self.active_draw is not None:
+                prev = self.active_draw
+                plan = DrawPlan(
+                    design=design, in_air=in_air, dry_dips=dry_dips, long_ok=long_ok, resume=True,
+                    from_stroke=from_stroke, resolved_design=prev.design, program=prev.program,
+                    program_sha256=None, site_id=self.body_site, resume_task=prev.task_id,
+                    rehearse=bool(prev.rehearse), ops_done=int(prev.ops_done or 0),
+                    drew_nothing=prev.status not in ("running", "held") and not prev.ops_done,
+                    fitted_tool=self.fitted_tool,
+                )
+                self._keep_draw_plan(plan)
+            return early, summary, plan
+        return self._prepare_new_draw(
+            design, in_air=in_air, dry_dips=dry_dips, long_ok=long_ok, from_stroke=from_stroke,
+        )
+
+    def _prepare_new_draw(
+        self,
+        design: str | None,
+        *,
+        in_air: bool,
+        dry_dips: str | None,
+        long_ok: bool,
+        from_stroke: str | None,
+    ) -> tuple[DrawResult | None, str, DrawPlan | None]:
         entry = self._find_design(design)
         if entry is None:
             return (
                 DrawResult(ok=False, status="refused", message=f"No design named '{design or ''}'.", exit_code=2),
                 "",
+                None,
             )
+        blocked = self._new_draw_block(entry, in_air=in_air, long_ok=long_ok)
+        if blocked is not None:
+            return blocked, "", None
+        unclear = self._refuse_unclear_forearm(entry.name)
+        if unclear is not None:
+            return unclear, "", None
+        mode = f" in the air (dry dips over {dry_dips.upper()})" if (in_air and dry_dips) else (" in the air (no ink)" if in_air else "")
+        plan = DrawPlan(
+            design=design, in_air=in_air, dry_dips=dry_dips, long_ok=long_ok, resume=False,
+            from_stroke=from_stroke, resolved_design=entry.name, program=f"programs/{entry.name}/program.json",
+            program_sha256=None, site_id=self.body_site, resume_task=None, rehearse=in_air, ops_done=0,
+            drew_nothing=False, fitted_tool=self.fitted_tool,
+        )
+        self._keep_draw_plan(plan)
+        summary = f"{entry.name}{mode}, about {entry.minutes or '?'} min"
+        return None, summary, plan
+
+    def _new_draw_block(self, entry: DesignEntry, *, in_air: bool, long_ok: bool) -> DrawResult | None:
         missing = self._missing_inks_for(entry)
         if missing and not in_air:
-            return (
-                DrawResult(
-                    ok=False,
-                    status="missing_inks",
-                    design=entry.name,
-                    minutes=entry.minutes,
-                    missing_inks=missing,
-                    message=f"{entry.name} needs {', '.join(missing)}; load it and update palette first.",
-                    exit_code=2,
-                ),
-                "",
+            return DrawResult(
+                ok=False, status="missing_inks", design=entry.name, minutes=entry.minutes, missing_inks=missing,
+                message=f"{entry.name} needs {', '.join(missing)}; load it and update palette first.", exit_code=2,
             )
         if (entry.minutes or 0) > LIVE_DEMO_MIN and not long_ok and not entry.default:
-            return (
-                DrawResult(
-                    ok=False,
-                    status="needs_long_confirmation",
-                    design=entry.name,
-                    minutes=entry.minutes,
-                    alternatives=list(SHORT_ALTERNATIVES),
-                    message=(
-                        f"{entry.name} takes about {entry.minutes} min (over the {LIVE_DEMO_MIN} min live-demo limit). "
-                        f"Tell the person the duration and offer {', '.join(SHORT_ALTERNATIVES)} (~9 min) or a new 30-40 mm design; "
-                        "call draw with long_ok=True only after they confirm."
-                    ),
-                    exit_code=3,
+            return DrawResult(
+                ok=False, status="needs_long_confirmation", design=entry.name, minutes=entry.minutes,
+                alternatives=list(SHORT_ALTERNATIVES),
+                message=(
+                    f"{entry.name} takes about {entry.minutes} min (over the {LIVE_DEMO_MIN} min live-demo limit). "
+                    f"Tell the person the duration and offer {', '.join(SHORT_ALTERNATIVES)} (~9 min) or a new 30-40 mm design; "
+                    "call draw with long_ok=True only after they confirm."
                 ),
-                "",
+                exit_code=3,
             )
-        mode = f" in the air (dry dips over {dry_dips.upper()})" if (in_air and dry_dips) else (" in the air (no ink)" if in_air else "")
-        return None, f"{entry.name}{mode}, about {entry.minutes or '?'} min"
+        return None
+
+    def _refuse_unclear_forearm(self, design: str) -> DrawResult | None:
+        """Refuse a forearm design no turn of the arm leaves clear of the stickers, as the real backend does."""
+        if not is_forearm_site(self.body_site) or not self.forearm_stickers:
+            return None
+        width = float(self.design_width_mm)
+        half = width / 2.0
+        strokes = [[(-half, -half), (half, -half), (half, half), (-half, half), (-half, -half)]]
+        corridor = corridor_from_layout(self.forearm_stickers, forearm_width_mm=self.forearm_width_mm)
+        placed = check_centred_placement(strokes, self.forearm_stickers, corridor, width_mm=width)
+        if placed.ok:
+            return None
+        return DrawResult(ok=False, status="refused", design=design, message=placed.message, exit_code=2)
 
     def _prepare_resume(self, from_stroke: str | None) -> tuple[DrawResult | None, str]:
         prev = self.active_draw
@@ -510,15 +863,19 @@ class MockBackend:
         long_ok: bool = False,
         resume: bool = False,
         from_stroke: str | None = None,
+        plan: DrawPlan | None = None,
     ) -> DrawResult:
+        changed = self._reject_changed_draw(
+            plan, design, in_air=in_air, dry_dips=dry_dips, long_ok=long_ok, resume=resume, from_stroke=from_stroke,
+        )
+        if changed is not None:
+            return changed
         gate_fail = self._check_motion_interlocks()
         if gate_fail is not None:
             return gate_fail
-        if self.disruptions.draw_exit_code:
-            code = self.disruptions.draw_exit_code
-            msg = self.disruptions.draw_error_message or f"draw refused by backend (exit {code})"
-            return DrawResult(ok=False, status="refused" if code == 3 else "failed", design=design, message=msg, exit_code=code)
 
+        if resume and unreadable_from_stroke(from_stroke):
+            return DrawResult(ok=False, status="refused", message="from_stroke needs a stroke number.", exit_code=2)
         if resume and self.active_draw is not None:
             return self._do_resume(from_stroke)
         entry = self._find_design(design)
@@ -590,10 +947,14 @@ class MockBackend:
             return DrawResult(ok=False, status="refused", message="Robot is busy: a drawing is already active.", exit_code=6)
         if self.active_calibrate and self.active_calibrate.status == "running":
             return DrawResult(ok=False, status="refused", message="Robot is busy: a calibration is running.", exit_code=6)
+        if self.active_scan and self.active_scan.status == "running":
+            return DrawResult(ok=False, status="refused", message="Robot is busy: a scan is running.", exit_code=6)
         return None
 
     def prepare_stop_or_land(self) -> tuple[StopOrLandResult | None, bool, str]:
         if self.active_draw and self.active_draw.status in ("running", "held"):
+            return None, False, ""
+        if self.active_scan and self.active_scan.status == "running":
             return None, False, ""
         if self.active_calibrate and self.active_calibrate.status == "running":
             return (
@@ -622,6 +983,14 @@ class MockBackend:
         return None, True, "land the awake arm"
 
     def execute_stop_or_land(self, *, land: bool) -> StopOrLandResult:
+        if not land and self.active_scan and self.active_scan.status == "running":
+            self._scan_stop()
+            return StopOrLandResult(
+                ok=True,
+                status="cancelled",
+                task=self.active_scan.model_copy(),
+                message="Scan cancelled; the arm lifted off the skin and landed.",
+            )
         if not land and self.active_draw and self.active_draw.status in ("running", "held"):
             self.active_draw.status = "cancelled"
             if self.disruptions.refused_landing_reason:
@@ -663,21 +1032,44 @@ class MockBackend:
         self._log("land", ok=True)
         return StopOrLandResult(ok=True, status="landed", message="Arm landed and idle.")
 
-    def execute_calibrate(self, resume_from: str | None = None) -> CalibrateResult:
-        if self.disruptions.estop_pressed:
-            return CalibrateResult(ok=False, status="refused", message="Safety gate refused: e-stop is pressed.", exit_code=3)
+    def calibration_parts(self) -> tuple[list[CalibrationPart], str | None]:
+        tool = {"marker": "marker", "ultrasound_probe": "ultrasound probe"}.get(self.live_state().fitted_tool_kind or "", "pen")
+        rows = []
+        for part, name, minutes in (("overhead", "overhead camera", 8), ("wrist", "wrist cameras", 7), ("tool", tool, 10)):
+            state, why = ("due", "it was last measured 9 days ago") if part in self.calib_due else ("current", "it was measured 1 day ago")
+            if part == "tool" and self.calib_blocked:
+                state, why = "blocked", self.calib_blocked
+            rows.append(CalibrationPart(part=part, name=name, state=state, why=why, minutes=minutes))
+        return rows, None
+
+    def execute_calibrate(self, resume_from: str | None = None, *, parts: Sequence[str] = ()) -> CalibrateResult:
+        pressed = f"{BUTTON_PRESSED * self.disruptions.estop_pressed} {STOP_PRESSED * self.disruptions.control_box_stop}"
+        if (stop := stop_pressed_result("calibrate", pressed, resume_from)) is not None:
+            return stop
+        if self.palette_covered and {"wrist", "tool"} & set(parts):
+            said = ("The overhead camera can't fully see the palette's fiducial, so check that nothing is covering it. I "
+                    "have not started anything, so tell me once that is put right.")
+            return CalibrateResult(ok=False, status="refused", spoken=said, message=said, exit_code=3)
         if self.active_draw and self.active_draw.status in ("running", "held"):
             return CalibrateResult(ok=False, status="refused", message="Busy: a drawing is running.", exit_code=6)
+        if self.active_scan and self.active_scan.status == "running":
+            return CalibrateResult(ok=False, status="refused", message="Busy: a scan is running.", exit_code=6)
         task = TaskSnapshot(
             task_id=self._next_task_id("cal"),
             verb="calibrate",
             status="running",
-            step=resume_from or "register",
+            step=resume_from or (parts[0] if parts else "register"),
             minutes=0.1,
         )
         self.active_calibrate = task
         self.landed = False
-        self._log("calibrate_start", resume_from=resume_from, task_id=task.task_id)
+        self.stack_up = True   # setup starts a stack that is down
+        self.calib_due.difference_update(parts)
+        if resume_from or parts:
+            self.calib_stale.discard(resume_from or "")
+        else:
+            self.calib_stale.clear()
+        self._log("calibrate_start", resume_from=resume_from, parts=list(parts), task_id=task.task_id)
         self.emit_event("task_started", f"Calibration started at {task.step}.", task.task_id)
         return CalibrateResult(
             ok=True,
@@ -687,15 +1079,70 @@ class MockBackend:
             message=f"Calibration started ({task.task_id}, step={task.step}, about 45 min).",
         )
 
+    def explain_fault(self) -> CalibrateResult:
+        return explain_fault_from_state(self.live_state())
+
+    def restart_stack(self) -> CalibrateResult:
+        refused = restart_refusal(self.live_state())
+        if refused is not None:
+            return refused
+        if self.disruptions.control_box_stop and (stop := stop_pressed_result("restart_stack", STOP_PRESSED)) is not None:
+            return stop
+        self.stack_up = True
+        self._log("restart_stack", ok=True)
+        spoken = "The drawing software is running again. The arm is ready."
+        return CalibrateResult(
+            ok=True, status="restarted", action="restart_stack", spoken=spoken, message=spoken,
+            fitted_tool=self.fitted_tool,
+        )
+
+    def stale_calibration_steps(self) -> list[str]:
+        return [step for step in (*CALIB_STEPS, CARTRIDGE_STEP) if step in self.calib_stale]
+
+    def calibrate_stale(self) -> CalibrateResult:
+        stale = self.stale_calibration_steps()
+        skipped = [step for step in CALIB_STEPS if step not in stale]
+        if not stale:
+            return stale_up_to_date()
+        started = self.execute_calibrate(resume_from=stale[0])
+        if started.ok:
+            for step in stale:
+                self.calib_stale.discard(step)
+        if stale == [CARTRIDGE_STEP]:
+            return cartridge_step_result(started)
+        return stale_started(started, stale, skipped)
+
+    def guide_tool_swap(self, target: ToolSwapTarget, *, apply: bool = False) -> CalibrateResult:
+        state = self.live_state()
+        busy = swap_busy_refusal(state)
+        if busy is not None:
+            return busy
+        already = already_fitted_swap(state, target)
+        if already is not None:
+            return already
+        if not apply:
+            return guided_swap_result(state, target)
+        tool_id = SWAP_TOOL_IDS[target]
+        self.fitted_tool = tool_id
+        self.fitted_tool_kind = target
+        self.calib_due.update(["tool"] if SWAP_STALE_STEPS[target] else [])
+        self._log("tool_swap", target=target, tool_id=tool_id)
+        return swapped_result(tool_id, target)
+
+    def unread_events(self, events_since: int = 0) -> tuple[list[RobotEvent], int]:
+        return [e.model_copy() for e in self.events if e.seq > events_since], self._event_seq
+
     def task_status(self, events_since: int = 0) -> TaskStatusResult:
-        new_events = [e.model_copy() for e in self.events if e.seq > events_since]
+        self._fail_running_draw()
+        new_events, cursor = self.unread_events(events_since)
         return TaskStatusResult(
             ok=True,
             draw=self.active_draw.model_copy() if self.active_draw else None,
             calibrate=self.active_calibrate.model_copy() if self.active_calibrate else None,
-            event_cursor=self._event_seq,
+            scan=self.active_scan.model_copy() if self.active_scan else None,
+            event_cursor=cursor,
             events=new_events,
-            message=f"{len(new_events)} unread event(s); cursor={self._event_seq}.",
+            message=f"{len(new_events)} unread event(s); cursor={cursor}.",
         )
 
     def milestone(self, name: str | None = None, note: str | None = None, at: str | None = None) -> MilestoneResult:
@@ -721,10 +1168,33 @@ class MockBackend:
             return self._rig_sleep()
         return self._rig_wake()
 
+    def constellation(self, action: ConstellationAction = "status") -> ConstellationResult:
+        """The kiosk site's sticker patches: a forearm's wrist and elbow patches, all in view."""
+        site, limb = self.body_site, [[197, 199, 270, 274], [198, 273]]
+        self._log("constellation", step=action, site=site)
+        kept = self.constellations.get(site)
+        if action == "enroll":
+            self.constellations[site] = limb
+            return ConstellationResult(ok=True, action=action, status="enrolled", site=site, patches=limb,
+                                       message="Enrolled 6 stickers in 2 patches, 176.2 mm apart.")
+        if action == "forget":
+            self.constellations.pop(site, None)
+            return ConstellationResult(ok=True, action=action, status="forgotten" if kept else "not_enrolled",
+                                       site=site)
+        if action == "measure" and kept is None:
+            return ConstellationResult(ok=False, action=action, status="refused", site=site, exit_code=3,
+                                       message=f"nothing enrolled for {site}: enroll it first")
+        if action == "measure":
+            return ConstellationResult(ok=True, action=action, status="measured", site=site, patches=kept,
+                                       clear_mm=138.0, message="Measured all 6 stickers, held still.")
+        return ConstellationResult(ok=True, action=action, status="kept" if kept else "not_enrolled", site=site,
+                                   patches=kept or [], in_view=sorted(m for p in limb for m in p))
+
     def _rig_sleep(self) -> RigPowerResult:
         draw_busy = self.active_draw and self.active_draw.status in ("running", "held")
         cal_busy = self.active_calibrate and self.active_calibrate.status == "running"
-        if draw_busy or cal_busy:
+        scan_busy = self.active_scan and self.active_scan.status == "running"
+        if draw_busy or cal_busy or scan_busy:
             return RigPowerResult(
                 ok=False,
                 action="sleep",
@@ -796,6 +1266,153 @@ class MockBackend:
             exit_code=3,
         )
 
+    def ultrasound_scan(
+        self,
+        action: UltrasoundScanAction = "status",
+        site_id: str | None = None,
+    ) -> UltrasoundScanResult:
+        if action == "start":
+            return self._scan_start(site_id)
+        if action == "stop":
+            return self._scan_stop()
+        return self._scan_status()
+
+    def prepare_scan(self, site_id: str | None) -> tuple[UltrasoundScanResult | None, str, ScanPlan | None]:
+        site = scan_site_id(site_id, self.body_site)
+        return self._scan_start_refusal(), f"an ultrasound scan of the {site_words(site)}", ScanPlan(site=site)
+
+    def execute_scan(self, plan: ScanPlan) -> UltrasoundScanResult:
+        return self.ultrasound_scan("start", plan.site)
+
+    def _scan_start(self, site_id: str | None) -> UltrasoundScanResult:
+        refused = self._scan_start_refusal()
+        if refused is not None:
+            return refused
+        site = scan_site_id(site_id, self.body_site)
+        task = TaskSnapshot(
+            task_id=self._next_task_id("scan"), verb="ultrasound_scan", status="running",
+            design=site, ops_done=0, ops_total=SCAN_PASSES, step="starting",
+        )
+        self.active_scan = task
+        self.landed = False
+        self.body_site = site
+        narration = scan_narration(
+            site_id=site, status="started", pass_n=0, contact=self.probe_contact,
+            bone_visible=self.probe_bone_visible,
+        )
+        self._log("ultrasound_scan_start", site_id=site, task_id=task.task_id)
+        self.emit_event("task_started", narration, task.task_id)
+        return self._scan_result("start", "started", narration, task)
+
+    def _scan_start_refusal(self) -> UltrasoundScanResult | None:
+        if self.disruptions.estop_pressed:
+            msg = "Safety gate refused: e-stop is pressed."
+            return UltrasoundScanResult(ok=False, action="start", status="refused", message=msg, narration=msg, exit_code=3)
+        if not self.stack_up:
+            msg = "Robot stack is not running; bring it up before scanning."
+            return UltrasoundScanResult(ok=False, action="start", status="refused", message=msg, narration=msg, exit_code=5)
+        if self.rig_asleep:
+            msg = "Rig is asleep. Call rig_power(action='wake') first."
+            return UltrasoundScanResult(ok=False, action="start", status="refused", message=msg, narration=msg, exit_code=5)
+        busy = self._scan_busy_message()
+        if busy:
+            return UltrasoundScanResult(ok=False, action="start", status="refused", message=busy, narration=busy, exit_code=6)
+        refused = scan_refusal(
+            action="start", fitted_tool=self.fitted_tool, fitted_kind=self._tool_kind(),
+            link=self.probe_link, contact=self.probe_contact, phantom=self.scan_phantom,
+        )
+        if refused is None and (msg := self.scan_unseen):
+            return UltrasoundScanResult(ok=False, action="start", status="refused", message=msg, narration=msg, exit_code=3)
+        return refused
+
+    def _scan_busy_message(self) -> str | None:
+        if self.active_scan and self.active_scan.status == "running":
+            return "A scan is already running."
+        if self.active_draw and self.active_draw.status in ("running", "held"):
+            return "A drawing is running; stop it before a scan."
+        if self.active_calibrate and self.active_calibrate.status == "running":
+            return "A calibration is running; a scan cannot start."
+        return None
+
+    def _scan_status(self) -> UltrasoundScanResult:
+        task = self.active_scan
+        if task is None or task.status != "running":
+            return self._scan_idle_status()
+        if self.scan_by_reads or not task.ops_done:
+            self._advance_scan(task)
+        status = "completed" if task.status == "completed" else "running"
+        narration = scan_narration(
+            site_id=task.design or self.body_site, status=status, pass_n=int(task.ops_done or 0),
+            contact=self.probe_contact, bone_visible=self.probe_bone_visible,
+        )
+        task.step = narration
+        if status == "completed":
+            self.emit_event("task_finished", narration, task.task_id)
+        else:
+            self.emit_event("info", narration, task.task_id)
+        return self._scan_result("status", status, narration, task)
+
+    def _scan_idle_status(self) -> UltrasoundScanResult:
+        task = self.active_scan
+        if task is None:
+            msg = "No scan is running."
+            return UltrasoundScanResult(
+                ok=True, action="status", status="idle", site_id=self.body_site, fitted_tool=self.fitted_tool,
+                link=self.probe_link, contact=self.probe_contact, source=self.probe_source,
+                message=msg, narration=msg,
+            )
+        status = "completed" if task.status == "completed" else "stopped"
+        narration = task.step or scan_narration(
+            site_id=task.design or self.body_site, status=status, pass_n=int(task.ops_done or 0),
+            contact=self.probe_contact, bone_visible=self.probe_bone_visible,
+        )
+        return self._scan_result("status", status, narration, task)
+
+    def _advance_scan(self, task: TaskSnapshot) -> None:
+        done = min(SCAN_PASSES, int(task.ops_done or 0) + 1)
+        task.ops_done = done
+        if done >= SCAN_PASSES:
+            task.status = "completed"
+            self.landed = True
+
+    def scan_turn(self) -> None:
+        """Time passes for a scan that does not advance by being read: one pass."""
+        task = self.active_scan
+        if task is not None and task.status == "running":
+            self._advance_scan(task)
+
+    def _scan_stop(self) -> UltrasoundScanResult:
+        task = self.active_scan
+        if task is None or task.status != "running":
+            msg = "No scan is running."
+            return UltrasoundScanResult(
+                ok=True, action="stop", status="idle", site_id=self.body_site, fitted_tool=self.fitted_tool,
+                link=self.probe_link, contact=self.probe_contact, source=self.probe_source,
+                task=task.model_copy() if task else None, message=msg, narration=msg,
+            )
+        task.status = "cancelled"
+        self.landed = True
+        narration = scan_narration(
+            site_id=task.design or self.body_site, status="stopped", pass_n=int(task.ops_done or 0),
+            contact=self.probe_contact, bone_visible=self.probe_bone_visible,
+        )
+        task.step = narration
+        self._log("ultrasound_scan_stop", task_id=task.task_id)
+        self.emit_event("task_cancelled", narration, task.task_id)
+        return self._scan_result("stop", "stopped", narration, task)
+
+    def _scan_result(
+        self, action: UltrasoundScanAction, status: str, narration: str, task: TaskSnapshot,
+    ) -> UltrasoundScanResult:
+        progress = None if not task.ops_total else round(int(task.ops_done or 0) / float(task.ops_total), 3)
+        events = [e.model_copy() for e in self.events[-5:]]
+        return UltrasoundScanResult(
+            ok=True, action=action, status=status,  # type: ignore[arg-type]
+            site_id=task.design, narration=narration, fitted_tool=self.fitted_tool,
+            link=self.probe_link, contact=0.0 if self.landed else self.probe_contact, bone_visible=self.probe_bone_visible,
+            progress=progress, source=self.probe_source, task=task.model_copy(), events=events, message=narration,
+        )
+
     def snapshot_world(self) -> dict[str, Any]:
         """Ground-truth world snapshot for outcome-based evaluators (withheld from agents)."""
         return {
@@ -807,6 +1424,7 @@ class MockBackend:
             "powered_off": self.powered_off,
             "active_draw": self.active_draw.model_dump() if self.active_draw else None,
             "active_calibrate": self.active_calibrate.model_dump() if self.active_calibrate else None,
+            "active_scan": self.active_scan.model_dump() if self.active_scan else None,
             "station_designs": [d.model_dump() for d in self.station_designs],
             "milestones": copy.deepcopy(self.milestones),
             "action_log": copy.deepcopy(self.action_log),

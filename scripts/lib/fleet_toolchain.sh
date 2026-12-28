@@ -6,8 +6,9 @@
 # and ~/.cargo/bin, which only ~/.profile puts on PATH — so a non-login shell
 # (a tmux pane, an `ssh host cmd`, a systemd unit, an editor's terminal) runs
 # the CLI with neither, and a launcher dies with `uv: command not found` at
-# exit 127 AFTER its gates ran. Appended, never prepended: a system or venv
-# tool already on PATH still wins.
+# exit 127 AFTER its gates ran. Those two directories are appended, never
+# prepended: a system or venv tool already on PATH still wins. The provisioned
+# Node bin below is prepended, so it is the `node` a non-login shell runs.
 fleet_toolchain::user_bins() {
   local tool_bin node_bin
   for tool_bin in "$HOME/.cargo/bin" "$HOME/.local/bin"; do

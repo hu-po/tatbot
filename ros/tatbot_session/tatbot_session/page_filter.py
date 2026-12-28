@@ -67,7 +67,8 @@ class PageFilter:
                  grad_prior=0.2, hold_m=0.003, gate=7.0, confirm_m=0.0015, apart_m=0.003, open_m=0.003,
                  open_rad=0.05, cap_m=0.060, cameras=1, view_m=0.003, view_m_min=0.0001, view_sd_m=0.00015,
                  stop_s=1.0, move_n=3, move_m=0.0015, move_rad=0.03, wrist_n=4, pull_gate=13.8, moving_m=0.003,
-                 turn_gate_rad=0.08, turn_rad=0.03, move_markers=1, move_rms_m=0.0014, stroke_stop_m=0.0):
+                 turn_gate_rad=0.08, turn_rad=0.03, move_markers=1, move_rms_m=0.0014, stroke_stop_m=0.0,
+                 max_anchors=16, between_gate=20.0):
         extra = 2 * int(cameras) if cameras > 1 else 0   # the stop's error (2), each further camera's offset (2)
         self.c, self.n, self.views = np.asarray(centre, float), CAMERAS + extra, CAMERAS + 2
         self.q = np.r_[np.array([drift_m_min, drift_m_min, turn_rad_min, arm_m_min, arm_m_min, *[arm_grad_min] * 4]) ** 2,
@@ -90,11 +91,15 @@ class PageFilter:
         self.t = None
         self.held = None
         self.loose = None         # (t, its jump): a far reading too loose to decide a move; it stops a stroke
+        self.loose_turn = None    # (t, the sheet's turn): one watch() read past turn_gate_rad; it stops a stroke
         self.last_turned = False
+        self.last_muted = False   # True when the last add() was muted for markers < move_markers
         self.samples: list = []   # the wrist readings taken: (t, u, r)
         self.follow = np.eye(3)   # a snapshot's: the page's follows since setup when it was taken
         self._base_n = self.n
         self._anchors: dict[float, int] = {}
+        self.max_anchors = int(max_anchors)
+        self.between_gate = float(between_gate)
 
     # --- the model ---------------------------------------------------------------------------------------------------
     def _parts(self, x, u, follow) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -177,11 +182,12 @@ class PageFilter:
         shows (a pull, a second view) is judged and taken on a stop's noise. An optional `yaw` (rad) is applied via
         `turn()` only once the reading is accepted ('added' or 'moved'), never when 'held'."""
         self.last_turned = False
+        self.last_muted = False   # True when the last add() was muted for markers < move_markers
         self.to(t)
         u, r, follow = np.asarray(u, float), np.asarray(r, float), np.eye(3) if follow is None else np.asarray(follow)
         stop = self.floor ** 2 + (self.k * rms) ** 2 / max(markers, 1) + (0.0 if check else self.hold ** 2)
         var = stop + (self.moving ** 2 if moving else 0.0)
-        shared_stop = self.n > CAMERAS and not moving
+        shared_stop = self._base_n > CAMERAS and not moving
         cov_r = np.eye(2) * (self._at_stop(t, var) if shared_stop else var)
         jac, y = self._reading_jac_y(u, r, follow, camera, shared_stop)
         s, still = jac @ self.P @ jac.T + cov_r, np.eye(2) * (var - stop)
@@ -202,9 +208,12 @@ class PageFilter:
                 and np.linalg.eigvalsh(stop_cov)[-1] < self.moving ** 2):
             gate_cov = stop_cov
         outlier = check and float(y @ np.linalg.solve(gate_cov, y)) > self.gate
+        self.last_muted = False
         if outlier and mute:
             if markers >= self.move_markers:
                 self.loose = (t, y)
+            else:
+                self.last_muted = True
             return "held"
         if check and (pull := self._pulls(y, stop_cov)) is not None:   # the sheet moved: opened to it, taken whole
             if self._commit_turn(t, yaw, follow):
@@ -222,6 +231,50 @@ class PageFilter:
         self.samples.append((t, u, r))
         self.held = self.loose = None
         return "added"
+
+    def watch(self, t: float, u, r, check: bool = True, *, rms: float, markers: int, follow=None, camera: int = 0,
+              moving: bool = True, yaw: float | None = None) -> str | None:
+        """Protective wrist-displacement and turn check without fusing into the pose estimate (e.g. non-flying
+        DESCEND/SETTLE). Records `self.loose = (t, y)` and returns 'held' when an eligible checked reading lies past
+        the outlier gate; else, for a `yaw` past turn_gate_rad from the filter's sheet (the turn add() would take),
+        records `self.loose_turn = (t, the sheet's turn it read)` and returns 'held'; returns None otherwise. Never
+        mutates x, P, t, samples, recent, or held."""
+        self.last_muted = False
+        u, r = np.asarray(u, float), np.asarray(r, float)
+        follow = np.eye(3) if follow is None else np.asarray(follow, float)
+        if check and self._watch_outlier(t, u, r, rms, markers, follow, camera, moving):
+            return "held"
+        if yaw is not None:
+            read = float(yaw) + _yaw(follow)
+            if abs((read - self.x[2] + np.pi) % (2 * np.pi) - np.pi) > self.turn_gate:
+                self.loose_turn = (t, read)
+                return "held"
+        return None
+
+    def _watch_outlier(self, t: float, u, r, rms: float, markers: int, follow, camera: int, moving: bool) -> bool:
+        """watch()'s positional gate: True (recording `loose` unless muted) when the reading lies past add()'s gate."""
+        jac, y = self._reading_jac_y(u, r, follow, camera, shared_stop=False)
+        stop = self.floor ** 2 + (self.k * rms) ** 2 / max(markers, 1)
+        var = stop + (self.moving ** 2 if moving else 0.0)
+        p = self.P
+        if self.t is not None and t > self.t:
+            dt = t - self.t
+            keep = np.exp(-dt / self.bias_s)
+            phi = np.r_[np.ones(9), [keep] * 3, np.ones(self.n - CAMERAS)]
+            p = self.P * np.outer(phi, phi) + np.diag(self.q * dt)
+            p[BIAS, BIAS] += np.diag(self.bias * (1 - keep ** 2))
+        s = jac @ p @ jac.T + np.eye(2) * var
+        stop_cov = s - np.eye(2) * (var - stop)
+        mute = markers < self.move_markers or rms > self.move_rms
+        gate_cov = (stop_cov if (moving and not mute and markers >= 2 and 0 < self.stroke_stop_m < np.linalg.norm(y)
+                                 and np.linalg.eigvalsh(stop_cov)[-1] < self.moving ** 2) else s)
+        if float(y @ np.linalg.solve(gate_cov, y)) <= self.gate:
+            return False
+        if markers < self.move_markers:
+            self.last_muted = True
+            return True
+        self.loose = (t, y)
+        return True
 
     # A wrist reading is the residual at one point: a sheet's turn shows only as readings at several. On the rig
     # (2026-11-12) a holder pushed 17 mm and turned 13 deg was followed by its slide at the first hover, the stroke
@@ -284,7 +337,7 @@ class PageFilter:
 
     def _read(self, u, follow, jac) -> np.ndarray:
         """What a reading at u is predicted to read: the residual, plus its camera's offset (jac's own columns)."""
-        return self._residual(self.x, u, follow)[0] + jac[:, CAMERAS:] @ self.x[CAMERAS:]
+        return self._residual(self.x, u, follow)[0] + jac[:, CAMERAS:self._base_n] @ self.x[CAMERAS:self._base_n]
 
     def _one_move(self, u, y, held) -> bool:
         """This jump and the held one are one rigid move of the sheet: it keeps their points' distance."""
@@ -319,9 +372,14 @@ class PageFilter:
 
     def anchor(self, t: float) -> None:
         """Pin a delayed copy of the sheet state at `t` so a later `between(t, t1, move, cov)` ties `t` to `t1`."""
-        self.to(t)
         if t in self._anchors:
             return
+        if self.t is not None and t < self.t:
+            raise ValueError(f"anchor time t ({t}) precedes filter time ({self.t})")
+        self.to(t)
+        if self.max_anchors > 0:
+            while len(self._anchors) >= self.max_anchors:
+                self.drop_anchor(min(self._anchors))
         col = self.n
         self._anchors[t] = col
         self.x = np.r_[self.x, self.x[SHEET]]
@@ -334,19 +392,56 @@ class PageFilter:
         self.P = p
         self.n = col + 3
 
-    def between(self, t0: float, t1: float, move, cov) -> None:
-        """A relative SE(2) motion `move` (3x3, setup page metres) of the sheet from `t0` to `t1` with 3x3 `cov`."""
+    def drop_anchor(self, t: float) -> bool:
+        """Marginalize out the anchored sheet state at `t`. Returns True when removed, False if absent."""
+        if t not in self._anchors:
+            return False
+        col = self._anchors.pop(t)
+        keep = np.r_[np.arange(col), np.arange(col + 3, self.n)]
+        self.x = self.x[keep]
+        self.q = self.q[keep]
+        self.P = self.P[np.ix_(keep, keep)]
+        self.n -= 3
+        for key, idx in list(self._anchors.items()):
+            if idx > col:
+                self._anchors[key] = idx - 3
+        return True
+
+    @staticmethod
+    def _validate_between_inputs(move, cov) -> tuple[np.ndarray, np.ndarray]:
+        move_arr = np.asarray(move, float)
+        if move_arr.shape != (3, 3) or not np.all(np.isfinite(move_arr)):
+            raise ValueError(f"move must be a finite (3, 3) matrix, got shape {move_arr.shape}")
+        cov_r = np.asarray(cov, float)
+        if cov_r.ndim == 1:
+            if cov_r.shape != (3,):
+                raise ValueError(f"1D cov must have shape (3,), got {cov_r.shape}")
+            cov_r = np.diag(cov_r)
+        elif cov_r.shape != (3, 3):
+            raise ValueError(f"cov must have shape (3,) or (3, 3), got {cov_r.shape}")
+        if not np.all(np.isfinite(cov_r)) or not np.allclose(cov_r, cov_r.T, atol=1e-12):
+            raise ValueError("cov must be finite and symmetric")
+        if float(np.linalg.eigvalsh(cov_r)[0]) <= 0.0:
+            raise ValueError("cov must be positive definite")
+        return move_arr, cov_r
+
+    def between(self, t0: float, t1: float, move, cov, *, gate: bool = True) -> bool:
+        """A relative SE(2) motion `move` (3x3, setup page metres) of the sheet from `t0` to `t1` with 3x3 `cov`.
+        Returns True when accepted into the filter, False when rejected by the NIS outlier gate."""
         if t0 not in self._anchors:
             raise KeyError(f"no anchored sheet state at t0={t0}")
         if t1 < t0:
             raise ValueError(f"t1 ({t1}) must be >= t0 ({t0})")
+        if self.t is not None and t1 < self.t:
+            raise ValueError(f"t1 ({t1}) precedes filter time ({self.t})")
+        move_arr, cov_r = self._validate_between_inputs(move, cov)
         self.to(t1)
         col = self._anchors[t0]
         x0, x1 = self.x[col:col + 3], self.x[SHEET]
         dth = float(x1[2] - x0[2])
         r_dth = _rot(dth)
         pred_xy = x1[:2] - r_dth @ x0[:2]
-        z = np.r_[_apply(move, self.c)[0] - self.c, _yaw(move)]
+        z = np.r_[_apply(move_arr, self.c)[0] - self.c, _yaw(move_arr)]
         y = z - np.r_[pred_xy, dth]
         y[2] = (y[2] + np.pi) % (2 * np.pi) - np.pi
         jac = np.zeros((3, self.n))
@@ -356,10 +451,13 @@ class PageFilter:
         jac[:2, col:col + 2] = -r_dth
         jac[:2, col + 2] = r_dth @ J @ x0[:2]
         jac[2, col + 2] = -1.0
-        cov_r = np.asarray(cov, float)
-        if cov_r.ndim == 1:
-            cov_r = np.diag(cov_r)
+        if gate and self.between_gate > 0.0:
+            s = jac @ self.P @ jac.T + cov_r
+            nis = float(y @ np.linalg.solve(s, y))
+            if nis > self.between_gate:
+                return False
         self._update(y, jac, cov_r)
+        return True
 
     def _clear_anchors(self) -> None:
         if not self._anchors:
@@ -383,7 +481,7 @@ class PageFilter:
         keep, views = self.P[ARM, ARM], self.P[CAMERAS:, CAMERAS:]
         self.P = np.diag(np.r_[self.setup, np.zeros(6), self.bias, np.zeros(self.n - CAMERAS)])
         self.P[ARM, ARM], self.P[CAMERAS:, CAMERAS:] = keep, views
-        self.held = self.loose = None
+        self.held = self.loose = self.loose_turn = None
 
     def retracked(self, sheet_m: float, sheet_rad: float) -> None:
         """The page in use carried onto the sheet where the overhead's markers read it moved (ArmExecutor._retrack),
@@ -394,7 +492,7 @@ class PageFilter:
             self.x[part], self.P[part, :], self.P[:, part] = 0.0, 0.0, 0.0
         self.P[SHEET, SHEET] = np.diag([sheet_m ** 2, sheet_m ** 2, sheet_rad ** 2])
         self.P[BIAS, BIAS] = np.diag(self.bias)
-        self.stop, self.far, self.recent, self.held, self.loose = None, [], [], None, None
+        self.stop, self.far, self.recent, self.held, self.loose, self.loose_turn = None, [], [], None, None, None
 
     # --- the tracker's -----------------------------------------------------------------------------------------------
     def jump(self, after: float = -np.inf) -> float:

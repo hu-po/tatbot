@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import pytest
-from idle import DEFAULT_IDLE_STOP_S, IdleStop, idle_stop_seconds  # noqa: E402
+from idle import DEFAULT_IDLE_STOP_S, IdleStop, idle_stop_seconds
 
 
 class Clock:

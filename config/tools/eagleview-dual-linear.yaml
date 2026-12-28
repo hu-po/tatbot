@@ -1,0 +1,133 @@
+# EagleView dual-head wireless ultrasound probe with its LINEAR head (7.5/10 MHz, 40 mm array) facing the
+# skin, in the xArm ultrasound probe module (cad/xarm-ultrasound-mount-v2). The same probe turned end for end
+# is eagleview-dual-convex: one body, two tools, the way two cartridges of one machine are. Fit the one whose
+# head faces out (`tatbot ros cartridge fit`).
+#
+# NOMINAL, NOT MEASURED. The probe is SonoStar's CProbe type CL housing as EagleView sells it. Its geometry
+# here is the seller's 156 x 60 x 20 mm and 260 g plus a planform traced from the maker's FCC photographs,
+# and the holder's CAD places the face. The holder README lists every source; replace the numbers with
+# the bench measurements when the probe is fitted.
+#
+# Wireless: no cable to route. The stack has no switch on it: the robot only carries and places it, and the
+# images come from the probe's own Wi-Fi link.
+schema_version: 2
+mount: tool_mount
+hub_module: probe   # cad/xarm-ultrasound-mount-v2 on the hub's tool port, in this tool's URDF block
+wrist_gauge: false   # the wrist gauge pins a pen's tip; the lens has none: the page height comes from touches
+tool_id: eagleview-dual-linear
+kind: ultrasound_probe
+substrate: silicon_skin
+display_name: "EagleView dual-head wireless ultrasound, linear head"
+body: "EagleView dual-head wireless ultrasound probe in the hub's ultrasound probe module"
+cartridge: "linear head, 7.5/10 MHz, 40 mm array"
+prompt_phrase: "with the ultrasound probe's linear head"
+
+# [z_m, radius_m] along the tool axis, z = 0 at the tool mount frame, +z toward the face. Not the probe's
+# outline but the radius about the axis that encloses the probe and the holder's jaws and plate, from the
+# holder generator's tool_profile_m (2026-12-18): the planner's capsules sweep this, and a flat 66 x 20 mm
+# body is a wide cylinder about its own axis. The convex end is behind the mount frame, the widest stretch
+# is the jaws and plate around the probe's waist, and the profile ends at the linear lens's centre, 197 mm
+# from the flange.
+profile: [
+  [-0.0543, 0.0126],
+  [-0.0533, 0.0168],
+  [-0.0523, 0.0228],
+  [-0.0503, 0.0274],
+  [-0.0483, 0.0309],
+  [-0.0463, 0.0331],
+  [-0.0223, 0.0497],
+  [-0.0043, 0.0565],
+  [-0.0033, 0.0622],
+  [ 0.0467, 0.0304],
+  [ 0.0537, 0.0339],
+  [ 0.0837, 0.0306],
+  [ 0.0917, 0.0272],
+  [ 0.0977, 0.0236],
+  [ 0.1017, 0.0236]
+]
+tip_mesh: null
+segment_colors: [
+  "0.03 0.03 0.035 1",
+  "0.03 0.03 0.035 1",
+  "0.03 0.03 0.035 1",
+  "0.03 0.03 0.035 1",
+  "0.03 0.03 0.035 1",
+  "0.03 0.03 0.035 1",
+  "0.2 0.2 0.22 1",
+  "0.2 0.2 0.22 1",
+  "0.2 0.2 0.22 1",
+  "0.03 0.03 0.035 1",
+  "0.03 0.03 0.035 1",
+  "0.03 0.03 0.035 1",
+  "0.03 0.03 0.035 1",
+  "0.07 0.07 0.08 1"
+]
+
+# The module itself (spine, plate, jaws, root) is `hub_module`'s meshes, in this tool's URDF block on the hub's
+# tool port (scripts/lib/hub_layout.py). NOT MODELLED: the flat probe's real outline
+# (the sim's handpiece mesh carries it).
+
+# The working point is the centre of the linear lens on the probe's end face. Its 40 mm array runs along the
+# mount frame's x (the probe's width), its elevation along y (the probe's thickness). The probe sits back
+# face out: on the hub's +x port, as fitted 2026-12-19 (a half turn from the -x port it was drawn on), its
+# label and charging coil face -y, so its charging pad lies on it in the module, and its front
+# face (button, LEDs, display) faces +y, onto the module's plate, the button over the plate's slot. The nub
+# is on the left when facing the button with the flat lens down, on tool -x in this mount.
+contact: true
+
+body_color: "0.03 0.03 0.035 1"
+tip_color: "0.07 0.07 0.08 1"
+
+# The seller's figure for the probe alone; other listings give 230-308 g. Not weighed.
+mass_kg: 0.260
+com_z_m: null
+
+# The whole load on the xArm's flange with the probe fitted (tatbot_description.tool_payload), link 7 frame: the
+# marker's hub estimate (kasimir-felt-marker, 577 g) less the V8 frame and jaw (56 g on +x) and the marker (20 g),
+# plus the probe module and its jaw at 60% of solid PETG, their screws and inserts, and the probe (0.38 kg
+# together, its middle 113 mm from the flange, on the hub's +x port as fitted 2026-12-19). Not weighed or identified.
+payload:
+  mass_kg: 0.878
+  com_m: [-0.0075, 0.0008, 0.069]
+
+# Wide: the face is CAD, not a measured seat, and the probe sits in compliant liner strips.
+tip_tolerance_m: 0.030
+seat_tolerance_deg: 15.0
+
+# --- ink supply -------------------------------------------------------------
+# An ultrasound probe deposits nothing and never dips. Work that needs an ink supply is refused with this
+# tool fitted (ink_spec.require_supply).
+ink:
+  mode: none
+
+# Station-probe touch model for the flat acoustic lens (tatbot_calib.flat_lens). The face is soft plastic, so
+# `tatbot ros calib run` makes four light touches on it and no more. They measure its length and its lean along
+# the array. Across its axis a flat face shows no middle, so that offset stays as installed.
+calibration:
+  contact_reference: lens_face
+  accuracy_profile: flat-lens
+  face_kind: flat_lens
+  lens_chord_x_m: 0.040
+  lens_width_y_m: 0.008    # a photo estimate (the holder's README)
+  apex_clearance_m: 0.015
+
+# --- ultrasound -------------------------------------------------------------
+# For the ultrasound node (tatbot_ultrasound_node.fitted): the head this tool puts on the skin, and the side of
+# the mount frame's x axis the probe's orientation mark faces ("+x" or "-x"). The node's picture frame hangs
+# under xarm/tcp: line 0 is at the mark, so a mark on +x turns it a half turn about z and -x leaves it; the
+# bench confirms with a touch at the mark end showing in column 0. This identifies direction only, not the lens position.
+ultrasound:
+  head: linear
+  mark_side: "-x"  # Two alternating end-touch pairs on the linear head put the nub at line 0.
+  model: SX-8CT     # the model code the probe shows (its SSID's first word), which picks the link the node speaks
+
+measured:
+  status: assumed
+  utc: 2026-12-14
+  method: "holder CAD (cad/xarm-ultrasound-mount-v2) around the published envelope and an FCC-photo planform"
+  note: |
+    Nothing here has touched the probe. The holder grips the waist between two V-jaws whose flanks
+    set the probe along its axis, so the face's distance from the flange follows from the waist's
+    position on the body; the photographs put the waist's middle 80 mm from the linear end. Measure
+    the fitted face from the flange, its tilt, the assembly's mass and its balance point, then replace
+    the profile's last rows, the payload and this record.

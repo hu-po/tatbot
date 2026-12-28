@@ -29,6 +29,10 @@ CURVED_MOUNT_PAGE = np.array(
     ],
     dtype=float,
 )
+# The overhead camera on its pole when this ring was set (the rig's keep-outs of 2026-12-08), 34 deg off its normal.
+# From its boom (2026-12-18) the camera hangs 12 deg off it, and at 10 of the 11 ring heights no heading clear of its
+# view keeps the ready margins: the occlusion choice is tested with the pole's.
+RING_OVERHEAD_M = np.array([0.7698, 0.2156, 0.3815])
 DIP_ROTATION = np.array(
     [
         [np.sqrt(0.5), np.sqrt(0.5), 0.0],
@@ -370,6 +374,7 @@ def test_leaned_heading_filters_leaned_roll_before_square_headroom():
 
 @pytest.fixture(scope="module")
 def _ring_overhead_env():
+    """The ring's kinematics, RING_OVERHEAD_M, and a guard on the rig's keep-outs as they stand."""
     pytest.importorskip("pinocchio")
     from tatbot_description import robot_description
     from tatbot_motion import collision
@@ -379,12 +384,10 @@ def _ring_overhead_env():
     kin = Kinematics(robot_description(root, arms=("xarm",)), "xarm")
     motion = yaml.safe_load((root / "ros/tatbot_motion/config/motion.yaml").read_text())
     stack = yaml.safe_load((root / "ros/tatbot_bringup/config/stack.yaml").read_text())
-    obstacles = yaml.safe_load((root / "config/sim2/rig-scene-obstacles.yaml").read_text())
-    overhead_base = np.asarray(obstacles["overhead_camera_m"], float)
     _, keepouts = collision.load_keepouts(root / "config/sim2/rig-scene-obstacles.yaml", inflate=False)
     guard = collision.Guard.from_registrations(root, {"xarm": np.eye(4)}, motion, {"xarm": REST})
     guard.set_keepouts(keepouts)
-    return root, kin, motion, stack, overhead_base, guard
+    return root, kin, motion, stack, RING_OVERHEAD_M, guard
 
 
 @pytest.mark.parametrize("dz_mm", tuple(range(-5, 6)))
@@ -563,3 +566,91 @@ def test_go_ready_high_keeps_later_ready_moves_on_35_deg_branch_on_curved_ring(_
     q60_second = io.measured().copy()
     assert float(np.max(np.abs(q60_second - q60_first))) < 0.05
     assert not any("another IK branch" in text for _, _, text in node.events)
+
+
+# Post-tilt (8 deg) curved half-v5 fitted pages (8-marker without tag 257 and 9-marker with tag 257) where 45 deg
+# (least/roll ~0.162 rad, overhead alignment ~0.22) and 135 deg (~0.167/0.160 rad, overhead alignment ~0.98) tie
+# within HEADING_TIE_RAD below both ROLL_MARGIN_RAD and PREFER_MARGIN_RAD.
+HALF_V5_TILT_8_PAGE = np.array(
+    [
+        [-0.00021649349228791147, 0.9903087342592318, -0.1388832746605818, 0.39984208451258696],
+        [-0.9999818116098415, 0.0006227139197109222, 0.005999056331948695, -7.336242166935958e-05],
+        [0.00602740243118812, 0.13888204735405155, 0.9902905873240841, -0.0162429557797856],
+        [0.0, 0.0, 0.0, 1.0],
+    ],
+    dtype=float,
+)
+HALF_V5_TILT_9_PAGE = np.array(
+    [
+        [0.0004228069240061185, 0.9900836164851178, -0.14047865888474287, 0.39987919622295864],
+        [-0.9999965036670494, 0.0007853102991968458, 0.0025250626548960005, -7.2479565292073e-05],
+        [0.0026103425028505007, 0.1404771001106049, 0.9900804868577769, -0.01631001617908789],
+        [0.0, 0.0, 0.0, 1.0],
+    ],
+    dtype=float,
+)
+
+
+def test_leaned_heading_stays_overhead_clear_on_tilted_half_v5_for_both_8_and_9_marker_fits(_ring_overhead_env):
+    """On tilted curved half-v5, both 8-marker and 9-marker fits select the overhead-clear 45 deg heading
+    (alignment ~0.22 <= OVERHEAD_CLEAR_DOT) instead of flipping to the overhead-occluding 135 deg heading
+    (alignment ~0.98) on a 5 mrad roll tie-break, while keeping upright posture and healthy square roll."""
+    import json
+
+    root, kin, motion, _, _, _ = _ring_overhead_env
+    # Intentionally read overhead_base from overhead-registration.json (the calibrated D555 registration used
+    # on half-v5) rather than _ring_overhead_env's ring camera (RING_OVERHEAD_M).
+    reg = json.loads((root / "config/sim2/overhead-registration.json").read_text())
+    overhead_base = np.linalg.inv(np.asarray(reg["world_from_arm_base"], float))[:3, 3]
+    standoff_m = float(motion["approach"]["standoff_m"])
+    clear_m = [0.09, 0.134]
+    roll = kin.arm_model.wrist[-1]
+
+    # Without overhead_base, the 8-marker fit prefers 135 deg by 5 mrad of leaned roll.
+    no_oh = ready.pen_heading(
+        kin, HALF_V5_TILT_8_PAGE, clear_m, standoff_m, POSTURE_TARGET, prefer=None, lean_rad=ready.LEAN_RAD
+    )
+    assert np.degrees(ready.heading_yaw(HALF_V5_TILT_8_PAGE, no_oh)) == pytest.approx(135.0, abs=1.0)
+
+    for label, page in (("8-marker", HALF_V5_TILT_8_PAGE), ("9-marker", HALF_V5_TILT_9_PAGE)):
+        heading = ready.pen_heading(
+            kin, page, clear_m, standoff_m, POSTURE_TARGET, prefer=None, lean_rad=ready.LEAN_RAD,
+            overhead_base=overhead_base,
+        )
+        assert heading is not None, label
+        assert np.degrees(ready.heading_yaw(page, heading)) == pytest.approx(45.0, abs=1.0), label
+        overhead_dir = ready._overhead_plane_dir(page, overhead_base)
+        assert overhead_dir is not None
+        assert float(heading[:3, 0] @ overhead_dir) <= ready.OVERHEAD_CLEAR_DOT, label
+
+        q60 = ready.solve_ik_seeded(
+            kin, geometry.tool_down_pose(page, [0.0, 0.0], ex_mod.ArmExecutor.READY_HIGH_M, heading), POSTURE_TARGET
+        )
+        q10 = ready.solve_ik_seeded(
+            kin, geometry.tool_down_pose(page, [0.0, 0.0], standoff_m, heading), q60
+        )
+        assert abs(float(q60[0])) < 0.5
+        for q in (q60, q10):
+            j7_margin = float(min(q[roll] - kin.lower[roll], kin.upper[roll] - q[roll]))
+            assert j7_margin >= ready.ROLL_MARGIN_RAD, label
+
+
+def test_solve_ik_native_returns_writable_array():
+    """Native pybind11 Eigen views are read-only; solve_ik and solve_ik_5dof must return writable copies."""
+    q_ro = np.array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7], dtype=float)
+    q_ro.setflags(write=False)
+    res = SimpleNamespace(ok=True, q=q_ro, err_m=0.0, err_rad=0.0)
+    kin = SimpleNamespace(
+        arm_model=XARM,
+        _native=SimpleNamespace(
+            solve_ik=lambda *a: res,
+            solve_ik_5dof=lambda *a: res,
+        ),
+    )
+    q6 = ready.solve_ik(kin, np.eye(4), REST)
+    q5 = ready.solve_ik_5dof(kin, np.eye(4), REST)
+    for q in (q6, q5):
+        assert q.flags.writeable
+        q[0] = -0.25
+        assert q[0] == pytest.approx(-0.25)
+    assert q_ro[0] == pytest.approx(0.1)

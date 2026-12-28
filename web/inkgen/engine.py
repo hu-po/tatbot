@@ -24,11 +24,26 @@ from contracts import (
     result_document,
 )
 
-__all__ = ["Engine", "EngineError", "check_request", "default_device", "png_result", "resolve_revision", "zero_gpu_active"]
+__all__ = ["Engine", "EngineError", "check_request", "default_device", "hub_offline", "png_result",
+           "resolve_revision", "zero_gpu_active"]
+
+_OFFLINE_TRUE = frozenset({"1", "t", "true", "yes"})
 
 
 class EngineError(RuntimeError):
     """The model could not be loaded or could not draw."""
+
+
+def hub_offline(env: dict[str, str] | os._Environ | None = None) -> bool:
+    """True when this process must not call Hugging Face Hub.
+
+    `HF_HUB_OFFLINE`, `TRANSFORMERS_OFFLINE` and `TATBOT_STATION_OFFLINE` each
+    count when set to 1/t/true/yes. The station launcher sets the first and last
+    so a kiosk start never downloads weights at runtime.
+    """
+    environment = os.environ if env is None else env
+    return any((environment.get(key) or "").strip().lower() in _OFFLINE_TRUE
+               for key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "TATBOT_STATION_OFFLINE"))
 
 
 def png_result(image, request: GenerationRequest, *, started: float, device: str) -> tuple[bytes, dict]:
@@ -74,13 +89,13 @@ def resolve_revision(model: str, revision: str | None = None) -> str | None:
     """
     if revision:
         return revision
-    if os.path.isdir(model):
+    if os.path.isdir(model) or hub_offline():
         return None
     try:
         from huggingface_hub import model_info
 
         return str(model_info(model).sha or "") or None
-    except Exception:  # noqa: BLE001 - any Hub or network failure is "unknown"
+    except Exception:
         return None
 
 
@@ -122,11 +137,14 @@ class Engine:
             except ImportError as exc:  # pragma: no cover - depends on the host
                 raise EngineError(f"the generation dependencies are not installed: {exc}") from exc
             try:
-                pipe = ZImagePipeline.from_pretrained(
-                    self.settings.model, torch_dtype=torch.bfloat16,
-                    **({"revision": self.settings.model_revision} if self.settings.model_revision else {}))
+                load_kw: dict = {"torch_dtype": torch.bfloat16}
+                if self.settings.model_revision:
+                    load_kw["revision"] = self.settings.model_revision
+                if hub_offline():
+                    load_kw["local_files_only"] = True
+                pipe = ZImagePipeline.from_pretrained(self.settings.model, **load_kw)
                 pipe.to(self.device)
-            except Exception as exc:  # noqa: BLE001 - surfaced as one refusal
+            except Exception as exc:
                 raise EngineError(f"could not load {self.settings.model}: {exc}") from exc
             pipe.set_progress_bar_config(disable=True)
             self._pipe = pipe
@@ -152,7 +170,7 @@ class Engine:
             return pipe(prompt=request.prompt, height=settings.height, width=settings.width,
                         num_inference_steps=settings.steps, guidance_scale=settings.guidance,
                         generator=generator).images[0]
-        except Exception as exc:  # noqa: BLE001 - one refusal, not a traceback
+        except Exception as exc:
             raise EngineError(f"generation failed: {exc}") from exc
 
     def generate(self, request: GenerationRequest) -> tuple[bytes, dict]:

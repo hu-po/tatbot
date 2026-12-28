@@ -165,8 +165,9 @@ def test_a_sim_goal_whose_tick_raises_is_cancelled_as_the_real_arms_is():
     from tatbot_session import sim
 
     cancels = []
-    arm = sim.SimArm("xarm", SimpleNamespace(t_ns=0, done=False, jtc=SimpleNamespace(cancel=lambda: cancels.append(1))),
-                     SimpleNamespace(run_until=lambda t_ns, until=None: None, now=lambda: 0.0))
+    loop = SimpleNamespace(t_ns=0, done=False, driver=None, takeovers=0,
+                           jtc=SimpleNamespace(cancel=lambda: cancels.append(1)))
+    arm = sim.SimArm("xarm", loop, SimpleNamespace(run_until=lambda t_ns, until=None: None, now=lambda: 0.0))
     arm._send = lambda traj, stamp_ns, first=0: 0.0
     traj = SimpleNamespace(t=np.array([0.0, 1.0]), q=np.zeros((2, 7)))
 
@@ -177,3 +178,30 @@ def test_a_sim_goal_whose_tick_raises_is_cancelled_as_the_real_arms_is():
         with pytest.raises(RuntimeError, match="the reader died"):
             arm.execute(traj, **{callback: died})
     assert cancels == [1, 1]
+
+
+def test_splice_trajectory_and_chained_status_skips_command_delay():
+    """splice_trajectory concatenates active[:splice_idx] with next_traj shifted by active.t[splice_idx] + t_offset,
+    and ports.execute skips command_delay_s when status == 'chained'."""
+    from tatbot_motion import Trajectory
+
+    names = tuple(f"xarm/j{i}" for i in range(7))
+    qa = np.arange(4 * 7, dtype=float).reshape(4, 7)
+    qb = qa[2] + np.arange(3)[:, None] * 0.01
+    a = Trajectory(names, np.array([0.0, 0.2, 0.4, 0.6]), qa, np.zeros_like(qa),
+                   np.zeros((4, 3)), np.full(4, np.nan), np.array([2, 2, 6, 6], np.uint8))
+    b = Trajectory(names, np.array([0.0, 0.1, 0.3]), qb, np.zeros_like(qb),
+                   np.zeros((3, 3)), np.full(3, np.nan), np.array([2, 5, 6], np.uint8))
+    spliced = ports.splice_trajectory(a, b, splice_idx=2, t_offset=1.0)
+    np.testing.assert_allclose(spliced.t, [1.0, 1.2, 1.4, 1.5, 1.7])
+    np.testing.assert_allclose(spliced.q[:2], a.q[:2])
+    np.testing.assert_allclose(spliced.q[2:], b.q)
+
+    shifted = ports.shift_trajectory(b, 0.5)
+    np.testing.assert_allclose(shifted.t, [0.5, 0.6, 0.8])
+
+    clock = StepClock()
+    port = SimpleNamespace(arm="xarm", clock=clock, clearance=None, active=None, flag=lambda *a: False)
+    traj = SimpleNamespace(q=[], phase=np.array([ports.Phase.PHASE_TRAVEL, ports.Phase.PHASE_LIFT]))
+    assert ports.execute(port, traj, lambda: ("chained", 2, "chained")) == ("chained", 2, "chained")
+    assert clock.slept == []

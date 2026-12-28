@@ -154,7 +154,8 @@ def test_impossible_error_bound_fails_with_plan_error_and_respects_slowdown_trie
     q_sing = _q_with_q6(-0.39)
     no_retry = {**motion, "clik": {**motion["clik"], "slowdown_tries": 0}}
     with pytest.raises(tm.PlanError, match="trails its reference"):
-        tm.plan_lift(q_seed=q_sing, direction=np.array([0.0, 0.0, 1.0]), distance_m=0.060, kin=kin, motion=no_retry)
+        tm.plan_lift(q_seed=q_sing, direction=np.array([0.0, 0.0, 1.0]), distance_m=0.060, speed_m_s=0.030,
+                     kin=kin, motion=no_retry)
 
     strict_pos = {**motion, "clik": {**motion["clik"], "max_model_error_m": 1e-9}}
     q_ok = np.array(kin.arm_model.rest)
@@ -262,11 +263,14 @@ def test_orientation_only_lag_slows_down_without_position_error(kin, motion):
     rot_cfg = {**motion, "clik": {**motion["clik"], "max_model_error_m": 1.0, "max_orientation_error_rad": 0.00227}}
     no_retry = {**rot_cfg, "clik": {**rot_cfg["clik"], "slowdown_tries": 0}}
     with pytest.raises(tm.PlanError, match="tool axis lags its reference"):
-        tm.plan_lift(q_seed=q_sing, direction=np.array([0.0, 0.0, 1.0]), distance_m=0.060, kin=kin, motion=no_retry)
+        tm.plan_lift(q_seed=q_sing, direction=np.array([0.0, 0.0, 1.0]), distance_m=0.060, speed_m_s=0.030,
+                     kin=kin, motion=no_retry)
 
-    lift = tm.plan_lift(q_seed=q_sing, direction=np.array([0.0, 0.0, 1.0]), distance_m=0.060, kin=kin, motion=rot_cfg)
+    lift = tm.plan_lift(q_seed=q_sing, direction=np.array([0.0, 0.0, 1.0]), distance_m=0.060, speed_m_s=0.030,
+                        kin=kin, motion=rot_cfg)
     assert lift.info["max_orientation_error_rad"] <= 0.00227
     assert lift.info["max_joint_speed_rad_s"] <= float(motion["joint_speed"]["pen_up_rad_s"])
+    assert lift.info["speed_tries"] == 0 and lift.info["lag_tries"] > 0
     assert 0.0 < lift.info["slowdowns"]["lift"] < 1.0
 
 
@@ -408,3 +412,17 @@ def test_non_positive_tracking_bounds_raise_value_error(motion, monkeypatch, key
             pplan._solve(_fake_build(lambda s: 10), np.zeros(1), _fake_kin(), bad_motion)
     assert not called
     assert not caught
+
+
+def test_lag_scales_preserves_pen_down_floor_below_low_speed_scale():
+    """Lowering MIN_PEN_UP_ERROR_SCALE to 0.025 must not relax the 0.05 absolute pen-down lag floor."""
+    group = np.array(["draw"] * 10)
+    lag_ratio = np.full(10, 10.0)
+    scales_down, speed_down, prev_down = {"draw": 0.10}, {"draw": 0.10}, {}
+    assert pplan._lag_scales(scales_down, speed_down, prev_down, group, np.ones(10, dtype=bool), lag_ratio)
+    assert scales_down["draw"] == pytest.approx(0.05)
+
+    scales_up, speed_up, prev_up = {"travel": 0.10}, {"travel": 0.10}, {}
+    assert pplan._lag_scales(scales_up, speed_up, prev_up, np.array(["travel"] * 10), np.zeros(10, dtype=bool),
+                             lag_ratio)
+    assert scales_up["travel"] == pytest.approx(0.025)

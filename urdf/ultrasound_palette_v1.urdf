@@ -1,0 +1,26 @@
+<?xml version="1.0"?>
+<!-- From cad/ultrasound-palette-v1/design.json (its build emits no URDF; scripts/tests/test_palette_geometry.py
+     holds these frames to the design). Metres. Root is on the probe axis 55.6 mm under the ball centre, as on
+     merged palette v9; +X from the probe toward the e-stop, +Y rearward. No ink caps, no palette camera. The tag
+     frame is the CAD seat: its locator groove fixes the sticker's turn, as v9's did. -->
+<robot name="tatbot_palette" tag_pose_status="confirmed">
+  <link name="palette_root">
+    <visual><geometry><mesh filename="meshes/palette/ultrasound_palette_v1.stl" scale="0.001 0.001 0.001"/></geometry></visual>
+    <collision><geometry><mesh filename="meshes/palette/ultrasound_palette_v1.stl" scale="0.001 0.001 0.001"/></geometry></collision>
+  </link>
+  <link name="palette_probe_ball"/>
+  <joint name="palette_probe_ball_joint" type="fixed">
+    <parent link="palette_root"/><child link="palette_probe_ball"/>
+    <origin xyz="0.000000000 0.000000000 0.055600000" rpy="0.000000000 0.000000000 0.000000000"/>
+  </joint>
+  <link name="palette_estop"/>
+  <joint name="palette_estop_joint" type="fixed">
+    <parent link="palette_root"/><child link="palette_estop"/>
+    <origin xyz="0.087200000 -0.063500000 0.037000000" rpy="0.000000000 -1.570796327 0.000000000"/>
+  </joint>
+  <link name="palette_tag"/>
+  <joint name="palette_tag_joint" type="fixed">
+    <parent link="palette_root"/><child link="palette_tag"/>
+    <origin xyz="0.014800000 -0.053900000 -0.005000000" rpy="0.000000000 0.000000000 3.141592653589793"/>
+  </joint>
+</robot>

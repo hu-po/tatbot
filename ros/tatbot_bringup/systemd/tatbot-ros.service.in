@@ -11,6 +11,10 @@ Type=simple
 User=@USER@
 LimitRTPRIO=95
 LimitMEMLOCK=infinity
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=OMP_NUM_THREADS=1
+Environment=MKL_NUM_THREADS=1
+Environment=NUMEXPR_NUM_THREADS=1
 EnvironmentFile=-@HOME@/tatbot-ros/stack.env
 ExecStart=/bin/bash -c 'source @HOME@/tatbot-ros/env.sh && exec ros2 launch tatbot_bringup stack.launch.py $TATBOT_ROS_ARGS'
 KillSignal=SIGINT

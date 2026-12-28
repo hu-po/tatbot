@@ -1,0 +1,30 @@
+{
+  "schema": "tatbot.pose-model-spec/1",
+  "name": "curved-sticker-v3",
+  "purpose": "the overhead observer's second sticker reader (scripts/vision/curved_overhead.py): one 128 px colour and depth crop to a tag36h11 sticker's ID, its 9x9 surface grid and the bend under it, trained on simulated stickers by python/tatbot_fiducials",
+  "sources": {
+    "curved_sticker": {
+      "export": "python -m tatbot_fiducials.export <checkpoint> curved_sticker.onnx",
+      "license": "MIT"
+    }
+  },
+  "python": {
+    "version": "3.12",
+    "requirements": "scripts/vision/requirements-observer.txt"
+  },
+  "entries": {
+    "curved_sticker": "curved_sticker.onnx"
+  },
+  "files": [
+    {
+      "path": "curved_sticker.onnx",
+      "size": 20004386,
+      "sha256": "bd023bd85c7abf275663849fe8c182c247486d29c216999118139e2f32665380",
+      "source": "curved_sticker"
+    }
+  ],
+  "security": {
+    "automatic_download": false,
+    "note": "the observer refuses bytes that do not match this sha256"
+  }
+}

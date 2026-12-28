@@ -76,7 +76,8 @@ def in_camera(mount_from_camera: list[list[float]], moved_mount: list[float]) ->
 
 
 def derive(gauge: dict, tip_then: list[float], tip_now: list[float], mount_from_camera: list[list[float]], *,
-           tool_id: str, run: str, utc: str) -> dict:
+           tool_id: str, run: str, utc: str, end_radius_m: float | None = None,
+           body_radius_m: float | None = None) -> dict:
     """The gauge with its tip, and its pen's cone end, moved as the tip moved in the mount from `tip_then` to
     `tip_now`; marked `derived` with the run whose tip it follows, the gauge's own measurement kept beside it.
     Refuses cross-tool derivation from a wide-end gauge (`end_radius_m`) or moves past MAX_DERIVE_MOVE_M."""
@@ -91,12 +92,33 @@ def derive(gauge: dict, tip_then: list[float], tip_now: list[float], mount_from_
     out = dict(gauge)
     out.pop("depth_seen_m", None)
     if "tip_cam_m" in gauge:
-        out["tip_cam_m"] = [value + step for value, step in zip(gauge["tip_cam_m"], moved, strict=True)]
+        new_tip = [value + step for value, step in zip(gauge["tip_cam_m"], moved, strict=True)]
+        out["tip_cam_m"] = new_tip
+        if "cone_end_cam_m" in gauge and "axis_cam" in gauge:
+            axis = [float(v) for v in gauge["axis_cam"]]
+            anorm = math.sqrt(sum(v * v for v in axis)) or 1.0
+            axis = [v / anorm for v in axis]
+            along_move = sum(m * a for m, a in zip(moved, axis, strict=True))
+            perp_move = math.sqrt(max(0.0, sum((m - along_move * a) ** 2 for m, a in zip(moved, axis, strict=True))))
+            if perp_move > 0.002:
+                back = 0.015
+                out["cone_end_cam_m"] = [t - back * a for t, a in zip(new_tip, axis, strict=True)]
+                out["tip_length_m"] = back
     step = {"utc": utc, "run": run, "from_tool": gauge.get("measured_with"),
             "tip_moved_mount_mm": [round((now - then) * 1000, 3) for now, then in zip(tip_now, tip_then, strict=True)],
             "tip_moved_cam_mm": [round(value * 1000, 3) for value in moved]}
     out.update(tip_mount_m=[float(v) for v in tip_now], tool=tool_id, measured_with=tool_id, utc=utc,
                derived=[*gauge.get("derived", []), step])
+    if end_radius_m is not None:
+        if end_radius_m > 0.0:
+            out["end_radius_m"] = float(end_radius_m)
+        else:
+            out.pop("end_radius_m", None)
+    if body_radius_m is not None:
+        if body_radius_m > 0.0:
+            out["body_radius_m"] = float(body_radius_m)
+        else:
+            out.pop("body_radius_m", None)
     return out
 
 

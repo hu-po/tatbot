@@ -29,7 +29,7 @@ from tatbot_motion import (
     load_motion,
 )
 from tatbot_motion.collision import FIXED_BODIES, RIG_KEEPOUTS, Guard, load_keepouts
-from tatbot_motion.station import StationFix, StationTouch, inkcap_rims, station_world_parts
+from tatbot_motion.station import StationFix, StationTouch, inkcap_rims, palette_files, station_world_parts
 from tatbot_motion.station import parts as station_parts
 
 DEFAULT_KEEPOUTS = RIG_KEEPOUTS
@@ -404,9 +404,8 @@ def load_station_obstacles(
         base_from_palette = StationTouch.from_dict(raw).fix.base_from_palette
     else:
         base_from_palette = StationFix.from_dict(raw).base_from_palette
-    palette_urdf = root / "urdf" / "palette.urdf"
-    palette_yaml = root / "config" / "palette.yaml"
-    rims = inkcap_rims(palette_urdf, palette_yaml, base_from_palette=base_from_palette)
+    palette_urdf, palette = palette_files(root)
+    rims = inkcap_rims(palette_urdf, palette, base_from_palette=base_from_palette)
     zones = station_parts(base_from_palette, inkcaps=rims, palette_urdf=palette_urdf)
     return station_world_parts(zones, world_from_base, float(base_from_palette[2, 3]))
 
@@ -435,11 +434,14 @@ def build_guard(
     rest = {arm: np.asarray(arm_model.for_arm(arm, root).rest, float)}
     guard = Guard.from_registrations(root, {arm: reg}, motion, rest)
     guard.obstacle_margin_m = float(obstacle_margin_m)
-    keepout_arm, keepouts = load_keepouts(spec_path, inflate=inflate)
+    base = guard.scene.base_pose(arm)
+    optical = None if np.allclose(base, np.eye(4)) else np.linalg.inv(base)
+    keepout_arm, keepouts = load_keepouts(spec_path, repo=root, inflate=inflate, base_from_optical=optical)
     if keepout_arm != arm:
         raise ValueError(f"{spec_path}: keep-outs are in {keepout_arm}/base_link, not {arm}/base_link")
     guard.set_keepouts(keepouts, keepout_arm)
     groups = load_keepout_groups(spec_path)
+    groups.update({p[0]: "gantry" for p in keepouts if p[0].startswith("overhead/")})
     if station_path is not None:
         st_parts = load_station_obstacles(station_path, guard.scene.base_pose(arm), repo=root)
         guard.set_obstacles(st_parts)

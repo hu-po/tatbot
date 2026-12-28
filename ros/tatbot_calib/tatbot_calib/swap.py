@@ -12,7 +12,7 @@ One pass of HOLDS_WANTED holds over the palette (wristcam.HandEye's poses, most 
 wrist camera at each: each camera's frames give its pen's end in pixel and depth (seen.tip, seen.depth), the tip in
 that camera, and through the hand-eye its gauge records (calib wristcam), the tip in the mount. The tcp moves across
 the pen to the cameras' mean and keeps its installed length (as in probe_calibration_adopt's across_only).
-Each camera's mount is pinned to its own end at that tcp (seen.pinned), as calib wristcam pins its fit.
+An independent hand-eye keeps its mount and tracks the observed tip separately. Legacy gauges stay tip-pinned.
 Over the four swaps of 2026-11-15..18 the two cameras put the tip
 0.2-0.9 mm apart across, and their mean stood 0.5-0.9 mm from the palette camera's sweep, whose own sigma is
 0.3-0.6 mm.
@@ -81,6 +81,10 @@ def read_end(gauge: dict, frames, shots, k, dist) -> dict:
 def in_mount(gauge: dict, tip_cam) -> np.ndarray:
     """A point in the camera's frame in the tool mount's, through the hand-eye the gauge records."""
     mount_from_camera = np.asarray(gauge["mount_from_camera"], float)
+    # A swap measures a change from the installed tool, not the hand-eye's absolute tip residual.
+    if gauge.get("independent_hand_eye"):
+        delta = np.subtract(tip_cam, gauge["tip_cam_m"])
+        return np.asarray(gauge["tip_mount_m"]) + mount_from_camera[:3, :3] @ delta
     return mount_from_camera[:3, :3] @ np.asarray(tip_cam, float) + mount_from_camera[:3, 3]
 
 
@@ -93,11 +97,13 @@ def across(tips: dict[str, np.ndarray], tcp) -> tuple[np.ndarray, float]:
 
 
 def swapped_gauge(gauge: dict, reading: dict, tcp, k, dist, *, arm: str, tool: str, run: str, holds: int) -> dict:
-    """The camera's gauge for the new cartridge: its mount, the hand-eye's turn kept, pinned so the tcp images at the
-    pen's end it saw, at that end's depth."""
-    mount = seen.pinned(np.asarray(gauge["mount_from_camera"], float), tcp, reading["pixel"], k, dist,
-                        reading["depth_m"])
-    record = wristcam.gauge_record(mount, tcp, arm, tool)
+    """Keep a palette hand-eye fixed. An older tip-anchored file must stay consistent on the next swap."""
+    mount = np.asarray(gauge["mount_from_camera"])
+    if not gauge.get("independent_hand_eye"):
+        mount = seen.pinned(mount, tcp, reading["pixel"], k, dist, reading["depth_m"])
+    tip = seen.point(reading["pixel"], k, dist, reading["depth_m"])
+    record = wristcam.gauge_record(mount, tcp, arm, tool, observed_tip=tip)
+    record.update({k: gauge[k] for k in ("independent_hand_eye", "serial") if k in gauge})
     record.update(source=METHOD, run=run, holds=holds, depth_seen_m=reading["depth_m"], tip_seen_px=reading["pixel"],
                   tip_spread_m=reading["apart_px"] * reading["depth_m"] / float(np.asarray(k, float)[0, 0]),
                   hand_eye_run=gauge.get("hand_eye_run") or gauge.get("run"))
@@ -173,6 +179,7 @@ def measure_held(gauges: dict[str, dict], readings: dict[str, dict], tcp) -> tup
 def held_gauge(gauge: dict, tcp, *, arm: str, tool: str, run: str, why: str) -> dict:
     """The gauge of a camera that made out no pen's end: its mount kept, its tip the held tcp through it."""
     record = wristcam.gauge_record(np.asarray(gauge["mount_from_camera"], float), tcp, arm, tool)
+    record.update({k: gauge[k] for k in ("independent_hand_eye", "serial") if k in gauge})
     record.update(source=f"{METHOD}; its end not made out ({why}), so its mount is kept and its tip follows the tcp",
                   run=run, hand_eye_run=gauge.get("hand_eye_run") or gauge.get("run"))
     return record
@@ -183,7 +190,7 @@ def carried(cal: program.Calibration, fix, tool_id: str, tcp) -> str | None:
     try:
         touch = station.load_touch(cal.arm)
         station.touched_palette(touch, fix, tool_id=tool_id, tcp_m=tcp, joint_offsets=station.joint_offsets(cal.repo,
-                                cal.arm), palette_urdf=cal.repo / "urdf" / "palette.urdf",
+                                cal.arm), palette_urdf=station.fitted_palette_urdf(cal.repo),
                                 same_body=station.same_machine(cal.repo, touch.tool_id, tool_id))
     except station.StaleStationError as error:
         return str(error)
@@ -328,11 +335,12 @@ def measure_pass(cal, args, fix, tool, before, cleanup) -> dict:
         raise RefusedError("the station touch does not carry (the line above says why): tatbot ros calib run "
                            "--station-only, then tatbot ros calib height")
     program.place_station(cal, touched)
-    base_from_tag = touched.base_from_palette @ station.palette_from_tag(repo / "urdf" / "palette.urdf",
+    base_from_tag = touched.base_from_palette @ station.palette_from_tag(station.fitted_palette_urdf(repo),
                                                                          require_confirmed=True)
     session = program.wrist_camera(repo, args.arm, "")[2]   # the candidates' tag view is the session camera's
     role = next((role for role, (_, _, path, _) in before.items() if path == session), next(iter(before)))
-    edge = load_inventory(repo / "config" / "fiducials.json").target("palette").edge_m
+    inventory = load_inventory(repo / "config" / "fiducials.json")
+    edge = inventory.target(station.palette_target(station.fitted_palette_urdf(repo))).edge_m
     cameras = {}
     for name, (serial, _, _, _) in before.items():
         cameras[name] = ins.open_wrist_camera(serial, depth=True)

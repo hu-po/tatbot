@@ -5,22 +5,22 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import yaml
 from tatbot_description.transforms import rpy_matrix
 from tatbot_motion import rinse
 from tatbot_motion.dip import read_cap, station_of
-from tatbot_motion.station import StaleStationError, StationFix, inkcap_rims
+from tatbot_motion.station import StaleStationError, StationFix, inkcap_rims, palette_files
 
 REPO = Path(__file__).resolve().parents[3]
 URDF = REPO / rinse.URDF
-PALETTE = yaml.safe_load((REPO / "config/palette.yaml").read_text())
+pytestmark = pytest.mark.usefixtures("use_capped_palette")
 
 
-def test_the_cup_is_a_slot_on_the_holder_and_no_cap_of_the_palette():
-    assert station_of(PALETTE, rinse.SLOT) == "rinse" and station_of(PALETTE, "inkcap_large_1") == "palette"
-    assert rinse.SLOT not in [name for name, _, _ in inkcap_rims(REPO / "urdf/palette.urdf", REPO / "config/palette.yaml")]
+def test_the_cup_is_a_slot_on_the_holder_and_no_cap_of_the_palette(capped_repo):
+    urdf, palette = palette_files(capped_repo)
+    assert station_of(palette, rinse.SLOT) == "rinse" and station_of(palette, "inkcap_large_1") == "palette"
+    assert rinse.SLOT not in [name for name, _, _ in inkcap_rims(urdf, palette)]
     holder = rpy_matrix([0.3, 0.2, 0.01], [0, 0, 0.5])
-    cap = read_cap(REPO, rinse.SLOT, holder)
+    cap = read_cap(capped_repo, rinse.SLOT, holder)
     np.testing.assert_allclose(cap.base_from_cap, holder @ rinse.frame(URDF, rinse.SLOT))
     # the cup on the pocket's floor, 4 mm up; its bore the bottom's inside, its rim the cup's height
     assert cap.base_from_cap[2, 3] == pytest.approx(0.014)

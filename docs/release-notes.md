@@ -1,5 +1,60 @@
 # Release notes
 
+## 2026-12-28 — v0.15.0
+
+### Ultrasound Probe Support in the ROS 2 Stack
+
+The ROS 2 stack now positions wireless ultrasound probes alongside tattoo
+cartridges and markers:
+
+- **Tool datasheets and hub module:** `config/tools/eagleview-dual-linear.yaml`
+  and `config/tools/eagleview-dual-convex.yaml` describe the dual-head probe's
+  linear and convex faces (`face_kind: flat_lens`, `hub_module: probe`), and
+  `urdf/xarm7.urdf` includes the probe module on the four-port wrist hub.
+- **Flat-lens calibration:** `tatbot ros setup --tool-only` calibrates a fitted
+  probe on the palette touch ball using four light touches sized to the lens
+  chord and width, with dual-wrist-camera ball registration.
+- **Guarded contact and scanning:** The session supports probe rolls, angle
+  search, perpendicular revisits, gel-pad scans, and multi-slice sweeps. A
+  probe that loses contact re-touches rather than pressing deeper, and a
+  contact scan lifts off if probe frames stop.
+- **Person clearance and reach recovery:** During human sessions the planner
+  keeps clear of the person observed by the body observer, checks probe
+  trajectories for room around the body, and re-plans unreachable segments from
+  a fresh stance or heading.
+
+### Four-Port Wrist Hub and Tracking
+
+The xArm's four-port wrist hub replaces the earlier tag cube, with hub-mounted
+fiducial tags (`config/xarm_hub_tags.json`) and modular camera, light, marker,
+and probe attachments. `trackd` tracks the hub's wrist target directly,
+continues a track on a single sticker, and scales pose conditioning to each
+layout's tag edge. Constellation solves now weight curved-sticker geometry, and
+overhead registration can be verified in a single stationary palette tour.
+
+### Body Sites, Poses, and Studio Scene
+
+Shared body-site catalogs, anatomical surface height-field priors, resting-pose
+setups, and studio-scene contracts live under `config/` (`body-sites.json`,
+`body-site-priors.json`, `body-site-setup-index.json`, `studio-scene.json`) and
+`python/tatbot_surface/`, with an expanded library of SOMA resting poses and
+ultrasound view positions.
+
+### MCP Server
+
+`python/tatbot_mcp` gains real-arm ultrasound scan and selective calibration
+dispatch (running only calibration steps that are due and reporting an active
+e-stop plainly), along with SonoBench evaluation and replay tooling.
+
+### Artwork, Inkgen, and Press-Mode Markers
+
+- `web/inkgen` adds a local `klein` provider (FLUX.2 [klein] 4B), edit,
+  decompose, and skin-preview routes, and Turnstile protection on POST routes.
+- `python/tatbot_art` refines offset fills, inward spirals, and colour-catalog
+  shading.
+- Press-mode marker datasheets (`uv-paint-stick` and `kasimir-felt-marker`)
+  join `config/tools/`.
+
 ## 2026-12-08 — v0.14.0
 
 ### A Smaller Repository

@@ -23,6 +23,13 @@ def test_gene_scores_shrink_toward_zero_and_skip_unvoted():
     assert scores["subject"]["a sea lion barking on a rock"]["sum"] == 0
 
 
+def test_a_design_whose_votes_cancel_still_shrinks_its_gene():
+    """A design one viewer kept and another dropped was omitted, so one lucky vote was shrunk by less than the prior."""
+    scores = gene_scores(_designs(), {"u1": {"a": 1, "b": 1}, "u2": {"b": -1}})
+    american = scores["style"]["american-traditional"]
+    assert american == {"score": round(1 / (2 + 2.0), 3), "sum": 1, "n": 2}
+
+
 def test_propose_makes_new_prompts_that_name_their_inks():
     designs = _designs()
     prompts = propose(designs, {"u1": {"a": 1, "b": 1, "c": -1, "e": -1}}, load_catalog(), round_no=2, n=8, seed=3)

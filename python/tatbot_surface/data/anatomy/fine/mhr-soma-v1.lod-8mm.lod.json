@@ -25,7 +25,7 @@
   },
   "payload": {
     "path": "mhr-soma-v1.lod-8mm.anatomy.bin",
-    "sha256": "bdcb9ea3b70e4d76cbd0a93b6e84814966f76cb0282236911accb58bc96b3b8c",
+    "sha256": "c82b2fa984ec8a4cea35ef7a14bdd6fb08bfe13713d4515a4b8d5644f29d8f50",
     "face_count": 194584,
     "record_bytes": 10,
     "byte_length": 1945840,
@@ -95,10 +95,10 @@
       "version": "4.0 (isa_BP3D_4.0_obj_99)",
       "url": "https://dbarchive.biosciencedbc.jp/data/bodyparts3d/LATEST/isa_BP3D_4.0_obj_99.zip",
       "archive_filename": "isa_BP3D_4.0_obj_99.zip",
-      "archive_sha256": "40665852c49f218326590e204db91064a1ecfc3c6f8cbd7bbbcaac62c7cd409e",
+      "archive_sha256": "ac7d9ab0b3d75b4c75445f0f39e3782f309bbb321d2191f449773107ae504793",
       "spdx_license": "CC-BY-4.0",
       "license_url": "https://dbarchive.biosciencedbc.jp/en/bodyparts3d/lic.html",
-      "license_checked_date": "2026-11-22",
+      "license_checked_date": "2026-12-13",
       "attribution_required": true,
       "credit": "BodyParts3D, © The Database Center for Life Science licensed under CC Attribution 4.0 International",
       "element_count": 499,
@@ -108,9 +108,9 @@
   "builder": {
     "name": "scripts/build_body_lod.py",
     "seed": 42,
-    "source_sha256": "eb6b2b1d1a875319cda767ad93266b1e365151f7edbd291c7abc89208d12c7a6",
-    "canonical_manifest_sha256": "ccbf4bf82c76254e54b045db962c91f6375933bab0e7d3d32bc7ce1fb336dd67",
-    "canonical_builder_source_sha256": "57281b3140bba6477ffe6dc5e3d75958ac506fe585c5a664a0198b4a46dd6699"
+    "source_sha256": "b96e7f8c16682b3ca1b4317b3bbcbc35f589dcde80602056466ef11ddf1299f9",
+    "canonical_manifest_sha256": "f7ff52f317e6154487aa592c5c14c278886f1f9dc760283d591a042fd0aeaa64",
+    "canonical_builder_source_sha256": "38200f247a1986073e9a5a6a95adf0e94011adec5b39d3e5d3b0a98c1066b016"
   },
   "validation": {
     "segments": {
@@ -290,6 +290,28 @@
         "max_mm": 5.77,
         "low_confidence_threshold_mm": 3.15
       }
+    },
+    "distal_arm_soft_tissue": {
+      "sites": [
+        "forearm",
+        "wrist",
+        "hand",
+        "palm",
+        "knuckles",
+        "fingers",
+        "thumb"
+      ],
+      "sides": [
+        "left",
+        "right"
+      ],
+      "fields": [
+        "backing_class",
+        "dist_to_superficial_vein_01mm"
+      ],
+      "is_measurement": false,
+      "confidence": "low",
+      "limitations": "The skin constraint changes internal spacing and can leave intersecting facets. Landmark residuals precede containment. No independent soft-tissue landmarks validate the result. The face low_confidence bit concerns the bone prior separately."
     }
   },
   "cutaneous_nerves": {

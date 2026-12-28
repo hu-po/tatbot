@@ -74,7 +74,12 @@ pub struct TargetSpec {
     pub family: String,
     pub role: String,
     pub ids: Vec<usize>,
+    /// The black edge of every id `edge_m_by_id` does not name.
     pub edge_m: f64,
+    /// The black edges of the ids whose edge differs from `edge_m`: one rigid target can carry tags of several
+    /// sizes. A key that is not a decimal id fails to parse.
+    #[serde(default)]
+    pub edge_m_by_id: BTreeMap<usize, f64>,
     /// Read by the Python exporter (scripts/vision/export_wrist_tags.py); kept so the loader still rejects a non-path.
     pub layout: Option<PathBuf>,
     pub parent_frame: Option<String>,
@@ -85,6 +90,13 @@ pub struct TargetSpec {
     pub max_calibration_corner_px: Option<f64>,
     pub max_calibration_residual_mm: Option<f64>,
     pub max_calibration_parent_distance_mm: Option<f64>,
+}
+
+impl TargetSpec {
+    /// One tag's black edge: its own in `edge_m_by_id`, else `edge_m`.
+    pub fn edge_of(&self, id: usize) -> f64 {
+        self.edge_m_by_id.get(&id).copied().unwrap_or(self.edge_m)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -212,6 +224,16 @@ fn validate_target_spec(name: &str, target: &TargetSpec) -> Result<()> {
     if target.role == "rigid_ee" && target.parent_frame.is_none() {
         anyhow::bail!("fiducial target {name} has no parent_frame");
     }
+    for (id, edge) in &target.edge_m_by_id {
+        anyhow::ensure!(
+            target.ids.contains(id),
+            "edge_m_by_id of {name} names {id}, which is not one of its ids"
+        );
+        anyhow::ensure!(
+            edge.is_finite() && *edge > 0.0,
+            "edge_m_by_id of {name} gives {id} an edge that is not a positive length"
+        );
+    }
     if target
         .minimum_acquisition_ids
         .is_some_and(|count| count == 0 || count > target.ids.len())
@@ -282,6 +304,8 @@ fn validate_spare_ids(
 #[derive(Debug, Clone, Deserialize)]
 struct LayoutEntry {
     ee_from_tag: [[f64; 4]; 4],
+    /// The tag's black edge, written only when the inventory gives it its own (`edge_m_by_id`).
+    edge_m: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -290,6 +314,7 @@ struct LayoutFile {
     calibration_status: String,
     inventory_hash: String,
     target_ids: Vec<usize>,
+    /// The target's `edge_m`: the edge of every tag whose entry states none.
     edge_m: f64,
     parent_frame: String,
     tags: BTreeMap<String, LayoutEntry>,
@@ -300,7 +325,10 @@ pub struct WristLayout {
     pub family: String,
     pub require_family_ids: BTreeSet<usize>,
     pub calibration_status: String,
+    /// The black edge of every tag `edge_m_by_id` does not name.
     pub edge_m: f64,
+    /// The black edges of the tags whose edge differs from `edge_m`.
+    pub edge_m_by_id: BTreeMap<usize, f64>,
     pub ee_from_tag: BTreeMap<usize, Isometry3<f64>>,
     pub parent_frame: String,
     pub layout_hash: String,
@@ -308,12 +336,29 @@ pub struct WristLayout {
 }
 
 impl WristLayout {
+    /// The layout at `path`, for the end-effector target whose ids it lists.
     pub fn load(
         path: impl AsRef<Path>,
         inventory: &FiducialInventory,
         allow_pending: bool,
     ) -> Result<Self> {
-        Self::load_target(path, inventory, "xarm_cube", allow_pending)
+        let path = path.as_ref();
+        let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let raw: LayoutFile = serde_json::from_slice(&bytes)
+            .with_context(|| format!("parsing {}", path.display()))?;
+        let target = inventory
+            .targets
+            .iter()
+            .find(|(_, spec)| spec.role == "rigid_ee" && spec.ids == raw.target_ids)
+            .map(|(name, _)| name.clone())
+            .with_context(|| {
+                format!(
+                    "no end-effector target in the inventory has the ids {:?} of {}",
+                    raw.target_ids,
+                    path.display()
+                )
+            })?;
+        Self::load_target(path, inventory, &target, allow_pending)
     }
 
     /// The same rigid multiview estimator can track an independently measured
@@ -372,11 +417,15 @@ impl WristLayout {
             anyhow::bail!("wrist layout ids differ from inventory");
         }
         let mut ee_from_tag = BTreeMap::new();
+        let mut edge_m_by_id = BTreeMap::new();
         for (text, entry) in raw.tags {
             let id: usize = text
                 .parse()
                 .with_context(|| format!("invalid tag id {text}"))?;
             ee_from_tag.insert(id, isometry_from_array(entry.ee_from_tag)?);
+            if let Some(edge_m) = entry.edge_m {
+                edge_m_by_id.insert(id, edge_m);
+            }
         }
         if ee_from_tag.keys().copied().collect::<BTreeSet<_>>() != expected
             && !(allow_pending
@@ -385,17 +434,43 @@ impl WristLayout {
         {
             anyhow::bail!("wrist layout transform ids differ from inventory");
         }
-        Ok(Self {
+        let layout = Self {
             family: wrist.family.clone(),
             require_family_ids: wrist.ids.iter().copied().filter(|id| inventory.targets.values()
                 .any(|other| other.family != wrist.family && other.ids.contains(id))).collect(),
             calibration_status: raw.calibration_status,
             edge_m: raw.edge_m,
+            edge_m_by_id,
             ee_from_tag,
             parent_frame: raw.parent_frame,
             layout_hash: hex::encode(Sha256::digest(&bytes)),
             inventory_hash: raw.inventory_hash,
-        })
+        };
+        for id in layout.ee_from_tag.keys() {
+            if (layout.edge_of(*id) - wrist.edge_of(*id)).abs() > 1e-9 {
+                anyhow::bail!("wrist layout edge of tag {id} differs from inventory");
+            }
+        }
+        Ok(layout)
+    }
+
+    /// One tag's black edge: its own in `edge_m_by_id`, else `edge_m`.
+    pub fn edge_of(&self, tag_id: usize) -> f64 {
+        self.edge_m_by_id.get(&tag_id).copied().unwrap_or(self.edge_m)
+    }
+
+    /// The smallest black edge among `tag_ids`. A pose shows a turn only across its tags' own edges, so a
+    /// solve's condition limit is its smallest tag's ([`EstimatorConfig::max_condition_for`]).
+    pub fn smallest_edge_of(&self, tag_ids: impl IntoIterator<Item = usize>) -> f64 {
+        tag_ids
+            .into_iter()
+            .map(|id| self.edge_of(id))
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// The smallest black edge among the layout's tags.
+    pub fn smallest_edge_m(&self) -> f64 {
+        self.smallest_edge_of(self.ee_from_tag.keys().copied())
     }
 
     fn corners_ee(&self, tag_id: usize) -> Result<[Point3<f64>; 4]> {
@@ -403,7 +478,7 @@ impl WristLayout {
             .ee_from_tag
             .get(&tag_id)
             .with_context(|| format!("wrist layout has no tag {tag_id}"))?;
-        let half = self.edge_m / 2.0;
+        let half = self.edge_of(tag_id) / 2.0;
         Ok(CORNER_SIGNS
             .map(|[x, y]| transform.transform_point(&Point3::new(x * half, y * half, 0.0))))
     }
@@ -518,8 +593,9 @@ impl AprilTagDetectorFactory {
                 .or_default()
                 .extend(&spec.ids);
             for id in &spec.ids {
-                let edge = tag_edges_m.entry((spec.family.clone(), *id)).or_insert(Some(spec.edge_m));
-                if *edge != Some(spec.edge_m) {
+                let size = spec.edge_of(*id);
+                let edge = tag_edges_m.entry((spec.family.clone(), *id)).or_insert(Some(size));
+                if *edge != Some(size) {
                     *edge = None; // A phase is required to select this physical size.
                 }
             }
@@ -1054,7 +1130,11 @@ pub struct EstimatorConfig {
     pub huber_px: f64,
     pub max_source_rmse_px: f64,
     pub max_total_rmse_px: f64,
+    /// The pose condition limit of a solve whose smallest tag has the black edge `condition_edge_m`; a solve on
+    /// other tags is held to it scaled to theirs ([`Self::max_condition_for`]).
     pub max_condition: f64,
+    /// The tag edge `max_condition` is stated for.
+    pub condition_edge_m: f64,
     pub max_translation_sigma_mm: f64,
     pub max_rotation_sigma_deg: f64,
     pub single_tag_reacquire_translation_m: f64,
@@ -1069,7 +1149,8 @@ impl Default for EstimatorConfig {
             huber_px: 2.0,
             max_source_rmse_px: 6.0,
             max_total_rmse_px: 4.5,
-            max_condition: 2e4,
+            max_condition: 1e5,
+            condition_edge_m: CONDITION_REFERENCE_EDGE_M,
             max_translation_sigma_mm: 3.0,
             max_rotation_sigma_deg: 1.5,
             single_tag_reacquire_translation_m: 0.08,
@@ -1077,6 +1158,43 @@ impl Default for EstimatorConfig {
             prediction_horizon_ms: 250.0,
             max_motion_window_ms: 50.0,
         }
+    }
+}
+
+/// The tag edge [`EstimatorConfig::default`]'s `max_condition` is stated for:
+/// the xArm cube's 46 mm tags.
+const CONDITION_REFERENCE_EDGE_M: f64 = 0.046;
+
+impl EstimatorConfig {
+    /// The defaults, with the condition limit stated for tags of `edge_m`: a layout's smallest
+    /// ([`WristLayout::smallest_edge_m`]), so that overriding `max_condition` sets the limit of a solve on them.
+    pub fn for_tag_edge(edge_m: f64) -> Result<Self> {
+        anyhow::ensure!(
+            edge_m.is_finite() && edge_m > 0.0,
+            "tag edge {edge_m} m is not a length"
+        );
+        let default = Self::default();
+        Ok(Self {
+            max_condition: default.max_condition_for(edge_m),
+            condition_edge_m: edge_m,
+            ..default
+        })
+    }
+
+    /// The condition limit of a solve whose smallest tag has the black edge `edge_m`.
+    ///
+    /// The condition divides the pose's best-observed direction (pixels per
+    /// metre) by its worst (pixels per radian). The worst is a turn the tags
+    /// show only across their own edges, so an equally good view's condition
+    /// grows as 1/edge². The cube's two- and three-tag poses read a median of
+    /// about 3.8e3, the hub's 19.5 mm pairs 2.3e4. A lone hub sticker that
+    /// continues a track in one camera shows its tilt only as foreshortening
+    /// and reads up to 4.9e5 facing the camera, its position still within
+    /// 2.8 mm (p90) of the arm's kinematics and its tilt within 3.9°. The
+    /// limit admits those and refuses what is worse: it guards against a
+    /// degenerate view, and the sigma gates judge the rest.
+    pub fn max_condition_for(&self, edge_m: f64) -> f64 {
+        self.max_condition * (self.condition_edge_m / edge_m).powi(2)
     }
 }
 
@@ -1436,11 +1554,12 @@ impl RustEeTracker {
         Ok(())
     }
 
+    /// The detections' distinct tag and camera counts, once their ids are unambiguous and enough tags are in view.
     fn validate_detections(
         &self,
         detections: &[FiducialDetection],
         minimum_tag_ids: usize,
-    ) -> Result<usize> {
+    ) -> Result<(usize, usize)> {
         if detections.is_empty() {
             anyhow::bail!("no configured wrist tags detected");
         }
@@ -1472,10 +1591,7 @@ impl RustEeTracker {
             .collect::<BTreeSet<_>>()
             .len();
         self.check_tag_count(tag_count, minimum_tag_ids)?;
-        if camera_count < 2 && tag_count < 2 {
-            anyhow::bail!("pose is not observable from one camera and one planar tag");
-        }
-        Ok(tag_count)
+        Ok((tag_count, camera_count))
     }
 
     fn estimate(
@@ -1484,16 +1600,15 @@ impl RustEeTracker {
         timestamp_ns: i128,
         minimum_tag_ids: usize,
     ) -> Result<MeasuredPose> {
-        let tag_count = self.validate_detections(detections, minimum_tag_ids)?;
-        let mut candidates = self.multiview_candidates(detections)?;
-        candidates.extend(self.planar_candidates(detections));
-        if let Some((_, tracked)) = &self.last_pose {
-            candidates.push(*tracked);
-        }
-        if candidates.is_empty() {
-            anyhow::bail!("no valid pose initializer");
-        }
-        let initial = self.select_initializer(candidates, detections, timestamp_ns)?;
+        let (tag_count, camera_count) = self.validate_detections(detections, minimum_tag_ids)?;
+        let single_view = tag_count == 1 && camera_count == 1;
+        let initial = if single_view {
+            self.single_view_initializer(detections, timestamp_ns)?
+        } else {
+            self.multi_source_initializer(detections, timestamp_ns)?
+        };
+        // One sticker in one view has only its own four corners: eight residuals for the pose's six unknowns.
+        let minimum_corners = if single_view { 4 } else { 8 };
         if tag_count == 1 {
             self.check_single_tag_continuation(&initial)?;
         }
@@ -1506,14 +1621,14 @@ impl RustEeTracker {
         let initial_scores = self.source_rmses(&initial, detections, timestamp_ns);
         let initial_kept =
             sources_within_gate(detections, &initial_scores, self.config.max_source_rmse_px);
-        if initial_kept.len() * 4 < 8 {
-            anyhow::bail!("fewer than eight initializer-consensus corners remain");
+        if initial_kept.len() * 4 < minimum_corners {
+            anyhow::bail!("fewer than {minimum_corners} initializer-consensus corners remain");
         }
         let first = self.refine(initial, &initial_kept, timestamp_ns)?;
         let scores = self.source_rmses(&first.pose, detections, timestamp_ns);
         let kept = sources_within_gate(detections, &scores, self.config.max_source_rmse_px);
-        if kept.len() * 4 < 8 {
-            anyhow::bail!("fewer than eight inlier corners remain");
+        if kept.len() * 4 < minimum_corners {
+            anyhow::bail!("fewer than {minimum_corners} inlier corners remain");
         }
         let kept_tag_count = kept
             .iter()
@@ -1525,7 +1640,7 @@ impl RustEeTracker {
         if kept_tag_count == 1 {
             self.check_single_tag_continuation(&refined.pose)?;
         }
-        self.check_quality_gates(&refined)?;
+        self.check_quality_gates(&refined, &kept)?;
         let kept_names: BTreeSet<_> = kept.iter().map(source_name).collect();
         let rejected = detections
             .iter()
@@ -1543,11 +1658,14 @@ impl RustEeTracker {
         })
     }
 
-    fn check_quality_gates(&self, refined: &RefinedPose) -> Result<()> {
+    /// The final gates on a pose refined from the `used` detections. Its condition is held to the limit of the
+    /// smallest tag among them.
+    fn check_quality_gates(&self, refined: &RefinedPose, used: &[FiducialDetection]) -> Result<()> {
         if refined.rmse > self.config.max_total_rmse_px {
             anyhow::bail!("reprojection RMSE {:.2} px exceeds gate", refined.rmse);
         }
-        if refined.condition > self.config.max_condition {
+        let smallest_edge_m = self.layout.smallest_edge_of(used.iter().map(|item| item.tag_id));
+        if refined.condition > self.config.max_condition_for(smallest_edge_m) {
             anyhow::bail!("pose condition {:.1} exceeds gate", refined.condition);
         }
         if refined.translation_sigma_mm > self.config.max_translation_sigma_mm
@@ -1562,6 +1680,45 @@ impl RustEeTracker {
             );
         }
         Ok(())
+    }
+
+    /// Every source's candidates (triangulated, planar, and the tracked pose), the one with the most agreeing
+    /// sources.
+    fn multi_source_initializer(
+        &self,
+        detections: &[FiducialDetection],
+        timestamp_ns: i128,
+    ) -> Result<Isometry3<f64>> {
+        let mut candidates = self.multiview_candidates(detections)?;
+        candidates.extend(self.planar_candidates(detections));
+        if let Some((_, tracked)) = &self.last_pose {
+            candidates.push(*tracked);
+        }
+        if candidates.is_empty() {
+            anyhow::bail!("no valid pose initializer");
+        }
+        self.select_initializer(candidates, detections, timestamp_ns)
+    }
+
+    /// One sticker in one camera continues an active track, and only that. Its planar pose has two mirror
+    /// solutions, which the image tells apart least when the sticker faces the camera, so the one nearest the
+    /// predicted pose, or the prediction itself on a frame the detector computed none for (trackd's temporal
+    /// initializers skip them while it tracks); and its distance rests on its own size, so it never starts a
+    /// track.
+    fn single_view_initializer(
+        &self,
+        detections: &[FiducialDetection],
+        timestamp_ns: i128,
+    ) -> Result<Isometry3<f64>> {
+        let predicted = self.predict_pose(timestamp_ns).context(
+            "pose is not observable from one camera and one planar tag without an active track",
+        )?;
+        let turn = |pose: &Isometry3<f64>| (predicted.rotation.inverse() * pose.rotation).angle();
+        Ok(self
+            .planar_candidates(detections)
+            .into_iter()
+            .min_by(|a, b| turn(a).total_cmp(&turn(b)))
+            .unwrap_or(predicted))
     }
 
     fn select_initializer(
@@ -2043,6 +2200,7 @@ fn isometry_to_array(transform: &Isometry3<f64>) -> [[f64; 4]; 4] {
 mod tests {
     mod detector;
     mod inventory;
+    mod layout;
     mod tracker;
 
     use super::*;
@@ -2091,11 +2249,11 @@ mod tests {
         for (layout, ok) in [
             (None, true),
             (Some(serde_json::Value::Null), true),
-            (Some(serde_json::json!("config/xarm_cube_tags.json")), true),
+            (Some(serde_json::json!("config/xarm_hub_tags.json")), true),
             (Some(serde_json::json!(17)), false),
         ] {
             let mut value = base.clone();
-            let target = value["targets"]["xarm_cube"].as_object_mut().unwrap();
+            let target = value["targets"]["xarm_hub"].as_object_mut().unwrap();
             match layout {
                 Some(layout) => target.insert("layout".into(), layout),
                 None => target.remove("layout"),
@@ -2113,20 +2271,52 @@ mod tests {
         }
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let inventory = FiducialInventory::load(root.join("config/fiducials.json")).unwrap();
-        assert_eq!(inventory.target("xarm_cube").unwrap().ids, [5, 30, 4]);
-        let layout = WristLayout::load(
-            root.join("config/xarm_cube_tags.json"),
-            &inventory,
-            true,
-        )
-        .unwrap();
+        let spec = inventory.target("xarm_hub").unwrap();
+        assert_eq!(spec.ids, [466, 467, 468, 418, 254, 264, 255, 263]);
+        let path = root.join("config/xarm_hub_tags.json");
+        let layout = WristLayout::load(&path, &inventory, true).unwrap();
         assert_eq!(layout.parent_frame, "xarm/end_effector");
-        let strict = WristLayout::load(
-            root.join("config/xarm_cube_tags.json"),
-            &inventory,
-            false,
-        );
+        let strict = WristLayout::load(&path, &inventory, false);
         assert_eq!(strict.is_ok(), layout.calibration_status == "calibrated");
+        // A layout names its target by its ids: the hub's is the hub's, each
+        // tag at its own edge.
+        let hub = strict.unwrap();
+        assert_eq!(
+            hub.ee_from_tag.keys().copied().collect::<BTreeSet<_>>(),
+            spec.ids.iter().copied().collect()
+        );
+        assert_eq!(hub.edge_m, spec.edge_m);
+        for id in &spec.ids {
+            assert_eq!(hub.edge_of(*id), spec.edge_of(*id), "tag {id}");
+        }
+    }
+
+    #[test]
+    fn the_condition_limit_scales_with_the_tag_edge_squared() {
+        let reference = EstimatorConfig::default();
+        let cube = EstimatorConfig::for_tag_edge(0.046).unwrap();
+        assert!((cube.max_condition - reference.max_condition).abs() < 1e-6);
+        let hub = EstimatorConfig::for_tag_edge(0.0195).unwrap();
+        // A lone 19.5 mm hub sticker facing the camera reads up to 4.9e5,
+        // beyond the cube's limit and inside its own.
+        assert!(reference.max_condition < 4.9e5 && 4.9e5 < hub.max_condition);
+        assert!(
+            (hub.max_condition / reference.max_condition - (0.046_f64 / 0.0195).powi(2)).abs() < 1e-9
+        );
+        // Wherever the limit is stated, a solve is held to its smallest tag's.
+        for edge_m in [0.015_f64, 0.0195, 0.046] {
+            let limit = reference.max_condition * (0.046 / edge_m).powi(2);
+            for config in [&reference, &cube, &hub] {
+                assert!((config.max_condition_for(edge_m) / limit - 1.0).abs() < 1e-12);
+            }
+        }
+        assert_eq!(
+            hub.max_translation_sigma_mm,
+            reference.max_translation_sigma_mm
+        );
+        for edge in [0.0, -0.02, f64::NAN, f64::INFINITY] {
+            assert!(EstimatorConfig::for_tag_edge(edge).is_err(), "{edge}");
+        }
     }
 
     #[test]
@@ -2136,9 +2326,10 @@ mod tests {
         }
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut inventory = FiducialInventory::load(root.join("config/fiducials.json")).unwrap();
-        let mut spec = inventory.target("xarm_cube").unwrap().clone();
+        let mut spec = inventory.target("xarm_hub").unwrap().clone();
         spec.role = "rigid_target".into();
         spec.ids = vec![20, 21];
+        spec.edge_m_by_id.clear();
         spec.parent_frame = Some("paper".into());
         inventory.targets.insert("paper".into(), spec);
         let dir = tempfile::tempdir().unwrap();
@@ -2150,9 +2341,9 @@ mod tests {
                 "21":{"ee_from_tag":[[1.,0.,0.,0.1],[0.,1.,0.,0.],[0.,0.,1.,0.],[0.,0.,0.,1.]]}}});
         fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
         assert!(WristLayout::load_target(&path, &inventory, "paper", false).is_ok());
-        inventory.targets.get_mut("xarm_cube").unwrap().ids.push(20);
+        inventory.targets.get_mut("xarm_hub").unwrap().ids.push(20);
         assert!(WristLayout::load_target(&path, &inventory, "paper", false).is_err());
-        inventory.targets.get_mut("xarm_cube").unwrap().ids.pop();
+        inventory.targets.get_mut("xarm_hub").unwrap().ids.pop();
         raw["calibration_status"] = "pending".into();
         fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
         assert!(WristLayout::load_target(&path, &inventory, "paper", false).is_err());
@@ -2253,13 +2444,26 @@ mod tests {
         assert!(kept.iter().all(|item| item.camera != "camera2"));
     }
 
+    /// A target holding only `ids` of the 36h11 tags in
+    /// `scripts/tests/fixtures/fiducials/mixed.png` (3 and 5), which no
+    /// mounted target carries.
+    fn fixture_target(ids: &[usize], edge_m: f64) -> TargetSpec {
+        serde_json::from_value(serde_json::json!({
+            "family": "apriltag_36h11", "role": "test", "ids": ids, "edge_m": edge_m,
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn yuyv_frames_detect_from_the_luma_plane_and_depth_is_not_detectable() {
         if !deployed("../../config/fiducials.json") {
             return;
         }
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let inventory = FiducialInventory::load(root.join("config/fiducials.json")).unwrap();
+        let mut inventory = FiducialInventory::load(root.join("config/fiducials.json")).unwrap();
+        inventory
+            .targets
+            .insert("fixture_5".into(), fixture_target(&[5], 0.046));
         let luma = image::open(root.join("scripts/tests/fixtures/fiducials/mixed.png"))
             .unwrap()
             .to_luma8();
@@ -2331,7 +2535,7 @@ mod tests {
         assert!(detectable_frame(&color));
         let mut detector = AprilTagDetector::new(&inventory, None, Some(1.)).unwrap();
         let found = detector.detect_frame(&camera, &color).unwrap();
-        // The fixture's tag 5 (xArm cube).
+        // The fixture's tag 5, the only one a target holds.
         assert_eq!(
             found.iter().map(|d| d.tag_id).collect::<BTreeSet<_>>(),
             BTreeSet::from([5])
@@ -2360,10 +2564,12 @@ mod tests {
         }
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut inventory = FiducialInventory::load(root.join("config/fiducials.json")).unwrap();
-        let mut alternate = inventory.target("xarm_cube").unwrap().clone();
-        alternate.ids = vec![3];
-        alternate.edge_m = 0.047;
-        inventory.targets.insert("fixture".into(), alternate);
+        inventory
+            .targets
+            .insert("fixture_3".into(), fixture_target(&[3], 0.047));
+        inventory
+            .targets
+            .insert("fixture_5".into(), fixture_target(&[5], 0.046));
         let original = image::open(root.join("scripts/tests/fixtures/fiducials/mixed.png"))
             .unwrap()
             .to_luma8();
@@ -2435,12 +2641,13 @@ mod tests {
                     bytes: canvas.into_raw(),
                 },
             };
-            // Tag 5 (36h11) is the xArm cube's, and the scene's 16h5 tag is in
-            // no inventory target: each detector keeps its own target's tags.
+            // Tags 3 and 5 (36h11) are on one fixture target each, and the
+            // scene's 16h5 tag is in no inventory target: each detector keeps
+            // its own target's tags.
             for (target, ids) in [
                 (None, vec![3, 5]),
-                (Some("fixture"), vec![3]),
-                (Some("xarm_cube"), vec![5]),
+                (Some("fixture_3"), vec![3]),
+                (Some("fixture_5"), vec![5]),
             ] {
                 let mut detector = AprilTagDetector::new(&inventory, target, Some(1.)).unwrap();
                 let found = detector.detect_frame(&camera, &frame).unwrap();
@@ -2456,7 +2663,7 @@ mod tests {
                         let expected = expected[(index + 4 - turns) % 4];
                         assert!((actual[0] - expected[0]).hypot(actual[1] - expected[1]) < 2.);
                     }
-                    let target = if detection.tag_id == 3 { "fixture" } else { "xarm_cube" };
+                    let target = if detection.tag_id == 3 { "fixture_3" } else { "fixture_5" };
                     let edge = inventory.target(target).unwrap().edge_m;
                     assert!(!detection.camera_from_tag_candidates.is_empty());
                     assert!(
@@ -2550,12 +2757,13 @@ mod tests {
         let inventory = FiducialInventory {
             detector: BTreeMap::new(),
             targets: BTreeMap::from([(
-                "xarm_cube".into(),
+                "wrist".into(),
                 TargetSpec {
                     family: "apriltag_16h5".into(),
                     role: "rigid_ee".into(),
                     ids: vec![3, 6, 7, 8],
                     edge_m: 0.056,
+                    edge_m_by_id: BTreeMap::new(),
                     layout: None,
                     parent_frame: Some("xarm/end_effector".into()),
                     minimum_acquisition_ids: Some(2),
@@ -2575,6 +2783,7 @@ mod tests {
             require_family_ids: BTreeSet::new(),
             calibration_status: "calibrated".into(),
             edge_m: 0.056,
+            edge_m_by_id: BTreeMap::new(),
             ee_from_tag: BTreeMap::from([
                 (3, Isometry3::translation(-0.055, 0.0, 0.0)),
                 (
@@ -2780,7 +2989,7 @@ mod tests {
         )
         .unwrap();
         let mut detector =
-            AprilTagDetectorFactory::new(&detector_inventory, Some("xarm_cube"), Some(1.0))
+            AprilTagDetectorFactory::new(&detector_inventory, Some("xarm_hub"), Some(1.0))
                 .unwrap()
                 .with_quad_decimate(2.0)
                 .unwrap()
@@ -2948,7 +3157,7 @@ mod tests {
         .unwrap();
         let inventory = FiducialInventory {
             detector: BTreeMap::new(),
-            targets: BTreeMap::from([("xarm_cube".into(), target)]),
+            targets: BTreeMap::from([("wrist".into(), target)]),
             inventory_hash: "synthetic-inventory".into(),
             source: PathBuf::from("synthetic"),
         };
@@ -2957,6 +3166,7 @@ mod tests {
             require_family_ids: BTreeSet::new(),
             calibration_status: "calibrated".into(),
             edge_m: 0.056,
+            edge_m_by_id: BTreeMap::new(),
             ee_from_tag: BTreeMap::from([
                 (3, Isometry3::translation(-0.055, 0.0, 0.0)),
                 (
@@ -2975,11 +3185,12 @@ mod tests {
             calibration,
             &inventory,
             layout.clone(),
+            // Stated at the tags' own edge, so a test's max_condition is their solve's limit.
             EstimatorConfig {
                 max_condition: f64::INFINITY,
                 max_translation_sigma_mm: f64::INFINITY,
                 max_rotation_sigma_deg: f64::INFINITY,
-                ..EstimatorConfig::default()
+                ..EstimatorConfig::for_tag_edge(0.056).unwrap()
             },
         )
         .unwrap();
@@ -3064,6 +3275,7 @@ mod tests {
             require_family_ids: BTreeSet::new(),
             calibration_status: "calibrated".into(),
             edge_m: 0.056,
+            edge_m_by_id: BTreeMap::new(),
             ee_from_tag: BTreeMap::from([
                 (20, Isometry3::translation(-0.06, 0.0, 0.0)),
                 (21, Isometry3::translation(0.0, 0.05, 0.0)),
@@ -3113,7 +3325,7 @@ mod tests {
             "minimum_acquisition_ids": 2,
         }))
         .unwrap();
-        with_wrist.targets.insert("xarm_cube".into(), wrist_spec);
+        with_wrist.targets.insert("wrist".into(), wrist_spec);
         let mut tracker =
             RustEeTracker::new(&calibration, &with_wrist, paper_layout, config).unwrap();
         let rejected =

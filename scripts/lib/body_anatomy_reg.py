@@ -8,7 +8,9 @@ registration:
   2. Piecewise regularized 3D thin-plate spline (upper arm and distal
      forearm/hand blended across the elbow) evaluated on 18 rule-derived
      held-out landmarks that never enter the fit.
-  3. Push shallow bone vertices inward along sampled skin normals.
+  3. Push shallow bone vertices inward along sampled skin normals. Deform
+     the distal soft tissues together using nearest-triangle skin distances
+     and stationary bone samples. Regularize donor triangle distortion.
 """
 
 from __future__ import annotations
@@ -19,7 +21,14 @@ from functools import partial
 from typing import Any
 
 import numpy as np
-from body_anatomy_mesh import TriMesh, slice_x_loops, submesh_by_faces
+from body_anatomy_mesh import (
+    SkinDistance,
+    TriMesh,
+    concat_meshes,
+    sample_surface_points,
+    slice_x_loops,
+    submesh_by_faces,
+)
 from scipy.interpolate import RBFInterpolator
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
@@ -1020,43 +1029,273 @@ def contain_soft_tissue_inside_skin(
     }
 
 
-def _contain_posterior_soft_tissue(
+def _coarsen(points: np.ndarray, width: float) -> np.ndarray:
+    """Return the first point in each occupied voxel, in voxel order."""
+    cells = np.rint(points / width).astype(np.int64)
+    cells -= cells.min(axis=0)
+    keys = np.ravel_multi_index(cells.T, cells.max(axis=0) + 1)
+    return np.unique(keys, return_index=True)[1]
+
+
+def _support(
+    points: np.ndarray, anchors: cKDTree, radius: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    pairs = cKDTree(points).sparse_distance_matrix(anchors, radius, output_type="ndarray")
+    t = pairs["v"] / radius
+    # Compact C2 Wendland kernel.
+    return pairs["i"], pairs["j"], (1.0 - t) ** 4 * (1.0 + 4.0 * t)
+
+
+def _displacement(
+    points: np.ndarray,
+    violations: np.ndarray,
+    outward: np.ndarray,
+    need: np.ndarray,
+    bone_points: np.ndarray,
+    radius: float,
+) -> np.ndarray:
+    """Smooth velocity field with stationary bone anchors in the same local fit."""
+    # Keep the largest deficit in each voxel so fine tessellations and
+    # duplicate vertices cannot win by weight alone.
+    width = 0.2 * radius
+    order = np.argsort(-need, kind="stable")
+    keep = order[_coarsen(violations[order], width)]
+    active = cKDTree(violations[keep])
+    shift = -outward[keep] * np.minimum(need[keep], radius / 8.0)[:, None]
+    # Fit nearby stationary bone samples with higher weight than skin targets.
+    # This protects narrow joints from the motion of distant outer tissue.
+    bones = cKDTree(bone_points[_coarsen(bone_points, width)])
+    delta = np.zeros_like(points)
+    for start in range(0, len(points), 8192):
+        chunk = slice(start, start + 8192)
+        dest = points[chunk]
+        rows, anchors, weights = _support(dest, active, radius)
+        if not len(rows):
+            continue
+        total = np.bincount(rows, weights, minlength=len(dest))
+        near = total > 0
+        fixed_rows, _, fixed = _support(dest[near], bones, 0.7 * radius)
+        total[near] += 12.0 * np.bincount(fixed_rows, fixed, minlength=near.sum())
+        for axis in range(3):
+            num = np.bincount(rows, weights * shift[anchors, axis], minlength=len(dest))
+            delta[chunk, axis] = num / (total + 0.1)
+    return delta
+
+
+def _warp_distal(
+    points: np.ndarray,
+    clearance: np.ndarray,
+    signed_x: np.ndarray,
+    cutoff: float,
+    skin: SkinDistance,
+    bone_points: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """One deformation for adjacent tendons, vein, muscle and attachment points."""
+    moved = points.copy()
+    zone = signed_x >= cutoff
+    # The original distal cohort stays fixed for all checks. Extend only the
+    # displacement through a smooth collar in the unused upper-arm frame.
+    ramp = np.clip((signed_x - cutoff + 40.0) / 40.0, 0.0, 1.0)
+    ramp = ramp**2 * (3.0 - 2.0 * ramp)
+    before = np.full(len(points), np.inf)
+    outward = np.zeros_like(points)
+    before[zone], outward[zone] = skin.query(points[zone])
+    lower = before.copy()
+    fixed = cKDTree(bone_points)
+    # Numerical support scales from broad forearm displacements to local
+    # finger corrections. No validation landmark contributes to the field.
+    for step, radius in enumerate(np.geomspace(48.0, 1.25, 24)):
+        near = zone & (lower < clearance - 0.01)
+        if step:
+            lower[near], outward[near] = skin.query(moved[near])
+        active = near & (lower < clearance - 0.01)
+        if not active.any():
+            break
+        need = clearance[active] - lower[active]
+        velocity = _displacement(moved, moved[active], outward[active], need, bone_points, radius)
+        affected = np.flatnonzero((velocity != 0).any(axis=1))
+        distance = fixed.query(moved[affected])[0]
+        # Also taper to zero beside bone samples. A smooth fit alone can
+        # still drive a tendon or vessel through the neighboring cortex.
+        gate = np.clip((distance - 0.9) / max(1.5, 0.15 * radius), 0.0, 1.0)
+        velocity[affected] *= (gate**2 * (3.0 - 2.0 * gate))[:, None]
+        velocity *= ramp[:, None]
+        moved += velocity
+        # A signed distance can decrease at most by the length of this step.
+        lower -= np.linalg.norm(velocity, axis=1)
+    # Resolve remaining shallow vertices against the actual nearest feature.
+    check = zone & (lower < 0.35)
+    depth, direction = skin.query(moved[check])
+    moved[check] -= np.maximum(0.35 - depth, 0.0)[:, None] * direction
+    return moved, before
+
+
+def _area_step(
+    vertices: np.ndarray, faces: np.ndarray, ref_normal: np.ndarray, area: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Linearized lower bound on each facet's area in its original tangent plane."""
+    tri = vertices[faces]
+    projected = np.sum(ref_normal * np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
+    deficit = 0.25 * area - projected
+    rows = (deficit > 1e-6) & (area > 1e-8)
+    tri = tri[rows]
+    grad = np.cross(tri[:, [1, 2, 0]] - tri[:, [2, 0, 1]], ref_normal[rows, None])
+    scale = deficit[rows] / np.maximum((grad**2).sum(axis=(1, 2)), 1e-10)
+    return faces[rows].reshape(-1), (scale[:, None, None] * grad).reshape(-1, 3)
+
+
+def _edge_step(
+    vertices: np.ndarray, edges: np.ndarray, depth: np.ndarray, skin: SkinDistance
+) -> tuple[np.ndarray, np.ndarray]:
+    """Reduce skin excursions between vertices on long donor triangles."""
+    start, end = vertices[edges].transpose(1, 0, 2)
+    # If the edge meets skin, the nearest endpoint distances must sum to
+    # at most its length. Also check edges with little remaining clearance.
+    risk = depth[edges].sum(axis=1) <= np.linalg.norm(end - start, axis=1) + 0.25
+    targets = edges[risk]
+    weights = np.array([[0.75, 0.25], [0.5, 0.5], [0.25, 0.75]])
+    probes = weights @ vertices[targets]
+    d, n = skin.query(probes.reshape(-1, 3))
+    active = np.flatnonzero(d < 0.1)
+    w = weights[active % 3]
+    scale = (0.12 - d[active]) / np.sum(w**2, axis=1)
+    shift = -n[active, None] * w[:, :, None] * scale[:, None, None]
+    return targets[active // 3].reshape(-1), shift.reshape(-1, 3)
+
+
+def _project_soft_facets(
+    reference: np.ndarray, positions: np.ndarray, faces: np.ndarray, skin: SkinDistance, skeleton: cKDTree
+) -> np.ndarray:
+    """Regularize severe local distortion without changing topology.
+
+    Average linearized constraint projections, as in position-based dynamics
+    (Müller et al., 2006). Penalize projected areas below a quarter of the
+    pre-correction value and test edge quarter points for skin crossings.
+    This is bounded mesh regularization, not a mechanical simulation.
+    """
+    # Shared donor coordinates must stay coincident across mesh boundaries.
+    _, ids, inv = np.unique(reference, axis=0, return_index=True, return_inverse=True)
+    inv = inv.reshape(-1)
+    faces = inv[faces]
+    tri = reference[ids][faces]
+    normal = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    area = np.linalg.norm(normal, axis=1)
+    normal /= np.maximum(1e-10, area[:, None])
+    pairs = np.stack((faces, np.roll(faces, -1, axis=1)), axis=2).reshape(-1, 2)
+    edges = np.unique(np.sort(pairs, axis=1), axis=0)
+    original = positions[ids]
+    vertices = original.copy()
+    depth = np.full(len(vertices), np.inf)
+    used = np.unique(faces)
+    depth[used] = skin.query(vertices[used])[0]
+    bounds = np.full(len(vertices), np.nan)
+    touched = np.ones(len(vertices), dtype=bool)
+    for _ in range(16):
+        i, di = _area_step(vertices, faces, normal, area)
+        j, dj = _edge_step(vertices, edges[touched[edges].any(axis=1)], depth, skin)
+        idx = np.r_[i, j]
+        if not len(idx):
+            break
+        delta = np.vstack([di, dj])
+        node, row, count = np.unique(idx, return_inverse=True, return_counts=True)
+        shift = np.column_stack([np.bincount(row, d) for d in delta.T]) / count[:, None]
+        # Freeze the neighborhood of existing bone contacts. Limit the
+        # additional adjustment to 0.75 mm before restoring the interior margin.
+        check = node[np.isnan(bounds[node])]
+        bounds[check] = np.clip(skeleton.query(original[check])[0] - 0.55, 0.0, 0.75)
+        u = vertices[node] + shift - original[node]
+        frac = bounds[node] / np.maximum(np.linalg.norm(u, axis=1), 1e-10)
+        moved = original[node] + np.minimum(1.0, frac)[:, None] * u
+        depth[node], n = skin.query(moved)
+        vertices[node] = moved - n * np.maximum(0.15 - depth[node], 0.0)[:, None]
+        depth[node] = skin.query(vertices[node])[0]
+        touched[:] = False
+        touched[node] = True
+    return vertices[inv]
+
+
+def _facet_summary(original: np.ndarray, corrected: np.ndarray, faces: np.ndarray) -> dict[str, Any]:
+    """Surface distortion against the registered pre-correction donor."""
+    before, after = original[faces], corrected[faces]
+    n0 = np.cross(before[:, 1] - before[:, 0], before[:, 2] - before[:, 0])
+    n1 = np.cross(after[:, 1] - after[:, 0], after[:, 2] - after[:, 0])
+    a0, a1 = np.linalg.norm(n0, axis=1), np.linalg.norm(n1, axis=1)
+    valid = a0 > 1e-10
+    if not valid.any():
+        return {"triangles": len(faces), "nondegenerate": 0}
+    ratio = a1[valid] / a0[valid]
+    return {
+        "triangles": len(faces),
+        "nondegenerate": int(valid.sum()),
+        "area_ratio_p05_median_p95": np.percentile(ratio, [5, 50, 95]).round(4).tolist(),
+        "total_area_ratio": round(float(a1.sum() / a0.sum()), 4),
+        "normal_turn_over_90_deg": int(((n0 * n1).sum(axis=1) < 0.0).sum()),
+    }
+
+
+def _correction_summary(before: np.ndarray, after: np.ndarray, shift: np.ndarray) -> dict[str, Any]:
+    return {
+        "checked_vertices": len(before),
+        "outside_before": int((before < 0.0).sum()),
+        "outside_after": int((after < 0.0).sum()),
+        "max_prot_before_mm": round(float(-before.min(initial=0.0)), 3),
+        "min_depth_after_mm": round(float(after.min()), 3),
+        "p95_shift_mm": round(float(np.percentile(shift, 95)), 3),
+        "max_shift_mm": round(float(shift.max()), 3),
+    }
+
+
+def _contain_distal_soft_tissue(
     muscles_tps: Mapping[str, TriMesh],
     veins_tps: TriMesh,
-    skin_tree: cKDTree,
-    skin_pts: np.ndarray,
-    skin_normals: np.ndarray,
+    skin: TriMesh,
+    bones: Mapping[str, TriMesh],
     *,
     x_elbow: float,
     sign: float,
 ) -> tuple[dict[str, TriMesh], TriMesh, dict[str, Any]]:
-    """Keep anconeus and posterior elbow/forearm/hand soft tissue inside SOMA skin."""
-    muscles_reg = dict(muscles_tps)
-    x_cut = x_elbow - 15.0
-    stats: dict[str, Any] = {}
-    tot_before = tot_after = 0
-    for name in ("anconeus", "forearm_extrinsic", "forearm_pure", "hypothenar", "hand_intrinsic", "triceps_group"):
-        if name not in muscles_reg:
-            continue
-        is_anc = name == "anconeus"
-        mc, st = contain_soft_tissue_inside_skin(
-            muscles_reg[name], skin_tree, skin_pts, skin_normals,
-            min_clearance_mm=1.0, full_mesh=is_anc, x_min_abs=None if is_anc else x_cut, sign=sign,
-        )
-        muscles_reg[name] = mc
-        stats[name] = st
-        tot_before += st["outside_before"]
-        tot_after += st["outside_after"]
-    veins_reg, v_st = contain_soft_tissue_inside_skin(
-        veins_tps, skin_tree, skin_pts, skin_normals,
-        min_clearance_mm=0.5, full_mesh=False, x_min_abs=x_cut, sign=sign,
-    )
-    stats["veins_posterior"] = v_st
-    tot_before += v_st["outside_before"]
-    tot_after += v_st["outside_after"]
-    stats["posterior_soft_tissue_outside_before"] = tot_before
-    stats["posterior_soft_tissue_outside_after"] = tot_after
-    return muscles_reg, veins_reg, stats
+    """Register all distal soft tissues against the skin, preserving donor connectivity."""
+    groups = dict(muscles_tps, veins=veins_tps)
+    points = np.vstack([mesh.vertices for mesh in groups.values()])
+    labels = np.repeat(list(groups), [len(mesh.vertices) for mesh in groups.values()])
+    x, cutoff = points[:, 0] * sign, x_elbow - 15.0
+    active = x >= cutoff - 40.0
+    distal = x[active] >= cutoff
+    # Numerical interior targets in millimetres. These are neither measurements
+    # of tissue thickness nor hard constraints on inter-tissue distances.
+    clearance = np.where(labels[active] == "veins", 0.5, 1.0)
+    skeleton = concat_meshes([mesh for name, mesh in bones.items() if name not in ("clavicle", "scapula")])
+    samples, _ = sample_surface_points(skeleton, 180_000, seed=42)
+    bone_points = np.vstack([skeleton.vertices, samples])
+    index = SkinDistance(skin)
+    moved, before = _warp_distal(points[active], clearance, x[active], cutoff, index, bone_points)
+    original = concat_meshes(list(groups.values()))
+    faces = original.faces[(x[original.faces] >= cutoff).all(axis=1)]
+    points[active] = moved
+    points = _project_soft_facets(original.vertices, points, faces, index, cKDTree(bone_points))
+    moved = points[active]
+    shift = np.linalg.norm(moved[distal] - original.vertices[x >= cutoff], axis=1)
+    after, _ = index.query(moved[distal])
+    stats: dict[str, Any] = {
+        "scope": "Original distal vertices from 15 mm proximal to the elbow through all digits",
+        "distal_soft_tissue_outside_before": int((before[distal] < 0.0).sum()),
+        "distal_soft_tissue_outside_after": int((after < 0.0).sum()),
+        "distal_vertices": int(distal.sum()),
+        "below_target_after": int((after < clearance[distal] - 0.01).sum()),
+        "facet_distortion_vs_tps": _facet_summary(
+            original.vertices, points, original.faces[(x[original.faces] >= cutoff).any(axis=1)]
+        ),
+        "checks": "Vertex distances only. Facets may cross skin or bone between vertices.",
+    }
+    corrected = {}
+    for name, mesh in groups.items():
+        mask = labels == name
+        corrected[name] = mesh.copy_with_vertices(points[mask])
+        selected = mask[active][distal]
+        if selected.any():
+            stats[name] = _correction_summary(before[distal][selected], after[selected], shift[selected])
+    vein = corrected.pop("veins")
+    return corrected, vein, stats
 
 
 def register_arm_side(
@@ -1071,7 +1310,7 @@ def register_arm_side(
     *,
     distal_registration: bool = True,
 ) -> ArmRegistrationResult:
-    """Run Stage 1 + piecewise Stage 2 TPS + Stage 3 bone & posterior soft-tissue containment."""
+    """Run Stage 1 + piecewise Stage 2 TPS + Stage 3 bone & distal soft-tissue containment."""
     soma_lm, soma_meta = extract_soma_rule_landmarks(soma_mesh_mm, side)
     bones_1b, muscles_1b, veins_1b, s1_meta = stage1_articulated_register(
         bones_raw, muscles_raw, veins_raw, soma_lm, soma_meta, distal_registration=distal_registration,
@@ -1103,8 +1342,8 @@ def register_arm_side(
     bones_reg, containment = _contain_arm_bones(bones_tps, skin_tree, skin_pts, skin_normals)
     muscles_reg, veins_reg, soft_containment = muscles_tps, veins_tps, None
     if distal_registration:
-        muscles_reg, veins_reg, soft_containment = _contain_posterior_soft_tissue(
-            muscles_tps, veins_tps, skin_tree, skin_pts, skin_normals, x_elbow=x_el, sign=sign,
+        muscles_reg, veins_reg, soft_containment = _contain_distal_soft_tissue(
+            muscles_tps, veins_tps, soma_mesh_mm, bones_reg, x_elbow=x_el, sign=sign,
         )
     # Carry the landmark triangles through the same warp and containment as the ulna.
     ulna = bones_1b["ulna"]

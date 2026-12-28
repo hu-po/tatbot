@@ -205,7 +205,7 @@ def test_tracking_translation_preserves_the_zigzags_corner_and_endpoint_doses(mo
             _measured_row(goal, np.asarray(goal["line"]) + [shift_m, 0.])]
     record = dose.drawn(program, motion, timed_from_rows(rows, "xarm"))
     start, middle, end, corner = record["drawn"]["strokes"]["s0000"][:4]
-    assert corner / middle == pytest.approx(1.4, abs=.05)
+    assert corner / middle == pytest.approx(1.32, abs=.05)  # 1.323 at s_curve_s=0.12 (81e7fd731)
     assert min(start, end) > 0.
     reference = dose.drawn(program, motion, {"s0000": [goal]})
     assert json.dumps(record) == json.dumps(reference)

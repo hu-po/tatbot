@@ -779,3 +779,58 @@ def test_meshes_the_hub_holds_are_not_sent_again(tmp_path):
     changed = Bridge(statics)
     changed._meshes("draw/ros/robot", lambda: [visual])
     assert len(changed.sent) == 2
+
+
+def test_wrist_state_persists_across_bridge_restarts_for_same_hub(tmp_path):
+    """A restarted bridge against the same hub keeps the last wrist timestamp instead of reporting 'no frame yet'."""
+    state_path = tmp_path / "rerun-wrist.json"
+    connect = "rerun+http://127.0.0.1:9876/proxy"
+    hub = "boot1:1234:5678"
+    node._save_wrist_state(state_path, connect, hub, {"xarm": {"t": 1000.0, "latest": False}})
+
+    restored = node._load_wrist_state(state_path, connect, hub, now_s=1030.0)
+    assert restored == {"xarm": {"t": 1000.0, "latest": False}}
+    # Different hub instance (hub restarted): do not carry stale wrist state
+    assert node._load_wrist_state(state_path, connect, "boot1:9999:0000", now_s=1030.0) == {}
+    # Expired (> 24 h): ignored
+    assert node._load_wrist_state(state_path, connect, hub, now_s=1000.0 + node.WRIST_STATE_MAX_AGE_S + 1.0) == {}
+    # Offline file sink (connect is None): never reads or writes
+    file_path = tmp_path / "file-wrist.json"
+    node._save_wrist_state(file_path, None, None, {"xarm": {"t": 1000.0, "latest": False}})
+    assert not file_path.exists()
+    assert node._load_wrist_state(state_path, None, hub, now_s=1030.0) == {}
+
+
+def test_overhead_follows_registration_in_level_without_a_second_viewer():
+    rows, statics = {}, set()
+    rr = SimpleNamespace(log=_log_into(rows, statics), Clear=dict, Boxes3D=dict, Cylinders3D=dict)
+    bridge = SimpleNamespace(repo=node.repo_root(), rr=rr, stack={"hardware": "real"})
+    bridge._measured_table = lambda: node.RerunBridge._measured_table(bridge)
+    reg = json.loads((bridge.repo / "config/studio-scene.json").read_text())["rig"]["overhead"]
+    base = np.array(reg["optical_from_base"])
+    node.RerunBridge._log_overhead(bridge, base)
+    root = "draw/ros/level/overhead/"
+    assert set(rows) == statics
+    assert {root + name for name in ("lower_table_top", "hero_elbow", "panel_diffuser", "d555_rgb")} <= statics
+    middle, height, depth = rows[root + "d555_body"]["sizes"][0]
+    radius = rows[root + "d555_end_left"]["radii"][0]
+    assert (middle + 2 * radius, height, depth) == pytest.approx((0.167, 0.042, 0.048))
+    first = rows[root + "hero_socket"]["centers"][0]
+    base[0, 3] += 0.01
+    node.RerunBridge._log_overhead(bridge, base)
+    np.testing.assert_allclose(rows[root + "hero_socket"]["centers"][0], first)
+    rgb = base @ [*rows[root + "d555_rgb"]["centers"][0], 1]
+    np.testing.assert_allclose(rgb[:3], [0, 0, 0.006], atol=1e-7)
+
+    for link, start, end in (("lower", "shoulder", "elbow"), ("upper", "elbow", "pivot")):
+        a, b = (rows[root + "hero_" + key]["centers"][0] for key in (start, end))
+        rod = rows[root + "hero_" + link]
+        assert np.linalg.norm(b - a) == pytest.approx(rod["lengths"][0])
+        np.testing.assert_allclose(rod["centers"][0], (a + b) / 2)
+
+    rows.clear()
+    bridge.stack = {"hardware": "sim"}
+    node.RerunBridge._log_overhead(bridge, np.eye(4))
+    assert root + "hero_socket" not in rows
+    rgb = np.array(reg["optical_from_base"]) @ [*rows[root + "d555_rgb"]["centers"][0], 1]
+    np.testing.assert_allclose(rgb[:3], [0, 0, 0.006], atol=1e-7)

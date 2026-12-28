@@ -30,7 +30,7 @@
   </a>
 </div>
 
-# **tatbot**: robotics for skin
+# **tatbot**: robots for ultrasound, tattooing and drawing on skin
 
 ## Citation
 

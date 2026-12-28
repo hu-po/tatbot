@@ -405,8 +405,13 @@ def test_stopped_gaps_keep_whole_ring_and_fitted_support_separate():
     points = np.zeros((301, 3))
     points[:, 2] = .004
     points[49:, 0] = .018
+    # Out-of-extent points lying ON the extrapolated constant z=0.004 field read 0.0 (not flat-plane +0.004).
+    assert curved.stopped_gaps(surface, points) == (None, pytest.approx(0., abs=1e-9))
+    # Out-of-extent points genuinely displaced +4 mm above the extrapolated field read +0.004 while fitted stays 0.0.
+    points[49:, 2] = .008
     assert curved.stopped_gaps(surface, points) == (None, pytest.approx(.004))
     points[49, 0] = 0.
+    points[49, 2] = .004
     assert curved.stopped_gaps(surface, points) == pytest.approx((0., .004))
     assert curved.stopped_gaps(surface, points[:50]) == (pytest.approx(0.), None)
     assert curved.stopped_gaps(surface, points[:49]) == (None, None)
@@ -623,4 +628,295 @@ def test_surface_wrappers_pickle_roundtrip_and_spawn_pool():
             np.testing.assert_allclose(heights_out, warp_surf.heights_over(probe_pts))
 
 
+def test_camera_tilt_aspect_regularization_and_physical_cap():
+    """Narrow high-aspect hold strips (e.g. 71 mm x 4.2 mm with noisy hold bias) are regularized and
+    physically bounded to <= MAX_CAMERA_TILT_RAD instead of blowing up to hundreds of mrad."""
+    def h(xy):
+        arr = np.asarray(xy, float)
+        return -arr[:, 0] ** 2 / 0.12 - 0.002 * arr[:, 1]
+    true_tilt = np.array([-0.015, 0.020])
+    # 71 mm long x 4.2 mm wide strip (aspect 0.059 < TILT_MIN_ASPECT) with a 2 mm bias on the middle hold
+    narrow_strip = [(0.0001, 0.0015), (0.0042, -0.0343), (0.0, -0.0695)]
+    biases = [0.0, -0.0020, 0.0]
+    t_reg = _run_camera_tilt(h, narrow_strip, true_tilt, biases=biases)
+    assert float(np.linalg.norm(t_reg)) <= curved.MAX_CAMERA_TILT_RAD + 1e-12
+    # Even with an extreme 15 mm bias, the physical clamp caps tilt magnitude at MAX_CAMERA_TILT_RAD
+    t_extreme = _run_camera_tilt(h, narrow_strip, true_tilt, biases=[0.0, -0.015, 0.0])
+    assert float(np.linalg.norm(t_extreme)) <= curved.MAX_CAMERA_TILT_RAD + 1e-12
 
+
+def test_fit_drops_noisy_hold_patch_and_reports_normal_quality():
+    """A hold patch with local plane RMS > NOISY_PATCH_RMS_M (e.g., 5 mm depth clutter) is dropped from the surface
+    fit when >=2 cleaner holds exist, preventing wild normal overshoot, and normal-quality metrics are reported."""
+    rng = np.random.default_rng(7)
+    page = np.eye(4, dtype=float)
+    xs, ys = np.meshgrid(np.linspace(-0.010, 0.010, 12), np.linspace(-0.010, 0.010, 12))
+    dx, dy = xs.ravel(), ys.ravel()
+
+    def make_hold(cx: float, cy: float, noise_m: float, fake_slope: float = 0.0) -> dict:
+        x = cx + dx
+        y = cy + dy
+        # Gentle 10 deg forearm cylinder along x
+        z = -0.15 * (x ** 2) / 0.04 + fake_slope * (x - cx) + rng.normal(0.0, noise_m, len(x))
+        patch = np.column_stack([x, y, z])
+        pt = np.array([cx, cy, -0.15 * (cx ** 2) / 0.04])
+        return {"xy": [cx, cy], "point": pt, "patch": patch, "tip": pt + [0.0, 0.0, 0.015]}
+
+    holds = [
+        make_hold(-0.010, 0.030, 0.0005),
+        make_hold(0.010, 0.000, 0.0005),
+        make_hold(-0.005, -0.030, 0.0060, fake_slope=-1.2),  # corrupted noisy patch (~6 mm RMS)
+    ]
+    drawing = np.column_stack([np.zeros(20), np.linspace(-0.035, 0.035, 20)])
+    field, report = curved.fit(page, holds, turned=True, drawing=drawing, min_stiffness=1000.0)
+    assert report["dropped_noisy_patches"] == [2]
+    assert len(report["stroke_tilt_deg"]) == 3
+    assert report["stroke_tilt_deg"][2] < 15.0   # clean cylinder stays gentle; noisy 50 deg slope did not poison fit
+    assert len(report["hold_normal_err_deg"]) == 3
+    assert report["hold_normal_err_deg"][0] < 5.0
+    assert report["hold_normal_err_deg"][1] < 5.0
+    assert report["hold_plane_rms_m"][2] > curved.NOISY_PATCH_RMS_M
+
+
+def test_curved_fit_with_site_prior_improves_one_sided_sparse_holds():
+    from tatbot_motion.site_prior import load_site_prior
+
+    prior = load_site_prior("scalp")
+    assert prior is not None
+    page = np.eye(4)
+    true_params = np.array([0.005, -0.004, 0.002, 0.2, 0.95])
+    rng = np.random.default_rng(7)
+
+    def make_hold(cx, cy):
+        gx, gy = np.meshgrid(np.linspace(cx - 0.012, cx + 0.012, 11), np.linspace(cy - 0.012, cy + 0.012, 11))
+        xy = np.c_[gx.ravel(), gy.ravel()]
+        z = prior.evaluate(xy, true_params) + rng.normal(0.0, 0.0002, len(xy))
+        pt = np.array([cx, cy, float(prior.evaluate(np.array([[cx, cy]]), true_params)[0])])
+        return {"xy": [cx, cy], "point": pt, "patch": np.c_[xy, z], "tip": pt + [0.0, 0.0, 0.015]}
+
+    # Two holds on one side (+x) while drawing covers the whole dome (-42..+42 mm)
+    holds = [make_hold(0.020, -0.018), make_hold(0.022, 0.018)]
+    dx, dy = np.meshgrid(np.linspace(-0.042, 0.042, 11), np.linspace(-0.042, 0.042, 11))
+    drawing = np.c_[dx.ravel(), dy.ravel()]
+    true_z = prior.evaluate(drawing, true_params)
+
+    flat_field, flat_rep = curved.fit(page, holds, turned=True, drawing=drawing, min_stiffness=100.0)
+    prior_field, prior_rep = curved.fit(page, holds, turned=True, drawing=drawing, min_stiffness=100.0,
+                                        site_prior="scalp")
+    assert "site_prior" not in flat_rep
+    assert prior_rep["site_prior"]["site"] == "scalp"
+    flat_rms = float(np.sqrt(np.mean((flat_field(drawing) - true_z) ** 2)))
+    prior_rms = float(np.sqrt(np.mean((prior_field(drawing) - true_z) ** 2)))
+    assert prior_rms < flat_rms * 0.4
+    assert prior_rms < 0.0015
+
+
+def test_curved_fit_with_dome_prior_and_high_spread_hold_rejection():
+    page = np.eye(4)
+    radius = 0.083
+    rng = np.random.default_rng(11)
+
+    def dome_z(xy):
+        return np.sqrt(np.maximum(1e-6, radius**2 - xy[:, 0] ** 2 - xy[:, 1] ** 2)) - radius
+
+    def make_hold(cx, cy, *, spread_m=0.0005, z_bias=0.0):
+        gx, gy = np.meshgrid(np.linspace(cx - 0.012, cx + 0.012, 9), np.linspace(cy - 0.012, cy + 0.012, 9))
+        xy = np.c_[gx.ravel(), gy.ravel()]
+        z = dome_z(xy) + z_bias + rng.normal(0.0, 0.0002, len(xy))
+        pt = np.array([cx, cy, float(dome_z(np.array([[cx, cy]]))[0] + z_bias)])
+        return {"xy": [cx, cy], "point": pt if spread_m < 0.002 else None, "patch": np.c_[xy, z],
+                "tip": pt + [0.0, 0.0, 0.015], "spread_m": spread_m}
+
+    holds = [
+        make_hold(0.020, -0.015),
+        make_hold(0.020, 0.015),
+        make_hold(-0.030, 0.0, spread_m=0.020, z_bias=0.015),  # catastrophic failed gauge hold
+    ]
+    dx, dy = np.meshgrid(np.linspace(-0.038, 0.038, 11), np.linspace(-0.038, 0.038, 11))
+    drawing = np.c_[dx.ravel(), dy.ravel()]
+    true_z = dome_z(drawing)
+
+    field, rep = curved.fit(page, holds, turned=True, drawing=drawing, min_stiffness=100.0, site_prior="dome")
+    assert rep["dropped_noisy_patches"] == [2]
+    assert rep["site_prior"]["site"] == "dome"
+    assert abs(rep["site_prior"]["radius_m"] - radius) < 0.012
+    rms = float(np.sqrt(np.mean((field(drawing) - true_z) ** 2)))
+    assert rms < 0.002
+
+
+def test_curved_fit_mixed_pnp_turned_holds_never_double_turns_calibrated_holds():
+    """Far-rim regression guard: when Touch 0 has no PnP turn (stays tilted by 2.5 deg CAD error) while
+    Touch 1 & Touch 2 already had per-hold PnP applied (`pnp_turned=True`), `curved.fit(..., turned=False)`
+    must fit and apply `camera_tilt` ONLY to unturned Touch 0 and never double-turn Touch 1 & 2."""
+    page = np.eye(4, dtype=float)
+    radius = 0.083
+    rng = np.random.default_rng(17)
+
+    def dome_z(xy):
+        arr = np.atleast_2d(xy)
+        return np.sqrt(np.maximum(1e-6, radius**2 - arr[:, 0] ** 2 - arr[:, 1] ** 2)) - radius
+
+    def true_normal(x, y):
+        z_c = np.sqrt(radius**2 - x**2 - y**2)
+        n = np.array([x, y, z_c], dtype=float)
+        return n / np.linalg.norm(n)
+
+    unturned_cam_err = np.radians([-0.5, 2.5])  # realistic URDF-vs-HE tilt on Touch 0 only
+
+    def make_hold(cx, cy, *, pnp_turned: bool):
+        gx, gy = np.meshgrid(np.linspace(cx - 0.012, cx + 0.012, 11), np.linspace(cy - 0.012, cy + 0.012, 11))
+        xy = np.c_[gx.ravel(), gy.ravel()]
+        z = dome_z(xy) + rng.normal(0.0, 0.00015, len(xy))
+        pt = np.array([cx, cy, float(dome_z([[cx, cy]])[0])])
+        tip = pt + np.array([0.0, 0.0, 0.012])
+        patch = np.c_[xy, z]
+        if not pnp_turned:
+            # Unturned Touch 0 carries raw -unturned_cam_err mounting tilt about its tip
+            patch = curved._turned(patch, tip, -unturned_cam_err)
+        return {"xy": [cx, cy], "point": pt, "patch": patch, "tip": tip, "pnp_turned": pnp_turned}
+
+    # Far-rim geometry: Touch 0 unturned, Touch 1 & Touch 2 already PnP-turned
+    holds = [
+        make_hold(-0.036, -0.005, pnp_turned=False),
+        make_hold(-0.025, -0.006, pnp_turned=True),
+        make_hold(-0.026, 0.012, pnp_turned=True),
+    ]
+    field, rep = curved.fit(page, holds, turned=False, min_stiffness=100.0)
+    assert rep["turn"] == "fitted"
+    # Fitted tilt recovers Touch 0's uncalibrated tilt rather than corrupting Touch 1 & 2
+    assert rep["camera_tilt_rad"][1] == pytest.approx(unturned_cam_err[1], abs=np.radians(1.0))
+    # Already-turned Touch 1 & 2 stay tight on the fitted surface and keep accurate normals (< 1.5 deg)
+    assert rep["patch_rms_m"][1] < 0.0004
+    assert rep["patch_rms_m"][2] < 0.0004
+    for cx, cy in ((-0.025, -0.006), (-0.026, 0.012)):
+        g = field.gradient(np.array([[cx, cy]]))[0]
+        fit_n = np.array([-g[0], -g[1], 1.0])
+        fit_n /= np.linalg.norm(fit_n)
+        err_deg = float(np.degrees(np.arccos(np.clip(float(fit_n @ true_normal(cx, cy)), -1.0, 1.0))))
+        assert err_deg < 1.5, f"calibrated hold normal corrupted to {err_deg:.2f} deg at ({cx}, {cy})"
+
+
+def test_executor_surface_fit_marks_hand_eye_turned_including_one_hold_and_guards_mixed_pnp(monkeypatch):
+    """`ArmExecutor._surface_fit` marks `turned=True` when `hand_eye_turned` is active (including 1-hold curved
+    setups like a purged touch 0) and prevents double-tilting calibrated holds on mixed PnP setups."""
+    from types import SimpleNamespace
+
+    from tatbot_session.executor_page import _PageMixin
+
+    class StubExecutor(_PageMixin):
+        def __init__(self, cal):
+            from tatbot_session import state
+
+            state.reset(self, *state.SCOPES.values())
+            self.arm = "xarm"
+            self.stack = {"page": {"size_m": [0.12, 0.12], "surface": {"mode": "fitted", "min_stiffness": 100.0}}}
+            self.sensing = SimpleNamespace(wrist="real", cal=cal)
+
+        def _stroke_uv(self, program):
+            return np.zeros((0, 2))
+
+    monkeypatch.setattr(curved, "load_turn", lambda arm: None)
+    gx, gy = np.meshgrid(np.linspace(-0.01, 0.01, 7), np.linspace(-0.01, 0.01, 7))
+    xy = np.c_[gx.ravel(), gy.ravel()]
+    patch1 = np.c_[xy, -0.006 * (xy[:, 0] ** 2 + xy[:, 1] ** 2) / 0.001]
+
+    # 1-hold curved setup (touch 0 purged -> empty patch, touch 1 hand-eye calibrated)
+    cal_he = {"mount_from_camera": np.eye(4).tolist(), "tip_mount_m": [0.0, 0.0, 0.085]}
+    ex_he = StubExecutor(cal_he)
+    holds_1 = [
+        {"xy": [0.02, -0.03], "point": None, "patch": np.zeros((0, 3)), "tip": [0.02, -0.03, 0.01],
+         "pnp_turned": False, "hand_eye_turned": False},
+        {"xy": [0.0, 0.0], "point": [0.0, 0.0, 0.0], "patch": patch1, "tip": [0.0, 0.0, 0.01],
+         "pnp_turned": False, "hand_eye_turned": True},
+    ]
+    fit_1 = ex_he._surface_fit(holds_1, None, np.eye(4))
+    assert fit_1.report["turn"] == "calibrated"
+
+    # Mixed PnP setup with neither wrist-turn nor mount_from_camera: passes per-hold pnp_turned into curved.fit
+    ex_no_he = StubExecutor({})
+    holds_mixed = [
+        {"xy": [-0.03, 0.0], "point": [-0.03, 0.0, 0.0],
+         "patch": curved._turned(np.c_[xy[:, 0] - 0.03, xy[:, 1], np.zeros(len(xy))],
+                                 np.array([-0.03, 0.0, 0.012]), np.array([0.0, -0.04])),
+         "tip": [-0.03, 0.0, 0.012], "pnp_turned": False, "hand_eye_turned": False},
+        {"xy": [0.01, 0.0], "point": [0.01, 0.0, 0.0],
+         "patch": np.c_[xy[:, 0] + 0.01, xy[:, 1], np.zeros(len(xy))],
+         "tip": [0.01, 0.0, 0.012], "pnp_turned": True, "hand_eye_turned": False},
+    ]
+    fit_mixed = ex_no_he._surface_fit(holds_mixed, None, np.eye(4))
+    assert fit_mixed.report["turn"] == "fitted"
+    # Calibrated hold 1 remains flat (zero double-tilt) while unturned hold 0's 40 mrad tilt is removed
+    assert fit_mixed.report["patch_rms_m"][1] < 0.0002
+    assert abs(float(fit_mixed.field.gradient(np.array([[0.01, 0.0]]))[0, 0])) < 0.01
+
+
+def test_warped_surface_heights_over_extrapolated():
+    """WarpedSurface.heights_over_extrapolated evaluates out-of-extent points over the extrapolated spline
+    (both rigid and non-rigid warps) rather than falling back to the flat base plane."""
+    from types import SimpleNamespace
+
+    from tatbot_motion.surface import PageSurface, fit_height
+
+    gx, gy = np.meshgrid(np.linspace(-0.02, 0.02, 11), np.linspace(-0.02, 0.02, 11))
+    xy = np.column_stack([gx.ravel(), gy.ravel()])
+    field = fit_height(np.column_stack([xy, 0.004 - 0.15 * xy[:, 0]]), extent=(-0.02, -0.02, 0.02, 0.02), stiffness=100.0)
+    surf = PageSurface(np.eye(4), field)
+    out_xy = np.array([[0.032, 0.0]])
+    h_out, g_out = field.value_and_gradient(out_xy)
+    scale = float(np.sqrt(1.0 + np.sum(g_out ** 2)))
+    pt_out = np.array([[0.032, 0.0, float(h_out[0]) - 0.005 * scale]])
+
+    rigid_warp = SimpleNamespace(
+        _alpha=None,
+        unapply_nonrigid_over_rigid=lambda p: np.asarray(p, float),
+        apply_nonrigid_over_rigid=lambda p, n: (np.asarray(p, float), np.asarray(n, float)),
+    )
+    ws_rigid = curved.WarpedSurface(surf, rigid_warp)
+    assert ws_rigid.heights_over_extrapolated(pt_out)[0] == pytest.approx(-0.005, abs=1e-6)
+
+    # Non-rigid warp shifting surface +2 mm in +z -> same world point is 2 mm further under the warped surface.
+    dz = np.array([0.0, 0.0, 0.002])
+    nonrigid_warp = SimpleNamespace(
+        _alpha=np.ones(1),
+        unapply_nonrigid_over_rigid=lambda p: np.asarray(p, float) - dz,
+        apply_nonrigid_over_rigid=lambda p, n: (np.asarray(p, float) + dz, np.asarray(n, float)),
+    )
+    ws_nonrigid = curved.WarpedSurface(surf, nonrigid_warp)
+    expected = float((pt_out[0] - (np.array([0.032, 0.0, float(h_out[0])]) + dz))
+                     @ (np.array([-g_out[0, 0], -g_out[0, 1], 1.0]) / scale))
+    assert ws_nonrigid.heights_over_extrapolated(pt_out)[0] == pytest.approx(expected, abs=1e-6)
+    assert ws_nonrigid.heights_over_extrapolated([]).shape == (0,)
+    assert ws_nonrigid.heights_over_extrapolated(np.zeros((0, 3))).shape == (0,)
+    mixed_ws = ws_nonrigid.heights_over_extrapolated(np.vstack([[[np.nan, 0.0, 0.0]], pt_out]))
+    assert np.isnan(mixed_ws[0]) and mixed_ws[1] == pytest.approx(expected, abs=1e-6)
+
+
+
+
+
+
+
+
+
+def test_independent_hand_eye_ignores_observed_tip_for_scene_and_sticker_projection():
+    from types import SimpleNamespace
+
+    from tatbot_session import track
+
+    mount = np.eye(4)
+    mount[:3, 3] = [.3, -.1, .5]
+    tcp = mount.copy()
+    tcp[2, 3] += .08
+    mfc = np.eye(4)
+    mfc[:3, 3] = [.01, .02, .03]
+    cal = {"independent_hand_eye": True, "tip_mount_m": [0., 0., .08], "tip_cam_m": [-.012, -.023, .051],
+               "mount_from_camera": mfc.tolist()}
+    frame = SimpleNamespace(patch=np.array([[.01, .01, .1]]))
+    expected = mount @ mfc
+    for tip in ([0., 0., .05], [-.011, -.022, .051]):
+        cal["tip_cam_m"] = tip
+        assert np.allclose(curved.hand_eye_camera_pose(None, "", None, cal, tcp=tcp), expected)
+        for base in (None, mount):
+            job = {"cal": cal, "tcp": tcp, "base_from_mount": base}
+            assert np.allclose(track._constellation_camera_pose(job), expected)
+        assert np.allclose(curved.hold_patch(frame, cal, expected, tcp), frame.patch + expected[:3, 3])

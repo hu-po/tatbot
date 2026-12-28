@@ -340,7 +340,7 @@ def _inkgen(timeout_s: float = 2.0) -> dict | None:
     from tatbot_cli.verbs.web import INKGEN_PORT
 
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{INKGEN_PORT}/api/health",  # noqa: S310
+        with urllib.request.urlopen(f"http://127.0.0.1:{INKGEN_PORT}/api/health",
                                     timeout=max(0.001, timeout_s)) as response:
             document = json.loads(response.read(1 << 20))
     except urllib.error.URLError as exc:
@@ -429,24 +429,33 @@ class _Observer:
                                    "status": status, "value": value, "reason": reason, "required": required}
 
 
+RIG_TURN = "whose the rig is (tatbot ros turn): null when no session holds it"
+
+
 def _observe_ros_estop(observe: _Observer, repo: Path, node: str, roles: list[str], deadline: float) -> None:
-    """Populate `estop_heartbeat` from the local ROS stack's SafetyState for the drawing arm."""
+    """Populate `estop_heartbeat` from the local ROS stack's SafetyState for the drawing arm, and `rig_turn` from
+    the same status probe."""
     from tatbot_cli import tatbot_ros
 
     if "ros" not in roles:
         observe("estop_heartbeat", applicable=False, informational=True)
+        observe("rig_turn", applicable=False, informational=True)
         return
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         observe.record("estop_heartbeat", "unknown", None, reason="collection deadline expired", informational=True)
+        observe.record("rig_turn", "unknown", None, reason="collection deadline expired", informational=True)
         return
     try:
         report = _ros_status(repo, node, remaining)
         state, value, reason = _estop_from_ros_status(report)
+        observe.record("rig_turn", "ok", report.get("turn"), reason=RIG_TURN, informational=True)
     except (tatbot_ros.VerbError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
         detail = str(exc).strip()[:160]
         reason = f"no stack: e-stop unknown ({detail})" if detail else "no stack: e-stop unknown"
         state, value = "unknown", None
+        observe.record("rig_turn", "unknown", None, reason=f"no workspace answered ({detail})" if detail else None,
+                       informational=True)
     observe.record("estop_heartbeat", state, value, reason=reason, informational=True)
 
 
@@ -476,6 +485,37 @@ def _observe_gpu_lease(observe: _Observer, nmap: dict, node: str, deadline: floa
         observe.record("gpu_lease", "unknown", None, reason=f"{type(exc).__name__}: {exc}")
         return
     observe.record("gpu_lease", "ok", value, reason=gpu_reason)
+
+
+def _lights(config, lamps: dict, timeout_s: float) -> dict:
+    """Each ruled lamp this node drives, as its light service accounts for it."""
+    import tatbot_light_driver
+
+    reply = tatbot_light_driver.ask_service(config.port, {"op": "status"}, timeout_s)
+    if reply is None:
+        raise RuntimeError(f"no light service answers on 127.0.0.1:{config.port} (tatbot-light.service)")
+    served = reply.get("lamps") or {}
+    return {name: {"look": lamp["look"], "layer": lamp["layer"], "link": lamp["link"],
+                   "claim": (lamp.get("claim") or {}).get("look")} if (lamp := served.get(name)) else None
+            for name in lamps}
+
+
+def _observe_lights(observe: _Observer, repo: Path, roles: list[str], deadline: float) -> None:
+    """Populate `lights` on a node that drives a lamp with rules (config/lights.json): each lamp's look and link."""
+    reason = "the light service's account of each lamp with rules this node drives; lighting only, never a gate"
+    if not (repo / "config/lights.json").is_file():
+        observe("lights", applicable=False, informational=True, reason="no config/lights.json in this checkout")
+        return
+    try:
+        import tatbot_light_rules
+        config = tatbot_light_rules.load(repo / "config/lights.json")
+    except (ImportError, OSError, ValueError) as exc:
+        observe.record("lights", "unknown", None, reason=f"{type(exc).__name__}: {exc}", informational=True)
+        return
+    lamps = config.ruled(roles)
+    observe("lights", (lambda: _lights(config, lamps, min(2.0, max(0.001, deadline - time.monotonic())))) if lamps else None,
+            applicable=bool(lamps), informational=True,
+            reason=reason if lamps else "config/lights.json gives this node's roles no lamp with rules")
 
 
 def collect(repo: Path, *, cams: bool = False, timeout_s: float = 15.0, service_discovery: bool = True) -> dict:
@@ -519,6 +559,7 @@ def collect(repo: Path, *, cams: bool = False, timeout_s: float = 15.0, service_
                         reason="the `tatbot rig sleep` marker on this node; absent means never slept here")
     if rig_state and rig_state.get("state") == "asleep":
         observe.failed("rig_power", "asleep: hardware verbs refuse until `tatbot rig wake`")
+    _observe_lights(observe, repo, roles, deadline)
     _observe_gpu_lease(observe, nmap, node, deadline)
     observe("inkgen", lambda: _inkgen(min(2.0, max(0.001, deadline - time.monotonic()))),
             applicable="inkgen" in roles,

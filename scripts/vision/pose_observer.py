@@ -11,6 +11,7 @@ number for a consumer to compare, never a permission.
 """
 
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -218,6 +219,8 @@ class GemBody:
         from gem.inference.pose import load_predictor
         from gem.motion.frontend.joint_sets import SOMA77_NATIVE, soma_observation_profile
 
+        torch.set_num_threads(int(os.environ.get('OMP_NUM_THREADS', '1')))
+
         profile = soma_observation_profile(SOMA77_NATIVE)
         self.names = list(profile['joint_names'])
         self.parents = [parents[0] if parents else -1 for parents in profile['visibility_parents']]
@@ -347,6 +350,7 @@ class LiveBody:
 def main():
     from view_assets import read
 
+    cv2.setNumThreads(int(os.environ.get('TATBOT_CV_THREADS', '1')))
     if sys.argv[1] == '--audit':
         report = audit_model(json.loads(MODEL_SPEC.read_text()), sys.argv[2])
         print(json.dumps(report, indent=1))

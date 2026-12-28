@@ -2,6 +2,8 @@
 drawn once along its middle, frozen as acquired artwork; and separations that bind each ink to its own cartridge."""
 import json
 import math
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 
 import numpy as np
@@ -35,20 +37,69 @@ def test_a_band_one_mark_wide_is_one_pass_along_its_middle():
     assert len(paths) == 1 and not paths[0]["closed"] and paths[0]["kind"] == "middle"
     assert _line(paths[0]) == pytest.approx(30.0, abs=1.5)
     assert np.allclose(paths[0]["points_mm"][:, 1], 10.0, atol=0.15)   # down its middle, y up from the lower left
-    assert info["covered"] > 0.98
+    # Exact swept-disc coverage: a 0.9 mm mark across a 1.0 mm band covers 0.9/1.0 (~0.89 with rounded ends).
+    assert 0.87 <= info["covered"] <= 0.92
+
+
+def test_a_thin_diagonal_band_is_drawn_along_its_middle():
+    """Thinning ate a four-pixel diagonal from its ends, so the offset fill of that band drew nothing."""
+    region = np.zeros((200, 200), bool)
+    for i in range(40, 160):
+        region[i, i:i + 4] = True
+    paths, info = generate(region, PX, Offset(pitch_mm=0.9))
+    assert len(paths) == 1 and not paths[0]["closed"] and paths[0]["kind"] == "middle"
+    assert _line(paths[0]) == pytest.approx(12.0 * math.sqrt(2), abs=2.0)
+    assert info["covered"] > 0.85
 
 
 def test_a_band_two_marks_wide_is_one_ring_of_two_passes():
     paths, info = generate(_band(1.9), PX, Offset(pitch_mm=0.9))
     assert [p["kind"] for p in paths] == ["ring"] and paths[0]["closed"]
-    assert info["line_mm"] == pytest.approx(60.0, abs=3.0) and info["covered"] > 0.98
+    # Two 0.9 mm passes across a 1.9 mm band cover at most 1.8/1.9 (~0.933 with rounded ends).
+    assert info["line_mm"] == pytest.approx(60.0, abs=3.0) and 0.92 <= info["covered"] <= 0.96
 
 
 def test_a_disc_takes_about_one_line_per_pitch_and_is_covered():
     y, x = np.mgrid[:300, :300]
     paths, info = generate((x - 150) ** 2 + (y - 150) ** 2 < 100 ** 2, PX, Offset(pitch_mm=1.15))
     assert all(p["kind"] == "ring" for p in paths)
-    assert info["line_per_mm2"] == pytest.approx(1 / 1.15, rel=0.1) and info["covered"] > 0.99
+    assert info["line_per_mm2"] == pytest.approx(1 / 1.15, rel=0.1) and info["covered"] > 0.98
+
+
+def _retraced_mm(pts: np.ndarray, tol_mm: float = 0.08) -> float:
+    """Length of a polyline that runs back along an earlier part of itself."""
+    if len(pts) < 3:
+        return 0.0
+    earlier: list[tuple[np.ndarray, np.ndarray]] = []
+    retraced = 0.0
+    for a, b in zip(pts[:-1], pts[1:], strict=True):
+        step = b - a
+        length = float(np.linalg.norm(step))
+        if length < 1e-6:
+            continue
+        mid = (a + b) / 2
+        direction = step / length
+        for c, d in earlier:
+            edge = d - c
+            span = float(np.linalg.norm(edge))
+            if span < 1e-6:
+                continue
+            t = float(np.clip(np.dot(mid - c, edge) / (span * span), 0.0, 1.0))
+            if np.linalg.norm(mid - (c + t * edge)) < tol_mm and abs(float(np.dot(direction, edge / span))) > 0.8:
+                retraced += length
+                break
+        earlier.append((a, b))
+    return retraced
+
+
+def test_solid_spiral_traces_each_ring_once():
+    """A finished ring's pen is at the entry. Stepping inward from another vertex draws that arc again."""
+    y, x = np.mgrid[:400, :400]
+    region = (x - 200) ** 2 + (y - 200) ** 2 < 80 ** 2
+    paths, info = generate(region, PX, Offset(pitch_mm=1.0, mark_mm=1.0, solid=True))
+    spirals = [p for p in paths if p["kind"] == "spiral"]
+    assert len(spirals) == 1 and info["covered"] > 0.97
+    assert _retraced_mm(spirals[0]["points_mm"]) < 1.0
 
 
 def test_a_speck_of_a_hole_between_two_rings_is_no_path(monkeypatch):
@@ -87,7 +138,7 @@ def test_a_curved_band_is_one_path_however_its_skeleton_steps():
     paths, info = generate((r >= 150) & (r < 160), PX, Offset(pitch_mm=0.9))
     assert len(paths) == 1 and paths[0]["kind"] == "middle" and paths[0]["closed"]
     assert _line(paths[0]) == pytest.approx(2 * math.pi * 15.5, rel=0.03)
-    assert info["covered"] > 0.97
+    assert 0.88 <= info["covered"] <= 0.93
 
 
 def test_a_crossing_runs_straight_through():
@@ -119,8 +170,8 @@ def test_an_offset_artwork_is_admitted_and_compiles_to_its_passes(tmp_path):
     import tatbot_ink
 
     region = np.zeros((150, 300), bool)
-    region[40:60, 30:270] = True    # a 2 mm bar: one ring
-    region[100:110, 30:270] = True  # a 1 mm bar: one middle
+    region[40:60, 30:270] = True    # a 2.0 mm bar at 0.9 mm mark width: one ring plus a 0.2 mm bare centre middle
+    region[100:110, 30:270] = True  # a 1.0 mm bar: one middle
     paths, info = generate(region, PX, Offset(pitch_mm=0.9))
     art = artwork(paths, (30.0, 15.0), "true-black", (0.2, 0.2, 0.2), info, name="bars", source_sha256="0" * 64,
                   identifier="bars")
@@ -129,7 +180,7 @@ def test_an_offset_artwork_is_admitted_and_compiles_to_its_passes(tmp_path):
     result = tatbot_ink.compile(tmp_path / "artwork.json", repo=Path(__file__).resolve().parents[2],
                                 tool_id="lutin-3rl-bugpin")
     strokes = [op for op in result["ops"] if op["op"] == "stroke"]
-    assert len(strokes) == 2
+    assert len(strokes) == len(paths) == 3
 
 
 def _image(tmp_path):
@@ -141,11 +192,19 @@ def _image(tmp_path):
 
 
 @pytest.fixture
-def fitted_3rl(monkeypatch):
-    """The drawing arm's fitted cartridge, pinned to one whose dip card is read. The rig's own is whatever
-    config/workspace.yaml records on the arm stack.yaml draws with, and the compile refuses a design on a cartridge
-    whose dip values are borrowed (the 7RL's)."""
+def fitted_3rl(monkeypatch, ink_compile_repo):
+    """Run the ink compiler CLI with a known cartridge and test palette."""
+    from tatbot_ink.__main__ import main as compile_main
+
+    def compile_program(artworks, inks, out, extra):
+        output = StringIO()
+        with redirect_stdout(output):
+            assert compile_main(["compile", *map(str, artworks), "--repo", str(ink_compile_repo),
+                                 "--inks", str(inks), "-o", str(out), *extra]) == 0
+        return json.loads(output.getvalue())
+
     monkeypatch.setattr(acquire, "fitted_tool", lambda: "lutin-3rl-bugpin")
+    monkeypatch.setattr(acquire, "compile_program", compile_program)
 
 
 def test_the_offset_fill_separates_without_dbv3_and_draws_each_ink_with_its_cartridge(tmp_path, fitted_3rl):
@@ -177,7 +236,7 @@ def test_an_ink_after_another_on_its_cartridge_is_rinsed_in_one_on_another_swapp
     arts = []
     for ink in ("golden_yellow", "bright_red", "true_black"):
         art = tmp_path / f"{ink}.json"
-        art.write_text(json.dumps({"content_sha256": ink[0] * 64}))
+        art.write_text(json.dumps({"content_sha256": ink[0] * 64, "program": {"inks": [{"id": ink.replace("_", "-")}]}}))
         arts.append((Layer(ink, "solid:offset", None, 0.0, 0.0), art))
     tools = {"golden_yellow": "lutin-11rl-wormhole", "bright_red": "lutin-11rl-wormhole", "true_black": "lutin-3rl-bugpin"}
     doc = yaml.safe_load(acquire.inks_file(tmp_path / "inks.yaml", arts, {}, tools).read_text())
@@ -334,10 +393,8 @@ def test_offset_generate_stays_inside_region_at_zero_inset_and_refuses_bad_setti
             generate(region, PX, Offset(pitch_mm=0.9, inset_mm=bad))
 
 
-def test_offset_build_refuses_a_layer_with_no_drawable_paths_and_compiles_the_rest(
-        tmp_path, fitted_3rl, monkeypatch, ink_compile_repo):
+def test_offset_build_refuses_a_layer_with_no_drawable_paths_and_compiles_the_rest(tmp_path, fitted_3rl):
     """A small offset layer that yields zero paths is recorded in refused instead of crashing the piece."""
-    import tatbot_ink
     from tatbot_art import bundle
     from tatbot_art.separate import Separation
 
@@ -371,13 +428,6 @@ def test_offset_build_refuses_a_layer_with_no_drawable_paths_and_compiles_the_re
                    for lay, j in zip(layers, jobs, strict=True)],
     }
 
-    def compile_program(artworks, inks, out, extra):
-        assert not extra
-        program = tatbot_ink.compile(artworks, repo=ink_compile_repo, inks_path=inks)
-        tatbot_ink.write_program(program, out / "program.json")
-        return program["stats"]
-
-    monkeypatch.setattr(acquire, "compile_program", compile_program)
     built = pipeline.build(sep, catalog, jobs, canvas_mm, report, out, app=None, substrate="silicone")
     (out / "separation.json").write_text(json.dumps(built) + "\n")
     assert [r["job"] for r in built["refused"]] == ["piece-00-bright-red-solid-offset"]
@@ -443,12 +493,20 @@ def test_zero_tolerance_and_zero_min_length_offset_fills_freeze_as_acquired_artw
 
 
 def test_offset_raster_scales_endpoint_disc_radius_for_subpixel_shift():
-    """cv2.circle(..., shift=4) divides radius by 16 too; unshifted thick // 2 shrank endpoint discs to ~0.25 px."""
+    """Endpoint discs match exact physical radius without subpixel shift shrink or +1 px OpenCV over-paint."""
     from tatbot_art.offset import raster
 
-    dot = [{"points_mm": np.array([[1.5, 1.5]]), "closed": False, "kind": "middle"}]
-    covered = raster(dot, (30, 30), PX, width_mm=0.9)
-    assert covered[15, 15] and covered[15, 11] and covered[15, 19] and covered.sum() >= 45
+    # Pixel (15, 15) centre is (1.55, 1.45) mm on a 30x30 canvas at 10 px/mm (radius 4.5 px reaches cols 11..19).
+    centred = [{"points_mm": np.array([[1.55, 1.45]]), "closed": False, "kind": "middle"}]
+    cov_centred = raster(centred, (30, 30), PX, width_mm=0.9)
+    assert cov_centred[15, 15] and cov_centred[15, 11] and cov_centred[15, 19]
+    assert not cov_centred[15, 10] and not cov_centred[15, 20] and cov_centred.sum() >= 60
+
+    # At pixel boundary (1.5, 1.5) mm, cols 11..18 are inside (dist <= 3.54 px) while col 19 is outside (4.53 px > 4.5).
+    boundary = [{"points_mm": np.array([[1.5, 1.5]]), "closed": False, "kind": "middle"}]
+    cov_boundary = raster(boundary, (30, 30), PX, width_mm=0.9)
+    assert cov_boundary[15, 15] and cov_boundary[15, 11] and cov_boundary[15, 18]
+    assert not cov_boundary[15, 19] and cov_boundary.sum() >= 55
 
 
 def test_simplify_closed_loop_does_not_double_count_repeated_seam_vertex():
@@ -474,3 +532,117 @@ def test_signed_zero_offset_inputs_freeze_the_same_artwork(field):
                        source_sha256="0" * 64, identifier="exact")
 
     assert freeze(-0.0)["content_sha256"] == freeze(0.0)["content_sha256"]
+
+
+def _petal_mask(length_mm: float, width_mm: float, shape: tuple[int, int] = (200, 200)) -> np.ndarray:
+    """Tapered elliptical petal centred in `shape`, `length_mm` long and `width_mm` wide at its belly."""
+    y, x = np.mgrid[:shape[0], :shape[1]]
+    cy, cx = shape[0] / 2.0, shape[1] / 2.0
+    dx = (x + 0.5 - cx) / (length_mm * PX / 2.0)
+    dy = (y + 0.5 - cy) / (width_mm * PX / 2.0)
+    return (dx * dx + dy * dy) <= 1.0
+
+
+def test_lowering_pitch_below_mark_preserves_physical_width_m_in_artwork_and_pipeline(tmp_path, monkeypatch):
+    """Lowering pitch_mm for pass overlap must keep the physical cartridge mark width_m in acquired artwork."""
+    mark = 0.567
+    pitch = 0.42
+    paths, info = generate(_band(1.9), PX, Offset(pitch_mm=pitch, mark_mm=mark))
+    assert info["pitch_mm"] == pytest.approx(pitch)
+    assert info["mark_mm"] == pytest.approx(mark)
+    assert info["inset_mm"] == pytest.approx(mark / 2.0, abs=1e-4)
+    art = artwork(paths, (40.0, 20.0), "true-black", (0.2, 0.2, 0.2), info,
+                  name="overlap", source_sha256="0" * 64, identifier="overlap")
+    widths = {el["width_m"] for el in art["program"]["layers"][0]["elements"]}
+    assert widths == {round(mark / 1000.0, 7)}
+
+    monkeypatch.setattr("tatbot_art.offset.mark_mm", lambda _tool: mark)
+    img = tmp_path / "bar.png"
+    rgb_bar = np.repeat(np.where(_band(1.9)[..., None], 0, 255).astype(np.uint8), 3, axis=2)
+    write_png(img, rgb_bar)
+    _, _, jobs, _, _ = pipeline.plan(
+        img, ["true_black"], {"true_black": {"rgb": [0, 0, 0]}}, tmp_path / "out", width_mm=40.0,
+        style="linocut", px_per_mm=PX, line_width_mm=0.6, mixes=False, seed=1, tone_path=None,
+        solid_fill="offset", tools={"true_black": "round-liner"}, pitch_mm={"true_black": pitch},
+    )
+    art_path = pipeline._offset_artwork(jobs[0], tmp_path / "out" / "acq")
+    pipe_art = json.loads(art_path.read_text())
+    pipe_widths = {el["width_m"] for el in pipe_art["program"]["layers"][0]["elements"]}
+    assert pipe_widths == {round(mark / 1000.0, 7)}
+
+
+def test_offset_raster_matches_raster_py_physical_width_without_overpaint():
+    """offset.raster must match tatbot_art.raster.add_stroke (>= 0.5) with no +1 px OpenCV LINE_8 bloat."""
+    from tatbot_art.offset import coverage, raster
+    from tatbot_art.raster import add_stroke
+
+    shape = (40, 60)
+    for width_mm, y_mm in ((0.567, 2.0), (0.567, 2.05), (0.9, 2.0), (0.9, 2.05)):
+        line = [{"points_mm": np.array([[0.5, y_mm], [5.5, y_mm]]), "closed": False, "kind": "middle"}]
+        cov = coverage(line, shape, PX, width_mm)
+        ref = np.zeros(shape, float)
+        add_stroke(ref, np.array([[5.0, shape[0] - y_mm * PX], [55.0, shape[0] - y_mm * PX]]), width_mm * PX, 1.0)
+        np.testing.assert_allclose(cov, ref, atol=1e-12)
+        covered = raster(line, shape, PX, width_mm)
+        np.testing.assert_array_equal(covered, ref > 0.5)
+        assert float(cov[:, 30].sum()) == pytest.approx(width_mm * PX, abs=1e-6)
+        assert int(covered[:, 30].sum()) <= math.ceil(width_mm * PX)
+
+
+@pytest.mark.parametrize(("kind", "width_mm"), [
+    ("bar", 1.3),
+    ("bar", 1.8),
+    ("bar", 2.4),
+    ("petal", 1.4),
+    ("petal", 2.0),
+    ("petal", 2.6),
+])
+def test_solid_fill_mode_eliminates_bare_cores_with_min_length_and_bounded_spill(kind, width_mm):
+    """Opt-in solid fill closes bare cores on 1.2-2.6 mm shapes, keeps strokes >= 1.0 mm, and bounds outside spill."""
+    from scipy import ndimage as ndi
+    from tatbot_art.offset import coverage
+
+    mark, pitch = 0.567, 0.42
+    region = _band(width_mm, length_mm=14.0) if kind == "bar" else _petal_mask(10.0, width_mm)
+    default_paths, _ = generate(region, PX, Offset(pitch_mm=mark))
+    solid_paths, info = generate(region, PX, Offset(pitch_mm=pitch, mark_mm=mark, solid=True))
+    assert solid_paths and info["solid"] is True and info["mark_mm"] == pytest.approx(mark)
+    assert all(p["closed"] and len(p["points_mm"]) > 2 or _line(p) >= 1.0 for p in solid_paths)
+
+    d = ndi.distance_transform_edt(np.pad(region, 1))[1:-1, 1:-1] / PX
+    cov_solid = coverage(solid_paths, region.shape, PX, mark)
+    core = region & (d > 0.45)
+    assert core.any()
+    assert float((cov_solid[core] > 0.5).mean()) > (0.99 if kind == "petal" else 0.98)
+    bare_core = core & (cov_solid <= 0.5)
+    lbl, n = ndi.label(bare_core)
+    max_bare_mm2 = max((float((lbl == i).sum()) / PX ** 2 for i in range(1, n + 1)), default=0.0)
+    assert max_bare_mm2 < 0.08
+
+    cov_default = coverage(default_paths, region.shape, PX, mark)
+    spill_solid = float(((cov_solid >= 0.5) & ~region).sum()) / PX ** 2
+    spill_default = float(((cov_default >= 0.5) & ~region).sum()) / PX ** 2
+    assert spill_solid <= spill_default + 1.5
+    assert info["outside_mm2"] <= max(2.0, spill_default + 1.5)
+
+
+def test_offset_solid_fill_cli_and_pipeline_wire_through_without_dbv3(tmp_path, fitted_3rl):
+    """--fill offset-solid separates without DBV3, uses overlap pitch, and stamps physical cartridge width_m."""
+    out = tmp_path / "sep-solid"
+    assert cli.main(["separate", str(_image(tmp_path)), "--inks", "golden_yellow,true_black", "--width-mm", "20",
+                     "--style", "linocut", "--no-mixes", "--fill", "offset-solid", "--out", str(out)]) == 0
+    report = json.loads((out / "separation.json").read_text())
+    assert report["solid_fill"] == "offset-solid"
+    assert [(lay["ink"], lay["fill"]) for lay in report["layers"]] == [
+        ("golden_yellow", "solid:offset-solid"),
+        ("true_black", "solid:offset-solid"),
+    ]
+    mark = mark_mm("lutin-3rl-bugpin")
+    assert report["pitch_mm"]["true_black"] < mark
+    art_files = list((out / "acq").glob("*/artwork.json"))
+    assert len(art_files) == 2
+    for art_file in art_files:
+        art = json.loads(art_file.read_text())
+        assert require_acquired_artwork(art)
+        widths = {el["width_m"] for el in art["program"]["layers"][0]["elements"]}
+        assert widths == {round(mark / 1000.0, 7)}

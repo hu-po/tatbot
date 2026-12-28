@@ -11,29 +11,44 @@ import json
 import os
 import sys
 import time
-from collections import Counter
+from collections import Counter, deque
 from pathlib import Path
 
 import cv2
 import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(REPO / 'scripts/lib'), str(REPO / 'scripts/vision')]
+sys.path[:0] = [
+    str(REPO / 'python/tatbot_contracts/src'),
+    str(REPO / 'scripts/lib'),
+    str(REPO / 'scripts/vision'),
+]
 
+import curved_overhead  # noqa: E402
 import view_assets  # noqa: E402
 from fiducials import config as fid_config  # noqa: E402
 from fiducials import detector as fid_det  # noqa: E402
 from fiducials import skin_read  # noqa: E402
 from live_inputs import capture as read_capture  # noqa: E402
 from rgbd_geometry import rgbd_frame  # noqa: E402
+from tatbot_contracts.constellation_lift import (  # noqa: E402
+    ARM_RADIUS_M,
+    DEPTH_BAND_M,
+    DEPTH_COMPACT_RETRY_HALF_PX,
+    DEPTH_MIN_MIRRORED_PX,
+    DEPTH_WINDOW_HALF_PX,
+    MAX_CORNER_PLANE_DISTANCE_M,
+    MAX_EDGE_ASPECT,
+    MIN_SIDE_PX,
+    check_lifted_quad,
+    edge_bounds_for_sizes,
+)
 
 SCHEMA = 'tatbot.constellation-observer-turn/1'
 DEFAULT_SIGMA_M = 0.0012
-ARM_RADIUS_M = 0.08
 ARM_STATE_AGE_S = 1.0
 DUPLICATE_DIST_PX = 12.0
 COLLISION_DIST_PX = 10.0
-MAX_EDGE_ASPECT = 1.75
 LOCAL_CLAHE_CLIP = 4.0
 LOCAL_CLAHE_TILE_PX = 24
 TIGHT_ROI_AREA_FRAC = 0.36
@@ -42,8 +57,11 @@ ROI_MEMORY_TURNS = 25
 REDISCOVER_INTERVAL = 12
 BIRTH_WINDOW_TURNS = 4
 BIRTH_DIST_PX = 16.0
+# Where a lost constellation is looked for first (frame fractions x0, y0, x1, y1), then the whole frame. The first
+# spans the frame's height: on its boom (2026-12-18) the overhead looks at the page from above its near side, which
+# puts the page in the top fifth of the frame, and a scan stopping at the 15% line read 4-5 of 10 stickers in sim.
 WORKSPACE_ROIS: tuple[tuple[float, float, float, float], ...] = (
-    (0.15, 0.15, 0.85, 0.98),
+    (0.15, 0.00, 0.85, 1.00),
     (0.00, 0.00, 1.00, 1.00),
 )
 _GAMMA_18_LUT = np.array(
@@ -60,7 +78,8 @@ def protocol_stream():
     return replies
 
 
-def lost(reason: str, *, capture_ns: int | None = None, on_arm_count: int = 0) -> dict:
+def lost(reason: str, *, capture_ns: int | None = None, rejected: dict[str, int] | None = None) -> dict:
+    rejected = rejected or {}
     return {
         'source': 'lost',
         'reason': reason,
@@ -68,7 +87,8 @@ def lost(reason: str, *, capture_ns: int | None = None, on_arm_count: int = 0) -
         'corners_world': {},
         'marker_count': 0,
         'pixels': {},
-        'on_arm_count': on_arm_count,
+        'on_arm_count': rejected.get('on_arm', 0),
+        'rejected': rejected,
     }
 
 
@@ -129,7 +149,7 @@ def _load_constellation_config(binding: dict) -> tuple[str, frozenset[int], tupl
     for target in (data.get('targets') or {}).values():
         excluded.update(int(i) for i in target.get('ids', ()))
     edge_sizes = [float(v) for v in (constellation.get('edge_sizes_m') or [0.012, 0.020])]
-    edge_bounds = (max(0.004, min(edge_sizes) * 0.70), max(edge_sizes) * 1.40)
+    edge_bounds = edge_bounds_for_sizes(edge_sizes)
     return family, frozenset(allowed - excluded), edge_bounds
 
 
@@ -144,7 +164,7 @@ def _build_detector(
         scale=scale,
         upsample_interp='lanczos4',
         adaptive_window_max=43,
-        min_side_px=6.0,
+        min_side_px=MIN_SIDE_PX,
         refinement='edges',
         cell_margin=0.25,
         skin=True,
@@ -244,22 +264,240 @@ def _lift_marker(
     root_from_camera: np.ndarray,
     arm_segs: list[tuple[np.ndarray, np.ndarray]],
     edge_bounds: tuple[float, float],
+    max_plane_m: float = MAX_CORNER_PLANE_DISTANCE_M,
 ) -> tuple[np.ndarray | None, str]:
-    depth = skin_read.corner_depth(rgbd['depth_m'], corners_px)
+    depth = skin_read.corner_depth(
+        rgbd['depth_m'],
+        corners_px,
+        half=DEPTH_WINDOW_HALF_PX,
+        band_m=DEPTH_BAND_M,
+        retry_half=DEPTH_COMPACT_RETRY_HALF_PX,
+        retry_min_samples=DEPTH_MIN_MIRRORED_PX,
+    )
     if depth is None:
         return None, 'no_depth'
     pts_cam = skin_read._ray(rgbd['rays'], corners_px) * depth[:, None]
-    if not np.isfinite(pts_cam).all():
+    pts_world = pts_cam @ root_from_camera[:3, :3].T + root_from_camera[:3, 3]
+    if not np.isfinite(pts_world).all():
         return None, 'nonfinite'
     if arm_segs and bool(_on_arm(pts_cam, arm_segs).any()):
         return None, 'on_arm'
-    pts_world = pts_cam @ root_from_camera[:3, :3].T + root_from_camera[:3, 3]
-    edges = np.linalg.norm(np.roll(pts_world, -1, axis=0) - pts_world, axis=1)
-    min_e, max_e = float(edges.min()), float(edges.max())
-    lo_m, hi_m = edge_bounds
-    if min_e < lo_m or max_e > hi_m or (max_e / max(min_e, 1e-9)) > MAX_EDGE_ASPECT:
-        return None, 'bad_edge'
+    ok_quad, quad_status = check_lifted_quad(
+        pts_world,
+        edge_bounds,
+        max_edge_aspect=MAX_EDGE_ASPECT,
+        max_plane_distance_m=max_plane_m,
+    )
+    if not ok_quad:
+        return None, quad_status
     return pts_world, 'ok'
+
+
+# A sticker the detector lost is looked for in a square this many times as wide as it was last seen. On 23 lost ones
+# (one scene, 2026-12-26) the model read 11 at 1.4 to 1.5, fewer either side, and none in the 36 px square used before.
+LOST_REGION_SCALE = 1.45
+# A still scene, against the last capture: stickers within STILL_PX (their jitter stays under 1.5 px), and at most
+# STILL_SHARE of a small grey copy of the picture more than STILL_LEVELS brighter or darker.
+STILL_PX = 2.5
+STILL_LEVELS = 16
+STILL_SHARE = 0.002
+
+
+# Raw depth kept around each sticker, in pixels: the model reads bend from 28 mm around it, 30 px here from 0.8 m up.
+DEPTH_PATCH_PX = 64
+
+
+def _depth_patch(depth_m: np.ndarray | None, bbox: tuple[float, float, float, float]) -> tuple[np.ndarray, tuple[int, int]]:
+    """The unscaled depth around a region (zero where there is none) and the picture pixel of its first corner."""
+    x0, y0 = (int(round(0.5 * (bbox[k] + bbox[k + 2]))) - DEPTH_PATCH_PX // 2 for k in (0, 1))
+    out = np.zeros((DEPTH_PATCH_PX, DEPTH_PATCH_PX), dtype=np.float32)
+    if depth_m is not None:
+        h, w = depth_m.shape[:2]
+        xa, xb, ya, yb = max(x0, 0), min(x0 + DEPTH_PATCH_PX, w), max(y0, 0), min(y0 + DEPTH_PATCH_PX, h)
+        if xa < xb and ya < yb:
+            win = depth_m[ya:yb, xa:xb]
+            out[ya - y0:yb - y0, xa - x0:xb - x0] = np.where(np.isfinite(win) & (win > 0.0), win, 0.0)
+    return out, (x0, y0)
+
+
+def _lost_region(corners_px: np.ndarray) -> tuple[float, float, float, float]:
+    """The square to look for a lost sticker in, from its corners when last seen."""
+    arr = np.asarray(corners_px, dtype=np.float64).reshape(4, 2)
+    (cx, cy), half = arr.mean(axis=0), 0.5 * LOST_REGION_SCALE * float(np.ptp(arr, axis=0).max())
+    return (cx - half, cy - half, cx + half, cy + half)
+
+
+class _ShadowCropRecorder:
+    """Records what the detector saw of each sticker, for scoring the curved model offline (tatbot_fiducials.shadow).
+
+    It runs as long as the service does: every `sample_every`-th frame while something moves, one a `still_s` while
+    nothing does, and the oldest captures under `keep_root` go once they pass `max_bytes`.
+    """
+
+    def __init__(self, out_dir: Path, *, keep_root: Path | None = None, sample_every: int = 15, still_s: float = 60.0,
+                 max_bytes: int = 2_000_000_000, pad_scale: float = 1.62):
+        self.out_dir = Path(out_dir)
+        self.sample_every = max(1, int(sample_every))
+        self.still_s = float(still_s)
+        self.max_bytes = int(max_bytes)
+        self.pad_scale = float(pad_scale)
+        self._seen = 0
+        self._saved = 0
+        # Oldest first: a capture's directory is named by its start time and its file by its number.
+        self._kept = deque((f, f.stat().st_size) for f in sorted(Path(keep_root or out_dir).rglob('frame_*.npz')))
+        self._kept_bytes = sum(size for _, size in self._kept)
+        self._last_ns: int | None = None
+        self._last_view: np.ndarray | None = None
+        self._last_centers: dict[int, np.ndarray] = {}
+
+    def _still(self, image: np.ndarray, centers: dict[int, np.ndarray], capture_ns: int) -> bool:
+        """Whether this frame shows nothing the last capture did not; one that does is remembered as the last."""
+        gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        view = cv2.resize(gray, (64, 36), interpolation=cv2.INTER_AREA).astype(np.int16)
+        if self._last_view is not None and abs(capture_ns - self._last_ns) < self.still_s * 1e9:
+            moved = any(tid not in self._last_centers or np.linalg.norm(c - self._last_centers[tid]) > STILL_PX
+                        for tid, c in centers.items())
+            if not moved and np.mean(np.abs(view - self._last_view) > STILL_LEVELS) <= STILL_SHARE:
+                return True
+        self._last_view, self._last_ns = view, capture_ns
+        self._last_centers.update(centers)
+        return False
+
+    def _keep(self, path: Path) -> None:
+        """Count a new capture and delete the oldest past `max_bytes`."""
+        size = path.stat().st_size
+        self._kept.append((path, size))
+        self._kept_bytes += size
+        while self._kept_bytes > self.max_bytes and len(self._kept) > 1:
+            old, size = self._kept.popleft()
+            old.unlink(missing_ok=True)
+            self._kept_bytes -= size
+
+    def _extract_crop(
+        self, rgb: np.ndarray, depth_m: np.ndarray | None, intr: tuple[float, float, float, float],
+        bbox: tuple[float, float, float, float],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        h, w = rgb.shape[:2]
+        fx, fy, cx, cy = intr
+        span = max(bbox[2] - bbox[0], bbox[3] - bbox[1], 11.0)
+        side = max(span * self.pad_scale, 24.0)
+        x0 = float(np.clip(0.5 * (bbox[0] + bbox[2]) - 0.5 * side, 0.0, max(w - side, 0.0)))
+        y0 = float(np.clip(0.5 * (bbox[1] + bbox[3]) - 0.5 * side, 0.0, max(h - side, 0.0)))
+        # The model's own crop (tatbot_fiducials.crops._extract_square_patch): cut on whole pixels instead, a 12 px
+        # sticker sits up to a pixel off where crop_intrinsic and the scorer place it.
+        mat = cv2.getAffineTransform(np.float32([[x0, y0], [x0 + side, y0], [x0, y0 + side]]),
+                                     np.float32([[0, 0], [128, 0], [0, 128]]))
+        c_rgb = cv2.warpAffine(rgb, mat, (128, 128), flags=cv2.INTER_AREA if side > 128 else cv2.INTER_LINEAR,
+                               borderMode=cv2.BORDER_REPLICATE)
+        if depth_m is not None:
+            dep = np.where(np.isfinite(depth_m) & (depth_m > 0.0), depth_m, 0.0).astype(np.float32)
+            c_dep = cv2.warpAffine(dep, mat, (128, 128), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT)
+        else:
+            c_dep = np.zeros((128, 128), dtype=np.float32)
+        scale = 128.0 / max(side, 1e-6)
+        c_intr = np.array([fx * scale, fy * scale, (cx - x0) * scale, (cy - y0) * scale], dtype=np.float32)
+        return c_rgb, c_dep, c_intr
+
+    def observe_frame(
+        self, *, image: np.ndarray, depth_m: np.ndarray | None, intrinsic: tuple[float, float, float, float],
+        capture_ns: int, detected_px: dict[int, np.ndarray], kept_px: dict[int, np.ndarray],
+        missed_priors: dict[int, np.ndarray] | None = None, rejected_reasons: dict[int, str] | None = None,
+        allowed_ids: set[int] | None = None, is_bgr: bool = True, edge_m: float | None = None,
+    ) -> None:
+        del allowed_ids
+        self._seen += 1
+        if (self._seen - 1) % self.sample_every != 0:
+            return
+        items: list[tuple[int, str, tuple[float, float, float, float], np.ndarray]] = []
+        rej = rejected_reasons or {}
+        for tid, px in sorted(detected_px.items()):
+            arr = np.asarray(px, dtype=np.float32).reshape(4, 2)
+            src = 'classical_kept' if tid in kept_px else f'classical_rejected:{rej.get(tid, "unknown")}'
+            items.append((int(tid), src, (float(arr[:, 0].min()), float(arr[:, 1].min()), float(arr[:, 0].max()), float(arr[:, 1].max())), arr))
+        for tid, last_px in sorted((missed_priors or {}).items()):
+            if tid not in detected_px:
+                items.append((int(tid), 'missed_prior', _lost_region(last_px), np.full((4, 2), np.nan, dtype=np.float32)))
+        if not items:
+            return
+        if self._still(image, {tid: np.array([b[0] + b[2], b[1] + b[3]]) / 2 for tid, _, b, _ in items}, int(capture_ns)):
+            return
+        rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB) if (is_bgr and image.ndim == 3) else image
+        rgbs, deps, intrs, tids, srcs, bboxes, corners, patches = [], [], [], [], [], [], [], []
+        for tid, src, bbox, c_px in items[:12]:
+            c_rgb, c_dep, c_intr = self._extract_crop(rgb, depth_m, intrinsic, bbox)
+            rgbs.append(c_rgb)
+            deps.append(c_dep)
+            intrs.append(c_intr)
+            tids.append(tid)
+            srcs.append(src)
+            bboxes.append(bbox)
+            corners.append(c_px)
+            patches.append(_depth_patch(depth_m, bbox))
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = self.out_dir / f'frame_{self._saved:06d}.npz'
+        np.savez_compressed(
+            out_path,
+            capture_ns=np.int64(capture_ns),
+            edge_m=np.float32(0.015 if edge_m is None else edge_m),
+            intrinsic=np.asarray(intrinsic, dtype=np.float32),
+            crop_rgb=np.stack(rgbs, axis=0),
+            crop_depth_m=np.stack(deps, axis=0),
+            crop_intrinsic=np.stack(intrs, axis=0),
+            bbox_xyxy=np.asarray(bboxes, dtype=np.float32),
+            cls_corners_px=np.stack(corners, axis=0),
+            patch_depth_m=np.stack([p for p, _ in patches], axis=0),
+            patch_xy=np.asarray([xy for _, xy in patches], dtype=np.int32),
+            tag_id=np.asarray(tids, dtype=np.int32),
+            source=np.asarray(srcs),
+        )
+        self._saved += 1
+        self._keep(out_path)
+
+
+def _init_fiducial_shadow(binding: dict):
+    """The recorder of sticker crops the curved model is scored and trained on, on by default."""
+    flag = os.environ.get('TATBOT_FIDUCIAL_SHADOW', '').strip().lower()
+    if flag in ('0', 'false', 'off', 'none'):
+        return None
+    if os.environ.get('PYTEST_CURRENT_TEST') and flag not in ('1', 'true', 'on') and not binding.get('fiducial_shadow_dir'):
+        return None
+    log_root = Path(os.environ.get('TATBOT_LOG_ROOT', Path.home() / 'tatbot-logs')).expanduser()
+    stamp = f'{time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())}-{os.getpid()}'
+    every = int(os.environ.get('TATBOT_FIDUCIAL_SHADOW_EVERY', str(binding.get('fiducial_shadow_every', 15))))
+    cap_dir = binding.get('fiducial_shadow_dir') or os.environ.get('TATBOT_FIDUCIAL_SHADOW_DIR')
+    root = Path(cap_dir).expanduser() if cap_dir else (log_root / 'fiducial-shadow' / 'captures')
+    max_gb = float(os.environ.get('TATBOT_FIDUCIAL_SHADOW_MAX_GB', str(binding.get('fiducial_shadow_max_gb', 2.0))))
+    return _ShadowCropRecorder(root / stamp, keep_root=root, sample_every=every, max_bytes=int(max_gb * 1e9))
+
+
+def _init_curved(binding: dict) -> curved_overhead.CurvedOverhead | None:
+    """The curved-sticker reader, where the service names its model. Without it the detector goes on alone."""
+    if not binding.get('model_dir'):
+        return None
+    try:
+        return curved_overhead.CurvedOverhead(curved_overhead.load_reader(binding['model_dir']))
+    except (OSError, ValueError, KeyError, ImportError, cv2.error) as error:
+        print(f'curved stickers not read: {error}', file=sys.stderr, flush=True)
+        return None
+
+
+def _bbox(corners_px: np.ndarray) -> tuple[float, float, float, float]:
+    lo, hi = corners_px.min(axis=0), corners_px.max(axis=0)
+    return float(lo[0]), float(lo[1]), float(hi[0]), float(hi[1])
+
+
+def _intrinsic_from_rgbd(frame: dict, rgbd: dict) -> tuple[float, float, float, float] | None:
+    intr = frame.get('intrinsics') or frame.get('intrinsic')
+    if isinstance(intr, dict) and all(k in intr for k in ('fx', 'fy', 'cx', 'cy')):
+        return (float(intr['fx']), float(intr['fy']), float(intr['cx']), float(intr['cy']))
+    rays = rgbd.get('rays')
+    if rays is not None and rays.ndim == 3 and rays.shape[0] >= 2 and rays.shape[1] >= 2:
+        du = float(rays[0, 1, 0] - rays[0, 0, 0])
+        dv = float(rays[1, 0, 1] - rays[0, 0, 1])
+        if abs(du) > 1e-9 and abs(dv) > 1e-9:
+            fx, fy = 1.0 / du, 1.0 / dv
+            return (fx, fy, -float(rays[0, 0, 0]) * fx + 0.5, -float(rays[0, 0, 1]) * fy + 0.5)
+    return None
 
 
 class LiveConstellation:
@@ -281,9 +519,12 @@ class LiveConstellation:
         self._turn = 0
         self._confirmed: dict[int, tuple[np.ndarray, int]] = {}
         self._pending: dict[int, tuple[np.ndarray, int]] = {}
+        self._last_px: dict[int, np.ndarray] = {}   # each kept sticker's corners when last seen, for the shadow recorder
         self._pending_outside_roi = False
         self.arm_states: list[dict] = []
         self.capture_reader = read_capture
+        self._shadow = _init_fiducial_shadow(binding)
+        self._curved = _init_curved(binding)
 
     def _detect_in_roi(
         self,
@@ -296,24 +537,30 @@ class LiveConstellation:
         roi_xyxy = _crop_bounds(bgr.shape[:2], roi_frac)
         x0, y0, x1, y1 = roi_xyxy
         crop = bgr[y0:y1, x0:x1]
-        clahe_full = _place_crop(bgr.shape[:2], roi_xyxy, _local_clahe(crop, gamma=False))
-        tight = (not self._custom_detector) and (not single_pass) and _is_tight_roi(roi_frac)
+        clahe_crop = _local_clahe(crop, gamma=False)
+        direct = not self._custom_detector
+        clahe_img = clahe_crop if direct else _place_crop(bgr.shape[:2], roi_xyxy, clahe_crop)
+        tight = direct and (not single_pass) and _is_tight_roi(roi_frac)
         if tight and self._track_det is not None and self._track_gamma_det is not None:
-            gamma_full = _place_crop(bgr.shape[:2], roi_xyxy, _local_clahe(crop, gamma=True))
-            passes = ((self._track_det, clahe_full), (self._track_gamma_det, gamma_full))
+            passes = ((self._track_det, clahe_img), (self._track_gamma_det, None))
         elif single_pass:
-            passes = ((self.detector, clahe_full),)
+            passes = ((self.detector, clahe_img),)
         else:
-            gray = bgr if bgr.ndim == 2 else cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-            passes = ((self.detector, clahe_full), (self.detector, gray))
+            src = crop if direct else bgr
+            gray = src if src.ndim == 2 else cv2.cvtColor(src, cv2.COLOR_BGR2GRAY)
+            passes = ((self.detector, clahe_img), (self.detector, gray))
         seen: dict[int, np.ndarray] = {}
         duplicates: set[int] = set()
         confirmed_ids = frozenset(self._confirmed)
         for det, img in passes:
-            detections = [
-                d for d in det.detect('overhead', img, timestamp_ns, roi_xyxy=roi_xyxy)
-                if int(d.tag_id) in self.allowed_ids
-            ]
+            if img is None:
+                recent = {tid for tid, (_, last_t) in self._confirmed.items() if self._turn - last_t <= ROI_MEMORY_TURNS}
+                if len(recent) >= 2 and self._turn % REDISCOVER_INTERVAL != 0 and recent <= seen.keys():
+                    break
+                img = _local_clahe(crop, gamma=True)
+            raw = (det.detect('overhead', img, timestamp_ns, crop_offset=(x0, y0), full_shape=bgr.shape[:2])
+                   if direct else det.detect('overhead', img, timestamp_ns, roi_xyxy=roi_xyxy))
+            detections = [d for d in raw if int(d.tag_id) in self.allowed_ids]
             _merge_pass_detections(detections, seen, duplicates, confirmed_ids)
         return seen
 
@@ -403,6 +650,65 @@ class LiveConstellation:
                 roi_pts[tid] = center.reshape(1, 2)
         self._track_roi = _track_roi_from_corners(roi_pts, shape_hw)
 
+    def _lately_lost(self, detected: dict[int, np.ndarray]) -> dict[int, np.ndarray]:
+        """The corners, when last seen, of the stickers kept lately and not detected now."""
+        return {
+            tid: self._last_px[tid] for tid, (_, last_t) in self._confirmed.items()
+            if tid not in detected and tid in self._last_px and self._turn - last_t <= ROI_MEMORY_TURNS
+        }
+
+    def _read_curved(
+        self, frame: dict, rgbd: dict, capture_ns: int, detected: dict[int, np.ndarray],
+        root_from_camera: np.ndarray, arm_segs: list[tuple[np.ndarray, np.ndarray]],
+    ) -> dict:
+        """The curved model's readings that are ready, for the reply. A fault in it costs its readings, not the turn's."""
+        intrinsic = _intrinsic_from_rgbd(frame, rgbd)
+        if self._curved is None or intrinsic is None:
+            return {}
+
+        def lift(corners_px: np.ndarray, plane_m: float) -> tuple[np.ndarray | None, str]:
+            return _lift_marker(corners_px, rgbd, root_from_camera, arm_segs, self.edge_bounds, plane_m)
+
+        view = curved_overhead.View(frame['image'], rgbd['depth_m'], intrinsic, capture_ns, lift)
+        try:
+            return curved_overhead.wire(self._curved.turn(
+                view, {tid: _bbox(px) for tid, px in detected.items()},
+                {tid: _lost_region(px) for tid, px in self._lately_lost(detected).items()}, _lost_region,
+            ))
+        except (ValueError, ArithmeticError, LookupError, cv2.error) as error:
+            print(f'curved stickers skipped: {error}', file=sys.stderr, flush=True)
+            return {}
+
+    def _emit_shadow(
+        self,
+        frame: dict,
+        rgbd: dict,
+        capture_ns: int,
+        detected: dict[int, np.ndarray],
+        kept_pixels: dict[int, np.ndarray],
+        rejected_by_id: dict[int, str],
+    ) -> None:
+        if self._shadow is None:
+            return
+        try:
+            intr = _intrinsic_from_rgbd(frame, rgbd)
+            if intr is None:
+                return
+            self._shadow.observe_frame(
+                image=frame['image'],
+                depth_m=rgbd.get('depth_m'),
+                intrinsic=intr,
+                capture_ns=capture_ns,
+                detected_px=detected,
+                kept_px=kept_pixels,
+                missed_priors=self._lately_lost(detected),
+                rejected_reasons=rejected_by_id,
+                allowed_ids=set(self.allowed_ids),
+                is_bgr=True,
+            )
+        except Exception as exc:  # advisory only; never interrupt live constellation tracking
+            print(f'fiducial shadow frame skipped: {exc}', file=sys.stderr, flush=True)
+
     def observe(self, frame: dict, root_from_camera: np.ndarray) -> dict:
         """Detect constellation stickers and lift valid 3D world corners from aligned depth."""
         self._turn += 1
@@ -412,24 +718,30 @@ class LiveConstellation:
             return lost('; '.join(warnings), capture_ns=capture_ns)
         detected = self._detect_with_fallback(frame['image'], capture_ns)
         if not detected:
+            self._emit_shadow(frame, rgbd, capture_ns, {}, {}, {})
             self._track_roi = None
             return lost('no markers detected', capture_ns=capture_ns)
         arm_segs = _arm_segments(self.arm_states, np.linalg.inv(root_from_camera), capture_ns)
         corners_world: dict[int, np.ndarray] = {}
         kept_pixels: dict[int, np.ndarray] = {}
-        on_arm_count = 0
+        rejected: Counter[str] = Counter()
+        rejected_by_id: dict[int, str] = {}
         for tag_id, corners_px in sorted(detected.items()):
             pts_world, status = _lift_marker(corners_px, rgbd, root_from_camera, arm_segs, self.edge_bounds)
-            if status == 'on_arm':
-                on_arm_count += 1
-            elif pts_world is not None:
+            if pts_world is None:
+                rejected[status] += 1
+                rejected_by_id[tag_id] = status
+            else:
                 corners_world[tag_id] = pts_world
                 kept_pixels[tag_id] = corners_px
         corners_world, kept_pixels = self._filter_transients(corners_world, kept_pixels)
+        self._last_px.update(kept_pixels)
+        self._emit_shadow(frame, rgbd, capture_ns, detected, kept_pixels, rejected_by_id)
+        curved = self._read_curved(frame, rgbd, capture_ns, detected, root_from_camera, arm_segs)
         if not corners_world:
             self._track_roi = None
-            reason = 'all detected markers occluded by arm' if on_arm_count else 'no valid 3D marker corners'
-            return lost(reason, capture_ns=capture_ns, on_arm_count=on_arm_count)
+            reason = 'all detected markers occluded by arm' if rejected['on_arm'] else 'no valid 3D marker corners'
+            return lost(reason, capture_ns=capture_ns, rejected=rejected)
         self._update_track_roi(kept_pixels, frame['image'].shape[:2])
         return {
             'source': 'measured',
@@ -438,7 +750,9 @@ class LiveConstellation:
             'marker_count': len(corners_world),
             'sigma_m': DEFAULT_SIGMA_M,
             'pixels': {str(k): np.round(kept_pixels[k], 1).tolist() for k in corners_world},
-            'on_arm_count': on_arm_count,
+            'on_arm_count': rejected['on_arm'],
+            'rejected': rejected,
+            'curved': curved,
         }
 
     def request(self, req: dict) -> dict:
@@ -469,6 +783,7 @@ class LiveConstellation:
 
 
 def main():
+    cv2.setNumThreads(int(os.environ.get('TATBOT_CV_THREADS', '2')))
     binding = Path(sys.argv[1])
     replies = protocol_stream()
     worker = LiveConstellation(json.loads(view_assets.read(binding, 8 * 1024 * 1024)))

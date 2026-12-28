@@ -6,8 +6,8 @@ dipping resource at its palette cap, and `stroke` is one pen-down polyline in pa
 it and its source in the acquired artwork (src, arc_m), with a `deposition` per point when it fades (a build before
 deposition ignores it and draws the stroke at full depth). validate_for_execution refuses what the executor cannot run:
 an unknown op or resource, an op whose resource is not the one its tool change fitted, a stroke off the page's clear
-area, a dip without its cap and profile, a writing lift over 3 mm. How the compiler got there (bindings, source arcs,
-provenance) is tatbot_ink's to test, not the robot's to re-check.
+area, a dip without its cap and profile, a fading stroke whose tool has no finite positive fade_lift_mm. How the
+compiler got there (bindings, source arcs, provenance) is tatbot_ink's to test, not the robot's to re-check.
 """
 from __future__ import annotations
 
@@ -21,14 +21,18 @@ from .dip import validate_dip, validate_rinse
 
 FORMAT = 'tatbot-program'
 VERSION = 2
-OPS = ('tool_change', 'dip', 'stroke', 'stipple')
+OPS = ('tool_change', 'dip', 'stroke', 'stipple', 'probe_fan')
+PROBE_FAN_MOTIONS = ('sweep', 'roll', 'wobble', 'compare')
 ARMS = ('xarm',)   # the arms the ROS stack drives (tatbot_description.names.ARMS; a test keeps them equal)
 DIAGNOSTIC = 'native-diagnostic-to-ros/2'   # directly authored calibration shapes, not DBV3 artwork
 PAGE_KINDS = ('constellation',)
 COMPLIANCE_PROFILES = ('rigid', 'scalp_rigid', 'forearm_medium', 'abdomen_spongy')
+TUBE_MM = (2.0, 15.0)    # a compared tube's diameter (tatbot_ultrasound.comparison scores its walls apart from its core)
+PAD_M = (0.010, 0.040)   # a gel pad's thickness: thinner, the page's own height error hides whether the pad is there
 
 
 ENDS = ('stop', 'fly')   # how a stroke's ends are drawn (motion.yaml draw.ends; a program's draw_ends over it)
+PACE_MODES = ('fast', 'balanced', 'strict')   # run-level speed/strictness preset (`tatbot ros draw --pace`)
 
 
 HOVER_M = (0.003, 0.020)   # a rehearsal's hover over the measured page (the session also keeps a needle's reach clear)
@@ -58,6 +62,7 @@ def rehearsal(program, height_m=None, dip_slot=None, real_dips=False):
             _without_ink(resource, first_ink, dip_slot)
     if not real_dips:
         out.pop('rinse_first', None)
+    out.pop('depth_hold', None)   # a pen held over the page has no depth to take
     out['ops'] = _rehearsal_ops(out['ops'], out['resources'], dip_slot=dip_slot, real_dips=real_dips)
     if isinstance(out.get('stats'), dict):
         out['stats'] = {**out['stats'], 'dips': sum(op['op'] == 'dip' for op in out['ops'])}
@@ -108,6 +113,13 @@ def rinsed_first(program):
     return _with_field(program, 'rinse_first', True)
 
 
+def held_first(program):
+    """The program with its run starting each cartridge at a depth hold, whatever its substrate and pen: `tatbot ros
+    draw --depth-hold`. The pen stops over its first stroke's start, the operator's keys bring its tip to the skin and
+    take it there, and its strokes draw at that trim."""
+    return _with_field(program, 'depth_hold', True)
+
+
 def started_at(program, trim_m):
     """The program with its run starting every cartridge at `trim_m`, the operator's pen trim without the race for the
     keys between the page set-up and the first stroke: the executor writes it as a pen_trim row, which a resume keeps."""
@@ -118,6 +130,41 @@ def ends_drawn(program, ends):
     """The program with its run drawing every stroke's ends `ends` (ENDS), whatever the stack's motion.yaml draw.ends
     says: `tatbot ros draw --ends`. Its stats, the dose among them, stay as it was prepared."""
     return _with_field(program, 'draw_ends', ends)
+
+
+def with_pace(program, pace):
+    """The program with its run using pace preset `pace` (PACE_MODES): `tatbot ros draw --pace`."""
+    if pace not in PACE_MODES:
+        raise ValueError(f"draw_pace must be one of {', '.join(PACE_MODES)}")
+    return _with_field(program, 'draw_pace', pace)
+
+
+WORKS_ON = ('person', 'practice')
+
+
+def working_on(program, what):
+    """The program with its run said to work on a `person` or on a `practice` part (a silicone limb or head, an
+    ultrasound block), whatever its substrate: `tatbot ros draw --works-on`."""
+    if what not in WORKS_ON:
+        raise ValueError(f"works_on must be one of {', '.join(WORKS_ON)}")
+    return _with_field(program, 'works_on', what)
+
+
+def works_on_person(program) -> bool:
+    """Whether the run works on a person: what it was told (working_on), else its substrate. A program that says
+    neither does not, nor does no program. The body observer's skeleton is read for these alone: over a practice part
+    the person it sees is whoever stands behind the bench."""
+    said = (program or {}).get('works_on')
+    return said == 'person' if said else (program or {}).get('substrate') == 'human_skin'
+
+
+def placed_at_site(program, site):
+    """The program with its run carrying `placement.site = site`: `tatbot ros draw program.json --site <SITE>`."""
+    if not isinstance(site, str) or not site.strip():
+        raise ValueError('placement.site must be a non-empty string')
+    placement = dict(program.get('placement') or {})
+    placement['site'] = site.strip()
+    return _with_field(program, 'placement', placement)
 
 
 def _hover(resource, height_m):
@@ -149,9 +196,34 @@ def cartridge(resource) -> str:
     return (resource.get("tool") or {}).get("id") or resource["id"]
 
 
+_NEW_RUN_OPTION_KEYS = frozenset({'start_trim_m', 'depth_hold', 'rinse_first', 'draw_ends', 'draw_pace', 'works_on'})
+
+
 def program_sha256(program):
     """The run's program digest; refuses nonfinite values rather than hash them."""
     return hashlib.sha256(json.dumps(program, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def _without_run_options(program, *, drop_site: bool = False):
+    stripped = {k: v for k, v in program.items() if k not in _NEW_RUN_OPTION_KEYS}
+    if drop_site and isinstance(stripped.get('placement'), dict):
+        placement = {k: v for k, v in stripped['placement'].items() if k != 'site'}
+        if placement:
+            stripped['placement'] = placement
+        else:
+            stripped.pop('placement', None)
+    return stripped
+
+
+def resume_matches(saved, supplied) -> bool:
+    """Whether `supplied` is the same program `saved` started from, ignoring new-run CLI options that
+    `tatbot ros draw` wrote onto the sent copy (`--trim-mm`, `--depth-hold`, `--rinse-first`, `--ends`, `--pace`,
+    `--works-on`, `--site`) and refuses on `--resume`."""
+    if program_sha256(saved) == program_sha256(supplied):
+        return True
+    drop_site = 'site' not in (supplied.get('placement') or {})
+    return program_sha256(_without_run_options(saved, drop_site=drop_site)) == program_sha256(
+        _without_run_options(supplied, drop_site=drop_site))
 
 
 def validate_for_execution(program):
@@ -234,14 +306,42 @@ def _constellation_reference(ref):
 
 
 def _constellation_page(cfg):
-    if not isinstance(cfg, dict) or not set(cfg) <= {'frame', 'reference', 'profile'}:
-        raise ValueError('page.constellation must be a dict with optional frame, reference and profile')
+    if not isinstance(cfg, dict) or not set(cfg) <= {'frame', 'reference', 'profile', 'pad'}:
+        raise ValueError('page.constellation must be a dict with optional frame, reference, profile and pad')
     if 'profile' in cfg and (not isinstance(cfg['profile'], str) or cfg['profile'] not in COMPLIANCE_PROFILES):
         raise ValueError(f"page.constellation.profile must be one of {', '.join(COMPLIANCE_PROFILES)}")
     if 'frame' in cfg:
         _matrix_4x4(cfg['frame'], 'page.constellation.frame')
     if 'reference' in cfg:
         _constellation_reference(cfg['reference'])
+
+
+def pad_m(program) -> float:
+    """How thick a gel pad lies on the page's skin under the ultrasound probe (m); 0 with none."""
+    pad = (((program or {}).get('page') or {}).get('constellation') or {}).get('pad')
+    return 0.0 if pad is None else float(pad['thickness_m'])
+
+
+def _pad(program, resources):
+    """A gel pad between the probe and the skin, `page.constellation.pad`: {'on': 'skin', 'thickness_m': 0.02}. The page
+    is then the pad's top: every approach, travel and touch starts that much higher. It is kept where a stack from
+    before it refuses the program, not ignores it and comes down 20 mm too low."""
+    pad = (program['page'].get('constellation') or {}).get('pad')
+    if pad is None:
+        return
+    if not isinstance(pad, dict) or set(pad) != {'on', 'thickness_m'}:
+        raise ValueError("page.constellation.pad must be {'on': 'skin', 'thickness_m': metres}")
+    if pad['on'] == 'probe':
+        raise ValueError('a pad fixed to the probe is not supported: its picture looks the same in the air as on the skin, '
+                         'and the arm does not know the probe is that much longer. Lay the pad on the skin')
+    if pad['on'] != 'skin':
+        raise ValueError("page.constellation.pad.on must be 'skin'")
+    if not PAD_M[0] <= _number(pad['thickness_m'], 'pad thickness_m') <= PAD_M[1]:
+        raise ValueError(f'a pad is {PAD_M[0] * 1e3:g} to {PAD_M[1] * 1e3:g} mm thick, not {pad["thickness_m"] * 1e3:g}')
+    if any(not resource['tool']['id'].startswith('eagleview-') for resource in resources.values()):
+        raise ValueError('a pad on the skin is for the ultrasound probe alone')
+    if any(op['op'] not in ('tool_change', 'probe_fan') for op in program['ops']):
+        raise ValueError('a pad on the skin takes probe taps alone: a stroke would drag it')
 
 
 def _placement(program):
@@ -260,6 +360,11 @@ def _page(page):
         angle = page['heading_deg']
         if type(angle) not in (int, float) or not -math.inf < angle < math.inf:
             raise ValueError('page.heading_deg must be a finite angle in degrees')
+    if 'heading_tolerance_deg' in page:
+        # How far the arm may turn from heading_deg when it cannot reach the page at it.
+        turn = page['heading_tolerance_deg']
+        if 'heading_deg' not in page or type(turn) not in (int, float) or not 0 <= turn <= 90:
+            raise ValueError('page.heading_tolerance_deg must be 0 to 90 degrees about a page.heading_deg')
     clear, size = page['clear_m'], page['size_m']
     valid_seq = isinstance(clear, (list, tuple)) and isinstance(size, (list, tuple)) and len(clear) == len(size) == 2
     if page['kind'] not in PAGE_KINDS or not valid_seq:
@@ -285,10 +390,44 @@ def _validate(program):
         if type(start) not in (int, float) or not math.isfinite(start):
             raise ValueError('start_trim_m must be a finite number')
     _rinse_first(program, resources)
+    if program.get('depth_hold', True) is not True:
+        raise ValueError('depth_hold is true or absent')
     if program.get('draw_ends', ENDS[0]) not in ENDS:
         raise ValueError(f"draw_ends must be one of {', '.join(ENDS)}")
+    if program.get('works_on', WORKS_ON[0]) not in WORKS_ON:
+        raise ValueError(f"works_on must be one of {', '.join(WORKS_ON)}")
+    if program.get('draw_pace') is not None and program.get('draw_pace') not in PACE_MODES:
+        raise ValueError(f"draw_pace must be one of {', '.join(PACE_MODES)}")
     _ops(program['ops'], resources, page)
+    _pad(program, resources)
     _diagnostic(program, resources)
+    if any(op.get("motion") == "compare" for op in program["ops"]):
+        _comparison(program, resources)
+
+
+def _comparison(program, resources):
+    ops = program["ops"]
+    op = ops[-1]
+    if (len(ops) != 2 or ops[0]["op"] != "tool_change" or op["op"] != "probe_fan"
+            or op.get("motion") != "compare" or not op.get("cross_plane")
+            or op["points_m"] != [[0, 0]] or op.get("press_m") != 0 or op.get("dwell_s") != 5
+            or op.get("fan_deg") != [0, 0] or op.get("rock_deg") != [0, 0]):
+        raise ValueError("compare requires one level, unpressed cross-plane station with a five second hold limit")
+    resource = resources[op["resource_id"]]
+    if (program["substrate"] != "silicon_skin" or len(resources) != 1
+            or resource["tool"]["id"] != "eagleview-dual-linear" or resource["pen_mode"] != "press"
+            or program.get("start_trim_m", 0) != 0 or program.get("draw_pace", "strict") != "strict"):
+        raise ValueError("compare requires the linear bench probe with zero trim and strict pace")
+    if "watch_px" in program["preparation"]:
+        pair = program["preparation"]["watch_px"]
+        if (not isinstance(pair, list) or len(pair) != 4 or any(type(i) is not int or i < 0 for i in pair)
+                or (pair[0] - pair[2]) ** 2 + (pair[1] - pair[3]) ** 2 < 57 ** 2):
+            raise ValueError("watch_px needs two overhead pixel centers at least 57 pixels apart")
+    diameter = _number(program["preparation"].get("diameter_mm", 5.0), "diameter_mm")
+    if not TUBE_MM[0] <= diameter <= TUBE_MM[1]:
+        raise ValueError(f"compare takes a tube {TUBE_MM[0]:g} to {TUBE_MM[1]:g} mm across")
+    if _number(program["preparation"]["target_mm"], "target_mm") < (shallowest := 5.5 + diameter / 2):
+        raise ValueError(f"compare target must be at least {shallowest:g} mm deep")
 
 
 def _resources(items) -> dict:
@@ -306,8 +445,9 @@ def _diagnostic(program, resources) -> None:
         return
     first = resources[program['ops'][0]['resource_id']]
     expected = (first['tool']['id'], first['ink_id'])
-    if any(op['op'] == 'dip' or (resources[op['resource_id']]['tool']['id'], resources[op['resource_id']]['ink_id'])
-           != expected for op in program['ops']):
+    if any(op['op'] not in ('tool_change', 'stroke')
+           or (resources[op['resource_id']]['tool']['id'], resources[op['resource_id']]['ink_id']) != expected
+           for op in program['ops']):
         raise ValueError('a native diagnostic is the fitted tool and ink, and strokes only')
     _diagnostic_shape([op for op in program['ops'] if op['op'] == 'stroke'])
 
@@ -318,6 +458,8 @@ def _check_op(op, resource, page):
             raise ValueError(f"dip {op['id']}: {resource['id']} dips at no cap or not at {op['slot']}")
     elif op['op'] == 'stipple':
         _stipple(op, resource, page)
+    elif op['op'] == 'probe_fan':
+        _probe_fan(op, resource, page)
     else:
         _stroke(op, resource, page)
 
@@ -325,7 +467,7 @@ def _check_op(op, resource, page):
 def _ops(ops, resources, page):
     if not ops or ops[0]['op'] != 'tool_change' or not ops[0].get('initial'):
         raise ValueError('a program starts with its initial tool change')
-    seen, fitted = set(), None
+    seen, finders, fitted = set(), {}, None
     for op in ops:
         if _id(op['id'], 'op id') in seen:
             raise ValueError(f"op {op['id']} appears twice")
@@ -342,6 +484,7 @@ def _ops(ops, resources, page):
             raise ValueError(f"op {op['id']} uses {resource['id']}, but its tool change fitted {fitted}")
         else:
             _check_op(op, resource, page)
+            _aim_from(op, finders)
 
 
 def _wipe(op, resource, previous):
@@ -401,15 +544,106 @@ def _stipple(op, resource, page):
             not isinstance(p, list) or len(p) != 2 or any(type(v) not in (int, float) or not math.isfinite(v) for v in p)
             for p in points):
         raise ValueError(f"stipple {op['id']} needs at least one finite 2D point")
-    dwell = float(op.get('dwell_s', 0.06))
-    if not math.isfinite(dwell) or not 0.01 <= dwell <= 1.0:
+    dwell = op.get('dwell_s', 0.06)
+    if type(dwell) not in (int, float) or not math.isfinite(dwell) or not 0.01 <= dwell <= 1.0:
         raise ValueError(f"stipple {op['id']}: dwell_s must be in [0.01, 1.0]")
-    hop = float(op.get('hop_m', 0.003))
-    if not math.isfinite(hop) or not 0.001 <= hop <= 0.015:
+    hop = op.get('hop_m', 0.003)
+    if type(hop) not in (int, float) or not math.isfinite(hop) or not 0.001 <= hop <= 0.015:
         raise ValueError(f"stipple {op['id']}: hop_m must be in [0.001, 0.015]")
-    radius = max(resource['tool'].get('line_width_m') or 0., float(op.get('generation_width_m') or 0.)) / 2
+    width = 0. if 'generation_width_m' not in op else _number(
+        op['generation_width_m'], f"stipple {op['id']}: generation_width_m")
+    radius = max(resource['tool'].get('line_width_m') or 0., width) / 2
     if any(abs(v) + radius > c / 2 + 1e-9 for p in points for v, c in zip(p, page['clear_m'], strict=True)):
         raise ValueError(f"stipple {op['id']}: a dot leaves the page's clear area")
+
+
+def _angle_pair(raw, name: str, limit_deg: float) -> tuple[float, float]:
+    if (not isinstance(raw, list) or len(raw) != 2
+            or any(type(v) not in (int, float) or not math.isfinite(v) for v in raw)):
+        raise ValueError(f"{name} must be a 2-element finite angle list [lo_deg, hi_deg]")
+    lo, hi = float(raw[0]), float(raw[1])
+    if not (-limit_deg <= lo <= hi <= limit_deg):
+        raise ValueError(f"{name} must satisfy -{limit_deg:g} <= lo <= hi <= {limit_deg:g}")
+    return lo, hi
+
+
+def _probe_fan(op, resource, page):
+    """A press-and-fan/rock ultrasound op: >= 1 finite 2D stations inside clear_m, with bounded press and tilts."""
+    points = op.get('points_m')
+    if not isinstance(points, list) or len(points) < 1 or any(
+            not isinstance(p, list) or len(p) != 2 or any(type(v) not in (int, float) or not math.isfinite(v) for v in p)
+            for p in points):
+        raise ValueError(f"probe_fan {op['id']} needs at least one finite 2D station")
+    press = op.get('press_m', 0.002)
+    if type(press) not in (int, float) or not math.isfinite(press) or not 0.0 <= press <= 0.005:
+        raise ValueError(f"probe_fan {op['id']}: press_m must be in [0.0, 0.005]")
+    _angle_pair(op.get('fan_deg', [-20.0, 20.0]), f"probe_fan {op['id']}: fan_deg", 45.0)
+    _angle_pair(op.get('rock_deg', [0.0, 0.0]), f"probe_fan {op['id']}: rock_deg", 30.0)
+    speed = op.get('angular_speed_deg_s', 12.0)
+    if type(speed) not in (int, float) or not math.isfinite(speed) or not 1.0 <= speed <= 45.0:
+        raise ValueError(f"probe_fan {op['id']}: angular_speed_deg_s must be in [1.0, 45.0]")
+    radius_m = op.get('pivot_radius_m', 0.045)
+    if type(radius_m) not in (int, float) or not math.isfinite(radius_m) or not 0.0 <= radius_m <= 0.15:
+        raise ValueError(f"probe_fan {op['id']}: pivot_radius_m must be in [0.0, 0.15]")
+    if op.get('motion', 'sweep') not in PROBE_FAN_MOTIONS:
+        raise ValueError(f"probe_fan {op['id']}: motion must be one of {', '.join(PROBE_FAN_MOTIONS)}")
+    lens = op.get('lens_radius_m', 0.045)
+    if type(lens) not in (int, float) or not math.isfinite(lens) or not 0.01 <= lens <= 0.15:
+        raise ValueError(f"probe_fan {op['id']}: lens_radius_m must be in [0.01, 0.15]")
+    _cross_plane(op)
+    _find_band(op)
+    dwell = op.get('dwell_s', 0.3)
+    if type(dwell) not in (int, float) or not math.isfinite(dwell) or not 0.0 <= dwell <= 5.0:
+        raise ValueError(f"probe_fan {op['id']}: dwell_s must be in [0.0, 5.0]")
+    hop = op.get('hop_m', 0.015)
+    if type(hop) not in (int, float) or not math.isfinite(hop) or not 0.003 <= hop <= 0.040:
+        raise ValueError(f"probe_fan {op['id']}: hop_m must be in [0.003, 0.040]")
+    width = 0.0 if 'generation_width_m' not in op else _number(
+        op['generation_width_m'], f"probe_fan {op['id']}: generation_width_m")
+    radius = max(resource['tool'].get('line_width_m') or 0.0, width) / 2.0
+    if any(abs(v) + radius > c / 2 + 1e-9 for p in points for v, c in zip(p, page['clear_m'], strict=True)):
+        raise ValueError(f"probe_fan {op['id']}: a station leaves the page's clear area")
+
+
+def _cross_plane(op):
+    if type(op.get('cross_plane', False)) is not bool:
+        raise ValueError(f"probe_fan {op['id']}: cross_plane must be boolean")
+    if op.get('cross_plane') and (op.get('aim_from') or any(
+            not lo <= 0 <= hi for lo, hi in (op.get('fan_deg', [-20, 20]), op.get('rock_deg', [0, 0])))):
+        raise ValueError(f"probe_fan {op['id']}: cross_plane requires a level station")
+
+
+def _find_band(op):
+    """`find_band_mm`: two depths `[from, to]` or `"auto"` (confidence-driven), with a rock or fan range to search."""
+    if op.get('find_band_mm') is None:
+        return
+    band = op['find_band_mm']
+    valid_band = (band == 'auto' or (
+        isinstance(band, list) and len(band) == 2 and all(type(v) in (int, float) for v in band)
+        and 0.0 <= band[0] < band[1] <= 300.0
+    ))
+    if not valid_band:
+        raise ValueError(f"probe_fan {op['id']}: find_band_mm must be 'auto' or two depths, 0 <= from < to <= 300")
+    if max(_tilt_spans(op)) < 5.0:
+        raise ValueError(f"probe_fan {op['id']}: find_band_mm needs a rock_deg or fan_deg of 5 deg or more to look through")
+
+
+def _tilt_spans(op):
+    """How wide a `probe_fan` rolls (`rock_deg`) and tilts sideways (`fan_deg`), in degrees."""
+    return [hi - lo for lo, hi in (op.get('rock_deg', [0.0, 0.0]), op.get('fan_deg', [-20.0, 20.0]))]
+
+
+def _aim_from(op, finders):
+    """`aim_from`: an earlier op of the program that looks for the best angle (`find_band_mm`). `finders` maps each to
+    whether it looks sideways: such a tilt is held only by a `roll` of one angle each way (plan_probe_fan)."""
+    source = op.get('aim_from')
+    if source is not None and source not in finders:
+        raise ValueError(f"probe_fan {op['id']}: aim_from must name an earlier probe_fan with find_band_mm")
+    if finders.get(source) and (op.get('motion') != 'roll' or any(_tilt_spans(op))):
+        raise ValueError(f"probe_fan {op['id']}: aim_from {source}, which looks sideways, needs motion roll and one "
+                         "angle each in rock_deg and fan_deg")
+    if op.get('find_band_mm') is not None:
+        finders[op['id']] = _tilt_spans(op)[1] > 0.0
 
 
 def _stroke(op, resource, page):

@@ -13,8 +13,6 @@ scripts/githooks/pre-commit                     git hook; runs scripts/check --s
 scripts/githooks/pre-push                       git hook; the public export gate, for a push to main only
 scripts/githooks/post-commit                    git hook; pushes an agent branch after every commit (tatbot work)
 scripts/vision/urdf_kinematics.py               library with a self-test main
-
-scripts/vision/prepare_palette_viewer_asset.py  offline GLB material embed for the palette viewer asset (urdf/meshes/palette/*.glb), run once per print; no robot workflow
 scripts/vision/pose_observer.py                         the body observer (a SOMA skeleton placed by the overhead depth), supervised by posed on the camera node; no device access or standalone viewer
 scripts/vision/head_observer.py                         the head observer (rigid 6-DoF head pose from facial landmarks + overhead depth), supervised by headd on the camera node; no device access or standalone viewer
 scripts/vision/constellation_observer.py                the overhead constellation observer (3D AprilTag 36h11 sticker corners from overhead RGB-D), supervised by constellationd on the camera node; no device access or standalone viewer

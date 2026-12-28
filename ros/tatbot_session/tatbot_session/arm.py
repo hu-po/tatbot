@@ -6,6 +6,7 @@ driver's landing. On mock hardware nothing latches and nothing acks: an unlatche
 """
 from __future__ import annotations
 
+import collections
 import threading
 
 import numpy as np
@@ -68,11 +69,24 @@ class RosClock:
 class ArmIO(SafetyReadings):
     clock = WALL      # the session's clock (ports.Clock); the node passes RosClock on simulated hardware
     goal_log = None   # ledger.GoalLog: every goal sent, into the run's goals.jsonl (stack.yaml session.goal_log)
+    _waiters = 0
+    _joint_msg_names: list[str] | None = None
+    _joint_indices: tuple[int, ...] | None = None
+    _joint_contiguous = False
+    _gpio_group: str | None = None
+    _gpio_idx: int | None = None
+    _q_history: collections.deque | None = None
 
     def __init__(self, node, arm: str, callback_group, on_safety_change=None, clock=None):
         self.node, self.arm, self.clock = node, arm, clock or WALL
         self.joint_names = names.joint_names(arm)
         self._cv = threading.Condition()
+        self._waiters = 0
+        self._joint_msg_names: list[str] | None = None
+        self._joint_indices: tuple[int, ...] | None = None
+        self._gpio_group = names.safety_gpio(arm)
+        self._gpio_idx: int | None = None
+        self._q_history = collections.deque(maxlen=400)
         self.q: np.ndarray | None = None
         self.q_time = 0.0
         self._recording: list | None = None
@@ -81,6 +95,7 @@ class ArmIO(SafetyReadings):
         self.safety: dict[str, float] = {}
         self.active_start_s = None   # accepted goal start on the session clock, shared by trim replacements
         self.active = None   # the trajectory JTC runs or ran last: a replacement's, after a pen trim mid-goal
+        self._handoff = None   # live spliced JTC goal handed off to the next stroke: (done, box, stamp, start, traj, t_off)
         self._request = int(self.clock.utc())
         self._on_change = on_safety_change
         self.goals = None  # a JointTrajectory publisher: every goal sent, for the run bag
@@ -96,16 +111,30 @@ class ArmIO(SafetyReadings):
 
     # --- state ---------------------------------------------------------------------------------
     def on_joint_state(self, msg) -> None:
-        index = {name: i for i, name in enumerate(msg.name)}
-        if not all(name in index for name in self.joint_names):
-            return
-        q = np.array([msg.position[index[name]] for name in self.joint_names])
+        msg_names = msg.name
+        indices = self._joint_indices
+        if indices is None or msg_names != self._joint_msg_names:
+            index = {name: i for i, name in enumerate(msg_names)}
+            if not all(name in index for name in self.joint_names):
+                return
+            indices = tuple(index[name] for name in self.joint_names)
+            self._joint_msg_names = list(msg_names)
+            self._joint_indices = indices
+            self._joint_contiguous = indices == tuple(range(len(self.joint_names))) and len(msg_names) == len(self.joint_names)
+        pos = msg.position
+        q = np.array(pos, dtype=float) if self._joint_contiguous else np.array([pos[i] for i in indices], dtype=float)
+        now = self.clock.now()
         with self._cv:
-            self.q, self.q_time = q, self.clock.now()
-            if self._recording is not None and len(msg.effort) == len(msg.name):
+            self.q, self.q_time = q, now
+            if self._q_history is not None:
+                self._q_history.append((now, q))
+            if self._recording is not None and len(msg.effort) == len(msg_names):
                 t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
-                self._recording.append((q, np.array([msg.effort[index[name]] for name in self.joint_names]), t))
-            self._cv.notify_all()
+                eff = msg.effort
+                e = np.array(eff, dtype=float) if self._joint_contiguous else np.array([eff[i] for i in indices], dtype=float)
+                self._recording.append((q, e, t))
+            if self._waiters:
+                self._cv.notify_all()
 
     def on_ee(self, msg) -> None:
         """The overhead-tracked EE fiducial (tatbot_bridge, in this arm's base frame), kept while recording."""
@@ -124,37 +153,73 @@ class ArmIO(SafetyReadings):
         return samples
 
     def _on_gpio(self, msg) -> None:
-        group = names.safety_gpio(self.arm)
-        if group not in msg.interface_groups:
-            return
-        values = msg.interface_values[msg.interface_groups.index(group)]
+        group = self._gpio_group or names.safety_gpio(self.arm)
+        groups = msg.interface_groups
+        idx = self._gpio_idx
+        if idx is None or idx >= len(groups) or groups[idx] != group:
+            if group not in groups:
+                return
+            idx = groups.index(group)
+            self._gpio_idx = idx
+        values = msg.interface_values[idx]
         state = dict(zip(values.interface_names, values.values, strict=False))
         with self._cv:
             before, self.safety = self.safety, state
-            self._cv.notify_all()
+            if self._waiters:
+                self._cv.notify_all()
         if self._on_change is not None and any(before.get(k) != state.get(k) for k in CHANGES):
             self._on_change(self.arm, before, state)
 
     def latch_text(self) -> str:
         return LATCH_TEXT.get(self.latch_reason, str(self.latch_reason))
 
+    def _wait_locked(self, predicate, timeout: float) -> bool:
+        if predicate():
+            return True
+        self._waiters += 1
+        try:
+            return self.clock.wait(self._cv, predicate, timeout)
+        finally:
+            self._waiters -= 1
+
     def measured(self, timeout: float = 5.0) -> np.ndarray:
         with self._cv:
-            if not self.clock.wait(self._cv, lambda: self.q is not None, timeout):
+            if not self._wait_locked(lambda: self.q is not None, timeout):
                 raise RuntimeError(f"{self.arm}: no /joint_states for {self.joint_names[0]}")
             return self.q.copy()
 
     def observed(self, *, after=None, timeout=1.0):
         """Fresh measured joints (under 1 s old, and newer than `after`) and their receipt stamp (self.clock)."""
         with self._cv:
-            if not self.clock.wait(self._cv, lambda: self.q is not None and self.clock.now() - self.q_time <= 1.0
-                                   and (after is None or self.q_time > after), timeout):
+            if not self._wait_locked(lambda: self.q is not None and self.clock.now() - self.q_time <= 1.0
+                                     and (after is None or self.q_time > after), timeout):
                 raise RuntimeError(f'{self.arm}: no fresh measured joints')
             return self.q.copy(), self.q_time
 
+    def q_at(self, t: float) -> np.ndarray | None:
+        """Linearly interpolate measured joints at monotonic time `t` from the ~1 s ring buffer.
+        Returns None when history is empty or `t` predates the oldest retained sample."""
+        with self._cv:
+            hist = self._q_history
+            if not hist or t < hist[0][0]:
+                return None
+            if t >= hist[-1][0]:
+                return hist[-1][1].copy()
+            # Walk backward from newest: exposure lag is typically 20-120 ms (8-50 samples).
+            for i in range(len(hist) - 1, 0, -1):
+                t1, q1 = hist[i]
+                t0, q0 = hist[i - 1]
+                if t0 <= t <= t1:
+                    dt = t1 - t0
+                    if dt <= 0.0:
+                        return q1.copy()
+                    alpha = (t - t0) / dt
+                    return q0 + alpha * (q1 - q0)
+            return None
+
     def wait(self, predicate, timeout: float) -> bool:
         with self._cv:
-            return self.clock.wait(self._cv, predicate, timeout)
+            return self._wait_locked(predicate, timeout)
 
     # --- GPIO requests -------------------------------------------------------------------------
     guard = float(names.GUARD_NONE)   # the guard level last written: every safety command carries it (write)
@@ -227,9 +292,11 @@ class ArmIO(SafetyReadings):
     def goal(self, traj, first: int = 0) -> FollowJointTrajectory.Goal:
         goal = FollowJointTrajectory.Goal()
         goal.trajectory.joint_names = list(self.joint_names)
-        for t, q, qd in zip(*goal_points(traj, first), strict=True):   # JTC starts from the current state
-            goal.trajectory.points.append(JointTrajectoryPoint(
-                positions=[float(v) for v in q], velocities=[float(v) for v in qd], time_from_start=_duration(t)))
+        ts, qs, qds = goal_points(traj, first)   # JTC starts from the current state
+        goal.trajectory.points = [
+            JointTrajectoryPoint(positions=q.tolist(), velocities=qd.tolist(), time_from_start=_duration(float(t)))
+            for t, q, qd in zip(ts, qs, qds, strict=True)
+        ]
         return goal
 
     def _send(self, traj, stamp=None, first: int = 0, start: float | None = None) -> tuple[threading.Event, dict]:
@@ -274,30 +341,65 @@ class ArmIO(SafetyReadings):
             self.jtc.send_goal_async(goal, feedback_callback=lambda msg: timing.feedback(self, identity, traj, msg, scheduled_start=start)).add_done_callback(on_accepted)
         return done, box
 
-    def _retarget(self, retarget, elapsed: float, stamp, start: float, running: tuple) -> tuple:
+    def cancel_handoff(self) -> None:
+        """Cancel and discard any unclaimed spliced JTC goal."""
+        if self._handoff is not None:
+            done, box = self._handoff[0], self._handoff[1]
+            self._handoff = None
+            self._cancel(done, box)
+
+    def _retarget(self, retarget, elapsed: float, stamp, start: float, running: tuple,
+                  t_offset: float = 0.0) -> tuple:
         """Offer the running goal to `retarget`: a replacement on its time base, from the knot before now, becomes
         the running (done, box) once JTC accepts it. JTC preempts only then, so a refused one leaves the running
         goal as it was and ends the offers (retarget None). Returns (done, box, retarget)."""
         new = retarget(elapsed, self.active)
         if new is None:
             return (*running, retarget)
-        done, box = self._send(new, stamp, max(int(np.searchsorted(new.t, elapsed - ports.REPLACE_BACK_S)) - 1, 0), start)
+        shifted = ports.shift_trajectory(new, t_offset)
+        first = max(int(np.searchsorted(shifted.t, t_offset + elapsed - ports.REPLACE_BACK_S)) - 1, 0)
+        done, box = self._send(shifted, stamp, first, start)
         if box["accepted"].wait(1.0) and box["handle"].accepted:
             self.active = new
             return done, box, retarget
         self.node.get_logger().warning(f"{self.arm}: the controller refused a replacement goal; the running one goes on")
         return (*running, None)
 
+    def _try_handoff(self, handoff, elapsed: float, stamp, start: float, t_offset: float,
+                     running: tuple) -> tuple:
+        """Offer the running goal to `handoff(elapsed, active)`: if it returns `(splice_idx, next_sent)`,
+        verify clearance and splice `next_sent` onto the running trajectory on the same JTC `stamp`."""
+        offer = handoff(elapsed, self.active)
+        if offer is None:
+            return (*running, None, handoff)
+        splice_idx, next_sent = offer
+        if self.clearance is not None:
+            guard = getattr(self.clearance, "__self__", None)
+            why = (guard.refusal_for_trajectory(self.arm, next_sent)
+                   if hasattr(guard, "refusal_for_trajectory") else self.clearance(self.arm, next_sent.q))
+            if why is not None:
+                self.node.get_logger().warning(f"{self.arm}: chained handoff refused by clearance ({why}); finishing lift")
+                return (*running, None, None)
+        spliced = ports.splice_trajectory(self.active, next_sent, splice_idx, t_offset)
+        first = max(int(np.searchsorted(spliced.t, t_offset + elapsed - ports.REPLACE_BACK_S)) - 1, 0)
+        done, box = self._send(spliced, stamp, first, start)
+        if box["accepted"].wait(1.0) and box["handle"].accepted:
+            t_splice = float(self.active.t[splice_idx])
+            return done, box, (splice_idx, t_splice, next_sent), None
+        self.node.get_logger().warning(f"{self.arm}: JTC refused a chained handoff goal; finishing lift cleanly")
+        return (*running, None, None)
+
     def execute(self, traj, *, watch_latch: bool = True, on_tick=None, should_stop=None, poll: float = 0.02,
-                retarget=None):
+                retarget=None, handoff=None):
         """Run one FollowJointTrajectory goal. Returns (status, sample index reached, text) with status
-        ok | failed | latched | cancelled. A latch or a stop request cancels the goal, and so does an on_tick,
-        retarget or should_stop that raises, before its error leaves. A landed arm is sent
+        ok | chained | failed | latched | cancelled. A latch or a stop request cancels the goal, and so does an
+        on_tick, retarget or should_stop that raises, before its error leaves. A landed arm is sent
         no goal (failed): its driver would ignore it, and JTC report it a success. Nor is a way that brings
         the arm onto itself (self.clearance). `retarget(elapsed_s, active)` may return a trajectory on
         the same knot times to replace the running one (a pen trim, at most pen.trim.limit_m off the way the
-        clearance passed); self.active is the one JTC ran last."""
-        return execute(self, traj, lambda: self._run(traj, watch_latch, on_tick, should_stop, poll, retarget),
+        clearance passed); `handoff(elapsed_s, active)` may return `(splice_idx, next_sent)` to splice the next
+        stroke onto the same JTC stamp without stopping; self.active is the one JTC ran last."""
+        return execute(self, traj, lambda: self._run(traj, watch_latch, on_tick, should_stop, poll, retarget, handoff),
                        self.node.get_logger().warning)
 
     # A goal starts where the arm stands: JTC splines from the measured state to its first knot sent, START_BRIDGE_S
@@ -318,36 +420,69 @@ class ArmIO(SafetyReadings):
         return (f"the goal starts {off.max():.3f} rad from where {joint} stands (over {self.START_OFF_RAD} rad): it "
                 "was planned from a pose the arm has left; not sent, the arm holds")
 
-    def _run(self, traj, watch_latch: bool, on_tick, should_stop, poll: float, retarget=None):
-        self._timing_goal = None
+    def _start_goal(self, traj, poll: float, use_stamp: bool):
+        """Adopt a matching live handoff goal, or validate and send a fresh JTC goal."""
+        if self._handoff is not None:
+            if self._handoff[4] is traj:
+                done, box, stamp, start, _, t_offset = self._handoff
+                self._handoff = None
+                return done, box, stamp, start, t_offset, None
+            self.cancel_handoff()
         if (off := self._start_off(traj)) is not None:
-            return "failed", 0, off
+            return None, None, None, None, 0.0, off
         if not self.jtc.wait_for_server(timeout_sec=5.0):
-            return "failed", 0, f"{names.follow_joint_trajectory(self.arm)} is not available"
+            return None, None, None, None, 0.0, f"{names.follow_joint_trajectory(self.arm)} is not available"
         stamp, start = (self.node.get_clock().now() + RosDuration(seconds=ports.STAMP_AHEAD_S),
-                        self.clock.now() + ports.STAMP_AHEAD_S) if retarget else (None, None)
+                        self.clock.now() + ports.STAMP_AHEAD_S) if use_stamp else (None, None)
         done, box = self._send(traj, stamp, start=start)
-        index, sent_at = 0, self.clock.now()
-        while not done.wait(poll):
-            try:   # the caller's on_tick, retarget and should_stop: one that raises must not leave its goal running
+        box["accepted"].wait(poll)
+        return done, box, stamp, start, 0.0, None
+
+    def _step_replacements(self, elapsed: float, stamp, start: float, t_offset: float,
+                           done, box, retarget, handoff, spliced):
+        """Apply optional mid-goal trim retargeting and fly-to-fly handoff splicing."""
+        if spliced is not None or elapsed <= 2 * ports.REPLACE_BACK_S or box.get("cancel"):
+            return done, box, retarget, handoff, spliced
+        if retarget is not None:
+            done, box, retarget = self._retarget(retarget, elapsed, stamp, start, (done, box), t_offset)
+        if handoff is not None:
+            done, box, spliced, handoff = self._try_handoff(handoff, elapsed, stamp, start, t_offset, (done, box))
+        return done, box, retarget, handoff, spliced
+
+    def _run(self, traj, watch_latch: bool, on_tick, should_stop, poll: float, retarget=None, handoff=None):
+        self._timing_goal = None
+        self.cancel_confirmed = False
+        done, box, stamp, start, t_offset, err = self._start_goal(traj, poll, bool(retarget or handoff))
+        if err is not None:
+            return "failed", 0, err
+        index, sent_at, spliced = 0, self.clock.now(), None
+        while not done.is_set():
+            try:   # the caller's on_tick, retarget, handoff and should_stop: one that raises cancels the goal
                 if 't0' in box:
-                    self.active_start_s = box["t0"]
+                    self.active_start_s = box["t0"] + t_offset
                     elapsed = self.clock.now() - self.active_start_s
                     index = min(int(np.searchsorted(traj.t, elapsed)), len(traj.t) - 1)
                     if on_tick:
                         on_tick(index)
-                    if retarget is not None and elapsed > 2 * ports.REPLACE_BACK_S and not box.get("cancel"):
-                        done, box, retarget = self._retarget(retarget, elapsed, stamp, start, (done, box))
+                    if spliced is not None and elapsed >= spliced[1]:
+                        splice_idx, t_splice, next_sent = spliced
+                        self._handoff = (done, box, stamp, start, next_sent, t_offset + t_splice)
+                        return "chained", splice_idx, "chained"
+                    done, box, retarget, handoff, spliced = self._step_replacements(
+                        elapsed, stamp, start, t_offset, done, box, retarget, handoff, spliced)
                 stop = stop_reason(self, watch_latch, should_stop)
             except BaseException:
                 self._cancel(done, box)
                 raise
-            deadline = box['t0'] + float(traj.t[-1]) + 30.0 if 't0' in box else sent_at + 5.0
+            deadline = (box['t0'] + t_offset + float(traj.t[-1]) + 30.0) if 't0' in box else sent_at + 5.0
             if stop or self.clock.now() > deadline:
                 self._cancel(done, box)
+                self.cancel_confirmed = getattr(box.get("result"), "status", None) == GoalStatus.STATUS_CANCELED
                 text = {"latched": self.latch_text(), "cancelled": "stop requested"}.get(
                     stop, "no result 30 s past the end" if 't0' in box else "no goal acceptance within 5 s")
                 return stop or "failed", index, text
+            if done.wait(poll):
+                break
         return self._outcome(box, self.active, index, watch_latch)
 
     @staticmethod

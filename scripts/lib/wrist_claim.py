@@ -24,6 +24,7 @@ POLL_S = 0.5      # how often the feed looks for a claim (and how long, at most,
 WAIT_S = 15.0     # a claim stops waiting for a feed that has not let go this long (a stuck close) and opens anyway
 QUIET_S = 30.0    # the cameras free this long before the feed opens them: a calibration's touches ~10 s apart keep it off
 JOIN_S = 15.0     # a feed camera still opening (~2 s each, 30 frames of auto exposure) is closed once it has opened
+LOCK_TABLE = "/proc/locks"   # one line a lock: `1: FLOCK  ADVISORY  READ <pid> <major>:<minor>:<inode> 0 EOF`
 
 
 def _stderr(message: str) -> None:
@@ -53,6 +54,21 @@ def _free(path: Path) -> bool:
 def claimed(root: Path = ROOT) -> bool:
     """Whether a reading holds the cameras now."""
     return not _free(root / "claims")
+
+
+def watched(root: Path = ROOT) -> bool:
+    """Whether a reading holds the cameras now, read from the kernel's lock table without taking a lock: what a
+    process that only watches asks (the light service, ten times a second). `claimed()` holds `claims` for an
+    instant each time it looks, which the idle feed reads as a claim and closes its cameras for, and the feed's
+    own look reads as one here."""
+    try:
+        info = os.stat(root / "claims")
+        with open(LOCK_TABLE) as table:
+            held = [line.split() for line in table]
+    except OSError:
+        return False
+    file = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino}"
+    return any(file in words and "FLOCK" in words and "READ" in words and "->" not in words for words in held)
 
 
 class Claim:

@@ -1,0 +1,87 @@
+{
+  "revision": "xarm-ee-hub-v1",
+  "units": "mm",
+  "representation": "The four-port hub on the xArm's flange and what its ports carry, each part as built on one port: the hub; the camera module (on +x) and its D405 case's pose; the light module and its RGB62 lamp (on +y); the V8 marker flexure's frame and jaw, and the ultrasound probe module and its sliding jaw (each on -x, R7's pen port). scripts/gen_arm_urdf.py turns each onto the port it is fitted to. PETG-CF prints; datums nominal.",
+  "frame": "R7's CAD frame: origin the flange centre; CAD X, Y, Z are link 7's X, -Z, Y. A port is a turn about CAD Y (the tool axis) by its link 7 azimuth, from +x toward +y: +x 0, +y 90, -x 180, -y 270 deg.",
+  "sources": {
+    "cad/xarm-ee-hub-v1/build.py": "81fe82c25 (its camera module is 0ba9ebea6's, the one printed): -ASSEMBLY meshes",
+    "cad/xarm-paint-stick-mount-v8/build.py": "81fe82c25: the frame's and jaw's -ASSEMBLY meshes",
+    "cad/xarm-ultrasound-mount-v2/build.py": "594cd0038: the probe module's and sliding jaw's -SIM meshes, simplified at 0.05 mm"
+  },
+  "parts": {
+    "hub": {
+      "file": "hub.stl",
+      "built_on": null,
+      "sha256": "9f21ff07b8445c9c639291396c539b1049e47dcf1ee8cf30ae381f27bba4cdf5"
+    },
+    "camera-module": {
+      "file": "camera-module.stl",
+      "built_on": "+x",
+      "sha256": "4cad913865b5a3bf61987e71fc1c6a089ca334d92b226f6cc64fc9ade7d56a39"
+    },
+    "light-module": {
+      "file": "light-module.stl",
+      "built_on": "+y",
+      "sha256": "3abcb00f4d4d7b1e7ef5d4a12a8ac6ad5bff9d1a1eefbad2aad5c3d0a5bd82f4"
+    },
+    "rgb62": {
+      "file": "rgb62.stl",
+      "built_on": "+y",
+      "sha256": "ff31fb270c077bd5545646d3dba8619468a243bd97891b63ab0efad1779dff88"
+    },
+    "v8-frame": {
+      "file": "v8-frame.stl",
+      "built_on": "-x",
+      "sha256": "e5a736c759a2b01b9e532dac75f10d6214c6d71c17e930fc64708797b6d828b3"
+    },
+    "v8-jaw": {
+      "file": "v8-jaw.stl",
+      "built_on": "-x",
+      "sha256": "2fb93af221f656641bba8bd7cd8d5d425396241b291d841f5b1736bc7361165b"
+    },
+    "rgb62-face": {
+      "file": "rgb62-face.stl",
+      "built_on": "+y",
+      "sha256": "9cf98f155d8d6d7314ac692e01cba559c024181a309dd6057ffe2d6ce5d4e2d3"
+    },
+    "probe-module": {
+      "file": "probe-module.stl",
+      "built_on": "-x",
+      "sha256": "041687367242088fd438152ac4e756a253bf0e7f486d00314ef5e0bc84ba65ad"
+    },
+    "probe-jaw": {
+      "file": "probe-jaw.stl",
+      "built_on": "-x",
+      "sha256": "c775caeeaf26c149a9d2312be2a529a2d3b8c386d76e247e58141b00d5d68f22"
+    }
+  },
+  "d405_case_pose": {
+    "note": "the stock case's mesh frame (urdf/meshes/wxai/camera_mount_d405.stl, in mm) -> CAD, on the camera module at +x (build.py case_pose: the imagers' midpoint 140 mm from the 3RL's tube end, its axis 40 deg off the tool's)",
+    "matrix": [
+      [
+        -0.34213668,
+        0.0,
+        0.9396502,
+        54.95612561
+      ],
+      [
+        -0.9396502,
+        0.0,
+        -0.34213668,
+        1.34866151
+      ],
+      [
+        0.0,
+        -1.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    ]
+  }
+}

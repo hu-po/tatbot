@@ -5,7 +5,10 @@ Schema: ``tatbot.kiosk-scene/1`` (display-only telemetry + gated ``TBK1`` key fo
 
 from __future__ import annotations
 
+import contextlib
+import json
 import math
+import os
 import socket
 import sys
 import time
@@ -13,6 +16,11 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
+
+from tatbot_mcp.ui.splats import MockSplatSimulator, SplatRelay
+from tatbot_mcp.ui.ultrasound import UltrasoundRelay, normalize_flow_mode
+from tatbot_mcp.ui.ultrasound import mock_message as mock_ultrasound
+from tatbot_mcp.ui.ultrasound import mock_status as mock_ultrasound_status
 
 DrawingKey = Literal["up", "down", "reset", "dip", "fewer_dips", "enter"]
 SimMode = Literal["drawing", "depth_hold", "paused", "idle"]
@@ -23,110 +31,185 @@ TRIM_LIMIT_M = 0.004
 SKIN_HOLD_M = -0.0025
 KEYPAD_UDP_PORT = 7644
 
-SITE_PRESETS: dict[str, dict[str, Any]] = {
-    "scalp": {
-        "id": "scalp",
-        "label": "Scalp (Cranial)",
-        "authority": "prior_only",
-        "radius_m": 0.088,
-        "pose_id": "reclined-seated",
-        "anchor": {"face": 2387, "barycentric": [1 / 3, 1 / 3, 1 / 3], "rotation_rad": 0.0},
-        "prior": {
-            "backing": "bone",
-            "bone_depth_mm": 6.2,
-            "dermis_mm": 1.6,
-            "fat_mm": 2.4,
-            "nerve_corridor": False,
-            "nerve_offset_x_mm": 0.0,
-            "nerve_depth_mm": None,
-        },
-    },
-    "forearm:left": {
-        "id": "forearm:left",
-        "label": "Left Forearm",
-        "authority": "prior_only",
-        "radius_m": 0.048,
-        "pose_id": "reclined-left-arm-supported",
-        "anchor": {"face": 7753, "barycentric": [1 / 3, 1 / 3, 1 / 3], "rotation_rad": 0.0},
-        "prior": {
-            "backing": "muscle",
-            "bone_depth_mm": 15.5,
-            "dermis_mm": 1.8,
-            "fat_mm": 4.2,
-            "nerve_corridor": True,
-            "nerve_offset_x_mm": 12.0,
-            "nerve_depth_mm": 4.6,
-        },
-    },
-    "forearm:right": {
-        "id": "forearm:right",
-        "label": "Right Forearm",
-        "authority": "prior_only",
-        "radius_m": 0.048,
-        "pose_id": "reclined-right-arm-supported",
-        "anchor": {"face": 25804, "barycentric": [1 / 3, 1 / 3, 1 / 3], "rotation_rad": 0.0},
-        "prior": {
-            "backing": "muscle",
-            "bone_depth_mm": 15.5,
-            "dermis_mm": 1.8,
-            "fat_mm": 4.2,
-            "nerve_corridor": True,
-            "nerve_offset_x_mm": -12.0,
-            "nerve_depth_mm": 4.6,
-        },
-    },
-    "wrist:left": {
-        "id": "wrist:left",
-        "label": "Left Wrist (Shallow Bone / Nerve)",
-        "authority": "prior_only",
-        "radius_m": 0.034,
-        "pose_id": "reclined-left-arm-supported",
-        "anchor": {"face": 8729, "barycentric": [1 / 3, 1 / 3, 1 / 3], "rotation_rad": 0.0},
-        "prior": {
-            "backing": "tendon",
-            "bone_depth_mm": 9.8,
-            "dermis_mm": 1.4,
-            "fat_mm": 2.1,
-            "nerve_corridor": True,
-            "nerve_offset_x_mm": -6.0,
-            "nerve_depth_mm": 3.1,
-        },
-    },
-    "bicep:left": {
-        "id": "bicep:left",
-        "label": "Left Outer Bicep",
-        "authority": "prior_only",
-        "radius_m": 0.062,
-        "pose_id": "reclined-left-arm-supported",
-        "anchor": {"face": 6381, "barycentric": [1 / 3, 1 / 3, 1 / 3], "rotation_rad": 0.0},
-        "prior": {
-            "backing": "muscle",
-            "bone_depth_mm": 21.0,
-            "dermis_mm": 2.0,
-            "fat_mm": 5.5,
-            "nerve_corridor": False,
-            "nerve_offset_x_mm": 0.0,
-            "nerve_depth_mm": None,
-        },
-    },
-    "calf:right": {
-        "id": "calf:right",
-        "label": "Right Calf",
-        "authority": "prior_only",
-        "radius_m": 0.066,
-        "pose_id": "standing-neutral",
-        "anchor": {"face": 28209, "barycentric": [1 / 3, 1 / 3, 1 / 3], "rotation_rad": 0.0},
-        "prior": {
-            "backing": "muscle",
-            "bone_depth_mm": 22.5,
-            "dermis_mm": 2.1,
-            "fat_mm": 5.2,
-            "nerve_corridor": True,
-            "nerve_offset_x_mm": 9.0,
-            "nerve_depth_mm": 5.0,
-        },
-    },
-}
+
+def _load_site_presets() -> dict[str, dict[str, Any]]:
+    candidates: list[Path] = []
+    if env_repo := os.environ.get("TATBOT_REPO"):
+        candidates.append(Path(env_repo) / "config" / "body-sites.json")
+    candidates.extend(parent / "config" / "body-sites.json" for parent in Path(__file__).resolve().parents)
+    for path in candidates:
+        if path.is_file():
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            kiosk = raw.get("kiosk_sites") or {}
+            return {
+                site_id: {
+                    "id": entry["id"],
+                    "label": entry["label"],
+                    "authority": entry["authority"],
+                    "radius_m": float(entry["radius_m"]),
+                    "poses": list(entry["poses"]),
+                    "anchor": entry["anchor"],
+                    "prior": entry["prior"],
+                    "scan_only": bool(entry.get("scan_only")),
+                }
+                for site_id, entry in kiosk.items()
+            }
+    raise FileNotFoundError("cannot locate config/body-sites.json")
+
+
+SITE_PRESETS: dict[str, dict[str, Any]] = _load_site_presets()
+SITE_STATE_SCHEMA = "tatbot.kiosk-site/1"
+SITE_STATE_FILE = "kiosk-site.json"
+SITE_MANUAL_TTL_S = 4 * 3600.0
+
+
+def load_site_state(path: Path | None, *, now_unix_s: float | None = None) -> tuple[str, bool] | None:
+    """Load persisted `(site_id, site_auto)` from a station state file, or None if absent/invalid.
+
+    A manual site lock (`site_auto=False`) older than `SITE_MANUAL_TTL_S` expires back to `site_auto=True`
+    so a previous day's scalp/limb selection never overrides the live body tracker in the next session.
+    """
+    if path is None or not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        mtime = path.stat().st_mtime
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    site_id = data.get("site_id")
+    if not isinstance(site_id, str) or site_id not in SITE_PRESETS:
+        return None
+    site_auto = bool(data.get("site_auto", True))
+    if not site_auto:
+        now_s = time.time() if now_unix_s is None else float(now_unix_s)
+        updated = data.get("updated_unix_s")
+        stamp = float(updated) if isinstance(updated, (int, float)) and math.isfinite(updated) else mtime
+        if now_s - stamp > SITE_MANUAL_TTL_S:
+            site_auto = True
+    return site_id, site_auto
+
+
+def save_site_state(path: Path | None, site_id: str, site_auto: bool, *, now_unix_s: float | None = None) -> None:
+    """Atomically persist `(site_id, site_auto)` so station restarts keep the active site."""
+    if path is None or site_id not in SITE_PRESETS:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        now_s = time.time() if now_unix_s is None else float(now_unix_s)
+        payload = {
+            "schema": SITE_STATE_SCHEMA,
+            "site_id": site_id,
+            "site_auto": bool(site_auto),
+            "updated_unix_s": round(now_s, 3),
+        }
+        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        return
+
+
+WORKS_ON_STATE_SCHEMA = "tatbot.kiosk-works-on/1"
+WORKS_ON_STATE_FILE = "kiosk-works-on.json"
+WORKS_ON = ("person", "practice")
+
+
+def load_works_on(path: Path | None) -> str:
+    """What the robot works on, as the screen was last told: a "person", or a "practice" part (a silicone limb or head,
+    an ultrasound block). With a practice part no tracker of people is read: they see whoever stands behind it. It
+    stays as told, over a restart too, and the screen shows it all the while; a file that cannot be read is a person."""
+    try:
+        told = json.loads(path.read_text(encoding="utf-8"))["works_on"] if path is not None else None
+    except (OSError, ValueError, KeyError, TypeError):
+        told = None
+    return "practice" if told == "practice" else "person"
+
+
+def save_works_on(path: Path | None, works_on: str) -> None:
+    if path is None:
+        return
+    with contextlib.suppress(OSError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps({"schema": WORKS_ON_STATE_SCHEMA, "works_on": works_on}) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+
+
+VISITOR_STATE_SCHEMA = "tatbot.kiosk-visitor/1"
+VISITOR_STATE_FILE = "kiosk-visitor.json"
+
+
+def save_visitor_reset(path: Path | None, *, now_unix_s: float | None = None) -> None:
+    """Mark the kiosk's chat cleared: a new visitor, or a fresh start. A task that ended before it is the last
+    visitor's: the robot state leaves it out and a resume does not reach back to it."""
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        stamp = time.time() if now_unix_s is None else float(now_unix_s)
+        tmp.write_text(json.dumps({"schema": VISITOR_STATE_SCHEMA, "reset_unix_s": stamp}) + "\n",
+                       encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        return
+
+
+def load_visitor_reset(path: Path | None) -> float | None:
+    """When the kiosk's chat was last cleared (unix s), or None."""
+    if path is None:
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return float(data["reset_unix_s"]) if data.get("schema") == VISITOR_STATE_SCHEMA else None
+    except (OSError, TypeError, ValueError, KeyError, AttributeError):
+        return None
+
+
+CONSTELLATION_STATE_SCHEMA = "tatbot.kiosk-constellation/1"
+CONSTELLATION_STATE_FILE = "kiosk-constellation.json"
+
+
+def save_constellation_state(path: Path | None, site: str | None, patches: list[list[int]] | None,
+                             ends: list[int] | None, *, fresh: bool = True) -> None:
+    """Keep the stickers the kiosk's constellation tool last reported enrolled for `site` (the 3D view shows the
+    others faint), or drop the file when nothing is enrolled. Its `updated` stamp makes the view flash them: a
+    `fresh` enroll or measure always writes one, a status only when what it reports differs from what is kept."""
+    if path is None:
+        return
+    try:
+        if not site or not patches:
+            path.unlink(missing_ok=True)
+            return
+        ids, end_ids = sorted({int(m) for p in patches for m in p}), sorted(int(m) for m in ends or ())
+        kept = load_constellation_state(path, site)
+        if not fresh and kept is not None and kept["ids"] == ids and kept["ends"] == end_ids:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        payload = {"schema": CONSTELLATION_STATE_SCHEMA, "site": site, "ids": ids, "ends": end_ids,
+                   "updated": round(time.time(), 3)}
+        tmp.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except (OSError, TypeError, ValueError):
+        return
+
+
+def load_constellation_state(path: Path | None, site: str | None) -> dict[str, Any] | None:
+    """`{"ids": [...], "ends": [...], "updated": unix s}` enrolled for `site`, or None when the file names none or
+    another site."""
+    if path is None or not site:
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("schema") != CONSTELLATION_STATE_SCHEMA or data.get("site") != site:
+            return None
+        return {"ids": [int(m) for m in data.get("ids") or ()], "ends": [int(m) for m in data.get("ends") or ()],
+                "updated": float(data.get("updated") or 0.0)}
+    except (OSError, TypeError, ValueError):
+        return None
 
 
 def patch_height(x_m: float, y_m: float, radius_m: float) -> float:
@@ -263,8 +346,16 @@ class MockSceneEngine:
     _dip_requested: bool = field(default=False, init=False)
     _last_key_note: str = field(default="", init=False)
     _last_backend_draw_status: str = field(default="", init=False)
+    works_on: str = "person"
+    works_on_path: Path | None = None
+    ultrasound_on: bool = False   # a loaded ultrasound surface task turns the mock probe picture on
+    ultrasound_mode: str = "b"    # mock imaging mode: b, colour, or power
+    ultrasound: UltrasoundRelay = field(default_factory=UltrasoundRelay, init=False)
+    splats: SplatRelay = field(default_factory=SplatRelay, init=False)
+    _mock_splats: MockSplatSimulator = field(default_factory=MockSplatSimulator, init=False)
 
     def __post_init__(self) -> None:
+        self.works_on = load_works_on(self.works_on_path)
         self._stroke_lengths = [_polyline_length(s["points_m"]) for s in self.strokes]
         if self.strokes:
             self._tip_xy = tuple(self.strokes[self._op_index]["points_m"][0])  # type: ignore[assignment]
@@ -287,6 +378,8 @@ class MockSceneEngine:
             "run_id": f"mock-{self.design}",
             "design": self.design,
             "site": preset,
+            "site_auto": False,
+            "works_on": self.works_on,
             "available_sites": [{"id": k, "label": v["label"]} for k, v in SITE_PRESETS.items()],
             "page": {
                 "width_m": self.width_m,
@@ -301,6 +394,32 @@ class MockSceneEngine:
             "strokes": self.strokes,
             "fiducials_nominal": _build_border_fiducials(self.width_m, self.height_m, radius),
         }
+
+    def clear_splats(self) -> dict[str, Any]:
+        self._mock_splats.reset()
+        self.splats.clear()
+        return {"ok": True}
+
+    def set_ultrasound_mode(self, mode: str) -> str:
+        """Switch the mock picture among B-mode, colour flow and power. Emits at once while the probe is on."""
+        mode = normalize_flow_mode(mode)
+        self.ultrasound_mode = mode
+        if self.ultrasound_on:
+            tx, ty = self._tip_xy
+            radius = float(self._preset()["radius_m"])
+            surf_z = patch_height(tx, ty, radius)
+            now = time.time()
+            self.ultrasound.put_picture(mock_ultrasound([tx, ty], surf_z, now, mode=mode))
+            self.ultrasound.put_status(mock_ultrasound_status(now, mode=mode))
+        return mode
+
+    def set_works_on(self, works_on: str) -> dict[str, Any]:
+        if works_on not in WORKS_ON:
+            return {"ok": False, "error": f"works_on is one of {', '.join(WORKS_ON)}"}
+        self.plan_version += works_on != self.works_on
+        self.works_on = works_on
+        save_works_on(self.works_on_path, works_on)
+        return {"ok": True, "works_on": works_on}
 
     def set_demo(self, *, site_id: str | None = None, sim_mode: str | None = None) -> dict[str, Any]:
         changed_plan = False
@@ -491,6 +610,13 @@ class MockSceneEngine:
         held_trim = used_m > self.trim_m + 1e-5
         active_stroke = self.strokes[self._op_index]
         can_adjust = self.sim_mode in ("drawing", "depth_hold", "paused")
+        if self.ultrasound_on:
+            mode = self.ultrasound_mode
+            self.ultrasound.put_picture(mock_ultrasound([tx, ty], surf_z, time.time(), mode=mode))
+            if time.time() - (self.ultrasound.status or {}).get("stamp_s", 0.0) >= 1.0:   # once a second, as live
+                self.ultrasound.put_status(mock_ultrasound_status(time.time(), mode=mode))
+        if splat_blob := self._mock_splats.step((tx, ty), radius, time.time()):
+            self.splats.put_raw(splat_blob)
         return {
             "schema": "tatbot.kiosk-scene/1",
             "plan_version": self.plan_version,

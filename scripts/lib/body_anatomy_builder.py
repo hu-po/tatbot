@@ -103,7 +103,7 @@ from tatbot_surface.anatomy import (
 from tatbot_surface.gltf_surface import load_canonical_surface
 
 BUILDER_NAME = "scripts/build_body_anatomy.py"
-BUILDER_VERSION = 8
+BUILDER_VERSION = 10
 RNG_SEED = 42
 RAY_ORIGIN_OFFSET_MM = 0.05
 TENDON_SPLIT_OFFSET_MM = 40.0
@@ -115,11 +115,11 @@ BP3D_SKIN_ELEMENT_ID = "FJ2810"
 BP3D_ARCHIVE_URL = "https://dbarchive.biosciencedbc.jp/data/bodyparts3d/LATEST/isa_BP3D_4.0_obj_99.zip"
 BP3D_ARCHIVE_FILENAME = "isa_BP3D_4.0_obj_99.zip"
 BP3D_ARCHIVE_PREFIX = "isa_BP3D_4.0_obj_99"
-BP3D_ARCHIVE_SHA256 = "40665852c49f218326590e204db91064a1ecfc3c6f8cbd7bbbcaac62c7cd409e"
+BP3D_ARCHIVE_SHA256 = "ac7d9ab0b3d75b4c75445f0f39e3782f309bbb321d2191f449773107ae504793"
 BP3D_VERSION = "4.0 (isa_BP3D_4.0_obj_99)"
 BP3D_LICENSE_SPDX = "CC-BY-4.0"
 BP3D_LICENSE_URL = "https://dbarchive.biosciencedbc.jp/en/bodyparts3d/lic.html"
-BP3D_LICENSE_CHECKED_DATE = "2026-11-22"
+BP3D_LICENSE_CHECKED_DATE = "2026-12-13"
 BP3D_CREDIT = "BodyParts3D, © The Database Center for Life Science licensed under CC Attribution 4.0 International"
 
 ARM_SITES: tuple[str, ...] = (
@@ -730,6 +730,7 @@ def _torso_spot_checks(
         "ribs": face_sites == "ribs",
         "traps": face_sites == "traps",
         "upper_back": face_sites == "upper_back",
+        "shoulder_blade": face_sites == "shoulder_blade",
         "mid_back": face_sites == "mid_back",
         "lower_back": face_sites == "lower_back",
         "spine": face_sites == "spine",
@@ -814,6 +815,14 @@ def render_notice_text(manifest: Mapping[str, Any]) -> str:
         f"License: {src['spdx_license']} ({src['license_url']})\n"
         f"License verified: {src['license_checked_date']}\n"
     )
+    if "distal_arm_soft_tissue" in manifest.get("validation", {}):
+        text += (
+            "\nDistal Arm Registration\n"
+            "-----------------------\n"
+            "After joint alignment and spline fitting, the forearm and hand donor tissues were deformed "
+            "toward the inside of the skin. Treat backing class and vein distance here as low-confidence "
+            "priors even on faces with a confident bone estimate. See the canonical validation record.\n"
+        )
     nerves = manifest.get("cutaneous_nerves")
     if isinstance(nerves, Mapping) and nerves.get("corridors"):
         nerve_names = sorted({str(c["nerve"]) for c in nerves["corridors"]})
@@ -1127,7 +1136,7 @@ def _assemble_validation(
         "registration_method": {
             "arms": (
                 "Shoulder through elbow use the envelope-centered registration. Forearm, wrist and hand use "
-                "stationary-ulna pronation and posterior soft-tissue containment. Both use piecewise TPS. "
+                "stationary-ulna pronation and circumferential soft-tissue correction. Both use piecewise TPS. "
                 "Segment thresholds and face statistics use each site's frame. Arm mesh and fit diagnostics "
                 "describe the distal registration. The wrist residual shares its section with the fit."
             ),
@@ -1152,6 +1161,18 @@ def _assemble_validation(
             "exceeds half the opposing skin thickness (ray > 0.50 * skin_exit), or clamps to zero, also set "
             "low_confidence. These faces store the ray sentinel and retain d3d, with depth_to_bone_valid and interosseous_gap both clear."
         ),
+        "distal_arm_soft_tissue": {
+            "sites": list(DISTAL_ARM_NERVE_SITES),
+            "sides": ["left", "right"],
+            "fields": ["backing_class", "dist_to_superficial_vein_01mm"],
+            "is_measurement": False,
+            "confidence": "low",
+            "limitations": (
+                "The skin constraint changes internal spacing and can leave intersecting facets. "
+                "Landmark residuals precede containment. No independent soft-tissue landmarks validate the result. "
+                "The face low_confidence bit concerns the bone prior separately."
+            ),
+        },
         "segments": segments_combined,
         "sides": {
             side: _summarize_side_validation(arm_regs[side], arm_bakes[side], "n_arm_faces", "heldout_all_18")
@@ -1363,7 +1384,7 @@ def build_soma_body_anatomy(
         "unmapped_note": (
             "Anterior/lateral abdomen and groin (stomach, navel, obliques, groin: missing rectus abdominis, "
             "internal oblique, transversus abdominis and adipose), gluteal/hip and axilla (buttock, hip, armpit: "
-            "adipose pad, asymmetric SOMA buttock labels, and hanging-vs-T-pose fold), and head/neck remain "
+            "missing adipose pad and hanging-vs-T-pose fold), and head/neck remain "
             "unmapped until source coverage and registration support them."
         ),
     }
@@ -1387,6 +1408,3 @@ def build_soma_body_anatomy(
         dist_to_nerve_m=nerve_m, cutaneous_nerve_low_confidence=nerve_low_conf, cutaneous_nerves=cutaneous_nerves,
         body=EXPECTED_BODY, sources=sources, validation=validation, coverage=coverage, builder=builder_meta,
     )
-
-
-build_soma_arms_anatomy = build_soma_body_anatomy

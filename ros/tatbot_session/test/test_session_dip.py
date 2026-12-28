@@ -202,7 +202,7 @@ def test_a_dip_aims_by_the_touch_dwells_with_the_machine_on_and_returns_to_the_p
     goals = rig.ex.io.goals
     # the dwell held the tool's end over the ink at the cap the touch places, not where the fix put it
     dwell = kin.fk(goals[2].q[-1])
-    touched = station.anchored(FIX_POSE, rig.touch.ball, station.ball_in_palette(REPO / "urdf/palette.urdf"))
+    touched = station.anchored(FIX_POSE, rig.touch.ball, station.ball_in_palette(REPO / "urdf/merged_palette_v9.urdf"))
     from tatbot_motion.dip import read_cap
 
     cap = read_cap(rig.ex.repo, "inkcap_large_2", touched)
@@ -271,7 +271,7 @@ def test_a_draining_dip_holds_over_the_rim_with_the_machine_still_running_before
     assert rig.cap.dip(rig.ex, rig.resource, "d0", 1, rig.ledger) is True
     phases = [(row["phase"], row["status"]) for row in rig.ledger.rows() if row["event"] == "dip_phase"]
     assert phases == [(p, "ok") for p in ("approach", "descend", "dwell", "drain", "retract", "return")]
-    touched = station.anchored(FIX_POSE, rig.touch.ball, station.ball_in_palette(REPO / "urdf/palette.urdf"))
+    touched = station.anchored(FIX_POSE, rig.touch.ball, station.ball_in_palette(REPO / "urdf/merged_palette_v9.urdf"))
     cap = read_cap(rig.ex.repo, "inkcap_large_2", touched)
     drain = rig.ex.io.goals[3]
     local = np.linalg.inv(cap.base_from_cap) @ np.append(kin.fk(drain.q[-1])[:3, 3], 1.0)
@@ -374,7 +374,7 @@ def test_a_rehearsals_dry_dip_flies_to_the_caps_hover_and_back_never_into_it_the
     phases = [(row["phase"], row["status"]) for row in rig.ledger.rows() if row["event"] == "dip_phase"]
     assert phases == [("approach", "ok"), ("return", "ok")] and "on" not in rig.ex.machine_log
     assert any("machine off (a dry dip: to the hover and back, not into the cap)" in text for text in rig.ex.events)
-    touched = station.anchored(FIX_POSE, rig.touch.ball, station.ball_in_palette(REPO / "urdf/palette.urdf"))
+    touched = station.anchored(FIX_POSE, rig.touch.ball, station.ball_in_palette(REPO / "urdf/merged_palette_v9.urdf"))
     cap = read_cap(rig.ex.repo, "inkcap_medium_1", touched)
     local = np.array([np.linalg.inv(cap.base_from_cap) @ np.append(kin.fk(q)[:3, 3], 1.0)
                       for goal in rig.ex.io.goals for q in goal.q])
@@ -820,12 +820,12 @@ def test_a_dip_the_touch_or_the_cap_cannot_speak_for_is_refused_before_anything_
 def test_the_touch_carries_a_small_tcp_change_with_it(rig):
     delta = np.array([0.0004, -0.0003, 0.0])
     placed = station.touched_palette(rig.touch, rig.fix, tool_id="lutin-3rl-bugpin", tcp_m=rig.touch.tcp_m + delta,
-                                     joint_offsets=rig.touch.joint_offsets, palette_urdf=REPO / "urdf/palette.urdf")
-    ball = (placed @ np.append(station.ball_in_palette(REPO / "urdf/palette.urdf"), 1.0))[:3]
+                                     joint_offsets=rig.touch.joint_offsets, palette_urdf=REPO / "urdf/merged_palette_v9.urdf")
+    ball = (placed @ np.append(station.ball_in_palette(REPO / "urdf/merged_palette_v9.urdf"), 1.0))[:3]
     np.testing.assert_allclose(ball, rig.touch.ball + rig.touch.rotation @ delta, atol=1e-12)
     with pytest.raises(station.StaleStationError, match="the tcp moved"):
         station.touched_palette(rig.touch, rig.fix, tool_id="lutin-3rl-bugpin", tcp_m=rig.touch.tcp_m + [0.01, 0, 0],
-                                joint_offsets=rig.touch.joint_offsets, palette_urdf=REPO / "urdf/palette.urdf")
+                                joint_offsets=rig.touch.joint_offsets, palette_urdf=REPO / "urdf/merged_palette_v9.urdf")
     assert json.loads(station.touch_path("xarm").read_text())["schema"] == station.TOUCH_SCHEMA
 
 
@@ -834,13 +834,13 @@ def test_another_cartridge_in_the_same_machine_carries_the_touch(rig):
     assert not station.same_machine(REPO, "lutin-3rl-bugpin", "other-machine")
     delta = np.array([0.0, 0.0, 0.0012])      # the other cartridge 1.2 mm longer, as the wrist gauge's fits say
     placed = station.touched_palette(rig.touch, rig.fix, tool_id="lutin-5rl-mast", tcp_m=rig.touch.tcp_m + delta,
-                                     joint_offsets=rig.touch.joint_offsets, palette_urdf=REPO / "urdf/palette.urdf",
+                                     joint_offsets=rig.touch.joint_offsets, palette_urdf=REPO / "urdf/merged_palette_v9.urdf",
                                      same_body=True)
-    ball = (placed @ np.append(station.ball_in_palette(REPO / "urdf/palette.urdf"), 1.0))[:3]
+    ball = (placed @ np.append(station.ball_in_palette(REPO / "urdf/merged_palette_v9.urdf"), 1.0))[:3]
     np.testing.assert_allclose(ball, rig.touch.ball + rig.touch.rotation @ delta, atol=1e-12)
     with pytest.raises(station.StaleStationError, match="the station was touched with"):
         station.touched_palette(rig.touch, rig.fix, tool_id="lutin-5rl-mast", tcp_m=rig.touch.tcp_m,
-                                joint_offsets=rig.touch.joint_offsets, palette_urdf=REPO / "urdf/palette.urdf")
+                                joint_offsets=rig.touch.joint_offsets, palette_urdf=REPO / "urdf/merged_palette_v9.urdf")
 
 
 @pytest.mark.parametrize("shift_m", [0.0005, 0.0015])
@@ -851,8 +851,8 @@ def test_a_palette_moved_under_twice_the_fixs_repeat_is_dipped_at_the_carried_ba
                                "overhead_tag", rig.fix.detail)
     moved.base_from_palette[0, 3] += shift_m
     placed = station.touched_palette(rig.touch, moved, tool_id="lutin-3rl-bugpin", tcp_m=rig.touch.tcp_m,
-                                     joint_offsets=rig.touch.joint_offsets, palette_urdf=REPO / "urdf/palette.urdf")
-    ball = (placed @ np.append(station.ball_in_palette(REPO / "urdf/palette.urdf"), 1.0))[:3]
+                                     joint_offsets=rig.touch.joint_offsets, palette_urdf=REPO / "urdf/merged_palette_v9.urdf")
+    ball = (placed @ np.append(station.ball_in_palette(REPO / "urdf/merged_palette_v9.urdf"), 1.0))[:3]
     carried = shift_m if shift_m > station.MOVED_M["overhead_tag"] else 0.0
     np.testing.assert_allclose(ball, rig.touch.ball + [carried, 0, 0], atol=1e-9)
     monkeypatch.setattr("tatbot_bridge.station.observe", lambda *a, **k: moved)
@@ -874,8 +874,8 @@ def test_a_shift_the_rinse_holder_shares_is_the_cameras_and_is_not_carried(rig, 
         moved.rinse = holder.copy()
         moved.rinse[0, 3] += holder_shift_m
     placed = station.touched_palette(touch, moved, tool_id="lutin-3rl-bugpin", tcp_m=touch.tcp_m,
-                                     joint_offsets=touch.joint_offsets, palette_urdf=REPO / "urdf/palette.urdf")
-    ball = (placed @ np.append(station.ball_in_palette(REPO / "urdf/palette.urdf"), 1.0))[:3]
+                                     joint_offsets=touch.joint_offsets, palette_urdf=REPO / "urdf/merged_palette_v9.urdf")
+    ball = (placed @ np.append(station.ball_in_palette(REPO / "urdf/merged_palette_v9.urdf"), 1.0))[:3]
     np.testing.assert_allclose(ball, touch.ball + [carried_m, 0, 0], atol=1e-9)
 
 
@@ -989,7 +989,7 @@ def _next_holder_fix(rig, monkeypatch, *, holder=None, disagree=False):
             moved[0, 3] += 0.010
             rows = [{"base_from_rinse": pose} for pose in (rig.fix.rinse, moved)] * 4
         else:
-            rows = [view.solve({"stamp_ns": i}, []) for i in range(8)]
+            rows = view.solve([view.look({"stamp_ns": i}, []) for i in range(8)])
         holder, detail = view.fix(rows, rig.fix.base_from_palette)
         assert holder is None
     fix = dataclasses.replace(rig.fix, rinse=holder, detail={**rig.fix.detail, "rinse": detail})
@@ -1244,9 +1244,11 @@ def test_primed_palette_fix_reused_when_arm_hides_tag_and_refreshed_when_visible
                               "(the tag unseen (is the arm over the palette?))")
 
     monkeypatch.setattr("tatbot_bridge.station.observe", occluded)
+    rig.ex.clock.t += rig.cap.STATION_CACHE_FRESH_S + 1.0   # past the prime's one-shot reuse: the dip reads the overhead
     cycle = rig.cap.Cycle(rig.ex, rig.resource, "d0", 0, rig.ledger)
     assert cycle.level_m == pytest.approx(0.008)
-    assert any("palette pose measured earlier in this run" in text for text in rig.ex.events)
+    assert any("palette tag unseen while the arm is over the work" in text for text in rig.ex.events)
+    assert not any("without a new overhead read" in text for text in rig.ex.events)
 
     # A later unobstructed read refreshes the run's cached fix.
     refreshed_pose = rig.fix.base_from_palette.copy()
@@ -1308,10 +1310,21 @@ def test_prime_station_clears_view_only_when_arm_moves(rig, monkeypatch):
     assert rig.ex._station_fix is rig.fix
 
 
-def test_each_station_read_and_each_dip_replace_the_guards_station_parts_never_stack_them(rig):
+def _mount(rig, mount: str) -> None:
+    """The rig's overhead camera held as `mount` says (station.overhead_mount): on a post, or from a boom."""
+    path = rig.ex.repo / "config/sim2/rig-scene-obstacles.yaml"
+    spec = yaml.safe_load(path.read_text())
+    spec["overhead_mount"] = mount
+    path.write_text(yaml.safe_dump(spec))
+
+
+@pytest.mark.parametrize("mount", ["post", "boom"])
+def test_each_station_read_and_each_dip_replace_the_guards_station_parts_never_stack_them(rig, mount):
     """The read before page setup gives the guard the palette's parts where the fix placed them; a dip then gives
-    it its own (placed by the touch, with the overhead camera's post), the very parts it checks its ways against,
-    so the guard never refuses a dip its own check passes. Each is a replacement: no part is held twice."""
+    it its own (placed by the touch, with the post under the overhead camera when a post holds it), the very parts it
+    checks its ways against, so the guard never refuses a dip its own check passes. Each is a replacement: no part is
+    held twice."""
+    _mount(rig, mount)
     program = {"ops": [{"op": "dip", "id": "d0"}], "resources": [rig.resource]}
     rig.cap.prime_station(rig.ex, program, rig.ledger)
     primed = [part[0] for part in rig.ex.station_parts[-1]]
@@ -1322,11 +1335,13 @@ def test_each_station_read_and_each_dip_replace_the_guards_station_parts_never_s
     for parts in rig.ex.station_parts:
         names = [part[0] for part in parts]
         assert len(names) == len(set(names))
-    assert {part[0] for part in rig.ex.station_parts[-1]} - set(primed) == {"overhead_post"}
-    assert len(rig.ex.station_parts[-1]) == len(primed) + 1
+    post = {"overhead_post"} if mount == "post" else set()
+    assert {part[0] for part in rig.ex.station_parts[-1]} - set(primed) == post
+    assert len(rig.ex.station_parts[-1]) == len(primed) + len(post)
 
 
-def test_a_real_guard_given_a_dips_parts_sends_every_goal_the_dips_own_check_passes(rig, kin):
+@pytest.mark.parametrize("mount", ["post", "boom"])
+def test_a_real_guard_given_a_dips_parts_sends_every_goal_the_dips_own_check_passes(rig, kin, mount):
     """The dip installs the parts it checks its ways against (Cycle.check) in the collision guard; on a real
     collision.Guard, every goal of a dip that Cycle.check passed also passes the guard (ArmIO.execute's check), from
     approach to return: the guard's 10 mm start-relative rule over the bodies but the base and tool never refuses a
@@ -1335,6 +1350,7 @@ def test_a_real_guard_given_a_dips_parts_sends_every_goal_the_dips_own_check_pas
     from tatbot_motion.collision import Guard
     from test_transit import WORLD_FROM_BASE
 
+    _mount(rig, mount)
     rest = {"xarm": np.asarray(kin.arm_model.rest)}
     guard = Guard.from_registrations(None, {"xarm": WORLD_FROM_BASE}, load_motion(), rest)   # the rig's placement
     rig.ex.node.guard = guard
@@ -1347,5 +1363,5 @@ def test_a_real_guard_given_a_dips_parts_sends_every_goal_the_dips_own_check_pas
     rig.ex.io.execute = checked
     assert rig.cap.dip(rig.ex, rig.resource, "d0", 1, rig.ledger) is True
     assert any(part[0] == "palette_estop" for part in guard._station)
-    assert any(part[0] == "overhead_post" for part in guard._station)
+    assert any(part[0] == "overhead_post" for part in guard._station) == (mount == "post")
     assert len(sent) == 5 and sent == [None] * 5

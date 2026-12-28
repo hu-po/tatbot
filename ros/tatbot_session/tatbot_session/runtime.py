@@ -1,6 +1,6 @@
 """Runtime evidence for every run: startup sources and loaded controller code.
 
-This is provenance, not a motion interlock: a run records what drew it, and a lab trial (docs/lab.md) finds that
+This is provenance, not a motion interlock: a run records what drew it.
 record by its run id.
 """
 from __future__ import annotations

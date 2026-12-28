@@ -1,0 +1,685 @@
+{
+  "schema": "tatbot.body-sites/1",
+  "kiosk_sites": {
+    "scalp": {
+      "id": "scalp",
+      "label": "Scalp (Cranial)",
+      "authority": "prior_only",
+      "compliance_profile": "scalp_rigid",
+      "radius_m": 0.088,
+      "setup_site": "scalp",
+      "poses": ["reclined-seated", "reclined-head-neutral", "seated-upright-arm-table", "seated-arm-table-pronated", "seated-forward"],
+      "distal_axis_faces": [21698, 18712],
+      "aliases": ["scalp", "scalp_rigid", "head", "cranium"],
+      "anchor": {
+        "face": 2318,
+        "barycentric": [0.3333333333333333, 0.3333333333333333, 0.3333333333333333],
+        "rotation_rad": 0.0
+      },
+      "prior": {
+        "backing": "bone",
+        "bone_depth_mm": 6.2,
+        "dermis_mm": 1.6,
+        "fat_mm": 2.4,
+        "nerve_corridor": false,
+        "nerve_offset_x_mm": 0.0,
+        "nerve_depth_mm": null
+      },
+      "soma_aspects": [
+        { "rollQuarter": 0, "label": "Crown", "face": 2318 },
+        { "rollQuarter": 1, "label": "Left", "face": 3149 },
+        { "rollQuarter": 2, "label": "Occipital", "face": 3130 },
+        { "rollQuarter": 3, "label": "Right", "face": 21198 }
+      ]
+    },
+    "forearm:left": {
+      "id": "forearm:left",
+      "label": "Left Forearm",
+      "authority": "prior_only",
+      "compliance_profile": "forearm_medium",
+      "radius_m": 0.048,
+      "setup_site": "forearm.inner.left",
+      "poses": ["reclined-left-arm-supported", "supine-knee-bent", "supine", "supine-knee-bolster", "supine-knee-35"],
+      "distal_axis_faces": [7602, 8729],
+      "aliases": ["forearm:left", "left forearm", "forearm"],
+      "anchor": {
+        "face": 7753,
+        "barycentric": [0.3333333333333333, 0.3333333333333333, 0.3333333333333333],
+        "rotation_rad": 0.0
+      },
+      "prior": {
+        "backing": "muscle",
+        "bone_depth_mm": 15.5,
+        "dermis_mm": 1.8,
+        "fat_mm": 4.2,
+        "nerve_corridor": true,
+        "nerve_offset_x_mm": 12.0,
+        "nerve_depth_mm": 4.6
+      },
+      "soma_aspects": [
+        { "rollQuarter": 0, "label": "Inner", "face": 7753 },
+        { "rollQuarter": 1, "label": "Ulnar", "face": 8510 },
+        { "rollQuarter": 2, "label": "Outer", "face": 7982 },
+        { "rollQuarter": 3, "label": "Radial", "face": 7538 }
+      ]
+    },
+    "forearm:right": {
+      "id": "forearm:right",
+      "label": "Right Forearm",
+      "authority": "prior_only",
+      "compliance_profile": "forearm_medium",
+      "radius_m": 0.048,
+      "setup_site": "forearm.inner",
+      "poses": ["reclined-right-arm-supported", "supine-knee-bent", "supine-knee-bolster", "supine-knee-35", "supine"],
+      "distal_axis_faces": [25653, 26997],
+      "aliases": ["forearm:right", "right forearm", "forearm.inner", "forearm.outer"],
+      "anchor": {
+        "face": 25804,
+        "barycentric": [0.3333333333333333, 0.3333333333333333, 0.3333333333333333],
+        "rotation_rad": 0.0
+      },
+      "prior": {
+        "backing": "muscle",
+        "bone_depth_mm": 15.5,
+        "dermis_mm": 1.8,
+        "fat_mm": 4.2,
+        "nerve_corridor": true,
+        "nerve_offset_x_mm": -12.0,
+        "nerve_depth_mm": 4.6
+      },
+      "soma_aspects": [
+        { "rollQuarter": 0, "label": "Inner", "face": 25804 },
+        { "rollQuarter": 1, "label": "Radial", "face": 25766 },
+        { "rollQuarter": 2, "label": "Outer", "face": 26238 },
+        { "rollQuarter": 3, "label": "Ulnar", "face": 26560 }
+      ]
+    },
+    "wrist:left": {
+      "id": "wrist:left",
+      "label": "Left Wrist (Shallow Bone / Nerve)",
+      "authority": "prior_only",
+      "compliance_profile": "forearm_medium",
+      "radius_m": 0.034,
+      "setup_site": "wrist",
+      "poses": ["reclined-left-arm-supported", "prone-hand-abducted", "prone", "prone-arm-abducted", "seated-upright-arm-table"],
+      "distal_axis_faces": [7753, 9653],
+      "aliases": ["wrist:left", "left wrist", "wrist"],
+      "anchor": {
+        "face": 8729,
+        "barycentric": [0.3333333333333333, 0.3333333333333333, 0.3333333333333333],
+        "rotation_rad": 0.0
+      },
+      "prior": {
+        "backing": "tendon",
+        "bone_depth_mm": 9.8,
+        "dermis_mm": 1.4,
+        "fat_mm": 2.1,
+        "nerve_corridor": true,
+        "nerve_offset_x_mm": -6.0,
+        "nerve_depth_mm": 3.1
+      },
+      "soma_aspects": [
+        { "rollQuarter": 0, "label": "Volar", "face": 8729 },
+        { "rollQuarter": 1, "label": "Ulnar", "face": 8789 },
+        { "rollQuarter": 2, "label": "Dorsal", "face": 8302 },
+        { "rollQuarter": 3, "label": "Radial", "face": 8160 }
+      ]
+    },
+    "bicep:left": {
+      "id": "bicep:left",
+      "label": "Left Outer Bicep",
+      "authority": "prior_only",
+      "compliance_profile": "forearm_medium",
+      "radius_m": 0.062,
+      "setup_site": "bicep",
+      "poses": ["reclined-left-arm-supported", "supine", "supine-knee-bent", "supine-knee-bolster", "supine-knee-35"],
+      "distal_axis_faces": [6049, 7602],
+      "aliases": ["bicep:left", "left bicep", "bicep"],
+      "anchor": {
+        "face": 6381,
+        "barycentric": [0.3333333333333333, 0.3333333333333333, 0.3333333333333333],
+        "rotation_rad": 0.0
+      },
+      "prior": {
+        "backing": "muscle",
+        "bone_depth_mm": 21.0,
+        "dermis_mm": 2.0,
+        "fat_mm": 5.5,
+        "nerve_corridor": false,
+        "nerve_offset_x_mm": 0.0,
+        "nerve_depth_mm": null
+      },
+      "soma_aspects": [
+        { "rollQuarter": 0, "label": "Anterior", "face": 6381 },
+        { "rollQuarter": 1, "label": "Medial", "face": 6991 },
+        { "rollQuarter": 2, "label": "Posterior", "face": 6846 },
+        { "rollQuarter": 3, "label": "Lateral", "face": 6535 }
+      ]
+    },
+    "thigh:right": {
+      "id": "thigh:right",
+      "label": "Right Quad (Top Thigh)",
+      "authority": "prior_only",
+      "compliance_profile": "abdomen_spongy",
+      "radius_m": 0.085,
+      "setup_site": "thigh.front",
+      "poses": ["reclined-seated", "supine", "supine-knee-bolster", "reclined-head-neutral", "seated-upright-arm-table"],
+      "distal_axis_faces": [25675, 27675],
+      "aliases": ["thigh:right", "thigh.front", "thigh.outer", "right thigh", "right quad", "quad", "thigh"],
+      "anchor": {
+        "face": 26718,
+        "barycentric": [0.3333333333333333, 0.3333333333333333, 0.3333333333333333],
+        "rotation_rad": 0.0
+      },
+      "prior": {
+        "backing": "muscle",
+        "bone_depth_mm": 74.7,
+        "dermis_mm": 2.2,
+        "fat_mm": 8.5,
+        "nerve_corridor": false,
+        "nerve_offset_x_mm": 0.0,
+        "nerve_depth_mm": null
+      },
+      "soma_aspects": [
+        { "rollQuarter": 0, "label": "Quad", "face": 26718 },
+        { "rollQuarter": 1, "label": "Lateral", "face": 26652 },
+        { "rollQuarter": 2, "label": "Posterior", "face": 26094 },
+        { "rollQuarter": 3, "label": "Medial", "face": 26304 }
+      ]
+    },
+    "calf:right": {
+      "id": "calf:right",
+      "label": "Right Calf",
+      "authority": "prior_only",
+      "compliance_profile": "forearm_medium",
+      "radius_m": 0.066,
+      "setup_site": "calf",
+      "poses": ["prone", "prone-arm-abducted", "prone-hand-abducted", "side-lying-left", "standing-neutral"],
+      "distal_axis_faces": [27675, 31303],
+      "aliases": ["calf:right", "right calf", "calf"],
+      "anchor": {
+        "face": 28209,
+        "barycentric": [0.3333333333333333, 0.3333333333333333, 0.3333333333333333],
+        "rotation_rad": 0.0
+      },
+      "prior": {
+        "backing": "muscle",
+        "bone_depth_mm": 22.5,
+        "dermis_mm": 2.1,
+        "fat_mm": 5.2,
+        "nerve_corridor": true,
+        "nerve_offset_x_mm": 9.0,
+        "nerve_depth_mm": 5.0
+      },
+      "soma_aspects": [
+        { "rollQuarter": 0, "label": "Posterior", "face": 28209 },
+        { "rollQuarter": 1, "label": "Medial", "face": 28541 },
+        { "rollQuarter": 2, "label": "Shin", "face": 29271 },
+        { "rollQuarter": 3, "label": "Lateral", "face": 28853 }
+      ]
+    },
+    "neck:left": {
+      "id": "neck:left",
+      "label": "Left Neck (Carotid)",
+      "authority": "prior_only",
+      "compliance_profile": "forearm_medium",
+      "radius_m": 0.055,
+      "setup_site": "neck",
+      "setup_pose": "supine-neck-extended-right",
+      "scan_only": true,
+      "poses": [
+        "supine-neck-extended-right",
+        "supine-neck-extended-center"
+      ],
+      "distal_axis_faces": [
+        4421,
+        3680
+      ],
+      "aliases": [
+        "neck:left",
+        "left neck",
+        "left side of the neck",
+        "left carotid"
+      ],
+      "anchor": {
+        "face": 4031,
+        "barycentric": [
+          0.3333333333333333,
+          0.3333333333333333,
+          0.3333333333333333
+        ],
+        "rotation_rad": 0.0
+      },
+      "prior": {
+        "backing": "muscle",
+        "bone_depth_mm": null,
+        "dermis_mm": 1.5,
+        "fat_mm": 3.0,
+        "nerve_corridor": true,
+        "nerve_offset_x_mm": 0.0,
+        "nerve_depth_mm": null
+      },
+      "soma_aspects": [
+        {
+          "rollQuarter": 0,
+          "label": "Front Left",
+          "face": 4031
+        },
+        {
+          "rollQuarter": 1,
+          "label": "Side",
+          "face": 4669
+        },
+        {
+          "rollQuarter": 2,
+          "label": "Nape",
+          "face": 4376
+        },
+        {
+          "rollQuarter": 3,
+          "label": "Throat",
+          "face": 2142
+        }
+      ]
+    },
+    "neck:right": {
+      "id": "neck:right",
+      "label": "Right Neck (Carotid)",
+      "authority": "prior_only",
+      "compliance_profile": "forearm_medium",
+      "radius_m": 0.055,
+      "setup_site": "neck",
+      "setup_pose": "supine-neck-extended-left-relaxed",
+      "scan_only": true,
+      "poses": [
+        "supine-neck-extended-left-relaxed",
+        "supine-neck-extended-left",
+        "supine-neck-extended-center"
+      ],
+      "distal_axis_faces": [
+        22471,
+        21738
+      ],
+      "aliases": [
+        "neck:right",
+        "right neck",
+        "right side of the neck",
+        "right carotid"
+      ],
+      "anchor": {
+        "face": 22085,
+        "barycentric": [
+          0.3333333333333333,
+          0.3333333333333333,
+          0.3333333333333333
+        ],
+        "rotation_rad": 0.0
+      },
+      "prior": {
+        "backing": "muscle",
+        "bone_depth_mm": null,
+        "dermis_mm": 1.5,
+        "fat_mm": 3.0,
+        "nerve_corridor": true,
+        "nerve_offset_x_mm": 0.0,
+        "nerve_depth_mm": null
+      },
+      "soma_aspects": [
+        {
+          "rollQuarter": 0,
+          "label": "Front Right",
+          "face": 22085
+        },
+        {
+          "rollQuarter": 1,
+          "label": "Side",
+          "face": 22723
+        },
+        {
+          "rollQuarter": 2,
+          "label": "Nape",
+          "face": 22434
+        },
+        {
+          "rollQuarter": 3,
+          "label": "Throat",
+          "face": 2142
+        }
+      ]
+    }
+  },
+  "sim_sites": {
+    "forearm.inner": {
+      "label": "Forearm (Inner R)",
+      "group": "arms",
+      "regions": ["forearm:right"],
+      "aspect": [0.0, -1.0, 0.0],
+      "clear_uv_m": [0.032, 0.022],
+      "profile": "forearm_medium",
+      "kiosk_site_id": "forearm:right"
+    },
+    "forearm.outer": {
+      "label": "Forearm (Outer R)",
+      "group": "arms",
+      "regions": ["forearm:right"],
+      "aspect": [0.0, 1.0, 0.0],
+      "clear_uv_m": [0.032, 0.022],
+      "profile": "forearm_medium",
+      "kiosk_site_id": "forearm:right"
+    },
+    "forearm.inner.left": {
+      "label": "Forearm (Inner L)",
+      "group": "arms",
+      "regions": ["forearm:left"],
+      "aspect": [0.0, -1.0, 0.0],
+      "clear_uv_m": [0.032, 0.022],
+      "profile": "forearm_medium",
+      "kiosk_site_id": "forearm:left"
+    },
+    "forearm.outer.left": {
+      "label": "Forearm (Outer L)",
+      "group": "arms",
+      "regions": ["forearm:left"],
+      "aspect": [0.0, 1.0, 0.0],
+      "clear_uv_m": [0.032, 0.022],
+      "profile": "forearm_medium",
+      "kiosk_site_id": "forearm:left"
+    },
+    "wrist": {
+      "label": "Wrist (Dorsal R)",
+      "group": "arms",
+      "regions": ["wrist:right"],
+      "aspect": [0.0, 1.0, 0.0],
+      "clear_uv_m": [0.022, 0.016],
+      "profile": "forearm_medium",
+      "kiosk_site_id": "wrist:left"
+    },
+    "wrist.inner": {
+      "label": "Wrist (Inner R)",
+      "group": "arms",
+      "regions": ["wrist:right"],
+      "aspect": [0.0, -1.0, 0.0],
+      "clear_uv_m": [0.022, 0.016],
+      "profile": "forearm_medium",
+      "kiosk_site_id": "wrist:left"
+    },
+    "hand.top": {
+      "label": "Hand (Dorsal R)",
+      "group": "arms",
+      "regions": ["hand:right"],
+      "aspect": [0.0, 1.0, 0.0],
+      "clear_uv_m": [0.022, 0.018],
+      "profile": "scalp_rigid"
+    },
+    "bicep": {
+      "label": "Bicep (Anterior R)",
+      "group": "arms",
+      "regions": ["bicep:right"],
+      "aspect": [0.0, -1.0, 0.0],
+      "clear_uv_m": [0.038, 0.028],
+      "profile": "forearm_medium",
+      "kiosk_site_id": "bicep:left"
+    },
+    "tricep": {
+      "label": "Tricep (Posterior R)",
+      "group": "arms",
+      "regions": ["tricep:right"],
+      "aspect": [0.0, 1.0, 0.0],
+      "clear_uv_m": [0.038, 0.028],
+      "profile": "forearm_medium"
+    },
+    "elbow": {
+      "label": "Elbow (Posterior R)",
+      "group": "arms",
+      "regions": ["elbow:right"],
+      "aspect": [0.0, 1.0, 0.0],
+      "clear_uv_m": [0.024, 0.02],
+      "profile": "scalp_rigid"
+    },
+    "elbow_ditch": {
+      "label": "Elbow Ditch (R)",
+      "group": "arms",
+      "regions": ["elbow_ditch:right"],
+      "aspect": [0.0, -1.0, 0.0],
+      "clear_uv_m": [0.024, 0.02],
+      "profile": "forearm_medium"
+    },
+    "shoulder_cap": {
+      "label": "Shoulder Cap (R)",
+      "group": "arms",
+      "regions": ["shoulder_cap:right"],
+      "aspect": [-1.0, 0.0, 0.0],
+      "clear_uv_m": [0.032, 0.026],
+      "profile": "forearm_medium"
+    },
+    "collarbone": {
+      "label": "Collarbone (R)",
+      "group": "torso_front",
+      "regions": ["collarbone:right"],
+      "aspect": [0.0, -1.0, 0.0],
+      "clear_uv_m": [0.032, 0.02],
+      "profile": "scalp_rigid"
+    },
+    "chest": {
+      "label": "Chest / Pec (R)",
+      "group": "torso_front",
+      "regions": ["chest", "pec:right"],
+      "aspect": [0.0, -1.0, 0.0],
+      "clear_uv_m": [0.042, 0.035],
+      "profile": "forearm_medium"
+    },
+    "sternum": {
+      "label": "Sternum",
+      "group": "torso_front",
+      "regions": ["sternum"],
+      "aspect": [0.0, -1.0, 0.0],
+      "clear_uv_m": [0.032, 0.022],
+      "profile": "scalp_rigid"
+    },
+    "underboob": {
+      "label": "Underboob",
+      "group": "torso_front",
+      "regions": ["underboob"],
+      "aspect": [0.0, -1.0, 0.0],
+      "clear_uv_m": [0.035, 0.022],
+      "profile": "forearm_medium"
+    },
+    "stomach": {
+      "label": "Stomach / Abdomen",
+      "group": "torso_front",
+      "regions": ["stomach"],
+      "aspect": [0.0, -1.0, 0.0],
+      "clear_uv_m": [0.045, 0.038],
+      "profile": "abdomen_spongy"
+    },
+    "ribs": {
+      "label": "Ribs / Obliques (R)",
+      "group": "torso_front",
+      "regions": ["ribs:right", "obliques:right"],
+      "aspect": [-1.0, 0.0, 0.0],
+      "clear_uv_m": [0.042, 0.035],
+      "profile": "abdomen_spongy"
+    },
+    "ribs.left": {
+      "label": "Ribs / Obliques (L)",
+      "group": "torso_front",
+      "regions": ["ribs:left", "obliques:left"],
+      "aspect": [1.0, 0.0, 0.0],
+      "clear_uv_m": [0.042, 0.035],
+      "profile": "abdomen_spongy"
+    },
+    "hip": {
+      "label": "Hip (Lateral R)",
+      "group": "torso_front",
+      "regions": ["hip:right"],
+      "aspect": [-1.0, 0.0, 0.0],
+      "clear_uv_m": [0.038, 0.032],
+      "profile": "abdomen_spongy"
+    },
+    "traps": {
+      "label": "Traps (R)",
+      "group": "torso_back",
+      "regions": ["traps:right"],
+      "aspect": [0.0, 1.0, 0.5],
+      "clear_uv_m": [0.032, 0.024],
+      "profile": "forearm_medium"
+    },
+    "upper_back": {
+      "label": "Upper Back",
+      "group": "torso_back",
+      "regions": ["upper_back"],
+      "aspect": [0.0, 1.0, 0.0],
+      "clear_uv_m": [0.045, 0.038],
+      "profile": "forearm_medium"
+    },
+    "mid_back": {
+      "label": "Mid Back",
+      "group": "torso_back",
+      "regions": ["mid_back"],
+      "aspect": [0.0, 1.0, 0.0],
+      "clear_uv_m": [0.045, 0.038],
+      "profile": "forearm_medium"
+    },
+    "lower_back": {
+      "label": "Lower Back",
+      "group": "torso_back",
+      "regions": ["lower_back"],
+      "aspect": [0.0, 1.0, 0.0],
+      "clear_uv_m": [0.045, 0.038],
+      "profile": "forearm_medium"
+    },
+    "spine": {
+      "label": "Spine",
+      "group": "torso_back",
+      "regions": ["spine"],
+      "aspect": [0.0, 1.0, 0.0],
+      "clear_uv_m": [0.042, 0.024],
+      "profile": "scalp_rigid"
+    },
+    "sacrum": {
+      "label": "Sacrum",
+      "group": "torso_back",
+      "regions": ["sacrum"],
+      "aspect": [0.0, 1.0, 0.0],
+      "clear_uv_m": [0.038, 0.032],
+      "profile": "forearm_medium"
+    },
+    "nape": {
+      "label": "Nape (Back of Neck)",
+      "group": "head_neck",
+      "regions": ["nape"],
+      "aspect": [0.0, 1.0, 0.0],
+      "clear_uv_m": [0.028, 0.022],
+      "profile": "forearm_medium"
+    },
+    "neck": {
+      "label": "Neck (Lateral R)",
+      "group": "head_neck",
+      "regions": ["neck"],
+      "aspect": [-1.0, -0.3, 0.0],
+      "clear_uv_m": [0.024, 0.02],
+      "profile": "forearm_medium"
+    },
+    "scalp": {
+      "label": "Scalp (Crown)",
+      "group": "head_neck",
+      "regions": ["scalp"],
+      "aspect": [0.0, 0.0, 1.0],
+      "clear_uv_m": [0.034, 0.03],
+      "profile": "scalp_rigid",
+      "kiosk_site_id": "scalp"
+    },
+    "buttock": {
+      "label": "Buttock (R)",
+      "group": "legs",
+      "regions": ["buttock:right"],
+      "aspect": [0.0, 1.0, 0.0],
+      "clear_uv_m": [0.045, 0.038],
+      "profile": "abdomen_spongy"
+    },
+    "thigh.front": {
+      "label": "Thigh (Front R)",
+      "group": "legs",
+      "regions": ["thigh:right"],
+      "aspect": [0.0, -1.0, 0.0],
+      "clear_uv_m": [0.045, 0.038],
+      "profile": "abdomen_spongy",
+      "kiosk_site_id": "thigh:right"
+    },
+    "thigh.outer": {
+      "label": "Thigh (Outer R)",
+      "group": "legs",
+      "regions": ["thigh:right"],
+      "aspect": [-1.0, 0.0, 0.0],
+      "clear_uv_m": [0.045, 0.038],
+      "profile": "abdomen_spongy",
+      "kiosk_site_id": "thigh:right"
+    },
+    "thigh.outer.left": {
+      "label": "Thigh (Outer L)",
+      "group": "legs",
+      "regions": ["thigh:left"],
+      "aspect": [1.0, 0.0, 0.0],
+      "clear_uv_m": [0.045, 0.038],
+      "profile": "abdomen_spongy"
+    },
+    "thigh.back": {
+      "label": "Thigh (Back R)",
+      "group": "legs",
+      "regions": ["thigh:right"],
+      "aspect": [0.0, 1.0, 0.0],
+      "clear_uv_m": [0.045, 0.038],
+      "profile": "abdomen_spongy",
+      "kiosk_site_id": "thigh:right"
+    },
+    "knee": {
+      "label": "Knee (Anterior R)",
+      "group": "legs",
+      "regions": ["knee:right"],
+      "aspect": [0.0, -1.0, 0.0],
+      "clear_uv_m": [0.028, 0.024],
+      "profile": "scalp_rigid"
+    },
+    "calf": {
+      "label": "Calf (Posterior R)",
+      "group": "legs",
+      "regions": ["calf:right"],
+      "aspect": [0.0, 1.0, 0.0],
+      "clear_uv_m": [0.04, 0.032],
+      "profile": "forearm_medium",
+      "kiosk_site_id": "calf:right"
+    },
+    "shin": {
+      "label": "Shin (Anterior R)",
+      "group": "legs",
+      "regions": ["shin:right"],
+      "aspect": [0.0, -1.0, 0.0],
+      "clear_uv_m": [0.038, 0.028],
+      "profile": "forearm_medium"
+    },
+    "ankle": {
+      "label": "Ankle (Lateral R)",
+      "group": "legs",
+      "regions": ["ankle:right"],
+      "aspect": [-1.0, 0.0, 0.0],
+      "clear_uv_m": [0.022, 0.018],
+      "profile": "forearm_medium"
+    },
+    "achilles": {
+      "label": "Achilles (R)",
+      "group": "legs",
+      "regions": ["achilles:right"],
+      "aspect": [0.0, 1.0, 0.0],
+      "clear_uv_m": [0.024, 0.018],
+      "profile": "forearm_medium"
+    },
+    "foot_top": {
+      "label": "Foot Top (R)",
+      "group": "legs",
+      "regions": ["foot_top:right"],
+      "aspect": [0.0, -0.5, 0.85],
+      "clear_uv_m": [0.024, 0.018],
+      "profile": "scalp_rigid"
+    }
+  }
+}

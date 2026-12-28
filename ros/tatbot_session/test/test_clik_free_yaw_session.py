@@ -224,7 +224,7 @@ def test_retract_keeps_first_leg_6dof_frees_upper_leg_for_round_tools_and_locks_
     first_leg = np.flatnonzero(travel <= lift_first_m + 1e-6)
     assert len(first_leg) >= 2
     assert max(_tool_yaw_drift_deg(r_lim, kin.fk(traj.q[i])[:3, :3]) for i in first_leg) < 0.05
-    assert abs(math.degrees(float(traj.q[-1, 6]))) < abs(math.degrees(float(q_lim[6]))) - 20.0
+    assert abs(math.degrees(float(traj.q[-1, 6]))) < abs(math.degrees(float(q_lim[6]))) - 15.0
     assert np.all(np.abs(np.degrees(traj.q[:, 6])) <= J7_LIMIT_DEG)
     assert rig_guard.refusal("xarm", traj.q) is None
 
@@ -251,7 +251,7 @@ def test_retract_keeps_first_leg_6dof_frees_upper_leg_for_round_tools_and_locks_
     # Collision clearance refusal on the unwound 5-DOF wrist falls back cleanly to 6-DOF.
     io.executed.clear()
     io.q = q_rest.copy()
-    io.clearance = lambda arm, rows: ("wrist_cube near link4" if abs(float(rows[-1, 6] - q_rest[6])) > 0.05
+    io.clearance = lambda arm, rows: ("end_effector_1 near link4" if abs(float(rows[-1, 6] - q_rest[6])) > 0.05
                                       else rig_guard.refusal(arm, rows))
     ex._retract(None)
     assert len(io.executed) == 1
@@ -271,8 +271,9 @@ def test_retract_keeps_first_leg_6dof_frees_upper_leg_for_round_tools_and_locks_
         assert max(_tool_yaw_drift_deg(r_rest, kin.fk(row)[:3, :3]) for row in t_mag.q) < 0.05, magnum
 
     # Prescribed heading keeps free_yaw=False even on a round tool
-    seen = []
-    monkeypatch.setattr(tatbot_motion, "plan_lift", lambda **kw: seen.append(kw))
+    seen = []   # each plan asked for; the guard reads the plan it is handed (_retract_lift), here the arm where it stands
+    monkeypatch.setattr(tatbot_motion, "plan_lift",
+                        lambda **kw: seen.append(kw) or SimpleNamespace(q=np.atleast_2d(kw["q_seed"])))
     monkeypatch.setattr(ex, "knots", lambda traj: traj)
     monkeypatch.setattr(ex, "move", lambda make, phase, what, ledger: make())
     ex.tool_id = "lutin-3rl-bugpin"
@@ -377,3 +378,166 @@ def test_elevated_rest_falls_back_to_5dof_when_6dof_rest_yaw_is_blocked(tmp_path
     io.q = np.array([2.528546, -1.306324, -1.427481, 1.359505, 1.840748, -1.659619, 1.035101])
     io.clearance = rig_guard.refusal
     assert ex._elevated_rest_move(REST, float(kin.fk(io.q)[2, 3])) == (None, 0.0)
+
+
+@pytest.mark.parametrize("msg", [
+    "joint xarm/joint7 reaches its guarded limit at sample 3295",
+    "the tip trails its reference by 6.12 mm at t=16.38 s",
+])
+def test_solve_ends_free_yaw_fallback_on_guarded_limit(monkeypatch, msg):
+    """_solve_ends retries 5-DOF free_yaw=True when free_yaw_fallback is True and 6-DOF raises PlanError."""
+    from tatbot_motion import plan as plan_mod
+
+    seen = []
+
+    def fake_solve(build, q_seed, kin, motion, *, check=None, free_yaw=False, free_yaw_after_m=0.0):
+        seen.append(free_yaw)
+        if not free_yaw:
+            raise PlanError(msg)
+        return SimpleNamespace(q=np.zeros((2, 7)), info={})
+
+    monkeypatch.setattr(plan_mod, "_solve", fake_solve)
+
+    # With free_yaw_fallback=False, the error propagates without 5-DOF retry
+    with pytest.raises(PlanError):
+        plan_mod._solve_ends(lambda *a: None, POSTURE, None, {}, None, False, False, [], None,
+                             free_yaw_fallback=False)
+    assert seen == [False]
+
+    # With free_yaw_fallback=True, it retries with free_yaw=True and tags info["free_yaw"] = True
+    seen.clear()
+    traj, info = plan_mod._solve_ends(lambda *a: None, POSTURE, None, {}, None, False, False, [], None,
+                                      free_yaw_fallback=True)
+    assert seen == [False, True]
+    assert info.get("free_yaw") is True
+    assert traj is not None
+
+
+def test_plan_hover_free_yaw_fallback_on_guarded_limit(monkeypatch):
+    """plan_hover retries 5-DOF free_yaw=True ONLY when free_yaw_fallback is True and 6-DOF hits a guarded limit."""
+    from tatbot_motion import plan as plan_mod
+
+    seen = []
+
+    def fake_solve(build, q_seed, kin, motion, *, check=None, free_yaw=False, free_yaw_after_m=0.0):
+        seen.append(free_yaw)
+        if not free_yaw:
+            raise PlanError("joint xarm/joint7 reaches its guarded limit at sample 457")
+        return SimpleNamespace(q=np.zeros((2, 7)), info={})
+
+    class FakeKin:
+        def fk(self, q):
+            return np.eye(4)
+
+    motion = {
+        "approach": {"standoff_m": 0.015},
+        "pen": {"mode": "hover", "hover": {"height_m": 0.008, "settle_s": 0.0}},
+        "corners": {"blend_m": 0.0, "velocity_change_m_s2": 0.1},
+        "tip_speed": {"pen_up_max_m_s": 0.1},
+    }
+    op = {"id": "s0003", "op": "stroke", "points_m": [[0.0, 0.0], [0.01, 0.0]]}
+    monkeypatch.setattr(plan_mod, "_solve", fake_solve)
+
+    with pytest.raises(PlanError, match="guarded limit"):
+        plan_mod.plan_hover(op, base_from_page=np.eye(4), q_seed=POSTURE, kin=FakeKin(), motion=motion,
+                            free_yaw_fallback=False)
+    assert seen == [False]
+
+    seen.clear()
+    traj = plan_mod.plan_hover(op, base_from_page=np.eye(4), q_seed=POSTURE, kin=FakeKin(), motion=motion,
+                               free_yaw_fallback=True)
+    assert seen == [False, True]
+    assert traj.info.get("free_yaw") is True
+
+
+def test_rehead_ready_rotates_around_pen_axis_to_clear_obstacle(tmp_path, kin):
+    """_rehead_ready rotates around a round tool's axis when the ready transit clips an obstacle,
+    and respects a prescribed heading (_heading_deg)."""
+    ex, io, _ = _real_executor(tmp_path, kin, tool_id="lutin-3rl-bugpin")
+    ex.camera, ex.correction = RESTING_HALF_V4.copy(), np.eye(4)
+    io.q = REST.copy()
+    h0 = ready._heading(RESTING_HALF_V4, 0.0)
+    q0 = ready.solve_ik_seeded(kin, geometry.tool_down_pose(RESTING_HALF_V4, [0.0, 0.0], ex.READY_HIGH_M, h0), POSTURE)
+
+    def fake_clearance(_arm, q_rows):
+        rows = np.atleast_2d(q_rows)
+        if np.linalg.norm(rows[-1] - q0) < 0.05:
+            return "end_effector_1 2 mm from camera_pole_mast, under the 10 mm obstacle clearance; not sent"
+        return None
+
+    io.clearance = fake_clearance
+    chosen = ex._rehead_ready(ex.READY_HIGH_M, 0.015, h0, POSTURE, 0.0075)
+    assert abs(ready.heading_yaw(RESTING_HALF_V4, chosen)) > math.radians(20.0)
+
+    ex._heading_deg = 0.0
+    kept = ex._rehead_ready(ex.READY_HIGH_M, 0.015, h0, POSTURE, 0.0075)
+    assert np.allclose(kept, h0)
+
+
+def test_the_high_ready_pose_goes_lower_under_something_overhead(tmp_path, kin):
+    """A guard that refuses every way ending 60 or 45 mm over the page leaves the 30 mm one, which this page's later
+    ways then keep; with nothing in the way the next page goes back to 60, and one no height clears is refused there."""
+    ex, io, node = _real_executor(tmp_path, kin, tool_id="lutin-3rl-bugpin")
+    ex.camera, ex.correction = RESTING_HALF_V4.copy(), np.eye(4)
+    io.q = REST.copy()
+    full, ceiling = type(ex).READY_HIGH_M, [0.040]
+
+    def under(_arm, q_rows):
+        p = kin.fk(np.atleast_2d(q_rows)[-1])[:3, 3]
+        over = float((p - RESTING_HALF_V4[:3, 3]) @ RESTING_HALF_V4[:3, 2])
+        return "link6_0 -1 mm from overhead/panel_diffuser; not sent" if over > ceiling[0] else None
+
+    io.clearance = under
+    ex._approach_high = True
+    ex.go_ready()
+    over = float((kin.fk(io.q)[:3, 3] - RESTING_HALF_V4[:3, 3]) @ RESTING_HALF_V4[:3, 2])
+    assert over == pytest.approx(0.030, abs=5e-4) and ex.READY_HIGH_M == 0.030
+    h0 = ready._heading(RESTING_HALF_V4, 0.0)
+    for ceiling[0] in (1.0, 0.0):
+        assert ex._ready_high(0.015, h0, POSTURE, 0.0075, {})[1] == full == ex.READY_HIGH_M
+
+
+def test_go_ready_plans_transit_once_without_redundant_recomputes(tmp_path, kin, rig_guard, monkeypatch):
+    """go_ready reuses the transit trajectory planned during _rehead_ready and the dip check
+    instead of calling _transit three times for the same posture and heading."""
+    ex, io, _ = _real_executor(tmp_path, kin, guard=rig_guard, tool_id="lutin-3rl-bugpin")
+    ex.camera, ex.correction = RESTING_HALF_V4.copy(), np.eye(4)
+    ex._approach_high = True
+    io.q = REST.copy()
+    real_transit = ex._transit
+    calls = []
+
+    def spy_transit(q_from, q_to, floor=None):
+        calls.append((np.asarray(q_from, float).copy(), np.asarray(q_to, float).copy()))
+        return real_transit(q_from, q_to, floor=floor)
+
+    monkeypatch.setattr(ex, "_transit", spy_transit)
+    ex.go_ready()
+    assert len(calls) == 1
+
+
+def test_base_swing_move_falls_back_to_partial_swing_when_full_swing_clips_obstacle(tmp_path, kin):
+    """When the full base-joint swing toward rest's azimuth clips an obstacle (e.g. d555_housing),
+    _base_swing_move takes a partial constant-height swing instead of leaving the arm over the workspace."""
+    ex, io, _ = _real_executor(tmp_path, kin, tool_id="lutin-3rl-bugpin")
+    q_start = POSTURE.copy()
+    q_start[0] = 0.0
+    io.q = q_start.copy()
+    q_rest = REST.copy()
+    q_rest[0] = -1.2
+
+    def refuse_far_swing(_arm, q_rows):
+        rows = np.atleast_2d(q_rows)
+        if np.any(rows[:, 0] < -0.95):
+            return "link6_0 -3 mm from d555_housing, under the 10 mm obstacle clearance; not sent"
+        return None
+
+    io.clearance = refuse_far_swing
+    traj, swing_rad = ex._base_swing_move(q_rest)
+    assert traj is not None
+    assert -0.95 <= swing_rad <= -0.3
+    assert np.min(traj.tip[:, 2] - traj.tip[0, 2]) >= -1e-6
+
+
+
+

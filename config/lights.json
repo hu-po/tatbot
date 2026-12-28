@@ -1,22 +1,51 @@
 {
-  "//": "The rig's lights, driven by `tatbot light` (scripts/lib/tatbot_light.py, docs/lights.md). Each is driven from the node holding `role` in config/nodes.json: a USB light from the node its cable is on, a Bluetooth light from one within radio range. `white` is what `tatbot light on` sets when no brightness or colour is stated, so the cameras see the same light every time.",
-  "//session": "`session`: the drawing session drives this light itself (ros/tatbot_session/tatbot_session/light.py, a light whose role is `ros`): `white` while a goal runs and for `linger_s` after, the `stopped` colour while an arm is stopped, the `waiting` colour while it waits on a decision (when no reading is taken), dark otherwise. Colours are hue in degrees and saturation and brightness in percent.",
-  "ee": {
-    "model": "neewer-rgb62",
-    "role": "ros",
-    "ble_name": "NEEWER-RGB62",
-    "white": {"brightness": 50, "kelvin": 5600},
-    "session": {
-      "linger_s": 60,
-      "stopped": {"hue": 0, "sat": 100, "brightness": 40},
-      "waiting": {"hue": 35, "sat": 100, "brightness": 40}
+  "//": "The rig's lamps and what they show (docs/lights.md), read by scripts/lib/tatbot_light_rules.py. `tatbot light` drives each lamp from the node holding its `role` in config/nodes.json: a USB lamp from the node its cable is on, a Bluetooth lamp from one within radio range. A lamp's `white` is what `tatbot light on` sets when no brightness or colour is stated, so the cameras see the same light every time.",
+  "//looks": "`looks`: a look is a tone (the lamp's own white, a white by kelvin, a colour by hue in degrees and sat in percent, or dark; brightness in percent) and the pattern that plays it. scripts/lib/tatbot_light_looks.py lists the patterns and their fields; `tatbot light looks` prints these.",
+  "//rules": "A lamp's `rules`: the first rule whose `when` holds shows its look, and none means dark. scripts/lib/tatbot_light_rules.py lists the conditions, and `tatbot light explain` says which rule wins for a set of facts. The light service on the lamp's node (scripts/lib/tatbot_light_service.py, listening on `service.port` on 127.0.0.1) plays them over the facts the drawing session reports (ros/tatbot_session/tatbot_session/light.py) and the ones it reads itself. The `claims` rule marks where a look claimed with `tatbot light on|off|show` sits among them. A lamp without rules is one shot: it shows what `tatbot light` last set.",
+  "//faults": "A stop shows why. A latch flashes its reason's number (SafetyState.LATCH_*: 1 e-stop, 2 e-stop silent, 4 stall, 5 over-velocity, 6 tip lag, 7 probe, 9 deactivated, 10 step refused, 11 snag), tens long and units short, so 11 is one long flash and one short. A controller error, latched or not, is a short flash every 0.8 s. Any other stop is the steady red. Every flash here is slower than three a second. `hot` takes the work light from amber to red as the hottest motor goes from 40 to 55 C: two weeks of flight logs never read past 39.",
+  "//white": "The end-effector lamp's white is 10%, measured on the rig with a pale silicone forearm (2026-12-12). At 50% the lamp saturated 37 to 51% of the skin in the wrist camera and its stereo depth put skin up to 20 mm behind the surface, which two of four set-up holds carried into the fitted field; at 10% the same holds lay 0.5 to 2.1 mm off the field. The overhead camera also read the constellation stickers under the lamp in every sample at 10%, in 9 of 20 at 25% and in none at 40% or 50%.",
+  "//timezone": "`timezone`, an IANA name, is the zone the `hour` fact is read in: the rig's own, whichever clock the node that drives the lamp keeps. Left out, it is that node's clock.",
+  "timezone": "America/Chicago",
+  "service": {"port": 7646},
+  "lamps": {
+    "ee": {
+      "model": "neewer-rgb62",
+      "role": "ros",
+      "ble_name": "NEEWER-RGB62",
+      "white": {"brightness": 10, "kelvin": 5600},
+      "where": "on the xArm's end-effector, lighting the wrist cameras' view",
+      "rules": [
+        {"layer": "reading", "when": {"fact": "reading"}, "show": "white"},
+        {"layer": "fault", "when": {"all": [{"fact": "stopped", "is": "controller_error"}, {"fact": "goal", "within_s": 60}]}, "show": "controller"},
+        {"layer": "fault", "when": {"all": [{"fact": "latch_reason", "above": 0}, {"fact": "goal", "within_s": 60}]}, "show": "latch"},
+        {"layer": "fault", "when": {"all": [{"fact": "stopped"}, {"fact": "goal", "within_s": 60}]}, "show": "stopped"},
+        {"layer": "ask", "when": {"all": [{"fact": "waiting"}, {"fact": "goal", "within_s": 60}]}, "show": "waiting"},
+        {"layer": "ask", "when": {"all": [{"fact": "sheet_away"}, {"hours": [17, 7]}]}, "show": "evening-blink"},
+        {"layer": "ask", "when": {"fact": "sheet_away"}, "show": "white-blink"},
+        {"layer": "manual", "claims": true},
+        {"layer": "work", "when": {"all": [{"fact": "goal", "within_s": 60}, {"fact": "robot.temp_c", "above": 40}]}, "show": "hot"},
+        {"layer": "work", "when": {"all": [{"fact": "goal", "within_s": 60}, {"hours": [17, 7]}]}, "show": "evening"},
+        {"layer": "work", "when": {"fact": "goal", "within_s": 60}, "show": "white"}
+      ]
     },
-    "where": "on the xArm's end-effector, lighting the wrist cameras' view"
+    "station": {
+      "model": "litra-glow",
+      "role": "station",
+      "white": {"brightness": 40, "kelvin": 5600},
+      "where": "on top of the station touchscreen"
+    }
   },
-  "station": {
-    "model": "litra-glow",
-    "role": "station",
-    "white": {"brightness": 40, "kelvin": 5600},
-    "where": "on top of the station touchscreen"
+  "looks": {
+    "white": {"white": true},
+    "evening": {"hue": 38, "sat": 85, "brightness": 25},
+    "stopped": {"hue": 0, "sat": 100, "brightness": 40},
+    "latch": {"like": "stopped", "pattern": "count", "count_from": "latch_reason", "digits": true, "flash_s": 0.3, "gap_s": 0.3, "pause_s": 1.5},
+    "controller": {"like": "stopped", "pattern": "blink", "period_s": 0.8, "duty": 0.25},
+    "waiting": {"hue": 35, "sat": 100, "brightness": 40, "pattern": "breathe", "period_s": 3, "low": 10},
+    "hot": {"pattern": "ramp", "from": "robot.temp_c", "stops": [[40, {"hue": 45, "sat": 100, "brightness": 35}], [55, {"hue": 0, "sat": 100, "brightness": 45}]]},
+    "party": {"effect": "party", "fallback": "party-cycle"},
+    "party-cycle": {"pattern": "cycle", "step_s": 0.4, "tones": [{"hue": 0, "brightness": 40}, {"hue": 60, "brightness": 40}, {"hue": 120, "brightness": 40}, {"hue": 180, "brightness": 40}, {"hue": 240, "brightness": 40}, {"hue": 300, "brightness": 40}]},
+    "white-blink": {"like": "white", "pattern": "blink", "period_s": 2, "duty": 0.5},
+    "evening-blink": {"like": "evening", "pattern": "blink", "period_s": 2, "duty": 0.5}
   }
 }

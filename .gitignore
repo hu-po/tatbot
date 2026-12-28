@@ -31,6 +31,10 @@ outputs/
 /.tatbot-deploy.json
 /.tatbot-build.json
 .claude/settings.local.json
+# A grok coordinator worker's per-run sandbox profile (internal/loop/coordinator-worker.sh).
+/.grok/
+# A sandboxed kimi coordinator worker's per-run rule that denies its shell (internal/loop/coordinator-worker.sh).
+/.kimi-code/
 
 # Compiled Inkmap showcase scenarios (~32 MB) from the deleted ManiSkill
 # simulator. Nothing reads them any more and Vite would ship them from public/:

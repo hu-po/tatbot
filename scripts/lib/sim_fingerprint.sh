@@ -33,7 +33,8 @@ sim_fingerprint::guarded() {
 }
 
 # TATBOT_SIM_PASS_DIR moves the markers: a job that records many PASSes keeps
-# them apart, so the 64-marker pruning below never evicts another job's.
+# them apart, so the pruning below (the 63 newest markers) never evicts
+# another job's.
 sim_fingerprint::cache_dir() {
   echo "${TATBOT_SIM_PASS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/tatbot/sim-pass}"
 }
@@ -79,7 +80,8 @@ sim_fingerprint::compute() {
 
 # A scope suffix separates a full suite from a subset of it. The full
 # run is a superset, so a full PASS satisfies a subset question but not the
-# reverse -- sim_fingerprint::is_fresh "$fp" fast accepts either marker.
+# reverse: `is_fresh "$fp" "$scope"` accepts `$fp` or `$fp.$scope`, and
+# `is_fresh "$fp"` accepts only the unsuffixed marker.
 sim_fingerprint::is_fresh() {
   local fp="${1:-}" scope="${2:-}" dir
   [[ -n "$fp" ]] || return 1
@@ -102,7 +104,8 @@ sim_fingerprint::record() {
   marker="$fp"; [[ -n "$scope" ]] && marker="$fp.$scope"
   mkdir -p "$dir" || return 0
   date -u +%Y-%m-%dT%H:%M:%SZ > "$dir/$marker" 2>/dev/null || return 0
-  # Keep the directory from growing without bound across months of rebases.
+  # Keep the 63 newest markers. `ls -1t` is newest first and `tail -n +64`
+  # deletes from the 64th line, so a directory of 64 loses its oldest.
   local -a old=()
   mapfile -t old < <(ls -1t "$dir" 2>/dev/null | tail -n +64)
   local f

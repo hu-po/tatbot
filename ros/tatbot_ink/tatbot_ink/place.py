@@ -10,6 +10,7 @@ from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
+from tatbot_contracts import body_sites
 from tatbot_contracts.artwork import canvas_m
 from tatbot_contracts.ros_program import COMPLIANCE_PROFILES
 from tatbot_motion.timelaw import arc_lengths
@@ -90,6 +91,8 @@ def site_compliance_profile(site: str) -> str:
     key = site.strip().lower().replace("-", "_").replace(" ", "_")
     if key in COMPLIANCE_PROFILES:
         return key
+    if (catalog_profile := body_sites.compliance_profile(site)) in COMPLIANCE_PROFILES:
+        return catalog_profile
     for tokens, profile in _SITE_PROFILE_KEYWORDS:
         if any(token in key for token in tokens):
             return profile
@@ -100,7 +103,10 @@ def _load_constellation_payload(constellation) -> dict:
     if constellation is None:
         return {}
     if isinstance(constellation, Mapping):
-        return dict(constellation)
+        payload = dict(constellation)
+        if isinstance(payload.get("constellation"), dict):
+            return dict(payload["constellation"])
+        return payload
     if not isinstance(constellation, (str, Path)):
         raise CompileError("--constellation must be a JSON file path or mapping")
     try:
@@ -109,6 +115,8 @@ def _load_constellation_payload(constellation) -> dict:
         raise CompileError(f"--constellation {constellation}: {error}") from error
     if not isinstance(payload, dict):
         raise CompileError(f"--constellation {constellation}: expected a JSON object")
+    if isinstance(payload.get("constellation"), dict):
+        return dict(payload["constellation"])
     return payload
 
 
@@ -122,6 +130,11 @@ def _resolve_site(site: str | None, payload: dict) -> str | None:
 def _resolve_constellation_profile(payload: dict, resolved_site: str | None) -> str:
     if "profile" in payload:
         profile = payload["profile"]
+        if not isinstance(profile, str) or profile not in COMPLIANCE_PROFILES:
+            raise CompileError(f"--constellation profile must be one of {', '.join(COMPLIANCE_PROFILES)}")
+        # When compiling directly from a ros-touch page.json, an explicit --site overrides its default profile.
+        if resolved_site is not None and ({"marker_ids", "reproj_rms_px"} & payload.keys()):
+            profile = site_compliance_profile(resolved_site)
     elif resolved_site is not None:
         profile = site_compliance_profile(resolved_site)
     else:
@@ -146,7 +159,8 @@ def _extract_constellation_cfg(payload: dict, resolved_site: str | None) -> dict
         if payload.get("frame") is not None:
             cfg["frame"] = payload["frame"]
         return cfg
-    allowed = {"frame", "reference", "profile", "size_m", "clear_m", "site"}
+    allowed = {"frame", "reference", "profile", "size_m", "clear_m", "site",
+               "marker_ids", "marker_sizes_m", "overhead", "overhead_bias", "reproj_rms_px"}
     if not set(payload) <= allowed:
         extra = ", ".join(sorted(set(payload) - allowed))
         raise CompileError(f"--constellation has unsupported keys: {extra}")
@@ -169,14 +183,36 @@ def _page_extent_pair(values, fallback, name: str) -> list[float]:
     return out
 
 
+def _marker_hull_extents(cfg: dict) -> tuple[list[float], list[float]]:
+    """Expand default (size_m, clear_m) when measured constellation markers span wider than PAGE_CLEAR_M."""
+    frame = cfg.get("frame")
+    corners = (cfg.get("reference") or {}).get("corners_base")
+    if not isinstance(frame, list) or not isinstance(corners, dict) or not corners:
+        return list(PAGE_SIZE_M), list(PAGE_CLEAR_M)
+    try:
+        t_inv = np.linalg.inv(np.asarray(frame, dtype=float))
+        pts = np.concatenate([np.asarray(v, dtype=float) for v in corners.values()], axis=0)
+        hom = np.hstack([pts[:, :3], np.ones((len(pts), 1), dtype=float)])
+        local = (t_inv @ hom.T).T[:, :2]
+        half = np.max(np.abs(local), axis=0)
+    except (ValueError, TypeError, np.linalg.LinAlgError):
+        return list(PAGE_SIZE_M), list(PAGE_CLEAR_M)
+    clear = [max(PAGE_CLEAR_M[0], round(float(2.0 * half[0]), 4)),
+             max(PAGE_CLEAR_M[1], round(float(2.0 * half[1]), 4))]
+    size = [max(PAGE_SIZE_M[0], round(clear[0] + 0.02, 4)),
+            max(PAGE_SIZE_M[1], round(clear[1] + 0.02, 4))]
+    return size, clear
+
+
 def resolve_constellation(site: str | None = None, constellation=None, *,
                           size_m=None, clear_m=None) -> tuple[dict, str | None]:
     """Build a constellation page dict and resolved site name from --site and/or --constellation."""
     payload = _load_constellation_payload(constellation)
     resolved_site = _resolve_site(site, payload)
     cfg = _extract_constellation_cfg(payload, resolved_site)
-    resolved_size = _page_extent_pair(size_m if size_m is not None else payload.get("size_m"), PAGE_SIZE_M, "size_m")
-    resolved_clear = _page_extent_pair(clear_m if clear_m is not None else payload.get("clear_m"), PAGE_CLEAR_M, "clear_m")
+    default_size, default_clear = _marker_hull_extents(cfg)
+    resolved_size = _page_extent_pair(size_m if size_m is not None else payload.get("size_m"), default_size, "size_m")
+    resolved_clear = _page_extent_pair(clear_m if clear_m is not None else payload.get("clear_m"), default_clear, "clear_m")
     if any(c > s for c, s in zip(resolved_clear, resolved_size, strict=True)):
         raise CompileError("constellation clear_m must fit inside size_m")
     band = min((s - c) / 2 for s, c in zip(resolved_size, resolved_clear, strict=True))

@@ -306,14 +306,19 @@ class FiducialDetector:
         return [(family, refined[i], tag_id)
                 for i, (family, _, tag_id) in enumerate(candidates) if ok[i]]
 
-    def _image(self, frame: np.ndarray, roi_xyxy) -> tuple[np.ndarray, np.ndarray]:
+    def _image(self, frame: np.ndarray, roi_xyxy, *,
+               crop_offset: tuple[int, int] | None = None,
+               full_shape: tuple[int, int] | None = None) -> tuple[np.ndarray, np.ndarray]:
         """(the grey image detected in: roi_xyxy cut from the frame and resized by `scale`, the cut's offset)."""
         scale = self.config.scale
         if not 0 < scale <= 4.0:
             raise ValueError("detector scale must be in (0, 4]")
         offset = np.zeros(2, dtype=np.float64)
         work = frame
-        if roi_xyxy is not None:
+        ref_shape = frame.shape[:2] if full_shape is None else full_shape
+        if crop_offset is not None:
+            offset[:] = crop_offset
+        elif roi_xyxy is not None:
             x0, y0, x1, y1 = roi_xyxy
             height, width = frame.shape[:2]
             if not (0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height):
@@ -326,7 +331,7 @@ class FiducialDetector:
                               interpolation=cv2.INTER_AREA if scale < 1.0 else up_interp)
         gray = work if work.ndim == 2 else cv2.cvtColor(work, cv2.COLOR_BGR2GRAY)
         if self.config.min_perimeter_rate is not None:
-            self.params.minMarkerPerimeterRate = (self.config.min_perimeter_rate * max(frame.shape[:2]) * scale
+            self.params.minMarkerPerimeterRate = (self.config.min_perimeter_rate * max(ref_shape) * scale
                                                   / max(gray.shape[:2]))
             for _, detector, _ in self.detectors:
                 detector.setDetectorParameters(self.params)
@@ -340,10 +345,12 @@ class FiducialDetector:
         roi_xyxy: tuple[int, int, int, int] | None = None,
         *,
         only: frozenset[int] | None = None,
+        crop_offset: tuple[int, int] | None = None,
+        full_shape: tuple[int, int] | None = None,
     ) -> list[Detection]:
         """Every allowed tag read in the frame; with `only`, those ids alone, the others never refined."""
         scale = self.config.scale
-        gray, offset = self._image(frame, roi_xyxy)
+        gray, offset = self._image(frame, roi_xyxy, crop_offset=crop_offset, full_shape=full_shape)
         found: list[Detection] = []
         candidates = []
         for family, detector, allowed in self.detectors:

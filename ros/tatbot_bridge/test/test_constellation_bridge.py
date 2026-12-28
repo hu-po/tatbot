@@ -82,6 +82,21 @@ def test_base_from_world_corners_and_encode_ros_payload():
     assert "104" in encoded["corners"]
 
 
+def test_curved_readings_cross_beside_the_detectors_and_a_malformed_one_is_left_out():
+    square = [[0.4, 0.0, 0.1], [0.415, 0.0, 0.1], [0.415, 0.015, 0.1], [0.4, 0.015, 0.1]]
+    parsed = constellation.parse(_envelope(curved={
+        "207": {"capture_ns": 4_900_000_000, "corners_world": square, "kappa_per_m": [-21.0, -1.5]},
+        "208": {"capture_ns": 4_900_000_000, "corners_world": square[:3]},
+        "209": None, "0210": {"corners_world": square},
+    }))
+    assert set(parsed["corners_world"]) == {104} and set(parsed["curved_world"]) == {207}
+    encoded = json.loads(constellation.encode_ros_payload(parsed, frame="world", corners=parsed["corners_world"],
+                                                          curved=parsed["curved_world"]))
+    assert encoded["curved"] == {"207": square} and set(encoded["corners"]) == {"104"}
+    for none in ({}, {"curved": None}, {"curved": [1]}):
+        assert constellation.parse(_envelope(**none))["curved_world"] == {}
+
+
 def test_constellation_bridge_publishes_overhead_head_and_ee_without_pattern_id(tmp_path, monkeypatch):
     rclpy = pytest.importorskip("rclpy")
     from tatbot_bridge import head, stack

@@ -4,20 +4,25 @@ One process, three homes: a Hugging Face ZeroGPU Space (Gradio SDK, `python
 app.py`), a GPU node in the fleet (`tatbot inkgen serve`), or any machine with
 a CPU and patience. HTTP callers only need the base URL.
 
-    POST /api/generate  {"subject": "...", "seed": 123?, "style": "..."?, "turnstile": "..."?}
-                        -> {"png_base64", "seed", "prompt", "seconds", "model", "model_revision",
-                            "settings", "request_sha256", "png_sha256", ...}
-    GET  /api/health    -> JSON
+    POST /api/generate      {"subject": "...", "seed": 123?, "style": "..."?, "turnstile": "..."?}
+                            -> {"png_base64", "seed", "prompt", "seconds", "model", ...}
+    POST /api/edit          {"provider": "klein"|"gemini", "image_base64", "instruction", ...}
+    POST /api/decompose     {"image_base64", "inks", ...}  gemini-nano-banana-3
+    POST /api/preview-skin  {"design_image_base64", "width_mm", ...}  gemini-nano-banana-3
+    GET  /api/health        -> JSON
 
 This file is the *public serving adapter*: quotas, Turnstile, CORS, the Gradio
-page and the ZeroGPU lifecycle. What a request means and how an image is drawn
-live in `contracts.py` and `engine.py`; who is admitted and how many draw at
-once live in `serving.py`. None of them know about any of this, so the batch
-worker and this Space cannot drift apart in what they ask for.
+page and the ZeroGPU lifecycle. A local Inkgen request is defined in
+`contracts.py` and drawn in `engine.py`; cloud providers live in
+`providers.py` and klein in `klein.py`. Who is admitted and how many draw at
+once live in `serving.py`. The batch worker and this Space share
+`contracts.py`, so they ask the local model for the same thing.
 
 Both public entries — the HTTP API and the page — pass through the same
 admission policy and the same inference gate: one render at a time, a bounded
 line of callers waiting for it, and health probes answered while it draws.
+The four POST routes read one JSON object and answer Turnstile the same way,
+and a refused or failed draw becomes the same error document.
 The HTTP handler hands the render to a worker thread with its context copied,
 which is what keeps the ZeroGPU scheduler's request context intact.
 
@@ -60,19 +65,20 @@ except ImportError:  # pragma: no cover - local runs
     spaces = _Spaces()  # type: ignore[assignment]
 
 # Model-free at import, so all of these are testable without a GPU or this module.
-import providers  # noqa: E402
-from configuration import default_provider, provider_key, server_environment  # noqa: E402
-from contracts import (  # noqa: E402
+import klein
+import providers
+from configuration import default_provider, provider_key, server_environment
+from contracts import (
     PRODUCER_VERSION,
     GenerationRequest,
     GenerationSettings,
     RequestError,
     normalize_request,
 )
-from engine import Engine, EngineError, png_result, zero_gpu_active  # noqa: E402
-from idle import IdleStop, idle_stop_seconds  # noqa: E402
-from provider_http import ProviderError  # noqa: E402
-from serving import AdmissionPolicy, InferenceGate, RefusalError  # noqa: E402
+from engine import Engine, EngineError, png_result, zero_gpu_active
+from idle import IdleStop, idle_stop_seconds
+from provider_http import ProviderError
+from serving import AdmissionPolicy, InferenceGate, RefusalError
 
 CONFIG = server_environment(__file__)
 DEFAULT_PROVIDER = default_provider(CONFIG)
@@ -115,6 +121,8 @@ IDLE = IdleStop(idle_stop_seconds(CONFIG, hosted=PUBLIC_SERVICE))
 # that wants them states the numbers explicitly.
 ADMISSION = AdmissionPolicy.from_env(public=PUBLIC_SERVICE, env=CONFIG)
 GATE = InferenceGate.from_env(CONFIG)
+# FLUX.2 [klein] through stable-diffusion.cpp, where this machine has it (klein.py); None elsewhere.
+KLEIN = klein.Klein.from_env(CONFIG)
 
 
 def _engine():
@@ -133,8 +141,10 @@ if DEFAULT_PROVIDER == "inkgen" or ZERO_GPU:
     ENGINE.pin()
 DEVICE = ENGINE.device
 
-# ---- model (placed on cuda at import: ZeroGPU emulates CUDA here and optimises
-# the later transfer, so this stays an import-time load and not a lazy one).
+# Load weights at import when this process serves Inkgen, or when ZeroGPU is on.
+# ZeroGPU emulates CUDA at import and optimises the later transfer, so that path
+# stays an import-time load. A klein or paid default leaves the local model
+# unloaded until a request selects Inkgen.
 if DEFAULT_PROVIDER == "inkgen" or ZERO_GPU:
     ENGINE.load()
 
@@ -178,19 +188,62 @@ def prepare_request(payload: dict, supplied_key: str | None = None):
         request = normalize_request(local, defaults=ENGINE.settings)
         _check_local_request(request)
         return request, ""
+    if provider == klein.PROVIDER:
+        klein_here()
+        return klein.normalize(payload), ""
     request = providers.normalize_remote({**payload, "provider": provider})
     key = provider_key(provider, supplied_key, public=PUBLIC_SERVICE, env=CONFIG)
     return request, key
+
+
+def klein_here() -> klein.Klein:
+    """This server's klein, or the reason a klein request cannot be drawn here."""
+    if KLEIN is None:
+        raise RequestError("provider klein is not set up here: set INKGEN_KLEIN_CLI and INKGEN_KLEIN_MODELS")
+    if missing := KLEIN.missing():
+        raise RequestError(f"provider klein is missing {', '.join(missing)}")
+    return KLEIN
+
+
+def run_admitted(ip: str, work):
+    """`work()` admitted the way every draw is: one at a time through the gate, charged to the visitor's quota
+    (no GPU budget: a provider or sd-cli call), with the idle timer held open while it runs."""
+    with GATE.acquire():
+        ADMISSION.admit(ip, 0)
+        with IDLE.hold():
+            return work()
+
+
+# Providers that draw on this machine, with no key; and those that take a seed.
+LOCAL_PROVIDERS = ("inkgen", klein.PROVIDER)
+SEEDED_PROVIDERS = ("inkgen", klein.PROVIDER, "fal")
+
+
+def page_providers() -> list[str]:
+    """The providers this server offers, in the page's order: klein only where it is set up."""
+    return ["inkgen", *([klein.PROVIDER] if KLEIN is not None else []), *providers.MODELS]
+
+
+def provider_label(provider: str) -> str:
+    return klein.LABEL if provider == klein.PROVIDER else providers.LABELS[provider]
+
+
+def provider_models(provider: str) -> list[str]:
+    if provider == "inkgen":
+        return [ENGINE.settings.model]
+    if provider == klein.PROVIDER:
+        return [klein.MODEL]
+    return list(providers.MODELS[provider])
 
 
 def serve_requested(request, key: str, ip: str):
     if isinstance(request, GenerationRequest):
         png, meta = serve(request, ip)
         return png, meta, png
-    with GATE.acquire():
-        ADMISSION.admit(ip, 0)
-        with IDLE.hold():
-            result = providers.generate(request, key)
+    if isinstance(request, klein.KleinRequest):
+        png, meta = run_admitted(ip, lambda: klein_here().generate(request))
+        return png, meta, png
+    result = run_admitted(ip, lambda: providers.generate(request, key))
     return result.png, result.metadata, result.original
 
 
@@ -254,7 +307,7 @@ def health_document() -> dict:
     # the revision that was uploaded; no private topology or credential is.
     return {"ok": True, "model": ENGINE.settings.model, "device": DEVICE, "zero_gpu": ZERO_GPU,
             "steps": ENGINE.settings.steps, "size": ENGINE.settings.width,
-            "default_provider": DEFAULT_PROVIDER, "providers": ["inkgen", *providers.MODELS],
+            "default_provider": DEFAULT_PROVIDER, "providers": page_providers(),
             "turnstile": bool(TURNSTILE_SECRET), "public_service": PUBLIC_SERVICE, "fake_engine": FAKE_ENGINE,
             **ADMISSION.describe(), **GATE.state(),
             "uptime_s": round(time.time() - BOOT), "build": BUILD, "api_version": PRODUCER_VERSION,
@@ -267,13 +320,21 @@ def health():
     return _json(health_document())
 
 
-@router.post("/api/generate")
-async def generate(req: Request):
+def _ascii_b64(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+async def _read_request(req: Request, interpret):
+    """One JSON object to `(request, key, ip)`, or the error response for a bad call.
+
+    `interpret(body, supplied_key)` returns that pair. Turnstile runs after it,
+    so a request the provider will not take never asks Cloudflare.
+    """
     try:
         body = await req.json()
         if not isinstance(body, dict):
             raise RequestError("request must be a JSON object")
-        request, key = prepare_request(body, req.headers.get("x-provider-key"))
+        request, key = interpret(body, req.headers.get("x-provider-key"))
         ip = _visitor_ip(req)
         await _verify_turnstile(body.get("turnstile"), ip)
     except HTTPException as exc:
@@ -282,21 +343,116 @@ async def generate(req: Request):
         return _json({"error": str(exc)}, 400)
     except (ValueError, TypeError):
         return _json({"error": "bad request"}, 400)
-    t0 = time.time()
+    return request, key, ip
+
+
+async def _draw(work):
+    """`work()` on a worker thread: `(result, started)`, or the error response.
+
+    The thread copies this task's context, so the event loop keeps answering
+    health while a draw runs and the ZeroGPU wrapper still finds the Gradio
+    request it schedules against.
+    """
+    started = time.time()
     try:
-        # A worker thread, with this task's context copied into it: the event
-        # loop keeps answering health while the engine draws, and the ZeroGPU
-        # wrapper still finds the Gradio request it schedules against.
-        png, meta, original = await asyncio.to_thread(serve_requested, request, key, ip)
+        result = await asyncio.to_thread(work)
     except RefusalError as exc:
         return _refused(exc)
     except (EngineError, RequestError) as exc:
         return _json({"error": str(exc)}, 500 if isinstance(exc, EngineError) else 400)
     except ProviderError as exc:
         return _json({"error": str(exc)}, exc.status)
-    source = {"source_base64": base64.b64encode(original).decode("ascii")} if isinstance(request, providers.RemoteRequest) else {}
-    return _json({"png_base64": base64.b64encode(png).decode("ascii"), **meta,
-                  **source, "seconds": round(time.time() - t0, 1)})
+    return result, started
+
+
+def _png_reply(png: bytes, meta: dict, started: float, extra: dict) -> JSONResponse:
+    return _json({"png_base64": _ascii_b64(png), **meta, **extra, "seconds": round(time.time() - started, 1)})
+
+
+def _paid_key(request, supplied: str | None) -> str:
+    return provider_key(request.provider, supplied, public=PUBLIC_SERVICE, env=CONFIG)
+
+
+def _edit_request(body: dict, supplied: str | None):
+    if body.get("provider") == klein.PROVIDER:
+        klein_here()
+        return klein.normalize_edit(body), ""
+    request = providers.normalize_edit(body)
+    return request, _paid_key(request, supplied)
+
+
+def _decompose_request(body: dict, supplied: str | None):
+    request = providers.normalize_decompose(body)
+    return request, _paid_key(request, supplied)
+
+
+def _skin_request(body: dict, supplied: str | None):
+    request = providers.normalize_skin_preview(body)
+    return request, _paid_key(request, supplied)
+
+
+@router.post("/api/generate")
+async def generate(req: Request):
+    prepared = await _read_request(req, lambda body, supplied: prepare_request(body, supplied))
+    if isinstance(prepared, JSONResponse):
+        return prepared
+    request, key, ip = prepared
+    drawn = await _draw(lambda: serve_requested(request, key, ip))
+    if isinstance(drawn, JSONResponse):
+        return drawn
+    (png, meta, original), started = drawn
+    source = {"source_base64": _ascii_b64(original)} if isinstance(request, providers.RemoteRequest) else {}
+    return _png_reply(png, meta, started, source)
+
+
+@router.post("/api/edit")
+async def edit_image(req: Request):
+    prepared = await _read_request(req, _edit_request)
+    if isinstance(prepared, JSONResponse):
+        return prepared
+    request, key, ip = prepared
+    if isinstance(request, klein.KleinEdit):
+        drawn = await _draw(lambda: run_admitted(ip, lambda: klein_here().edit(request)))
+        if isinstance(drawn, JSONResponse):
+            return drawn
+        png, meta = drawn[0]
+        return _png_reply(png, meta, drawn[1], {})
+    drawn = await _draw(lambda: run_admitted(ip, lambda: providers.edit(request, key)))
+    if isinstance(drawn, JSONResponse):
+        return drawn
+    res, started = drawn
+    return _png_reply(res.png, res.metadata, started, {"source_base64": _ascii_b64(res.original)})
+
+
+@router.post("/api/decompose")
+async def decompose_image(req: Request):
+    prepared = await _read_request(req, _decompose_request)
+    if isinstance(prepared, JSONResponse):
+        return prepared
+    request, key, ip = prepared
+    drawn = await _draw(lambda: run_admitted(ip, lambda: providers.decompose(request, key)))
+    if isinstance(drawn, JSONResponse):
+        return drawn
+    res, started = drawn
+    return _json({
+        **res.metadata,
+        "layer_images": [{"ink_id": ink_id, "png_base64": _ascii_b64(png)}
+                         for ink_id, png in res.layers],
+        "seconds": round(time.time() - started, 1),
+    })
+
+
+@router.post("/api/preview-skin")
+async def preview_skin_image(req: Request):
+    prepared = await _read_request(req, _skin_request)
+    if isinstance(prepared, JSONResponse):
+        return prepared
+    request, key, ip = prepared
+    drawn = await _draw(lambda: run_admitted(ip, lambda: providers.preview_skin(request, key)))
+    if isinstance(drawn, JSONResponse):
+        return drawn
+    res, started = drawn
+    return _png_reply(res.png, res.metadata, started, {"source_base64": _ascii_b64(res.original)})
 
 
 # ---- Gradio page: the standalone product, and a manual bench for the Space.
@@ -335,14 +491,16 @@ def _status_text() -> str:
 
 
 def page_generate(subject: str, random_seed: bool, seed: float | None, request: gr.Request | None = None,
-                  provider: str = "inkgen", model: str | None = None, api_key: str = ""):
+                  provider: str = "inkgen", model: str | None = None, api_key: str = "", transparent: bool = False):
     """The page's one action; the same admission and gate as the API."""
     try:
         payload = {"subject": subject or "", "provider": provider}
         if model:
             payload["model"] = model
-        if provider in ("inkgen", "fal"):
+        if provider in SEEDED_PROVIDERS:
             payload["seed"] = None if random_seed else seed
+        if transparent and model in providers.TRANSPARENT_MODELS:
+            payload["transparent"] = True
         normalized, key = prepare_request(payload, api_key)
         png, meta, original = serve_requested(normalized, key, _visitor_ip(request, "page"))
     except RefusalError as exc:
@@ -369,17 +527,18 @@ def page_result(png: bytes, meta: dict, original: bytes):
 
 
 def page_variation(subject: str, request: gr.Request | None = None,
-                   provider: str = "inkgen", model: str | None = None, api_key: str = ""):
-    """Submit the current subject again, with a random seed for Inkgen or fal."""
-    return page_generate(subject, True, None, request, provider, model, api_key)
+                   provider: str = "inkgen", model: str | None = None, api_key: str = "", transparent: bool = False):
+    """Submit the current subject again, with a random seed where the provider takes one."""
+    return page_generate(subject, True, None, request, provider, model, api_key, transparent)
 
 
 def provider_controls(provider: str):
-    models = [ENGINE.settings.model] if provider == "inkgen" else list(providers.MODELS[provider])
-    paid = provider != "inkgen"
+    models = provider_models(provider)
+    paid = provider not in LOCAL_PROVIDERS
     return (gr.update(choices=models, value=models[0], interactive=paid),
             gr.update(value="", visible=paid), gr.update(visible=paid),
-            gr.update(visible=provider in ("inkgen", "fal")))
+            gr.update(visible=provider in SEEDED_PROVIDERS),
+            gr.update(value=False, visible=models[0] in providers.TRANSPARENT_MODELS))
 
 
 with gr.Blocks(title="Inkgen — tattoo artwork") as demo:
@@ -388,19 +547,19 @@ with gr.Blocks(title="Inkgen — tattoo artwork") as demo:
         "**Inkgen draws tattoo artwork from a few words.** Type a subject and get black tattoo-flash "
         "linework on white.")
     with gr.Row():
-        provider = gr.Dropdown(label="Provider", choices=[(label, name) for name, label in providers.LABELS.items()],
+        provider = gr.Dropdown(label="Provider", choices=[(provider_label(name), name) for name in page_providers()],
                                value=DEFAULT_PROVIDER)
-        initial_models = [ENGINE.settings.model] if DEFAULT_PROVIDER == "inkgen" else list(providers.MODELS[DEFAULT_PROVIDER])
+        initial_models = provider_models(DEFAULT_PROVIDER)
         model = gr.Dropdown(label="Model", choices=initial_models, value=initial_models[0],
-                           interactive=DEFAULT_PROVIDER != "inkgen")
+                           interactive=DEFAULT_PROVIDER not in LOCAL_PROVIDERS)
     with gr.Row():
         api_key = gr.Textbox(label="Your provider API key", type="password", value="", max_length=512,
-                            visible=DEFAULT_PROVIDER != "inkgen", html_attributes={"autocomplete": "off"},
+                            visible=DEFAULT_PROVIDER not in LOCAL_PROVIDERS, html_attributes={"autocomplete": "off"},
                             info="Sent to this generator backend and the selected provider. Never saved to projects or downloads. "
                                  "Cleared when you switch provider, refresh, or every 15 minutes."
                                  + (" On this Space, enter your own key." if PUBLIC_SERVICE else
                                     " A blank field uses the operator's key if configured and can bill their account."))
-        clear_key = gr.Button("Clear key", visible=DEFAULT_PROVIDER != "inkgen", scale=0)
+        clear_key = gr.Button("Clear key", visible=DEFAULT_PROVIDER not in LOCAL_PROVIDERS, scale=0)
     clear_key.click(lambda: "", outputs=[api_key], queue=False, api_visibility="private")
     key_timer = gr.Timer(900)
     key_timer.tick(lambda: "", outputs=[api_key], queue=False, api_visibility="private")
@@ -409,13 +568,17 @@ with gr.Blocks(title="Inkgen — tattoo artwork") as demo:
                              value=EXAMPLE_SUBJECTS[0])
         generate_button = gr.Button("Generate artwork", variant="primary", scale=1)
     gr.Examples(examples=[[example] for example in EXAMPLE_SUBJECTS], inputs=[subject], label="Example subjects")
-    with gr.Row(visible=DEFAULT_PROVIDER in ("inkgen", "fal")) as seed_controls:
+    with gr.Row(visible=DEFAULT_PROVIDER in SEEDED_PROVIDERS) as seed_controls:
         random_seed = gr.Checkbox(label="Random seed (default)", value=True, scale=1)
         seed = gr.Number(label="Seed", value=0, precision=0, minimum=0, visible=False, scale=1,
                          info="Zero is valid. The result shows the seed when available.")
+    transparent = gr.Checkbox(label="Transparent background (RGBA PNG)", value=False,
+                              visible=initial_models[0] in providers.TRANSPARENT_MODELS)
     random_seed.change(lambda random: gr.Number(visible=not random), inputs=[random_seed], outputs=[seed])
-    provider.change(provider_controls, inputs=[provider], outputs=[model, api_key, clear_key, seed_controls],
+    provider.change(provider_controls, inputs=[provider], outputs=[model, api_key, clear_key, seed_controls, transparent],
                     queue=False, api_visibility="private")
+    model.change(lambda m: gr.update(value=False, visible=m in providers.TRANSPARENT_MODELS),
+                 inputs=[model], outputs=[transparent], queue=False, api_visibility="private")
     result = gr.Image(label="Artwork", type="filepath", height=512, interactive=False)
     caption = gr.Markdown("")
     with gr.Row():
@@ -434,6 +597,9 @@ with gr.Blocks(title="Inkgen — tattoo artwork") as demo:
     with gr.Accordion("API", open=False):
         gr.Markdown("```\nPOST /api/generate   {\"provider\": \"inkgen\", \"subject\": \"a swallow carrying a rose\", \"seed\": 42}   "
                     "→ {png_base64, seed, prompt, model, model_revision, settings, request_sha256, png_sha256, seconds}\n"
+                    "POST /api/edit       {\"provider\": \"klein\"|\"gemini\", \"image_base64\", \"instruction\"}\n"
+                    "POST /api/decompose  {\"image_base64\", \"inks\"}   (gemini-nano-banana-3)\n"
+                    "POST /api/preview-skin  {\"design_image_base64\", \"width_mm\"}   (gemini-nano-banana-3)\n"
                     "GET  /api/health\n```\n"
                     "Past the per-address and daily limits the service answers 429/503 with `retry_after_s` "
                     "rather than spending anything. Inkgen returns 400 if the requested model or revision differs "
@@ -443,10 +609,10 @@ with gr.Blocks(title="Inkgen — tattoo artwork") as demo:
                     "Send your key in the `X-Provider-Key` header. Cloud results use `tatbot.inkgen-result/2` "
                     "and include original source bytes as `source_base64`. On the Space, cloud requests require your own key.")
     outputs = [result, caption, details, png_download, meta_download, variation_button, status, original_download]
-    inputs = [subject, random_seed, seed, provider, model, api_key]
+    inputs = [subject, random_seed, seed, provider, model, api_key, transparent]
     generate_button.click(page_generate, inputs=inputs, outputs=outputs, api_visibility="private")
     subject.submit(page_generate, inputs=inputs, outputs=outputs, api_visibility="private")
-    variation_button.click(page_variation, inputs=[subject, provider, model, api_key], outputs=outputs,
+    variation_button.click(page_variation, inputs=[subject, provider, model, api_key, transparent], outputs=outputs,
                            api_visibility="private")
 
 

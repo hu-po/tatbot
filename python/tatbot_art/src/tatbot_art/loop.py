@@ -262,7 +262,7 @@ def ballots(votes: dict) -> dict[str, dict[str, int]]:
 
 
 def votes_by_design(votes: dict) -> dict[str, int]:
-    """Sum every viewer's votes per design: {viewer: {design: ±1}} -> {design: total}."""
+    """Sum every viewer's votes per design. Accepts {viewer: {design: ±1}} or the wall's {viewer: {v, s, at}}."""
     out: dict[str, int] = {}
     for per_viewer in ballots(votes).values():
         for did, v in per_viewer.items():
@@ -271,12 +271,12 @@ def votes_by_design(votes: dict) -> dict[str, int]:
 
 
 def gene_scores(designs: dict[str, dict], votes: dict) -> dict[str, dict[str, dict]]:
-    """{gene: {value: {score, sum, n}}} over voted designs only."""
+    """{gene: {value: {score, sum, n}}} over designs that received a vote. A total of zero still counts."""
     totals = votes_by_design(votes)
     acc: dict[str, dict[str, list[float]]] = {}
     for did, total in totals.items():
         d = designs.get(did)
-        if d is None or not total:
+        if d is None:
             continue
         for gene, value in d.get("genes", {}).items():
             acc.setdefault(gene, {}).setdefault(value, []).append(total)

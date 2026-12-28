@@ -127,9 +127,85 @@ def test_live_head_tracks_rigid_displacement_and_masks_arm():
         head_observer.rgbd_frame = orig_rgbd
 
 
+def test_live_head_reanchors_after_sustained_rms_mismatch():
+    """Switching to a differently sized head re-anchors instead of staying permanently lost."""
+    h, w = 120, 160
+    fx, fy, cx, cy = 400.0, 400.0, 80.0, 60.0
+    us, vs = np.meshgrid(np.arange(w, dtype=float), np.arange(h, dtype=float))
+    rays = np.stack(((us - cx) / fx, (vs - cy) / fy), axis=-1)
+    pts0 = _synthetic_face_3d()
+    # Second head scaled by 2.2x in XY so rigid Kabsch RMS against pts0 exceeds MAX_FIT_RMS_M.
+    pts_new = {lid: np.array([pt[0] * 2.2, pt[1] * 2.2, pt[2]], float) for lid, pt in pts0.items()}
+
+    def project(pts_dict):
+        return np.array([[fx * pts_dict[lid][0] / pts_dict[lid][2] + cx,
+                          fy * pts_dict[lid][1] / pts_dict[lid][2] + cy] for lid in head_observer.RIGID_IDS])
+
+    def make_depth(pts_dict):
+        d = np.full((h, w), 0.75, float)
+        for pt in pts_dict.values():
+            u, v = int(round(fx * pt[0] / pt[2] + cx)), int(round(fy * pt[1] / pt[2] + cy))
+            d[max(0, v - 3):v + 4, max(0, u - 3):u + 4] = pt[2]
+        return d
+
+    class StubDetector:
+        def __init__(self, uv):
+            self.uv = uv
+
+        def detect(self, bgr):
+            return self.uv.copy() if bgr.shape[:2] == (h, w) else None
+
+    binding = {
+        'calibration': {'bundle_id': 'test-bundle'},
+        'robot_world': {'frame': 'world', 'world_from_base': np.eye(4).tolist()},
+        'observer_epoch': 'test-epoch',
+        'evidence_kind': 'live-rgbd',
+    }
+    worker = head_observer.LiveHead(binding, detector=StubDetector(project(pts0)))
+    worker._last_rot = None
+    frame = {'image': np.zeros((h, w, 3), np.uint8), 'depth_m': make_depth(pts0), 'timestamp_ns': 10_000_000_000}
+    orig_rgbd = head_observer.rgbd_frame
+    try:
+        head_observer.rgbd_frame = lambda _f: ({'depth_m': make_depth(pts0), 'rays': rays, 'depth_range': (0.03, 2.0)}, [])
+        assert worker.head(frame, np.eye(4))['source'] == 'measured'
+        worker.detector.uv = project(pts_new)
+        d_new = make_depth(pts_new)
+        head_observer.rgbd_frame = lambda _f: ({'depth_m': d_new, 'rays': rays, 'depth_range': (0.03, 2.0)}, [])
+        for _ in range(head_observer.MAX_CONSECUTIVE_RMS_LOSSES):
+            res = worker.head(frame, np.eye(4))
+            assert res['source'] == 'lost'
+        assert worker.head(frame, np.eye(4))['source'] == 'measured'
+    finally:
+        head_observer.rgbd_frame = orig_rgbd
+
+
 def test_model_spec_is_well_formed():
     spec = json.loads(head_observer.MODEL_SPEC.read_text())
     assert spec['schema'] == 'tatbot.pose-model-spec/1'
     assert spec['name'] == 'mediapipe-face-v1'
     assert len(spec['files']) == 1
     assert len(spec['files'][0]['sha256']) == 64
+
+
+def test_idle_empty_scene_sweeps_one_search_roi_per_turn():
+    calls = []
+
+    class EmptyDetector:
+        def detect(self, bgr):
+            calls.append(bgr.shape[:2])
+            return None
+
+    binding = {
+        'calibration': {'bundle_id': 'test-bundle'},
+        'robot_world': {'frame': 'world', 'world_from_base': np.eye(4).tolist()},
+    }
+    worker = head_observer.LiveHead(binding, detector=EmptyDetector())
+    img = np.zeros((100, 100, 3), np.uint8)
+    # Cold frame 0 sweeps all SEARCH_ROIS x ROTATIONS.
+    assert worker._detect_in_image(img) is None
+    assert len(calls) == len(head_observer.SEARCH_ROIS) * len(head_observer.ROTATIONS)
+    calls.clear()
+    # Subsequent empty frames probe one ROI per turn (6x fewer detector calls).
+    for _ in range(len(head_observer.SEARCH_ROIS)):
+        assert worker._detect_in_image(img) is None
+    assert len(calls) == len(head_observer.SEARCH_ROIS) * len(head_observer.ROTATIONS)

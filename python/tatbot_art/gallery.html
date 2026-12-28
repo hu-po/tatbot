@@ -813,10 +813,6 @@ dialog::backdrop { background: #1d1615b3; }
       cartridges.join(" + "), inks.map(({ name, id }) => name || id).join(" + ")].filter(Boolean).join(" · ") || rendition.label;
   }
 
-  function dimensions(mm) {
-    return mm?.length === 2 ? `${mm[0]} × ${mm[1]} mm` : "";
-  }
-
   function renderComparison(design, choice) {
     const sourceId = design.study_of || design.id;
     const source = state.byId.get(sourceId) || design;

@@ -1,8 +1,12 @@
 """Measured draw-action attempt durations, including interrupted and resumed attempts.
 
-The existing run event log owns the record. Monotonic durations include setup,
-planning, execution, in-action waits and bag shutdown; they exclude time between
-attempts, inspection and landing. No phase or physical contact time is inferred.
+The existing run event log owns the record. `begin` and `finish` bracket one
+attempt on the monotonic clock. The session opens that span with the run and
+closes it after `end_goal`, so bag shutdown and a landing accepted during the
+goal and carried out on release are inside it. Rows written after `finish`
+(plan slow-downs, posture, wrist decode and depth) are not, and neither is the
+idle gap before the next attempt. `summarize` adds the recorded durations and
+does not infer a phase or a contact time.
 """
 from __future__ import annotations
 

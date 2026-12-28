@@ -50,7 +50,6 @@ class Argument:
             "exclusive_bounds": list(getattr(convert, "exclusive_bounds", (False, False))) if hasattr(convert, "bounds") else None,
             "required": action.required, "conflict_group": self.group,
             "action": self.options.get("action", "store"), "help": action.help,
-            "deprecated_options": ["--json"] if "--output" in self.names and "--json" in self.names else [],
         }
 
 

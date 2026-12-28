@@ -78,28 +78,181 @@ def in_clear(window, px_per_mm: float, clear_m, margin_m: float = 0.001) -> np.n
     return (np.abs(gx) <= hx) & (np.abs(gy) <= hy)
 
 
-def holds(program: dict, step_m: float, limit: int = 12) -> list[np.ndarray]:
-    """Page points to hold the pen over: the drawing's centre and a step to each side of it along the page's axes
-    (the pen hides the paper on one side of its tip), and a grid of `step_m` over a larger drawing."""
-    pts = np.array([p for op in program.get("ops", []) if op.get("op") == "stroke" for p in op["points_m"]], float)
-    if not len(pts):
-        return []
-    lo, hi = pts.min(axis=0), pts.max(axis=0)
-    centre = (lo + hi) / 2.0
-    out = [centre + d for d in ([0.0, 0.0], [step_m, 0.0], [-step_m, 0.0], [0.0, step_m], [0.0, -step_m])]
-    xs, ys = (np.arange(lo[i], hi[i] + step_m / 2, step_m) for i in (0, 1))
-    if len(xs) > 2 or len(ys) > 2:
-        out += [np.array([x, y]) for x in xs for y in ys]
+def _program_samples(program: dict) -> np.ndarray:
+    """All 2D stroke (densified at SAMPLE_M) and stipple sample points in the page frame."""
+    parts = [pts[:, :2] for _, pts in _samples(program) if len(pts)]
+    for op in program.get("ops", []):
+        if op.get("op") in ("stipple", "probe_fan") and op.get("points_m"):
+            raw = np.asarray(op["points_m"], float)
+            parts.append(raw[:, :2] if raw.ndim == 2 else raw.reshape(-1, 2))
+    return np.concatenate(parts) if parts else np.zeros((0, 2), float)
+
+
+def _compact_cross(centre: np.ndarray, step_m: float, limit: int) -> list[np.ndarray]:
+    """Five-point cross about `centre` deduplicated by `step_m / 3` and truncated to `limit`."""
+    cross = [centre + np.array(d, float)
+             for d in ([0.0, 0.0], [step_m, 0.0], [-step_m, 0.0], [0.0, step_m], [0.0, -step_m])]
     kept: list[np.ndarray] = []
-    for p in out:
+    for p in cross:
         if all(np.linalg.norm(p - k) > step_m / 3 for k in kept):
             kept.append(p)
     return kept[:limit]
 
 
+def _voronoi_refine(pts: np.ndarray, chosen: list[np.ndarray], init_max: float, iters: int = 5) -> list[np.ndarray]:
+    """Lloyd Voronoi-centroid refinement keeping the iterate with the lowest max uncovered distance."""
+    if len(chosen) <= 1:
+        return chosen
+    arr = np.asarray(chosen, float)
+    best, best_max = arr.copy(), float(init_max)
+    for _ in range(iters):
+        nearest = np.argmin(np.linalg.norm(pts[:, None, :] - arr[None, :, :], axis=2), axis=1)
+        updated = arr.copy()
+        for k in range(len(arr)):
+            mask = nearest == k
+            if mask.any():
+                updated[k] = pts[mask].mean(axis=0)
+        cand_max = float(np.linalg.norm(pts[:, None, :] - updated[None, :, :], axis=2).min(axis=1).max())
+        arr = updated
+        if cand_max < best_max:
+            best, best_max = arr.copy(), cand_max
+    return [row.copy() for row in best]
+
+
+def holds(program: dict, step_m: float, limit: int = 12) -> list[np.ndarray]:
+    """Page points to hold the pen over: on compact drawings (every sample within max(step_m, 14 mm) of the centre),
+    the centre and a step to each side along the page axes so the pen never hides the only view; on larger drawings,
+    uniform farthest-point coverage over all stroke and stipple samples starting from the centroid until every sample
+    lies within max(step_m, 14 mm) of a hold or `limit` holds are placed."""
+    if limit <= 0:
+        return []
+    pts = _program_samples(program)
+    if not len(pts):
+        return []
+    thresh = max(float(step_m), 0.014)
+    centre = (pts.min(axis=0) + pts.max(axis=0)) / 2.0
+    if float(np.max(np.linalg.norm(pts - centre, axis=1))) <= thresh:
+        return _compact_cross(centre, step_m, limit)
+    chosen = [pts.mean(axis=0)]
+    dists = np.linalg.norm(pts - chosen[0], axis=1)
+    while len(chosen) < limit and float(dists.max()) > thresh:
+        nxt = pts[int(np.argmax(dists))]
+        chosen.append(nxt.copy())
+        dists = np.minimum(dists, np.linalg.norm(pts - nxt, axis=1))
+    return _voronoi_refine(pts, chosen, float(dists.max()))
+
+
+def _rotated_heading(used: np.ndarray, yaw_rad: float) -> np.ndarray:
+    """4x4 tool-down heading pose whose TCP +X sits at `yaw_rad` from page +X about page +Z."""
+    page = np.asarray(used, float)
+    z = -page[:3, 2]
+    x = np.cos(yaw_rad) * page[:3, 0] + np.sin(yaw_rad) * page[:3, 1]
+    x /= np.linalg.norm(x)
+    out = np.eye(4, dtype=float)
+    out[:3, 0], out[:3, 1], out[:3, 2] = x, np.cross(z, x), z
+    return out
+
+
+def _page_normal(skin, used: np.ndarray, xy: np.ndarray) -> np.ndarray:
+    """Outward unit surface normal in the page frame at page point `xy`."""
+    if hasattr(skin, "normals_page"):
+        n = np.asarray(skin.normals_page(np.atleast_2d(xy))[0], float)
+    else:
+        p_base = (np.asarray(used, float) @ np.array([xy[0], xy[1], 0.0, 1.0]))[:3]
+        n = np.asarray(used, float)[:3, :3].T @ np.asarray(skin.foot(p_base)[2], float)
+    norm = float(np.linalg.norm(n))
+    return n / norm if norm > 1e-12 else np.array([0.0, 0.0, 1.0], float)
+
+
+def _cam_incidence_deg(normal_page: np.ndarray, yaw_rad: float, cam_offset_tcp: np.ndarray,
+                       hover_m: float = 0.012) -> float:
+    """Viewing incidence angle (deg) from local surface normal to camera origin at tool-down `yaw_rad`."""
+    ox, oy, oz = (float(v) for v in cam_offset_tcp)
+    c, s = float(np.cos(yaw_rad)), float(np.sin(yaw_rad))
+    vec = np.array([ox * c + oy * s, ox * s - oy * c, -oz + hover_m], float)
+    norm = float(np.linalg.norm(vec))
+    if norm < 1e-12:
+        return 0.0
+    return float(np.degrees(np.arccos(np.clip(float(normal_page @ vec) / norm, -1.0, 1.0))))
+
+
+def _nearest_order(items: list[tuple[np.ndarray, np.ndarray]],
+                   anchor: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Greedy nearest-neighbor ordering of `(xy, heading)` holds starting from `anchor`."""
+    remaining = list(items)
+    ordered: list[tuple[np.ndarray, np.ndarray]] = []
+    cur = np.asarray(anchor, float)
+    while remaining:
+        idx = min(range(len(remaining)), key=lambda i: float(np.linalg.norm(remaining[i][0] - cur)))
+        nxt = remaining.pop(idx)
+        ordered.append(nxt)
+        cur = nxt[0]
+    return ordered
+
+
+def hold_headings(
+    holds_xy,
+    used: np.ndarray,
+    base_heading: np.ndarray,
+    skin,
+    cam_offset_tcp,
+    *,
+    inc_thresh_deg: float = 50.0,
+    pos_yaw_deg: float = 105.0,
+    neg_yaw_deg: float = -90.0,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Assign each close-up hold a tool-down heading and group holds by yaw band (`0`, `+pos`, `-neg`).
+
+    On flat pages (`skin is None`), returns `[(xy, base_heading) for xy in holds_xy]` unchanged.
+    On curved pages, evaluates local surface normal `n(xy)` against the nominal camera view vector at
+    `base_heading`; keeps `base_heading` where incidence `< inc_thresh_deg`, otherwise routes to
+    `base_yaw + pos_yaw_deg` or `base_yaw + neg_yaw_deg` according to which azimuth reduces incidence on the
+    local flank. Holds are grouped by yaw band (`0`, then `+pos_yaw_deg`, then `neg_yaw_deg`) with
+    nearest-neighbor ordering within each band so wrist swivel happens at most twice per inspection.
+    """
+    pts = [np.asarray(xy, float) for xy in holds_xy]
+    if not pts or skin is None or cam_offset_tcp is None:
+        return [(xy, base_heading) for xy in pts]
+    from tatbot_session import ready
+
+    used_arr = np.asarray(used, float)
+    cam_off = np.asarray(cam_offset_tcp, float).reshape(3)
+    base_yaw = ready.heading_yaw(used_arr, base_heading)
+    pos_yaw = base_yaw + float(np.radians(pos_yaw_deg))
+    neg_yaw = base_yaw + float(np.radians(neg_yaw_deg))
+    pos_heading = _rotated_heading(used_arr, pos_yaw)
+    neg_heading = _rotated_heading(used_arr, neg_yaw)
+
+    bands: dict[int, list[tuple[np.ndarray, np.ndarray]]] = {0: [], 1: [], 2: []}
+    for xy in pts:
+        n = _page_normal(skin, used_arr, xy)
+        inc0 = _cam_incidence_deg(n, base_yaw, cam_off)
+        if inc0 < inc_thresh_deg:
+            bands[0].append((xy, base_heading))
+            continue
+        inc_pos = _cam_incidence_deg(n, pos_yaw, cam_off)
+        inc_neg = _cam_incidence_deg(n, neg_yaw, cam_off)
+        if min(inc_pos, inc_neg) >= inc0 - 1e-6:
+            bands[0].append((xy, base_heading))
+        elif inc_pos <= inc_neg:
+            bands[1].append((xy, pos_heading))
+        else:
+            bands[2].append((xy, neg_heading))
+
+    ordered: list[tuple[np.ndarray, np.ndarray]] = []
+    anchor = pts[0]
+    for band_id in (0, 1, 2):
+        if not bands[band_id]:
+            continue
+        chunk = _nearest_order(bands[band_id], anchor)
+        ordered.extend(chunk)
+        anchor = chunk[-1][0]
+    return ordered
+
+
 def extent(program: dict, margin_m: float = HOLD_RADIUS_M) -> tuple[float, float, float, float]:
     """The page window the close-up images cover: the drawing's box and `margin_m` about it."""
-    pts = np.array([p for op in program.get("ops", []) if op.get("op") == "stroke" for p in op["points_m"]], float)
+    pts = np.array([p for op in program.get("ops", []) if op.get("op") in ("stroke", "stipple", "probe_fan") for p in op["points_m"]], float)
     lo, hi = pts.min(axis=0) - margin_m, pts.max(axis=0) + margin_m
     return float(lo[0]), float(lo[1]), float(hi[0]), float(hi[1])
 
@@ -123,7 +276,7 @@ def _samples(program: dict) -> list[tuple[dict, np.ndarray]]:
     """Each stroke op and its page points every SAMPLE_M along it."""
     out = []
     for op in program.get("ops", []):
-        if op.get("op") != "stroke":
+        if op.get("op") != "stroke" or not op.get("points_m"):
             continue
         pts = np.asarray(op["points_m"] + ([op["points_m"][0]] if op.get("closed") else []), float)
         parts = [pts[:1]]
@@ -151,11 +304,152 @@ def _score(samples, near, valid, extent_m, px_per_mm: float, shift=(0.0, 0.0)):
     return out
 
 
+def _undistort_norm(px: np.ndarray, k: np.ndarray, dist: np.ndarray, dist_model: str = "") -> np.ndarray:
+    """Pixels (N, 2) -> undistorted normalised camera coordinates.
+
+    Under librealsense's `inverse_brown_conrady` (SDK `rsutil.h`, `scripts/lib/rgbd_geometry.py`), the
+    five coefficients `(k1, k2, p1, p2, k3)` *project* an undistorted ray to a distorted pixel with
+    tangential terms evaluated at the radially scaled point; undistorting inverts that map via ten
+    fixed-point iterations instead of evaluating the polynomial forward.
+    """
+    import cv2
+
+    pts = np.asarray(px, float).reshape(-1, 2)
+    coeffs = np.asarray(dist, float).ravel()
+    model = str(dist_model).lower()
+    if ("inverse_brown_conrady" in model or "brownconradyinverse" in model) and len(coeffs) >= 5:
+        xo = (pts[:, 0] - k[0, 2]) / k[0, 0]
+        yo = (pts[:, 1] - k[1, 2]) / k[1, 1]
+        x, y = xo.copy(), yo.copy()
+        k1, k2, p1, p2, k3 = coeffs[:5]
+        if np.any(coeffs[:5]):
+            for _ in range(10):
+                r2 = x * x + y * y
+                icdist = 1.0 / (1.0 + ((k3 * r2 + k2) * r2 + k1) * r2)
+                xq, yq = x / icdist, y / icdist
+                delta_x = 2.0 * p1 * xq * yq + p2 * (r2 + 2.0 * xq * xq)
+                delta_y = 2.0 * p2 * xq * yq + p1 * (r2 + 2.0 * yq * yq)
+                x, y = (xo - delta_x) * icdist, (yo - delta_y) * icdist
+        return np.stack([x, y], axis=1)
+    return cv2.undistortPoints(pts.reshape(-1, 1, 2).astype(np.float64), np.asarray(k, float), coeffs).reshape(-1, 2)
+
+
+_CORNER_ORDERS = tuple(
+    [(i + s) % 4 for i in range(4)] for s in range(4)
+) + tuple(
+    [(s - i) % 4 for i in range(4)] for s in range(4)
+)
+
+
+def _parse_fiducials(fiducials: dict[int, np.ndarray] | list[dict]) -> dict[int, np.ndarray]:
+    if isinstance(fiducials, list):
+        return {int(t["id"]): np.asarray(t["corners_m"], float).reshape(4, 3)
+                for t in fiducials if "id" in t and "corners_m" in t}
+    if isinstance(fiducials, dict):
+        return {int(i): np.asarray(c, float).reshape(4, 3) for i, c in fiducials.items()}
+    return {}
+
+
+def _solve_best_pnp(nominal: dict[int, np.ndarray], seen: dict[int, np.ndarray], ordered_ids: list[int],
+                    img_norm: np.ndarray, fx: float, max_rms_px: float):
+    import cv2
+
+    best = None
+    for order in _CORNER_ORDERS:
+        obj = np.concatenate([nominal[i][order] for i in ordered_ids]).astype(np.float64)
+        ok, rvec, tvec = cv2.solvePnP(obj, img_norm.astype(np.float64), np.eye(3), None, flags=cv2.SOLVEPNP_SQPNP)
+        if not ok:
+            continue
+        ok, rvec, tvec = cv2.solvePnP(obj, img_norm.astype(np.float64), np.eye(3), None, rvec, tvec, True,
+                                      cv2.SOLVEPNP_ITERATIVE)
+        if not ok:
+            continue
+        rot_cand, _ = cv2.Rodrigues(rvec)
+        if (-(rot_cand.T @ tvec.ravel()))[2] <= 0.0:
+            continue
+        proj, _ = cv2.projectPoints(obj, rvec, tvec, np.eye(3), None)
+        rms = float(np.sqrt(np.mean((np.linalg.norm(proj.reshape(-1, 2) - img_norm, axis=1) * fx) ** 2)))
+        if best is None or rms < best[0]:
+            best = (rms, rot_cand, tvec.ravel())
+    return None if best is None or best[0] > max_rms_px else best
+
+
+def _detect_36h11(gray: np.ndarray):
+    """Detect AprilTag 36h11 markers across OpenCV 4.6 (`detectMarkers`) and 4.7+/5 (`ArucoDetector`)."""
+    import cv2
+
+    aruco = cv2.aruco
+    dictionary = (aruco.getPredefinedDictionary(aruco.DICT_APRILTAG_36h11)
+                  if hasattr(aruco, "getPredefinedDictionary")
+                  else aruco.Dictionary_get(aruco.DICT_APRILTAG_36h11))
+    # OpenCV 4.6 has both spellings, and a bare DetectorParameters() wraps a null pointer there.
+    params = (aruco.DetectorParameters_create() if hasattr(aruco, "DetectorParameters_create")
+              else aruco.DetectorParameters())
+    if hasattr(aruco, "ArucoDetector"):
+        return aruco.ArucoDetector(dictionary, params).detectMarkers(gray)
+    return aruco.detectMarkers(gray, dictionary, parameters=params)
+
+
+def pnp_pose(
+    bgr: np.ndarray,
+    k: np.ndarray,
+    dist: np.ndarray,
+    fiducials: dict[int, np.ndarray] | list[dict],
+    base_from_page: np.ndarray,
+    *,
+    dist_model: str = "",
+    min_markers: int = 2,
+    max_rms_px: float = 5.0,
+) -> tuple[np.ndarray, dict] | None:
+    """Fallback camera pose (`base_from_cam`, info) from AprilTag 36h11 stickers on the page when wrist depth
+    fails to read the pen/skin. `fiducials` maps tag id -> (4, 3) page-frame corners (or a list of dicts with
+    `id` and `corners_m`). Returns None if fewer than `min_markers` match or reprojection RMS exceeds `max_rms_px`."""
+    import cv2
+
+    nominal = _parse_fiducials(fiducials)
+    if len(nominal) < min_markers:
+        return None
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else np.asarray(bgr, np.uint8)
+    corners, ids, _ = _detect_36h11(gray)
+    if ids is None:
+        return None
+    seen = {int(i): c.reshape(4, 2) for c, i in zip(corners, ids.ravel(), strict=True) if int(i) in nominal}
+    if len(seen) < min_markers:
+        return None
+    k_arr = np.asarray(k, float)
+    ordered_ids = sorted(seen)
+    img_norm = _undistort_norm(np.concatenate([seen[i] for i in ordered_ids]), k_arr, dist, dist_model)
+    best = _solve_best_pnp(nominal, seen, ordered_ids, img_norm, float(k_arr[0, 0]), max_rms_px)
+    if best is None:
+        return None
+    rms, rot, tvec = best
+    cam_from_page = np.eye(4, dtype=float)
+    cam_from_page[:3, :3], cam_from_page[:3, 3] = rot, tvec
+    base_from_cam = np.asarray(base_from_page, float) @ np.linalg.inv(cam_from_page)
+    return base_from_cam, {"stickers": ordered_ids, "rms_px": round(rms, 3), "source": "pnp"}
+
+
+def _bare_fracs(seen: np.ndarray, inked: np.ndarray) -> list[list[float]]:
+    """Contiguous fractional intervals [f0, f1] along a stroke that were seen and had no ink."""
+    n = len(seen)
+    if n == 0:
+        return []
+    bare = seen & ~inked
+    out, start = [], None
+    for i, flag in enumerate(list(bare) + [False]):
+        if flag and start is None:
+            start = i
+        elif not flag and start is not None:
+            out.append([round(start / n, 4), round(i / n, 4)])
+            start = None
+    return out
+
+
 def coverage(program: dict, score, valid, extent_m, px_per_mm: float, *, tol_m: float = 0.0015,
              threshold: float = INK_DELTA_E, search_m: float = 0.008) -> dict:
-    """Per stroke and per resource: the share of its points the views saw (`seen`) and of those the share with
-    ink within tol_m of the plan (`ink`, None unseen); and the page shift within search_m that finds the most
-    ink (`best_shift_m`, with the shares there), which names ink drawn off its plan."""
+    """Per stroke and per resource: the share of its points the views saw (`seen`), the share of seen points with
+    ink within tol_m of the plan (`ink`, None unseen), and the share of the whole plan with ink (`ink_of_plan`);
+    plus the page shift within search_m that finds the most ink (`best_shift_m`, with the shares there)."""
     import cv2
 
     ink_px = (score > threshold).astype(np.uint8)
@@ -176,12 +470,20 @@ def coverage(program: dict, score, valid, extent_m, px_per_mm: float, *, tol_m: 
     def rows(shift):
         strokes, per = [], {}
         for (op, _), (seen, inked) in zip(samples, _score(samples, near, valid, extent_m, px_per_mm, shift), strict=True):
-            row = {"id": op.get("id"), "resource_id": op.get("resource_id"), "points": int(len(seen)),
-                   "seen": float(seen.mean()), "ink": float(inked.sum() / seen.sum()) if seen.any() else None}
+            n_pts, n_seen, n_ink = int(len(seen)), int(seen.sum()), int(inked.sum())
+            row = {"id": op.get("id"), "resource_id": op.get("resource_id"), "points": n_pts,
+                   "seen_points": n_seen, "inked_points": n_ink, "seen": float(seen.mean()) if n_pts else 0.0,
+                   "ink": float(n_ink / n_seen) if n_seen else None,
+                   "ink_of_plan": float(n_ink / n_pts) if n_pts else 0.0,
+                   "bare_fracs": _bare_fracs(seen, inked)}
             strokes.append(row)
-            agg = per.setdefault(row["resource_id"], [0, 0])
-            agg[0], agg[1] = agg[0] + int(seen.sum()), agg[1] + int(inked.sum())
-        return strokes, {k: {"seen_points": s, "ink": (i / s if s else None)} for k, (s, i) in per.items()}
+            agg = per.setdefault(row["resource_id"], [0, 0, 0])
+            agg[0], agg[1], agg[2] = agg[0] + n_seen, agg[1] + n_ink, agg[2] + n_pts
+        return strokes, {
+            k: {"total_points": t, "seen_points": s, "seen": (s / t if t else 0.0),
+                "ink": (i / s if s else None), "ink_of_plan": (i / t if t else 0.0)}
+            for k, (s, i, t) in per.items()
+        }
 
     strokes, resources = rows((0.0, 0.0))
     shifted, shifted_resources = rows(best)
@@ -193,7 +495,8 @@ def coverage(program: dict, score, valid, extent_m, px_per_mm: float, *, tol_m: 
     if inked(shifted_resources) <= inked(resources):
         best, shifted, shifted_resources = (0.0, 0.0), strokes, resources
     return {"strokes": strokes, "resources": resources, "threshold": threshold, "tol_m": tol_m,
-            "best_shift_m": list(best), "at_best_shift": {"strokes": shifted, "resources": shifted_resources}}
+            "sample_m": SAMPLE_M, "best_shift_m": list(best),
+            "at_best_shift": {"strokes": shifted, "resources": shifted_resources}}
 
 
 def overlay(page_bgr, result: dict, program: dict, extent_m, px_per_mm: float) -> np.ndarray:
@@ -206,7 +509,7 @@ def overlay(page_bgr, result: dict, program: dict, extent_m, px_per_mm: float) -
     out = np.asarray(page_bgr, np.uint8).copy()
     found = {s["id"]: s for s in result["strokes"]}
     for op in program.get("ops", []):
-        if op.get("op") != "stroke":
+        if op.get("op") != "stroke" or not op.get("points_m"):
             continue
         s = found.get(op.get("id"), {})
         colour = (128, 128, 128) if s.get("ink") is None else ((0, 200, 0) if s["ink"] > 0.5 else (0, 0, 255))

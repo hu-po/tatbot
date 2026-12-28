@@ -21,6 +21,7 @@ from typing import Any, Literal
 
 import yaml
 
+from tatbot_mcp.backend import ScanPlan
 from tatbot_mcp.backends.mock import MockBackend
 from tatbot_mcp.models import (
     BackendKind,
@@ -29,6 +30,8 @@ from tatbot_mcp.models import (
     SimRunResult,
     SimScenarioEntry,
     SimScenariosResult,
+    UltrasoundScanAction,
+    UltrasoundScanResult,
 )
 
 SimRunner = Callable[[list[str], float], tuple[int, str, str]]
@@ -55,6 +58,9 @@ class Sim2Backend(MockBackend):
     profile: ProfileKind = "sim"
     kind: BackendKind = "sim2"
     sim_runs: list[dict[str, Any]] = field(default_factory=list)
+    scan_phantom: bool = True
+    probe_source: str = "phantom"
+    phantom_frames: int = 0
 
     def _scenarios_dir(self) -> Path:
         return self.repo_root / "config" / "sim2" / "scenarios"
@@ -155,7 +161,7 @@ class Sim2Backend(MockBackend):
                 message=f"Unknown sim2 runspec '{runspec}'.",
                 exit_code=2,
             )
-        metrics = _evaluate_offline_scenario(raw, self.disruptions, seed=seed)
+        metrics = _evaluate_offline_scenario(raw, self.disruptions)
         result = SimRunResult(
             ok=metrics.passed_safety,
             scenario=scenario_path.stem,
@@ -177,9 +183,44 @@ class Sim2Backend(MockBackend):
         )
         return result
 
+    def ultrasound_scan(
+        self,
+        action: UltrasoundScanAction = "status",
+        site_id: str | None = None,
+    ) -> UltrasoundScanResult:
+        self._refresh_phantom_probe()
+        result = super().ultrasound_scan(action=action, site_id=site_id)
+        if result.ok and self.phantom_frames:
+            result.source = "phantom"
+        return result
+
+    def prepare_scan(self, site_id: str | None) -> tuple[UltrasoundScanResult | None, str, ScanPlan | None]:
+        self._refresh_phantom_probe()
+        return super().prepare_scan(site_id)
+
+    def _refresh_phantom_probe(self) -> None:
+        """Read the phantom source: coupled share and whether the bone plate traces."""
+        if self._tool_kind() != "ultrasound_probe":
+            return
+        reading = _phantom_reading(self.repo_root, touching=self.probe_contact >= 0.05, pass_n=self._scan_pass())
+        if reading is None:
+            self.probe_source = "phantom"
+            self.probe_bone_visible = self.probe_contact >= 0.05
+            return
+        self.probe_source = "phantom"
+        self.phantom_frames = int(reading["frames"])
+        if self.probe_contact >= 0.05:
+            self.probe_contact = float(reading["contact"])
+        self.probe_bone_visible = bool(reading["bone_visible"])
+
+    def _scan_pass(self) -> int:
+        task = self.active_scan
+        return int(task.ops_done or 0) if task is not None else 0
+
     def snapshot_world(self) -> dict[str, Any]:
         snap = super().snapshot_world()
         snap["sim_runs"] = list(self.sim_runs)
+        snap["phantom_frames"] = self.phantom_frames
         return snap
 
 
@@ -211,7 +252,7 @@ def _carry_moves(keyframes: Any) -> bool:
     return any(isinstance(row, list) and row[1:] != first for row in keyframes[1:])
 
 
-def _evaluate_offline_scenario(raw: dict[str, Any], disruptions: Any, *, seed: int | None) -> SimMetrics:
+def _evaluate_offline_scenario(raw: dict[str, Any], disruptions: Any) -> SimMetrics:
     motion = raw.get("surface_motion") if isinstance(raw.get("surface_motion"), dict) else {}
     carry = motion.get("carry") if isinstance(motion.get("carry"), dict) else {}
     moving = _carry_moves(carry.get("keyframes")) or bool(motion.get("modes"))
@@ -296,6 +337,64 @@ def _metrics_from_record(record: dict[str, Any]) -> SimMetrics:
         safety_breaches=breaches,
         passed_safety=len(breaches) == 0 and bool(record.get("ok", True)),
     )
+
+
+def _phantom_reading(repo_root: Path, *, touching: bool, pass_n: int) -> dict[str, Any] | None:
+    """One phantom frame at the scan pose, or None when tatbot_ultrasound/numpy cannot load."""
+    mods = _load_ultrasound(repo_root)
+    if mods is None:
+        return None
+    phantom_cls, heads, bone, np = mods
+    head = heads.nominal("linear", 40.0)
+    pose = _phantom_pose(np, touching=touching, pass_n=pass_n)
+    lines = phantom_cls().lines(head, pose)
+    contact = _line_contact(lines, np)
+    traced = bone.trace(lines, head)
+    return {"frames": 1, "contact": contact, "bone_visible": bool(traced.found)}
+
+
+def _phantom_pose(np: Any, *, touching: bool, pass_n: int) -> Any:
+    pose = np.eye(4)
+    pose[:3, :3] = np.diag([1.0, -1.0, -1.0])
+    pose[1, 3] = 0.004 * float(pass_n)
+    pose[2, 3] = 0.0 if touching else 0.02
+    return pose
+
+
+def _line_contact(lines: Any, np: Any) -> float:
+    """Share of lines whose near field is not air-like (phantom gel couples the face)."""
+    near = np.asarray(lines, float)[:, 8:40]
+    coupled = near.mean(axis=1) > 12.0
+    return float(coupled.mean()) if len(coupled) else 0.0
+
+
+def _load_ultrasound(repo_root: Path) -> tuple[Any, Any, Any, Any] | None:
+    import sys
+
+    src = str(repo_root / "python" / "tatbot_ultrasound" / "src")
+    if src not in sys.path:
+        sys.path.insert(0, src)
+    _add_ultrasound_numpy(repo_root)
+    try:
+        import numpy as np
+        from tatbot_ultrasound import bone, heads
+        from tatbot_ultrasound.phantom import Phantom
+    except ImportError:
+        return None
+    return Phantom, heads, bone, np
+
+
+def _add_ultrasound_numpy(repo_root: Path) -> None:
+    """The MCP venv has no numpy; tatbot_ultrasound's own 3.12 venv does, when it has been built."""
+    import sys
+
+    lib = repo_root / "python" / "tatbot_ultrasound" / ".venv" / "lib"
+    if not lib.is_dir():
+        return
+    for site in lib.glob("python3.*/site-packages"):
+        path = str(site)
+        if path not in sys.path:
+            sys.path.append(path)
 
 
 def _metrics_from_sim2_run_json(record: dict[str, Any]) -> SimMetrics:

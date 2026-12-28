@@ -267,6 +267,26 @@ def test_a_tool_in_its_own_mount_carries_its_own_payload_and_a_cartridge_the_arm
     assert tool_payload(repo_root(), "lutin-7rl") == {} and tool_payload(repo_root(), None) == {}
 
 
+def test_collision_sensitivity_scales_by_tool_kind_and_rejects_disabled(tmp_path):
+    """Tattooing keeps default 3, markers use 2, ultrasound uses 1, and 0 (off) is refused."""
+    from tatbot_description import tool_collision_sensitivity
+
+    root = repo_root()
+    assert tool_collision_sensitivity(root, "lutin-7rl", 3) == 3
+    assert tool_collision_sensitivity(root, "kasimir-felt-marker", 3) == 2
+    assert tool_collision_sensitivity(root, "eagleview-dual-convex", 3) == 1
+    assert tool_collision_sensitivity(root, "eagleview-dual-linear", 3) == 1
+    assert tool_collision_sensitivity(root, None, 3) == 3
+
+    (tmp_path / "config" / "tools").mkdir(parents=True)
+    raw = (root / "config" / "tools" / "eagleview-dual-convex.yaml").read_text()
+    (tmp_path / "config" / "tools" / "eagleview-dual-convex.yaml").write_text(
+        raw.replace("collision_sensitivity: 1", "collision_sensitivity: 0")
+    )
+    with pytest.raises(ValueError, match="collision_sensitivity"):
+        tool_collision_sensitivity(tmp_path, "eagleview-dual-convex", 3)
+
+
 def test_the_xarm_takes_its_own_parameters_and_rests_at_its_models_rest():
     from tatbot_description import arm_model, rest_positions
 

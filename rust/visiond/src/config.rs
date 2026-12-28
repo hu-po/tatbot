@@ -62,6 +62,12 @@ pub struct SensorControls {
     pub auto_exposure: Option<bool>,
     pub exposure_us: Option<f32>,
     pub gain: Option<f32>,
+    #[serde(default)]
+    pub auto_exposure_limit_us: Option<f32>,
+    #[serde(default)]
+    pub auto_gain_limit: Option<f32>,
+    #[serde(default)]
+    pub auto_exposure_roi: Option<[f64; 4]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -271,13 +277,44 @@ impl RealSenseConfig {
             return Err(format!("{} depth_units_m must be positive", self.name));
         }
         for controls in [&self.depth_controls, &self.color_controls] {
+            let has_auto_controls = controls.auto_gain_limit.is_some()
+                || controls.auto_exposure_limit_us.is_some()
+                || controls.auto_exposure_roi.is_some();
             let valid_exposure = controls.exposure_us.is_none_or(|us| {
                 us.is_finite() && us > 0.0 && controls.auto_exposure == Some(false)
             });
-            let valid_gain = controls.gain.is_none_or(|gain| gain.is_finite() && gain >= 0.0);
-            if !valid_exposure || !valid_gain {
+            let valid_gain = controls.gain.is_none_or(|gain| {
+                gain.is_finite()
+                    && gain >= 0.0
+                    && controls.auto_exposure != Some(true)
+                    && !has_auto_controls
+            });
+            let valid_ae_limit = controls.auto_exposure_limit_us.is_none_or(|us| {
+                us.is_finite() && us > 0.0 && controls.auto_exposure != Some(false)
+            });
+            let valid_gain_limit = controls.auto_gain_limit.is_none_or(|gain| {
+                gain.is_finite()
+                    && (16.0..=248.0).contains(&gain)
+                    && controls.auto_exposure != Some(false)
+            });
+            let valid_roi = controls.auto_exposure_roi.is_none_or(|[x0, y0, x1, y1]| {
+                [x0, y0, x1, y1].iter().all(|v| v.is_finite())
+                    && 0.0 <= x0
+                    && x0 < x1
+                    && x1 <= 1.0
+                    && 0.0 <= y0
+                    && y0 < y1
+                    && y1 <= 1.0
+                    && controls.auto_exposure != Some(false)
+            });
+            if !valid_exposure
+                || !valid_gain
+                || !valid_ae_limit
+                || !valid_gain_limit
+                || !valid_roi
+            {
                 return Err(format!(
-                    "{} invalid sensor controls; manual exposure requires auto_exposure=false",
+                    "{} invalid sensor controls; manual exposure requires auto_exposure=false, manual gain cannot pair with auto_exposure=true or auto limits/ROI, and auto limits/ROI require auto_exposure!=false",
                     self.name
                 ));
             }
@@ -483,7 +520,7 @@ pub(crate) mod tests {
         }
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/vision.toml");
         let source = VisionConfig::load(path).unwrap();
-        // Both D405s ride the xArm's dual-D405 bracket since 2026-11-08.
+        // Both D405s ride camera modules on the xArm's hub since 2026-12-18.
         let wrist = |role: &str| {
             source
                 .cameras
@@ -552,8 +589,119 @@ pub(crate) mod tests {
         config.cameras.realsense[0].depth_controls.exposure_us = Some(1000.0);
         assert!(config.validate().is_err());
         config.cameras.realsense[0].depth_controls.auto_exposure = Some(false);
+        config.cameras.realsense[0].depth_controls.auto_gain_limit = None;
+        config.cameras.realsense[0].depth_controls.auto_exposure_roi = None;
         assert!(config.validate().is_ok());
         config.cameras.realsense[0].depth_controls.gain = Some(f32::NAN);
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn auto_exposure_roi_and_limits_are_validated_and_deployed_for_wrist_d405s() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/vision.example.toml");
+        let base = VisionConfig::load(path).unwrap();
+
+        let mut ok = base.clone();
+        ok.cameras.realsense[0].depth_controls = SensorControls {
+            auto_exposure: Some(true),
+            auto_gain_limit: Some(48.0),
+            auto_exposure_limit_us: Some(20_000.0),
+            auto_exposure_roi: Some([0.35, 0.20, 0.55, 0.75]),
+            ..Default::default()
+        };
+        assert!(ok.validate().is_ok());
+
+        for bad in [
+            SensorControls {
+                auto_exposure: Some(false),
+                auto_gain_limit: Some(48.0),
+                ..Default::default()
+            },
+            SensorControls {
+                auto_exposure: Some(true),
+                auto_gain_limit: Some(10.0),
+                ..Default::default()
+            },
+            SensorControls {
+                auto_exposure: Some(true),
+                auto_gain_limit: Some(f32::NAN),
+                ..Default::default()
+            },
+            SensorControls {
+                auto_exposure: Some(true),
+                auto_exposure_limit_us: Some(0.0),
+                ..Default::default()
+            },
+            SensorControls {
+                auto_exposure: Some(true),
+                auto_exposure_roi: Some([0.6, 0.2, 0.5, 0.7]),
+                ..Default::default()
+            },
+            SensorControls {
+                auto_exposure: Some(true),
+                auto_exposure_roi: Some([-0.1, 0.2, 0.5, 0.7]),
+                ..Default::default()
+            },
+            SensorControls {
+                auto_exposure: Some(true),
+                auto_exposure_roi: Some([0.2, 0.2, f64::INFINITY, 0.7]),
+                ..Default::default()
+            },
+            SensorControls {
+                auto_exposure: Some(true),
+                gain: Some(40.0),
+                ..Default::default()
+            },
+            SensorControls {
+                auto_exposure: Some(true),
+                gain: Some(40.0),
+                auto_gain_limit: Some(48.0),
+                auto_exposure_roi: Some([0.35, 0.20, 0.55, 0.75]),
+                ..Default::default()
+            },
+            SensorControls {
+                gain: Some(40.0),
+                auto_exposure_roi: Some([0.35, 0.20, 0.55, 0.75]),
+                ..Default::default()
+            },
+            SensorControls {
+                gain: Some(40.0),
+                auto_gain_limit: Some(48.0),
+                ..Default::default()
+            },
+        ] {
+            let mut candidate = base.clone();
+            candidate.cameras.realsense[0].depth_controls = bad;
+            assert!(candidate.validate().is_err());
+        }
+
+        if deployed("config/vision.toml") {
+            let deployed_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/vision.toml");
+            let deployed_cfg = VisionConfig::load(deployed_path).unwrap();
+            let w1 = deployed_cfg
+                .cameras
+                .realsense
+                .iter()
+                .find(|c| c.role == "wrist_1")
+                .unwrap();
+            let w2 = deployed_cfg
+                .cameras
+                .realsense
+                .iter()
+                .find(|c| c.role == "wrist_2")
+                .unwrap();
+            assert_eq!(w1.depth_controls.auto_exposure, Some(true));
+            assert_eq!(w1.depth_controls.auto_gain_limit, Some(34.0));
+            assert_eq!(
+                w1.depth_controls.auto_exposure_roi,
+                Some([0.35, 0.20, 0.55, 0.75])
+            );
+            assert_eq!(w2.depth_controls.auto_exposure, Some(true));
+            assert_eq!(w2.depth_controls.auto_gain_limit, Some(34.0));
+            assert_eq!(
+                w2.depth_controls.auto_exposure_roi,
+                Some([0.45, 0.20, 0.65, 0.75])
+            );
+        }
     }
 }

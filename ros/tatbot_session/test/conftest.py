@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 
 import pytest
+from tatbot_motion.testing import capped_repo, use_capped_palette  # noqa: F401
 
 XARM_WRIST = """
 schema_version = 1
@@ -32,6 +33,15 @@ fps_num = 30
 fps_den = 1
 """ for name, serial, role, prefix in (("realsense2", "000000000000", "wrist_2", "realsense2"),
                                        ("realsense1", "000000000001", "wrist_1", "realsense1")))
+
+
+@pytest.fixture(autouse=True)
+def _no_live_constellation_store(tmp_path, monkeypatch):
+    """A test's limb constellations stay in its own folder: the real store holds the person in the chair's enrolled
+    limb, and a test that wrote there forgot the owner's forearm (2026-12-16)."""
+    from tatbot_session import limb_constellation
+
+    monkeypatch.setattr(limb_constellation, "STORE", tmp_path / "constellations")
 
 
 @pytest.fixture(autouse=True)

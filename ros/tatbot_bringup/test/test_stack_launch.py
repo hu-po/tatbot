@@ -103,3 +103,63 @@ def test_actions_builds_from_effective_stack_without_geometry_key(tmp_path):
     run = SimpleNamespace(dir=tmp_path, run_id="test-run", event=lambda *a, **kw: None, finalize=lambda rc: None)
     actions = stack_launch._actions(run, stack_launch.repo_root(None), stack, ("xarm",), {})
     assert actions and (tmp_path / "stack.yaml").is_file()
+
+
+def test_the_ultrasound_node_starts_while_the_probe_is_the_fitted_tool(monkeypatch, tmp_path):
+    fitted = pytest.importorskip("tatbot_ultrasound_node.fitted")
+    monkeypatch.setattr(stack_launch, "get_package_share_directory", lambda name: str(tmp_path))
+    params, stack = [{"config": "stack.yaml"}], {"ultrasound": {"enabled": "fitted", "arm": "xarm"}}
+    monkeypatch.setattr(fitted, "fitted_ultrasound", lambda repo, arm: None)                  # a machine fitted
+    assert stack_launch._ultrasound(stack, params, tmp_path) == []
+    probe = {"tool_id": "eagleview-dual-linear", "head": "linear", "mark_side": None, "model": "SX-8CT"}
+    monkeypatch.setattr(fitted, "fitted_ultrasound", lambda repo, arm: probe)
+    assert len(stack_launch._ultrasound(stack, params, tmp_path)) == 1
+    assert len(stack_launch._ultrasound({"ultrasound": {"enabled": True}}, params, tmp_path)) == 1
+    assert stack_launch._ultrasound({"ultrasound": {"enabled": False}}, params, tmp_path) == []
+    assert stack_launch._ultrasound({}, params, tmp_path) == []
+    with pytest.raises(ValueError, match="fitted"):
+        stack_launch._ultrasound({"ultrasound": {"enabled": "yes"}}, params, tmp_path)
+
+    def unreadable(repo, arm):
+        raise ValueError("no record")
+
+    monkeypatch.setattr(fitted, "fitted_ultrasound", unreadable)                     # never stops the stack
+    assert stack_launch._ultrasound(stack, params, tmp_path) == []
+
+    def not_installed(name):
+        raise LookupError(name)
+
+    monkeypatch.setattr(stack_launch, "get_package_share_directory", not_installed)  # a public install
+    assert stack_launch._ultrasound(stack, params, tmp_path) == []
+
+
+@pytest.mark.parametrize("tool_id", ["kasimir-felt-marker", "eagleview-dual-convex"])
+def test_capless_launch_keeps_probe_and_estop_without_a_machine(monkeypatch, tool_id):
+    import palette_fit
+    import tool_spec
+
+    monkeypatch.setattr(palette_fit, "load", lambda repo: None)
+    monkeypatch.setattr(tool_spec, "load_active_tool", lambda repo: tool_spec.load_tool(tool_id, repo))
+    stack = stack_launch.effective_stack({"hardware": "real", "probe": "true", "estop_source": "udp",
+                                          "estop_relay_addr": "192.0.2.4", "probe_relay_addr": "192.0.2.4"})
+    assert stack["machine"]["switch"] == "none"
+    assert stack["probe"]["enabled"] and stack["probe"]["relay_addr"] == "192.0.2.4"
+    assert stack["estop"]["source"] == "udp" and stack["estop"]["relay_addr"] == "192.0.2.4"
+
+
+def test_machine_relay_cannot_silently_disappear(monkeypatch):
+    from types import SimpleNamespace
+
+    import palette_fit
+    import tool_spec
+
+    monkeypatch.setattr(tool_spec, "load_active_tool",
+                        lambda repo: SimpleNamespace(kind="rotary_pen", tool_id="pen", stroke_m=0.004))
+    monkeypatch.setattr(palette_fit, "load", lambda repo: None)
+    with pytest.raises(ValueError, match="needs machine.addr"):
+        stack_launch.effective_stack({"hardware": "real"})
+    args = {"hardware": "real", "machine_addr": "192.0.2.98"}
+    assert stack_launch.effective_stack(args)["machine"]["switch"] == "pi"
+    monkeypatch.setattr(palette_fit, "load", lambda repo: {"revision": palette_fit.serving(repo, "marker")})
+    with pytest.raises(ValueError, match="no machine switch"):
+        stack_launch.effective_stack({"hardware": "real"})

@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 
 import pytest
-import tatbot_runlog as rl  # noqa: E402
+import tatbot_runlog as rl
 
 OLD = "2020-01-01T00:00:00.000Z"
 

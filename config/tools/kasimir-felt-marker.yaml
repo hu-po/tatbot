@@ -1,0 +1,68 @@
+# Kasimir marker with a tapered felt nib in the R7 V8 marker flexure.
+# Self-contained press-mode marker, with no machine or dips.
+schema_version: 2
+mount: tool_mount
+hub_module: marker   # the V8 marker flexure on the hub's tool port, in this tool's URDF block
+tool_id: kasimir-felt-marker
+kind: marker
+substrate: silicon_skin
+substrates: ["silicon_skin", "human_skin"]
+display_name: "Kasimir Felt-Tip Marker (R7 V8 mount)"
+body: "Kasimir felt-tip marker (~14 mm barrel, tapered felt nib) in the R7 V8 flexure"
+cartridge: null
+prompt_phrase: "with the Kasimir felt-tip marker"
+
+# [z_m, radius_m] along the tool axis, z = 0 at xarm/tool_mount (95.3 mm from
+# flange), +z toward the tip. Nominal body profile from the earlier sighting.
+# The fitted record supplies the tip of each marker as seated in V8.
+profile: [
+  [-0.0350, 0.0070],
+  [ 0.0600, 0.0070],
+  [ 0.0750, 0.0055],
+  [ 0.0840, 0.0038],
+  [ 0.0926, 0.0006]
+]
+
+tip_mesh: null
+rings: []
+body_color: "0.10 0.10 0.12 1"
+tip_color: "0.20 0.75 0.45 1"
+
+contact: true
+mass_kg: 0.020
+com_z_m: null
+
+# The whole load on the flange: the hub and its ports (cad/xarm-ee-hub-v1), an estimate by parts, link 7 frame.
+# Prints at the slicer's mass: hub 79 g, two camera modules 31 g each, light module 15 g, the V8 frame and jaw
+# 56 g. Bought: two D405s 60 g each and their cases ~20 g each, the RGB62 110 g on -x, screws and inserts ~35 g,
+# the cameras' cables ~40 g. Not weighed or identified on the arm. With the marker (20 g): 577 g.
+payload:
+  mass_kg: 0.577
+  com_m: [-0.013, 0.0, 0.042]
+
+tip_tolerance_m: 0.025
+seat_tolerance_deg: 15.0
+
+ink:
+  mode: cartridge
+
+# Contact-free optical sweep is the primary calibration path (do not crush the
+# felt nib on the metal station ball).
+calibration:
+  contact_reference: mechanical_nose
+  accuracy_profile: felt-marker
+  feature: "the felt-tip marker nib"
+  face_kind: halo
+  wall_radius_m: 0.0018
+  body_radius_m: 0.0160
+  face_radius_m: 0.0010
+  rim_touch_radius_m: 0.0014
+  side_touch_height_m: 0.0030
+
+measured:
+  status: assumed
+  utc: 2026-12-10T00:00:00Z
+  method: "Nominal body from an earlier optical sighting; the fitted tip comes from the installed mount's calibration"
+  note: |
+    Tip position varies with seating. Use the complete contact-free sweep
+    after installing or changing the marker mount.

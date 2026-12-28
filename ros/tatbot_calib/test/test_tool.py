@@ -100,3 +100,39 @@ def test_check_tool_refuses_a_stated_mismatch_and_honors_the_owners_cartridge_re
     assert program.main(["check-tool"]) == 3
     overlay = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert overlay["ok"] is False and "no contact model" in overlay["message"]
+
+
+@pytest.mark.parametrize("capped", [False, True])
+@pytest.mark.parametrize(("tool_id", "mode"), [
+    ("lutin-7rl", "tube"), ("eagleview-dual-convex", "lens"),
+    ("eagleview-dual-linear", "lens"),
+    ("kasimir-felt-marker", "optical"), ("uv-paint-stick", "optical"),
+])
+def test_rig_profile_uses_fitted_tool_and_installed_palette(tmp_path, monkeypatch, capsys, capped, tool_id, mode):
+    import palette_fit
+    import yaml
+
+    repo = checkout(tmp_path / "repo", tool_id, datasheets=[tool_id])   # its calib/ in tmp_path
+    (repo / "urdf").mkdir()
+    (repo / "rust/visiond").mkdir(parents=True)
+    shutil.copytree(REPO / "rust/visiond/config", repo / "rust/visiond/config")
+    for name in ("config/arms.json", "config/palette.yaml", "config/palette_geometry.json",
+                 "urdf/merged_palette_v9.urdf", "urdf/ultrasound_palette_v1.urdf"):
+        shutil.copy(REPO / name, repo / name)
+    palette_fit.fit(repo, "merged_palette_v9" if capped else "ultrasound_palette_v1")
+    monkeypatch.setenv("TATBOT_REPO", str(repo))
+    code = program.main(["check-tool", "--rig-only"])
+    result = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    if mode == "tube" and not capped:
+        assert code == 3 and "ink-cap palette" in result["message"]
+    else:
+        assert code == 0, result
+        assert (result["mode"], result["tool"]) == (mode, tool_id)
+        assert bool(result["caps"]) == capped
+        assert set(result["cameras"]) == {"wrist_1", "wrist_2"}
+    if capped:   # a cap the URDF has and the slots do not
+        palette = yaml.safe_load((repo / "config/palette.yaml").read_text())
+        del palette["palettes"]["merged_palette_v9"]["slots"]["inkcap_small_10"]
+        (repo / "config/palette.yaml").write_text(yaml.safe_dump(palette))
+        assert program.main(["check-tool", "--rig-only"]) == 3
+        assert "slots disagree" in capsys.readouterr().out

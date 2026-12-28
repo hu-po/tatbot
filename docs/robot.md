@@ -1,27 +1,31 @@
 ---
 summary: Public robot model and control concepts
 tags: [robot, arms, kinematics]
-updated: 2026-11-27
+updated: 2026-12-28
 audience: [dev, contributor]
 ---
 
 # Robot
 
-The ROS 2 stack draws with a UFACTORY xArm 7. The public repository includes its
-robot model and software interfaces. Deployment-specific addresses and
-calibration records are private.
+The ROS 2 stack drives a UFACTORY xArm 7 for ultrasound scanning, tattooing,
+and drawing on skin. The public repository includes its robot model and
+software interfaces. Deployment-specific addresses and calibration records are
+private.
 
 ## Model
 
-The drawing arm is `xarm`. Its seven revolute joints and wrist mount are
+The arm is `xarm`. Its seven revolute joints and four-port wrist hub are
 described in `urdf/xarm7.urdf`, and its controller order and rest pose in
-`config/arm-models/ufactory-xarm7.yaml`. The shared rig frame and
+`config/arm-models/ufactory-xarm7.yaml`. The hub carries interchangeable tool
+modules (tattoo machine, press-mode marker flexure, or ultrasound probe module)
+and two wrist depth cameras; each tool's datasheet in `config/tools/` supplies
+its geometry and payload ([tools](tools.md)). The shared rig frame and
 aluminum framing are in `urdf/tatbot.urdf`.
 
 `scripts/gen_arm_urdf.py` intersects the limited xacro's travel with UFACTORY's
 published XS1305 ranges. J2 spans −117° to +116°, J4 spans −6° to +178.2°,
 and J6 spans −97° to +178.2°. J1, J3 and J5 retain the xacro's ±178.2°
-range. The wrist cable and bracket limit J7 to ±108°. The ROS planner,
+range. The wrist cameras' cables limit J7 to ±108°. The ROS planner,
 hardware command clamp and simulator all read the resulting URDF.
 [UFACTORY hardware manual, joint ranges](https://docs.xarm.ufactory.cc/0.preface.html)
 

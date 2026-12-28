@@ -153,11 +153,12 @@ def inks_file(path: Path, layers_with_art, line_mm: dict[str, float], tool_id: s
         lines += [f"- id: {ink}", f"  tool_id: {tool(ink)}", f"  ink_id: {ink}", "  pen_mode: ride", f"  slot: {slot}"]
         lines += (["  activation:", "    method: rinse", f"    slot: {RINSE_SLOT}", "    ink_id: water"]
                   if one_tool or ink in rinsed else ["  activation:", "    method: manual", "    action: exchange"])
-    lines.append("bindings:")
+    bindings = []
     for lay, art in layers_with_art:
-        digest = json.loads(art.read_text())["content_sha256"]
-        lines += [f"- artwork_sha256: {digest}", f"  pen_id: {lay.ink_id.replace('_', '-')}", f"  resource_id: {lay.ink_id}"]
-    path.write_text("\n".join(lines) + "\n")
+        artwork = json.loads(art.read_text())
+        pen, = artwork["program"]["inks"]
+        bindings.append({"artwork_sha256": artwork["content_sha256"], "pen_id": pen["id"], "resource_id": lay.ink_id})
+    path.write_text("\n".join(lines) + "\n" + yaml.safe_dump({"bindings": bindings}, sort_keys=False))
     return path
 
 

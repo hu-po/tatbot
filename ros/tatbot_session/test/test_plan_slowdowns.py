@@ -126,6 +126,8 @@ def test_a_goals_end_records_its_own_count_when_the_next_goal_takes_the_arm_at_o
     assert ArmExecutor.begin_goal(ex)
     ArmExecutor.knots(ex, _traj({"draw": 0.4}, 2, 1))
     ex.ready_postures.append("go_ready (10 mm): j1=0.0")
+    skin_entry = {"setup_index": 0, "touch": 0, "skin_saturated_share": 0.42, "skin_no_depth_share": 0.15}
+    ex.wrist_gauge_skin.append(skin_entry)
 
     def end_goal():   # the arm is free; the next goal takes it and knots its first plan before this run records
         ex.busy.release()
@@ -138,6 +140,8 @@ def test_a_goals_end_records_its_own_count_when_the_next_goal_takes_the_arm_at_o
     (tmp_path / "meta.json").write_text(json.dumps({"status": "running"}))
     goal = drawrun.release_arms([ex])
     assert ex.busy.locked() and ex.plan_slowdowns.summary()["plans"] == 1 and ex.ready_postures == []
+    assert ex.wrist_decodes == [] and goal[0].wrist_decodes == []
+    assert ex.wrist_gauge_skin == [] and goal[0].wrist_gauge_skin == [skin_entry]
     assert ex.pipeline_trace is None and ex.io.pipeline_trace is None
     drawrun.record_plan_slowdowns(run, goal)
     assert json.loads((tmp_path / "meta.json").read_text())["plan_slowdowns"] == {

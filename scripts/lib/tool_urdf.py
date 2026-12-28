@@ -7,6 +7,9 @@ the end of the URDF hangs the datasheet's body off it:
   <arm>/tattoo_pen      the tool body, from the datasheet profile
   <arm>/tattoo_needle   the TCP, at the MEASURED tip when a touch-off in the
                         mount frame exists, else at the datasheet's nominal
+  <arm>/hub_module      the module that holds it on the hub's tool port, when
+                        its datasheet names one (`hub_module:`, hub_layout.py):
+                        each part's mesh as a visual and a collision body
 
 The block is purely additive — existing links, joints and their transforms are
 untouched, so no existing FK answer changes. scripts/gen_tool_urdf.py writes
@@ -22,6 +25,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import arm_model
+import hub_layout
 import tool_spec
 from tatbot_cli import arms as arm_registry
 
@@ -116,9 +120,37 @@ def render_block(arm: str, spec, tip_offset, measured: bool,
         f'    <parent link="{arm}/tattoo_pen"/>',
         f'    <child link="{arm}/tattoo_needle"/>',
         "  </joint>",
+        *module_lines(arm, spec),
         END,
     ]
     return "\n".join(lines)
+
+
+def module_lines(arm: str, spec) -> list[str]:
+    """The tool's module on the hub's tool port (its datasheet's `hub_module:`), hung from `<arm>/end_effector`
+    (link 7's frame) as the hub's other parts are: each part a visual and, as its mesh, a collision body, which the
+    collision scene takes as its convex hull. Its stickers are visuals alone: they are no wrist target, so they get no
+    frame. None for a tool that names no module."""
+    module = spec.raw.get("hub_module")
+    if not module:
+        return []
+    parts = hub_layout.tool_module_parts(module)
+    lines = [f'  <link name="{arm}/hub_module">']
+    for name, mesh, rpy in parts:
+        lines += ["    <visual>", f'      <origin rpy="{_fmt(rpy)}" xyz="0 0 0"/>',
+                  f'      <geometry><mesh filename="{mesh}" scale="{hub_layout.MESH_SCALE}"/></geometry>',
+                  f'      <material name="{name}"><color rgba="{hub_layout.PRINT_RGBA}"/></material>', "    </visual>"]
+    for tag, mesh, xyz, rpy in hub_layout.module_tags(module):
+        lines += ["    <visual>", f'      <origin rpy="{_fmt(rpy)}" xyz="{_fmt(xyz)}"/>',
+                  f'      <geometry><mesh filename="{mesh}"/></geometry>',
+                  f'      <material name="fiducial_{tag}"><color rgba="1 1 1 1"/></material>', "    </visual>"]
+    for name, mesh, rpy in parts:
+        lines += [f'    <collision name="{arm}/{name}">', f'      <origin rpy="{_fmt(rpy)}" xyz="0 0 0"/>',
+                  f'      <geometry><mesh filename="{mesh}" scale="{hub_layout.MESH_SCALE}"/></geometry>',
+                  "    </collision>"]
+    return lines + ["  </link>", f'  <joint name="{arm}/hub_module_joint" type="fixed">',
+                    '    <origin rpy="0 0 0" xyz="0 0 0"/>', f'    <parent link="{arm}/end_effector"/>',
+                    f'    <child link="{arm}/hub_module"/>', "  </joint>"]
 
 
 def strip_block(text: str) -> str:
@@ -184,6 +216,9 @@ def build(repo: Path, path: Path, fitted: list[str], workspace: dict) -> str:
         if spec.mount_frame(arm) not in links:
             raise ValueError(f"{arm}: {spec.tool_id} mounts on {spec.mount_frame(arm)}, which {path.name} does not "
                              "define — configure the mount link in the arm model and run scripts/gen_arm_urdf.py.")
+        if spec.raw.get("hub_module") and f"{arm}/end_effector" not in links:
+            raise ValueError(f"{arm}: {spec.tool_id} rides the hub's {spec.raw['hub_module']} module, and "
+                             f"{path.name} has no {arm}/end_effector hub to carry it.")
         blocks.append(render_block(arm, spec, at, measured, workspace))
     if not blocks:
         return text

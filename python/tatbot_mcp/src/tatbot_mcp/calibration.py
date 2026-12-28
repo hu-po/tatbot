@@ -1,0 +1,151 @@
+"""Which calibration a request at the kiosk runs, and what is said about it.
+
+`tatbot ros setup --due` says when each part was measured and whether it is due. A plain request runs what is due and
+nothing else; a part someone names is measured again however recent it is.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+
+from tatbot_mcp.backend import RobotBackend, calibration_refusal, pen_step_refusal
+from tatbot_mcp.models import CalibrateAction, CalibrateResult, CalibrateWhat, CalibrationPart, LiveState
+
+ASKED: dict[str, tuple[str, ...]] = {
+    "overhead_camera": ("overhead",), "wrist_cameras": ("wrist",), "cameras": ("overhead", "wrist"), "tool": ("tool",),
+    "everything": ("overhead", "wrist", "tool"),
+}
+
+
+@dataclass(frozen=True)
+class CalibrationPlan:
+    """What a request runs: `parts`, or for a pen its own chain, all of it (`chain`) or from `resume_from` on."""
+
+    parts: list[CalibrationPart] = field(default_factory=list)
+    left: list[CalibrationPart] = field(default_factory=list)
+    resume_from: str | None = None
+    chain: bool = False
+
+    @property
+    def label(self) -> str:
+        """What a person approves."""
+        if self.parts:
+            return f"calibrate {named(self.parts)} (the arm moves for about {minutes(self.parts)} minutes)"
+        return f"resume calibration from {self.resume_from}" if self.resume_from else "full calibration (~45 min)"
+
+
+def named(parts: list[CalibrationPart]) -> str:
+    names = [f"the {part.name}" for part in parts]
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def minutes(parts: list[CalibrationPart]) -> int:
+    return sum(part.minutes for part in parts)
+
+
+def _lines(parts: list[CalibrationPart]) -> str:
+    return " ".join(f"{part.name.capitalize()}: {part.why}." for part in parts)
+
+
+def _answer(status: str, spoken: str, *, ok: bool = True, action: CalibrateAction = "calibrate", code: int = 0,
+            left: list[CalibrationPart] | None = None) -> CalibrateResult:
+    return CalibrateResult(ok=ok, status=status, action=action, spoken=spoken, message=spoken, exit_code=code,  # type: ignore[arg-type]
+                           skipped_steps=[part.part for part in left or []])
+
+
+def overview(parts: list[CalibrationPart], action: CalibrateAction) -> CalibrateResult:
+    """What is due and why, with nothing started: the answer to a question, or to a request that finds nothing due."""
+    due = [part for part in parts if part.state == "due"]
+    if action == "check" and due:
+        opening = f"{named(due).capitalize()} should be calibrated, about {minutes(due)} minutes. Shall I start?"
+    else:
+        redo = ", ".join(f"{part.name} {part.minutes} minutes" for part in parts if part.state != "blocked")
+        opening = f"Nothing needs calibrating now. I can still redo one part if you name it: {redo}."
+    return _answer("explained" if action == "check" else "up_to_date", f"{opening} {_lines(parts)}", action=action, left=parts)
+
+
+def started(result: CalibrateResult, plan: CalibrationPlan, fitted_tool: str | None) -> CalibrateResult:
+    """What the started parts do and ask of the people around the arm; a start that was refused keeps its own words."""
+    update: dict[str, object] = {"action": "calibrate", "fitted_tool": fitted_tool,
+                                 "skipped_steps": [part.part for part in plan.left]}
+    if not result.ok:
+        return result.model_copy(update={**update, "spoken": result.spoken or result.message})
+    touch = any(part.part == "tool" and "probe" in part.name for part in plan.parts)
+    spoken = " ".join(filter(None, (
+        f"I started calibrating {named(plan.parts)}, so stay clear of the arm.",
+        f"It takes about {minutes(plan.parts)} minutes. Keep the palette still and uncovered.",
+        "At the end the ultrasound probe touches the palette's touch probe lightly." if touch else "",
+        f"Why: {_lines(plan.parts)}" if any(part.state == "due" for part in plan.parts) else "",
+        f"Left as they are: {_lines(plan.left)}" if plan.left else "")))
+    return result.model_copy(update={**update, "spoken": spoken, "message": spoken,
+                                     "ran_steps": [part.part for part in plan.parts]})
+
+
+def _pens_plan(what: CalibrateWhat, resume_from: str | None) -> CalibrationPlan | None:
+    """A tattoo pen's dips rest on its own chain of steps, so all of it, one step of it, or what of it is out of date."""
+    if resume_from or what == "everything":
+        return CalibrationPlan(resume_from=resume_from, chain=True)
+    return CalibrationPlan() if what == "due" else None
+
+
+def _choose(parts: list[CalibrationPart], what: CalibrateWhat) -> CalibrationPlan | CalibrateResult:
+    if what == "due":
+        run = [part for part in parts if part.state == "due"]
+        if not run:
+            return overview(parts, "calibrate")
+    else:
+        asked = [part for part in parts if part.part in ASKED[what]]
+        run = [part for part in asked if part.state != "blocked"]
+        if not run:
+            return _answer("refused", f"I cannot measure {named(asked)} now: {asked[0].why}. The last calibration is "
+                           "kept.", ok=False, code=3)
+    return CalibrationPlan(parts=run, left=[part for part in parts if part not in run])
+
+
+def plan(backend: RobotBackend, action: CalibrateAction, what: CalibrateWhat,
+         resume_from: str | None) -> CalibrationPlan | CalibrateResult:
+    """What a request runs, or the answer when it runs nothing."""
+    state: LiveState = backend.live_state()
+    if action == "calibrate" and (refused := calibration_refusal(state)) is not None:
+        return refused
+    if state.fitted_tool_kind == "rotary_pen":
+        if action == "calibrate" and (pens := _pens_plan(what, resume_from)) is not None:
+            return pens
+    elif resume_from == "station":   # the touch probe's own step, by its name in a pen's chain
+        what = "tool"
+    elif resume_from is not None:
+        return pen_step_refusal(state, resume_from)
+    parts, why = backend.calibration_parts()
+    if why is not None:
+        said = "I could not check which calibrations are due."
+        return _answer("failed", said, ok=False, action=action, code=5).model_copy(update={"message": f"{said} {why}"})
+    return overview(parts, "check") if action == "check" else _choose(parts, what)
+
+
+class LastRefusal:
+    """The last start the rig refused, which leaves no run for `explain_fault` to read. "What is wrong with the camera?"
+    was answered with the drawing software being down, which had not stopped it."""
+
+    KEPT_S = 900.0
+
+    def __init__(self) -> None:
+        self._said: tuple[float, str] | None = None
+
+    def note(self, result: CalibrateResult) -> CalibrateResult:
+        self._said = None if result.ok else (time.monotonic(), result.spoken or result.message)
+        return result
+
+    def explained(self) -> CalibrateResult | None:
+        if self._said is None or time.monotonic() - self._said[0] > self.KEPT_S:
+            return None
+        return _answer("explained", self._said[1], action="explain_fault")
+
+
+def run(backend: RobotBackend, chosen: CalibrationPlan) -> CalibrateResult:
+    if chosen.parts:
+        result = backend.execute_calibrate(parts=[part.part for part in chosen.parts])
+        return started(result, chosen, backend.live_state().fitted_tool)
+    if chosen.chain:
+        return backend.execute_calibrate(resume_from=chosen.resume_from)
+    return backend.calibrate_stale()

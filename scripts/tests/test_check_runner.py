@@ -19,8 +19,8 @@ def function(name):
     return re.search(rf"^{name}\(\).*?^}}\n(?=\n|$)", source, re.M | re.S).group()
 
 
-# Exactly the fields the pose bake (web/inkmap/tools/export-soma.py, in git
-# history) carried from the authoring sheet into the catalog; everything else on either side is derived or consumed.
+# Fields the pose bake (python/tatbot_sim2/bake_env/bake_bodies.py) carries from the authoring sheet into the
+# catalog; everything else on either side is derived or consumed.
 BAKED_POSE = {
     "body_rotation_xyzw": [0, 0, 0, 1],
     "constraints": ["posterior surface faces support"],
@@ -249,10 +249,10 @@ def test_body_scan_accepts_a_catalog_that_matches_its_authoring_sheet(tmp_path):
 def test_body_scan_catches_an_authored_pose_field_that_was_never_re_baked(tmp_path):
     """The drift the catalog cannot show on its own.
 
-    export-soma.py copies four authored fields per pose into the catalog and
-    derives the rest. Its own --check re-bakes and compares bytes, but that needs
-    the MHR/SOMA source assets and so never runs here. Edit the sheet, skip the
-    bake, and web/inkmap and the simulator keep serving the stale text.
+    The bake copies the authored fields per pose into the catalog and derives the
+    rest. It needs the MHR/SOMA source assets and so never runs here. Edit the
+    sheet, skip the bake, and web/inkmap and the simulator keep serving the stale
+    text.
     """
     catalog_path, authoring_path = body_checkout(tmp_path)
     authoring = json.loads(authoring_path.read_text())
@@ -262,7 +262,7 @@ def test_body_scan_catches_an_authored_pose_field_that_was_never_re_baked(tmp_pa
     result = run_body_scan(tmp_path)
     assert result.returncode == 1
     assert "pose 'supine' field 'label' was edited in the authoring sheet" in result.stderr
-    assert "export-soma.py" in result.stderr  # says how to fix it, not just that it broke
+    assert "bake_bodies.py" in result.stderr  # says how to fix it, not just that it broke
 
 
 def test_body_scan_catches_a_pose_added_to_only_one_side(tmp_path):

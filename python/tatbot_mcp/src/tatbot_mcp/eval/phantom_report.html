@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SonoBench · Phantom acquisition</title>
+<style>
+:root{font:16px/1.55 system-ui,sans-serif;color:#173538;background:#f6f5ef;--teal:#00675e;--line:#d1dbd8;--mono:ui-monospace,monospace}
+*{box-sizing:border-box}body{max-width:1180px;padding:4vw;margin:auto}
+header{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;border-bottom:1px solid #90a7a3;padding-bottom:12px}
+small,header{font:600 13px/1.4 var(--mono);color:#41635e;letter-spacing:.03em}
+h1,h2{line-height:1.09;letter-spacing:-.045em}h1{font-size:clamp(35px,5vw,60px);margin:.58em 0 .3em}h2{font-size:clamp(26px,3.5vw,36px);margin:1.25em 0 .4em}
+p{max-width:83ch;margin:8px 0 18px}b{color:#00594f}.scroll{overflow:auto;margin:1em 0}
+table{border-collapse:collapse;text-align:center;width:100%;font-size:14px;background:white;font-variant-numeric:tabular-nums}
+td,th{padding:9px;border-bottom:1px solid var(--line);white-space:nowrap}thead{background:#14383b;color:white}
+td:first-child,th:first-child{text-align:left;position:sticky;left:0;background:inherit}tbody tr{background:white}tbody tr:hover{background:#f0f6f3}
+td:first-child{font-weight:600}td small{display:block;font-size:11px;text-transform:uppercase}
+#rank td:nth-child(2){min-width:118px}meter{height:14px;width:100%;display:block}meter::-webkit-meter-optimum-value{background:var(--teal)}
+button,select{font:inherit;border:1px solid #b4c7c0;border-radius:5px;background:white;color:#133f40;padding:8px;cursor:pointer;max-width:100%}
+button{font-weight:650;font-size:12px;min-width:56px;border:0}
+.ok{color:#095648;background:#cae9da}.lost{background:#ffe1ac;color:#673803}.bad{background:#f7cdc1;color:#7a2817}.miss{background:#e5e9ea;color:#26464b}
+#grid td{padding:4px 6px}#grid th{font:600 12px/1.3 var(--mono)}#grid button{width:100%}
+button:focus,button:hover{outline:2px solid #133f40}
+#viewer{background:#0c252a;border-radius:10px;padding:20px 2.4%;color:#f6f5ef;scroll-margin:10px}
+#viewer small{color:#8ee8cf}#viewer p{max-width:75ch}#viewer h2{margin-top:.5em}
+.controls,.row{display:flex;gap:10px;flex-wrap:wrap}.row{align-items:stretch}.controls select{font-size:15px}
+figure{margin:0;flex:1 1 210px;max-width:520px;background:#06171a;padding:12px;border-radius:5px}
+figure img{width:100%;max-height:405px;object-fit:contain}figcaption{display:flex;align-items:center;gap:12px;justify-content:space-between;font:600 14px var(--mono);margin:10px 0}
+#viewer details{margin-top:14px;font-size:14px}summary{cursor:pointer}pre{font:14px/1.5 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
+aside{font-size:14px;color:#38514e;max-width:90ch;margin-top:2em}
+@media(max-width:640px){td,th{padding:6px}#rank td:first-child{white-space:normal;min-width:130px;font-size:12px}#viewer{padding:13px}.row{display:grid;grid-template-columns:100%}}
+
+.chart{background:white;display:grid;grid-template-columns:2fr 1fr;align-items:center;padding:15px;gap:18px}
+#trade{width:100%;font:14px var(--mono);fill:#335451}
+#key{display:grid;gap:4px}#key button{text-align:left;background:#f6f5ef;font-size:14px;white-space:pre-wrap;overflow-wrap:anywhere}
+@media(max-width:700px){.chart{grid-template-columns:100%;padding:7px}#key{grid-template-columns:1fr 1fr}#key button{font-size:12px}.scroll{border-right:3px solid #90a7a3}}
+#radar:not([hidden]){display:grid;grid-template-columns:60% 1fr;align-items:center;background:white;gap:2%;padding:12px}
+#polar{display:block;width:100%}#selectors{display:grid;gap:6px;margin-top:10px}
+#selectors select{width:100%;font-size:15px}#families{font-size:14px;margin:18px 0 0}
+#families dt{font-weight:700}#families dd{margin:0 0 6px;color:#45635f}
+#scores td{padding:5px}#scores button{width:100%;font-size:14px;font-variant-numeric:tabular-nums}
+#scores th{white-space:normal}#scores td:first-child{padding:8px}
+@media(max-width:760px){#radar:not([hidden]){display:block;padding:6px}#families{display:none}#scores td:first-child{max-width:125px;white-space:normal;overflow-wrap:anywhere}}
+</style>
+<header><strong>SONOBENCH &nbsp;/&nbsp; B-MODE + COLOUR</strong><span id="meta"></span></header>
+<h1>Ultrasound acquisition on a phantom</h1>
+<p>Each model sees a frame and a goal. It can change up to two settings, one at a time. Each adjustment produces a new image. Can the model get a usable view and recognize when to stop?</p>
+<div class="scroll"><table id="rank"></table></div>
+<p><b>Reached</b> counts cases with any adequate frame. <b>Kept</b> counts adequate final frames.
+A <b>pass</b> also requires accepting that frame and reading every frame ID. <b>False accepts</b> are cases ending with an inadequate frame marked acceptable. <b>IDs</b> counts cases with all frame numbers read correctly.</p>
+<h2>Acquisition skills</h2>
+<p><label>Compare <select id="metric"><option value="passed">Pass rate</option><option value="reached">Reached</option><option value="adequate">Kept</option></select></label> across the tested categories. Each case counts once in the overall score.</p>
+<div id="radar">
+<svg id="polar" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 630 580" font-family="system-ui,sans-serif" role="img"></svg>
+<div><small>COMPARE SYSTEMS</small><div id="selectors"></div>
+<p>Read each spoke from zero at the centre to 100% at the rim. A single case moves a two-case score by 50 percentage points.</p>
+<dl id="families"></dl></div></div>
+<div class="scroll"><table id="scores" aria-label="Category counts"></table></div>
+<p>Select a count to review the first miss, or the first case if all succeeded. This also filters the case matrix below.</p>
+<section id="viewer"><small>FRAME REVIEW</small><h2 id="title"></h2>
+<div class="controls"><select id="case" aria-label="Case"></select><select id="model" aria-label="Model"></select></div>
+<p id="goal"></p><div class="row" id="frames"></div><p id="note"></p>
+<details><summary>Show model inputs and replies</summary><pre id="trace"></pre></details></section>
+<h2>Pass rate and response time</h2>
+<p>Higher means more cases passed. Left means less time per episode. The horizontal axis uses a log scale. Teal marks local models and brown marks CLI runs. Choose a model to inspect its frames.</p>
+<div class="chart"><svg id="trade" viewBox="0 0 635 340" role="img" aria-label="Pass rate against median episode duration"></svg><div id="key"></div></div>
+<h2>Every case</h2><p>Choose any cell to inspect the images. <b>Lost</b> means the model reached an adequate frame but ended below threshold. <b>Miss</b> includes rejected frames, invalid decisions and incorrect frame IDs. A false acceptance takes priority over a lost view.</p>
+<label>Category <select id="filter"><option value="">All categories</option></select></label>
+<div class="scroll"><table id="grid"></table></div>
+<aside><h2>How to read the scores</h2>
+<p>One episode per model and case. The model receives the latest PNG, a task, available controls and its prior actions. The three-digit ID appears only in the image. Identical starting frames are verified by SHA-256. The scorer sees the raw pixels and simulator state. Models never receive scores.</p>
+<p>Quality runs from 0 to 1. A score of at least 0.8 meets the fixture's criterion. Δ is the mean change from the initial to the final frame. Tasks use different measures, including tube contrast, relative depth, centring, wire separation, background uniformity and colour coverage. The scores have no clinical units. Median time includes model serving, client and CLI overhead, and image generation.</p>
+<p>These are synthetic, constrained acquisition tasks. The phantom supplies speckle, layers, bone and vessel geometry, coupling and simulated flow. Additional test effects approximate focus, frequency, localized acoustic artifacts and the perpendicular flow null. The controls operate only on the phantom. This test does not establish clinical performance.</p></aside>
+<script>
+const {arms,images,goals,threshold,categories}=/*RESULTS*/;
+const $=id=>document.getElementById(id), cases=arms[0].cases;
+const titles={'range':'Display depth','brightness':'Gain and TGC','focus':'Focal zone','probe':'Frequency','marker':'Probe marker','planes':'Second plane','contrast':'Insert contrast','path':'Beam path','bands':'Bands and contact','flow':'Colour flow'};
+const label=id=>titles[id.split('-')[1]]+' '+id.split('-')[2].toUpperCase();
+const short=arm=>arm.model.replace('gemini-4-','').replace('gemini-','').replace('-low','').replace('-Instruct','').replace('-35B-A3B','').replace('gemma-3-4b-it','Gemma 3');
+function el(parent,tag,text,cls){const e=document.createElement(tag);e.textContent=text??'';if(cls)e.className=cls;parent.append(e);return e}
+function table(id,heads){const t=$(id),h=el(el(t,'thead'),'tr');heads.forEach(n=>el(h,'th',n));return el(t,'tbody')}
+$('meta').textContent=arms.length+' SYSTEMS   /   '+cases.length+' CASES   /   SEED '+arms[0].seed;
+const ranks=table('rank',['System','Pass','Reached','Kept','False accepts','IDs','Δ quality','Median']);
+const matrix=table('grid',['Case',...arms.map(short)]);
+function outcome(e){return e.passed?['Pass','ok']:e.false_accept?['False','bad']:e.reached&&!e.adequate?['Lost','lost']:['Miss','miss']}
+arms.forEach((a,i)=>{
+ const row=el(ranks,'tr'),name=el(row,'td',a.model);el(name,'small',a.provider);
+ const bar=el(el(row,'td',a.passed+' / '+cases.length),'meter');bar.max=cases.length;bar.value=a.passed;
+ [a.reached,a.adequate,a.false_accept,a.all_tags_read,a.gain.toFixed(2),a.seconds+' s'].forEach(n=>el(row,'td',n));
+ el($('model'),'option',a.model).value=i;
+});
+cases.forEach((id,j)=>{
+ el($('case'),'option',label(id)).value=j;
+ const row=el(matrix,'tr');el(row,'td',label(id));
+ arms.forEach((a,i)=>{const b=el(el(row,'td'),'button',...outcome(a.episodes[j]));b.title=a.model+' · '+label(id);
+ b.onclick=()=>{$('case').value=j;$('model').value=i;review();$('viewer').scrollIntoView()}})
+});
+function review(){
+ const a=arms[$('model').value],e=a.episodes[$('case').value],steps=e.steps;
+ $('title').textContent=label(e.case)+' / '+short(a);
+ $('goal').textContent=goals[e.case.split('-')[1]];$('frames').replaceChildren();
+ steps.forEach((s,i)=>{
+  const f=el($('frames'),'figure');el(f,'small',(i===0?'INITIAL':'AFTER '+steps[i-1].action.toUpperCase())+' · '+s.quality.toFixed(2));
+  const pic=el(f,'img');pic.src='data:image/png;base64,'+images[s.sha256];pic.alt='Phantom acquisition '+(i+1);
+  const cap=el(f,'figcaption');el(cap,'span',s.action||'Invalid');el(cap,'span',s.quality>=threshold?'Adequate':'Below target');
+  if(!s.read)el(f,'small','Frame ID mismatch');
+ });
+ $('note').textContent=outcome(e)[0]+' · '+e.elapsed_s.toFixed(1)+' s · Quality '+steps[0].quality.toFixed(2)+' → '+steps.at(-1).quality.toFixed(2)+(e.error?' · '+e.error:'');
+ $('trace').textContent=steps.map(s=>s.prompt+'\n\n'+s.reply).join('\n\n-----\n\n');
+}
+$('case').onchange=$('model').onchange=review;
+$('case').value=Math.max(0,cases.indexOf('guidance-brightness-b'));review();
+function mark(svg,tag,attrs,text=''){
+ const e=document.createElementNS('http://www.w3.org/2000/svg',tag);
+ Object.entries(attrs).forEach(([k,v])=>e.setAttribute(k,v));
+ e.textContent=text;svg.append(e);return e;
+}
+const groups=Object.entries(categories), colours=['#00756a','#a33f16','#5948af'];
+const metric=$('metric'), choices=[];
+function count(arm,indices){
+ return indices.filter(j=>arm.episodes[j][metric.value]).length;
+}
+function selectGroup(name){
+ const indices=categories[name];
+ [...matrix.rows].forEach((row,j)=>row.hidden=!!indices&&!indices.includes(j));
+}
+function breakdown(){
+ $('scores').replaceChildren();
+ const body=table('scores',['System',...groups.map(([name])=>name)]);
+ arms.forEach((arm,i)=>{
+  const row=el(body,'tr');el(row,'td',short(arm));
+  groups.forEach(([name,indices])=>{
+   const n=count(arm,indices), ratio=n+' / '+indices.length;
+   const button=el(el(row,'td'),'button',ratio);
+   button.style.background='rgba(0,130,108,'+(.04+.24*n/indices.length)+')';
+   button.setAttribute('aria-label',[arm.model,name,metric.selectedOptions[0].text,ratio].join(', '));
+   button.onclick=()=>{
+    $('filter').value=name;selectGroup(name);
+    $('model').value=i;
+    $('case').value=indices.find(j=>!arm.episodes[j][metric.value])??indices[0];
+    review();$('viewer').scrollIntoView();
+   };
+  });
+ });
+}
+function polar(){
+ const svg=$('polar'), n=groups.length;
+ svg.replaceChildren();
+ const selected=choices.map(c=>arms[c.value]);
+ const heading=metric.selectedOptions[0].text+' by category';
+ svg.setAttribute('aria-label',heading+'. '+selected.map(a=>a.model).join(', ')+'. Exact counts in the following table.');
+ const draw=(tag,attrs,text)=>mark(svg,tag,attrs,text);
+ const cx=315,cy=240,r=157;
+ function point(i,f){
+  const angle=2*Math.PI*i/n;
+  return [cx+r*f*Math.sin(angle),cy-r*f*Math.cos(angle)];
+ }
+ function text(x,y,value,size=19,fill='#173538',weight=600,anchor='middle'){
+  draw('text',{x,y,fill,'font-size':size,'font-weight':weight,'text-anchor':anchor},value);
+ }
+ draw('rect',{width:630,height:580,fill:'#fff'});
+ for(const f of [1,.75,.5,.25]){
+  draw('circle',{cx,cy,r:r*f,stroke:'#c2d4d0',fill:f===1?'#f5f9f8':'none'});
+ }
+ groups.forEach(([name,indices],i)=>{
+  const [x,y]=point(i,1);
+  draw('line',{x1:cx,y1:cy,x2:x,y2:y,stroke:'#a1bbb6'});
+  const [u,ly]=point(i,207/r);
+  const lx=Math.abs(u-cx)<1?cx:cx+222*Math.sign(u-cx);
+  const lines=name.split(/ (?=&)| (?=alignment)/);
+  lines.push(indices.length+(indices.length===1?' case':' cases'));
+  lines.forEach((line,j)=>{
+   const last=j===lines.length-1;
+   text(lx,ly+6+22*(j-(lines.length-1)/2),line,last?16:20,last?'#476560':'#173538',last?450:650);
+  });
+ });
+ function symbol(x,y,k){
+  const attrs={stroke:colours[k],'stroke-width':3,fill:'white'};
+  if(k===0)draw('circle',{cx:x,cy:y,r:8,...attrs});
+  if(k===1)draw('rect',{x:x-5,y:y-5,width:10,height:10,...attrs});
+  if(k===2)draw('circle',{cx:x,cy:y,r:3.7,fill:colours[k]});
+ }
+ const dashes=['','10 5','3 5'];
+ const points=selected.map(arm=>groups.map(([,indices],i)=>point(i,count(arm,indices)/indices.length)));
+ points.forEach((line,k)=>{
+  draw('polygon',{points:line.join(' '),stroke:colours[k],'stroke-width':3.5,'stroke-linejoin':'round',
+   'stroke-dasharray':dashes[k],fill:'none'});
+ });
+ for(const f of [.25,.5,.75,1]){
+  const [x,y]=point(-.48,f);
+  draw('text',{x,y:y+5,'text-anchor':'middle','font-size':15,fill:'#395955',stroke:'white',
+   'stroke-width':4,'paint-order':'stroke'},f*100+'%');
+ }
+ points.forEach((line,k)=>{
+  const y=491+32*k;
+  line.forEach(([x,y])=>symbol(x,y,k));
+  draw('line',{x1:48,x2:110,y1:y,y2:y,stroke:colours[k],'stroke-width':3.5,'stroke-dasharray':dashes[k]});
+  symbol(79,y,k);
+  const arm=selected[k];
+  text(128,y+7,arm.model,19,colours[k],650,'start');
+  text(580,y+7,count(arm,cases.map((_,i)=>i))+' / '+cases.length,19,colours[k],650,'end');
+ });
+}
+function refresh(){
+ breakdown();
+ if(!choices.length)return;
+ choices.forEach(c=>[...c.options].forEach(o=>o.disabled=choices.some(other=>other!==c&&other.value===o.value)));
+ polar();
+}
+groups.forEach(([name,indices])=>{
+ el($('filter'),'option',name).value=name;
+ el($('families'),'dt',name);
+ const descriptions={probe:'Shallow resolution · Deep penetration',flow:'Beam angle · Sample box'};
+ const kinds=new Set(indices.map(j=>{
+  const kind=cases[j].split('-')[1];
+  return descriptions[kind]||titles[kind];
+ }));
+ el($('families'),'dd',[...kinds].join(' · '));
+});
+$('filter').onchange=()=>selectGroup($('filter').value);
+metric.onchange=refresh;
+if(groups.length>=3){
+ const local=arms.map((a,i)=>a.provider==='local'?i:null).filter(i=>i!==null);
+ const defaults=[...new Set([0,...local,...arms.keys()])].slice(0,3);
+ defaults.forEach((i,k)=>{
+  const c=el($('selectors'),'select');choices.push(c);
+  c.setAttribute('aria-label','Plot system '+(k+1));c.style.borderLeft='5px solid '+colours[k];
+  arms.forEach((a,j)=>el(c,'option',a.model).value=j);
+  c.value=i;c.onchange=refresh;
+ });
+}else{
+ $('radar').hidden=true;
+}
+refresh();
+function plot(){
+ const svg=$('trade'),ns='http://www.w3.org/2000/svg';
+ const draw=(tag,attrs,text)=>mark(svg,tag,attrs,text);
+ const times=arms.map(a=>Math.max(.05,a.seconds)),lo=Math.floor(Math.log10(Math.min(...times))),hi=Math.max(lo+1,Math.ceil(Math.log10(Math.max(...times))));
+ const x=t=>50+(Math.log10(t)-lo)/(hi-lo)*550,y=f=>28+268*(1-f);
+ for(let i=lo;i<=hi;i++){
+  const t=10**i;
+  draw('line',{x1:x(t),x2:x(t),y1:28,y2:296,stroke:'#d6e1dd'});
+  draw('text',{x:x(t),y:323,'text-anchor':'middle'},t+' s');
+ }
+ for(let f=0;f<=1;f+=.25){
+  draw('line',{x1:50,x2:600,y1:y(f),y2:y(f),stroke:'#c6d4d0'});
+  draw('text',{x:40,y:y(f)+5,'text-anchor':'end'},(100*f)+'%');
+ }
+ const placed=[];
+ arms.forEach((a,i)=>{
+  const u=x(times[i]),v=y(a.passed/cases.length),colour=a.provider==='local'?'#00796e':'#a84a1a';
+  let labelY=v;
+  while(placed.some(([a,b])=>Math.abs(u-a)<28&&Math.abs(labelY-b)<26))labelY+=v<160?27:-27;
+  placed.push([u,labelY]);
+  draw('line',{x1:u,y1:v,x2:u,y2:labelY,stroke:colour,'stroke-width':1.5});
+  draw('circle',{cx:u,cy:v,r:4,fill:colour});
+  const point=draw('circle',{cx:u,cy:labelY,r:11,fill:colour});
+  const tooltip=document.createElementNS(ns,'title');tooltip.textContent=a.model;point.append(tooltip);
+  draw('text',{x:u,y:labelY+4.5,fill:'white','text-anchor':'middle','font-weight':'bold','font-size':'13px'},i+1);
+  const item=el($('key'),'button',(i+1)+'  '+a.model);item.style.color=colour;
+  item.onclick=()=>{$('model').value=i;review();$('viewer').scrollIntoView()};
+ });
+}
+plot();
+</script></html>

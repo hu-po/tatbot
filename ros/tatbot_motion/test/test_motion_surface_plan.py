@@ -111,8 +111,11 @@ def test_the_approach_and_the_hover_come_down_the_starts_normal(kin, motion, pag
     start, n0 = forearm.lift([ACROSS[0]], 0.0)
     descent = traj.tip[traj.phase == tm.plan.PHASE_DESCEND]
     off = descent - start[0]
-    across = off - np.outer(off @ n0[0], n0[0])
-    assert np.max(np.linalg.norm(across, axis=1)) < 2e-4                    # straight down the normal
+    along = off @ n0[0]
+    across = np.linalg.norm(off - np.outer(along, n0[0]), axis=1)
+    final_mask = along <= motion["approach"]["final_m"] + 1e-6
+    assert np.any(final_mask) and np.max(across[final_mask]) < 2e-4         # final descent straight down the normal
+    assert np.max(across) < 0.005                                           # blended approach corner stays within fillet
     hover = tm.plan_hover(_stroke(ACROSS), base_from_page=page, q_seed=q0, kin=kin, motion=motion, surface=forearm)
     end = hover.tip[-1]
     assert np.isclose(forearm.height_over(end)[0], motion["approach"]["standoff_m"], atol=1e-4)
@@ -491,3 +494,42 @@ def test_out_of_range_addresses_select_the_endpoints_of_the_lifted_path():
     arc = tm.plan._StrokeArc(np.array([0., .01]), np.array([0., .013]))
     np.testing.assert_array_equal(arc.lifted_at([-.001, .011]), [0., .013])
     np.testing.assert_array_equal(arc.page_at([-.001, .014]), [0., .01])
+
+
+def _dense_design_round_a_forearm(seed=0):
+    """A design as DBV3 writes one, its vertices 20 to 400 um apart (median about 90), laid out as the curved planner
+    lays it (every SURFACE_STEP_M of arc too, beside the vertices), with the normals of a 40 mm forearm the stroke
+    runs round and a fitted field's 1 deg bumps: (arc, normals)."""
+    rng = np.random.default_rng(seed)
+    design = np.cumsum(rng.lognormal(np.log(9e-5), 0.6, 450).clip(2e-5, 4e-4))
+    design = np.r_[0.0, design[design < 0.04]]
+    grid = np.arange(0.0, design[-1], tm.plan.SURFACE_STEP_M)
+    arc = np.sort(np.r_[design, np.setdiff1d(grid, design)])
+    th = arc / 0.040 + np.radians(1.0) * np.sin(2 * np.pi * arc / 0.003)
+    return arc, np.stack([np.sin(th), np.zeros_like(th), np.cos(th)], axis=1)
+
+
+def test_pen_lean_turns_the_pen_no_faster_than_the_skin_between_dense_vertices():
+    """A dense design's vertices cross a boxcar's edge every 0.1 mm, and its line jumped with each: the pen's axis
+    turned up to 600 rad/m between vertices round a forearm whose skin turns 25 rad/m, and near the wrist's
+    singularity the joint speed it asked for slowed hover plans up to five-fold (2026-12-17). Smoothed by the kernel,
+    the axis turns about as the skin does, every vertex to the next."""
+    arc, normals = _dense_design_round_a_forearm()
+    axes = tm.PenLean(9.0, smooth_m=0.005).axes(normals, np.array([0.0, 0.0, 1.0]), arc)
+    step = np.diff(arc)
+    turn = np.radians(_deg(axes[:-1], axes[1:]))
+    assert float(np.max(turn[step > 0] / step[step > 0])) < 2.0 * (1.0 / 0.040)
+
+
+def test_pen_lean_smoothing_follows_a_steady_turn_exactly_at_uneven_vertices():
+    """The kernel's line follows a normal turning at a steady rate to within 0.2 deg (a line through a 40 mm radius),
+    and returns a steady ramp exactly, at uneven vertices and both ends."""
+    arc, _ = _dense_design_round_a_forearm(seed=1)
+    th = arc / 0.040
+    normals = np.stack([np.sin(th), np.zeros_like(th), np.cos(th)], axis=1)
+    smoothed = tm.plan._smooth_along(normals, arc, 0.005)
+    assert float(np.max(_deg(smoothed / np.linalg.norm(smoothed, axis=1, keepdims=True), normals))) < 0.2
+    steady = np.column_stack([1.0 + 3.0 * arc, -2.0 + 5.0 * arc, np.ones_like(arc)])
+    np.testing.assert_allclose(tm.plan._smooth_along(steady, arc, 0.005), steady, atol=1e-12)
+    still = np.array([0.0, 0.0, 0.0, 0.004, 0.004, 0.008])
+    assert np.isfinite(tm.plan._smooth_along(np.column_stack([still, still, np.ones(6)]), still, 0.005)).all()

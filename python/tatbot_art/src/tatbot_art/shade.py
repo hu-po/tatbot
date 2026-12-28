@@ -41,7 +41,7 @@ class Shading:
     step_mm: float = 0.25            # tone sampled this finely along a stroke
     floor: float = 0.05              # tone under this draws nothing
     rise_mm: float = 4.0             # deposition rises from 0 to 1 over at least this much path
-    join_mm: float | None = None     # a pendulum joins runs whose ends are this close; None: 3 mm or two pitches
+    join_mm: float | None = None     # a pendulum joins runs whose ends are this close; None: the greater of 3 mm and two pitches
     tol_mm: float = 0.02             # simplification: points within this of the line are dropped (deposition 0.02 counts as it)
 
 
@@ -259,11 +259,12 @@ def generate(tone: np.ndarray, px_per_mm: float, s: Shading, cartridge) -> tuple
                      "off_descent_deg": round(off, 1), "runs": sum(map(len, lines)), "mark": cartridge.describe(angle)}
 
 
-def artwork(strokes: list[dict], size_mm: tuple[float, float], ink_id: str, info: dict, *, name: str,
+def artwork(strokes: list[dict], size_mm: tuple[float, float], ink_id: str, colour_srgb, info: dict, *, name: str,
             source_sha256: str, identifier: str) -> dict:
     """The strokes as an acquired artwork `tatbot ros compile` places and draws (tatbot.inkmap-artwork/2): canvas
-    metres from its lower left, y up, each path at the mark's width with its deposition per point. Its recipe digest
-    binds the settings and mark that made it (generate's `info`) to the tone image's bytes (`source_sha256`)."""
+    metres from its lower left, y up, each path at the mark's width with its deposition per point. `colour_srgb` is
+    that ink's catalogue colour, in 0..1. Its recipe digest binds the settings and mark that made it (generate's
+    `info`) to the tone image's bytes (`source_sha256`)."""
     from .freeze import freeze_paths
 
     w, h = size_mm
@@ -271,11 +272,16 @@ def artwork(strokes: list[dict], size_mm: tuple[float, float], ink_id: str, info
     def canvas(x, y):   # page mm about the centre to canvas metres from the lower left, inside it
         return [round(min(max(float(x) + w / 2, 0.0), w) / 1000.0, 9), round(min(max(float(y) + h / 2, 0.0), h) / 1000.0, 9)]
 
+    def deposition(values):
+        # The compiler treats a per-point ramp as a fade. A solid pass has no lift.
+        return 1.0 if np.all(np.equal(values, 1.0)) else [round(float(d), 4) for d in values]
+
     elements = [{"id": f"shade-{k + 1}", "kind": "path", "closed": False, "fill": False,
                  "width_m": round(info["mark"]["width_mm"] / 1000.0, 7),
-                 "deposition": [round(float(d), 4) for d in st["deposition"]],
+                 "deposition": deposition(st["deposition"]),
                  "points_m": [canvas(x, y) for x, y in st["points_mm"]]} for k, st in enumerate(strokes)]
-    geometry = {"canvas_m": {"width": w / 1000.0, "height": h / 1000.0}, "inks": [{"id": ink_id, "color_srgb": [0, 0, 0]}],
+    rgb = [round(min(max(float(c), 0.0), 1.0), 6) for c in colour_srgb]
+    geometry = {"canvas_m": {"width": w / 1000.0, "height": h / 1000.0}, "inks": [{"id": ink_id, "color_srgb": rgb}],
                 "layers": [{"id": "shade", "ink_id": ink_id, "elements": elements}], "negative_space_masks": []}
     return freeze_paths(geometry, {"shading": info}, name=name, identifier=identifier, adapter=ADAPTER,
                         source_sha256=source_sha256, tol_mm=info["tol_mm"])

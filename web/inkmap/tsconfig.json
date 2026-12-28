@@ -12,6 +12,12 @@
     "verbatimModuleSyntax": true,
     "allowImportingTsExtensions": true,
     "skipLibCheck": true,
+    "paths": {
+      "react": ["./node_modules/@types/react"],
+      "react/jsx-runtime": ["./node_modules/@types/react/jsx-runtime"],
+      "three": ["./node_modules/@types/three"],
+      "@react-three/drei": ["./node_modules/@react-three/drei"]
+    },
     "types": ["node", "vite/client"]
   },
   "include": ["src", "tests", "tools", "vite.config.ts"]

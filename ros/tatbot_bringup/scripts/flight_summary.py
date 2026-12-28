@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""The bench M0 numbers from a driver flight ring (<run>/<arm>-flight.bin, ros/README.md "Flight log").
+"""The bench M0 numbers from a driver flight ring (<run>/<arm>-flight.bin, or .bin.zst once a later stack has
+compressed it; ros/README.md "Flight log").
 
     python3 flight_summary.py RUN_DIR [--no-tip] [--since S] [--until S]
 
@@ -24,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -43,18 +45,40 @@ RUNNING = 1
 ENCODER_RAD = 2 * np.pi / 16471   # nominal encoder resolution reference for quantization checks
 
 
+def ring_path(run_dir: Path, arm: str) -> Path:
+    """The run's flight ring: <arm>-flight.bin, or .bin.zst once a later stack has compressed it."""
+    plain = Path(run_dir).expanduser() / f"{arm}-flight.bin"
+    packed = plain.with_name(plain.name + ".zst")
+    return packed if packed.is_file() and not plain.is_file() else plain
+
+
+def _raw(path: Path) -> bytes:
+    if path.suffix == ".zst":
+        return subprocess.run(["zstd", "-dcq", str(path)], check=True, capture_output=True).stdout
+    return path.read_bytes()
+
+
+def _first_line(path: Path) -> bytes:
+    if path.suffix != ".zst":
+        with open(path, "rb") as f:
+            return f.readline()
+    with subprocess.Popen(["zstd", "-dcq", str(path)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        line = proc.stdout.readline()
+        proc.kill()
+    return line
+
+
 def header(path: Path) -> dict:
     """The ring's header line: version, arm, record bytes and, from version 2, realtime0 (Unix s at t == 0), or
     clock=sim on a sim arm, whose t is the sim server's clock."""
-    with open(path, "rb") as f:
-        words = f.readline().decode().split()
+    words = _first_line(path).decode().split()
     out = {"version": int(words[1]), "arm": words[2], "record_bytes": int(words[-1])}
     out.update((k, v if k == "clock" else float(v)) for k, _, v in (w.partition("=") for w in words[3:-1]) if v)
     return out
 
 
 def read(path: Path) -> np.ndarray:
-    raw = path.read_bytes()
+    raw = _raw(path)
     line, _, body = raw.partition(b"\n")
     words = line.split()
     dtype = DTYPES.get(int(words[1]))
@@ -167,7 +191,7 @@ def main(argv=None) -> int:
     parser.add_argument("--since", type=float, help="Unix s: only records from then")
     parser.add_argument("--until", type=float, help="Unix s: only records until then")
     args = parser.parse_args(argv)
-    ring = Path(args.run_dir).expanduser() / f"{args.arm}-flight.bin"
+    ring = ring_path(Path(args.run_dir), args.arm)
     if not ring.is_file():
         print(f"no flight ring at {ring}", file=sys.stderr)
         return 2

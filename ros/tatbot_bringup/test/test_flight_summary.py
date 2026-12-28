@@ -90,3 +90,24 @@ def test_a_delayed_arm_is_measured_against_the_command_its_joints_answer():
     out = fs.summarize(r, XARM, Kin())
     assert abs(out["tracking"]["along_mm"]["p50"]) < 1e-6 and abs(out["tip_lag_mm"]["max"]) < 1e-6
     assert fs.answered(r, 0.0) is r
+
+
+def test_a_compressed_ring_reads_as_the_plain_one(tmp_path):
+    """A later stack compresses the ring to .bin.zst (scripts/lib/flight_pack.py); the reader takes either."""
+    import shutil
+    import subprocess
+
+    import pytest
+
+    if shutil.which("zstd") is None:
+        pytest.skip("no zstd on this host")
+    r = np.zeros(8, dtype=fs.DTYPE)
+    r["t"] = np.arange(8) * 0.0025
+    plain = tmp_path / "xarm-flight.bin"
+    plain.write_bytes(f"tatbot-flight 2 xarm realtime0=1700000000.5 {fs.DTYPE.itemsize}\n".encode() + r.tobytes())
+    assert fs.ring_path(tmp_path, "xarm") == plain
+    subprocess.run(["zstd", "-q", "--rm", str(plain)], check=True)
+    packed = fs.ring_path(tmp_path, "xarm")
+    assert packed.name == "xarm-flight.bin.zst"
+    assert fs.header(packed)["realtime0"] == 1700000000.5
+    assert np.array_equal(fs.read(packed)["t"], r["t"])

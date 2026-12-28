@@ -93,14 +93,6 @@ class RefinedSurfaceLod:
             out[level_ids] = 0.5 * (out[parents[:, 0]] + out[parents[:, 1]])
         return out
 
-    def flat_normals(self, vertices: np.ndarray | None = None) -> np.ndarray:
-        """Unit outward flat triangle normals ``(F_lod, 3)``."""
-        verts = self.vertices if vertices is None else np.asarray(vertices, dtype=np.float64)
-        tri = verts[self.faces]
-        cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-        norms = np.linalg.norm(cross, axis=1, keepdims=True)
-        return cross / np.maximum(norms, 1e-30)
-
     def smooth_centroid_normals(
         self,
         base_vertex_normals: np.ndarray,

@@ -117,10 +117,22 @@ def _check_pen(pen: dict, path) -> None:
     if not 0.0 < float(trim["step_m"]) <= float(trim["limit_m"]) or not all(
             float(trim[key]) > 0.0 for key in ("speed_m_s", "min_s", "lead_s")):
         raise ValueError(f"{path}: pen.trim needs 0 < step_m <= limit_m and positive speed_m_s, min_s and lead_s")
-    hold = trim.get("hold")
-    if hold is not None and not (abs(float(hold["start_m"])) <= float(trim["limit_m"]) and float(hold["window_s"]) > 0.0
-                                 and isinstance(hold["substrates"], list)):
+    if (hold := trim.get("hold")) is not None:
+        _check_hold(hold, float(trim["limit_m"]), path)
+
+
+def _check_hold(hold: dict, limit: float, path) -> None:
+    """Validate dry sample selection and the dimensions used for a preview."""
+    if hold.get("mode", "preview") not in ("preview", "tactile"):
+        raise ValueError(f"{path}: pen.trim.hold.mode must be preview or tactile")
+    lift, clearance = hold.get("preview_lift_m"), hold.get("preview_clearance_m")
+    if type(lift) not in (int, float) or not 0.0 <= lift <= 0.010:
+        raise ValueError(f"{path}: pen.trim.hold.preview_lift_m must be in [0, 0.010]")
+    if type(clearance) not in (int, float) or not 0.0 < clearance <= 0.010:
+        raise ValueError(f"{path}: pen.trim.hold.preview_clearance_m must be in (0, 0.010]")
+    if not (abs(float(hold["start_m"])) <= limit and float(hold["window_s"]) > 0.0
+            and isinstance(hold["substrates"], list)):
         raise ValueError(f"{path}: pen.trim.hold needs substrates, a start_m within limit_m and a positive window_s")
-    if hold is not None and (int(hold.get("samples", 1)) < 1 or int(hold.get("samples", 1)) > 1
-                             and not 0.0 <= float(hold.get("lead_m", -1.0)) <= 2 * float(trim["limit_m"])):
+    if (int(hold.get("samples", 1)) < 1 or int(hold.get("samples", 1)) > 1
+            and not 0.0 <= float(hold.get("lead_m", -1.0)) <= 2 * limit):
         raise ValueError(f"{path}: pen.trim.hold samples must be 1 or more, and more than 1 needs a lead_m within the trim's span")

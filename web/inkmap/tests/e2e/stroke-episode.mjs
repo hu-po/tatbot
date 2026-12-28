@@ -2,17 +2,15 @@ import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright";
+import { launchBrowser } from "./browser.mjs";
 
 const url = process.argv[2] ?? "http://127.0.0.1:4180/";
-const browser = await chromium.launch({ channel: process.env.INKMAP_CHROMIUM_CHANNEL || "chrome", args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] });
+const browser = await launchBrowser();
 try {
   const page = await browser.newPage({ viewport: { width: 1400, height: 960 } });
   const errors = [];
   page.on("pageerror", e => errors.push(e.message));
-  await page.goto(url);
-  await page.getByRole("button", { name: "View", exact: true }).click();
-  await page.getByRole("link", { name: "Inspect simulated stroke" }).click();
+  await page.goto(`${url}?stroke-episode=1`);
   await page.getByLabel("Open episode folder").setInputFiles(fileURLToPath(new URL("../fixtures/stroke-episode/", import.meta.url)));
   await page.getByRole("heading", { name: "Face support prior_only" }).waitFor({ timeout: 120_000 });
   assert.equal(await page.getByLabel("Inspect strike").locator("option").count(), 7);

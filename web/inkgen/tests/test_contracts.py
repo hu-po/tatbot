@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from contracts import (  # noqa: E402
+from contracts import (
     DEFAULT_MODEL,
     SEED_MAX,
     GenerationRequest,

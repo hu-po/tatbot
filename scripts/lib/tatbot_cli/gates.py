@@ -5,8 +5,6 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-# Mirror of the case patterns in scripts/lib/estop_guard.sh; test_cli.py
-# parses that file and asserts the two lists agree.
 ESTOP_OVERRIDES = {"--no-estop", "--estop"}
 
 

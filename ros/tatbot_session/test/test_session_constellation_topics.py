@@ -42,6 +42,7 @@ def _session_stub(clock: _Clock, ros_ns_box: list[int], *, source: str = "conste
     node._constellation_source = ""
     node._constellation_frame = names.WORLD
     node._constellation_corners = {}
+    node._constellation_curved = {}
     node._constellation_sigma_m = 0.0012
     node._constellation_stamp_ns = 0
     node._constellation_measured_at = -math.inf
@@ -202,7 +203,8 @@ def test_parse_constellation_msg_accepts_null_sigma_and_boundary_tag_ids():
         "corners": {"0": pts, "586": pts},
     }))
     assert parsed is not None
-    source, _frame, corners, sigma_m, stamp_ns, _body = parsed
+    source, _frame, corners, sigma_m, stamp_ns, _body, curved = parsed
+    assert curved == {}
     assert source == "measured"
     assert set(corners) == {0, 586}
     assert sigma_m == pytest.approx(0.0012)
@@ -215,6 +217,27 @@ def test_parse_constellation_msg_accepts_null_sigma_and_boundary_tag_ids():
         "corners": {},
     }))
     assert lost_parsed is not None and lost_parsed[0] == "lost" and lost_parsed[2] == {}
+
+
+def test_the_curved_models_reading_comes_with_the_detectors_and_goes_with_it():
+    clock, square = _Clock(50.0), np.array([[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.01, 0.01, 0.0], [0.0, 0.01, 0.0]])
+    node = _session_stub(clock, [500_000_000_000])
+
+    def publish(stamp_ns, **curved):
+        msg = String()
+        msg.data = json.dumps({"schema": "tatbot.overhead-corners/1", "stamp_ns": stamp_ns, "frame": names.WORLD,
+                               "source": "measured", "corners": {"104": square.tolist()}, **curved})
+        node._on_constellation_overhead(msg)
+
+    publish(499_000_000_000, curved={"207": (square + [0.5, 0.0, 0.0]).tolist()})
+    obs = node.constellation_overhead("xarm")
+    assert set(obs.corners_base) == {104} and set(obs.curved_base) == {207}
+    np.testing.assert_allclose(obs.curved_base[207], square + [0.4, 0.0, 0.0])   # into the arm's base
+    assert obs.curved_weight == 0.0                                              # the tracker weighs it, not the node
+    [(_, kept)] = node.measured_constellations("xarm", 0.0)   # and stays with the frame it came in
+    np.testing.assert_allclose(kept.curved_base[207], obs.curved_base[207])
+    publish(499_200_000_000)
+    assert node.constellation_overhead("xarm").curved_base == {}
 
 
 def test_constellation_body_watch_transforms_base_frame_to_world():
@@ -379,3 +402,25 @@ def test_constellation_history_cursor_retirement_and_anti_rollback():
     hist_post = node.measured_constellations("xarm", first - 1e-6)
     assert len(hist_post) == 1 and hist_post[0][0] == pytest.approx(100.9, abs=1e-6)
     np.testing.assert_allclose(hist_post[0][1].corners_base[104][0], [0.35, 0.1, 0.0])
+
+
+def test_constellation_overhead_accumulates_rejected_counts():
+    clock = _Clock(50.0)
+    ros_ns = [500_000_000_000]
+    node = _session_stub(clock, ros_ns)
+    node._on_constellation_overhead(String(data=json.dumps({
+        "schema": "tatbot.overhead-corners/1",
+        "stamp_ns": 499_900_000_000,
+        "frame": names.WORLD,
+        "source": "measured",
+        "corners": {"104": [[0.4, 0.1, 0.0], [0.412, 0.1, 0.0], [0.412, 0.112, 0.0], [0.4, 0.112, 0.0]]},
+        "rejected": {"nonplanar": 2, "bad_edge": 1},
+    })))
+    node._on_constellation_overhead(String(data=json.dumps({
+        "schema": "tatbot.overhead-corners/1",
+        "stamp_ns": 499_950_000_000,
+        "source": "lost",
+        "corners": {},
+        "rejected": {"on_arm": 3, "nonplanar": 1},
+    })))
+    assert node.constellation_rejected_counts() == {"nonplanar": 3, "bad_edge": 1, "on_arm": 3}

@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import yaml
+from palette_fixture import copy_palettes
 from tatbot_contracts import ros_scene as scene
 
 REPO = Path(__file__).resolve().parents[2]
@@ -44,33 +45,28 @@ def test_decimated_wrist_cloud_keeps_the_sampled_depth_pixels_colour(wrist_frame
 @pytest.fixture
 def scene_repo(tmp_path):
     (tmp_path / "urdf").symlink_to(REPO / "urdf", target_is_directory=True)
-    (tmp_path / "config").mkdir()
-    return tmp_path
+    return copy_palettes(tmp_path)
 
 
 @pytest.mark.parametrize("fixture_visuals", [scene.palette_visuals, scene.rinse_visuals])
 def test_printed_fixture_meshes_get_the_arms_black_material(fixture_visuals, scene_repo):
     tag = {"family": "tag36h11", "ids": [1], "edge_m": 0.02}
-    (scene_repo / "config" / "fiducials.json").write_text(json.dumps({"targets": {"palette": tag, "rinse": tag}}))
+    targets = {"palette": tag, "inkcap_palette": tag, "rinse": tag}
+    (scene_repo / "config" / "fiducials.json").write_text(json.dumps({"targets": targets}))
     visuals = fixture_visuals(scene_repo, REPO / "urdf" / "xarm7.urdf")
     print_colors = {v["rgba"] for v in visuals if v["kind"] == "mesh" and not scene.is_tag_quad(v["path"])}
     assert print_colors == {(0, 0, 0, 255)}
 
 
 @pytest.mark.parametrize("slot", ["inkcap_large_1", "rinse_cup"])
-def test_absent_cap_ring_stays_at_the_seated_rim(scene_repo, slot):
-    config = scene_repo / "config"
-    palette = yaml.safe_load((REPO / "config/examples/palette.yaml").read_text())
-    palette["sizes"]["large"]["seat_m"] = 0.002
-    palette["slots"] = {"inkcap_large_1": {"size": "large"}, "rinse_cup": {"size": "small", "station": "rinse"}}
-    (config / "palette.yaml").write_text(yaml.safe_dump(palette))
-    (config / "inks.yaml").write_text("schema_version: 1\n")
+def test_absent_cap_ring_stays_at_the_seated_rim(capped_palette_repo, slot):
+    config = capped_palette_repo / "config"
 
     def read_cup(present):
         (config / "palette_load.yaml").write_text(yaml.safe_dump({"slots": {slot: {"cap_present": present}}}))
         if slot == "rinse_cup":
-            return scene.rinse_cup(scene_repo, Counter())
-        return scene.caps(scene_repo, np.eye(4), Counter())[0]
+            return scene.rinse_cup(capped_palette_repo, Counter())
+        return next(cap for cap in scene.caps(capped_palette_repo, np.eye(4), Counter()) if cap["slot"] == slot)
 
     present, absent = read_cup(True), read_cup(False)
     assert absent["state"] == "absent" and absent["height"] == 0.0
@@ -92,6 +88,78 @@ def test_unled_label_column_needs_no_leader_dimensions():
     assert rows == [("L1 L2 empty", None)]
     assert points.shape == (1, 3)
     assert leaders == {}
+
+
+def test_demo_frames_the_whole_d555_boom_panel_and_worktable():
+    import itertools
+    import re
+
+    from tatbot_contracts.overhead import placed
+
+    rust = (REPO / "rust/visiond/src/rerun_viewer.rs").read_text()
+    for key in ("eye", "look_at"):
+        value = re.search(rf"const DEMO_{key.upper()}: .*? = (.*?);", rust)
+        assert tuple(json.loads(value[1])) == scene.DEMO_VIEW[key]
+
+    corners = np.asarray(list(itertools.product((-0.5, 0.5), repeat=3)))
+    pane = np.asarray(scene.DEMO_VIEW["pane_px"])
+    # The demo frames the work surface and its mount. The room extends past the viewport.
+    subject = {part["id"] for part, _ in placed(REPO, None)} | {"lower_table_top"}
+    assert {"hero_clamp", "hero_elbow", "panel_back", "d555_body"} <= subject
+    for part, pose in placed(REPO, None, table=True):
+        if part["id"] not in subject:
+            continue
+        subject.remove(part["id"])
+        size = part.get("size_m") or [2 * part["radius_m"], 2 * part["radius_m"], part["height_m"]]
+        pixels, depth = scene.to_screen(scene.transform(pose, corners * size))
+        assert np.all(depth > 0), part["id"]
+        assert np.all((pixels >= 16) & (pixels <= pane - 16)), part["id"]
+    assert not subject
+
+
+def test_label_column_stays_readable_under_touch_moved_eye(capped_palette_repo):
+    pose = np.eye(4)
+    pose[:3, 3] = [0.15, 0.35, 0.03]
+    caps = scene.caps(capped_palette_repo, pose, Counter())
+    assert len(caps) >= 4
+    marks = scene.transform(pose, [c["rim"] + [0.0, 0.0, scene.CAP_LABELS["lift_m"]] for c in caps])
+    led = [(f"{c['alias']} black ≥100% · 0 dips", i) for i, c in enumerate(caps[:4])]
+    rows, points, _ = scene.label_column(marks, led, ["L1 L2 empty", "S1 S2 absent"], scene.CAP_FOOTNOTE)
+    widths = np.array([scene.label_px(text) for text, _ in rows])
+    eye0 = np.asarray(scene.DEMO_VIEW["eye"], float)
+    look = np.asarray(scene.DEMO_VIEW["look_at"], float)
+    offset = eye0 - look
+    radius = float(np.linalg.norm(offset))
+    az0, el0 = float(np.arctan2(offset[1], offset[0])), float(np.arcsin(offset[2] / radius))
+    for yaw_deg in (-30, -15, 0, 15, 30):
+        for pitch_deg in (-15, 0, 15):
+            az, el = az0 + np.radians(yaw_deg), el0 + np.radians(pitch_deg)
+            eye = look + radius * np.array([np.cos(el) * np.cos(az), np.cos(el) * np.sin(az), np.sin(el)])
+            view = {**scene.DEMO_VIEW, "eye": tuple(eye)}
+            px_lbl, _ = scene.to_screen(points, view)
+            px_mrk, _ = scene.to_screen(marks, view)
+            assert float(np.min(np.diff(np.sort(px_lbl[:, 1])))) >= scene.CAP_LABELS["box_px"]
+            assert float(np.min(px_mrk[:, 0]) - np.max(px_lbl[:, 0] + widths / 2)) >= 0.0
+
+
+def test_capless_palette_clears_cap_layers(tmp_path):
+    import palette_fit
+
+    repo = copy_palettes(tmp_path / "repo")   # its calib/ in tmp_path
+    (repo / "urdf/meshes").symlink_to(REPO / "urdf/meshes")
+    (repo / "config/palette_load.yaml").write_text("schema_version: 1\nslots: {}\n")
+    (repo / "config/inks.yaml").symlink_to(REPO / "config/inks.yaml")
+    palette_fit.fit(repo, "ultrasound_palette_v1")
+    pose = np.eye(4)
+    caps = scene.caps(repo, pose, Counter({"rinse_cup": 1}))
+    assert caps == []
+    layers = scene.palette_layers(caps, pose)
+    for name in ("bodies", "caps", "ink"):
+        assert layers[name][1]["centers"] == []
+    assert layers["marks"][1]["positions"] == []
+    assert layers["labels"][1]["positions"].shape == (0, 3)
+    assert layers["labels"][1]["labels"] == []
+    assert layers["leaders"][1]["strips"] == []
 
 
 @pytest.mark.parametrize("ended_at", ["1970-01-01T00:00:02.750Z", "1970-01-01T01:00:02.750+01:00"])
@@ -274,3 +342,25 @@ def test_draw_state_exposes_page_constellation(tmp_path):
     state = scene.DrawState(tmp_path, {"page": {"kind": "constellation", "constellation": cfg}}, "xarm")
     assert state.page_kind == "constellation"
     assert state.page_constellation == cfg
+
+
+def test_shared_overhead_matches_the_installed_reference_and_export():
+    from tatbot_contracts.overhead import placed
+
+    rig = json.loads((REPO / "config/studio-scene.json").read_text())["rig"]
+    if (REPO / "config/sim2/overhead-rig.json").is_file():
+        import export_studio_scene
+
+        generated = export_studio_scene.build_contract()["rig"]
+        for key in ("lower_table", "overhead", "palette_caps", "palette_revision", "palette_size_m"):
+            assert rig[key] == json.loads(json.dumps(generated[key]))
+
+    parts = {part["id"]: pose for part, pose in placed(REPO, None, table=True)}
+    for part in rig["overhead"]["boom_parts"]:
+        np.testing.assert_allclose(parts[part["id"]][:3, 3], part["center_m"], atol=1e-7)
+    assert parts["panel_diffuser"][2, 3] > parts["d555_body"][2, 3]
+    assert parts["panel_diffuser"][2, 2] < 0
+    far = np.eye(4)
+    far[2, 3] = 2
+    with pytest.raises(ValueError, match="boom reach"):
+        list(placed(REPO, far))

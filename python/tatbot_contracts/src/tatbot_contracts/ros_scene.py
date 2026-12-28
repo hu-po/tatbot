@@ -17,7 +17,7 @@ ledger rows as the replay clock reaches them.
             drawn.svg, whose lines are on the page each stroke used, a corrected stroke's line here is on the print,
             with nearby constellation stickers cut to the design's frame
   palette   the newest eligible station fix, from the draw run or a ros-station run, corrected by the station touch
-            when usable. Cap rims use the support frames in urdf/palette.urdf and dimensions in config/palette.yaml.
+            when usable. Cap rims use the support frames in the fitted palette's URDF and dimensions in config/palette.yaml.
             Cap states and levels come from the deployed config/palette_load.yaml. The ledger supplies dip counts.
             Each cap carries a mark over its rim. The label column gives each loaded or highlighted cap its own
             row and groups the rest. The print takes the arm's colour and its tag uses a textured quad.
@@ -53,8 +53,8 @@ CAP_RGB = {"loaded": (0x2E, 0xCC, 0x71), "empty": (0x7F, 0x8C, 0x8D), "absent": 
 CAP_BODY_RGBA = (235, 232, 222, 90)
 CUP_BODY_RGBA = (200, 225, 240, 70)
 ARM_MATERIAL = "xarm/Black"          # the palette and rinse holder share this material from the robot URDF
-TAG_LIFT_M = 0.003                   # a tag's quad out of its face: the right arm's measured wrist tags lie up to 2.4 mm
-                                     # inside its nominal printed carrier (2026-10-19), which hid all but a sliver of them
+TAG_LIFT_M = 0.0008                  # the palette's and rinse holder's tag quads out of their seats; the arm's URDF
+                                     # already lifts its own (scripts/lib/hub_layout.py)
 
 
 # --- geometry -------------------------------------------------------------------------------------------------------
@@ -627,13 +627,6 @@ def is_tag_quad(path) -> bool:
     return Path(path).name == "tag.glb" and Path(path).parent.parent.name == "tags"
 
 
-def _out_of_face(pose) -> np.ndarray:
-    """A tag quad's pose TAG_LIFT_M along its own +z, out of the face it is stuck on."""
-    lifted = np.array(pose, float)
-    lifted[:3, 3] += lifted[:3, 2] * TAG_LIFT_M
-    return lifted
-
-
 def _materials(root) -> dict[str, str]:
     return {m.get("name"): m.find("color").get("rgba") for m in root.findall("material") if m.find("color") is not None}
 
@@ -671,8 +664,6 @@ def _visual(link: str, k: int, visual, materials: dict, base_dir, packages) -> d
     if shape is not None and shape.tag == "mesh":
         path = mesh_path(shape.get("filename", ""), base_dir, packages)
         scale = [float(v) for v in (shape.get("scale") or "1 1 1").split()]
-        if path and is_tag_quad(path):
-            out["link_from_visual"] = _out_of_face(pose)
         return {**out, "kind": "mesh", "path": path, "scale": scale} if path and path.is_file() else None
     if shape is not None and shape.tag == "cylinder":
         return {**out, "kind": "cylinder", "radius": float(shape.get("radius")), "length": float(shape.get("length"))}
@@ -682,7 +673,7 @@ def _visual(link: str, k: int, visual, materials: dict, base_dir, packages) -> d
 def urdf_visuals(urdf_path, packages=None, rgba=None) -> list[dict]:
     """Every link's mesh and cylinder visuals (collision geometry ignored; a mesh not found on disk is left out):
     {link, name, kind, link_from_visual, rgba, path + scale | radius + length}. rgba: the colour of a visual that names
-    none. A tag's quad (is_tag_quad) is moved out of its face (TAG_LIFT_M)."""
+    none."""
     root = ET.parse(urdf_path).getroot()
     materials = _materials(root)
     out = []
@@ -715,8 +706,10 @@ def cylinders(visuals) -> dict[str, dict]:
 def _tagged_visuals(repo: Path, robot_urdf, urdf: Path, target_name: str, link: str, tag_pose) -> list[dict]:
     target = json.loads((repo / "config" / "fiducials.json").read_text())["targets"][target_name]
     path = repo / "urdf" / tag_asset(target["family"], target["ids"][0], target["edge_m"])
+    lifted = np.array(tag_pose, float)
+    lifted[:3, 3] += lifted[:3, 2] * TAG_LIFT_M
     tag = {"link": link, "name": f"tag_{target['ids'][0]}", "kind": "mesh", "rgba": None, "path": path,
-           "scale": [1.0, 1.0, 1.0], "link_from_visual": _out_of_face(tag_pose)}
+           "scale": [1.0, 1.0, 1.0], "link_from_visual": lifted}
     return urdf_visuals(urdf, rgba=material_rgba(robot_urdf)) + ([tag] if path.is_file() else [])
 
 
@@ -727,8 +720,9 @@ def palette_visuals(repo, robot_urdf) -> list[dict]:
     from tatbot_motion import station
 
     repo = Path(repo)
-    urdf = repo / "urdf" / "palette.urdf"
-    return _tagged_visuals(repo, robot_urdf, urdf, "palette", "palette_root", station.palette_from_tag(urdf))
+    urdf = station.fitted_palette_urdf(repo)
+    return _tagged_visuals(repo, robot_urdf, urdf, station.palette_target(urdf), "palette_root",
+                           station.palette_from_tag(urdf))
 
 
 def palette_pose(repo, arm: str, fix_path, touch_path=None) -> dict:
@@ -738,7 +732,7 @@ def palette_pose(repo, arm: str, fix_path, touch_path=None) -> dict:
     from tatbot_motion import rinse, station
 
     fix = station.StationFix.from_dict(json.loads(Path(fix_path).read_text()))
-    urdf = Path(repo) / "urdf" / "palette.urdf"
+    urdf = station.fitted_palette_urdf(Path(repo))
     try:
         touch = station.load_touch(arm, touch_path)
         pose = station.touched_palette(touch, fix, tool_id=touch.tool_id, tcp_m=touch.tcp_m,
@@ -799,22 +793,20 @@ def caps(repo, base_from_palette, dips: Counter) -> list[dict]:
     recorded at load), fill (level over the inner depth), dips (the run's from it), text (its label), brief (the
     status board's)}. The DEPLOYED repo's palette load; never the simulator's ink volume model."""
     import ink_spec
-    import yaml
     from tatbot_motion import station
 
     repo = Path(repo)
     load = ink_spec.load_palette_load(repo)
     inks = ink_spec.load_inks(repo)
-    sizes = yaml.safe_load((repo / "config" / "palette.yaml").read_text())
-    rims = station.inkcap_rims(repo / "urdf" / "palette.urdf", repo / "config" / "palette.yaml",
-                               base_from_palette=base_from_palette)
-    return [_cap(slot, rim, radius, sizes["sizes"][sizes["slots"][slot]["size"]], load.get(slot), inks, dips[slot])
+    urdf, palette = station.palette_files(repo)
+    rims = station.inkcap_rims(urdf, palette, base_from_palette=base_from_palette)
+    return [_cap(slot, rim, radius, palette["sizes"][palette["slots"][slot]["size"]], load.get(slot), inks, dips[slot])
             for slot, rim, radius in rims]
 
 
 # The Demo scene's default eye (rust/visiond/src/rerun_viewer.rs DEMO_EYE and DEMO_LOOK_AT, z up; keep in step) in the
 # arm base, Rerun's 55° vertical field of view, and the station's Scene pane under its title bar, pixels.
-DEMO_VIEW = {"eye": (0.44, 0.68, 0.60), "look_at": (0.24, 0.10, 0.15), "fov_y_deg": 55.0, "pane_px": (860.0, 642.0)}
+DEMO_VIEW = {"eye": (0.45, 0.84, 0.62), "look_at": (0.35, 0.02, 0.12), "fov_y_deg": 55.0, "pane_px": (860.0, 642.0)}
 # The caps' labels, laid out in the Demo eye's pixels as the station draws a label (1.35 px/pt: Xft.dpi 144 times the
 # viewer's zoom 0.9): Rerun centres a label's box on its point, the box's top `top_px` under it, `box_px` high, its text
 # `em_px` an em (label_px) and `pad_px` a side. At the Scene's scale the palette's seventeen caps sit only millimetres
@@ -823,8 +815,8 @@ DEMO_VIEW = {"eye": (0.44, 0.68, 0.60), "look_at": (0.24, 0.10, 0.15), "fov_y_de
 # or tilts it 15° at the same zoom; `tatbot viewer reset` brings the eye back. Each cap's mark stands `lift_m` over its
 # rim, clear of the D555 cloud, which lies on the caps' tops; the column stands `toward_eye_m` nearer the eye, so its
 # leaders clear it too.
-CAP_LABELS = {"lift_m": 0.02, "toward_eye_m": 0.06, "em_px": 17.0, "pad_px": 6.0, "top_px": 1.5, "box_px": 30.0,
-              "gap_px": 48.0, "pitch_px": 48.0, "end_px": 6.0, "stub_px": 12.0, "margin_px": 8.0}
+CAP_LABELS = {"lift_m": 0.02, "toward_eye_m": 0.02, "em_px": 17.0, "pad_px": 6.0, "top_px": 1.5, "box_px": 30.0,
+              "gap_px": 124.0, "pitch_px": 54.0, "end_px": 6.0, "stub_px": 12.0, "margin_px": 8.0}
 CAP_FOOTNOTE = "≥ level as recorded at load"
 MARK_RADII = {"next": -4.0, "loaded": -3.5, "unknown": -3.0, "empty": -2.0, "absent": -2.0}   # UI points
 
@@ -890,9 +882,9 @@ def label_column(marks, led, rest, footnote: str | None, view=DEMO_VIEW, layout=
     shift_down = margin - y.min()
     y += max(shift_up, shift_down)   # into the pane, the top first
     widths = np.array([label_px(text, layout) for text, _ in rows])
-    right_edge = pixels[:, 0].min() - layout["gap_px"]
     near_depth = depth.mean() - layout["toward_eye_m"]
     max_width = widths.max()
+    right_edge = max(layout["margin_px"] + max_width, pixels[:, 0].min() - layout["gap_px"])
     label_xy = np.column_stack([np.full(len(rows), right_edge - max_width / 2),
                                 y - layout["top_px"] - layout["box_px"] / 2])
     points = from_screen(label_xy, near_depth, view)
@@ -971,7 +963,9 @@ def palette_layers(caps: list[dict], base_from_palette, highlight: str | None = 
     pose = np.asarray(base_from_palette, float)
     marks = [c["rim"] + [0.0, 0.0, CAP_LABELS["lift_m"]] for c in caps]
     led, rest = _cap_label_rows(caps, highlight)
-    rows, points, leaders = label_column(transform(pose, marks), led, list(rest), CAP_FOOTNOTE)
+    rows, points, leaders = (
+        label_column(transform(pose, marks), led, list(rest), CAP_FOOTNOTE) if marks else ([], np.empty((0, 3)), {})
+    )
     to_palette = np.linalg.inv(pose)
     return {
         "bodies": _bodies([c for c in caps if c["height"] > 0], CAP_BODY_RGBA),
@@ -1056,7 +1050,7 @@ def wrist_depth(frames: dict, max_width: int = 320, range_m=WRIST_RANGE_M) -> di
     depth[(depth < range_m[0] / units) | (depth > range_m[1] / units)] = 0
     # RealSense centres pixel zero at 0, Rerun at 0.5. Slicing keeps source pixels 0, step, 2*step, ...
     principal = [((k[key] + 0.5) * scale - 0.5) / step + 0.5 for key in ("ppx", "ppy")]
-    return {"stamp_ns": int(metadata["timestamps"]["normalized_unix_ns"]), "ros_frame": attributes["ros_frame"],
+    return {"stamp_ns": int(metadata["timestamps"]["normalized_unix_ns"]), "ros_frame": attributes.get("ros_frame", "world"),
             "depth": depth, "focal": [k["fx"] * scale / step, k["fy"] * scale / step],
             "principal": principal, "meter": 1.0 / units, "source_size": (width, height), "step": step}
 
@@ -1129,7 +1123,7 @@ def _wrist_rgb(frames: dict, decode):
         return None
     try:
         rgb = decode(bytes(frames[name][2]))
-    except Exception:  # noqa: BLE001  (a bad JPEG costs the colours, never the cloud)
+    except Exception:
         return None
     if rgb is None or getattr(rgb, "ndim", 0) != 3 or rgb.shape[2] != 3 or 0 in rgb.shape[:2]:
         return None

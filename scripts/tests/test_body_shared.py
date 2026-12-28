@@ -41,6 +41,40 @@ def cache_fixture(tmp_path):
     return spec, path, cache
 
 
+def _rewrite_readonly(path: Path, payload: bytes) -> None:
+    path.chmod(0o644)
+    path.write_bytes(payload)
+    path.chmod(0o444)
+
+
+def _corrupt_cache(cache: Path, tmp_path: Path, monkeypatch, case: str) -> Path:
+    asset = cache / "data.bin"
+    if case == "ancestor_symlink":
+        (tmp_path / "link").symlink_to(tmp_path, target_is_directory=True)
+        return tmp_path / "link/cache"
+    if case == "permissions":
+        original = Path.open
+        monkeypatch.setattr(
+            Path, "open",
+            lambda file, *a, **kw: (_ for _ in ()).throw(PermissionError("synthetic read refusal"))
+            if file == asset else original(file, *a, **kw),
+        )
+        return cache
+    actions = {
+        "missing": asset.unlink,
+        "extra": (cache / "extra").touch,
+        "symlink": lambda: (asset.unlink(), asset.symlink_to(tmp_path / "source/data.bin")),
+        "fifo": lambda: (asset.unlink(), os.mkfifo(asset)),
+        "writable": lambda: asset.chmod(0o644),
+        "writable_metadata": lambda: (cache / body.METADATA).chmod(0o644),
+        "size": lambda: _rewrite_readonly(asset, b"X"),
+        "digest": lambda: _rewrite_readonly(asset, b"X" * 21),
+        "metadata": lambda: _rewrite_readonly(cache / body.METADATA, b'{"schema":1,"schema":2}'),
+    }
+    actions[case]()
+    return cache
+
+
 @pytest.mark.parametrize("case,code", [
     ("missing", "body_asset_missing"),
     ("extra", "body_asset_path_denied"),
@@ -56,38 +90,7 @@ def cache_fixture(tmp_path):
 ])
 def test_bootstrap_and_audit_refuse_bad_cache_bytes(cache_fixture, tmp_path, monkeypatch, case, code):
     _, path, cache = cache_fixture
-    asset = cache / "data.bin"
-    if case == "missing":
-        asset.unlink()
-    elif case == "extra":
-        (cache / "extra").touch()
-    elif case == "symlink":
-        asset.unlink()
-        asset.symlink_to(tmp_path / "source/data.bin")
-    elif case == "ancestor_symlink":
-        (tmp_path / "link").symlink_to(tmp_path, target_is_directory=True)
-        cache = tmp_path / "link/cache"
-    elif case == "fifo":
-        asset.unlink()
-        os.mkfifo(asset)
-    elif case.startswith("writable"):
-        (cache / body.METADATA if case == "writable_metadata" else asset).chmod(0o644)
-    elif case in {"size", "digest"}:
-        asset.chmod(0o644)
-        asset.write_bytes(b"X" if case == "size" else b"X" * 21)
-        asset.chmod(0o444)
-    elif case == "metadata":
-        metadata = cache / body.METADATA
-        metadata.chmod(0o644)
-        metadata.write_bytes(b'{"schema":1,"schema":2}')
-        metadata.chmod(0o444)
-    else:
-        original = Path.open
-        def denied(file, *args, **kwargs):
-            if file == asset:
-                raise PermissionError("synthetic read refusal")
-            return original(file, *args, **kwargs)
-        monkeypatch.setattr(Path, "open", denied)
+    cache = _corrupt_cache(cache, tmp_path, monkeypatch, case)
     with pytest.raises((body.BodyCacheError, OSError)):
         body.audit(path, cache)
 

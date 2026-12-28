@@ -99,12 +99,14 @@ def test_inks_file_puts_water_in_a_large_cap_and_the_most_line_next(tmp_path):
     arts = []
     for ink in ("golden_yellow", "true_black"):
         art = tmp_path / f"{ink}.json"
-        art.write_text(json.dumps({"content_sha256": ink[0] * 64}))
+        pen = ink if ink == "true_black" else ink.replace("_", "-")
+        art.write_text(json.dumps({"content_sha256": ink[0] * 64, "program": {"inks": [{"id": pen}]}}))
         arts.append((Layer(ink, "solid", None, 0.0, 0.0), art))
     text = acquire.inks_file(tmp_path / "inks.yaml", arts, {"golden_yellow": 100.0, "true_black": 900.0},
                              "lutin-3rl-bugpin").read_text()
     assert text.index("- id: true_black") < text.index("- id: golden_yellow")
     assert "slot: inkcap_large_2" in text.split("- id: golden_yellow")[0]
+    assert "pen_id: true_black" in text  # Shade keeps the catalogue ID on its acquired pen.
     assert text.count("slot: rinse_cup") == 2 and "pen_id: golden-yellow" in text
 
 
@@ -117,7 +119,7 @@ def test_inks_file_breaks_equal_line_length_ties_deterministically(tmp_path):
     arts = []
     for k, ink in enumerate(inks):
         art = tmp_path / f"{ink}.json"
-        art.write_text(json.dumps({"content_sha256": f"{k}" * 64}))
+        art.write_text(json.dumps({"content_sha256": f"{k}" * 64, "program": {"inks": [{"id": ink}]}}))
         arts.append((ink, str(art)))
     script = (
         "import json, sys, yaml; from pathlib import Path; from types import SimpleNamespace; "

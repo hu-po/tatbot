@@ -102,5 +102,10 @@ def test_plan_stipple_executes_fast_short_hops_on_curved_scalp_dome():
     # Batched short-hop planning is significantly faster than individual full-retract strokes,
     # even with separate zero-twist normal pull-out, in-air lateral hop, and normal plunge legs.
     marginal_s = (traj.t[-1] - traj_1.t[-1]) / (len(dots) - 1)
-    assert marginal_s < 6.5, f"marginal dot time too slow: {marginal_s:.2f} s/dot"
+    assert marginal_s < 3.5, f"marginal dot time too slow: {marginal_s:.2f} s/dot"
     assert traj.t[-1] < traj_1.t[-1] * len(dots) * 0.75
+    assert traj.axis is not None and traj.dq_dh is not None
+    from tatbot_motion import trim
+
+    trimmed = trim.compose(traj, trim.Trim(0.0005))
+    assert abs(trimmed.info["trim"].end_m - 0.0005) < 1e-9

@@ -199,7 +199,7 @@ def start(workflow: str, args: argparse.Namespace | None = None, *, connect: str
     .rrd; passing both to `start()` writes and streams (`set_sinks`), though `add_sink_args` makes
     the CLI flags mutually exclusive. Nothing here ever spawns a viewer.
     """
-    import rerun as rr  # noqa: PLC0415  (after argparse so --help needs no SDK)
+    import rerun as rr
 
     if args is not None:
         connect = connect or getattr(args, "connect", None)
@@ -232,7 +232,7 @@ def start(workflow: str, args: argparse.Namespace | None = None, *, connect: str
             # Which way is up for the 3D view. Some rerun/numpy ABI pairs reject
             # this one batch type; nothing else depends on it.
             rr.log("/", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
-        except Exception as error:  # noqa: BLE001
+        except Exception as error:
             print(f"  (view-coordinates hint skipped: {error})")
     return rr
 
@@ -240,7 +240,7 @@ def start(workflow: str, args: argparse.Namespace | None = None, *, connect: str
 def forward_file(path: str | os.PathLike, connect: str, recording_id: str) -> None:
     """Stream a recorded .rrd into the fleet viewer as `recording_id`, data only: no
     producer rows of its own, nothing but the file and the recording's shared name."""
-    import rerun as rr  # noqa: PLC0415
+    import rerun as rr
 
     rr.init(APP_ID, recording_id=recording_id)
     rr.connect_grpc(connect)
@@ -260,7 +260,7 @@ def watch_sink(say=print, *, exit_code: int = 0, period_s: float = 5.0, recordin
     import threading
 
     if recording is None:
-        import rerun as rr  # noqa: PLC0415
+        import rerun as rr
 
         recording = rr.get_global_data_recording()
 
@@ -343,7 +343,7 @@ class HubStatics:
 def set_capture_time(t_ns: int) -> None:
     """Stamp the shared wall-clock timeline (nanoseconds since the epoch)."""
     import numpy as np
-    import rerun as rr  # noqa: PLC0415
+    import rerun as rr
 
     rr.set_time(TIMELINE, timestamp=np.datetime64(int(t_ns), "ns"))
 

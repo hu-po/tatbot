@@ -1,0 +1,401 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Scan Report</title>
+<style>
+/* Written by ros/tatbot_bringup/scripts/scan_report.py (`tatbot ros scan-report`), and shown by the kiosk's History
+   button. Laid out for the kiosk's portrait touchscreen: the verdict, the 3D scene, one 2D view, the timeline, all on
+   one screen. A wide window puts the two views side by side. */
+:root {
+  color-scheme: dark;
+  --bg: #07090e; --panel: #0d121a; --raised: #141b26; --line: #2d3b50;
+  --fg: #eef2f8; --muted: #9aa7b9; --contact: #c7b4fb; --good: #22c55e; --weak: #f59e0b; --bone: #ffb020;
+  --muscle: #5ad278; --vessel: #ddd1fd;
+  --draw: #e0a63a; --move: #3a4b55; --stop: #ef4444;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+[hidden] { display: none !important; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 16px/1.4 var(--sans); }
+body {
+  padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+}
+main {
+  height: 100%; min-height: 720px; display: grid; gap: 12px;
+  grid-template: "head" auto "scene" minmax(0, 1.15fr) "flat" minmax(0, 1fr) "time" auto / minmax(0, 1fr);
+}
+@media (min-width: 1000px) and (min-aspect-ratio: 1/1) {
+  main { min-height: 560px; grid-template: "head head" auto "scene flat" minmax(0, 1fr) "time time" auto / minmax(0, 1.4fr) minmax(0, 1fr); }
+}
+header { grid-area: head; max-height: 42vh; overflow: auto; }
+#verdict { margin: 0; font-size: 22px; line-height: 1.25; font-weight: 600; text-wrap: balance; }
+#verdict::before { content: ""; display: inline-block; width: 14px; height: 14px; margin-right: 10px; border-radius: 50%; background: var(--muted); }
+#verdict[data-grade="good"]::before { background: var(--good); }
+#verdict[data-grade="weak"]::before { background: var(--weak); }
+#facts { margin: 4px 0 0; color: var(--muted); }
+details { margin-top: 4px; color: var(--muted); }
+summary { min-height: 40px; display: flex; align-items: center; width: max-content; cursor: pointer; color: var(--fg); text-decoration: underline; text-underline-offset: 4px; }
+details dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 0; }
+details dd { margin: 0; color: var(--fg); overflow-wrap: anywhere; }
+.pane { position: relative; min-height: 0; min-width: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+#scene { grid-area: scene; }
+#view { display: block; width: 100%; height: 100%; touch-action: none; }
+.over { position: absolute; left: 10px; right: 10px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; pointer-events: none; }
+.over > * { pointer-events: auto; }
+.over.top { top: 10px; } .over.bottom { bottom: 10px; }
+button {
+  min-height: 48px; min-width: 48px; padding: 0 16px; border-radius: 10px; border: 1px solid var(--line);
+  background: var(--raised); color: var(--fg); font: 600 16px var(--sans); cursor: pointer; touch-action: manipulation; user-select: none;
+}
+button[aria-pressed="true"] { border-color: var(--contact); color: var(--contact); }
+button:focus-visible, input:focus-visible, summary:focus-visible { outline: 2px solid var(--contact); outline-offset: 2px; }
+.slide { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 0 14px; border-radius: 10px; background: color-mix(in srgb, var(--raised) 88%, transparent); color: var(--muted); }
+.slide input { width: 180px; height: 48px; accent-color: var(--contact); touch-action: none; }
+.slide output { color: var(--fg); font-variant-numeric: tabular-nums; min-width: 5ch; }
+#flat { grid-area: flat; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
+#flat > nav { display: flex; gap: 8px; padding: 10px; }
+#flat > nav button { flex: 1; }
+.canvasbox { min-height: 0; padding: 0 10px; }
+#plane { display: block; width: 100%; height: 100%; object-fit: contain; }
+.below { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 48px; padding: 0 14px 8px; color: var(--muted); }
+.below .slide { flex: 1; background: none; padding: 0; } .below .slide input { flex: 1; }
+#time { grid-area: time; padding: 10px; display: grid; gap: 10px; }
+.track { position: relative; height: 84px; }
+#track { position: absolute; inset: 0; width: 100%; height: 100%; }
+#scrub { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: ew-resize; touch-action: none; }
+.track:focus-within { outline: 2px solid var(--contact); outline-offset: 2px; border-radius: 6px; }
+.keys { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+#now { margin-left: auto; text-align: right; font-variant-numeric: tabular-nums; }
+#now small { display: block; color: var(--muted); font-size: 14px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1 id="verdict"></h1>
+    <p id="facts"></p>
+    <details><summary>Scan strategy and evidence</summary><dl id="strategy"></dl></details>
+    <details><summary>Details</summary><dl id="readings"></dl></details>
+  </header>
+
+  <section class="pane" id="scene" aria-label="3D view">
+    <canvas id="view"></canvas>
+    <div class="over top" id="layers" role="group" aria-label="Layers"></div>
+    <div class="over bottom">
+      <label class="slide" id="levelbox" hidden>Echoes above <input id="level" type="range" min="4" max="200"><output id="levelout"></output></label>
+      <button type="button" id="center">Center</button>
+    </div>
+  </section>
+
+  <section class="pane" id="flat" aria-label="2D view">
+    <nav id="modes" aria-label="Which plane"></nav>
+    <div class="canvasbox"><canvas id="plane"></canvas></div>
+    <div class="below"><span id="caption"></span><button type="button" id="labels" aria-pressed="true">Labels</button><label class="slide" id="cutbox" hidden><span id="cutname"></span><input id="cut" type="range" min="0"><output id="cutout"></output></label></div>
+  </section>
+
+  <section class="pane" id="time" aria-label="Timeline">
+    <div class="track"><canvas id="track"></canvas><input id="scrub" type="range" min="0" step="0.01" aria-label="Seconds into the run"></div>
+    <div class="keys">
+      <button type="button" id="play">Play</button>
+      <button type="button" id="prev" aria-label="Previous picture">◀</button>
+      <button type="button" id="next" aria-label="Next picture">▶</button>
+      <button type="button" id="speed" aria-label="Playback speed">1×</button>
+      <button type="button" id="best">Best contact</button>
+      <div id="now"></div>
+    </div>
+  </section>
+</main>
+
+<script type="application/json" id="report">__REPORT_DATA__</script>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.185.1/build/three.module.min.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.185.1/examples/jsm/"}}</script>
+<script type="module">
+const $ = id => document.getElementById(id);
+const D = JSON.parse($("report").textContent), R = D.rows, N = R.length, T_END = D.t_end, PIC = D.picture, S = D.summary;
+const bytes = b => Uint8Array.from(atob(b), c => c.charCodeAt(0));
+const colour = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const best = R.reduce((b, r, i) => r.frac > R[b].frac ? i : b, 0);
+
+/* A touch that wobbles a few pixels loses its click in the kiosk's browser: act on the release instead. */
+function tap(el, act) {
+  let from = null;
+  el.addEventListener("pointerdown", e => { from = e.isPrimary && !e.button ? [e.clientX, e.clientY] : null; });
+  el.addEventListener("pointerup", e => { if (from && Math.hypot(e.clientX - from[0], e.clientY - from[1]) < 14) act(); from = null; });
+  el.addEventListener("click", e => { if (!e.detail) act(); });          // the keyboard
+}
+
+// ---------- words ----------
+for (const [topic, words] of S.reasoning || []) {
+  const dt = document.createElement("dt"), dd = document.createElement("dd");
+  dt.textContent = topic; dd.textContent = words; $("strategy").append(dt, dd);
+}
+document.title = `Scan ${D.run_id}`;
+const trial = S.strategy?.comparison;
+const sim = trial && S.strategy.synthetic ? "Simulated · " : "";
+$("verdict").textContent = sim + S.verdict.text; $("verdict").dataset.grade = S.verdict.grade;
+$("facts").textContent = [D.started && new Date(D.started).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }),
+  trial ? (trial.delta ? "Score changes by plane " + trial.delta.map(d => (d > 0 ? "+" : "") + d.toFixed(2)).join(" / ") : "No paired score")
+    : `${Math.round(S.coupled_s)} s of contact in ${Math.round(S.seconds)} s`, S.area_cm2 && `${S.area_cm2} cm² scanned`, S.block && S.block.text,
+  trial ? (trial.diameter_mm || 5) + " mm tube at " + S.strategy.target_mm + " mm" : S.bone_frames ? `bone in ${S.bone_frames} pictures` : "no bone found"].filter(Boolean).join(" · ");
+for (const [k, v] of [["Run", D.run_id], ["Probe", `${D.tool || "unknown"}, ${D.head.kind} head, ${D.head.depth_mm.toFixed(0)} mm deep${D.pad_mm ? `, on a ${D.pad_mm} mm gel pad` : ""}`],
+  ["Pictures", `${S.frames.toLocaleString()} recorded, ${N.toLocaleString()} here, ${S.coupled_frames.toLocaleString()} in contact`],
+  ["Most lines at once", `${S.peak_lines} of ${S.lines}`],
+  ["Echoes", trial ? "Contact is shown for saved bursts only. Presets are scored separately." : "Averaged where the probe touched, with the lens's own ringing removed. The picture is unfiltered."],
+  ["Labels", (S.labels_present && S.labels_present.length) ? S.labels_present.join(", ") : "none"],
+  ["Display", S.disclaimer || D.disclaimer || "Display labels only — not a medical diagnosis"],
+  ["Limb surface", D.surface ? `Overhead camera, ${D.surface.note}` : "No overhead view recorded"],
+  ["Timeline", "White: share of the face in contact. Purple: touching down. Amber: drawing. Red: error."]]) {
+  const dt = document.createElement("dt"), dd = document.createElement("dd"); dt.textContent = k; dd.textContent = v; $("readings").append(dt, dd);
+}
+
+// ---------- the volume: 0 = not scanned, else 1 + the mean echo level; x fastest, z up ----------
+let V = null;
+if (D.volume) {
+  const packed = new Blob([bytes(D.volume.levels)]).stream().pipeThrough(new DecompressionStream("gzip"));
+  const data = new Uint8Array(await new Response(packed).arrayBuffer()), [nx, ny, nz] = D.volume.shape;
+  const counts = new Uint32Array(256);
+  for (const v of data) counts[v]++;
+  let seen = data.length - counts[0], bright = 255;
+  for (let left = seen * .003; bright > 40 && (left -= counts[bright]) > 0; bright--);
+  V = { data, seen, nx, ny, nz, mm: D.volume.voxel_mm, o: D.volume.origin_mm, counts, bright };
+}
+
+// ---------- the 2D plane, which is also the 3D scene's textured plane ----------
+const plane = $("plane"), ink = plane.getContext("2d");
+const blob = new Blob([bytes(D.frames_blob)]);
+let mode = "picture", cur = -1, drawn = 0, labelsOn = !trial;
+$("labels").setAttribute("aria-pressed", labelsOn);
+const NOTE = S.disclaimer || D.disclaimer || "Display labels only — not a medical diagnosis";
+const KIND_COLOUR = { bone: "--bone", muscle: "--muscle", vessel: "--vessel" };
+const cut = { sweep: 0, above: 0 };
+const MODES = { picture: "Picture", ...(V && { sweep: "Along sweep", above: "From above" }) };
+if (V) {                                                                  // start each cut where most echo is
+  const sx = new Float64Array(V.nx), sz = new Float64Array(V.nz);
+  for (let k = 0, n = 0; k < V.nz; k++) for (let j = 0; j < V.ny; j++) for (let i = 0; i < V.nx; i++, n++) { const v = V.data[n]; if (v > 1) { sx[i] += v; sz[k] += v; } }
+  cut.sweep = sx.indexOf(Math.max(...sx)); cut.above = V.nz - 1 - sz.indexOf(Math.max(...sz));
+}
+function cutPlane() {
+  const above = mode === "above", w = above ? V.nx : V.ny, h = above ? V.ny : V.nz, at = cut[mode], img = new ImageData(w, h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const [i, j, k] = above ? [x, h - 1 - y, V.nz - 1 - at] : [at, x, h - 1 - y];
+    const v = V.data[i + V.nx * (j + V.ny * k)], p = 4 * (y * w + x), g = Math.min(255, (v - 1) / V.bright * 255);
+    img.data.set(v ? [g, g, g, 255] : [30, 24, 46, 255], p);
+  }
+  plane.width = w; plane.height = h; ink.putImageData(img, 0, 0);
+  const [x0, y0, z0] = V.o, x1 = x0 + w * V.mm, m = V.mm;
+  if (above) { const z = z0 + (V.nz - at - .5) * m, y1 = y0 + h * m; return [x0, y1, z, x1, y1, z, x1, y0, z, x0, y0, z]; }
+  const x = x0 + (at + .5) * m, y1 = y0 + w * m, z1 = z0 + h * m; return [x, y0, z1, x, y1, z1, x, y1, z0, x, y0, z0];
+}
+async function drawPlane() {
+  if (cur < 0) return;
+  const turn = ++drawn; let corners;
+  if (mode === "picture") {
+    const r = R[cur], picture = await createImageBitmap(blob.slice(r.span[0], r.span[0] + r.span[1], "image/jpeg"));
+    try {
+      if (turn !== drawn) return;                                          // a newer picture was asked for meanwhile
+      plane.width = PIC.w; plane.height = PIC.h; ink.drawImage(picture, 0, 0);
+    } finally {
+      picture.close();
+    }
+    ink.strokeStyle = colour("--bone"); ink.lineWidth = 2;
+    for (const s of r.bone) { ink.beginPath(); for (const [x, z] of s) ink.lineTo((x - PIC.x0) / PIC.pixel_mm, (z - PIC.z0) / PIC.pixel_mm); ink.stroke(); }
+    if (labelsOn) drawLabels(r.labels || []);
+    corners = r.corners;
+    const n = Math.round(r.frac * S.lines);
+    const mark = trial?.frames?.flatMap((v, i) => Object.entries(v).map(([phase, time]) =>
+      ({plane: i + 1, phase, time, result: trial.bursts[i][phase]}))).find(m => m.time === r.t);
+    const contact = n ? `${n} of ${S.lines} lines touching` : trial ? "Outside a saved burst" : "In air";
+    $("caption").textContent = mark
+      ? `Plane ${mark.plane} · ${mark.phase} · ${mark.result.visible ? "score " + mark.result.score.toFixed(2) : "unresolved"} · ${contact}`
+      : `${contact}${r.bone.length ? " · bone traced" : ""} · ${NOTE}`;
+  } else {
+    corners = cutPlane();
+    $("cutout").textContent = `${Math.round(mode === "above" ? -(V.o[2] + (V.nz - cut.above - .5) * V.mm) : V.o[0] + (cut.sweep + .5) * V.mm)} mm`;
+  }
+  world?.setPlane(corners);
+}
+function overlaps(a, b) { return !(a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1]); }
+function vesselBoxes(marks) {
+  return marks.filter(m => m.kind === "vessel").map(m => {
+    const r = Math.max(4, ((m.r_mm || 2) / PIC.pixel_mm) + 2);
+    return [m.z - r, m.x - r, m.z + r, m.x + r];
+  });
+}
+function placePill(text, x, z, placed, avoid) {
+  ink.font = `600 12px ${colour("--sans")}`;
+  const w = Math.min(ink.measureText(text).width + 12, PIC.w - 4), h = 18;
+  const slots = [[z - h - 4, x + 6], [z - h - 4, x - w - 6], [z + 6, x + 6], [z + 6, x - w - 6],
+                 [z - h / 2, x + 8], [z - h / 2, x - w - 8]];
+  for (const obstacles of [placed.concat(avoid), placed]) {
+    for (const [top, left] of slots) {
+      const box = [Math.max(1, Math.min(top, PIC.h - h - 12)), Math.max(1, Math.min(left, PIC.w - w - 1)), 0, 0];
+      box[2] = box[0] + h; box[3] = box[1] + w;
+      if (!obstacles.some(other => overlaps(box, other))) return box;
+    }
+  }
+  const top = Math.max(1, Math.min(z - h - 4, PIC.h - h - 12)), left = Math.max(1, Math.min(x + 6, PIC.w - w - 1));
+  return [top, left, top + h, left + w];
+}
+function drawLabels(marks) {
+  const avoid = vesselBoxes(marks), placed = [];
+  for (const m of marks.filter(item => item.kind === "vessel")) {
+    const r = Math.max(2, (m.r_mm || 2) / PIC.pixel_mm);
+    ink.strokeStyle = colour("--vessel"); ink.lineWidth = 1.5;
+    ink.beginPath(); ink.arc(m.x, m.z, r, 0, Math.PI * 2); ink.stroke();
+  }
+  for (const m of marks) {
+    const box = placePill(m.text, m.x, m.z, placed, avoid), tint = colour(KIND_COLOUR[m.kind] || "--fg");
+    placed.push(box);
+    ink.strokeStyle = tint; ink.fillStyle = "#0c0c10"; ink.lineWidth = 1.5;
+    ink.beginPath(); ink.moveTo(m.x, m.z); ink.lineTo(box[3] <= m.x ? box[3] : box[1], (box[0] + box[2]) / 2); ink.stroke();
+    ink.fillRect(box[1], box[0], box[3] - box[1], box[2] - box[0]);
+    ink.strokeRect(box[1] + 0.5, box[0] + 0.5, box[3] - box[1] - 1, box[2] - box[0] - 1);
+    ink.fillStyle = "#f5f5f5"; ink.fillText(m.text, box[1] + 6, box[0] + 13);
+  }
+}
+function setMode(m) {
+  mode = m;
+  for (const b of $("modes").children) b.setAttribute("aria-pressed", b.dataset.mode === m);
+  $("cutbox").hidden = m === "picture"; $("caption").hidden = m !== "picture"; $("labels").hidden = m !== "picture";
+  if (m !== "picture") { $("cutname").textContent = m === "above" ? "Depth" : "Across"; $("cut").max = (m === "above" ? V.nz : V.nx) - 1; $("cut").value = cut[m]; }
+  drawPlane();
+}
+for (const [m, name] of Object.entries(MODES)) { const b = document.createElement("button"); b.type = "button"; b.dataset.mode = m; b.textContent = name; $("modes").append(b); tap(b, () => setMode(m)); }
+$("cut").addEventListener("input", e => { cut[mode] = +e.target.value; drawPlane(); });
+tap($("labels"), () => { labelsOn = !labelsOn; $("labels").setAttribute("aria-pressed", labelsOn); drawPlane(); });
+
+// ---------- the 3D scene ----------
+async function makeWorld() {
+  const THREE = await import("three"), { OrbitControls } = await import("three/addons/controls/OrbitControls.js");
+  const canvas = $("view"), renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2)); renderer.setClearColor(0x0d121a, 1);
+  const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(38, 1, 1, 5000), controls = new OrbitControls(camera, canvas);
+  camera.up.set(0, 0, 1); controls.enableDamping = true;
+  const depth = D.head.depth_mm, line = c => new THREE.LineBasicMaterial({ color: c });
+  const geometry = p => new THREE.BufferGeometry().setAttribute("position", new THREE.BufferAttribute(p, 3));
+  function layer(name, object, on = true) {
+    if (!object) return;
+    const b = document.createElement("button"); b.type = "button"; b.textContent = name; $("layers").append(b); scene.add(object);
+    const set = v => { object.visible = v; b.setAttribute("aria-pressed", v); }; tap(b, () => set(!object.visible)); set(on);
+  }
+  let limb = null;
+  if (D.surface) {
+    const g = geometry(new Float32Array(bytes(D.surface.points).buffer)), rgb = D.surface.colour && bytes(D.surface.colour);
+    if (rgb) g.setAttribute("color", new THREE.BufferAttribute(rgb, 3, true));
+    limb = new THREE.Points(g, new THREE.PointsMaterial({ size: 2.2, vertexColors: !!rgb, color: rgb ? 0xffffff : 0xc9928a, transparent: true, opacity: .55, depthWrite: false }));
+  }
+  let echo = null;
+  if (V) {
+    echo = new THREE.Points(new THREE.BufferGeometry(), new THREE.PointsMaterial({ size: V.mm * 1.3, vertexColors: true, transparent: true, opacity: .6, depthWrite: false }));
+    const fill = floor => {
+      let n = 0; for (let v = floor + 2; v < 256; v++) n += V.counts[v];
+      const p = new Float32Array(3 * n), c = new Float32Array(3 * n); let q = 0;
+      V.data.forEach((v, at) => {
+        if (v < floor + 2) return;
+        const i = at % V.nx, j = Math.floor(at / V.nx) % V.ny, k = Math.floor(at / V.nx / V.ny), f = Math.min(1, v / V.bright);
+        p.set([V.o[0] + (i + .5) * V.mm, V.o[1] + (j + .5) * V.mm, V.o[2] + (k + .5) * V.mm], q); c.set([1, .55 + .45 * f, .1 + .9 * f * f], q); q += 3;
+      });
+      echo.geometry.dispose(); echo.geometry = geometry(p).setAttribute("color", new THREE.BufferAttribute(c, 3)); $("levelout").textContent = floor;
+    };
+    let floor = 10; for (let n = Infinity; floor < 200; floor++) { n = 0; for (let v = floor + 2; v < 256; v++) n += V.counts[v]; if (n < Math.min(120000, V.seen * .15)) break; }
+    $("levelbox").hidden = false; $("level").value = floor; fill(floor);
+    $("level").addEventListener("input", e => fill(+e.target.value));
+  }
+  const bones = R.flatMap(r => r.bone3d.flatMap(s => { const out = []; for (let k = 0; k + 5 < s.length; k += 3) out.push(...s.slice(k, k + 6)); return out; }));
+  layer("Limb", limb); layer("Echoes", echo);
+  layer("Bone", bones.length ? new THREE.LineSegments(geometry(new Float32Array(bones)), line(0xffb020)) : null);
+  layer("Path", new THREE.Line(geometry(new Float32Array(R.flatMap(r => r.face))), line(0x4b6472)));
+  const texture = new THREE.CanvasTexture(plane); texture.colorSpace = THREE.SRGBColorSpace;
+  const quad = geometry(new Float32Array(12)); quad.setAttribute("uv", new THREE.BufferAttribute(new Float32Array([0, 1, 1, 1, 1, 0, 0, 0]), 2)); quad.setIndex([0, 1, 2, 0, 2, 3]);
+  layer("Plane", new THREE.Mesh(quad, new THREE.MeshBasicMaterial({ map: texture, transparent: true, blending: THREE.AdditiveBlending, side: THREE.DoubleSide, depthWrite: false })));
+  const beam = new THREE.Line(geometry(new Float32Array(6)), line(0xc7b4fb)); scene.add(beam);
+  const face = new THREE.Mesh(new THREE.SphereGeometry(2, 16, 12), new THREE.MeshBasicMaterial({ color: 0xc7b4fb })); scene.add(face);
+  const grid = new THREE.GridHelper(200, 20, 0x2d3b50, 0x1e2837); grid.rotation.x = Math.PI / 2; grid.position.z = -depth - 5; scene.add(grid);
+  const center = () => {
+    const half = THREE.MathUtils.degToRad(camera.fov / 2), narrow = Math.min(half, Math.atan(Math.tan(half) * camera.aspect));
+    controls.target.set(0, 0, -depth / 2);
+    camera.position.copy(controls.target).addScaledVector(new THREE.Vector3(-.55, -.72, .42).normalize(), (depth * .5 + 22) / Math.sin(narrow));
+  };
+  tap($("center"), center);
+  let placed = false;
+  return {
+    setPlane(corners) {
+      quad.attributes.position.array.set(corners); quad.attributes.position.needsUpdate = true; quad.computeBoundingSphere();
+      texture.dispose(); texture.needsUpdate = true;                     // the canvas changes size between planes
+    },
+    setProbe({ face: f, beam: b }) {
+      face.position.set(...f); beam.geometry.attributes.position.array.set([...f, ...f.map((v, k) => v - 90 * b[k])]);
+      beam.geometry.attributes.position.needsUpdate = true; beam.geometry.computeBoundingSphere();
+    },
+    render() {
+      const w = canvas.parentElement.clientWidth, h = canvas.parentElement.clientHeight, size = renderer.getSize(new THREE.Vector2());
+      if (size.x !== w || size.y !== h) { renderer.setSize(w, h, false); camera.aspect = w / h; camera.updateProjectionMatrix(); if (!placed) { center(); placed = true; } }
+      controls.update(); renderer.render(scene, camera);
+    },
+  };
+}
+
+// ---------- time ----------
+const track = $("track"), scrub = $("scrub"), SPEEDS = [1, 4, 16];
+let t = 0, playing = false, speed = 1, last = 0;
+scrub.max = T_END;
+function drawTrack() {
+  const w = track.clientWidth, h = track.clientHeight, dpr = Math.min(devicePixelRatio, 2), g = track.getContext("2d"), x = s => s / T_END * w;
+  track.width = w * dpr; track.height = h * dpr; g.scale(dpr, dpr);
+  D.timeline.phases.forEach((p, k, all) => {
+    if (p.phase === "idle" || p.phase === "plan") return;
+    g.fillStyle = colour(p.phase === "touch" ? "--contact" : p.phase === "draw" ? "--draw" : "--move");
+    g.fillRect(x(p.t), h - 12, Math.max(1, x(all[k + 1]?.t ?? T_END) - x(p.t)), 10);
+  });
+  g.fillStyle = colour("--bone"); for (const r of R) if (r.bone.length) g.fillRect(x(r.t), 18, 2, 6);
+  g.strokeStyle = colour("--fg"); g.lineWidth = 1.5; g.beginPath(); for (const r of R) g.lineTo(x(r.t), h - 16 - r.frac * (h - 44)); g.stroke();
+  g.fillStyle = colour("--stop"); for (const e of D.timeline.events) if (e.kind === "error" || e.kind === "op_aborted") g.fillRect(x(e.t) - 1, 18, 3, h - 18);
+  g.fillStyle = colour("--muted"); g.font = `13px ${colour("--sans")}`;
+  const step = [1, 5, 10, 30, 60, 120, 300, 600].find(s => x(s) > 70) ?? 1200;
+  for (let s = 0; s < T_END; s += step) { g.fillRect(x(s), 0, 1, 6); g.fillText(`${s} s`, x(s) + 4, 13); }
+  g.fillStyle = colour("--contact"); g.fillRect(x(t) - 1.5, 0, 3, h);
+}
+function setTime(s) {
+  t = Math.max(0, Math.min(T_END, s)); scrub.value = t;
+  let i = R.findLastIndex(r => r.t <= t + 1e-6); if (i < 0) i = 0;
+  const phase = D.timeline.phases.findLast(p => p.t <= t);
+  $("now").innerHTML = `${t.toFixed(1)} s<small></small>`; $("now").lastChild.textContent = phase ? phase.phase : "";
+  if (i !== cur) { cur = i; world?.setProbe(R[i]); if (mode === "picture") drawPlane(); }
+  for (const button of document.querySelectorAll("[data-burst]")) {
+    button.setAttribute("aria-pressed", Number(button.dataset.burst) === i);
+  }
+  drawTrack();
+}
+const play = on => { playing = on; last = performance.now(); $("play").textContent = on ? "Pause" : "Play"; if (on && t >= T_END) setTime(0); };
+const goTo = i => { play(false); setMode("picture"); setTime(R[Math.max(0, Math.min(N - 1, i))].t); };
+const comparisons = trial?.frames;
+const views = comparisons ? comparisons.flatMap((v, i) => Object.entries(v).map(([phase, time]) =>
+  [`${i + 1} ${phase}`, time])) : (S.strategy?.pair?.times_s || []).map((s, i) => ["View " + (i + 1), s]);
+for (const [label, seconds] of views) {
+  const frame = R.findIndex(r => r.t === seconds);
+  if (frame < 0) continue;
+  const button = document.createElement("button");
+  button.type = "button"; button.textContent = label;
+  if (trial) button.dataset.burst = frame;
+  tap(button, () => goTo(frame)); $("now").before(button);
+}
+tap($("play"), () => { if (mode !== "picture") setMode("picture"); play(!playing); });
+tap($("prev"), () => goTo(cur - 1)); tap($("next"), () => goTo(cur + 1)); tap($("best"), () => goTo(best));
+tap($("speed"), () => { speed = SPEEDS[(SPEEDS.indexOf(speed) + 1) % SPEEDS.length]; $("speed").textContent = `${speed}×`; });
+scrub.addEventListener("input", () => { play(false); if (mode !== "picture") setMode("picture"); setTime(+scrub.value); });
+addEventListener("resize", drawTrack);
+$("best").hidden = !S.coupled_frames;
+
+let world = null;
+try { world = await makeWorld(); }
+catch (error) { console.warn(error); $("layers").textContent = "3D is not available in this browser. The pictures and the timeline still work."; $("center").hidden = true; }
+goTo(comparisons ? R.findIndex(r => r.t === comparisons[0].candidate) : best);
+requestAnimationFrame(function frame(now) {
+  if (playing) { const next = t + (now - last) / 1000 * speed; last = now; setTime(next); if (next >= T_END) play(false); }
+  world?.render(); requestAnimationFrame(frame);
+});
+</script>
+</body>
+</html>

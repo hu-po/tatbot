@@ -28,11 +28,11 @@ import math
 from dataclasses import dataclass
 
 import numpy as np
+from tatbot_contracts.convex_calibration import BALL_RADIUS_M as BALL_RADIUS_M
 from tatbot_description.transforms import rpy_matrix
 from tatbot_motion.timelaw import axis_rotation
 
 KEEP_OUT_CAP_M = 0.0025   # the original lateral overtravel checked on every touch route
-BALL_RADIUS_M = 0.001   # the probe's 2.000 mm ball (urdf/palette.urdf)
 ENVELOPE_CHECKED_M = 0.120   # axial length sampled from the tool end when checking station clearance. On merged
                              # palette v9 the highest modelled palette keep-out is the camera-mount post, 23 mm above
                              # the probe-ball centre in the palette frame
@@ -96,6 +96,17 @@ class TouchPlan:
     start: np.ndarray         # tcp start pose (4x4, base)
     direction: np.ndarray     # unit, base
     prior_m: float            # the expected contact this far along the direction
+
+    def travel_m(self, motion: dict, extra_m: float = 0.) -> float:
+        """Actual guarded distance, including the retry, as in Executor.touch_single."""
+        from tatbot_motion import probe_travel_m
+
+        return min(float(motion["touch"]["max_travel_m"]),
+                   probe_travel_m(self.direction, self.prior_m + extra_m, motion))
+
+    def envelope_m(self, motion: dict, extra_m: float = 0.) -> float:
+        """Screen at least the historic keep-out margin even when the executor stops sooner."""
+        return max(self.travel_m(motion, extra_m), self.prior_m + extra_m + KEEP_OUT_CAP_M)
 
 
 def tool_pose(position, yaw_rad: float, tilt_rad: float = 0.0, tilt_axis_rad: float = 0.0) -> np.ndarray:

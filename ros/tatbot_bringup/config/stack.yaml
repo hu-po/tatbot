@@ -25,28 +25,27 @@ estop:
   serial_timeout_s: 0.10        # Pico frames at 100 Hz
   udp_port: 7640                # the driver binds 0.0.0.0:<udp_port>
   udp_timeout_s: 0.15           # relay path budget (decision 11)
-  relay_addr: ""                # "" = config/nodes.json role estop-relay `lan`, resolved by the CLI
-  # The palette Pi's GPIO line for the button's NC contact (header pin 11; COM to GND, pin 9);
-  # "" = a Pico on its USB. `tatbot ros relay-install` bakes it into the relay's unit.
-  relay_gpio: GPIO17
+  relay_addr: ""                # "" = the `lan` of the fitted palette's relay node, resolved by the CLI. The line the
+                                # button's contact is on (a GPIO, or a Pico's USB) is the palette's own
+                                # (config/palette_geometry.json `relay`): `tatbot ros relay-install` bakes it in
   debounce_frames: 3
 
 probe:                          # the palette's touch probe: PRB1 frames
-  enabled: false                # from its own relay instance (`tatbot ros relay-install --probe`), never the e-stop's.
+  enabled: false                # from its own relay instance on a GPIO palette (`tatbot ros relay-install --probe`),
+                                # or from the e-stop relay where one Pico reads both (`relay-install`).
                                 # false: no socket, and GUARD_PROBE refuses to arm
-  relay_gpio: GPIO27            # header pin 13, through a 10 kOhm pull-up and a Schottky diode (bench 2026-09-25)
-  touched: low                  # the line's level while touched: merged palette v9's normally-open NPN probe pulls it
-                                # low (high at rest, 2026-11-08), so a broken wire reads untouched; high = normally closed
   udp_port: 7641                # the driver binds 0.0.0.0:<udp_port>
-  relay_addr: ""                # "" = config/nodes.json role estop-relay `lan` (the palette Pi), resolved by the CLI
+  relay_addr: ""                # "" = the fitted palette's relay node's `lan`, resolved by the CLI; its line is the
+                                # palette's (`relay.probe`: GPIO27 on the palette Pi, or the e-stop Pico's GP3)
   timeout_s: 0.2                # no frame this long (they come at 50 Hz): the probe is unknown and cannot be armed
 
 machine:                        # the tattoo machine's power switch (ros/README.md 4.4): motion.yaml pen.mode ride runs the
                                 # machine through it. It switches the machine of the one arm `arms` drives
   switch: pi                    # none | pi (the palette Pi's machine relay, `tatbot ros relay-install --machine`) |
                                 # sim (answers at once: mock and fake hardware)
-  addr: ""                      # "" = config/nodes.json role estop-relay `lan` (the palette Pi), resolved by the CLI
-  gpio: GPIO22                  # header pin 15; HIGH = commanded on, LOW = commanded off
+  addr: ""                      # "" = the `lan` of the relay node of the palette carrying the switch (the palette
+                                # Pi), resolved by the CLI; its GPIO line is that palette's `relay.machine` (header
+                                # pin 15; HIGH = commanded on, LOW = commanded off). A palette without one sends none
   port: 7642                    # MCH1 commands to the Pi, answered with MCS1 to the sender
   estop_port: 7643              # the e-stop relay's EST1 to the machine relay, on the Pi's loopback (always sent)
   period_s: 0.02                # a command every 20 ms, off as well as on
@@ -107,7 +106,9 @@ page:
     mode: shorten               # events and the page's bag ("body (log only, moves nothing)", tatbot_session.body).
                                 # shorten: a wait for a still sheet also ends once they have said the arm still and
                                 # back within 20 mm of where it stood for BODY_STILL_S (a few seconds; the page is set
-                                # up afresh as always). log: the log alone. off: not subscribed
+                                # up afresh as always). log: the log alone. off: not subscribed. Both also carry where
+                                # the person lies, for the arm to pick ways that keep clear of them. Read for a run on
+                                # a person alone (tatbot ros draw --works-on), never over a practice part
   replan_translation_m: 0.050   # a sheet the overhead's markers read moved more since setup (slide and rise along
   replan_rotation_rad: 0.17     # the page's normal together, or turned) is set up again before the next stroke, the
                                 # overhead placing it as at a first setup: never kept on the last holds' height
@@ -143,12 +144,7 @@ page:
                                 # after every view and hold move of a setup (2026-10-24's bag); 0.8 before
     clearance_m: 0.015          # the pen at least this far over the page in a view pose
     side_margin_m: 0.0          # camera and wrist links at base y <= the page centre's minus this
-    camera: wrist_1             # the session camera, by its vision.toml role (its serial lives there; its gauge is
-                                # wrist-gauge-<arm>-<role>.json): D405-1, on a USB 3 link, read at 1280x720 and 30 fps.
-                                # D405-2, turned 180 deg on the same wrist, was the session's until 2026-11-18, but its
-                                # cable carries it only at USB 2 (1280x720 at 5 fps: 3 s of frames a gauge hold), and
-                                # D405-1 read through the 640x360 preview made out the pen at 4 of 9 holds, where it
-                                # read within 0.9 mm of D405-2 (the gauge's counts were then a 1280x720 frame's)
+    camera: wrist_1             # main camera, precision for setup and live for stroke tracking
     cameras: [wrist_2]          # the further wrist D405s each locate view and each gauge hold also read, by role,
                                 # through the session camera's preview (wrist_tap.preview): their print readings join
                                 # the views' and each hold's (one vote a hold), their heights a hold's when they agree
@@ -161,6 +157,9 @@ page:
     mode: correct               # log: the wrist D405 stays open through a draw's strokes and records readings
                                 # correct: also warps each stroke's points by the solved WarpField / PageFilter
     trackers: {}                # per-tracker mode overrides (off | shadow | fused); default resolved via tracking-profiles.yaml
+    curved_weight: 0.1          # the curved-sticker model's overhead reading of a sticker, weighed against the
+                                # detector's (1: alike, 0: logged only). Both go into every constellation solve;
+                                # `tatbot track sources <run>` says how far each stood from the rest of the evidence
     near_m: 0.0                 # a wrist reading's markers weigh 1 / (1 + (d / near_m)^2) in its fit of the print, d
                                 # each one's distance from the pen; 0: all alike. Unproven: fitted alike, a curved
                                 # silicone print's markers miss one rigid move by 0.8-1.6 mm rms and ink lay 0.6-2 mm
@@ -261,11 +260,13 @@ page:
                                 # stops (0: at the stops alone): the session camera's frame, the joints as it arrived,
                                 # weighed filter.moving_m (3 mm) more than a stop's and no stop's. A curved page's
                                 # tracking watch (page.surface.track_correct off) takes them too, to stop a stroke only
-    lift_reading: true          # a fresh frame at each stroke's lifted end, fitted before the arm goes on (~1.7 s a
-                                # stroke with D405-2 the session's at 5 fps). false: the stroke's last reading while it
-                                # drew stands for its end (track.off_plan). Replayed over the E1 run of 2026-11-16 (503
-                                # strokes, 7 drawing readings each at the median), no taken lift reading was a stroke's
-                                # only fresh one; it sat 0.54 mm (median) from the last drawing reading
+    lift_reading: true          # true/'always': a fresh frame at each stroke's lifted end (capture overlapped with
+                                # worker drain). 'adaptive' (used by pace balanced/fast): skip the stationary grab when
+                                # while_drawing already logged an accepted reading on that stroke, falling back
+                                # otherwise. false/'never': the stroke's last reading while it drew stands for its end
+                                # (track.off_plan). Replayed over the E1 run of 2026-11-16 (503 strokes, 7 drawing
+                                # readings each at the median), no taken lift reading was a stroke's only fresh one; it
+                                # sat 0.54 mm (median) from the last drawing reading
   inspect:                      # the post-draw wrist views (tatbot ros inspect)
     ink_prior_m: [-0.0065, -0.0005]   # the ink-vs-plan shift the right arm draws with (the wrist mount plus
                                 # the arm; a page trim moves ink and plan together): -5.2..-8.0 x, -1.7..0 y
@@ -285,9 +286,10 @@ page:
                                 # far see (tatbot_motion.surface) carries every stroke point along its own normal, in
                                 # the print's arc-length mm. Every set-up failure of 2026-11-18 came from the set-up's
                                 # holds, and a move during them
-    warmup_holds: 4             # holds taken on an unplaced curved page before stroke 1 (up to 4: far point, two
-                                # perpendicular flank points past FAR_HOLD_M, and stroke start), seeding both the 2-D
-                                # surface curvature and PageFilter's 2x2 spatial gradient before inking
+    warmup_holds: 5             # holds taken on an unplaced curved page before stroke 1 (up to 5: far point, up to two
+                                # perpendicular flank points, uncovered ends past SUPPORT_M (40 mm), design
+                                # centroid/crest, any remaining slot past HOLD_SHARE_M, and stroke start), seeding both
+                                # the 2-D surface extent/curvature and PageFilter's 2x2 spatial gradient before inking
     frames: 15                  # depth frames per curved gauge hold (median; a quarter each end left out of the
                                 # agreement): silicone scatters a frame's reading 0.2-0.5 mm (page.height.gauge_frames
                                 # is the flat page's); 25 took 5 s a hold from the session D405 at 5 fps on its USB 2
@@ -300,6 +302,7 @@ page:
                                 # half-skin and the wrist band turned it up to 13 deg within a stroke, 20 between).
                                 # 0: turned to every normal (10-13 to 11-17); 90: always square. 15 until 11-23, then 9
                                 # (the owner: follow a bottle's skin more). 9 deg off the normal reaches cos 9 = 99% as deep; the arm's error moves with the tilt, ~1.1 mm per 8.6 deg
+                                # (ride and hover; a press pen is turned to every normal, ArmExecutor._on_surface)
     pen_lean_smooth_m: 0.005    # the normals the pen leans toward, averaged along the stroke this far either side:
                                 # the fitted field's bumps turned it back and forth 1-7 deg about the skin's curve
     source_follow: goal         # with a surface source (ports.SurfaceSource: the simulator's tracked runs; the rig has
@@ -331,6 +334,10 @@ page:
                                 # again (2 mm -> 5 mm; a still forearm read -1.6..+0.7 mm, 2026-10-20)
       hover_frames: 5           # depth frames pooled at a curved hover stop or lift (single frames spread 4 mm
                                 # under glare, pooled fives ~1 mm, 2026-10-08)
+      skin_follow_m: 0.0        # a drawing pen lifts by what the wrist's moving readings put the skin over the field
+                                # past this band, never under its plan (ArmExecutor._follow_gap). 0: it keeps its
+                                # plan; the balanced and fast paces set 1 mm for a pen that is no needle. A person's
+                                # forearm read up to 4.7 mm over the field under a pressing felt marker (2026-12-13)
     follow_m: 0.012             # the overhead's pose watch of a curved page without its print's markers kept (page.track
                                 # follow_*'s stead): its match of a
     follow_rad: 0.21            # print on a raised surface scatters +-3-4 mm and +-5 deg pose to pose (the forearm,
@@ -399,16 +406,49 @@ arm_state:                      # tatbot_bridge arm_state: each arm's joints, tf
   enabled: true                 # on the tatbot bus (tatbot.arm-state/1 on tatbot/arm/<arm>/state); reads only, respawns
   hz: 10
 
+overhead_log:                   # tatbot_bridge overhead_log: the overhead D555's picture into every draw and touch bag
+  hz: 1.0                       # colour JPEGs a second (about 0.2 MB each); 0 = off
+  depth_every_s: 10.0           # one lossless 16-bit depth PNG this often; 0 = none
+  jpeg_quality: 85
+
+ultrasound:                     # tatbot_ultrasound: the wireless probe's pictures in <arm>/ultrasound, stamped, recorded
+  enabled: fitted               # fitted: while the arm's fitted tool is an ultrasound probe | true | false. Started
+                                # only where the package is built; display and recording only, moves nothing
+  source: ''                    # '' = probe on real hardware, sim otherwise | probe (its Wi-Fi link) | fake (the
+                                # client against a fake probe) | sim | mirror; the probe's model is its datasheet's
+  arm: xarm
+  head: ''                      # '' = the head the probe images with (the holder's fitted head); linear | convex |
+                                # phased asks the probe for one (fake and sim sources: linear)
+  body: ''                      # fake and sim sources: '' = three flat layers | a body from the reference anatomy, by
+                                # exam and side (neck:right, forearm-posterior:left, calf:right)
+  gain_db: 80.0                 # the probe's raw gain, 30..105 (its own default 80)
+  depth_mm: 0.0                 # 0 = the head's own depth
+  # the probe's imaging (unset = its defaults): tgc, eight values 0..255 near to far or one for all (128);
+  # dynamic_range 40..110 (80; higher lifts the noise floor); focus 0..3 (0); harmonic (false)
+  latency_s: 0.12               # probe source only: a frame's arrival less this is its acquisition's middle,
+                                # +-0.04 s (gain steps on the SX-8CT at 13 fps)
+  calibration: ''               # tcp_from_image JSON (the holder's CAD, then a phantom fit); '' = identity
+
 record: false                   # stack-wide MCAP (names.bag_topics) in the ros-stack run's bag/;
                                 # each Draw and Touch run records its own bag regardless
 
 wrist_source:                   # who opens the wrist D405s (inspect.open_wrist_camera; ros/README.md, beside the
-  mode: device                  # wrist tap). device: each reading opens its camera in its own
+  mode: device                  # wrist tap). device: inspect.WRIST_PROFILES selects the mode in each
                                 # process (the claim, the idle feed, ~2 s of auto exposure per goal). owner: their owner
                                 # (visiond) streams them all the time and every reading takes frames from its socket
   socket: /tmp/tatbot-d405-frames.sock   # owner: visiond's D405 socket
   keep: 30                      # owner: frames kept per camera (2 s at 15 fps)
   wait_s: 5.0                   # owner: a reading fails when no frame comes in this long
+  exposure:                     # device mode D405 auto-exposure controls (inspect.WristCamera): meter on the skin
+                                # patch beside the tip instead of the dark room background and black machine body,
+                                # which drove gain from 28-34 to 59-75 and saturated 71-84% of the skin in dim rooms
+    auto_gain_limit: 34         # hardware auto-gain ceiling (16..248; 0/null = uncapped): clean pale-silicone runs
+                                # use 19-34; gain >= 35 already saturates 38-53% of the skin patch and drops depth
+    auto_exposure_limit_us: null  # optional hardware auto-exposure ceiling (us; null = device/fps default)
+    roi:                        # normalized [min_x, min_y, max_x, max_y] in [0, 1] per vision.toml camera role
+      wrist_1: [0.35, 0.20, 0.55, 0.75]   # skin patch left of tip; excludes machine (>0.55) and room margins
+      wrist_2: [0.45, 0.20, 0.65, 0.75]   # 180 deg opposite wrist_1: skin patch right of tip; excludes machine (<0.45)
+      default: [0.30, 0.20, 0.70, 0.75]   # fallback for any wrist camera role not named above
 
 wrist_tap:                     # the demo viewer's wrist D405 pane (scripts/lib/wrist_tap.py), display only: the session
   enabled: true                 # republishes each grab_both's last frames on tatbot/vision/d405/<camera>, off at its
@@ -417,10 +457,7 @@ wrist_tap:                     # the demo viewer's wrist D405 pane (scripts/lib/
                                 # competes with grab_both for frames (a polled frame is one the session does not get,
                                 # and grab_both waits while a poll copies its frames), so it stays off
   preview:                      # display-only D405s, by vision.toml role on the same arm, open while the session's
-    cameras: [wrist_2]          # own is and polled at 2 Hz for the viewer, and read by page.locate.cameras: D405-2,
-    width: 640                  # beside the session's D405-1. The cockpit shows 640x360; D405-2's USB 2 link carries
-    height: 360                 # 480x270 at 15 fps, where its pen is thin enough that it reads about half the holds
-    fps: 15                     # (gauge._frame_scale); [] = none
+    cameras: [wrist_2]          # live profile, also read at page.locate views and gauge holds
   idle:                         # both D405s on the viewer between readings (scripts/lib/wrist_claim.py IdleFeed): the
     enabled: true               # session opens them as previews (the size above) once no reading has claimed them for
     quiet_s: 30.0               # quiet_s and the rig is awake. Any reading's camera, in the session or in another

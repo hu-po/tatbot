@@ -20,14 +20,15 @@ root use transient units named after it (tatbot-ros-lane-<dir>[-router], systemd
 sim lane's its container: every remote command runs inside it (a one-off one while the lane is down).
 
 Exit codes: 0 ok, 2 usage, 3 gate refused, 4 no ros node in config/nodes.json, 5 the node is unreachable,
-6 busy (a sim lane is held, CI runs on its node, or --wait timed out while running), else the remote command's
-own code. LOGGED verbs (deploy, up, down, relay-install, station, calib, register, setup, cartridge) and draw
-write a `ros-cli` run log here.
+6 busy (a calibration step or an arm run is in flight on the ros node, a sim lane is held, CI runs on its node, or
+--wait timed out while running), else the remote command's own code. The LOGGED verbs write a `ros-cli` run log
+here, as do a draw's child and a turn's take or release.
 """
 from __future__ import annotations
 
 import argparse
 import contextlib
+import datetime as dt
 import json
 import math
 import os
@@ -45,6 +46,9 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / "scripts" / "lib"))
+import palette_fit  # noqa: E402
+
+from tatbot_cli import calib_due, rig_turn  # noqa: E402
 from tatbot_cli import nodes as fleet  # noqa: E402
 from tatbot_cli.arguments import decimal_token, positive_count  # noqa: E402
 from tatbot_cli.stack import STACK_YAML, drawing_arm, stack_defaults  # noqa: E402
@@ -55,8 +59,13 @@ DRAW_SWAPPED = 10   # `client draw` stopped at a cartridge swap, the new cartrid
 # AGENTS.md marks repo/ as a checkout for scripts/lib/tatbot_runlog.py, which then reads config/runlog.json
 # (log_root ~/tatbot-logs); without it every run on the ros node lands in ~/.local/state/tatbot/logs.
 # rust/visiond/config: the D405 registry, which the calibration reads to find its arm's wrist camera
-DEPLOY_DIRS = ("ros", "config", "urdf", "scripts", "python/tatbot_contracts", "rust/visiond/config", "AGENTS.md")
+# python/tatbot_ultrasound: the probe's client, which the ultrasound node imports from the repo it runs from
+DEPLOY_DIRS = ("ros", "config", "urdf", "scripts", "python/tatbot_contracts", "python/tatbot_ultrasound",
+               "rust/visiond/config", "AGENTS.md")
 UNITS = ("tatbot-ros-router.service", "tatbot-ros.service")
+# The light service (scripts/lib/tatbot_light_service.py), from the installed root: deploy restarts it, and
+# neither up nor down touches it.
+LIGHT_UNIT = "tatbot-light.service"
 RELAY_UNIT = "tatbot-estop-relay.service"
 PROBE_UNIT = "tatbot-probe-relay.service"   # the same relay script as its own instance: never the e-stop's
 MACHINE_UNIT = "tatbot-machine-relay.service"   # and the tattoo machine's switch, its own instance again
@@ -82,9 +91,10 @@ SYNC = ("rsync", "-a", "--no-times", "--checksum", "--delete", "--delete-exclude
 
 
 class VerbError(Exception):
-    def __init__(self, code: int, message: str):
+    """`out`: what a failed step's program printed, for a caller that says why in plainer words."""
+    def __init__(self, code: int, message: str, out: str = ""):
         super().__init__(message)
-        self.code = code
+        self.code, self.out = code, out
 
 
 def _target_local_ssh(node: str, local: bool | None) -> tuple[bool, str | None]:
@@ -248,7 +258,7 @@ class Runner:
         if incomplete_input and not child_code:
             raise VerbError(code, f"{label}: child closed stdin before the input could be written")
         if code:
-            raise VerbError(code, f"{label} failed (exit {code})")
+            raise VerbError(code, f"{label} failed (exit {code})", "".join(lines))
         return code, "".join(lines)
 
 
@@ -259,7 +269,7 @@ def with_runlog(verb: str, dry: bool, body) -> int:
         try:
             import tatbot_runlog
             run = tatbot_runlog.init("ros-cli", attach_logging=False, meta={"verb": verb, "backend_argv": sys.argv[1:]})
-        except Exception as error:  # noqa: BLE001  (a log problem never stops the verb)
+        except Exception as error:
             print(f"tatbot ros: run log unavailable: {error}", file=sys.stderr)
     runner = Runner(dry, run)
     code = 1  # an unexpected exception is a failed run
@@ -385,9 +395,25 @@ def opencv(t: Target) -> str:
             f'deploy installs it"')
 
 
+# Native AprilTag 3 accelerator for wrist constellation decode (falls back to OpenCV ArUco when absent).
+APRILTAG = "1.0.4.post11"
+
+
+def apriltag_sdk(t: Target) -> str:
+    """Install `pupil-apriltags` isolated in <root>/apriltag (`--no-deps --target`, never shadowing apt numpy 1.26)."""
+    sdk = f"{t.root}/apriltag"
+    check = f'PYTHONPATH="{sdk}" /usr/bin/python3 -c "from pupil_apriltags import Detector; Detector(families=\'tag36h11\')"'
+    return (f'{{ {check} 2>/dev/null && echo "apriltag: {APRILTAG} present in {sdk}"; }} || {{ rm -rf "{sdk}" && '
+            f'/usr/bin/python3 -m pip install --quiet --no-deps --retries 1 --timeout 60 --target "{sdk}" '
+            f'pupil-apriltags=={APRILTAG} && {check} && echo "apriltag: {APRILTAG} installed in {sdk}"; }} || '
+            f'echo "WARNING: pupil-apriltags {APRILTAG} is not installed in {sdk} (offline?): wrist decode falls '
+            f'back to OpenCV ArUco until a deploy installs it"')
+
+
 def install_python_sdks(t: Target, r: Runner) -> None:
     if not t.container:   # a sim lane's image carries its own OpenCV
         r.step("opencv", t.shell(opencv(t)))
+        r.step("apriltag", t.shell(apriltag_sdk(t)))
     if t.production:   # a lane's stack runs without the bridge unless `up --rerun`, which then needs its own install
         r.step("rerun-sdk", t.shell(rerun_sdk(t)))
 
@@ -457,6 +483,7 @@ def deploy(ns, r: Runner) -> None:
         r.say(f"# --no-build: {t.root_arg}/.build-pending keeps the synced packages for the next deploy")
     if ns.units:
         install_units(t, r)
+    restart_light(t, r)
     r.say(f"# deployed {rev.splitlines()[0][:12]} to {t.node}:{t.root_arg} in {time.monotonic() - started:.1f} s")
     note_running_stack(t, r)
 
@@ -494,7 +521,7 @@ def build(t: Target, r: Runner, ns, changed: set) -> None:
 def stop_for_rebuild(t: Target, r: Runner, why: str) -> None:
     """Land and stop a running stack before a build that would leave this install unable to reach it, while it still
     can: afterwards `up` and `down` could neither land its arms nor see them landed (refuse_unanswered). Refused,
-    exit 6, while a draw, touch or calibration runs there: deploy never lands an arm out of a goal."""
+    exit 6, while a calibration step or an arm run is in flight there: deploy never lands an arm out of a goal."""
     if r.dry or subprocess.run(t.shell(stack_up(t)), capture_output=True).returncode != 0:
         return
     ros_busy(t)
@@ -509,15 +536,33 @@ def note_running_stack(t: Target, r: Runner) -> None:
         r.say("# the stack is running the build it started with: `tatbot ros up` (same flags) loads this one")
 
 
+def render_unit(t: Target, unit: str) -> str:
+    """The shell that writes `unit` from its deployed template, the login user and home filled in."""
+    return (f"sed -e \"s|@USER@|$USER|g\" -e \"s|@HOME@|$HOME|g\" {t.root}/repo/ros/tatbot_bringup/systemd/{unit}.in "
+            f"| sudo tee /etc/systemd/system/{unit} >/dev/null")
+
+
 def install_units(t: Target, r: Runner) -> None:
-    render = " && ".join(
-        f"sed -e \"s|@USER@|$USER|g\" -e \"s|@HOME@|$HOME|g\" {t.root}/repo/ros/tatbot_bringup/systemd/{u}.in "
-        f"| sudo tee /etc/systemd/system/{u} >/dev/null" for u in UNITS)
-    r.step("units", t.shell(f"{render} && sudo systemctl daemon-reload && sudo systemctl enable {UNITS[0]} "
+    render = " && ".join(render_unit(t, u) for u in (*UNITS, LIGHT_UNIT))
+    r.step("units", t.shell(f"{render} && sudo systemctl daemon-reload && sudo systemctl enable {UNITS[0]} {LIGHT_UNIT} "
                             f"&& systemctl cat {UNITS[1]} | head -3"))
     r.step("udev", t.shell(install_udev(f"{t.root}/repo/{UDEV_RULE}")))
     if not t.production:
         r.say(f"# note: the installed units run {PRODUCTION_ROOT}; up/down on {t.root_arg} use transient units")
+
+
+def restart_light(t: Target, r: Runner) -> None:
+    """Every deploy to the installed root restarts the light service, so it runs what was just synced. A node
+    without its unit yet (the first deploy since the service existed) gets it installed and enabled first:
+    the session reports facts and drives no lamp, so a stack restarted on this revision with no service would
+    leave the wrist cameras' lamp dark. `--units` writes the unit again. Display only: a service that does not
+    come up is said here and fails nothing."""
+    if not t.production:
+        return
+    install = f"{render_unit(t, LIGHT_UNIT)} && sudo systemctl daemon-reload && sudo systemctl enable {LIGHT_UNIT}"
+    r.step("light", t.shell(f"test -f /etc/systemd/system/{LIGHT_UNIT} || {{ {install}; }}; "
+                            f"sudo systemctl restart {LIGHT_UNIT}; sleep 1; "
+                            f'echo "{LIGHT_UNIT} $(systemctl is-active {LIGHT_UNIT})"'))
 
 
 def install_udev(rule: str, subsystem: str = "tty", device: str = "/dev/tatbot-estop",
@@ -530,12 +575,12 @@ def install_udev(rule: str, subsystem: str = "tty", device: str = "/dev/tatbot-e
 
 
 # --- up / down / status -------------------------------------------------------------------------
-def launch_args(ns) -> list[str]:
+def launch_args(ns, palette: palette_fit.Palette) -> list[str]:
     args = []
     for key, value in (("hardware", ns.hardware), ("estop_source", ns.estop), ("page_source", ns.page)):
         if value:
             args.append(f"{key}:={value}")
-    args += senders(ns, stack_defaults())
+    args += senders(ns, stack_defaults(), palette)
     if ns.no_touch:
         args.append("touch:=false")
     if ns.rerun:
@@ -543,30 +588,31 @@ def launch_args(ns) -> list[str]:
     return args
 
 
-def senders(ns, d: dict) -> list[str]:
-    """The addresses the stack takes frames and keys from: the relay Pi's for the e-stop, probe and machine, and the
-    station's for the keypad, resolved from config/nodes.json unless stated."""
+def senders(ns, d: dict, palette: palette_fit.Palette) -> list[str]:
+    """The addresses the stack takes frames and keys from: the fitted palette's relay node's for the e-stop, probe and
+    machine, and the station's for the keypad, resolved from config/nodes.json unless stated."""
     args = []   # stack.yaml's udp needs the relay too, except on mock hardware (no e-stop reader)
     implied_udp = not ns.estop and d.get("estop") == "udp" and (ns.hardware or d.get("hardware")) != "mock"
     if ns.estop == "udp" or implied_udp:
-        args.append(f"estop_relay_addr:={relay_addr(ns, '--estop udp')}")
+        args.append(f"estop_relay_addr:={relay_addr(ns, palette, '--estop udp')}")
     elif ns.relay_addr:
         args.append(f"estop_relay_addr:={ns.relay_addr}")
-    if ns.probe:   # the probe and machine relays are the same Pi as the e-stop relay: its `lan`
-        args += ["probe:=true", f"probe_relay_addr:={relay_addr(ns, '--probe')}"]
-    if d.get("machine_switch") == "pi" and not d.get("machine_addr"):
-        args.append(f"machine_addr:={relay_addr(ns, 'machine.switch pi')}")
+    if ns.probe:   # the probe and machine relays are on the e-stop relay's node: its `lan`
+        args += ["probe:=true", f"probe_relay_addr:={relay_addr(ns, palette, '--probe')}"]
+    if d.get("machine_switch") == "pi" and not d.get("machine_addr") and palette.relay.machine:
+        args.append(f"machine_addr:={relay_addr(ns, palette, 'machine.switch pi')}")
     if d.get("keypad_port", "0") != "0" and not d.get("keypad_from") and (station := role_lan("station")):
         args.append(f"keypad_from:={station}")
     return args
 
 
-def relay_addr(ns, what: str) -> str:
-    """--relay-addr, else the estop-relay node's `lan` (the palette Pi); `what` names the need in the refusal."""
-    relay = ns.relay_addr or role_lan("estop-relay")
+def relay_addr(ns, palette: palette_fit.Palette, what: str) -> str:
+    """--relay-addr, else the `lan` of the node the fitted palette's relay plugs into; `what` names the need in the
+    refusal."""
+    relay = ns.relay_addr or role_lan(palette.relay.role)
     if not relay:
         raise VerbError(EXIT_USAGE, f"{what} needs the relay's address: pass --relay-addr ADDR, or record the "
-                                    "estop-relay node's `lan` in config/nodes.json")
+                                    f"{palette.relay.role} node's `lan` in config/nodes.json ({palette.revision}'s relay)")
     return relay
 
 
@@ -610,10 +656,12 @@ def stack_up(t) -> str:
 
 
 def unit_lines(t) -> str:
-    """The status script's `unit:<name>=<state>` lines."""
+    """The status script's `unit:<name>=<state>` lines: the stack's units, and beside the installed ones the
+    light service's."""
     if getattr(t, "container", False):
         return f'echo "unit:{t.units[0]}=$({LANE_UP} && echo active || echo inactive)"'
-    return f'for u in {" ".join(t.units)}; do echo "unit:$u=$(systemctl is-active $u 2>/dev/null)"; done'
+    units = (*t.units, LIGHT_UNIT) if getattr(t, "production", False) else t.units
+    return f'for u in {" ".join(units)}; do echo "unit:$u=$(systemctl is-active $u 2>/dev/null)"; done'
 
 # The real-SDK driver holds DRIVER_LOCK from configure until its arm has landed idle, and to its exit while an
 # arm is commanded (tatbot_hardware runtime.hpp DriverLock, tatbot_arm.cpp): free = no driver holds an arm.
@@ -761,6 +809,89 @@ def refuse_hold_in_cap(t: Target, r: Runner, arm: str | None = None) -> None:
                         "the stack cannot withdraw it, lift it out by hand and remove the marker once clear")
 
 
+def refuse_restart_under_run(t: Target, r: Runner) -> None:
+    """`up` restarts no stack under a run: refused, exit 6 (ros_busy), while the stack is up and a calibration step
+    or an arm run is in flight on its node. The restart lands the arm first, and the session lands it out of whatever
+    goal runs: a calibration touch (2026-11-14) and a queued hover in mid-stroke (2026-12-14) ended so, each another
+    session's. A stack that is down starts whatever is left running on the node, since a start ends no goal: that
+    is the way past a run that is stuck, its stack stopped on purpose with `tatbot ros down`."""
+    if r.dry:
+        r.say(f"# then refuse (exit 6) while the stack is up and its node runs {BUSY_WITH}")
+        return
+    if subprocess.run(t.shell(stack_up(t)), capture_output=True).returncode == 0:
+        ros_busy(t, stuck=". A restart would land the arm out of it, so `up` refuses; a run that is stuck is "
+                          "stopped with `tatbot ros down`, and `tatbot ros up` then starts the stack")
+
+
+# What a start is refused with while a stop is in; the kiosk asks for its release on these words (tatbot_mcp backend.py
+# STOP_PRESSED, BUTTON_PRESSED).
+STOP_PRESSED = "the emergency stop on the arm's control box is pressed: twist the red button out, then start again"
+BUTTON_PRESSED = "the palette's emergency stop button is pressed: release it, then start again"
+BUTTON_SILENT = "the palette's emergency stop button does not answer: check that the palette's computer is on and connected"
+ARM_STOP = Path(__file__).with_name("arm_stop.py")
+
+
+def _read_stops(t: Target, r: Runner, relay: str = "") -> dict:
+    """What _ask_stops finds, with the stack stopped first when it must be. A landed arm's driver has closed its session,
+    so no state shows a stop pressed since, and its controller is the driver's to clear: whether the button is still
+    in cannot be told beside it. The landed arm is at rest, and a start restarts the stack."""
+    said = _ask_stops(t, r, relay)
+    if said.get("stop") != "driven":
+        return said
+    safety = (_probe_arms(t, r).get("stack") or {}).get("safety") or {}
+    if not safety or not all(row.get("landed") for row in safety.values()):
+        return said
+    r.say("# the arm's controller reports an emergency stop its landed driver does not see: stopping the stack to look")
+    down(argparse.Namespace(router=False, hold=False), r)
+    return _ask_stops(t, r, relay)
+
+
+def _ask_stops(t: Target, r: Runner, relay: str) -> dict:
+    """What arm_stop.py finds from the ros node, moving nothing: `stop`, the arm's own, told from one already out, and
+    with `relay` the palette's `button`. A controller that does not answer is left for the driver to name."""
+    try:
+        from tatbot_cli import rig_check
+    except ImportError:
+        return {}
+    arm = rig_check.drawing_controller(REPO)
+    if arm["id"] != "xarm" or not arm["address"]:
+        return {}
+    heard = f" {shlex.quote(relay)} {UDP_PORT}" if relay else ""
+    _, out = r.step("arm stop", t.host(f"python3 - {shlex.quote(arm['address'])}{heard}"), capture=True,
+                    stdin=ARM_STOP.read_text())
+    return next((json.loads(line) for line in reversed((out or "").splitlines()) if line.startswith("{")), {})
+
+
+def refuse_pressed_stops(ns, t: Target, r: Runner) -> None:
+    """A calibration's start is refused (exit 3) while either stop is in, naming each: the arm's own, and the palette's
+    button. A stack starts with the button in and every move is then refused; with the stack down no state shows it
+    (2026-12-28: a calibration ran three minutes so, after the other stop's release had been asked for)."""
+    said = _read_stops(t, r, relay_addr(ns, fitted_palette(r), "--estop udp") if ns.estop == "udp" else "")
+    button = said.get("button")
+    if button == "driven":   # the running stack reads it
+        button = "pressed" if held_by_stop(t, r, "xarm") else "released"
+    pressed = [words for words, is_in in ((STOP_PRESSED, said.get("stop") == "pressed"),
+                                          (BUTTON_PRESSED, button == "pressed"), (BUTTON_SILENT, button == "silent")) if is_in]
+    if pressed:
+        raise VerbError(EXIT_GATE, "; ".join(pressed))
+
+
+def held_by_stop(t: Target, r: Runner, arm: str) -> bool:
+    """Whether the running stack reads the palette's button pressed or silent. The driver then lands no arm."""
+    safety = (_probe_arms(t, r).get("stack") or {}).get("safety") or {}
+    return (safety.get(arm) or {}).get("estop_ok") is False
+
+
+def refuse_pressed_stop(t: Target, r: Runner) -> None:
+    """A start is refused (exit 3) while the red button on the arm's control box is in: the driver cannot ready the arm,
+    and the stack exits seconds after it started."""
+    said = _read_stops(t, r)
+    if r.dry:
+        r.say("# then refuse (exit 3) while the emergency stop on the arm's control box is pressed")
+    elif said.get("stop") == "pressed":
+        raise VerbError(EXIT_GATE, STOP_PRESSED)
+
+
 def up(ns, r: Runner) -> None:
     lane = sim_lane(getattr(ns, "hardware", None))
     if lane is not None:
@@ -769,19 +900,31 @@ def up(ns, r: Runner) -> None:
     if getattr(ns, "config", None):
         raise VerbError(EXIT_USAGE, "--config is a sim lane's stack (--hardware sim); the ros node runs deploy's")
     # stack.yaml starts the Rerun bridge into the fleet viewer's one standing recording: a lane's would draw over it
-    args = " ".join(launch_args(ns) + ([] if t.production or ns.rerun else ["rerun:=false"]))
+    args = " ".join(launch_args(ns, fitted_palette(r)) + ([] if t.production or ns.rerun else ["rerun:=false"]))
     eff = effective(ns)
+    if getattr(ns, "if_needed", False) and not r.dry:
+        report = _probe_arms(t, r)
+        safety = (report.get("stack") or {}).get("safety") or {}
+        if (report.get("effective") == eff and safety
+                and all(not row.get("controller_error") and not row.get("latched") for row in safety.values())):
+            r.say(f"# the stack already runs with {eff}; skipping restart")
+            return None
     r.say(f"# up on {t.node}:{t.root_arg} ({' and '.join(t.units)}): {eff}")
     if "hardware=real" in eff and "estop=none" in eff:
         r.say("# note: hardware real with estop none: no e-stop input; the arm's rocker switch is the only stop "
               "(--estop udp|serial)")
     r.say(f"#   ros2 launch tatbot_bringup stack.launch.py {args}".rstrip())
     r.say(f"# {t.root_arg}/stack.env: TATBOT_ROS_ARGS={args} (on stdin)")
+    refuse_restart_under_run(t, r)
+    if "hardware=real" in eff:
+        refuse_pressed_stop(t, r)
     faulted = land_before_stop(t, r, ns)  # a running stack lands before the restart
     r.step("stack.env", t.shell(f"cat > {t.root}/stack.env"), stdin=f"TATBOT_ROS_ARGS={args}\nTATBOT_ROS_EFFECTIVE={eff}\n")
     restart(t, r)
     for arm in faulted:   # its controller's error: cleared by the restart's configure
         land_after_fault(t, r, arm)
+    if not r.dry and not getattr(ns, "no_wait", False):
+        wait_answers(t, r)
 
 
 # Before a sim lane starts: CI first (a running job or CI container on the node), and the lane free.
@@ -849,6 +992,34 @@ def restart(t: Target, r: Runner) -> None:
         raise VerbError(error.code if error.code == EXIT_UNREACHABLE else 1, f"{error}; {hint}") from None
 
 
+def wait_answers(t: Target, r: Runner) -> None:
+    """Wait for the stack `up` started to answer; one that has exited is a failure in its driver's own words. One still
+    running after 30 s is only said."""
+    _, out = r.step("ready", t.shell(UP_READY_WAIT.format(root=t.root, unit_up=stack_up(t), unit=t.units[-1])), capture=True)
+    for line in out.splitlines():
+        if not line.startswith("exited="):
+            r.say(line)
+            continue
+        why = line.removeprefix("exited=") or f"no reason in its journal ({t.units[-1]} on {t.node})"
+        if "emergency stop" in why:
+            raise VerbError(EXIT_GATE, STOP_PRESSED)
+        raise VerbError(1, f"the stack stopped as it started: {why}")
+
+
+# The stack answering client status after `up`, without requiring the arm to be woken. `exited=` is the driver's reason.
+UP_READY_WAIT = r"""
+source {root}/env.sh
+end=$((SECONDS + 30))
+while :; do
+  row=$(timeout 10 ros2 run tatbot_session client status --json 2>/dev/null | tail -1)
+  echo "$row" | python3 -c 'import json, sys; d = json.load(sys.stdin); sys.exit(0 if d.get("safety") else 1)' 2>/dev/null && exit 0
+  {unit_up} || {{ echo "exited=$(journalctl -u {unit} --since=-60s --no-pager -o cat 2>/dev/null |
+    sed -nE 's/.*(xarm controller error|arm activate failed): //p' | tail -1)"; exit 0; }}
+  [ $SECONDS -ge $end ] && {{ echo "# stack did not answer client status within 30 s"; exit 0; }}
+  sleep 0.5
+done
+"""
+
 # The arm answering, active and not landed: what a draw needs after a restart.
 READY_WAIT = r"""
 source {root}/env.sh
@@ -891,13 +1062,20 @@ def page_wait(root: str) -> str:
 
 
 def woke(output: str) -> bool:
-    """Whether `client wake`'s JSON (its last line) says it woke the arm and found it free: not landed, latched,
-    e-stopped or faulted, the state READY_WAIT polls for."""
-    try:
-        said = json.loads(output.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        return False
-    return isinstance(said, dict) and said.get("ok") is True and said.get("woken") is True
+    """Whether `client wake`'s JSON says it woke the arm and found it free: not landed, latched,
+    e-stopped or faulted, the state READY_WAIT polls for. Scans from the end so trailing middleware
+    shutdown logs on stdout (e.g. rmw_zenoh teardown traces) do not hide the JSON result."""
+    for raw in reversed(output.splitlines()):
+        line = raw.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            said = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(said, dict):
+            return said.get("ok") is True and said.get("woken") is True
+    return False
 
 
 def wake(t: Target, r: Runner, arm: str, page: bool = True, rest: bool = False) -> None:
@@ -967,16 +1145,18 @@ STATUS_SCRIPT = r"""
 cd {root} 2>/dev/null || {{ echo "missing=1"; exit 0; }}
 echo "root={root_arg}"
 echo "revision=$(head -1 repo/REVISION 2>/dev/null)"
+echo "registration_watch=$(cat registration-watch.json 2>/dev/null)"
 echo "dirty=$(sed -n 2p repo/REVISION 2>/dev/null | cut -d= -f2)"
 echo "args=$(sed -n 's/^TATBOT_ROS_ARGS=//p' stack.env 2>/dev/null)"
 echo "effective=$(sed -n 's/^TATBOT_ROS_EFFECTIVE=//p' stack.env 2>/dev/null)"
 {unit_lines}
 newest=$(ls -1 "${{TATBOT_LOG_ROOT:-$HOME/tatbot-logs}}"/ros-draw 2>/dev/null | grep '^2' | tail -1); echo "newest_run=$newest"
+echo "turn=$(cat "{turn_file}" 2>/dev/null)"; echo "now_s=$(date +%s)"
 [ -f env.sh ] && source env.sh && echo "page=$(timeout 10 ros2 run tatbot_bridge page_watch --seconds 2 --json 2>/dev/null | grep '"summary"')"
 if {unit_up} && [ -f env.sh ]; then
   echo "client=$(timeout 15 ros2 run tatbot_session client status --json 2>&1 | tail -1)"
 fi
-"""
+""".replace("{turn_file}", rig_turn.FILE)   # one arm: the turn's file is not the workspace's to choose
 
 
 def parse_status(out: str, node: str) -> dict:
@@ -986,14 +1166,39 @@ def parse_status(out: str, node: str) -> dict:
         key, _, value = line.partition("=")
         if key.startswith("unit:"):
             report["units"][key[5:]] = value
-        elif key in ("client", "page"):
+        elif key in ("client", "page", "registration_watch"):
             try:
                 report["stack" if key == "client" else key] = json.loads(value)
             except ValueError:
                 report["stack" if key == "client" else key] = {"error": value}
+        elif key == "turn":
+            with contextlib.suppress(ValueError):
+                report["turn"] = json.loads(value)
         elif key:
             report[key] = value
+    if "registration_watch" in report:
+        watch = report["registration_watch"]
+        age = int(report.get("now_s", 0)) - watch.get("updated_ns", 0) / 1e9
+        if not watch.get("updated_ns") or not -1 <= age < 4:
+            report["registration_watch"] = {"status": "unavailable"}
     return report
+
+
+def registration_status(watch):
+    signal = "DRIFT WARNING" if watch.get("alert") else "monitor"
+    detail = watch.get("status", "unavailable")
+    last = watch.get("last")
+    if last:
+        age = max(0, (watch["updated_ns"] - last["stamp_ns"]) / 1e9)
+        detail += f", last {last['median_px']:.2f} px / {last['limit_px']:.2f} px limit ({age:.0f}s ago)"
+    if "reference" in watch:
+        detail = f"{watch['reference']} {detail}"
+        depth = watch["depth"]
+        detail += ", palette depth " + ("WARNING " if depth["alert"] else "") + depth["status"]
+        if sample := depth["last"]:
+            age = max(0, (watch["updated_ns"] - sample["stamp_ns"]) / 1e9)
+            detail += f" {sample['delta_mm']:+.2f} mm / ±{sample['limit_mm']:g} mm ({age:.0f}s ago)"
+    return f"{signal} {detail}"
 
 
 def print_status(report: dict, root_arg: str) -> None:
@@ -1003,7 +1208,9 @@ def print_status(report: dict, root_arg: str) -> None:
     print(f"draws with {report.get('arm', '?')}")
     print("units      " + "  ".join(f"{u} {s}" for u, s in report["units"].items()))
     print(f"args       {report.get('args') or '(stack.yaml defaults)'}")
+    print("overhead   " + registration_status(report.get("registration_watch", {})))
     print(f"newest run {report.get('newest_run') or '-'}")
+    print(f"turn       {rig_turn.describe(report.get('turn'), report.get('now_s') or 0.0)}")
     page = (report.get("page") or {}).get("summary") or {}
     last = page.get("last") or {}
     print(f"page       {page.get('measured', '?')} measured / {page.get('lost', '?')} lost in 2 s on the bus; last "
@@ -1012,11 +1219,16 @@ def print_status(report: dict, root_arg: str) -> None:
         print("stack      " + json.dumps(report["stack"], sort_keys=True))
 
 
+def status_script(t: Target) -> str:
+    return STATUS_SCRIPT.format(root=t.root, root_arg=t.root_arg, unit_lines=unit_lines(t), unit_up=stack_up(t))
+
+
 def read_status(t: Target, *, arm: str | None = None, timeout_s: float | None = None,
                 runner=None) -> dict:
-    """Run `tatbot ros status`'s probe against `t` and return its parsed report (with `arm`)."""
+    """Run `tatbot ros status`'s probe against `t` and return its parsed report (with `arm`, and `turn`: the rig
+    turn while it lasts by the node's clock, else None)."""
     arm = arm or drawing_arm()
-    script = STATUS_SCRIPT.format(root=t.root, root_arg=t.root_arg, unit_lines=unit_lines(t), unit_up=stack_up(t))
+    script = status_script(t)
     kwargs = {"capture_output": True, "text": True}
     if timeout_s is not None:
         kwargs["timeout"] = timeout_s
@@ -1026,6 +1238,11 @@ def read_status(t: Target, *, arm: str | None = None, timeout_s: float | None = 
     report = {**parse_status(proc.stdout, t.node), "arm": arm}
     if report.get("missing"):
         raise VerbError(1, f"no workspace at {t.node}:{t.root_arg} (tatbot ros deploy)")
+    try:
+        report["now_s"] = float(report["now_s"])
+    except (KeyError, ValueError):   # the node's clock did not print: this one's is the next best
+        report["now_s"] = time.time()
+    report["turn"] = rig_turn.live(report.get("turn"), report["now_s"])
     return report
 
 
@@ -1033,7 +1250,7 @@ def status(ns, r: Runner) -> None:
     t = ros_target()
     arm = drawing_arm()
     if r.dry:
-        script = STATUS_SCRIPT.format(root=t.root, root_arg=t.root_arg, unit_lines=unit_lines(t), unit_up=stack_up(t))
+        script = status_script(t)
         r.step("status", t.shell(script))
         return
     report = read_status(t, arm=arm)
@@ -1204,8 +1421,8 @@ def program_file(path: str, ns, r: Runner) -> Path:
             raise VerbError(EXIT_USAGE, str(error)) from error
         if getattr(ns, 'arm', doc['arm']) != doc['arm']:
             raise VerbError(EXIT_USAGE, f"the program was prepared for the {doc['arm']} arm")
-        if ns.at or ns.width or ns.speed or getattr(ns, "site", None) or getattr(ns, "constellation", None):
-            raise VerbError(EXIT_USAGE, "--at, --width, --speed, --site and --constellation apply to acquired artwork, "
+        if ns.at or ns.width or ns.speed or getattr(ns, "constellation", None):
+            raise VerbError(EXIT_USAGE, "--at, --width, --speed and --constellation apply to acquired artwork, "
                                         "not a compiled program")
         return source
     out = Path("<a new temporary directory>") if r.dry else Path(tempfile.mkdtemp(prefix="tatbot-ros-compile-"))
@@ -1219,28 +1436,40 @@ def program_file(path: str, ns, r: Runner) -> Path:
     return out / "program.json"
 
 
+def _rehearsal_dips(ns) -> tuple[str | None, bool, str]:
+    """The rehearsal's dips: the palette slot `--dry-dips` names, whether `--real-dips` keeps them, and the phrase
+    a rehearsal line uses. The two flags cannot both be set; a dry dip must name a cap."""
+    import ink_spec
+
+    from tatbot_cli.ros_palette import aliases
+
+    caps = aliases(ink_spec.load_palette())
+    dry, real = getattr(ns, "dry_dips", None), bool(getattr(ns, "real_dips", False))
+    slot = None if dry is None else caps.get(dry.upper(), dry)
+    if dry is not None and slot not in caps.values():
+        raise VerbError(EXIT_USAGE, f"--dry-dips {dry}: a cap, one of {', '.join(caps)}")
+    if real and dry is not None:
+        raise VerbError(EXIT_USAGE, "--dry-dips or --real-dips, not both")
+    if real:
+        phrase = "its dips and rinses into their own caps"
+    elif slot is None:
+        phrase = "no dips"
+    else:
+        phrase = f"its dips dry, to {dry.upper()}'s hover and back, not into it"
+    return slot, real, phrase
+
+
 def rehearsal_file(program: Path, ns, r: Runner) -> Path:
     """The program drawn in the air (tatbot_contracts.ros_program.rehearsal): the same strokes, page setup, gauge
     holds, hover stops and constellation follow, the pen --standoff-mm over the measured page (default motion.yaml's
     pen.hover.height_m), the tattoo machine off, no dips (--dry-dips or --real-dips keep them). Written beside a
     temporary copy; the run is its own."""
-    import ink_spec
     from tatbot_contracts.canonical import parse_json
     from tatbot_contracts.ros_program import rehearsal
 
-    from tatbot_cli.ros_palette import aliases
-
-    ALIASES = aliases(ink_spec.load_palette())   # noqa: N806 - the installed palette's caps by short name
+    slot, real, dips = _rehearsal_dips(ns)
     height = None if ns.standoff_mm is None else float(ns.standoff_mm) / 1000.0
     at = "motion.yaml's pen.hover height" if height is None else f"{height * 1e3:g} mm"
-    dry, real = getattr(ns, "dry_dips", None), bool(getattr(ns, "real_dips", False))
-    slot = None if dry is None else ALIASES.get(dry.upper(), dry)
-    if dry is not None and slot not in ALIASES.values():
-        raise VerbError(EXIT_USAGE, f"--dry-dips {dry}: a cap, one of {', '.join(ALIASES)}")
-    if real and dry is not None:
-        raise VerbError(EXIT_USAGE, "--dry-dips or --real-dips, not both")
-    dips = ("its dips and rinses into their own caps" if real else
-            "no dips" if slot is None else f"its dips dry, to {dry.upper()}'s hover and back, not into it")
     if not program.is_file():   # a dry run's design, not compiled
         r.say(f"# rehearse: the compiled program in the air at {at}, the machine off, {dips}")
         return program
@@ -1285,24 +1514,70 @@ def start_trim_file(program: Path, trim_mm: float, r: Runner) -> Path:
                                 "--trim-mm", "tatbot-ros-trim-", lambda doc: started_at(doc, trim_mm / 1000.0), r)
 
 
-def run_options_file(program: Path, ns, r: Runner) -> Path:
-    """The program with a new run's own options written into it: --trim-mm's start trim, --rinse-first's rinse,
-    --ends' stroke ends."""
-    from tatbot_contracts.ros_program import ends_drawn, rinsed_first
+def _new_run_option(program: Path, ns, flag: str, say: str, prefix: str, fn, r: Runner) -> Path:
+    if ns.resume:
+        raise VerbError(EXIT_USAGE, f"{flag} starts a new run: a resume draws its program as it was sent")
+    return _program_option_file(program, say, flag, prefix, fn, r)
 
-    trim_mm, ends = getattr(ns, "trim_mm", None), getattr(ns, "ends", None)
+
+def _hold_first_file(program: Path, ns, r: Runner) -> Path:
+    """--depth-hold: the program with its run starting at a depth hold (tatbot_contracts.ros_program.held_first)."""
+    from tatbot_contracts.ros_program import held_first
+
+    if getattr(ns, "rehearse", False):
+        raise VerbError(EXIT_USAGE, "--depth-hold takes the depth where the pen meets the skin: a rehearsal's never does")
+    return _new_run_option(program, ns, "--depth-hold",
+                           "# the run starts at a depth hold: Fn+S lowers the pen to the skin, Fn+E takes it",
+                           "tatbot-ros-hold-", held_first, r)
+
+
+def _works_on_file(program: Path, ns, r: Runner) -> Path:
+    """--works-on: the program with its run on a person or a practice part. One that says neither is named: it runs as
+    over a practice part."""
+    from tatbot_contracts.ros_program import working_on
+
+    what = getattr(ns, "works_on", None)
+    if what:
+        say = f"# the run works on a {what}" + (" part: the body tracker is not read" if what == "practice" else "")
+        return _new_run_option(program, ns, "--works-on", say, "tatbot-ros-on-", lambda doc: working_on(doc, what), r)
+    if not ns.resume and not r.dry and not _program_substrate(program):
+        r.say("# the program does not say what it works on: the body tracker is not read, as over a practice part "
+              "(--works-on person)")
+    return program
+
+
+def run_options_file(program: Path, ns, r: Runner) -> Path:
+    """The program with a new run's own options written into it: --trim-mm's start trim, --depth-hold's hold,
+    --rinse-first's rinse, --ends' stroke ends, --pace's speed/strictness preset, --works-on's person or practice part, --site's placement.site."""
+    from tatbot_contracts.canonical import parse_json
+    from tatbot_contracts.ros_program import ends_drawn, placed_at_site, rinsed_first, with_pace
+
+    trim_mm, ends, site = getattr(ns, "trim_mm", None), getattr(ns, "ends", None), getattr(ns, "site", None)
+    pace = getattr(ns, "pace", None)
     if trim_mm is not None:
         program = start_trim_file(program, trim_mm, r)
+    if getattr(ns, "depth_hold", False):
+        program = _hold_first_file(program, ns, r)
     if getattr(ns, "rinse_first", False):
-        if ns.resume:
-            raise VerbError(EXIT_USAGE, "--rinse-first starts a new run: a resume draws its program as it was sent")
-        program = _program_option_file(program, "# the run rinses its cartridge before its first ink",
-                                       "--rinse-first", "tatbot-ros-rinse-", rinsed_first, r)
-    if ends and ns.resume:
-        raise VerbError(EXIT_USAGE, "--ends starts a new run: a resume draws its program as it was sent")
+        program = _new_run_option(program, ns, "--rinse-first", "# the run rinses its cartridge before its first ink",
+                                  "tatbot-ros-rinse-", rinsed_first, r)
     if ends:
-        program = _program_option_file(program, f"# the run draws its stroke ends {ends} (over motion.yaml draw.ends)",
-                                       "--ends", "tatbot-ros-ends-", lambda doc: ends_drawn(doc, ends), r)
+        program = _new_run_option(program, ns, "--ends",
+                                  f"# the run draws its stroke ends {ends} (over motion.yaml draw.ends)",
+                                  "tatbot-ros-ends-", lambda doc: ends_drawn(doc, ends), r)
+    if pace:
+        program = _new_run_option(program, ns, "--pace", f"# the run uses pace preset {pace}",
+                                  "tatbot-ros-pace-", lambda doc: with_pace(doc, pace), r)
+    program = _works_on_file(program, ns, r)
+    if site and ns.resume:
+        raise VerbError(EXIT_USAGE, "--site starts a new run: a resume draws its program as it was sent")
+    if site:
+        clean = site.strip()
+        already = (program.is_file()
+                   and ((parse_json(program.read_bytes()).get("placement") or {}).get("site") == clean))
+        if not already:
+            program = _program_option_file(program, f"# the run records placement.site={clean}",
+                                           "--site", "tatbot-ros-site-", lambda doc: placed_at_site(doc, clean), r)
     return program
 
 
@@ -1323,7 +1598,8 @@ def run_cancellable(t: Target, command: str, r: Runner) -> int:
     """Run a draw or touch on the ros node, and on Ctrl-C or SIGTERM here cancel its goal there
     (`client cancel`) before returning. An exec'd ssh cannot: without a tty the interrupt only killed ssh
     and the goal kept drawing; with one it reached a client that could not send the cancel."""
-    logged = r.run is not None and not sys.stdin.isatty()   # a setup's touch, in its own session: its lines to the log
+    # A setup's touch, in its own session: its lines go to that session's run log.
+    to_log = r.run is not None and not sys.stdin.isatty()
     argv = t.shell(t.in_env(command), tty=sys.stdin.isatty())
     r.say(f"[{t.node}] {shlex.join(argv)}")
     if r.dry:
@@ -1332,9 +1608,9 @@ def run_cancellable(t: Target, command: str, r: Runner) -> int:
     # SIGINT too: a job a script starts in the background inherits SIGINT ignored.
     previous = {sig: signal.signal(sig, _interrupt) for sig in (signal.SIGINT, signal.SIGTERM)}
     proc = subprocess.Popen(argv, **({"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "text": True}
-                                     if logged else {}))
+                                     if to_log else {}))
     try:
-        if logged:
+        if to_log:
             for line in proc.stdout:
                 r.say(line.rstrip("\n"))
         return proc.wait()
@@ -1379,22 +1655,72 @@ def viewer_live(t: Target, r: Runner) -> None:
         r.say(f"# the viewer was not reset ({failed}): display only, the draw goes on")
 
 
-def draw(ns, r: Runner) -> int:
+def _program_substrate(program: Path) -> str | None:
+    """The compiled program's top-level substrate, or None when unread or absent."""
+    if not program.is_file():
+        return None
+    with contextlib.suppress(OSError, ValueError):
+        from tatbot_contracts.canonical import parse_json
+
+        doc = parse_json(program.read_bytes())
+        if isinstance(doc, dict) and isinstance(doc.get("substrate"), str):
+            return doc["substrate"]
+    return None
+
+
+def _should_inspect(ns, substrate: str | None) -> bool:
+    """Whether post-draw wrist-camera inspection runs after a complete draw.
+    Rehearsals never inspect; explicit --inspect/--no-inspect win; human_skin skips by default so a live person
+    does not sit under multi-minute post-draw camera motion."""
+    if getattr(ns, "rehearse", False):
+        return False
+    choice = getattr(ns, "inspect", None)
+    if choice is not None:
+        return bool(choice)
+    return substrate != "human_skin"
+
+
+def _post_draw_notice(ns, substrate: str | None, *, will_inspect: bool) -> str:
+    """Clear stdout announcement right when drawing finishes and before inspection or landing starts."""
+    if will_inspect:
+        after = "then landing arm" if ns.land else "then leaving arm holding (--hold)"
+        if substrate == "human_skin":
+            return f"drawing complete: starting post-draw wrist-camera views (close-up skipped on human_skin), {after}"
+        return f"drawing complete: starting post-draw inspection, {after}"
+    after = "landing arm now" if ns.land else "leaving arm holding (--hold)"
+    if getattr(ns, "rehearse", False):
+        return f"rehearsal complete: skipping post-draw inspection, {after}"
+    if getattr(ns, "inspect", None) is False:
+        return f"drawing complete: skipping post-draw inspection (--no-inspect), {after}"
+    if substrate == "human_skin":
+        return f"drawing complete: skipping post-draw inspection on human_skin (pass --inspect to include), {after}"
+    return f"drawing complete: skipping post-draw inspection, {after}"
+
+
+def _validate_draw_args(ns) -> None:
     if not ns.program:
         raise VerbError(EXIT_USAGE, "draw needs a program (or --progress)")
+    if getattr(ns, "inspect", None) is True and getattr(ns, "rehearse", False):
+        raise VerbError(EXIT_USAGE, "--inspect cannot be combined with --rehearse: a rehearsal runs with no inspection")
     if getattr(ns, "standoff_mm", None) is not None and not ns.rehearse:
         raise VerbError(EXIT_USAGE, "--standoff-mm is a rehearsal's height: add --rehearse")
     if (getattr(ns, "dry_dips", None) is not None or getattr(ns, "real_dips", False)) and not ns.rehearse:
         raise VerbError(EXIT_USAGE, "--dry-dips and --real-dips dip a rehearsal: add --rehearse")
-    trim_mm = getattr(ns, "trim_mm", None)
-    if trim_mm is not None and ns.resume:
+    if getattr(ns, "trim_mm", None) is not None and ns.resume:
         raise VerbError(EXIT_USAGE, "--trim-mm starts a new run: a resume keeps its ledger's trim")
+
+
+def draw(ns, r: Runner) -> int:
+    _validate_draw_args(ns)
     t = ros_target()
     program = program_file(ns.program, ns, r)
     stem = re.sub(r"[^A-Za-z0-9_-]+", "-", Path(ns.program).stem).strip("-")[:64] or "program"
     if getattr(ns, "rehearse", False):
         program, stem = rehearsal_file(program, ns, r), f"{stem}-rehearse"
     program = run_options_file(program, ns, r)
+    substrate = _program_substrate(program)
+    if not getattr(ns, "rehearse", False) and getattr(ns, "inspect", None) is None and substrate == "human_skin":
+        r.say("# human_skin: skipping post-draw inspection by default (pass --inspect to include wrist-camera views)")
     name = f"{stem}-{uuid.uuid4().hex}.json"
     copy = ["cp"] if t.local else ["scp", "-q", "-o", "BatchMode=yes"]
     r.step("inbox", t.shell(f"mkdir -p {t.root}/inbox"))
@@ -1407,29 +1733,41 @@ def draw(ns, r: Runner) -> int:
     viewer_live(t, r)
     if ns.wake:
         wake(t, r, ns.arm)
-    rc = run_cancellable(t, draw_script(t, ns, name, extra), r)
+    rc = run_cancellable(t, draw_script(t, ns, name, extra, substrate=substrate), r)
     while rc == DRAW_SWAPPED:
-        rc = run_cancellable(t, draw_script(t, ns, name, swapped(t, r, ns, name)), r)
+        rc = run_cancellable(t, draw_script(t, ns, name, swapped(t, r, ns, name), substrate=substrate), r)
     if r.dry or rc not in (0, 130):   # 130: cancelled here
         recover_controller(t, r, ns.arm)
     return rc
 
 
-def draw_script(t: Target, ns, name: str, flags: str) -> str:
-    """The ros node's side of a draw: `client draw` on the sent program with `flags`. A complete draw is looked at
-    with the wrist camera (inspect ends at rest); then the arm lands, the draw done or not: sleep pose, controller
-    idle, motors off, the pen lifted off the skin first. A draw that ended in an error left it awake over the skin (a
-    refused set-up on a forearm, 2026-10-18); a pause still waits inside the draw (Decide). --hold leaves it holding."""
+def draw_script(t: Target, ns, name: str, flags: str, *, substrate: str | None = None) -> str:
+    """The ros node's side of a draw: `client draw` on the sent program with `flags`. A complete draw prints a clear
+    transition notice, runs post-draw wrist-camera inspection when enabled (skipped by default on human_skin and
+    rehearsals), then lands the arm whether the draw succeeded or failed: sleep pose, controller idle, motors off,
+    the pen lifted off the skin first. A draw that ended in an error left it awake over the skin (a refused set-up on
+    a forearm, 2026-10-18); a pause still waits inside the draw (Decide). --hold leaves it holding."""
     draw_cmd = f"ros2 run tatbot_session client draw {t.root}/inbox/{name}{flags}"
-    inspect = "ros2 run tatbot_session client inspect" if ns.inspect and not ns.rehearse else ""
+    will_inspect = _should_inspect(ns, substrate)
+    notice = f"printf '%s\\n' {shlex.quote(_post_draw_notice(ns, substrate, will_inspect=will_inspect))}"
+    inspect = "ros2 run tatbot_session client inspect" if will_inspect else ""
     # a cartridge swap (DRAW_SWAPPED) left the arm landed for the operator: its land is skipped, so a land that answers
     # badly cannot turn the swap into a failure (2026-11-20: an empty Land result ended the CLI at the 5RL)
     land = (f"[ $rc -eq {DRAW_SWAPPED} ] || timeout 150 ros2 run tatbot_session client land || rc=1; "
             if ns.land else "")
-    if not (inspect or land):
-        return f"exec {draw_cmd}"
-    return (f"{draw_cmd}; rc=$?; " + (f"if [ $rc -eq 0 ]; then {inspect} || rc=1; fi; " if inspect else "")
-            + f"{land}exit $rc")
+    on_ok = f"{notice}; {inspect} || rc=1;" if inspect else f"{notice};"
+    return f"{draw_cmd}; rc=$?; if [ $rc -eq 0 ]; then {on_ok} fi; {land}exit $rc"
+
+
+def _tool_kind(tool_id: str) -> str:
+    """Return the `kind` field from `config/tools/<tool_id>.yaml` (e.g. 'marker', 'rotary_pen'), or ''."""
+    path = REPO / "config" / "tools" / f"{tool_id}.yaml"
+    if not path.is_file():
+        return ""
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("kind:"):
+            return line.split(":", 1)[1].strip().strip("\"'")
+    return ""
 
 
 def swapped(t: Target, r: Runner, ns, name: str) -> str:
@@ -1450,6 +1788,10 @@ def swapped(t: Target, r: Runner, ns, name: str) -> str:
         report = owner_cartridge(t, r, "status")
         if report is not None and not report.get("next") and report["tip"]["state"] == "restored":
             r.say(f"# {swap['tool']}: its stored calibration restored ({report['tip']['source']}): no calibration")
+            measured = 0
+        elif (getattr(ns, "depth_hold", False) and report is not None
+              and report["tip"]["state"] == "carried" and _tool_kind(swap["tool"]) == "marker"):
+            r.say(f"# {swap['tool']}: carried calibration kept under --depth-hold (marker swap): no station calibration")
             measured = 0
         else:
             measured = calib_cartridge(argparse.Namespace(arm=ns.arm, action="cartridge", ee_tool="", heading_deg="",
@@ -1482,11 +1824,33 @@ def jog(ns, r: Runner) -> int:
 
 
 def inspect(ns, r: Runner) -> int:
+    if getattr(ns, "photo", ""):
+        return inspect_photo(ns, r)
     extra = "".join(f" {flag} {shlex.quote(str(value))}" for flag, value in
                     (("--run", ns.run), ("--frames", ns.frames), ("--poses", ns.poses)) if value not in (None, ""))
     extra += " --depth-only" if ns.depth_only else ""
+    closeup = getattr(ns, "closeup", None)
+    extra += " --closeup" if closeup is True else (" --no-closeup" if closeup is False else "")
     return exec_remote(ros_target(), f"exec ros2 run tatbot_session client inspect{extra}",
                        r, tty=True)
+
+
+def inspect_photo(ns, r: Runner) -> int:
+    """`inspect --photo FILE`: one picture of the newest drawing (or --run's) for the person who asked, copied to FILE
+    here (tatbot_session.photo): the arm woken when it had landed, and landed after. Refused (exit 3) before it moves
+    when the overhead cannot place the drawing's skin."""
+    t = ros_target()
+    wake(t, r, ns.arm)
+    there = f"{VIEWS_DIR}/photo-{time.strftime('%Y%m%dT%H%M%S')}.jpg"
+    run = f" --run {shlex.quote(ns.run)}" if ns.run else ""
+    capture = f"ros2 run tatbot_session client inspect --photo ~/{there} --frames {ns.frames or 3}{run}"
+    rc = run_cancellable(t, f"{capture}; rc=$?; timeout 150 ros2 run tatbot_session client land || rc=1; exit $rc", r)
+    if rc:
+        return rc
+    here = Path(ns.photo).expanduser()
+    if not r.dry:
+        here.parent.mkdir(parents=True, exist_ok=True)
+    return r.step("fetch", ["rsync", "-a", str(Path.home() / there) if t.local else f"{t.ssh}:{there}", str(here)])[0]
 
 
 VIEWS_DIR = "tatbot-logs/ros-views"   # under the ros node's home: one directory a capture, named by its label
@@ -1494,7 +1858,7 @@ VIEW_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}")
 
 
 def views(ns, r: Runner) -> int:
-    """The lab's views (tatbot_session.views, docs/lab.md): `client views` on the ros node into
+    """Page-point views (tatbot_session.views): `client views` on the ros node into
     ~/tatbot-logs/ros-views/<label>, with --overhead the overhead D555's view first; the arm woken first unless
     --no-wake and landed after unless --hold, and not touched at all with --no-wrist; with --fetch the frames and
     views.json are then copied into that directory here."""
@@ -1503,14 +1867,19 @@ def views(ns, r: Runner) -> int:
     if not (ns.wrist or ns.overhead):
         raise VerbError(EXIT_USAGE, "--no-wrist leaves only the overhead: add --overhead")
     t = ros_target()
+    reference = getattr(ns, "reference_z_mm", None)
+    if reference is not None and (not math.isfinite(reference) or ns.points or not ns.depth or not ns.wrist):
+        raise VerbError(EXIT_USAGE, "--reference-z-mm requires a finite Z, --depth and a wrist view without --points")
     out = f"{VIEWS_DIR}/{ns.label}"
     if ns.wake and ns.wrist:
         wake(t, r, ns.arm)
     extra = "".join(f" {flag}={shlex.quote(str(value))}" for flag, value in
-                    (("--points", ns.points), ("--run", ns.run), ("--frames", ns.frames))
+                    (("--points", ns.points), ("--run", ns.run), ("--frames", ns.frames),
+                     ("--wrist-profile", ns.wrist_profile))
                     if value not in (None, ""))
     extra += (" --overhead" if ns.overhead else "") + ("" if ns.wrist else " --no-wrist") + (" --depth" if ns.depth else "")
     extra += f" --hover={float(ns.hover_mm) / 1000.0:g}" if ns.hover_mm is not None else ""
+    extra += f" --reference-z-mm={reference}" if reference is not None else ""
     capture = f"ros2 run tatbot_session client views --out ~/{out}{extra}"
     land = "timeout 150 ros2 run tatbot_session client land || rc=1; " if ns.land and ns.wrist else ""
     rc = run_cancellable(t, f"{capture}; rc=$?; {land}exit $rc" if land else f"exec {capture}", r)
@@ -1525,9 +1894,28 @@ def views(ns, r: Runner) -> int:
     return code
 
 
-STATION_REFUSED = {1: "the station moved since the fix it was compared with: the data taken between them is not used",
-                   3: "the D555 cannot measure the station now (the line above says why)",
-                   5: "the D555's owner did not answer (tatbot-visiond-d555 on the overhead-depth node)"}
+# Why the overhead camera could not place the palette, in words the kiosk says as they stand to the people at the rig.
+PALETTE_HIDDEN = "the overhead camera can't fully see the palette's fiducial, so check that nothing is covering it"
+PALETTE_DARK = "the overhead camera's picture is too dark to find the palette's fiducial, so turn on a light"
+PALETTE_TILTED = "the palette looks tilted to the overhead camera, so set it level"
+PALETTE_MOVING = "the palette moved while the overhead camera was looking at it, so keep it still"
+OVERHEAD_SILENT = "the overhead camera is not sending pictures, so check its power and its cable"
+STATION_MOVED = "the station moved since the fix it was compared with: the data taken between them is not used"
+
+
+def station_refused(error: VerbError) -> str:
+    """What a failed `tatbot_calib station fix` says: its exit code, and for a tag it could not place its message."""
+    if error.code == 1:
+        return STATION_MOVED
+    if error.code == 5:
+        return OVERHEAD_SILENT
+    if error.code != 3:
+        return str(error)
+    said = str(_ok_result(error.out).get("message") or "")
+    known = (("may need a light", PALETTE_DARK), ("the tag unseen", PALETTE_HIDDEN), (" deg from ", PALETTE_TILTED),
+             ("moved during the fix", PALETTE_MOVING))
+    return next((words for sign, words in known if sign in said),
+                f"the overhead camera cannot place the palette: {said or 'it gave no reason'}")
 
 
 def station(ns, r: Runner) -> int:
@@ -1549,30 +1937,60 @@ def _ok_result(out: str) -> dict:
     return next((json.loads(line) for line in reversed(out.splitlines()) if line.startswith('{"ok"')), {})
 
 
-def station_fix(against: str, r: Runner) -> str:
+def station_fix(against: str, r: Runner, *, hover: bool = False, tries: int = OWNER_TRIES) -> str:
     """One fresh station fix (see `station`); returns its run directory on the ros node. An owner not streaming yet
-    is asked again, OWNER_WAIT_S apart."""
+    is asked again, OWNER_WAIT_S apart. `hover`: for a run that touches nothing (tatbot_calib station fix --hover)."""
     t = ros_target()
-    compare = f" --against {shlex.quote(against)}" if against else ""
-    command = t.shell(t.in_env(f"exec ros2 run tatbot_calib station fix{compare}"))
-    for attempt in range(1, OWNER_TRIES + 1):
+    compare = (" --hover" if hover else "") + (f" --against {shlex.quote(against)}" if against else "")
+    effective = f"$(sed -n 's/^TATBOT_ROS_EFFECTIVE=//p' {t.root}/stack.env 2>/dev/null)"
+    command = t.shell(t.in_env(f'exec env TATBOT_ROS_EFFECTIVE="{effective}" ros2 run tatbot_calib station fix{compare}'))
+    for attempt in range(1, tries + 1):
         try:
             _, out = r.step("fix", command)
             break
         except VerbError as error:
-            if error.code != 5 or attempt == OWNER_TRIES:
-                raise VerbError(error.code, STATION_REFUSED.get(error.code, str(error))) from None
+            if error.code != 5 or attempt == tries:
+                raise VerbError(error.code, station_refused(error)) from None
             r.say(f"# the D555's owner gave no frame yet: the fix again in {OWNER_WAIT_S:g} s")
             time.sleep(OWNER_WAIT_S)
     return _ok_result(out).get("run_dir", "<station run>")
 
 
-def register(ns, r: Runner) -> int:
-    """The arm's registration to the overhead D555 from its wrist tags (`tatbot_calib register`): the stack drives
-    the arm through holds over the table while the D555 owner captures each, and the solve places the arm's base in
-    the camera's frame. `--adopt` installs a result that passes its gates, on the ros node where the stack and the
-    D555 owner read it, then restarts the owner so its frames carry the bundle. The stack must be up with the arm."""
-    t = ros_target()
+def _inclination_flags(ns, joint, verify, extra, trial):
+    if (not joint or ns.adopt or verify or extra or ns.palette_headings or ns.palette_heights_mm
+            or ns.palette_offsets_mm or ns.approach_test or not 2 <= len(trial) <= 5
+            or any(not v.isdecimal() for v in trial[1:])):
+        raise VerbError(EXIT_USAGE, "--inclination-test needs RUN and 1–4 hold numbers alone in joint mode")
+    return " --inclination-test " + shlex.join(trial)
+
+
+def _diagnostic_flags(ns, joint, verify, extra):
+    offsets = getattr(ns, "palette_offsets_mm", None)
+    heights = getattr(ns, "palette_heights_mm", None)
+    headings = getattr(ns, "palette_headings", None)
+    if offsets and (len(offsets) != 2 * len(headings or []) or any(
+        x*x + y*y > 35**2 for x, y in zip(offsets[::2], offsets[1::2], strict=True)
+    )):
+        raise VerbError(EXIT_USAGE, "--palette-offsets-mm needs one X Y pair within 35 mm per heading")
+    if heights and (len(heights) != len(headings or []) or not all(80 <= h <= 125 for h in heights)):
+        raise VerbError(EXIT_USAGE, "--palette-heights-mm needs one height in [80,125] per --palette-headings entry")
+    if headings:
+        if not joint or ns.adopt or verify or extra or ns.approach_test:
+            raise VerbError(EXIT_USAGE, "--palette-headings requires joint mode without other tests or fit options")
+        if not 2 <= len(headings) <= 12 or any(abs(y) > 180 for y in headings) or len({y % 360 for y in headings}) < 2:
+            raise VerbError(EXIT_USAGE, "use 2–12 headings in [-180,180] with at least two distinct angles")
+        suffix = " --palette-heights-mm " + " ".join(map(str, heights)) if heights else ""
+        if offsets:
+            suffix += " --palette-offsets-mm " + " ".join(map(str, offsets))
+        return " --palette-headings " + " ".join(map(str, headings)) + suffix
+    if mode := getattr(ns, "approach_test", None):
+        if not joint or ns.adopt or verify or extra:
+            raise VerbError(EXIT_USAGE, "--approach-test excludes adoption, verification, bootstrap and grid options")
+        return " --approach-test " + shlex.quote(mode)
+    return extra
+
+
+def registration_flags(ns, joint, verify):
     def _reg_arg(flag: str, value) -> str:
         if isinstance(value, list):
             return f" {flag} {' '.join(shlex.quote(decimal_token(v) if isinstance(v, float) else str(v)) for v in value)}"
@@ -1585,12 +2003,41 @@ def register(ns, r: Runner) -> int:
                                         ("--heights", ns.heights), ("--max-holds", ns.max_holds),
                                         ("--prior", ns.prior), ("--holds", ns.holds))
                     if value not in (None, "", []))   # 0.0 is a table height, not unset
+    if trial := getattr(ns, "inclination_test", None):
+        extra = _inclination_flags(ns, joint, verify, extra, trial)
+    else:
+        extra = _diagnostic_flags(ns, joint, verify, extra)
     flags = extra + (" --adopt" if ns.adopt else "") + (" --dry-run" if ns.plan_only else "")
-    _, out = r.step("register", t.shell(t.in_env(f"exec ros2 run tatbot_calib register"
-                                                  f"{flags}")))
+    if joint:
+        flags += " --joint"
+        if verify:
+            flags += _reg_arg("--verify", verify)
+        if getattr(ns, "ee_tool", ""):
+            flags += _reg_arg("--tool", ns.ee_tool)
+    if joint or getattr(ns, "cover_tags", False):
+        flags += " --cover-tags"
+    return flags
+
+
+def register(ns, r: Runner) -> int:
+    """Fit a joint candidate, or independently verify it before adoption."""
+    t = ros_target()
+    verify = getattr(ns, "verify", "")
+    joint = not getattr(ns, "wrist_only", False)
+    if verify and (not joint or ns.plan_only):
+        raise VerbError(EXIT_USAGE, "--verify requires a live joint registration")
+    flags = registration_flags(ns, joint, verify)
+    if joint and not ns.plan_only:
+        wake(t, r, ns.arm, page=False, rest=True)
+
+    effective = f"$(sed -n 's/^TATBOT_ROS_EFFECTIVE=//p' {t.root}/stack.env 2>/dev/null)"
+    command = f'exec env TATBOT_ROS_EFFECTIVE="{effective}" ros2 run tatbot_calib register{flags}'
+    _, out = r.step("register", t.shell(t.in_env(command)))
     if ns.plan_only:   # the reach check prints holds, no {"ok"} line; a failed one has already raised
         return 0
     done = _ok_result(out)
+    if joint and ns.adopt and not r.dry and not done.get("adopted"):
+        raise VerbError(EXIT_GATE, "registration was not adopted")
     if done.get("adopted"):
         # the owner reads the bundle when it starts: restart it so every frame is stamped with the new world
         r.step("owner", t.shell("sudo systemctl restart tatbot-visiond-d555.service"))
@@ -1680,16 +2127,19 @@ def gauge_lines(followed: dict) -> list[str]:
 
 
 def apply_tag_seat(ns, r: Runner, candidate: dict) -> int:
-    """calib apply of a calib wristcam run: the palette tag's seat it measured, into the palette's design and
-    urdf/palette.urdf (palette_tag_adopt)."""
-    import ink_spec
+    """calib apply of a calib wristcam run: the palette tag's seat it measured, into the design and URDF of the palette
+    it measured (palette_tag_adopt), which the seat names."""
+    import palette_fit
     import palette_tag_adopt
 
     arm = candidate.get("gauge", {}).get("arm")
     if arm != ns.arm:
         raise VerbError(EXIT_USAGE, f"run {ns.run} measured on the {arm} arm, not {ns.arm}")
-    design = REPO / ink_spec.palette_geometry(REPO)["cad_design"]
-    urdf = REPO / "urdf" / "palette.urdf"
+    revision = candidate["tag_seat"].get("palette")
+    if revision is None:   # before 2026-12-21 a seat did not say, and either palette may have been on
+        raise VerbError(EXIT_USAGE, f"run {ns.run}'s tag seat names no palette: measure it again with calib wristcam")
+    palette = palette_fit.spec(REPO, revision)
+    design, urdf = REPO / palette.cad_design, palette.urdf_path(REPO)
     design_before, urdf_before = design.read_text(), urdf.read_text()
     try:
         design_text, urdf_text, lines = palette_tag_adopt.apply(candidate, design_before, urdf_before)
@@ -1709,11 +2159,45 @@ def apply_tag_seat(ns, r: Runner, candidate: dict) -> int:
 
 
 def palette(ns, r: Runner) -> int:
+    """`palette status|load` read or declare the fitted palette's caps on the ROS owner; `palette fit` puts another
+    palette on the rig than the fitted tool's, until the next cartridge fit."""
+    t = ros_target()
+    if ns.action == 'fit':
+        if not r.dry:
+            ros_busy(t)
+        report = owner_report(t, r, 'palette', 'fit', *ns.caps)
+        if report is not None:
+            print(json.dumps(report, sort_keys=True))
+            if not palette_swapped(r, report['before'], report['after']) and report['before'] != report['after']:
+                reload_stack(t, r, "the stack places the palette it started with")
+        return 0
     argv = ['python3', '-m', 'tatbot_cli.ros_palette', ns.action, *ns.caps]
     for value in ns.level_mm:
         argv.extend(('--level-mm', value))
     command = 'PYTHONPATH="$TATBOT_REPO/scripts/lib:$PYTHONPATH" '+shlex.join(argv)
-    return exec_remote(ros_target(), command, r, tty=False)
+    return exec_remote(t, command, r, tty=False)
+
+
+def fitted_palette(r: Runner) -> palette_fit.Palette:
+    """The palette on the rig, as the ROS owner has it fitted, described by this checkout's registry; in a dry run
+    the one this checkout's tool would fit."""
+    report = owner_report(ros_target(), r, 'palette', 'status')
+    return palette_fit.spec(REPO, report['palette']['revision'] if report else None)
+
+
+def palette_swapped(r: Runner, before: str | None, after: str | None) -> bool:
+    """Say what a change of palette asks at the rig. True when its relay moved to another node: the stack started
+    reading the old one's e-stop there, so it needs `tatbot ros up` again rather than a restart with its own flags."""
+    if not before or not after or before == after:
+        return False
+    old, new = palette_fit.spec(REPO, before), palette_fit.spec(REPO, after)
+    r.say(f"# palette: {before} -> {after}: put {after} on the rig in place of {before}")
+    if (old.relay.role, old.relay.estop) == (new.relay.role, new.relay.estop):
+        return False
+    probe = "" if new.relay.probe == palette_fit.USB else " and `--probe`"
+    r.say(f"# its e-stop and probe plug into the {new.relay.role} node ({owner(new.relay.role)}): `tatbot ros "
+          f"relay-install`{probe} there once, then `tatbot ros up` so the stack reads them")
+    return True
 
 
 # --- supply -------------------------------------------------------------------------------------
@@ -1756,9 +2240,14 @@ def supply_defaults(repo: Path | None = None) -> tuple[float, float]:
 
 
 def supply_argv(args: list[str]) -> list[str]:
-    """The supply's driver on the node its USB is on (role estop-relay, the palette Pi). That node has no checkout:
+    """The supply's driver on the node its USB is on (the relay node of the palette with the machine switch, the
+    palette Pi). That node has no checkout:
     the driver goes down the connection's stdin, so it is always this checkout's."""
-    return Target(owner("estop-relay")).host(shlex.join(["python3", "-", *args]))
+    try:
+        role = palette_fit.carrying(REPO, "machine").relay.role
+    except FileNotFoundError as exc:
+        raise VerbError(EXIT_GATE, f"missing palette geometry: {exc.filename}") from exc
+    return Target(owner(role)).host(shlex.join(["python3", "-", *args]))
 
 
 def supply_driver(r: Runner, *args: str, capture: bool = False) -> str:
@@ -1802,7 +2291,7 @@ def supply_bench(ns, r: Runner) -> int:
     voltage and reads what it delivers. The stack must be down: a running session sends the switch `off` every
     period. Nothing moves; the machine runs in the air where the arm stands. The supply is left as it was found."""
     t, d = ros_target(), stack_defaults()
-    addr = d.get("machine_addr") or role_lan("estop-relay")
+    addr = d.get("machine_addr") or role_lan(palette_fit.carrying(REPO, "machine").relay.role)
     if not addr:
         raise VerbError(EXIT_WRONG_NODE, "the machine switch has no address: stack.yaml machine.addr, or the "
                                          "estop-relay node's `lan` in config/nodes.json")
@@ -1844,13 +2333,13 @@ def supply_bench(ns, r: Runner) -> int:
     return 0
 
 
-def owner_cartridge(t: Target, r: Runner, *args: str) -> dict | None:
-    """scripts/lib/tatbot_cli/ros_cartridge.py on the ROS owner: its report, or VerbError with its refusal. None in a
-    dry run."""
+def owner_report(t: Target, r: Runner, name: str, *args: str) -> dict | None:
+    """scripts/lib/tatbot_cli/ros_<name>.py on the ROS owner, in its ROS environment: its one-line JSON report, or
+    VerbError with its refusal. None in a dry run."""
     command = 'PYTHONPATH="$TATBOT_REPO/scripts/lib:$PYTHONPATH" ' + shlex.join(
-        ['python3', '-m', 'tatbot_cli.ros_cartridge', *args])
+        ['python3', '-m', f'tatbot_cli.ros_{name}', *args])
     argv = t.shell(t.in_env(command))
-    r.say(f"[cartridge] {shlex.join(argv)}")
+    r.say(f"[{name}] {shlex.join(argv)}")
     if r.dry:
         return None
     proc = subprocess.run(argv, capture_output=True, text=True)
@@ -1863,6 +2352,11 @@ def owner_cartridge(t: Target, r: Runner, *args: str) -> dict | None:
     if not report.get("ok"):
         raise VerbError(report.get("code") or 1, report.get("message") or "refused")
     return report
+
+
+def owner_cartridge(t: Target, r: Runner, *args: str) -> dict | None:
+    """scripts/lib/tatbot_cli/ros_cartridge.py on the ROS owner (owner_report)."""
+    return owner_report(t, r, "cartridge", *args)
 
 
 def print_cartridge(report: dict) -> None:
@@ -1878,18 +2372,35 @@ def print_cartridge(report: dict) -> None:
         print(f"  station touch: {station['tool_id']}, {station['measured_utc']}, height "
               f"{station.get('height_source') or 'from the touches alone'}"
               + ("; before this cartridge was fitted" if station["before_fit"] else ""))
+    for task, detail in report.get("ultrasound", {}).items():
+        print(f"  {task}: {detail}")
     for role, gauge in report["gauges"].items():
         print(f"  wrist gauge {role}: {gauge['measured_with']}, {gauge['utc']}"
               + (f"; derived from the tip of {gauge['derived']}" if gauge.get("derived") else "")
               + ("" if gauge["current"] else "; not measured with this cartridge"))
+    for file, why in (report.get("gauges_left_out") or {}).items():
+        print(f"  stored {file.removesuffix('.json')}: not put back, {why}")
     for line in report["next"]:
         print(f"  next: {line}")
+
+
+def print_modules(report: dict) -> None:
+    print(f"Recorded tool {report['tool_id']}, expected module {report['expected_module'] or 'none'}")
+    seen = [f"{tag['hub_module']} ({tag['family']} #{tag['id']})" for tag in report["visible_tags"]]
+    print("Visible in overhead frame: " + (", ".join(seen) if seen else "no module tag detected"))
 
 
 def cartridge(ns, r: Runner) -> int:
     """`cartridge status` reads the arm's fitted cartridge on the ROS owner; `cartridge fit` records the one now in the
     mount, then restarts a running stack so it plans with it."""
     t = ros_target()
+    if ns.action == "observe":
+        if ns.tool or ns.instance:
+            raise VerbError(EXIT_USAGE, "cartridge observe takes no tool or instance")
+        # Keep the remote command trace out of the machine-readable observation.
+        with contextlib.redirect_stdout(sys.stderr) if ns.json and not r.dry else contextlib.nullcontext():
+            report = owner_cartridge(t, r, "observe")
+        return print_report(report, ns.json, print_modules)
     if ns.action == "fit":
         if not ns.tool:
             raise VerbError(EXIT_USAGE, "cartridge fit needs the cartridge's datasheet id (tatbot tool list)")
@@ -1897,18 +2408,132 @@ def cartridge(ns, r: Runner) -> int:
             ros_busy(t)
         report = owner_cartridge(t, r, "fit", ns.tool,
                                  *(["--instance", ns.instance] if ns.instance else []))
+        palette = (report or {}).get("palette") or {}
+        if palette_swapped(r, palette.get("before"), palette.get("after")):
+            return print_report(report, ns.json, print_cartridge)   # palette_swapped said to start the stack anew
         if report is None or report.get("changed", True):
             reload_stack(t, r, "the stack plans with the cartridge it started with")
         else:
             r.say(f"# {ns.tool} is the type the stack started with, at its type's tip: the stack keeps running")
     else:
         report = owner_cartridge(t, r, "status")
+    return print_report(report, ns.json, print_cartridge)
+
+
+def print_report(report: dict | None, as_json: bool, render) -> int:
+    """An owner's report (none in a dry run), as JSON or as `render` words it."""
+    if report is None:
+        return 0
+    if as_json:
+        print(json.dumps(report, sort_keys=True))
+    else:
+        render(report)
+    return 0
+
+
+def owner_constellation(t: Target, r: Runner, *args: str) -> dict | None:
+    """scripts/lib/tatbot_cli/ros_constellation.py on the ROS owner (its ROS environment reads the overhead)."""
+    return owner_report(t, r, "constellation", *args)
+
+
+def print_constellation(report: dict) -> None:
+    action = report["action"]
+    if action == "forget":
+        print(f"{report['site']}: " + ("forgotten" if report["forgot"] else "nothing was kept"))
+        return
+    if action in ("watch", "unwatch"):
+        print_watch(report)
+        return
+    if action == "status":
+        print_constellation_status(report)
+        return
+    if action == "patch":
+        print(f"bare skin at {report['at_mm'][0]:g},{report['at_mm'][1]:g} mm from the crown, {report['tilt_deg']:g} deg "
+              f"down a head of {report['radius_mm']:g} mm radius; its page for `ros compile --constellation`: --json")
+        return
+    record = report["record"]
+    patches = " | ".join(", ".join(map(str, p)) for p in record["patches"])
+    if action == "enroll":
+        ends = (f"; its ends {record['ends'][0]} and {record['ends'][1]}, {record['span_mm']} mm apart"
+                if record.get("ends") else "; one patch: the page goes in the clear skin it surrounds")
+        print(f"{report['site']}: enrolled {len(record['stickers'])} stickers over {record['frames']} frames, patches "
+              f"{patches}{ends}")
+        if record.get("strays"):
+            print(f"  left out, apart from the limb: {', '.join(map(str, record['strays']))}")
+        if record.get("noise"):
+            print(f"  left out, read only in passing: {', '.join(map(str, record['noise']))}")
+        print(f"  next: hold the limb still where it will be drawn on, then tatbot ros constellation measure "
+              f"--site {report['site']}")
+        return
+    print_measured(report["site"], record["measured"])
+
+
+def print_constellation_status(report: dict) -> None:
+    print(f"the overhead sees {', '.join(map(str, report['in_view'])) or 'no sticker'} now")
+    if report.get("watch"):
+        print_watch({"action": "status", "watch": report["watch"]})
+    for site, kept in report["sites"].items():
+        if kept is None:
+            print(f"{site}: nothing kept")
+            continue
+        patches = " | ".join(", ".join(map(str, p)) for p in kept["patches"] or ())
+        print(f"{site}: patches {patches}; enrolled {kept['enrolled_utc']}, "
+              + (f"measured {kept['measured_utc']} ({kept.get('clear_mm')} mm clear between the patches)"
+                 if kept.get("measured_utc") else "not measured")
+              + (f"; lies at {kept['limb_deg']:g} deg on the page" if kept.get("limb_deg") is not None else "")
+              + (f"; the body tracker has it lying at {kept['tracked_deg']:g} deg on the page"
+                 if kept.get("tracked_deg") is not None else ""))
+        for patch in kept["now"]["patches"]:
+            shown = ", ".join(map(str, patch["in_view"])) or "none"
+            print(f"  patch {', '.join(map(str, patch['stickers']))}: in view now {shown}")
+
+
+def print_watch(report: dict) -> None:
+    if report["action"] == "unwatch":
+        print("the limb watch " + ("stopped" if report["stopped"] else "was not running"))
+    elif report["action"] == "watch":
+        print(f"watching for {report['site']}'s limb (pid {report['pid']}, log {report['log']})"
+              + (f"; forgot {', '.join(report['forgot'])}" if report.get("forgot") else ""))
+    else:
+        w = report["watch"]
+        print(f"the limb watch ({'running' if w.get('running') else 'not running'}, {w.get('age_s')} s ago): "
+              f"{w.get('site')} {w.get('state')}" + (f": {w['note']}" if w.get("note") else "")
+              + (f"; stickers {', '.join(map(str, w['stickers']))}" if w.get("stickers") else ""))
+
+
+def print_measured(site: str, measured: dict) -> None:
+    print(f"{site}: measured {len(measured['spread_mm'])} stickers over {measured['frames']} frames, "
+          f"still to {max(measured['spread_mm'].values()):.1f} mm"
+          + (f"; {measured['clear_mm']} mm of clear skin between the patches along the limb"
+             if measured.get("clear_mm") is not None else ""))
+    prior = measured.get("prior") or {}
+    if prior.get("surface"):
+        rise = prior.get("sticker_rise_mm") or {}
+        print(f"  prior: the skin's height field covers {prior['coverage'] * 100:.0f}% of the limb's axis band, moved "
+              f"{prior.get('surface_shift_mm', 0.0):+.1f} mm onto the stickers; "
+              + (f"they sit {min(rise.values()):+.1f} to {max(rise.values()):+.1f} mm from the skin under them"
+                 if rise else "no sticker over a measured cell"))
+    if measured.get("unseen"):
+        print(f"  turned from the overhead here: {', '.join(map(str, measured['unseen']))} (a set-up needs one of "
+              "each patch)")
+
+
+def constellation(ns, r: Runner) -> int:
+    """A limb's fiducial constellation on the ROS owner, from the overhead's readings: enroll (the limb moving),
+    measure (still), forget, status. Moves nothing."""
+    t = ros_target()
+    report = owner_constellation(t, r, ns.action, *(["--site", ns.site] if ns.site else []),
+                                 *(["--seconds", f"{ns.seconds:g}"] if ns.seconds is not None else []),
+                                 *(["--drop", ns.drop] if ns.drop else []),
+                                 *(["--width-mm", f"{ns.width_mm:g}", "--height-mm", f"{ns.height_mm:g}"]
+                                   if ns.action == "patch" else []),
+                                 *(["--fresh"] if getattr(ns, "fresh", False) else []))
     if report is None:
         return 0
     if ns.json:
         print(json.dumps(report, sort_keys=True))
     else:
-        print_cartridge(report)
+        print_constellation(report)
     return 0
 
 
@@ -2078,20 +2703,23 @@ def calib_sweep(ns, r: Runner) -> int:
     return 0 if sweep_run(ns, r).get("ok", r.dry) else 1
 
 
-def _calib_station_args(t: Target, ns, r: Runner, *, started: float | None = None) -> str:
+def _calib_station_args(t: Target, ns, r: Runner, *, started: float | None = None, hover: bool = False) -> str:
     """Fresh station fix and rest wake, returning `--station ... --run-started ...`."""
     started = time.time() if started is None else started
-    opening = station_fix("", r)
+    opening = station_fix("", r, hover=True) if hover else station_fix("", r)
     wake(t, r, ns.arm, page=False, rest=True)
     return f"--station {opening}/station.json --run-started {started:.3f}"
 
 
 def palette_camera_unreachable(r: Runner) -> str:
-    """Why this node cannot reach the palette camera's (role estop-relay) over ssh, or "" when it can, or when no
-    such node is described (the sweep then names that itself). The ssh's own words (a refused host key, a timeout)
-    are in the step's output above the line."""
+    """Why this node cannot use the palette camera, or "" when it can, or when no node for it is described (the sweep
+    then names that itself): the fitted palette carries none, or its node cannot be reached over ssh. The ssh's own
+    words (a refused host key, a timeout) are in the step's output above the line."""
+    palette = fitted_palette(r)
+    if not palette.relay.camera:
+        return f"the fitted palette, {palette.revision}, carries no camera"
     try:
-        cam = Target(owner("estop-relay"))
+        cam = Target(owner(palette.relay.role))
     except VerbError:
         return ""
     if cam.local:
@@ -2105,8 +2733,14 @@ def palette_camera_unreachable(r: Runner) -> str:
     return ""
 
 
+def require_palette_camera(r: Runner) -> None:
+    """Refuse a pen's contact-free calibration before the arm wakes when this node cannot use the palette's camera."""
+    if why := palette_camera_unreachable(r):
+        raise VerbError(EXIT_GATE, f"{why}, and a pen is measured by it: the installed calibration stays")
+
+
 def sweep_run(ns, r: Runner) -> dict:
-    t, cam = ros_target(), Target(owner("estop-relay"))
+    t, cam = ros_target(), Target(owner(palette_fit.carrying(REPO, "camera").relay.role))
     station_args = _calib_station_args(t, ns, r)
     tool = f" --tool {shlex.quote(ns.ee_tool)}" if ns.ee_tool else ""
     yaw = f" --yaw={float(ns.heading_deg):g}" if ns.heading_deg else ""
@@ -2140,12 +2774,23 @@ def calib_wristcam(ns, r: Runner) -> int:
     """`calib wristcam`: where a wrist camera (`--camera`, its vision.toml role; the session's by default) sits on the
     tool mount, from the palette's tag seen at several holds, in the frame the station touch placed the ball in
     (tatbot_calib.wristcam), pinned to the pen's end seen in its colour and depth frames when readable; `--adopt`
-    installs the camera's gauge file. Needs a station touch valid for this registration whose height passes the
-    touch check."""
+    installs the camera's gauge file. A convex lens can use --mount-only to fit the camera optically without
+    establishing a station touch or a tip."""
     t = ros_target()
-    station_args = _calib_station_args(t, ns, r)
+    optical = "--mount-only" if getattr(ns, "mount_only", False) else ""
+    if getattr(ns, "ball_reference", False):
+        optical = "--ball-reference"
+    if optical:
+        profile = rig_preflight(ns, r, t)
+        if not r.dry and (profile["mode"] != "lens" or ns.camera not in profile["cameras"]):
+            raise VerbError(EXIT_GATE, f"{optical} requires a fitted convex lens and a mounted --camera")
+    station_args = _calib_station_args(t, ns, r, hover=bool(optical))
     extra = (f" --tool {shlex.quote(ns.ee_tool)}" if ns.ee_tool else "") + \
         (f" --camera {shlex.quote(ns.camera)}" if ns.camera else "") + (" --adopt" if ns.adopt else "")
+    if getattr(ns, "rig_only", False):
+        extra += " --rig-only"
+    if optical:
+        extra += " " + optical
     _, out = r.step("wristcam", t.shell(t.in_env(f"exec ros2 run tatbot_calib wristcam {station_args}{extra}")))
     return 0 if _ok_result(out).get("ok", r.dry) else 1
 
@@ -2178,16 +2823,32 @@ def calib_cartridge(ns, r: Runner) -> int:
     the palette camera's sweep measures its tip across its axis, adopted with the installed length (calib apply
     --across-only: the sweep's length read 2.3 mm long on every cartridge, 2026-11-10), then one pass of holds over the
     palette pins both wrist gauges to the pen's end each camera sees at that tip (`swap --keep-tcp`), each reading
-    checked against the palette camera's within 1.5 mm. A clear new tube needs no ink: the sweep reads the tip in
-    focus, and a wrist camera that cannot make out its end keeps its mount (2026-11-20, the 7RL). The station touch and
-    the hand-eyes stand while the touch carries the tip (a move under 5 mm); else a step refuses and names the chain's
-    station touch. Two stack restarts, one per adoption."""
+    checked against the palette camera's within 1.5 mm. If `calib swap` refuses (exit 3, e.g. split-half spread or
+    moved palette), falls back to deriving both wrist gauges from the adopted sweep tip (`calib apply --derive-gauges`)
+    so the sweep work is kept."""
+    if not r.dry and hasattr(r, "step"):
+        t = ros_target()
+        require_palette_camera(r)
+        report = owner_cartridge(t, r, "status")
+        if report and report.get("contact_model") == "convex_lens":
+            raise VerbError(EXIT_GATE, "a lens has no pen sweep. Use calib verify for guarded centre touches")
+        if report and (report.get("station") or {}).get("before_fit"):
+            r.say("# note: station touch predates this cartridge; if calib swap refuses, gauges will be derived from "
+                  "the sweep tip (run `tatbot ros setup --from station` before drawing)")
     done = sweep_run(argparse.Namespace(**{**vars(ns), "action": "sweep"}), r)
     if not r.dry and not done.get("ok"):
         return 1
     run = "<sweep-run>" if r.dry else Path(done["run_dir"]).name
     calib_apply(argparse.Namespace(**{**vars(ns), "run": run, "across_only": True, "derive_gauges": False}), r)
-    return calib_swap(argparse.Namespace(**{**vars(ns), "keep_tcp": True}), r)
+    try:
+        return calib_swap(argparse.Namespace(**{**vars(ns), "keep_tcp": True}), r)
+    except VerbError as error:
+        if error.code != 3 or r.dry:
+            raise
+        if hasattr(r, "say"):
+            r.say(f"# calib swap refused ({error}); deriving wrist gauges from sweep {run} instead")
+        return calib_apply(argparse.Namespace(**{**vars(ns), "run": run, "across_only": True,
+                                                 "derive_gauges": True}), r)
 
 
 def calib_gauge(ns, r: Runner, ball_height: bool = False) -> int:
@@ -2236,21 +2897,6 @@ def calib_overhead(ns, r: Runner) -> int:
     return 0 if done.get("ok", r.dry) else 1
 
 
-def stack_flag(t: Target, r: Runner, key: str) -> str:
-    """One `key=value` of the running stack's stack.env TATBOT_ROS_EFFECTIVE, or ""."""
-    read_env = """from pathlib import Path
-import sys
-try:
-    sys.stdout.write(Path(sys.argv[1]).expanduser().read_text())
-except FileNotFoundError:
-    pass
-"""
-    path = str(Path(t.root_arg) / "stack.env")
-    _, out = r.step(key, t.host(shlex.join(["python3", "-c", read_env, path])), capture=True)
-    effective = next((line.split("=", 1)[1] for line in out.splitlines() if line.startswith("TATBOT_ROS_EFFECTIVE=")), "")
-    return next((word.split("=", 1)[1] for word in effective.split() if word.startswith(f"{key}=")), "")
-
-
 def _calib_step(r: Runner, label: str, argv: list[str]) -> tuple[int, str]:
     try:
         return r.step(label, argv)
@@ -2262,17 +2908,44 @@ def _calib_step(r: Runner, label: str, argv: list[str]) -> tuple[int, str]:
 def calib_run(ns, r: Runner) -> int:
     """`calib run`: the arm's fitted tool tip across its axis, from side pairs on the station probe at upright yaws
     after a fresh station fix from the overhead D555."""
+    return 0 if calib_run_result(ns, r).get("ok", r.dry) else 1
+
+
+def calib_run_result(ns, r: Runner) -> dict:
+    """`calib run`'s own result line: whether it measured, and its run directory on the ros node."""
     started = time.time()
     t = ros_target()
     tool = f" --tool {shlex.quote(ns.ee_tool)}" if ns.ee_tool else ""
+    if getattr(ns, "convex_tilts", False):
+        tool += " --convex-tilts"
+    if ns.action == "verify":
+        tool += " --verify-convex"
     _calib_step(r, "check tool", t.shell(t.in_env(f"exec ros2 run tatbot_calib calib check-tool{tool}")))
-    station_args = _calib_station_args(t, ns, r, started=started)
+    station_args = _calib_station_args(t, ns, r, started=started, hover=True)   # the runner refuses a pen on one
     # flag=value: an attitude list or heading that starts with a minus would read as a flag (2026-09-30)
     extra = tool + "".join(f" {flag}={shlex.quote(str(value))}" for flag, value in
                            (("--attitudes", ns.attitudes), ("--heading-deg", ns.heading_deg))
                            if value is not None and value != "") + (" --station-only" if ns.station_only else "")
     _, out = _calib_step(r, "calibrate", t.shell(t.in_env(f"exec ros2 run tatbot_calib calib run {station_args}{extra}")))
-    return 0 if _ok_result(out).get("ok", r.dry) else 1
+    return _ok_result(out)
+
+
+def calib_flat_lens(ns, r: Runner) -> int:
+    """A linear head's four light touches on the palette's touch probe, then its tip adopted. The touches give the
+    length only against the ball both wrist cameras saw in the ten minutes before them; without it they give the
+    lean alone, and adopting that would mark an unmeasured tip as measured. So then nothing is adopted (exit 1)."""
+    done = calib_run_result(ns, r)
+    run = "<calib-run>"
+    if not r.dry:
+        if not done.get("ok"):
+            return 1
+        run = Path(done["run_dir"]).name
+        _, text = r.step("candidate", ros_target().shell(
+            f"cat $HOME/tatbot-logs/ros-calib/{shlex.quote(run)}/candidate.json"), capture=True)
+        if json.loads(text)["fit"].get("length_measured") is not True:
+            raise VerbError(1, "the touches gave the probe's lean but not its length: both wrist cameras have to see "
+                               "the touch probe's ball in the ten minutes before them. The installed tip stays")
+    return calib_apply(argparse.Namespace(**{**vars(ns), "run": run, "across_only": False, "derive_gauges": False}), r)
 
 
 def calib(ns, r: Runner) -> int:
@@ -2282,6 +2955,26 @@ def calib(ns, r: Runner) -> int:
     station touch used for dips. A completed tip fit writes candidate.json and report.md. `calib
     apply --run ID` adopts that tip as the fitted cartridge's on the ROS owner when asked (calib_apply). `calib
     sweep` measures it contact-free (calib_sweep)."""
+    if getattr(ns, "ball_reference", False) and (ns.action != "wristcam" or not ns.camera):
+        raise VerbError(EXIT_USAGE, "--ball-reference requires wristcam --camera ROLE")
+    if getattr(ns, "mount_only", False) and (ns.action != "wristcam" or not ns.camera):
+        raise VerbError(EXIT_USAGE, "--mount-only requires wristcam --camera ROLE")
+    if getattr(ns, "palette_probe", None):
+        if ns.action != "apply" or any((ns.run, ns.across_only, ns.derive_gauges, ns.adopt, ns.force, ns.camera,
+                                        ns.station_only, ns.attitudes, ns.tile, ns.heading_deg)):
+            raise VerbError(EXIT_USAGE, "use calib apply --palette-probe JSON on its own")
+        t = ros_target()
+        if not r.dry:
+            ros_busy(t)
+        command = t.in_env(f"python3 -m tatbot_calib.palette_probe {shlex.quote(ns.arm)}")
+        r.step("palette probe", t.shell(command), stdin=Path(ns.palette_probe).read_text())
+        r.say("# refresh the station guard with tatbot ros station before motion")
+        return 0
+    if getattr(ns, "convex_tilts", False) and (ns.action != "run" or ns.station_only or ns.attitudes):
+        raise VerbError(EXIT_USAGE, "--convex-tilts requires calib run without --station-only or --attitudes")
+    if ns.action == "verify" and any((ns.station_only, ns.attitudes, ns.adopt, ns.force, ns.run,
+                                       ns.across_only, ns.derive_gauges, ns.tile, ns.camera)):
+        raise VerbError(EXIT_USAGE, "calib verify takes only a fitted tool and optional --heading-deg")
     if ns.action == "height" and ns.camera:   # the wrist gauge's reading of the ball, not the palette camera's
         return calib_gauge(ns, r, ball_height=True)
     handlers = {"apply": calib_apply, "sweep": calib_sweep, "height": calib_sweep, "wristcam": calib_wristcam,
@@ -2305,6 +2998,13 @@ DRAW_WAIT = re.compile(r"\[\w+\] page\s+(the page has been lost .*waiting.*)$")
 # `client draw` waiting at a cartridge swap for the keypad's Fn+Enter (after its run_end), and the swap it then hands on
 DRAW_SWAP = re.compile(r"\[\w+\] cartridge swap \S+ \(\S+\): fit the (\S+), then press Fn\+Enter")
 DRAW_SWAPPED_LINE = '{"swapped": '
+# A depth hold waits over its stroke for the station keyboard (Fn+S, Fn+W, then Fn+E) until its depth is taken.
+DRAW_DEPTH_HOLD = re.compile(r"\[\w+\] pen_trim \S+ ((?:depth hold|depth sample) .*; Fn\+S .*Fn\+E takes the "
+                             r"(?:depth|wet trim))$")
+# A limb's setup waits for the overhead to see its other sticker patch (a person turning the limb).
+DRAW_PATCH_WAIT = re.compile(r"\[\w+\] page\s+(waiting for the limb's other sticker patch: .*)$")
+DRAW_PATCH_SEEN = re.compile(r"\[\w+\] page\s+(?:sticker patches in view|scan overhead=)")
+DRAW_DEPTH_TAKEN = re.compile(r"\[\w+\] pen_trim \S+ (?:touch|preview|tactile) (?:taken|sample \d+ of \d+ selected)")
 DRAW_STEP = re.compile(r"\[\w+\] \d+/\d+ \S+ (plan|travel|descend|draw|lift)$")
 # The verbs that run in their own session, so a caller's end cannot stop them partway, and what they are called.
 OWN_SESSION = {"setup": "calibration", "draw": "drawing"}
@@ -2342,25 +3042,33 @@ def draw_run_id(run: str) -> str:
     return run
 
 
-def setup_runs(verb: str = "setup", *, pid: int | None = None) -> list[Path]:
-    """This node's `tatbot ros <verb>` runs (setup or draw), newest first (each its ros-cli run directory)."""
+def setup_runs(verb: str = "setup", *, pid: int | None = None, limit: int = 3) -> list[Path]:
+    """This node's newest `tatbot ros <verb>` runs (setup or draw), newest first (each its ros-cli run directory).
+    The kiosk asks every few seconds and the station keeps tens of thousands of these directories, so a run whose
+    record does not hold the verb's name is passed over unparsed."""
     import tatbot_runlog
 
-    root = tatbot_runlog.log_root() / "ros-cli"
+    root, name = str(tatbot_runlog.log_root() / "ros-cli"), f'"{verb}"'.encode()
     runs = []
-    for run in sorted(root.glob("2*"), reverse=True):
+    for run in sorted(os.listdir(root) if os.path.isdir(root) else (), reverse=True):
+        if not run.startswith("2"):
+            continue
         with contextlib.suppress(OSError, ValueError):
-            meta = json.loads((run / "meta.json").read_text())
+            with open(f"{root}/{run}/meta.json", "rb") as fh:
+                record = fh.read()
+            if name not in record:
+                continue
+            meta = json.loads(record)
             if verb in meta.get("cmd", {}).get("argv", [])[1:2]:
-                runs.append((run, (meta.get("node") or {}).get("pid")))
-        if len(runs) >= 3:
+                runs.append((Path(root, run), (meta.get("node") or {}).get("pid")))
+        if len(runs) >= limit:
             break
     return [run for run, owner in runs if pid is None or owner == pid]
 
 
 def _read_run_log(log: Path) -> dict:
     """A setup's or draw's console log: steps finished with their minutes, the step under way, the last activity
-    line, the error it ended on; a draw's op count and ops done, how its run ended on the ros node, and why it is
+    line but a land's, the error it ended on; a draw's op count and ops done, how its run ended on the ros node, and why it is
     held now (a pause, or a lost page it waits for) unless a later stroke step moved on, and why the land after it
     left the arm over the skin (`client land`'s result: no lift off the skin planned, the session holds it)."""
     out = {"done": [], "step": None, "last": None, "error": None, "ops": None, "ops_done": 0, "ended": None,
@@ -2373,17 +3081,28 @@ def _read_run_log(log: Path) -> dict:
                 out["done"].append((m.group(1), float(m.group(2))))
             elif m:
                 out["step"], out["last"] = m.group(1), None
-            elif SETUP_ACTIVITY.match(line):
+            elif SETUP_ACTIVITY.match(line) and "] land: " not in line:   # a land is not why the step before it failed
                 out["last"] = line.strip()
+            elif line.startswith('{"ok": false') and '"landed"' not in line:
+                out["last"] = _said_why(line) or out["last"]
             elif line.startswith(("tatbot ros setup: ", "tatbot ros draw: ")):
                 out["error"] = line.split(": ", 1)[1].strip()
     return out
 
 
+def _said_why(line: str) -> str:
+    """Why a program on the ros node failed, from its closing JSON line: its `message`, or its `why` list."""
+    with contextlib.suppress(ValueError):
+        said = json.loads(line)
+        return str(said.get("message") or "; ".join(said.get("why") or []))
+    return ""
+
+
 def _read_draw_line(line: str, out: dict) -> None:
     """One console line's share of a draw's state: op count, ops done, how it ended, why it is held. A cartridge
     swap holds after the run_end of the run it stopped (`client draw` waits for Fn+Enter there) until the swap is
-    handed on: `--progress` called that wait "running" (2026-11-21)."""
+    handed on: `--progress` called that wait "running" (2026-11-21). So did a depth hold, which waits over its
+    stroke for Fn+S and Fn+E until its depth is taken (2026-12-16: the kiosk said only "running")."""
     if (started := DRAW_START.search(line)) is not None:
         out["ops"] = int(started.group(1))
     if " op_done " in line:
@@ -2394,7 +3113,12 @@ def _read_draw_line(line: str, out: dict) -> None:
         out["held"] = held.group(1).strip()
     elif (swap := DRAW_SWAP.search(line)) is not None:
         out["held"] = f"cartridge swap: fit the {swap.group(1)}, then press Fn+Enter on the station keyboard"
-    elif DRAW_STEP.search(line) or line.startswith(DRAW_SWAPPED_LINE):
+    elif (depth := DRAW_DEPTH_HOLD.search(line)) is not None:
+        out["held"] = f"{depth.group(1)} on the station keyboard"
+    elif (patch := DRAW_PATCH_WAIT.search(line)) is not None:
+        out["held"] = patch.group(1)
+    elif (DRAW_STEP.search(line) or line.startswith(DRAW_SWAPPED_LINE) or DRAW_DEPTH_TAKEN.search(line)
+          or DRAW_PATCH_SEEN.search(line)):
         out["held"] = None
     if line.startswith('{"ok": ') and '"landed": [' in line:   # the land `tatbot ros draw` sends once the draw ends
         with contextlib.suppress(ValueError):
@@ -2405,7 +3129,7 @@ def _read_draw_line(line: str, out: dict) -> None:
 def draw_program(argv: list[str]) -> str | None:
     """The program a `tatbot ros draw` run was given (its first operand), from its argv."""
     takes = {"--from-op", "--resume", "--speed", "--at", "--width", "--run-id", "--ee-tool",
-             "--standoff-mm", "--trim-mm", "--dry-dips", "--ends"}
+             "--standoff-mm", "--trim-mm", "--dry-dips", "--ends", "--pace", "--works-on", "--site", "--constellation"}
     rest = argv[argv.index("draw") + 1:] if "draw" in argv else []
     skip = False
     for arg in rest:
@@ -2426,8 +3150,6 @@ def _setup_from(argv: list[str]) -> str | None:
 def setup_state(run: Path) -> dict:
     """A setup run read from its log: its status (running only while its process lives), minutes since it
     started, the steps finished with their minutes, the step under way, its last activity line and how it ended."""
-    import datetime as dt
-
     import tatbot_runlog
 
     meta = json.loads((run / "meta.json").read_text())
@@ -2454,8 +3176,14 @@ def setup_state(run: Path) -> dict:
         state["rehearse"] = "--rehearse" in argv
     elif verb == "setup":
         state["from"] = _setup_from(argv)
+        if "--rig-only" in argv:
+            state["rig_only"] = True
+        state["short"] = any(flag in argv for flag in SHORT_SETUPS)
     return state
 
+
+# The setups that do not run every step, so SETUP_MIN's total does not say how long they take.
+SHORT_SETUPS = ("--rig-only", "--cartridge-only", "--only")
 
 # A running setup asked about again within this, at the same step, answers in one line: the station's small agent
 # called --progress 41 times in the first minutes of one setup (10-13).
@@ -2470,7 +3198,8 @@ def print_setup_state(state: dict, *, repeat: bool = False) -> None:
             print(f"unchanged: still {state['step'] or 'starting'} ({state['minutes']:.0f} min). Stop here; check "
                   "again only when the person asks.")
             return
-        typical = f" of about {setup_minutes(state.get('from'))}" if state.get("verb", "setup") == "setup" else ""
+        full_setup = state.get("verb", "setup") == "setup" and not state.get("short")
+        typical = f" of about {setup_minutes(state.get('from'))}" if full_setup else ""
         print(f"{what} running, {state['minutes']:.0f}{typical} min, now: {state['step'] or 'starting'}")
         if state.get("held"):
             print(f"  HELD: {state['held'][:200]}")
@@ -2500,7 +3229,7 @@ def print_no_run(ns) -> None:
 
 def setup_progress(ns, r: Runner) -> int:
     """Report the newest local setup or draw. Only an actual text poll records when progress was last asked."""
-    runs = setup_runs(ns.verb)
+    runs = setup_runs(ns.verb, limit=1)
     if not runs:
         print_no_run(ns)
         return 0
@@ -2520,7 +3249,7 @@ def setup_progress(ns, r: Runner) -> int:
     return 0
 
 
-# How long `--wait` waits at most when given no time: under a ten-minute tool timeout (an agent's shell, opencode's).
+# How long `--wait` waits at most when given no time: under an agent shell's ten-minute tool timeout.
 WAIT_S = 540.0
 
 
@@ -2591,10 +3320,15 @@ def setup_detach(ns, r: Runner) -> int:
         raise VerbError(6, f"a {state['verb']} is already running ({run.name}): "
                            f"tatbot ros {state['verb']} --progress")
     if r.dry:
-        r.say("# then refuse (exit 6) while the ros node runs a registration, a station touch, a page touch or a draw")
+        r.say(f"# then refuse (exit 6) while the ros node runs {BUSY_WITH}")
         r.say(f"# then run this {verb} in its own session" + (", and return" if ns.detach else ", following its log"))
         return 0
     ros_busy(ros_target())
+    if verb == "setup" and ns.hardware == "real":   # said to whoever asked, before any run starts
+        refuse_pressed_stops(ns, ros_target(), r)
+        if {"wrist", "tool"} & set(ns.only):   # both look at the palette first; a covered tag stopped them minutes in
+            land_before_stop(ros_target(), r, argparse.Namespace(hold=False))   # an arm a stop left hanging can hide it
+            station_fix("", r, hover=True, tries=1)
     argv = [sys.executable, str(Path(__file__).resolve()), verb, "--child",
             *[a for a in sys.argv[sys.argv.index(verb) + 1:] if a != "--detach"]]
     before = {run.name for run in setup_runs(verb)}
@@ -2608,7 +3342,9 @@ def setup_detach(ns, r: Runner) -> int:
     else:
         raise VerbError(1, f"the {verb} did not start a run log in 10 s")
     if ns.detach:
-        minutes = setup_minutes(getattr(ns, "start", None)) if verb == "setup" else None
+        full_setup = verb == "setup" and not any(getattr(ns, flag, False) for flag in ("rig_only", "cartridge_only",
+                                                                                       "only"))
+        minutes = setup_minutes(getattr(ns, "start", None)) if full_setup else None
         return detach_report(new[0], verb, minutes, child=child)
     return setup_follow(new[0], child=child)
 
@@ -2670,20 +3406,164 @@ def detach_report(run: Path, verb: str, minutes: int | None = None, *, child: su
     return 0
 
 
-# A calibration step in flight on the ros node, whichever node started it: a setup from the workstation and one
-# from the station agent ran at once on 10-13, the second restarting the stack under the first's registration.
-ROS_BUSY = r"""pgrep -af 'install/tatbot_calib/lib/tatbot_calib/|tatbot_session client (touch|draw)' | grep -v pgrep | head -1"""
+# A calibration step or an arm run in flight on the ros node, whichever node started it: a setup from the workstation
+# and one from the station agent ran at once on 10-13, the second restarting the stack under the first's registration.
+# ARM_RUNS are the session client's verbs that run the arm. Its others (status, wake, land, decide, cancel) are the
+# calls a verb makes around a run, `up`'s and a draw's own among them, and matching one would refuse the verb itself.
+ARM_RUNS = ("draw", "touch", "jog", "inspect", "views")
+ROS_RUNS = f"install/tatbot_calib/lib/tatbot_calib/|tatbot_session client ({'|'.join(ARM_RUNS)})"
+ROS_BUSY = f"pgrep -af '{ROS_RUNS}' | grep -v pgrep | head -1"
+BUSY_WITH = f"a calibration step or an arm run ({', '.join(ARM_RUNS)})"
 
 
-def ros_busy(t: Target) -> None:
-    """Exit 6 when the ros node is running a registration, station touch, page touch or draw."""
+def ros_busy(t: Target, *, stuck: str = "") -> None:
+    """Exit 6 when the ros node is running a calibration step or an arm run (ARM_RUNS). `stuck` ends the refusal
+    with the caller's way past a run that is stuck."""
     proc = subprocess.run(t.shell(ROS_BUSY), capture_output=True, text=True)
     if proc.returncode == 255:
         raise VerbError(EXIT_UNREACHABLE, f"no answer from {t.node}: {proc.stderr.strip()[-300:]}")
     if proc.stdout.strip():
         what = proc.stdout.split(None, 1)[-1].strip()[:120]
-        raise VerbError(6, f"{t.node} is already running a calibration step or a draw ({what}): wait for it, or "
-                           "`tatbot ros setup --progress` where it was started")
+        raise VerbError(6, f"{t.node} is already running a calibration step or an arm run ({what}): wait for it, or "
+                           f"`tatbot ros setup --progress` where it was started{stuck}")
+
+
+# --- the rig turn (tatbot_cli/rig_turn.py) -------------------------------------------------------
+# The verbs that deploy to the rig, restart its stack, move its arm or switch what a run reads and drives. The forms
+# of them that only read a run or a record are not arm verbs (holds_turn).
+TURN_VERBS = ("deploy", "up", "down", "draw", "touch", "jog", "inspect", "views", "station", "register", "setup",
+              "calib", "cartridge", "supply", "palette")
+TURN_READS = {"cartridge": ("status", "observe"), "supply": ("status", "watch"), "palette": ("status", "load")}
+NEVER_RAN = (EXIT_USAGE, EXIT_WRONG_NODE, EXIT_UNREACHABLE, EXIT_BUSY)   # the exits of a verb that never reached the rig
+
+
+def arm_verb(ns) -> bool:
+    """Whether this call is one of TURN_VERBS in a form that acts: not a draw's or a set-up's `--progress` or
+    `--wait` (they read a run), not the `status` of a record."""
+    if ns.verb not in TURN_VERBS or getattr(ns, "progress", False) or getattr(ns, "wait", None) is not None:
+        return False
+    if getattr(ns, "due", False):
+        return False
+    return getattr(ns, "action", None) not in TURN_READS.get(ns.verb, ())
+
+
+def holds_turn(ns) -> bool:
+    """Whether this call runs inside the rig turn: an arm verb on the real rig, not a dry run, not a sim lane's."""
+    return arm_verb(ns) and not ns.dry_run and sim_lane(getattr(ns, "hardware", None)) is None
+
+
+def turn_who(named: str | None = None) -> str | None:
+    try:
+        return rig_turn.who(named)
+    except ValueError as error:
+        raise VerbError(EXIT_USAGE, str(error)) from None
+
+
+def turn_ask(t: Target, request: dict) -> dict:
+    """One request to the rig turn. An arm node that does not answer is exit 5, as for any verb."""
+    try:
+        return rig_turn.ask(t, {**request, "by": fleet.this_node(fleet.load(REPO)) or ""})
+    except ConnectionError as error:
+        raise VerbError(EXIT_UNREACHABLE, str(error)) from None
+
+
+def turn_begin(t: Target, me: str | None, verb: str) -> bool:
+    """Before an arm verb: exit 6 under another session's turn. A named session's own turn starts or goes on, and
+    whether this call started it is returned. The turn is an agreement between sessions, never an interlock: when
+    its file cannot be read the verb runs, and says so."""
+    try:
+        answer = turn_ask(t, {"do": "use", "holder": me, "seconds": rig_turn.GRACE_S, "last": verb})
+    except (RuntimeError, subprocess.TimeoutExpired, OSError) as error:
+        print(f"tatbot ros {verb}: the rig turn could not be read, going on without it ({error})", file=sys.stderr)
+        return False
+    if answer["refused"]:
+        raise VerbError(EXIT_BUSY, rig_turn.refusal(answer["turn"], answer["now_s"]))
+    return bool(answer.get("started"))
+
+
+def turn_end(t: Target, me: str, verb: str, *, drop: bool) -> None:
+    """After a named session's arm verb: its turn runs rig_turn.GRACE_S from now, or, when the verb never reached
+    the rig and had started the turn itself, ends. A turn that cannot be written stops nothing."""
+    request = {"do": "release", "holder": me} if drop else \
+        {"do": "use", "holder": me, "seconds": rig_turn.GRACE_S, "last": verb}
+    try:
+        answer = turn_ask(t, request)
+    except (VerbError, RuntimeError, subprocess.TimeoutExpired, OSError) as error:
+        print(f"tatbot ros {verb}: the rig turn was not renewed ({error})", file=sys.stderr)
+        return
+    if answer["refused"]:
+        print(f"tatbot ros {verb}: the rig was taken over while this ran: it is "
+              f"{rig_turn.describe(answer['turn'], answer['now_s'])}", file=sys.stderr)
+
+
+def in_turn(ns, body) -> int:
+    """`body`, a verb's own run, inside the rig turn when the verb is an arm verb (holds_turn). Under another
+    session's turn it is refused, exit 6, before anything runs. A named session's own turn starts or goes on with
+    the verb and lasts rig_turn.GRACE_S past its end, so the seconds between two of its runs are its too. A verb
+    that never reached the rig (NEVER_RAN) leaves no turn that it started."""
+    if not holds_turn(ns):
+        if ns.dry_run and arm_verb(ns) and sim_lane(getattr(ns, "hardware", None)) is None:
+            print("# an arm verb: refused (exit 6) under another session's rig turn (tatbot ros turn)")
+        return body()
+    t, me = ros_target(), turn_who()
+    started = turn_begin(t, me, ns.verb)
+    if not me:   # on stderr: a verb's stdout may be one JSON document
+        print(f"tatbot ros {ns.verb}: this session has no name on the rig ({rig_turn.ENV}=<name>): it holds no turn, "
+              "and nothing keeps another session off between its runs", file=sys.stderr)
+    code = None
+    try:
+        code = body()
+        return code
+    except VerbError as error:
+        code = error.code
+        raise
+    finally:
+        if me:
+            turn_end(t, me, ns.verb, drop=started and code in NEVER_RAN)
+
+
+TURN_WAYS = {"take": 'once he has given you the rig, `tatbot ros turn take "<why>" --over` takes it',
+             "release": "`tatbot ros turn release --over` ends it"}
+
+
+def turn_request(ns, me: str | None) -> dict:
+    """What a `turn` call asks of the turn's file. A take or a release by a session with no name, a take that does
+    not say what for, and minutes out of range are usage errors."""
+    if ns.action == "show":
+        return {"do": "read"}
+    if not me:
+        raise VerbError(EXIT_USAGE, f"name the session that {ns.action}s the rig: --as <name> or {rig_turn.ENV}=<name>")
+    if ns.action == "release":
+        return {"do": "release", "holder": me, "over": ns.over}
+    if not ns.why.strip():
+        raise VerbError(EXIT_USAGE, 'say what the rig is taken for: tatbot ros turn take "<why>"')
+    if not 0 < ns.minutes <= rig_turn.MAX_MINUTES:
+        raise VerbError(EXIT_USAGE, f"--minutes is over 0 and at most {rig_turn.MAX_MINUTES:g}, not {ns.minutes:g}")
+    return {"do": "take", "holder": me, "why": ns.why.strip(), "seconds": ns.minutes * 60, "over": ns.over}
+
+
+def turn(ns, r: Runner) -> int:
+    """`turn`: whose the rig is. `turn take "<why>"`: this session has it for --minutes, whatever its arm verbs
+    do, and --over replaces another session's turn. `turn release`: it ends. Exit 6 when another session holds it."""
+    t = ros_target()
+    if t.container:
+        raise VerbError(EXIT_USAGE, "a sim lane has no rig turn: the lane is its session's own")
+    request = turn_request(ns, turn_who(ns.holder))
+    if r.dry:
+        r.say(f"# the rig turn on {t.node}: {json.dumps(request, sort_keys=True)}")
+        return 0
+    try:
+        answer = turn_ask(t, request)
+    except (RuntimeError, subprocess.TimeoutExpired, OSError) as error:
+        raise VerbError(1, f"the rig turn could not be read: {error}") from None
+    if ns.json:
+        print(json.dumps(answer, sort_keys=True))
+    stands = "the rig is " + rig_turn.describe(answer["turn"], answer["now_s"])
+    if answer["refused"]:
+        raise VerbError(EXIT_BUSY, f"{stands}: wait for it, or ask the owner; {TURN_WAYS[ns.action]}")
+    if not ns.json:
+        r.say(stands + (" (no turn was held)" if ns.action == "release" and not answer.get("was") else ""))
+    return 0
 
 
 def setup_follow(run: Path, *, child: subprocess.Popen | None = None) -> int:
@@ -2704,15 +3584,52 @@ def setup(ns, r: Runner) -> int:
     """An arm, the D555, the palette and the constellation page measured afresh, as after setting the rig up anywhere: nothing
     from an earlier layout is assumed. The stack restarts with a fixed page and the probe (a stale registration
     put a tracked page at z 195 mm, where the holds' joint fallback refused them all, 2026-10-05), registers the arm
-    from holds planned off the rest pose's tags, restarts on the constellation page, registers the D555 again through the wrist
-    camera (calib overhead) and keeps that registration here, touches the station probe (calib run --station-only, its
+    from the hub and palette, checks reserved views, restarts on the constellation page,
+    then touches the station probe (calib run --station-only, its
     opening fix included), measures the ball's height and the wrist gauge, sets the page up from the wrist camera and
     lands the arm. Each step stops the setup when it fails, but for a gauge reading its holds do not agree on, which
-    keeps the installed gauge. The arm lands either way."""
+    keeps the installed gauge. The arm lands either way. With --cartridge-only it runs `calib cartridge` alone, the
+    fitted pen's short step after a swap, and restarts, registers and touches nothing else. With --only it measures
+    the named parts alone (setup_only)."""
+    if getattr(ns, "only", None):
+        return setup_only(ns, r)
     t = ros_target()
     stack = setup_stack(ns, t, r)
     timings = []
+    cartridge_only = getattr(ns, "cartridge_only", False)
+    if cartridge_only:
+        require_palette_camera(r)   # before anything wakes the arm
 
+    timed = _timed_steps(r, timings)
+    rig_only = getattr(ns, "rig_only", False)
+    if rig_only and not r.dry:
+        deploy_if_behind(t, r)
+    # A rejected tool/palette pairing must not even issue a landing command.
+    profile = rig_preflight(ns, r, t) if rig_only else None
+    steps = [] if cartridge_only else setup_steps(ns, r, t, stack, profile)
+    try:
+        if cartridge_only:
+            timed("measure the fitted pen with the palette camera", lambda: calib(
+                parser().parse_args(["calib", "cartridge", "--ee-tool", ns.ee_tool or ""], namespace=argparse.Namespace(
+                    arm=ns.arm)), r))
+        else:
+            if not rig_only and not r.dry:
+                deploy_if_behind(t, r)
+            run_setup_steps(ns, steps, timed)
+    finally:
+        finish_setup(ns.arm, t, r, timings, profile)
+    if profile and not r.dry:
+        roles = ", ".join(profile["cameras"])
+        r.say(f"# rig: calibrated {roles} with {profile['tool']}. The fitted tip is unchanged.")
+        if profile["mode"] == "lens":
+            r.say("# lens: camera mounts saved separately. Absolute apex height remains unverified.")
+        elif profile["mode"] == "optical":
+            r.say("# marker: contact-free. A new tip needs a separate palette-camera sweep.")
+    return 0
+
+
+def _timed_steps(r: Runner, timings: list):
+    """Runs one labelled step: said before, timed into `timings`, and a failing exit code raised as the step's."""
     def timed(label, body):
         started = time.monotonic()
         r.say(f"# setup: {label}")
@@ -2720,36 +3637,222 @@ def setup(ns, r: Runner) -> int:
         timings.append((label, time.monotonic() - started))
         if code:
             raise VerbError(code, f"{label} failed (exit {code})")
+    return timed
 
-    steps = setup_steps(ns, r, t, stack)
-    land = _land_cmd(t)
+
+def setup_only(ns, r: Runner) -> int:
+    """`setup --only`: the named parts alone (calib_due.PARTS), by only_steps. A tool or palette the ROS owner rejects
+    stops it before anything moves, and so does a stack that will not start; after that the arm lands either way."""
+    t = ros_target()
+    stack = setup_stack(ns, t, r)
+    profile = rig_preflight(ns, r, t)
+    if "tool" in ns.only and profile["mode"] in ("tube", "optical"):
+        require_palette_camera(r)   # before anything wakes the arm
+    start, *measures = only_steps(ns, r, t, stack, profile)
+    timings = []
+    timed = _timed_steps(r, timings)
+    timed(*start)
     try:
-        if not r.dry:
-            deploy_if_behind(t, r)
-        run_setup_steps(ns, steps, timed)
+        for label, body in measures:
+            timed(label, body)
     finally:
-        if not r.dry:
-            try:
-                r.step(f"land {ns.arm}", land)
-            except VerbError as error:
-                r.say(f"# {ns.arm} did not land ({error}); "
-                      "it holds (tatbot ros decide land)")
-        for label, seconds in timings:
-            r.say(f"# setup: {label} {seconds / 60:.1f} min")
-        if not r.dry:
-            for line in measured_lines(t, r):
-                r.say(f"# measured: {line}")
+        finish_setup(ns.arm, t, r, timings, profile)
+    if not r.dry:
+        r.say(f"# measured {', '.join(part for part in calib_due.PARTS if part in ns.only)} with {profile['tool']}")
     return 0
 
 
+# What `setup --due` asks the ros node for: the dates of the calibrations in force and what has been seen since.
+CALIB_READ = Path(__file__).with_name("calib_read.py")
+
+
+def read_calibrations(t: Target, r: Runner, arm: str) -> dict:
+    """calib_read.py's report on the arm's installed calibrations; sent on stdin, so it waits for no deploy."""
+    argv = t.host(f"python3 - {shlex.quote(arm)} {shlex.quote(t.root_arg + '/calib')}")
+    _, out = r.step("calibrations", argv, capture=True, stdin=CALIB_READ.read_text())
+    return _ok_result(out)
+
+
+def setup_due(ns, r: Runner) -> int:
+    """`setup --due`: each part of the arm's calibration, when it was measured and whether it is due (calib_due).
+    It reads files alone."""
+    import tool_spec
+    import wrist_cameras
+
+    t = ros_target()
+    if not r.dry:
+        r.say = lambda text: None   # the rows only
+    read, cartridge = read_calibrations(t, r, ns.arm), owner_cartridge(t, r, "status")
+    if r.dry:
+        return 0
+    kind = tool_spec.load_tool(cartridge["tool_id"], REPO).kind
+    blocked = "" if kind == "ultrasound_probe" else palette_camera_unreachable(r)
+    rows = calib_due.overview(read, cartridge, kind, wrist_cameras.mounted_for_arm(REPO, ns.arm), blocked,
+                              dt.datetime.now(dt.timezone.utc))
+    if ns.json:
+        print(json.dumps({"tool_id": cartridge["tool_id"], "parts": rows}))
+        return 0
+    for row in rows:
+        detail = f" ({row['detail']})" if row.get("detail") else ""
+        print(f"{row['state']:<8} {row['part']:<9} {row['name']}: {row['why']}{detail}; about {row['minutes']} min")
+    due = [row["part"] for row in rows if row["state"] == "due"]
+    print(f"run what is due: tatbot ros setup --only {' '.join(due)}" if due else "nothing is due")
+    return 0
+
+
+def finish_setup(arm, t: Target, r: Runner, timings, profile) -> None:
+    """Land after any attempted sequence and report the current gauge status for pen setups. An arm that a pressed stop
+    holds cannot land; it is left for the next start, which lands it, and the run ends without the landing's wait."""
+    try:
+        held = not r.dry and held_by_stop(t, r, arm)
+    except VerbError:
+        held = False   # its state could not be read: try the landing all the same
+    if held:
+        r.say(f"# {arm} holds where it is: the emergency stop is pressed")
+    elif not r.dry:
+        try:
+            r.step(f"land {arm}", _land_cmd(t))
+        except VerbError as error:
+            r.say(f"# {arm} did not land ({error}); "
+                  "it holds (tatbot ros decide land)")
+    for label, seconds in timings:
+        r.say(f"# setup: {label} {seconds / 60:.1f} min")
+    if not r.dry and (not profile or profile["mode"] == "tube"):
+        for line in measured_lines(t, r):
+            r.say(f"# measured: {line}")
+
+
 def setup_stack(ns, t: Target, r: Runner) -> dict:
-    """The `up` flags setup's restarts share."""
-    return {"hardware": ns.hardware, "estop": ns.estop, "relay_addr": ns.relay_addr,
+    """The `up` flags setup's restarts share; inherits running hardware mode when --hardware is omitted."""
+    hardware = ns.hardware
+    if hardware is None and not r.dry:
+        state = _probe_arms(t, r)
+        for token in (state.get("effective") or "").split():
+            if token.startswith("hardware="):
+                val = token.split("=", 1)[1]
+                if val in ("mock", "fake", "real"):
+                    hardware = val
+                    break
+    return {"hardware": hardware, "estop": ns.estop, "relay_addr": ns.relay_addr,
             "probe": True,
             "no_touch": False, "rerun": ns.rerun, "hold": False}
 
 
-def setup_steps(ns, r: Runner, t: Target, stack: dict) -> list:
+def rig_preflight(ns, r: Runner, t: Target) -> dict:
+    """Resolve the fitted tool on the ROS owner and bind every subsequent measurement to it."""
+    stated = f" --tool {shlex.quote(ns.ee_tool)}" if ns.ee_tool else ""
+    _, out = r.step("rig profile", t.shell(t.in_env(f"exec ros2 run tatbot_calib calib check-tool --rig-only{stated}")))
+    profile = _ok_result(out)
+    if r.dry:
+        return {"mode": "preview", "cameras": []}
+    if not profile.get("ok") or profile.get("mode") not in ("tube", "lens", "optical") or not profile.get("cameras"):
+        raise VerbError(EXIT_GATE, "no supported rig calibration profile from the ROS owner")
+    ns.ee_tool = profile["tool"]
+    r.say(f"# rig: {ns.ee_tool}, {profile['profile']}, {profile['caps']} ink caps, "
+          f"cameras {', '.join(profile['cameras'])}")
+    return profile
+
+
+def preview_rig(r: Runner) -> None:
+    r.say("# The ROS owner selects the procedure from its fitted tool and palette at execution time.")
+    r.say("# Needle tube: ink-cap palette required, station touches, palette-camera height and gauge checks.")
+    r.say("# Convex ultrasound: lens touches and camera mounts. Markers: contact-free views.")
+    r.say("# Each mounted wrist camera: fit on the palette, compare to the D555 and adopt. Finally land.")
+
+
+def rig_measurements(ns, profile: dict, calib_step) -> list:
+    """The station and both camera fits form one resumable unit with fresh station observations."""
+    mode = profile["mode"]
+    steps = []
+    if mode in ("tube", "lens"):
+        label = "touch the station with the convex lens" if mode == "lens" else "touch the station with the tube"
+        steps.append(("station", label, calib_step("run", station_only=True, heading_deg=ns.heading_deg)))
+    if mode == "tube":
+        steps.append(("station", "measure the ball's height with the palette camera", calib_step("height")))
+    for role in profile["cameras"]:
+        steps.append(("station", f"fit {role} and check the palette against the D555",
+                      calib_step("wristcam", camera=role, adopt=True)))
+        if mode == "tube":
+            steps.append(("station", f"check {role} against the measured probe height", calib_step("gauge", camera=role)))
+    return steps
+
+
+def only_steps(ns, r: Runner, t: Target, stack: dict, profile: dict) -> list:
+    """(label, body) for each step of `setup --only`, its parts in calib_due's order. The first starts the drawing
+    software when it is down. No holder, page or sticker takes part."""
+    def calib_step(action, **given):
+        fields = {"run": "", "arm": ns.arm, "ee_tool": ns.ee_tool, "attitudes": "", "station_only": False, "camera": "",
+                  "adopt": False, "force": False, "across_only": False, "derive_gauges": False, "tile": "",
+                  "heading_deg": "" if ns.heading_deg is None else f"{ns.heading_deg:g}"}
+        return argparse.Namespace(**{**fields, "action": action, **given})
+
+    def started(page):
+        return lambda: up(argparse.Namespace(**stack, page=page, if_needed=page != "fixed"), r)
+
+    overhead = "overhead" in ns.only
+    steps = [("start the drawing software", started("fixed" if overhead else "constellation"))]
+    if r.dry:
+        r.say("# The ROS owner names the fitted tool and its wrist cameras at execution time.")
+        r.say("# overhead: the installed registration's tour again, planned from its fit, adopted when it passes.")
+        r.say("# wrist: each wrist camera's mount from views of the palette's tag, adopted.")
+        r.say("# tool: a linear ultrasound head's face on the touch probe, its length adopted; a convex head's installed")
+        r.say("#   fit checked; a pen or marker by the palette's camera, contact-free. Finally land.")
+        return steps
+    if overhead:
+        steps += [("calibrate the overhead camera", lambda: register(repeat_registration(t, r, ns), r)),
+                  ("restart the drawing software", started("constellation"))]
+    if "wrist" in ns.only:
+        steps += wrist_steps(ns, r, profile, calib_step)
+    return steps + (tool_steps(r, profile, calib_step) if "tool" in ns.only else [])
+
+
+# The tour's own flags in a registration's command line; the rest of it is how that run was planned and adopted.
+TOUR = (("--center", 2), ("--table-z", 1), ("--spread", 1), ("--heights", "+"), ("--max-holds", 1), ("--holds", 1))
+
+
+def repeat_registration(t: Target, r: Runner, ns) -> argparse.Namespace:
+    """`register`'s arguments for the arm's installed registration over again: its own tour, which the arm could reach
+    where it stands and whose views passed, planned from its own fit. A plan from the stickers seen at rest needs the
+    arm to show them there, which it does not at every layout."""
+    installed = read_calibrations(t, r, ns.arm).get("overhead")
+    if not installed:
+        raise VerbError(EXIT_GATE, "the overhead camera was never calibrated to this arm: tatbot ros setup --rig-only")
+    parse = argparse.ArgumentParser(add_help=False)
+    for flag, count in TOUR:
+        parse.add_argument(flag, nargs=None if count == 1 else count, type=int if "holds" in flag else float)
+    tour, _ = parse.parse_known_args(installed["argv"])
+    return argparse.Namespace(**vars(tour), arm=ns.arm, ee_tool=ns.ee_tool, prior=installed["run"], adopt=True,
+                              plan_only=False, wrist_only=True, cover_tags=False, verify="")
+
+
+def wrist_steps(ns, r: Runner, profile: dict, calib_step) -> list:
+    """Each wrist camera's mount: a lens's from views of the palette's tag alone, another tool's as `--rig-only` does."""
+    if profile["mode"] != "lens":
+        def rig_step(action, heading_deg=None, **given):   # calib_step has the setup's heading
+            return lambda: calib(calib_step(action, rig_only=True, **given), r)
+        return [(label, body) for _, label, body in rig_measurements(ns, profile, rig_step)]
+    return [(f"calibrate {role.replace('_', ' camera ')}",
+             lambda role=role: calib(calib_step("wristcam", camera=role, mount_only=True, adopt=True), r))
+            for role in profile["cameras"]]
+
+
+def tool_steps(r: Runner, profile: dict, calib_step) -> list:
+    """The fitted tool alone against the palette. An ultrasound probe: both wrist cameras see the touch probe's ball, then
+    the probe's face touches it. A linear head's length is adopted; a convex head's installed fit is checked and stays
+    (`calib verify`), since a new one is reviewed by hand (`calib run --convex-tilts`). A pen or a marker: `calib
+    cartridge`, by the palette's camera."""
+    if profile["mode"] != "lens":
+        return [("measure the fitted pen with the palette camera", lambda: calib(calib_step("cartridge"), r))]
+    looks = [(f"look at the palette's touch probe with {role.replace('_', ' camera ')}",
+              lambda role=role: calib(calib_step("wristcam", camera=role, ball_reference=True, adopt=True), r))
+             for role in profile["cameras"]]
+    touch = (("touch the palette's touch probe with the ultrasound probe", lambda: calib_flat_lens(calib_step("run"), r))
+             if profile["profile"] == "flat-lens" else
+             ("check the ultrasound probe on the palette's touch probe", lambda: calib(calib_step("verify"), r)))
+    return [*looks, touch]
+
+
+def setup_steps(ns, r: Runner, t: Target, stack: dict, profile=None) -> list:
     """(--from key or None, label, body) for each setup step, in order: a failed step names its key, so a re-run
     starts there instead of re-registering (three setups re-ran ten minutes of registration for a later step's
     failure, 2026-10-16)."""
@@ -2757,25 +3860,32 @@ def setup_steps(ns, r: Runner, t: Target, stack: dict) -> list:
     def calib_step(action, station_only=False, adopt=False, heading_deg=None, camera=""):
         return lambda: calib(argparse.Namespace(action=action, run="", arm=ns.arm, ee_tool=ns.ee_tool, attitudes="",
                                                 heading_deg="" if heading_deg is None else f"{heading_deg:g}",
-                                                station_only=station_only, camera=camera, adopt=adopt), r)
+                                                station_only=station_only, camera=camera, adopt=adopt,
+                                                rig_only=profile is not None), r)
 
     height_by_gauge: list[str] = []   # the session camera's role once its gauge read the ball's height
 
-    def page():
+    def touch_the_page():
         wake(t, r, ns.arm)
         return run_cancellable(t, "exec ros2 run tatbot_session client touch", r)
 
-    return [
+    registration = [
         ("register", "restart with a fixed page", lambda: up(argparse.Namespace(**stack, page="fixed"), r)),
         ("register", "register the arm to the D555", lambda: register(argparse.Namespace(
             arm=ns.arm, center=None, table_z=None, spread=None, heights=list(SETUP_HEIGHTS), max_holds=None,
-            prior="rest", holds=SETUP_HOLDS, adopt=True, plan_only=False), r)),
+            prior=getattr(ns, "prior", "") or "rest", holds=SETUP_HOLDS, adopt=True, plan_only=False,
+            cover_tags=True, ee_tool=ns.ee_tool, verify=getattr(ns, "verify", "")), r)),
         (None, "restart on constellation", lambda: up(argparse.Namespace(**stack,
-                                                                        page="constellation"), r)),
-        # the tags' registration is the coarse one, which a moved rig cannot mislead; the one kept is the wrist's,
-        # through the palette's roof tag and the fiducial tile on the holder (the tags' put the station 9 mm low, 2026-10-22)
-        ("overhead", "register the D555 through the wrist", lambda: calib_overhead(argparse.Namespace(
-            arm=ns.arm, ee_tool=ns.ee_tool, tile=getattr(ns, "tile", "") or "forearm18", adopt=True), r)),
+                                                                         page="constellation", if_needed=True), r)),
+    ]
+    if profile is not None:
+        if r.dry:
+            return registration + [("station", "measure the rig with the fitted tool", lambda: preview_rig(r))]
+        return registration + rig_measurements(ns, profile, calib_step)
+    if getattr(ns, "tile", "") or getattr(ns, "start", None) == "overhead":
+        registration.append(("overhead", "register the D555 through the wrist", lambda: calib_overhead(argparse.Namespace(
+            arm=ns.arm, ee_tool=ns.ee_tool, tile=getattr(ns, "tile", "") or "forearm18", adopt=True), r)))
+    return registration + [
         # the touch's heading is every dip's and rinse's after it: stated, or scored by calib run (reach.choose_heading)
         ("station", "touch the station probe", calib_step("run", station_only=True,
                                                           heading_deg=getattr(ns, "heading_deg", None))),
@@ -2784,7 +3894,7 @@ def setup_steps(ns, r: Runner, t: Target, stack: dict) -> list:
         ("height", "measure the ball's height", lambda: setup_height(r, calib_step, height_by_gauge)),
         ("gauge", "measure the wrist gauge on the probe's top",
          lambda: setup_gauge(ns, r, t, calib_step, height_by_gauge)),
-        ("page", "set the page up", page),
+        ("page", "set the page up", touch_the_page),
     ]
 
 
@@ -2859,6 +3969,16 @@ def resume_flags(ns) -> list[str]:
     for flag, value in (("--hardware", ns.hardware), ("--estop", ns.estop), ("--relay-addr", ns.relay_addr)):
         if value:
             out += [flag, value]
+    if getattr(ns, "rig_only", False):
+        out.append("--rig-only")
+        if getattr(ns, "prior", ""):
+            out += ["--prior", ns.prior]
+        if ns.ee_tool:
+            out += ["--ee-tool", ns.ee_tool]
+        if ns.heading_deg is not None:
+            out.append(f"--heading-deg={ns.heading_deg:g}")
+    if getattr(ns, "verify", ""):
+        out += ["--verify", ns.verify]
     return out + (["--rerun"] if ns.rerun else [])
 
 
@@ -2934,6 +4054,78 @@ def logs(ns, r: Runner) -> int:
                        r, tty=ns.what == "tail", in_env=False)
 
 
+def replay(ns, r: Runner) -> int:
+    """A draw or touch run's bag into Rerun, on the ros node in its own ROS domain (replay_run.py)."""
+    t = ros_target()
+    args = [ns.run_id, "--rate", str(ns.rate), *(["--no-viewer"] if ns.no_viewer else [])]
+    return exec_remote(t, f"exec python3 {t.root}/repo/ros/tatbot_bringup/scripts/replay_run.py {shlex.join(args)}",
+                       r, tty=False)
+
+
+def tool_words() -> dict[str, list[str]]:
+    """Each datasheet's kind and short name: "Convex head", "Kasimir Felt-Tip Marker"."""
+    import tool_spec
+
+    words = {}
+    for tool_id in tool_spec.list_tools(REPO):
+        spec = tool_spec.load_tool(tool_id, REPO)
+        name = spec.display_name.split(" (")[0].rsplit(", ", 1)[-1]
+        words[tool_id] = [spec.kind, name[:1].upper() + name[1:]]
+    return words
+
+
+def history(ns, r: Runner) -> int:
+    """What the arm has done, from its own run records. The reader (tatbot_run_history.py) goes down the connection's
+    stdin, as the supply's driver does, so it is this checkout's and waits for no deploy."""
+    t = ros_target()
+    asked = json.dumps({"calib": f"{t.root_arg}/calib", "tools": tool_words(), "kept": ns.kept})
+    argv = t.shell(f"nice -n 19 python3 - {shlex.quote(asked)}", tty=False)
+    if not r.dry:
+        r.say = lambda text: None         # the rows only: the command holds every tool's name
+    _, out = r.step("history", argv, capture=True, stdin=(REPO / "scripts" / "lib" / "tatbot_run_history.py").read_text())
+    if r.dry:
+        return 0
+    rows = json.loads(next(line for line in reversed(out.splitlines()) if line.startswith('{"history"')))["history"]
+    if ns.type:
+        rows = [row for row in rows if row["type"] == ns.type]
+    if ns.json:
+        print(json.dumps({"history": rows}))
+        return 0
+    for row in rows:
+        codes = " ".join(used["run_id"][-4:] for used in row.get("calibrations") or [] if used["run_id"]) or row.get("state") or "-"
+        print(f"{row['run_id']}  {row['type']:<11}  {row.get('site') or '-':<13}  {row['seconds'] or 0:6.0f} s  "
+              f"{row['ended']:<11}  {codes:<11}  {row['title'] or '-'}")
+    return 0
+
+
+def scan_report(ns, r: Runner) -> int:
+    """A probe run's scan: <run>/scan/ written on the ros node beside its bag (scan_report.py, whose last line names
+    it), then copied to <fetch>/<run id>/ at the ros node's capped rate, unless --no-fetch. `--list` prints the
+    newest probe runs as JSON instead."""
+    t = ros_target()
+    script = f"{t.root}/repo/ros/tatbot_bringup/scripts/scan_report.py"
+    if ns.list:
+        return exec_remote(t, f"exec python3 {script} --list", r, tty=False, in_env=False)
+    if not ns.run_id:
+        raise VerbError(EXIT_USAGE, "scan-report needs a run id, or --list")
+    args = [ns.run_id, *(["--surface-now"] if ns.surface_now else [])]
+    rc, out = r.step("report", t.shell(t.in_env(f"python3 {script} {shlex.join(args)}"), tty=False))
+    if rc or ns.no_fetch or r.dry:
+        return rc
+    made = re.search(r"^scan-report: (/\S+/scan) ", out, re.M)
+    if not made:
+        r.say("scan-report: the report did not name its files")
+        return 1
+    local = Path(ns.fetch).expanduser() / ns.run_id
+    local.mkdir(parents=True, exist_ok=True)
+    source = f"{made.group(1) if t.local else f'{t.ssh}:{made.group(1)}'}/"
+    cap = [] if t.local else [f"--bwlimit={fleet.ROS_COPY_KIBPS}"]
+    code, _ = r.step("fetch", ["rsync", "-rt", *cap, source, f"{local}/"])
+    if code == 0:
+        r.say(f"scan-report: {local}/report.html")
+    return code
+
+
 def probe_dests() -> list[str]:
     """The probe relay's reader: the ros node's driver, on PROBE_PORT."""
     nmap = fleet.load(REPO)
@@ -2941,22 +4133,20 @@ def probe_dests() -> list[str]:
     return [f"{nmap[name]['lan']}:{PROBE_PORT}"] if nmap[name].get("lan") else []
 
 
-def probe_install(ns, r: Runner) -> None:
-    """The station probe's relay: the same script as its own instance, directory and unit, so that
-    installing or restarting it never touches the e-stop relay. Frames go to every --dest (default
-    probe_dests)."""
+def probe_install(ns, r: Runner, palette: palette_fit.Palette) -> None:
+    """The station probe's relay on a palette with the probe on a GPIO line: the same script as its own instance,
+    directory and unit, so that installing or restarting it never touches the e-stop relay. Frames go to every --dest
+    (default probe_dests). A Pico's probe comes with its e-stop, from the one relay `relay-install` installs."""
+    gpio = palette.relay.probe
+    if gpio == palette_fit.USB:
+        raise VerbError(EXIT_USAGE, f"{palette.revision}'s probe is on its Pico with the e-stop: `tatbot ros "
+                                    "relay-install` installs the one relay for both")
     dests = ns.dest or probe_dests()
     if not dests:
         raise VerbError(EXIT_USAGE, "no --dest, and the ros node has no `lan` in config/nodes.json")
-    gpio = stack_defaults().get("probe_gpio") or "GPIO27"
-    if not re.fullmatch(r"\w+", gpio):
-        raise VerbError(EXIT_USAGE, f"{STACK_YAML} probe.relay_gpio wants a GPIO line name such as GPIO27, not {gpio!r}")
-    touched = stack_defaults().get("probe_touched") or "high"
-    if touched not in ("high", "low"):
-        raise VerbError(EXIT_USAGE, f"{STACK_YAML} probe.touched is high or low, not {touched!r}")
-    args = (f"--probe {gpio} --probe-touched {touched}" + "".join(f" --dest {d}" for d in dests)
+    args = (f"--probe {gpio} --probe-touched {palette.relay.probe_touched}" + "".join(f" --dest {d}" for d in dests)
             + (f" --bind {ns.bind}" if ns.bind else ""))
-    install_instance(r, "probe", args, PROBE_UNIT, "tatbot station probe relay (PRB1 -> UDP)")
+    install_instance(r, palette, "probe", args, PROBE_UNIT, "tatbot station probe relay (PRB1 -> UDP)")
 
 
 def _install_relay_unit(t: Target, r: Runner, sources: tuple[Path, ...], template: str, unit: str, args: str,
@@ -2974,10 +4164,11 @@ def _install_relay_unit(t: Target, r: Runner, sources: tuple[Path, ...], templat
         f"&& systemctl is-active {unit}"))
 
 
-def install_instance(r: Runner, name: str, args: str, unit: str, description: str) -> None:
-    """The relay script as its own instance, directory and unit on the estop-relay node, so that installing or
+def install_instance(r: Runner, palette: palette_fit.Palette, name: str, args: str, unit: str,
+                     description: str) -> None:
+    """The relay script as its own instance, directory and unit on the palette's relay node, so that installing or
     restarting it never touches the e-stop relay."""
-    t = Target(owner("estop-relay"), root=f"~/tatbot-{name}-relay")
+    t = Target(owner(palette.relay.role), root=f"~/tatbot-{name}-relay")
     r.say(f"# {name} relay on {t.node}: {t.root_arg}/tatbot_estop_relay.py {args}")
     relay = REPO / "ros/tatbot_estop_relay"
     _install_relay_unit(t, r, (relay / "tatbot_estop_relay.py", relay / f"{RELAY_UNIT}.in"),
@@ -2985,18 +4176,15 @@ def install_instance(r: Runner, name: str, args: str, unit: str, description: st
 
 
 def machine_install(ns, r: Runner) -> None:
-    """The tattoo machine's switch: commands from the ros node's `lan` only, the e-stop from the e-stop relay
-    over the Pi's loopback (estop_dests)."""
-    d = stack_defaults()
-    gpio, lan = d.get("machine_gpio", ""), fleet.load(REPO)[owner("ros")].get("lan")
-    if not re.fullmatch(r"\w+", gpio):
-        raise VerbError(EXIT_USAGE, f"{STACK_YAML} machine.gpio names no GPIO line that powers the machine: wire it, "
-                                    "then record it (such as GPIO22)")
+    """The tattoo machine's switch, on the palette that carries it: commands from the ros node's `lan` only, the
+    e-stop from the e-stop relay over that node's loopback (estop_dests)."""
+    d, palette = stack_defaults(), palette_fit.carrying(REPO, "machine")
+    gpio, lan = palette.relay.machine, fleet.load(REPO)[owner("ros")].get("lan")
     if not lan:
         raise VerbError(EXIT_USAGE, f"the ros node {owner('ros')} has no `lan` in config/nodes.json to take commands from")
     args = (f"--machine {gpio} --from {lan} --listen {d.get('machine_port', 7642)} "
             f"--estop-port {d.get('machine_estop_port', 7643)} --timeout {d.get('machine_timeout_s', 0.2)}")
-    install_instance(r, "machine", args, MACHINE_UNIT, "tatbot tattoo machine switch (MCH1 -> GPIO)")
+    install_instance(r, palette, "machine", args, MACHINE_UNIT, "tatbot tattoo machine switch (MCH1 -> GPIO)")
 
 
 def keys_install(r: Runner) -> None:
@@ -3025,9 +4213,9 @@ def arm_estop_port() -> int | None:
     return (urllib.parse.urlsplit(device).port or UDP_PORT) if device.startswith("udp://") else None
 
 
-def estop_dests() -> list[str]:
-    """Send the heartbeat to the ROS driver, the tattoo machine switch over loopback, and the e-stop nodes
-    when the hardware profile selects UDP."""
+def estop_dests(palette: palette_fit.Palette) -> list[str]:
+    """Send the heartbeat to the ROS driver, the tattoo machine switch over loopback where the palette carries it,
+    and the e-stop nodes when the hardware profile selects UDP."""
     nmap = fleet.load(REPO)
     lan = nmap[owner("ros")].get("lan")
     dests = [f"{lan}:{UDP_PORT}"] if lan else []
@@ -3037,7 +4225,8 @@ def estop_dests() -> list[str]:
             raise VerbError(EXIT_USAGE, f"{name} reads the e-stop relay (its profile e-stop is udp) but has no "
                                         "`lan` in config/nodes.json")
         dests.append(f"{nmap[name]['lan']}:{port}")
-    dests.append(f"127.0.0.1:{stack_defaults().get('machine_estop_port', 7643)}")
+    if palette.relay.machine:
+        dests.append(f"127.0.0.1:{stack_defaults().get('machine_estop_port', 7643)}")
     return list(dict.fromkeys(dests))
 
 
@@ -3048,18 +4237,23 @@ def relay_install(ns, r: Runner) -> None:
     if ns.keys:
         keys_install(r)
         return
-    if ns.probe or ns.machine:
-        (probe_install if ns.probe else machine_install)(ns, r)
+    if ns.machine:
+        machine_install(ns, r)
         return
-    dests = ns.dest or estop_dests()
+    palette = fitted_palette(r)
+    if ns.probe:
+        probe_install(ns, r, palette)
+        return
+    dests = ns.dest or estop_dests(palette)
     if not dests:
         raise VerbError(EXIT_USAGE, f"no --dest and the ros node {ros} has no `lan` in config/nodes.json")
-    gpio = stack_defaults().get("relay_gpio")
-    if gpio and not re.fullmatch(r"\w+", gpio):
-        raise VerbError(EXIT_USAGE, f"{STACK_YAML} estop.relay_gpio wants a GPIO line name such as GPIO17, not {gpio!r}")
+    gpio = "" if palette.relay.estop == palette_fit.USB else palette.relay.estop
+    pico_probe = palette.relay.probe == palette_fit.USB   # the Pico's PRB1 lines, to the probe's reader
     args = (f"{f'--gpio {gpio}' if gpio else '--device /dev/tatbot-estop'}" + "".join(f" --dest {d}" for d in dests)
+            + ("".join(f" --probe-dest {d}" for d in probe_dests()) + f" --probe-touched {palette.relay.probe_touched}"
+               if pico_probe else "")
             + f"{f' --bind {ns.bind}' if ns.bind else ''}")
-    t = Target(owner("estop-relay"), root="~/tatbot-estop-relay")
+    t = Target(owner(palette.relay.role), root="~/tatbot-estop-relay")
     r.say(f"# relay on {t.node}: {t.root_arg}/tatbot_estop_relay.py {args} (each reader accepts frames only from "
           f"the relay's address: tatbot ros up --estop udp --relay-addr <it>)")
     r.step("dir", t.shell(f"mkdir -p {t.root}"))
@@ -3096,6 +4290,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--no-touch", action="store_true")
     s.add_argument("--rerun", action="store_true")
     s.add_argument("--hold", action="store_true", help="restart a running stack without landing its arms first")
+    s.add_argument("--no-wait", action="store_true", help="return right after systemctl restart without waiting for client status")
     s = sub.add_parser("down")
     s.add_argument("--router", action="store_true")
     s.add_argument("--hold", action="store_true", help="stop without landing the arms first")
@@ -3138,7 +4333,9 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--ee-tool")
     s.add_argument("--from-op")
     s.add_argument("--resume")
-    s.add_argument("--no-inspect", dest="inspect", action="store_false")
+    inspect_group = s.add_mutually_exclusive_group()
+    inspect_group.add_argument("--inspect", dest="inspect", action="store_const", const=True, default=None)
+    inspect_group.add_argument("--no-inspect", dest="inspect", action="store_const", const=False)
     s.add_argument("--rehearse", action="store_true",
                    help="draw it in the air: the pen held over the page, the machine off, no dips, no inspection")
     s.add_argument("--standoff-mm", dest="standoff_mm", type=float,
@@ -3149,10 +4346,16 @@ def parser() -> argparse.ArgumentParser:
                    help="with --rehearse: keep the program's dips and rinses, each into its own cap, the machine off")
     s.add_argument("--trim-mm", dest="trim_mm", type=float,
                    help="start the run's cartridge at this pen trim, mm (- is deeper): no race for Fn+S before line 1")
+    s.add_argument("--depth-hold", dest="depth_hold", action="store_true",
+                   help="start the run at a depth hold over its first stroke: Fn+S lowers the pen, Fn+E takes it")
     s.add_argument("--rinse-first", dest="rinse_first", action="store_true",
                    help="rinse the cartridge in the rinse cup before the run's first ink; a new run only")
     s.add_argument("--ends", choices=("stop", "fly"),
                    help="draw this run's stroke ends stopping or moving, over motion.yaml draw.ends; a new run only")
+    s.add_argument("--pace", choices=("fast", "balanced", "strict"),
+                   help="speed/strictness preset (fast, balanced, strict); a new run only")
+    s.add_argument("--works-on", choices=("person", "practice"),
+                   help="what the run works on, over the program's substrate; a new run only")
     s.add_argument("--hold", dest="land", action="store_false",
                    help="leave the arm holding at rest after the draw instead of landing it (idle)")
     s.add_argument("--no-wake", dest="wake", action="store_false",
@@ -3160,6 +4363,14 @@ def parser() -> argparse.ArgumentParser:
     s = sub.add_parser("station")
     s.add_argument("--against", default="")
     s = sub.add_parser("register")
+    s.add_argument("--palette-offsets-mm", type=int, nargs="+")
+    s.add_argument("--palette-heights-mm", type=int, nargs="+")
+    s.add_argument("--palette-headings", type=int, nargs="+")
+    s.add_argument("--inclination-test", nargs="+")
+    s.add_argument("--approach-test", choices=("upright", "tilted", "paired-wrist"))
+    s.add_argument("--ee-tool", default="")
+    s.add_argument("--wrist-only", action="store_true")
+    s.add_argument("--verify", default="")
     s.add_argument("--center", type=float, nargs=2)
     s.add_argument("--table-z", dest="table_z", type=float)
     s.add_argument("--spread", type=float)
@@ -3170,6 +4381,12 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--adopt", action="store_true")
     s.add_argument("--plan-only", dest="plan_only", action="store_true")
     s = sub.add_parser("setup")
+    s.add_argument("--cartridge-only", dest="cartridge_only", action="store_true")
+    s.add_argument("--only", nargs="+", choices=calib_due.PARTS, default=[])
+    s.add_argument("--due", action="store_true")
+    s.add_argument("--verify", default="")
+    s.add_argument("--rig-only", action="store_true")
+    s.add_argument("--prior", default="")
     s.add_argument("--ee-tool", dest="ee_tool", default="")
     s.add_argument("--hardware", choices=("mock", "fake", "real"))
     s.add_argument("--estop", choices=("none", "serial", "udp"))
@@ -3186,26 +4403,40 @@ def parser() -> argparse.ArgumentParser:
     s = sub.add_parser("chain")
     s.add_argument("runs", nargs="+")
     s = sub.add_parser("calib")
-    s.add_argument("action", choices=("cartridge", "run", "sweep", "height", "wristcam", "gauge", "overhead", "swap",
+    s.add_argument("action", choices=("cartridge", "verify", "run", "sweep", "height", "wristcam", "gauge", "overhead", "swap",
                                       "apply"))
     s.add_argument("--run", default="")
     s.add_argument("--ee-tool", dest="ee_tool", default="")
+    optical = s.add_mutually_exclusive_group()
+    optical.add_argument("--mount-only", action="store_true")
+    optical.add_argument("--ball-reference", action="store_true")
+    s.add_argument("--convex-tilts", action="store_true")
     s.add_argument("--attitudes", default="")
     s.add_argument("--heading-deg", dest="heading_deg", default="")
     s.add_argument("--station-only", dest="station_only", action="store_true")
+    s.add_argument("--palette-probe")
     s.add_argument("--across-only", dest="across_only", action="store_true")
     s.add_argument("--derive-gauges", dest="derive_gauges", action="store_true")
     s.add_argument("--tile", default="")
     s.add_argument("--camera", default="")
     s.add_argument("--adopt", action="store_true")
     s.add_argument("--force", action="store_true")
+    s = sub.add_parser("constellation")
+    s.add_argument("action", choices=("enroll", "measure", "forget", "status", "patch", "watch", "unwatch"))
+    s.add_argument("--width-mm", type=float, default=0.0)
+    s.add_argument("--height-mm", type=float, default=0.0)
+    s.add_argument("--site", default="")
+    s.add_argument("--seconds", type=float, default=None)
+    s.add_argument("--drop", default="")
+    s.add_argument("--fresh", action="store_true")
+    s.add_argument("--json", action="store_true")
     s = sub.add_parser("cartridge")
-    s.add_argument("action", choices=("status", "fit"))
+    s.add_argument("action", choices=("status", "observe", "fit"))
     s.add_argument("tool", nargs="?", default="")
     s.add_argument("--instance", default="")
     s.add_argument("--json", action="store_true")
     s = sub.add_parser('palette')
-    s.add_argument('action', choices=('status', 'load'))
+    s.add_argument('action', choices=('status', 'load', 'fit'))
     s.add_argument('caps', nargs='*')
     s.add_argument('--level-mm', action='append', default=[])
     s = sub.add_parser("touch")
@@ -3222,11 +4453,17 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--delta", type=float, required=True)
     s.add_argument("--speed", type=float)
     s = sub.add_parser("inspect")
+    s.add_argument("--photo", default="")
     s.add_argument("--depth-only", action="store_true")
     s.add_argument("--run")
     s.add_argument("--frames", type=positive_count)
     s.add_argument("--poses", type=positive_count)
+    closeup_group = s.add_mutually_exclusive_group()
+    closeup_group.add_argument("--closeup", dest="closeup", action="store_const", const=True, default=None)
+    closeup_group.add_argument("--no-closeup", dest="closeup", action="store_const", const=False)
     s = sub.add_parser("views")
+    s.add_argument("--reference-z-mm", type=float)
+    s.add_argument("--wrist-profile", choices=("precision", "live"), default="precision")
     s.add_argument("--label", required=True)
     s.add_argument("--points", default="")
     s.add_argument("--run", default="")
@@ -3241,11 +4478,32 @@ def parser() -> argparse.ArgumentParser:
     s = sub.add_parser("decide")
     s.add_argument("decision", choices=("continue", "land", "skip", "redraw"))
     sub.add_parser("cancel")
+    s = sub.add_parser("turn")
+    s.add_argument("action", nargs="?", default="show", choices=("show", "take", "release"))
+    s.add_argument("why", nargs="?", default="")
+    s.add_argument("--minutes", type=float, default=rig_turn.TAKE_MINUTES)
+    s.add_argument("--as", dest="holder")
+    s.add_argument("--over", action="store_true")
+    s.add_argument("--json", action="store_true")
     s = sub.add_parser("logs")
     s.add_argument("what", nargs="?", default="last", choices=("last", "list", "show", "tail"))
     s.add_argument("run_id", nargs="?")
     s.add_argument("--workflow", default="ros-draw", choices=("ros-draw", "ros-touch", "ros-stack", "ros-cli", "ros-station",
                                                                 "ros-calib", "ros-register", "ros-chain"))
+    s = sub.add_parser("replay")
+    s.add_argument("run_id")
+    s.add_argument("--rate", type=float, default=1.0)
+    s.add_argument("--no-viewer", action="store_true")
+    s = sub.add_parser("history")
+    s.add_argument("--type", default="")
+    s.add_argument("--kept", type=int, default=100)
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("scan-report")
+    s.add_argument("run_id", nargs="?")
+    s.add_argument("--list", action="store_true")
+    s.add_argument("--surface-now", action="store_true")
+    s.add_argument("--fetch", default="~/tatbot-reports")
+    s.add_argument("--no-fetch", action="store_true")
     s = sub.add_parser("supply")
     s.add_argument("action", choices=("status", "on", "set", "off", "watch", "bench"))
     s.add_argument("--volts")
@@ -3264,24 +4522,71 @@ def parser() -> argparse.ArgumentParser:
 
 
 LOGGED = {"deploy": deploy, "up": up, "down": down, "relay-install": relay_install, "station": station,
-          "calib": calib, "register": register, "setup": setup, "cartridge": cartridge, "supply": supply}
+          "calib": calib, "register": register, "setup": setup, "cartridge": cartridge, "constellation": constellation, "supply": supply}
 DIRECT = {"status": status, "page": page, "compile": compile_, "draw": draw, "touch": touch, "jog": jog, "inspect": inspect, "views": views, "decide": decide,
-          "cancel": cancel, "logs": logs, "chain": chain, "palette": palette}
+          "cancel": cancel, "logs": logs, "chain": chain, "palette": palette, "turn": turn, "replay": replay,
+          "scan-report": scan_report, "history": history}
+
+
+def _follows_its_child(ns) -> bool:
+    """A setup or draw the caller follows here, rather than running as that session's child.
+    `--progress` and `--wait` read the newest local run; a dry run that only prints the plan does not."""
+    return ns.verb in OWN_SESSION and not ns.child and (ns.progress or ns.wait is not None or not ns.dry_run)
+
+
+def _writes_run_log(ns) -> bool:
+    """A call that keeps a ros-cli run log: a LOGGED verb, a draw's own child, a turn's take or release.
+    The draw the caller follows is the child's log; `turn show` and `cartridge status` only read (the kiosk asks for
+    the fitted tool all day: 5000 run directories of it a day, 2026-12-27)."""
+    if ns.verb == "cartridge":
+        return ns.action != "status"
+    if ns.verb in LOGGED:
+        return True
+    if ns.verb == "draw":
+        return bool(ns.child)
+    if ns.verb == "turn":
+        return ns.action != "show"
+    return False
+
+
+def dispatch(ns) -> int:
+    """The verb's own run, each arm verb inside the rig turn (in_turn). A logged verb's refusal under another
+    session's turn is in its run log like any other."""
+    def turned(fn):
+        return lambda r: in_turn(ns, lambda: fn(ns, r) or 0)
+
+    if getattr(ns, "due", False):
+        return setup_due(ns, Runner(ns.dry_run))
+    if _follows_its_child(ns):
+        if ns.progress:   # the run is its own child, read from its log
+            return setup_progress(ns, Runner(ns.dry_run)) or 0
+        if ns.wait is not None:
+            return setup_wait(ns, Runner(ns.dry_run))
+        return turned(setup_detach)(Runner(ns.dry_run))
+    handler = {**LOGGED, **DIRECT, "draw": draw, "turn": turn}[ns.verb]
+    if _writes_run_log(ns):   # a draw's child keeps a run log to follow, as a take or a release does
+        return with_runlog(ns.verb, ns.dry_run, turned(handler))
+    return turned(handler)(Runner(ns.dry_run))
 
 
 def main(argv: list[str]) -> int:
     ns = parser().parse_args(argv)
     ns.arm = drawing_arm()
+    if ns.verb == "setup" and ns.prior and not ns.rig_only:
+        print("setup --prior requires --rig-only", file=sys.stderr)
+        return EXIT_USAGE
+    if ns.verb == "setup" and ns.cartridge_only and (ns.rig_only or ns.start or ns.tile or ns.verify):
+        print("setup --cartridge-only runs one step: no --rig-only, --from, --tile or --verify", file=sys.stderr)
+        return EXIT_USAGE
+    if ns.verb == "setup" and ns.only and (ns.rig_only or ns.cartridge_only or ns.start or ns.tile or ns.verify):
+        print("setup --only measures the named parts alone: no --rig-only, --cartridge-only, --from, --tile or "
+              "--verify", file=sys.stderr)
+        return EXIT_USAGE
+    if getattr(ns, "rig_only", False) and (ns.tile or ns.start not in (None, "register", "station")):
+        print("rig-only setup takes no --tile and resumes at register or station", file=sys.stderr)
+        return EXIT_USAGE
     try:
-        if ns.verb in OWN_SESSION and not ns.child and (ns.progress or not ns.dry_run or ns.wait is not None):
-            if ns.progress:   # the run is its own child, read from its log
-                return setup_progress(ns, Runner(ns.dry_run)) or 0
-            if ns.wait is not None:
-                return setup_wait(ns, Runner(ns.dry_run))
-            return setup_detach(ns, Runner(ns.dry_run)) or 0
-        if ns.verb in LOGGED or ns.verb == "draw" and ns.child:   # a draw's child keeps a run log to follow
-            return with_runlog(ns.verb, ns.dry_run, lambda r: {**LOGGED, "draw": draw}[ns.verb](ns, r))
-        return DIRECT[ns.verb](ns, Runner(ns.dry_run)) or 0
+        return dispatch(ns)
     except VerbError as error:
         print(f"tatbot ros {ns.verb}: {error}", file=sys.stderr)
         return error.code

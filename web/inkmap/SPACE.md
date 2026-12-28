@@ -12,10 +12,10 @@ short_description: Try a tattoo on a 3D body before it touches skin.
 
 Pick a design, click anywhere on the body, and it wraps onto the skin right
 there. Turn it, size it, mirror it, move on to the next one. Inkmap is the
-sketchpad in front of [Tatbot](https://tatbot.ai), open-source robotics for skin
-being built in public in Austin: the place where a tattoo gets *decided* —
-which design, where on the body, how big, which way up — in a form a machine
-can read back.
+sketchpad in front of [Tatbot](https://tatbot.ai), open-source robots for
+ultrasound, tattooing and drawing on skin, being built in public in Austin: the
+place where a tattoo gets *decided* — which design, where on the body, how big,
+which way up — in a form a machine can read back.
 
 ## How to use it
 

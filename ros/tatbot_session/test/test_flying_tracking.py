@@ -86,9 +86,9 @@ def test_flank_lift_uses_the_dispatched_end_even_when_the_encoders_disagree(flan
     np.testing.assert_allclose(ex.tracker.off_plan()[0], offset, atol=1e-10)
 
 
-@pytest.mark.parametrize("moved", [False, True], ids=["still", "moved-during-descent"])
+@pytest.mark.parametrize("moved", [False, True], ids=["still", "moved-during-draw"])
 @pytest.mark.parametrize("delay", [0., XARM.command_delay_s], ids=["immediate", "controller-delay"])
-def test_flank_air_frames_still_watch_moves_but_only_draw_frames_score(flank_goal, setup, monkeypatch, moved, delay):
+def test_flank_air_frames_skip_page_filter_while_draw_frames_watch_and_score(flank_goal, setup, monkeypatch, moved, delay):
     from tatbot_session.ports import Phase
 
     ex, flank = flank_goal
@@ -112,7 +112,9 @@ def test_flank_air_frames_still_watch_moves_but_only_draw_frames_score(flank_goa
         pose = ex.kin.fk(q)
         tcp = flank.surface.along(pose[:3, 3], pose[:3, 2])[0]
         at_boundary = at[0] == ex.io.active_start_s + boundary_s
-        tip = tcp + [0.006 if moved and (not delay or at_boundary) else 0., 0.]
+        at_draw = at[0] == ex.io.active_start_s + draw_capture_s
+        # Shift both the descent boundary frame (must be skipped by on_draw) and the PHASE_DRAW frame (must stop).
+        tip = tcp + [0.006 if moved and (not delay or at_boundary or at_draw) else 0., 0.]
         row = {**_fit_read(0), "tip_m": [*tip, 0.], "skin_gap_m": 0.}
         tracker.pending.append((name, op_id, end, tcp, at[0], np.eye(3), 0, _completed(row)))
 
@@ -122,8 +124,9 @@ def test_flank_air_frames_still_watch_moves_but_only_draw_frames_score(flank_goa
     # Last descent request arrives on the line; last draw request arrives out in the glide.
     # With controller lag, a frame received 10 ms into commanded draw still sees the descent.
     boundary_s = traj.t[drawing[0]] + (.010 if delay else -.001)
+    draw_capture_s = traj.t[drawing[4]] + .001 + delay
     requests = [(i, traj.t[i] + .001 + delay) for i in air]
-    requests += [(descend[-2], boundary_s), (drawing[2] if delay else descend[-1], traj.t[drawing[4]] + .001 + delay),
+    requests += [(descend[-2], boundary_s), (drawing[2] if delay else descend[-1], draw_capture_s),
                  (drawing[-1], traj.t[drawing[-1] + 12] + .001 + delay)]
     for request, capture in requests:
         capture_s = capture
@@ -131,18 +134,23 @@ def test_flank_air_frames_still_watch_moves_but_only_draw_frames_score(flank_goa
         ex.clock.t, ex.io.q = ex.io.active_start_s + traj.t[request] - .002, traj.q[request]
         tick(request)
         if moved and ex._stop_why:
-            row = json.loads((ex.run_dir / "track.jsonl").read_text().splitlines()[-1])
-            assert row["phase"] == Phase.PHASE_DESCEND
+            tracker.flush_track_log()
+            rows_so_far = [json.loads(s) for s in (ex.run_dir / "track.jsonl").read_text().splitlines()]
+            assert [r["phase"] for r in rows_so_far] == [Phase.PHASE_DESCEND] * 4 + [Phase.PHASE_DRAW]
+            assert [r["field"] for r in rows_so_far[:-1]] == [None] * 4
+            assert rows_so_far[-1]["phase"] == Phase.PHASE_DRAW
             assert "page.track.stop_m 5 mm" in ex._stop_why and ("moved " in ex._stop_why or "6.0 mm" in ex._stop_why)
             return
-    assert not moved, "a move caught by a run-in frame must stop the approach"
+    assert not moved, "a move caught by a PHASE_DRAW frame must stop the stroke"
     tracker.finish()
     assert [r.on_line for r in tracker.drawing[op["id"]]] == [False] * 4 + [True, False]
     tracker.after_lift(op)
+    tracker.flush_track_log()
     rows = [json.loads(s) for s in (ex.run_dir / "track.jsonl").read_text().splitlines()]
     assert [r["phase"] for r in rows] == [Phase.PHASE_DESCEND] * 4 + [Phase.PHASE_DRAW, Phase.PHASE_LIFT]
     assert max(np.linalg.norm(r["off_plan_m"]) for r in rows) < .0001
-    assert len(rows) == 6 and all(row["field"] == "added" and row["skin_gap_m"] == 0. for row in rows)
+    assert [r["field"] for r in rows] == [None, None, None, None, "added", None]
+    assert all(row["skin_gap_m"] == 0. for row in rows)
     assert any("1 readings while it drew, 1 taken" in text and "0.00 mm off" in text
                for _, _, text in setup.node.events)
 

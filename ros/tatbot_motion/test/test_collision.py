@@ -157,27 +157,31 @@ def test_an_arms_bodies_are_measured_to_fixed_parts_its_tool_left_out(guard):
     assert np.isfinite(post.distance_m)
 
 
-def test_the_xarm_keeps_off_itself_its_end_effector_core_included():
-    """The xArm (urdf/xarm7.urdf) in the same scene, with its fitted pen: clear of itself at
-    rest; R7's core, checked against the arm below its wrist, found inside the base when the wrist bends the pen back
-    over the folded arm."""
+def test_the_xarm_keeps_off_itself_its_end_effector_included():
+    """The xArm (urdf/xarm7.urdf) in the same scene, with its fitted pen: clear of itself at rest; the pen and the
+    hub's parts, checked against the arm below its wrist, found inside it when the wrist bends the pen back over the
+    folded arm (the RGB62 56 mm into link 1)."""
     scene = Scene(robot_description(arms=("xarm",)), {"xarm": tool_spec.load_tool("lutin-3rl-bugpin").profile})
     names = {body.name for body in scene.geom.geometryObjects}
     assert {"xarm/end_effector_0", "xarm/tool_0"} <= names
     assert scene.self_clearance("xarm", np.array(arm_model.for_arm("xarm").rest)).distance_m > 0.1
     folded = scene.self_clearance("xarm", np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.31, 0.0]))
-    assert folded.distance_m < -0.05 and "xarm/end_effector_0" in (folded.body_a, folded.body_b)
+    assert folded.distance_m < -0.05 and folded.body_b == "xarm/tool_0", folded
+    gaps, bodies = scene.self_gaps("xarm", np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.31, 0.0])), scene.geom.geometryObjects
+    hub = min(gap for gap, (i, j) in zip(gaps, scene.self_pairs["xarm"], strict=True)
+              if bodies[j].name.startswith("xarm/end_effector_"))
+    assert hub < -0.05
 
 
-def test_the_xarms_wrist_cameras_their_cables_and_bracket_are_kept_off_the_arm_below_the_wrist():
-    """urdf/xarm7.urdf gives the dual-D405 bracket, each camera's case and body and its cable a collision
+def test_the_xarms_wrist_cameras_their_cables_and_the_hubs_parts_are_kept_off_the_arm_below_the_wrist():
+    """urdf/xarm7.urdf gives the hub and each part on its ports, each camera's case and body and its cable a collision
     (scripts/gen_arm_urdf.py): they ride link 7, so the guard pairs them with the base and links 1 to 4, not the wrist
-    they turn about. A pose that swings the outer camera and its cable into the base, the core 64 mm clear of everything, is found
-    and a way to it refused."""
+    they turn about. A pose that swings D405-1's case into the base, the core 74 mm clear of everything, is found and a
+    way to it refused."""
     scene = Scene(robot_description(arms=("xarm",)), {"xarm": tool_spec.load_tool("lutin-3rl-bugpin").profile})
     names = {body.name.split("/")[1] for body in scene.geom.geometryObjects}
     carried = {f"realsense{n}_{part}" for n in (1, 2) for part in ("mount_d405_0", "link_0", "link_1")}
-    carried |= {f"end_effector_{k}" for k in range(1, 7)}
+    carried |= {f"end_effector_{k}" for k in range(6)}   # the hub, both camera modules, the light module, its lamp and face
     assert carried <= names
     pairs = {tuple(sorted(scene.geom.geometryObjects[k].name.split("/")[1] for k in pair))
              for pair in scene.self_pairs["xarm"]}
@@ -186,7 +190,7 @@ def test_the_xarms_wrist_cameras_their_cables_and_bracket_are_kept_off_the_arm_b
                    for wrist in ("link5_0", "link6_0", "link7_0"))
     rest = np.array(arm_model.for_arm("xarm").rest)
     assert scene.self_clearance("xarm", rest).distance_m > 0.1
-    swung = np.array([1.96, 0.22, -0.52, 0.37, 0.76, 1.63, 0.56])
+    swung = np.array([-3.09, -0.42, -2.68, 0.31, 0.62, 1.35, -0.07])
     gap = scene.self_clearance("xarm", swung)
     assert gap.distance_m < -0.02 and gap.body_a == "xarm/base_link_0" and gap.body_b.startswith("xarm/realsense1_")
     core = [k for k, (i, j) in enumerate(scene.self_pairs["xarm"])
@@ -195,3 +199,16 @@ def test_the_xarms_wrist_cameras_their_cables_and_bracket_are_kept_off_the_arm_b
     assert scene.self_gaps("xarm", swung)[core].min() > 0.05
     why = Guard(scene, {"xarm": rest}).refusal("xarm", _way(rest, swung))
     assert why is not None and "realsense1_" in why and "base_link" in why, why
+
+
+def test_the_tool_ports_module_rides_link_7_as_the_hubs_parts_do(marker_in_v8):
+    """The fitted tool's module (its datasheet's `hub_module`, here the marker's V8) is in the scene with the tool:
+    each part its own body on link 7, paired with the base and links 1 to 4 and not with the wrist it turns about."""
+    scene = Scene(robot_description(arms=("xarm",)), {"xarm": tool_spec.load_tool("kasimir-felt-marker").profile})
+    bodies = scene.geom.geometryObjects
+    module = {k for k, body in enumerate(bodies) if body.name.startswith("xarm/hub_module_")}
+    assert len(module) == 2   # the V8's frame and jaw
+    partners = {bodies[j if i in module else i].name.split("/")[1]
+                for i, j in scene.self_pairs["xarm"] if {i, j} & module}
+    assert {"base_link_0", "link1_0", "link4_0"} <= partners
+    assert not partners & {"link5_0", "link6_0", "link7_0"}

@@ -82,6 +82,24 @@ def test_a_claim_in_another_process_holds_until_that_process_ends(tmp_path):
     assert not wrist_claim.claimed(tmp_path)
 
 
+def test_a_watcher_sees_a_claim_without_taking_a_lock(tmp_path):
+    assert not wrist_claim.watched(tmp_path)                 # nobody has claimed here yet: no file to hold
+    claim = wrist_claim.Claim(root=tmp_path, wait_s=0.2)
+    try:
+        assert wrist_claim.watched(tmp_path)
+    finally:
+        claim.release()
+    assert not wrist_claim.watched(tmp_path)
+
+
+def test_a_look_at_the_claims_is_no_claim_to_a_watcher(tmp_path):
+    looking = wrist_claim._lock(tmp_path / 'claims', wrist_claim.fcntl.LOCK_EX)   # claimed(), or a feed, mid-look
+    try:
+        assert not wrist_claim.watched(tmp_path)
+    finally:
+        looking.close()
+
+
 def test_a_feed_that_looks_as_a_claim_comes_in_does_not_open(tmp_path):
     """The feed takes its own lock before its last look at the claims, so a claim and a feed that start together
     never both open the cameras."""

@@ -1,6 +1,7 @@
 # shellcheck shell=bash
 # Fleet lookups for shell launchers — config/nodes.json is the only place
-# node names and ssh targets live. Source after REPO is set:
+# node names and ssh targets live. The repo is this file's checkout
+# (`scripts/lib/../../`), not the caller's REPO variable:
 #
 #   source "$REPO/scripts/lib/nodes.sh"
 #   ROS="$(tatbot_nodes::target ros)"   # user@host, empty if no such node

@@ -191,6 +191,34 @@ def test_a_shade_artwork_compiles_to_strokes_that_rise_as_they_fade(tmp_path):
     assert heights[0] < 0.1 * fade_m and heights[-1] > 0.9 * fade_m   # in at its dark start, lifted out where the tone ends
 
 
+def test_full_strength_magnum_whips_compile_with_the_acquired_pen_binding(tmp_path, ink_compile_repo):
+    from types import SimpleNamespace
+
+    import tatbot_ink
+    from tatbot_art import acquire
+    from tatbot_ink.errors import CompileError
+
+    tool = "lutin-5m-ex"
+    ink = "dynamic_blue"
+    image = tmp_path / "solid.png"
+    out = tmp_path / "shade"
+    write_png(image, np.zeros((80, 120, 3), np.uint8))
+
+    def compile_tone(floor):
+        assert cli.main(["shade", str(image), "--width-mm", "12", "--technique", "whip", "--floor", floor,
+                         "--tool", tool, "--ink", ink, "--out", str(out)]) == 0
+        art = out / "artwork.json"
+        inks = acquire.inks_file(out / "inks.yaml", [(SimpleNamespace(ink_id=ink), art)], {}, tool)
+        return tatbot_ink.compile(art, repo=ink_compile_repo, inks_path=inks)
+
+    program = compile_tone("1")
+    strokes = [op for op in program["ops"] if op["op"] == "stroke"]
+    assert strokes and all(op.get("deposition", 1) == 1 for op in strokes)
+    write_png(image, np.full((80, 120, 3), 32, np.uint8))
+    with pytest.raises(CompileError, match="fade_lift_mm"):
+        compile_tone("0.05")
+
+
 def test_a_turned_photo_is_shaded_upright_as_separate_reads_it(tmp_path):
     pytest.importorskip("PIL")
     from PIL import Image
@@ -233,11 +261,29 @@ def test_simplify_with_zero_tolerance_keeps_interior_deposition_changes():
         generate(_block(), PX_PER_MM, Shading(tol_mm=-0.1), cartridge.load("lutin-3rl-bugpin"))
 
 
+def test_shade_artwork_records_the_catalogue_ink_colour(tmp_path):
+    """artwork.json stored color_srgb [0, 0, 0] for every ink, so a blue shade's review preview was black."""
+    pytest.importorskip("PIL")
+    from tatbot_art.inks import load_catalog, look
+
+    image = tmp_path / "tone.png"
+    write_png(image, to_8bit(np.repeat((1.0 - _block())[..., None], 3, axis=2)))
+    out = tmp_path / "shade"
+    ink = "dynamic_blue"
+    assert cli.main(["shade", str(image), "--width-mm", "40", "--ink", ink, "--out", str(out)]) == 0
+    saved = json.loads((out / "artwork.json").read_text())["program"]["inks"][0]
+    colour = look(load_catalog(), ink).srgb
+    assert saved["id"] == ink
+    assert saved["color_srgb"] == [round(min(max(float(c), 0.0), 1.0), 6) for c in colour]
+    assert saved["color_srgb"] != [0, 0, 0]
+
+
 def test_zero_tolerance_ramps_freeze_as_acquired_artwork():
     from tatbot_art.shade import artwork
 
     strokes, info = generate(_block(), PX_PER_MM, Shading(tol_mm=0), cartridge.load("lutin-3rl-bugpin"))
-    saved = artwork(strokes, (40, 20), "black", info, name="ramp", source_sha256="0" * 64, identifier="ramp")
+    saved = artwork(strokes, (40, 20), "black", (0.0, 0.0, 0.0), info, name="ramp",
+                    source_sha256="0" * 64, identifier="ramp")
     assert saved["conversion"]["chord_error_m"] == 1e-9
     for element, stroke in zip(saved["program"]["layers"][0]["elements"], strokes, strict=True):
         np.testing.assert_allclose(element["deposition"], stroke["deposition"], atol=0.00005)

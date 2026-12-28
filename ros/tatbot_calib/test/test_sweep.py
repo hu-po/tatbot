@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import cv2
 import numpy as np
 import pytest
+from palette_fixtures import observed_record
 from tatbot_calib import halo, reach, station, sweep
 from tatbot_description import repo_root, robot_description
 from tatbot_description.transforms import rpy_matrix
@@ -21,6 +22,15 @@ DATA = Path(__file__).parent / "data"
 PALETTE = rpy_matrix([0.17439, 0.36087, 0.03475], [0.0, 0.0, math.atan2(0.883072, -0.469238)])   # the fix
 TIP0 = np.array([0.00002, -0.002674, 0.074495])   # synthetic nominal tip in the xArm tool mount
 TURNS = sweep.ON_AXIS_TURNS_DEG
+
+
+@pytest.fixture(autouse=True)
+def v9_camera(monkeypatch):
+    """These recorded-camera cases are merged palette v9's probe-ball camera, whichever palette is fitted."""
+    from palette_fixtures import V9
+
+    nominal_camera = sweep.nominal_camera
+    monkeypatch.setattr(sweep, "nominal_camera", lambda pose, _: nominal_camera(pose, V9))
 
 
 @pytest.fixture(scope="module")
@@ -61,7 +71,7 @@ def _joints(kin, yaw_deg: float = 30.0, tilts: bool = False) -> np.ndarray:
 def _stills(kin, true_tip, seed=0, tilts=False):
     """(mounts, detected tips, the nominal camera, the true one): each hold's tip through a camera 1.1 deg and a few
     mm off the nominal one, its focal length 5 % longer and its centre 30 px off, with 0.7 px of detection noise."""
-    nominal = sweep.nominal_camera(PALETTE, repo_root(None) / "urdf" / "palette.urdf")
+    nominal = sweep.nominal_camera(PALETTE, repo_root(None) / "urdf" / "merged_palette_v9.urdf")
     truth = nominal.moved([0.012, -0.008, 0.012, 0.002, -0.001, 0.004])
     truth = sweep.Camera(truth.R, truth.T, nominal.f * 1.05, nominal.c + [30.0, -20.0])
     mounts = np.array([kin.frame(q, "xarm/tool_mount") for q in _joints(kin, tilts=tilts)])
@@ -106,7 +116,7 @@ RING = 0.009   # the removal wand's chrome ring about its tip
 def test_a_wide_end_shows_its_axis_across_and_its_rims_far_side_from_under_it(kin):
     """2026-11-27: the palette camera looked up into the wand's ring 20 mm over the ball, and its 6 mm step moved the
     silhouette's end 342 px, the scale of a point 131 mm away: the ring's far side, 9 mm past its axis."""
-    nominal = sweep.nominal_camera(PALETTE, repo_root(None) / "urdf" / "palette.urdf")
+    nominal = sweep.nominal_camera(PALETTE, repo_root(None) / "urdf" / "merged_palette_v9.urdf")
     mounts = np.array([kin.frame(q, "xarm/tool_mount") for q in _joints(kin)])
     high = mounts[:1].copy()
     high[0, 2, 3] += 0.020                       # the lens stands near the ball's height: now it looks up at the end
@@ -645,7 +655,7 @@ def test_height_stores_the_balls_z_in_the_touchs_tcp_frame_when_the_tip_moved(ki
                        run.fix, "touch", "2026-10-22T20:00:00Z").write()
     assert run.height() == 0
     touch = model.load_touch("xarm")
-    urdf = repo_root(None) / "urdf" / "palette.urdf"
+    urdf = repo_root(None) / "urdf" / "merged_palette_v9.urdf"
     palette = model.touched_palette(touch, run.overhead, tool_id="lutin-3rl-bugpin", tcp_m=tip_now,
                                     joint_offsets=[0.0] * 7, palette_urdf=urdf)
     carried_ball = (palette @ np.append(model.ball_in_palette(urdf), 1.0))[:3]
@@ -952,7 +962,7 @@ def test_camera_drift_shift_px_is_removed_from_gap_room_height_and_settle_park(t
     ball = (PALETTE @ [0.0, 0.0, 0.0556, 1.0])[:3]
     true_top = ball + [0.0, 0.0, halo.BALL_RADIUS_M]
     fix = station.StationFix("xarm", PALETTE, ball, "2026-10-02T20:00:00Z", "overhead_tag")
-    nominal = sweep.nominal_camera(PALETTE, repo_root(None) / "urdf" / "palette.urdf")
+    nominal = sweep.nominal_camera(PALETTE, repo_root(None) / "urdf" / "merged_palette_v9.urdf")
     xarm = arm_model.load("ufactory-xarm7")
     # Synthetic kinematics: joints[:3] = mount translation, joints[6] = joint-7 roll about tool_mount z.
     base_rot = halo.tool_pose(np.zeros(3), 0.0)[:3, :3]
@@ -1065,7 +1075,7 @@ def test_park_checks_the_ball_reference_and_the_measured_drop(fault, monkeypatch
     # The pen stays in focus. A ball patch goes unread or the park tip is mislocated.
     run = sweep.Sweep.__new__(sweep.Sweep)
     monkeypatch.setattr(ready, "solve_ik_seeded", lambda *args: None)
-    camera = sweep.nominal_camera(PALETTE, repo_root(None) / "urdf" / "palette.urdf")
+    camera = sweep.nominal_camera(PALETTE, repo_root(None) / "urdf" / "merged_palette_v9.urdf")
     ball = (PALETTE @ [0.0, 0.0, 0.0556, 1.0])[:3]
     run.camera, run.top = camera, camera.project(ball)[0]
     run.yaw = 0.0
@@ -1111,7 +1121,7 @@ def test_two_tilt_leave_one_out_keeps_length_free_instead_of_freezing_tip0(tmp_p
     ball = (PALETTE @ [0.0, 0.0, 0.0556, 1.0])[:3]
     true_tip = TIP0 + np.array([0.0004, -0.0007, -0.0126])
     fix = station.StationFix("xarm", PALETTE, ball, "2026-10-02T20:00:00Z", "overhead_tag")
-    nominal = sweep.nominal_camera(PALETTE, repo_root(None) / "urdf" / "palette.urdf")
+    nominal = sweep.nominal_camera(PALETTE, repo_root(None) / "urdf" / "merged_palette_v9.urdf")
     truth = nominal.moved([0.012, -0.008, 0.012, 0.002, -0.001, 0.004])
     truth = sweep.Camera(truth.R, truth.T, nominal.f * 1.05, nominal.c + [30.0, -20.0])
     xarm = arm_model.load("ufactory-xarm7")
@@ -1196,7 +1206,7 @@ def test_sweep_run_finalizes_run_log_when_rig_fails(tmp_path, monkeypatch, capsy
 
     fix = station.StationFix("xarm", np.eye(4), np.array([0.3, 0.2, 0.08]), "2026-11-21T18:00:00Z", "overhead_tag")
     station_file = tmp_path / "station.json"
-    station_file.write_text(json.dumps(fix.as_dict()))
+    station_file.write_text(json.dumps(observed_record(fix)))
     monkeypatch.setattr(sweep, "fitted_tool",
                         lambda repo, arm, stated: (SimpleNamespace(tool_id="lutin-7rl"), halo.Halo(0.001, 0.0003, 0.0006, 0.002)))
     monkeypatch.setattr(tatbot_description, "robot_description", lambda *a, **k: "")
@@ -1227,7 +1237,7 @@ def test_sweep_run_finalizes_run_log_when_setup_fails(tmp_path, monkeypatch):
     from tatbot_calib import program
 
     fix = station.StationFix("xarm", np.eye(4), np.array([0.3, 0.2, 0.08]), "2026-11-21T18:00:00Z", "overhead_tag")
-    (station_file := tmp_path / "station.json").write_text(json.dumps(fix.as_dict()))
+    (station_file := tmp_path / "station.json").write_text(json.dumps(observed_record(fix)))
     monkeypatch.setattr(sweep, "fitted_tool",
                         lambda *a: (SimpleNamespace(tool_id="lutin-7rl"), halo.Halo(0.001, 0.0003, 0.0006, 0.002)))
     monkeypatch.setattr(tatbot_description, "robot_description", lambda *a, **k: "")
@@ -1274,6 +1284,12 @@ def test_measure_needle_reach_detects_running_needle_extension_and_ignores_stopp
     still_on[205:332, 190:210] = 40
     reach = sweep.measure_needle_reach(still_off, still_on, tip_px, down, px)
     assert reach is not None and reach == pytest.approx(0.0022, abs=0.00015)
+    # Dark background below 1.0 mm masks dark steel needles: must return None rather than a truncated 1.0 mm reach.
+    dark_bg_off = still_off.copy()
+    dark_bg_off[260:, :] = 40
+    dark_bg_on = dark_bg_off.copy()
+    dark_bg_on[205:332, 190:210] = 40
+    assert sweep.measure_needle_reach(dark_bg_off, dark_bg_on, tip_px, down, px) is None
 
 
 def test_fit_soft_l1_resists_single_still_outlier_and_report_flags_it(kin):

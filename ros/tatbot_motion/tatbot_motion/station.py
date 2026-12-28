@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 import datetime as dt
+import fcntl
+import json
 import math
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
+from tatbot_contracts.convex_calibration import FIX_HEIGHT_M as FIX_HEIGHT_M
 from tatbot_description import same_machine  # noqa: F401  (callers ask station whether a touch carries)
 from tatbot_description.transforms import rpy_matrix
 
@@ -65,8 +69,39 @@ def parse_utc(text: str) -> float:
     return stamp.timestamp()
 
 
+def palette_files(repo: Path, revision: str | None = None) -> tuple[Path, dict]:
+    """The fitted palette's URDF and its slots (config/palette.yaml as that palette sees it: `sizes` and `slots`), or
+    those of the palette `revision` names (scripts/lib/palette_fit.py)."""
+    import ink_spec
+    import palette_fit
+
+    return palette_fit.urdf(repo, revision), ink_spec.palette_doc(repo, revision)
+
+
+def fitted_palette_urdf(repo: Path) -> Path:
+    """The fitted palette's URDF (scripts/lib/palette_fit.py)."""
+    import palette_fit
+
+    return palette_fit.urdf(repo)
+
+
+def palette_revision(repo: Path) -> str:
+    """The fitted palette (scripts/lib/palette_fit.py)."""
+    import palette_fit
+
+    return palette_fit.fitted(repo)
+
+
 def ball_in_palette(palette_urdf: Path) -> np.ndarray:
-    """The probe ball's centre in palette_root: the origin of urdf/palette.urdf's joint to palette_probe_ball."""
+    """Use the fitted fixture's measured ball in the palette frame, never a stored world pose."""
+    from tatbot_motion import probe_geometry
+
+    measured = probe_geometry.read(palette_urdf)
+    return nominal_ball(palette_urdf) if measured is None else np.asarray(measured["ball_m"])
+
+
+def nominal_ball(palette_urdf: Path) -> np.ndarray:
+    """The probe ball's centre in palette_root: the origin of the palette URDF's joint to palette_probe_ball."""
     for joint in ET.parse(palette_urdf).getroot().iter("joint"):
         child, parent, origin = joint.find("child"), joint.find("parent"), joint.find("origin")
         if child is not None and child.get("link") == "palette_probe_ball":
@@ -76,16 +111,13 @@ def ball_in_palette(palette_urdf: Path) -> np.ndarray:
     raise ValueError(f"{palette_urdf}: no joint to palette_probe_ball")
 
 
-def inkcap_rims(palette_urdf: Path, palette_yaml: Path, *, load=None, base_from_palette=None) -> list[tuple[str, np.ndarray, float]]:
-    """Each inkcap as (slot, its rim's centre in palette_root, its outside radius): urdf/palette.urdf places the
-    cap's support floor, and config/palette.yaml gives its outside dimensions.
+def inkcap_rims(palette_urdf: Path, palette: dict, *, load=None, base_from_palette=None) -> list[tuple[str, np.ndarray, float]]:
+    """Each inkcap as (slot, its rim's centre in palette_root, its outside radius): the palette's URDF places the
+    cap's support floor, and its slots (palette_files) give its outside dimensions.
     A tilted cap gets a conservative vertical post; an absent cap retains its support. A slot that stands off the
-    palette (the rinse cup, tatbot_motion.rinse) is not one of them."""
-    import yaml
-
+    palette (the rinse cup, tatbot_motion.rinse) is not one of them. A palette with no caps has none."""
     from tatbot_motion.dip import _positive, cap_support_frame
 
-    palette = yaml.safe_load(Path(palette_yaml).read_text())
     out = []
     joints = list(ET.parse(palette_urdf).getroot().iter('joint'))
     for name, slot in palette['slots'].items():
@@ -103,13 +135,15 @@ def inkcap_rims(palette_urdf: Path, palette_yaml: Path, *, load=None, base_from_
         out.append((name, centre, radius+height*lateral))
     return out
 
-# Part positions come from the installed standalone asset. These conservative radii
+# Part positions come from the fitted palette's standalone asset. These conservative radii
 # cover the camera, v11 housing and actuator, and 60 mm square tag seat.
 # The E-stop frame is its panel; its envelope centre is halfway down the housing.
 # The camera's case, plate and mount stand behind its lens, away from the probe along +X, which the lens's sphere
 # misses: on v11 the case to 12 mm behind the lens and the plate and mount 16-22 mm behind, 21.5 mm to each side,
 # up to 23 mm over the lens (its top at Z78.6). A post this far behind the lens frame, this high over it and this wide.
+# Only merged palette v9 carries the camera; every palette carries the e-stop and the tag.
 KEEP_OUT_RADII = (("palette_camera", 0.022), ("palette_estop", 0.040), ("palette_tag", 0.045))
+CAMERA = "palette_camera"
 
 CAMERA_MOUNT = (0.019, 0.023, 0.0235)
 
@@ -126,21 +160,32 @@ def parts(base_from_palette: np.ndarray, inkcaps=(), palette_urdf: Path | None =
 
     if palette_urdf is None:
         from tatbot_description import repo_root
-        palette_urdf = repo_root(None) / "urdf" / "palette.urdf"
+        palette_urdf = fitted_palette_urdf(repo_root(None))
     frames = {}
     for joint in ET.parse(palette_urdf).getroot().iter("joint"):
         child, parent, origin = joint.find("child"), joint.find("parent"), joint.find("origin")
         if child is not None and parent is not None and parent.get("link") == "palette_root" and origin is not None:
             frames[child.get("link")] = np.array([float(v) for v in origin.get("xyz", "0 0 0").split()])
-    missing = {name for name, _ in KEEP_OUT_RADII} - frames.keys()
+    missing = {name for name, _ in KEEP_OUT_RADII if name != CAMERA} - frames.keys()
     if missing:
         raise ValueError(f"{palette_urdf}: missing station keep-out frames {sorted(missing)}")
     frames["palette_estop"] = frames["palette_estop"] + [0.0, 0.0, -0.0262]
+    spheres = [(name, base(frames[name]), radius, False) for name, radius in KEEP_OUT_RADII if name in frames]
+    # Cover both the design and the measured centre without assuming which part moved.
+    from tatbot_motion import probe_geometry
+
+    measured = probe_geometry.read(palette_urdf)
+    padding = 0. if measured is None else np.linalg.norm(measured["ball_m"] - nominal_ball(palette_urdf))
+    posts = [(name, xyz, radius + padding) for name, xyz, radius in POSTS]
+    return spheres + [(name, base(xyz), radius, True) for name, xyz, radius in (*camera_mount(frames), *posts, *inkcaps)]
+
+
+def camera_mount(frames: dict) -> list[tuple[str, np.ndarray, float]]:
+    """The post under the palette camera's case and plate, on a palette that carries one."""
+    if CAMERA not in frames:
+        return []
     back, up, width = CAMERA_MOUNT
-    mount = np.add(frames["palette_camera"], (back, 0.0, up))
-    return ([(name, base(frames[name]), radius, False) for name, radius in KEEP_OUT_RADII]
-            + [(name, base(xyz), radius, True)
-               for name, xyz, radius in (("palette_camera_mount", mount, width), *POSTS, *inkcaps)])
+    return [("palette_camera_mount", np.add(frames[CAMERA], (back, 0.0, up)), width)]
 
 
 def require_fresh(fix: StationFix, run_started: float, *, now: float | None = None,
@@ -195,6 +240,26 @@ def overhead_post(camera_in_base) -> Post:
     return Post((x, y), POST_RADIUS_M, z)
 
 
+def overhead_mount(repo=None, stack=None) -> str:
+    """Read the mount of the same workspace that supplies the collision guard."""
+    from tatbot_contracts.overhead import SCENE, read_scene
+    from tatbot_description import repo_root
+
+    from tatbot_motion.collision import keepouts_spec
+
+    path = keepouts_spec(stack or {}) or SCENE
+    root = repo_root(repo)
+    if path == SCENE and not (root / path).is_file():
+        return "post"
+    return read_scene(root, path).get("overhead_mount", "post")
+
+
+def overhead_posts(camera_in_base, repo=None, stack=None) -> list[Post]:
+    """The post under the overhead camera (overhead_post), or none when a boom holds it (overhead_mount): no column
+    stands under a camera a boom reaches from the side, and the keep-outs model the boom itself (2026-12-18)."""
+    return [] if overhead_mount(repo, stack) == "boom" else [overhead_post(camera_in_base)]
+
+
 TRIM_M = 0.002
 MIN_PLANE_SHARE = 0.4
 
@@ -244,9 +309,16 @@ MOVED_RAD = math.radians(0.5)
 # A dip goes at a palette moved up to twice that since its touch (2026-10-20: every stop doubled), the touched
 # ball carried across by the fixes' own shift, which repeats to 0.1 mm; farther, the station is touched again.
 DIP_MOVED_M, DIP_MOVED_RAD = 0.002, math.radians(1.0)
-# The tag's free pose may tilt this far from the base's vertical before it is refused: the palette stands on the
-# arm's table, and its more level IPPE pose tilts 1.0-1.7 degrees there (the other one 22-23).
+# The palette may lean this far from the base's vertical before it is refused. A tag's corners also fit a second pose,
+# tilted 22-23 degrees on a level table; the more level one is the palette's.
 MAX_TILT_RAD = math.radians(8.0)
+# lean_by_corners weighs the corners, good to CORNER_SIGMA_PX after the light's bias, against a palette set down within
+# LEAN_SIGMA_RAD of level. The depth over the tag is no judge of a lean: beside the probe's housing it read 3.7
+# degrees where the corners, the table under the palette and the floor read 1.2-1.7 (2026-12-27).
+CORNER_SIGMA_PX = 0.1
+LEAN_SIGMA_RAD = math.radians(4.0)
+# A lean changed this much between two fixes is a move. Fixes of 8 shots repeat it to about 0.1 degrees (2026-12-27).
+LEAN_MOVED_RAD = math.radians(1.5)
 # The shots of one fix agree this well, or the palette moved during it (or a detection is wrong).
 SHOTS_AGREE_M = 0.002
 SHOTS_AGREE_RAD = math.radians(1.0)
@@ -257,6 +329,20 @@ def anchored(base_from_palette: np.ndarray, ball: np.ndarray, ball_in_palette_m)
     out = np.array(base_from_palette, float)
     out[:3, 3] += np.asarray(ball, float) - (out @ np.append(np.asarray(ball_in_palette_m, float), 1.0))[:3]
     return out
+
+
+PALETTE_TARGETS = ("palette", "inkcap_palette")
+
+
+def palette_target(urdf: Path) -> str:
+    """Expected inventory target. A physical observation must independently match this fixture."""
+    links = {link.get("name", "") for link in ET.parse(urdf).getroot().iter("link")}
+    return "inkcap_palette" if any(name.startswith("inkcap_") for name in links) else "palette"
+
+
+def palette_identity(fix: StationFix):
+    """The observed fixture and installed seat travel with the measurement, including across a re-touch."""
+    return fix.detail.get("palette_identity")
 
 
 def palette_from_tag(palette_urdf: Path, *, require_confirmed: bool = False) -> np.ndarray:
@@ -275,16 +361,40 @@ def palette_from_tag(palette_urdf: Path, *, require_confirmed: bool = False) -> 
     raise ValueError(f"{palette_urdf}: no joint to palette_tag")
 
 
-def _level(x: np.ndarray) -> np.ndarray:
-    """base <- palette_root for (x, y, z, yaw): the palette level, its z along the base's."""
-    return rpy_matrix(x[:3], [0, 0, x[3]])
+UP = (0.0, 0.0, 1.0)
 
 
-def level_pose(corners_px, k, dist, camera_from_base: np.ndarray, model_corners, palette_tag: np.ndarray,
-               max_tilt_rad: float = MAX_TILT_RAD) -> tuple[np.ndarray, float]:
-    """Fit a level object's position/yaw to its tag's corners; return pose and reprojection RMS.
+def _upright(up) -> np.ndarray:
+    """The shortest rotation from the base's z to the unit vector `up`."""
+    x, y, z = up
+    return np.array([[1.0 - x * x / (1.0 + z), -x * y / (1.0 + z), x],
+                     [-x * y / (1.0 + z), 1.0 - y * y / (1.0 + z), y], [-x, -y, z]])
+
+
+def _standing(x: np.ndarray, up=UP) -> np.ndarray:
+    """base <- palette_root for (x, y, z, yaw): the palette's z along `up`, turned by yaw about it."""
+    pose = rpy_matrix(x[:3], [0, 0, x[3]])
+    pose[:3, :3] = _upright(up) @ pose[:3, :3]
+    return pose
+
+
+def _yaw(pose: np.ndarray) -> float:
+    """The turn `_standing` took to build this pose."""
+    level = _upright(pose[:3, 2]).T @ pose[:3, :3]
+    return math.atan2(level[1, 0], level[0, 0])
+
+
+def lean_rad(up) -> float:
+    """The angle between `up` and the base's vertical."""
+    return math.acos(max(-1.0, min(1.0, float(up[2]))))
+
+
+def standing_pose(corners_px, k, dist, camera_from_base: np.ndarray, model_corners, palette_tag: np.ndarray,
+                  max_tilt_rad: float = MAX_TILT_RAD, *, up=UP) -> tuple[np.ndarray, float]:
+    """Fit the position and yaw of an object standing along `up` (in the base; level unless a lean was measured) to
+    its tag's corners; return pose and reprojection RMS.
     The palette (its palette tag) and the rinse holder (its rinse tag) both call this.
-    Seed from the more level IPPE pose; refuse if it exceeds max_tilt_rad.
+    Seed from the IPPE pose nearer `up`; refuse a lean, or a seed off it, over max_tilt_rad.
     Corner order must match the detector; palette_tag is object_root <- tag."""
     import cv2
     from scipy.optimize import least_squares
@@ -301,20 +411,46 @@ def level_pose(corners_px, k, dist, camera_from_base: np.ndarray, model_corners,
         free.append(base_from_camera @ camera_from_tag @ tag_from_palette)
     if not free:
         raise ValueError("no pose of the tag fits its corners")
-    guess = max(free, key=lambda pose: pose[2, 2])
-    tilt = math.acos(max(-1.0, min(1.0, guess[2, 2])))
+    if lean_rad(up) > max_tilt_rad:
+        raise ValueError(f"the object leans {math.degrees(lean_rad(up)):.1f} deg from the arm's vertical, over "
+                         f"{math.degrees(max_tilt_rad):.0f}: level it")
+    guess = max(free, key=lambda pose: pose[:3, 2] @ up)
+    tilt = math.acos(max(-1.0, min(1.0, guess[:3, 2] @ up)))
     if tilt > max_tilt_rad:
-        raise ValueError(f"the object's most level pose tilts {math.degrees(tilt):.1f} deg from the arm's vertical, "
+        raise ValueError(f"the object's nearest pose tilts {math.degrees(tilt):.1f} deg from how it should stand, "
                          f"over {math.degrees(max_tilt_rad):.0f}: not the object standing on the table")
     corners = np.c_[model, np.ones(4)].T
 
     def residual(x):
-        in_camera = (camera_from_base @ _level(x) @ palette_tag @ corners)[:3].T
+        in_camera = (camera_from_base @ _standing(x, up) @ palette_tag @ corners)[:3].T
         projected, _ = cv2.projectPoints(in_camera, np.zeros(3), np.zeros(3), k, dist)
         return (projected.reshape(4, 2) - pixels).ravel()
 
     fitted = least_squares(residual, np.array([*guess[:3, 3], math.atan2(guess[1, 0], guess[0, 0])]))
-    return _level(fitted.x), float(np.sqrt(np.mean(fitted.fun.reshape(4, 2) ** 2) * 2.0))
+    return _standing(fitted.x, up), float(np.sqrt(np.mean(fitted.fun.reshape(4, 2) ** 2) * 2.0))
+
+
+def lean_by_corners(corners_px, k, dist, camera_from_base: np.ndarray, model_corners,
+                    palette_tag: np.ndarray) -> np.ndarray:
+    """The palette's upward unit vector in the base, from the shape of its tag's corners. The tag's size, which the
+    light changes, only moves its range."""
+    import cv2
+    from scipy.optimize import least_squares
+
+    pixels = np.asarray(corners_px, float).reshape(4, 2)
+    corners = np.c_[np.asarray(model_corners, float).reshape(4, 3), np.ones(4)].T
+    level, _ = standing_pose(pixels, k, dist, camera_from_base, model_corners, palette_tag, math.pi)
+
+    def up_of(x):
+        return np.array([x[4], x[5], 1.0]) / math.sqrt(1.0 + x[4] ** 2 + x[5] ** 2)
+
+    def residual(x):
+        in_camera = (camera_from_base @ _standing(x[:4], up_of(x)) @ palette_tag @ corners)[:3].T
+        projected, _ = cv2.projectPoints(in_camera, np.zeros(3), np.zeros(3), k, dist)
+        return np.r_[(projected.reshape(4, 2) - pixels).ravel() / CORNER_SIGMA_PX, x[4:] / LEAN_SIGMA_RAD]
+
+    start = np.array([*level[:3, 3], _yaw(level), 0.0, 0.0])
+    return up_of(least_squares(residual, start, x_scale=[0.01, 0.01, 0.01, 0.1, 0.05, 0.05]).x)
 
 
 TAG_DEPTH_SHARE = 0.8        # the tag's plane from the depth over this much of its quad about its centre
@@ -341,20 +477,21 @@ def tag_centre_by_depth(corners_px, depth_m: np.ndarray, k, dist) -> np.ndarray 
 
 
 def placed_at(pose: np.ndarray, palette_tag: np.ndarray, tag_in_base) -> np.ndarray:
-    """The level pose `pose` (base <- palette_root) moved so its tag's centre stands at tag_in_base; its yaw kept."""
+    """`pose` (base <- palette_root) moved so its tag's centre stands at tag_in_base; its rotation kept."""
     out = np.array(pose, float)
     out[:3, 3] += np.asarray(tag_in_base, float) - (pose @ palette_tag)[:3, 3]
     return out
 
 
-def mean_level(poses, what: str, *, agree_m: float = SHOTS_AGREE_M,
+def mean_standing(poses, what: str, *, agree_m: float = SHOTS_AGREE_M,
                agree_rad: float = SHOTS_AGREE_RAD) -> tuple[np.ndarray, float, float]:
-    """(the mean of several shots' level poses of one thing, their largest shift from it in metres, their largest
-    turn in radians); ValueError when they disagree beyond agree_m or agree_rad."""
+    """(the mean of several shots' standing_poses of one thing, their largest shift from it in metres, their largest
+    turn in radians); ValueError when they disagree beyond agree_m or agree_rad. The mean stands along the mean lean."""
     poses = [np.asarray(pose, float) for pose in poses]
     if not poses:
         raise ValueError(f"no shot measured the {what}")
-    yaws = np.array([math.atan2(pose[1, 0], pose[0, 0]) for pose in poses])
+    yaws = np.array([_yaw(pose) for pose in poses])
+    up = np.mean([pose[:3, 2] for pose in poses], axis=0)
     yaw = math.atan2(float(np.mean(np.sin(yaws))), float(np.mean(np.cos(yaws))))
     position = np.mean([pose[:3, 3] for pose in poses], axis=0)
     shift = max(float(np.linalg.norm(pose[:3, 3] - position)) for pose in poses)
@@ -362,32 +499,72 @@ def mean_level(poses, what: str, *, agree_m: float = SHOTS_AGREE_M,
     if shift > agree_m or turn > agree_rad:
         raise ValueError(f"the {len(poses)} shots disagree by up to {shift * 1000:.1f} mm and {math.degrees(turn):.2f} "
                          f"deg: the {what} moved during the fix, or a shot saw something else")
-    return _level(np.array([*position, yaw])), shift, turn
+    return _standing(np.array([*position, yaw]), up / np.linalg.norm(up)), shift, turn
 
 
 def from_poses(arm: str, poses, measured_utc: str, palette_urdf: Path, source: str, detail: dict | None = None,
                *, agree_m: float = SHOTS_AGREE_M, agree_rad: float = SHOTS_AGREE_RAD) -> StationFix:
-    """Mean several level palette positions/yaws; refuse disagreement beyond agree_m/agree_rad.
-    Return a fix with its URDF ball position, exposure time, source and spread evidence."""
-    base_from_palette, shift, turn = mean_level(poses, "palette", agree_m=agree_m, agree_rad=agree_rad)
+    """Mean several palette poses; refuse disagreement beyond agree_m/agree_rad.
+    Return a fix with its URDF ball position, exposure time, source, lean and spread evidence."""
+    base_from_palette, shift, turn = mean_standing(poses, "palette", agree_m=agree_m, agree_rad=agree_rad)
     ball = (base_from_palette @ np.append(ball_in_palette(palette_urdf), 1.0))[:3]
     detail = dict(detail or {}, shots=len(poses), shot_spread_mm=round(shift * 1000.0, 3),
-                  shot_spread_deg=round(math.degrees(turn), 3))
+                  shot_spread_deg=round(math.degrees(turn), 3),
+                  lean_deg=round(math.degrees(lean_rad(base_from_palette[:3, 2])), 2))
     return StationFix(arm, base_from_palette, ball, measured_utc, source, detail)
+
+
+def corner_reading(fix: StationFix) -> StationFix:
+    """`fix` where its tag's corners ranged the palette, whatever placed it since, so fixes compare like with like."""
+    shift = (fix.detail.get("range_check") or {}).get("placed_minus_corners_m")
+    return fix if shift is None else _moved_by(fix, -np.asarray(shift, float))
+
+
+def _moved_by(fix: StationFix, shift: np.ndarray) -> StationFix:
+    pose = np.array(fix.base_from_palette, float)
+    pose[:3, 3] += shift
+    return replace(fix, base_from_palette=pose, ball=np.asarray(fix.ball, float) + shift)
+
+
+HOVER_APART_M = 0.020   # two sights of the palette further apart than this are not of one, and nothing hovers over it
+
+
+def unsettled(fix: StationFix) -> bool:
+    """Whether the corners and the depth range the palette too far apart in height for a tool that must know it."""
+    return (fix.detail.get("range_check") or {}).get("settled", True) is False
+
+
+def ball_heights(fix: StationFix) -> tuple[float, float]:
+    """The lowest and the highest the overhead's readings put the ball: one height, unless they disagree (unsettled)."""
+    if not unsettled(fix):
+        return float(fix.ball[2]), float(fix.ball[2])
+    corner = float(corner_reading(fix).ball[2])
+    lowest, highest = sorted((corner, corner + float(fix.detail["range_check"]["depth_minus_corners_m"][2])))
+    return lowest, highest
+
+
+def height_miss(fix: StationFix, z: float) -> float:
+    """How far (m) a ball touched at height z stands outside what the overhead's readings allow, up positive."""
+    lowest, highest = ball_heights(fix)
+    return z - min(max(z, lowest), highest)
 
 
 def station_moved(before: StationFix, after: StationFix, *, translation_m: float | None = None,
                   rotation_rad: float = MOVED_RAD) -> dict:
-    """Compare one arm's fixes by ball displacement and palette rotation.
-    Translation tolerance defaults to the looser source's measured repeatability."""
+    """Compare one arm's fixes by ball displacement, palette turn (rotation_rad) and lean (LEAN_MOVED_RAD).
+    Translation tolerance defaults to the looser source's measured repeatability. Both are compared as their corners
+    range the palette, whichever reading placed them."""
+    before, after = corner_reading(before), corner_reading(after)
     if before.arm != after.arm:
         raise ValueError(f"fixes of two arms ({before.arm}, {after.arm}) are not comparable")
     tolerance = translation_m if translation_m is not None else max(MOVED_M.get(before.source, 0.003),
                                                                     MOVED_M.get(after.source, 0.003))
     shift = float(np.linalg.norm(np.asarray(after.ball) - np.asarray(before.ball)))
-    turn = np.asarray(before.base_from_palette)[:3, :3].T @ np.asarray(after.base_from_palette)[:3, :3]
-    angle = float(np.arccos(np.clip((np.trace(turn) - 1.0) / 2.0, -1.0, 1.0)))
-    return {"moved": shift > tolerance or angle > rotation_rad, "shift_m": shift, "rotation_rad": angle,
+    old, new = np.asarray(before.base_from_palette, float), np.asarray(after.base_from_palette, float)
+    angle = abs(math.remainder(_yaw(new) - _yaw(old), 2.0 * math.pi))
+    lean = float(np.arccos(np.clip(old[:3, 2] @ new[:3, 2], -1.0, 1.0)))
+    return {"moved": shift > tolerance or angle > rotation_rad or lean > LEAN_MOVED_RAD, "shift_m": shift,
+            "rotation_rad": angle, "lean_rad": lean,
             "tolerance_m": tolerance, "before_utc": before.measured_utc, "after_utc": after.measured_utc}
 
 
@@ -405,7 +582,7 @@ TOUCH_TCP_CHANGE_M = 0.005   # a tcp moved further than this since the touches i
 # touch-only height 5.4 mm low put the 3RL through a cap's floor (2026-10-15). A dip refuses a touched ball whose height
 # stands further than this from the fresh fix's; a re-touch carries the camera's height when the ball moved less than
 # CARRY_HEIGHT_XY_M across.
-FIX_HEIGHT_M = 0.004
+# FIX_HEIGHT_M is shared with the convex length replay.
 # A height the palette camera measured is the arm's own reading of the ball; the overhead's bias against it is the
 # overhead's (3-6 mm high at times, 2026-10-12; +5.2 mm with the D555 hung 0.58 m over the playroom table on 2026-10-16,
 # where the camera's 82.90 mm matched 10-14's 82.81; 8.9 mm low on the xArm rig, 2026-11-09, where both wrist D405s read
@@ -426,6 +603,82 @@ def height_measured(touch) -> bool:
 
 def touch_path(arm: str) -> Path:
     return Path(f"~/tatbot-ros/calib/station-touch-{arm}.json").expanduser()
+
+
+def guard_fix_path(arm: str) -> Path:
+    return touch_path(arm).with_name(f"station-guard-{arm}.json")
+
+
+def _check_guard_fix(arm: str, fix: StationFix) -> None:
+    from tatbot_motion.dip import _pose
+
+    if fix.arm != arm or fix.source != "overhead_tag":
+        raise ValueError(f"expected an overhead station fix for {arm}")
+    parse_utc(fix.measured_utc)
+    _pose(fix.base_from_palette)
+    if fix.rinse is not None:
+        _pose(fix.rinse)
+    ball = np.asarray(fix.ball, float)
+    if ball.shape != (3,) or not np.isfinite(ball).all():
+        raise ValueError("invalid station ball position")
+
+
+def load_guard_fix(arm: str) -> StationFix:
+    """Last overhead observation for collision geometry, in this arm's base."""
+    data = json.loads(guard_fix_path(arm).read_text())
+    if not isinstance(data, dict):
+        raise ValueError("expected a station fix record")
+    fix = StationFix.from_dict(data)
+    _check_guard_fix(arm, fix)
+    return fix
+
+
+def latest_guard_fix(arm: str, cached: StationFix | None = None) -> StationFix:
+    """A standalone station read can supersede the running session's copy between goals."""
+    try:
+        saved = load_guard_fix(arm)
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        if cached is None or cached.arm != arm:
+            raise
+        return cached
+    if cached is not None and cached.arm == arm and parse_utc(cached.measured_utc) > parse_utc(saved.measured_utc):
+        return cached
+    return saved
+
+
+def save_guard_fix(arm: str, fix: StationFix) -> None:
+    """Publish atomically, even when two readers finish processing captures out of order."""
+    _check_guard_fix(arm, fix)
+    path = guard_fix_path(arm)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if latest_guard_fix(arm, fix) is not fix:
+            return
+        with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+            candidate = Path(directory) / path.name
+            candidate.write_text(json.dumps(fix.as_dict(), allow_nan=False) + "\n")
+            candidate.replace(path)
+
+
+def guard_loads(repo):
+    """Declared caps for the guard. Unreadable declarations leave every cap at full height."""
+    import ink_spec
+
+    try:
+        return ink_spec.load_palette_load(repo)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def fix_world_parts(repo, fix, base, loads=None) -> list:
+    """The palette, caps and optional rinse holder at the overhead fix, in the guard's world."""
+    from tatbot_motion import rinse
+
+    (urdf, palette), pose = palette_files(repo), np.asarray(fix.base_from_palette, float)
+    rims = inkcap_rims(urdf, palette, load=loads, base_from_palette=pose)
+    zones = parts(pose, rims, urdf) + rinse.parts(repo, fix.rinse)
+    return station_world_parts(zones, base, float(pose[2, 3]))
 
 
 @dataclass
@@ -507,6 +760,21 @@ def _carried_ball(touch: StationTouch, fix: StationFix, delta) -> np.ndarray:
     return ball
 
 
+def _touch_mismatch(touch, fix, tool_id, joint_offsets, same_body):
+    why = None
+    if touch.arm != fix.arm:
+        why = f"the touch is the {touch.arm} arm's"
+    elif touch.tool_id != tool_id and not same_body:
+        why = f"the station was touched with {touch.tool_id}, and {tool_id} is fitted"
+    elif not np.allclose(np.asarray(touch.joint_offsets, float), np.asarray(joint_offsets, float), atol=1e-6):
+        why = "the joint offsets changed since the touch"
+    elif palette_identity(touch.fix) != palette_identity(fix):
+        why = "the observed palette or its tag seat changed"
+    elif touch.fix.detail.get("registration_sha256") != fix.detail.get("registration_sha256"):
+        why = "the arm's registration changed since the touch"
+    return why
+
+
 def touched_palette(touch: StationTouch, fix: StationFix, *, tool_id: str, tcp_m, joint_offsets,
                     palette_urdf: Path, same_body: bool = False, check_height: bool = True) -> np.ndarray:
     """<arm>/base_link <- palette_root for aiming at the caps: the fresh fix's rotation about the touched ball.
@@ -519,15 +787,7 @@ def touched_palette(touch: StationTouch, fix: StationFix, *, tool_id: str, tcp_m
     plus their tips' difference, which the wrist gauge's fits of the two measure. `check_height` False skips the
     touched height against the overhead fix's: the overhead's registration through the wrist (tatbot_calib.overhead)
     places its views by the touch while that registration is what stands the two apart."""
-    why = None
-    if touch.arm != fix.arm:
-        why = f"the touch is the {touch.arm} arm's"
-    elif touch.tool_id != tool_id and not same_body:
-        why = f"the station was touched with {touch.tool_id}, and {tool_id} is fitted"
-    elif not np.allclose(np.asarray(touch.joint_offsets, float), np.asarray(joint_offsets, float), atol=1e-6):
-        why = "the joint offsets changed since the touch"
-    elif touch.fix.detail.get("registration_sha256") != fix.detail.get("registration_sha256"):
-        why = "the arm's registration changed since the touch"
+    why = _touch_mismatch(touch, fix, tool_id, joint_offsets, same_body)
     delta = np.asarray(tcp_m, float) - touch.tcp_m
     if why is None and float(np.linalg.norm(delta)) > TOUCH_TCP_CHANGE_M:
         why = f"the tcp moved {np.linalg.norm(delta) * 1000:.1f} mm since the touch"
@@ -560,9 +820,10 @@ def carry_height(touch: StationTouch, previous: StationTouch | None) -> tuple[St
     same = (previous.tool_id == touch.tool_id and previous.arm == touch.arm
             and np.allclose(np.asarray(previous.joint_offsets, float), np.asarray(touch.joint_offsets, float), atol=1e-6)
             and np.allclose(previous.tcp_m, touch.tcp_m, atol=1e-6)
+            and palette_identity(previous.fix) == palette_identity(touch.fix)
             and previous.fix.detail.get("registration_sha256") == touch.fix.detail.get("registration_sha256"))
     if not same or across > CARRY_HEIGHT_XY_M:
-        why = "another tool, joint model, tcp or registration" if not same else f"the ball moved {across * 1000:.1f} mm"
+        why = "another tool, joint model, tcp, palette or registration" if not same else f"the ball moved {across * 1000:.1f} mm"
         return touch, (f"the camera's height of touch {previous.run} does not carry ({why}): this touch's height is the "
                        "touches' own, which cannot measure the ball's top; measure it before dipping "
                        f"(tatbot ros calib height)")

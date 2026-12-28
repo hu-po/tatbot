@@ -419,3 +419,90 @@ def test_machine_powers_its_line_only_while_asked_and_released_and_answers_each_
 
 def test_set_values_ioctl_matches_linux_gpio_h():
     assert relay.GPIO_V2_LINE_SET_VALUES_IOCTL == 0xC010B40F
+
+
+def test_serial_pico_routes_estop_and_probe_to_separate_dests():
+    estop_rx, probe_rx = (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2))
+    estop_rx.bind(("127.0.0.1", 0))
+    probe_rx.bind(("127.0.0.1", 0))
+    estop_rx.settimeout(0.05)
+    probe_rx.settimeout(0.05)
+    r_fd, w_fd = os.pipe()
+    estop_out = relay.Out([("127.0.0.1", estop_rx.getsockname()[1])])
+    probe_out = relay.Out([("127.0.0.1", probe_rx.getsockname()[1])])
+    try:
+        os.write(w_fd, b"EST1 1 1\nPRB1 0 0\nPRB1 1 1\nEST1 2 1\nPRB1 2 0\n")
+        os.close(w_fd)
+        relay.pump(r_fd, estop_out, lambda: False, probe_out=probe_out)
+        estops = [d for d, _ in drain(estop_rx, 0.1)]
+        probes = [d.decode().split() for d, _ in drain(probe_rx, 0.1)]
+    finally:
+        os.close(r_fd)
+        estop_out.close()
+        probe_out.close()
+        estop_rx.close()
+        probe_rx.close()
+    assert estops == [b"EST1 1 1\n", b"EST1 2 1\n"]
+    assert [(p[0], int(p[1]), int(p[2])) for p in probes] == [("PRB1", 0, 0), ("PRB1", 1, 1), ("PRB1", 2, 0)]
+    assert int(probes[0][3]) == 0
+    assert int(probes[1][3]) > 0 and int(probes[2][3]) >= int(probes[1][3])
+
+
+def test_a_pico_probe_high_while_touched_is_flipped():
+    """The firmware reports its line LOW as touched; a probe whose line is HIGH while touched reads the other way."""
+    sent = []
+    probe = relay.PicoProbe(sent.append, touched_high=True)
+    for line in (b"PRB1 1 1", b"PRB1 2 0"):
+        probe.forward(line)
+    assert [frame.split()[:3] for frame in sent] == [[b"PRB1", b"1", b"0"], [b"PRB1", b"2", b"1"]]
+
+
+def test_a_pause_that_stops_a_reader_is_logged_with_the_side_it_came_from(capsys):
+    now = [0.0]
+    gaps = relay.Gaps(lambda: now[0])
+
+    def step(seconds, line=True):
+        now[0] += seconds
+        gaps.awake()
+        if line:
+            gaps.line()
+
+    for _ in range(5):
+        step(0.01)
+    assert capsys.readouterr().err == ""
+    step(relay.READ_TIMEOUT_S, line=False)   # select timed out twice: the Pico was silent
+    step(0.3)
+    assert capsys.readouterr().err == "tatbot_estop_relay: no e-stop line for 0.80 s: the device sent nothing\n"
+    step(4.0)                                # select came back seconds late: this process did not run
+    assert "4.00 s: this computer held the relay up" in capsys.readouterr().err
+    step(0.01)
+    assert capsys.readouterr().err == ""
+
+
+def test_the_relay_locks_its_memory_and_its_unit_allows_it():
+    code = (f"import sys; sys.path.insert(0, {str(SCRIPT.parent)!r}); import tatbot_estop_relay as r; r.lock_memory(); "
+            "print(open('/proc/self/status').read())")
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30, check=True)
+    locked = int(done.stdout.split("VmLck:")[1].split()[0])
+    assert locked > 0 or "memory not locked" in done.stderr   # an unprivileged run may not be allowed to
+    unit = (SCRIPT.parent / "tatbot-estop-relay.service.in").read_text()
+    for line in ("LimitMEMLOCK=infinity", "OOMScoreAdjust=-1000", "CPUSchedulingPolicy=rr"):
+        assert line in unit
+
+
+@pytest.mark.parametrize(("fault", "off_tick"), [("press", 1), ("heartbeat", 151), ("command", 201)])
+def test_independent_machine_timeouts_with_1ms_polling(fault, off_tick):
+    """Exercise the actual decision at each tick. These are synthetic logic times, not the machine's run-down."""
+    gate = relay.MachineGate(timeout_s=0.2)
+    gate.take_estop(b"EST1 1 1", 0.)
+    gate.command(b"MCH1 1 0", 0.)
+    gate.command(b"MCH1 2 1", 0.)
+    assert gate.powered(0.)
+    for tick in range(1, 301):
+        now = tick / 1000
+        if fault != "heartbeat" or tick >= 250:
+            released = int(fault != "press" or tick >= 250)
+            gate.take_estop(f"EST1 {tick + 1} {released}".encode(), now)
+        if fault != "command":
+            gate.command(f"MCH1 {tick + 2} 1".encode(), now)
+        assert gate.powered(now) == (tick < off_tick)

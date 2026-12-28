@@ -22,14 +22,17 @@ REPO = repo_root()
 
 @pytest.fixture
 def observations(tmp_path, monkeypatch):
+    import palette_fit
     from fiducials import load_inventory, tag_model_corners
     from fiducials.detector import FiducialDetector
 
     repo = tmp_path/'repo'
-    for rel in ('config/fiducials.json', 'config/palette.yaml', 'urdf/palette.urdf', 'urdf/rinse.urdf'):
+    for rel in ('config/fiducials.json', 'config/palette.yaml', 'config/palette_geometry.json',
+                'urdf/merged_palette_v9.urdf', 'urdf/ultrasound_palette_v1.urdf', 'urdf/rinse.urdf'):
         path = repo/rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes((REPO/rel).read_bytes())
+    palette_fit.fit(repo, 'ultrasound_palette_v1')   # its record in tmp_path/calib
     pose = station.rpy_matrix([.25, .12, .02], [0, 0, .24])
     base = np.diag([1., -1., -1., 1.])
     base[:3, :3] = Rotation.from_rotvec([.22, -.13, 0]).as_matrix() @ base[:3, :3]
@@ -37,17 +40,19 @@ def observations(tmp_path, monkeypatch):
     registration = repo/'registration.json'
     registration.write_text(json.dumps({'schema': 'tatbot.arm-registration/1', 'arm': 'xarm',
                                         'calibration_id': 'synthetic-bundle', 'world_from_arm_base': base.tolist()}))
-    target = load_inventory(repo/'config/fiducials.json').target('palette')
+    inventory = load_inventory(repo/'config/fiducials.json')
+    target = inventory.target('palette')
+    rinse_target = inventory.target('rinse')
     model = tag_model_corners(target.edge_m)
     k = np.array([[800., 0, 640], [0, 800., 360], [0, 0, 1.]])
-    tag = base @ pose @ station.palette_from_tag(repo/'urdf/palette.urdf')
+    tag = base @ pose @ station.palette_from_tag(repo/'urdf/ultrasound_palette_v1.urdf')
     camera_corners = (tag @ np.c_[model, np.ones(4)].T)[:3].T
     corners = cv2.projectPoints(camera_corners, np.zeros(3), np.zeros(3), k, np.zeros(5))[0].reshape(4, 2)
     metadata = {'calibration_id': 'synthetic-bundle', 'attributes': {'intrinsics': json.dumps({
         'schema': 'tatbot.camera-intrinsics/1', 'fx': 800, 'fy': 800, 'ppx': 640, 'ppy': 360})}}
     state = SimpleNamespace(repo=repo, pose=pose, base=base, registration=registration, shots=[],
-                            corners=corners, target=target, detections=True, closed=False, fault=False,
-                            image=np.full((720, 1280, 3), 100, np.uint8), depth=None, metadata=metadata,
+                            corners=corners, target=target, rinse_target=rinse_target, detections=True, closed=False,
+                            fault=False, image=np.full((720, 1280, 3), 100, np.uint8), depth=None, metadata=metadata,
                             k=k, rinse_corners=None)
 
     class Camera:
@@ -69,8 +74,9 @@ def observations(tmp_path, monkeypatch):
         state.looks += 1
         if not state.detections or state.looks % state.every:
             return []
-        return [SimpleNamespace(tag_id=target.ids[0], corners_px=state.corners)] + \
-            ([] if state.rinse_corners is None else [SimpleNamespace(tag_id=1, corners_px=state.rinse_corners)])
+        return [SimpleNamespace(tag_id=i, corners_px=state.corners) for i in state.target.ids] + \
+            ([] if state.rinse_corners is None else
+             [SimpleNamespace(tag_id=state.rinse_target.ids[0], corners_px=state.rinse_corners)])
     state.looks, state.every = 0, 1
     detector = SimpleNamespace(detect=detect)
     monkeypatch.setattr(capture, 'Camera', Camera)
@@ -98,7 +104,7 @@ def test_shared_producer_places_the_station_and_preserves_exposure_evidence(obse
 
 def _biased_corners_and_true_depth(s):
     s.corners = s.corners.mean(axis=0) + 1.015*(s.corners-s.corners.mean(axis=0))
-    tag = s.base @ s.pose @ station.palette_from_tag(s.repo/'urdf/palette.urdf')
+    tag = s.base @ s.pose @ station.palette_from_tag(s.repo/'urdf/ultrasound_palette_v1.urdf')
     ys, xs = np.mgrid[:s.image.shape[0], :s.image.shape[1]]
     rays = np.stack([(xs-640)/800, (ys-360)/800, np.ones_like(xs)], axis=-1)
     s.depth = ((tag[:3, 2] @ tag[:3, 3]) / (rays @ tag[:3, 2])).astype(np.float32)
@@ -110,6 +116,47 @@ def test_aligned_depth_places_the_tag_without_apparent_size_bias(observations, t
     fix = observe(s, tmp_path)
     np.testing.assert_allclose(fix.base_from_palette[:3, 3], s.pose[:3, 3], atol=.0001)
     assert fix.detail['placed_by_depth'] == 3
+
+
+def _lean(s, degrees):
+    """Lean the palette in view: its corners and the depth over it, 1 mm noisy, each capture its own."""
+    s.pose = s.pose.copy()
+    s.pose[:3, :3] = Rotation.from_rotvec(np.radians(degrees)*np.array([.6, .8, 0])).as_matrix() @ s.pose[:3, :3]
+    tag = s.base @ s.pose @ station.palette_from_tag(s.repo/'urdf/ultrasound_palette_v1.urdf')
+    from fiducials import tag_model_corners
+
+    seen = (tag @ np.c_[tag_model_corners(s.target.edge_m), np.ones(4)].T)[:3].T
+    s.corners = cv2.projectPoints(seen, np.zeros(3), np.zeros(3), s.k, np.zeros(5))[0].reshape(4, 2)
+    _biased_corners_and_true_depth(s)
+    s.corners = s.corners.mean(axis=0) + (s.corners-s.corners.mean(axis=0))/1.015
+    clean, rng = s.depth, np.random.default_rng(0)
+    return lambda: clean + rng.normal(0, .001, clean.shape).astype(np.float32)
+
+
+def test_a_palette_leaning_four_degrees_is_measured_as_it_stands(observations, tmp_path, monkeypatch):
+    s = observations
+    noisy = _lean(s, 4.)
+    capture_shot = capture.Camera.capture
+
+    def capture_noisy(camera, after):
+        s.depth = noisy()
+        return capture_shot(camera, after)
+
+    monkeypatch.setattr(capture.Camera, 'capture', capture_noisy)
+    fix = observe(s, tmp_path, shots=8)
+    np.testing.assert_allclose(fix.ball, (s.pose @ np.append(station.ball_in_palette(
+        s.repo/'urdf/ultrasound_palette_v1.urdf'), 1.))[:3], atol=.001)
+    assert fix.detail['lean_deg'] == pytest.approx(4., abs=.3)
+    rows = [json.loads(row) for row in (tmp_path/'evidence/shots.jsonl').read_text().splitlines()]
+    assert all('lean_deg' in row for row in rows)
+    assert max(abs(row['depth_moved_mm'][2]) for row in rows) < 1.5   # the corners' range and the depth's agree
+
+
+def test_a_palette_leaning_past_the_limit_is_refused(observations, tmp_path):
+    s = observations
+    s.depth = _lean(s, 12.)()
+    with pytest.raises(producer.UnmeasuredError, match='leans 1[12]'):
+        observe(s, tmp_path)
 
 
 def test_one_depth_placement_in_24_shots_refuses_palette_fix(observations, tmp_path, monkeypatch):
@@ -140,7 +187,7 @@ def test_unidentified_or_unusable_observation_inputs_refuse_before_capture(obser
     if change == 'missing':
         s.registration.unlink()
     elif change == 'tag':
-        path = s.repo/'urdf/palette.urdf'
+        path = s.repo/'urdf/ultrasound_palette_v1.urdf'
         tree = ET.parse(path)
         tree.getroot().set('tag_pose_status', 'nominal')
         tree.write(path)
@@ -258,10 +305,10 @@ def test_stretched_fallback_preserves_raw_rinse_detection(observations, tmp_path
 
     def detect(sensor, image, stamp):
         if image is s.image:
-            return [SimpleNamespace(tag_id=1, corners_px=s.rinse_corners)]
+            return [SimpleNamespace(tag_id=s.rinse_target.ids[0], corners_px=s.rinse_corners)]
         found = [SimpleNamespace(tag_id=s.target.ids[0], corners_px=s.corners)]
         if rinse_in_stretched:
-            found.append(SimpleNamespace(tag_id=1, corners_px=s.rinse_corners + [8., 0.]))
+            found.append(SimpleNamespace(tag_id=s.rinse_target.ids[0], corners_px=s.rinse_corners + [8., 0.]))
         return found
 
     monkeypatch.setattr(FiducialDetector, 'from_inventory', lambda *a, **k: SimpleNamespace(detect=detect))
@@ -269,3 +316,47 @@ def test_stretched_fallback_preserves_raw_rinse_detection(observations, tmp_path
     np.testing.assert_allclose(fix.base_from_palette, s.pose, atol=1e-7)
     assert fix.rinse is not None
     np.testing.assert_allclose(fix.rinse, RINSE, atol=1e-5)
+
+
+@pytest.mark.parametrize("seen", ["wrong", "both", "duplicate"])
+def test_conflicting_palette_never_becomes_a_fix(observations, tmp_path, seen):
+    from fiducials import load_inventory
+
+    s = observations
+    other = load_inventory(s.repo / "config/fiducials.json").target("inkcap_palette")
+    assert set(other.ids).isdisjoint(s.target.ids + s.rinse_target.ids)
+    s.target = SimpleNamespace(ids={"wrong": other.ids, "both": other.ids + s.target.ids,
+                                    "duplicate": s.target.ids * 2}[seen])
+    with pytest.raises(producer.PaletteMismatchError, match="expected one"):
+        observe(s, tmp_path)
+    assert s.closed and not (tmp_path / "evidence/station.json").exists()
+
+
+def test_capped_station_requires_its_own_observed_id(observations, tmp_path):
+    import palette_fit
+    from fiducials import load_inventory
+
+    s = observations
+    palette_fit.fit(s.repo, "merged_palette_v9")
+    urdf = s.repo / "urdf/merged_palette_v9.urdf"
+    with pytest.raises(producer.PaletteMismatchError, match="inkcap_palette"):
+        observe(s, tmp_path)
+    s.target = load_inventory(s.repo / "config/fiducials.json").target("inkcap_palette")
+    tag = s.base @ s.pose @ station.palette_from_tag(urdf)
+    from fiducials import tag_model_corners
+
+    xyz = (tag @ np.c_[tag_model_corners(s.target.edge_m), np.ones(4)].T)[:3].T.copy()
+    s.corners = cv2.projectPoints(xyz, np.zeros(3), np.zeros(3), s.k, np.zeros(5))[0].reshape(4, 2)
+    fix = observe(s, tmp_path)
+    assert fix.detail["palette_identity"]["target"] == "inkcap_palette"
+    np.testing.assert_allclose(fix.base_from_palette, s.pose, atol=1e-7)
+
+
+def test_station_can_replay_the_depth_used_for_each_palette_observation(observations, tmp_path):
+    s = observations
+    _biased_corners_and_true_depth(s)
+    producer.observe(s.repo, "xarm", 3, tmp_path / "evidence", s.registration, save_depth=True)
+    for i, shot in enumerate(s.shots):
+        with np.load(tmp_path / "evidence" / f"depth-{i}.npz") as record:
+            assert record["stamp_ns"] == shot["stamp_ns"]
+            np.testing.assert_array_equal(record["depth_m"], s.depth)

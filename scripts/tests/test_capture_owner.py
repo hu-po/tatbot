@@ -8,8 +8,8 @@ from types import SimpleNamespace
 import capture_owner as owner_module
 import numpy as np
 import pytest
-import vision_capture  # noqa: E402
-from capture_owner import OwnerCameras  # noqa: E402
+import vision_capture
+from capture_owner import OwnerCameras
 from test_rgbd_geometry import alignment
 
 

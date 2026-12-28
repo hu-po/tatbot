@@ -270,7 +270,7 @@ def _best_joint_hover(surf, op, q_seed, kin, motion, pen, guard, arm, look_m, he
             try:
                 q_goal = kin.solve(target, seed)
                 traj = plan_apex_transit(q_seed, q_goal, q_apex, kin, motion, guard=guard, arm=arm)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 last_err = str(exc)
                 continue
             if not wrist_cable_ok(traj.q, max_q7_deg=max_q7_deg, max_q5_deg=max_q5_deg):
@@ -544,3 +544,411 @@ def refine_surface_ztilt(
         "rms_after_mm": round(resid_after_mm, 3),
     }
     return refined, stats
+
+
+DOME_R_MIN_M = 0.040
+DOME_R_MAX_M = 0.250
+DOME_MIN_ASPECT = 0.35
+DOME_MIN_SPAN_M = 0.018
+DOME_ELLIPSOID_MIN_SPAN_M = 0.045
+DOME_HORIZON_RHO = 0.88
+DOME_FIT_STIFFNESS = 1e-4
+DOME_MAX_QUAD_COND = 15.0
+DOME_MIN_CURV_SV = 0.20
+
+
+def _dome_height(
+    xy,
+    center_page_m: tuple[float, float, float] | np.ndarray,
+    radii_m: tuple[float, float, float],
+    yaw_rad: float,
+) -> np.ndarray:
+    """Evaluate analytic dome height `z(x, y)` in page metres with C1 tangent-cone continuation past the horizon."""
+    arr = np.atleast_2d(np.asarray(xy, dtype=float))
+    cx, cy, cz = float(center_page_m[0]), float(center_page_m[1]), float(center_page_m[2])
+    rx, ry, rz = float(radii_m[0]), float(radii_m[1]), float(radii_m[2])
+    dx = arr[:, 0] - cx
+    dy = arr[:, 1] - cy
+    if yaw_rad:
+        c, s = math.cos(yaw_rad), math.sin(yaw_rad)
+        u = c * dx + s * dy
+        v = -s * dx + c * dy
+    else:
+        u, v = dx, dy
+    rho = np.hypot(u / rx, v / ry)
+    hz = np.empty(len(arr), dtype=float)
+    inside = rho <= DOME_HORIZON_RHO
+    hz[inside] = cz + rz * np.sqrt(1.0 - rho[inside] ** 2)
+    if not inside.all():
+        z_edge = cz + rz * math.sqrt(1.0 - DOME_HORIZON_RHO ** 2)
+        slope_edge = -rz * DOME_HORIZON_RHO / math.sqrt(1.0 - DOME_HORIZON_RHO ** 2)
+        hz[~inside] = z_edge + slope_edge * (rho[~inside] - DOME_HORIZON_RHO)
+    return hz
+
+
+def _vertical_rms(
+    pts_in: np.ndarray,
+    center_page_m: tuple[float, float, float] | np.ndarray,
+    radii_m: tuple[float, float, float],
+    yaw_rad: float,
+) -> float:
+    """Unweighted vertical height RMS (m) of the installed dome height function on retained inliers."""
+    hz = _dome_height(pts_in[:, :2], center_page_m, radii_m, yaw_rad)
+    return float(np.sqrt(np.mean((pts_in[:, 2] - hz) ** 2)))
+
+
+def _solve_cubic_bspline_1d(vals_ext: np.ndarray) -> np.ndarray:
+    """Solve 1D uniform cubic B-spline coefficients on an extended grid (length n + 3).
+
+    `vals_ext` holds samples at indices `-1, 0, ..., n, n + 1`. Interpolates `0..n` exactly with
+    centered second-difference boundary conditions at `0` and `n`.
+    """
+    from scipy.linalg import solve_banded
+
+    lead = vals_ext.shape[:-1]
+    ve = vals_ext.reshape(-1, vals_ext.shape[-1])
+    m = ve.shape[1]
+    n1 = m - 2
+    v = ve[:, 1:-1]
+    out = np.empty_like(ve)
+    d0 = ve[:, 0] - 2.0 * ve[:, 1] + ve[:, 2]
+    dn = ve[:, -3] - 2.0 * ve[:, -2] + ve[:, -1]
+    out[:, 1] = v[:, 0] - d0 / 6.0
+    out[:, -2] = v[:, -1] - dn / 6.0
+    k = n1 - 2
+    if k > 0:
+        ab = np.zeros((3, k), dtype=float)
+        ab[0, 1:] = 1.0
+        ab[1, :] = 4.0
+        ab[2, :-1] = 1.0
+        rhs = 6.0 * v[:, 1:-1].T.copy()
+        rhs[0] -= out[:, 1]
+        rhs[-1] -= out[:, -2]
+        out[:, 2:-2] = solve_banded((1, 1), ab, rhs).T
+    out[:, 0] = 2.0 * out[:, 1] - out[:, 2] + d0
+    out[:, -1] = 2.0 * out[:, -2] - out[:, -3] + dn
+    return out.reshape(*lead, m)
+
+
+@dataclass(frozen=True)
+class DomeCap:
+    """Analytic convex dome cap (`dome_sphere` or `dome_ellipsoid`) in a local page frame (+z outward)."""
+
+    model: str
+    center_page_m: tuple[float, float, float]
+    radii_m: tuple[float, float, float]
+    yaw_rad: float
+    rms_m: float
+    plane_rms_m: float
+    quadric_rms_m: float
+    aspect: float
+
+    def height(self, xy) -> np.ndarray:
+        """Evaluate dome height `z(x, y)` in page metres with C1 tangent-cone continuation past the horizon."""
+        return _dome_height(xy, self.center_page_m, self.radii_m, self.yaw_rad)
+
+    def to_height_field(
+        self,
+        extent,
+        *,
+        knot_m: float = surface.KNOT_M,
+        support_extent: tuple[float, float, float, float] | None = None,
+    ) -> surface.HeightField:
+        """Sample this dome cap onto an exact uniform cubic B-spline `HeightField` over `extent`."""
+        lo, hi = np.asarray(extent[:2], dtype=float), np.asarray(extent[2:], dtype=float)
+        lo, hi = np.minimum(lo, (lo + hi - knot_m) / 2.0), np.maximum(hi, (lo + hi + knot_m) / 2.0)
+        nx, ny = (max(1, int(math.ceil(span / knot_m - 1e-9))) for span in hi - lo)
+        sx, sy = (hi[0] - lo[0]) / nx, (hi[1] - lo[1]) / ny
+        xs = lo[0] + np.arange(-1, nx + 2, dtype=float) * sx
+        ys = lo[1] + np.arange(-1, ny + 2, dtype=float) * sy
+        gx, gy = np.meshgrid(xs, ys)
+        f_ext = self.height(np.column_stack([gx.ravel(), gy.ravel()])).reshape(ny + 3, nx + 3)
+        cxy = _solve_cubic_bspline_1d(_solve_cubic_bspline_1d(f_ext).T).T
+        sup = None if support_extent is None else tuple(float(v) for v in support_extent)
+        return surface.HeightField(
+            (*map(float, lo), *map(float, hi)),
+            cxy,
+            stiffness=DOME_FIT_STIFFNESS,
+            support_extent=sup,
+        )
+
+    def as_dict(self) -> dict:
+        return {
+            "model": self.model,
+            "center_page_m": [float(v) for v in self.center_page_m],
+            "radii_m": [float(v) for v in self.radii_m],
+            "yaw_rad": float(self.yaw_rad),
+            "rms_m": float(self.rms_m),
+            "plane_rms_m": float(self.plane_rms_m),
+            "quadric_rms_m": float(self.quadric_rms_m),
+            "aspect": float(self.aspect),
+        }
+
+
+def _subsample_dome_points(
+    pts: np.ndarray, weights: np.ndarray, *, max_patch: int = 2500
+) -> tuple[np.ndarray, np.ndarray]:
+    hi = weights > 1.5
+    lo = ~hi
+    if int(lo.sum()) <= max_patch:
+        return pts, weights
+    rng = np.random.default_rng(0)
+    idx_lo = np.flatnonzero(lo)
+    sel = np.r_[np.flatnonzero(hi), idx_lo[rng.choice(len(idx_lo), max_patch, replace=False)]]
+    return pts[sel], weights[sel]
+
+
+def _span_2d(xy: np.ndarray) -> tuple[float, float]:
+    centered = xy - np.median(xy, axis=0)
+    _, _, vt = np.linalg.svd(centered, full_matrices=False)
+    proj = centered @ vt.T
+    span_0 = float(np.percentile(proj[:, 0], 95) - np.percentile(proj[:, 0], 5))
+    span_1 = float(np.percentile(proj[:, 1], 95) - np.percentile(proj[:, 1], 5))
+    return max(span_0, span_1), min(span_0, span_1)
+
+
+def _quadric_well_conditioned(xy: np.ndarray, weights: np.ndarray) -> bool:
+    """True when final retained inliers constrain all 3 quadratic curvature components in 2D."""
+    d = xy - np.median(xy, axis=0)
+    _, _, vt = np.linalg.svd(d, full_matrices=False)
+    uv = d @ vt.T
+    u, v = uv[:, 0], uv[:, 1]
+    su = float(np.sqrt(np.mean(u * u)))
+    sv = float(np.sqrt(np.mean(v * v)))
+    if su < 1e-6 or sv < 1e-6:
+        return False
+    un, vn = u / su, v / sv
+    affine = np.column_stack([np.ones(len(u)), un, vn])
+    quad = np.column_stack([un * un, un * vn, vn * vn])
+    full = np.hstack([affine, quad])
+    w_sum = float(np.sum(weights))
+    if w_sum <= 0.0:
+        return False
+    w_norm = weights / w_sum
+    for scale in (np.full((len(u), 1), 1.0 / math.sqrt(len(u))), np.sqrt(w_norm)[:, None]):
+        s_full = np.linalg.svd(full * scale, compute_uv=False)
+        if s_full[-1] <= 1e-12 or (s_full[0] / s_full[-1]) > DOME_MAX_QUAD_COND:
+            return False
+        p_s, q_s = affine * scale, quad * scale
+        q_orth = q_s - p_s @ np.linalg.lstsq(p_s, q_s, rcond=None)[0]
+        if float(np.linalg.svd(q_orth, compute_uv=False)[-1]) < DOME_MIN_CURV_SV:
+            return False
+    return True
+
+
+def _quadric_screen(
+    pts: np.ndarray,
+    weights: np.ndarray,
+    r_min_m: float,
+    r_max_m: float,
+    min_aspect: float,
+    min_span_m: float = DOME_MIN_SPAN_M,
+) -> tuple[np.ndarray, np.ndarray, tuple[float, float], np.ndarray, float, float, float, float] | None:
+    """Weighted IRLS quadric pre-screen returning principal curvatures and inliers, or None if not a convex dome."""
+    x, y, z = pts[:, 0], pts[:, 1], pts[:, 2]
+    mx, my = float(np.median(x)), float(np.median(y))
+    dx, dy = x - mx, y - my
+    design = np.column_stack([np.ones(len(x)), dx, dy, dx * dx, dx * dy, dy * dy])
+    sw = np.sqrt(weights)
+    keep = np.ones(len(x), dtype=bool)
+    coef = np.zeros(6, dtype=float)
+    for _ in range(4):
+        if int(keep.sum()) < 20:
+            return None
+        coef, *_ = np.linalg.lstsq(design[keep] * sw[keep, None], z[keep] * sw[keep], rcond=None)
+        resid = np.abs(z - design @ coef)
+        mad = float(np.median(resid[keep]))
+        keep = resid <= max(0.0020, 3.0 * 1.4826 * mad)
+    if int(keep.sum()) < 20:
+        return None
+    if _span_2d(pts[keep, :2])[1] < min_span_m or not _quadric_well_conditioned(pts[keep, :2], weights[keep]):
+        return None
+    coef, *_ = np.linalg.lstsq(design[keep] * sw[keep, None], z[keep] * sw[keep], rcond=None)
+    plane_design = design[:, :3]
+    pcoef, *_ = np.linalg.lstsq(plane_design[keep] * sw[keep, None], z[keep] * sw[keep], rcond=None)
+    plane_rms = float(np.sqrt(np.mean((z[keep] - plane_design[keep] @ pcoef) ** 2)))
+    quad_rms = float(np.sqrt(np.mean((z[keep] - design[keep] @ coef) ** 2)))
+
+    gx, gy = float(coef[1]), float(coef[2])
+    denom = math.sqrt(1.0 + gx * gx + gy * gy)
+    first = np.array([[1.0 + gx * gx, gx * gy], [gx * gy, 1.0 + gy * gy]], dtype=float)
+    second = np.array([[2.0 * coef[3] / denom, coef[4] / denom], [coef[4] / denom, 2.0 * coef[5] / denom]], dtype=float)
+    eigvals, eigvecs = np.linalg.eig(np.linalg.solve(first, second))
+    if not np.all(np.isfinite(eigvals.real)):
+        return None
+    order = np.argsort(eigvals.real)
+    kappas = eigvals.real[order]
+    if kappas[1] >= -1.0 / r_max_m or kappas[0] <= -2.0 / r_min_m:
+        return None
+    aspect = float(abs(kappas[1]) / max(abs(kappas[0]), 1e-9))
+    if aspect < min_aspect:
+        return None
+    vec0 = eigvecs[:, order[0]].real
+    yaw_rad = float(math.atan2(float(vec0[1]), float(vec0[0])))
+    return keep, coef, (mx, my), kappas, yaw_rad, aspect, plane_rms, quad_rms
+
+
+def _fit_sphere_cap(
+    pts_in: np.ndarray, sw_in: np.ndarray, c_init: np.ndarray, r_init: float, r_min_m: float, r_max_m: float
+) -> tuple[np.ndarray, float, float] | None:
+    from scipy.optimize import least_squares
+
+    pivot = np.median(pts_in, axis=0)
+    pts_rel = pts_in - pivot
+    c_rel0 = c_init - pivot
+    margin = max(1.0, 4.0 * r_max_m)
+    lo_c = np.minimum(-margin, c_rel0 - 0.5)
+    hi_c = np.maximum(margin, c_rel0 + 0.5)
+    res = least_squares(
+        lambda v: sw_in * (np.linalg.norm(pts_rel - v[:3], axis=1) - v[3]),
+        np.r_[c_rel0, r_init],
+        bounds=(np.r_[lo_c, r_min_m], np.r_[hi_c, r_max_m]),
+        loss="soft_l1",
+        f_scale=0.001,
+        max_nfev=120,
+    )
+    if not np.all(np.isfinite(res.x)):
+        return None
+    c_s, r_s = res.x[:3] + pivot, float(res.x[3])
+    if float(np.median(pts_in[:, 2]) - c_s[2]) < 0.2 * r_s:
+        return None
+    sph_rms = _vertical_rms(pts_in, c_s, (r_s, r_s, r_s), 0.0)
+    return c_s, r_s, sph_rms
+
+
+def _fit_ellipsoid_cap(
+    pts_in: np.ndarray,
+    sw_in: np.ndarray,
+    c_s: np.ndarray,
+    r_s: float,
+    yaw_rad: float,
+    r_min_m: float,
+    r_max_m: float,
+) -> tuple[np.ndarray, tuple[float, float, float], float] | None:
+    """Principal-axis-aligned ellipsoid refinement regularized mildly toward the sphere fit."""
+    from scipy.optimize import least_squares
+
+    c, s = math.cos(yaw_rad), math.sin(yaw_rad)
+    u_pts = c * pts_in[:, 0] + s * pts_in[:, 1]
+    v_pts = -s * pts_in[:, 0] + c * pts_in[:, 1]
+    cu0 = c * c_s[0] + s * c_s[1]
+    cv0 = -s * c_s[0] + c * c_s[1]
+    cz0 = float(c_s[2])
+    w_iso = math.sqrt(float(np.sum(sw_in ** 2))) * 0.015
+    margin = max(1.0, 4.0 * r_max_m)
+
+    def resid(vec):
+        cu, cv, cz, rx, ry, rz = vec
+        cx = c * cu - s * cv
+        cy = s * cu + c * cv
+        hz = _dome_height(pts_in[:, :2], (cx, cy, cz), (rx, ry, rz), yaw_rad)
+        qx = ((u_pts - cu) / rx) ** 2 + ((v_pts - cv) / ry) ** 2
+        rm = (rx + ry + rz) / 3.0
+        # Penalize out-of-horizon points smoothly so the optimizer stays inside the analytic cap.
+        over = np.maximum(qx - DOME_HORIZON_RHO ** 2, 0.0) * rm
+        return np.r_[sw_in * (pts_in[:, 2] - hz), sw_in * over, w_iso * np.array([rx - rm, ry - rm, rz - rm])]
+
+    res = least_squares(
+        resid,
+        np.array([cu0, cv0, cz0, r_s, r_s, r_s], dtype=float),
+        bounds=(
+            [cu0 - margin, cv0 - margin, cz0 - margin, r_min_m, r_min_m, r_min_m],
+            [cu0 + margin, cv0 + margin, cz0 + margin, r_max_m, r_max_m, r_max_m],
+        ),
+        loss="soft_l1",
+        f_scale=0.001,
+        max_nfev=120,
+    )
+    if not np.all(np.isfinite(res.x)):
+        return None
+    cu, cv, cz, rx, ry, rz = (float(v) for v in res.x)
+    qx = ((u_pts - cu) / rx) ** 2 + ((v_pts - cv) / ry) ** 2
+    if not np.all(qx < 0.92) or float(np.median(pts_in[:, 2]) - cz) < 0.2 * rz:
+        return None
+    cx = c * cu - s * cv
+    cy = s * cu + c * cv
+    center = np.array([cx, cy, cz], dtype=float)
+    e_rms = _vertical_rms(pts_in, center, (rx, ry, rz), yaw_rad)
+    s_rms = _vertical_rms(pts_in, c_s, (r_s, r_s, r_s), 0.0)
+    if not (e_rms < s_rms * 0.80 and (s_rms - e_rms) > 0.00015):
+        return None
+    return center, (rx, ry, rz), e_rms
+
+
+def _clean_dome_points(
+    points_page: np.ndarray, weights: np.ndarray | None
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Validate `(N, 3)` page points and positive finite weights, returning subsampled `(pts, weights)` or None."""
+    raw = np.asarray(points_page, dtype=float)
+    if raw.ndim != 2 or raw.shape[1] != 3:
+        return None
+    w = np.ones(len(raw), dtype=float) if weights is None else np.asarray(weights, dtype=float).reshape(-1)
+    if len(raw) != len(w):
+        return None
+    valid = np.isfinite(raw).all(axis=1) & np.isfinite(w) & (w > 0.0)
+    pts, w = raw[valid], w[valid]
+    if len(pts) < 40:
+        return None
+    return _subsample_dome_points(pts, w)
+
+
+def fit_dome_cap(
+    points_page: np.ndarray,
+    weights: np.ndarray | None = None,
+    *,
+    r_min_m: float = DOME_R_MIN_M,
+    r_max_m: float = DOME_R_MAX_M,
+    min_aspect: float = DOME_MIN_ASPECT,
+    min_span_m: float = DOME_MIN_SPAN_M,
+    allow_ellipsoid: bool = True,
+) -> DomeCap | None:
+    """Detect and fit a convex spherical/ellipsoidal dome cap in page-frame coordinates, else return None.
+
+    Fails closed (`None`) on flat planes, cylindrical limbs, saddles, concave bowls, narrow/degenerate
+    point sets, or surfaces where the dome model does not beat a plane or match the local quadric well.
+    """
+    cleaned = _clean_dome_points(points_page, weights)
+    if cleaned is None:
+        return None
+    pts_s, w_s = cleaned
+    if _span_2d(pts_s[:, :2])[1] < min_span_m:
+        return None
+
+    screened = _quadric_screen(pts_s, w_s, r_min_m, r_max_m, min_aspect, min_span_m)
+    if screened is None:
+        return None
+    keep, coef, (mx, my), kappas, yaw_rad, aspect, plane_rms, quad_rms = screened
+    gx, gy = float(coef[1]), float(coef[2])
+    n0 = np.array([-gx, -gy, 1.0], dtype=float)
+    n0 /= float(np.linalg.norm(n0))
+    r_init = float(np.clip(-2.0 / float(kappas[0] + kappas[1]), r_min_m, r_max_m))
+    c_init = np.array([mx, my, float(coef[0])], dtype=float) - r_init * n0
+
+    pts_in, sw_in = pts_s[keep], np.sqrt(w_s[keep])
+    _, span_in_min = _span_2d(pts_in[:, :2])
+    sphere = _fit_sphere_cap(pts_in, sw_in, c_init, r_init, r_min_m, r_max_m)
+    if sphere is None:
+        return None
+    c_best, r_s, best_rms = sphere
+    model, radii, yaw_out = "dome_sphere", (r_s, r_s, r_s), 0.0
+
+    if allow_ellipsoid and span_in_min >= DOME_ELLIPSOID_MIN_SPAN_M and best_rms > quad_rms * 1.25 + 0.00015:
+        ellip = _fit_ellipsoid_cap(pts_in, sw_in, c_best, r_s, yaw_rad, r_min_m, r_max_m)
+        if ellip is not None:
+            c_best, radii, best_rms = ellip
+            model, yaw_out = "dome_ellipsoid", yaw_rad
+
+    if best_rms > max(quad_rms * 1.6 + 0.0005, 0.004):
+        return None
+    if best_rms > plane_rms * 0.85 and (plane_rms - best_rms) < 0.0004:
+        return None
+    return DomeCap(
+        model=model,
+        center_page_m=(float(c_best[0]), float(c_best[1]), float(c_best[2])),
+        radii_m=radii,
+        yaw_rad=yaw_out,
+        rms_m=best_rms,
+        plane_rms_m=plane_rms,
+        quadric_rms_m=quad_rms,
+        aspect=aspect,
+    )

@@ -54,6 +54,18 @@ def _parse_sigma(payload: dict) -> float | None:
     return sigma_m
 
 
+def _parse_curved(curved_raw) -> dict[int, np.ndarray]:
+    """The curved-sticker model's world corners by tag. One that does not parse is left out: it is a second reading."""
+    curved: dict[int, np.ndarray] = {}
+    for key, reading in (curved_raw.items() if isinstance(curved_raw, dict) else ()):
+        try:
+            corners = _parse_corners({key: reading["corners_world"]}, "measured")
+        except (KeyError, TypeError, ValueError):
+            corners = None
+        curved.update(corners or {})
+    return curved
+
+
 def parse(data: bytes | str) -> dict | None:
     """Parse one `tatbot.overhead-corners/1` envelope into stamp, source, corners_world, and sigma_m.
 
@@ -82,6 +94,7 @@ def parse(data: bytes | str) -> dict | None:
             "source": source,
             "corners_world": corners,
             "sigma_m": sigma_m,
+            "curved_world": _parse_curved(payload.get("curved")) if source == "measured" else {},
         }
     except (ValueError, KeyError, TypeError, AttributeError):
         return None
@@ -100,6 +113,7 @@ def encode_ros_payload(
     *,
     frame: str,
     corners: dict[int, np.ndarray],
+    curved: dict[int, np.ndarray] | None = None,
     body_turns: list[dict] | None = None,
 ) -> str:
     """Serialize one `/tatbot/constellation_overhead` JSON string payload."""
@@ -112,6 +126,8 @@ def encode_ros_payload(
         "sigma_m": float(parsed["sigma_m"]),
         "corners": {str(mid): np.asarray(pts, dtype=float).tolist() for mid, pts in sorted(corners.items())},
     }
+    if curved:
+        msg["curved"] = {str(mid): np.asarray(pts, dtype=float).tolist() for mid, pts in sorted(curved.items())}
     if body_turns:
         msg["body"] = {"turns": body_turns}
     return json.dumps(msg, allow_nan=False, separators=(",", ":"))

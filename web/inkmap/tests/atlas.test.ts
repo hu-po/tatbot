@@ -79,7 +79,8 @@ test("every mapped skin site can produce placement anchors", () => {
     .map(([id]) => id)
     .sort();
   assert.deepEqual(supported, mapped);
-  assert.equal(supported.length, 56);
+  assert.equal(supported.length, 59);
+  assert.equal(Object.keys(atlas.regions).length, 99);
   for (const id of ["forearm", "chest", "sternum", "scalp", "palm"]) assert.ok(supported.includes(id), id);
 
   for (const id of supported) {
@@ -87,8 +88,7 @@ test("every mapped skin site can produce placement anchors", () => {
     for (const laterality of SITES[id].laterality === "sided"
       ? (["left", "right"] as const)
       : ([null] as const)) {
-      // A sided site may be mapped on one side only (behind_ear has a single face).
-      if (laterality && index.facesOf(id, laterality).length === 0) continue;
+      assert.ok(index.facesOf(id, laterality).length > 0, `${laterality} ${id}`);
       const anchor = index.anchorFor({ id, laterality });
       assert.ok(index.isValidAnchor(anchor), `${laterality ?? "center"} ${id}`);
       assert.ok(index.contains({ id, laterality }, anchor), `${laterality ?? "center"} ${id}`);

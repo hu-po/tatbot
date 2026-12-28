@@ -84,6 +84,26 @@ fn validate_measured(obs: &Value) -> Result<(Value, usize, Value, u64, f64)> {
     ))
 }
 
+/// The curved-sticker model's readings, each with the time of the picture it came from.
+fn validate_curved(curved: &Value) -> Result<()> {
+    let readings = curved
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("curved readings must be an object"))?;
+    ensure!(
+        readings.len() <= MAX_MARKERS,
+        "too many curved readings"
+    );
+    for (id_str, reading) in readings {
+        ensure!(
+            canonical_tag_id(id_str)
+                && finite_rows(&reading["corners_world"], 4, 3)
+                && reading["capture_ns"].is_u64(),
+            "curved reading {id_str} lacks a valid id, finite 4x3 corners or its capture_ns"
+        );
+    }
+    Ok(())
+}
+
 fn validate_lost(obs: &Value) -> Result<(Value, Value, Option<u64>, f64)> {
     let corners = &obs["corners_world"];
     ensure!(
@@ -133,7 +153,7 @@ pub fn publication(reply: &Value, bundle_id: &str) -> Result<(Value, Option<u64>
         }
         _ => anyhow::bail!("constellation source must be measured or lost"),
     };
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "frame": "world",
         "source": source,
         "capture_ns": capture_ns,
@@ -148,6 +168,13 @@ pub fn publication(reply: &Value, bundle_id: &str) -> Result<(Value, Option<u64>
         "observer_epoch": reply["observer_epoch"],
         "motion_authority": false,
     });
+    if let Some(rejected) = obs["rejected"].as_object() {
+        payload["rejected"] = Value::Object(rejected.clone());
+    }
+    if source == "measured" && !obs["curved"].is_null() {
+        validate_curved(&obs["curved"])?;
+        payload["curved"] = obs["curved"].clone();
+    }
     Ok((payload, capture_ns))
 }
 
@@ -202,6 +229,7 @@ mod tests {
             "marker_count": 2,
             "sigma_m": 0.0012,
             "on_arm_count": 0,
+            "rejected": {"nonplanar": 2},
             "corners_world": {
                 "104": [
                     [0.30, -0.05, 0.01],
@@ -242,8 +270,35 @@ mod tests {
         assert_eq!(env.payload["source"], "measured");
         assert_eq!(env.payload["frame"], "world");
         assert_eq!(env.payload["marker_count"], 2);
+        assert_eq!(env.payload["rejected"], serde_json::json!({"nonplanar": 2}));
         assert_eq!(env.payload["calibration_id"], "bundle-1");
         assert_eq!(env.payload["corners_world"]["104"][1][0], 0.312);
+    }
+
+    #[test]
+    fn curved_readings_ride_beside_the_detectors_and_malformed_ones_are_refused() {
+        let reading = serde_json::json!({
+            "capture_ns": 900_000_000_u64,
+            "corners_world": [[0.4, 0.0, 0.1], [0.415, 0.0, 0.1], [0.415, 0.015, 0.1], [0.4, 0.015, 0.1]],
+            "kappa_per_m": [-21.0, -1.5],
+        });
+        let mut obs = measured();
+        obs["curved"] = serde_json::json!({"207": reading});
+        let (payload, _) = publication(&reply(obs.clone()), "b").unwrap();
+        assert_eq!(payload["curved"]["207"], reading);
+        assert_eq!(payload["marker_count"], 2);
+        assert!(publication(&reply(measured()), "b").unwrap().0.get("curved").is_none());
+
+        for (id, key, bad) in [
+            ("0207", "capture_ns", serde_json::json!(1)),
+            ("207", "capture_ns", Value::Null),
+            ("207", "corners_world", serde_json::json!([[0.0, 0.0, 0.0]])),
+        ] {
+            let mut wrong = reading.clone();
+            wrong[key] = bad;
+            obs["curved"] = serde_json::json!({ id: wrong });
+            assert!(publication(&reply(obs.clone()), "b").is_err());
+        }
     }
 
     #[test]
@@ -251,9 +306,10 @@ mod tests {
         let producer = Producer::this_process("cam", "constellationd");
         let lost_null = serde_json::json!({
             "source": "lost",
-            "reason": "no markers detected",
+            "reason": "all detected markers occluded by arm",
             "corners_world": null,
             "on_arm_count": 1,
+            "rejected": {"on_arm": 1},
         });
         let env = envelope(
             &reply(lost_null),
@@ -266,6 +322,7 @@ mod tests {
         .unwrap();
         assert_eq!(env.stamp.wall_ns, 99_000);
         assert_eq!(env.payload["source"], "lost");
+        assert_eq!(env.payload["rejected"], serde_json::json!({"on_arm": 1}));
         assert_eq!(env.payload["marker_count"], 0);
         assert_eq!(env.payload["corners_world"], serde_json::json!({}));
         assert_eq!(env.payload["capture_ns"], 99_000);
@@ -278,6 +335,7 @@ mod tests {
         });
         let (payload, capture_ns) = publication(&reply(lost_empty), "bundle-1").unwrap();
         assert_eq!(capture_ns, Some(88_000));
+        assert!(payload.get("rejected").is_none());
         assert_eq!(payload["corners_world"], serde_json::json!({}));
     }
 

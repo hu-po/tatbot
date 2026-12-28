@@ -125,6 +125,13 @@ def test_palette_cli_validates_inputs_and_reports_only_drawn_inks(tmp_path, caps
     assert load["rinses"] == len(load["order"]) - 1
 
 
+@pytest.mark.parametrize("flags", [["--set", "absent"], ["--inks", ","]])
+def test_palette_refuses_an_empty_search_pool(tmp_path, capsys, flags):
+    assert cli.main(["palette", str(RING), "--width-mm", "20", "--out", str(tmp_path), *flags]) == 2
+    assert "no catalogue inks" in capsys.readouterr().err
+    assert not (tmp_path / "palette.json").exists()
+
+
 def test_choose_bars_mix_even_when_an_unused_mix_sits_between_it_and_single_inks():
     """_admit left unused mixes unbarred, so barring a mix could fall back to a worse unused mix instead of single inks
     and falsely keep a mix that loses to single inks."""

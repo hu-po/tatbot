@@ -1,4 +1,4 @@
-"""The pen's end where a wrist camera sees it, and the camera's mount pinned to it (ros/README.md section 7).
+"""The pen's end where a wrist camera sees it, independently of the camera mount (ros/README.md section 7).
 
 The pen and the wrist camera ride the one tool mount, so the pen's end stands at one pixel in every frame that camera
 takes, whatever the arm does. The hand-eye's fit (wristcam.fit_mount) solves the camera's mount and the palette tag's
@@ -17,8 +17,8 @@ a half lacks still pulls that half's end back. `depth` reads how far that end st
 camera's depth frames: the pen's near side a few pixels back from its end, carried to the end along the pen. The
 tracker and the gauge read the skin from that depth stream, so the tip belongs at the range the stream itself gives
 the pen: set to the arm's heights over the probe's top instead (calib gauge) it stood 2.2 mm nearer, the needles
-rode about 1.5 mm deep and the ink 2.3 mm along the view from its markers (2026-11-11). `pinned` moves the fitted
-mount until the tcp stands at that pixel and depth; the fit's turn stands.
+rode about 1.5 mm deep and the ink 2.3 mm along the view from its markers (2026-11-11). Only legacy cartridge swaps use
+`pinned` to shift a tip-anchored mount. New calibrations store the observed point separately.
 """
 from __future__ import annotations
 

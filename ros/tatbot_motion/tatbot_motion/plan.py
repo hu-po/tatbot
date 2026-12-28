@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 
 from tatbot_motion import timelaw as tl
-from tatbot_motion.clik import Kinematics, PlanError, clik, depth_sensitivity
+from tatbot_motion.clik import JointLimitError, Kinematics, PlanError, SlowPlanError, clik, depth_sensitivity
 
 # Draw feedback PHASE_* (tatbot_interfaces/action/Draw.action); no ROS import here.
 PHASE_TRAVEL, PHASE_DESCEND, PHASE_SETTLE, PHASE_DRAW, PHASE_LIFT, PHASE_TOUCH = 2, 3, 4, 5, 6, 7
@@ -41,7 +41,7 @@ class _Leg:
     rot: np.ndarray
     pen: bool
     phase: np.ndarray | int
-    group: str
+    group: str | np.ndarray   # what is slowed together: the leg, or a name for each of its rows
     arc: np.ndarray | None = None
     axis: np.ndarray | None = None   # (3,) or (n, 3): the depth axis a trim moves the pen along
 
@@ -62,7 +62,8 @@ def _rows(leg_p, n):
     return np.full(n, leg_p) if np.isscalar(leg_p) else np.asarray(leg_p)
 
 
-MIN_PEN_UP_ERROR_SCALE = 0.05      # lowest pen-up scale when slowing CLIK tracking lag (20x slower)
+MIN_PEN_UP_ERROR_SCALE = 0.025     # lowest pen-up scale when slowing CLIK tracking lag (40x slower; 1.5 mm/s on 60 mm/s lift)
+MIN_PEN_DOWN_ERROR_SCALE = 0.05    # lowest pen-down absolute scale floor when slowing CLIK tracking lag (16fe6408f)
 MIN_PEN_DOWN_LAG_FACTOR = 0.25     # lowest extra pen-down slowdown factor for tracking lag past joint-speed scaling
 
 
@@ -102,7 +103,7 @@ def _lag_scales(scales: dict[str, float], speed_scales: dict[str, float], prev_l
             continue
         ticks = int(mask.sum())
         cur = scales.get(g, 1.0)
-        base_floor = (max(MIN_PEN_UP_ERROR_SCALE, speed_scales.get(g, 1.0) * MIN_PEN_DOWN_LAG_FACTOR)
+        base_floor = (max(MIN_PEN_DOWN_ERROR_SCALE, speed_scales.get(g, 1.0) * MIN_PEN_DOWN_LAG_FACTOR)
                       if pen[mask].any() else MIN_PEN_UP_ERROR_SCALE)
         floor = max(base_floor, cur * ticks / (0.9 * tl.MAX_TICKS))
         if cur <= floor + 1e-12:
@@ -126,11 +127,47 @@ def _assemble_legs(seed: np.ndarray, legs: list[_Leg]):
     phase = np.concatenate([[_rows(first.phase, 1)[0]]] + [_rows(leg.phase, len(leg.p)) for leg in legs])
     arc = np.concatenate([[first.arc[0] if first.arc is not None else math.nan]]
                          + [leg.arc if leg.arc is not None else np.full(len(leg.p), math.nan) for leg in legs])
-    group = np.concatenate([[first.group]] + [np.full(len(leg.p), leg.group) for leg in legs])
+    group = np.concatenate([_rows(first.group, len(first.p))[:1]] + [_rows(leg.group, len(leg.p)) for leg in legs])
     axis = None if any(leg.axis is None for leg in legs) else np.concatenate(
         [np.broadcast_to(first.axis, (len(first.p), 3))[:1]] + [np.broadcast_to(leg.axis, (len(leg.p), 3))
                                                                  for leg in legs])
     return p, rot, pen, phase, arc, group, axis
+
+
+PACE_BIN_S = 0.25
+
+
+def _paced(leg: _Leg, name: str, scales: dict, dt: float) -> _Leg:
+    """`leg`, from rest to rest as asked, with a slow-down of its own in `scales` for every PACE_BIN_S of it. Slowed as
+    one, all of a look's moves took the pace of the few degrees where the wrist passes its singularity: the heart
+    from its tip 277 s, not 73 (simulated, 2026-12-27). A stretch goes no faster than its neighbours' slowest, so
+    none outruns its own slow-down where the pace changes."""
+    n = len(leg.p)
+    bins = max(1, math.ceil(n * dt / PACE_BIN_S))
+    names = [f"{leg.group}.{name}.{k}" for k in range(bins)]
+    pace, row = np.array([scales.get(k, 1.0) for k in names]), np.arange(n, dtype=float)
+    if pace.min() < 1.0:
+        padded = np.pad(pace, 1, mode="edge")
+        slowest = np.minimum(np.minimum(padded[:-2], padded[1:-1]), padded[2:])
+        t = np.concatenate([[0.0], np.cumsum(1.0 / np.interp(row[:-1] + 0.5, (np.arange(bins) + 0.5) * n / bins, slowest))])
+        row = np.interp(np.linspace(0.0, t[-1], math.ceil(t[-1]) + 1), t, row)
+    low = np.minimum(row.astype(int), max(n - 2, 0))
+    part = row - low
+
+    def between(rows: np.ndarray) -> np.ndarray:
+        f = part.reshape(-1, *[1] * (rows.ndim - 1))
+        return rows[low] * (1.0 - f) + rows[np.minimum(low + 1, n - 1)] * f
+
+    z, x = (between(leg.rot[:, :, k]) for k in (2, 0))
+    z /= np.linalg.norm(z, axis=1, keepdims=True)
+    x -= np.einsum("ij,ij->i", x, z)[:, None] * z
+    x /= np.linalg.norm(x, axis=1, keepdims=True)
+    near = np.minimum(np.rint(row).astype(int), n - 1)
+    return replace(leg, p=between(leg.p), rot=np.stack([x, np.cross(z, x), z], axis=2),
+                   phase=leg.phase if np.isscalar(leg.phase) else np.asarray(leg.phase)[near],
+                   group=np.array(names)[np.minimum((row / n * bins).astype(int), bins - 1)],
+                   arc=None if leg.arc is None else leg.arc[near],
+                   axis=leg.axis if leg.axis is None or np.ndim(leg.axis) == 1 else leg.axis[near])
 
 
 def _validate_free_yaw_after(free_yaw_after_m: float) -> float:
@@ -152,6 +189,11 @@ def _free_yaw_info(free_yaw: bool, after_m: float) -> dict:
     if not free_yaw:
         return {}
     return {"free_yaw": True, **({"free_yaw_after_m": after_m} if after_m > 0.0 else {})}
+
+
+def _fly_end_info(group: np.ndarray, dt: float, n: int) -> dict:
+    draw_rows = np.flatnonzero(group == _GROUP_DRAW)
+    return {"fly_end_t": float(draw_rows[-1] * dt)} if len(draw_rows) and int(draw_rows[-1]) < n - 1 else {}
 
 
 def _solve(build, q_seed, kin: Kinematics, motion: dict, *, check=lambda rows: None,
@@ -209,7 +251,8 @@ def _solve(build, q_seed, kin: Kinematics, motion: dict, *, check=lambda rows: N
     traj.info = {"duration_s": traj.duration_s, "samples": len(p), "max_model_error_m": worst,
                  "max_orientation_error_rad": worst_rot,
                  "max_joint_speed_rad_s": float(speed.max()), "slowdowns": dict(scales),
-                 "speed_tries": speed_tries, "lag_tries": lag_tries, **_free_yaw_info(free_yaw, after_m)}
+                 "speed_tries": speed_tries, "lag_tries": lag_tries, **_free_yaw_info(free_yaw, after_m),
+                 **_fly_end_info(group, dt, len(p))}
     check(result.q)  # specialized envelopes check every control tick before knot resampling
     knots = to_knots(traj, float(motion["knot_rate_hz"]))
     if knots.axis is not None:
@@ -219,10 +262,17 @@ def _solve(build, q_seed, kin: Kinematics, motion: dict, *, check=lambda rows: N
 
 # --- legs ----------------------------------------------------------------------------------------
 
-def _travel_legs(p_from, r_from, points, r_to, caps, scale, motion, *, gentle_end, phases):
+def _travel_legs(p_from, r_from, points, r_to, caps, scale, motion, *, gentle_end, phases,
+                 clearance_m: float = 0.0):
     """A pen-up leg along `points` (chords scaled), turning in place first when the first chord
-    has no length."""
+    has no length. `clearance_m` subtracts already-cleared height (e.g. a flying start) from the
+    touchdown zone (`retime.final_m`)."""
     dt, retime = _cfg(motion)
+    if clearance_m > 0.0:
+        retime = replace(retime, final_m=max(0.0, retime.final_m - clearance_m))
+    if scale < 1.0:
+        retime = replace(retime, pen_up_accel_m_s2=retime.pen_up_accel_m_s2 * scale,
+                         angular_accel_rad_s2=retime.angular_accel_rad_s2 * scale)
     approach = motion["approach"]
     omega = float(approach["omega_max_rad_s"]) * scale
     legs = []
@@ -235,7 +285,8 @@ def _travel_legs(p_from, r_from, points, r_to, caps, scale, motion, *, gentle_en
         r_from = r_to
     polyline = np.stack([p_from, *points])
     if np.linalg.norm(np.diff(polyline, axis=0), axis=1).max() > 1e-9:
-        p, r, chord = tl.pen_up_leg(polyline, r_from, r_to, caps, retime, dt, gentle_end=gentle_end, omega_max=omega)
+        p, r, chord = tl.pen_up_leg(polyline, r_from, r_to, caps, retime, dt,
+                                    gentle_end=gentle_end and retime.final_m > 0.0, omega_max=omega)
         legs.append(_Leg(p, r, False, np.asarray(phases)[chord], _GROUP_TRAVEL))
     elif not legs:
         p, r = tl.hold_rows(p_from, r_to, 0.1, dt)
@@ -243,12 +294,17 @@ def _travel_legs(p_from, r_from, points, r_to, caps, scale, motion, *, gentle_en
     return legs
 
 
-def _lift_leg(p_from, rot, to, motion, scale, phase=PHASE_LIFT, *, speed_m_s=None, clearance_m=0.0) -> _Leg:
+def _lift_leg(p_from, rot, to, motion, scale, phase=PHASE_LIFT, *, speed_m_s=None, clearance_m=0.0,
+              gentle: bool = True) -> _Leg:
+    """A lift from rest to rest. `gentle` keeps the touchdown budget through the first approach.lift_first_m less
+    `clearance_m` (already clear); without it the lift is a plain pen-up leg at corners.pen_up_m_s2."""
     dt, retime = _cfg(motion, lift=True)
     speed = motion["approach"]["lift_m_s"] if speed_m_s is None else speed_m_s
     retime = replace(retime, final_m=max(0.0, retime.final_m - clearance_m))
+    if scale < 1.0:
+        retime = replace(retime, pen_up_accel_m_s2=retime.pen_up_accel_m_s2 * scale)
     p, r, _ = tl.pen_up_leg(np.stack([p_from, to]), rot, rot, [speed * scale], retime, dt,
-                            gentle_start=retime.final_m > 0.0)
+                            gentle_start=gentle and retime.final_m > 0.0)
     return _Leg(p, r, False, phase, _GROUP_LIFT)
 
 
@@ -309,26 +365,39 @@ class PenLean:
 TURN_TO_NORMALS = PenLean()   # the planners' default: the pen turned to every normal, as before page.surface.pen_lean_deg
 
 
-def _smooth_along(v: np.ndarray, arc: np.ndarray, half_m: float) -> np.ndarray:
-    """Each row of v as the straight line fitted through the rows within half_m of its arc length gives it there (window
-    sums by cumulative sums). A line, not a mean: a skin that keeps curving one way is followed exactly, at a stroke's
-    ends too, where a one-sided mean pulled the normal back toward the middle (17 deg of skin read as 14)."""
-    def window(x):
-        c = np.cumsum(x, axis=0)
-        return np.concatenate([np.zeros((1, *c.shape[1:])), c])
+# How far _smooth_along's kernel reaches, in half_m: an Epanechnikov kernel this wide has the second moment of a boxcar
+# half_m either side (reach^2 / 5 = half_m^2 / 3), so page.surface.pen_lean_smooth_m keeps the width it had.
+_KERNEL_REACH = math.sqrt(5.0 / 3.0)
 
-    s = arc - arc[0]
-    lo = np.searchsorted(arc, arc - half_m, side="left")
-    hi = np.searchsorted(arc, arc + half_m, side="right")
-    sums = [window(x) for x in (np.ones_like(s), s, s * s)]
-    n, s1, s2 = ((c[hi] - c[lo]) for c in sums)
-    sv, ssv = ((c[hi] - c[lo]) for c in (window(v), window(s[:, None] * v)))
-    t1, t2 = s1 - n * s, s2 - 2.0 * s * s1 + n * s * s   # sums of t and t^2, t the arc from each row's own
-    tv = ssv - s[:, None] * sv
-    det = n * t2 - t1 * t1
-    flat = det <= 1e-18 * np.maximum(n * n, 1.0)
-    out = (sv * t2[:, None] - t1[:, None] * tv) / np.where(flat, 1.0, det)[:, None]
-    return np.where(flat[:, None], sv / n[:, None], out)
+
+def _smooth_along(v: np.ndarray, arc: np.ndarray, half_m: float) -> np.ndarray:
+    """Each row of v as the straight line fitted through the rows about its arc length gives it there, each row weighted
+    by an Epanechnikov kernel of the arc to it (as wide as a boxcar half_m either side) and by the arc it stands for.
+    A line, not a mean: a skin that keeps curving one way is followed exactly, at a stroke's ends too, where a
+    one-sided mean pulled the normal back toward the middle (17 deg of skin read as 14). A kernel, not a boxcar: a
+    boxcar's line jumps each time a row crosses its edge, at every vertex of a dense design, and the pen's axis
+    jittered with it; near the wrist's singularity that jitter alone slowed hover plans up to five-fold (2026-12-17,
+    a design's vertices about 0.09 mm apart). The arc weights keep a cluster of close vertices from outvoting the rest."""
+    v = np.asarray(v, float)
+    s = np.asarray(arc, float) - float(arc[0])
+    if len(s) <= 2 or half_m <= 0.0:
+        return v.copy()
+    ds = np.diff(s)
+    stands_for = np.r_[ds[0], ds[:-1] + ds[1:], ds[-1]] / 2.0
+    reach = float(half_m) * _KERNEL_REACH
+    lo = np.searchsorted(s, s - reach, side="left")
+    hi = np.searchsorted(s, s + reach, side="right")
+    out = np.empty_like(v)
+    for i, (a, b) in enumerate(zip(lo, hi, strict=True)):
+        t = s[a:b] - s[i]
+        w = stands_for[a:b] * np.maximum(0.0, 1.0 - (t / reach) ** 2)
+        n, t1, t2 = float(w.sum()), float(w @ t), float(w @ (t * t))
+        det = n * t2 - t1 * t1
+        if det > 1e-18 * n * n:
+            out[i] = (t2 * (w @ v[a:b]) - t1 * ((w * t) @ v[a:b])) / det
+        else:   # every row it reaches at one arc length: their mean, or the row alone when none weighs anything
+            out[i] = w @ v[a:b] / n if n > 0.0 else v[i]
+    return out
 
 
 PRESS, RIDE, HOVER = "press", "ride", "hover"
@@ -398,7 +467,7 @@ def pen_down(motion: dict, tool=None, *, run_machine: bool | None = None) -> Pen
     reach = raw.get("needle_reach_mm") if tube else None
     reach_m = None if reach is None else float(reach) / 1000.0
     lift_m = float(cfg["fraction"]) * stroke
-    if tube and raw.get("_measured_needle_reach_mm") is not None and reach_m is not None:
+    if tube and raw.get("_measured_needle_reach_mm") is not None and reach_m is not None and reach_m >= 0.0015:
         lift_m = min(lift_m, max(0.0002, reach_m - 0.0015))
     return PenDown(RIDE, lift_m, float(cfg["settle_s"]), stroke, reach_m)
 
@@ -572,20 +641,67 @@ def _surface_clear_waypoints(p_from, p_to, surface, clearance_m: float, step_m: 
     return [*waypoints, p_to] if lifted else [p_to]
 
 
-def _approach_legs(tip0, r0, start, r_pen, normal, liftoff, motion, scales, settle_s, *, surface=None) -> list[_Leg]:
-    """Lift off if low (`liftoff`), travel to the standoff above `start`, descend (the last final_m gently), settle."""
+def _blend_approach_corner(travel_pts: list[np.ndarray], p_from: np.ndarray, p_final: np.ndarray,
+                           normal: np.ndarray, surface, min_clear_m: float, n_arc: int = 4) -> tuple[list[np.ndarray], list[int]]:
+    """Round the sharp 90-deg corner between horizontal travel and vertical descent at `p_stand = travel_pts[-1]`
+    with a small quadratic Bezier fillet into `p_final`, tagged PHASE_DESCEND so PHASE_TRAVEL stays at >= standoff_m."""
+    p_stand = np.asarray(travel_pts[-1], float)
+    prev = np.asarray(travel_pts[-2] if len(travel_pts) >= 2 else p_from, float)
+    v_in = p_stand - prev
+    v_out = p_final - p_stand
+    d_in, d_out = float(np.linalg.norm(v_in)), float(np.linalg.norm(v_out))
+    # Only blend genuine horizontal-to-downward corners (not vertical hover-look descents or tiny chords).
+    if d_in < 0.004 or d_out < 0.002 or abs(float(np.dot(v_in / d_in, normal))) > 0.35:
+        return [*travel_pts, p_final], [*([PHASE_TRAVEL] * len(travel_pts)), PHASE_DESCEND]
+    r = min(0.35 * d_in, 0.8 * d_out, 0.005)
+    p_a = p_stand - r * (v_in / d_in)
+    p_b = p_stand + r * (v_out / d_out)
+    arc = []
+    for k in range(1, n_arc + 1):
+        u = k / n_arc
+        w = 1.0 - u
+        pt = w * w * p_a + 2.0 * u * w * p_stand + u * u * p_b
+        if surface is not None and not surface.flat:
+            h, n_s = surface.height_over(pt)
+            if h < min_clear_m:
+                pt = pt + (min_clear_m - h) * n_s
+        arc.append(pt)
+    prefix = [*travel_pts[:-1], p_a]
+    pts = [*prefix, *arc] if r >= d_out - 1e-6 else [*prefix, *arc, p_final]
+    phs = [*([PHASE_TRAVEL] * len(prefix)), *([PHASE_DESCEND] * (len(pts) - len(prefix)))]
+    return pts, phs
+
+
+def _approach_legs(tip0, r0, start, r_pen, normal, liftoff, motion, scales, settle_s, *, surface=None,
+                   clearance_m: float = 0.0) -> list[_Leg]:
+    """Lift off if low (`liftoff`), travel to the standoff above `start`, descend (the last final_m gently), settle.
+    When `start` already sits `clearance_m` over the pen-down path (e.g. a flying start), standoff and final_m are
+    measured from the pen-down path rather than stacked on top of `clearance_m`."""
     dt, _ = _cfg(motion)
     approach = motion["approach"]
     p_from = liftoff[-1].p[-1] if liftoff else tip0
     standoff = float(approach["standoff_m"])
-    travel_pts = _surface_clear_waypoints(p_from, start + standoff * normal, surface, standoff)
-    points = [*travel_pts, start + approach["final_m"] * normal, start]
-    caps = [*([motion["tip_speed"]["pen_up_max_m_s"]] * len(travel_pts)),
-            approach["descend_m_s"], approach["final_m_s"]]
-    phases = [*([PHASE_TRAVEL] * len(travel_pts)), PHASE_DESCEND, PHASE_DESCEND]
+    standoff_above = max(0.0, standoff - clearance_m)
+    final_above = min(standoff_above, max(0.0, float(approach["final_m"]) - clearance_m))
+    travel_pts = _surface_clear_waypoints(p_from, start + standoff_above * normal, surface, standoff)
+    if final_above > 1e-9:
+        p_final = start + final_above * normal
+        blend_pts, blend_phs = _blend_approach_corner(travel_pts, p_from, p_final, normal, surface,
+                                                      float(approach["final_m"]))
+        points = [*blend_pts, start]
+        caps = [motion["tip_speed"]["pen_up_max_m_s"] if ph == PHASE_TRAVEL else approach["descend_m_s"]
+                for ph in blend_phs] + [approach["final_m_s"]]
+        phases = [*blend_phs, PHASE_DESCEND]
+    else:
+        blend_pts, blend_phs = _blend_approach_corner(travel_pts, p_from, start, normal, surface,
+                                                      clearance_m)
+        points = blend_pts
+        caps = [motion["tip_speed"]["pen_up_max_m_s"] if ph == PHASE_TRAVEL else approach["descend_m_s"]
+                for ph in blend_phs]
+        phases = blend_phs
     legs = liftoff + _travel_legs(p_from, r0, points, r_pen, caps,
-                                  scales.get(_GROUP_TRAVEL, 1.0), motion, gentle_end=True,
-                                  phases=phases)
+                                  scales.get(_GROUP_TRAVEL, 1.0), motion, gentle_end=final_above > 0.0,
+                                  phases=phases, clearance_m=clearance_m)
     p, r = tl.hold_rows(start, r_pen, settle_s, dt)
     return legs + [_Leg(p, r, False, PHASE_SETTLE, _GROUP_TRAVEL)]
 
@@ -600,6 +716,10 @@ def _stop_ease_s(length: float, cruise: float, motion: dict) -> float:
 def drawing_time_law(poly, cruise, motion, *, rotations=None, omega_max=None):
     """Shared drawing profile for the planner and offline duration estimates (no IK)."""
     dt, retime = _cfg(motion)
+    if rotations is not None:
+        # approach.angular_accel_rad_s2 is the pen-up rotary budget (0.8 rad/s^2); keep pen-down
+        # curved-flank turns budgeted to 0.5 rad/s^2 so faster air moves do not trip pen-down CLIK slowdowns.
+        retime = replace(retime, angular_accel_rad_s2=min(retime.angular_accel_rad_s2, 0.5))
     ease = _stop_ease_s(tl.polyline_length(poly), cruise, motion)
     return tl.corner_time_law(poly, cruise, ease, dt, retime, rotations=rotations, omega_max=omega_max)
 
@@ -694,7 +814,7 @@ def _flying_legs(poly, normals, from_arc_m, r_start, cruise, motion, fly: Fly, s
     normals = np.asarray(normals, float)
     n = np.broadcast_to(normals, (len(s), 3)) if normals.ndim == 1 else _along(poly, normals, on)
     p = p + lift[:, None] * n
-    rot = (np.stack([tl.align_rotation(r_start[:, 2], -a) @ r_start for a in _along(poly, axes, on)])
+    rot = (tl.align_rotations(r_start[:, 2], -_along(poly, axes, on)) @ r_start
            if axes is not None else np.repeat(r_start[None], len(p), axis=0))
     before, after = s < s0 - 1e-9, s > s0 + length + 1e-9
     legs = []
@@ -766,7 +886,7 @@ def _draw_leg(poly, from_arc_m, r_pen, cruise, motion, *, normals=None, axes=Non
         return leg
 
     def rotations_at(directions):
-        return np.stack([tl.align_rotation(r_pen[:, 2], -a) @ r_pen for a in directions])
+        return tl.align_rotations(r_pen[:, 2], -np.asarray(directions, float)) @ r_pen
 
     vertices = rotations_at(axes) if axes is not None else None
     _, s, _, _ = drawing_time_law(poly, cruise, motion, rotations=vertices, omega_max=omega_max)
@@ -842,9 +962,29 @@ def _stroke_geometry(op: dict, base_from_page, surface, pen: PenDown, blend_m: f
     return poly, normals, axes, n0, n1, _pen_rotation(axis, r0), arc
 
 
+def _fly_hop_legs(tip0, r0, down, r_pen, n_from, n_to, motion, scales, *, surface=None,
+                  clearance_m: float = 0.0) -> list[_Leg]:
+    """Direct cubic-Bezier hop from a prior stroke's fly_end (`tip0`, already `clearance_m` over skin)
+    to the next stroke's fly_start (`down`, also `clearance_m` over skin), peaking at standoff_m."""
+    standoff = float(motion["approach"]["standoff_m"])
+    rise = max(0.006, (standoff - clearance_m) / 0.75)
+    via = hop_via(tip0, n_from, down, n_to, rise, step_m=0.004)
+    if surface is not None and not surface.flat:
+        for idx, pt in enumerate(via):
+            h, n_s = surface.height_over(pt)
+            if h < standoff:
+                via[idx] = pt + (standoff - h) * n_s
+    points = [*via, down]
+    caps = [float(motion["tip_speed"]["pen_up_max_m_s"])] * len(points)
+    phases = [PHASE_TRAVEL] * len(points)
+    return _travel_legs(tip0, r0, points, r_pen, caps, scales.get(_GROUP_TRAVEL, 1.0),
+                        motion, gentle_end=False, phases=phases, clearance_m=clearance_m)
+
+
 def _stroke_legs(tip0, r0, poly, normals, axes, n0, n1, r_pen, *, base, surface, from_arc_m: float,
                  joined: bool, lift_at_end: bool, pen: PenDown, cruise0: float, motion: dict,
-                 fly: Fly | None, fly_start: bool, fly_end: bool, scales: dict) -> list[_Leg]:
+                 fly: Fly | None, fly_start: bool, fly_end: bool, scales: dict,
+                 hop_from_fly: bool = False) -> list[_Leg]:
     """Assemble approach or join, drawing (flying or stopping), and ending lift legs for one stroke."""
     dt, _ = _cfg(motion)
     draw_scale = scales.get(_GROUP_DRAW, 1.0)
@@ -852,8 +992,14 @@ def _stroke_legs(tip0, r0, poly, normals, axes, n0, n1, r_pen, *, base, surface,
     start = poly[0]
     down = start - fly_run_m(fly, cruise) * _end_tangent(poly, first=True) + fly.height_m * n0 if fly_start else start
     if not joined:
-        liftoff = _page_liftoff(tip0, r0, base, surface, motion, scales.get(_GROUP_LIFT, 1.0))
-        legs = _approach_legs(tip0, r0, down, r_pen, n0, liftoff, motion, scales, pen.settle_s, surface=surface)
+        if hop_from_fly and fly_start:
+            n_from = surface.height_over(tip0)[1] if surface is not None and not surface.flat else n0
+            legs = _fly_hop_legs(tip0, r0, down, r_pen, n_from, n0, motion, scales,
+                                 surface=surface, clearance_m=fly.height_m)
+        else:
+            liftoff = _page_liftoff(tip0, r0, base, surface, motion, scales.get(_GROUP_LIFT, 1.0))
+            legs = _approach_legs(tip0, r0, down, r_pen, n0, liftoff, motion, scales, pen.settle_s, surface=surface,
+                                  clearance_m=fly.height_m if fly_start else 0.0)
     elif float(np.linalg.norm(tip0 - start)) > 1e-9:
         p, r = tl.line_segment(tip0, start, r0, r_pen, cruise, dt)
         legs = [_Leg(p, r, True, PHASE_DRAW, _GROUP_DRAW, arc=np.full(len(p), float(from_arc_m)))]
@@ -870,7 +1016,8 @@ def _stroke_legs(tip0, r0, poly, normals, axes, n0, n1, r_pen, *, base, surface,
     if lift_at_end:
         end, r_end = legs[-1].p[-1], legs[-1].rot[-1]
         up = motion["approach"]["standoff_m"] - (fly.height_m if fly_end else 0.0)
-        lift = _lift_leg(end, r_end, end + up * n1, motion, scales.get(_GROUP_LIFT, 1.0))
+        lift = _lift_leg(end, r_end, end + up * n1, motion, scales.get(_GROUP_LIFT, 1.0),
+                         clearance_m=fly.height_m if fly_end else 0.0)
         lift.axis = n1
         legs.append(lift)
     return legs
@@ -949,29 +1096,46 @@ def plan_stipple(
     travel_speed = float(motion["tip_speed"]["pen_up_max_m_s"])
 
     def build(scales):
-        liftoff = _page_liftoff(tip0, r0, base, active_surface, motion, scales.get(_GROUP_LIFT, 1.0))
+        l_scale = scales.get(_GROUP_LIFT, 1.0)
+        liftoff = _page_liftoff(tip0, r0, base, active_surface, motion, l_scale)
         legs = _approach_legs(tip0, r0, dots[0], rots[0], normals[0], liftoff, motion, scales,
                               pen.settle_s, surface=active_surface)
+        for leg in legs:
+            if leg.axis is None:
+                leg.axis = normals[0]
         t_scale = scales.get(_GROUP_TRAVEL, 1.0)
         for i, (dot, nrm, rot) in enumerate(zip(dots, normals, rots, strict=True)):
             p_hold, r_hold = tl.hold_rows(dot, rot, dwell_s, dt)
-            legs.append(_Leg(p_hold, r_hold, True, PHASE_DRAW, _GROUP_DRAW, arc=np.full(len(p_hold), float(i))))
+            legs.append(_Leg(p_hold, r_hold, True, PHASE_DRAW, _GROUP_DRAW, arc=np.full(len(p_hold), float(i)),
+                             axis=nrm))
             if i + 1 < len(dots):
                 nxt_dot, nxt_nrm, nxt_rot = dots[i + 1], normals[i + 1], rots[i + 1]
                 p_up = dot + hop_m * nrm
                 p_over = nxt_dot + hop_m * nxt_nrm
                 mid_pts = _surface_clear_waypoints(p_up, p_over, active_surface, hop_m)
-                # 1) Pure normal pull-out at constant `rot` (zero twist while needle exits scalp)
-                legs.append(_lift_leg(dot, rot, p_up, motion, t_scale, PHASE_LIFT, speed_m_s=hop_speed))
+                # 1) Pure normal pull-out at constant `rot` (zero twist while needle exits scalp). Both normal legs
+                # are plain pen-up legs (corners.pen_up_m_s2, capped at approach.descend_m_s) using `l_scale` so
+                # _solve's lift-group slowdowns apply on retry.
+                pull = _lift_leg(dot, rot, p_up, motion, l_scale, PHASE_LIFT, speed_m_s=hop_speed, gentle=False)
+                pull.axis = nrm
+                legs.append(pull)
                 # 2) In-air lateral hop + re-orientation strictly above `hop_m` clearance
                 air_pts = [*mid_pts, p_over]
-                legs.extend(_travel_legs(p_up, rot, air_pts, nxt_rot, [travel_speed] * len(air_pts), t_scale, motion,
-                                         gentle_end=False, phases=[PHASE_TRAVEL] * len(air_pts)))
+                hop_legs = _travel_legs(p_up, rot, air_pts, nxt_rot, [travel_speed] * len(air_pts), t_scale, motion,
+                                        gentle_end=False, phases=[PHASE_TRAVEL] * len(air_pts))
+                for leg in hop_legs:
+                    leg.axis = nxt_nrm
+                legs.extend(hop_legs)
                 # 3) Pure normal plunge at constant `nxt_rot` (zero twist while needle enters next dot)
-                legs.append(_lift_leg(p_over, nxt_rot, nxt_dot, motion, t_scale, PHASE_DESCEND, speed_m_s=hop_speed))
+                plunge = _lift_leg(p_over, nxt_rot, nxt_dot, motion, l_scale, PHASE_DESCEND, speed_m_s=hop_speed,
+                                   gentle=False)
+                plunge.axis = nxt_nrm
+                legs.append(plunge)
         if lift_at_end:
             end_to = dots[-1] + float(approach["standoff_m"]) * normals[-1]
-            legs.append(_lift_leg(dots[-1], rots[-1], end_to, motion, scales.get(_GROUP_LIFT, 1.0)))
+            end_lift = _lift_leg(dots[-1], rots[-1], end_to, motion, l_scale)
+            end_lift.axis = normals[-1]
+            legs.append(end_lift)
         return legs
 
     traj = _solve(build, q_seed, kin, motion)
@@ -984,11 +1148,289 @@ def plan_stipple(
     return traj
 
 
+def _local_rot(axis: str, angle_rad: float) -> np.ndarray:
+    c, s = math.cos(angle_rad), math.sin(angle_rad)
+    if axis == "x":
+        return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]], float)
+    return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], float)
+
+
+def _rcm_sweep_leg(
+    p_press: np.ndarray,
+    rot: np.ndarray,
+    axis: str,
+    a0_rad: float,
+    a1_rad: float,
+    angular_speed_rad_s: float,
+    pivot_radius_m: float,
+    dt: float,
+    arc_val: float,
+    nrm: np.ndarray,
+) -> _Leg:
+    """Cosine-eased angular sweep about local `axis` ('x' fan at apex RCM, 'y' rock rolling about R_pivot)."""
+    span = abs(a1_rad - a0_rad)
+    n = max(2, int(math.ceil(max(dt, span / max(1e-3, angular_speed_rad_s)) / dt)) + 1)
+    u = np.linspace(0.0, 1.0, n)
+    angles = a0_rad + (a1_rad - a0_rad) * 0.5 * (1.0 - np.cos(math.pi * u))
+    center = p_press - pivot_radius_m * rot[:, 2] if (axis == "y" and pivot_radius_m > 0.0) else None
+    pts = np.empty((n, 3), float)
+    rots = np.empty((n, 3, 3), float)
+    for k, ang in enumerate(angles):
+        r_k = rot @ _local_rot(axis, float(ang))
+        rots[k] = r_k
+        pts[k] = p_press if center is None else center + pivot_radius_m * r_k[:, 2]
+    return _Leg(pts, rots, True, PHASE_DRAW, _GROUP_DRAW, arc=np.full(n, arc_val), axis=nrm)
+
+
+FAN_MOTIONS = ("sweep", "roll", "wobble")
+FAN_SLOWEST_DEG_S = 4.0   # a lens turned slower, over all, is a SlowPlanError: looks take 25-60 s at 15 deg/s
+
+
+def _rolled(p_press: np.ndarray, rot: np.ndarray, rock_rad: float, lens_radius_m: float) -> tuple[np.ndarray, np.ndarray]:
+    """The tip and rotation with the lens rolled `rock_rad` along the array on the skin: its centre of curvature
+    keeps its height and moves the arc it rolled, so the contact neither rubs nor goes deeper."""
+    r_k = rot @ _local_rot("y", rock_rad)
+    centre = p_press - lens_radius_m * rot[:, 2] - lens_radius_m * rock_rad * rot[:, 0]
+    return centre + lens_radius_m * r_k[:, 2], r_k
+
+
+def _tilt_leg(p_press, rot, angles, lens_radius_m: float, arc_val: float, nrm) -> _Leg:
+    """A leg through (fan, rock) angle rows: the rock rolls the lens, the fan turns it about its tip."""
+    pts, rots = np.empty((len(angles), 3), float), np.empty((len(angles), 3, 3), float)
+    for k, (fan, rock) in enumerate(angles):
+        pts[k], r_k = _rolled(p_press, rot, float(rock), lens_radius_m)
+        rots[k] = r_k @ _local_rot("x", float(fan))
+    return _Leg(pts, rots, True, PHASE_DRAW, _GROUP_DRAW, arc=np.full(len(angles), arc_val), axis=nrm)
+
+
+def tilt_extremes(op: dict, stand: np.ndarray) -> list[np.ndarray]:
+    """The tool's poses where a `probe_fan` tilts the farthest at one place: upright (`stand`, on the skin), then at
+    each end of its two ranges; its one tilt where it has only that."""
+    fan, rock = (np.radians(op.get(key, ends)) for key, ends in (("fan_deg", (-20.0, 20.0)), ("rock_deg", (0.0, 0.0))))
+    rows = ([(fan[0], rock[0])] if fan[0] == fan[1] and rock[0] == rock[1]
+            else [(0.0, 0.0), (fan[0], 0.0), (fan[1], 0.0), (0.0, rock[0]), (0.0, rock[1])])
+    leg = _tilt_leg(stand[:3, 3], stand[:3, :3], rows, float(op.get("lens_radius_m", 0.045)), 0.0, None)
+    poses = np.tile(np.eye(4), (len(rows), 1, 1))
+    poses[:, :3, 3], poses[:, :3, :3] = leg.p, leg.rot
+    return list(poses)
+
+
+def _rolling_angles(motion_kind: str, fan, rock, ang_speed: float, dt: float) -> list[np.ndarray]:
+    """The (fan, rock) rows of each leg at one station: `roll` rolls end to end, then fans; `wobble` turns once
+    around the ellipse the two ranges span. Each leg starts and ends at rest."""
+    def eased(span: float) -> np.ndarray:
+        n = max(2, int(math.ceil(max(dt, span / max(1e-3, ang_speed)) / dt)) + 1)
+        return 0.5 * (1.0 - np.cos(math.pi * np.linspace(0.0, 1.0, n)))
+
+    def line(a, b) -> np.ndarray:
+        a, b = np.asarray(a, float), np.asarray(b, float)
+        return a + (b - a) * eased(float(np.abs(b - a).max()))[:, None]
+
+    if motion_kind == "roll":
+        stops = [(0.0, 0.0), (0.0, rock[0]), (0.0, rock[1]), (0.0, 0.0), (fan[0], 0.0), (fan[1], 0.0), (0.0, 0.0)]
+        return [line(a, b) for a, b in zip(stops, stops[1:], strict=False) if np.abs(np.subtract(b, a)).max() > 1e-6]
+    middle = np.array([sum(fan) / 2.0, sum(rock) / 2.0])
+    half = np.array([(fan[1] - fan[0]) / 2.0, (rock[1] - rock[0]) / 2.0])
+    if half.max() <= 1e-6:
+        return []
+    phi = 2.0 * math.pi * eased(2.0 * math.pi * float(half.max()))
+    ring = middle + half * np.column_stack([np.sin(phi), np.cos(phi)])
+    return [line((0.0, 0.0), ring[0]), ring, line(ring[-1], (0.0, 0.0))]
+
+
+def _fan_station_legs(pt, nrm, rot, *, idx: int, dwell_s: float, fan: tuple[float, float], rock: tuple[float, float],
+                      ang_speed: float, pivot_radius_m: float, dt: float, motion_kind: str = "sweep",
+                      lens_radius_m: float = 0.045) -> list[_Leg]:
+    legs: list[_Leg] = []
+    if dwell_s > 0.0:
+        p_hold, r_hold = tl.hold_rows(pt, rot, dwell_s, dt)
+        legs.append(_Leg(p_hold, r_hold, True, PHASE_DRAW, _GROUP_DRAW,
+                         arc=np.full(len(p_hold), float(idx)), axis=nrm))
+    if motion_kind != "sweep":
+        return legs + [_tilt_leg(pt, rot, rows, lens_radius_m, float(idx), nrm)
+                       for rows in _rolling_angles(motion_kind, fan, rock, ang_speed, dt)]
+    for axis, (lo, hi), radius in (("x", fan, 0.0), ("y", rock, pivot_radius_m)):
+        if abs(hi - lo) <= 1e-6:
+            continue
+        for a0, a1 in ((0.0, lo), (lo, hi), (hi, 0.0)):
+            if abs(a1 - a0) > 1e-6:
+                legs.append(_rcm_sweep_leg(pt, rot, axis, a0, a1, ang_speed, radius, dt, float(idx), nrm))
+    return legs
+
+
+def _fan_hop_legs(pt, nrm, rot, nxt_pt, nxt_nrm, nxt_rot, *, press_m: float, hop_m: float,
+                  active_surface, motion: dict) -> list[_Leg]:
+    hop_speed = float(motion["approach"]["descend_m_s"])
+    travel_speed = float(motion["tip_speed"]["pen_up_max_m_s"])
+    p_up = pt + (press_m + hop_m) * nrm
+    p_over = nxt_pt + (press_m + hop_m) * nxt_nrm
+    mid_pts = _surface_clear_waypoints(p_up, p_over, active_surface, hop_m)
+    pull = _lift_leg(pt, rot, p_up, motion, 1.0, PHASE_LIFT, speed_m_s=hop_speed, gentle=False)
+    pull.axis = nrm
+    air_pts = [*mid_pts, p_over]
+    hop_legs = _travel_legs(p_up, rot, air_pts, nxt_rot, [travel_speed] * len(air_pts), 1.0, motion,
+                            gentle_end=False, phases=[PHASE_TRAVEL] * len(air_pts))
+    for leg in hop_legs:
+        leg.axis = nxt_nrm
+    plunge = _lift_leg(p_over, nxt_rot, nxt_pt, motion, 1.0, PHASE_DESCEND, speed_m_s=hop_speed, gentle=False)
+    plunge.axis = nxt_nrm
+    return [pull, *hop_legs, plunge]
+
+
+def _cross_requested(op, lift_at_end):
+    if not op.get("cross_plane"):
+        return False
+    if not lift_at_end:
+        raise ValueError("a cross-plane probe view needs a final lift")
+    return True
+
+
+def _cross_view(pt, nrm, rot, *, idx, lift_m, dwell_s, motion, dt, by=1.0):
+    """Start and finish at the same standoff. Both turns take place entirely in
+    air, a quarter round to `by`'s side. The caller supplies the first lift and any onward travel."""
+    over = pt + lift_m * nrm
+    across = rot @ np.array([[0., -by, 0.], [by, 0., 0.], [0., 0., 1.]])
+    speed = float(motion["approach"]["descend_m_s"])
+
+    def turn(before, after):
+        return _travel_legs(over, before, [over], after, [speed], 1.0, motion,
+                            gentle_end=False, phases=[PHASE_TRAVEL])
+
+    hold, poses = tl.hold_rows(pt, across, max(0.6, dwell_s), dt)
+    legs = [*turn(rot, across),
+            _lift_leg(over, across, pt, motion, 1.0, PHASE_DESCEND, speed_m_s=speed),
+            _Leg(hold, poses, True, PHASE_DRAW, _GROUP_DRAW, arc=np.full(len(hold), float(idx))),
+            _lift_leg(pt, across, over, motion, 1.0), *turn(across, rot)]
+    for leg in legs:
+        leg.axis = nrm
+    return legs
+
+
+def _solve_either_way(build, turn: dict, *args) -> Trajectory:
+    """_solve `build`, whose quarter turn for a cross view goes to side `turn["by"]` from row `turn["row"]` on: the
+    other way round where a joint has no room for it. The view is the same; the last joint reaches 106 deg either way,
+    and with one way only no heading scanned the outer breast of a small body (simulated, 2026-12-28)."""
+    try:
+        return _solve(build, *args)
+    except JointLimitError as limit:
+        if turn["row"] is None or limit.sample is None or limit.sample < turn["row"]:
+            raise
+        turn["by"] = -turn["by"]
+        try:
+            return _solve(build, *args)
+        except JointLimitError:
+            raise limit from None
+
+
+def _not_crawling(traj: Trajectory, asked_rad_s: float, down: list[int]) -> Trajectory:
+    """`traj`, unless the wrist slows the lens on the skin under FAN_SLOWEST_DEG_S over all: `down` is how many ticks it
+    is there in each plan tried, the first as asked and the last as flown."""
+    if down[-1] > down[0] and math.degrees(asked_rad_s) * down[0] / down[-1] < FAN_SLOWEST_DEG_S:
+        raise SlowPlanError(f"it would take {traj.duration_s:.0f} s: the wrist passes close to its singularity", traj)
+    return traj
+
+
+def plan_probe_fan(
+    op: dict,
+    *,
+    base_from_page: np.ndarray,
+    q_seed: np.ndarray,
+    kin: Kinematics,
+    motion: dict,
+    pen: PenDown | None = None,
+    surface=None,
+    lean: PenLean = TURN_TO_NORMALS,
+    lift_at_end: bool = True,
+    max_depth_m: float | None = None,
+    heading_rad: float | None = None,
+) -> Trajectory:
+    """Plan a `probe_fan` op: press into skin at each station, tilt there by the op's `motion`, hop, lift.
+
+    `sweep` fans about the apex, then rocks about the pivot; `roll` rolls the lens along the skin, then fans;
+    `wobble` rolls and fans at once, once around. A `roll` whose
+    ranges are one angle each comes down, dwells and lifts at that tilt."""
+    curved = surface is not None and not surface.flat
+    active_surface = surface if curved else None
+    base = None if curved else np.asarray(base_from_page, float)
+    pen = pen or pen_down(motion)
+    press_m = 0.0 if pen.mode == "hover" else float(op.get("press_m", 0.002))
+    fan = tuple(math.radians(float(v)) for v in op.get("fan_deg", [-20.0, 20.0]))
+    rock = tuple(math.radians(float(v)) for v in op.get("rock_deg", [0.0, 0.0]))
+    ang_speed = math.radians(float(op.get("angular_speed_deg_s", 12.0)))
+    pivot_radius_m = float(op.get("pivot_radius_m", 0.045))
+    motion_kind = str(op.get("motion", "sweep"))
+    if motion_kind not in FAN_MOTIONS:
+        raise ValueError(f"probe_fan motion {motion_kind!r}: one of {', '.join(FAN_MOTIONS)}")
+    lens_radius_m = float(op.get("lens_radius_m", 0.045))
+    dwell_s = float(op.get("dwell_s", 0.3))
+    hop_m = float(op.get("hop_m", 0.015))
+    dt, _ = _cfg(motion)
+    seed = kin.fk(q_seed)
+    tip0, r0 = seed[:3, 3], seed[:3, :3]
+    reference = r0 if heading_rad is None else _page_rotation(base_from_page, heading_rad)
+    stations, normals, rots = _stipple_points(op["points_m"], base_from_page, active_surface, pen, lean, reference)
+    pressed = [pt - press_m * nrm for pt, nrm in zip(stations, normals, strict=True)]
+    cross = _cross_requested(op, lift_at_end)
+    fan_legs, rock_legs = fan, rock
+    if motion_kind == "roll" and fan[0] == fan[1] and rock[0] == rock[1]:   # one tilt: come down and lift in it
+        rolled = [_rolled(pt, rot, rock[0], lens_radius_m) for pt, rot in zip(pressed, rots, strict=True)]
+        pressed, rots = [pt for pt, _ in rolled], [rot @ _local_rot("x", fan[0]) for _, rot in rolled]
+        fan_legs = rock_legs = (0.0, 0.0)
+    down: list[int] = []
+    turn = {"by": 1.0, "row": None}
+
+    def build(scales):   # every leg as asked, then each stretch of each at its own pace
+        liftoff = _page_liftoff(tip0, r0, base, active_surface, motion, 1.0)
+        legs = _approach_legs(tip0, r0, pressed[0], rots[0], normals[0], liftoff, motion, {},
+                              pen.settle_s, surface=active_surface)
+        for leg in legs:
+            leg.axis = normals[0] if leg.axis is None else leg.axis
+        for i, (pt, nrm, rot) in enumerate(zip(pressed, normals, rots, strict=True)):
+            legs.extend(_fan_station_legs(pt, nrm, rot, idx=i, dwell_s=dwell_s, fan=fan_legs, rock=rock_legs,
+                                          ang_speed=ang_speed, pivot_radius_m=pivot_radius_m, dt=dt,
+                                          motion_kind=motion_kind, lens_radius_m=lens_radius_m))
+            revisit = cross and i == len(pressed) // 2
+            standoff = float(motion["approach"]["standoff_m"])
+            if i + 1 < len(pressed):
+                height = max(standoff, hop_m) if revisit else hop_m
+                onward = _fan_hop_legs(pt, nrm, rot, pressed[i + 1], normals[i + 1], rots[i + 1],
+                                        press_m=press_m, hop_m=height, active_surface=active_surface,
+                                        motion=motion)
+            elif lift_at_end:
+                height = standoff
+                pull = _lift_leg(pt, rot, pt + (press_m + height) * nrm, motion, 1.0)
+                pull.axis = nrm
+                onward = [pull]
+            else:
+                continue
+            if revisit:
+                turn["leg"] = len(legs) + 1
+                onward[1:1] = _cross_view(pt, nrm, rot, idx=len(pressed), lift_m=press_m + height,
+                                          dwell_s=dwell_s, motion=motion, dt=dt, by=turn["by"])
+            legs.extend(onward)
+        legs = [_paced(leg, str(k), scales, dt) for k, leg in enumerate(legs)]
+        down.append(sum(len(leg.p) for leg in legs if leg.pen))
+        turn["row"] = 1 + sum(len(leg.p) for leg in legs[:turn["leg"]]) if cross else None
+        return legs
+
+    traj = _solve_either_way(build, turn, q_seed, kin, motion)
+    limit = (motion.get("safety") or {}).get("max_depth_below_surface_m") if max_depth_m is None else max_depth_m
+    if limit is not None:
+        traj.info["min_height_m"] = check_depth_bound(
+            traj.tip, base_from_page=base_from_page, surface=active_surface, max_depth_m=float(limit))
+    traj.info.update(op=op.get("id"), probe_fan=True, stations=len(pressed) + int(cross), press_m=press_m, motion=motion_kind,
+                     fan_deg=[math.degrees(fan[0]), math.degrees(fan[1])],
+                     rock_deg=[math.degrees(rock[0]), math.degrees(rock[1])],
+                     **({"surface": True} if curved else {}))
+    return _not_crawling(traj, ang_speed, down)
+
+
 def plan_op(op: dict, *, base_from_page: np.ndarray, q_seed: np.ndarray, kin: Kinematics, motion: dict,
             speed_m_s: float, from_arc_m: float = 0.0, pen_down_at_start: bool = False,
             lift_at_end: bool = True, pen: PenDown | None = None, surface=None, lean: PenLean = TURN_TO_NORMALS,
             clear_m=None, check=None, design_points_m=None, max_depth_m: float | None = None,
-            heading_rad: float | None = None) -> Trajectory:
+            heading_rad: float | None = None, free_yaw_fallback: bool = False,
+            hop_from_fly: bool = False) -> Trajectory:
     """A program op from the seed joints (measured joints).
 
     When tracking corrects the op's vertices, `design_points_m` gives their original page positions.
@@ -1019,8 +1461,12 @@ def plan_op(op: dict, *, base_from_page: np.ndarray, q_seed: np.ndarray, kin: Ki
         return plan_stipple(op, base_from_page=base_from_page, q_seed=q_seed, kin=kin, motion=motion,
                             pen=pen, surface=surface, lean=lean, lift_at_end=lift_at_end,
                             max_depth_m=max_depth_m, heading_rad=heading_rad)
+    if kind == "probe_fan":
+        return plan_probe_fan(op, base_from_page=base_from_page, q_seed=q_seed, kin=kin, motion=motion,
+                              pen=pen, surface=surface, lean=lean, lift_at_end=lift_at_end,
+                              max_depth_m=max_depth_m, heading_rad=heading_rad)
     if kind != "stroke":
-        raise NotImplementedError(f"op {kind!r}: plan_op plans strokes and stipple ops; tatbot_motion.dip plans a dip")
+        raise NotImplementedError(f"op {kind!r}: plan_op plans strokes, stipple and probe_fan ops; tatbot_motion.dip plans a dip")
     curved = surface is not None and not surface.flat
     active_surface = surface if curved else None
     base = None if curved else np.asarray(base_from_page, float)
@@ -1043,9 +1489,11 @@ def plan_op(op: dict, *, base_from_page: np.ndarray, q_seed: np.ndarray, kin: Ki
     def build(scales, fly_start=fly_start, fly_end=fly_end):
         return _stroke_legs(tip0, r0, poly, normals, axes, n0, n1, r_pen, base=base, surface=active_surface,
                             from_arc_m=lifted_start, joined=joined, lift_at_end=lift_at_end, pen=pen, cruise0=cruise0,
-                            motion=motion, fly=fly, fly_start=fly_start, fly_end=fly_end, scales=scales)
+                            motion=motion, fly=fly, fly_start=fly_start, fly_end=fly_end, scales=scales,
+                            hop_from_fly=hop_from_fly)
 
-    traj, ends = _solve_ends(build, q_seed, kin, motion, fly, fly_start, fly_end, why, check)
+    traj, ends = _solve_ends(build, q_seed, kin, motion, fly, fly_start, fly_end, why, check,
+                             free_yaw_fallback=free_yaw_fallback)
     limit = (motion.get("safety") or {}).get("max_depth_below_surface_m") if max_depth_m is None else max_depth_m
     if limit is not None:
         traj.info["min_height_m"] = check_depth_bound(
@@ -1062,10 +1510,13 @@ def plan_op(op: dict, *, base_from_page: np.ndarray, q_seed: np.ndarray, kin: Ki
     return traj
 
 
-def _solve_ends(build, q_seed, kin, motion, fly, fly_start: bool, fly_end: bool, why: list[str], check):
+def _solve_ends(build, q_seed, kin, motion, fly, fly_start: bool, fly_end: bool, why: list[str], check,
+                *, free_yaw_fallback: bool = False):
     """_solve a stroke whose `build` takes (scales, fly_start, fly_end): with flying ends when it can be planned and
     `check` lets it by, else with stopping ones (today's plan, which `check` is not asked about), and info's `ends`
-    entry ({} without draw.ends: fly, so today's plans keep their info)."""
+    entry ({} without draw.ends: fly, so today's plans keep their info). When `free_yaw_fallback` is True (round
+    tool with no prescribed heading) and 6-DOF stopping ends hit a guarded joint limit, retry 5-DOF free-yaw CLIK
+    so the wrist can relieve roll saturation while preserving the exact tip path and pen-to-skin normal."""
     if fly_start or fly_end:
         try:
             traj = _solve(lambda scales: build(scales, fly_start, fly_end), q_seed, kin, motion,
@@ -1073,8 +1524,15 @@ def _solve_ends(build, q_seed, kin, motion, fly, fly_start: bool, fly_end: bool,
             return traj, {"ends": {"start": FLY if fly_start else STOP, "end": FLY if fly_end else STOP, "why": why}}
         except PlanError as error:
             why = [*why, f"both ends stop: the flying plan was refused ({error})"]
-    traj = _solve(lambda scales: build(scales, False, False), q_seed, kin, motion)
-    return traj, ({} if fly is None else {"ends": {"start": STOP, "end": STOP, "why": why}})
+    extra: dict = {}
+    try:
+        traj = _solve(lambda scales: build(scales, False, False), q_seed, kin, motion)
+    except PlanError:
+        if not free_yaw_fallback:
+            raise
+        traj = _solve(lambda scales: build(scales, False, False), q_seed, kin, motion, free_yaw=True)
+        extra["free_yaw"] = True
+    return traj, ({**extra} if fly is None else {"ends": {"start": STOP, "end": STOP, "why": why}, **extra})
 
 
 def _joined(tip, start, motion: dict, from_arc_m: float) -> bool:
@@ -1135,7 +1593,7 @@ def hop_via(p_from, up_from, p_to, up_to, rise_m: float, step_m: float = HOP_STE
 def plan_hover(op: dict, *, base_from_page: np.ndarray, q_seed: np.ndarray, kin: Kinematics, motion: dict,
                from_arc_m: float = 0.0, pen: PenDown | None = None, surface=None,
                lean: PenLean = TURN_TO_NORMALS, look_m: float = 0.0, design_points_m=None,
-               heading_rad: float | None = None) -> Trajectory:
+               heading_rad: float | None = None, free_yaw_fallback: bool = False) -> Trajectory:
     """Pen-up travel to `look_m` over the standoff above a stroke's start (from `from_arc_m`) with the drawing
     rotation, at rest: where plan_op's approach would turn down to the page, raised by look_m so that a skin risen
     since it was measured is read before the pen goes near it. Constellation tracking stops there to measure, then plans the
@@ -1166,24 +1624,39 @@ def plan_hover(op: dict, *, base_from_page: np.ndarray, q_seed: np.ndarray, kin:
                 leg.axis = n0
         return legs + travel
 
-    traj = _solve(build, q_seed, kin, motion)
-    traj.info.update(op=op.get("id"), hover=True, **({"surface": True} if curved else {}))
+    extra_info: dict = {}
+    try:
+        traj = _solve(build, q_seed, kin, motion)
+    except PlanError:
+        if not free_yaw_fallback:
+            raise
+        traj = _solve(build, q_seed, kin, motion, free_yaw=True)
+        extra_info["free_yaw"] = True
+    traj.info.update(op=op.get("id"), hover=True, **({"surface": True} if curved else {}), **extra_info)
     return traj
 
 
 def plan_lift(*, q_seed: np.ndarray, direction: np.ndarray, distance_m: float, kin: Kinematics,
               motion: dict, speed_m_s: float | None = None, clearance_m: float = 0.0,
-              free_yaw: bool = False, free_yaw_after_m: float = 0.0) -> Trajectory:
+              free_yaw: bool = False, free_yaw_after_m: float = 0.0, gentle: bool = True) -> Trajectory:
     """Straight lift along `direction` (unit, base). Use approach.lift_m_s by default and keep the touchdown
-    budget through approach.lift_first_m of withdrawal, including any clearance already measured. With
+    budget through approach.lift_first_m of withdrawal, including any clearance already measured. `gentle=False`
+    skips that gentle start: the lift is a plain pen-up leg (corners.pen_up_m_s2, s_curve_s), for a buried tube
+    whose machine the relay confirms off (the session's _retract, ros/README.md section 4.4). With
     `free_yaw=True`, CLIK frees tool-axis yaw (5-DOF task) after `free_yaw_after_m` of lift (keeping the first
-    `free_yaw_after_m` strictly 6-DOF so the tip clears the skin without turning)."""
+    `free_yaw_after_m` strictly 6-DOF so the tip clears the skin without turning); that counts withdrawal, so it
+    holds with or without the gentle start."""
     seed = kin.fk(q_seed)
     d = np.asarray(direction, float) / np.linalg.norm(direction)
     return _solve(lambda scales: [_lift_leg(seed[:3, 3], seed[:3, :3], seed[:3, 3] + distance_m * d, motion,
                                             scales.get(_GROUP_LIFT, 1.0), speed_m_s=speed_m_s,
-                                            clearance_m=clearance_m)], q_seed, kin, motion,
+                                            clearance_m=clearance_m, gentle=gentle)], q_seed, kin, motion,
                   free_yaw=free_yaw, free_yaw_after_m=free_yaw_after_m)
+
+
+# A touch whose arm stands farther than this from its start travels there first. The CLIK takes a smaller gap up as it
+# settles; one just under a continuing stroke's start tolerance (1 mm) it overshot to 2.2 mm, and the plan was refused.
+TOUCH_JOIN_M = 0.0002
 
 
 def plan_touch(*, q_seed: np.ndarray, start_base_from_tcp: np.ndarray, direction: np.ndarray, max_travel_m: float,
@@ -1191,7 +1664,7 @@ def plan_touch(*, q_seed: np.ndarray, start_base_from_tcp: np.ndarray, direction
                speed_m_s: float | None = None, via: list | None = None, keep_contact_feed: bool = False) -> Trajectory:
     """Plan a guarded descent along `direction` (unit vector in the base frame).
 
-    Travel to the start through any `via` positions when position differs by more than the start tolerance
+    Travel to the start through any `via` positions when position differs by more than TOUCH_JOIN_M
     or orientation differs by more than 0.001 rad. Settle, then descend at touch.fast_m_s to touch.slow_above_m
     short of the prior (phase DESCEND). The slow leg uses touch.slow_m_s (or speed_m_s) with the lateral wiggle
     (phase TOUCH), up to max_travel_m in all. Without a prior the slow leg is capped at touch.search_m.
@@ -1214,7 +1687,7 @@ def plan_touch(*, q_seed: np.ndarray, start_base_from_tcp: np.ndarray, direction
         lateral = np.array([0.0, 1.0, 0.0]) - d[1] * d
     lateral /= np.linalg.norm(lateral)
     seed = kin.fk(q_seed)
-    far = (np.linalg.norm(seed[:3, 3] - start[:3, 3]) > motion["dispatch_drift"]["start_tolerance_m"]
+    far = (np.linalg.norm(seed[:3, 3] - start[:3, 3]) > TOUCH_JOIN_M
            or tl.rotation_angle(start[:3, :3] @ seed[:3, :3].T) > 1e-3)
 
     route = [np.asarray(v, float) for v in (via or [])] + [start[:3, 3]]
@@ -1272,7 +1745,11 @@ def guard_arm_time_s(traj: Trajectory) -> float | None:
 def to_knots(traj: Trajectory, rate_hz: float) -> Trajectory:
     """Resample to FollowJointTrajectory knots at rate_hz (50-100 Hz; JTC interpolates at 400 Hz). The last
     sample is always a knot, at rest."""
-    step = 1.0 / float(rate_hz)
+    rate = float(rate_hz)
+    if (isinstance(traj.info, dict) and traj.info.get("knot_rate_hz") == rate
+            and len(traj.t) >= 1 and float(traj.t[0]) == 0.0):
+        return traj
+    step = 1.0 / rate
     t = np.arange(0.0, traj.t[-1], step)
     if traj.t[-1] - t[-1] > 1e-9:
         t = np.append(t, traj.t[-1])

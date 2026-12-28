@@ -33,8 +33,8 @@ python3 "$ROOT/scripts/lib/tatbot_work.py" hook pre-commit-guard || exit 1
 
 # The run-log writer, its test, and the two documents describing it must keep
 # agreeing; cheap enough to verify on every commit that touches any of them.
-if staged 'scripts/lib/tatbot_runlog.py' 'scripts/lib/runlog.sh' \
-          'scripts/tests/test_runlog.py' 'docs/run_logs.md' 'AGENTS.md' | grep -q .; then
+if [[ -n "$(staged 'scripts/lib/tatbot_runlog.py' 'scripts/lib/runlog.sh' \
+          'scripts/tests/test_runlog.py' 'docs/run_logs.md' 'AGENTS.md')" ]]; then
   if command -v uvx >/dev/null 2>&1; then
     uvx --with pytest pytest -q "$ROOT/scripts/tests/test_runlog.py" || fail=1
   else

@@ -51,6 +51,72 @@ def _surface_digest(vertices: np.ndarray, faces: np.ndarray) -> str:
 
 
 @dataclass(frozen=True)
+class View:
+    """One clinical view: the skin it looks through, its spot there, and the poses that present it, best first."""
+
+    target: str
+    spot_m: np.ndarray
+    """The spot on the reference body at rest."""
+    poses: tuple[str, ...]
+    approach: str = "overhead"
+    """``lateral`` where the handpiece comes from the side, as at a standing leg or a seated shoulder."""
+
+
+@lru_cache(maxsize=1)
+def _load_views_at(root: Path) -> dict[str, View]:
+    views = {}
+    for name, row in json.loads((root / "config" / "inkmap" / "body-poses.views.json").read_text()).items():
+        spot, approach = np.array(row["spot_mm"]) / 1e3, row.get("approach", "overhead")
+        if isinstance(row["poses"], list):
+            views[name] = View(row["target"], spot, tuple(row["poses"]), approach)
+            continue
+        for side, mirror in (("left", 1), ("right", -1)):
+            views[f"{name}.{side}"] = View(f"{row['target']}.{side}", spot * [mirror, 1, 1],
+                                           tuple(row["poses"][side]), approach)
+    return views
+
+
+def load_views() -> dict[str, View]:
+    """Every view by name. The sheet gives a paired view's left spot; the right one is its mirror image."""
+    return _load_views_at(repo_root())
+
+
+def long_axis(point_m) -> np.ndarray:
+    """The body's own long axis at a point of the reference body at rest, a unit vector: shoulder to hand on an arm,
+    hip to foot on a leg, head to feet anywhere else. A scan plan's directions are measured from it."""
+    x, _, z = np.asarray(point_m, float)
+    if abs(x) <= 0.175 or z <= 0.28:    # not an arm: the legs of the body at rest hang straight down too
+        return np.array([0.0, 0.0, -1.0])
+    middle = load_body_rig().rest_vertices.mean(axis=1)
+    arm = middle[(middle[:, 0] * np.sign(x) > 0.175) & (middle[:, 2] > 0.28)]
+    near, far = (arm[np.abs(np.abs(arm[:, 0]) - reach) < 0.03].mean(axis=0) for reach in (0.25, 0.62))
+    return (far - near) / np.linalg.norm(far - near)
+
+
+def posed_joints(vertices, faces) -> dict[str, np.ndarray]:
+    """Where the skeleton's joints are inside a body of any pose and size whose skin is `vertices` (the rig's
+    topology, `faces`): each joint carried from the body at rest by the least-squares affine map of the skin round it."""
+    from tatbot_surface._rest_joints import REST_JOINTS_M
+
+    rest = load_body_rig().rest_vertices.reshape(-1, 3)
+    posed = np.asarray(vertices, float)[np.asarray(faces)].reshape(-1, 3)
+    out = {}
+    for name, joint in REST_JOINTS_M.items():
+        near = np.argpartition(np.linalg.norm(rest - joint, axis=1), 600)[:600]
+        fit, *_ = np.linalg.lstsq(np.c_[rest[near] - joint, np.ones(len(near))], posed[near], rcond=None)
+        out[name] = fit[3]
+    return out
+
+
+def axis_deg(point_m, normal, u, v) -> float:
+    """Which way the long axis at a rest point lies in a skin frame there (`u`, `v`, outward `normal`), in degrees
+    from `u` toward `v`."""
+    along = long_axis(point_m)
+    along = along - (along @ np.asarray(normal)) * np.asarray(normal)
+    return float(np.degrees(np.arctan2(along @ np.asarray(v), along @ np.asarray(u))))
+
+
+@dataclass(frozen=True)
 class PosedBody:
     vertices: np.ndarray
     """Canonical faces, shape ``(36108, 3, 3)``, in world Z-up metres."""
@@ -62,8 +128,6 @@ class PosedBody:
 class BodyRig:
     """One immutable identity-bound SOMA surface plus deterministic pose bytes."""
 
-    body_id: str
-    rig_id: str
     surface_sha256: str
     topology_sha256: str
     identity_sha256: str
@@ -178,8 +242,6 @@ def _load_body_rig_at(root: Path) -> BodyRig:
     pose_path = asset_root / str(catalog["pose_asset"].get("path", ""))
     poses = _load_pose_cache(pose_path, pose_ids, catalog, surface.faces)
     return BodyRig(
-        body_id=MODEL_ID,
-        rig_id=MODEL_ID,
         surface_sha256=REST_SURFACE_SHA256,
         topology_sha256=TOPOLOGY_SHA256,
         identity_sha256=catalog["identity_sha256"],
@@ -194,10 +256,6 @@ def _load_body_rig_at(root: Path) -> BodyRig:
 def load_body_rig() -> BodyRig:
     """Load the canonical browser/simulator reference rig with no fallback."""
     return _load_body_rig_at(repo_root())
-
-
-load_body_rig.cache_clear = _load_body_rig_at.cache_clear
-load_body_rig.cache_info = _load_body_rig_at.cache_info
 
 
 def _axis_quaternion(axis: int, degrees: float) -> np.ndarray:

@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import collections
 import json
+import math
 import re
 import sys
 import threading
@@ -62,6 +63,7 @@ SURFACE_S_MAX = 150        # the surface drawn on is bright and not strongly col
                            # alone: human skin of Monk tones 1-5 is S 19-77 in neutral light, 62-115 in warm, tone 6
                            # 118-147, a violet transfer on any of them S 44-100 (surface_colour, test_gauge)
 SURFACE_V_MIN = 45         # ... and not dark: Monk tones 1-9 are V 58-255, tone 10 (V 41) is not read
+SATURATED_CHANNEL_MIN = 250   # skin pixel saturated when every BGR/RGB channel >= 250 (uint8)
 # A small surface square to the pen (`near_m`: the probe body's top under the upright pen) is read along the pen's axis,
 # as its densest band this thick past the tip, when that band holds this share of what lies near the axis. From the
 # sides where the pen hides the top, that is mostly the body's wall, which runs along the pen: a plane through it read
@@ -101,6 +103,19 @@ def calibration_path(arm: str, role: str = "") -> Path:
     return camera_calibration("wrist-gauge", arm, role)
 
 
+@dataclass(frozen=True)
+class _PatchGeom:
+    """Exact pre-IRLS patch geometry recorded by `measure` so `skin_patch_stats` scores the identical pixel support."""
+    bounds: tuple[float, float, float, float]
+    behind: float
+    curved: bool
+    near_m: float | None = None
+    s_floor: float | None = None
+    plane_c: np.ndarray | None = None
+    plane_n: np.ndarray | None = None
+    roi_cropped: bool = False
+
+
 @dataclass
 class Frame:
     """One depth frame, in the colour camera's frame: the pen's points and the paper's plane (c, n toward the
@@ -112,6 +127,7 @@ class Frame:
     rms: float
     patch: np.ndarray | None = None
     core_m: float = 0.008   # CORE_M, or that past a wide end's radius: the skin left out about the foot of the tip
+    patch_geom: _PatchGeom | None = None
 
 
 def _points(depth_raw, meta: dict, shape) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -132,13 +148,24 @@ def _points(depth_raw, meta: dict, shape) -> tuple[np.ndarray, np.ndarray, np.nd
 
 
 def on_paper(depth_raw, meta: dict, frame: Frame, shape, within_m: float = 0.003, close_px: int = 9,
-             trim_px: int = 7) -> np.ndarray:
+             trim_px: int = 7, *, curved: bool = False, above_m: float = 0.005) -> np.ndarray:
     """The colour pixels whose depth puts them on this frame's paper (within within_m of its plane), the gaps
     between the depth's samples closed and the edges trimmed: the pen, the machine and the arm, whatever their
-    colour, and the depth's holes about them are not paper."""
+    colour, and the depth's holes about them are not paper.
+
+    With `curved=True` (a dome or limb where the surface curves away behind the tangent plane and pale skin can
+    drop depth), only foreground occluders standing more than `above_m` above the tangent plane along `frame.n`
+    are masked out so valid RGB pixels over the curved surface and depth dropouts are preserved."""
     import cv2
 
     pc, uc, vc = _points(depth_raw, meta, shape)
+    if curved:
+        occluder = ((pc - frame.c) @ frame.n) > above_m
+        mask = np.zeros(shape[:2], np.uint8)
+        mask[vc[occluder], uc[occluder]] = 1
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((close_px, close_px), np.uint8))
+        mask = cv2.dilate(mask, np.ones((trim_px, trim_px), np.uint8))
+        return ~mask.astype(bool)
     on = np.abs((pc - frame.c) @ frame.n) < within_m
     out = np.zeros(shape[:2], np.uint8)
     out[vc[on], uc[on]] = 1
@@ -335,16 +362,38 @@ def _roi_points(roi: _CurvedROI, depth_raw, color_bgr) -> tuple[np.ndarray, np.n
     return pc, uc, vc, mask[vc - cv0, uc - cu0]
 
 
+def _nozzle_mask(pc: np.ndarray, tip_cam: np.ndarray, axis_cam: np.ndarray) -> np.ndarray:
+    """Exclude the tapered pen/marker nozzle behind `tip_cam` (radius AXIS_M up to the tip, and radius
+    6 mm more than 3 mm behind the tip) without touching BODY_M boundaries or real skin outside CORE_M."""
+    dt = pc - tip_cam
+    st = dt @ axis_cam
+    ot2 = np.maximum(np.einsum("ij,ij->i", dt, dt) - st * st, 0.0)
+    return ((ot2 < AXIS_M * AXIS_M) & (st < 0.0)) | ((ot2 < 0.006 * 0.006) & (st < -0.003))
+
+
+def _needle_body_mask(pc, roi):
+    """Squared-distance needle body mask matching `_roi_masks` (including float rounding at BODY_M)."""
+    d = pc - roi.cone_end
+    s = d @ roi.axis_cam
+    off2 = np.maximum(np.einsum("ij,ij->i", d, d) - s * s, 0.0)
+    body = ((off2 < roi.body_radius * roi.body_radius) & (s < 0.001)) | _nozzle_mask(pc, roi.tip_cam, roi.axis_cam)
+    return s, off2, body
+
+
 def _roi_masks(pc, roi, cal):
     if roi.end_radius > 0.0:
         s, off = _along(pc, cal)
         return _on_pen(pc, s, off, cal), (off < roi.body_radius) & (s < 0.001)
     # Preserve the squared-distance cuts of the needle ROI, including their rounding.
-    d = pc - roi.cone_end
-    s = d @ roi.axis_cam
-    off2 = np.maximum(np.einsum("ij,ij->i", d, d) - s * s, 0.0)
+    s, off2, body = _needle_body_mask(pc, roi)
     pen = (off2 < AXIS_M * AXIS_M) & (s > CONE_M[0]) & (s < CONE_M[1]) & (pc[:, 2] < PEN_NEAR_M)
-    return pen, (off2 < roi.body_radius * roi.body_radius) & (s < 0.001)
+    return pen, body
+
+
+def _with_patch_geom(frame: Frame | None, geom: _PatchGeom) -> Frame | None:
+    if frame is not None:
+        frame.patch_geom = geom
+    return frame
 
 
 def _measure_curved_roi(depth_raw, color_bgr, meta: dict, cal: dict, fitted_pen: bool) -> Frame | None:
@@ -363,14 +412,21 @@ def _measure_curved_roi(depth_raw, color_bgr, meta: dict, cal: dict, fitted_pen:
     u0, u1, v0, v1 = _paper_box(bounds, cal, meta)
     margin = PAPER_BOX_PX * pixels
     box = (uc > u0 - margin) & (uc < u1 + margin) & (vc > v0 - margin) & (vc < v1 + margin)
-    q = _support(pc[paper & box & (pc[:, 2] > behind)], cal, True, None)
+    q, s_floor = _support(pc[paper & box & (pc[:, 2] > behind)], cal, True, None, return_floor=True)
     if len(q) < PAPER_MIN_POINTS * points:
         return None
     plane = _fit_plane(q)
     if plane is None:
         return None
     c, n, _, _ = plane
-    return _curved(pp, q, c, n, roi.tip_cam, CURVED_MIN_POINTS * points, CORE_M + roi.end_radius)
+    geom = _PatchGeom(
+        bounds=tuple(float(v) for v in bounds), behind=float(behind), curved=True, s_floor=s_floor,
+        plane_c=np.asarray(c, dtype=np.float64), plane_n=np.asarray(n, dtype=np.float64), roi_cropped=True,
+    )
+    return _with_patch_geom(
+        _curved(pp, q, c, n, roi.tip_cam, CURVED_MIN_POINTS * points, CORE_M + roi.end_radius, axis_cam=roi.axis_cam),
+        geom,
+    )
 
 
 def measure(depth_raw, color_bgr, meta: dict, cal: dict | None = None, curved: bool = False,
@@ -391,7 +447,10 @@ def measure(depth_raw, color_bgr, meta: dict, cal: dict | None = None, curved: b
     paper = surface_colour_bgr(color_bgr)[vc, uc]
     s, off = _along(pc, cal)
     pen = _on_pen(pc, s, off, cal)
-    paper &= ~((off < max(BODY_M, float(cal.get("body_radius_m") or 0.0))) & (s < 0.001))
+    body = (off < max(BODY_M, float(cal.get("body_radius_m") or 0.0))) & (s < 0.001)
+    if end_radius_m(cal) == 0.0 and "tip_cam_m" in cal and "axis_cam" in cal:
+        body = body | _nozzle_mask(pc, np.asarray(cal["tip_cam_m"], float), np.asarray(cal["axis_cam"], float))
+    paper &= ~body
     found = _pen_place(pc, uc, vc, pen, cal if fitted_pen else None, meta, PEN_MIN_POINTS * points)
     if found is None:
         return None
@@ -399,21 +458,32 @@ def measure(depth_raw, color_bgr, meta: dict, cal: dict | None = None, curved: b
     u0, u1, v0, v1 = _paper_box(bounds, cal, meta)
     margin = PAPER_BOX_PX * pixels
     box = (uc > u0 - margin) & (uc < u1 + margin) & (vc > v0 - margin) & (vc < v1 + margin)
-    q = pc[paper & box & (pc[:, 2] > behind)]
-    q = _support(q, cal, curved, near_m)
+    q, s_floor = _support(pc[paper & box & (pc[:, 2] > behind)], cal, curved, near_m, return_floor=True)
     if len(q) < PAPER_MIN_POINTS * points:
         return None
+    bounds_f = tuple(float(v) for v in bounds)
     if near_m is not None and "axis_cam" in cal and "tip_cam_m" in cal:
         square = _square(q, cal)
-        return None if square is None else Frame(pp, *square)
+        geom = _PatchGeom(bounds=bounds_f, behind=float(behind), curved=bool(curved), near_m=float(near_m),
+                          s_floor=s_floor, roi_cropped=False)
+        return None if square is None else Frame(pp, *square, patch_geom=geom)
     plane = _fit_plane(q)
     if plane is None:
         return None
     c, n, r, keep = plane
     if curved and "tip_cam_m" in cal:
-        return _curved(pp, q, c, n, np.asarray(cal["tip_cam_m"], float), CURVED_MIN_POINTS * points,
-                       CORE_M + end_radius_m(cal))
-    return Frame(pp, c, n, float(np.std(r[keep])))
+        geom = _PatchGeom(bounds=bounds_f, behind=float(behind), curved=True, near_m=near_m, s_floor=s_floor,
+                          plane_c=np.asarray(c, dtype=np.float64), plane_n=np.asarray(n, dtype=np.float64),
+                          roi_cropped=False)
+        axis_cam = np.asarray(cal["axis_cam"], float) if "axis_cam" in cal else None
+        return _with_patch_geom(
+            _curved(pp, q, c, n, np.asarray(cal["tip_cam_m"], float), CURVED_MIN_POINTS * points,
+                    CORE_M + end_radius_m(cal), axis_cam=axis_cam),
+            geom,
+        )
+    return Frame(pp, c, n, float(np.std(r[keep])), patch_geom=_PatchGeom(
+        bounds=bounds_f, behind=float(behind), curved=False, near_m=near_m, roi_cropped=False,
+    ))
 
 
 def end_radius_m(cal: dict | None) -> float:
@@ -494,7 +564,7 @@ def _paper_box(bounds, cal: dict, meta: dict):
     return min(u0, ut), max(u1, ut), min(v0, vt), max(v1, vt)
 
 
-def _wide_support(q, cal: dict, radius: float) -> np.ndarray:
+def _wide_support(q, cal: dict, radius: float, *, return_floor: bool = False):
     """Curved support for a wide end: a sphere of radius max(SUPPORT_M, CORE_M + radius + WIDE_BAND_M) centred on
     the near skin along the tool axis past the tip, keeping at least WIDE_BAND_M past the excluded core at both
     standard and elevated holds while still rejecting a mat standing below a raised holder."""
@@ -502,25 +572,29 @@ def _wide_support(q, cal: dict, radius: float) -> np.ndarray:
     pos = qs > 0.0
     q, qs, qoff = q[pos], qs[pos], qoff[pos]
     if not len(q):
-        return q
+        return (q, None) if return_floor else q
     sup = max(SUPPORT_M, CORE_M + radius + WIDE_BAND_M)
     in_band = qoff < sup
     s_floor = float(np.percentile(qs[in_band] if in_band.any() else qs, 10))
-    return q[np.hypot(qoff, np.abs(qs - s_floor)) < sup]
+    out = q[np.hypot(qoff, np.abs(qs - s_floor)) < sup]
+    return (out, s_floor) if return_floor else out
 
 
-def _support(q, cal: dict | None, curved: bool, near_m: float | None) -> np.ndarray:
+def _support(q, cal: dict | None, curved: bool, near_m: float | None, *, return_floor: bool = False):
     """The surface points the plane is fitted to: on a curved page the skin about the tip, not the mat beside a
     raised one; with near_m only those within it of the pen's axis through the tip (a small surface)."""
+    s_floor = None
     if cal is None or "tip_cam_m" not in cal:
-        return q
+        return (q, s_floor) if return_floor else q
     if curved:
         radius = end_radius_m(cal)
-        q = (_wide_support(q, cal, radius) if radius > 0.0 and "axis_cam" in cal
-             else q[np.linalg.norm(q - np.asarray(cal["tip_cam_m"], float), axis=1) < SUPPORT_M])
+        if radius > 0.0 and "axis_cam" in cal:
+            q, s_floor = _wide_support(q, cal, radius, return_floor=True)
+        else:
+            q = q[np.linalg.norm(q - np.asarray(cal["tip_cam_m"], float), axis=1) < SUPPORT_M]
     if near_m is not None and "axis_cam" in cal:
         q = q[_along(q, {**cal, "cone_end_cam_m": cal["tip_cam_m"]})[1] < near_m]
-    return q
+    return (q, s_floor) if return_floor else q
 
 
 def _square(q, cal: dict) -> tuple[np.ndarray, np.ndarray, float] | None:
@@ -545,6 +619,9 @@ SUPPORT_M = 0.040         # ... and reads only the surface within this of the ti
                           # and frames read 7-15 mm under one hold (2026-10-08)
 WIDE_BAND_M = 0.010       # a wide end's curved support reaches at least this far past its excluded core (CORE_M + end)
 RING_M = 0.012            # the skin about the tip (ring): this far out from what a curved frame leaves out
+CURVED_MIN_AXIS_COS = 0.259     # fitted plane normal must lie within 75 deg of the pen axis
+CURVED_MAX_QUAD_TURN_COS = 0.766  # quadric normal may turn at most 40 deg from its fitted plane normal
+CURVED_MAX_K0_M = 0.010         # quadric intercept k0 stays within the +-10 mm plane slab of its own fitted points
 
 
 def pool(depths, need: float = 0.6) -> np.ndarray:
@@ -560,7 +637,8 @@ def pool(depths, need: float = 0.6) -> np.ndarray:
     return np.round(np.where(n / len(depths) >= need, (low + high) / 2, np.float32(0))).astype(stack.dtype)
 
 
-def _curved(pen, paper, c, n, tip, min_points: float = CURVED_MIN_POINTS, core_m: float = CORE_M) -> Frame | None:
+def _curved(pen, paper, c, n, tip, min_points: float = CURVED_MIN_POINTS, core_m: float = CORE_M,
+            axis_cam: np.ndarray | None = None) -> Frame | None:
     """The surface under the tip as a quadric w = k0 + k1 a + k2 b + k3 a^2 + k4 ab + k5 b^2 over the plane (a, b, w
     along n), fitted to the plane's own points (the same box, the same rejection, max(0.8 mm, 3 MADs)) bar those within
     CORE_M of the foot of the tip. One plane through a frame's skin sits under a forearm's crest (2.5-3 mm under a
@@ -569,8 +647,13 @@ def _curved(pen, paper, c, n, tip, min_points: float = CURVED_MIN_POINTS, core_m
     whose five points agree to ~0.1 mm (2026-10-06's holds). Over the plane's support with the core left out it read
     the same 20 holds within +-0.35 mm (0.58 at most), their curvature under 10/m (a 40 mm forearm's is 25). On
     synthetic forearms it reads 0.13-0.19 mm short (a quadric misses the cylinder's quartic over that much of it): the
-    pen that much shallower. None with under `min_points` points (CURVED_MIN_POINTS at 1280x720). `core_m`: a wide
-    end's is CORE_M past its radius, the skin its ring hides and smears."""
+    pen that much shallower. None with under `min_points` points (CURVED_MIN_POINTS at 1280x720), when the fitted
+    plane normal tilts past 75 deg from `axis_cam` (edge-on wall/nozzle artifact) or the quadric normal turns
+    past 40 deg off that plane normal, when the inner ring (`core_m .. core_m + RING_M`) lacks support, or when
+    `|k0|` extrapolates past the plane slab. `core_m`: a wide end's is CORE_M past its radius, the skin its ring
+    hides and smears."""
+    if axis_cam is not None and abs(float(n @ axis_cam)) < CURVED_MIN_AXIS_COS:
+        return None
     foot = tip - float((tip - c) @ n) * n
     x = np.cross(n, [0.0, 1.0, 0.0] if abs(n[1]) < 0.9 else [1.0, 0.0, 0.0])
     x /= np.linalg.norm(x)
@@ -586,6 +669,9 @@ def _curved(pen, paper, c, n, tip, min_points: float = CURVED_MIN_POINTS, core_m
     # Weight and seed IRLS on the inner RING_M annulus past core_m: a quadric's Taylor remainder grows outward, and
     # unweighted outer-annulus points (or a pale mount edge inside SUPPORT_M) otherwise inflate MAD and pull k0 low.
     inner = r_ab < core_m + RING_M
+    min_inner = max(6, int(round(0.10 * min_points)))
+    if inner.sum() < min_inner:
+        return None
     sqrt_w = 1.0 / np.sqrt(1.0 + ((r_ab - core_m) / RING_M) ** 2)
     seed = inner if inner.sum() >= max(50, int(0.25 * min_points)) else np.ones_like(inner)
     keep = seed & (np.abs(w - np.median(w[seed])) < 0.004)
@@ -601,10 +687,14 @@ def _curved(pen, paper, c, n, tip, min_points: float = CURVED_MIN_POINTS, core_m
         r = w - design @ k
         mad_keep = keep & inner if (keep & inner).sum() >= 30 else keep
         keep = np.abs(r) < max(0.0008, 3.0 * 1.4826 * float(np.median(np.abs(r[mad_keep]))))
-    if keep.sum() < 2:
+    max_k0 = max(CURVED_MAX_K0_M, 0.6 * core_m)
+    if keep.sum() < 2 or (keep & inner).sum() < min_inner or abs(float(k[0])) > max_k0:
         return None
     normal = n - k[1] * x - k[2] * y
-    return Frame(pen, foot + k[0] * n, normal / np.linalg.norm(normal), float(np.std(r[keep])), pts[keep], core_m)
+    normal = normal / np.linalg.norm(normal)
+    if abs(float(normal @ n)) < CURVED_MAX_QUAD_TURN_COS:
+        return None
+    return Frame(pen, foot + k[0] * n, normal, float(np.std(r[keep])), pts[keep], core_m)
 
 
 def ring(frame: Frame, inner_m: float | None = None, outer_m: float | None = None) -> np.ndarray:
@@ -618,6 +708,341 @@ def ring(frame: Frame, inner_m: float | None = None, outer_m: float | None = Non
     d = frame.patch - frame.c
     lateral = np.linalg.norm(d - np.outer(d @ frame.n, frame.n), axis=1)
     return frame.patch[(lateral > inner_m) & (lateral < outer_m)]
+
+
+def _can_measure_skin_patch(depth_raw, color_bgr, meta: dict | None, cal: dict | None, frame: Frame | None, *,
+                            curved: bool = True) -> bool:
+    """Whether all real uint8 3-channel colour, 2-D depth, intrinsics, calibration, and fitted-plane fields are
+    present for skin stats."""
+    if color_bgr is None or depth_raw is None or frame is None or not isinstance(meta, dict) or not isinstance(cal, dict):
+        return False
+    color_arr, depth_arr = np.asarray(color_bgr), np.asarray(depth_raw)
+    if color_arr.ndim != 3 or color_arr.shape[2] != 3 or color_arr.dtype != np.uint8 or not color_arr.size:
+        return False
+    if depth_arr.ndim != 2 or not depth_arr.size:
+        return False
+    if not hasattr(frame, "c") or not hasattr(frame, "n"):
+        return False
+    try:
+        c = np.asarray(frame.c, dtype=np.float64)
+        n = np.asarray(frame.n, dtype=np.float64)
+    except (TypeError, ValueError):
+        return False
+    if c.shape != (3,) or n.shape != (3,) or not (np.all(np.isfinite(c)) and np.all(np.isfinite(n))):
+        return False
+    if float(np.linalg.norm(n)) <= 1e-6:
+        return False
+    cal_keys = {"cone_end_cam_m", "axis_cam", "tip_cam_m"} if curved else {"cone_end_cam_m", "axis_cam"}
+    return ({"depth_units_m", "intrinsics", "color_from_depth", "color_intrinsics"} <= meta.keys()
+            and cal_keys <= cal.keys())
+
+
+def _build_full_depth_grid(depth_shape: tuple[int, int], color_shape: tuple[int, int], meta: dict):
+    """Unclipped full-frame depth rays and camera parameters matching `measure(..., curved=False)`."""
+    di = meta["intrinsics"]
+    ck = np.asarray(meta["color_intrinsics"]["k"], dtype=np.float64)
+    ex = meta["color_from_depth"]
+    rot = np.asarray(ex["rotation"], dtype=np.float64).reshape(3, 3, order="F")
+    trans = np.asarray(ex["translation_m"], dtype=np.float64)
+    aligned_id = bool(
+        bool(meta.get("aligned_to_color"))
+        and depth_shape == color_shape
+        and np.allclose(rot, np.eye(3), atol=1e-7)
+        and np.allclose(trans, 0.0, atol=1e-7)
+        and np.isclose(di["fx"], ck[0, 0])
+        and np.isclose(di["fy"], ck[1, 1])
+        and np.isclose(di["ppx"], ck[0, 2])
+        and np.isclose(di["ppy"], ck[1, 2])
+    )
+    roi = (slice(0, depth_shape[0], 1), slice(0, depth_shape[1], 1))
+    vv, uu = np.mgrid[roi]
+    rays = np.stack(((uu - di["ppx"]) / di["fx"], (vv - di["ppy"]) / di["fy"], np.ones_like(uu, dtype=np.float64)),
+                    axis=-1)
+    return _CurvedROI(
+        depth_roi=roi, rays=rays, aligned_identity=aligned_id, rot_c_d=rot, trans_c_d=trans,
+        color_k=ck, depth_units_m=float(meta["depth_units_m"]), color_shape=color_shape,
+        u_grid=uu.astype(np.int32), v_grid=vv.astype(np.int32),
+        tip_cam=np.zeros(3), cone_end=np.zeros(3), axis_cam=np.array([0.0, 0.0, 1.0]),
+        end_radius=0.0, body_radius=BODY_M,
+    )
+
+
+def _patch_points_with_missing(roi: _CurvedROI, depth_raw, frame: Frame):
+    """Map every depth-grid ray in `roi` that either has valid gauge depth (0.04 < z < 0.40 m) or has missing/invalid
+    depth (z <= 0.04 m or non-finite, intersected with `frame`'s fitted plane) into the colour frame. Far valid depth
+    (z >= 0.40 m) stays excluded rather than being projected onto the skin plane."""
+    z_roi = np.asarray(depth_raw[roi.depth_roi], dtype=np.float32) * float(roi.depth_units_m)
+    finite = np.isfinite(z_roi)
+    valid = finite & (z_roi > 0.04) & (z_roi < 0.40)
+    missing = ~(finite & (z_roi > 0.04))
+    n_d = roi.rot_c_d.T @ np.asarray(frame.n, dtype=np.float64)
+    c_d = roi.rot_c_d.T @ (np.asarray(frame.c, dtype=np.float64) - roi.trans_c_d)
+    denom = roi.rays @ n_d
+    t_plane = np.divide(float(c_d @ n_d), denom, out=np.full(denom.shape, np.nan), where=np.abs(denom) > 1e-6)
+    on_plane = missing & np.isfinite(t_plane) & (t_plane > 0.04) & (t_plane < 0.40)
+    ok = valid | on_plane
+    if not np.any(ok):
+        return np.zeros((0, 3)), np.zeros(0, int), np.zeros(0, int), np.zeros(0, bool)
+    pts_d = roi.rays[ok] * np.where(valid, z_roi, t_plane)[ok, None]
+    pc = pts_d if roi.aligned_identity else (pts_d @ roi.rot_c_d.T + roi.trans_c_d)
+    valid_ok = valid[ok]
+    if roi.aligned_identity:
+        uc, vc = roi.u_grid[ok], roi.v_grid[ok]
+    else:
+        pos_z = np.isfinite(pc[:, 2]) & (pc[:, 2] > 1e-6)
+        if not np.any(pos_z):
+            return np.zeros((0, 3)), np.zeros(0, int), np.zeros(0, int), np.zeros(0, bool)
+        pc, valid_ok = pc[pos_z], valid_ok[pos_z]
+        k = roi.color_k
+        uc = np.round(k[0, 0] * pc[:, 0] / pc[:, 2] + k[0, 2]).astype(int)
+        vc = np.round(k[1, 1] * pc[:, 1] / pc[:, 2] + k[1, 2]).astype(int)
+    h, w = roi.color_shape
+    inside = (uc >= 0) & (uc < w) & (vc >= 0) & (vc < h)
+    return pc[inside], uc[inside], vc[inside], valid_ok[inside]
+
+
+def _curved_patch_mask(pc: np.ndarray, cal: dict, frame: Frame, *,
+                       s_floor: float | None = None,
+                       plane_c: np.ndarray | None = None,
+                       plane_n: np.ndarray | None = None,
+                       apply_curved_cuts: bool = True) -> np.ndarray:
+    """Support sphere, excluded core, and pre-IRLS height band matching `_support` + `_curved` for valid and
+    missing-depth rays alike."""
+    tip_cam = np.asarray(cal["tip_cam_m"], dtype=np.float64)
+    end_r = end_radius_m(cal)
+    if end_r > 0.0:
+        qs, qoff = _along(pc, {**cal, "cone_end_cam_m": cal["tip_cam_m"]})
+        sup = max(SUPPORT_M, CORE_M + end_r + WIDE_BAND_M)
+        if s_floor is None:
+            axis_cam = np.asarray(cal["axis_cam"], dtype=np.float64)
+            s_floor = float((np.asarray(frame.c, dtype=np.float64) - tip_cam) @ axis_cam)
+        support = (qs > 0.0) & (np.hypot(qoff, np.abs(qs - s_floor)) < sup)
+    else:
+        support = np.linalg.norm(pc - tip_cam, axis=1) < SUPPORT_M
+    if not apply_curved_cuts:
+        return support
+    n = np.asarray(frame.n if plane_n is None else plane_n, dtype=np.float64)
+    n_norm = float(np.linalg.norm(n))
+    if n_norm > 1e-12:
+        n = n / n_norm
+    c = np.asarray(frame.c if plane_c is None else plane_c, dtype=np.float64)
+    foot = tip_cam - float((tip_cam - c) @ n) * n
+    x = np.cross(n, [0.0, 1.0, 0.0] if abs(n[1]) < 0.9 else [1.0, 0.0, 0.0])
+    x /= np.linalg.norm(x)
+    y = np.cross(n, x)
+    d_foot = pc - foot
+    r_ab = np.hypot(d_foot @ x, d_foot @ y)
+    w = d_foot @ n
+    return support & (r_ab > float(getattr(frame, "core_m", CORE_M + end_r))) & (np.abs(w) < 0.010)
+
+
+def _skin_patch_bounds(pc, uc, vc, depth_ok, cal: dict, meta: dict,
+                       geom: _PatchGeom | None, points: float,
+                       roi: _CurvedROI | None = None) -> tuple[tuple[float, float, float, float], float] | None:
+    if geom is not None:
+        return geom.bounds, geom.behind
+    pc_ok = pc[depth_ok]
+    if isinstance(roi, _CurvedROI):
+        pen_valid = _roi_masks(pc_ok, roi, cal)[0]
+    else:
+        s_ok, off_ok = _along(pc_ok, cal)
+        pen_valid = _on_pen(pc_ok, s_ok, off_ok, cal)
+    found = _pen_place(pc_ok, uc[depth_ok], vc[depth_ok], pen_valid, cal, meta, PEN_MIN_POINTS * points)
+    return None if found is None else (found[1], found[2])
+
+
+def _skin_patch_s_floor(pc, uc, vc, color_bgr, depth_ok, in_patch, cal: dict, geom: _PatchGeom | None) -> float | None:
+    if geom is not None and geom.s_floor is not None:
+        return geom.s_floor
+    end_r = end_radius_m(cal)
+    if end_r <= 0.0:
+        return None
+    valid_box = depth_ok & in_patch
+    if not np.any(valid_box):
+        return None
+    vskin = surface_colour_bgr(color_bgr[vc[valid_box], uc[valid_box]])
+    if not np.any(vskin):
+        return None
+    return _wide_support(pc[valid_box][vskin], cal, end_r, return_floor=True)[1]
+
+
+def skin_patch_stats(depth_raw, color_bgr, meta: dict, cal: dict, frame: Frame, *,
+                     curved: bool = True) -> dict | None:
+    """Diagnostic shares over skin pixels (`surface_colour_bgr`) inside one gauge frame's patch:
+    - `saturated_share`: fraction of patch skin pixels with every BGR/RGB channel >= `SATURATED_CHANNEL_MIN` (250);
+    - `no_depth_share`: fraction of patch skin pixels with no valid depth (`depth <= 0.04 m`, non-finite, or zero),
+      located inside the patch by intersecting their pinhole rays with `frame`'s fitted surface plane.
+    Uses the pre-IRLS patch geometry recorded on `frame.patch_geom` when available (matching `measure` on both
+    curved and flat holds) and returns pixel counts and conditional shares, or None when unavailable or empty."""
+    if not _can_measure_skin_patch(depth_raw, color_bgr, meta, cal, frame, curved=curved):
+        return None
+    geom = getattr(frame, "patch_geom", None)
+    geom = geom if isinstance(geom, _PatchGeom) and geom.curved == bool(curved) else None
+    use_curved_roi = bool(curved and "tip_cam_m" in cal and (geom is None or geom.roi_cropped))
+    roi = (_cached_curved_roi(depth_raw.shape[:2], color_bgr.shape[:2], meta, cal) if use_curved_roi
+           else _build_full_depth_grid(depth_raw.shape[:2], color_bgr.shape[:2], meta))
+    pc, uc, vc, depth_ok = _patch_points_with_missing(roi, depth_raw, frame)
+    if not len(pc):
+        return None
+    points, pixels = _frame_scale(depth_raw, color_bgr)
+    if use_curved_roi and roi.end_radius == 0.0:
+        _, _, body = _needle_body_mask(pc, roi)
+    else:
+        s_all, off_all = _along(pc, cal)
+        body = (off_all < max(BODY_M, float(cal.get("body_radius_m") or 0.0))) & (s_all < 0.001)
+        if end_radius_m(cal) == 0.0 and "tip_cam_m" in cal and "axis_cam" in cal:
+            body = body | _nozzle_mask(pc, np.asarray(cal["tip_cam_m"], float), np.asarray(cal["axis_cam"], float))
+    located = _skin_patch_bounds(pc, uc, vc, depth_ok, cal, meta, geom, points, roi=roi if use_curved_roi else None)
+    if located is None:
+        return None
+    u0, u1, v0, v1 = _paper_box(located[0], cal, meta)
+    margin = PAPER_BOX_PX * pixels
+    in_patch = (~body & (uc > u0 - margin) & (uc < u1 + margin)
+                & (vc > v0 - margin) & (vc < v1 + margin) & (pc[:, 2] > located[1]))
+    square_fit = bool(geom is not None and geom.near_m is not None and "axis_cam" in cal and "tip_cam_m" in cal)
+    if curved:
+        s_floor = _skin_patch_s_floor(pc, uc, vc, color_bgr, depth_ok, in_patch, cal, geom)
+        in_patch &= _curved_patch_mask(
+            pc, cal, frame, s_floor=s_floor,
+            plane_c=None if geom is None else geom.plane_c,
+            plane_n=None if geom is None else geom.plane_n,
+            apply_curved_cuts=not square_fit,
+        )
+    if geom is not None and geom.near_m is not None and "tip_cam_m" in cal:
+        in_patch &= _along(pc, {**cal, "cone_end_cam_m": cal["tip_cam_m"]})[1] < geom.near_m
+    if not np.any(in_patch):
+        return None
+    pix = color_bgr[vc[in_patch], uc[in_patch]]
+    skin = surface_colour_bgr(pix)
+    n_skin = int(skin.sum())
+    if not n_skin:
+        return None
+    sat = np.all(pix[skin] >= SATURATED_CHANNEL_MIN, axis=-1)
+    no_depth = ~depth_ok[in_patch][skin]
+    n_sat, n_nod = int(sat.sum()), int(no_depth.sum())
+    n_sat_nod = int((sat & no_depth).sum())
+    n_unsat = n_skin - n_sat
+    n_unsat_nod = n_nod - n_sat_nod
+    return {
+        "skin_px": n_skin, "saturated_px": n_sat, "no_depth_px": n_nod,
+        "no_depth_saturated_px": n_sat_nod, "no_depth_unsaturated_px": n_unsat_nod,
+        "saturated_share": n_sat / n_skin, "no_depth_share": n_nod / n_skin,
+        "no_depth_saturated_share": (n_sat_nod / n_sat) if n_sat else None,
+        "no_depth_unsaturated_share": (n_unsat_nod / n_unsat) if n_unsat else None,
+    }
+
+
+def hold_skin_stats(shots, frames: list, cal: dict, *, curved: bool = True) -> dict | None:
+    """Pool `skin_patch_stats` pixel counts across one gauge hold's measured frames; None when none can be scored."""
+    if not isinstance(shots, (list, tuple)) or len(shots) < 3 or not isinstance(frames, (list, tuple)):
+        return None
+    colors, depths, meta = shots[0], shots[1], shots[2]
+    if not isinstance(colors, (list, tuple)) or not isinstance(depths, (list, tuple)):
+        return None
+    if not (len(colors) == len(depths) == len(frames)):
+        return None
+    totals = {"skin_px": 0, "saturated_px": 0, "no_depth_px": 0,
+              "no_depth_saturated_px": 0, "no_depth_unsaturated_px": 0}
+    for color, depth, frame in zip(colors, depths, frames, strict=True):
+        if frame is None:
+            continue
+        row = skin_patch_stats(depth, color, meta, cal, frame, curved=curved)
+        if row is not None:
+            for key in totals:
+                totals[key] += row[key]
+    n_skin = totals["skin_px"]
+    if not n_skin:
+        return None
+    n_sat, n_nod = totals["saturated_px"], totals["no_depth_px"]
+    n_unsat = n_skin - n_sat
+    return {
+        **totals,
+        "saturated_share": n_sat / n_skin,
+        "no_depth_share": n_nod / n_skin,
+        "no_depth_saturated_share": (totals["no_depth_saturated_px"] / n_sat) if n_sat else None,
+        "no_depth_unsaturated_share": (totals["no_depth_unsaturated_px"] / n_unsat) if n_unsat else None,
+    }
+
+
+def _parse_int_id(value) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, np.integer)):
+        out = int(value)
+        return out if out >= 0 else None
+    if isinstance(value, (float, np.floating)):
+        try:
+            f = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return int(f) if math.isfinite(f) and f.is_integer() and f >= 0.0 else None
+    if isinstance(value, str):
+        try:
+            out = int(value.strip())
+        except (TypeError, ValueError):
+            return None
+        return out if out >= 0 else None
+    return None
+
+
+def _parse_finite_share(value) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return out if math.isfinite(out) and 0.0 <= out <= 1.0 else None
+
+
+def skin_stats(entries: list[dict]) -> list[dict]:
+    """Per-setup roll-up of gauge holds' skin saturation and missing-depth shares, keeping each touch's last read
+    and skipping malformed rows."""
+    if not isinstance(entries, (list, tuple)):
+        return []
+    by_setup: dict[int, dict[int, dict]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        sat = _parse_finite_share(entry.get("skin_saturated_share"))
+        nod = _parse_finite_share(entry.get("skin_no_depth_share"))
+        if sat is None or nod is None:
+            continue
+        setup = _parse_int_id(entry.get("setup_index"))
+        touch = _parse_int_id(entry.get("touch"))
+        if setup is None or touch is None:
+            continue
+        by_setup.setdefault(setup, {})[touch] = {
+            "touch": touch,
+            "skin_saturated_share": round(sat, 4),
+            "skin_no_depth_share": round(nod, 4),
+        }
+    out = []
+    for setup in sorted(by_setup):
+        holds = [by_setup[setup][k] for k in sorted(by_setup[setup])]
+        out.append({
+            "setup_index": setup, "holds": holds,
+            "max_saturated_share": max(h["skin_saturated_share"] for h in holds),
+            "max_no_depth_share": max(h["skin_no_depth_share"] for h in holds),
+        })
+    return out
+
+
+def skin_summary_lines(entries: list[dict]) -> list[str]:
+    """One concise console line per set-up summarizing its gauge holds' saturated and missing-depth skin shares, e.g.
+    `wrist gauge skin (diagnostic): setup=0 holds=4 sat=t0:47.8%,t1:56.6%,t2:18.2%,t3:48.5% (max=56.6%)
+    no_depth=t0:10.3%,t1:42.9%,t2:28.2%,t3:70.3% (max=70.3%)`."""
+    lines = []
+    for row in skin_stats(entries):
+        holds = row["holds"]
+        sat_s = ",".join(f"t{h['touch']}:{100.0 * h['skin_saturated_share']:.1f}%" for h in holds)
+        nod_s = ",".join(f"t{h['touch']}:{100.0 * h['skin_no_depth_share']:.1f}%" for h in holds)
+        lines.append(
+            f"wrist gauge skin (diagnostic): setup={row['setup_index']} holds={len(holds)} "
+            f"sat={sat_s} (max={100.0 * row['max_saturated_share']:.1f}%) "
+            f"no_depth={nod_s} (max={100.0 * row['max_no_depth_share']:.1f}%)"
+        )
+    return lines
 
 
 def load_snapshot(npz: Path, cal: dict | None = None) -> Frame | None:
@@ -704,6 +1129,78 @@ def pen_confirmed(ex) -> bool:
             return True
     return any(
         read.get("pen_seen", True) for read in (getattr(ex, "page_record", None) or {}).get("gauge", ()))
+
+
+def _rotvec_from_matrix(rot: np.ndarray) -> np.ndarray:
+    """Axis-angle rotation vector (rad) for a 3x3 rotation matrix."""
+    cos_a = float(np.clip((np.trace(rot) - 1.0) * 0.5, -1.0, 1.0))
+    angle = float(np.arccos(cos_a))
+    if angle < 1e-9:
+        return np.zeros(3, float)
+    axis = np.array([rot[2, 1] - rot[1, 2], rot[0, 2] - rot[2, 0], rot[1, 0] - rot[0, 1]], float)
+    norm = float(np.linalg.norm(axis))
+    return np.zeros(3, float) if norm < 1e-12 else axis * (angle / norm)
+
+
+def pnp_camera_turn(
+    bgr: np.ndarray,
+    meta: dict,
+    corners_base: dict[int, np.ndarray],
+    fk_base_from_camera: np.ndarray,
+    *,
+    tip_cam_m: np.ndarray | None = None,
+    tcp_base: np.ndarray | None = None,
+    max_rms_px: float = 2.5,
+    max_turn_rad: float | None = None,
+) -> tuple[np.ndarray, dict] | None:
+    """Solve depth-camera orientation turn relative to FK via constellation sticker PnP.
+
+    When >=2 known constellation stickers are visible in a gauge hold's colour frame with clean
+    reprojection (<= `max_rms_px`), returns `(turn_cam_rad, info)` where `turn_cam_rad` is the
+    small camera-frame rotation aligning FK's depth camera to PnP's, bounded by `max_turn_rad`
+    (default `curved.MAX_CAMERA_TILT_RAD`). Returns None if PnP fails or exceeds bounds.
+    """
+    from tatbot_session import closeup
+    from tatbot_session import curved as surface
+
+    ci = (meta or {}).get("color_intrinsics") or {}
+    cfd = (meta or {}).get("color_from_depth") or {}
+    if not ci or not cfd or not corners_base or len(corners_base) < 2:
+        return None
+    res = closeup.pnp_pose(
+        bgr,
+        np.asarray(ci["k"], float).reshape(3, 3),
+        np.asarray(ci["coeffs"], float),
+        corners_base,
+        np.eye(4),
+        dist_model=str(ci.get("model", "inverse_brown_conrady")),
+        min_markers=2,
+        max_rms_px=max_rms_px,
+    )
+    if res is None:
+        return None
+    base_from_color, info = res
+    t_cd = np.eye(4, dtype=float)
+    t_cd[:3, :3] = np.asarray(cfd["rotation"], float).reshape(3, 3).T
+    t_cd[:3, 3] = np.asarray(cfd.get("translation_m", cfd.get("translation")), float)
+    base_from_depth = base_from_color @ t_cd
+    r_fk = np.asarray(fk_base_from_camera, float)[:3, :3]
+    turn = _rotvec_from_matrix(r_fk.T @ base_from_depth[:3, :3])
+    limit = surface.MAX_CAMERA_TILT_RAD if max_turn_rad is None else float(max_turn_rad)
+    angle = float(np.linalg.norm(turn))
+    if angle > limit:
+        return None
+    out_info = {
+        "stickers": info["stickers"],
+        "rms_px": info["rms_px"],
+        "turn_deg": round(float(np.degrees(angle)), 3),
+        "turn_cam_rad": [round(float(v), 6) for v in turn],
+    }
+    if tip_cam_m is not None and tcp_base is not None:
+        tip_pnp = base_from_depth[:3, :3] @ np.asarray(tip_cam_m, float) + base_from_depth[:3, 3]
+        delta = tip_pnp - np.asarray(tcp_base, float)[:3, 3]
+        out_info["tip_pnp_minus_tcp_m"] = [round(float(v), 5) for v in delta]
+    return turn, out_info
 
 
 class WristGauge:
@@ -797,19 +1294,32 @@ class WristGauge:
             further.append({"view": view, "camera": other, "shots": seen, "frames": got, "heights_m": hs, "used": used,
                             "off_m": off, "left_out": why, "limit_m": limit})
         heights = joined
-        normal, patch, spread = np.asarray(prior, float)[:3, 2], np.zeros((0, 3)), 0.0
+        normal, patch, spread, pnp_info, hand_eye_turned = (
+            np.asarray(prior, float)[:3, 2], np.zeros((0, 3)), 0.0, None, False,
+        )
         if curved:   # the skin's own normal under the tip, and the skin about it
-            # the session camera's calibrated turn (gauge turn), else None; a further camera's frames at its CAD pose
-            normal, patch, spread = self._skin(q, tcp, steady, frames, cal)
+            # precedence: calibrated wrist-turn, else hand-eye mount_from_camera, else sticker PnP turn, else CAD
+            normal, patch, spread, pnp_info, hand_eye_turned = self._skin(q, tcp, steady, frames, cal, shots=shots)
         # the skin's point down the pen's axis, where the needle comes down and the reading follows the tip
         # (inspect.tip_on_print): the heights run along the skin's normal, so the axis meets it that over the slant
         axis = np.asarray(tcp, float)[:3, 2]
         axis = -axis if float(normal @ axis) > 0.0 else axis   # toward the skin, either way along the pen
         slant = max(-float(normal @ axis), ins.AXIS_MIN_COS)
         point = np.asarray(tcp, float)[:3, 3] + float(np.median(heights)) / slant * axis
+        skin_diag = self._skin_diag(steady, shots, frames, cal, further, curved)
         return GaugeRead(heights, point, normal, patch, (shots, frames, cal), tuple(further), pen_seen=not unseen,
                          motion_heights_m=observed if len(observed) != len(heights) else None, normal_spread_rad=spread,
-                         by=by)
+                         by=by,
+                         skin_saturated_share=None if skin_diag is None else skin_diag["saturated_share"],
+                         skin_no_depth_share=None if skin_diag is None else skin_diag["no_depth_share"],
+                         pnp_turn=pnp_info, hand_eye_turned=hand_eye_turned)
+
+    @staticmethod
+    def _skin_diag(steady, shots, frames: list, cal: dict, further: list, curved: bool) -> dict | None:
+        """Diagnostic skin saturation and missing-depth shares over the frames that read this hold."""
+        if steady is not None and further:
+            return hold_skin_stats(further[0]["shots"], further[0]["frames"], further[0]["view"]["cal"], curved=curved)
+        return hold_skin_stats(shots, frames, cal, curved=curved)
 
     @staticmethod
     def _steady(others, session: dict, limit: float):
@@ -846,20 +1356,41 @@ class WristGauge:
         return (steady, (view["role"], apart), hs, height_record(hs, curved=True),
                 [o for o in others if o[0] is not view], [entry])
 
-    def _skin(self, q, tcp, steady, frames, cal: dict):
-        """(the skin's normal under the tip, the skin about it, the frames' normals' largest angle from it) of a
-        curved hold: from the session camera's `frames`, its gauge `cal` and calibrated turn, or from the `steady`
-        further camera's (_read_by) at its CAD pose."""
+    def _skin(self, q, tcp, steady, frames, cal: dict, *, shots=None):
+        """(the skin's normal under the tip, the skin about it, the frames' normals' largest angle from it, pnp_info,
+        hand_eye_turned) of a curved hold.
+
+        Orientation precedence (highest first):
+        1. Explicit calibrated `wrist-turn` applied to the session camera's CAD pose.
+        2. Calibrated hand-eye `cal['mount_from_camera']` via `<arm>/tool_mount` FK (session or steady camera),
+           applied uniformly regardless of sticker visibility (`hand_eye_turned=True`).
+        3. Sticker-anchored `pnp_camera_turn` on the session camera's CAD pose when >=2 stickers decode.
+        4. Uncalibrated URDF CAD pose (surface fit's `camera_tilt` compensates across holds).
+        """
         from tatbot_session import curved as surface
         from tatbot_session import inspect as ins
 
         seen, cal, turn, frame = ((frames, cal, surface.load_turn(self.ex.arm), ins.camera_frame(self.ex.arm))
                                   if steady is None else (steady[1], steady[0]["cal"], None, steady[0]["frame"]))
-        base_from_camera = self.ex.kin.frame(q, frame)
+        pnp_info, hand_eye_turned = None, False
+        he_pose = (None if turn is not None
+                   else surface.hand_eye_camera_pose(self.ex.kin, getattr(self.ex, "arm", ""), q, cal, tcp=tcp))
+        if he_pose is not None:
+            base_from_camera, hand_eye_turned = he_pose, True
+        else:
+            base_from_camera = self.ex.kin.frame(q, frame)
+            if steady is None and turn is None and shots is not None and shots[0]:
+                corners_fn = getattr(self.ex, "_constellation_corners_base", None)
+                corners = corners_fn() if callable(corners_fn) else None
+                if corners:
+                    anchored = pnp_camera_turn(shots[0][0], shots[2], corners, base_from_camera,
+                                               tip_cam_m=cal.get("tip_cam_m"), tcp_base=tcp)
+                    if anchored is not None:
+                        turn, pnp_info = anchored
         normals = np.array([surface.surface_normal_base(f, base_from_camera, turn) for f in seen if f is not None])
         normal = normals.mean(axis=0) / np.linalg.norm(normals.mean(axis=0))   # every frame's, not the first's
         patch = np.concatenate([surface.hold_patch(f, cal, base_from_camera, tcp, turn) for f in seen if f is not None])
-        return normal, patch, float(np.arccos(np.clip(normals @ normal, -1.0, 1.0)).max())
+        return normal, patch, float(np.arccos(np.clip(normals @ normal, -1.0, 1.0)).max()), pnp_info, hand_eye_turned
 
     @staticmethod
     def _why_none(shots, cal: dict) -> str:

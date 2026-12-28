@@ -1,0 +1,22 @@
+# The arm node's light service: the lamps config/lights.json gives this node rules for, each shown the look
+# those rules choose (scripts/lib/tatbot_light_service.py, docs/lights.md). Installed and restarted by
+# `tatbot ros deploy` (sudo); @USER@ and @HOME@ are filled at install. It runs beside the drawing stack and
+# outlives it: `tatbot ros down` leaves it up. The system interpreter, for python3-dbus (BlueZ).
+[Unit]
+Description=tatbot light service (the lamps this node drives)
+After=bluetooth.service
+Wants=bluetooth.service
+
+[Service]
+Type=simple
+User=@USER@
+ExecStart=/usr/bin/python3 @HOME@/tatbot-ros/repo/scripts/lib/tatbot_light_service.py
+# SIGTERM: it darkens its lamps and exits 0. Exit 3: config/lights.json gives this node no lamp with rules,
+# a configuration answer and not a failure, so the unit rests.
+TimeoutStopSec=10
+Restart=on-failure
+RestartSec=5
+SuccessExitStatus=3
+
+[Install]
+WantedBy=multi-user.target

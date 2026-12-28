@@ -344,6 +344,14 @@ def run(args) -> int:
     try:
         sweep.equip(cal, fix, load_motion())
         touched = program.touched_fix(cal, fix, tool.tool_id, camera_height=ball_height)
+        ink_mode = ((getattr(tool, "raw", None) or {}).get("ink") or {}).get("mode", "none")
+        if touched is fix and ink_mode in ("cartridge", "none"):
+            try:
+                prev = station.load_touch(args.arm)
+            except station.StaleStationError:
+                prev = None
+            if prev is not None and prev.tool_id:
+                touched = program.touched_fix(cal, fix, prev.tool_id, camera_height=ball_height, tcp_m=prev.tcp_m)
         serial, frame, gauge_path = program.wrist_camera(repo, args.arm, args.camera)
         touch = None if touched is fix else station.load_touch(args.arm)
         if refused := start_refusal(touched, fix, touch, gauge_path, tool.tool_id, ball_height):

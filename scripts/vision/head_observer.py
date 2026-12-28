@@ -8,6 +8,7 @@ SE(3) alignment, SE(3) smoothing, and fd-1 protocol isolation) and holds no moti
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -27,6 +28,7 @@ MODEL_SPEC = REPO / 'config/pose-models/mediapipe-face-v1.json'
 RIGID_IDS = (1, 4, 6, 168, 197, 195, 5, 33, 133, 362, 263, 10, 151, 9, 8, 107, 336, 50, 280)
 MIN_LANDMARKS = 8
 MAX_FIT_RMS_M = 0.015
+MAX_CONSECUTIVE_RMS_LOSSES = 10
 DEFAULT_SIGMA_M = 0.0012
 DEFAULT_SIGMA_RAD = 0.008
 ROTATIONS = (None, cv2.ROTATE_90_COUNTERCLOCKWISE, cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_180)
@@ -176,6 +178,9 @@ class LiveHead:
         self.arm_states: list[dict] = []
         self._last_rot: int | None = cv2.ROTATE_90_COUNTERCLOCKWISE
         self._ref_head_pts: dict[int, np.ndarray] | None = None
+        self._rms_losses = 0
+        self._idle_misses = 0
+        self._search_idx = 0
         from live_inputs import capture
 
         self.capture_reader = capture
@@ -210,9 +215,16 @@ class LiveHead:
         return pose, rms
 
     def _detect_in_image(self, image: np.ndarray) -> np.ndarray | None:
-        rois = [self.roi_frac] if self.roi_frac is not None else (
-            [self._track_roi, *SEARCH_ROIS] if self._track_roi is not None else list(SEARCH_ROIS)
-        )
+        if self.roi_frac is not None:
+            rois = [self.roi_frac]
+        elif self._track_roi is not None:
+            rois = [self._track_roi, *SEARCH_ROIS]
+        elif self._idle_misses == 0:
+            rois = list(SEARCH_ROIS)
+        else:
+            # Scene is empty: probe one search tile per turn (~6x less idle CPU) while sweeping all tiles.
+            rois = [SEARCH_ROIS[self._search_idx % len(SEARCH_ROIS)]]
+            self._search_idx += 1
         for roi in rois:
             x0, y0, x1, y1 = _crop_bounds(image.shape[:2], roi)
             crop = image[y0:y1, x0:x1]
@@ -221,8 +233,10 @@ class LiveHead:
                 uv_full = unrotate_pixels(uv_rot, code, crop.shape[:2], (x0, y0))
                 if self.roi_frac is None:
                     self._track_roi = _track_roi_from_uv(uv_full, image.shape[:2])
+                self._idle_misses = 0
                 return uv_full
         self._track_roi = None
+        self._idle_misses += 1
         return None
 
     def head(self, frame: dict, root_from_camera: np.ndarray) -> dict:
@@ -246,7 +260,12 @@ class LiveHead:
         except ValueError as error:
             return self._lost(str(error))
         if rms > MAX_FIT_RMS_M:
+            self._rms_losses += 1
+            if self._rms_losses >= MAX_CONSECUTIVE_RMS_LOSSES:
+                self._ref_head_pts = None
+                self._rms_losses = 0
             return self._lost(f'rigid fit rms {rms * 1000:.1f} mm exceeds limit')
+        self._rms_losses = 0
         world_from_head = self.smooth(root_from_camera @ cam_from_head)
         kept_pts = pts_cam[keep] @ root_from_camera[:3, :3].T + root_from_camera[:3, 3]
         return {
@@ -254,7 +273,7 @@ class LiveHead:
             'capture_ns': int(frame['timestamp_ns']),
             'world_from_head': np.round(world_from_head, 6).tolist(),
             'translation_sigma_m': round(max(DEFAULT_SIGMA_M, rms), 6),
-            'rotation_sigma_rad': DEFAULT_SIGMA_RAD,
+            'rotation_sigma_rad': round(max(DEFAULT_SIGMA_RAD, rms / 0.05), 6),
             'fit_rms_m': round(rms, 6),
             'landmark_count': int(keep.sum()),
             'on_arm_count': int(robot.sum()),
@@ -298,6 +317,7 @@ class LiveHead:
 def main():
     from view_assets import read
 
+    cv2.setNumThreads(int(os.environ.get('TATBOT_CV_THREADS', '1')))
     if sys.argv[1] == '--audit':
         report = rgbd_observer.audit_model(json.loads(MODEL_SPEC.read_text()), sys.argv[2])
         print(json.dumps(report, indent=1))

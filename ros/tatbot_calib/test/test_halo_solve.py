@@ -100,9 +100,11 @@ def test_a_side_radius_per_pair_axis_takes_the_arms_give_and_the_midpoints_keep_
 
 
 def test_a_route_past_the_palette_camera_is_caught_and_one_beside_the_ball_is_not():
+    from palette_fixtures import V9
+
     base_from_palette = np.eye(4)
     base_from_palette[:3, 3] = [0.221, -0.264, 0.0656]          # the ball 55.6 mm over the rail tops
-    zones = station.parts(base_from_palette)
+    zones = station.parts(base_from_palette, palette_urdf=V9)
     ball = base_from_palette[:3, 3] + [0.0, 0.0, 0.0556]
     rotation = halo.tool_pose(np.zeros(3), math.radians(30.0))[:3, :3]
     here = ball + [0.0, 0.0, 0.035]

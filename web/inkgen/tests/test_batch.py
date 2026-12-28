@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 
 import pytest
-from batch import (  # noqa: E402
+from batch import (
     BatchError,
     ConversionRefusedError,
     Job,
@@ -19,7 +19,7 @@ from batch import (  # noqa: E402
     plan_items,
     replan,
 )
-from contracts import GenerationSettings  # noqa: E402
+from contracts import GenerationSettings
 
 SETTINGS = GenerationSettings(model="test/model", model_revision="a" * 40, steps=2, width=128, height=128)
 SUBJECTS = ["a heron", "a fern", "a koi"]
@@ -625,7 +625,7 @@ def _post_server(respond):
     import threading
 
     class Handler(http.server.BaseHTTPRequestHandler):
-        def do_POST(self):  # noqa: N802 - the http.server hook name
+        def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             status, payload = respond(body)
             encoded = json.dumps(payload).encode()

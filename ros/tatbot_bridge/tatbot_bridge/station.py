@@ -6,11 +6,12 @@ import datetime as dt
 import hashlib
 import json
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
 import numpy as np
-from tatbot_motion import rinse, station
+from tatbot_motion import probe_geometry, rinse, station
 
 from tatbot_bridge import capture as register
 
@@ -21,8 +22,54 @@ class UnmeasuredError(RuntimeError):
     """The station cannot be measured now."""
 
 
-def observe(repo: Path, arm: str, shots: int, run_dir: Path, registration_path, *, camera=None):
-    """Measure the palette in the arm's base from at least `shots` D555 captures.
+class PaletteMismatchError(UnmeasuredError):
+    """Positive evidence of a conflicting or ambiguous fixture. Never treat this as a hidden tag."""
+
+
+def _check_palette(seen, expected, inventory):
+    ids = [int(d.tag_id) for d in seen]
+    for name in station.PALETTE_TARGETS:
+        target = inventory.target(name)
+        matches = [i for i in ids if i in target.ids]
+        if matches and (name != expected.name or len(matches) > 1):
+            raise PaletteMismatchError(f"expected one {expected.name} tag {expected.ids}, saw {name} {matches}. "
+                                       "Check the fitted palette and tag against the inventory.")
+
+
+def _identity(target, seat, urdf):
+    identity = {"target": target.name, "ids": list(target.ids), "family": target.family,
+                "edge_m": target.edge_m, "seat": seat.tolist()}
+    profile = probe_geometry.read(urdf)
+    if profile:
+        if identity != profile["palette"]:
+            raise PaletteMismatchError("measured probe belongs to another palette tag or seat")
+        identity["probe_m"] = profile["ball_m"]
+    return identity
+
+
+def installed_identity(repo: Path):
+    """Recheck the model and tag seat when a calibration consumes a station record."""
+    register._lib(repo)
+    from fiducials import load_inventory
+
+    urdf = station.fitted_palette_urdf(repo)
+    target = load_inventory(repo / "config/fiducials.json").target(station.palette_target(urdf))
+    return _identity(target, station.palette_from_tag(urdf, require_confirmed=True), urdf)
+
+
+def _save_observation(run_dir, i, shot, save_depth):
+    if i == 0:
+        cv2.imwrite(str(run_dir / "overhead.jpg"), shot["image"], [cv2.IMWRITE_JPEG_QUALITY, 95])
+    if save_depth and shot.get("depth_m") is not None:
+        k, dist = register.k_dist(register.intrinsics_of(shot["metadata"]))
+        np.savez_compressed(run_dir / f"depth-{i}.npz", depth_m=shot["depth_m"], k=k, dist=dist,
+                            stamp_ns=shot["stamp_ns"])
+
+
+def observe(repo: Path, arm: str, shots: int, run_dir: Path, registration_path, *, camera=None, save_depth=False,
+            hover=False):
+    """Measure the palette in the arm's base from at least `shots` D555 captures. `hover`: for a run that touches
+    nothing, a measured probe whose two ranges disagree is placed at the higher one (measured_poses).
 
     Continue up to `3 * shots` until `max(2, shots // 2)` palette poses qualify.
     If any capture places the palette by depth, only depth placements count.
@@ -46,32 +93,35 @@ def observe(repo: Path, arm: str, shots: int, run_dir: Path, registration_path, 
     inventory = load_inventory(repo / "config" / "fiducials.json")
     detector = FiducialDetector.from_inventory(inventory, DetectorConfig(min_side_px=8.0, refinement="edges",
                                                                         cell_margin=0.30))
-    palette_urdf = repo / "urdf" / "palette.urdf"
-    view = _TagView(inventory.target("palette"), station.palette_from_tag(palette_urdf, require_confirmed=True), registration)
+    palette_urdf = station.fitted_palette_urdf(repo)
+    target = inventory.target(station.palette_target(palette_urdf))
+    seat = station.palette_from_tag(palette_urdf, require_confirmed=True)
+    identity = _identity(target, seat, palette_urdf)
+    view = _TagView(target, seat, registration)
     holder = _RinseView(repo, inventory.target("rinse"), registration) if "rinse" in inventory.targets else None
     camera = register.Camera(repo) if camera is None else camera
-    rows, need = [], max(2, shots // 2)
+    looks, need = [], max(2, shots // 2)
     try:
         for i in range(3 * shots):
-            if i >= shots and len(_poses(rows)) >= need:
+            if i >= shots and _enough(_solved(view, holder, looks), need, identity, shots):
                 break
             shot = camera.capture(time.time_ns())
             if shot["metadata"].get("calibration_id") != registration.get("calibration_id"):
                 raise UnmeasuredError(f"the D555's frames are in camera bundle "
                                       f"{shot['metadata'].get('calibration_id')!r} but the {arm} arm is registered in "
                                       f"{registration.get('calibration_id')!r}: tatbot ros register")
-            if i == 0:
-                cv2.imwrite(str(run_dir / "overhead.jpg"), shot["image"], [cv2.IMWRITE_JPEG_QUALITY, 95])
+            _save_observation(run_dir, i, shot, save_depth)
             seen = detector.detect(register.COLOR, shot["image"], shot["stamp_ns"])
             if not any(d.tag_id in view.target.ids for d in seen):
                 raw_ids = {d.tag_id for d in seen}
                 stretched = detector.detect(register.COLOR, _stretched(shot["image"]), shot["stamp_ns"])
                 seen = [*seen, *(d for d in stretched if d.tag_id not in raw_ids)]
+            _check_palette(seen, target, inventory)
             gray = round(float(cv2.cvtColor(shot["image"], cv2.COLOR_BGR2GRAY).mean()), 1)
-            rows.append({"shot": i, "gray": gray, **view.solve(shot, seen),
-                         **({} if holder is None else {"rinse": holder.solve(shot, seen)})})
+            looks.append((gray, view.look(shot, seen), holder and holder.look(shot, seen)))
     finally:
         camera.close()
+        rows = _solved(view, holder, looks)
         with (run_dir / "shots.jsonl").open("w") as out:
             out.writelines(json.dumps(row) + "\n" for row in rows)
     poses = _poses(rows)
@@ -87,14 +137,65 @@ def observe(repo: Path, arm: str, shots: int, run_dir: Path, registration_path, 
     camera = np.linalg.inv(np.asarray(registration["world_from_arm_base"], float))[:3, 3]
     detail = {"camera": register.COLOR, "calibration_id": registration["calibration_id"], "registration": reg_path,
               "rms_px": max(row.get("rms_px", 0.0) for row in rows), "overhead_camera_m": camera.round(4).tolist(),
+              "palette_identity": identity,
               "registration_sha256": hashlib.sha256(raw).hexdigest(),
               "placed_by_depth": sum(row.get("placed_by") == "depth" for row in rows)}
+    if "probe_m" in identity:
+        poses, detail["range_check"] = measured_poses(rows, need, hover=hover)
     found = station.from_poses(arm, poses, first.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
                                palette_urdf, "overhead_tag", detail)
     if holder is not None:
         found.rinse, found.detail["rinse"] = holder.fix([row["rinse"] for row in rows], found.base_from_palette)
     (run_dir / 'station.json').write_text(json.dumps(found.as_dict(), indent=1)+'\n')
+    _check_identity(target, seat, palette_urdf, identity)
     return found
+
+
+def _solved(view, holder, looks) -> list[dict]:
+    """One row per capture so far: its mean gray, the palette's pose, and the rinse holder's when there is one."""
+    grays, sights, held = zip(*looks, strict=True) if looks else ((), (), ())
+    rinses = [{"rinse": row} for row in holder.solve(held)] if holder else [{}] * len(looks)
+    return [{"shot": i, "gray": gray, **row, **rinse}
+            for i, (gray, row, rinse) in enumerate(zip(grays, view.solve(sights), rinses, strict=True))]
+
+
+def _enough(rows, need, identity, shots):
+    if "probe_m" not in identity:
+        return len(_poses(rows)) >= need
+    pairs = [r for r in rows if r.get("placed_by") == "depth"]
+    if len(pairs) < need:
+        return False
+    # Near the range limit pool a second burst, retaining every observation from the first.
+    delta = np.array([r["depth_moved_mm"][2] for r in pairs])
+    return len(pairs) >= 2 * shots or abs(delta.mean()) + delta.std() < station.FIX_HEIGHT_M * 1000
+
+
+def _check_identity(target, seat, palette_urdf, identity):
+    if _identity(target, seat, palette_urdf) != identity:
+        raise PaletteMismatchError("probe measurement changed during capture")
+
+
+def measured_poses(rows, need, *, hover=False):
+    """Cross-check the optical station range with independent native overhead depth. The light can make the tag look 1-2%
+    larger than it is, which puts it 10 mm too near. `hover` then takes the higher reading, clear of the palette
+    whichever is true, and leaves the fix unsettled: a lens then feels for the height (tatbot_calib.convex_plan.search)."""
+    pairs = [r for r in rows if r.get("placed_by") == "depth"]
+    if len(pairs) < need:
+        raise UnmeasuredError("measured probe needs independent overhead depth")
+    depth, _, _ = station.mean_standing([r["base_from_palette"] for r in pairs], "depth palette")
+    poses = [r["corner_pose"] for r in pairs]
+    optical, _, _ = station.mean_standing(poses, "optical palette")
+    shift = depth[:3, 3] - optical[:3, 3]
+    check = {"placement": "corners", "depth_minus_corners_m": shift.tolist()}
+    if np.isfinite(shift).all() and abs(shift[2]) <= station.FIX_HEIGHT_M:
+        return poses, check
+    if not hover or not np.isfinite(shift).all() or abs(shift[2]) > station.HOVER_APART_M:
+        raise UnmeasuredError(f"palette range disagreement {shift[2]*1000:.2f} mm exceeds station height limit")
+    check["settled"] = False
+    if shift[2] <= 0:
+        return poses, check
+    return [r["base_from_palette"] for r in pairs], {**check, "placement": "depth",
+                                                     "placed_minus_corners_m": shift.tolist()}
 
 
 def _poses(rows, key: str = "base_from_palette") -> list:
@@ -122,10 +223,23 @@ def _stretched(image):
     return cv2.cvtColor(out, cv2.COLOR_GRAY2BGR)
 
 
-class _TagView:
-    """Solve one capture of a tag into the level pose of what carries it (the palette, the rinse holder) through the
-    adopted optical-frame registration. `palette_tag` is that thing's root <- its tag."""
+@dataclass
+class _Sight:
+    """What one capture showed of a tag: its corners, the lean they show, and its centre by depth in the base."""
+    stamp_ns: int
+    corners: np.ndarray | None = None
+    k: np.ndarray | None = None
+    dist: np.ndarray | None = None
+    centre: np.ndarray | None = None
+    up: np.ndarray | None = None
 
+
+class _TagView:
+    """Solve a tag's captures into the poses of what carries it (the palette, the rinse holder) through the
+    adopted optical-frame registration. `palette_tag` is that thing's root <- its tag. The palette need not stand
+    level in the arm's base: the captures' corners together show its lean."""
+
+    leans = True
     unseen = "the tag unseen (is the arm over the palette?)"
     pose_key = "base_from_palette"
 
@@ -137,24 +251,48 @@ class _TagView:
         self.model = tag_model_corners(target.edge_m)
         self.camera_from_base = _pose(registration["world_from_arm_base"])
 
-    def solve(self, shot: dict, detections) -> dict:
-        row = {"stamp_ns": shot["stamp_ns"]}
+    def look(self, shot: dict, detections) -> _Sight:
         seen = [d for d in detections if d.tag_id in self.target.ids]
+        if len(seen) > 1:
+            raise PaletteMismatchError(f"ambiguous {self.target.name} tag: {len(seen)} detections")
         if not seen:
-            return {**row, "why": self.unseen}
+            return _Sight(shot["stamp_ns"])
         k, dist = register.k_dist(register.intrinsics_of(shot["metadata"]))
+        sight = _Sight(shot["stamp_ns"], np.asarray(seen[0].corners_px, float), k, dist)
+        if self.leans:
+            sight.up = station.lean_by_corners(sight.corners, k, dist, self.camera_from_base, self.model,
+                                               self.palette_tag)
+        if (depth := shot.get("depth_m")) is None:
+            return sight
+        # the range by depth, not by the tag's apparent size (station.tag_centre_by_depth)
+        if (centre := station.tag_centre_by_depth(sight.corners, depth, k, dist)) is not None:
+            sight.centre = (np.linalg.inv(self.camera_from_base) @ np.append(centre, 1.0))[:3]
+        return sight
+
+    def solve(self, sights: list[_Sight]) -> list[dict]:
+        """One row per capture, all standing along the captures' mean lean: one capture's own is noisy enough to
+        shift its corners' range by millimetres."""
+        ups = [sight.up for sight in sights if sight.up is not None]
+        up = np.mean(ups, axis=0) if ups else np.array(station.UP)
+        return [self._pose(sight, up / np.linalg.norm(up)) for sight in sights]
+
+    def _pose(self, sight: _Sight, up: np.ndarray) -> dict:
+        row = {"stamp_ns": sight.stamp_ns}
+        if sight.corners is None:
+            return {**row, "why": self.unseen}
+        row["corners"] = sight.corners.tolist()
+        if sight.up is not None:
+            row["lean_deg"] = round(float(np.degrees(station.lean_rad(sight.up))), 2)
         try:
-            pose, rms = station.level_pose(seen[0].corners_px, k, dist, self.camera_from_base, self.model,
-                                           self.palette_tag)
+            pose, rms = station.standing_pose(sight.corners, sight.k, sight.dist, self.camera_from_base, self.model,
+                                              self.palette_tag, up=up)
         except ValueError as error:
-            return {**row, "corners": seen[0].corners_px.tolist(), "why": str(error)}
-        row.update(corners=seen[0].corners_px.tolist(), rms_px=round(rms, 4), placed_by="corners")
-        depth = shot.get("depth_m")
-        tag = None if depth is None else station.tag_centre_by_depth(seen[0].corners_px, depth, k, dist)
-        if tag is not None:   # the range by depth, not by the tag's apparent size (station.tag_centre_by_depth)
-            placed = station.placed_at(pose, self.palette_tag, (np.linalg.inv(self.camera_from_base)
-                                                                @ np.append(tag, 1.0))[:3])
-            row.update(placed_by="depth", depth_moved_mm=np.round((placed - pose)[:3, 3] * 1000.0, 2).tolist())
+            return {**row, "why": str(error)}
+        row.update(rms_px=round(rms, 4), placed_by="corners")
+        if sight.centre is not None:
+            placed = station.placed_at(pose, self.palette_tag, sight.centre)
+            row.update(corner_pose=pose.tolist(), placed_by="depth",
+                       depth_moved_mm=np.round((placed - pose)[:3, 3] * 1000.0, 2).tolist())
             pose = placed
         return {**row, self.pose_key: pose.tolist()}
 
@@ -162,6 +300,7 @@ class _TagView:
 class _RinseView(_TagView):
     """The rinse holder in the same shots: its level pose by its tag (tatbot_motion.rinse)."""
 
+    leans = False   # a cup of water stands level
     unseen = "the rinse holder's tag unseen"
     pose_key = "base_from_rinse"
 
@@ -177,7 +316,7 @@ class _RinseView(_TagView):
             why = _placement_reasons(rows) or [self.unseen]
             return None, {"why": f"placed in {len(poses)} of {len(rows)} shots ({'; '.join(why)})"}
         try:
-            pose, shift, turn = station.mean_level(poses, "rinse holder")
+            pose, shift, turn = station.mean_standing(poses, "rinse holder")
         except ValueError as error:
             return None, {"why": str(error)}
         offset = (np.linalg.inv(np.asarray(base_from_palette, float)) @ pose @ self.palette_tag)[:3, 3]

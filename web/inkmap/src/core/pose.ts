@@ -1,3 +1,4 @@
+import { POSE_SUPPORTS } from "../../../shared/studio-scene/contract.ts";
 import catalogJson from "../../../../config/inkmap/body-poses.json" with { type: "json" };
 import digestJson from "../../../../config/inkmap/body-poses.digest.json" with { type: "json" };
 import {
@@ -12,6 +13,10 @@ import {
 export type QuaternionXyzw = [number, number, number, number];
 
 export interface PoseRecord {
+  family?: string;
+  side?: "left" | "right";
+  support_layout?: string;
+  held_tilt?: "upright" | "lateral";
   label: string;
   support_id: string;
   body_rotation_xyzw: QuaternionXyzw;
@@ -59,7 +64,7 @@ interface PoseCatalog {
 }
 
 export const POSE_CATALOG = catalogJson as unknown as PoseCatalog;
-// Exact sha256 of the catalog file bytes, written by the pose bake (export-soma.py, in git history)
+// Exact sha256 of the catalog file bytes, written by the body bake (bake_bodies.py)
 // beside the catalog. Python derives the same value from the bytes and refuses
 // a stale digest file; tests/pose.test.ts hashes the file here.
 const digest = digestJson as { schema: string; catalog_path: string; sha256: string };
@@ -97,16 +102,8 @@ export function poseRecord(poseId: string): PoseRecord {
   return pose;
 }
 
-/** The poses the editor offers: standing, and reclined in the tattoo chair, with either arm on its rest for an arm
- *  tattoo. The catalog keeps every named session pose for the showcase and the simulator; the picker shows these,
- *  plus whatever pose a recovered project already holds. */
-export const EDITOR_POSE_IDS = ["standing-neutral", "reclined-seated", "reclined-left-arm-supported", "reclined-right-arm-supported"] as const;
-export const EDITOR_POSE_LABELS: Record<(typeof EDITOR_POSE_IDS)[number], string> = {
-  "standing-neutral": "Standing", "reclined-seated": "Reclined seated",
-  "reclined-left-arm-supported": "Reclined, left arm supported", "reclined-right-arm-supported": "Reclined, right arm supported",
-};
-export function editorPoseOptions(current: string): { id: string; label: string }[] {
-  const listed: { id: string; label: string }[] = EDITOR_POSE_IDS.filter((id) => id in POSE_CATALOG.poses).map((id) => ({ id, label: EDITOR_POSE_LABELS[id] }));
-  if (current in POSE_CATALOG.poses && !listed.some((option) => option.id === current)) listed.push({ id: current, label: poseRecord(current).label });
-  return listed;
-}
+/** Keep familiar poses first, then all other supported poses in catalog order. */
+const primary = ["standing-neutral", "reclined-seated", "reclined-left-arm-supported", "reclined-right-arm-supported"];
+export const EDITOR_POSE_IDS = [...primary, ...POSE_CATALOG.pose_ids.filter(
+  id => !primary.includes(id) && POSE_SUPPORTS[id],
+)];

@@ -1,0 +1,84 @@
+{
+  "schema_version": 2,
+  "calibration_status": "calibrated",
+  "generated_utc": "2026-12-18T00:00:00Z",
+  "inventory_hash": "374bcbd39a43057050f490916e9e83cdf10620459770c4f0109d12377746b100",
+  "target_ids": [
+    20,
+    21
+  ],
+  "edge_m": 0.0195,
+  "parent_frame": "xarm/end_effector",
+  "source": "a synthetic solve: TWO_EDGE_SOLVE in scripts/tests/test_fiducial_inventory.py",
+  "source_link": "xarm/end_effector",
+  "source_metrics": {
+    "observations": 8,
+    "pose_observations_by_tag": {
+      "20": 4,
+      "21": 4
+    },
+    "mode": "corner_reprojection",
+    "corner_px_median": 0.5,
+    "residual_mm_median": 0.3,
+    "residual_mm_max": 0.9
+  },
+  "tags": {
+    "20": {
+      "ee_from_tag": [
+        [
+          0.0,
+          -1.0,
+          0.0,
+          0.03
+        ],
+        [
+          1.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0,
+          0.01
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ]
+    },
+    "21": {
+      "ee_from_tag": [
+        [
+          1.0,
+          0.0,
+          0.0,
+          -0.03
+        ],
+        [
+          0.0,
+          -1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          -1.0,
+          0.01
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "edge_m": 0.015
+    }
+  }
+}

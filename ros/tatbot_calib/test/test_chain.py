@@ -50,7 +50,22 @@ def _chain():
 
     kin = Kinematics(robot_description(None, arms=("xarm",)), "xarm")
     kin.arm_model = replace(kin.arm_model, calibrated_offsets=(1, 2, 3, 4))
-    return chain.Chain(kin, "xarm", load_inventory(repo / "config" / "fiducials.json").target("xarm_cube"))
+    return chain.Chain(kin, "xarm", load_inventory(repo / "config" / "fiducials.json").target("xarm_hub"))
+
+
+def test_each_tag_is_modelled_at_its_own_edge():
+    """The hub with its first sticker a 15 mm tag, its camera modules' tags at their own: the chain places each tag's
+    corners at its own black edge."""
+    from types import MappingProxyType
+
+    c = _chain()
+    hub = c.target
+    edges = MappingProxyType({**hub.edge_m_by_id, hub.ids[0]: 0.015})
+    mixed = chain.Chain(c.kin, "xarm", replace(hub, edge_m_by_id=edges))
+    assert [mixed.target.edge_of(tag) for tag in hub.ids] == [0.015] + [hub.edge_of(tag) for tag in hub.ids[1:]]
+    for tag in hub.ids:
+        corners = mixed.corners({"q": np.zeros(7), "tag": tag}, np.zeros(7), np.eye(4))
+        assert np.linalg.norm(corners[1] - corners[0]) == pytest.approx(mixed.target.edge_of(tag)), tag
 
 
 def _camera(rotvec=(2.6, 0.3, -0.2), at=(0.05, 0.10, 0.75)):
@@ -100,18 +115,20 @@ def test_held_out_the_model_that_made_the_data_beats_the_rigid_one():
     assert report["best"] == "seat+joints" and set(fits) == set(c.models())
     held = {name: row["held_out"] for name, row in report["models"].items()}
     assert held["rigid"]["by"] == "run" and set(held["rigid"]["each"]) == {"a", "b", "c"}
-    assert held["seat+joints"]["median_px"] < 0.35 * held["rigid"]["median_px"]   # 0.30 with the seated layout
+    assert held["seat+joints"]["median_px"] < 0.35 * held["rigid"]["median_px"]   # 0.24 on the hub
     row = report["models"]["seat+joints"]["fit"]
     assert set(row["dq_mrad"]) == {"joint2", "joint3", "joint4", "joint5"}
     assert row["seat"]["parent_frame"] == c.target.parent_frame
 
 
 def test_one_run_is_held_out_by_hold():
+    """The model that made the data, the seat and the joints, beats the rigid one hold by hold. On the hub's tags,
+    near the flange, the seat alone gains little on it."""
     c, rng = _chain(), np.random.default_rng(11)
     run = _run(c, "a", _camera(), rng, holds=10)
-    seated, rigid = chain.hold_out(c, [run], (), True), chain.hold_out(c, [run], (), False)
-    assert seated["by"] == "hold" and seated["holds"] == 10
-    assert seated["median_px"] < 0.6 * rigid["median_px"]
+    modelled, rigid = chain.hold_out(c, [run]), chain.hold_out(c, [run], (), False)
+    assert modelled["by"] == "hold" and modelled["holds"] == 10
+    assert modelled["median_px"] < 0.35 * rigid["median_px"]   # 0.13
 
 
 def test_the_seated_layout_is_the_seat_on_the_measured_one_in_the_exporters_form():
@@ -135,3 +152,45 @@ def test_unreached_tagless_and_moving_holds_are_not_sightings():
             {"hold": 2, "reached": True, "q": [0.1] * 7, "still_rad": 1e-4, "tags": {}},
             {"hold": 3, "reached": True, "q": [0.2] * 7, "still_rad": 0.01, "tags": {"3": corners}}]
     assert [(s["hold"], s["tag"]) for s in chain.sightings_of(rows)] == [(0, 2)]
+
+
+def test_each_sticker_comes_back_on_its_own_where_one_seat_cannot(tmp_path):
+    """The hub's eight stickers, its own four and the camera modules' four 14.6 mm ones, each pressed on a mm or two
+    and a degree or two off its CAD frame: the per-tag model finds each, the seat cannot, and its layout is the one
+    written. Each is judged where the layout puts it (its seat times its CAD frame): a seat turns its tag about the hub's
+    origin, 62 mm from a module's tags, so the 0.7 deg turn left on one moves its seat's offset 0.7 mm while the tag
+    itself stands within 0.15 mm of the truth."""
+    from tatbot_description import robot_description
+    from tatbot_motion import Kinematics
+
+    repo = register.Path(__file__).resolve().parents[3]
+    register._lib(repo)
+    from fiducials import load_inventory
+
+    kin = Kinematics(robot_description(None, arms=("xarm",)), "xarm")
+    kin.arm_model = replace(kin.arm_model, calibrated_offsets=())
+    c = chain.Chain(kin, "xarm", load_inventory(repo / "config" / "fiducials.json").target("xarm_hub"))
+    rng = np.random.default_rng(17)
+    truth = {t: chain._pose(np.r_[rng.normal(0.0, 0.02, 3), rng.normal(0.0, 0.0015, 3)]) for t in c.target.ids}
+    camera, k = _camera(), K * np.array([[2.0], [2.0], [1.0]])   # the overhead at 1280 x 720: tags ~16 px
+    sightings = []
+    for hold in range(20):   # 20 views of 8 tags: 1280 corners for 54 unknowns, and report_for refits it once a hold
+        q = np.zeros(7)
+        q[:6] = rng.uniform(-0.5, 0.5, 6)
+        for tag in c.target.ids:
+            s = {"hold": hold, "q": q, "tag": tag}
+            pixels = register._project(camera, c.corners(s, np.zeros(7), truth), k, DIST) + rng.normal(0.0, 0.3, (4, 2))
+            sightings.append({**s, "pixels": pixels})
+    start = camera.copy()
+    start[:3, 3] += [0.003, -0.002, 0.002]
+    run = chain.Run("a", k, DIST, sightings, start)
+    tags = chain.fit(c, [run], (), "tags")
+    for t in c.target.ids:
+        miss = np.linalg.inv(truth[t] @ c.parent_from_tag[t]) @ tags["seat"][t] @ c.parent_from_tag[t]
+        assert np.linalg.norm(miss[:3, 3]) < 0.0005, t
+        assert np.degrees(np.linalg.norm(cv2.Rodrigues(miss[:3, :3])[0])) < 1.0, t
+    assert chain.fit(c, [run], (), "seat")["median_px"] > 3 * tags["median_px"]
+    report = chain.report_for(c, [run], tmp_path)
+    assert report["layout_model"] == "tags"
+    record = json.loads((tmp_path / "wrist-layout.json").read_text())
+    assert record["model"] == "tags" and set(record["link_from_tag"]) == {str(t) for t in c.target.ids}

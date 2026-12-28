@@ -6,6 +6,7 @@ from .config import (
     FiducialInventory,
     TargetSpec,
     load_inventory,
+    viewer_asset_stem,
 )
 from .geometry import (
     TAG_CORNER_SIGNS,
@@ -34,4 +35,5 @@ __all__ = [
     "tag_model_corners",
     "transform_from_vector",
     "transform_points",
+    "viewer_asset_stem",
 ]

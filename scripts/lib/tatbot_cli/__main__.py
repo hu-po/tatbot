@@ -9,7 +9,7 @@ import sys
 # puts that directory on sys.path, not its parent; make the package importable
 # by its name so `from tatbot_cli import …` works without an install.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from tatbot_paths import bootstrap  # noqa: E402
+from tatbot_paths import bootstrap
 
 bootstrap()  # every script root (scripts/lib, scripts, scripts/vision), once: verbs import them by bare name
 from tatbot_cli.cli import main  # noqa: E402

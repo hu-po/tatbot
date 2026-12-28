@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""The palette Pi's relays, each its own instance: the e-stop to every host that reads it (EST1), the
-station probe likewise (PRB1), and the tattoo machine's power switch (MCH1 in, MCS1 out).
+"""The palette's relays, each its own instance: the e-stop to every host that reads it (EST1), the
+station probe likewise (PRB1), and the tattoo machine's power switch (MCH1 in, MCS1 out). On the palette Pi
+(merged palette v9) each reads a header line; ultrasound palette v1's Pico sends the e-stop and the probe on
+one USB stream, which one `--device` instance relays.
 
     tatbot_estop_relay.py --gpio GPIO17 --dest <ros node rig address>:7640 [--dest ...] [--bind ADDR]
-    tatbot_estop_relay.py --device /dev/tatbot-estop --dest <ros node rig address>:7640 [--dest ...] [--bind ADDR]
+    tatbot_estop_relay.py --device /dev/tatbot-estop --dest <ros node rig address>:7640 [--dest ...]
+        [--probe-dest <arm host rig address>:7641 ...] [--bind ADDR]
     tatbot_estop_relay.py --probe GPIO27 --dest <arm host rig address>:7641 [--dest ...] [--bind ADDR]
 
 Stdlib only, no ROS. The e-stop sources send `EST1 <seq> <state>\\n` (state 1 released, 0 pressed),
@@ -18,7 +21,10 @@ lost on the way to one is silence, a stop, at that reader only:
 - `--device PATH`: a Pico running firmware/estop_pico. The relay is the only process that opens
   its serial port and forwards every complete line unchanged (a line over 128 bytes is dropped),
   never interpreting, filtering, debouncing or synthesizing frames. The Pico's own sequence number
-  is what the driver checks, so no header is added.
+  is what the driver checks, so no header is added. Its probe's `PRB1 <seq> <state>` lines never go
+  there: with `--probe-dest` they go to those as the `--probe` frames below, the edge stamped here.
+  The firmware reports its GP3 LOW as touched; `--probe-touched high` flips that for a probe whose
+  line is high while touched (ultrasound palette v1's, 2026-12-20).
 
 Silence on the wire is what stops the arm, so a dead relay, Pi, Pico or link is a stop. A line or
 device that fails goes silent and is reopened every 0.5 s. `--bind` pins the source address the
@@ -56,6 +62,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import errno
 import fcntl
 import glob
@@ -72,6 +79,7 @@ import tty
 MAX_FRAME = 128     # bytes, newline included; the driver rejects longer datagrams too
 REOPEN_S = 0.5      # reopen period on serial fault
 READ_TIMEOUT_S = 0.5
+MCL_CURRENT, MCL_FUTURE = 1, 2   # <sys/mman.h>
 FRAME_PERIOD_NS = 10_000_000   # 100 Hz, firmware/estop_pico/code.py
 
 # The GPIO character device, uAPI v2 (linux/gpio.h); sizes and offsets checked against the header
@@ -217,11 +225,69 @@ class Out:
             sock.close()
 
 
-def pump(fd: int, out: Out, stop) -> None:
-    """Forward lines to every destination until the device fails or stop() is true."""
+class PicoProbe:
+    """A Pico's `PRB1 <seq> <state>` lines as the GPIO probe relay's frames, `PRB1 <seq> <state> <edge_ns> <now_ns>`:
+    the edge is stamped on this host's CLOCK_MONOTONIC when a line first shows the new state (0 before the first).
+    The firmware reports its line LOW as touched; `touched_high` flips that, for a line HIGH while touched."""
+
+    def __init__(self, out: Out, touched_high: bool = False):
+        self.out, self.invert, self.touched, self.edge_ns = out, touched_high, None, 0
+
+    def forward(self, line: bytes) -> None:
+        parts = line.split()
+        if len(parts) < 3 or not (parts[1].isdigit() and parts[2] in (b"0", b"1")):
+            return
+        seq, touched, now_ns = int(parts[1]), int(parts[2]) ^ self.invert, time.monotonic_ns()
+        if self.touched is not None and touched != self.touched:
+            self.edge_ns = now_ns
+        self.touched = touched
+        self.out(b"PRB1 %d %d %d %d\n" % (seq, touched, self.edge_ns, now_ns))
+
+
+def lock_memory() -> None:
+    """Keep this process in RAM. On a computer out of memory a page read back from swap can take seconds, and each
+    of them is silence, a stop: on 2026-12-23 the station froze that way and latched the arm for 4 s."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.mlockall(MCL_CURRENT | MCL_FUTURE):
+        print(f"tatbot_estop_relay: memory not locked: {os.strerror(ctypes.get_errno())}", file=sys.stderr, flush=True)
+
+
+class Gaps:
+    """Say in the log when the e-stop's lines paused long enough to stop a reader, and on which side of this relay."""
+
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.line_at = self.awake_at = None
+        self.held_s = 0.0
+
+    def awake(self) -> None:
+        """The loop came round: it does so at least every READ_TIMEOUT_S unless the relay itself was held up."""
+        now = self.clock()
+        if self.awake_at is not None:
+            self.held_s = max(self.held_s, now - self.awake_at - READ_TIMEOUT_S)
+        self.awake_at = now
+
+    def line(self) -> None:
+        now = self.clock()
+        if self.line_at is not None and now - self.line_at > ESTOP_STALE_S:
+            why = "this computer held the relay up" if self.held_s > ESTOP_STALE_S / 2 else "the device sent nothing"
+            print(f"tatbot_estop_relay: no e-stop line for {now - self.line_at:.2f} s: {why}", file=sys.stderr,
+                  flush=True)
+        self.line_at, self.held_s = now, 0.0
+
+
+def pump(fd: int, out: Out, stop, probe_out: Out | None = None, probe_touched: str = "low") -> None:
+    """Forward lines to every destination until the device fails or stop() is true.
+
+    `PRB1` lines from the Pico never go to the e-stop destinations: with `probe_out` set they go there as
+    PicoProbe frames, and without it nowhere.
+    """
     buffer = b""
+    gaps = Gaps()
+    probe = PicoProbe(probe_out, probe_touched == "high") if probe_out is not None else None
     while not stop():
         ready, _, _ = select.select([fd], [], [], READ_TIMEOUT_S)
+        gaps.awake()
         if not ready:
             continue
         chunk = os.read(fd, 256)
@@ -229,7 +295,12 @@ def pump(fd: int, out: Out, stop) -> None:
             return   # EOF: the device went away
         lines, buffer = split_lines(buffer, chunk)
         for line in lines:
-            out(line)
+            if line.startswith(b"PRB1 "):
+                if probe is not None:
+                    probe.forward(line)
+            else:
+                out(line)
+                gaps.line()
 
 
 def heartbeat(read, out: Out, stop, seq) -> None:
@@ -299,12 +370,20 @@ def serve(label: str, opener, send, dests: list[tuple[str, int]], bind: str | No
         out.close()
 
 
-def run(device: str, dests: list[tuple[str, int]], bind: str | None = None, stop=lambda: False) -> None:
-    """Forward a Pico's serial lines to every destination."""
+def run(device: str, dests: list[tuple[str, int]], bind: str | None = None, stop=lambda: False,
+        probe_dests: list[tuple[str, int]] = (), probe_touched: str = "low") -> None:
+    """Forward a Pico's serial lines to every destination (and optional PRB1 lines to `probe_dests`)."""
+    probe_out = Out(list(probe_dests), bind) if probe_dests else None
+
     def opener():
         fd = open_device(device)
         return fd, lambda: os.close(fd)
-    serve(device, opener, lambda fd, out: pump(fd, out, stop), dests, bind, stop)
+    try:
+        serve(device, opener, lambda fd, out: pump(fd, out, stop, probe_out=probe_out, probe_touched=probe_touched),
+              dests, bind, stop)
+    finally:
+        if probe_out is not None:
+            probe_out.close()
 
 
 def run_gpio(name: str, dests: list[tuple[str, int]], bind: str | None = None, stop=lambda: False,
@@ -444,12 +523,15 @@ def main(argv: list[str] | None = None) -> int:
     source.add_argument("--device", default="/dev/tatbot-estop", help="a Pico's serial port")
     source.add_argument("--gpio", metavar="NAME", help="the GPIO line wired to the NC contact, e.g. GPIO17")
     source.add_argument("--probe", metavar="NAME", help="the GPIO line wired to the station probe, e.g. GPIO27")
-    parser.add_argument("--probe-touched", choices=("high", "low"), default="high",
-                        help="--probe: the line's level while touched (high: normally closed; low: normally-open NPN)")
+    parser.add_argument("--probe-touched", choices=("high", "low"),
+                        help="the probe line's level while touched (high: normally closed; low: normally-open NPN); "
+                             "--probe defaults to high, a --device Pico to low (its firmware's)")
     source.add_argument("--machine", metavar="NAME", help="the GPIO line that powers the tattoo machine")
     parser.add_argument("--dest", type=parse_dest, action="append", default=[],
                         help="HOST:PORT, repeatable: every e-stop reader's UDP port (the ros node's driver, the arm "
                              "node's monitor); with --probe, every arm host's probe port")
+    parser.add_argument("--probe-dest", type=parse_dest, action="append", default=[],
+                        help="--device: HOST:PORT, repeatable: arm host probe port(s) for PRB1 frames from the Pico")
     parser.add_argument("--bind", default=None, help="local source address to send from")
     parser.add_argument("--from", dest="command_from", help="--machine: the only address taken commands from")
     parser.add_argument("--listen", type=int, default=7642, help="--machine: the command port")
@@ -460,15 +542,16 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("a --dest is given twice")
     if bool(args.machine) != bool(args.command_from) or bool(args.machine) == bool(args.dest):
         parser.error("--machine takes --from and no --dest; every other source needs a --dest")
+    lock_memory()
     with contextlib.suppress(KeyboardInterrupt):
         if args.machine:
             run_machine(args.machine, args.listen, args.command_from, args.estop_port, args.timeout)
         elif args.probe:
-            run_probe(args.probe, args.dest, args.bind, touched=args.probe_touched)
+            run_probe(args.probe, args.dest, args.bind, touched=args.probe_touched or "high")
         elif args.gpio:
             run_gpio(args.gpio, args.dest, args.bind)
         else:
-            run(args.device, args.dest, args.bind)
+            run(args.device, args.dest, args.bind, probe_dests=args.probe_dest, probe_touched=args.probe_touched or "low")
     return 0
 
 

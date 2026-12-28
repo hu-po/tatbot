@@ -13,6 +13,7 @@
   <exec_depend>tatbot_hardware</exec_depend>
   <exec_depend>tatbot_interfaces</exec_depend>
   <exec_depend>tatbot_session</exec_depend>
+  <exec_depend>tatbot_calib</exec_depend>
   <exec_depend>tatbot_bridge</exec_depend>
   <exec_depend>tatbot_rerun</exec_depend>
   <exec_depend>controller_manager</exec_depend>

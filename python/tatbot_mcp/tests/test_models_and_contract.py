@@ -21,12 +21,12 @@ def test_anti_bloat_schema_budgets():
     assert obs["est_schema_tokens"] < 700
 
     sta = inspect_schema_budget(build_mcp_server(MockBackend(), profile="station"))
-    assert sta["tool_count"] <= 12
-    assert sta["est_schema_tokens"] < 2000
+    assert sta["tool_count"] <= 14
+    assert sta["est_schema_tokens"] < 2200
 
     sim = inspect_schema_budget(build_mcp_server(Sim2Backend(repo_root=REPO_ROOT), profile="sim"))
-    assert sim["tool_count"] == 14
-    assert sim["est_schema_tokens"] < 2500
+    assert sim["tool_count"] == 16
+    assert sim["est_schema_tokens"] < 2700
 
 
 def test_sim_profile_forbidden_on_real_backend():
@@ -62,3 +62,12 @@ async def test_approval_gate_deny_and_auto_audit_records():
     assert res_auto.approved
     assert len(auto_gate.records) == 1
     assert auto_gate.records[0].action == "draw"
+
+
+def test_kiosk_default_and_explicit_model():
+    from tatbot_mcp.__main__ import build_parser
+    from tatbot_mcp.ui.session import KioskSession
+
+    parser = build_parser()
+    assert parser.parse_args(["ui"]).model == KioskSession("http://localhost/mcp").model == "qwen4-35b-a3b"
+    assert parser.parse_args(["ui", "--model", "custom"]).model == "custom"

@@ -1,0 +1,74 @@
+# Twist-up neon UV face and body paint stick in the R7 V8 marker flexure.
+#
+# Self-contained waxy lipstick-like pigment stick: no tattoo machine, no dips.
+# Draws in press mode (compliant flexure clip absorbs light normal contact).
+# Actual exposed tip length varies with manual twist-up and wear; measured per
+# session by contact-free palette-camera sweep (`tatbot ros calib sweep`).
+schema_version: 2
+mount: tool_mount
+hub_module: marker   # the V8 marker flexure on the hub's tool port, in this tool's URDF block
+tool_id: uv-paint-stick
+kind: marker
+substrate: silicon_skin
+substrates: ["silicon_skin", "human_skin"]
+display_name: "UV Neon Paint Stick (R7 V8 mount)"
+body: "Twist-up neon face/body paint stick (12 mm barrel, 18 mm twist base) in the R7 V8 flexure"
+cartridge: null
+prompt_phrase: "with the UV paint stick"
+
+# [z_m, radius_m] along the tool axis, z = 0 at xarm/tool_mount (95.3 mm from
+# flange), +z toward the tip. V8 CAD seats the heel 59 mm from the flange
+# (z = -36.3 mm) and puts the nominal uncapped tip 160 mm out (z = +64.7 mm).
+profile: [
+  [-0.0363, 0.0090],
+  [-0.0133, 0.0090],
+  [-0.0123, 0.0060],
+  [ 0.0547, 0.0060],
+  [ 0.0647, 0.0027]
+]
+
+tip_mesh: null
+rings: []
+body_color: "0.10 0.10 0.12 1"
+tip_color: "0.95 0.90 0.15 1"
+
+contact: true
+mass_kg: 0.025
+com_z_m: null
+
+# The whole load on the flange: the hub and its ports (cad/xarm-ee-hub-v1), an estimate by parts, link 7 frame.
+# Prints at the slicer's mass: hub 79 g, two camera modules 31 g each, light module 15 g, the V8 frame and jaw
+# 56 g. Bought: two D405s 60 g each and their cases ~20 g each, the RGB62 110 g on -x, screws and inserts ~35 g,
+# the cameras' cables ~40 g. Not weighed or identified on the arm. With the stick (25 g): 582 g.
+payload:
+  mass_kg: 0.582
+  com_m: [-0.013, 0.0, 0.042]
+
+tip_tolerance_m: 0.025
+seat_tolerance_deg: 15.0
+
+ink:
+  mode: cartridge
+
+# Contact-free optical sweep is the primary calibration path (do not probe the
+# soft waxy tip on the metal station ball). Calibration block declares the
+# blunt tip geometry so tatbot_calib accepts the tool for optical sweep/gauge.
+calibration:
+  contact_reference: mechanical_nose
+  accuracy_profile: paint-stick
+  feature: "the waxy paint stick tip"
+  face_kind: halo
+  wall_radius_m: 0.0060
+  body_radius_m: 0.0160
+  face_radius_m: 0.0040
+  rim_touch_radius_m: 0.0050
+  side_touch_height_m: 0.0040
+
+measured:
+  status: assumed
+  utc: 2026-12-10T00:00:00Z
+  method: "R7 V8 seated marker CAD reference; each installed tip is measured by contact-free calib sweep"
+  note: |
+    Nominal 101 mm uncapped stick seated at 59 mm from flange (tip at 160 mm
+    from flange = +64.7 mm from tool_mount). Actual exposed tip length varies
+    with manual twist-up and wear.

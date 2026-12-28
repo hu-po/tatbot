@@ -65,15 +65,54 @@ def _ray(rays: np.ndarray, px: np.ndarray) -> np.ndarray:
     )
 
 
+def _mirrored_patch_depth(
+    patch: np.ndarray,
+    in_bounds: np.ndarray,
+    *,
+    band_m: float = 0.01,
+    min_samples: int = 15,
+) -> float | None:
+    """Return mirrored trimmed-mean depth (m) for a single integer window, or ``None``."""
+    valid = (
+        in_bounds
+        & np.isfinite(patch)
+        & (patch > DEPTH_RANGE_M[0])
+        & (patch < DEPTH_RANGE_M[1])
+    )
+    if not valid.any():
+        return None
+    valid &= np.abs(patch - np.median(patch[valid])) < band_m
+    valid &= valid[::-1, ::-1]
+    if int(valid.sum()) < min_samples:
+        return None
+    kept = np.sort(patch[valid])
+    quarter = len(kept) // 4
+    return float(kept[quarter : len(kept) - quarter].mean())
+
+
 def corner_depth(
     depth_m: np.ndarray,
     px: np.ndarray,
     half: int = CORNER_PX,
     band_m: float = 0.01,
+    *,
+    retry_half: int | None = None,
+    retry_min_samples: int = 15,
 ) -> np.ndarray | None:
-    """(N,) depth (metres along z) at each subpixel point px using mirrored trimmed-mean patches."""
+    """(N,) depth (metres along z) at each subpixel point px using mirrored trimmed-mean patches.
+
+    When ``retry_half`` is given (e.g. ``3`` for a central 7x7 retry inside a 15x15 window),
+    any integer window that fails the primary estimator is retried once on its central
+    ``(2*retry_half+1)`` sub-window requiring at least ``retry_min_samples`` mirrored in-band
+    pixels. Successful primary estimates are preserved unchanged.
+    """
+    if retry_half is not None and not (0 <= retry_half < half):
+        raise ValueError(f"retry_half ({retry_half}) must satisfy 0 <= retry_half < half ({half})")
     h, w = depth_m.shape
     step = np.arange(-half, half + 1)
+    min_samples = len(step)
+    margin = (half - retry_half) if retry_half is not None else 0
+    end = len(step) - margin
     out = []
     for x, y in np.clip(px, 0, [w - 1.001, h - 1.001]):
         x0, y0 = int(x), int(y)
@@ -81,22 +120,18 @@ def corner_depth(
         for yy, xx in ((y0, x0), (y0, x0 + 1), (y0 + 1, x0), (y0 + 1, x0 + 1)):
             rows, cols = yy + step, xx + step
             patch = depth_m[np.clip(rows, 0, h - 1)[:, None], np.clip(cols, 0, w - 1)]
-            valid = (
-                ((rows >= 0) & (rows < h))[:, None]
-                & ((cols >= 0) & (cols < w))
-                & np.isfinite(patch)
-                & (patch > DEPTH_RANGE_M[0])
-                & (patch < DEPTH_RANGE_M[1])
-            )
-            if not valid.any():
+            in_bounds = ((rows >= 0) & (rows < h))[:, None] & ((cols >= 0) & (cols < w))
+            est = _mirrored_patch_depth(patch, in_bounds, band_m=band_m, min_samples=min_samples)
+            if est is None and retry_half is not None:
+                est = _mirrored_patch_depth(
+                    patch[margin:end, margin:end],
+                    in_bounds[margin:end, margin:end],
+                    band_m=band_m,
+                    min_samples=retry_min_samples,
+                )
+            if est is None:
                 return None
-            valid &= np.abs(patch - np.median(patch[valid])) < band_m
-            valid &= valid[::-1, ::-1]
-            if valid.sum() < len(step):
-                return None
-            kept = np.sort(patch[valid])
-            quarter = len(kept) // 4
-            near.append(kept[quarter:len(kept) - quarter].mean())
+            near.append(est)
         fx, fy = x - x0, y - y0
         out.append((1 - fy) * ((1 - fx) * near[0] + fx * near[1]) + fy * ((1 - fx) * near[2] + fx * near[3]))
     return np.asarray(out)

@@ -91,10 +91,12 @@ def test_frozen_program_has_browser_canonical_identity_without_svg_materializer(
     if int(version.lstrip('v').split('.')[0]) < 22:
         pytest.skip('browser parity requires Node 22+')
     program, _ = frozen()
-    code = '''import { validateTattooProgram } from './src/core/human-representation/tattoo-program.ts';
+    code = '''import { validateContract } from './src/core/human-representation/schema.ts';
 import { readFileSync } from 'node:fs';
-const program = await validateTattooProgram(JSON.parse(readFileSync(0, 'utf8')));
-process.stdout.write(program.content_sha256);'''
+const program = await validateContract(JSON.parse(readFileSync(0, 'utf8')), {
+  expectedSchema: 'tatbot.tattoo-program/1',
+});
+process.stdout.write(String(program.content_sha256));'''
     process = subprocess.run([node, '--experimental-strip-types', '--input-type=module', '-e', code],
                              cwd=ROOT/'web/inkmap', input=json.dumps(program), text=True, capture_output=True, timeout=15)
     assert process.returncode == 0, process.stderr

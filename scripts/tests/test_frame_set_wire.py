@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 import pytest
-from frame_set_wire import pack, unpack  # noqa: E402
+from frame_set_wire import pack, unpack
 
 STAMP = 10_000_000_000
 

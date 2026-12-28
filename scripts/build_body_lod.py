@@ -260,7 +260,10 @@ def build(archive, output):
     full_nerves = atlas.build_cutaneous_nerve_manifest(bake.corridors, validation={})
     manifest, _, _ = save_lod_bundle(
         output, STEM, lod, bake.records.tobytes(), sources=_trim_sources(canonical.sources),
-        validation={"segments": _trim_segments(canonical.validation["segments"])},
+        validation={
+            "segments": _trim_segments(canonical.validation["segments"]),
+            "distal_arm_soft_tissue": canonical.validation["distal_arm_soft_tissue"],
+        },
         builder={
             "name": "scripts/build_body_lod.py",
             "seed": atlas.RNG_SEED,

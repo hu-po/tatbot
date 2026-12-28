@@ -5,7 +5,7 @@ arm through the station. From the side-tucked rest to a far-branch ready pose ov
 base turned 2.2 rad while the shoulder unfolded 2.1 rad: the wrist's D405 swept down through the ink palette and
 pressed its e-stop (29 mm into its envelope, 23 mm into the palette's Pi box). From the dropped-elbow pose over the
 stencil back to rest, and from rest out to the first locate view (2026-12-05), it swung up through the overhead
-light's envelope (44 and 55 mm in). Such a move goes in three legs instead (tucked_move): the folding joints to a
+light (9 and 43 mm into its panel as measured three days later). Such a move goes in three legs instead (tucked_move): the folding joints to a
 tuck (rest's own fold first: the arm as compact and as high as it parks, over everything on the table), the
 joints that turn the arm about itself to the goal's, the folding joints to the goal's.
 
@@ -33,6 +33,9 @@ VERTICAL = 0.9         # a joint whose axis is this near the base's z at the zer
 FOLDS = (1.0, 0.5)     # the tucks tried in turn: the folding joints at this share of the rest's fold. Rest's own fold
 #                        keeps 71 mm off every calibrated keep-out and station part on the rig's three recorded
 #                        far sweeps and is the quicker; half of it 29 mm. Fully unfolded (0) the forearm meets the base
+CLEAR_REST_LIFT_M = (0.0, 0.005, 0.015, 0.030, 0.060)
+CLEAR_SWING_MIN_R_M = 0.05   # minimum horizontal radius (m) for a well-defined base-swing azimuth
+BASE_SWING_FRACTIONS = (1.0, 0.75, 0.5, 0.35)
 
 
 def roll_joints(kin) -> list[int]:
@@ -129,3 +132,115 @@ def tucked_move(kin, motion: dict, q_from, q_to, rate_hz: float, phase: int = 2,
             return way
     straight.info["untucked"] = why
     return straight
+
+
+RAISES_M = (0.08, 0.16, 0.24)   # how high a way that keeps clear of the person goes over its two ends, the least first
+
+
+def clear_ways(kin, motion: dict, q_from, q_to, rate_hz: float, phase: int = 2):
+    """Pen-up ways from q_from to q_to other than the straight one, each planned as it is asked for: over the top (up
+    from q_from, across, down to q_to, by RAISES_M), up first, down last, and by the tucks. One the arm cannot take is
+    left out."""
+    q_from, q_to = np.asarray(q_from, float), np.asarray(q_to, float)
+
+    def over(q, raise_m):
+        pose = np.array(kin.fk(q), float)
+        pose[2, 3] += raise_m
+        return ready.solve_ik_seeded(kin, pose, q)
+
+    stops = [(lambda up=up, ends=ends: [over(q, up) for q, on in ((q_from, ends[0]), (q_to, ends[1])) if on])
+             for up in RAISES_M for ends in ((True, True), (True, False), (False, True))]
+    stops += [lambda share=share: [tuck(kin, q_from, share), tuck(kin, q_to, share)] for share in FOLDS]
+    for via in stops:
+        try:
+            row = [q_from]
+            for q in (*via(), q_to):
+                if float(np.max(np.abs(q - row[-1]))) > 1e-6:
+                    row.append(q)
+            if len(row) > 1:
+                yield concat([ready.pen_up_joint_move(kin, motion, a, b, rate_hz, phase)
+                              for a, b in zip(row, row[1:], strict=False)])
+        except ValueError:
+            continue
+
+
+def elevated_rest_candidates(kin, q_seed, rest, lifts_m=CLEAR_REST_LIFT_M, *,
+                             min_z: float | None = None, five_dof: bool = False):
+    """Yield `(q_hi, above_rest_m)` IK poses over `rest`'s xy/orientation lifted along base `+z` by each offset in
+    `lifts_m` above `max(rest_z, min_z)`, skipping IK failures and far-branch sweeps (`needs_tuck`)."""
+    if not all(hasattr(kin, attr) for attr in ("fk", "jacobian", "revolute", "lower", "upper")):
+        return
+    q_seed, rest = np.asarray(q_seed, float), np.asarray(rest, float)
+    rest_pose = np.asarray(kin.fk(rest), float)
+    rest_z = float(rest_pose[2, 3])
+    here_z = float(np.asarray(kin.fk(q_seed), float)[2, 3]) if min_z is None else float(min_z)
+    base_z = max(rest_z, here_z)
+    posture = ready.default_seed(kin) if hasattr(kin, "arm_model") else rest
+    for lift_m in lifts_m:
+        target = rest_pose.copy()
+        target[2, 3] = base_z + float(lift_m)
+        try:
+            q_hi = (ready.solve_ik_5dof_seeded(kin, target, rest, posture_target=posture)
+                    if five_dof else ready.solve_ik_seeded(kin, target, rest))
+        except ValueError:
+            continue
+        if needs_tuck(kin, q_seed, q_hi) is not None:
+            # from another IK branch the straight sweep crosses the station (the D405 52 mm into the overhead
+            # light from a raised far-branch hold) and the tuck dips: the base swing holds the height instead
+            continue
+        yield q_hi, float(target[2, 3]) - rest_z
+
+
+def _valid_base_swing(kin, q_seed: np.ndarray, base: int, target_rad: float, r_here: float,
+                      az_rest: float, delta: float, min_delta_rad: float, require_closer: bool):
+    """Build `q_swing` at `target_rad` if it is a non-trivial pure base-z rotation closer to `az_rest`, else None."""
+    if abs(target_rad - q_seed[base]) <= min_delta_rad:
+        return None
+    q_swing = q_seed.copy()
+    q_swing[base] = target_rad
+    end_tip = np.asarray(kin.fk(q_swing), float)[:3, 3]
+    if abs(float(np.hypot(end_tip[0], end_tip[1])) - r_here) > 5e-3:
+        return None   # not a pure rotation about base z
+    if require_closer:
+        az_end = float(np.arctan2(end_tip[1], end_tip[0]))
+        if abs(float(np.angle(np.exp(1j * (az_rest - az_end))))) >= abs(delta) - min_delta_rad:
+            return None
+    return q_swing
+
+
+def base_swing_candidates(kin, q_seed, rest, fractions=BASE_SWING_FRACTIONS, *,
+                          min_r_m: float = CLEAR_SWING_MIN_R_M, min_delta_rad: float = 0.05,
+                          require_closer: bool = True):
+    """Yield `(q_swing, swing_rad)` pure base-joint yaw swings from `q_seed` toward `rest`'s azimuth (full, then
+    partial) at constant tip height."""
+    if not all(hasattr(kin, attr) for attr in ("arm_model", "fk", "lower", "upper")):
+        return
+    base_joints = list(kin.arm_model.of_roles("base"))
+    if len(base_joints) != 1:
+        return
+    base = base_joints[0]
+    q_seed, rest = np.asarray(q_seed, float), np.asarray(rest, float)
+    rest_tip = np.asarray(kin.fk(rest), float)[:3, 3]
+    here_tip = np.asarray(kin.fk(q_seed), float)[:3, 3]
+    r_rest = float(np.hypot(rest_tip[0], rest_tip[1]))
+    r_here = float(np.hypot(here_tip[0], here_tip[1]))
+    if r_rest < min_r_m or r_here < min_r_m:
+        return
+    az_rest = float(np.arctan2(rest_tip[1], rest_tip[0]))
+    az_here = float(np.arctan2(here_tip[1], here_tip[0]))
+    delta = float(np.angle(np.exp(1j * (az_rest - az_here))))
+    if abs(delta) <= min_delta_rad:
+        return
+    lo = float(np.asarray(kin.lower)[base]) + ready.MARGIN_RAD
+    hi = float(np.asarray(kin.upper)[base]) - ready.MARGIN_RAD
+    seen: list[float] = []
+    for frac in fractions:
+        for sign in (1.0, -1.0):
+            target = float(np.clip(q_seed[base] + sign * float(frac) * delta, lo, hi))
+            if any(abs(target - prev) <= 1e-6 for prev in seen):
+                continue
+            q_swing = _valid_base_swing(kin, q_seed, base, target, r_here, az_rest, delta,
+                                        min_delta_rad, require_closer)
+            if q_swing is not None:
+                seen.append(target)
+                yield q_swing, float(q_swing[base] - q_seed[base])

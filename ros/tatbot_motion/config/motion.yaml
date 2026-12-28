@@ -18,7 +18,7 @@ approach:
   standoff_m: 0.010               # pen-up height above the stroke start/end (the retired orbit's no-scan lift)
   withdraw_m: 0.030               # a stack restarted with a pen away from rest (no page known) pulls it out this far along
                                   # its axis before landing: a controller idled on a lost connection can sag before restart
-  descend_m_s: 0.030              # the descent's cap above its last final_m. pen_path's 10 mm/s (DESCENT_SPEED_M_S) was
+  descend_m_s: 0.060              # the descent's cap above its last final_m (0.030 -> 0.060 on the rigid xArm; final_m_s untouched)
                                   # never reached: from the 10 mm standoff the pen-up budget below held it to 5.5 mm/s
   final_m: 0.0075                 # the last 7.5 mm of the descent... The running needles of a needle cartridge first
                                   # meet the skin inside it: the 3RL's reach it (trim + skin error + 2.3) mm over the
@@ -31,18 +31,17 @@ approach:
                                   # met that skin at 9.9 mm/s, and at the owner's -2.5 mm at 5.4. pen_path's value
                                   # (FINAL_DESCENT_M)
   final_m_s: 0.003                # ...at 3 mm/s (FINAL_DESCENT_SPEED_M_S), also the gentle stretch of a lift
-  lift_m_s: 0.030                 # past the lift's first lift_first_m; pen_path's was 10 mm/s (LIFT_SPEED_M_S)
+  lift_m_s: 0.060                 # past the lift's first lift_first_m (0.030 -> 0.060 on the rigid xArm)
   lift_first_m: 0.003             # a lift's first 3 mm at the touchdown budget (corners.touchdown_m_s2): the needles
                                   # leave the skin under the snag guard, and at the descent's 5 mm each lift took
                                   # 0.3 s longer
   cap_drop_m_s: 0.050             # a dip's drop down the cap's axis to its hover, ~80 mm under the crossing height: at the
                                   # 120 mm/s of travel its stop 8 mm over the rim rang +-1.2 mm at ~5 Hz for 0.5 s, and it
                                   # looked jerky (2026-10-25); 50 mm/s takes ~1.7 s longer a dip
-  omega_max_rad_s: 0.5            # 29 deg/s rotation cap on pen-up travel. pen_path's 8 deg/s
-                                  # (APPROACH_OMEGA_MAX_RAD_S) and 0.1 rad/s2 below were the compliant arm's: a pen
+  omega_max_rad_s: 0.8            # ~46 deg/s rotation cap on pen-up travel (0.5 -> 0.8 on the rigid xArm).
+                                  # pen_path's 8 deg/s (APPROACH_OMEGA_MAX_RAD_S) and 0.1 rad/s2 below were the compliant arm's: a pen
                                   # turning 3 deg to the next stroke's skin took 1.5 s whatever the distance
-  angular_accel_rad_s2: 0.5       # rotary budget of a turning pen-up leg: about the tip, the mount 0.2 m up the tool
-                                  # then moves at corners.pen_up_m_s2. Drawn in ink on the rig 2026-11-13
+  angular_accel_rad_s2: 0.8       # rotary budget of a turning pen-up leg (0.5 -> 0.8 on the rigid xArm)
 
 draw:
   ease_s: 0.5                     # quintic end ease of a stroke: 14 mm/s2 at most at 3.5 mm/s. The retired draw CLI's
@@ -75,8 +74,8 @@ pen:                              # pen-down path relative to the touch-derived 
     height_m: 0.006               # over the measured page; a running 3RL reaches ~2 mm past its tube's end
     settle_s: 0.0
   press:                          # the tattoo machine off: the stopped tip pressed onto the paper on the arm's give
-    lift_m: -0.002                # the path above the page (negative presses), |x| <= 3 mm (pen_path.pen_offsets). -2 mm:
-                                  # the arm and EE mount give ~1.5 N/mm; -1 mm drew in the air (bench 2026-09-26)
+    lift_m: -0.0005               # the path above the page (negative presses), |x| <= 3 mm (pen_path.pen_offsets). -0.5 mm:
+                                  # light felt-marker contact on compliant skin without plowing/dragging the surface
     settle_s: 1.0                 # the dwell at touchdown before drawing (pen_path DESCENT_SETTLE_S)
   ride:                           # the machine running (stack.yaml machine): the tip meets the paper within its stroke
     fraction: 0.425               # the xArm: a needle cartridge's tube's end 1.7 mm over the skin the wrist gauge
@@ -104,19 +103,21 @@ pen:                              # pen-down path relative to the touch-derived 
     min_s: 0.2                    # ...and its shortest ramp
     lead_s: 0.1                   # a change mid-goal starts this far ahead of now: the replacement goal reaches
                                   # the controller before the trajectories part
-    hold:                         # the depth hold (ros/README.md 4.4): before a needle cartridge's first dip the pen
-                                  # goes to places on its strokes, the machine running and no ink on it, and waits at
-                                  # each while Fn+S and Fn+W trim it; Fn+E takes each depth, and the run dips and draws
+    hold:                         # before a needle cartridge's first dip (ros/README.md 4.4)
+      mode: preview               # preview selects wet trim with power off; tactile runs the dry needle at stroke height
+      preview_lift_m: 0.001       # preview tube height above the trimmed stroke ride (m)
+      preview_clearance_m: 0.0027 # minimum preview tube height above the fitted surface is needle reach plus this (m)
       substrates: [human_skin]    # the programs that hold (their `substrate`); [] holds none
-      start_m: 0.004              # the trim a cartridge with none yet holds at first: its needles 1.7 mm short of the
-                                  # gauged skin by its datasheet (ride 1.7 mm, reach 4.0); at 0 they are 2.3 mm past
+      start_m: 0.004              # initial wet trim for a cartridge with no stored trim, in either hold mode
+      up_limit_m: 0.008           # upward trim headroom while holding (or after a high take) so a low surface fit
+                                  # never pins Fn+W against start_m; downward limit remains -pen.trim.limit_m
       samples: 7                  # the places it holds at (curved.depth_points): the drawing's centre, its outer limits,
                                   # then between them, all on its lines; the strokes ride the depths taken there between
                                   # them (owner, 2026-11-17: a 50 mm triskele over a forearm's 4 mm of relief). 1: the
                                   # first stroke's start alone, as from 2026-11-11
-      lead_m: 0.001               # a sample after the first starts this far over the depths held before it (their
+      lead_m: 0.001               # a sample after the first starts this far over the wet trims accepted before it (their
                                   # median): four presses of Fn+S back to it, not sixteen from start_m
-      draw_offset_m: 0.0          # optional shift (m, negative = deeper) applied to the taken depth when moving
+      draw_offset_m: 0.0          # tactile multi-point selection: optional shift (m, negative = deeper) when moving
                                   # strokes begin; stationary dry samples feel deeper (~400 pokes/spot) than moving
                                   # strokes (~14 pokes/mm at 3.5 mm/s)
       window_s: 60.0              # one hold goal's length; a hold nobody took goes on in another
@@ -127,14 +128,14 @@ corners:
                                   # curves to a third of the draw speed all along them (40 pokes/mm against the
                                   # middle's 14.6); at 50 the turn slows to 1.7 mm/s and those curves draw at speed.
                                   # Replayed, a 27-stroke run's drawing takes 167 s, not 220. Drawn in ink on the rig 2026-11-13
-  pen_up_m_s2: 0.100              # pen-up legs: 0.01 g. pen_path's 10 mm/s2 (RETIME_PEN_UP_ACCEL_M_S2) was tuned on
+  pen_up_m_s2: 0.250              # pen-up legs: 0.025 g (0.100 -> 0.250 on the rigid xArm; touchdown_m_s2 untouched)
                                   # the compliant arm, and on a 27-stroke run it, not any speed cap, set the time of
                                   # every leg: 2.5 s to travel ~15 mm to the next stroke, 3.7 s down the standoff and
                                   # 3.1 s up it, 9.3 s a stroke against 8.2 s of drawing. Replayed through the planner
                                   # at 100 mm/s2 with the approach values above: 5.6 s. Drawn in ink on the rig 2026-11-13.
                                   # A gauge hold's hop (up and over from the last hold) had its own 40 mm/s2 until
                                   # then: at 10 a 66 mm hop took 5.2 s, 29 a set-up
-  s_curve_s: 0.2                  # S-curve time constant (RETIME_RAMP_S)
+  s_curve_s: 0.12                 # S-curve time constant (0.2 -> 0.12 on the rigid xArm)
   touchdown_m_s2: 0.003           # the last final_m into the page and the first lift_first_m out of it
                                   # (RETIME_TOUCHDOWN_ACCEL_M_S2)
   blend_radius_m: 0.0             # a pen-down corner cut by an arc of this radius, never more than half the width the
@@ -142,7 +143,7 @@ corners:
                                   # which a 90 deg turn slows to 1.7 mm/s at 3.5 mm/s. Not yet drawn on the rig
 
 machine:                          # the tattoo machine, for the dose model (tatbot_motion.dose): pokes = rate x time
-  rate_hz: 51.0                   # the needles' rate drawing. The lab's held constant (docs/lab.md: the battery at
+  rate_hz: 51.0                   # the needles' rate drawing (battery at 6.0 V).
                                   # 6.0 V runs it at 51 Hz). The simulator's 79 Hz (config/sim2/priors.yaml P17) was
                                   # the earlier arm's joint states at another supply setting. On this arm the joints
                                   # report 250 Hz states resampled at 400 Hz, a 50/100/150 Hz comb with the machine on
@@ -154,6 +155,12 @@ touch:                            # the touch descent
   fast_m_s: 0.010                 # to slow_above_m above the prior
   slow_above_m: 0.010             # slow throughout descent from start_above_m; unloaded baseline needs separate validation
   slow_m_s: 0.0002                # slow: more force and fiducial samples through contact (operator, 2026-09-26)
+  face_slow_m_s: 0.001            # the same leg for a tool the wrist gauge cannot pin (an ultrasound probe's wide face
+                                  # on compliant skin): its height is read to ~0.3 mm either way, 5x sooner
+  face_start_above_m: 0.005       # such a tool's start_above_m: over every probe hold to 2026-12-23 the skin stood
+                                  # 3.5 mm or more under the overhead's page. The guard arms 1.5 s into the descent
+  face_next_above_m: 0.005        # ... and a later hold's start over the highest skin this page's holds met (within
+                                  # 1.3 mm of each other on a forearm, 2 mm on a calf, 5 mm over a whole calf's grid)
   wiggle_amplitude_m: 0.0         # across the direction, faded in and out over a quarter period. 0: on a
                                   # compliant mat a pressed, wiggling tip slips sideways and drags the mat;
                                   # the wiggle also puts +-0.3 mm into the lag

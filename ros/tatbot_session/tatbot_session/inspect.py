@@ -3,22 +3,25 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import contextvars
 import functools
 import hashlib
 import itertools
+import math
 import re
 import sys
 import threading
 import time
+from typing import NamedTuple
 
 import numpy as np
 from tatbot_description import repo_root
 from tatbot_description.transforms import rpy_matrix
 
 sys.path.insert(0, str(repo_root(None) / "scripts/lib"))
-import wrist_claim  # noqa: E402
-import wrist_tap  # noqa: E402,F401  (the executor's tap factory)
-from rgbd_geometry import depth_points, page_height_from_depth  # noqa: E402,F401
+import wrist_claim
+import wrist_tap  # noqa: F401  (the executor's tap factory)
+from rgbd_geometry import depth_points, page_height_from_depth  # noqa: F401
 
 # The stock chain's optical frames (z forward, x right, y down): the session camera's on an arm vision.toml mounts no
 # wrist camera on (a simulator's, a test's); camera_frame finds a mounted one's.
@@ -39,12 +42,12 @@ def session_role() -> str:
     return str((load_stack()["page"].get("locate") or {}).get("camera") or "")
 
 
-def camera_frame(arm: str, stream: str = "color") -> str:
+def camera_frame(arm: str, stream: str = "color", *, role: str | None = None) -> str:
     """The session camera's optical frame on `arm` (`stream` color or depth): the one vision.toml binds to its role
     (session_role), with the primary xArm D405 as the default."""
     import wrist_cameras
 
-    role = session_role()
+    role = session_role() if role is None else role
     bound = _bound_frames(str(wrist_cameras.registry_path(repo_root())), arm, stream) if role else {}
     return bound.get(role) or (CAMERA_FRAME if stream == "color" else DEPTH_FRAME).format(arm=arm)
 
@@ -88,18 +91,18 @@ def tcp_target(base_from_camera: np.ndarray, tcp_from_camera: np.ndarray) -> np.
 
 
 SIDE_LINKS = ("{arm}/link_3", "{arm}/link_4", "{arm}/link_5", "{arm}/link_6")
-# The wrist's own bodies, which the pen's clearance says nothing about (wrist_bodies): the fiducial cube's tag faces,
-# the wrist cameras (on the xArm since 2026-11-08) and the tool mount. A view keeps each on the arm's side
-# and BODY_CLEARANCE_M over the page: the last post-draw view (roll 90) put the cube's lowest tag face 33 mm over
-# the table and 140-180 mm past the camera toward the palette (2026-09-30). The xArm cube's tags are 46 mm on a side,
-# so 70 mm to a face centre keeps its corners clear. Over 51 locate views of 2026-10-23 the lower camera stood at least
+# The wrist's own bodies, which the pen's clearance says nothing about (wrist_bodies): its tags, the wrist cameras
+# (on the xArm since 2026-11-08) and the tool mount. A view keeps each on the arm's side and BODY_CLEARANCE_M over
+# the page: the last post-draw view (roll 90) of 2026-09-30 put the R7 tag cube's lowest face 33 mm over the table
+# and 140-180 mm past the camera toward the palette, and 70 mm to a tag's centre kept that cube's 46 mm tags' corners
+# clear. Over 51 locate views of 2026-10-23 the lower camera stood at least
 # 141 mm over the page and up to 69 mm past its centre line: within a top-down view's TOP_DOWN_SIDE_M (41 of 42 were).
 CAMERA_LINK = r"realsense\w*_link"   # a wrist D405's camera link in the stock chain, however its prefix names it
 BODY_CLEARANCE_M = 0.070
 # A view stays near the pen-down pose over its target, not the folded sleep pose: scored from the sleep pose, the
-# chooser picked contortions, and one folded the wrist's fiducial cube into the arm's own upper link (2026-09-30).
+# chooser picked contortions, and one folded the wrist's tag cube of the day into the arm's own upper link (2026-09-30).
 # The pen within MAX_PEN_TILT_DEG of straight down into the page, each wrist joint within MAX_WRIST_RAD of the
-# reference, and the cube's tag faces CUBE_UP_M or more over the tool mount along the page normal.
+# reference, and the wrist's tags TAGS_UP_M or more over the tool mount along the page normal.
 WRIST_TAG = r"wrist_tag\d+"
 
 
@@ -108,8 +111,9 @@ def _frames_named(kin, pattern: str) -> list[str]:
     return [f.name for f in kin.model.frames if re.fullmatch(rf"{re.escape(kin.arm)}/{pattern}", f.name)]
 
 
-def cube_frames(kin) -> list[str]:
-    """The wrist cube's tag faces: every generated wrist fiducial on the arm (the xArm's 5, 30 and 4)."""
+def tag_frames(kin) -> list[str]:
+    """The wrist target's tag frames on the arm (its generated wrist fiducials: the hub's stickers and its camera
+    modules' tags)."""
     return _frames_named(kin, WRIST_TAG)
 
 
@@ -119,11 +123,11 @@ def camera_links(kin) -> list[str]:
 
 
 def wrist_bodies(kin) -> list[str]:
-    """The wrist's own bodies: the cube's tag faces, each wrist camera's link and the tool mount."""
-    return cube_frames(kin) + camera_links(kin) + _frames_named(kin, "tool_mount")
+    """The wrist's own bodies: its tags, each wrist camera's link and the tool mount."""
+    return tag_frames(kin) + camera_links(kin) + _frames_named(kin, "tool_mount")
 MAX_PEN_TILT_DEG = 30.0
 MAX_WRIST_RAD = 0.7         # 40 deg
-CUBE_UP_M = 0.030
+TAGS_UP_M = 0.030
 # Each wrist joint keeps to its model's wrist_range_rad for inspect's own moves (the wrist carries the cables), and
 # MAX_WRIST_RAD bends with the page.
 HOVER_M = 0.120          # the reference: the pen straight down this high over the target
@@ -131,12 +135,12 @@ HOVER_M = 0.120          # the reference: the pen straight down this high over t
 # forearm print's 12 mm markers 20-35 px and squashed, and read none; hovers facing them read 40-53 px). The D405's
 # colour fx is ~651 px at 1280x720, so a 12 mm marker spans 41 px from TOP_DOWN_M; the tip, on the camera's axis
 # 159 mm out, then stands 31 mm over the target. The D405 sits 48 deg off the pen, so a camera within 10 deg of the
-# base's z (top_down: the page levelled) tips the pen 40-55 deg, which aim's 30 deg would refuse; and its wrist cube
-# then stands level with the tool mount at best, and reaches up to ~0.1 m across the page centre's y (on a forearm's
+# base's z (top_down: the page levelled) tips the pen 40-55 deg, which aim's 30 deg would refuse; and its wrist tags
+# then stand level with the tool mount at best, and reaches up to ~0.1 m across the page centre's y (on a forearm's
 # page of 2026-10-21 the ready pose's own reached 59 mm across). The view keeps every other check, its arm joints
 # within TOP_DOWN["max_arm_rad"] of the pen-down reference (the straight-down view over that page's centre: 0.71).
 TOP_DOWN_M, TOP_DOWN_SIDE_M = 0.19, 0.10
-TOP_DOWN = {"tilts_deg": (0, 5, 10), "distances_m": (TOP_DOWN_M,), "max_pen_tilt_deg": 60.0, "cube_up_m": 0.0,
+TOP_DOWN = {"tilts_deg": (0, 5, 10), "distances_m": (TOP_DOWN_M,), "max_pen_tilt_deg": 60.0, "tags_up_m": 0.0,
             "max_arm_rad": 0.8}
 # A straight-down view also hides the print behind the tool: the pen and the machine stand on the camera's own axis,
 # over the middle of the frame. Over the silicone tile (2026-10-22, 13 views) the markers in view read 75% and those
@@ -207,10 +211,10 @@ def wrist_in_range(kin, q) -> bool:
     return bool(np.all((wrist >= low) & (wrist <= high)))
 
 
-def upright(kin, q, ref, page, cube, mount, *, max_pen_tilt_deg: float = MAX_PEN_TILT_DEG,
-            max_wrist_rad: float = MAX_WRIST_RAD, cube_up_m: float = CUBE_UP_M) -> bool:
-    """The pen mostly down, the wrist joints in their range and near the pen-down reference `ref`, the cube over the
-    tool mount."""
+def upright(kin, q, ref, page, tags, mount, *, max_pen_tilt_deg: float = MAX_PEN_TILT_DEG,
+            max_wrist_rad: float = MAX_WRIST_RAD, tags_up_m: float = TAGS_UP_M) -> bool:
+    """The pen mostly down, the wrist joints in their range and near the pen-down reference `ref`, the wrist's tags
+    over the tool mount."""
     if not wrist_in_range(kin, q):
         return False
     down = kin.fk(ref)[:3, 2]
@@ -219,10 +223,10 @@ def upright(kin, q, ref, page, cube, mount, *, max_pen_tilt_deg: float = MAX_PEN
     wrist = list(kin.arm_model.wrist)
     if np.any(np.abs(np.asarray(q)[wrist] - np.asarray(ref)[wrist]) > max_wrist_rad):
         return False
-    if not cube or not mount:
+    if not tags or not mount:
         return True
     under = kin.frame(q, mount)[:3, 3] @ page[:3, 2]
-    return all(float(kin.frame(q, f)[:3, 3] @ page[:3, 2] - under) >= cube_up_m for f in cube)
+    return all(float(kin.frame(q, f)[:3, 3] @ page[:3, 2] - under) >= tags_up_m for f in tags)
 
 
 def frames_of(kin, q, names) -> list[str]:
@@ -292,7 +296,7 @@ def view_targets(page, xy, tcp_from_cam, down, *, tilts_deg, distances_m, azimut
 def aim(kin, solve_ik, base_from_page, xy, q_seed, *, frame: str, clearance_m: float, azimuths=None,
         tilts_deg=(20, 30, 35, 40, 45, 50), distances_m=(0.18, 0.20, 0.22, 0.24), rolls_deg=range(0, 360, 45),
         rest=None, max_y: float | None = None, margin_rad: float = 0.0667, body_clearance_m: float = BODY_CLEARANCE_M,
-        reference=None, self_gap=None, max_pen_tilt_deg: float = MAX_PEN_TILT_DEG, cube_up_m: float = CUBE_UP_M,
+        reference=None, self_gap=None, max_pen_tilt_deg: float = MAX_PEN_TILT_DEG, tags_up_m: float = TAGS_UP_M,
         max_arm_rad: float | None = None, see=None, around=((0.0, 0.0),)):
     """Joints that point the camera at page point xy with the pen at least `clearance_m` over the page: the
     least contorted of every reachable view, tilt x azimuth (default every 15 deg) x distance x roll about the
@@ -300,9 +304,9 @@ def aim(kin, solve_ik, base_from_page, xy, q_seed, *, frame: str, clearance_m: f
 
     A view stays upright (upright): the pen within `max_pen_tilt_deg` of straight down, each wrist joint inside
     its model's wrist_range_rad and within MAX_WRIST_RAD of the pen-down `reference` over xy (pen_down_reference, solved from `rest`), and the wrist's
-    fiducial cube `cube_up_m` over the tool mount. It is seeded at the reference and scored by the weighted
+    tags `tags_up_m` over the tool mount. It is seeded at the reference and scored by the weighted
     joint distance from it: scored from the folded sleep pose, the chooser picked contortions, and one folded
-    the cube into the arm's own upper link (2026-09-30). With `self_gap` (Guard.self_gap for this arm) the view
+    the wrist's tag cube of the day into the arm's own upper link (2026-09-30). With `self_gap` (Guard.self_gap for this arm) the view
     and the straight joint way to it from q_seed keep the arm off itself (path_clear).
     The wrist D405 sits ~48 deg off the pen axis and ~160 mm from the tip. The nearest default search distance
     is 180 mm (~3.6 px/mm nominal optical scale). The inspection client requests 15 mm pen clearance by default.
@@ -327,10 +331,10 @@ def aim(kin, solve_ik, base_from_page, xy, q_seed, *, frame: str, clearance_m: f
     seed = ref.copy()
     placing = list(kin.arm_model.of_roles("base", "shoulder", "elbow"))   # the arm, not its wrist
     weights = np.asarray(kin.arm_model.view_weights)
-    cube, mount = cube_frames(kin), (frames_of(kin, q_seed, ("{arm}/tool_mount",)) or [None])[0]
+    tags, mount = tag_frames(kin), (frames_of(kin, q_seed, ("{arm}/tool_mount",)) or [None])[0]
 
     def accept(q):
-        return (upright(kin, q, seed, page, cube, mount, max_pen_tilt_deg=max_pen_tilt_deg, cube_up_m=cube_up_m)
+        return (upright(kin, q, seed, page, tags, mount, max_pen_tilt_deg=max_pen_tilt_deg, tags_up_m=tags_up_m)
                 and (max_arm_rad is None or float(np.max(np.abs(q[placing] - seed[placing]))) <= max_arm_rad)
                 and (self_gap is None or path_clear(self_gap, q_seed, q)))
 
@@ -626,18 +630,660 @@ def wrist_source(stack: dict | None = None) -> dict:
     return source
 
 
-def open_wrist_camera(serial: str = "", *, stack: dict | None = None, **kwargs):
+_UNSET = object()
+_DEFAULT_EXPOSURE: contextvars.ContextVar = contextvars.ContextVar("_DEFAULT_EXPOSURE", default=_UNSET)
+_EXPOSURE_KEYS = frozenset({"auto_gain_limit", "auto_exposure_limit_us", "roi"})
+_ROI_ROLES = frozenset({"wrist_1", "wrist_2", "default"})
+_D405_GAIN_MIN, _D405_GAIN_MAX = 16.0, 248.0
+
+
+def _finite_number(value, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    try:
+        out = float(value)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite number, got {value!r}") from exc
+    if not math.isfinite(out):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return out
+
+
+def _optional_limit(value, name: str, *, low: float | None = None, high: float | None = None) -> float | None:
+    if value is None:
+        return None
+    out = _finite_number(value, name)
+    if out == 0.0:
+        return None
+    if out < 0.0 or (low is not None and out < low) or (high is not None and out > high):
+        bounds = f"[{low:g}, {high:g}]" if low is not None and high is not None else "> 0"
+        raise ValueError(f"{name} must be 0/null or in {bounds}, got {out!r}")
+    return out
+
+
+def _normalized_roi(value, name: str) -> tuple[float, float, float, float]:
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        raise ValueError(f"{name} must be [min_x, min_y, max_x, max_y], got {value!r}")
+    x0, y0, x1, y1 = (_finite_number(v, name) for v in value)
+    if not (0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0):
+        raise ValueError(f"{name} must satisfy 0 <= min < max <= 1, got {value!r}")
+    return (x0, y0, x1, y1)
+
+
+def wrist_exposure_config(raw: dict | None) -> dict:
+    """Validate and normalize stack.yaml `wrist_source.exposure` settings."""
+    if raw is None:
+        return {
+            "auto_gain_limit": None, "auto_exposure_limit_us": None,
+            "auto_gain_limit_disable": False, "auto_exposure_limit_disable": False, "roi": {},
+        }
+    if not isinstance(raw, dict):
+        raise ValueError(f"wrist_source.exposure must be a mapping, got {type(raw).__name__}")
+    for key in raw:
+        if not isinstance(key, str):
+            raise ValueError(f"wrist_source.exposure keys must be strings, got {key!r}")
+    if unknown := sorted(set(raw) - _EXPOSURE_KEYS):
+        raise ValueError(f"wrist_source.exposure has unknown keys: {unknown}")
+    roi_raw = raw.get("roi")
+    if roi_raw is not None and not isinstance(roi_raw, dict):
+        raise ValueError(f"wrist_source.exposure.roi must be a mapping, got {type(roi_raw).__name__}")
+    roi: dict[str, tuple[float, float, float, float]] = {}
+    for role, box in (roi_raw or {}).items():
+        if not isinstance(role, str) or role not in _ROI_ROLES:
+            raise ValueError(f"wrist_source.exposure.roi has unknown role {role!r}; expected one of {sorted(_ROI_ROLES)}")
+        if box is None:
+            raise ValueError(f"wrist_source.exposure.roi.{role} must be [min_x, min_y, max_x, max_y], got None")
+        roi[role] = _normalized_roi(box, f"wrist_source.exposure.roi.{role}")
+    gain_limit = _optional_limit(raw.get("auto_gain_limit"), "wrist_source.exposure.auto_gain_limit",
+                                 low=_D405_GAIN_MIN, high=_D405_GAIN_MAX)
+    exp_limit = _optional_limit(raw.get("auto_exposure_limit_us"), "wrist_source.exposure.auto_exposure_limit_us")
+    return {
+        "auto_gain_limit": gain_limit,
+        "auto_exposure_limit_us": exp_limit,
+        "auto_gain_limit_disable": "auto_gain_limit" in raw and gain_limit is None,
+        "auto_exposure_limit_disable": "auto_exposure_limit_us" in raw and exp_limit is None,
+        "roi": roi,
+    }
+
+
+def roi_pixels(frac: tuple[float, float, float, float], width: int, height: int) -> tuple[int, int, int, int]:
+    """Convert normalized ROI (min_x, min_y, max_x, max_y) in [0, 1] to inclusive pixel bounds
+    using half-away-from-zero rounding (`floor(x * dim + 0.5)`) matching `visiond`."""
+    if (isinstance(width, bool) or isinstance(height, bool)
+            or not isinstance(width, int) or not isinstance(height, int)
+            or width < 2 or height < 2):
+        raise ValueError(f"ROI requires frame dimensions >= 2x2, got {width}x{height}")
+    x0, y0, x1, y1 = _normalized_roi(frac, "roi")
+    min_x = max(0, min(width - 2, math.floor(x0 * width + 0.5)))
+    max_x = max(min_x + 1, min(width - 1, math.floor(x1 * width + 0.5) - 1))
+    min_y = max(0, min(height - 2, math.floor(y0 * height + 0.5)))
+    max_y = max(min_y + 1, min(height - 1, math.floor(y1 * height + 0.5) - 1))
+    return (min_x, min_y, max_x, max_y)
+
+
+def _camera_role(serial: str) -> str:
+    """Resolve a wrist D405's vision.toml role from its serial, or '' when absent."""
+    if not serial:
+        return ""
+    try:
+        import wrist_cameras
+
+        for camera in wrist_cameras.registry(repo_root()):
+            if camera["serial"] == serial:
+                return str(camera["role"])
+    except Exception:
+        return ""
+    return ""
+
+
+def _exposure_sensors(device) -> list:
+    if hasattr(device, "first_depth_sensor"):
+        with contextlib.suppress(RuntimeError, TypeError, ValueError, AttributeError):
+            return [device.first_depth_sensor()]
+    if hasattr(device, "query_sensors"):
+        with contextlib.suppress(RuntimeError, TypeError, ValueError, AttributeError):
+            return list(device.query_sensors())
+    return []
+
+
+def _clamp_and_quantize(value: float, rng) -> float:
+    low, high = float(rng.min), float(rng.max)
+    if not (math.isfinite(low) and math.isfinite(high)) or low > high:
+        return float(value)
+    clamped = max(low, min(high, float(value)))
+    step = float(getattr(rng, "step", 0.0))
+    if math.isfinite(step) and step > 0.0:
+        steps = math.floor((clamped - low) / step + 0.5)
+        clamped = max(low, min(high, low + steps * step))
+    return clamped
+
+
+def _ensure_auto_exposure(rs, sensor) -> None:
+    opts = getattr(rs, "option", None)
+    if opts is None or not (hasattr(sensor, "supports") and hasattr(sensor, "set_option")):
+        return
+    ae_opt = getattr(opts, "enable_auto_exposure", None)
+    if ae_opt is None:
+        return
+    try:
+        if sensor.supports(ae_opt):
+            sensor.set_option(ae_opt, 1.0)
+    except (RuntimeError, TypeError, ValueError) as error:
+        print(f"wrist D405 exposure: enable_auto_exposure 1 not set ({error})", file=sys.stderr, flush=True)
+
+
+def _disable_ae_limit(rs, sensor, toggle_name: str, label: str) -> bool:
+    opts = getattr(rs, "option", None)
+    if opts is None or not (hasattr(sensor, "supports") and hasattr(sensor, "set_option")):
+        return False
+    toggle_opt = getattr(opts, toggle_name, None)
+    if toggle_opt is None:
+        return False
+    try:
+        if not sensor.supports(toggle_opt):
+            return False
+        sensor.set_option(toggle_opt, 0.0)
+        return True
+    except (RuntimeError, TypeError, ValueError) as error:
+        print(f"wrist D405 exposure: {label} disable not set ({error})", file=sys.stderr, flush=True)
+        return False
+
+
+def _apply_ae_limit(rs, sensor, toggle_name: str, opt_name: str, value: float, label: str) -> float | None:
+    opts = getattr(rs, "option", None)
+    if opts is None or not (hasattr(sensor, "supports") and hasattr(sensor, "set_option")):
+        return None
+    limit_opt = getattr(opts, opt_name, None)
+    if limit_opt is None:
+        return None
+    try:
+        if not sensor.supports(limit_opt):
+            return None
+        _ensure_auto_exposure(rs, sensor)
+        toggle_opt = getattr(opts, toggle_name, None)
+        if toggle_opt is not None and sensor.supports(toggle_opt):
+            sensor.set_option(toggle_opt, 1.0)
+        clamped = float(value)
+        if hasattr(sensor, "get_option_range"):
+            clamped = _clamp_and_quantize(clamped, sensor.get_option_range(limit_opt))
+        sensor.set_option(limit_opt, clamped)
+        return float(sensor.get_option(limit_opt)) if hasattr(sensor, "get_option") else clamped
+    except (RuntimeError, TypeError, ValueError) as error:
+        print(f"wrist D405 exposure: {label} {value:g} not set ({error})", file=sys.stderr, flush=True)
+        return None
+
+
+def _as_roi_sensor(rs, sensor):
+    if hasattr(sensor, "is_roi_sensor") and hasattr(sensor, "as_roi_sensor"):
+        with contextlib.suppress(RuntimeError, TypeError, ValueError):
+            return sensor.as_roi_sensor() if sensor.is_roi_sensor() else None
+        return None
+    if hasattr(sensor, "set_region_of_interest"):
+        return sensor
+    roi_cls = getattr(rs, "roi_sensor", None)
+    if roi_cls is not None:
+        with contextlib.suppress(RuntimeError, TypeError, ValueError):
+            return roi_cls(sensor)
+    return None
+
+
+def _set_sensor_roi(rs, roi_sensor, bounds: tuple[int, int, int, int]) -> tuple[bool, list[int] | None, str | None]:
+    roi_cls = getattr(rs, "region_of_interest", None)
+    if roi_cls is None:
+        return False, None, "region_of_interest unavailable"
+    roi = roi_cls()
+    roi.min_x, roi.min_y, roi.max_x, roi.max_y = bounds
+    roi_sensor.set_region_of_interest(roi)
+    if hasattr(roi_sensor, "get_region_of_interest"):
+        try:
+            actual = roi_sensor.get_region_of_interest()
+            return True, [int(actual.min_x), int(actual.min_y), int(actual.max_x), int(actual.max_y)], None
+        except (RuntimeError, TypeError, ValueError, AttributeError) as err:
+            return True, None, str(err)
+    return True, None, "get_region_of_interest unsupported"
+
+
+# Fixed device modes shared by both wrists, independent of USB negotiation.
+WRIST_PROFILES = {"precision": (1280, 720, 5), "live": (848, 480, 10)}
+
+
+def open_wrist_camera(serial: str = "", *, stack: dict | None = None, profile: str = "precision", **kwargs):
     """The wrist D405 `serial` (stack.yaml's by role when empty) as `wrist_source` has it: WristCamera(serial,
     **kwargs) opened here, or owner_camera.OwnerWristCamera on the owner's stream. Every reading opens its camera
     through this, so with an owner nothing else opens a D405."""
+    if profile not in WRIST_PROFILES:
+        raise ValueError(f"unknown wrist profile {profile!r}")
     source = wrist_source(stack)
     if source["mode"] == "device":
-        return WristCamera(serial, **kwargs)
+        width, height, fps = WRIST_PROFILES[profile]
+        kwargs.update(width=width, height=height, fps=fps, strict_rate=True)
+        if "exposure" in source:
+            kwargs.setdefault("exposure", source["exposure"])
+        token = _DEFAULT_EXPOSURE.set(source.get("exposure"))
+        try:
+            return WristCamera(serial, **kwargs)
+        finally:
+            _DEFAULT_EXPOSURE.reset(token)
     from tatbot_session import owner_camera
 
     return owner_camera.OwnerWristCamera(serial, socket=str(source.get("socket", owner_camera.SOCKET)),
                                          keep=int(source.get("keep", owner_camera.KEEP)),
                                          wait_s=float(source.get("wait_s", owner_camera.WAIT_S)), **kwargs)
+
+
+def _on_usb(rs, serial: str) -> bool:
+    """Whether the D405 `serial` is on USB now. A pipeline started for an absent camera waits for it at each rate
+    WristCamera tries, about 30 s in all, and while the session's preview did that for both unplugged wrist D405s its
+    safety state stopped publishing and a wake was refused (2026-12-18)."""
+    info = rs.camera_info.serial_number
+    return any(device.get_info(info) == serial for device in rs.context().query_devices())
+
+
+def tracking_camera(ex):
+    """Release a device setup stream before opening live. Owner and simulated streams stay open."""
+    cam = ex.take_camera()
+    if cam is not None:
+        if not isinstance(cam, WristCamera):
+            return cam
+        cam.close()
+        # A secondary still settling exposure closes itself as soon as its open completes.
+        if cam.preview is not None:
+            cam.preview.thread.join(timeout=wrist_claim.JOIN_S)
+    try:
+        return ex.wrist_camera("", profile="live")
+    except RuntimeError as error:
+        if cam is None:
+            raise
+        # A failed mode change must not discard a usable tracking camera.
+        print(f"Live wrist stream unavailable ({error}), reopening precision for tracking",
+              file=sys.stderr, flush=True)
+        return ex.wrist_camera("", profile="precision")
+
+
+def _exposure(rs, frame):
+    values = {}
+    for name in ("actual_exposure", "gain_level", "auto_exposure",
+                 "exposure_roi_left", "exposure_roi_right", "exposure_roi_top", "exposure_roi_bottom"):
+        try:
+            key = getattr(rs.frame_metadata_value, name)
+            if frame.supports_frame_metadata(key):
+                values[name] = frame.get_frame_metadata(key)
+        except (AttributeError, RuntimeError):
+            pass
+    return values
+
+
+def _finite_opt_num(value) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _valid_roi_px(roi) -> list[int] | None:
+    if (isinstance(roi, (list, tuple)) and len(roi) == 4
+            and all(isinstance(v, (int, np.integer)) and not isinstance(v, bool) for v in roi)):
+        vals = [int(v) for v in roi]
+        if vals[0] >= 0 and vals[1] >= 0 and vals[2] >= vals[0] and vals[3] >= vals[1]:
+            return vals
+    return None
+
+
+def _pick_setting(depth_s: dict, color_s: dict, key: str):
+    val = depth_s.get(key)
+    return val if val is not None else color_s.get(key)
+
+
+def _frame_roi_from_settings(depth_s: dict, color_s: dict) -> list[int] | None:
+    edges = [
+        _finite_opt_num(_pick_setting(depth_s, color_s, key))
+        for key in ("exposure_roi_left", "exposure_roi_top", "exposure_roi_right", "exposure_roi_bottom")
+    ]
+    if any(v is None or not float(v).is_integer() for v in edges):
+        return None
+    return _valid_roi_px([int(v) for v in edges])
+
+
+def _collect_timestamp_exposure(timestamps) -> tuple[list[float], list[float], list[list[int]]]:
+    gains, exps, frame_rois = [], [], []
+    for row in timestamps or ():
+        if not isinstance(row, dict):
+            continue
+        depth_s = row.get("depth_settings") if isinstance(row.get("depth_settings"), dict) else {}
+        color_s = row.get("color_settings") if isinstance(row.get("color_settings"), dict) else {}
+        if not depth_s and not color_s:
+            continue
+        if (g := _finite_opt_num(_pick_setting(depth_s, color_s, "gain_level"))) is not None:
+            gains.append(g)
+        if (e := _finite_opt_num(_pick_setting(depth_s, color_s, "actual_exposure"))) is not None:
+            exps.append(e)
+        if (froi := _frame_roi_from_settings(depth_s, color_s)) is not None:
+            frame_rois.append(froi)
+    return gains, exps, frame_rois
+
+
+_LIMIT_STAGES = frozenset({"pre_start", "post_start_next_session", "unconfirmed", "failed", "skipped"})
+_LIMIT_FIELDS = (
+    ("auto_gain_limit", "gain_limit_stage", "gain_limit_error"),
+    ("auto_exposure_limit_us", "exposure_limit_stage", "exposure_limit_error"),
+)
+_EXPOSURE_EVIDENCE_KEYS = (
+    "roi_px", "roi_unconfirmed", "auto_gain_limit", "auto_exposure_limit_us",
+    "gain_limit_stage", "exposure_limit_stage", "gain_min", "exp_us_min",
+)
+
+
+def _copy_roi_fields(applied: dict, out: dict) -> None:
+    if (req_roi := _valid_roi_px(applied.get("roi_requested_px"))) is not None:
+        out["roi_requested_px"] = req_roi
+    readback = _valid_roi_px(applied.get("roi_readback_px")) if applied.get("roi_confirmed") is not False else None
+    if readback is not None:
+        out["roi_px"] = readback
+        out["roi_readback_px"] = readback
+        out["roi_confirmed"] = True
+        out.pop("roi_unconfirmed", None)
+    elif applied.get("roi_confirmed") is True and (confirmed := _valid_roi_px(applied.get("roi_px"))) is not None:
+        out["roi_px"] = confirmed
+        out["roi_confirmed"] = True
+        out.pop("roi_unconfirmed", None)
+    elif (applied.get("roi_confirmed") is not False
+          and "roi_readback_px" not in applied
+          and "roi_requested_px" not in applied
+          and (confirmed := _valid_roi_px(applied.get("roi_px"))) is not None):
+        out["roi_px"] = confirmed
+        out.pop("roi_unconfirmed", None)
+    elif ("roi_px" not in out
+          and (applied.get("roi_unconfirmed") or applied.get("roi_confirmed") is False
+               or "roi_requested_px" in applied)):
+        out["roi_unconfirmed"] = True
+
+
+def _copy_limit_fields(applied: dict, out: dict) -> None:
+    raw_legacy = applied.get("limits_stage")
+    legacy_stage = raw_legacy if raw_legacy in ("pre_start", "post_start_next_session") else None
+    for opt_key, stage_key, err_key in _LIMIT_FIELDS:
+        val = _finite_opt_num(applied.get(opt_key))
+        raw_stage = applied.get(stage_key)
+        stage = raw_stage if raw_stage in _LIMIT_STAGES else None
+        if val is not None:
+            out[opt_key] = round(val, 1)
+            if stage is not None or legacy_stage is not None:
+                out[stage_key] = stage or legacy_stage
+        elif stage in ("failed", "skipped", "unconfirmed"):
+            out[stage_key] = stage
+        if isinstance(applied.get(err_key), str) and applied[err_key].strip():
+            out[err_key] = applied[err_key].strip()
+
+
+def _copy_applied_exposure(applied: dict, out: dict) -> None:
+    for key in ("role", "serial", "owner_role"):
+        if isinstance(applied.get(key), str) and applied[key].strip():
+            out[key] = applied[key].strip()
+    _copy_roi_fields(applied, out)
+    _copy_limit_fields(applied, out)
+
+
+def _single_exposure_sample(applied: dict, base_serial: str, timestamps: list) -> dict | None:
+    gains, exps, frame_rois = _collect_timestamp_exposure(timestamps)
+    out: dict = {}
+    _copy_applied_exposure(applied, out)
+    if "serial" not in out and base_serial:
+        out["serial"] = base_serial
+    if frame_rois:
+        out["frame_roi_px"] = frame_rois[-1]
+        if "roi_px" not in out:
+            out["roi_px"] = frame_rois[-1]
+            out.pop("roi_unconfirmed", None)
+    if gains:
+        out["gain_min"], out["gain_max"] = min(gains), max(gains)
+    if exps:
+        out["exp_us_min"], out["exp_us_max"] = min(exps), max(exps)
+    return out if any(k in out for k in _EXPOSURE_EVIDENCE_KEYS) else None
+
+
+def _epoch_exposure_samples(applied: dict, base_serial: str, ts_list: list[dict], meta: dict | None) -> list[dict] | None:
+    if any(isinstance(row.get("exposure"), dict) for row in ts_list):
+        runs: list[tuple[dict, list[dict]]] = []
+        for row in ts_list:
+            row_exp = row["exposure"] if isinstance(row.get("exposure"), dict) else applied
+            if runs and runs[-1][0] == row_exp:
+                runs[-1][1].append(row)
+            else:
+                runs.append((row_exp, [row]))
+        return [s for exp, rows in runs if (s := _single_exposure_sample(exp, base_serial, rows)) is not None]
+    epochs = meta.get("exposure_epochs") if isinstance(meta, dict) else None
+    if not ts_list and isinstance(epochs, list) and len(epochs) > 1:
+        return [s for exp in epochs if isinstance(exp, dict) and (s := _single_exposure_sample(exp, base_serial, [])) is not None]
+    return None
+
+
+def exposure_sample(meta: dict | None, timestamps: list | None) -> dict | None:
+    """Compact wrist exposure telemetry from one capture's depth metadata and frame timestamps; None when absent."""
+    applied = meta.get("exposure") if isinstance(meta, dict) and isinstance(meta.get("exposure"), dict) else {}
+    base_serial = meta["serial"].strip() if isinstance(meta, dict) and isinstance(meta.get("serial"), str) else ""
+    ts_list = [row for row in (timestamps or ()) if isinstance(row, dict)]
+    if (epoch_samples := _epoch_exposure_samples(applied, base_serial, ts_list, meta)) is not None:
+        if not epoch_samples:
+            return None
+        if len(epoch_samples) == 1:
+            return epoch_samples[0]
+        out: dict = {"epochs": epoch_samples}
+        if base_serial:
+            out["serial"] = base_serial
+        return out
+    return _single_exposure_sample(applied, base_serial, ts_list)
+
+
+def _camera_identity_key(entry: dict) -> str:
+    role = entry.get("role").strip() if isinstance(entry.get("role"), str) else ""
+    serial = entry.get("serial").strip() if isinstance(entry.get("serial"), str) else ""
+    if role and serial:
+        return f"role:{role}|serial:{serial}"
+    if role:
+        return f"role:{role}"
+    if serial:
+        return f"serial:{serial}"
+    return ""
+
+
+def _normalize_entry_settings(entry: dict) -> dict:
+    norm: dict = {}
+    _copy_applied_exposure(entry, norm)
+    if (froi := _valid_roi_px(entry.get("frame_roi_px"))) is not None:
+        norm["roi_px"] = froi
+        norm.pop("roi_unconfirmed", None)
+    return norm
+
+
+def _settings_signature(norm: dict) -> tuple:
+    roi = tuple(norm["roi_px"]) if "roi_px" in norm else ("unconfirmed" if norm.get("roi_unconfirmed") else None)
+    return (
+        roi,
+        norm.get("auto_gain_limit"),
+        norm.get("gain_limit_stage"),
+        norm.get("auto_exposure_limit_us"),
+        norm.get("exposure_limit_stage"),
+        norm.get("owner_role"),
+    )
+
+
+def _expand_exposure_entries(entries) -> list[dict]:
+    flat: list[dict] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        epochs = entry.get("epochs")
+        if isinstance(epochs, list):
+            flat.extend(sub for sub in epochs if isinstance(sub, dict))
+        else:
+            flat.append(entry)
+    return flat
+
+
+def _rollup_camera_exposure(entries: list[dict]) -> dict | None:
+    out: dict = {}
+    gains, exps = [], []
+    for entry in entries:
+        out.update(_normalize_entry_settings(entry))
+        gains.extend(v for k in ("gain_min", "gain_max") if (v := _finite_opt_num(entry.get(k))) is not None)
+        exps.extend(v for k in ("exp_us_min", "exp_us_max") if (v := _finite_opt_num(entry.get(k))) is not None)
+    if gains:
+        out["gain_min"], out["gain_max"] = round(min(gains), 1), round(max(gains), 1)
+    if exps:
+        out["exp_us_min"], out["exp_us_max"] = round(min(exps), 1), round(max(exps), 1)
+    for key in ("roi_requested_px", "roi_readback_px", "roi_confirmed"):
+        out.pop(key, None)
+    return out if any(k in out for k in _EXPOSURE_EVIDENCE_KEYS) else None
+
+
+def exposure_stats(entries: list[dict]) -> dict | None:
+    """Roll up a goal's wrist exposure samples per camera and coherent settings epoch, or None when empty."""
+    if not isinstance(entries, (list, tuple)):
+        return None
+    grouped: dict[str, dict[tuple, list[dict]]] = {}
+    for entry in _expand_exposure_entries(entries):
+        norm = _normalize_entry_settings(entry)
+        grouped.setdefault(_camera_identity_key(norm), {}).setdefault(_settings_signature(norm), []).append(entry)
+    cameras = []
+    for key in sorted(grouped, key=lambda k: (k == "", k)):
+        for epoch_entries in grouped[key].values():
+            if (rolled := _rollup_camera_exposure(epoch_entries)) is not None:
+                cameras.append(rolled)
+    if not cameras:
+        return None
+    return cameras[0] if len(cameras) == 1 else {"cameras": cameras}
+
+
+def _fmt_range(lo: float, hi: float) -> str:
+    fmt = lambda v: f"{int(round(v))}" if abs(v - round(v)) < 0.05 else f"{v:.1f}"  # noqa: E731
+    return fmt(lo) if fmt(lo) == fmt(hi) else f"{fmt(lo)}..{fmt(hi)}"
+
+
+_LIMIT_STAGE_SUFFIX = {
+    "post_start_next_session": "(next_session)",
+    "unconfirmed": "(unconfirmed)",
+    "failed": "(failed)",
+    "skipped": "(skipped)",
+}
+
+
+def _format_limit(stats: dict, label: str, opt_key: str, stage_key: str) -> str | None:
+    stage = stats.get(stage_key)
+    if stage is None and opt_key in stats:
+        stage = stats.get("limits_stage")
+    if opt_key in stats:
+        val = stats[opt_key]
+        return f"{label}={_fmt_range(val, val)}{_LIMIT_STAGE_SUFFIX.get(stage, '')}"
+    if stage in ("failed", "skipped", "unconfirmed"):
+        return f"{label}={stage}"
+    return None
+
+
+def _format_camera_identity(stats: dict, show_serial: bool) -> list[str]:
+    parts = []
+    if "role" in stats:
+        parts.append(f"role={stats['role']}")
+        if show_serial and "serial" in stats:
+            parts.append(f"serial={stats['serial']}")
+    elif "serial" in stats:
+        parts.append(f"serial={stats['serial']}")
+    if "owner_role" in stats:
+        parts.append(f"owner_role={stats['owner_role']}")
+    return parts
+
+
+def _format_camera_exposure(stats: dict, *, show_serial: bool = False) -> str:
+    parts = _format_camera_identity(stats, show_serial)
+    if "roi_px" in stats:
+        parts.append("roi=[" + ",".join(str(v) for v in stats["roi_px"]) + "]")
+    elif stats.get("roi_unconfirmed"):
+        parts.append("roi=unconfirmed")
+    for label, opt_key, stage_key in (
+        ("gain_limit", "auto_gain_limit", "gain_limit_stage"),
+        ("exp_limit_us", "auto_exposure_limit_us", "exposure_limit_stage"),
+    ):
+        if (text := _format_limit(stats, label, opt_key, stage_key)) is not None:
+            parts.append(text)
+    if "gain_min" in stats:
+        parts.append(f"gain={_fmt_range(stats['gain_min'], stats['gain_max'])}")
+    if "exp_us_min" in stats:
+        parts.append(f"exp_us={_fmt_range(stats['exp_us_min'], stats['exp_us_max'])}")
+    return " ".join(parts)
+
+
+def exposure_summary(entries: list[dict]) -> str | None:
+    """One concise console line summarizing applied wrist exposure controls and observed gain/exposure per camera."""
+    stats = exposure_stats(entries)
+    if not stats:
+        return None
+    groups = stats.get("cameras", [stats])
+    role_serials: dict[str, set[str]] = {}
+    for group in groups:
+        if "role" in group and "serial" in group:
+            role_serials.setdefault(group["role"], set()).add(group["serial"])
+    rendered = [
+        text for group in groups
+        if (text := _format_camera_exposure(group, show_serial=len(role_serials.get(group.get("role", ""), ())) > 1))
+    ]
+    return "wrist exposure (diagnostic): " + "; ".join(rendered) if rendered else None
+
+
+class WristFrames(NamedTuple):
+    """One capture's colour, metric and raw depth, metadata and exposure stamps."""
+    colors: list
+    depths: list
+    raw_depth: list
+    meta: dict | None
+    timestamps: list
+    stamp_ns: int | None
+
+
+def grab_frames(cam, n, **kwargs) -> WristFrames:
+    """Take a capture with its own raw data and stamps. Single-threaded ports may expose the legacy camera API."""
+    if hasattr(cam, "grab_frames"):
+        return cam.grab_frames(n, **kwargs)
+    colors, depths = cam.grab_both(n, **kwargs)
+    return WristFrames(colors, depths, getattr(cam, "raw_depth", []), getattr(cam, "depth_metadata", None),
+                       getattr(cam, "capture_timestamps", []), getattr(cam, "stamp_ns", None))
+
+
+# Both D405 streams share a sensor clock. Their frame counters can have different origins. A D405's colour is its left
+# imager's, the exposure its depth comes from, so a pair's stamps differ by readout alone: a steady -6 ms at a USB 2
+# link's 5 fps (2026-12-18), where a fixed 5 ms refused every pair; a stale pair is a whole frame off. So the limit is
+# 5 ms or an eighth of the frame period, whichever is longer.
+_MAX_WRIST_SKEW_MS = 5.0
+_WRIST_SKEW_PERIOD_SHARE = 1 / 8
+
+
+def _max_skew_ms(fps) -> float:
+    """How far apart a pair's depth and colour stamps may stand (ms) at `fps` (None: _MAX_WRIST_SKEW_MS)."""
+    period_ms = 1000.0 / fps if fps else 0.0
+    return max(_MAX_WRIST_SKEW_MS, _WRIST_SKEW_PERIOD_SHARE * period_ms)
+
+
+def _pair_error(stamp, previous, fps=None):
+    if stamp["depth_domain"] in ("", "None") or stamp["depth_domain"] != stamp["color_domain"]:
+        return "clock domain mismatch"
+    skew = stamp["depth_ms"] - stamp["color_ms"]
+    if not np.isfinite(skew) or abs(skew) > _max_skew_ms(fps):
+        return f"depth-color skew {skew:.3f} ms"
+    if previous is not None:
+        for key in ("depth_frame_number", "color_frame_number"):
+            if stamp[key] is not None and stamp[key] == previous[key]:
+                return f"repeated {key}"
+    return None
+
+
+def _pair_stamp(color, depth):
+    stamp = {}
+    for name, frame in (("color", color), ("depth", depth)):
+        stamp[f"{name}_ms"] = frame.get_timestamp()
+        stamp[f"{name}_domain"] = str(frame.get_frame_timestamp_domain())
+        stamp[f"{name}_frame_number"] = getattr(frame, "get_frame_number", lambda: None)()
+    return stamp
 
 
 class WristCamera:
@@ -648,10 +1294,20 @@ class WristCamera:
     the idle feed's own cameras pass claim=False."""
 
     def __init__(self, serial: str = "", width: int = 1280, height: int = 720, fps: int = 30, depth: bool = False,
-                 aligned: bool = False, tap=None, preview=None, claim: bool = True):
+                 aligned: bool = False, tap=None, preview=None, claim: bool = True, strict_rate: bool = False,
+                 exposure=_UNSET):
         import pyrealsense2 as rs
 
         self.rs = rs
+        if exposure is _UNSET:
+            ambient = _DEFAULT_EXPOSURE.get()
+            raw_exposure = wrist_source().get("exposure") if ambient is _UNSET else ambient
+        else:
+            raw_exposure = exposure
+        self._exposure_cfg = wrist_exposure_config(raw_exposure)
+        self._prestart_exposure: dict = {}
+        self._prestart_handled: set[str] = set()
+        self.exposure_applied: dict = {}
         self.tap = self.preview = None
         self.lock = threading.Lock()
         started = False
@@ -659,7 +1315,12 @@ class WristCamera:
         try:
             self.pipe = rs.pipeline()
             serial = serial or configured_serial()
-            profile, rate = self._start(serial, width, height, fps, depth)
+            if serial and not _on_usb(rs, serial):
+                raise RuntimeError(f"No device connected: D405 {serial} is not on USB")
+            if strict_rate:
+                profile, rate = self._open(serial, width, height, fps, depth), fps
+            else:
+                profile, rate = self._start(serial, width, height, fps, depth)
             started = True
             self._report_link(profile, width, height, rate, fps)
             intr = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
@@ -668,22 +1329,30 @@ class WristCamera:
             self.model = str(intr.model)
             self.serial = profile.get_device().get_info(rs.camera_info.serial_number)
             self.depth, self.fps, self.stamp_ns = depth, rate, None
+            self.size = (intr.width, intr.height)
             self.align = rs.align(rs.stream.color) if depth and aligned else None
+            roi_w, roi_h = int(intr.width), int(intr.height)
             if depth:
                 dp = profile.get_stream(rs.stream.depth).as_video_stream_profile()
                 di = dp.get_intrinsics()
                 ex = dp.get_extrinsics_to(profile.get_stream(rs.stream.color))
+                roi_w, roi_h = int(di.width), int(di.height)
                 self.k_depth = self.k if self.align else np.array([[di.fx, 0, di.ppx], [0, di.fy, di.ppy], [0, 0, 1]])
                 self.depth_scale = float(profile.get_device().first_depth_sensor().get_depth_scale())
-                self.depth_metadata = {"serial": self.serial, "aligned_to_color": bool(self.align),
+                self.depth_metadata = {"usb": self.usb_type, "fps": rate, "serial": self.serial, "aligned_to_color": bool(self.align),
                                        "depth_units_m": self.depth_scale, "width": di.width, "height": di.height,
                                        "color_intrinsics": {"k": self.k.tolist(), "coeffs": self.dist.tolist(), "model": self.model},
                                        "color_from_depth": {"rotation": list(ex.rotation), "translation_m": list(ex.translation),
                                                             "rotation_layout": "column_major"},
                                        "intrinsics": {"fx": di.fx, "fy": di.fy, "ppx": di.ppx, "ppy": di.ppy,
                                                       "model": str(di.model), "coeffs": list(di.coeffs)}}
-            for _ in range(30):   # auto exposure settles
-                self.pipe.wait_for_frames(5000)
+            self.exposure_applied = self._settle_exposure(profile, roi_w, roi_h)
+            if depth:
+                for name, mode in WRIST_PROFILES.items():
+                    if (*self.size, rate) == mode:
+                        self.depth_metadata["profile"] = name
+            if depth and self.exposure_applied:
+                self.depth_metadata["exposure"] = dict(self.exposure_applied)
             self.tap = tap(self) if tap else None
             self.preview = preview() if preview else None
         except BaseException:
@@ -706,6 +1375,120 @@ class WristCamera:
                 continue
         return self._open(serial, width, height, rates[-1], depth), rates[-1]
 
+    def _apply_one_limit(self, sensor, key: str, toggle_name: str, opt_name: str, value: float | None,
+                         disable: bool, applied: dict, handled: set[str]) -> None:
+        if key in handled:
+            return
+        if value is not None:
+            got = _apply_ae_limit(self.rs, sensor, toggle_name, opt_name, value, opt_name)
+            if got is not None:
+                applied[key] = got
+                handled.add(key)
+        elif disable and _disable_ae_limit(self.rs, sensor, toggle_name, opt_name):
+            handled.add(key)
+
+    def _apply_limits_to_device(self, device, *, skip: set[str] | frozenset[str] = frozenset()) -> tuple[dict, set[str]]:
+        cfg, applied, handled = self._exposure_cfg, {}, set(skip)
+        specs = (
+            ("auto_gain_limit", "auto_gain_limit_toggle", "auto_gain_limit",
+             cfg["auto_gain_limit"], cfg["auto_gain_limit_disable"]),
+            ("auto_exposure_limit_us", "auto_exposure_limit_toggle", "auto_exposure_limit",
+             cfg["auto_exposure_limit_us"], cfg["auto_exposure_limit_disable"]),
+        )
+        active = [spec for spec in specs if spec[0] not in handled and (spec[3] is not None or spec[4])]
+        if not active:
+            return applied, set()
+        for sensor in _exposure_sensors(device):
+            for key, toggle_name, opt_name, value, disable in active:
+                self._apply_one_limit(sensor, key, toggle_name, opt_name, value, disable, applied, handled)
+        return applied, handled - set(skip)
+
+    def _apply_prestart_limits(self, cfg) -> None:
+        self._prestart_exposure, self._prestart_handled = {}, set()
+        exp_cfg = self._exposure_cfg
+        if not (exp_cfg["auto_gain_limit"] is not None or exp_cfg["auto_exposure_limit_us"] is not None
+                or exp_cfg["auto_gain_limit_disable"] or exp_cfg["auto_exposure_limit_disable"]):
+            return
+        if not hasattr(cfg, "resolve"):
+            return
+        try:
+            resolved = cfg.resolve(self.pipe)
+            device = resolved.get_device()
+        except (RuntimeError, TypeError, ValueError):
+            return
+        self._prestart_exposure, self._prestart_handled = self._apply_limits_to_device(device)
+
+    def _apply_roi_to_device(self, device, bounds: tuple[int, int, int, int]) -> tuple[bool, list[int] | None, str | None, Exception | None]:
+        last_error = None
+        for sensor in _exposure_sensors(device):
+            roi_sensor = _as_roi_sensor(self.rs, sensor)
+            if roi_sensor is None:
+                continue
+            try:
+                set_ok, readback, readback_err = _set_sensor_roi(self.rs, roi_sensor, bounds)
+                if set_ok:
+                    return True, readback, readback_err, None
+            except (RuntimeError, TypeError, ValueError) as error:
+                last_error = error
+        return False, None, None, last_error
+
+    def _settle_roi(self, device, roi_frac: tuple[float, float, float, float], width: int, height: int,
+                    applied: dict) -> int:
+        for sensor in _exposure_sensors(device):
+            _ensure_auto_exposure(self.rs, sensor)
+        bounds = roi_pixels(roi_frac, width, height)
+        applied["roi_requested_px"] = list(bounds)
+        set_ok, readback, readback_err, error = self._apply_roi_to_device(device, bounds)
+        extra_frames = 0
+        if not set_ok and error is not None:
+            self.pipe.wait_for_frames(5000)
+            extra_frames = 1
+            set_ok, readback, readback_err, error = self._apply_roi_to_device(device, bounds)
+        applied["roi_readback_px"] = readback if set_ok else None
+        applied["roi_confirmed"] = bool(set_ok and readback is not None)
+        if set_ok and readback_err:
+            applied["roi_readback_error"] = readback_err
+        elif not set_ok and error is not None:
+            applied["roi_error"] = str(error)
+            print(f"wrist D405 {self.serial}: AE ROI {list(bounds)} not set ({error})",
+                  file=sys.stderr, flush=True)
+        return extra_frames
+
+    @staticmethod
+    def _record_limit_stages(applied: dict, prestart: dict, post_applied: dict) -> None:
+        stages = set()
+        for opt_key, stage_key, _ in _LIMIT_FIELDS:
+            if opt_key in post_applied:
+                applied[stage_key] = "post_start_next_session"
+                stages.add("post_start_next_session")
+            elif opt_key in prestart:
+                applied[stage_key] = "pre_start"
+                stages.add("pre_start")
+        if len(stages) == 1:
+            applied["limits_stage"] = next(iter(stages))
+        elif len(stages) > 1:
+            applied["limits_stage"] = "mixed"
+
+    def _settle_exposure(self, profile, width: int, height: int) -> dict:
+        """Apply AE limits (falling back per-limit when not handled pre-start), wait for streaming before setting
+        AE ROI, ensure AE is on for ROI-only settings, and settle AE."""
+        device = profile.get_device()
+        applied = dict(self._prestart_exposure)
+        post_applied, _ = self._apply_limits_to_device(device, skip=self._prestart_handled)
+        applied.update(post_applied)
+        self._record_limit_stages(applied, self._prestart_exposure, post_applied)
+        self.pipe.wait_for_frames(5000)
+        consumed = 1
+        role = _camera_role(self.serial)
+        roi_map = self._exposure_cfg["roi"]
+        if (roi_frac := roi_map.get(role) or roi_map.get("default")) is not None:
+            consumed += self._settle_roi(device, roi_frac, width, height, applied)
+        if applied and role:
+            applied["role"] = role
+        for _ in range(max(0, 30 - consumed)):   # auto exposure settles on the active ROI and limits
+            self.pipe.wait_for_frames(5000)
+        return applied
+
     def _open(self, serial: str, width: int, height: int, rate: int, depth: bool):
         rs = self.rs
         cfg = rs.config()
@@ -714,6 +1497,7 @@ class WristCamera:
         cfg.enable_stream(rs.stream.color, width, height, rs.format.bgr8, rate)
         if depth:
             cfg.enable_stream(rs.stream.depth, width, height, rs.format.z16, rate)
+        self._apply_prestart_limits(cfg)
         return self.pipe.start(cfg)
 
     def _report_link(self, profile, width: int, height: int, rate: int, asked: int) -> None:
@@ -721,6 +1505,7 @@ class WristCamera:
         device = profile.get_device()
         usb = (device.get_info(rs.camera_info.usb_type_descriptor)
                if device.supports(rs.camera_info.usb_type_descriptor) else "unknown")
+        self.usb_type = usb
         name = f"wrist D405 {device.get_info(rs.camera_info.serial_number)}"
         if rate != asked:
             print(f"{name}: {width}x{height} at {rate} fps, not {asked}, on its USB {usb} link", file=sys.stderr, flush=True)
@@ -735,36 +1520,63 @@ class WristCamera:
     def grab_both(self, n: int, observe=None, fresh: bool = False) -> tuple[list[np.ndarray], list[np.ndarray]]:
         """n colour frames, and n depth frames in metres (empty without depth); `fresh`: none queued before the call
         (a camera kept open while the arm moved), so they are taken where the arm stands now."""
-        colors, depths = [], []
+        frames = self.grab_frames(n, observe=observe, fresh=fresh, keep=True)
+        return frames.colors, frames.depths
+
+    def _read_exposure(self):
+        """Retry two bad framesets within the original wait budget, under the pipeline lock."""
+        deadline = time.monotonic() + 5.0
+        rejected = []
+        for _ in range(3):
+            remaining = int((deadline - time.monotonic()) * 1000)
+            if remaining <= 0:
+                break
+            fs = self.pipe.wait_for_frames(remaining)
+            received_at_ns, received_mono = time.time_ns(), time.monotonic()
+            if self.align is not None:
+                fs = self.align.process(fs)
+            color = fs.get_color_frame()
+            if not self.depth:
+                return color, None, None
+            depth = fs.get_depth_frame()
+            if not color or not depth:
+                rejected.append("incomplete frameset")
+                continue
+            stamp = _pair_stamp(color, depth)
+            error = _pair_error(stamp, getattr(self, "_last_pair", None), getattr(self, "fps", None))
+            if error:
+                rejected.append(error)
+                continue
+            self._last_pair = stamp.copy()
+            stamp.update(received_at_ns=received_at_ns, received_monotonic_s=received_mono,
+                         pair_rejections=rejected)
+            return color, depth, stamp
+        raise RuntimeError(f"no fresh wrist RGB-D pair: {rejected}")
+
+    def grab_frames(self, n: int, observe=None, fresh: bool = False, *, keep: bool = False) -> WristFrames:
+        """Capture a batch under the device lock. Only legacy grab_both callers publish last-capture attributes."""
+        colors, depths, raw_depth, timestamps = [], [], [], []
         with self.lock:
-            self.capture_timestamps = []
-            self.raw_depth = []
             while fresh and self.pipe.poll_for_frames():
                 pass
             for _ in range(n):
-                fs = self.pipe.wait_for_frames(5000)
-                received_at_ns, received_mono = time.time_ns(), time.monotonic()
-                if self.align is not None:
-                    fs = self.align.process(fs)
-                colors.append(np.asanyarray(fs.get_color_frame().get_data()).copy())
+                color, frame, stamp = self._read_exposure()
+                colors.append(np.asanyarray(color.get_data()).copy())
                 if self.depth:
-                    frame = fs.get_depth_frame()
-                    self.raw_depth.append(np.asanyarray(frame.get_data()).copy())
-                    depths.append(self.raw_depth[-1].astype(np.float32) * self.depth_scale)
-                    self.capture_timestamps.append({"received_at_ns": received_at_ns, "depth_ms": frame.get_timestamp(),
-                                                    "received_monotonic_s": received_mono,
-                                                    "color_frame_number": getattr(fs.get_color_frame(), 'get_frame_number', lambda: None)(),
-                                                    "depth_frame_number": getattr(frame, 'get_frame_number', lambda: None)(),
-                                                    "joints": None if observe is None else observe(),
-                                                    "depth_domain": str(frame.get_frame_timestamp_domain()),
-                                                    "color_ms": fs.get_color_frame().get_timestamp(),
-                                                    "color_domain": str(fs.get_color_frame().get_frame_timestamp_domain())})
-            self.stamp_ns = time.time_ns()   # the stamp the tap publishes the last frame at (wrist_tap.show_markers)
-            last_depth = self.raw_depth[-1] if self.depth and self.raw_depth else None
-            stamp_ns = self.stamp_ns
+                    raw_depth.append(np.asanyarray(frame.get_data()).copy())
+                    depths.append(raw_depth[-1].astype(np.float32) * self.depth_scale)
+                    stamp.update(depth_settings=_exposure(getattr(self, "rs", None), frame),
+                                 color_settings=_exposure(getattr(self, "rs", None), color),
+                                 joints=None if observe is None else observe())
+                    timestamps.append(stamp)
+            stamp_ns = time.time_ns()   # the stamp the tap publishes the last frame at (wrist_tap.show_markers)
+            last_depth = raw_depth[-1] if self.depth and raw_depth else None
+            frames = WristFrames(colors, depths, raw_depth, getattr(self, "depth_metadata", None), timestamps, stamp_ns)
+            if keep:
+                self.raw_depth, self.capture_timestamps, self.stamp_ns = raw_depth, timestamps, stamp_ns
         if self.tap is not None and colors:   # references only; the tap thread encodes and publishes
             self.tap.put(colors[-1], last_depth, stamp_ns)
-        return colors, depths
+        return frames
 
     def close(self) -> None:
         """The previews close, the tap is told to stop (it waits for nothing and never touches a stopped pipeline),
@@ -824,17 +1636,6 @@ def print_mask(page_image: np.ndarray, px_per_mm: float, *, darkness: float = 0.
     valid = gray > 8
     dark = valid & (gray < (1.0 - darkness) * np.maximum(white, 1.0))
     return dark, valid
-
-
-def snap_to_plane(cam_from_print: np.ndarray, n: np.ndarray, d: float) -> np.ndarray:
-    """The pose moved onto a measured plane n.x = d: its origin along its camera ray, its x projected into the plane."""
-    o, x = cam_from_print[:3, 3], cam_from_print[:3, 0]
-    zc = n if cam_from_print[:3, 2] @ n >= 0 else -n
-    x2 = x - (x @ zc) * zc
-    x2 /= np.linalg.norm(x2)
-    out = np.eye(4)
-    out[:3, 0], out[:3, 1], out[:3, 2], out[:3, 3] = x2, np.cross(zc, x2), zc, o * (d / (n @ o))
-    return out
 
 
 AXIS_MIN_COS = 0.5   # a pen within 60 deg of the print's normal is followed down its axis (tip_on_print)
@@ -904,28 +1705,6 @@ def holds_shift(holds, *, outlier_m: float = 0.003, min_holds: int = 3, min_marg
 
 def _places(xy: np.ndarray, span_m: float) -> int:   # points nearer an earlier one than span_m are its place again
     return int(sum(np.linalg.norm(xy[:k] - p, axis=1).min(initial=np.inf) >= span_m for k, p in enumerate(xy)))
-
-
-def combine_views(solutions: list[dict | None], floor=(0.0, 0.0, 0.0)) -> dict | None:
-    """One wrist estimate from per-pose border fits: the median correction, with each sigma the
-    largest of the fits' own, the spread between poses (1.4826 MAD, or half the range for two), and
-    `floor` (the camera mount's CAD error). A pose seeing all four sides counts double."""
-    sols = [s for s in solutions if s is not None]
-    if not sols:
-        return None
-    weights = [2 if len(s["sides"]) == 4 else 1 for s in sols]
-    vals = np.repeat(np.array([[s["tx_m"], s["ty_m"], s["theta_rad"]] for s in sols]), weights, axis=0)
-    med = np.median(vals, axis=0)
-    if len(sols) >= 3:
-        spread = 1.4826 * np.median(np.abs(vals - med), axis=0)
-    elif len(sols) == 2:
-        spread = np.abs(vals.max(axis=0) - vals.min(axis=0)) / 2
-    else:
-        spread = np.zeros(3)
-    fit = np.max([s["sigma"] for s in sols], axis=0)
-    sigma = np.maximum.reduce([fit, spread, np.asarray(floor, dtype=float)])
-    return {"tx_m": float(med[0]), "ty_m": float(med[1]), "theta_rad": float(med[2]),
-            "sigma": [float(v) for v in sigma], "poses": len(sols)}
 
 
 def correction_matrix(tx: float, ty: float, theta: float) -> np.ndarray:

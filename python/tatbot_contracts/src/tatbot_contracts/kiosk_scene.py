@@ -1,9 +1,10 @@
 """Pure-data kiosk 3D telemetry payloads shared by ``ros/tatbot_rerun`` and ``tatbot_mcp``.
 
 Schema: ``tatbot.kiosk-scene/1`` (display only; zero ROS, Rerun, or motion authority).
-Publishes tiny JSON snapshots (~1-15 KB) on ``tatbot/display/kiosk/{plan,frame}`` so the
-portrait touchscreen renders live skin curvature, EE tip pose, recent/upcoming trajectory,
-and Z-offset trim without pulling Rerun's gRPC buffer or raw depth clouds.
+This module builds the JSON snapshots; the Rerun bridge publishes them on
+``tatbot/display/kiosk/{plan,frame}``. The portrait touchscreen uses them for live
+skin curvature, EE tip pose, recent and upcoming trajectory, and Z-offset trim,
+without Rerun's gRPC buffer or a raw depth cloud.
 """
 
 from __future__ import annotations
@@ -13,7 +14,9 @@ from typing import Any
 
 import numpy as np
 
+from tatbot_contracts import body_sites
 from tatbot_contracts import ros_scene as scene
+from tatbot_contracts.ros_progress import FINISHED, last_events
 
 SCHEMA = "tatbot.kiosk-scene/1"
 PLAN_TOPIC = "tatbot/display/kiosk/plan"
@@ -73,9 +76,12 @@ def _stroke_entries(run: Any) -> list[dict[str, Any]]:
 
 
 def _site_hint(run: Any) -> str | None:
-    """Infer an anatomical site preset id from a run's constellation profile or placement metadata."""
+    """The site a run's program names, else the one its constellation profile suggests (a scalp's page has a forearm's)."""
     if run is None:
         return None
+    named = body_sites.resolve_kiosk_site(getattr(run, "placement_site", None))
+    if named:
+        return named
     page_row = getattr(run, "page", None) or {}
     const_row = page_row.get("constellation") if isinstance(page_row, dict) else None
     const_cfg = getattr(run, "page_constellation", None) or {}
@@ -84,20 +90,9 @@ def _site_hint(run: Any) -> str | None:
         for v in (
             (const_row or {}).get("profile") if isinstance(const_row, dict) else None,
             const_cfg.get("profile") if isinstance(const_cfg, dict) else None,
-            getattr(run, "placement_site", None),
         )
     )
-    for keyword, site_id in (
-        ("wrist", "wrist:left"),
-        ("forearm:right", "forearm:right"),
-        ("forearm", "forearm:left"),
-        ("bicep", "bicep:left"),
-        ("scalp", "scalp"),
-        ("calf", "calf:right"),
-    ):
-        if keyword in tokens:
-            return site_id
-    return None
+    return body_sites.resolve_kiosk_site(tokens)
 
 
 def constellation_fiducials_nominal(run: Any) -> list[dict[str, Any]]:
@@ -142,6 +137,13 @@ def constellation_fiducials_nominal(run: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _pose_rows(matrix) -> list[list[float]] | None:
+    """A pose matrix as JSON rows, each component to 6 decimals."""
+    if matrix is None:
+        return None
+    return [[round(float(v), 6) for v in row] for row in matrix.tolist()]
+
+
 def build_plan_message(
     *,
     version: int,
@@ -156,7 +158,6 @@ def build_plan_message(
     """Build a ``tatbot/display/kiosk/plan`` snapshot from ``RerunBridge`` state."""
     run_id = run.run_dir.name if (run is not None and getattr(run, "run_dir", None)) else "idle"
     design = str(getattr(run, "design", "") or run_id)
-    wfp = [[round(float(v), 6) for v in row] for row in world_from_page.tolist()] if world_from_page is not None else None
     nominal = list(fiducials_nominal) if fiducials_nominal is not None else constellation_fiducials_nominal(run)
     msg: dict[str, Any] = {
         "schema": SCHEMA,
@@ -164,7 +165,7 @@ def build_plan_message(
         "source": "live",
         "run_id": run_id,
         "design": design,
-        "world_from_page": wfp,
+        "world_from_page": _pose_rows(world_from_page),
         "page": sample_page_grid(size_m, clear_m, surface),
         "strokes": _stroke_entries(run) if drawing else [],
         "fiducials_nominal": nominal,
@@ -211,20 +212,73 @@ def _tcp_in_page(
     }
 
 
+def _pending_stroke(run: Any, op_ids: list, done_ops: list[str]):
+    """The stroke a non-stroke goal is between. The ledger knows a skip; a measured line does not,
+    so the number of lines is not the index of the next stroke."""
+    rows, arm = getattr(run, "rows", None), getattr(run, "arm", None)
+    if rows is not None and arm:
+        last = last_events(rows, arm)
+        for op in op_ids:
+            if (last.get(op) or {}).get("event") not in FINISHED:
+                return op
+        return op_ids[-1]
+    if len(done_ops) < len(op_ids):
+        return op_ids[len(done_ops)]
+    return op_ids[-1]
+
+
 def _stroke_index_and_done(run: Any, feedback: dict[str, Any] | None) -> tuple[int, int, str, list[str]]:
     if run is None or not getattr(run, "planned", None):
         return 0, 0, "", []
     op_ids = list(run.planned.keys())
     done_ops = [str(op) for op in getattr(run, "lines", {}) if op in run.planned]
-    active_op = ""
     if feedback and feedback.get("op_id") in run.planned:
         active_op = str(feedback["op_id"])
-    elif len(done_ops) < len(op_ids):
-        active_op = op_ids[len(done_ops)]
-    elif op_ids:
-        active_op = op_ids[-1]
+    else:
+        active_op = _pending_stroke(run, op_ids, done_ops)
     op_index = op_ids.index(active_op) if active_op in op_ids else 0
     return op_index, len(op_ids), active_op, done_ops
+
+
+def _shown_phase(feedback, *, drawing: bool, hold: bool, latched: bool) -> str:
+    """The phase the portrait shows. A latch wins, then a depth hold, then an arm that is not drawing."""
+    if latched:
+        return "LATCHED"
+    if hold:
+        return "DEPTH_HOLD"
+    if not drawing:
+        return "IDLE"
+    return str((feedback or {}).get("phase") or "DRAW")
+
+
+def _sim_mode(phase: str, *, drawing: bool, hold: bool) -> str:
+    """How the portrait labels the run. A depth hold keeps that label when a latch covers the phase."""
+    if hold:
+        return "depth_hold"
+    if phase == "PAUSED":
+        return "paused"
+    return "drawing" if drawing else "idle"
+
+
+def _pen_trim(trim) -> tuple[float, float, float, bool, list | None]:
+    """(commanded metres, metres the stroke takes, limit, whether a depth hold waits, that hold's sample)."""
+    commanded = float((trim or {}).get("m") or 0.0)
+    taken = float((trim or {}).get("used_m") if (trim and trim.get("used_m") is not None) else commanded)
+    limit = float((trim or {}).get("limit_m") or 0.004)
+    sample = list(trim["sample"]) if (trim and trim.get("sample")) else None
+    return commanded, taken, limit, bool((trim or {}).get("hold")), sample
+
+
+def _frame_controls(*, phase: str, drawing: bool, hold: bool, latched: bool, trim_m: float) -> dict[str, bool]:
+    """Keys the portrait offers. A latch offers none; reset only while a trim is set."""
+    can_adjust = not latched and (drawing or hold or phase == "PAUSED")
+    return {
+        "active": can_adjust,
+        "can_trim": can_adjust,
+        "can_dip": not latched and (drawing or hold),
+        "can_continue": not latched and phase == "PAUSED",   # a depth hold is taken with the dip key
+        "can_reset": can_adjust and abs(trim_m) > 1e-6,
+    }
 
 
 def build_frame_message(
@@ -244,32 +298,16 @@ def build_frame_message(
     dt_s: float = 0.066,
 ) -> dict[str, Any]:
     """Build a ``tatbot/display/kiosk/frame`` telemetry frame in page-local coordinates."""
-    raw_phase = str((feedback or {}).get("phase") or ("DRAW" if drawing else "IDLE"))
-    is_hold = bool((trim or {}).get("hold"))
-    if is_hold:
-        phase = "DEPTH_HOLD"
-    elif (safety or {}).get("latched"):
-        phase = "LATCHED"
-    elif not drawing:
-        phase = "IDLE"
-    else:
-        phase = raw_phase
-
+    trim_m, used_m, limit_m, hold, sample = _pen_trim(trim)
+    latched = bool((safety or {}).get("latched"))
+    phase = _shown_phase(feedback, drawing=drawing, hold=hold, latched=latched)
     op_index, op_total, active_op_id, done_ops = _stroke_index_and_done(run, feedback) if drawing else (0, 0, "", [])
     tcp = _tcp_in_page(world_from_tcp, world_from_page, surface, phase, prev_tcp, dt_s)
-    trim_m = float((trim or {}).get("m") or 0.0)
-    used_m = float((trim or {}).get("used_m") if (trim and trim.get("used_m") is not None) else trim_m)
-    limit_m = float((trim or {}).get("limit_m") or 0.004)
-    held_clamp = used_m > trim_m + 5e-6
-    sample = list(trim["sample"]) if (trim and trim.get("sample")) else None
-    wfp = [[round(float(v), 6) for v in row] for row in world_from_page.tolist()] if world_from_page is not None else None
-    can_adjust = drawing or is_hold or phase == "PAUSED"
-
     return {
         "schema": SCHEMA,
         "plan_version": int(plan_version),
         "source": "live",
-        "sim_mode": "depth_hold" if is_hold else ("paused" if phase == "PAUSED" else ("drawing" if drawing else "idle")),
+        "sim_mode": _sim_mode(phase, drawing=drawing, hold=hold),
         "t_s": round(float(now_s), 3),
         "phase": phase,
         "op_index": op_index,
@@ -278,25 +316,19 @@ def build_frame_message(
         "active_ink": "pass",
         "arc_m": round(float((feedback or {}).get("arc_m") or 0.0), 5),
         "done_ops": done_ops,
-        "world_from_page": wfp,
+        "world_from_page": _pose_rows(world_from_page),
         "tcp": tcp,
         "trail": trail[-80:],
         "trim": {
             "m": round(trim_m, 6),
             "used_m": round(used_m, 6),
             "limit_m": round(limit_m, 6),
-            "held": held_clamp,
-            "hold": is_hold,
+            "held": used_m > trim_m + 5e-6,
+            "hold": hold,
             "sample": sample,
             "dip_scale": 1.0,
             "note": "",
         },
-        "controls": {
-            "active": can_adjust,
-            "can_trim": can_adjust,
-            "can_dip": drawing or is_hold,
-            "can_continue": phase in ("PAUSED", "DEPTH_HOLD"),
-            "can_reset": can_adjust and abs(trim_m) > 1e-6,
-        },
+        "controls": _frame_controls(phase=phase, drawing=drawing, hold=hold, latched=latched, trim_m=trim_m),
         "safety": safety,
     }

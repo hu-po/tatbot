@@ -65,7 +65,7 @@ def _run(directory, writer, monkeypatch):
     verdicts.append(sample("apart", None, 11., row))
     tracker.close()
     tracker.cam.close.assert_called_once()
-    tracker.pool.shutdown.assert_called_once_with(wait=True)
+    tracker.pool.pool.shutdown.assert_called_once_with(wait=True)   # the spawned pool, inside its frame slots
     if writer == "exception":
         log.write.assert_called_once()
     if writer in ("exception", "unwritable"):
@@ -418,3 +418,222 @@ def test_session_honours_shadow_and_off_tracker_modes(tmp_path, monkeypatch):
     assert v_off is None
     assert np.allclose(t_off.field.x, 0.0)
     assert rows_off == []
+
+
+def test_overhead_tags_off_skips_timed_moves_evaluation():
+    """TRK7 B6: overhead_tags=off returns before calling ex._timed_moves()."""
+    timed_moves = Mock(side_effect=AssertionError("should not evaluate _timed_moves when overhead_tags is off"))
+    tracker = track.Tracker.__new__(track.Tracker)
+    tracker.ex = SimpleNamespace(_timed_moves=timed_moves)
+    tracker.tracker_modes = {"overhead_tags": "off", "wrist_tags": "fused"}
+    tracker._fed = 0.0
+    tracker.readings = None
+    tracker._feed(10.0)
+    timed_moves.assert_not_called()
+
+
+@pytest.mark.parametrize("wrist_mode, expect_skin_alone", [
+    ("shadow", False),
+    ("off", False),
+    ("fused", True),
+])
+def test_wrist_tags_shadow_or_off_does_not_trip_skin_alone(wrist_mode, expect_skin_alone):
+    """TRK7 B2: wrist_tags in shadow/off leaves verdict=None and field.samples empty without tripping _skin_alone."""
+    from tatbot_session.executor_track import _TrackMixin
+
+    skin_alone = Mock()
+    unread_hover = Mock(return_value=(None, True))
+
+    class StubExec(_TrackMixin):
+        _skin_only = False
+        _peel_reacquire_why = ""
+
+        def __init__(self):
+            self.tracker = SimpleNamespace(
+                tracker_modes={"wrist_tags": wrist_mode, "overhead_tags": "fused"},
+                field=SimpleNamespace(samples=[]),
+                constellation=None,
+            )
+
+        def _is_constellation_active(self, program):
+            return False
+
+        def _skin_alone(self, *args):
+            skin_alone(*args)
+
+        def _unread_hover(self, *args):
+            return unread_hover(*args)
+
+    ex = StubExec()
+    verdict, done = ex._after_hover_measure({}, {"id": "s0001"}, 0, np.zeros(3), 0.0, None, None)
+    assert verdict is None
+    assert done is expect_skin_alone
+    assert skin_alone.called is expect_skin_alone
+    unread_hover.assert_not_called()
+
+
+@pytest.mark.parametrize("wrist_mode, expect_loose", [
+    ("shadow", False),
+    ("off", False),
+    ("fused", True),
+])
+def test_watch_fallback_honors_wrist_tags_mode(wrist_mode, expect_loose):
+    """TRK7: watch-only fallback cameras must not trip field.loose when wrist_tags is shadow or off."""
+    from tatbot_session.page_filter import PageFilter
+
+    tracker = track.Tracker.__new__(track.Tracker)
+    tracker.tracker_modes = {"wrist_tags": wrist_mode, "overhead_tags": "off"}
+    tracker.field = PageFilter(centre=(0.0, 0.0), stroke_stop_m=0.005)
+    tracker.ex = SimpleNamespace(stack={"page": {"track": {"stop_m": 0.005}}})
+    tracker._fallback_offset = lambda role: (np.zeros(2), 0.0)
+    tracker._feed = lambda t: None
+
+    row = {"fit": "print", "accepted": True, "inliers": 5, "rms_m": 0.0005, "yaw_rad": 0.0}
+    xy_off, note = tracker._watch_fallback(row, "s0001", 10.0, np.zeros(2), np.array([0.05, 0.0]), None, "wrist_2")
+    if expect_loose:
+        assert xy_off is not None
+        assert row["field"] == "held"
+        assert tracker.field.loose is not None
+    else:
+        assert xy_off is None
+        assert row["field"] is None
+        assert tracker.field.loose is None
+        assert f"({wrist_mode})" in note
+
+
+@pytest.mark.parametrize("wrist_mode, expect_end", [
+    ("shadow", False),
+    ("off", False),
+    ("fused", True),
+])
+def test_log_does_not_record_stroke_end_when_wrist_tags_not_fused(tmp_path, wrist_mode, expect_end):
+    """TRK7: shadow/off wrist_tags must not populate tracker.ends (which drives off_plan)."""
+    from tatbot_session.page_filter import PageFilter
+
+    tracker = track.Tracker.__new__(track.Tracker)
+    tracker.tracker_modes = {"wrist_tags": wrist_mode, "overhead_tags": "off", "constellation": "off"}
+    tracker.field = PageFilter(centre=(0.0, 0.0))
+    tracker.ex = SimpleNamespace(run_dir=tmp_path, event=Mock(), wrist_decodes=[])
+    tracker.views, tracker._draw_views = (), ()
+    tracker.ends, tracker._drawn_end = [], {}
+    tracker.print_held, tracker.printed = [], []
+    tracker.seed_apart = frozenset()
+    tracker.constellation = None
+    tracker.readings = None
+    tracker._viewing = False
+    tracker.skin, tracker.wide = None, []
+    tracker._feed = lambda t: None
+
+    row = {
+        "fit": "print",
+        "accepted": True,
+        "tip_m": [0.004, 0.0, 0.0],
+        "inliers": 5,
+        "rms_m": 0.0005,
+        "yaw_rad": 0.0,
+    }
+    tracker._log("s0001", "s0001", np.zeros(2), np.zeros(2), 5.0, row)
+    assert bool(tracker.ends) is expect_end
+
+
+def test_wrist_tags_off_skips_views_seeds_and_flat_grabs(tmp_path, monkeypatch):
+    """TRK7 B6: wrist_tags=off (without constellation) skips extra views, gauge seeding, and flat-page frame grabs,
+    while curved pages still grab hover frames for skin depth."""
+    cal = {"tip_cam_m": [0.0, 0.0, 0.1]}
+    (tmp_path / "touches").mkdir()
+    (tmp_path / "touches" / "gauge-000.npz").write_bytes(b"unused")
+
+    views_spy = Mock(side_effect=AssertionError("should not open extra views when wrist_tags is off"))
+    fallback_spy = Mock(side_effect=AssertionError("should not open fallback views when wrist_tags is off"))
+    monkeypatch.setattr(track.Tracker, "_views", views_spy)
+    monkeypatch.setattr(track.Tracker, "_fallback_views", fallback_spy)
+
+    ex = SimpleNamespace(
+        run_dir=tmp_path,
+        overhead_at=0.0,
+        _curved=lambda: False,
+        event=Mock(),
+        clock=SimpleNamespace(now=lambda: 10.0, utc=lambda: 10.0),
+        stack={"page": {"track": {"mode": "correct", "stroke_s": 0.2, "cameras": ["wrist_2"],
+                                  "fallback_cameras": ["wrist_2"],
+                                  "trackers": {"wrist_tags": "off", "overhead_tags": "off", "constellation": "off"}}}},
+    )
+    tracker = track.Tracker(ex, Mock(), Mock(), cal, ex.stack["page"]["track"])
+    assert tracker.views == []
+    assert tracker._draw_views == []
+    views_spy.assert_not_called()
+    fallback_spy.assert_not_called()
+
+    submit_spy = Mock(side_effect=AssertionError("should not submit seed or flat frames when wrist_tags is off"))
+    grab_spy = Mock(side_effect=AssertionError("should not grab flat frames when wrist_tags is off"))
+    monkeypatch.setattr(tracker, "_submit", submit_spy)
+    monkeypatch.setattr(tracker, "_grab", grab_spy)
+    tracker._seed(0.0)
+    submit_spy.assert_not_called()
+
+    assert tracker.at_hover("s0001-hover", "s0001", np.zeros(2)) is None
+    grab_spy.assert_not_called()
+
+    op = {"id": "s0001", "points_m": [[0.0, 0.0], [0.01, 0.0]]}
+    assert tracker._queue_full_grab(op, 0.0, None) is None
+    tracker.after_lift(op)
+    grab_spy.assert_not_called()
+
+    # On a curved page, at_hover still grabs for skin depth even when wrist_tags is off.
+    ex._curved = lambda: True
+    curved_grab = Mock()
+    monkeypatch.setattr(tracker, "_grab", curved_grab)
+    tracker.at_hover("s0001-hover", "s0001", np.zeros(2))
+    curved_grab.assert_called_once()
+    tracker.close()
+
+
+def test_constellation_off_skips_constellation_ids_in_submit(tmp_path):
+    """TRK7 B6: when constellation mode is off, _submit does not pass constellation_ids to the worker."""
+    submitted = []
+
+    class FakePool:
+        def submit(self, fn, job):
+            submitted.append(job)
+            fut = Mock()
+            fut.add_done_callback = Mock()
+            return fut
+
+    tracker = track.Tracker.__new__(track.Tracker)
+    tracker.tracker_modes = {"wrist_tags": "fused", "overhead_tags": "off", "constellation": "off"}
+    tracker.constellation = SimpleNamespace(
+        active_marker_ids=Mock(side_effect=AssertionError("should not query constellation ids when off")),
+    )
+    tracker.ex = SimpleNamespace(
+        run_dir=tmp_path,
+        stack={"page": {"size_m": [0.1, 0.1], "clear_m": 0.01, "track": {}}},
+        used=lambda: np.eye(4),
+        kin=SimpleNamespace(fk=lambda q: np.eye(4), frame=lambda q, f: np.eye(4)),
+        surface=lambda: None,
+        _curved=lambda: False,
+        skin_tilt=lambda: np.zeros(2),
+        _followed=lambda: None,
+        clock=SimpleNamespace(now=lambda: 1.0),
+    )
+    tracker.views = ()
+    tracker.tip_cam = np.array([0.0, 0.0, 0.1])
+    tracker.cal = {"tip_cam_m": [0.0, 0.0, 0.1]}
+    tracker._camera_frame = "cam"
+    tracker._camera_turn = None
+    tracker._session_role = "wrist_1"
+    tracker._overhead = lambda used: None
+    tracker._camera = lambda q: np.eye(4)
+    tracker.pool = FakePool()
+    tracker.pending = []
+    tracker._pending_meta = {}
+    tracker._pending_attempt = {}
+    tracker._evidence = None
+    tracker.cam = Mock()
+
+    bgr = np.zeros((16, 16, 3), dtype=np.uint8)
+    depth = np.zeros((16, 16), dtype=np.uint16)
+    tracker._submit("s0001", np.zeros(2), bgr, depth, {}, np.zeros(7), keep=False, op_id="s0001")
+    assert len(submitted) == 1
+    assert "constellation_ids" not in submitted[0]
+
+

@@ -29,7 +29,7 @@ NONNEGATIVE = ('above_ink_m', 'dwell_s', 'wall_margin_m')
 DRAIN = ('drain_s', 'drain_above_rim_m')   # both or neither; a dip with neither does not drain
 # Where a drain holds when the datasheet gives no height: with the tube's end 3 mm over the rim the running needles'
 # tips, 4 mm past it on every fitted cartridge (needle_reach_mm), still stroke inside the bore, so what they shed
-# lands in the cap. Unmeasured: the first drain ladder (docs/lab.md) is its test.
+# lands in the cap. Unmeasured: a drain ladder is its test.
 DRAIN_ABOVE_RIM_M = 0.003
 # How long every rinse drains. It was a datasheet key only the 5RL had, so a 3RL went from the water to the next ink
 # with its tube full (owner, 2026-11-16: a rinse always drains, with any cartridge).

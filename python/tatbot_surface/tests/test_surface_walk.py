@@ -284,6 +284,34 @@ def test_anchor_frame_and_unfold_refuse_invalid_face_index(bad_face):
         unfold_body_patch(rig, SurfaceAnchor(bad_face, CENTRE), 0.0, 0.01)
 
 
+def test_unfold_cache_refuses_values_that_only_coerce_to_a_cached_anchor():
+    """A cached chart must not accept a face, weight or rotation that merely truncates to it."""
+    rig = _flat_strip_rig(4)
+    rig.surface_sha256 = "c" * 64
+    anchor = SurfaceAnchor(0, CENTRE)
+    stroke = [np.array([[0.0, 0.0]])]
+    unfold_body_patch(rig, anchor, 0.0, 0.01)
+    unfold_body_patch(rig, anchor, 1.0, 0.01)
+    unfold_body_patch(rig, SurfaceAnchor(0, (1.0, 0.0, 0.0)), 0.0, 0.01)
+    compile_surface_trace(rig, {"anchor": {"face": 1, "barycentric": list(CENTRE)}, "rotation_rad": 0.0}, stroke)
+    with pytest.raises(SurfaceTraceError, match="face"):
+        unfold_body_patch(rig, SurfaceAnchor(False, CENTRE), 0.0, 0.01)
+    with pytest.raises(SurfaceTraceError, match="face"):
+        unfold_body_patch(rig, SurfaceAnchor(0.2, CENTRE), 0.0, 0.01)
+    with pytest.raises(SurfaceTraceError, match="rotation"):
+        unfold_body_patch(rig, anchor, True, 0.01)
+    with pytest.raises(SurfaceTraceError, match="barycentric"):
+        unfold_body_patch(rig, SurfaceAnchor(0, (True, False, False)), 0.0, 0.01)
+    with pytest.raises(SurfaceTraceError, match="rotation"):
+        unfold_body_patch(rig, anchor, 10**400, 0.01)
+    with pytest.raises(SurfaceTraceError, match="face"):
+        compile_surface_trace(
+            rig,
+            {"anchor": {"face": 1.5, "barycentric": list(CENTRE)}, "rotation_rad": 0.0},
+            stroke,
+        )
+
+
 @pytest.mark.parametrize(
     ("placement", "max_step_m", "pattern"),
     [

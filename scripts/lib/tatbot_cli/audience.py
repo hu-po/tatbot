@@ -87,6 +87,8 @@ DISPOSITION: dict[str, tuple[str, str]] = {
     "ros calib": (PRIMARY, "tool-tip, wrist-camera, gauge and overhead calibration after a fresh station fix, plus tip adoption"),
     "ros palette": (PRIMARY, "what each palette cap holds and its measured ink level, which a dip reads"),
     "ros cartridge": (PRIMARY, "which cartridge is in an arm's mount and how its tip stands, recorded on the ROS owner"),
+    "ros constellation": (PRIMARY, "a person's limb stickers, enrolled and measured once per sitting so a draw "
+                                   "on the limb waits for both end patches and ignores strays"),
     "ros supply": (PRIMARY, "the tattoo machine's voltage, which sets its needle rate, from software"),
     "ros setup": (PRIMARY, "the one step after setting the rig up anywhere: arm, camera, palette and page measured"),
     "ros register": (PRIMARY, "where an arm stands in the overhead camera's world; the constellation page's pose needs it"),
@@ -96,8 +98,13 @@ DISPOSITION: dict[str, tuple[str, str]] = {
     "ros views": (ADVANCED, "the lab's before and after frames; `lab capture` runs it for a planned run"),
     "ros decide": (PRIMARY, "the operator's continue or land after a pause or latch, or skip/redraw after a crash"),
     "ros cancel": (PRIMARY, "stop a running draw or touch from any terminal; the arm holds where it is"),
+    "ros turn": (PRIMARY, "whose the rig is when several sessions share one arm, and how one takes it or hands it on"),
     "ros timing": (ADVANCED, "diagnose camera-to-controller age and missing timing evidence in a recorded run"),
+    "ros stop-report": (ADVANCED, "replay latch timing and tool travel from local draw and stack logs"),
     "ros logs": (PRIMARY, "debugging a ROS run starts here"),
+    "ros replay": (ADVANCED, "watching a past draw or probe pass again in Rerun, from its bag"),
+    "ros scan-report": (ADVANCED, "a probe run's scan to look at afterwards, as the kiosk's History shows it"),
+    "ros history": (PRIMARY, "which scan, drawing, tattoo or calibration was which, and what each was calibrated with"),
     "ros relay-install": (ADVANCED, "one-time setup of the palette Pi's e-stop, probe and machine relays, or the station keyboard's keys relay"),
 
     # --- vision ----------------------------------------------------------------
@@ -135,6 +142,7 @@ DISPOSITION: dict[str, tuple[str, str]] = {
     # --- body models -------------------------------------------------
     "body bootstrap": (ADVANCED, "one-time body-model cache setup"),
     "body audit": (ADVANCED, "hash audit of that cache"),
+    "body gown": (ADVANCED, "remakes the simulated bodies' gowns after a pose or body edit"),
 
     # --- drawingbot, inkmap, inkgen ------------------------------------
     "drawingbot generate": (PRIMARY, "acquires one drawing at its intended physical size with a recorded recipe"),

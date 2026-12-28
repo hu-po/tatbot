@@ -6,7 +6,6 @@ import { MAX_PLACEMENTS, newPlacementId, SCHEMA_VERSION, validatePlacementFile, 
 import type { AtlasIndex } from "./core/atlas.ts";
 import { INKLANG_VERSION, realize, type TattooProgram } from "./core/lang.ts";
 import {
-  acceptResolutionCandidate,
   intentFromSite,
   realizePlacement,
   RESOLVER_VERSION,
@@ -18,7 +17,6 @@ import { POSE_CATALOG } from "./core/pose.ts";
 import { buildDecal } from "./core/decal.ts";
 import { makeProject, type InkmapProject, type ProjectCamera } from "./core/project.ts";
 import { artSizeMm, maxWidthMm, MIN_WIDTH_MM, validateArtShape } from "./core/art.ts";
-import { withInks } from "./core/art-image.ts";
 import { refreezeDesign } from "./core/design-assets.ts";
 import { uprightRotation } from "./core/landmarks.ts";
 import { makeBrief, type InkmapBrief } from "./core/brief.ts";
@@ -60,7 +58,6 @@ export interface State {
   cameraRevision: number;
   cameraCommand: { revision: number; preset: CameraPreset } | null;
   surfaceInteraction: SurfaceInteraction | null;
-  showQuality: boolean;
   neutralLight: boolean;
   /** Robot renders loaded in this browser, newest first; a placement shows the one made for it. */
   renders: InkmapRender[];
@@ -70,8 +67,6 @@ export interface State {
    *  meets the art, and turning this on, or loading a render, is remembered in this browser. */
   showRender: boolean;
   addRender: (render: InkmapRender) => void;
-  addStockRender: (render: InkmapRender) => void;
-  toggleRender: () => void;
   toProject: () => Promise<InkmapProject>;
   restoreProject: (project: InkmapProject) => void;
   /** An empty project in place of this one: no placements, no history, the
@@ -117,17 +112,10 @@ export interface State {
   setDesigns: (d: DesignMeta[]) => void;
   /** Add a session design (imported or generated) to the picker. */
   addDesign: (d: DesignMeta) => void;
-  /** Change the inks a design's art names: what `tatbot art separate --brief` loads. */
-  setArtInks: (designId: string, inks: string[]) => Promise<void>;
   setError: (e: string | null) => void;
   setAtlas: (a: AtlasIndex | null) => void;
-  toggleAtlas: () => void;
   requestCamera: (preset: CameraPreset) => void;
   setSurfaceInteraction: (interaction: SurfaceInteraction | null) => void;
-  toggleQuality: () => void;
-  toggleNeutralLight: () => void;
-  setPending: (p: PendingTattoo | null) => void;
-  choosePending: (candidateIndex: number) => void;
   /** Place a design at a concrete anchor (the sentence flow); selects it for adjustment. */
   placeAt: (designId: string, anchor: Anchor, pending: PendingTattoo | null) => void;
   startPlacing: (designId: string) => void;
@@ -137,14 +125,11 @@ export interface State {
   select: (id: string | null) => void;
   update: (id: string, patch: Partial<Omit<Placement, "id">>) => void;
   remove: (id: string) => void;
-  reorder: (id: string, index: number) => void;
   /** Lock in the selected tattoo (deselect) and invite the next one. */
   accept: () => void;
   /** Cancel the current edit (restore `editBefore`, removing an unaccepted new tattoo). */
   discard: () => void;
   setToast: (t: string | null) => void;
-  /** Keyboard nudges: rotate the ghost (while placing) or the selected placement by `rad`. */
-  nudgeRotation: (rad: number) => void;
   /** Keyboard nudges: scale the ghost or the selected placement by `factor`, aspect locked, kept within the size limits. */
   nudgeSize: (factor: number) => void;
   toFile: () => PlacementFile | null;
@@ -172,14 +157,6 @@ export interface ShowcaseSlide {
 /** The render made for this art, width and mirror: one the person loaded, else the collection's. */
 export const renderFor = (s: Pick<State, "renders" | "stockRenders">, artSha: string | undefined, widthMm: number, mirror: boolean) =>
   findRender(s.renders, artSha, widthMm, mirror) ?? findRender(s.stockRenders, artSha, widthMm, mirror);
-
-/** The design a sentence's motif refers to, if one already exists: only what the picker offers. */
-export function findDesignForMotif(designs: DesignMeta[], motif: string): DesignMeta | undefined {
-  const normal = (value: string) => value.toLowerCase().replace(/[-_]+/g, " ");
-  const m = normal(motif);
-  return designs.find((d) => normal(d.name) === m)
-    ?? designs.find((d) => m.includes(normal(d.name)) || normal(d.name).includes(m));
-}
 
 function loadShowRender(): boolean {
   try { return localStorage.getItem("inkmap.showRender") === "1"; } catch { return false; }
@@ -264,10 +241,6 @@ export function uprightAt(anchor: Anchor): number {
   const { atlas, body } = useStore.getState();
   return atlas && body ? uprightRotation(atlas, body.restSkin.geometry, anchor) : 0;
 }
-
-/** A placement's rotation as a person reads it: how far it is turned from upright. */
-export const turnFromUpright = (placement: Pick<Placement, "anchor" | "rotation_rad">) =>
-  wrap(placement.rotation_rad - uprightAt(placement.anchor));
 
 const priorRequest = (placement: Placement): PendingTattoo | null => placement.language?.intent && placement.language.resolution ? {
   program: placement.language.program as unknown as TattooProgram,
@@ -459,15 +432,12 @@ export const useStore = create<State>((set, get) => ({
   cameraRevision: 0,
   cameraCommand: null,
   surfaceInteraction: null,
-  showQuality: false,
   neutralLight: false,
   renders: [],
   stockRenders: [],
   showRender: loadShowRender(),
   addRender: (render) => set((s) => ({ showRender: rememberShowRender(true),
     renders: [render, ...s.renders.filter((held) => held.content_sha256 !== render.content_sha256)].slice(0, MAX_RENDERS) })),
-  addStockRender: (render) => set((s) => ({ stockRenders: [...s.stockRenders, render] })),
-  toggleRender: () => set((s) => ({ showRender: rememberShowRender(!s.showRender) })),
   toProject: async () => {
     const s = get();
     const file = s.snapshotFile();
@@ -559,28 +529,10 @@ export const useStore = create<State>((set, get) => ({
     validateArtShape(d.embedded);
     set((s) => ({ designs: [...s.designs.filter((x) => x.id !== d.id), d] }));
   },
-  setArtInks: async (designId, inks) => {
-    const record = get().designs.find((d) => d.id === designId)?.embedded;
-    if (!record) return;
-    const embedded = await withInks(record, inks);
-    set((s) => ({ designs: s.designs.map((d) => (d.id === designId ? { ...d, embedded } : d)) }));
-  },
   setError: (error) => set({ error }),
   setAtlas: (atlas) => set({ atlas }),
-  toggleAtlas: () => set((s) => {
-    try { localStorage.setItem("inkmap.showAtlas", s.showAtlas ? "0" : "1"); } catch { /* private mode etc. */ }
-    return { showAtlas: !s.showAtlas };
-  }),
   requestCamera: (preset) => set((s) => ({ cameraCommand: nextCameraCommand(s.cameraCommand, preset) })),
   setSurfaceInteraction: (surfaceInteraction) => set({ surfaceInteraction }),
-  toggleQuality: () => set((s) => ({ showQuality: !s.showQuality })),
-  toggleNeutralLight: () => set((s) => ({ neutralLight: !s.neutralLight })),
-  setPending: (pending) => set({ pending }),
-  choosePending: (candidateIndex) => set((s) => {
-    if (!s.pending || !s.atlas) return {};
-    const resolution = acceptResolutionCandidate(s.pending.resolution, candidateIndex, s.atlas);
-    return { pending: { ...s.pending, resolution } };
-  }),
   placeAt: (designId, anchor, pending) => set((s) => admitPlacement(s, designId, anchor, pending, (design) => {
     const width = pending?.widthMm && design.embedded
       ? Math.min(maxWidthMm(design.default_size_mm), Math.max(MIN_WIDTH_MM, pending.widthMm))
@@ -640,13 +592,6 @@ export const useStore = create<State>((set, get) => ({
     const next = before.filter(p => p.id !== id);
     return { placements: next, past: next.length === before.length ? s.past : [...s.past, before].slice(-50), future: [], editBefore: null, selected: null, error: null };
   }),
-  reorder: (id, index) => set(s => {
-    if (s.selected !== id || !s.editBefore || !Number.isInteger(index) || index < 0 || index >= s.placements.length) return {};
-    const placement = s.placements.find(p => p.id === id);
-    if (!placement) return {};
-    const next = s.placements.filter(p => p.id !== id); next.splice(index, 0, placement);
-    return { placements: next, error: null };
-  }),
   accept: () => set((s) => {
     if (!s.selected) return {};
     const n = s.placements.length;
@@ -662,10 +607,6 @@ export const useStore = create<State>((set, get) => ({
     return { placements: s.editBefore ?? s.placements, editBefore: null, selected: null, error: null, toast: "Edit cancelled" };
   }),
   setToast: (toast) => set({ toast }),
-  nudgeRotation: (rad) => set((s) => nudgePlacement(s, (target) => ({
-    rotation_rad: wrap(target.rotation_rad + rad),
-    size_mm: target.size_mm,
-  }))),
   nudgeSize: (factor) => set((s) => nudgePlacement(s, (target) => ({
     rotation_rad: target.rotation_rad,
     size_mm: scaled(target.size_mm, factor),

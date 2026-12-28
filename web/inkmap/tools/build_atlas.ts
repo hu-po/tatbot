@@ -68,15 +68,18 @@ const nx = (f: number) => N[3 * f], ny = (f: number) => N[3 * f + 1], nz = (f: n
 }
 
 const H = skin.bbox.max.z - minZ;
-const eyeZ = 0.91 * H;
+// SOMA reference rest joints in metres (tatbot_surface/_rest_joints.py).
+// Refer to the head's midline for facial landmarks and to shoulder joints
+// for torso width. The bounding box extends out to both fingertips.
+const eyeZ = 0.61831, headX = -0.00178, jawZ = 0.56657;
+const shoulderHalf = 0.17935, shoulderZ = 0.4166;
 
 // Stable semantic landmarks for the reviewed reference identity. Fractions
 // are checked against the generated joint audit, not inherited mesh vertices.
 const crotchZ = 0.55 * H;
-const armpitZ = 0.82 * H;
-const shoulderHalf = Math.max(Math.abs(skin.bbox.min.x), Math.abs(skin.bbox.max.x));
+const shoulderLineZ = 0.82 * H;
 const neckZ = 0.85 * H;
-const chinZ = 0.88 * H;
+const chinZ = 0.491 - minZ;
 const isArm = (f: number): "left" | "right" | null => {
   if (cz(f) < 0.74 * H || cz(f) > 0.87 * H || Math.abs(cx(f)) < 0.09 * H) return null;
   if (cx(f) > 0) return "left";
@@ -301,14 +304,51 @@ const torsoHalf = (() => {
   let m = 0;
   for (let f = 0; f < bodyFaces; f++) {
     const z = cz(f);
-    if (z > armpitZ - 0.06 * H && z < armpitZ - 0.03 * H && isArm(f) === null) m = Math.max(m, Math.abs(cx(f)));
+    if (z > shoulderLineZ - 0.06 * H && z < shoulderLineZ - 0.03 * H && isArm(f) === null) m = Math.max(m, Math.abs(cx(f)));
   }
   return m;
 })();
 
-// The most forward point of the head (the nose tip's y), for nose carving.
-let headFrontY = Infinity;
-for (let f = 0; f < bodyFaces; f++) if (cz(f) > chinZ) headFrontY = Math.min(headFrontY, cy(f));
+// Approximate visible landmarks on this fixed rest surface. Pinna and
+// lobule are a tapered lateral protrusion that rises posteriorly. A lateral
+// normal alone also selects the entire cheek and loses the ear folds.
+// Head offsets below are in mm relative to the eye plane and head midline.
+// The mesh has no hairline or eyebrow hair: these are proxy boundaries.
+function headSite(f: number): string {
+  const x = Math.abs(cx(f) - headX) * 1000, y = cy(f) * 1000;
+  const h = (C[3 * f + 2] - eyeZ) * 1000;
+  const earAxis = -15 + 0.26 * (h + 24);
+  const radius = Math.hypot((y - earAxis) / 18, (h + 26) / 31);
+  if (radius < 1 && (x > 66 + 0.21 * (h + 56) - 0.16 * (y - earAxis) || radius < 0.78)) {
+    return h < -43 ? "ear_lobe" : "ear";
+  }
+  if (x > 53 && h > -61 && h < 2 && y > earAxis + 4 && y < earAxis + 36) return "behind_ear";
+  if (h < -58 && y > -29) return y > 26 ? "nape" : "neck";
+  if (y < -81 && x < 24 && h < -86) return "chin";
+  // A rising jaw line from the underside of the chin to the jaw hinge.
+  const jawHeight = (C[3 * f + 2] - jawZ) * 1000;
+  if (y < -29 && x >= 22 && jawHeight < -39 + 0.42 * (y + 120)) {
+    if (jawHeight > -81 + 0.56 * (y + 120)) return "jaw";
+    return y < -61 ? "throat" : "neck";
+  }
+  if (h < -90) return "throat";
+  if (y > -26 || h > 65) return "scalp";
+  if (x > 54 && h > -16 && h < 46) return "temple";
+  if (h > 22) return y < -76 && x < 57 ? "forehead" : "scalp";
+  if (h > 8 && x > 9 && x < 53 && y < -89) return "eyebrow";
+  if (h > -48 && h < 2 && x < 10 - 0.19 * h && y < -119) return "nose";
+  if (x > 21 && h < -12 && y <= -29 && (y > -111 || h > -49 || x > 30)) return "cheek";
+  return "face";
+}
+
+// The T-pose axillary fold is on the arm side of the arm/torso split.
+// Follow the concave turn from lateral ribs to the downward upper arm.
+function axillaryFold(f: number): boolean {
+  const dr = (Math.abs(cx(f)) - shoulderHalf - 0.021) / 0.041;
+  const dz = (C[3 * f + 2] - shoulderZ + 0.096) / 0.036;
+  const dy = (cy(f) - 0.006) / 0.050;
+  return dr * dr + dz * dz + dy * dy <= 1 && nz(f) < -0.2;
+}
 
 // ---------------------------------------------------------------------------
 // Per-face labels. Empty = unlabeled (eyes stay unlabeled).
@@ -354,6 +394,31 @@ function overDeltoid(f: number, side: "left" | "right"): boolean {
   return Math.abs(cx(f)) <= x - across;
 }
 
+// Approximate posterior silhouettes in rest mm. Sampled from BodyParts3D
+// in register_torso's frame (see anatomy/NOTICE). Both sides share a
+// smoothed envelope. Rows give height, medial and lateral |x|.
+const scapula = [
+  [332, 105, 108], [340, 89, 119], [360, 76, 126], [380, 67, 137],
+  [400, 64, 147], [420, 62, 165], [440, 64, 161], [450, 72, 180], [460, 149, 182],
+];
+// L5 begins near +82 mm. Assign the overlapping projection to the lumbar strip.
+const sacrum = [
+  [-50, 0, 10], [-30, 0, 18], [-10, 0, 22], [0, 0, 36],
+  [20, 0, 42], [40, 0, 60], [60, 0, 66], [82, 0, 65],
+];
+function inPosteriorEnvelope(f: number, rows: number[][]): boolean {
+  const z = C[3 * f + 2] * 1000;
+  const x = Math.abs(cx(f)) * 1000;
+  for (let i = 1; i < rows.length; i++) {
+    const [z0, a, b] = rows[i - 1];
+    const [z1, c, d] = rows[i];
+    if (z < z0 || z > z1) continue;
+    const t = (z - z0) / (z1 - z0);
+    return x >= a + t * (c - a) && x <= b + t * (d - b);
+  }
+  return false;
+}
+
 for (let f = 0; f < bodyFaces; f++) {
   const z = cz(f);
   const arm = isArm(f);
@@ -394,46 +459,40 @@ for (let f = 0; f < bodyFaces; f++) {
     continue;
   }
 
+  // Upper trapezius slopes upward from the acromion to the nape.
+  // Its upper boundary crosses the nominal neck height in the T-pose.
+  if (z > shoulderLineZ && z < chinZ && Math.abs(cx(f)) > 0.050 && cy(f) > -0.032 && nz(f) > 0.48) {
+    label[f] = "traps"; lat[f] = sideOf(f);
+    continue;
+  }
+
   if (z < neckZ) {
     // Torso. front = -y normals, back = +y, side = dominant |nx|.
-    const tt = torsoT(f === -1 ? 0 : z);
+    const tt = torsoT(z);
     const side = sideOf(f);
     const front = ny(f) < -0.25;
     const back = ny(f) > 0.25;
     const lateral = Math.abs(nx(f)) > 0.75 && !front && !back;
-    const nearMid = Math.abs(cx(f)) < 0.035 * H;
+    const nearMid = Math.abs(cx(f)) < 0.022;
     let s: string; let sd: "left" | "right" | null = null;
-    if (z >= armpitZ) {
-      // Shoulder line: traps on top, caps outboard, blades and upper back
-      // behind. In front, only the strip under the neck is collarbone — the
-      // rest is still the chest panel, or it ends up with a 30-face "chest".
-      if (nz(f) > 0.55 && Math.abs(cx(f)) < 0.6 * shoulderHalf && Math.abs(cx(f)) > 0.12 * shoulderHalf) { s = "traps"; sd = side; }
-      else if (Math.abs(cx(f)) > 0.55 * shoulderHalf) { s = "shoulder_cap"; sd = side; }
-      else if (front || ny(f) < 0) {
-        if (z > neckZ - 0.045 * H) { s = "collarbone"; sd = side; }
-        else {
-          const ax = Math.abs(cx(f));
-          s = ax < 0.18 * torsoHalf ? "sternum" : ax > 0.62 * torsoHalf ? "pec" : "chest";
-          sd = s === "pec" ? side : null;
-        }
-      }
-      else if (Math.abs(cx(f)) > 0.4 * shoulderHalf) { s = "shoulder_blade"; sd = side; }
-      else { s = "upper_back"; }
-    } else if (Math.abs(cx(f)) > 0.82 * torsoHalf && z > armpitZ - 0.035 * H && Math.abs(ny(f)) < 0.6) {
-      s = "armpit"; sd = side;
+    if (back && inPosteriorEnvelope(f, scapula)) {
+      s = "shoulder_blade"; sd = side;
+    } else if (z >= shoulderLineZ) {
+      if (ny(f) < 0) { s = "collarbone"; sd = side; }
+      else s = "upper_back";
     } else if (back || (!front && !lateral && cy(f) > 0)) {
-      if (tt < 0.28 && Math.abs(cx(f)) < 0.28 * torsoHalf) s = "sacrum";
+      if (inPosteriorEnvelope(f, sacrum)) s = "sacrum";
+      else if (nearMid && C[3 * f + 2] >= 0.082) s = "spine";
       else if (tt < 0.22) { s = "buttock"; sd = side; }
-      else if (nearMid) s = "spine";
       else if (tt < 0.45) s = "lower_back";
       else if (tt < 0.62) s = "mid_back";
-      else { s = Math.abs(cx(f)) > 0.38 * shoulderHalf ? "shoulder_blade" : "upper_back"; sd = s === "shoulder_blade" ? side : null; }
+      else s = "upper_back";
     } else if (lateral && tt > 0.3 && tt < 0.85) {
       // Side of the torso: obliques low, ribs high.
       s = tt < 0.5 ? "obliques" : "ribs"; sd = side;
     } else {
       // Front column.
-      if (tt < 0.14) { s = Math.abs(cx(f)) < 0.16 * shoulderHalf ? "groin" : "hip"; sd = s === "hip" ? side : null; }
+      if (tt < 0.14) { s = Math.abs(cx(f)) < 0.44 * shoulderHalf ? "groin" : "hip"; sd = s === "hip" ? side : null; }
       else if (tt < 0.30) { s = Math.abs(cx(f)) > 0.72 * shoulderHalf ? "hip" : "stomach"; sd = s === "hip" ? side : null; }
       else if (tt < 0.52) {
         s = tt >= 0.30 && tt < 0.40 && Math.abs(cx(f)) < 0.14 * torsoHalf ? "navel" : "stomach";
@@ -458,29 +517,9 @@ for (let f = 0; f < bodyFaces; f++) {
     continue;
   }
 
-  // Head.
-  {
-    const side = sideOf(f);
-    const headHalf = 0.055 * H;
-    const front = ny(f) < -0.2 && cy(f) < 0;
-    const lateralPos = Math.abs(cx(f)) > 0.62 * headHalf;
-    const earBand = z < eyeZ + 0.02 * H && z > chinZ + 0.01 * H;
-    let s: string; let sd: "left" | "right" | null = null;
-    if (lateralPos && earBand && Math.abs(nx(f)) > 0.5) {
-      s = cy(f) > 0.015 * H ? "behind_ear" : z < eyeZ - 0.035 * H ? "ear_lobe" : "ear"; sd = side;
-    } else if (Math.abs(cx(f)) > 0.5 * headHalf && z >= eyeZ && z < eyeZ + 0.06 * H && cy(f) < 0.01 * H && Math.abs(nx(f)) > 0.35) {
-      s = "temple"; sd = side;
-    } else if (z < chinZ + 0.22 * (H - chinZ)) {
-      if (front) { s = Math.abs(cx(f)) < 0.3 * headHalf ? "chin" : "jaw"; sd = s === "jaw" ? side : null; }
-      else s = "jaw"; if (s === "jaw") sd = side;
-    } else if (front && z < eyeZ + 0.35 * (H - eyeZ)) {
-      if (Math.abs(cx(f)) < 0.15 * headHalf && z >= eyeZ - 0.045 * H && z < eyeZ + 0.008 * H && cy(f) < headFrontY + 0.012 * H) s = "nose";
-      else if (z >= eyeZ + 0.008 * H && z < eyeZ + 0.03 * H && Math.abs(cx(f)) < 0.55 * headHalf) { s = "eyebrow"; sd = side; }
-      else if (z >= eyeZ + 0.03 * H) s = "forehead";
-      else { s = Math.abs(cx(f)) > 0.4 * headHalf && z < eyeZ ? "cheek" : "face"; sd = s === "cheek" ? side : null; }
-    } else s = "scalp";
-    label[f] = s; lat[f] = sd;
-  }
+  const site = headSite(f);
+  label[f] = site;
+  if (SITES[site].laterality === "sided") lat[f] = cx(f) >= headX ? "left" : "right";
 }
 
 // Thumb: within each hand, the sub-mass reaching forward of the hand's mean.
@@ -494,6 +533,21 @@ for (const side of ["left", "right"] as const) {
 }
 
 // ---------------------------------------------------------------------------
+// Do not smooth through the eye bags or mouth interior.
+const exclusionBytes = readFileSync(new URL(`../public/${POSE_CATALOG.exclusion_asset.path}`, import.meta.url));
+if (
+  exclusionBytes.length !== nFaces
+  || await sha256Hex(exclusionBytes.buffer.slice(exclusionBytes.byteOffset, exclusionBytes.byteOffset + exclusionBytes.byteLength)) !== POSE_CATALOG.exclusion_asset.sha256
+) throw new Error("upstream exclusion asset does not match the pose catalog");
+for (let face = 0; face < nFaces; face += 1) {
+  if (exclusionBytes[face] === 1) {
+    label[face] = null;
+    lat[face] = null;
+  } else if (exclusionBytes[face] !== 0) {
+    throw new Error(`invalid exclusion byte on face ${face}`);
+  }
+}
+
 // Clean the boundaries. Per-face normal/threshold rules leave salt-and-pepper
 // edges and stray islands (a "ribs" face in the middle of the stomach). Two
 // passes fix it without moving real boundaries far: (1) majority relaxation —
@@ -525,6 +579,12 @@ const keyOf = (f: number) => (label[f] === null ? null : `${label[f]}|${lat[f] ?
     }
     if (changed === 0) break;
   }
+  // Keep axillary anatomy distinct from the surrounding deltoid/arm
+  // smoothing. These faces have no validated internal registration.
+  for (let f = 0; f < nFaces; f++) {
+    if (label[f] !== null && isArm(f) && axillaryFold(f)) label[f] = "armpit";
+  }
+
   // Islands: connected components per (site, side); absorb all but the largest. Fingers and knuckles are
   // the exception: the webs between the fingers split each into real parts, so a component at least a
   // quarter the size of the site's largest is a finger or its knuckle, not an island, and stays.
@@ -550,9 +610,20 @@ const keyOf = (f: number) => (label[f] === null ? null : `${label[f]}|${lat[f] ?
   }
   const isDigit = (c: { key: string; faces: number[] }) =>
     /^(fingers|knuckles)\|/.test(c.key) && 4 * c.faces.length >= comps[largest.get(c.key)!].faces.length;
-  let absorbed = 0;
+  // A distinct midline label (sternum, spine, throat) can divide a
+  // single semantic region into two real panels. Keep the largest
+  // component on each side instead of assigning one half to its neighbour.
+  const panels = new Map<string, number>();
   for (const [i, c] of comps.entries()) {
-    if (largest.get(c.key) === i || isDigit(c)) continue;
+    if (!/^(chest|underboob|upper_back|mid_back|lower_back|neck)\|/.test(c.key)) continue;
+    const key = c.key + (c.faces.reduce((sum, f) => sum + cx(f), 0) >= 0 ? "left" : "right");
+    const previous = panels.get(key);
+    if (previous === undefined || c.faces.length > comps[previous].faces.length) panels.set(key, i);
+  }
+  const keepPanels = new Set([...panels.values()].filter(i => comps[i].faces.length >= 4));
+  let absorbed = 0, absorbedComponents = 0;
+  for (const [i, c] of comps.entries()) {
+    if (largest.get(c.key) === i || isDigit(c) || keepPanels.has(i)) continue;
     const tally = new Map<string, number>();
     for (const f of c.faces) {
       for (const g of adj[f]) {
@@ -567,25 +638,13 @@ const keyOf = (f: number) => (label[f] === null ? null : `${label[f]}|${lat[f] ?
     const [s, l] = best.split("|");
     for (const f of c.faces) { label[f] = s; lat[f] = l === "" ? null : (l as "left" | "right"); }
     absorbed += c.faces.length;
+    absorbedComponents++;
   }
-  console.log(`smoothing: ${comps.length} components → ${largest.size} kept, ${absorbed} island faces absorbed`);
+  console.log(`smoothing: ${comps.length} components → ${comps.length - absorbedComponents} kept, ${absorbed} island faces absorbed`);
 }
 
 // ---------------------------------------------------------------------------
 // Audit + write.
-const exclusionBytes = readFileSync(new URL(`../public/${POSE_CATALOG.exclusion_asset.path}`, import.meta.url));
-if (
-  exclusionBytes.length !== nFaces
-  || await sha256Hex(exclusionBytes.buffer.slice(exclusionBytes.byteOffset, exclusionBytes.byteOffset + exclusionBytes.byteLength)) !== POSE_CATALOG.exclusion_asset.sha256
-) throw new Error("upstream exclusion asset does not match the pose catalog");
-for (let face = 0; face < nFaces; face += 1) {
-  if (exclusionBytes[face] === 1) {
-    label[face] = null;
-    lat[face] = null;
-  } else if (exclusionBytes[face] !== 0) {
-    throw new Error(`invalid exclusion byte on face ${face}`);
-  }
-}
 const counts = new Map<string, { n: number; left: number; right: number; cz: number }>();
 for (let f = 0; f < nFaces; f++) {
   const s = label[f];
@@ -597,7 +656,7 @@ for (let f = 0; f < nFaces; f++) {
   counts.set(s, e);
 }
 const missing = Object.keys(SITES).filter((s) => !counts.has(s));
-console.log(`# ${spec.id}: torsoHalf=${torsoHalf.toFixed(3)} shoulderHalf=${shoulderHalf.toFixed(3)} H=${H.toFixed(3)} crotch=${crotchZ.toFixed(3)} armpit=${armpitZ.toFixed(3)} neck=${neckZ.toFixed(3)} chin=${chinZ.toFixed(3)} eye=${eyeZ.toFixed(3)}`);
+console.log(`# ${spec.id}: torsoHalf=${torsoHalf.toFixed(3)} shoulderHalf=${shoulderHalf.toFixed(3)} H=${H.toFixed(3)} crotch=${crotchZ.toFixed(3)} shoulderLine=${shoulderLineZ.toFixed(3)} neck=${neckZ.toFixed(3)} chin=${chinZ.toFixed(3)} eye=${(eyeZ - minZ).toFixed(3)}`);
 for (const [s, e] of [...counts.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
   const latRule = SITES[s]?.laterality;
   const balance = e.left + e.right > 0 ? ` L${e.left}/R${e.right}` : "";
@@ -632,7 +691,7 @@ const out = {
   },
   builder: {
     name: "web/inkmap/tools/build_atlas.ts",
-    version: 5,
+    version: 6,
     source_sha256: await sha256Hex(toolBuffer),
   },
   frame: { front: "-y", left: "+x", up: "+z" },

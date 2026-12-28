@@ -21,12 +21,13 @@ import time
 from pathlib import Path
 
 import numpy as np
+from tatbot_contracts import flat_calibration
 from tatbot_motion import dip as cap_motion
 from tatbot_motion import rinse
 from tatbot_motion.collision import PALETTE_BODY_MARGIN_M
 from tatbot_motion.station import station_world_parts
 
-from tatbot_calib import halo, reach, solve, station
+from tatbot_calib import convex_lens, convex_reference, convex_tilt, flat_lens, halo, reach, solve, station
 from tatbot_calib.tool import ToolRefusedError, fitted_tool
 
 WORKFLOW = "ros-calib"
@@ -127,6 +128,8 @@ class Rig:
         wanted = self.names.joint_names(self.arm)
         if all(name in index for name in wanted):
             self.q = np.array([msg.position[index[name]] for name in wanted])
+            if (trace := getattr(self, "joint_trace", None)) is not None:
+                trace.append([time.monotonic(), *self.q.tolist()])
 
     def spin(self, seconds: float):
         end = time.monotonic() + seconds
@@ -195,7 +198,10 @@ class Rig:
 
     def land(self, clear: bool = False) -> str:
         """The driver's verified landing (the Land action): rest pose, then idle. `clear`: its joint line to rest was
-        checked clear (home), so the stack lands without lifting off a skin first."""
+        checked clear (home), so the stack lands without lifting off a skin first. The driver refuses to land while the
+        e-stop is pressed, so that is said at once instead of after the landing's whole budget."""
+        if self.safety is not None and not self.safety.estop_ok:
+            raise RuntimeError(f"{self.arm} holds where it is: the emergency stop is pressed")
         from action_msgs.msg import GoalStatus
         from tatbot_interfaces.action import Land
 
@@ -240,6 +246,7 @@ class Calibration:
         self.proven = False            # a trip in this run has shown the probe fires (the search rule)
         self.trips = 0                 # how many touches have tripped: a search counts its own
         self.seeded = False            # the ball estimate is a search_seed, good across, not in height
+        self.preview_only = False      # convex rehearsal failures must not command a retreat lift
         self.stuck = False             # a ring's back-out failed (back_out): the run ends without its lift
         self.world_from_base: np.ndarray | None = None    # the arm's registration: its base in the collision scene's world
         # the posts the wrist must keep clear of (reach.overhead_post), and the wrist's bodies (reach.wrist_bodies)
@@ -281,7 +288,7 @@ class Calibration:
             return []
         pose = self.station_now()
         carried = pose[:3, 3] - np.asarray(self.station_pose, float)[:3, 3]   # the holder moves with the palette's estimate
-        return (station.parts(pose, self.inkcaps, self.repo / "urdf" / "palette.urdf")
+        return (station.parts(pose, self.inkcaps, station.fitted_palette_urdf(self.repo))
                 + [(name, centre + carried, radius, post) for name, centre, radius, post in self.holder]
                 + [("overhead_post", np.array([*post.xy, post.top_m]), post.radius_m, True) for post in self.posts])
 
@@ -332,25 +339,31 @@ class Calibration:
         executor's ready.view_move), or None: the move dips under its lower end (ready.station_dip), fails
         rows_check, or brings the tool's envelope onto a station part or within clearance_m of the stylus: a column
         about the ball up to that far over its top, which the station's way rises to before it crosses."""
+        try:
+            self.checked_view(label, pose)
+        except (ValueError, RuntimeError) as error:
+            return str(error)
+        return None
+
+    def checked_view(self, label, pose, q=None):
+        """Check the executor's exact MODE_VIEW path from a supplied seed and return its endpoint."""
         from tatbot_session import ready
 
         if self.motion is None or self.station_pose is None or self.ball is None:
-            return "nothing places the station"
-        q = self.rig.joints()
-        try:
-            move = ready.view_move(self.kin, self.motion, q, pose, 100.0)
-            if ready.station_dip(self.kin, move, q, move.q[-1]) is not None:
-                return "the joint move dips"
-            self.rows_check(label, move.q)
-        except (ValueError, RuntimeError) as error:
-            return str(error)
+            raise RuntimeError("nothing places the station")
+        if q is None:
+            q = self.rig.joints()
+        move = ready.view_move(self.kin, self.motion, q, pose, 100.0)
+        if ready.station_dip(self.kin, move, q, move.q[-1]) is not None:
+            raise RuntimeError("the joint move dips")
+        self.rows_check(label, move.q)
         reach_m = halo.BALL_RADIUS_M + self.clearance_m
         zones = self.zones() + [("probe's stylus", self.ball + [0.0, 0.0, reach_m], reach_m, True)]
         tcps = [self.kin.fk(row) for row in move.q]
         for a, b in zip(tcps[:-1], tcps[1:], strict=True):
             if (zone := halo.meets([a[:3, 3], b[:3, 3]], a[:3, 2], zones, self.halo, self.wall_floor())) is not None:
-                return f"the tool would meet the {zone}"
-        return None
+                raise RuntimeError(f"the tool would meet the {zone}")
+        return move.q[-1]
 
     def go_to(self, label: str, pose: np.ndarray) -> None:
         """A hold's travel: one joint move (MODE_VIEW) where view_way lets it, else the station's way (MODE_MOVE) once
@@ -425,23 +438,35 @@ class Calibration:
         return np.array([math.cos(self.heading), math.sin(self.heading), 0.0])
 
     # --- touches -----------------------------------------------------------------------------
+    def check_touch(self, plan, extra, q, *, preview=False):
+        """Shared by preflight and execution. Preview continues from a predicted retraction."""
+        start = plan.start
+        here = self.kin.fk(q)[:3, 3]
+        end = start.copy()
+        travel = (plan.travel_m(self.motion, extra) if self.motion is not None
+                  else plan.prior_m + extra + self.lateral_cap_m)
+        end[:3, 3] += travel * plan.direction
+        route = halo.route(here, plan, self.clearance_m, extra + halo.KEEP_OUT_CAP_M)
+        if travel > plan.prior_m + extra + halo.KEEP_OUT_CAP_M:
+            route.append(end[:3, 3])
+        zone = halo.meets(route, start[:3, 2], self.zones(), self.halo, self.wall_floor())
+        if zone is not None:
+            raise RuntimeError(f"{plan.label}: its route would meet the {zone}; not sent")
+        self.floor_check(plan.label, [here, start[:3, 3], route[-1]], start[:3, 2])
+        poses = [start, end]
+        if preview:
+            back = start.copy()
+            back[:3, 3] += (plan.prior_m - self.motion["probe"]["back_off_m"]) * plan.direction
+            poses.append(back)
+        return self.way_check(plan.label, poses, q) if preview else self.way_check(plan.label, poses)
+
     def touch(self, plan: halo.TouchPlan, group: str, retries) -> dict | None:
         """One planned touch, retried expecting the contact farther on a missing trigger. The contact's
         edge joints go to the fit (side), or only to the log (search, edge passes)."""
         for extra in retries:
             start = plan.start.copy()
-            here = self.kin.fk(self.rig.joints())[:3, 3]
-            end = start.copy()
-            end[:3, 3] += (plan.prior_m + extra + self.lateral_cap_m) * plan.direction
-            # The executor has its own cap. Keep the existing route's samples when extending it.
-            route = halo.route(here, plan, self.clearance_m, extra + halo.KEEP_OUT_CAP_M)
-            if self.lateral_cap_m > halo.KEEP_OUT_CAP_M:
-                route.append(end[:3, 3])
-            zone = halo.meets(route, start[:3, 2], self.zones(), self.halo, self.wall_floor())
-            if zone is not None:
-                raise RuntimeError(f"{plan.label}: its route would meet the {zone}; not sent")
-            self.floor_check(plan.label, [here, start[:3, 3], end[:3, 3]], start[:3, 2])
-            self.way_check(plan.label, [start, end])
+            self.check_touch(plan, extra, self.rig.joints())
+            self.preview_only = False
             result = self.rig.goal(start, direction=plan.direction, prior=plan.prior_m + extra,
                                    speed=self.search_speed_m_s if plan.kind == "search" else 0.0)
             row = {"group": group, "kind": plan.kind, "label": plan.label, "extra_m": extra,
@@ -819,8 +844,8 @@ def station_scene(repo: Path, arm: str, fix, posts, guard, base) -> tuple:
     without the collision scene or the arm's registration."""
     if guard is None or base is None:
         return None, []
-    urdf = repo / "urdf" / "palette.urdf"
-    inkcaps = station.inkcap_rims(urdf, repo / "config" / "palette.yaml", base_from_palette=fix.base_from_palette)
+    urdf, palette = station.palette_files(repo)
+    inkcaps = station.inkcap_rims(urdf, palette, base_from_palette=fix.base_from_palette)
     parts = station_world_parts(station.parts(fix.base_from_palette, inkcaps, urdf) + rinse.parts(repo, fix.rinse)
                                 + [("overhead_post", np.array([*p.xy, p.top_m]), p.radius_m, True) for p in posts],
                                 base, float(fix.base_from_palette[2, 3]))
@@ -860,6 +885,22 @@ def base_heading(repo: Path, args, kin, motion: dict, fix, posts, guard, base) -
     return heading, unreached, said
 
 
+def _check_convex_options(args, repo, halo_tip):
+    tilts = getattr(args, "convex_tilts", False)
+    verify = getattr(args, "verify_convex", False)
+    if not (tilts or verify):
+        return
+    if not isinstance(halo_tip, convex_lens.ConvexLens) or getattr(args, "station_only", False):
+        raise ToolRefusedError("verification and --convex-tilts require a fitted convex lens without --station-only")
+    if verify:
+        import tool_spec
+
+        section = tool_spec.read_workspace(repo)[args.arm]
+        if tilts or section.get("mechanical_contact_status") != "fit_passed":
+            raise ToolRefusedError("verification needs an installed lens fit and cannot measure a new length")
+        args.station_only = True
+
+
 def run(args, *, check_tool_only: bool = False) -> int:
     from tatbot_description import repo_root, robot_description
     from tatbot_motion import Kinematics, load_motion
@@ -867,17 +908,26 @@ def run(args, *, check_tool_only: bool = False) -> int:
     repo = repo_root(None)
     try:
         tool, halo_tip = fitted_tool(repo, args.arm, args.tool)
+        _check_convex_options(args, repo, halo_tip)
     except ToolRefusedError as error:
         print(json.dumps({"ok": False, "message": str(error)}))
         return 3
     if check_tool_only:
+        if getattr(args, "rig_only", False):
+            from tatbot_calib.tool import rig_profile
+
+            try:
+                print(json.dumps({"ok": True, **rig_profile(repo, args.arm, tool)}))
+            except (ToolRefusedError, ValueError, KeyError, OSError) as error:
+                print(json.dumps({"ok": False, "message": str(error)}))
+                return 3
         return 0
     args.tool = tool.tool_id   # the candidate names the tool it measured
     args.touch_path = getattr(args, "touch_path", None) or str(station.touch_path(args.arm))
     sys.path.insert(0, str(repo / "scripts" / "lib"))
     import tatbot_runlog
 
-    fix = opening_fix(args)
+    fix = opening_fix(args, hover=isinstance(halo_tip, (convex_lens.ConvexLens, flat_lens.FlatLens)))   # a lens feels for it
     kin = Kinematics(robot_description(None, arms=(args.arm,)), args.arm)
     zero = np.zeros(kin.n)
     mount_from_tcp = np.linalg.inv(kin.frame(zero, f"{args.arm}/tool_mount")) @ kin.fk(zero)
@@ -887,7 +937,7 @@ def run(args, *, check_tool_only: bool = False) -> int:
     cal, code = None, 1
     try:
         motion = load_motion()
-        posts = [reach.overhead_post(fix.detail["overhead_camera_m"])] if fix.detail.get("overhead_camera_m") else []
+        posts = overhead_posts(repo, fix)
         guard, guard_text = _guard(repo, motion, args.arm)
         base = world_from_base(repo, args.arm)
         heading, unreached, said = base_heading(repo, args, kin, motion, fix, posts, guard, base)
@@ -909,10 +959,18 @@ def run(args, *, check_tool_only: bool = False) -> int:
     return code
 
 
-def opening_fix(args) -> station.StationFix:
-    """Read the runner's opening station fix and check it against the start of this run."""
+def opening_fix(args, *, hover: bool = False) -> station.StationFix:
+    """Read the runner's opening station fix and check it against the start of this run. `hover`: this run touches
+    nothing, or feels its way down, so it may start from the higher of two heights."""
+    from tatbot_bridge.station import installed_identity
+    from tatbot_description import repo_root
+
     fix = station.StationFix.from_dict(json.loads(Path(args.station).expanduser().read_text()))
     station.require_fresh(fix, args.run_started, max_age_s=args.max_age_s)
+    if station.palette_identity(fix) != installed_identity(repo_root(None)):
+        raise station.StaleStationError("station record lacks the installed palette ID or tag seat. Measure it again.")
+    if station.unsettled(fix) and not hover:
+        raise station.StaleStationError("the palette's height is unsettled: only a run that touches nothing or a lens may use it")
     return fix
 
 
@@ -927,7 +985,13 @@ def close_rig(cal: Calibration) -> None:
         return
     try:
         if not cal.stuck and not _latched(cal):
-            retreat(cal.rig, cal.kin, cal)
+            if getattr(cal, "views_only", False):
+                land_view(cal)
+            elif getattr(cal, "preview_only", False):
+                # The CLI woke the arm at rest. Land without an unnecessary probe lift.
+                cal.rig.land(clear=home(cal))
+            else:
+                retreat(cal.rig, cal.kin, cal)
     finally:
         cal.rig.close()
 
@@ -949,19 +1013,27 @@ def close_run(cal: Calibration | None, run_log, code: int, camera=None) -> None:
             run_log.finalize(code, status="ok" if code == 0 else "fail")
 
 
-def _guard(repo: Path, motion: dict, arm: str):
+def overhead_posts(repo, fix):
+    from tatbot_calib.cli import _stack
+
+    camera = fix.detail.get("overhead_camera_m")
+    return reach.overhead_posts(camera, repo, _stack(repo)) if camera is not None else []
+
+
+def _guard(repo: Path, motion: dict, arm: str, *, inflate: bool = False):
     """The collision guard of the arm this run calibrates, built as the stack builds it for the arm it drives (its
     stack.yaml's registration), so that the goals this run plans are the ones the executor sends: (the guard or None,
     a line saying which). The guard is built for the calibrated arm, never assuming stack.yaml's default `arms`, and
     as on hardware real: a calibration measures the rig's arm, whose stack keeps it out of the rig's keep-outs
-    (collision.keepouts_spec) while the installed stack.yaml says mock. Its `keepouts`, when set, still decides."""
+    (collision.keepouts_spec) while the installed stack.yaml says mock. Its `keepouts`, when set, still decides.
+    `inflate` grows each keep-out by its safety margin: this run's ways then pass the executor's guard with room."""
     try:
         from tatbot_motion.collision import Guard
 
         from tatbot_calib.cli import _stack
     except ImportError as error:
         return None, f"arm clearance not checked here ({error})"
-    return Guard.from_stack(repo, {**_stack(repo), "arms": [arm], "hardware": "real"}, motion)
+    return Guard.from_stack(repo, {**_stack(repo), "arms": [arm], "hardware": "real"}, motion, inflate=inflate)
 
 
 STANDS_SLACK_M = 0.0005   # a back-out goes no deeper than where the tool stands, this much for the arm's own jitter
@@ -991,6 +1063,12 @@ def retreat(rig: Rig, kin, cal: Calibration | None = None) -> str:
             # 2026-10-22 from roof-tag views a 15 mm lift met it as a 60 mm one did: the pose, not the height
             print(f"the lift before landing was refused ({error})", flush=True)
     return rig.land(clear=cal is not None and home(cal))
+
+
+def land_view(cal: Calibration) -> str:
+    """Check the measured return before landing. Never fall back to an unchecked line."""
+    clear_way(cal, landing_line(cal.rig.joints(), reach.rest(cal.kin)))
+    return cal.rig.land(clear=True)
 
 
 def home(cal: Calibration) -> bool:
@@ -1065,7 +1143,7 @@ def _latched(cal: Calibration) -> bool:
 
 
 def touched_fix(cal: Calibration, fix: station.StationFix, tool_id: str, *,
-                camera_height: bool = False) -> station.StationFix:
+                camera_height: bool = False, tcp_m=None) -> station.StationFix:
     """The fix carried onto the arm's station touch while the touch speaks for now (station.touched_palette: the
     tool, joint model, registration and palette unchanged), so S1's prior, the sweep's park and its camera's
     prediction, and the way checks stand where this arm's tip meets the ball. Through the registration the overhead's
@@ -1079,11 +1157,12 @@ def touched_fix(cal: Calibration, fix: station.StationFix, tool_id: str, *,
     Its touches settle the top a fixed depth under the overhead's, which only a dip must refuse: refused, the xArm's
     sightings stood 3.6 mm off the touched ball along the camera's line of sight, the tube blurred (2026-11-09)."""
 
-    urdf = cal.repo / "urdf" / "palette.urdf"
+    urdf = station.fitted_palette_urdf(cal.repo)
     try:
         touch = station.load_touch(cal.arm)
         across = camera_height and not station.height_measured(touch)
-        base_from_palette = station.touched_palette(touch, fix, tool_id=tool_id, tcp_m=cal.tip0,
+        base_from_palette = station.touched_palette(touch, fix, tool_id=tool_id,
+                                                    tcp_m=cal.tip0 if tcp_m is None else tcp_m,
                                                     joint_offsets=station.joint_offsets(cal.repo, cal.arm),
                                                     palette_urdf=urdf,
                                                     same_body=station.same_machine(cal.repo, touch.tool_id, tool_id),
@@ -1111,7 +1190,7 @@ def _camera_height(cal: Calibration) -> bool:
         return False
 
 
-def _last_touch(cal: Calibration, tool_id: str):
+def _last_touch(cal: Calibration, tool_id: str, fix: station.StationFix):
     """(the last touch, the tcp moved since) when it held this tool (or a cartridge of its machine) at this heading."""
     try:
         touch = station.load_touch(cal.arm)
@@ -1120,7 +1199,8 @@ def _last_touch(cal: Calibration, tool_id: str):
     rotation = halo.tool_pose(np.zeros(3), cal.heading)[:3, :3]
     turned = math.degrees(math.acos(np.clip((np.trace(rotation.T @ touch.rotation) - 1.0) / 2.0, -1.0, 1.0)))
     same = touch.tool_id == tool_id or station.same_machine(cal.repo, touch.tool_id, tool_id)
-    if touch.arm != cal.arm or not same or turned > SEED_TURN_DEG:
+    if (touch.arm != cal.arm or not same or turned > SEED_TURN_DEG
+            or station.palette_identity(touch.fix) != station.palette_identity(fix)):
         return None
     # through the tcp in use: the same joints put a tcp moved since by d a rotation of d further on
     # (station.touched_palette); the 1011RL's adopted tip moved it 10 mm (2026-10-12)
@@ -1135,7 +1215,7 @@ def search_seed(cal: Calibration, fix: station.StationFix, tool_id: str) -> np.n
     so seeding from the arm's last touch avoids sweeping empty lines first. The search verifies the
     seed, and _run_s1 falls back to the fix when it finds nothing there. None when no such touch exists, or it was
     touched under another registration (across_seed)."""
-    if (last := _last_touch(cal, tool_id)) is None:
+    if (last := _last_touch(cal, tool_id, fix)) is None:
         return None
     touch, moved = last
     offset = np.asarray(touch.ball, float) + np.asarray(touch.rotation, float) @ moved - np.asarray(touch.fix.ball, float)
@@ -1166,7 +1246,7 @@ def search_seed(cal: Calibration, fix: station.StationFix, tool_id: str) -> np.n
 def across_seed(cal: Calibration, fix: station.StationFix, tool_id: str) -> np.ndarray | None:
     """Where S1's search starts across another registration: the ball the arm last touched, by FK (no registration in
     it), across only at the fix's height, when the fix stands within SEED_ACROSS_M of it."""
-    if (last := _last_touch(cal, tool_id)) is None:
+    if (last := _last_touch(cal, tool_id, fix)) is None:
         return None
     touch, moved = last
     across = np.asarray(touch.ball, float) + np.asarray(touch.rotation, float) @ moved - np.asarray(fix.ball, float)
@@ -1191,6 +1271,8 @@ def other_tool_seed(cal: Calibration, fix: station.StationFix, tool_id: str) -> 
         return None
     same = touch.tool_id == tool_id or station.same_machine(cal.repo, touch.tool_id, tool_id)
     registered = touch.fix.detail.get("registration_sha256") == fix.detail.get("registration_sha256")
+    if station.palette_identity(touch.fix) != station.palette_identity(fix):
+        return None
     if touch.arm != cal.arm or same or not registered or not station.height_measured(touch):
         return None
     offset = np.asarray(touch.ball, float) - np.asarray(touch.fix.ball, float)
@@ -1232,13 +1314,12 @@ def _prior_floor(ball_z: float) -> float:
 
 def place_station(cal: Calibration, fix: station.StationFix) -> None:
     """The station's parts, the floor and the ball's prior from the run's fix (the joint-7 sweep's too)."""
-    urdf = cal.repo / "urdf" / "palette.urdf"
+    urdf, palette = station.palette_files(cal.repo)
     cal.station_pose, cal.ball_in_palette = fix.base_from_palette, station.ball_in_palette(urdf)
-    cal.inkcaps = station.inkcap_rims(urdf, cal.repo / "config" / "palette.yaml",
-                                   base_from_palette=fix.base_from_palette)
+    cal.inkcaps = station.inkcap_rims(urdf, palette, base_from_palette=fix.base_from_palette)
     cal.holder = rinse.parts(cal.repo, fix.rinse)
     cal.say(f"S0: station fix {fix.measured_utc}, ball prior {np.round(fix.ball, 4).tolist()} m")
-    cal.floor_z = _prior_floor(float(fix.ball[2]))
+    cal.floor_z = _prior_floor(station.ball_heights(fix)[0])
     cal.say(f"S0: the floor is z {cal.floor_z * 1000:.1f} mm, {FLOOR_UNDER_TOP_M * 1000:.0f} mm under the fix's top "
             f"and {FIX_HEIGHT_M * 1000:.0f} mm over for its height")
     cal.ball = np.asarray(fix.ball, float).copy()
@@ -1309,7 +1390,134 @@ def _write_candidate(cal: Calibration, fitted: solve.Fit, args) -> None:
     print(report, flush=True)
 
 
+def _convex_inclinations(cal: Calibration, args) -> int:
+    """Candidate only. Neither a failed nor a successful fit changes the installed station touch."""
+    result = convex_tilt.acquire(cal, _frame_at(cal.kin, cal.arm))
+    fit = result.fit
+    candidate = {
+        "schema": "tatbot.probe-tip-candidate/2", "arm": cal.arm, "tool": args.tool, **result.as_dict(),
+        "method": "convex lens arcs at multiple inclinations", "tip0_m": cal.tip0.tolist(),
+        "contacts": len(fit.residuals_m), "station": args.station, "run_id": cal.run.dir.name,
+        "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    report = [
+        f"# Convex lens calibration ({cal.run.dir.name})", "",
+        f"- Contact apex in mount (mm) {np.round(fit.tip * 1000, 3).tolist()}",
+        "- The fit assumes a mount-aligned lens. A lean can move the contact apex sideways relative to the "
+        "beam centre even when every arc agrees. Beam alignment remains unmeasured.",
+        f"- Installed apex (mm) {np.round(cal.tip0 * 1000, 3).tolist()}",
+        f"- Ball in base (mm) {np.round(fit.ball * 1000, 3).tolist()}",
+        f"- Scan radius {fit.lens_radius_x_m * 1000:.2f} mm",
+        f"- Length uncertainty from contact noise (1 sigma) {fit.sigma['tip_m'][2] * 1000:.3f} mm",
+        f"- Worst omitted group tip change {max(result.moved.values()) * 1000:.3f} mm",
+        f"- Tip change removing the mean miss per pose {result.arc_shift_m * 1000:.3f} mm",
+        *[f"- {g} held out RMS {v * 1000:.3f} mm" for g, v in result.held.items()],
+        "", "Candidate only. After explicit adoption, measure the station again with the new TCP."]
+    (cal.run.dir / "report.md").write_text("\n".join(report) + "\n")
+    (cal.run.dir / "candidate.json").write_text(json.dumps(candidate, indent=1, allow_nan=False) + "\n")
+    print("\n".join(report), flush=True)
+    return 0
+
+
+def _stages_convex_lens(cal: Calibration, fix: station.StationFix, args) -> int:
+    """Vertical station-ball arc and elevation touches for a curved convex ultrasound lens."""
+    cal.preview_only = True
+    _preflight(cal)
+    cal.fix = fix
+    place_station(cal, fix)
+    if cal.guard is None or cal.world_from_base is None or not np.allclose(cal.mount_in_tcp, np.eye(3)):
+        cal.say("convex touches require the registered collision scene and a TCP aligned with the tool mount")
+        return 1
+    cal.tool_id = args.tool
+    cal.installed = convex_reference.installed(cal)
+    cal.optical_ball = convex_reference.read_pair(cal)
+    try:
+        if getattr(args, "verify_convex", False):
+            convex_tilt.verify(cal)
+            return 0
+        if getattr(args, "convex_tilts", False):
+            return _convex_inclinations(cal, args)
+        located, fitted = convex_tilt.upright(cal, _frame_at(cal.kin, cal.arm), station_only=args.station_only)
+    except (ValueError, RuntimeError) as error:
+        cal.say(f"convex measurement refused: {error}")
+        return 1
+    # The station is always located through the installed tip, even when
+    # later headings also produced an independently reviewable XY candidate.
+    cal.ball = located.ball.copy()
+    heading = cal.heading
+    touch = station.StationTouch(cal.arm, args.tool, cal.ball.copy(), halo.tool_pose(np.zeros(3), heading)[:3, :3],
+                                 np.asarray(cal.tip0, float), station.joint_offsets(cal.repo, cal.arm), fix,
+                                 cal.run.dir.name, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    if getattr(args, "touch_path", None):
+        _adopt_touch(cal, touch, Path(args.touch_path).expanduser())
+    else:
+        touch.write(cal.run.dir / "station-touch.json")
+    if fitted is None:
+        return 0
+    (cal.run.dir / "candidate.json").write_text(json.dumps({
+        "schema": "tatbot.probe-tip-candidate/2", "arm": cal.arm, "tool": args.tool, "fit": fitted.as_dict(),
+        "method": "upright convex lens arcs", "tip0_m": np.asarray(cal.tip0).tolist(),
+        "contacts": len(fitted.residuals_m), "station": args.station, "run_id": cal.run.dir.name,
+        "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, indent=1, allow_nan=False) + "\n")
+    report = (f"# Upright convex lens calibration ({cal.run.dir.name})\n\n"
+              f"- Contact apex in mount (mm) {np.round(fitted.tip * 1000, 3).tolist()}\n"
+              f"- Arc RMS {fitted.rms_m['apex'] * 1000:.3f} mm\n"
+              "- Length held at the installed value. Only the lateral offset was measured.\n")
+    (cal.run.dir / "report.md").write_text(report)
+    print(report, flush=True)
+    return 0
+
+
+def _length_error(fit: dict) -> str:
+    return f", its length within {fit['length_sigma_m'] * 1000:.1f} mm (one standard error, the ball's height)"
+
+
+def _stages_flat_lens(cal: Calibration, fix: station.StationFix, args) -> int:
+    """Four upright touches on a linear head's soft face (flat_lens): its lean, and its length against the ball the
+    wrist cameras saw. The station touch is not written: the length and the ball's height come as one sum."""
+    cal.preview_only = True
+    _preflight(cal)
+    cal.fix = fix
+    place_station(cal, fix)
+    if cal.guard is None or cal.world_from_base is None or not np.allclose(cal.mount_in_tcp, np.eye(3)):
+        cal.say("flat lens touches require the registered collision scene and a TCP aligned with the tool mount")
+        return 1
+    cal.tool_id = args.tool
+    cal.optical_ball = convex_reference.read_pair(cal, wand_only=True)
+    cal.say(f"flat lens: {convex_reference.describe(cal.optical_ball)}"
+            + ("; the lean alone" if "unavailable" in cal.optical_ball else ""))
+    try:
+        fit = flat_lens.acquire(cal)
+        measured = "length_m" in fit
+        tip = [*map(float, cal.tip0[:2]), fit.pop("length_m") if measured else float(cal.tip0[2])]
+        fit.update(tip_m=tip, length_measured=measured, rms_m={"face": max(fit["repeat_m"], abs(fit["flat_miss_m"]))})
+        flat_calibration.check_evidence(fit, fit["contacts"])
+    except (ValueError, RuntimeError) as error:
+        cal.say(f"flat lens measurement refused: {error}")
+        return 1
+    report = (f"# Flat lens calibration ({cal.run.dir.name})\n\n"
+              f"- Face in mount (mm) {np.round(np.multiply(tip, 1000), 2).tolist()}"
+              f"{_length_error(fit) if measured else ', its length the installed one'}\n"
+              f"- Installed (mm) {np.round(cal.tip0 * 1000, 2).tolist()}\n"
+              f"- Lean along the array {math.degrees(fit['lean_x_rad']):+.2f} deg\n"
+              f"- The middle repeats to {fit['repeat_m'] * 1000:.2f} mm, the ends' mean stands "
+              f"{fit['flat_miss_m'] * 1000:+.2f} mm from it\n"
+              "- Across its axis the tip is the installed one: a flat face shows no middle.\n")
+    (cal.run.dir / "report.md").write_text(report)
+    (cal.run.dir / "candidate.json").write_text(json.dumps({
+        "schema": "tatbot.probe-tip-candidate/2", "arm": cal.arm, "tool": args.tool, "fit": fit,
+        "method": "upright touches on a flat lens", "tip0_m": np.asarray(cal.tip0).tolist(),
+        "contacts": fit["contacts"], "tip_moved_m": {"length": fit["length_sigma_m"]} if measured else {},
+        "station": args.station, "run_id": cal.run.dir.name,
+        "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, indent=1, allow_nan=False) + "\n")
+    print(report, flush=True)
+    return 0
+
+
 def _stages(cal: Calibration, fix: station.StationFix, args) -> int:
+    if isinstance(cal.halo, flat_lens.FlatLens):
+        return _stages_flat_lens(cal, fix, args)
+    if isinstance(cal.halo, convex_lens.ConvexLens):
+        return _stages_convex_lens(cal, fix, args)
     _preflight(cal)
     if not _run_s1(cal, fix, args.tool):
         cal.say("S1: the side touches did not find the ball; stopping")
@@ -1412,7 +1620,11 @@ def add_run_arguments(parser: argparse.ArgumentParser) -> None:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="tatbot_calib calib")
     sub = parser.add_subparsers(dest="verb", required=True)
-    _tool_arguments(sub.add_parser("check-tool", help="check the fitted tool's station probe contact model"))
+    check = sub.add_parser("check-tool", help="check the fitted tool's station probe contact model")
+    _tool_arguments(check)
+    check.add_argument("--verify-convex", action="store_true")
+    check.add_argument("--convex-tilts", action="store_true")
+    check.add_argument("--rig-only", action="store_true", help="check the installed palette and list wrist cameras")
     p = sub.add_parser("run", help="the fitted tool's tip across its axis, from side touches on the station probe")
     add_run_arguments(p)
     p.add_argument("--heading-deg", type=float, default=None,
@@ -1421,6 +1633,8 @@ def main(argv=None) -> int:
                    help="where S1's station touch is adopted for dips (default ~/tatbot-ros/calib/station-touch-<arm>.json)")
     p.add_argument("--station-only", action="store_true",
                    help="S1 alone: touch the ball for the station touch dips aim by, and fit no tip")
+    p.add_argument("--verify-convex", action="store_true")
+    p.add_argument("--convex-tilts", action="store_true", help="fit convex apex and ball from inclined arcs")
     p.add_argument("--attitudes", type=_attitudes, default=_attitudes(DEFAULT_ATTITUDES),
                    help="further upright yaws as yaw/0 degrees about the base heading, comma separated; those the "
                         "arm cannot reach, or reach only with its wrist at the camera's post, are left out")

@@ -16,20 +16,15 @@ def _option_tables(repo, verbs):
     choices = {"|--on": list(nodes.load(repo))}
     for verb in verbs:
         owned = []
-        deprecated = set()
         for arg in verb.argument_spec.schema():
-            deprecated.update(arg["deprecated_options"])
             for flag in arg["option_strings"]:
-                if flag in arg["deprecated_options"]:
-                    continue
                 owned.append(flag)
                 key = verb.name + "|" + flag
                 nargs = arg["nargs"]
                 arity[key] = "1" if nargs is None else str(nargs)
                 if arg["choices"] is not None:
                     choices[key] = list(map(str, arg["choices"]))
-        globals_for_verb = (flag for flag in GLOBALS if flag not in deprecated)
-        flags[verb.name] = list(dict.fromkeys([*owned, *globals_for_verb]))
+        flags[verb.name] = list(dict.fromkeys([*owned, *GLOBALS]))
     return flags, arity, choices
 
 

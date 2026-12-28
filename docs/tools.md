@@ -1,7 +1,7 @@
 ---
 summary: Public tool registry and geometry conventions
 tags: [tools, geometry, configuration]
-updated: 2026-11-23
+updated: 2026-12-10
 audience: [dev, contributor]
 ---
 
@@ -27,7 +27,9 @@ one. The probe calibration refuses a tool whose datasheet declares none
 (`ros/README.md` §7). `contact_reference: tube_end` makes the planner ride the
 tube's end on the surface. `accuracy_profile: needle-tube` tells the probe
 calibration that an edge pass will not trip the probe, because a cartridge's
-floating needles graze the ball. `feature` belongs to the retired one-arm
+floating needles graze the ball. `face_kind: flat_lens` is a flat, soft
+ultrasound face: its array's length (`lens_chord_x_m`) and width
+(`lens_width_y_m`) bound the few light touches it gets. `feature` belongs to the retired one-arm
 mechanical recipe, and nothing reads it; it stays because a datasheet's bytes
 are its tool identity, which the URDF carries. The
 touch probe on the installed palette replaces that recipe's pits
@@ -58,7 +60,7 @@ keys there, so a swap or an adoption needs no commit or deploy. The record keeps
 a tip per cartridge type and each type's last whole calibration (its tip and
 wrist gauges from `calib cartridge`, tied to its `instance`): fitting that type
 again without naming another `--instance` restores that stored calibration
-(`restored`). Otherwise it starts from the type's last measured tip, marked
+(`restored`), each gauge only to a camera that has not moved. Otherwise it starts from the type's last measured tip, marked
 `carried` until a run measures this cartridge's, or from the datasheet's nominal
 tip (`nominal`) for a type never measured on the arm. The section in git is the
 seed the arm's first fit or adoption copies.
@@ -72,9 +74,28 @@ For commands that require a tool, the CLI reads `--ee-tool <id>` first, then
 `TATBOT_EE_TOOL`. If both are omitted, the execution owner reads its configured
 fitted tool. An unknown ID is refused. `tatbot tool list` shows the available IDs.
 
+## Press-mode marker mount
+
+The R7 V8 flexure is the default xArm mount for the UV paint stick
+(`uv-paint-stick`) and Kasimir felt-tip marker (`kasimir-felt-marker`). Its
+locating cup seats the marker and the replaceable jaw holds the barrel.
+Record the fitted marker by its tool ID. After a mount change, measure and
+adopt the full tip with the contact-free palette-camera sweep
+(`tatbot ros calib sweep` and `tatbot ros calib apply`, described in
+`ros/README.md` §7).
+
+## Payload
+
 A tool that rides its own mount may declare `payload: {mass_kg, com_m}`, the whole load on the arm's flange with
 it fitted. The stack sends the fitted tool's to the arm's controller when it starts; a tool that declares none
 takes the arm section's in `config/workspace.yaml`.
+
+## The hub module
+
+A tool held on the xArm's hub by a module of its own names it: `hub_module: marker` (the V8 marker flexure) or
+`hub_module: probe` (the ultrasound probe module). Its parts go into the tool's URDF block on the hub's tool port, as
+`<arm>/hub_module`, a visual and a collision body each, so fitting the tool brings its module into the model and the
+collision scene with it. The hub's other ports are the arm's (`scripts/lib/hub_layout.py`).
 
 ## Resolved geometry
 
@@ -207,7 +228,7 @@ trial or set `drain_s: 0` to omit it.
 Use `dwell_s: 2.0` as the starting value for an untested needle cartridge.
 A cartridge fitted on another's dip values says so: `dip.card: {status:
 borrowed, from: [...]}`. `tatbot ros compile` refuses it for a design until
-its dip card is read (`tatbot lab`) and the datasheet says `status: read`
+its dip card is read and the datasheet says `status: read`
 with the study; `--allow-borrowed-dip` draws on the borrowed values anyway,
 and the program's resource then carries `dip_card: borrowed`. The 1007RL
 (`lutin-7rl`) uses that starting dwell (`2.0 s`), the tube end at the declared
@@ -222,7 +243,8 @@ share its body, so the resumed run keeps its measured page; a
 different physical geometry needs calibration and new page touches. A fresh
 cartridge of the same type can still seat its tube's end millimetres from the
 last one's: a new 3RL on the xArm (2026-11-09) put its ink 2-3 mm off the plan.
-After one, `tatbot ros calib cartridge` measures the tip across its axis with
+After one, `tatbot ros calib cartridge` (or `tatbot ros setup --cartridge-only`, which runs detached and
+lands after) measures the tip across its axis with
 the palette camera (`calib sweep`, adopted `--across-only`) and then pins both
 wrist gauges to the pen's end in one pass over the palette (`ros2 run
 tatbot_calib swap --keep-tcp`), storing that calibration for the type. Adopting

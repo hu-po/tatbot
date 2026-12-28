@@ -6,6 +6,13 @@ from dataclasses import dataclass
 
 import numpy as np
 
+try:
+    from tatbot_motion import _native as _native_mod
+except ImportError:
+    _native_mod = None
+
+_USE_NATIVE = True
+
 QUINTIC_PEAK = 1.875          # max of d/du (10u^3 - 15u^4 + 6u^5)
 MIN_SEGMENT_S = 0.25
 FEEDFORWARD_WINDOW_TICKS = 21  # symmetric box over the central-difference velocity (52 ms at 400 Hz)
@@ -117,6 +124,33 @@ def align_rotation(a, b) -> np.ndarray:
     return np.eye(3) + k + k @ k * ((1.0 - c) / s2)
 
 
+def align_rotations(a, b_rows) -> np.ndarray:
+    """Vectorized align_rotation(a, b_k) for (N, 3) target unit vectors `b_rows`."""
+    a = np.asarray(a, float)
+    a = a / np.linalg.norm(a)
+    b = np.asarray(b_rows, float)
+    b = b / np.linalg.norm(b, axis=1, keepdims=True)
+    v = np.cross(a[None, :], b)
+    c = b @ a
+    s2 = np.einsum("ij,ij->i", v, v)
+    n = len(b)
+    out = np.broadcast_to(np.eye(3), (n, 3, 3)).copy()
+    normal = s2 >= 1e-24
+    if normal.any():
+        vn = v[normal]
+        scale = ((1.0 - c[normal]) / s2[normal])[:, None, None]
+        k = np.zeros((vn.shape[0], 3, 3))
+        k[:, 0, 1], k[:, 0, 2] = -vn[:, 2], vn[:, 1]
+        k[:, 1, 0], k[:, 1, 2] = vn[:, 2], -vn[:, 0]
+        k[:, 2, 0], k[:, 2, 1] = -vn[:, 1], vn[:, 0]
+        out[normal] = np.eye(3)[None, :, :] + k + (k @ k) * scale
+    anti = (~normal) & (c <= 0.0)
+    if anti.any():
+        axis = np.cross(a, [1.0, 0.0, 0.0] if abs(a[0]) < 0.9 else [0.0, 1.0, 0.0])
+        out[anti] = axis_rotation(axis / np.linalg.norm(axis), math.pi)
+    return out
+
+
 def rotation_slerp(r0: np.ndarray, r1: np.ndarray, blend: np.ndarray) -> np.ndarray:
     """Rotations from r0 to r1 along the geodesic at fractions `blend` (axis_rotation's closed form, per knot)."""
     r0 = np.asarray(r0, float)
@@ -196,18 +230,19 @@ def polyline_turn_angles(poly: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 def _capped(excess, n: int, cruise: float, iterations: int) -> np.ndarray:
     """Per-knot speed caps: cruise where excess(cruise) <= 0, else the largest speed bisection finds with
-    excess <= 0 (excess rises with speed)."""
+    excess <= 0 (excess rises with speed). Bisects only the limited subset."""
     caps = np.full(n, float(cruise))
-    limited = excess(caps) > 0.0
+    limited = excess(caps, None) > 0.0
     if not limited.any():
         return caps
-    lo, hi = np.zeros(n), caps.copy()
+    idx = np.flatnonzero(limited)
+    lo, hi = np.zeros(len(idx)), caps[idx].copy()
     for _ in range(iterations):
         mid = 0.5 * (lo + hi)
-        over = excess(mid) > 0.0
+        over = excess(mid, idx) > 0.0
         hi = np.where(over, mid, hi)
         lo = np.where(over, lo, mid)
-    caps[limited] = lo[limited]
+    caps[idx] = lo
     return caps
 
 
@@ -219,11 +254,13 @@ def corner_speed_limits(arc: np.ndarray, turn: np.ndarray, cruise: float, accel:
     arc = np.asarray(arc, float)
     cumulative = np.concatenate([[0.0], np.cumsum(np.asarray(turn, float))])
     budget = float(accel) * float(window_s)
+    w = float(window_s)
 
-    def excess(v):
-        half = 0.5 * v * float(window_s)
-        lo = np.searchsorted(arc, arc - half, side="left")
-        hi = np.searchsorted(arc, arc + half, side="right")
+    def excess(v, idx=None):
+        s = arc if idx is None else arc[idx]
+        half = 0.5 * v * w
+        lo = np.searchsorted(arc, s - half, side="left")
+        hi = np.searchsorted(arc, s + half, side="right")
         return v * (cumulative[hi] - cumulative[lo]) - budget
 
     return _capped(excess, len(arc), cruise, iterations)
@@ -248,15 +285,95 @@ def _refine_knots(arc: np.ndarray, values: np.ndarray, max_step: float, fill: fl
 
 def _cruise_steps(ds, caps, accel, jerk) -> np.ndarray:
     """Per interval: True where a knot at its cap, its ramp base at that cap too, provably stays at the
-    next cap in `_ramp_pass` — the next cap is equal and finite, the plain ramp reaches it (computed with
-    the pass's own operations, so exactly) and any S-curve bound lies above it (a positive finite jerk)."""
+    next cap in `_ramp_pass` — the next cap is no higher and both are finite, the plain ramp reaches it
+    (computed with the pass's own operations, so exactly) and any S-curve bound lies above it (a positive
+    finite jerk)."""
     here, after = caps[:-1], caps[1:]
     with np.errstate(invalid="ignore", over="ignore"):
         reach = np.sqrt(here * here + 2.0 * accel * ds)
-    steady = (after == here) & np.isfinite(here) & (reach >= here)
+    steady = (after <= here) & np.isfinite(here) & np.isfinite(after) & (reach >= after)
     if jerk is not None:
         steady &= (ds <= 0.0) | ((jerk > 0.0) & np.isfinite(jerk))
     return steady
+
+
+def _ramp_pass_plain(v, cap, step, acc, jump, i: int) -> None:
+    """In-place forward pass with acceleration limit only (no jerk)."""
+    n = len(v)
+    sqrt = math.sqrt
+    vi = v[i]
+    while i < n - 1:
+        reach = sqrt(vi * vi + 2.0 * acc[i] * step[i])
+        c_next = cap[i + 1]
+        if reach < c_next:
+            vi = reach
+            v[i + 1] = vi
+            i += 1
+        else:
+            vi = c_next
+            v[i + 1] = vi
+            i += 1
+            if c_next >= c_next - 1e-15:
+                i = jump[i]
+                vi = v[i]
+
+
+def _s_curve_launch_reach(vi: float, base: float, c_next: float, ds: float, a: float, a_sq: float, j: float) -> float:
+    """Reachable speed on the rare step where `vi <= base` (S-curve launch from a plateau or rest)."""
+    a_eff = a
+    gap = c_next - vi
+    if gap > 0.0:
+        t_gap = 2.0 * j * gap
+        if t_gap < a_sq:
+            a_eff = math.sqrt(t_gap)
+    reach = math.sqrt(vi * vi + 2.0 * a_eff * ds)
+    lift = base + _s_curve_lift(ds, j)
+    return lift if lift < reach else reach
+
+
+def _ramp_pass_jerk(v, cap, step, acc, a_sq_list, jerks, jump, i: int) -> None:
+    """In-place forward pass with S-curve jerk limit.
+
+    Computes the smallest effective acceleration across the plain, launch-room, and landing-gap
+    bounds before taking a single `math.sqrt` — bit-identical to taking the minimum of three roots."""
+    n = len(v)
+    sqrt = math.sqrt
+    vi = base = v[i]
+    while i < n - 1:
+        ds = step[i]
+        a = acc[i]
+        c_next = cap[i + 1]
+        if ds > 0.0:
+            j = jerks[i]
+            room = vi - base
+            if room > 0.0:
+                a_eff = a
+                a_sq = a_sq_list[i]
+                t_room = 2.0 * j * room
+                if t_room < a_sq:
+                    a_eff = sqrt(t_room)
+                    a_sq = t_room
+                gap = c_next - vi
+                if gap > 0.0 and 2.0 * j * gap < a_sq:
+                    a_eff = sqrt(2.0 * j * gap)
+                reach = sqrt(vi * vi + 2.0 * a_eff * ds)
+            else:
+                reach = _s_curve_launch_reach(vi, base, c_next, ds, a, a_sq_list[i], j)
+        else:
+            reach = sqrt(vi * vi + 2.0 * a * ds)
+        if reach < c_next:
+            vi = reach
+            v[i + 1] = vi
+            if vi >= c_next - 1e-15:
+                base = vi
+            i += 1
+        else:
+            vi = c_next
+            v[i + 1] = vi
+            i += 1
+            if c_next >= c_next - 1e-15:
+                i = jump[i]
+                vi = base = v[i]
 
 
 def _ramp_pass(arc, caps, accel, jerk, v_start):
@@ -268,40 +385,36 @@ def _ramp_pass(arc, caps, accel, jerk, v_start):
     cap = caps.tolist()
     v = list(cap)
     if v_start is not None:
-        v[0] = min(v[0], float(v_start))
+        vs = float(v_start)
+        if vs < v[0]:
+            v[0] = vs
     n = len(v)
+    if n <= 1:
+        return np.array(v, float)
     arc = np.asarray(arc, float)
     ds_all = arc[1:] - arc[:-1]
     accel = np.asarray(accel, float)
     stops = np.flatnonzero(~_cruise_steps(ds_all, caps, accel, jerk))
-    # the first interval at or after i that is not a cruise step (i itself when it is not)
-    jump = np.append(stops, n - 1)[np.searchsorted(stops, np.arange(n - 1))].tolist()
+    # the first interval at or after i that is not a cruise step (n - 1 at the end sentinel)
+    jump_arr = np.append(np.append(stops, n - 1)[np.searchsorted(stops, np.arange(n - 1))], n - 1)
+    start = int(jump_arr[0]) if v[0] == cap[0] else 0
+    if _USE_NATIVE and _native_mod is not None:
+        v_arr = np.array(v, dtype=np.float64)
+        j_arr = np.ascontiguousarray(jump_arr, dtype=np.int64)
+        if jerk is None:
+            return np.asarray(_native_mod.ramp_pass_plain(v_arr, caps, ds_all, accel, j_arr, start), float)
+        a_sq_arr = np.where(accel > 0.0, accel * accel, -1.0)
+        return np.asarray(
+            _native_mod.ramp_pass_jerk(v_arr, caps, ds_all, accel, a_sq_arr, np.asarray(jerk, float), j_arr, start),
+            float,
+        )
+    jump = jump_arr.tolist()
     step, acc = ds_all.tolist(), accel.tolist()
-    jerks = None if jerk is None else np.asarray(jerk, float).tolist()
-    base = v[0]
-    i = 0
-    while i < n - 1:
-        if jump[i] != i and v[i] == cap[i] and base == v[i]:
-            i = jump[i]
-            base = v[i]
-            continue
-        ds = step[i]
-        a = acc[i]
-        reach = math.sqrt(v[i] * v[i] + 2.0 * a * ds)
-        if jerks is not None and ds > 0.0:
-            j = jerks[i]
-            room = v[i] - base
-            if room <= 0.0:
-                reach = min(reach, base + _s_curve_lift(ds, j))
-            else:
-                reach = min(reach, math.sqrt(v[i] * v[i] + 2.0 * min(a, math.sqrt(2.0 * j * room)) * ds))
-            gap = cap[i + 1] - v[i]
-            if gap > 0.0:
-                reach = min(reach, math.sqrt(v[i] * v[i] + 2.0 * math.sqrt(2.0 * j * gap) * ds))
-        v[i + 1] = min(v[i + 1], reach)
-        if v[i + 1] >= cap[i + 1] - 1e-15:
-            base = v[i + 1]
-        i += 1
+    if jerk is None:
+        _ramp_pass_plain(v, cap, step, acc, jump, start)
+    else:
+        a_sq_list = np.where(accel > 0.0, accel * accel, -1.0).tolist()
+        _ramp_pass_jerk(v, cap, step, acc, a_sq_list, np.asarray(jerk, float).tolist(), jump, start)
     return np.array(v, float)
 
 
@@ -359,9 +472,12 @@ def rotary_speed_limits(arc, rates, cruise: float, alpha: float, window_s: float
     def rate_at(s):
         return np.stack([np.interp(s, mids, rates[:, k]) for k in range(3)], axis=1)
 
-    def excess(v):
-        half = 0.5 * v * float(window_s)
-        return v * np.linalg.norm(rate_at(arc + half) - rate_at(arc - half), axis=1) - budget
+    w = float(window_s)
+
+    def excess(v, idx=None):
+        s = arc if idx is None else arc[idx]
+        half = 0.5 * v * w
+        return v * np.linalg.norm(rate_at(s + half) - rate_at(s - half), axis=1) - budget
 
     return _capped(excess, len(arc), cruise, iterations)
 
@@ -582,7 +698,7 @@ def pen_up_leg(points, r_from, r_to, speed_caps, retime: Retime, period_s: float
         return rotation_slerp(r_from, r_to, _quintic(np.clip(s / chord_len[0], 0.0, 1.0)))
 
     speed = budgeted_speed_profile(knots, knot_caps, accel, retime, v_start=0.0, v_end=0.0,
-                                   rotations=rotation_at(knots), cruise=cruise)
+                                   rotations=None if angle <= 1e-9 else rotation_at(knots), cruise=cruise)
     pair = speed[:-1] + speed[1:]
     if not np.all(pair > 0.0):
         raise ValueError("pen-up profile stalls")

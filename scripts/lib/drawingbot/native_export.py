@@ -88,16 +88,22 @@ def _canvas(root: ET.Element) -> tuple[list[float], list[float]]:
     return size, box
 
 
+def _uniform_scale(matrix: tuple) -> float:
+    """CSS-pixel scale of a pen transform whose axes match and do not shear."""
+    sx, sy = math.hypot(*matrix[:2]), math.hypot(*matrix[2:4])
+    shear = abs(matrix[0] * matrix[2] + matrix[1] * matrix[3])
+    if not math.isclose(sx, sy, rel_tol=1e-8) or shear > sx * sy * 1e-8:
+        raise ValueError("native pen transform is not uniform; physical width is ambiguous")
+    return sx
+
+
 def _paint(style: dict, matrix: tuple) -> tuple[list[float], float]:
     if style.get("fill") != "none" or style.get("stroke-linecap") != "round" or style.get("stroke-linejoin") != "round":
         raise ValueError("native path requires unfilled centerlines with round caps and joins")
     if "stroke-miterlimit" in style:
         numbers(style["stroke-miterlimit"], 1)
     width = numbers(style.get("stroke-width", ""), 1)[0]
-    sx, sy = math.hypot(*matrix[:2]), math.hypot(*matrix[2:4])
-    if not math.isclose(sx, sy, rel_tol=1e-8) or abs(matrix[0]*matrix[2] + matrix[1]*matrix[3]) > sx*sy*1e-8:
-        raise ValueError("native pen transform is not uniform; physical width is ambiguous")
-    width_m = width * sx * .0254 / 96
+    width_m = width * _uniform_scale(matrix) * .0254 / 96
     if not 0 < width_m <= .02:
         raise ValueError("native display width must be in (0, 20 mm]")
     return _rgb(style.get("stroke", "")), width_m
@@ -124,22 +130,25 @@ class Decoder:
         transform = _compose(matrix, _matrix(node.get("transform")))
         paint = _style(style or {}, node)
         if tag == "g" and depth == 1:
-            group = node.get("id", "")
-            if not group:
-                raise ValueError("native top-level pen group requires its name")
-            if group in self.seen_groups:
-                raise ValueError("native export repeats an ambiguous pen group")
-            self.seen_groups.add(group)
-            if self.pens is not None:
-                if group not in self.pens or not self.pens[group]["enabled"]:
-                    raise ValueError("native export group has no enabled readback pen")
-                pen = (self.pens[group]["id"], group)
-            else:
-                pen = (f"pen-{len(self.seen_groups)}", group)
+            pen = self._pen_group(node)
         if tag == "path":
             self.path(node, transform, paint, pen)
         for child in node:
             self.walk(child, depth=depth + 1, matrix=transform, style=paint, pen=pen)
+
+    def _pen_group(self, node: ET.Element) -> tuple[str, str]:
+        """The pen a top-level group binds for every path under it."""
+        group = node.get("id", "")
+        if not group:
+            raise ValueError("native top-level pen group requires its name")
+        if group in self.seen_groups:
+            raise ValueError("native export repeats an ambiguous pen group")
+        self.seen_groups.add(group)
+        if self.pens is not None:
+            if group not in self.pens or not self.pens[group]["enabled"]:
+                raise ValueError("native export group has no enabled readback pen")
+            return self.pens[group]["id"], group
+        return f"pen-{len(self.seen_groups)}", group
 
     def path(self, node: ET.Element, matrix: tuple, style: dict, pen: tuple | None) -> None:
         if pen is None:

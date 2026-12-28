@@ -21,6 +21,14 @@ def test_the_seen_arm_and_hand_joints_are_kept_in_millimetres():
     assert turn["joints"]["LeftHand"] == [100.0, 200.0, 600.0]
 
 
+def test_the_whole_persons_bones_come_with_which_of_them_the_depth_confirmed():
+    turn = body.parse(envelope())
+    assert turn["bones"] == {"Hips": [100.0, 200.0, 300.0, 0], "LeftArm": [100.0, 200.0, 400.0, 1],
+                             "LeftForeArm": [100.0, 200.0, 500.0, 1], "LeftHand": [100.0, 200.0, 600.0, 1],
+                             "RightHand": [100.0, 200.0, 800.0, 1]}
+    assert body.recent([turn], 5_500_000_000)[0]["bones"] == turn["bones"]
+
+
 @pytest.mark.parametrize("payload", [{"source": "lost"}, {"frame": "camera"}, {"visible": [False] * 6}, {"joint_names": []}])
 def test_a_lost_or_foreign_or_empty_turn_is_no_turn(payload):
     assert body.parse(envelope(**payload)) is None

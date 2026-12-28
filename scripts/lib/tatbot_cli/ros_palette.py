@@ -1,7 +1,9 @@
-"""`tatbot ros palette status|load` on the ROS owner: what each cap holds and its measured ink level, in the
-owner's config/palette_load.yaml (which deploy leaves alone). A dip reads the level to set its depth; nothing here
-estimates a volume or moves the arm.
+"""`tatbot ros palette status|load|fit` on the ROS owner: which palette is on the rig (palette_fit: the one serving
+the fitted tool's kind, or a `fit` override until the next cartridge fit), and what each of its caps holds and its
+measured ink level, in the owner's config/palette_load.yaml (which deploy leaves alone). A dip reads the level to set
+its depth; nothing here estimates a volume or moves the arm.
 
+    fit ultrasound_palette_v1                 # this palette is on the rig, whatever the tool
     load M1=nighthawk_black --level-mm M1=6   # an ink cap, its ink this high over the cap's inner floor
     load CUP=water                            # the rinse cup filled to its holder's tag: its standard level
     load CUP=water --level-mm CUP=12          # the rinse cup filled otherwise: a level the water stands over
@@ -16,6 +18,7 @@ import os
 from pathlib import Path
 
 import ink_spec
+import palette_fit
 
 
 def alias(slot: str) -> str:
@@ -44,7 +47,7 @@ def _assignments(values, palette):
 
 
 def status(repo):
-    return {'ok': True, 'slots': {key: {'ink_id': value.ink_id, 'cap_present': value.cap_present,
+    return {'ok': True, 'palette': palette_fit.status(repo), 'slots': {key: {'ink_id': value.ink_id, 'cap_present': value.cap_present,
                                         'level_lower_bound_m': value.level_lower_bound_m,
                                         'fill_ul': value.fill_ul if value.fill_known else None}
                                   for key, value in ink_spec.load_palette_load(repo).items()}}
@@ -76,17 +79,29 @@ def declare(repo, values, levels):
     return status(repo)
 
 
+def fit(repo, revision):
+    """Override the tool's palette with this one until the next cartridge fit: {'before', 'after'} and the status."""
+    if len(revision) != 1:
+        raise ValueError(f'palette fit names one palette: {", ".join(palette_fit.revisions(repo))}')
+    before = palette_fit.fitted(repo)
+    palette_fit.fit(repo, revision[0], note='tatbot ros palette fit')
+    return {**status(repo), 'before': before, 'after': revision[0]}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('action', choices=('status', 'load'))
+    parser.add_argument('action', choices=('status', 'load', 'fit'))
     parser.add_argument('caps', nargs='*', metavar='SLOT=INK')
     parser.add_argument('--level-mm', action='append', default=[], metavar='SLOT=HEIGHT')
     ns = parser.parse_args(argv)
     try:
         repo = Path(os.environ['TATBOT_REPO'])
-        if ns.action == 'status' and (ns.caps or ns.level_mm):
+        if ns.action != 'load' and ns.level_mm or ns.action == 'status' and ns.caps:
             raise ValueError('cap declarations and levels belong to palette load')
-        result = declare(repo, ns.caps, ns.level_mm) if ns.action == 'load' else status(repo)
+        if ns.action == 'fit':
+            result = fit(repo, ns.caps)
+        else:
+            result = declare(repo, ns.caps, ns.level_mm) if ns.action == 'load' else status(repo)
     except (ValueError, KeyError) as error:
         print(json.dumps({'ok': False, 'message': str(error)}))
         return 2

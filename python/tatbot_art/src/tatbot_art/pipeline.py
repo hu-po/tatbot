@@ -4,8 +4,8 @@ separate OUT/
   target.png          the colours the separation assigned, over white
   jobs/<id>/          one tatbot.dbv3-job/3 per (ink, fill), with its greyscale source; an offset-fill layer's
                       offset.json instead (tatbot_art.offset: its cartridge and pitch)
-  acq/<id>-<job sha>/ the acquisitions, DBV3's and the offset fill's (reused while the job is unchanged, and an
-                      offset fill's while its generator and artwork adapter are too)
+  acq/<id>-<job sha>/ the acquisitions, DBV3's and the offset fill's (reused while the job file is unchanged; an
+                      offset fill's also while offset.py, freeze.py and raster.py are unchanged)
   inks.yaml           tatbot-inks/3 draft: assumed caps, water rinses and manual exchanges
   program/            `tatbot ros compile` output
   render.png          the program predicted on the substrate
@@ -36,6 +36,8 @@ from .separate import STYLES, Layer, _disk, detail, ink_order, separate, usage
 
 MAX_INKS = len(acquire.INK_SLOTS)
 OFFSET_SPEC = "offset.json"   # an offset-fill layer's job: its cartridge, pitch and source
+OFFSET_FILLS = ("offset", "offset-solid")
+OFFSET_LAYER_FILLS = frozenset(f"solid:{name}" for name in OFFSET_FILLS)
 
 
 def _acq_dir(root: Path, job_dir: Path) -> Path:
@@ -49,7 +51,8 @@ def _group_by_tool(layers: list[Layer], tools: dict[str, str]) -> list[Layer]:
     return sorted(layers, key=lambda lay: order.index(tools[lay.ink_id]))
 
 
-def _offset_layers(layers: list[Layer], tools: dict[str, str], overlap_mm: float, px_per_mm: float) -> list[Layer]:
+def _offset_layers(layers: list[Layer], tools: dict[str, str], overlap_mm: float, px_per_mm: float,
+                   solid_fill: str = "offset") -> list[Layer]:
     """The solid layers for the offset fill, each ink's cartridge's together. A lighter ink grows `overlap_mm` under
     the inks drawn after it (never into paper), so a small misplacement between two cartridges' calibrations hides
     under the darker line rather than showing paper.
@@ -58,16 +61,17 @@ def _offset_layers(layers: list[Layer], tools: dict[str, str], overlap_mm: float
     first, and each lighter ink keeps that far clear of every darker one drawn before it, a gap in place of the
     underlap, so its needles never run through the darker ink (2026-11-10: a red drawn after the black it reached
     under carried black into the red cap; the compile refuses that order, tatbot_ink.order)."""
+    layer_fill = f"solid:{solid_fill}"
     for lay in layers:
         if lay.fill == "solid":
-            lay.fill = "solid:offset"
+            lay.fill = layer_fill
     if overlap_mm < 0:
         return _dark_first(layers[::-1], tools, round(-overlap_mm * px_per_mm), px_per_mm)
     layers = _group_by_tool(layers, tools)   # stable: lightest first within a tool
     grow = round(overlap_mm * px_per_mm)
     if grow < 1:
         return layers
-    solids = [lay for lay in layers if lay.fill == "solid:offset"]
+    solids = [lay for lay in layers if lay.fill in OFFSET_LAYER_FILLS]
     for k, lay in enumerate(solids):
         later = np.zeros(lay.source.shape, bool)
         for other in solids[k + 1:]:
@@ -88,7 +92,7 @@ def _dark_first(layers: list[Layer], tools: dict[str, str], gap: int, px_per_mm:
         return layers
     drawn_mask: np.ndarray | None = None
     drawn_inks: set[str] = set()
-    for lay in (lay for lay in layers if lay.fill == "solid:offset"):
+    for lay in (lay for lay in layers if lay.fill in OFFSET_LAYER_FILLS):
         region = kept = lay.source < 255
         if drawn_mask is not None and lay.ink_id not in drawn_inks:
             kept = region & ~ndi.binary_dilation(drawn_mask, structure=_disk(gap))
@@ -102,56 +106,82 @@ def _dark_first(layers: list[Layer], tools: dict[str, str], gap: int, px_per_mm:
     return layers
 
 
-def _offset_pitches(inks: list[str], tools: dict[str, str], pitch_mm: dict[str, float] | None) -> dict[str, float]:
+def _offset_pitches(inks: list[str], tools: dict[str, str], pitch_mm: dict[str, float] | None,
+                    *, solid: bool = False) -> tuple[dict[str, float], dict[str, float]]:
     from . import offset
 
     given = pitch_mm or {}
     if unknown := set(given) - set(inks):
         raise ValueError(f"--pitch-mm names inks the load does not hold: {', '.join(sorted(unknown))}")
-    out = {}
+    marks, pitches = {}, {}
     for ink in inks:
-        value = given.get(ink, offset.mark_mm(tools[ink]))
+        mark = offset.mark_mm(tools[ink])
+        default_pitch = round(mark * offset.SOLID_PITCH_RATIO, 3) if solid else mark
+        value = given.get(ink, default_pitch)
         if not math.isfinite(value) or value <= 0:
             raise ValueError(f"--pitch-mm for {ink} must be finite and above 0 mm")
-        out[ink] = value
-    return out
+        marks[ink] = mark
+        pitches[ink] = value
+    return marks, pitches
 
 
 def _write_offset_job(root: Path, jid: str, layer: Layer, ink: InkLook, tool_id: str, pitch_mm: float,
-                      canvas_mm, px_per_mm: float) -> Path:
+                      canvas_mm, px_per_mm: float, *, mark_mm: float | None = None, solid: bool = False) -> Path:
+    settings: dict[str, object] = {"pitch_mm": pitch_mm}
+    if mark_mm is not None:
+        settings["mark_mm"] = mark_mm
+    if solid:
+        settings["solid"] = True
     spec = {"schema": "tatbot.art-offset-job/1", "id": jid, "ink_id": ink.ink_id, "color_srgb": ink.srgb,
-            "tool_id": tool_id, "settings": {"pitch_mm": pitch_mm}, "size_mm": [round(float(v), 3) for v in canvas_mm],
+            "tool_id": tool_id, "settings": settings, "size_mm": [round(float(v), 3) for v in canvas_mm],
             "px_per_mm": px_per_mm}
     return acquire.write_layer_job(root / jid / OFFSET_SPEC, layer.source, spec)
 
 
+def _offset_sources_digest() -> str:
+    """Hash of offset.py, freeze.py and raster.py. An acquisition records it and is made again when it changes."""
+    from . import freeze, offset, raster
+
+    sources = sha256_file(offset.__file__) + sha256_file(freeze.__file__) + sha256_file(raster.__file__)
+    return hashlib.sha256(sources.encode("ascii")).hexdigest()
+
+
+def _current_offset(acq: Path, code: str) -> Path | None:
+    """The artwork already in `acq` when its offset record was written for `code`."""
+    record, artwork = acq / OFFSET_SPEC, acq / "artwork.json"
+    if artwork.exists() and record.exists() and json.loads(record.read_text()).get("code_sha256") == code:
+        return artwork
+    return None
+
+
 def _offset_artwork(job_dir: Path, out: Path) -> Path | None:
-    """An offset-fill layer's acquisition: its passes, frozen as artwork, and how they were made (offset.json). One
-    made by other offset code is made again: its directory is named by the job alone, which bundles look it up by.
+    """An offset-fill layer's acquisition: its passes, frozen as artwork, and how they were made (offset.json).
+    The directory is the job name plus the hash of that job file (`_acq_dir`), which is how a bundle finds it.
+    An acquisition is made again when offset.py, freeze.py or raster.py has changed.
     Returns None when the layer yields no drawable paths, recording refused.txt as DBV3 acquisitions do."""
-    from . import freeze, offset
-
     acq = _acq_dir(out, job_dir)
-    code = hashlib.sha256((sha256_file(offset.__file__) + sha256_file(freeze.__file__)).encode("ascii")).hexdigest()
-    made = acq / OFFSET_SPEC
-    if not ((acq / "artwork.json").exists() and made.exists()
-            and json.loads(made.read_text()).get("code_sha256") == code):
-        spec = json.loads((job_dir / OFFSET_SPEC).read_text())
-        from PIL import Image
+    code = _offset_sources_digest()
+    if (current := _current_offset(acq, code)) is not None:
+        return current
+    from . import offset
 
-        with Image.open(job_dir / spec["source"]["file"]) as im:
-            region = np.asarray(im.convert("L")) < 255
-        paths, info = offset.generate(region, spec["px_per_mm"], offset.Offset(**spec["settings"]))
-        if not paths:
-            (acq / "artwork.json").unlink(missing_ok=True)
-            made.unlink(missing_ok=True)
-            (job_dir / "refused.txt").write_text("offset: no drawable paths\n")
-            return None
-        art = offset.artwork(paths, tuple(spec["size_mm"]), spec["ink_id"].replace("_", "-"), spec["color_srgb"], info,
-                             name=spec["id"], source_sha256=spec["source"]["sha256"], identifier=spec["id"])
-        acq.mkdir(parents=True, exist_ok=True)
-        made.write_text(json.dumps({**spec, "result": info, "code_sha256": code}, indent=1) + "\n")
-        (acq / "artwork.json").write_text(json.dumps(art, indent=1) + "\n")
+    spec = json.loads((job_dir / OFFSET_SPEC).read_text())
+    from PIL import Image
+
+    with Image.open(job_dir / spec["source"]["file"]) as im:
+        region = np.asarray(im.convert("L")) < 255
+    paths, info = offset.generate(region, spec["px_per_mm"], offset.Offset(**spec["settings"]))
+    record = acq / OFFSET_SPEC
+    if not paths:
+        (acq / "artwork.json").unlink(missing_ok=True)
+        record.unlink(missing_ok=True)
+        (job_dir / "refused.txt").write_text("offset: no drawable paths\n")
+        return None
+    art = offset.artwork(paths, tuple(spec["size_mm"]), spec["ink_id"].replace("_", "-"), spec["color_srgb"], info,
+                         name=spec["id"], source_sha256=spec["source"]["sha256"], identifier=spec["id"])
+    acq.mkdir(parents=True, exist_ok=True)
+    record.write_text(json.dumps({**spec, "result": info, "code_sha256": code}, indent=1) + "\n")
+    (acq / "artwork.json").write_text(json.dumps(art, indent=1) + "\n")
     return acq / "artwork.json"
 
 
@@ -184,9 +214,9 @@ def _validate_plan_inputs(inks: list[str], catalog: dict, style: str, solid_fill
     if unknown:
         raise ValueError(f"--tool names inks the load does not hold: {', '.join(sorted(unknown))}")
     resolved_tools = {ink: (tools or {}).get(ink) or acquire.fitted_tool() for ink in inks}
-    fill_offset = solid_fill == "offset"
+    fill_offset = solid_fill in OFFSET_FILLS
     if not fill_offset and solid_fill not in acquire.SOLID_FILLS:
-        raise ValueError(f"unknown fill {solid_fill!r}; have {', '.join((*acquire.SOLID_FILLS, 'offset'))}")
+        raise ValueError(f"unknown fill {solid_fill!r}; have {', '.join((*acquire.SOLID_FILLS, *OFFSET_FILLS))}")
     validate_overlap(overlap_mm)
     if (pitch_mm or overlap_mm) and not fill_offset:
         raise ValueError("--pitch-mm and --overlap-mm set the offset fill's passes; DBV3's fills take the line width")
@@ -198,15 +228,16 @@ def plan(image_path: Path, inks: list[str], catalog: dict, out: Path, *, width_m
          solid_fill: str = "packed", tools: dict[str, str] | None = None, pitch_mm: dict[str, float] | None = None,
          overlap_mm: float = 0.0):
     """The separation and its jobs. `tools` binds inks to cartridges (default: the fitted one); with the offset fill
-    each ink's passes lie `pitch_mm` apart (default: its cartridge's mark), and lighter inks overlap darker ones
-    (a negative `overlap_mm`: darkest first, lighter inks kept clear of them)."""
+    each ink's passes lie `pitch_mm` apart (default: its cartridge's mark, or 0.74 mark for offset-solid), and
+    lighter inks overlap darker ones (a negative `overlap_mm`: darkest first, lighter inks kept clear of them)."""
     looks, tools, fill_offset = _validate_plan_inputs(inks, catalog, style, solid_fill, tools, pitch_mm, overlap_mm)
     rgb = image.prepare(image_path, width_mm, px_per_mm, keep_lines=STYLES[style]["lines"])
     sep = separate(rgb, looks.values(), style=style, tone=tone.load(tone_path), px_per_mm=px_per_mm,
                    line_width_mm=line_width_mm, mixes=mixes, offset=fill_offset)
+    solid_mode = solid_fill == "offset-solid"
     if fill_offset:
-        pitch = _offset_pitches(inks, tools, pitch_mm)
-        sep.layers = _offset_layers(sep.layers, tools, overlap_mm, px_per_mm)
+        marks, pitch = _offset_pitches(inks, tools, pitch_mm, solid=solid_mode)
+        sep.layers = _offset_layers(sep.layers, tools, overlap_mm, px_per_mm, solid_fill)
     else:
         _texture(sep.layers, solid_fill)
     out.mkdir(parents=True, exist_ok=True)
@@ -217,9 +248,10 @@ def plan(image_path: Path, inks: list[str], catalog: dict, out: Path, *, width_m
     for k, layer in enumerate(sep.layers):
         jid = acquire.job_id(image_path.stem, k, layer)
         prov = acquire.provenance(jid, side, image_path.name)
-        if layer.fill == "solid:offset":
+        if layer.fill in OFFSET_LAYER_FILLS:
             jobs.append(_write_offset_job(out / "jobs", jid, layer, looks[layer.ink_id], tools[layer.ink_id],
-                                          pitch[layer.ink_id], canvas_mm, px_per_mm))
+                                          pitch[layer.ink_id], canvas_mm, px_per_mm,
+                                          mark_mm=marks[layer.ink_id], solid=solid_mode))
             continue
         jobs.append(acquire.write_job(out / "jobs", jid, layer, looks[layer.ink_id], canvas_mm, line_width_mm,
                                       seed, prov))
@@ -254,7 +286,7 @@ def _acquire_layers(sep, jobs: list[Path], acq_root: Path, app: Path | None) -> 
     pairs: list[tuple[Layer, Path]] = []
     refused: list[dict] = []
     for lay, job in zip(sep.layers, jobs, strict=True):
-        art = (_offset_artwork(job, acq_root) if lay.fill == "solid:offset"
+        art = (_offset_artwork(job, acq_root) if lay.fill in OFFSET_LAYER_FILLS
                else acquire.generate(job, _acq_dir(acq_root, job), app))
         if art is None:
             refused.append({"job": job.name, "reason": (job / "refused.txt").read_text().strip()})
@@ -285,7 +317,7 @@ def build(sep, catalog, jobs, canvas_mm, report: dict, out: Path, *, app: Path, 
     compile_args = [*(["--site", site] if site else []),
                     *(["--constellation", str(constellation)] if constellation else []),
                     *([f"--at={at}"] if at else [])]
-    if app is None and any(lay.fill != "solid:offset" for lay in sep.layers):
+    if app is None and any(lay.fill not in OFFSET_LAYER_FILLS for lay in sep.layers):
         raise ValueError("DBV3 layers need --app, an activated DBV3 Premium")
     if not sep.layers:
         raise ValueError("separation produced no drawable layers")
@@ -359,7 +391,7 @@ def detail_note(report: dict) -> str:
 def summary_line(report: dict) -> str:
     colours = len(report["colours"])
     mixes = sum(len(c["layers"]) > 1 for c in report["colours"])
-    traced = sum(lay.get("fill") == "solid:offset" for lay in report["layers"])
+    traced = sum(lay.get("fill") in OFFSET_LAYER_FILLS for lay in report["layers"])
     kind = f"{len(report['layers']) - traced} DBV3 layers" + (f" and {traced} offset" if traced else "")
     base = (f"{len(report['inks'])} inks, {colours} colours ({mixes} mixes), {kind}, "
             f"weakest source {report['weakest_source']}")

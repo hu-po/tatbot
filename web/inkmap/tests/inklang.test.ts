@@ -188,8 +188,7 @@ test("seeded resolution is deterministic and records the full body binding", () 
 });
 
 test("eligible sites resolve while named unsupported anatomy rejects explicitly", () => {
-  // Every mapped skin site is eligible; only sites with no SOMA faces after the
-  // not-skin exclusions (armpit, ear_lobe, shoulder_blade) reject.
+  // Preserve explicit rejection for any site without eligible faces.
   for (const [id, site] of Object.entries(SITES)) {
     const laterality = site.laterality === "sided" ? "left" as const : null;
     const phrase: SitePhrase = { id, laterality, aspect: null, level: null };

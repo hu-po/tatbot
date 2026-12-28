@@ -2,8 +2,8 @@
 
 Reads the committed hash-bound anatomy manifest and binary payload (10 bytes per
 canonical SOMA face, little-endian ``<HHHBBH``) without Three.js, torch, or mesh
-libraries. Every distance is exposed in SI metres with ``nan`` for unmapped or
-invalid entries.
+libraries. Field arrays expose distances in SI metres, with ``nan`` where a
+slot is unmapped or invalid. ``FaceAnatomy`` uses ``None`` for those same slots.
 
 This field is a prior: it selects starting settings and where to measure, and
 is never a motion limit.
@@ -163,14 +163,12 @@ class FaceAnatomy:
 class BodyAnatomyField:
     """Hash-bound per-face tissue field over one body surface, SI metres."""
 
-    schema: str
     authority: str
     body: Mapping[str, str]
     manifest_sha256: str
     payload_sha256: str
     sources: tuple[Mapping[str, Any], ...]
     validation: Mapping[str, Any]
-    coverage: Mapping[str, Any]
     builder: Mapping[str, Any]
     face_count: int
     depth_to_bone_m: np.ndarray
@@ -499,14 +497,12 @@ def load_anatomy_field(
     _check_packed_consistency(table)
     nerve_dist_m, nerve_low_conf = _decode_nerve_word(table["dist_to_cutaneous_nerve_01mm"])
     return BodyAnatomyField(
-        schema=ANATOMY_SCHEMA,
         authority=ANATOMY_AUTHORITY,
         body=dict(manifest["body"]),
         manifest_sha256=manifest_sha256,
         payload_sha256=actual_sha,
         sources=tuple(manifest["sources"]),
         validation=manifest["validation"],
-        coverage=manifest.get("coverage") or {},
         builder=manifest.get("builder") or {},
         face_count=int(payload["face_count"]),
         depth_to_bone_m=_decode_01mm(table["depth_to_bone_ray_01mm"]),

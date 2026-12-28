@@ -133,6 +133,47 @@ def test_a_program_may_say_how_its_runs_stroke_ends_are_drawn():
         ends_drawn(value, "whip")
 
 
+def test_a_program_may_carry_placement_site_at_draw_time():
+    from tatbot_contracts.ros_program import placed_at_site
+
+    value = program()
+    placed = placed_at_site(value, "thigh:right")
+    assert placed["placement"] == {"site": "thigh:right"} and "placement" not in value
+    assert placed_at_site(placed, "  scalp  ")["placement"] == {"site": "scalp"}
+    with pytest.raises(ValueError, match="placement.site"):
+        placed_at_site(value, "   ")
+
+
+def test_a_run_says_a_person_or_a_practice_part():
+    from tatbot_contracts.ros_program import working_on
+
+    value = working_on(program(), "practice")
+    assert value["works_on"] == "practice"
+    validate_for_execution(value)
+    with pytest.raises(ValueError, match="works_on must be one of person, practice"):
+        validate_for_execution({**value, "works_on": "someone"})
+
+
+def test_resume_matches_original_program_after_new_run_cli_options():
+    from tatbot_contracts.ros_program import (
+        ends_drawn,
+        held_first,
+        placed_at_site,
+        resume_matches,
+        with_pace,
+        working_on,
+    )
+
+    orig = program()
+    sent = placed_at_site(with_pace(ends_drawn(held_first(started_at(orig, 0.00375)), "fly"), "balanced"), "forearm:left")
+    sent = working_on(sent, "practice")
+    assert resume_matches(sent, orig)
+    assert resume_matches(sent, sent)
+    assert resume_matches({**sent, "rinse_first": True}, orig)
+    other = {**orig, "draw_speed_m_s": 0.02}
+    assert not resume_matches(sent, other)
+
+
 def test_a_rinse_may_give_the_new_inks_first_dip_its_own_dwell():
     value = program()
     resource = value['resources'][0]
@@ -252,6 +293,17 @@ def test_a_rehearsal_is_the_same_strokes_in_the_air_with_no_dips(monkeypatch):
     assert real['rehearsal'] == {'of': program_sha256(value), 'height_m': 0.006, 'real_dips': True}
     with pytest.raises(ValueError, match='not both'):
         rehearsal(value, 0.006, 'cap9', real_dips=True)
+
+
+def test_a_run_may_ask_for_a_depth_hold_and_its_rehearsal_takes_none():
+    from tatbot_contracts.ros_program import held_first, rehearsal
+
+    value = program()
+    with pytest.raises(ValueError, match="depth_hold is true or absent"):
+        validate_for_execution({**value, "depth_hold": False})
+    held = held_first(value)
+    assert held["depth_hold"] is True and "depth_hold" not in value
+    assert "depth_hold" not in rehearsal(held, 0.006)
 
 
 def test_a_program_may_rinse_its_cartridge_before_its_first_ink_when_that_resource_rinses():
@@ -459,3 +511,100 @@ def test_invalid_constellation_pages_and_placements_are_refused(mutate):
     mutate(value)
     with pytest.raises(ValueError):
         validate_for_execution(value)
+
+
+def _stipple_op(**fields):
+    op = {
+        'op': 'stipple',
+        'id': 'smp-1',
+        'resource_id': 'fitted',
+        'points_m': [[0.0, 0.0], [0.002, 0.0]],
+        'dwell_s': 0.06,
+        'hop_m': 0.003,
+        'generation_width_m': 0.0004,
+    }
+    op.update(fields)
+    return op
+
+
+def test_a_native_diagnostic_refuses_a_stipple_beside_its_analytic_stroke():
+    """Stipple is an executable op, so a diagnostic that is 'strokes only' must refuse it the same way it refuses a dip."""
+    value = program()
+    value['preparation']['adapter'] = 'native-diagnostic-to-ros/2'
+    validate_for_execution(value)
+    value['ops'].append(_stipple_op())
+    with pytest.raises(ValueError, match='strokes only'):
+        validate_for_execution(value)
+
+
+@pytest.mark.parametrize('field,bad', [
+    ('dwell_s', True),
+    ('dwell_s', '0.06'),
+    ('hop_m', '0.003'),
+    ('generation_width_m', '0.0004'),
+    ('generation_width_m', math.nan),
+])
+def test_a_stipple_dwell_hop_and_width_are_finite_numbers(field, bad):
+    """JSON true and numeric strings are not dwell, hop or width: float() would turn true into a 1 s hold."""
+    value = program()
+    value['ops'] = [value['ops'][0], _stipple_op(**{field: bad})]
+    with pytest.raises(ValueError):
+        validate_for_execution(value)
+
+
+def test_a_stipple_with_numeric_dwell_hop_and_width_is_admitted():
+    value = program()
+    value['ops'] = [value['ops'][0], _stipple_op()]
+    validate_for_execution(value)
+
+
+def _probe_op(op_id, **fields):
+    return {'op': 'probe_fan', 'id': op_id, 'resource_id': 'fitted', 'points_m': [[0.0, 0.0]], 'motion': 'roll',
+            'fan_deg': [0.0, 0.0], 'rock_deg': [0.0, 0.0], **fields}
+
+
+def test_a_scan_may_look_for_its_best_angle_and_a_later_one_take_it():
+    value = program()
+    finder = _probe_op('f1', rock_deg=[-20.0, 20.0], find_band_mm=[55, 87])
+    value['ops'] = [value['ops'][0], finder, _probe_op('f2', aim_from='f1')]
+    validate_for_execution(value)
+    auto_finder = _probe_op('f1', rock_deg=[-20.0, 20.0], find_band_mm='auto')
+    validate_for_execution({**value, 'ops': [value['ops'][0], auto_finder, _probe_op('f2', aim_from='f1')]})
+    sideways = _probe_op('f1', fan_deg=[-20.0, 20.0], find_band_mm=[55, 87])
+    validate_for_execution({**value, 'ops': [value['ops'][0], sideways, _probe_op('f2', aim_from='f1')]})
+    for ops in ([sideways, _probe_op('f2', aim_from='f1', motion='sweep')],            # neither holds a sideways tilt
+                [sideways, _probe_op('f2', aim_from='f1', rock_deg=[-5.0, 5.0])],
+                [_probe_op('f2', aim_from='f1'), finder],                              # not yet looked for
+                [_probe_op('f1', rock_deg=[-20.0, 20.0]), _probe_op('f2', aim_from='f1')],   # looked for nothing
+                [_probe_op('f1', find_band_mm=[55, 87])],                                    # no angles to look through
+                [_probe_op('f1', find_band_mm='auto')],                                      # no angles to look through
+                [{**finder, 'find_band_mm': 'bad'}],
+                [{**finder, 'find_band_mm': [87, 55]}]):
+        with pytest.raises(ValueError, match='aim_from|find_band_mm'):
+            validate_for_execution({**value, 'ops': [value['ops'][0], *ops]})
+
+
+def test_a_gel_pad_is_admitted_on_the_skin_under_an_ultrasound_probe_that_taps():
+    from tatbot_contracts.ros_program import PAD_M, pad_m, rehearsal
+
+    def scan(tool='eagleview-dual-linear', extra_ops=(), **pad):
+        value = program()
+        value['resources'][0]['tool']['id'] = tool
+        value['ops'] = [value['ops'][0], _probe_op('f1'), *extra_ops]
+        value['page'] = {'kind': 'constellation', 'size_m': [0.1, 0.15], 'clear_m': [0.062, 0.112],
+                         'constellation': {'pad': {'on': 'skin', 'thickness_m': 0.02, **pad}}}
+        return value
+
+    assert pad_m(program()) == 0.0                                  # nothing said: none
+    value = scan()
+    validate_for_execution(value)
+    assert pad_m(value) == pad_m(rehearsal(value, 0.006)) == 0.02
+    for edge in PAD_M:
+        validate_for_execution(scan(thickness_m=edge))
+    for refused, why in ((scan(on='probe'), 'Lay the pad on the skin'), (scan(on='bench'), "must be 'skin'"),
+                         (scan(thickness_m=0.0), 'thickness_m'), (scan(thickness_m=0.009), '10 to 40 mm'), (scan(thickness_m=0.041), '10 to 40 mm'),
+                         (scan(thickness_m=math.nan), 'thickness_m'), (scan(thickness_m='20'), 'thickness_m'),
+                         (scan(extra=1), "must be {'on'"), (scan(tool='lutin-7rl'), 'ultrasound probe alone'),
+                         (scan(extra_ops=[program()['ops'][1]]), 'a stroke would drag it')):
+        with pytest.raises(ValueError, match=why):
+            validate_for_execution(refused)

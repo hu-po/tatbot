@@ -32,6 +32,7 @@ py-modules = [
   "cartridge_fit",
   "gpu_lease",
   "ink_spec",
+  "palette_fit",
   "tatbot_paths",
   "tatbot_runlog",
   "tool_spec",

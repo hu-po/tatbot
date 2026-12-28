@@ -302,12 +302,13 @@ def test_committed_soma_arm_anatomy_asset_bindings_ranges_and_credit():
     assert len(src["archive_sha256"]) == 64
     assert len(src["file_sha256s"]) >= 450
 
-    # Arms (14,336) + legs/feet (8,352) + thoracic/back torso (1,652) = 24,340 mapped faces.
-    assert int(field.mapped.sum()) == 24_340
-    assert int(field.backing_class_valid.sum()) == 21_613
+    # Arms (14,275) + legs/feet (8,352) + thoracic/back torso (2,122) = 24,749 mapped faces.
+    assert int(field.mapped.sum()) == 24_749
+    # The distal arm correction gains eleven backing hits and loses eight.
+    assert int(field.backing_class_valid.sum()) == 22_061
     assert not (field.depth_to_bone_valid & ~field.backing_class_valid).any()
-    # Named superficial veins cover arms (14,336) + legs/feet (8,352) = 22,688; torso veins stay invalid.
-    assert int(field.superficial_vein_valid.sum()) == 22_688
+    # Named superficial veins cover arms (14,275) + legs/feet (8,352) = 22,627; torso veins stay invalid.
+    assert int(field.superficial_vein_valid.sum()) == 22_627
     assert 0.65 <= float(field.depth_to_bone_valid[field.mapped].mean()) <= 0.85
     assert int(field.bone_protrusion_clamped.sum()) <= 70
     assert field.low_confidence[field.bone_protrusion_clamped].all()

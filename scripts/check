@@ -58,20 +58,21 @@ else
   C_PASS=''; C_FAIL=''; C_SKIP=''; C_DIM=''; C_OFF=''
 fi
 
-ALL_JOBS=(lint-py lint-sh complexity cli nodes tools rerun-caps body-single-path disclosure export plans schemas ros-budget rust ros tests surface web inkgen docs deps-audit export-skips)
+ALL_JOBS=(lint-py lint-sh complexity cli nodes tools rerun-caps body-single-path disclosure export plans schemas ros-budget rust ros tests surface web kiosk inkgen docs deps-audit export-skips)
 declare -A JOB_DESC=(
   [lint-py]="ruff over tracked Python"
   [lint-sh]="shellcheck over tracked shell"
   [complexity]="no Python function is more complex than config/complexity-debt.tsv records"
   [ros]="ROS Python units and hardware gtests; --full adds slow and launch cases (cached colcon build; SKIP without Jazzy)"
-  [ros-budget]="ros/: lines of code, custom interfaces and launch files within scripts/lib/ros_budget.py's budget"
+  [ros-budget]="ros/: custom interfaces, launch files and joint-index guards within scripts/lib/ros_budget.py's budget"
   [rust]="one workspace build with every feature this node has: clippy, every test once (--full: each deployed vision profile also builds alone)"
   [tests]="scripts/tests offline profile (--light: core dependencies only)"
   [surface]="python/tatbot_surface: the torch-free body-surface readers Inkmap and sim 2.0 share (numpy and scipy only)"
   [docs]="sphinx build -W"
   [export-skips]="a fresh public export as the public workflow checks it: scripts tests with full dependencies (no failure, no skip release validation refuses), CLI, docs, surface, MCP, dependency audit (network; not in the fast tier)"
   [deps-audit]="every locked or pinned dependency against OSV; advisories past config/deps-audit-allow.tsv fail (network; not in the fast tier)"
-  [web]="web/inkmap: typecheck + core tests + vite build"
+  [web]="web/inkmap: typecheck + unit tests + build + dev and production browser checks"
+  [kiosk]="web/kiosk: typecheck + unit tests + build + Playwright layout and mock Kiosk handoff"
   [inkgen]="web/inkgen: the generator's idle-stop timer (no model, no GPU)"
   [cli]="tatbot: every verb --help/--dry-run, no orphans, docs/cli.md current"
   [nodes]="config/nodes.json agrees with the deployment network document"
@@ -379,6 +380,7 @@ job_tools() {
     set -e
     python3 scripts/check_tool_sync.py
     python3 scripts/gen_tool_urdf.py --check
+    python3 -c "import pathlib, sys; sys.path.insert(0, \"scripts/lib\"); import tool_spec; [tool_spec.load_tool(p.stem).geometry_parts() for p in sorted(pathlib.Path(\"config/tools\").glob(\"*.yaml\"))]"
   '
   local vpy="${TATBOT_VISION_PYTHON:-$HOME/.venvs/tatbot-vision/bin/python}"
   if [[ -x "$vpy" ]] && "$vpy" -c "import numpy" 2>/dev/null; then :
@@ -447,7 +449,7 @@ job_rerun_caps() {
       fi
     done
     # Docs: no bare `rerun <file>` recipes (an uncapped viewer); teach tatbot viewer view.
-    for f in $(git ls-files "docs/*.md" "README.md" "AGENTS.md"); do
+    for f in $(git ls-files -- "*.md" | grep -E "^(docs|[^/]+/engineering)/[^/]+\.md$|^(README|AGENTS)\.md$" || true); do
       if grep -vE "^[[:space:]]*#|--memory-limit|rerun_session|tatbot viewer" "$f" \
          | grep -qE "^[[:space:]]*(\\\$ )?rerun[[:space:]]+(~|/|\\\$|[A-Za-z0-9_./-]+\.rrd)"; then
         echo "$f: teaches a bare \`rerun <file>\` (uncapped); use \`tatbot viewer view <file>\`"; rc=1
@@ -463,12 +465,10 @@ job_rerun_caps() {
 # binary or copied JSON fixture cannot evade the textual/model-id checks.
 body_single_path_impl() {
   local rc=0
-  local plan=""
-  python3 - "$plan" <<"PY" || rc=1
-import hashlib, json, re, subprocess, sys
+  python3 - <<"PY" || rc=1
+import hashlib, json, re, subprocess
 from pathlib import Path
 
-plan = sys.argv[1]
 digests = {
     "0234fb725eae99eae4a1b56fb90893c7a03bcef5d3a14a2ead6eff70f0158a30",
     "908f868a135c7c429d27acc7c7c253dcad3eeb0707159346bd6e0028b1b8eff3",
@@ -486,7 +486,7 @@ files = subprocess.run(
 
 bad = False
 for rel in files:
-    if rel in (plan, "scripts/check"):
+    if rel == "scripts/check" or rel.endswith("/plans/human-representation/implementation-plan.md"):
         continue
     p = Path(rel)
     if not p.is_file():
@@ -545,8 +545,8 @@ for field, other in (("rig_id", "model_spec_id"), ("identity_sha256", "identity_
         raise SystemExit(
             f"pose authoring sheet and catalog disagree on {field}: "
             f"{authoring.get(field)!r} != {catalog.get(other)!r}; re-bake "
-            "(web/inkmap/tools/export-soma.py, in git history)")
-COPIED = ("body_rotation_xyzw", "constraints", "label", "support_id")
+            "(python/tatbot_sim2/bake_env/bake_bodies.py)")
+COPIED = ("body_joint_rotations_euler_xyz_deg", "body_rotation_xyzw", "constraints", "label", "support_id", "family", "side", "support_layout", "held_tilt", "views")
 for pose_id in authoring["pose_ids"]:
     authored, baked = authoring["poses"][pose_id], catalog["poses"][pose_id]
     fields = COPIED + (("joint_rotations_euler_xyz_deg",) if "joint_rotations_euler_xyz_deg" in baked else ())
@@ -557,7 +557,7 @@ for pose_id in authoring["pose_ids"]:
             raise SystemExit(
                 f"pose {pose_id!r} field {field!r} was edited in the authoring sheet "
                 f"but not re-baked into the catalog: {authored.get(field)!r} != "
-                f"{baked.get(field)!r}; re-bake (web/inkmap/tools/export-soma.py, in git history)")
+                f"{baked.get(field)!r}; re-bake (python/tatbot_sim2/bake_env/bake_bodies.py)")
 if bad:
     raise SystemExit(1)
 PY
@@ -760,18 +760,26 @@ print(os.pathsep.join(str(Path.cwd() / path) for path in SCRIPT_ROOTS))
     fi
     if cv_ready; then export PYTHONPATH="$cv:$PYTHONPATH"; else echo "ros: WARNING: OpenCV $cv_pin is not installed in $cv (offline?)"; fi
     echo "ros: markers are decoded with OpenCV $("$ros_python" -c "import cv2; print(cv2.__version__)" 2>/dev/null || echo none) (the rig runs $cv_pin)"
-    xdist="$HOME/.cache/tatbot-check-ros/xdist-3.5.0"
-    xdist_ready() { PYTHONPATH="$xdist:$PYTHONPATH" "$ros_python" -c "import xdist, execnet" 2>/dev/null; }
-    if ! xdist_ready; then
-      mkdir -p "${xdist%/*}" && fresh_x=$(mktemp -d "$xdist.XXXXXX") \
-        && "$ros_python" -m pip install --quiet --no-deps --retries 1 --timeout 20 --target "$fresh_x" "pytest-xdist==3.5.0" "execnet==2.1.1" \
-        && { rm -rf "$xdist"; mv -T "$fresh_x" "$xdist"; }
+    # pytest plugins the ROS interpreter lacks: xdist for parallel buckets, and pytest-timeout, whose per-test
+    # alarm turns a hung test into a failure with its stack (as the tests job does). Without it one blocked
+    # recv held this job for a day. Offline the job runs serial, and a hang can still hold it.
+    plugins="$HOME/.cache/tatbot-check-ros/plugins-xdist-3.5.0-timeout-2.3.1"
+    plugins_ready() { PYTHONPATH="$plugins:$PYTHONPATH" "$ros_python" -c "import xdist, execnet, pytest_timeout" 2>/dev/null; }
+    if ! plugins_ready; then
+      mkdir -p "${plugins%/*}" && fresh_x=$(mktemp -d "$plugins.XXXXXX") \
+        && "$ros_python" -m pip install --quiet --no-deps --retries 1 --timeout 20 --target "$fresh_x" \
+          "pytest-xdist==3.5.0" "execnet==2.1.1" "pytest-timeout==2.3.1" \
+        && { rm -rf "$plugins"; mv -T "$fresh_x" "$plugins"; }
       rm -rf "${fresh_x:-}"
     fi
-    xdist_args=()
-    if xdist_ready; then
-      export PYTHONPATH="$xdist:$PYTHONPATH"
+    xdist_args=() timeout_args=()
+    if plugins_ready; then
+      export PYTHONPATH="$plugins:$PYTHONPATH"
       xdist_args=(-n auto --dist load)
+      # In the full tier each session e2e module stands up a graph: those get longer than one unit test.
+      timeout_args=(--timeout="$(( $1 == 1 ? 600 : PYTEST_TIMEOUT ))" --timeout-method=signal)
+    else
+      echo "ros: WARNING: pytest-xdist and pytest-timeout are not installed in $plugins (offline?): serial, no per-test alarm"
     fi
     base="$2"
     mkdir -p "$base/tmp" "$base/ros/log" || exit 1
@@ -780,7 +788,7 @@ print(os.pathsep.join(str(Path.cwd() / path) for path in SCRIPT_ROOTS))
     shopt -s globstar
     rm -f "$base"/build/*/pytest.xml "$base"/build/*/test_results/**/*.xml || exit 1
     if [[ "$1" == 1 ]]; then
-      python3 -m pytest -q "$src/tatbot_estop_relay/test" "$src/tatbot_keys_relay/test" \
+      python3 -m pytest -q "${timeout_args[@]}" "$src/tatbot_estop_relay/test" "$src/tatbot_keys_relay/test" \
         "$src/tatbot_machine_supply/test" || exit 1
     fi
     # shellcheck disable=SC1091
@@ -803,14 +811,17 @@ print(os.pathsep.join(str(Path.cwd() / path) for path in SCRIPT_ROOTS))
       names+=("$name") pids+=($!)
     }
     if [[ "$1" == 0 ]]; then
-      # Fast: all non-slow Python cases and the hardware gtests. Run the three buckets concurrently,
-      # each taking a third of the host cores under pytest-xdist so long-tail single tests overlap.
+      # Run timing-sensitive C++ hardware/estop gtests uncontended before starting parallel Python buckets.
+      ctest --test-dir build/tatbot_hardware --no-tests=error --output-on-failure; rc=$?
+      # Fast: all non-slow Python cases. Run the three buckets concurrently,
+      # each taking a bounded share of host cores under pytest-xdist so long-tail tests overlap.
       if ((${#xdist_args[@]})); then
         per_bucket=$(( ($(nproc --all) + 2) / 3 ))
         ((per_bucket < 2)) && per_bucket=2
+        ((per_bucket > 4)) && per_bucket=4
         xdist_args=(-n "$per_bucket" --dist load)
       fi
-      pytest_args=(-c "$src/tatbot_session/setup.cfg" --rootdir "$src" -m "not slow" --durations=10 "${xdist_args[@]}")
+      pytest_args=(-c "$src/tatbot_session/setup.cfg" --rootdir "$src" -m "not slow" --durations=10 "${xdist_args[@]}" "${timeout_args[@]}")
       calib="$src/tatbot_calib/test"
       for directory in "$src"/*/test; do
         [[ "$directory" == "$session" || "$directory" == "$calib" ]] || others+=("$directory")
@@ -818,13 +829,12 @@ print(os.pathsep.join(str(Path.cwd() / path) for path in SCRIPT_ROOTS))
       start_pytest tatbot_session "$base/build/tatbot_session/pytest.xml" "$session"
       start_pytest tatbot_calib "$base/build/tatbot_calib/pytest.xml" "$calib"
       start_pytest ros-unit "$base/build/ros-unit/pytest.xml" "${others[@]}"
-      ctest --test-dir build/tatbot_hardware --no-tests=error --output-on-failure; rc=$?
     else
       # Full: colcon runs every other package, including bringup launches and hardware gtests. Each session
       # e2e module owns its graph, so those modules and the remaining session tests can run beside colcon.
       reports="$base/build/tatbot_session/test_results/tatbot_session"
       mkdir -p "$reports" || exit 1
-      pytest_args=(-m "slow or not slow" --durations=5 --junit-prefix tatbot_session)
+      pytest_args=(-m "slow or not slow" --durations=5 --junit-prefix tatbot_session "${timeout_args[@]}")
       for module in "$session"/test_*_e2e.py; do
         name=$(basename "$module" .py)
         start_pytest "$name" "$reports/$name.xml" "$module"
@@ -834,7 +844,7 @@ print(os.pathsep.join(str(Path.cwd() / path) for path in SCRIPT_ROOTS))
       # colcon replaces PYTEST_ADDOPTS; its explicit pytest arguments must override the package default.
       colcon test --base-paths "$src" --build-base build --install-base install --event-handlers console_direct- \
         --return-code-on-test-failure --packages-skip tatbot_session \
-        --pytest-args " -m" "slow or not slow" " --durations=0"; rc=$?
+        --pytest-args " -m" "slow or not slow" " --durations=0" "${timeout_args[@]/#/ }"; rc=$?
     fi
     for i in "${!pids[@]}"; do
       wait "${pids[$i]}" || rc=1
@@ -950,7 +960,7 @@ job_rust() {
 # at any allocation point. A per-test alarm
 # turns any such hang into a normal failure with a stack, and the run
 # continues.
-PYTEST_TIMEOUT=${PYTEST_TIMEOUT:-120}
+export PYTEST_TIMEOUT=${PYTEST_TIMEOUT:-120}   # the ros job reads it in its own shell
 TIMEOUT_ARGS=(-ra --timeout="$PYTEST_TIMEOUT" --timeout-method=signal)
 # The default full suites use the available cores. The light
 # scripts/tests suite also exercises real-time mock arm owners and live socket
@@ -1054,6 +1064,37 @@ job_web() {
   '
 }
 
+job_kiosk() {
+  [[ -d web/kiosk ]] || { skip kiosk "web/kiosk not present in this checkout"; return; }
+  have node || { skip kiosk "node not installed"; return; }
+  have npm  || { skip kiosk "npm not installed"; return; }
+  local major; major=$(node -p 'process.versions.node.split(".")[0]')
+  (( major >= 22 )) || { skip kiosk "node $major < 22 (tests use --experimental-strip-types)"; return; }
+  if ! (cd web/kiosk && npm ls --depth=0 >/dev/null 2>&1); then
+    ping -c1 -W2 registry.npmjs.org >/dev/null 2>&1 || { skip kiosk "node_modules missing or stale and no network for npm ci"; return; }
+  fi
+  local RUN_JOB_SKIP_EXIT=77
+  run_job kiosk bash -c '
+    set -e
+    npm --prefix web/kiosk ls --depth=0 >/dev/null 2>&1 || npm --prefix web/kiosk ci --silent
+    npm --prefix web/kiosk run --silent check
+    command -v uv >/dev/null || { echo "npm check passed; Playwright handoff needs uv"; exit 77; }
+    if ! npm --prefix web/inkmap ls --depth=0 >/dev/null 2>&1; then
+      if ! npm --prefix web/inkmap ci --offline --silent; then
+        ping -c1 -W2 registry.npmjs.org >/dev/null 2>&1 || {
+          echo "npm check passed; Inkmap Playwright dependencies unavailable in npm cache and offline"
+          exit 77
+        }
+        npm --prefix web/inkmap ci --silent
+      fi
+    fi
+    out=$(mktemp -d)
+    cleanup() { rm -rf -- "$out"; }
+    trap cleanup EXIT
+    node web/shared/ui-qa.mjs --assert-only --out "$out"
+  '
+}
+
 # The generator itself needs torch and a 13 GB model; its idle timer needs
 # neither, which is the whole reason it lives in its own stdlib module.
 # Not in the fast tier and never cached: it asks api.osv.dev, whose answer changes without a commit.
@@ -1131,6 +1172,7 @@ for j in "${WANT[@]}"; do
     tests)   job_tests ;;
     surface) job_surface ;;
     web)     job_web ;;
+    kiosk)   job_kiosk ;;
     inkgen)  job_inkgen ;;
     deps-audit) job_deps_audit ;;
     export-skips) job_export_skips ;;

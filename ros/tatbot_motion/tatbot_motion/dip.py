@@ -2,12 +2,13 @@
 tatbot_session.cap executes it (ros/README.md section 6).
 
 The cap is placed from the station touched by the probe (station.touched_palette), its support frame from
-urdf/palette.urdf and its bore from config/palette.yaml. The tool is the fitted datasheet's body of revolution,
+the fitted palette's URDF and its bore from config/palette.yaml. The tool is the fitted datasheet's body of revolution,
 ending at the loaded TCP, the end that takes ink (a needle cartridge's tube end).
 
 A dip, as the tool's datasheet `dip:` block says (the program carries it per resource):
 - approach: lift off the page to the standoff, rise until the tool clears the station's top, cross to over the cap
-  turning to the dip's attitude on the way, and come down its axis to `hover_m` over the rim;
+  turning to the touched attitude, and come down parallel to its axis to `hover_m` over the rim. A rinse whose
+  centred way the workspace guard refuses can enter on the near side, inside half the available bore slack;
 - descend the axis until the tool's end stands `above_ink_m` over the cap's declared ink level (capped at
   RIM_UNDER_M under the rim for a nearly full cap);
 - dwell `dwell_s` there (the machine running, its needles pulling ink into the tube);
@@ -29,7 +30,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 import numpy as np
-from tatbot_contracts.dip import drain_s, validate_dip
+from tatbot_contracts.dip import RINSE_SLOT, drain_s, validate_dip
 from tatbot_description.transforms import rpy_matrix
 
 from tatbot_motion import plan as pplan
@@ -90,8 +91,10 @@ class Cap:
         return self.base_from_cap[:3, 2]
 
 
-# What a slot stands on (config/palette.yaml `station:`, the palette unless said): its URDF and that URDF's root.
-STATIONS = {'palette': ('urdf/palette.urdf', 'palette_root'), 'rinse': ('urdf/rinse.urdf', 'rinse_root')}
+# What a slot stands on (config/palette.yaml `station:`, the palette unless said): that URDF's root. The palette's
+# URDF is the fitted palette's (station.palette_files), the rinse holder's its own.
+STATIONS = {'palette': 'palette_root', 'rinse': 'rinse_root'}
+RINSE_URDF = 'urdf/rinse.urdf'
 
 
 def station_of(palette: dict, slot: str) -> str:
@@ -102,20 +105,21 @@ def station_of(palette: dict, slot: str) -> str:
     return item.get('station', 'palette')
 
 
-def read_cap(repo, slot, base_from_station) -> Cap:
+def read_cap(repo, slot, base_from_station, revision: str | None = None) -> Cap:
     """A configured slot: its URDF support frame placed by its station's pose in the arm base (the palette's, or the
     rinse holder's for a slot that stands there), its bore from its outside dimensions less the wall
     (config/palette.yaml), the whole cap raised by its size's `seat_m`: how far its bottom stands over its pocket's
     floor when it does not seat fully."""
-    import yaml
+    from tatbot_motion.station import palette_files
 
-    palette = yaml.safe_load((repo / 'config/palette.yaml').read_bytes())
-    urdf, root = STATIONS[station_of(palette, slot)]
+    palette_urdf, palette = palette_files(repo, revision)   # the fitted palette, or the one `revision` names
+    station = station_of(palette, slot)
+    urdf, root = (palette_urdf if station == 'palette' else repo / RINSE_URDF), STATIONS[station]
     size = palette['sizes'][palette['slots'][slot]['size']]
     diameter, height, wall = (_positive(size[key]) for key in ('diameter_m', 'height_m', 'wall_m'))
     if height <= wall or diameter <= 2 * wall:
         raise ValueError('cap wall/base thickness leaves no usable bore')
-    joints = [joint for joint in ET.fromstring((repo / urdf).read_bytes()).iter('joint')
+    joints = [joint for joint in ET.fromstring(urdf.read_bytes()).iter('joint')
               if joint.find('child') is not None and joint.find('child').get('link') == slot]
     seat = float(size.get('seat_m', 0.0))
     if not math.isfinite(seat) or seat < 0:
@@ -325,10 +329,24 @@ def safe_height(dip: Dip, station_top_m: float, motion) -> float:
     return station_top_m + STATION_CLEAR_M + below + float(motion['probe']['clearance_m'])
 
 
-def plan_approach(dip: Dip, *, q_seed, kin, motion, base_from_page, station_top_m, check, via_xy=None):
-    """From the page to the cap's hover: lift to the standoff, rise, cross turning to the dip's attitude, come down the cap's axis; with
-    `via_xy` (page metres), first along the standoff to over that page point. The trajectory's info carries
-    return_tcp, the page standoff the return comes back to (the via point's, with one)."""
+def _entries(dip, rise_z, top):
+    """Preferred crossing and hover, then a lower crossing to the near side of a wide rinse cup."""
+    yield dip.hover, rise_z
+    if dip.cap.slot == RINSE_SLOT:
+        # The wrist can clip the rig even at the centred hover. Keep the touch's rotation and enter
+        # parallel to the axis, using at most half the bore slack after the tool and wall margin.
+        toward_base = dip.cap_from_base[:2, 3]
+        length = np.linalg.norm(toward_base)
+        if length > 1e-9:
+            hover = dip.hover.copy()
+            hover[:3, 3] += dip.cap.base_from_cap[:3, :2] @ (toward_base / length) * (dip.slack_m / 2)
+            yield hover, top
+
+
+def plan_approach(dip: Dip, *, q_seed, kin, motion, base_from_page, station_top_m, check, via_xy=None, refusal=None):
+    """Lift to the standoff (optionally via a page point), rise, cross and descend at the touched heading.
+    If refusal(trajectory) rejects the centred route, try the rinse cup's near side at the station clearance
+    height. Every route gets the same stage checks against the actual bore. return_tcp is the page standoff."""
     page, seed = _pose(base_from_page), kin.fk(q_seed)
     if dip.cap.axis[2] <= 0:
         raise ValueError('a dip needs an upward cap axis')
@@ -343,13 +361,20 @@ def plan_approach(dip: Dip, *, q_seed, kin, motion, base_from_page, station_top_
         legs, lifted = [*legs, ('inward', inward, pplan.PHASE_TRAVEL)], inward
     rise = lifted.copy()
     rise[2, 3] = max(lifted[2, 3], top)
-    over = dip.hover.copy()   # at the dip's attitude: the crossing turns to it (a turn in place first took ~2.6 s)
-    over[:3, 3] += dip.cap.axis * max(0., (rise[2, 3] - over[2, 3]) / dip.cap.axis[2])
-    targets = [*legs, ('rise', rise, pplan.PHASE_LIFT), ('transit', over, pplan.PHASE_TRAVEL),
-               ('hover', dip.hover, pplan.PHASE_TRAVEL, float(motion['approach'].get('cap_drop_m_s', math.inf)))]
-    traj = _travel(dip, targets, q_seed, kin, motion, station_top_m, check)
-    traj.info.update(dip_phase='approach', return_tcp=lifted.tolist())
-    return traj
+    drop_speed = float(motion['approach'].get('cap_drop_m_s', math.inf))
+    for hover, cross_z in _entries(dip, rise[2, 3], top):
+        over = hover.copy()
+        over[:3, 3] += dip.cap.axis * max(0., (cross_z - over[2, 3]) / dip.cap.axis[2])
+        targets = [*legs, ('rise', rise, pplan.PHASE_LIFT), ('transit', over, pplan.PHASE_TRAVEL),
+                   ('hover', hover, pplan.PHASE_TRAVEL, drop_speed)]
+        traj = _travel(dip, targets, q_seed, kin, motion, station_top_m, check)
+        why = refusal(traj) if refusal is not None else None
+        if why is None:
+            traj.info.update(dip_phase='approach', return_tcp=lifted.tolist())
+            if hover is not dip.hover:
+                traj.info['rinse_offset_m'] = dip.local(hover)[1]
+            return traj
+    raise RuntimeError(why)
 
 
 def plan_axial(dip: Dip, phase: str, *, q_seed, kin, motion, check=lambda *a: None):
@@ -384,25 +409,29 @@ def plan_axial(dip: Dip, phase: str, *, q_seed, kin, motion, check=lambda *a: No
     return traj
 
 
-def plan_return(dip: Dip, *, q_seed, kin, motion, return_tcp, station_top_m, check):
-    """From wherever the dip left the tool back to the page standoff: up the cap's axis when the tool is over the
-    cap (else straight up), across at the safe height turning to the page's attitude on the way, down to return_tcp."""
+def plan_return(dip: Dip, *, q_seed, kin, motion, return_tcp, station_top_m, check, refusal=None):
+    """Leave the bore along its axis and restore the original standoff. If climbing over the rinse cup is
+    blocked, rise to the safe station crossing height first and gain the remaining height away from the cup."""
     target, seed = _pose(return_tcp), kin.fk(q_seed)
-    top = max(seed[2, 3], target[2, 3], safe_height(dip, station_top_m, motion))
-    rise = seed.copy()
+    station_z = max(seed[2, 3], safe_height(dip, station_top_m, motion))
+    over = target.copy()
+    over[2, 3] = max(station_z, target[2, 3])
+    heights = [over[2, 3]]
+    if dip.cap.slot == RINSE_SLOT and station_z < over[2, 3]:
+        heights.append(station_z)
     _, off = dip.local(seed)
-    if off < dip.cap.bore_radius_m + 0.002:
-        stage = 'cap_exit'
-        rise[:3, 3] += dip.cap.axis * ((top - seed[2, 3]) / dip.cap.axis[2])
-    else:
-        stage = 'escape'   # an interrupted crossing: straight up at the measured attitude
-        rise[2, 3] = top
-    over = target.copy()   # over the page at the safe height, at its attitude: the crossing turns to it
-    over[2, 3] = top
-    traj = _travel(dip, [(stage, rise, pplan.PHASE_LIFT), ('transit', over, pplan.PHASE_TRAVEL),
-                         ('page_return', target, pplan.PHASE_TRAVEL)], q_seed, kin, motion, station_top_m, check)
-    traj.info.update(dip_phase='return', return_tcp=target.tolist())
-    return traj
+    in_bore = off < dip.cap.bore_radius_m + 0.002
+    stage, axis = ('cap_exit', dip.cap.axis) if in_bore else ('escape', np.array([0., 0., 1.]))
+    for height in heights:
+        rise = seed.copy()
+        rise[:3, 3] += axis * ((height - seed[2, 3]) / axis[2])
+        traj = _travel(dip, [(stage, rise, pplan.PHASE_LIFT), ('transit', over, pplan.PHASE_TRAVEL),
+                             ('page_return', target, pplan.PHASE_TRAVEL)], q_seed, kin, motion, station_top_m, check)
+        why = refusal(traj) if refusal is not None else None
+        if why is None:
+            traj.info.update(dip_phase='return', return_tcp=target.tolist())
+            return traj
+    raise RuntimeError(why)
 
 
 # A return judged at the page standoff it left, once the arm has settled: its quintic stop from ~118 mm/s rings joint 4

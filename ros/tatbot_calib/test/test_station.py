@@ -2,6 +2,8 @@
 and rotation thresholds used to detect palette movement between fixes (ros/README.md section 7)."""
 from __future__ import annotations
 
+import dataclasses
+import json
 import math
 
 import numpy as np
@@ -9,7 +11,8 @@ import pytest
 from tatbot_calib import station
 from tatbot_description import repo_root
 
-PALETTE = repo_root(None) / "urdf" / "palette.urdf"
+PALETTE, CAPS = station.palette_files(repo_root(None), "merged_palette_v9")   # the ink palette: caps and a camera
+V1 = repo_root(None) / "urdf" / "ultrasound_palette_v1.urdf"   # the small one
 T0 = station.parse_utc("2026-09-28T16:00:00Z")
 
 
@@ -45,20 +48,18 @@ def test_station_obstacles_refuse_an_unsupported_neighbour_joint(tmp_path, mutat
     changed = tmp_path/'palette.urdf'
     tree.write(changed)
     with pytest.raises(ValueError, match='exactly one|fixed directly'):
-        station.inkcap_rims(changed, repo_root(None)/'config/palette.yaml')
+        station.inkcap_rims(changed, CAPS)
 
 
 @pytest.mark.parametrize('field,value', [('diameter_m', -.001), ('height_m', -.001),
                                         ('diameter_m', float('nan')), ('height_m', float('inf'))])
 def test_station_obstacles_refuse_unusable_cap_dimensions(tmp_path, field, value):
-    import yaml
+    import copy
 
-    palette = yaml.safe_load((repo_root(None)/'config/palette.yaml').read_text())
+    palette = copy.deepcopy(CAPS)
     palette['sizes']['large'][field] = value
-    changed = tmp_path/'palette.yaml'
-    changed.write_text(yaml.safe_dump(palette))
     with pytest.raises(ValueError, match='finite positive metres'):
-        station.inkcap_rims(PALETTE, changed)
+        station.inkcap_rims(PALETTE, palette)
 
 
 @pytest.mark.parametrize('present', [True, None, False])
@@ -66,7 +67,6 @@ def test_tilted_cap_proxy_covers_its_sides_and_retains_an_absent_support(tmp_pat
     import xml.etree.ElementTree as ET
     from types import SimpleNamespace
 
-    import yaml
     from tatbot_description.transforms import rpy_matrix
 
     tree = ET.parse(PALETTE)
@@ -75,13 +75,12 @@ def test_tilted_cap_proxy_covers_its_sides_and_retains_an_absent_support(tmp_pat
     joint.find('origin').set('rpy', '.3 -.2 .5')
     changed = tmp_path/'palette.urdf'
     tree.write(changed)
-    config = repo_root(None)/'config/palette.yaml'
-    sizes = yaml.safe_load(config.read_text())
+    sizes = CAPS
     size = sizes['sizes'][sizes['slots'][slot]['size']]
     pose = rpy_matrix([.2, .3, .01], [-.2, .1, .4])
     support = rpy_matrix([float(v) for v in joint.find('origin').get('xyz').split()], [.3, -.2, .5])
     load = {name: SimpleNamespace(cap_present=present) for name in sizes['slots']}
-    rims = station.inkcap_rims(changed, config, load=load, base_from_palette=pose)
+    rims = station.inkcap_rims(changed, CAPS, load=load, base_from_palette=pose)
     _, top, radius, post = next(p for p in station.parts(pose, rims, changed) if p[0] == slot)
     assert post
     height = 0. if present is False else size['height_m']
@@ -94,7 +93,7 @@ def test_tilted_cap_proxy_covers_its_sides_and_retains_an_absent_support(tmp_pat
         assert np.max(samples[:, 2]) <= top[2]+1e-12
     if present is False:
         assert top[2] < next((pose @ np.append(p, 1.))[2] for n, p, _ in station.inkcap_rims(
-            changed, config, base_from_palette=pose) if n == slot)
+            changed, CAPS, base_from_palette=pose) if n == slot)
 
 
 # The D555 over the demo table: 640x360 colour, the palette 0.66 m away (2026-09-29).
@@ -122,14 +121,11 @@ def seen(base_from_palette, noise_px=0.0, seed=0):
 
 
 def test_the_tag_hangs_where_the_palette_urdf_puts_it():
-    """Merged palette v9's sticker on the base top: within 1.5 mm of its CAD seat, at the turn the palette's design
-    records (the D555's depth confirmed the quarter turn, 2026-11-08; the wrist hand-eye measured it 1.48 deg on,
-    2026-11-09)."""
-    import json
+    """The ultrasound palette's sticker stands within 1.5 mm of its CAD seat, at the turn the design records."""
 
-    tag = station.palette_from_tag(PALETTE)
-    assert np.linalg.norm(tag[:3, 3] - [0.1145, -0.1115, -0.007]) < 0.0015
-    design = json.loads((repo_root(None) / "cad" / "merged-palette-v9" / "design.json").read_text())
+    tag = station.palette_from_tag(V1)
+    assert np.linalg.norm(tag[:3, 3] - [0.0148, -0.0539, -0.005]) < 0.0015
+    design = json.loads((repo_root(None) / "cad" / "ultrasound-palette-v1" / "design.json").read_text())
     yaw = math.radians(design["runtime"]["installed_tag"]["yaw_deg"])
     assert np.allclose(tag[:3, :3] @ [1.0, 0.0, 0.0], [math.cos(yaw), math.sin(yaw), 0.0], atol=1e-9)
 
@@ -140,7 +136,7 @@ def test_a_small_tag_seen_by_the_d555_places_the_level_palette_and_its_ball():
     truth = rigid([0.0952, 0.3116, 0.0202], yaw_deg=67.3)
     pixels = seen(truth, noise_px=0.05)
     assert 20.0 < np.mean(np.linalg.norm(pixels - np.roll(pixels, 1, axis=0), axis=1)) < 26.0
-    got, rms = station.level_pose(pixels, K, np.zeros(5), _orthonormal(CAMERA_FROM_BASE), MODEL,
+    got, rms = station.standing_pose(pixels, K, np.zeros(5), _orthonormal(CAMERA_FROM_BASE), MODEL,
                                   station.palette_from_tag(PALETTE))
     ball = lambda pose: (pose @ np.append(station.ball_in_palette(PALETTE), 1.0))[:3]   # noqa: E731
     assert np.linalg.norm(ball(got) - ball(truth)) < 0.0015 and rms < 0.2
@@ -158,7 +154,7 @@ def test_the_depth_places_the_tag_where_the_light_moves_its_corners():
     dim = centre + 1.015 * (pixels - centre)          # the edges' bias in the dim room
     camera_from_base = _orthonormal(CAMERA_FROM_BASE)
     palette_tag = station.palette_from_tag(PALETTE)
-    corners, _ = station.level_pose(dim, K, np.zeros(5), camera_from_base, MODEL, palette_tag)
+    corners, _ = station.standing_pose(dim, K, np.zeros(5), camera_from_base, MODEL, palette_tag)
     ball = lambda pose: (pose @ np.append(station.ball_in_palette(PALETTE), 1.0))[:3]   # noqa: E731
     assert np.linalg.norm(ball(corners) - ball(truth)) > 0.006
     tag = camera_from_base @ truth @ palette_tag      # the palette tag's seat, its plane in the depth
@@ -179,8 +175,76 @@ def test_a_tag_not_standing_level_is_refused():
     c, s = math.cos(math.radians(25.0)), math.sin(math.radians(25.0))
     tilted[:3, :3] = tilted[:3, :3] @ np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]])
     with pytest.raises(ValueError, match="tilts"):
-        station.level_pose(seen(tilted), K, np.zeros(5), _orthonormal(CAMERA_FROM_BASE), MODEL,
+        station.standing_pose(seen(tilted), K, np.zeros(5), _orthonormal(CAMERA_FROM_BASE), MODEL,
                            station.palette_from_tag(PALETTE))
+
+
+def leaning(xyz, yaw_deg, x_deg, y_deg):
+    """The palette at `yaw_deg`, its z leaned by x_deg and y_deg along the base's axes."""
+    up = np.array([math.radians(x_deg), math.radians(y_deg), 1.0])
+    return station._standing(np.array([*xyz, math.radians(yaw_deg)]), up / np.linalg.norm(up))
+
+
+def test_a_palette_leaning_four_degrees_is_placed_where_it_stands():
+    """2026-12-27: a palette 4 degrees off level, held level, put its ball 7 mm high. Along its lean it stands true."""
+    pytest.importorskip("cv2")
+    truth = leaning([0.31, 0.21, -0.148], 67.3, -2.9, 2.9)
+    camera, tag = _orthonormal(CAMERA_FROM_BASE), station.palette_from_tag(PALETTE)
+    got, rms = station.standing_pose(seen(truth), K, np.zeros(5), camera, MODEL, tag, up=truth[:3, 2])
+    assert np.allclose(got, truth, atol=1e-5) and rms < 0.01
+    level, _ = station.standing_pose(seen(truth), K, np.zeros(5), camera, MODEL, tag)
+    assert np.linalg.norm(level[:3, 3] - truth[:3, 3]) > 0.003
+
+
+@pytest.mark.parametrize("x_deg, y_deg", [(0.0, 0.0), (-1.0, 0.6), (-2.9, 2.9)])
+def test_the_corners_show_the_lean_whatever_size_the_light_gives_the_tag(x_deg, y_deg):
+    """2026-12-27: the tag looked 1.6% larger than its 46 mm, which moves its range by 11 mm and not its lean."""
+    pytest.importorskip("cv2")
+    truth = leaning([0.31, 0.21, -0.148], 67.3, x_deg, y_deg)
+    ups = []
+    for i in range(8):
+        pixels = seen(truth, noise_px=0.03, seed=i)
+        pixels = pixels.mean(axis=0) + 1.016 * (pixels - pixels.mean(axis=0))
+        ups.append(station.lean_by_corners(pixels, K, np.zeros(5), _orthonormal(CAMERA_FROM_BASE), MODEL,
+                                           station.palette_from_tag(PALETTE)))
+    up = np.mean(ups, axis=0)
+    assert math.degrees(math.acos(min(1.0, up / np.linalg.norm(up) @ truth[:3, 2]))) < 0.75
+
+
+def test_a_fix_keeps_the_lean_and_its_noise_is_not_a_move():
+    fix = station.from_poses("xarm", [leaning([0.31, 0.21, -0.148], 67.3, -2.9, 2.9)] * 3, "2026-12-27T18:00:00Z",
+                             PALETTE, "overhead_tag")
+    assert fix.detail["lean_deg"] == pytest.approx(4.1, abs=0.05)
+    assert np.allclose(fix.ball - fix.base_from_palette[:3, 3], 0.0556 * fix.base_from_palette[:3, 2], atol=1e-6)
+
+    def again(x_deg, y_deg):
+        return station.from_poses("xarm", [leaning([0.31, 0.21, -0.148], 67.3, x_deg, y_deg)] * 3,
+                                  "2026-12-27T18:05:00Z", PALETTE, "overhead_tag")
+
+    noise = station.station_moved(fix, again(-2.3, 3.2))      # past MOVED_RAD, had the turn included the lean
+    assert not noise["moved"] and noise["rotation_rad"] < 1e-6 and noise["lean_rad"] > station.MOVED_RAD
+    assert station.station_moved(fix, again(-1.0, 2.9))["moved"]
+
+
+def _two_readings(xyz, across=(0.003, -0.005, -0.011)):
+    fix = fix_at(xyz)
+    fix.detail["range_check"] = {"placement": "corners", "depth_minus_corners_m": list(across), "settled": False}
+    return fix
+
+
+def test_a_disputed_palette_allows_a_ball_anywhere_between_its_two_readings():
+    """2026-12-27: the corners put the ball at -87 mm and the depth at -98. The lens found nothing down to -96."""
+    fix = _two_readings([0.311, 0.208, -0.143])
+    z = float(fix.ball[2])
+    assert station.ball_heights(fix) == pytest.approx((z - 0.011, z))
+    assert [station.height_miss(fix, z + d) for d in (0.002, 0., -0.008, -0.013)] == pytest.approx([0.002, 0., 0., -0.002])
+    by_depth = station._moved_by(fix, np.array([0.003, -0.005, -0.011]))      # placed by the other of the two
+    by_depth = dataclasses.replace(by_depth, detail={"range_check": {
+        **fix.detail["range_check"], "placed_minus_corners_m": [0.003, -0.005, -0.011]}})
+    assert station.ball_heights(by_depth) == pytest.approx((z - 0.011, z))
+    assert not station.station_moved(fix, by_depth)["moved"]
+    fix.detail["range_check"].pop("settled")
+    assert station.ball_heights(fix) == (z, z)
 
 
 def test_shots_average_into_one_fix_and_a_disagreeing_one_refuses_it():
@@ -223,8 +287,9 @@ def test_a_moved_station_is_told_from_the_repeatability_of_its_source():
 
 
 def test_keep_outs_follow_the_loaded_palette_asset(tmp_path):
-    """A replaced camera or switch must not leave old hardcoded collision centres."""
+    """A replaced camera moves its keep-outs; an absent camera leaves none behind."""
     import xml.etree.ElementTree as ET
+
     tree = ET.parse(PALETTE)
     camera = next(j for j in tree.getroot().iter('joint')
                   if j.find('child').get('link') == 'palette_camera')
@@ -235,9 +300,13 @@ def test_keep_outs_follow_the_loaded_palette_asset(tmp_path):
     camera_zone = next(part for part in station.parts(pose, palette_urdf=changed)
                        if part[0] == 'palette_camera')
     assert camera_zone[1] == pytest.approx([.07, .4, .36])
-    tree.getroot().remove(camera)
+    tree.getroot().remove(camera)   # a palette without a camera (the ultrasound one) has no camera zones
     tree.write(changed)
-    with pytest.raises(ValueError, match='palette_camera'):
+    assert not {'palette_camera', 'palette_camera_mount'} & {part[0] for part in station.parts(pose, palette_urdf=changed)}
+    estop = next(j for j in tree.getroot().iter('joint') if j.find('child').get('link') == 'palette_estop')
+    tree.getroot().remove(estop)   # every palette carries the e-stop
+    tree.write(changed)
+    with pytest.raises(ValueError, match='palette_estop'):
         station.parts(pose, palette_urdf=changed)
 
 
@@ -255,19 +324,18 @@ def test_hardware_station_cannot_use_an_unconfirmed_tag_frame(tmp_path):
     assert station.palette_from_tag(pending, require_confirmed=True).shape == (4, 4)
 
 
-def test_estop_keep_out_covers_the_bottom_of_the_installed_housing():
-    _, centre, radius, _ = next(part for part in station.parts(np.eye(4)) if part[0] == "palette_estop")
-    # merged palette v9: the housing (radius 22) stands from the base top, Z-7, to its panel, Z37 (mm).
-    for xy in ((0.150, -0.051), (0.106, -0.051), (0.128, -0.029), (0.128, -0.073)):
-        assert np.linalg.norm(np.array([*xy, -0.007]) - centre) <= radius
+def test_estop_keep_out_covers_the_bottom_of_the_small_palettes_housing():
+    _, centre, radius, _ = next(part for part in station.parts(np.eye(4), palette_urdf=V1) if part[0] == "palette_estop")
+    # The housing (radius 22 mm) stands from the base top, Z-5, to its panel, Z37 (mm).
+    for xy in ((0.1092, -0.0635), (0.0652, -0.0635), (0.0872, -0.0415), (0.0872, -0.0855)):
+        assert np.linalg.norm(np.array([*xy, -0.005]) - centre) <= radius
     # The actuator reaches Z47 with radius 16.
-    assert np.linalg.norm(np.array([0.144, -0.051, 0.047]) - centre) <= radius
+    assert np.linalg.norm(np.array([0.1032, -0.0635, 0.047]) - centre) <= radius
 
 
 @pytest.mark.parametrize("bad_against", ["other_arm", "missing", "incomplete", "nonfinite"])
 def test_station_fix_reports_not_ok_and_finalizes_when_against_fails(tmp_path, monkeypatch, capsys, bad_against):
     """When --against names another arm's fix or a missing file, cli.fix must return 3 with ok=False and finalize."""
-    import json
     import sys
     from types import SimpleNamespace
 
@@ -284,7 +352,7 @@ def test_station_fix_reports_not_ok_and_finalizes_when_against_fails(tmp_path, m
         finalize=lambda code, status="ok": finalized.append((code, status)),
     )
     monkeypatch.setitem(sys.modules, "tatbot_runlog", SimpleNamespace(init=lambda *a, **k: fake_run))
-    monkeypatch.setattr(cli, "measure", lambda repo, arm, shots, out_dir: current)
+    monkeypatch.setattr(cli, "measure", lambda repo, arm, shots, out_dir, hover: current)
     if bad_against == "other_arm":
         earlier = tmp_path / "other.json"
         earlier.write_text(json.dumps(fix_at([0.21, -0.27, 0.064]).as_dict()))
@@ -300,7 +368,7 @@ def test_station_fix_reports_not_ok_and_finalizes_when_against_fails(tmp_path, m
         against = str(earlier)
     else:
         against = str(tmp_path / "no-such-fix.json")
-    args = SimpleNamespace(arm="xarm", shots=8, against=against)
+    args = SimpleNamespace(arm="xarm", shots=8, against=against, hover=False)
     assert cli.fix(args) == 3
     assert finalized == [(3, "fail")] and updated == [{"outcome": "fail"}]
     payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
@@ -323,8 +391,8 @@ def test_station_fix_finalizes_run_log_when_measure_raises_unexpected_error(tmp_
         finalize=lambda code, status="ok": finalized.append((code, status)),
     )
     monkeypatch.setitem(sys.modules, "tatbot_runlog", SimpleNamespace(init=lambda *a, **k: fake_run))
-    monkeypatch.setattr(cli, "measure", lambda *a: (_ for _ in ()).throw(FileNotFoundError("missing stack.yaml")))
-    args = SimpleNamespace(arm="xarm", shots=8, against="")
+    monkeypatch.setattr(cli, "measure", lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError("missing stack.yaml")))
+    args = SimpleNamespace(arm="xarm", shots=8, against="", hover=False)
     with pytest.raises(FileNotFoundError, match="missing stack.yaml"):
         cli.fix(args)
     assert updated == [{"outcome": "fail"}] and finalized == [(1, "fail")]
@@ -338,6 +406,7 @@ def test_station_fix_measures_through_the_registration_beside_the_stack(tmp_path
     stack = {"config_path": str(tmp_path / "stack.yaml"), "registration": {"xarm": "overhead-registration.json"}}
     seen = []
     monkeypatch.setattr(cli, "_stack", lambda repo: stack)
-    monkeypatch.setattr(cli, "observe", lambda repo, arm, shots, run_dir, path: seen.append(path) or "fix")
-    assert cli.measure(tmp_path, "xarm", 8, tmp_path / "run") == "fix"
-    assert seen == [tmp_path / "overhead-registration.json"]
+    monkeypatch.setattr(cli, "observe", lambda repo, arm, shots, run_dir, path, *, save_depth, hover:
+                        seen.append((path, save_depth)) or fix_at([0.21, -0.27, 0.064]))
+    assert cli.measure(tmp_path, "xarm", 8, tmp_path / "run").source == "overhead_tag"
+    assert seen == [(tmp_path / "overhead-registration.json", False)]

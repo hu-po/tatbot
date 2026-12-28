@@ -9,7 +9,6 @@ the launch: a fault here never reaches the session. While the bus router is unre
 """
 from __future__ import annotations
 
-import contextlib
 import os
 import sys
 
@@ -20,6 +19,7 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
 from sensor_msgs.msg import JointState
 from tatbot_description import names, repo_root, rest_positions
+from tatbot_description.lifecycle import run_until_stopped
 from tatbot_description.transforms import quat_matrix
 from tatbot_interfaces.msg import SafetyState
 from tf2_ros import Buffer, TransformException, TransformListener
@@ -69,7 +69,7 @@ class ArmState(Node):
 
         try:
             bus = stack.open_bus(self.endpoint)
-        except Exception as error:  # noqa: BLE001  (zenoh raises its own ZError)
+        except Exception as error:
             if str(error) != self.bus_error:
                 self.get_logger().warning(f"tatbot bus {self.endpoint} unreachable ({error}); retrying every "
                                           f"{BUS_RETRY_S:.0f} s")
@@ -143,14 +143,5 @@ class ArmState(Node):
 def main(argv=None) -> int:
     rclpy.init(args=argv if argv is not None else sys.argv)
     node = ArmState()
-    try:
-        rclpy.spin(node)
-    except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
-        pass
-    finally:
-        node.close()
-        node.reader.destroy_node()
-        node.destroy_node()
-        with contextlib.suppress(Exception):   # a signal has already shut the context down: rcl says so by raising
-            rclpy.try_shutdown()
+    run_until_stopped(lambda: rclpy.spin(node), node.close, node.reader.destroy_node, node.destroy_node)
     return 0

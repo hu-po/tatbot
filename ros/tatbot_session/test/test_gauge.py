@@ -723,3 +723,325 @@ def test_curved_gauge_rejects_outer_mount_edge_step_inside_support():
     mount_kept = int(np.sum(local.patch[:, 0] > x_edge + 0.0005))
     assert mount_kept < 0.02 * len(local.patch)
 
+
+def test_skin_patch_stats_reports_clean_frame_as_zero_saturated_and_zero_no_depth():
+    """A clean synthetic forearm frame with valid depth and unsaturated skin reports 0% saturated and 0% no-depth."""
+    raw, colour, meta, cal = _forearm_frame(0.045)
+    frame = gauge.measure(raw, colour, meta, cal, curved=True)
+    assert frame is not None
+    stats = gauge.skin_patch_stats(raw, colour, meta, cal, frame, curved=True)
+    assert stats is not None and stats["skin_px"] > 1000
+    assert stats["saturated_px"] == 0 and stats["no_depth_px"] == 0
+    assert stats["saturated_share"] == 0.0 and stats["no_depth_share"] == 0.0
+    assert stats["no_depth_saturated_share"] is None
+    assert stats["no_depth_unsaturated_share"] == 0.0
+
+
+def test_skin_patch_stats_counts_saturated_skin_and_missing_depth_with_all_channel_criterion():
+    """Saturated pixels require EVERY channel >= 250; missing depth (0 or non-finite) is counted inside the patch
+    without pulling far background (z >= 0.40 m) inside the eligible patch onto the skin plane."""
+    raw, colour, meta, cal = _forearm_frame(None)
+    h, w = raw.shape
+    colour = colour.copy()
+    colour[:, :w // 2] = (255, 255, 255)
+    colour[:, w // 2:] = (249, 255, 255)
+    raw_holes = raw.copy()
+    raw_holes[::2, :w // 2] = 0
+    raw_holes[::4, w // 2:] = 0
+
+    frame = gauge.measure(raw_holes, colour, meta, cal, curved=True)
+    assert frame is not None
+    stats = gauge.skin_patch_stats(raw_holes, colour, meta, cal, frame, curved=True)
+    assert stats is not None and stats["skin_px"] > 1000
+    assert stats["saturated_share"] == pytest.approx(0.5, abs=0.05)
+    assert stats["no_depth_saturated_share"] == pytest.approx(0.5, abs=0.05)
+    assert stats["no_depth_unsaturated_share"] == pytest.approx(0.25, abs=0.05)
+    assert stats["no_depth_share"] == pytest.approx(0.375, abs=0.05)
+
+    # Mark a far-depth strip (z = 0.60 m >= 0.40 m) INSIDE the eligible patch: excluded from both skin_px and no_depth_px.
+    raw_far = raw_holes.copy()
+    raw_far[h // 2 + 25:h // 2 + 45, w // 2 - 40:w // 2 + 40] = int(round(0.60 / meta["depth_units_m"]))
+    frame_far = gauge.measure(raw_far, colour, meta, cal, curved=True)
+    assert frame_far is not None
+    stats_far = gauge.skin_patch_stats(raw_far, colour, meta, cal, frame_far, curved=True)
+    assert stats_far is not None
+    assert stats_far["skin_px"] < stats["skin_px"] - 500
+    assert stats_far["no_depth_px"] <= stats["no_depth_px"]
+
+    # Non-finite float depth values also count as missing depth.
+    raw_float = raw.astype(np.float32)
+    raw_float[::2, :w // 2] = np.nan
+    raw_float[::4, w // 2:] = np.inf
+    frame_f = gauge.measure(raw_float, colour, meta, cal, curved=True)
+    assert frame_f is not None
+    stats_f = gauge.skin_patch_stats(raw_float, colour, meta, cal, frame_f, curved=True)
+    assert stats_f is not None
+    assert stats_f["no_depth_saturated_share"] == pytest.approx(0.5, abs=0.05)
+    assert stats_f["no_depth_unsaturated_share"] == pytest.approx(0.25, abs=0.05)
+
+
+def test_skin_patch_stats_handles_unaligned_depth_to_color_extrinsics():
+    """With rotated/translated depth-to-color extrinsics and an asymmetric colour pattern, missing-depth holes project
+    to the matching colour half rather than being swapped or misaligned."""
+    raw, colour, meta, cal = _forearm_frame(None)
+    h, w = raw.shape
+    th = 0.015
+    rot = np.array([[np.cos(th), -np.sin(th), 0.0], [np.sin(th), np.cos(th), 0.0], [0.0, 0.0, 1.0]])
+    meta = {**meta, "aligned_to_color": False,
+            "color_from_depth": {"rotation": rot.ravel(order="F").tolist(), "translation_m": [0.002, -0.001, 0.0]}}
+    # Asymmetric colour pattern: left half saturated (252), right half unsaturated (210).
+    colour = np.full_like(colour, 210)
+    colour[:, :w // 2] = 252
+    # Punch holes ONLY on the left third of the depth image (which projects into the saturated left colour half).
+    raw = raw.copy()
+    raw[::2, :w // 2 - 20] = 0
+    frame = gauge.measure(raw, colour, meta, cal, curved=True)
+    assert frame is not None
+    stats = gauge.skin_patch_stats(raw, colour, meta, cal, frame, curved=True)
+    assert stats is not None
+    assert 0.30 < stats["saturated_share"] < 0.70
+    assert stats["no_depth_saturated_share"] is not None and stats["no_depth_saturated_share"] > 0.25
+    assert stats["no_depth_unsaturated_share"] is not None and stats["no_depth_unsaturated_share"] < 0.05
+
+
+def test_skin_patch_stats_matches_wide_end_curved_patch_and_flat_paper_box():
+    """Curved wide-end holds match `measure`'s exact support/pre-IRLS patch count, and flat holds score the full
+    paper box without clipping to the curved ROI."""
+    depth, color, meta, cal = _wide_hold_frame(0.055)
+    frame = gauge.measure(depth, color, meta, cal, curved=True)
+    assert frame is not None and frame.patch is not None
+    stats = gauge.skin_patch_stats(depth, color, meta, cal, frame, curved=True)
+    assert stats is not None
+    assert stats["skin_px"] == len(frame.patch) and stats["no_depth_px"] == 0
+
+    # Flat hold with wide 200 px focal length: pixels outside the curved ROI still lie inside the flat paper box.
+    raw, colour, meta_f, cal_f = _forearm_frame(None)
+    meta_wide = {
+        **meta_f,
+        "intrinsics": {**meta_f["intrinsics"], "fx": 200.0, "fy": 200.0},
+        "color_intrinsics": {"k": [
+            [200.0, 0.0, meta_f["intrinsics"]["ppx"]],
+            [0.0, 200.0, meta_f["intrinsics"]["ppy"]],
+            [0.0, 0.0, 1.0],
+        ]},
+    }
+    roi_c = gauge._cached_curved_roi(raw.shape[:2], colour.shape[:2], meta_wide, cal_f)
+    in_curved_roi = np.zeros(raw.shape[:2], bool)
+    in_curved_roi[roi_c.depth_roi] = True
+    colour_flat = np.full_like(colour, 210)
+    colour_flat[~in_curved_roi] = (250, 250, 250)
+    frame_flat = gauge.measure(raw, colour_flat, meta_wide, cal_f, curved=False)
+    assert frame_flat is not None
+    stats_flat = gauge.skin_patch_stats(raw, colour_flat, meta_wide, cal_f, frame_flat, curved=False)
+    assert stats_flat is not None
+    assert stats_flat["saturated_px"] > 1000
+    assert stats_flat["saturated_share"] > 0.03 and stats_flat["no_depth_px"] == 0
+
+
+def test_skin_patch_stats_and_skin_stats_reject_malformed_inputs():
+    """Image/burst helpers enforce uint8 3-channel inputs, safe colour-Z division, and matching burst lengths;
+    `skin_stats` skips malformed rows instead of raising during teardown."""
+    raw, colour, meta, cal = _forearm_frame(None)
+    frame = gauge.measure(raw, colour, meta, cal, curved=True)
+    assert frame is not None
+
+    # Non-uint8 or non-3-channel colour images degrade to None rather than mis-scoring.
+    assert gauge.skin_patch_stats(raw, colour[:, :, :1], meta, cal, frame, curved=True) is None
+    assert gauge.skin_patch_stats(raw, np.full_like(colour, 1000, dtype=np.uint16), meta, cal, frame, curved=True) is None
+    assert gauge.skin_patch_stats(raw, colour.astype(np.float32) / 255.0, meta, cal, frame, curved=True) is None
+    # Mismatched parallel lists in hold_skin_stats degrade to None without raising.
+    assert gauge.hold_skin_stats(([colour, colour], [raw], meta), [frame, frame], cal, curved=True) is None
+
+    # Unaligned transform placing exact binary-representable pc_c.z in {-0.015625, 0.0, +0.0625} must drop <=0
+    # points without raising under strict NumPy divide/invalid handling.
+    raw_z = np.zeros_like(raw)
+    raw_z[235:245, 315:325] = 64     # z = 64/1024 = 0.0625 m -> pc_c.z == 0.0 exactly
+    raw_z[225:235, 315:325] = 48     # z = 48/1024 = 0.046875 m (> 0.04) -> pc_c.z == -0.015625 < 0
+    raw_z[245:255, 315:325] = 128    # z = 128/1024 = 0.125 m -> pc_c.z == +0.0625 m (in-bounds near center)
+    meta_z0 = {
+        **meta, "depth_units_m": 1.0 / 1024.0, "aligned_to_color": False,
+        "color_from_depth": {"rotation": np.eye(3).ravel(order="F").tolist(), "translation_m": [0.0, 0.0, -0.0625]},
+    }
+    roi_full = gauge._build_full_depth_grid(raw_z.shape[:2], colour.shape[:2], meta_z0)
+    with np.errstate(all="raise"):
+        pc_z, _, _, valid_z = gauge._patch_points_with_missing(roi_full, raw_z, frame)
+        assert np.all(pc_z[:, 2] > 0.0) and int(valid_z.sum()) == 100
+        stats_z = gauge.skin_patch_stats(raw_z, colour, meta_z0, cal, frame, curved=True)
+        assert stats_z is not None and stats_z["no_depth_px"] == stats_z["skin_px"]
+
+    # Malformed rows in skin_stats (missing/null/fractional/negative/non-finite IDs, overflow/out-of-range shares)
+    # are skipped cleanly without raising or clobbering valid setup 0 / touch 0 readings.
+    rolled = gauge.skin_stats([
+        "not-a-dict",
+        {"setup_index": 0, "touch": 0, "skin_saturated_share": 0.42, "skin_no_depth_share": 0.11},
+        {"skin_saturated_share": 0.99, "skin_no_depth_share": 0.99},
+        {"setup_index": None, "touch": None, "skin_saturated_share": 0.99, "skin_no_depth_share": 0.99},
+        {"setup_index": 0.5, "touch": 0, "skin_saturated_share": 0.99, "skin_no_depth_share": 0.1},
+        {"setup_index": -1, "touch": 0, "skin_saturated_share": 0.5, "skin_no_depth_share": 0.1},
+        {"setup_index": np.float32("inf"), "touch": 0, "skin_saturated_share": 0.5, "skin_no_depth_share": 0.1},
+        {"setup_index": "bad", "touch": 0, "skin_saturated_share": 0.5, "skin_no_depth_share": 0.1},
+        {"setup_index": 0, "touch": True, "skin_saturated_share": 0.5, "skin_no_depth_share": 0.1},
+        {"setup_index": 0, "touch": 0, "skin_saturated_share": float("nan"), "skin_no_depth_share": 0.1},
+        {"setup_index": 0, "touch": 1, "skin_saturated_share": 0.4, "skin_no_depth_share": float("inf")},
+        {"setup_index": 0, "touch": 1, "skin_saturated_share": 10**400, "skin_no_depth_share": 0.1},
+        {"setup_index": 0, "touch": 1, "skin_saturated_share": -0.05, "skin_no_depth_share": 0.1},
+        {"setup_index": 0, "touch": 1, "skin_saturated_share": 1.05, "skin_no_depth_share": 0.1},
+        {"setup_index": 0, "touch": 2, "skin_saturated_share": "bad", "skin_no_depth_share": 0.2},
+        {"setup_index": 1, "touch": 0, "skin_saturated_share": 0.35, "skin_no_depth_share": 0.15},
+    ])
+    assert rolled == [
+        {
+            "setup_index": 0,
+            "holds": [{"touch": 0, "skin_saturated_share": 0.42, "skin_no_depth_share": 0.11}],
+            "max_saturated_share": 0.42, "max_no_depth_share": 0.11,
+        },
+        {
+            "setup_index": 1,
+            "holds": [{"touch": 0, "skin_saturated_share": 0.35, "skin_no_depth_share": 0.15}],
+            "max_saturated_share": 0.35, "max_no_depth_share": 0.15,
+        },
+    ]
+
+
+def test_skin_patch_stats_matches_needle_body_boundary_and_square_fit():
+    """Curved needle body-shadow boundary matches `_roi_masks`'s squared-distance cut exactly, and direct
+    `near_m` square-fit calls match `_square`'s support without applying `_curved`'s excluded core."""
+    from unittest.mock import patch
+
+    raw, bgr, meta, cal = _forearm_frame(None)
+    v, u = np.indices(raw.shape)
+    unit = meta["depth_units_m"]
+    z = float(np.float32(1500) * unit)
+    cal = {**cal, "axis_cam": [0.0, 1.0, 0.0], "cone_end_cam_m": [0.008, 0.0, z], "tip_cam_m": [0.008, 0.003, z]}
+    raw = np.rint((z + 0.002) / (1.0 - 0.7 * (u - 320) / 400.0 + 0.5 * (v - 240) / 400.0) / unit).astype(np.uint16)
+    raw[:, 320] = 1500            # exact BODY_M (8 mm) boundary line excluded by squared-distance predicate
+    raw[195:251, 330:355] = 1490  # observed pen
+    for sparse in (False, True):
+        img = np.full_like(bgr, 0 if sparse else 210)
+        img[::6, ::6] = 210
+        img[:, 320] = 250
+        with patch.object(gauge, "_curved", wraps=gauge._curved) as fit:
+            frame = gauge.measure(raw, img, meta, cal, curved=True)
+        assert frame is not None
+        _, q, c, n, tip, _, core = fit.call_args.args
+        x = np.cross(n, [0.0, 1.0, 0.0] if abs(n[1]) < 0.9 else [1.0, 0.0, 0.0])
+        x /= np.linalg.norm(x)
+        d = q - (tip - ((tip - c) @ n) * n)
+        sel = q[(np.hypot(d @ x, d @ np.cross(n, x)) > core) & (np.abs(d @ n) < 0.010)]
+        col = np.rint(400.0 * sel[:, 0] / sel[:, 2] + 320.0).astype(int)
+        stats = gauge.skin_patch_stats(raw, img, meta, cal, frame, curved=True)
+        assert stats is not None
+        assert stats["skin_px"] == len(sel) and stats["no_depth_px"] == 0
+        assert stats["saturated_px"] == int((col == 320).sum())
+
+    # Direct `near_m` square-fit support matches `_square` in both flat and curved modes.
+    raw_sq, bgr_sq, meta_sq, cal_sq = _forearm_frame(None)
+    raw_sq = np.full_like(raw_sq, 1500)
+    cal_sq = {**cal_sq, "axis_cam": [0.0, 0.0, 1.0], "cone_end_cam_m": [0.0, 0.0, 0.137]}
+    for curved_flag in (False, True):
+        with patch.object(gauge, "_square", wraps=gauge._square) as sq:
+            fr_sq = gauge.measure(raw_sq, bgr_sq, meta_sq, cal_sq, near_m=0.006, curved=curved_flag, fitted_pen=True)
+        assert fr_sq is not None
+        st_sq = gauge.skin_patch_stats(raw_sq, bgr_sq, meta_sq, cal_sq, fr_sq, curved=curved_flag)
+        assert st_sq is not None and st_sq["skin_px"] == len(sq.call_args.args[0])
+
+
+def test_wrist_gauge_and_hold_record_store_skin_shares_and_emit_per_setup_diagnostic(tmp_path):
+    """WristGauge populates GaugeRead skin shares, hold_skin_stats pools frames, and drawrun emits one concise
+    diagnostic line per set-up beside wrist decode (diagnostic)."""
+    from types import SimpleNamespace
+
+    from tatbot_session import drawrun
+
+    raw, colour, meta, cal = _forearm_frame(None)
+    h, w = raw.shape
+    colour = colour.copy()
+    colour[:, :w // 2] = (255, 255, 255)
+    raw = raw.copy()
+    raw[::4, :] = 0
+    shots = ([colour, colour], [raw, raw], meta)
+    ex = SimpleNamespace(
+        arm="xarm", stack={"page": {"surface": {"mode": "fitted", "pool": 1}}},
+        kin=SimpleNamespace(frame=lambda q, frame: np.eye(4)),
+        _wrist_frames=lambda *a, **k: shots,
+        _further_frames=lambda *a, **k: [],
+        _gauge_limit=lambda: 0.0005,
+        wrist_on=lambda: False,
+        page_record={"gauge": []},
+    )
+    sensor = gauge.WristGauge(ex)
+    sensor.cal = cal
+    read = sensor.gauge(np.zeros(7), np.eye(4), np.eye(4), curved=True, count=2, name="gauge-0")
+    assert read is not None
+    assert read.skin_saturated_share == pytest.approx(0.5, abs=0.05)
+    assert read.skin_no_depth_share == pytest.approx(0.25, abs=0.05)
+
+    # Mock/None shots still degrade cleanly to None without breaking existing callers.
+    assert gauge.hold_skin_stats(([None], [0.01], {}), [SimpleNamespace(h=0.01)], {}) is None
+
+    # Per-setup diagnostic console lines and run.jsonl event (retries keep last reading per touch).
+    events = []
+    run = SimpleNamespace(dir=tmp_path, event=lambda kind, **fields: events.append((kind, fields)))
+    assert drawrun.record_wrist_gauge_skin(run, [SimpleNamespace(arm="xarm", wrist_gauge_skin=[])]) == []
+    assert drawrun.record_wrist_gauge_skin(run, [SimpleNamespace(arm="xarm")]) == []
+    assert events == [] and not (tmp_path / "console.log").exists()
+
+    entries = [
+        {"setup_index": 0, "touch": 0, "skin_saturated_share": 0.478, "skin_no_depth_share": 0.103},
+        {"setup_index": 0, "touch": 1, "skin_saturated_share": 0.900, "skin_no_depth_share": 0.800},  # retried below
+        {"setup_index": 0, "touch": 1, "skin_saturated_share": 0.566, "skin_no_depth_share": 0.429},
+        {"setup_index": 1, "touch": 0, "skin_saturated_share": 0.720, "skin_no_depth_share": 0.310},
+    ]
+    lines = drawrun.record_wrist_gauge_skin(run, [SimpleNamespace(arm="xarm", wrist_gauge_skin=entries)])
+    assert lines == [
+        "wrist gauge skin (diagnostic): setup=0 holds=2 sat=t0:47.8%,t1:56.6% (max=56.6%) "
+        "no_depth=t0:10.3%,t1:42.9% (max=42.9%)",
+        "wrist gauge skin (diagnostic): setup=1 holds=1 sat=t0:72.0% (max=72.0%) "
+        "no_depth=t0:31.0% (max=31.0%)",
+    ]
+    assert events[0][0] == "wrist_gauge_skin" and len(events[0][1]["setups"]) == 2
+    console_text = (tmp_path / "console.log").read_text(encoding="utf-8")
+    for line in lines:
+        assert line in console_text
+
+
+def test_executor_gauge_hold_records_skin_shares_when_present_and_omits_when_none():
+    """ArmExecutor._gauge_hold copies skin_saturated_share and skin_no_depth_share into page_record['gauge'] and
+    ex.wrist_gauge_skin when present, leaving existing schema unchanged when None."""
+    from types import SimpleNamespace
+
+    from tatbot_session import state
+    from tatbot_session.executor import ArmExecutor
+    from tatbot_session.ports import GaugeRead
+
+    def run_hold(sat_share, nod_share):
+        ex = state.bare(ArmExecutor)
+        ex.arm = "xarm"
+        ex.stack = {"page": {"surface": {"mode": "fitted", "frames": 3}, "height": {"gauge_spread_m": 0.0005}}}
+        ex.motion = {"touch": {"settle_s": 0.0}}
+        ex.clock = SimpleNamespace(now=lambda: 1.0, sleep=lambda s: None)
+        ex.io = SimpleNamespace(measured=lambda: np.zeros(7))
+        ex.kin = SimpleNamespace(fk=lambda q: np.eye(4))
+        ex.node = SimpleNamespace(event=lambda *a, **k: None)
+        ex.page_record = {"setup_index": 2, "gauge": []}
+        ex._hold_travel = lambda *a, **k: None
+        ex._hold_tip = lambda *a, **k: None
+        ex._sensing = SimpleNamespace(
+            wrist="real",
+            gauge=lambda *a, **k: GaugeRead(
+                [0.012, 0.012], np.array([0.0, 0.0, 0.0]), np.array([0.0, 0.0, 1.0]), np.zeros((0, 3)),
+                skin_saturated_share=sat_share, skin_no_depth_share=nod_share,
+            ),
+        )
+        return ex, ex._gauge_hold(3, [0.01, -0.02], 0.012, np.eye(4), np.eye(4))
+
+    ex_on, read_on = run_hold(0.41234, 0.28766)
+    assert read_on["skin_saturated_share"] == pytest.approx(0.4123)
+    assert read_on["skin_no_depth_share"] == pytest.approx(0.2877)
+    assert ex_on.wrist_gauge_skin == [{
+        "setup_index": 2, "touch": 3, "skin_saturated_share": 0.4123, "skin_no_depth_share": 0.2877,
+    }]
+
+    ex_off, read_off = run_hold(None, None)
+    assert "skin_saturated_share" not in read_off and "skin_no_depth_share" not in read_off
+    assert ex_off.wrist_gauge_skin == []

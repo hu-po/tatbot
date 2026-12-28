@@ -5,10 +5,10 @@ import threading
 import time
 
 import pytest
-from contracts import GenerationSettings, normalize_request  # noqa: E402
-from engine import check_request  # noqa: E402
-from fake_engine import FakeEngine  # noqa: E402
-from serving import AdmissionPolicy, InferenceGate, RefusalError, quota  # noqa: E402
+from contracts import GenerationSettings, normalize_request
+from engine import check_request
+from fake_engine import FakeEngine
+from serving import AdmissionPolicy, InferenceGate, RefusalError, quota
 
 
 class Clock:

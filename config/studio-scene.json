@@ -1,0 +1,1012 @@
+{
+  "schema": "tatbot.studio-scene/1",
+  "sources": {
+    "supports": "config/sim2/supports/*.yaml",
+    "xarm_urdf": "urdf/xarm7.urdf",
+    "rolling_base_urdf": "urdf/rolling_base.urdf",
+    "palette": "config/palette_geometry.json",
+    "lights": "config/lights.json",
+    "rig_obstacles": "config/sim2/rig-scene-obstacles.yaml",
+    "overhead_model": "config/sim2/overhead-rig.json",
+    "overhead_registration": "config/sim2/overhead-registration-stepped-rig.json"
+  },
+  "assets": {
+    "xarm7_glb": "studio/xarm7-tatbot.glb",
+    "xarm7_raised_glb": "studio/xarm7-tatbot-raised.glb",
+    "rolling_base_glb": "studio/rolling-base.glb",
+    "palette_glb": "studio/palette.glb",
+    "rinse_glb": "studio/rinse-v1.glb"
+  },
+  "supports": {
+    "standing-rail-v1": {
+      "id": "standing-rail-v1",
+      "display_name": "standing platform with padded palm rail",
+      "seat_height_m": 0.7,
+      "pads": {
+        "platform": {},
+        "rail": {}
+      }
+    },
+    "tattoo-bed-v1": {
+      "id": "tattoo-bed-v1",
+      "display_name": "flat hydraulic tattoo client bed (prone and supine), synthetic",
+      "seat_height_m": 0.7,
+      "pads": {
+        "bed": {
+          "width_m": 0.72,
+          "length_m": 1.9,
+          "foam_thickness_m": 0.1
+        }
+      }
+    },
+    "tattoo-chair-left-armrest-v1": {
+      "id": "tattoo-chair-left-armrest-v1",
+      "display_name": "the tattoo chair with its left armrest under the left forearm, synthetic",
+      "seat_height_m": 0.7,
+      "pads": {
+        "back": {
+          "width_m": 0.53,
+          "length_m": 0.7,
+          "foam_thickness_m": 0.08
+        },
+        "seat": {
+          "width_m": 0.53,
+          "length_m": 0.45,
+          "foam_thickness_m": 0.08
+        },
+        "leg-rest": {
+          "width_m": 0.45,
+          "length_m": 0.55,
+          "foam_thickness_m": 0.08
+        },
+        "left-armrest": {
+          "width_m": 0.18,
+          "length_m": 0.4,
+          "foam_thickness_m": 0.05
+        }
+      }
+    },
+    "tattoo-chair-right-armrest-v1": {
+      "id": "tattoo-chair-right-armrest-v1",
+      "display_name": "the tattoo chair with its right armrest under the right forearm, synthetic",
+      "seat_height_m": 0.7,
+      "pads": {
+        "back": {
+          "width_m": 0.53,
+          "length_m": 0.7,
+          "foam_thickness_m": 0.08
+        },
+        "seat": {
+          "width_m": 0.53,
+          "length_m": 0.45,
+          "foam_thickness_m": 0.08
+        },
+        "leg-rest": {
+          "width_m": 0.45,
+          "length_m": 0.55,
+          "foam_thickness_m": 0.08
+        },
+        "right-armrest": {
+          "width_m": 0.18,
+          "length_m": 0.4,
+          "foam_thickness_m": 0.05
+        }
+      },
+      "armrest_side": "right"
+    },
+    "tattoo-chair-v1": {
+      "id": "tattoo-chair-v1",
+      "display_name": "multi-position tattoo client chair (back, seat, leg rest), synthetic",
+      "seat_height_m": 0.7,
+      "pads": {
+        "back": {
+          "width_m": 0.53,
+          "length_m": 0.7,
+          "foam_thickness_m": 0.08
+        },
+        "seat": {
+          "width_m": 0.53,
+          "length_m": 0.45,
+          "foam_thickness_m": 0.08
+        },
+        "leg-rest": {
+          "width_m": 0.45,
+          "length_m": 0.55,
+          "foam_thickness_m": 0.08
+        }
+      }
+    }
+  },
+  "robot": {
+    "model": "ufactory-xarm7",
+    "urdf": "urdf/xarm7.urdf",
+    "base_height_m": 0.2652,
+    "upper_arm_m": 0.2928,
+    "elbow_offset_m": 0.0536,
+    "forearm_m": 0.3515,
+    "wrist_m": 0.1223,
+    "tool_length_m": 0.145,
+    "pedestal_height_m": 0.68
+  },
+  "rig": {
+    "palette_revision": "merged_palette_v9",
+    "palette_size_m": [
+      0.18,
+      0.178,
+      0.0916
+    ],
+    "palette_caps": 17,
+    "rolling_base": {
+      "lift_m": [
+        0.36,
+        0.48
+      ]
+    },
+    "rinse_radius_m": 0.036,
+    "rinse_height_m": 0.072,
+    "side_table_size_m": [
+      0.44,
+      0.34,
+      0.72
+    ],
+    "desk_parts": [
+      {
+        "id": "upper_desk_top",
+        "group": "desk",
+        "kind": "box",
+        "center_m": [
+          -0.2675,
+          -0.1,
+          -0.027
+        ],
+        "size_m": [
+          0.665,
+          0.9,
+          0.03
+        ],
+        "rpy_rad": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rgba": [
+          0.46,
+          0.34,
+          0.22,
+          1.0
+        ]
+      },
+      {
+        "id": "desk_clamp_pos_y",
+        "group": "desk",
+        "kind": "box",
+        "center_m": [
+          0.055,
+          0.068,
+          -0.028
+        ],
+        "size_m": [
+          0.064,
+          0.028,
+          0.064
+        ],
+        "rpy_rad": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rgba": [
+          0.1,
+          0.1,
+          0.11,
+          1.0
+        ]
+      },
+      {
+        "id": "desk_clamp_neg_y",
+        "group": "desk",
+        "kind": "box",
+        "center_m": [
+          0.055,
+          -0.068,
+          -0.028
+        ],
+        "size_m": [
+          0.064,
+          0.028,
+          0.064
+        ],
+        "rpy_rad": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rgba": [
+          0.1,
+          0.1,
+          0.11,
+          1.0
+        ]
+      },
+      {
+        "id": "green_edge_bin",
+        "group": "desk",
+        "kind": "box",
+        "center_m": [
+          0.095,
+          0.042,
+          -0.075
+        ],
+        "size_m": [
+          0.06,
+          0.088,
+          0.07
+        ],
+        "rpy_rad": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rgba": [
+          0.22,
+          0.65,
+          0.16,
+          1.0
+        ]
+      },
+      {
+        "id": "desk_equipment",
+        "group": "desk",
+        "kind": "box",
+        "center_m": [
+          -0.065,
+          -0.395,
+          0.0615
+        ],
+        "size_m": [
+          0.29,
+          0.39,
+          0.147
+        ],
+        "rpy_rad": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rgba": [
+          0.6,
+          0.61,
+          0.63,
+          1.0
+        ]
+      }
+    ],
+    "lower_table": {
+      "id": "lower_table_top",
+      "group": "table",
+      "kind": "box",
+      "center_m": [
+        0.3361,
+        -0.02,
+        -0.218
+      ],
+      "size_m": [
+        0.768,
+        0.477,
+        0.022
+      ],
+      "rpy_rad": [
+        0.0,
+        0.0,
+        -0.041
+      ],
+      "rgba": [
+        0.68,
+        0.64,
+        0.59,
+        1.0
+      ]
+    },
+    "overhead": {
+      "model": "I-XTECH Hero MI01",
+      "camera": "RealSense D555",
+      "placement": "photo-estimate",
+      "optical_from_base": [
+        [
+          0.764159248544684,
+          -0.6423995719347122,
+          0.05816728325890872,
+          -0.29683516301390855
+        ],
+        [
+          -0.5561108069538794,
+          -0.6104470289573443,
+          0.5639992865476484,
+          0.1686446732059123
+        ],
+        [
+          -0.32680485500177137,
+          -0.46333272581941554,
+          -0.8237240872598187,
+          0.5735404868210996
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "optical_pivot_m": [
+        0.148,
+        0.052,
+        0.012
+      ],
+      "guard_only_ids": [
+        "camera_pole_mast",
+        "camera_pole_collar",
+        "camera_pole_head",
+        "d555_boom_arm",
+        "d555_housing",
+        "touchscreen",
+        "touchscreen_mount",
+        "extrusion_rail_x",
+        "extrusion_cross_y",
+        "extrusion_clamp_block"
+      ],
+      "uncertainty_m": {
+        "head": 0.03,
+        "arm": 0.02,
+        "clamp": 0.012
+      },
+      "uncertainty_basis": "Estimated position allowances from the workspace housing, arm and mast survey. Includes photo fitting error, not a measured confidence interval.",
+      "head_parts": [
+        {
+          "id": "d555_body",
+          "group": "gantry",
+          "kind": "box",
+          "center_m": [
+            -0.014,
+            0.0,
+            -0.019
+          ],
+          "size_m": [
+            0.125,
+            0.042,
+            0.048
+          ],
+          "rpy_rad": [
+            0,
+            0,
+            0
+          ],
+          "rgba": [
+            0.055,
+            0.061,
+            0.074,
+            1.0
+          ]
+        },
+        {
+          "id": "d555_end_left",
+          "group": "gantry",
+          "kind": "cylinder",
+          "center_m": [
+            -0.0765,
+            0.0,
+            -0.019
+          ],
+          "rpy_rad": [
+            0,
+            0.0,
+            0.0
+          ],
+          "radius_m": 0.021,
+          "height_m": 0.048,
+          "rgba": [
+            0.055,
+            0.061,
+            0.074,
+            1.0
+          ]
+        },
+        {
+          "id": "d555_end_right",
+          "group": "gantry",
+          "kind": "cylinder",
+          "center_m": [
+            0.0485,
+            0.0,
+            -0.019
+          ],
+          "rpy_rad": [
+            0,
+            0.0,
+            0.0
+          ],
+          "radius_m": 0.021,
+          "height_m": 0.048,
+          "rgba": [
+            0.055,
+            0.061,
+            0.074,
+            1.0
+          ]
+        },
+        {
+          "id": "d555_ir_left",
+          "group": "gantry",
+          "kind": "cylinder",
+          "center_m": [
+            -0.0615,
+            0.0,
+            0.006
+          ],
+          "rpy_rad": [
+            0,
+            0.0,
+            0.0
+          ],
+          "radius_m": 0.01,
+          "height_m": 0.002,
+          "rgba": [
+            0.016,
+            0.055,
+            0.096,
+            1.0
+          ]
+        },
+        {
+          "id": "d555_ir_right",
+          "group": "gantry",
+          "kind": "cylinder",
+          "center_m": [
+            0.0335,
+            0.0,
+            0.006
+          ],
+          "rpy_rad": [
+            0,
+            0.0,
+            0.0
+          ],
+          "radius_m": 0.01,
+          "height_m": 0.002,
+          "rgba": [
+            0.016,
+            0.055,
+            0.096,
+            1.0
+          ]
+        },
+        {
+          "id": "d555_rgb",
+          "group": "gantry",
+          "kind": "cylinder",
+          "center_m": [
+            0.0,
+            0.0,
+            0.006
+          ],
+          "rpy_rad": [
+            0,
+            0.0,
+            0.0
+          ],
+          "radius_m": 0.01,
+          "height_m": 0.002,
+          "rgba": [
+            0.016,
+            0.055,
+            0.096,
+            1.0
+          ]
+        },
+        {
+          "id": "d555_projector",
+          "group": "gantry",
+          "kind": "cylinder",
+          "center_m": [
+            -0.026,
+            0.0,
+            0.006
+          ],
+          "rpy_rad": [
+            0,
+            0.0,
+            0.0
+          ],
+          "radius_m": 0.01,
+          "height_m": 0.002,
+          "rgba": [
+            0.016,
+            0.055,
+            0.096,
+            1.0
+          ]
+        },
+        {
+          "id": "hero_adapter",
+          "group": "gantry",
+          "kind": "cylinder",
+          "center_m": [
+            0.097,
+            0.052,
+            -0.006
+          ],
+          "rpy_rad": [
+            0,
+            1.9100889412489415,
+            3.141592653589793
+          ],
+          "radius_m": 0.012,
+          "height_m": 0.10816653826391967,
+          "rgba": [
+            0.12,
+            0.13,
+            0.15,
+            1.0
+          ]
+        },
+        {
+          "id": "d555_mount",
+          "group": "gantry",
+          "kind": "cylinder",
+          "center_m": [
+            0.046,
+            0.026,
+            -0.0215
+          ],
+          "rpy_rad": [
+            0,
+            1.4749371796848834,
+            -1.5707963267948966
+          ],
+          "radius_m": 0.009,
+          "height_m": 0.052239831546435904,
+          "rgba": [
+            0.055,
+            0.061,
+            0.074,
+            1.0
+          ]
+        },
+        {
+          "id": "panel_mount",
+          "group": "gantry",
+          "kind": "cylinder",
+          "center_m": [
+            0.0085,
+            0.099,
+            -0.027
+          ],
+          "rpy_rad": [
+            0,
+            1.6206494177241895,
+            2.244238568449888
+          ],
+          "radius_m": 0.008,
+          "height_m": 0.12040348832155985,
+          "rgba": [
+            0.12,
+            0.13,
+            0.15,
+            1.0
+          ]
+        },
+        {
+          "id": "panel_back",
+          "group": "gantry",
+          "kind": "box",
+          "center_m": [
+            -0.029,
+            0.146,
+            -0.03
+          ],
+          "size_m": [
+            0.19,
+            0.128,
+            0.015
+          ],
+          "rpy_rad": [
+            0.0,
+            -0.195,
+            0.033
+          ],
+          "rgba": [
+            0.055,
+            0.061,
+            0.074,
+            1.0
+          ]
+        },
+        {
+          "id": "panel_diffuser",
+          "group": "gantry",
+          "kind": "box",
+          "center_m": [
+            -0.030646118828596792,
+            0.14594565835120552,
+            -0.021661094808828593
+          ],
+          "size_m": [
+            0.177,
+            0.115,
+            0.002
+          ],
+          "rpy_rad": [
+            0.0,
+            -0.195,
+            0.033
+          ],
+          "rgba": [
+            1,
+            0.98,
+            0.93,
+            1
+          ]
+        },
+        {
+          "id": "panel_display",
+          "group": "gantry",
+          "kind": "box",
+          "center_m": [
+            -0.02735388117140321,
+            0.14605434164879447,
+            -0.038338905191171405
+          ],
+          "size_m": [
+            0.034,
+            0.017,
+            0.002
+          ],
+          "rpy_rad": [
+            0.0,
+            -0.195,
+            0.033
+          ],
+          "rgba": [
+            0.025,
+            0.26,
+            0.85,
+            1
+          ]
+        }
+      ],
+      "boom_parts": [
+        {
+          "id": "hero_jaw",
+          "group": "gantry",
+          "kind": "box",
+          "center_m": [
+            0.7053294948415805,
+            -0.063,
+            -0.20299999999999999
+          ],
+          "size_m": [
+            0.06065898968316105,
+            0.045,
+            0.008
+          ],
+          "rpy_rad": [
+            0,
+            0,
+            0
+          ],
+          "rgba": [
+            0.055,
+            0.061,
+            0.074,
+            1.0
+          ]
+        },
+        {
+          "id": "hero_clamp",
+          "group": "gantry",
+          "kind": "box",
+          "center_m": [
+            0.727658989683161,
+            -0.063,
+            -0.25
+          ],
+          "size_m": [
+            0.012,
+            0.045,
+            0.098
+          ],
+          "rpy_rad": [
+            0,
+            0,
+            0
+          ],
+          "rgba": [
+            0.055,
+            0.061,
+            0.074,
+            1.0
+          ]
+        },
+        {
+          "id": "hero_return",
+          "group": "gantry",
+          "kind": "box",
+          "center_m": [
+            0.7053294948415805,
+            -0.063,
+            -0.296
+          ],
+          "size_m": [
+            0.05665898968316105,
+            0.045,
+            0.008
+          ],
+          "rpy_rad": [
+            0,
+            0,
+            0
+          ],
+          "rgba": [
+            0.055,
+            0.061,
+            0.074,
+            1.0
+          ]
+        },
+        {
+          "id": "hero_screw",
+          "group": "gantry",
+          "kind": "cylinder",
+          "center_m": [
+            0.692,
+            -0.063,
+            -0.28
+          ],
+          "rpy_rad": [
+            0,
+            0.0,
+            0.0
+          ],
+          "radius_m": 0.006,
+          "height_m": 0.10199999999999995,
+          "rgba": [
+            0.12,
+            0.13,
+            0.15,
+            1.0
+          ]
+        },
+        {
+          "id": "hero_pad",
+          "group": "gantry",
+          "kind": "cylinder",
+          "center_m": [
+            0.692,
+            -0.063,
+            -0.232
+          ],
+          "rpy_rad": [
+            0,
+            0.0,
+            0.0
+          ],
+          "radius_m": 0.019,
+          "height_m": 0.006000000000000005,
+          "rgba": [
+            0.055,
+            0.061,
+            0.074,
+            1.0
+          ]
+        },
+        {
+          "id": "hero_knob",
+          "group": "gantry",
+          "kind": "cylinder",
+          "center_m": [
+            0.692,
+            -0.063,
+            -0.328
+          ],
+          "rpy_rad": [
+            0,
+            0.0,
+            0.0
+          ],
+          "radius_m": 0.018,
+          "height_m": 0.019999999999999962,
+          "rgba": [
+            0.055,
+            0.061,
+            0.074,
+            1.0
+          ]
+        },
+        {
+          "id": "hero_socket",
+          "group": "gantry",
+          "kind": "cylinder",
+          "center_m": [
+            0.692,
+            -0.063,
+            -0.137
+          ],
+          "rpy_rad": [
+            0,
+            0.0,
+            0.0
+          ],
+          "radius_m": 0.024,
+          "height_m": 0.124,
+          "rgba": [
+            0.055,
+            0.061,
+            0.074,
+            1.0
+          ]
+        },
+        {
+          "id": "hero_band",
+          "group": "gantry",
+          "kind": "cylinder",
+          "center_m": [
+            0.692,
+            -0.063,
+            -0.149
+          ],
+          "rpy_rad": [
+            0,
+            0.0,
+            0.0
+          ],
+          "radius_m": 0.0245,
+          "height_m": 0.035999999999999976,
+          "rgba": [
+            0.75,
+            0.53,
+            0.04,
+            1
+          ]
+        },
+        {
+          "id": "hero_lower",
+          "group": "gantry",
+          "kind": "cylinder",
+          "center_m": [
+            0.768113034,
+            -0.142731736,
+            0.1075
+          ],
+          "rpy_rad": [
+            0,
+            0.5433498570981115,
+            -0.8086139023212293
+          ],
+          "radius_m": 0.019,
+          "height_m": 0.4264110399446726,
+          "rgba": [
+            0.12,
+            0.13,
+            0.15,
+            1.0
+          ]
+        },
+        {
+          "id": "hero_upper",
+          "group": "gantry",
+          "kind": "cylinder",
+          "center_m": [
+            0.716266247,
+            -0.088419956,
+            0.356320883
+          ],
+          "rpy_rad": [
+            0,
+            1.2271158646362559,
+            2.332978751268564
+          ],
+          "radius_m": 0.014,
+          "height_m": 0.3936487764731364,
+          "rgba": [
+            0.055,
+            0.061,
+            0.074,
+            1.0
+          ]
+        },
+        {
+          "id": "hero_shoulder",
+          "group": "gantry",
+          "kind": "cylinder",
+          "center_m": [
+            0.692,
+            -0.063,
+            -0.075
+          ],
+          "rpy_rad": [
+            0,
+            1.5707963267948966,
+            -2.3794102291161257
+          ],
+          "radius_m": 0.027,
+          "height_m": 0.06399999999999999,
+          "rgba": [
+            0.055,
+            0.061,
+            0.074,
+            1.0
+          ]
+        },
+        {
+          "id": "hero_elbow",
+          "group": "gantry",
+          "kind": "cylinder",
+          "center_m": [
+            0.844226069,
+            -0.222463472,
+            0.29
+          ],
+          "rpy_rad": [
+            0,
+            1.5707963267948966,
+            -2.379410229116125
+          ],
+          "radius_m": 0.027,
+          "height_m": 0.064,
+          "rgba": [
+            0.055,
+            0.061,
+            0.074,
+            1.0
+          ]
+        },
+        {
+          "id": "hero_pivot",
+          "group": "gantry",
+          "kind": "cylinder",
+          "center_m": [
+            0.588306425,
+            0.04562356,
+            0.422641765
+          ],
+          "rpy_rad": [
+            0,
+            1.5707963267948966,
+            -2.3794102291161257
+          ],
+          "radius_m": 0.027,
+          "height_m": 0.06399999999999999,
+          "rgba": [
+            0.055,
+            0.061,
+            0.074,
+            1.0
+          ]
+        }
+      ]
+    }
+  },
+  "lighting_presets": {
+    "low-key": {
+      "label": "Cinematic studio (low-key)",
+      "background": "#13151a",
+      "floor": "#171920",
+      "wall": "#191c24",
+      "ambient_intensity": 0.45,
+      "key_color": "#fff4e4",
+      "key_intensity": 2.2,
+      "rim_color": "#a8c7ff",
+      "rim_intensity": 1.15
+    },
+    "studio": {
+      "label": "Neutral studio (5600 K)",
+      "background": "#1b1d22",
+      "floor": "#1d2028",
+      "wall": "#222630",
+      "ambient_intensity": 0.95,
+      "key_color": "#ffffff",
+      "key_intensity": 1.6,
+      "rim_color": "#dce8ff",
+      "rim_intensity": 0.7
+    }
+  }
+}

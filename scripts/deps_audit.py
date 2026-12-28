@@ -120,14 +120,24 @@ def informational(record: dict) -> str | None:
                  if (a.get("database_specific") or {}).get("informational")), None)
 
 
+def _matches(entry: dict, ecosystem: str, name: str, names: set[str]) -> bool:
+    return entry["id"] in names and (entry["package"] == "*" or norm(ecosystem, entry["package"]) == name)
+
+
+def stale_allowances(records: dict, allowed: list[dict]) -> list[dict]:
+    """Allowances that match no current advisory in records."""
+    hits = [(ecosystem, name, {record["id"], *(record.get("aliases") or ())})
+            for (ecosystem, name, _), entries in records.items() for record in entries]
+    return [entry for entry in allowed if not any(_matches(entry, e, n, names) for e, n, names in hits)]
+
+
 def judge(found: dict, records: dict, allowed: list[dict], today: datetime.date) -> list[dict]:
     """One row per (package, advisory): its verdict is finding, accepted, expired or notice."""
     rows = []
     for (ecosystem, name, version), entries in sorted(records.items()):
         for record in entries:
             names = {record["id"], *(record.get("aliases") or ())}
-            match = next((a for a in allowed
-                          if a["id"] in names and (a["package"] == "*" or norm(ecosystem, a["package"]) == name)), None)
+            match = next((a for a in allowed if _matches(a, ecosystem, name, names)), None)
             notice = informational(record)
             verdict = ("notice" if notice == "unmaintained" else
                        "finding" if match is None else "accepted" if today <= match["review_by"] else "expired")
@@ -140,6 +150,20 @@ def judge(found: dict, records: dict, allowed: list[dict], today: datetime.date)
     return rows
 
 
+def _print_report(found: dict, rows: list[dict], stale: list[dict]) -> None:
+    for row in rows:
+        if row["verdict"] in ("finding", "expired"):
+            note = f" (accepted until {row['review_by']})" if row["verdict"] == "expired" else ""
+            print(f"{row['verdict'].upper()}: {row['ecosystem']} {row['package']} {row['version']} {row['id']} "
+                  f"[{row['severity']}] {row['summary']}{note} -- {', '.join(row['files'])}")
+    for entry in stale:
+        print(f"STALE: {entry['package']} {entry['id']} (accepted until {entry['review_by']}) -- {entry['reason']}")
+    counts = {v: sum(row["verdict"] == v for row in rows) for v in ("finding", "expired", "accepted", "notice")}
+    print(f"deps-audit: {len(found)} pinned versions; {counts['finding']} findings, {counts['expired']} expired "
+          f"allowances, {counts['accepted']} accepted, {len(stale)} stale allowances, "
+          f"{counts['notice']} unmaintained notices")
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--json", action="store_true", help="every row as JSON")
@@ -150,18 +174,13 @@ def main(argv=None) -> int:
     except (urllib.error.URLError, TimeoutError, OSError) as error:
         print(f"deps-audit: OSV unreachable ({error})", file=sys.stderr)
         return 2
-    rows = judge(found, records, allowances(), datetime.date.today())
+    allowed = allowances()
+    rows = judge(found, records, allowed, datetime.date.today())
+    stale = stale_allowances(records, allowed)
     if args.json:
         print(json.dumps(rows, indent=1))
     else:
-        for row in rows:
-            if row["verdict"] in ("finding", "expired"):
-                note = f" (accepted until {row['review_by']})" if row["verdict"] == "expired" else ""
-                print(f"{row['verdict'].upper()}: {row['ecosystem']} {row['package']} {row['version']} {row['id']} "
-                      f"[{row['severity']}] {row['summary']}{note} -- {', '.join(row['files'])}")
-        counts = {v: sum(row["verdict"] == v for row in rows) for v in ("finding", "expired", "accepted", "notice")}
-        print(f"deps-audit: {len(found)} pinned versions; {counts['finding']} findings, {counts['expired']} expired "
-              f"allowances, {counts['accepted']} accepted, {counts['notice']} unmaintained notices")
+        _print_report(found, rows, stale)
     return 1 if any(row["verdict"] in ("finding", "expired") for row in rows) else 0
 
 

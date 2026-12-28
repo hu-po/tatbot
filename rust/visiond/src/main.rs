@@ -148,7 +148,7 @@ enum Command {
         /// floor and the room do not fill the scene; 0 shows all of it.
         #[arg(long, value_name = "METRES", default_value_t = tatbot_visiond::frame_bus::OVERHEAD_DEPTH_MAX_M)]
         overhead_depth_max_m: f64,
-        /// Outline the palette's, the rinse holder's and the xArm cube's tags
+        /// Outline the palette's, the rinse holder's and the xArm hub's tags
         /// (this fiducial inventory's targets) on the overhead colour, read by
         /// the cockpit itself once a second; needs a build with the fiducials
         /// feature.
@@ -182,7 +182,7 @@ enum Command {
         calibration: PathBuf,
         #[arg(long)]
         output: PathBuf,
-        /// Restrict to one configured target (e.g. xarm_cube); default is all mounted ids.
+        /// Restrict to one configured target (e.g. xarm_hub); default is all mounted ids.
         #[arg(long)]
         target: Option<String>,
         #[arg(long)]
@@ -210,6 +210,10 @@ enum Command {
         max_source_rmse_px: Option<f64>,
         #[arg(long)]
         max_total_rmse_px: Option<f64>,
+        /// The pose condition limit of a solve on the layout's smallest tags, in place of the one scaled to their
+        /// edge; a solve on larger tags alone is held to it scaled down to theirs.
+        #[arg(long)]
+        max_condition: Option<f64>,
         #[arg(long)]
         max_translation_sigma_mm: Option<f64>,
         #[arg(long)]
@@ -641,13 +645,14 @@ fn main() -> Result<()> {
             exclude_camera,
             max_source_rmse_px,
             max_total_rmse_px,
+            max_condition,
             max_translation_sigma_mm,
             max_rotation_sigma_deg,
         } => {
             let inventory = FiducialInventory::load(inventory)?;
             let calibration = CalibrationBundle::load(calibration)?;
             let layout = WristLayout::load(wrist_layout, &inventory, false)?;
-            let mut config = EstimatorConfig::default();
+            let mut config = EstimatorConfig::for_tag_edge(layout.smallest_edge_m())?;
             apply_positive_override(
                 &mut config.max_source_rmse_px,
                 max_source_rmse_px,
@@ -658,6 +663,7 @@ fn main() -> Result<()> {
                 max_total_rmse_px,
                 "max-total-rmse-px",
             )?;
+            apply_positive_override(&mut config.max_condition, max_condition, "max-condition")?;
             apply_positive_override(
                 &mut config.max_translation_sigma_mm,
                 max_translation_sigma_mm,
@@ -887,7 +893,7 @@ fn main() -> Result<()> {
             let viewer = RerunViewer::connect_with_blueprint(&connect, recording_id.as_deref())?;
             viewer.finish()?;
             println!(
-                "installed fixed Demo / Session / Telemetry / Calibration blueprint at {connect}{}",
+                "installed fixed Draw / Telemetry / Ultrasound blueprint at {connect}{}",
                 recording_id
                     .as_deref()
                     .map(|id| format!(" for recording {id}"))

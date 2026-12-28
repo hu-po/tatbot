@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import math
 
+import tatbot_cli  # noqa: F401 - bootstrap shared contracts for bare scripts/lib callers
 from cartridge_fit import TIP_KEYS
+from tatbot_contracts import convex_calibration, flat_calibration
 
 # The touch-off record's note: what the run measured (setup's measured_lines reads it back).
 LENGTH_NOTE = "the tip and its length"
@@ -39,6 +41,19 @@ def _mm(value: float) -> float | None:
     return round(value * 1000, 3) if math.isfinite(value) else None
 
 
+def _measured_length(candidate: dict, face_kind: str | None, across_only: bool) -> bool:
+    """Whether the run's own length is adopted. ValueError: a lens's evidence is incomplete or over its limits."""
+    fit = candidate["fit"]
+    if face_kind == "flat_lens":
+        flat_calibration.check_evidence(fit, candidate.get("contacts"))
+    elif "length_source" in fit:
+        convex_calibration.check_evidence(fit, candidate.get("held_out_rms_m"), candidate.get("tip_moved_m"),
+                                          candidate.get("contacts"), across_only=across_only)
+    elif "lens_radius_x_m" in fit or face_kind == "convex_lens":
+        return False   # legacy upright fits also said length_measured. Their height was the station prior.
+    return fit.get("length_measured") is True and not across_only
+
+
 def apply(candidate: dict, section: dict, calibration: dict | None = None, *, across_only: bool = False
           ) -> tuple[dict, list[str]]:
     """(the arm's tip keys with the candidate's tip adopted, []), or ({}, why not). `section`: the arm's workspace
@@ -49,12 +64,18 @@ def apply(candidate: dict, section: dict, calibration: dict | None = None, *, ac
     if candidate.get("tool") != section.get("tool_id"):
         return {}, [f"the candidate measured {candidate.get('tool')}, but {section.get('tool_id')} is fitted"]
     tip = {key: section[key] for key in TIP_KEYS if key in section}
-    if (tip.get("tool_fit") or {}).get("status") == "nominal" and "mechanical_contact_session" not in tip:
+    if ((tip.get("tool_fit") or {}).get("status") == "nominal"
+            or not any(f"mechanical_contact_{axis}" in tip for axis in "xyz")) and "mechanical_contact_session" not in tip:
         tip = _first_touchoff(tip, calibration or {})
-    measured = candidate["fit"]["tip_m"]
-    if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in measured):
+    fit = candidate.get("fit")
+    measured = fit.get("tip_m") if isinstance(fit, dict) else None
+    if (not isinstance(measured, (tuple, list)) or len(measured) != 3
+            or not all(type(v) in (int, float) and math.isfinite(v) for v in measured)):
         return {}, ["the candidate's tip is not finite"]
-    length = bool(candidate["fit"].get("length_measured")) and not across_only
+    try:
+        length = _measured_length(candidate, (calibration or {}).get("face_kind"), across_only)
+    except ValueError as error:
+        return {}, [str(error)]
     for k, axis in enumerate("xyz"[:3 if length else 2]):
         offset, contact = f"pen_tip_offset_{axis}", f"mechanical_contact_{axis}"
         for key in (offset, contact):

@@ -170,7 +170,6 @@ class LedgerEntry:
     conversion_key: str | None = None
     artifacts: dict[str, str] = field(default_factory=dict)
     duplicate_of: str | None = None
-    replaced_by: str | None = None
     seconds: float | None = None
 
     def as_json(self) -> dict:
@@ -178,7 +177,7 @@ class LedgerEntry:
                 "attempts": self.attempts, "error": self.error, "png_sha256": self.png_sha256,
                 "conversion_sha256": self.conversion_sha256, "conversion_key": self.conversion_key,
                 "artifacts": dict(self.artifacts),
-                "duplicate_of": self.duplicate_of, "replaced_by": self.replaced_by,
+                "duplicate_of": self.duplicate_of,
                 "seconds": self.seconds}
 
     @classmethod
@@ -193,7 +192,7 @@ class LedgerEntry:
                    conversion_key=document.get("conversion_key"),
                    artifacts=dict(document.get("artifacts") or {}),
                    duplicate_of=document.get("duplicate_of"),
-                   replaced_by=document.get("replaced_by"), seconds=document.get("seconds"))
+                   seconds=document.get("seconds"))
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -226,6 +225,39 @@ def _file_matches(path: Path, expected_sha256: str) -> bool:
 
 def _valid_seconds(value: object) -> bool:
     return type(value) in (int, float) and 0 <= value < math.inf
+
+
+def _checked_image(png: object, meta: object) -> tuple[bytes, dict, str]:
+    """The generator's bytes, its metadata object, and the digest of those bytes."""
+    if not isinstance(png, bytes) or not png:
+        raise BatchError("generator returned no image bytes")
+    if not isinstance(meta, dict):
+        raise BatchError("generator metadata must be a JSON object")
+    digest = _digest(png)
+    if meta.get("png_sha256") not in (None, digest):
+        raise BatchError("generator reported a digest that differs from its own bytes")
+    return png, meta, digest
+
+
+def _recorded_seconds(reported: object, started: float):
+    """The generator's own seconds, or the wall clock when it reported none."""
+    if reported is None:
+        reported = time.monotonic() - started
+    elif not _valid_seconds(reported):
+        raise BatchError(f"generator reported invalid seconds: {reported!r}")
+    return round(reported, 3)
+
+
+def _plain_artifact(name: object, data: object) -> bytes:
+    """Bytes for one library file. A name that is not a single plain basename is refused."""
+    if not isinstance(name, str) or not name or Path(name).name != name or name.startswith("."):
+        raise BatchError(f"artifact name must be a plain basename, got {name!r}")
+    return data.encode() if isinstance(data, str) else bytes(data)
+
+
+def _replacement_number(key: str, origin: str) -> int:
+    """0 for the slot's original item, N for the replacement named `origin#rN`."""
+    return 0 if key == origin else int(key.rpartition("#r")[2])
 
 
 def _restore_raster(raw: Path, meta_path: Path, entry: LedgerEntry,
@@ -296,16 +328,8 @@ class Job:
         root = Path(root)
         job = cls(root, request)
         frozen = job.job_dir / "request.json"
-        if not frozen.is_file():
-            if (job.root / "manifest.json").exists():
-                raise BatchError(f"{root} already holds a completed artwork library")
-            job.raw_dir.mkdir(parents=True, exist_ok=True)
-            with job._writer_lock():
-                if not frozen.is_file():
-                    if (job.root / "manifest.json").exists():
-                        raise BatchError(f"{root} already holds a completed artwork library")
-                    _atomic_write_json(frozen, request)
-                    return job
+        if not frozen.is_file() and job._freeze_new(frozen, request):
+            return job
         existing = load_job(root)
         if existing.get("job_id") != request.get("job_id") and not _legacy_blank_style_match(existing, request):
             raise BatchError(
@@ -322,6 +346,21 @@ class Job:
         for key, item in job.items.items():
             job.entries.setdefault(key, LedgerEntry(key=key, request_sha256=item.request(job.settings).digest))
         return job
+
+    def _refuse_completed_library(self) -> None:
+        if (self.root / "manifest.json").exists():
+            raise BatchError(f"{self.root} already holds a completed artwork library")
+
+    def _freeze_new(self, frozen: Path, request: dict) -> bool:
+        """Freeze `request` into an empty directory. False when another worker froze one while we waited."""
+        self._refuse_completed_library()
+        self.raw_dir.mkdir(parents=True, exist_ok=True)
+        with self._writer_lock():
+            if frozen.is_file():
+                return False
+            self._refuse_completed_library()
+            _atomic_write_json(frozen, request)
+            return True
 
     def _writer_lock(self):
         self.job_dir.mkdir(parents=True, exist_ok=True)
@@ -392,17 +431,30 @@ class Job:
         """
         self._resume_unfilled_slots()
         for entry in self.entries.values():
-            if entry.state == "running":
-                entry.state = "pending"  # its worker is gone; the attempt still counted
-            if (entry.state in {"pending", "generated", "accepted"} and entry.png_sha256
-                    and not _file_matches(self._raw_path(entry, ".png"), entry.png_sha256)):
-                self._invalidate(entry, "retained raster is missing or corrupt")
-                continue
-            if entry.state == "accepted":
-                for name, expected in entry.artifacts.items():
-                    if not _file_matches(self.root / name, expected):
-                        self._invalidate(entry, f"published artifact {name} is missing or corrupt")
-                        break
+            self._reclaim(entry)
+
+    def _reclaim(self, entry: LedgerEntry) -> None:
+        """A crashed worker's claim goes back to pending. Bytes that no longer hash are dropped."""
+        if entry.state == "running":
+            entry.state = "pending"  # its worker is gone; the attempt still counted
+        if self._raster_lost(entry):
+            self._invalidate(entry, "retained raster is missing or corrupt")
+            return
+        missing = self._missing_artifact(entry)
+        if missing is not None:
+            self._invalidate(entry, f"published artifact {missing} is missing or corrupt")
+
+    def _raster_lost(self, entry: LedgerEntry) -> bool:
+        return bool(entry.state in {"pending", "generated", "accepted"} and entry.png_sha256
+                    and not _file_matches(self._raw_path(entry, ".png"), entry.png_sha256))
+
+    def _missing_artifact(self, entry: LedgerEntry) -> str | None:
+        if entry.state != "accepted":
+            return None
+        for name, expected in entry.artifacts.items():
+            if not _file_matches(self.root / name, expected):
+                return name
+        return None
 
     def _resume_unfilled_slots(self) -> None:
         """Recover a terminal candidate's outstanding replacement. With the
@@ -414,8 +466,7 @@ class Job:
             states = {self.entries[key].state for key in keys}
             if "accepted" in states or not states <= TERMINAL:
                 continue
-            newest_first = sorted(keys, key=lambda key: 0 if key == origin else int(key.rpartition("#r")[2]),
-                                  reverse=True)
+            newest_first = sorted(keys, key=lambda key: _replacement_number(key, origin), reverse=True)
             newest = newest_first[0]
             if self._mint_replacement(self.items[newest], self.entries[newest]):
                 continue
@@ -492,15 +543,18 @@ class Job:
             key = pending[0]
             item, entry = self.items[key], self.entries[key]
             if attempts_this_run[key] >= max_attempts:
-                entry.state = "failed"
-                entry.error = (entry.error or "attempts exhausted")[:MAX_ERROR_CHARS]
-                self._save_ledger()
+                self._fail_exhausted(entry)
             else:
                 attempts_this_run[key] += 1
                 self._work_one(item, entry, generate=generate, convert=convert, conversion_key=conversion_key)
             if entry.state in {"refused", "failed", "duplicate"}:
                 self._mint_replacement(item, entry)
         return {**self.status(), "cancelled": cancelled}
+
+    def _fail_exhausted(self, entry: LedgerEntry) -> None:
+        entry.state = "failed"
+        entry.error = (entry.error or "attempts exhausted")[:MAX_ERROR_CHARS]
+        self._save_ledger()
 
     def _reconvert(self, conversion_key: str | None) -> None:
         """Drop published artifacts whose conversion no longer describes them."""
@@ -544,19 +598,13 @@ class Job:
         # conversion failure never costs another GPU request.
         started = time.monotonic()
         png, meta = generate(request)
-        if not isinstance(png, bytes) or not png:
-            raise BatchError("generator returned no image bytes")
-        if not isinstance(meta, dict):
-            raise BatchError("generator metadata must be a JSON object")
-        digest = _digest(png)
-        if meta.get("png_sha256") not in (None, digest):
-            raise BatchError("generator reported a digest that differs from its own bytes")
-        seconds = meta.get("seconds")
-        if seconds is None:
-            seconds = time.monotonic() - started
-        elif not _valid_seconds(seconds):
-            raise BatchError(f"generator reported invalid seconds: {seconds!r}")
-        seconds = round(seconds, 3)
+        png, meta, digest = _checked_image(png, meta)
+        seconds = _recorded_seconds(meta.get("seconds"), started)
+        return self._retain_raster(raw, meta_path, item, entry, request, png, meta, digest, seconds)
+
+    def _retain_raster(self, raw: Path, meta_path: Path, item: JobItem, entry: LedgerEntry,
+                       request: GenerationRequest, png: bytes, meta: dict, digest: str, seconds) -> tuple[bytes, dict]:
+        """Write the raster and its sidecar, then record them on the ledger."""
         _atomic_write_bytes(raw, png)
         _atomic_write_json(meta_path, {**meta, "png_sha256": digest, "key": item.key, "seconds": seconds,
                                        "request": request.as_json()})
@@ -585,7 +633,7 @@ class Job:
         except ConversionRefusedError as exc:
             entry.state, entry.error = "refused", str(exc)[:MAX_ERROR_CHARS]
             self._save_ledger()
-        except Exception as exc:  # noqa: BLE001 - one retryable failure, recorded
+        except Exception as exc:
             entry.error = f"{type(exc).__name__}: {exc}"[:MAX_ERROR_CHARS]
             entry.state = "generated" if entry.png_sha256 else "pending"
             self._save_ledger()
@@ -610,9 +658,7 @@ class Job:
         written: dict[str, str] = {}
         try:
             for name, data in artifacts.items():
-                if not isinstance(name, str) or not name or Path(name).name != name or name.startswith("."):
-                    raise BatchError(f"artifact name must be a plain basename, got {name!r}")
-                payload = data.encode() if isinstance(data, str) else bytes(data)
+                payload = _plain_artifact(name, data)
                 _atomic_write_bytes(self.root / name, payload)
                 written[name] = _digest(payload)
             entry.artifacts = written
@@ -647,7 +693,6 @@ class Job:
         fresh = self._replacement(self.items[origin], key)
         self.items[key] = fresh
         self.entries[key] = LedgerEntry(key=key, request_sha256=fresh.request(self.settings).digest)
-        entry.replaced_by = key
         self._save_ledger()
         return True
 
@@ -656,14 +701,19 @@ class Job:
                        ordinal=origin.ordinal, style=origin.style, replaces=origin.key)
 
     # ---- reporting and finalization --------------------------------------
+    def _effort(self) -> tuple[int, float]:
+        attempts = sum(entry.attempts for entry in self.entries.values())
+        seconds = round(sum(entry.seconds or 0 for entry in self.entries.values()), 3)
+        return attempts, seconds
+
     def status(self) -> dict:
         counts = self.counts()
+        attempts, seconds = self._effort()
         return {"schema": "tatbot.inkgen-job-status/1", "job_id": self.request["job_id"],
                 "root": str(self.root), "requested": len(self.request["items"]),
                 "candidates": len(self.items), "counts": counts,
                 "accepted": counts["accepted"], "complete": self.is_complete(),
-                "attempts": sum(entry.attempts for entry in self.entries.values()),
-                "generation_seconds": round(sum(entry.seconds or 0 for entry in self.entries.values()), 3)}
+                "attempts": attempts, "generation_seconds": seconds}
 
     def is_complete(self) -> bool:
         """Every originally requested slot ended with one accepted artwork."""
@@ -673,12 +723,12 @@ class Job:
     def report(self) -> dict:
         """Requested, accepted, refused, failed, duplicate — never one number."""
         counts = self.counts()
+        attempts, seconds = self._effort()
         return {"requested": len(self.request["items"]), "candidates": len(self.items),
                 "accepted": counts["accepted"], "refused": counts["refused"],
                 "failed": counts["failed"], "duplicate": counts["duplicate"],
                 "pending": counts["pending"] + counts["running"] + counts["generated"],
-                "attempts": sum(entry.attempts for entry in self.entries.values()),
-                "generation_seconds": round(sum(entry.seconds or 0 for entry in self.entries.values()), 3)}
+                "attempts": attempts, "generation_seconds": seconds}
 
 
 def load_job(root: Path) -> dict:
@@ -761,7 +811,7 @@ def _http_generator(url: str, timeout_s: float):
         post = urllib.request.Request(url.rstrip("/") + "/api/generate", data=body,
                                       headers={"Content-Type": "application/json"}, method="POST")
         try:
-            with urllib.request.urlopen(post, timeout=timeout_s) as response:  # noqa: S310
+            with urllib.request.urlopen(post, timeout=timeout_s) as response:
                 reply = json.loads(response.read(64 << 20))
         except urllib.error.HTTPError as error:
             raise _http_error(error) from error

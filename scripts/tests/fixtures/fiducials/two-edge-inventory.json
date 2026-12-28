@@ -1,0 +1,24 @@
+{
+  "schema_version": 2,
+  "family": "apriltag_36h11",
+  "detector": {
+    "calibration": {},
+    "live": {}
+  },
+  "targets": {
+    "two_edges": {
+      "family": "apriltag_36h11",
+      "role": "rigid_ee",
+      "ids": [
+        20,
+        21
+      ],
+      "edge_m": 0.0195,
+      "edge_m_by_id": {
+        "21": 0.015
+      },
+      "parent_frame": "xarm/end_effector",
+      "minimum_acquisition_ids": 2
+    }
+  }
+}

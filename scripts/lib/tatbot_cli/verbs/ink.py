@@ -67,6 +67,9 @@ def _status_args(p):
       wraps=WRAPS, passthrough="ink.py status | ledger", args=_status_args, example=(), doc=DOC,
       invariants=(LEDGER_INV,))
 def ink_status(ctx, ns, rest):
+    if ns.n < 0:
+        print("tatbot ink status: -n needs a count of at least 0", file=sys.stderr)
+        return EXIT_USAGE
     if ns.ledger or ns.since or ns.mode or ns.n:
         flags = (["--since", ns.since] if ns.since else []) + (["--mode", ns.mode] if ns.mode else []) + \
             (["-n", str(ns.n)] if ns.n else [])

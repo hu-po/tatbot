@@ -307,17 +307,40 @@ def tool_payload(root: Path, tool_id: str | None) -> dict:
     return payload
 
 
+TOOL_KIND_COLLISION_SENSITIVITY = {
+    "ultrasound_probe": 1,   # firm skin press + RCM fanning without false C31 trips (1 = least sensitive active level)
+    "marker": 2,             # firmer than tattooing, closer to tattooing (3) than ultrasound (1)
+}
+
+
+def tool_collision_sensitivity(root: Path, tool_id: str | None, default: int | None) -> int | None:
+    """Resolve xArm collision sensitivity (1-5, never 0): datasheet override -> tool kind -> arm model default."""
+    if not tool_id:
+        return default
+    spec = tool_spec.load_tool(tool_id, root)
+    override = spec.raw.get("collision_sensitivity")
+    if override is not None:
+        if isinstance(override, bool) or not isinstance(override, int) or not 1 <= override <= 5:
+            raise ValueError(f"config/tools/{tool_id}.yaml: collision_sensitivity must be an integer in 1..5")
+        return override
+    if spec.kind in TOOL_KIND_COLLISION_SENSITIVITY:
+        return TOOL_KIND_COLLISION_SENSITIVITY[spec.kind]
+    return default
+
+
 def _xarm_params(root: Path, arm_cfg: dict, model) -> dict:
     """An xArm's own parameters: its model's rest as the staged pose, the load on its flange (the fitted tool's own
     `payload:`, else config/workspace.yaml `<arm>.payload`: the end effector and tool; empty keeps the controller's)
-    and its collision sensitivity."""
+    and its collision sensitivity (tool override/kind, else the arm model's)."""
     side = tool_spec.read_workspace(root).get(arm_cfg["workspace_section"]) or {}
-    payload = tool_payload(root, side.get("tool_id")) or side.get("payload") or {}
+    tool_id = side.get("tool_id")
+    payload = tool_payload(root, tool_id) or side.get("payload") or {}
+    sensitivity = tool_collision_sensitivity(root, tool_id, model.collision_sensitivity)
     return {
         "staged_positions": list(model.rest),
         "payload_mass_kg": float(payload["mass_kg"]) if payload else "",
         "payload_com_m": [float(v) for v in payload["com_m"]] if payload else "",
-        "collision_sensitivity": "" if model.collision_sensitivity is None else model.collision_sensitivity,
+        "collision_sensitivity": "" if sensitivity is None else sensitivity,
     }
 
 

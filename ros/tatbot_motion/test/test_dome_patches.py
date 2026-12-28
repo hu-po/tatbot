@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 import yaml
 from tatbot_description import arm_model, repo_root, robot_description
 from tatbot_motion import clik, collision, dome, plan
@@ -100,8 +101,11 @@ def test_measured_scalp_surface_recovers_tilted_ellipsoid_apex_and_normals():
         assert ang_deg < 1.5, f"normal error {ang_deg:.2f} deg at ({u}, {v})"
 
 
-def test_plan_stipple_holds_constant_angle_during_pullout_and_plunge():
-    """Inter-dot hops must pull out and plunge in at constant orientation; re-orientation happens only in air."""
+@pytest.mark.parametrize("hop_m", [0.003, 0.006])
+def test_plan_stipple_holds_constant_angle_during_pullout_and_plunge(hop_m):
+    """Inter-dot hops pull out and plunge in at constant tool-axis tilt, re-orienting only in air, and both normal
+    legs are fast pen-up legs: under a second each, never over approach.descend_m_s, and never below the intended
+    dot."""
     prior = dome.DomePrior()
     base_from_head = np.eye(4, dtype=float)
     base_from_head[:3, 3] = [0.360, 0.095, -0.002]
@@ -114,7 +118,7 @@ def test_plan_stipple_holds_constant_angle_during_pullout_and_plunge():
     kin = clik.Kinematics(urdf, "xarm")
 
     # Two dots 30 mm apart across the curved crown -> >20 deg normal difference between dot 0 and dot 1
-    op = {"op": "stipple", "points_m": [[-0.015, 0.0], [0.015, 0.0]], "dwell_s": 0.06, "hop_m": 0.006}
+    op = {"op": "stipple", "points_m": [[-0.015, 0.0], [0.015, 0.0]], "dwell_s": 0.06, "hop_m": hop_m}
     pen = plan.PenDown(plan.RIDE, 0.003, 0.0)
     traj_entry, heading = dome.plan_patch_hover(
         surf=crown_surf, op=op, q_seed=q_rest, kin=kin, motion=motion, pen=pen, look_m=0.015,
@@ -136,7 +140,7 @@ def test_plan_stipple_holds_constant_angle_during_pullout_and_plunge():
     dot_sep_deg = np.degrees(np.arccos(np.clip(float(np.dot(r_dot0[:, 2], r_dot1[:, 2])), -1.0, 1.0)))
     assert dot_sep_deg > 15.0
 
-    # Every PHASE_LIFT sample immediately after dot 0 must stay aligned with r_dot0 (< 0.25 deg)
+    # Every PHASE_LIFT sample immediately after dot 0 must stay aligned with r_dot0 tool axis (< 0.25 deg)
     between = np.arange(dot0_end + 1, dot1_start)
     lift_samples = between[traj.phase[between] == plan.PHASE_LIFT]
     descend_samples = between[traj.phase[between] == plan.PHASE_DESCEND]
@@ -149,6 +153,38 @@ def test_plan_stipple_holds_constant_angle_during_pullout_and_plunge():
         r_cur = kin.fk(traj.q[idx])[:3, :3]
         err_deg = np.degrees(np.arccos(np.clip(float(np.dot(r_cur[:, 2], r_dot1[:, 2])), -1.0, 1.0)))
         assert err_deg < 0.25, f"needle rotated {err_deg:.2f} deg during plunge-in at sample {idx}"
+
+    # The touchdown budget (corners.touchdown_m_s2) over a whole hop took ~2 s each way, 5.7 s a dot in all.
+    dt = np.diff(traj.t, prepend=traj.t[0])
+    assert dt[lift_samples].sum() < 1.0 and dt[descend_samples].sum() < 1.0
+    # The plunge stays under the descent's cap and stops at the intended dot (surface + ride): no overshoot into skin.
+    plunge = np.arange(descend_samples[0] - 1, dot1_start + 1)
+    speed = np.linalg.norm(np.diff(traj.tip[plunge], axis=0), axis=1) / np.diff(traj.t[plunge])
+    assert speed.max() <= float(motion["approach"]["descend_m_s"]) + 1e-6
+    surf_pt, surf_n = crown_surf.lift(np.array([[0.015, 0.0]]))
+    intended_dot1 = surf_pt[0] + pen.height_m * surf_n[0]
+    inward = -surf_n[0]
+    plunge_and_dwell = np.arange(descend_samples[0] - 1, int(draw_idx[-1]) + 1)
+    below_m = float(((traj.tip[plunge_and_dwell] - intended_dot1) @ inward).max())
+    assert below_m < 2e-5, f"the plunge/dwell passes {below_m * 1e3:.3f} mm below the intended dot"
+
+
+def test_plan_stipple_interdot_legs_respond_to_lift_slowdown():
+    """Inter-dot normal legs are tagged _GROUP_LIFT and must read lift scale so _solve's slowdowns apply on retry."""
+    motion = _load_motion()
+    urdf = robot_description(REPO, arms=("xarm",), registrations={"xarm": np.eye(4)})
+    kin = clik.Kinematics(urdf, "xarm")
+    q = np.array([0.61089, 0.19175, -0.57003, 0.16, 0.04228, 0.02569, 0.533])
+    page = kin.fk(q)
+    page[:3, :3] = page[:3, :3] @ np.diag([1, -1, -1])
+    page[:3, 3] -= 0.013 * page[:3, 2]
+    op = {"op": "stipple", "points_m": [[0.0, 0.0], [0.001, 0.0]], "dwell_s": 0.06, "hop_m": 0.015}
+    traj = plan.plan_op(
+        op, base_from_page=page, q_seed=q, kin=kin, motion=motion,
+        speed_m_s=0.02, pen=plan.PenDown(plan.RIDE, 0.003, 0.0), lift_at_end=False,
+    )
+    assert "lift" in traj.info["slowdowns"], f"expected lift slowdown, got {traj.info['slowdowns']}"
+    assert traj.info["slowdowns"]["lift"] < 1.0
 
 
 def test_measured_flank_frame_and_ztilt_refinement():

@@ -12,7 +12,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from tatbot_calib import halo
+from tatbot_calib import convex_lens, flat_lens, halo
 
 
 class ToolRefusedError(RuntimeError):
@@ -20,7 +20,7 @@ class ToolRefusedError(RuntimeError):
 
 
 def fitted_tool(repo: Path, arm: str, stated: str | None = None):
-    """(the fitted tool's datasheet, its halo) for `arm` from the checkout `repo`, or ToolRefusedError."""
+    """(the fitted tool's datasheet, its contact model: Halo, ConvexLens or FlatLens) for `arm`, or ToolRefusedError."""
     from tatbot_description import repo_root
 
     lib = str(repo_root(None) / "scripts" / "lib")
@@ -36,8 +36,42 @@ def fitted_tool(repo: Path, arm: str, stated: str | None = None):
                                "every touch through that tool's tip. For another cartridge: `tatbot ros cartridge fit "
                                f"{stated}`, then calibrate again")
     tool = tool_spec.load_tool(tool_id, repo)
+    cal = tool.raw.get("calibration") or {}
     try:
-        return tool, halo.Halo.from_datasheet(tool.raw.get("calibration") or {}, tool.profile)
+        if cal.get("face_kind") == "convex_lens":
+            return tool, convex_lens.ConvexLens.from_datasheet(cal, tool.profile)
+        if cal.get("face_kind") == "flat_lens":
+            return tool, flat_lens.FlatLens.from_datasheet(cal, tool.profile)
+        return tool, halo.Halo.from_datasheet(cal, tool.profile)
     except ValueError as error:
         raise ToolRefusedError(f"{tool_id}: {error}: its datasheet declares no contact model for the station "
                                "probe, so no touch can be planned for it") from None
+
+
+def rig_profile(repo: Path, arm: str, tool) -> dict:
+    """Resolve the contact path on the executor, before registration can move the arm."""
+    import xml.etree.ElementTree as ET
+
+    import wrist_cameras
+    from tatbot_motion import station
+
+    urdf, palette = station.palette_files(repo)
+    links = {link.get("name") for link in ET.parse(urdf).getroot().iter("link")}
+    station.palette_from_tag(urdf, require_confirmed=True)
+    station.ball_in_palette(urdf)
+    caps = station.inkcap_rims(urdf, palette)
+    if {link for link in links if link.startswith("inkcap_")} != {name for name, _, _ in caps}:
+        raise ToolRefusedError("palette ink-cap frames and configured slots disagree")
+    profile = tool.raw["calibration"]["accuracy_profile"]
+    modes = {("rotary_pen", "needle-tube"): "tube", ("ultrasound_probe", "convex-lens"): "lens",
+             ("ultrasound_probe", "flat-lens"): "lens",
+             ("marker", "felt-marker"): "optical", ("marker", "paint-stick"): "optical"}
+    mode = modes.get((tool.kind, profile))
+    if not mode:
+        raise ToolRefusedError(f"{tool.tool_id}: unsupported rig calibration profile {profile}")
+    if mode == "tube" and (not caps or "palette_camera" not in links):
+        raise ToolRefusedError(f"{tool.tool_id} requires the ink-cap palette with its camera")
+    cameras = [c["role"] for c in wrist_cameras.mounted_for_arm(repo, arm)]
+    if not cameras:
+        raise ToolRefusedError(f"no wrist cameras mounted on {arm}")
+    return {"tool": tool.tool_id, "mode": mode, "profile": profile, "caps": len(caps), "cameras": cameras}

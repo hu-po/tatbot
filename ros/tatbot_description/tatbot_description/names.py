@@ -28,6 +28,12 @@ def tcp_frame(arm: str) -> str:
     return f"{arm}/tcp"
 
 
+def ultrasound_frame(arm: str) -> str:
+    """The ultrasound picture's plane, a static child of tcp_frame (the probe face's centre): +x along the
+    transducer array (image columns), +z along the beam into tissue (image rows), y = z x x."""
+    return f"{arm}/ultrasound"
+
+
 def page_frame(pattern_id: str) -> str:
     return f"page/{pattern_id}"
 
@@ -175,6 +181,31 @@ def keys_topic(arm: str) -> str:
     return f"/tatbot/keys/{arm}"
 
 
+# The ultrasound probe's node (stack.yaml ultrasound), each in ultrasound_frame(arm) unless noted.
+ULTRASOUND_IMAGE_TOPIC = "/tatbot/ultrasound/image"        # sensor_msgs/Image mono8: the B-mode picture
+ULTRASOUND_LINES_TOPIC = "/tatbot/ultrasound/lines"        # sensor_msgs/Image mono8: the raw lines (row = line)
+ULTRASOUND_GEOMETRY_TOPIC = "/tatbot/ultrasound/geometry"  # std_msgs/String JSON, latched: head, picture, field mesh
+ULTRASOUND_STATUS_TOPIC = "/tatbot/ultrasound/status"      # std_msgs/String JSON: link, contact, settings, rates
+ULTRASOUND_VOLUME_TOPIC = "/tatbot/ultrasound/volume"      # sensor_msgs/PointCloud2 in world: compounded voxels
+ULTRASOUND_BONE_TOPIC = "/tatbot/ultrasound/bone"          # std_msgs/String JSON: each picture's bone surface
+ULTRASOUND_ECHOES_TOPIC = "/tatbot/ultrasound/echoes"      # sensor_msgs/Image mono8: the picture without lens ringing
+ULTRASOUND_PROFILE_TOPIC = "/tatbot/ultrasound/profile"    # std_msgs/String JSON: each picture's echo by depth
+ULTRASOUND_CAPTURE_AIR_SERVICE = "/tatbot/ultrasound/capture_air"   # std_srvs/Trigger: the next frames are air
+ULTRASOUND_TOPICS = (ULTRASOUND_IMAGE_TOPIC, ULTRASOUND_LINES_TOPIC, ULTRASOUND_GEOMETRY_TOPIC,
+                     ULTRASOUND_STATUS_TOPIC, ULTRASOUND_VOLUME_TOPIC, ULTRASOUND_BONE_TOPIC, ULTRASOUND_ECHOES_TOPIC,
+                     ULTRASOUND_PROFILE_TOPIC)
+# What a bag keeps of them: not the picture, which the raw lines and the geometry record rebuild exactly
+# (tatbot_ultrasound's scan converter; a replay's Rerun bridge does it) and which was 62 % of a probe pass's bag.
+ULTRASOUND_BAG_TOPICS = tuple(topic for topic in ULTRASOUND_TOPICS
+                             if topic not in (ULTRASOUND_IMAGE_TOPIC, ULTRASOUND_ECHOES_TOPIC))
+
+# The overhead D555's picture at a low rate, for the bags (tatbot_bridge overhead_log), in WORLD.
+OVERHEAD_IMAGE_TOPIC = "/tatbot/overhead/image"      # sensor_msgs/CompressedImage jpeg, about 1 Hz
+OVERHEAD_DEPTH_TOPIC = "/tatbot/overhead/depth"      # sensor_msgs/CompressedImage "16UC1; png", raw depth units
+OVERHEAD_INFO_TOPIC = "/tatbot/overhead/info"        # std_msgs/String JSON, latched: intrinsics, depth units
+OVERHEAD_WATCH_DEPTH_TOPIC = "/tatbot/overhead/watch_depth"  # live aligned depth, outside the bag cadence
+OVERHEAD_TOPICS = (OVERHEAD_IMAGE_TOPIC, OVERHEAD_DEPTH_TOPIC, OVERHEAD_INFO_TOPIC)
+
 JOINT_STATES_TOPIC = "/joint_states"
 ROBOT_DESCRIPTION_TOPIC = "/robot_description"
 
@@ -184,11 +215,18 @@ BRIDGE_NODE = "tatbot_bridge"
 RERUN_NODE = "tatbot_rerun"
 KEYPAD_NODE = "tatbot_keypad"
 ARM_STATE_NODE = "tatbot_arm_state"
+ULTRASOUND_NODE = "tatbot_ultrasound"
+OVERHEAD_LOG_NODE = "tatbot_overhead_log"
 
 # Run-log workflows (~/tatbot-logs/<workflow>/<run-id>/).
 RUN_WORKFLOW_DRAW = "ros-draw"
 RUN_WORKFLOW_TOUCH = "ros-touch"
 RUN_WORKFLOW_STACK = "ros-stack"
+
+
+# How every bag is stored: MCAP with zstd-compressed chunks (rosbag2's zstd_fast preset), 2.5-3.7x smaller than the
+# uncompressed default on draw bags at a few percent of one core.
+BAG_STORAGE = ("--storage-preset-profile", "zstd_fast")
 
 
 def bag_topics(arms) -> tuple[str, ...]:
@@ -203,4 +241,5 @@ def bag_topics(arms) -> tuple[str, ...]:
         per_arm += [f"/{arm_controller(arm)}/controller_state", f"{follow_joint_trajectory(arm)}/_action/feedback",
                     f"{follow_joint_trajectory(arm)}/_action/status", safety_states_topic(arm), ee_topic(arm)]
     return (JOINT_STATES_TOPIC, "/tf", "/tf_static", ROBOT_DESCRIPTION_TOPIC, EVENTS_TOPIC, SAFETY_TOPIC, PAGE_TOPIC,
-            HEAD_TOPIC, CONSTELLATION_OVERHEAD_TOPIC, f"{DRAW_ACTION}/_action/feedback", *per_arm)
+            HEAD_TOPIC, CONSTELLATION_OVERHEAD_TOPIC, f"{DRAW_ACTION}/_action/feedback", *per_arm,
+            *ULTRASOUND_BAG_TOPICS, *OVERHEAD_TOPICS)

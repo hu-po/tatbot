@@ -1,17 +1,20 @@
 """Actual protocol/process failure paths and immutable bundle verification; no licensed app required."""
 from __future__ import annotations
 
+import fcntl
 import importlib.util
 import json
 import selectors
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+from drawingbot import bridge as bridge_module
 from drawingbot import container as drawingbot_container
 from drawingbot.artifacts import digest
 from drawingbot.bridge import Bridge, stop_process_group
@@ -139,3 +142,24 @@ def test_container_export_cli_requires_state_and_recipe_before_running(tmp_path,
     assert cli.main(["container", "smoke", "--app", str(tmp_path), "--out", str(tmp_path / "out")]) == 0
     assert len(called) == 1
     assert called[0][1]["recipe"] is None and called[0][1]["state"] is None
+
+
+def test_a_second_acquisition_waits_for_the_first(tmp_path, monkeypatch):
+    held = (tmp_path / "lock").open("a")
+    fcntl.flock(held, fcntl.LOCK_EX)
+    waiting = Bridge.__new__(Bridge)
+    waiting.lock = (tmp_path / "lock").open("a")
+    release = threading.Timer(.4, held.close)
+    release.start()
+    waiting._take_lock()   # refused at once before: the kiosk's second picture option failed
+    waiting.lock.close()
+
+    held = (tmp_path / "lock").open("a")
+    fcntl.flock(held, fcntl.LOCK_EX)
+    late = Bridge.__new__(Bridge)
+    late.lock = (tmp_path / "lock").open("a")
+    monkeypatch.setattr(bridge_module, "LOCK_WAIT_S", .3)
+    with pytest.raises(TimeoutError, match="another DrawingBotV3 job"):
+        late._take_lock()
+    held.close()
+    late.lock.close()

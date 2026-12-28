@@ -1,7 +1,7 @@
 """Runtime evidence for every run: imported Python and the launched controller's mapped code.
 
 This is provenance, not a motion interlock. A run's meta.json records it, and `software_digest` says whether two runs
-drew with the same software (a lab trial finds its run's record by the run id, docs/lab.md).
+drew with the same software (recorded on each run's meta.json by run id).
 """
 from __future__ import annotations
 

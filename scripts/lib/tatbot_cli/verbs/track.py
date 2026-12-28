@@ -182,6 +182,34 @@ def track_filter_replay(ctx, ns, rest):
     return Plan(argv=["uv", "run", "--no-project", "--python", "3.12", *uv_with, "python", script, *argv])
 
 
+def _sources_args(p) -> None:
+    p.add_argument("runs", nargs="+", help="ros-draw run copies holding track/constellation.jsonl")
+    p.add_argument("--solves", type=int, default=150, help="the most solves made again, spread over each run (default: 150)")
+
+
+@verb(
+    effects=("read_files", "start_process"),
+    noun="track",
+    verb="sources",
+    tier=OFFLINE,
+    audience="experimental",
+    disposition="measures the evidence for page.track.curved_weight from finished draws",
+    summary="compare the overhead's two sticker readers, the tag detector and the curved-sticker model, on finished draws",
+    wraps=("scripts/vision/track_sources.py",),
+    args=_sources_args,
+    example=("/tmp/run-copy",),
+    doc="docs/tracking.md#two-readers-of-one-sticker",
+    invariants=(
+        "Each sticker is predicted by its solve made again without either reader's reading of it.",
+        "Both readers are compared on the stickers both read, against one prediction.",
+    ),
+)
+def track_sources(ctx, ns, rest):
+    uv_with = [token for pin in (*_NO_DENSE_PINS, _SCIPY_PIN) for token in ("--with", pin)]
+    return Plan(argv=["uv", "run", "--no-project", "--python", "3.12", *uv_with, "python",
+                      ctx.path("scripts/vision/track_sources.py"), *ns.runs, "--solves", str(ns.solves)])
+
+
 def _status_args(p) -> None:
     p.add_argument("--surface", help="context surface (config/substrates.yaml)")
     p.add_argument("--site", help="context body site or mount")

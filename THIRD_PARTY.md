@@ -8,7 +8,7 @@ licenses. Package dependencies are declared in their respective lockfiles.
 | `urdf/meshes/wxai/camera_mount_d405.stl`, `urdf/meshes/cameras/d405.stl` | [Trossen arm description](https://github.com/TrossenRobotics/trossen_arm_description/tree/21d8b360c211c2ad8a065d8f462cbec0207626e7), BSD-3-Clause. Camera case and D405 body meshes match upstream bytes. |
 | `urdf/xarm7.urdf`, `urdf/meshes/xarm7_1305/` | [UFACTORY xarm_ros2 description](https://github.com/xArm-Developer/xarm_ros2/tree/d837f2e17f7f36043103b367fca3af8172626245/xarm_description), BSD-3-Clause. The xArm 7 (1305 series) xacro expanded by `scripts/gen_arm_urdf.py`, with its collision and visual meshes byte-identical; the mount, tool block and frame names are Tatbot's. |
 | `urdf/meshes/tags/` | Generated AprilTag 16h5 and 36h11 imagery, [AprilRobotics/apriltag](https://github.com/AprilRobotics/apriltag), BSD-2-Clause. |
-| `web/inkmap/public/bodies/mhr-soma-v1.*` | Derived nominal geometry, poses and region data from [SOMA-X v0.3.0](https://github.com/NVlabs/SOMA-X/tree/v0.3.0) and [MHR v1.0.1](https://github.com/facebookresearch/MHR/tree/v1.0.1), Apache-2.0. Exported by `web/inkmap/tools/export-soma.py`; topology and UVs are retained, nominal identity and browser buffers are generated. Source revisions and hashes: [model specification](config/body-models/mhr-soma-v1.json). |
+| `web/inkmap/public/bodies/mhr-soma-v1.*`, `config/body-models/mhr-soma-v1/bodies/` | Derived nominal geometry, poses and region data from [SOMA-X v0.3.0](https://github.com/NVlabs/SOMA-X/tree/v0.3.0) and [MHR v1.0.1](https://github.com/facebookresearch/MHR/tree/v1.0.1), Apache-2.0. Exported by `python/tatbot_sim2/bake_env/bake_bodies.py`; topology and UVs are retained, the nominal and catalog identities and the browser buffers are generated. Source revisions and hashes: [model specification](config/body-models/mhr-soma-v1.json). |
 | `web/inkmap/public/bodies/anatomy/mhr-soma-v1.anatomy.*`, `python/tatbot_surface/data/anatomy/fine/mhr-soma-v1.lod-8mm.*` | Derived per-face tissue prior (depth to bone, backing class, superficial vein distance, plus authored surface-anatomy cutaneous nerve corridors anchored to those registered bone landmarks with no third-party nerve meshes) computed from [BodyParts3D 4.0](https://dbarchive.biosciencedbc.jp/en/bodyparts3d/lic.html) (`isa_BP3D_4.0_obj_99.zip`), CC BY 4.0; the 8 mm fine sidecar subdivides the Apache-2.0 SOMA rest surface. Built by `scripts/build_body_anatomy.py` and `scripts/build_body_lod.py`; attribution notices, textbook citations, and source SHA-256s in [anatomy NOTICE](web/inkmap/public/bodies/anatomy/NOTICE), [fine NOTICE](python/tatbot_surface/data/anatomy/fine/NOTICE), and the manifests. |
 | Body observer model (not bundled) | [GEM-X](https://github.com/NVlabs/GEM-X/tree/4aef1452e5df171deff4f293c08e643eb450981e) code, Apache-2.0 (its hand utilities OpenMDW-1.1), installed into the observer's environment; its Body Pose weights, NVIDIA Open Model License; SOMA-X v0.3.3 geometry, Apache-2.0; and the YOLOX-HumanArt person detector published by OpenMMLab MMPose, whose weight licence is unreviewed. No model byte is in this repository: [the specification](config/pose-models/gem-x-v1.json) pins each file by size and hash for a node to install. |
 | `rust/vendor/realsense-rust/` | [realsense-rust](https://gitlab.com/tangram-vision/oss/realsense-rust), Apache-2.0; [license](rust/vendor/realsense-rust/LICENSE) and [upstream record](rust/vendor/realsense-rust/UPSTREAM.md) in that directory. |
@@ -342,8 +342,14 @@ Derived per-face body tissue fields (both arms, both legs and feet, and the
 thoracic/back torso) in `web/inkmap/public/bodies/anatomy/`
 (`mhr-soma-v1.anatomy.bin`, `mhr-soma-v1.anatomy.json`) are computed from
 BodyParts3D 4.0 (`isa_BP3D_4.0_obj_99.zip`, SHA-256
-`40665852c49f218326590e204db91064a1ecfc3c6f8cbd7bbbcaac62c7cd409e`; raw atlas
-meshes are not committed). Cutaneous nerve distances (`dist_to_cutaneous_nerve_01mm`)
+`ac7d9ab0b3d75b4c75445f0f39e3782f309bbb321d2191f449773107ae504793`; raw atlas
+meshes are not committed). The 8 mm derivative in
+`python/tatbot_surface/data/anatomy/fine/` resamples the same source.
+`web/inkmap/tools/build_atlas.ts` uses registered deltoid insertions
+and simplified scapula and sacrum outlines to generate the corresponding
+skin regions in `web/inkmap/public/bodies/mhr-soma-v1.regions.json`.
+
+Cutaneous nerve distances (`dist_to_cutaneous_nerve_01mm`)
 are authored surface-anatomy corridors anchored to those registered BodyParts3D 4.0
 bone landmarks (no third-party nerve meshes, no Share-Alike datasets). Individual
 source element SHA-256 digests are recorded in
@@ -352,7 +358,7 @@ source element SHA-256 digests are recorded in
 
 Required upstream attribution (licence page
 `https://dbarchive.biosciencedbc.jp/en/bodyparts3d/lic.html`, verified
-2026-11-22):
+2026-12-13):
 
 ```text
 BodyParts3D, © The Database Center for Life Science licensed under CC Attribution 4.0 International

@@ -7,7 +7,7 @@ over when it regenerates its URDF. Both use these helpers.
 """
 from __future__ import annotations
 
-DEFAULT_TARGET = "xarm_cube"
+DEFAULT_TARGET = "xarm_hub"
 BEGIN_PREFIX = "  <!-- BEGIN GENERATED WRIST FIDUCIALS"
 END_MARKER = "  <!-- END GENERATED WRIST FIDUCIALS -->"
 

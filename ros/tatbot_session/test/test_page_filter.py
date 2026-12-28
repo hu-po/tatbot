@@ -407,6 +407,38 @@ def test_a_stroke_is_read_while_it_draws_every_stroke_s_for_the_filter_alone(tmp
     tracker._grabber.shutdown(wait=True)
 
 
+def test_a_depth_hold_s_readings_vouch_for_no_stroke_after_it(tmp_path):
+    """The depth hold reads the wrist as a stroke does, under the stroke's own id, to watch for a moved sheet (codex
+    review B6, 2026-12-11). Its accepted frame stood in the stroke's readings after the hold was taken: the stroke
+    then drew with no frame of its own, said one reading taken, and set the wrist's lead (_wrist_led) to its lift,
+    which keeps older overhead exposures from vouching for the next approach. end_hold retires them."""
+    events = []
+    clock = SimpleNamespace(now=lambda: 10.0, utc=lambda: 1e9 + 10.0)
+
+    class Cam:
+        raw_depth, depth_metadata, stamp_ns, capture_timestamps = [np.zeros((4, 4), np.uint16)], {"m": 1}, None, []
+
+    ex = SimpleNamespace(stack={}, _curved=lambda: False, run_dir=tmp_path, overhead_at=0.0, clock=clock,
+                         io=SimpleNamespace(q=np.arange(7.0)), event=lambda kind, text, op_id="": events.append(text),
+                         _followed=lambda: np.eye(3), _timed_moves=lambda since: [], _wrist_led=5.0,
+                         _is_constellation_active=lambda: True)
+    tracker = Tracker(ex, Cam(), None, {"tip_cam_m": [0.0, 0.0, 0.15]}, {"mode": "correct", "stroke_s": 0.5})
+    op = {"id": "s0005", "points_m": [[0.0, 0.0, 0.0], [0.01, 0.0, 0.0]]}
+    tracker.start_stroke(op["id"])   # the hold
+    row = {"fit": "markers", "tip_m": [0.0045, 0.0003, 0.011], "inliers": 5, "rms_m": 0.0008, "accepted": True,
+           "moving": True, "utc": 1e9, "skin_base": [[0.0, 0.0, 0.0]]}
+    u = np.array([0.004, 0.0])
+    tracker._log("s0005-draw-1", "s0005", u, u, 9.6, dict(row), follow=np.eye(3))
+    assert [read.accepted for read in tracker.drawing["s0005"]] == [True]   # it watched the hold
+    tracker.end_hold(op["id"], wait=True)   # the depth taken
+    tracker.start_stroke(op["id"])   # the stroke, with no frame of its own
+    tracker._grab = lambda *a: None
+    tracker.after_lift(op)
+    assert not any("readings while it drew" in text for text in events)
+    assert ex._wrist_led == 5.0
+    tracker._grabber.shutdown(wait=True)
+
+
 def test_a_large_move_two_readings_agree_on_is_taken_whole():
     """The sheet's covariance opens to the jump the two agree on: at open_m alone a 30 mm move was taken 23 mm (sim2
     xarm-mount-shove, 2026-11-12). A small one opens as before."""
@@ -552,4 +584,104 @@ def test_add_with_yaw_does_not_leak_turn_when_held_and_applies_on_confirm():
     assert f_turn.add(10.0, [0.0, 0.0], [0.0, 0.0], True, rms=0.0002, markers=4, yaw=-0.20) == "added"
     assert f_turn.last_turned
     assert f_turn.x[2] == pytest.approx(-0.20, abs=0.02)
+
+
+def test_single_camera_non_moving_add_does_not_corrupt_anchored_sheet_state():
+    """Bug B1 regression: with cameras=1, anchor() grows self.n past CAMERAS, but self._base_n stays CAMERAS;
+    subsequent non-moving add() must not treat anchor columns x[12:14] as a shared stop error and zero them."""
+    f = strokes(held(PageFilter(cameras=1)))
+    shift = slid(0.004, -0.003, 0.02)
+    u, v = np.array([0.003, -0.002]), np.array([-0.004, 0.003])
+    assert f.add(110.0, u, residual(u, shift), rms=0.0005, markers=6) == "held"
+    assert f.add(111.0, v, residual(v, shift), rms=0.0005, markers=6) == "moved"
+    f.anchor(112.0)
+    col = f._anchors[112.0]
+    anchor_before = f.x[col:col + 3].copy()
+    assert np.linalg.norm(anchor_before[:2]) > 0.003
+
+    assert f.add(113.0, u, residual(u, shift), rms=0.0008, markers=5, moving=False) == "added"
+    assert f.stop is None
+    assert np.linalg.norm(f.x[col:col + 2]) > 0.003
+    assert np.allclose(f.x[col:col + 3], anchor_before, atol=1e-3)
+
+    step = slid(0.002, 0.001, 0.01)
+    cov = np.diag([0.0002 ** 2, 0.0002 ** 2, 0.002 ** 2])
+    assert f.between(112.0, 172.0, step, cov) is True
+    total = step @ shift
+    assert np.linalg.norm(f.predict([u])[0][0] - residual(u, total)) < 1e-3
+
+
+def test_drop_anchor_and_window_cap_preserve_remaining_anchors():
+    """Bug B3a: drop_anchor() marginalizes an anchor and shifts later indices; max_anchors drops oldest automatically."""
+    f = strokes(held(PageFilter(max_anchors=2)))
+    f.anchor(100.0)
+    f.anchor(110.0)
+    assert len(f._anchors) == 2 and f.n == f._base_n + 6
+
+    # Adding a third anchor evicts the oldest (100.0) and keeps 110.0, 120.0.
+    f.anchor(120.0)
+    assert sorted(f._anchors) == [110.0, 120.0]
+    assert f.n == f._base_n + 6
+    assert f.drop_anchor(100.0) is False
+
+    # Dropping 110.0 shifts 120.0's column down cleanly; 120.0 still works in between().
+    x120_before = f.x[f._anchors[120.0]:f._anchors[120.0] + 3].copy()
+    assert f.drop_anchor(110.0) is True
+    assert list(f._anchors) == [120.0]
+    assert f.n == f._base_n + 3
+    assert np.allclose(f.x[f._anchors[120.0]:f._anchors[120.0] + 3], x120_before)
+
+    move = slid(0.003, -0.001, 0.01)
+    cov = np.diag([0.0002 ** 2, 0.0002 ** 2, 0.002 ** 2])
+    assert f.between(120.0, 180.0, move, cov) is True
+    u = np.array([0.004, 0.002])
+    assert np.linalg.norm(f.predict([u])[0][0] - residual(u, move)) < 6e-4
+
+
+def test_anchor_and_between_reject_backdated_timestamps():
+    """Bug B3b: anchor(t) and between(t0, t1, ...) reject timestamps preceding self.t without mutating state."""
+    f = strokes(held(PageFilter()))
+    f.anchor(100.0)
+    f.to(120.0)
+    # Re-anchoring an already pinned timestamp is an idempotent no-op.
+    f.anchor(100.0)
+    with pytest.raises(ValueError, match="precedes filter time"):
+        f.anchor(115.0)
+    cov = np.diag([0.0002 ** 2, 0.0002 ** 2, 0.002 ** 2])
+    with pytest.raises(ValueError, match="precedes filter time"):
+        f.between(100.0, 115.0, np.eye(3), cov)
+    assert f.t == 120.0
+
+
+def test_between_gates_outliers_and_validates_inputs():
+    """Bug B3c: between() rejects NIS outliers when gate=True and validates move and cov shapes/PD."""
+    f = strokes(held(PageFilter()))
+    f.anchor(100.0)
+    cov = np.diag([0.0002 ** 2, 0.0002 ** 2, 0.002 ** 2])
+
+    # Input validation errors
+    with pytest.raises(ValueError, match="move"):
+        f.between(100.0, 110.0, np.eye(2), cov)
+    with pytest.raises(ValueError, match="cov"):
+        f.between(100.0, 110.0, np.eye(3), [1e-6, 1e-6])
+    with pytest.raises(ValueError, match="cov"):
+        f.between(100.0, 110.0, np.eye(3), np.eye(2))
+    with pytest.raises(ValueError, match="symmetric"):
+        f.between(100.0, 110.0, np.eye(3), [[1e-6, 1e-7, 0.0], [0.0, 1e-6, 0.0], [0.0, 0.0, 1e-6]])
+    with pytest.raises(ValueError, match="positive definite"):
+        f.between(100.0, 110.0, np.eye(3), [1e-6, 0.0, 1e-6])
+    with pytest.raises(ValueError, match="positive definite"):
+        f.between(100.0, 110.0, np.eye(3), [1e-6, -1e-6, 1e-6])
+    with pytest.raises(ValueError, match="finite"):
+        f.between(100.0, 110.0, np.eye(3), [np.nan, 1e-6, 1e-6])
+
+    # Huge 50 mm jump in 1 s is rejected by the NIS outlier gate; state is unchanged beyond propagation.
+    x_before = f.x.copy()
+    assert f.between(100.0, 101.0, slid(0.050, 0.0, 0.0), cov) is False
+    assert np.allclose(f.x[:3], x_before[:3], atol=1e-12)
+
+    # Disabling gate explicitly allows the update.
+    assert f.between(100.0, 101.0, slid(0.050, 0.0, 0.0), cov, gate=False) is True
+    assert f.x[0] > 0.01
+
 

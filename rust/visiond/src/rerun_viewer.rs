@@ -348,25 +348,25 @@ fn marker_color(fit: bool, accepted: bool) -> [u8; 3] {
 
 /// The tracker overlays drawn on the overhead D555's colour at
 /// `<image>/fiducials/<group>` ([`RerunViewer::log_tracking`]: the
-/// wrist cube's tags, `ee/<target>`; [`RerunViewer::log_target`]: a print's
+/// wrist target's tags, `ee/<target>`; [`RerunViewer::log_target`]: a print's
 /// markers, `print/<pattern>`; [`RerunViewer::log_body`]: the body observer's
 /// 2D skeleton, `body/<body_id>`; [`RerunViewer::log_head`]: the head
 /// observer's 2D landmarks, `head/<head_id>`; [`RerunViewer::log_constellation`]:
 /// the constellation tracker's fiducial stickers, `constellation/<view>`;
 /// [`RerunViewer::log_scene_tags`]: a scene target's — palette, rinse holder or
-/// xArm cube — `<target>`, read by the cockpit itself). The cubes', scene
-/// targets' and constellation's few tags are labelled with their ids alone (a
+/// xArm hub or tool module — `<target>`, read by the cockpit itself). The wrist targets', scene
+/// anchors' and constellation's few tags are labelled with their ids alone (a
 /// target's name beside each overlapped its neighbour's on the cube's adjacent
 /// faces, station 2026-11-09); a print's markers are too many and too small in
 /// that pane to label.
 const OVERHEAD_FIDUCIALS: &str = "fiducials";
-/// The cube's tags the pose was solved from, and those read beside them.
+/// The wrist target's tags the pose was solved from, and those read beside them.
 const EE_TAG_USED: [u8; 3] = [80, 200, 255];
 const EE_TAG_READ: [u8; 3] = [150, 150, 150];
 /// A print's markers, in its outline's colour ([`RerunViewer::log_target`]).
 const PRINT_MARKER: [u8; 3] = [255, 200, 0];
 /// A scene target's tags: the palette's, the rinse holder's and the xArm
-/// cube's ([`RerunViewer::log_scene_tags`]).
+/// hub's and tool module's ([`RerunViewer::log_scene_tags`]).
 #[cfg(feature = "fiducials")]
 const SCENE_TAG: [u8; 3] = [120, 230, 140];
 
@@ -404,7 +404,7 @@ fn json_corners(value: &serde_json::Value) -> Option<Vec<[f32; 2]>> {
         .collect()
 }
 
-/// The wrist cube's tags a tracking pose's overhead colour detections read
+/// The wrist target's tags a tracking pose's overhead colour detections read
 /// (`estimate.detections.overhead_depth_color`: corners in the camera's own
 /// pixels), those it was solved from (`tag_ids`) in [`EE_TAG_USED`].
 fn ee_tag_quads(value: &serde_json::Value, scale: [f32; 2]) -> Vec<Quad> {
@@ -761,11 +761,12 @@ impl RerunViewer {
     /// A scene target's tags (`detections`, the cockpit's own reading of the
     /// overhead colour frame stamped `stamp_ns`, corners in the camera's own
     /// pixels) outlined on that image at `fiducials/<target>`, each labelled
-    /// with its tag id; none read clears them.
+    /// with its tag id and, for a removable tool, its module. None read clears them.
     #[cfg(feature = "fiducials")]
     pub fn log_scene_tags(
         &self,
         target: &str,
+        tool_module: bool,
         stamp_ns: u64,
         detections: &[crate::fiducials::FiducialDetection],
     ) -> Result<()> {
@@ -774,7 +775,8 @@ impl RerunViewer {
                 .iter()
                 .map(|d| {
                     let corners = d.corners_px.map(|[u, v]| [u as f32, v as f32]);
-                    Quad::scaled(corners, scale, SCENE_TAG, Some(d.tag_id.to_string()))
+                    let label = if tool_module { format!("{target} #{}", d.tag_id) } else { d.tag_id.to_string() };
+                    Quad::scaled(corners, scale, SCENE_TAG, Some(label))
                 })
                 .collect()
         })
@@ -2840,15 +2842,12 @@ fn depth_meter(attributes: &BTreeMap<String, String>) -> f32 {
         .unwrap_or(1000.0)
 }
 
-/// The Demo scene's default eye, in its origin frame (`draw/ros/level`: the
-/// arm base, x out to the page, z up), metres: above the operator's side of
-/// the table (the D555's, +y), looking down onto the page, the palette and
-/// the arm. Fixed, because the viewer's own default frames the whole depth
-/// cloud and the room beyond it, and re-frames as the cloud grows. Rig
-/// geometry (2026-10-18): page centre (0.33, 0.05, 0.04), palette (0.31,
-/// 0.30, 0.03), the arm's elbow up to z 0.37.
-const DEMO_EYE: [f32; 3] = [0.44, 0.68, 0.60];
-const DEMO_LOOK_AT: [f32; 3] = [0.24, 0.10, 0.15];
+/// Fixed above the operator side (+y), in the arm base frame, metres.
+/// Frame the stepped table, the arm, the Hero elbow and the top of the
+/// LED panel together. Keep in sync with tatbot_contracts.ros_scene.DEMO_VIEW
+/// so the cap labels use the viewer's projection as the cloud grows.
+const DEMO_EYE: [f32; 3] = [0.45, 0.84, 0.62];
+const DEMO_LOOK_AT: [f32; 3] = [0.35, 0.02, 0.12];
 const _: () = assert!(DEMO_EYE[2] > DEMO_LOOK_AT[2], "the Demo eye looks down");
 
 /// The bridge's status board canvas (`draw/ros/status_board`, x right, y
@@ -2945,30 +2944,8 @@ fn with_property(
     view
 }
 
-/// The Demo tab, laid out top to bottom for the station's 860x1920
-/// portrait window: the status board, the 3D scene in camera world, the
-/// three upright camera panes side by side (D405-1, D405-2 and vertical
-/// D555 RGB), then the horizontal Design map beside temperatures (rpi,
-/// spark, thor, robot). Rust 0.36 cannot select the active tab, so it is
-/// the first one.
-fn demo_tab(properties: &mut Vec<ViewProperty>) -> rerun::blueprint::ContainerLike {
-    use rerun::blueprint::{Horizontal, Spatial2DView, Spatial3DView, TimeSeriesView, Vertical};
-    use rerun::external::re_sdk_types::blueprint::archetypes::{
-        EyeControls3D, PlotLegend, TimeAxis, VisualBounds2D,
-    };
-    use rerun::external::re_sdk_types::blueprint::components::{Corner2D, TimeRange};
-    use rerun::external::re_sdk_types::datatypes::{
-        Range2D, TimeInt, TimeRange as TimeRangeData, TimeRangeBoundary,
-    };
-    // The origin is the bridge's `draw/ros/level`: the arm base's frame
-    // (z up, the table's normal) in camera world, so the table is level on
-    // screen however far the D555 is tilted (38 degrees on the rig; the
-    // camera's own -z is up only for a camera looking straight down). The
-    // cloud and `/world/tracking` reach it through its inverse. The colour
-    // image plane is left out: hung at its image-plane distance it only
-    // hides the scene. So is the depth image, whose colormapped cloud the
-    // RGB one (`cloud/<band>`, `depth_cloud`) replaces; its frustum stays.
-    let scene = Spatial3DView::new("Scene")
+fn rig_scene_view(name: &str) -> rerun::blueprint::Spatial3DView {
+    rerun::blueprint::Spatial3DView::new(name)
         .with_origin("/draw/ros/level")
         .with_contents([
             "/cameras/08_overhead_depth/**",
@@ -2982,11 +2959,41 @@ fn demo_tab(properties: &mut Vec<ViewProperty>) -> rerun::blueprint::ContainerLi
             "/world/tracking/**",
             "- /world/tracking/status/**",
             "- /world/tracking/target/status/**",
-        ]);
-    let eye = EyeControls3D::new()
+        ])
+}
+
+fn rig_scene_eye() -> rerun::external::re_sdk_types::blueprint::archetypes::EyeControls3D {
+    rerun::external::re_sdk_types::blueprint::archetypes::EyeControls3D::new()
         .with_position(DEMO_EYE)
         .with_look_target(DEMO_LOOK_AT)
-        .with_eye_up([0.0, 0.0, 1.0]);
+        .with_eye_up([0.0, 0.0, 1.0])
+}
+
+/// The Demo tab, laid out top to bottom for the station's 860x1920
+/// portrait window: the status board, the 3D scene in camera world, the
+/// three upright camera panes side by side (D405-1, D405-2 and vertical
+/// D555 RGB), then the horizontal Design map beside temperatures (rpi,
+/// spark, thor, robot). Rust 0.36 cannot select the active tab, so it is
+/// the first one.
+fn demo_tab(properties: &mut Vec<ViewProperty>) -> rerun::blueprint::ContainerLike {
+    use rerun::blueprint::{Horizontal, Spatial2DView, TimeSeriesView, Vertical};
+    use rerun::external::re_sdk_types::blueprint::archetypes::{
+        PlotLegend, TimeAxis, VisualBounds2D,
+    };
+    use rerun::external::re_sdk_types::blueprint::components::{Corner2D, TimeRange};
+    use rerun::external::re_sdk_types::datatypes::{
+        Range2D, TimeInt, TimeRange as TimeRangeData, TimeRangeBoundary,
+    };
+    // The origin is the bridge's `draw/ros/level`: the arm base's frame
+    // (z up, the table's normal) in camera world, so the table is level on
+    // screen however far the D555 is tilted (38 degrees on the rig; the
+    // camera's own -z is up only for a camera looking straight down). The
+    // cloud and `/world/tracking` reach it through its inverse. The colour
+    // image plane is left out: hung at its image-plane distance it only
+    // hides the scene. So is the depth image, whose colormapped cloud the
+    // RGB one (`cloud/<band>`, `depth_cloud`) replaces; its frustum stays.
+    let scene = rig_scene_view("Scene");
+    let eye = rig_scene_eye();
     let (x_range, y_range) = STATUS_BOARD_BOUNDS;
     let bounds = VisualBounds2D::new(Range2D {
         x_range: x_range.into(),
@@ -3053,7 +3060,7 @@ fn demo_tab(properties: &mut Vec<ViewProperty>) -> rerun::blueprint::ContainerLi
         portrait.into(),
         landscape.into(),
     ])
-    .with_name("Demo")
+    .with_name("Draw")
     .with_row_shares([DEMO_STATUS_ROW, scene_row, portrait_row, landscape_row])
     .into()
 }
@@ -3132,8 +3139,13 @@ impl FleetBlueprint {
 
 pub fn viewer_blueprint() -> FleetBlueprint {
     use rerun::blueprint::{
-        Blueprint, Grid, Horizontal, Spatial2DView, Spatial3DView, Tabs, TextDocumentView,
-        TextLogView, Vertical,
+        Blueprint, Grid, Horizontal, Spatial2DView, Tabs, TextDocumentView,
+        TextLogView, TimeSeriesView, Vertical,
+    };
+    use rerun::external::re_sdk_types::blueprint::archetypes::TimeAxis;
+    use rerun::external::re_sdk_types::blueprint::components::TimeRange;
+    use rerun::external::re_sdk_types::datatypes::{
+        TimeInt, TimeRange as TimeRangeData, TimeRangeBoundary,
     };
 
     fn view(
@@ -3159,30 +3171,6 @@ pub fn viewer_blueprint() -> FleetBlueprint {
             .with_contents([entity.to_owned(), format!("{entity}/{OVERHEAD_FIDUCIALS}/**")])
             .into()
     };
-    // The bridge's markdown status, beside the Demo tab's board.
-    let session: rerun::blueprint::ContainerLike = Vertical::new(vec![
-        TextDocumentView::new("Status")
-            .with_contents(["/draw/ros/status"])
-            .into(),
-        Spatial3DView::new("Robot + calibrated scene + planned path")
-            .with_contents([
-                "/reconstruction/**",
-                "/robot/**",
-                "/world/**",
-                "/draw/**",
-                "- /draw/preview/**",
-                "- /draw/path",
-                "- /draw/ros/status_board/**",
-                // The live rigid-target outlines are under /world/tracking/target.
-                // Keep them visible beside the calibrated robot.
-                "- /world/tracking/status/**",
-            ])
-            .into(),
-    ])
-    .with_name("Session")
-    .with_row_shares([1.0, 8.0])
-    .into();
-
     // Each wrist camera, by device number, beside its role's dataset views
     // (vision.toml: RealSense 1 is wrist_1, RealSense 2 wrist_2).
     let telemetry: rerun::blueprint::ContainerLike = Grid::new(vec![
@@ -3218,40 +3206,66 @@ pub fn viewer_blueprint() -> FleetBlueprint {
         ),
         overhead_rgb(),
         pinhole_view("Overhead depth", "/cameras/08_overhead_depth/depth"),
+        view(
+            "Ultrasound",
+            ["/draw/ros/ultrasound_picture", "/ultrasound/picture"],
+        ),
+        TimeSeriesView::new("Ultrasound contact")
+            .with_contents(["/draw/ros/ultrasound_contact"])
+            .into(),
     ])
     .with_name("Telemetry")
     .with_grid_columns(4)
     .into();
 
-    let calibration: rerun::blueprint::ContainerLike = Horizontal::new(vec![
-        Spatial3DView::new("Calibration geometry (candidate, not active)")
-            .with_contents([
-                "/world/calibration/**",
-                "/reconstruction/**",
-                "/robot/**",
-                "/calibration/**",
-                "- /world/tracking/**",
+    let mut properties = Vec::new();
+    let window = TimeAxis::new().with_view_range(TimeRange(TimeRangeData {
+        start: TimeRangeBoundary::CursorRelative(TimeInt(-DEMO_WINDOW_S * 1_000_000_000)),
+        end: TimeRangeBoundary::AT_CURSOR,
+    }));
+    let ultrasound: rerun::blueprint::ContainerLike = Horizontal::new(vec![
+        Vertical::new(vec![
+            view(
+                "B-mode",
+                ["/draw/ros/ultrasound_picture", "/ultrasound/picture"],
+            ),
+            with_property(
+                TimeSeriesView::new("Contact").with_contents(["/draw/ros/ultrasound_contact"]),
+                "TimeAxis",
+                &window,
+                &mut properties,
+            ),
+        ])
+        .with_row_shares([3.0, 1.0])
+        .into(),
+        Vertical::new(vec![
+            with_property(
+                rig_scene_view("Ultrasound 3D"),
+                "EyeControls3D",
+                &rig_scene_eye(),
+                &mut properties,
+            ),
+            Horizontal::new(vec![
+                view("Raw lines", ["/ultrasound/lines"]),
+                Vertical::new(vec![
+                    TextDocumentView::new("Settings")
+                        .with_contents(["/ultrasound/settings"])
+                        .into(),
+                    TextLogView::new("Status")
+                        .with_contents(["/ultrasound/status/**"])
+                        .into(),
+                ])
+                .into(),
             ])
             .into(),
-        Grid::new(vec![
-            overhead_rgb(),
-            pinhole_view("Overhead depth", "/cameras/08_overhead_depth/depth"),
-            view("D405-1 RGB", ["cameras/06_realsense1/color"]),
-            view("D405-2 RGB", ["cameras/07_realsense2/color"]),
-            TextLogView::new("Phase, quality + blockers")
-                .with_contents(["/calibration/**", "/session/status/**"])
-                .into(),
         ])
-        .with_name("Calibration evidence")
-        .with_grid_columns(2)
+        .with_row_shares([2.5, 1.5])
         .into(),
     ])
-    .with_name("Calibration")
-    .with_column_shares([1.3, 1.3, 1.0])
+    .with_name("Ultrasound")
+    .with_column_shares([1.2, 1.5])
     .into();
-
-    let mut properties = Vec::new();
-    let root = Tabs::new(vec![demo_tab(&mut properties), session, telemetry, calibration]);
+    let root = Tabs::new(vec![demo_tab(&mut properties), telemetry, ultrasound]);
     FleetBlueprint {
         blueprint: finish(Blueprint::new(root)),
         properties,
@@ -3932,8 +3946,8 @@ mod tests {
                 _ => None,
             })
             .collect();
-        // One eye (Scene); bounds on the Status board and each vertical camera pane.
-        for (property, count) in [("/EyeControls3D", 1), ("/VisualBounds2D", 4)] {
+        // Two eyes (Draw Scene and Ultrasound 3D); bounds on the Status board and each vertical camera pane.
+        for (property, count) in [("/EyeControls3D", 2), ("/VisualBounds2D", 4)] {
             assert_eq!(entities.iter().filter(|e| e.ends_with(property)).count(), count);
         }
     }
@@ -4150,7 +4164,7 @@ mod tests {
                 .map(|child| nodes[child].name.clone().unwrap_or_default())
                 .collect()
         };
-        assert_eq!(names(&root), ["Demo", "Session", "Telemetry", "Calibration"]);
+        assert_eq!(names(&root), ["Draw", "Telemetry", "Ultrasound"]);
         let demo = &nodes[&nodes[&root].children[0]];
         let rows: Vec<&BlueprintNode> = demo.children.iter().map(|c| &nodes[c]).collect();
         assert_eq!(rows.len(), 4);
@@ -4239,16 +4253,48 @@ mod tests {
         assert!(temp.y_range.is_empty(), "temperatures scale to their data");
         assert_eq!(temp.window, [[-600_000_000_000, 0]]);
         assert!(!nodes.values().any(|n| n.name.as_deref() == Some("CPU %")));
-        // The markdown status moved to the Session tab.
-        let session = &nodes[&nodes[&root].children[1]];
-        assert_eq!(nodes[&session.children[0]].query, ["/draw/ros/status"]);
-        // The other tabs keep every overhead pane rooted at its pinhole.
+        // Telemetry keeps every overhead pane rooted at its pinhole.
         let overhead: Vec<&BlueprintNode> = nodes
             .values()
             .filter(|n| n.name.as_deref().is_some_and(|n| n.starts_with("Overhead")))
             .collect();
-        assert_eq!(overhead.len(), 4);
+        assert_eq!(overhead.len(), 2);
         assert!(overhead.iter().all(|n| n.origin.as_deref() == Some(n.query[0].as_str())));
+        let telemetry = &nodes[&nodes[&root].children[1]];
+        assert_eq!(
+            names(&nodes[&root].children[1]),
+            [
+                "D405-1 RGB",
+                "D405-1 depth",
+                "D405-2 RGB",
+                "D405-2 depth",
+                "Overhead RGB",
+                "Overhead depth",
+                "Ultrasound",
+                "Ultrasound contact",
+            ]
+        );
+        assert_eq!(
+            nodes[&telemetry.children[6]].query,
+            ["/draw/ros/ultrasound_picture", "/ultrasound/picture"]
+        );
+        let ultrasound = &nodes[&nodes[&root].children[2]];
+        assert_eq!(ultrasound.name.as_deref(), Some("Ultrasound"));
+        assert_eq!(
+            names(&ultrasound.children[0]),
+            ["B-mode", "Contact"]
+        );
+        let us_scene = &nodes[&nodes[&ultrasound.children[1]].children[0]];
+        assert_eq!(us_scene.name.as_deref(), Some("Ultrasound 3D"));
+        assert_eq!(us_scene.origin.as_deref(), Some("/draw/ros/level"));
+        assert_eq!(us_scene.eye, [DEMO_EYE, DEMO_LOOK_AT, [0.0, 0.0, 1.0]]);
+        for query in [
+            "/cameras/08_overhead_depth/**",
+            "/draw/ros/**",
+            "/world/tracking/**",
+        ] {
+            assert!(us_scene.query.iter().any(|q| q == query), "{query} missing");
+        }
     }
 
     #[test]

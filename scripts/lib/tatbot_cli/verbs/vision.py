@@ -108,10 +108,14 @@ def _target_track_args(p):
       example=('--target', 'paper', '--layout', 'paper-layout.json', '--calibration', 'calibration.json',
                '--connect', 'tcp/127.0.0.1:7447', '--socket', '/tmp/frames.sock', '--output', '/tmp/target.jsonl'))
 def track_target(ctx, ns, rest):
+    import json
     from pathlib import Path
 
-    if ns.target == 'xarm_cube':
-        raise ValueError('track-target requires an independent material target')
+    inv = Path(ctx.path('config/fiducials.json'))
+    targets = json.loads(inv.read_text()).get('targets', {}) if inv.is_file() else {}
+    if (targets.get(ns.target) or {}).get('role') == 'rigid_ee':
+        raise ValueError('track-target requires an independent material target, not an arm\'s wrist tags '
+                         '(the trackd fleet service tracks those)')
     if Path(ns.output).resolve().is_relative_to(ctx.repo.resolve()):
         raise ValueError('target estimates must be written outside the source tree')
     return sh(ctx, 'scripts/vision_track_target.sh', '--target', ns.target, '--wrist-layout', ns.layout,

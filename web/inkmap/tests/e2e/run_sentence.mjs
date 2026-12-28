@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 
 const host = "127.0.0.1";
-const scripts = ["sentence", "project", "editor", "layout", "placement-fixes", "art", "fit", "anatomy", "render", "stroke-episode", "tissue", "pose-replay"];
+const scripts = ["studio", "stroke-episode"];
 
 async function waitForServer(server, url) {
   let log = "";

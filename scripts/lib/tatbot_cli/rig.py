@@ -52,8 +52,9 @@ ROUTER_KEY = "zenohd"
 # What a window node runs at wake; station/bin/station-launch opens the same at boot. No --restart: a
 # running window stays up without restarting (and --fullscreen brings it to the front), so a wake on an awake
 # rig does not replay the hub's buffer into it.
-WINDOW_OPEN = ("--memory-limit", "4GB", "--fullscreen")
-WINDOW_UNIT = "tatbot-viewer-window.service"  # scripts/vision/rerun_session.sh VIEWER_WINDOW_UNIT
+WINDOW_OPEN = ("--memory-limit", "3GB", "--fullscreen")
+# systemd-run names this VIEWER_WINDOW_UNIT (tatbot-viewer-window); systemctl's Id carries .service.
+WINDOW_UNIT = "tatbot-viewer-window.service"
 # The ROS 2 drawing stack (tatbot_cli.tatbot_ros.UNITS): `tatbot ros up|down` own it, sleep never does.
 DRAWING_STACK = ("tatbot-ros-router.service", "tatbot-ros.service")
 

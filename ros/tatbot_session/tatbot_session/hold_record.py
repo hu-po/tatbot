@@ -39,12 +39,14 @@ def _save(path, patch, surface, tip, turn, fit, context=None):
     if surface is not None:
         field = surface.height
         arrays.update(extent_m=field.extent, coeffs=field.coeffs, stiffness=field.stiffness)
+        if field.support_extent is not None:
+            arrays["support_extent_m"] = field.support_extent
         if turn is not None:
             arrays["camera_tilt_rad"] = np.asarray(turn)
         # Preserve extent membership exactly. One changed sample can move the index of
         # every point in skin_gap's 200-point subsample even at micrometre resolution.
         local = curved._local(surface.base, curved.untilt(surface.base, patch, tip, turn))
-        extent = np.asarray(surface.height.extent)
+        extent = np.asarray(field.measured_extent)
         near = np.any(np.minimum(abs(local[:, :2] - extent[:2]), abs(local[:, :2] - extent[2:])) < RESOLUTION_M, axis=1)
         if near.any():
             arrays.update(edge_index=np.flatnonzero(near), edge_base_m=patch[near])

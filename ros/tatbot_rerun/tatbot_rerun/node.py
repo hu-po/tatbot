@@ -3,9 +3,10 @@
 Under draw/ros/, in `world` (the overhead camera's colour optical frame): the robot (each visual of the ros-stack run's
 robot_description.urdf, world_from_link from tf on a timer, a link again when it moved), each arm's tip trail (tf on a
 timer, never the 400 Hz /joint_states), the run's strokes (planned, done, current) in 3D and on the design map
-(draw/ros/design, in the print's mm, over the print they are drawn on), the page, a nominal table and `level` (the arm
+(draw/ros/design, in the print's mm, over the print they are drawn on), the page, the overhead assembly, the table and `level` (the arm
 base, z up: the Demo 3D view's origin), the palette and caps, each arm's wrist D405 cloud from the tatbot bus, the
-status board (draw/ros/status_board, tatbot_contracts.ros_status), its card (draw/ros/status) and events.
+status board (draw/ros/status_board, tatbot_contracts.ros_status), its card (draw/ros/status) and events, and the
+ultrasound probe's picture on its scanned field with the compounded sweep (tatbot_rerun.ultrasound).
 
 On restart or bag replay, ros_scene reads planned strokes from the program and measured strokes from ledger rows due
 on the node clock. Draw feedback supplies the current stroke. Wrist frames arrive separately on the tatbot bus.
@@ -13,12 +14,18 @@ A display handler logs its first error. A bridge that cannot start idles. If its
 so launch can respawn it with a fresh connection. The stream opens only through
 $TATBOT_REPO/scripts/lib/tatbot_rerun.py start() (scripts/check rerun-caps); never a viewer.
 
-Parameters (strings; '' = stack.yaml / the fleet viewer): config, arms, max_hz, connect, output.
+Parameters (strings; '' = stack.yaml / the fleet viewer): config, arms, max_hz, connect, output, bus: the tatbot
+bus for the wrist feeds and the kiosk ('' = the fleet's router, `off` = none: a replay or mock run on another host
+never publishes into the station's kiosk, or a tcp/<host>:<port> endpoint), and replay (`true` while a run's bag is
+played into it, `tatbot ros replay`): it also draws the bag's overhead pictures (names.OVERHEAD_IMAGE_TOPIC, at
+draw/ros/overhead_picture, which the live viewer already has from the cameras) and rebuilds the ultrasound picture
+from its raw lines, which bags keep instead.
 """
 from __future__ import annotations
 
 import functools
 import json
+import os
 import sys
 import threading
 from collections import Counter, deque
@@ -29,15 +36,20 @@ import rclpy.executors
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
+from sensor_msgs.msg import CompressedImage
 from tatbot_bridge import stack
 from tatbot_contracts import kiosk_scene
 from tatbot_contracts import ros_scene as scene
 from tatbot_contracts import ros_status as status
 from tatbot_description import names, repo_root
-from tatbot_description.transforms import quat_matrix
+from tatbot_description.lifecycle import run_until_stopped
+from tatbot_description.transforms import matrix_quat, quat_matrix
 from tatbot_interfaces.action import Draw
 from tatbot_interfaces.msg import Event, Page, SafetyState
 from tf2_ros import Buffer, TransformException, TransformListener
+
+from tatbot_rerun.splats import SplatBridge
+from tatbot_rerun.ultrasound import UltrasoundView
 
 ROOT = "draw/ros"
 PAGE_QOS = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
@@ -50,6 +62,42 @@ LAYERS = RUN_LAYERS | {"page", "table", "palette"}
 PLAN_STATIC = ("design/page", "design/planned", "design/frame",
                "design/constellation", "design/constellation/id", "strokes/planned")
 KEYFRAME_S = 60.0   # every layer and link again this often: a viewer joining the hub's buffer late still gets them
+WRIST_STATE_MAX_AGE_S = 86400.0
+
+
+def _load_wrist_state(path, connect: str | None, hub: str | None, *, now_s: float) -> dict[str, dict]:
+    """Restore per-arm wrist timestamps persisted for the same hub instance so a bridge restart
+    does not report 'wrist: no frame yet' while the hub still holds the previous bridge's cloud."""
+    if not connect:
+        return {}
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict) or data.get("connect") != connect or data.get("hub") != hub:
+        return {}
+    arms = data.get("arms")
+    if not isinstance(arms, dict):
+        return {}
+    restored = {}
+    for arm, row in arms.items():
+        if (isinstance(row, dict) and isinstance(row.get("t"), (int, float))
+                and 0.0 <= now_s - float(row["t"]) < WRIST_STATE_MAX_AGE_S):
+            restored[str(arm)] = {"t": float(row["t"]), "latest": bool(row.get("latest", False))}
+    return restored
+
+
+def _save_wrist_state(path, connect: str | None, hub: str | None, wrist: dict[str, dict]) -> None:
+    """Persist per-arm wrist timestamps atomically next to rerun-statics.json."""
+    if not connect:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({"connect": connect, "hub": hub, "arms": wrist}, sort_keys=True))
+        tmp.replace(path)
+    except OSError:
+        return
 
 
 def rerun_helper():
@@ -80,7 +128,7 @@ def shown(handler):
     def run(self, *args, **kwargs):
         try:
             return handler(self, *args, **kwargs)
-        except Exception as error:  # noqa: BLE001
+        except Exception as error:
             if handler.__name__ not in self.failed:
                 self.failed.add(handler.__name__)
                 self.get_logger().warning(f"{handler.__name__}: {error!r} (logged once; display only)")
@@ -91,7 +139,9 @@ def shown(handler):
 class RerunBridge(Node):
     def __init__(self):
         super().__init__(names.RERUN_NODE, start_parameter_services=False)   # six services fewer in each wait
-        param = stack.string_parameters(self, ("config", "arms", "max_hz", "connect", "output"))
+        param = stack.string_parameters(self, ("config", "arms", "max_hz", "connect", "output", "bus", "replay"))
+        self.replay = param["replay"].lower() == "true"
+        self.bus, self.bus_choice = None, param["bus"]
         self.stack, self.config_dir = stack.load(param["config"]), stack.stack_path(param["config"]).parent
         self.arms = stack.arms(param["arms"], self.stack)
         hz = float(param["max_hz"] or self.stack.get("rerun", {}).get("max_hz", 20))
@@ -109,8 +159,15 @@ class RerunBridge(Node):
                                 recording_id=self.tr.STANDING_RECORDING, view_coordinates=False)
         if connect:
             self.tr.watch_sink(self.get_logger().warning)
+        self.connect = connect
         self.paths = {arm: scene.TipPath() for arm in self.arms}
-        self.failed, self.dirty, self.logged, self.poses, self.safety, self.wrist = set(), set(LAYERS), {}, {}, {}, {}
+        self.wrist_state_path = self.log_root / "rerun-wrist.json"
+        restored_wrist = _load_wrist_state(
+            self.wrist_state_path, connect, self.tr.hub_instance(connect), now_s=self._now_s()
+        )
+        self.failed, self.dirty, self.logged, self.poses, self.safety, self.wrist = (
+            set(), set(LAYERS), {}, {}, {}, restored_wrist
+        )
         self.page_msg = self.run = self.feedback = self.surface = self.palette = self.caps = self.highlight = None
         self.frame = self.tip_mm = None   # the design map's frame and last visible tip position
         self.base_from_rinse = None   # holder pose from the last fix that placed it
@@ -126,6 +183,10 @@ class RerunBridge(Node):
         self.create_subscription(SafetyState, names.SAFETY_TOPIC, self._on_safety, 10)
         # Draw feedback, passively: the action's own feedback topic, never an action client
         self.create_subscription(Draw.Impl.FeedbackMessage, f"{names.DRAW_ACTION}/_action/feedback", self._on_feedback, 10)
+        self.splats = SplatBridge(self)                # page-frame transient splat cloud for the kiosk
+        self.ultrasound = UltrasoundView(self, ROOT, rebuild=self.replay)   # the probe's picture, when there is one
+        if self.replay:
+            self.create_subscription(CompressedImage, names.OVERHEAD_IMAGE_TOPIC, self._on_overhead, 2)
         self.statics = self.tr.HubStatics(self.log_root / "rerun-statics.json", connect)
         robot = self.config_dir / "robot_description.urdf"
         self.links = self._meshes(f"{ROOT}/robot", scene.urdf_visuals, robot, packages=share)
@@ -133,8 +194,17 @@ class RerunBridge(Node):
         self.create_timer(1.0 / hz, self._on_tip)
         self.create_timer(1.0 / float(self.stack.get("rerun", {}).get("robot_hz", 12)), self._on_robot)
         self.create_timer(0.5, self._on_tick)
-        threading.Thread(target=self._open_wrist, daemon=True).start()
+        if self.bus_choice != "off":
+            threading.Thread(target=self._open_wrist, daemon=True).start()
         self.get_logger().info(f"rerun: {connect or param['output']} at <= {hz:g} Hz under {ROOT}/")
+
+    @shown
+    def _on_overhead(self, msg: CompressedImage):
+        """A replayed overhead picture, at its exposure on the timeline."""
+        if msg.format != "jpeg":
+            return
+        self.tr.set_capture_time(Time.from_msg(msg.header.stamp).nanoseconds)
+        self.rr.log(f"{ROOT}/overhead_picture", self.rr.EncodedImage(contents=bytes(msg.data), media_type="image/jpeg"))
 
     def _now_s(self) -> float:
         return self.get_clock().now().nanoseconds / 1e9
@@ -512,6 +582,30 @@ class RerunBridge(Node):
             self.rr.log(f"{ROOT}/page/constellation", self.rr.Clear(recursive=False))
 
     @shown
+    def _log_overhead(self, world_from_base):
+        """The colour optical frame is world. The children of level use arm-base coordinates."""
+        from tatbot_contracts.overhead import SCENE, placed
+        from tatbot_motion.collision import keepouts_spec
+
+        root = f"{ROOT}/level/overhead"
+        self.rr.log(root, self.rr.Clear(recursive=True), static=True)
+        measured = self._measured_table()
+        # Sim can use the arm base itself as world when the tracker has no optical registration.
+        optical = None if np.allclose(world_from_base, np.eye(4)) else np.linalg.inv(world_from_base)
+        path = keepouts_spec(self.stack) or SCENE
+        for part, pose in placed(self.repo, optical, boom=measured, table=measured, path=path):
+            color = [round(255 * c) for c in part["rgba"]]
+            args = {"centers": [pose[:3, 3]], "quaternions": [matrix_quat(pose)], "colors": [color]}
+            if part["kind"] == "box":
+                obj = self.rr.Boxes3D(sizes=[part["size_m"]], fill_mode="solid", **args)
+            else:
+                obj = self.rr.Cylinders3D(lengths=[part["height_m"]], radii=[part["radius_m"]], **args)
+            self.rr.log(f"{root}/{part['id']}", obj, static=True)
+
+    def _measured_table(self):
+        return self.stack.get("hardware") != "sim" or bool(self.stack.get("keepouts"))
+
+    @shown
     def _log_table(self):
         # the nominal table; draw/ros/level (static, logged when the base moved): the base frame with z up, the Demo
         # 3D view's origin, so the table is level on screen whichever way the camera looks
@@ -522,6 +616,10 @@ class RerunBridge(Node):
             self.logged["level"] = base
             self._pose(f"{ROOT}/level", base, static=True)
             self.rr.log(f"{ROOT}/level", self.rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
+            self._log_overhead(base)
+        if self._measured_table():
+            self.rr.log(f"{ROOT}/table", self.rr.Clear(recursive=True), static=True)
+            return True
         self.rr.log(f"{ROOT}/table", self.rr.LineStrips3D(
             [scene.transform(base, line) for line in scene.table_grid()], colors=[(150, 150, 150, 70)], radii=0.0002),
             static=True)
@@ -594,12 +692,17 @@ class RerunBridge(Node):
                 "" if cam["role"] == named else "_" + cam["role"].removeprefix("wrist_")))
                 for arm in self.arms for cam in wrist_cameras.mounted_for_arm(self.repo, arm)}
             self.limits = {key: self.tr.RateLimiter(1.0) for key in feeds}
-            self.bus = stack.open_bus(stack.bus_endpoint())
+            self.bus = stack.open_bus(self.bus_choice or stack.bus_endpoint())
             self._open_kiosk_publishers()
             self.wrist_subs = [self.bus.declare_subscriber(key, functools.partial(self._on_wrist, key, *feed))
                                for key, feed in feeds.items()]
-        except Exception as error:  # noqa: BLE001
+        except Exception as error:
             self._wrist_off(error)
+
+    def destroy_node(self):
+        if self.bus is not None:
+            self.bus.close()               # a frame arriving on its threads when Python ends aborts the process
+        return super().destroy_node()
 
     def _open_kiosk_publishers(self):
         import zenoh
@@ -607,6 +710,7 @@ class RerunBridge(Node):
         opts = {"congestion_control": zenoh.CongestionControl.DROP, "priority": zenoh.Priority.DATA_LOW, "express": True}
         self.kiosk_plan_pub = self.bus.declare_publisher(kiosk_scene.PLAN_TOPIC, **opts)
         self.kiosk_frame_pub = self.bus.declare_publisher(kiosk_scene.FRAME_TOPIC, **opts)
+        self.splats.attach_bus(self.bus, _decode_jpeg)
 
     @shown
     def _publish_kiosk_plan(self, now: float):
@@ -625,10 +729,13 @@ class RerunBridge(Node):
         if not changed and (now - getattr(self, "kiosk_plan_at", 0.0)) < 5.0:
             return
         if changed:
+            prev_run = (getattr(self, "kiosk_plan_sig", None) or (None,))[0]
             self.kiosk_plan_ver = getattr(self, "kiosk_plan_ver", 0) + 1
             self.kiosk_plan_sig = sig
             if hasattr(self, "kiosk_trail"):
                 self.kiosk_trail.clear()
+            if sig[0] != prev_run and getattr(self, "splats", None) is not None:
+                self.splats.reset()
         self.kiosk_plan_at = now
         msg = kiosk_scene.build_plan_message(
             version=max(1, getattr(self, "kiosk_plan_ver", 1)),
@@ -713,9 +820,15 @@ class RerunBridge(Node):
             for index, (points, colors, radius) in enumerate(frame["bands"]):
                 self.rr.log(f"{ROOT}/{arm}/{entity}/cloud/{index}",
                             self.rr.Points3D(points, colors=colors, radii=radius))
+            self.splats.ingest_wrist_cloud(
+                frame["points"], frame["colors"], pose, self._page_pose(), frame["stamp_ns"] / 1e9
+            )
             if entity == "wrist_d405":
                 self.wrist[arm] = {"t": frame["stamp_ns"] / 1e9, "latest": latest}
-        except Exception as error:  # noqa: BLE001
+                _save_wrist_state(
+                    self.wrist_state_path, self.connect, self.tr.hub_instance(self.connect), self.wrist
+                )
+        except Exception as error:
             self._wrist_off(error)
 
 
@@ -734,15 +847,9 @@ def main(argv=None) -> int:
     rclpy.init(args=argv if argv is not None else sys.argv)
     try:
         node = RerunBridge()
-    except Exception as error:  # noqa: BLE001  (no SDK or no sink: say so once and idle, so nothing respawns it)
+    except Exception as error:
         node = Node(f"{names.RERUN_NODE}_idle")
         node.get_logger().error(f"tatbot_rerun not started: {type(error).__name__}: {error} (display only; the stack "
                                 "runs on without it)")
-    try:
-        rclpy.spin(node)
-    except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
-        pass
-    finally:
-        node.destroy_node()
-        rclpy.try_shutdown()
+    run_until_stopped(lambda: rclpy.spin(node), node.destroy_node)
     return 0

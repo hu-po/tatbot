@@ -51,6 +51,7 @@ from body_anatomy_leg import (  # noqa: E402
 )
 from body_anatomy_mesh import (  # noqa: E402
     RayBVH,
+    SkinDistance,
     TriMesh,
     face_geometry,
     parse_obj_text,
@@ -71,6 +72,7 @@ from body_anatomy_nerves import (  # noqa: E402
     evaluate_corridors_on_points,
 )
 from body_anatomy_reg import (  # noqa: E402
+    _contain_distal_soft_tissue,
     _map_arm_1a,
     contain_bone_inside_skin,
     contain_soft_tissue_inside_skin,
@@ -95,6 +97,7 @@ from tatbot_surface.anatomy import (  # noqa: E402
     FLAG_INTEROSSEOUS_GAP,
     FLAG_LOW_CONFIDENCE,
     FLAG_SUPERFICIAL_VEIN_VALID,
+    RECORD_DTYPE,
     default_anatomy_manifest,
     load_anatomy_field,
 )
@@ -514,7 +517,7 @@ def test_committed_arm_asset_honest_error_and_notices():
         assert field.validation["sides"][side]["bone_containment"]["verts_outside_skin_after"] == 0
         soft_c = field.validation["sides"][side]["soft_tissue_containment"]
         assert soft_c["anconeus"]["outside_after"] == 0
-        assert soft_c["posterior_soft_tissue_outside_after"] == 0
+        assert soft_c["distal_soft_tissue_outside_after"] == 0
         assert field.validation["leg_sides"][side]["bone_containment"]["verts_outside_skin_after"] == 0
         assert field.validation["leg_sides"][side]["missing_heldout_slices"] == []
         assert segments["toes"][side]["evaluation_kind"] == "skin_derived_proxy"
@@ -995,8 +998,10 @@ def test_proximal_arm_records_match_pre_pronation_bake():
     records = np.frombuffer(manifest.with_suffix(".bin").read_bytes(), dtype="V10")
     proximal = {"shoulder_cap", "bicep", "tricep", "elbow", "elbow_ditch"}
     mask = [code >= 0 and regions["sites"][code // 4] in proximal for code in regions["faces"]]
-    # All ten bytes in canonical face order from the pre-pronation field.
-    assert hashlib.sha256(records[mask].tobytes()).hexdigest() == "8b7487f803a4408d4c29707f07876530c17ffe6a7e639421874627208cff387c"
+    # Project the pre-pronation field onto the retained arm domain. The 61
+    # axillary faces previously labelled shoulder or tricep are now ungraded.
+    assert sum(mask) == 1_648
+    assert hashlib.sha256(records[mask].tobytes()).hexdigest() == "7881a9ed9f76f15845d77bbab94baa112454de7dcf910d523d6fcb6c8d5e2512"
 
 
 def test_original_protruding_cohort_stays_in_correction_across_zone_boundary():
@@ -1336,15 +1341,28 @@ def test_shared_corridor_trunk_defined_once_with_unique_anchor_distance():
         )
 
 
-def test_all_14336_arm_records_remain_byte_identical_across_leg_torso_rebakes():
-    """All 14,336 arm face records (<HHHBBH, all 10 bytes including nerve bits) stay byte-identical."""
+def test_all_retained_arm_records_remain_byte_identical_across_leg_torso_rebakes():
+    """Pin all arm records and isolate pre-correction bone and nerve bytes."""
     manifest = default_anatomy_manifest(REPO)
     regions = json.loads((manifest.parent.parent / "mhr-soma-v1.regions.json").read_bytes())
     records = np.frombuffer(manifest.with_suffix(".bin").read_bytes(), dtype="V10")
     arm_set = set(ARM_SITES)
     mask = np.array([code >= 0 and regions["sites"][code // 4] in arm_set for code in regions["faces"]], dtype=bool)
-    assert int(mask.sum()) == 14_336
-    assert hashlib.sha256(records[mask].tobytes()).hexdigest() == "19a68b54e45a730a00639496f920f91b91edb5ecf3a5b5cded3fff8cbd59b20f"
+    assert int(mask.sum()) == 14_275
+    assert hashlib.sha256(records[mask].tobytes()).hexdigest() == "eac44072900843c27ac8203cd044f75004f01a1e85accf41274c6949f5db79e8"
+    # Before distal containment, mask only the two revisable estimates
+    # and backing validity. Everything else across the whole field must match.
+    distal = np.array([code >= 0 and regions["sites"][code // 4] in DISTAL_ARM_NERVE_SITES for code in regions["faces"]])
+    stable = records.view(RECORD_DTYPE).copy()
+    stable["backing_class"][distal] = 0
+    stable["dist_to_superficial_vein_01mm"][distal] = 0
+    stable["flags"][distal] &= 255 ^ FLAG_BACKING_CLASS_VALID
+    assert hashlib.sha256(stable.tobytes()).hexdigest() == "c482e284f31c3464017dd74c45964091b5e5b3ad0b2b0e00794ee9756229b8f2"
+    axilla = np.array([code >= 0 and regions["sites"][code // 4] == "armpit" for code in regions["faces"]])
+    assert int(axilla.sum()) == 61
+    assert not load_anatomy_field(manifest).mapped[axilla].any()
+    ids = np.flatnonzero(mask | axilla).astype("<i4")
+    assert hashlib.sha256(ids.tobytes()).hexdigest() == "6ec34eeb64efbb57942b484f5f803eeabdb6a262ebb9b8179db8d3bc1c58f03b"
 
 
 def test_committed_cutaneous_nerves_authored_prior_corridors_and_confidence():
@@ -1560,3 +1578,125 @@ def test_committed_torso_ray_guard_witnesses():
     # This lateral rib was accepted by the old ratio guard. Its displacement
     # is 25.79% of the skin thickness, just beyond the torso cutoff.
     assert field.face(5935).nearest_bone_fallback
+
+
+def _skin_box(extent=(60.0, 10.0, 10.0)):
+    vertices = np.array(
+        [
+            [-1, -1, -1],
+            [1, -1, -1],
+            [1, 1, -1],
+            [-1, 1, -1],
+            [-1, -1, 1],
+            [1, -1, 1],
+            [1, 1, 1],
+            [-1, 1, 1],
+        ]
+    ) * np.array(extent, dtype=float)
+    faces = np.array(
+        [
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [1, 2, 6],
+            [1, 6, 5],
+            [2, 3, 7],
+            [2, 7, 6],
+            [3, 0, 4],
+            [3, 4, 7],
+        ]
+    )
+    return TriMesh(vertices, faces)
+
+
+def test_signed_skin_distance_handles_face_edge_corner_and_large_triangles():
+    index = SkinDistance(_skin_box())
+    points = np.array(
+        [
+            [0.0, 9.0, 1.0],
+            [0.0, 10.0, 0.0],
+            [0.0, -12.0, 1.0],
+            [0.0, 13.0, -14.0],
+            [62.0, 13.0, 16.0],
+        ]
+    )
+    depth, normal = index.query(points)
+    np.testing.assert_allclose(depth, [1.0, 0.0, -2.0, -5.0, -7.0], atol=1e-10)
+    np.testing.assert_allclose(
+        normal,
+        [
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.6, -0.8],
+            [2.0 / 7, 3.0 / 7, 6.0 / 7],
+        ],
+        atol=1e-10,
+    )
+    assert index.query(points[:0])[1].shape == (0, 3)
+    with pytest.raises(ValueError, match="nondegenerate"):
+        SkinDistance(TriMesh(points, np.array([[0, 1, 1]])))
+
+
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_distal_tissues_share_one_correction_on_all_sides(sign):
+    # The anterior thenar and lateral retinaculum used to miss the posterior mask.
+    skin = _skin_box()
+    bone = _skin_box((50.0, 1.0, 1.0))
+    bone_before = bone.vertices.copy()
+    vertices = np.array(
+        [
+            [20.0, -13.0, 0.0],
+            [21.0, -12.0, 0.0],
+            [20.0, -12.0, 1.0],
+            [-55.0, -13.0, 0.0],
+            [-54.0, -13.0, 0.0],
+            [-54.0, -13.0, 1.0],
+        ]
+    )
+    vertices[:, 0] *= sign
+    anterior = TriMesh(vertices, np.array([[0, 1, 2], [3, 4, 5]]))
+    lateral = anterior.copy_with_vertices(vertices[:, [0, 2, 1]])
+    tissues, vein, stats = _contain_distal_soft_tissue(
+        {"thenar": anterior, "retinaculum": lateral},
+        anterior,
+        skin,
+        {"ulna": bone},
+        x_elbow=15.0,
+        sign=sign,
+    )
+    np.testing.assert_array_equal(bone.vertices, bone_before)
+    np.testing.assert_allclose(tissues["thenar"].vertices, vein.vertices, atol=1e-10)
+    for name, original in [("thenar", anterior), ("retinaculum", lateral)]:
+        mesh = tissues[name]
+        np.testing.assert_array_equal(mesh.faces, original.faces)
+        np.testing.assert_array_equal(mesh.vertices[3:], original.vertices[3:])
+        assert (SkinDistance(skin).query(mesh.vertices[:3])[0] > 0.0).all()
+        assert stats[name]["outside_before"] == 3
+        assert stats[name]["outside_after"] == 0
+    assert stats["veins"]["outside_before"] == 3
+    assert stats["distal_soft_tissue_outside_after"] == 0
+
+
+def test_committed_distal_arm_prior_reports_full_scope_and_remaining_distortion():
+    field = load_anatomy_field(default_anatomy_manifest(REPO))
+    prior = field.validation["distal_arm_soft_tissue"]
+    assert prior["confidence"] == "low" and prior["is_measurement"] is False
+    assert set(prior["sites"]) == set(DISTAL_ARM_NERVE_SITES)
+    assert set(prior["fields"]) == {"backing_class", "dist_to_superficial_vein_01mm"}
+    for side in ("right", "left"):
+        report = field.validation["sides"][side]["soft_tissue_containment"]
+        assert report["distal_vertices"] > 75_000
+        assert report["distal_soft_tissue_outside_before"] > 9_000
+        assert report["distal_soft_tissue_outside_after"] == 0
+        assert report["below_target_after"] > 0
+        for group in ("thenar", "retinaculum", "forearm_extrinsic", "veins"):
+            assert report[group]["outside_before"] > 0 and report[group]["outside_after"] == 0
+            assert report[group]["max_shift_mm"] > 0
+        geometry = report["facet_distortion_vs_tps"]
+        assert geometry["triangles"] > 100_000
+        assert geometry["normal_turn_over_90_deg"] < 150
+        assert geometry["area_ratio_p05_median_p95"][0] > .45

@@ -19,7 +19,7 @@ from tatbot_contracts.body import (
 )
 
 from tatbot_cli import EXIT_OK, EXIT_USAGE
-from tatbot_cli.registry import OFFLINE, verb
+from tatbot_cli.registry import OFFLINE, Plan, verb
 
 DOC = "docs/architecture.md#body-cache-verification"
 
@@ -164,3 +164,111 @@ def body_audit(ctx, ns, rest):
     except BodyCacheError as exc:
         return _refuse(ctx, "audit", exc, spec_path=spec_path, data_root=cache_dir)
     return EXIT_OK
+
+
+def _pose_synth_args(parser) -> None:
+    query = parser.add_mutually_exclusive_group(required=True)
+    query.add_argument("--view", help="view with its spot and candidate poses, e.g. ultrasound.thyroid")
+    query.add_argument("--target", help="target anatomical region (e.g. forearm.outer.left, forearm.inner)")
+    parser.add_argument(
+        "--provider",
+        default="auto",
+        choices=("auto", "claude", "codex", "gemini", "agy", "command", "heuristic"),
+        help="agent backend (default: auto-detect local subscription CLI, fallback to heuristic)",
+    )
+    parser.add_argument("--model", default=None, help="optional model override for the CLI agent")
+    parser.add_argument("--agent-cmd", default=None, help="shell command template when --provider=command")
+    parser.add_argument("--poses", nargs="+", default=None, help="optional subset of catalog pose_ids to search")
+    parser.add_argument("--max-rounds", type=int, default=5, help="maximum Generator-Critic rounds")
+    parser.add_argument("--spacing-m", type=float, default=0.015, help="contact sample spacing in metres")
+    parser.add_argument("--no-exposure", action="store_true", help="skip Stage 2 lowered-stroke exposure check")
+    parser.add_argument("--no-backtrack", action="store_true", help="disable bounded numeric exposure backtracking")
+    parser.add_argument("--out", default=None, help="output directory for trace.json and contact sheets")
+
+
+@verb(
+    effects=("read_files", "write_files"),
+    visibility="public",
+    output="json",
+    noun="body",
+    verb="pose-synth",
+    tier=OFFLINE,
+    summary="run the Generator-Critic-Orchestrator pose synthesis and exposure-backtracking loop on SOMA",
+    args=_pose_synth_args,
+    example=("--target", "forearm.inner", "--provider", "heuristic"),
+    doc=DOC,
+    audience="primary",
+    disposition="offline SOMA pose authoring, visual critique, and stroke-exposure backtracking loop",
+    wraps=("scripts/pose_synth.py",),
+)
+def body_pose_synth(ctx, ns, rest):
+    cmd = [
+        "uv",
+        "run",
+        "--project",
+        ctx.path("python/tatbot_sim2"),
+        "--extra",
+        "viz",
+        "python3",
+        ctx.path("scripts/pose_synth.py"),
+        "--view" if ns.view else "--target",
+        ns.view or ns.target,
+        "--provider",
+        ns.provider,
+        "--max-rounds",
+        str(ns.max_rounds),
+        "--spacing-m",
+        str(ns.spacing_m),
+    ]
+    if ns.model:
+        cmd.extend(["--model", ns.model])
+    if ns.agent_cmd:
+        cmd.extend(["--agent-cmd", ns.agent_cmd])
+    if ns.poses:
+        cmd.extend(["--poses", *ns.poses])
+    if ns.no_exposure:
+        cmd.append("--no-exposure")
+    if ns.no_backtrack:
+        cmd.append("--no-backtrack")
+    if ns.out:
+        cmd.extend(["--out", ns.out])
+    if ctx.json:
+        cmd.append("--json")
+    cmd.extend(rest)
+    return Plan(argv=cmd)
+
+
+def _gown_args(parser) -> None:
+    parser.add_argument("--body", action="append", help="catalog body, repeatable (default: every body)")
+    parser.add_argument("--pose", action="append", help="catalog pose, repeatable (default: every one)")
+    parser.add_argument("--again", action="store_true", help="simulate gowns that are already saved too")
+    parser.add_argument("--pictures", default=None, help="write a picture of each gown it makes to this directory")
+    parser.add_argument("--jobs", type=int, default=None, help="gowns at a time (default: a quarter of the cores)")
+
+
+@verb(
+    effects=("read_files", "write_files"),
+    visibility="public",
+    noun="body",
+    verb="gown",
+    tier=OFFLINE,
+    summary="simulate and save the hospital gowns the simulated bodies wear, for new or edited poses and bodies",
+    args=_gown_args,
+    example=("--body", "reference", "--pose", "supine", "--pictures", "/tmp/gowns"),
+    doc="docs/sim2/bodies.md#hospital-gown",
+    disposition="cloth is simulated once per body and pose; episodes only read and cut the saved gown",
+    wraps=("python/tatbot_sim2/bake_env/bake_gowns.py",),
+)
+def body_gown(ctx, ns, rest):
+    cmd = ["uv", "run", "--locked", "--project", ctx.path("python/tatbot_sim2"), "python",
+           ctx.path("python/tatbot_sim2/bake_env/bake_gowns.py")]
+    for flag, values in (("--body", ns.body), ("--pose", ns.pose)):
+        for value in values or ():
+            cmd.extend([flag, value])
+    if ns.again:
+        cmd.append("--again")
+    if ns.pictures:
+        cmd.extend(["--pictures", ns.pictures])
+    if ns.jobs:
+        cmd.extend(["--jobs", str(ns.jobs)])
+    return Plan(argv=[*cmd, *rest])

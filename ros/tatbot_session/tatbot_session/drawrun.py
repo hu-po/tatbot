@@ -76,7 +76,7 @@ def draw(ex: ArmExecutor, program: dict, ledger, *, from_op: str, touch: bool, o
         return f"{'landed' if ex.io.flag('landed') else 'not landed, held'} ({exc})"
     except Cancelled:
         return "cancelled"
-    except Exception as exc:  # noqa: BLE001 - the arm holds; the operator reads the run
+    except Exception as exc:
         ex.node.event(Event.KIND_ERROR, arm=ex.arm, text=str(exc))
         if on_error is not None:
             on_error(traceback.format_exc())
@@ -89,15 +89,30 @@ def console(run_dir, line: str) -> None:
         stream.write(f"{time.strftime('%H:%M:%S')} {line}\n")
 
 
+def _safe_list(obj, attr: str) -> list:
+    raw = getattr(obj, attr, ())
+    if raw is None or isinstance(raw, (str, bytes, dict)):
+        return []
+    try:
+        return list(raw)
+    except TypeError:
+        return []
+
+
 def release_arms(execs) -> list[SimpleNamespace]:
     """End a goal on each of its arms (end_goal) and return what its run records of each from this goal: the arm,
     its plan slow-downs and its go_ready postures, taken before that arm's end_goal. end_goal frees the arm, and a
-    next goal's begin_goal then starts fresh ones: record_plan_slowdowns and record_ready_posture read these."""
+    next goal's begin_goal then starts fresh ones: record_plan_slowdowns, record_ready_posture, record_wrist_decode,
+    record_wrist_depth and record_wrist_gauge_skin read these."""
     goal = []
     for ex in execs:
         try:
             goal.append(SimpleNamespace(arm=ex.arm, plan_slowdowns=ex.plan_slowdowns.snapshot(),
-                                        ready_postures=list(getattr(ex, "ready_postures", ()))))
+                                        ready_postures=list(getattr(ex, "ready_postures", ())),
+                                        wrist_decodes=list(getattr(ex, "wrist_decodes", ())),
+                                        wrist_depth_reads=list(getattr(ex, "wrist_depth_reads", ())),
+                                        wrist_gauge_skin=list(getattr(ex, "wrist_gauge_skin", ())),
+                                        wrist_exposure=_safe_list(ex, "wrist_exposure")))
         finally:   # the arm is released whatever the snapshot did
             ex.end_goal()
             ex.pipeline_trace = ex.io.pipeline_trace = None
@@ -124,6 +139,70 @@ def record_ready_posture(run, execs) -> str | None:
         return None
     line = "ready posture: " + "; ".join(parts)
     run.event("ready_posture", entries=parts)
+    console(run.dir, line)
+    return line
+
+
+def record_wrist_decode(run, execs) -> str | None:
+    """One-line tail summary of this goal's wrist sticker decodes, every arm's counted together (a diagnostic that
+    gates nothing; track.decode_summary): console.log and run.jsonl's `wrist_decode` row. None, and nothing written,
+    when no constellation reading decoded a frame."""
+    from tatbot_session import track
+
+    decodes = [d for ex in execs for d in getattr(ex, "wrist_decodes", ())]
+    line = track.decode_summary(decodes)
+    if line is None:
+        return None
+    run.event("wrist_decode", **track.decode_stats(decodes))
+    console(run.dir, line)
+    return line
+
+
+def record_wrist_depth(run, execs) -> str | None:
+    """One-line tail summary of this goal's depth-only skin reads, every arm's together (a diagnostic that gates
+    nothing; track.depth_summary): console.log and run.jsonl's `wrist_depth` row. None, and nothing written, when
+    the goal took none."""
+    from tatbot_session import track
+
+    reads = [r for ex in execs for r in getattr(ex, "wrist_depth_reads", ())]
+    line = track.depth_summary(reads)
+    if line is None:
+        return None
+    run.event("wrist_depth", n=len(reads), read_s=[round(r["read_s"], 4) for r in reads])
+    console(run.dir, line)
+    return line
+
+
+def record_wrist_gauge_skin(run, execs) -> list[str]:
+    """One concise diagnostic console line per set-up summarizing its gauge holds' saturated and missing-depth skin
+    shares (gates nothing; gauge.skin_summary_lines), plus run.jsonl's `wrist_gauge_skin` row. Empty list, and
+    nothing written, when the goal recorded no gauge skin shares."""
+    from tatbot_session import gauge
+
+    entries = [r for ex in execs for r in getattr(ex, "wrist_gauge_skin", ())]
+    setups = gauge.skin_stats(entries)
+    if not setups:
+        return []
+    lines = gauge.skin_summary_lines(entries)
+    run.event("wrist_gauge_skin", setups=setups)
+    for line in lines:
+        console(run.dir, line)
+    return lines
+
+
+def record_wrist_exposure(run, execs) -> str | None:
+    """One concise diagnostic console line summarizing applied wrist AE ROI/limits and observed sensor gain/exposure
+    (gates nothing; inspect.exposure_summary), plus run.jsonl's `wrist_exposure` row. None when absent."""
+    from tatbot_session import inspect as ins
+
+    entries = [r for ex in execs for r in _safe_list(ex, "wrist_exposure")]
+    stats = ins.exposure_stats(entries)
+    if not stats:
+        return None
+    line = ins.exposure_summary(entries)
+    if line is None:
+        return None
+    run.event("wrist_exposure", **stats)
     console(run.dir, line)
     return line
 
@@ -163,7 +242,7 @@ def write_passes(path, ex: ArmExecutor, program: dict) -> None:
         text = f"passes over the skin at {passes.at_marks(program)} marks: " + ", ".join(
             f"{name} max {record[name]['max']}, p95 {record[name]['p95']}, {record[name]['mm2_at_least']['3']:.0f} mm2 at 3+"
             for name in ("planned", "drawn")) + f" ({path.name})"
-    except Exception as exc:  # noqa: BLE001 - see above
+    except Exception as exc:
         text = f"passes: not counted ({exc})"
     ex.node.event(Event.KIND_PAGE, arm=ex.arm, text=text)
 
@@ -180,6 +259,6 @@ def write_dose(path, ex: ArmExecutor, program: dict, rows) -> None:
             return
         path.write_text(json.dumps(record, indent=1) + "\n")
         text = f"{dose.drawn_headline(record)} ({path.name})"
-    except Exception as exc:  # noqa: BLE001 - see write_passes
+    except Exception as exc:
         text = f"dose drawn: not counted ({exc})"
     ex.node.event(Event.KIND_PAGE, arm=ex.arm, text=text)

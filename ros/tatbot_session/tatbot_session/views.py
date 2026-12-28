@@ -1,5 +1,4 @@
-"""The lab's views (docs/lab.md): frames of page points taken before a draw and again after it, which `tatbot lab
-read` pairs by name and differences.
+"""Page-point views: frames of page points taken before a draw and again after it so callers can pair and difference them.
 
 A view holds the pen over a page point the way a close-up hold does (client._closeup_hold): a joint move to the close-up
 approach height over the point, straight down to its hover height, frames, straight back up. Every wrist D405 the arm
@@ -151,25 +150,53 @@ def capture(io, kin, cameras: dict, pages: list[np.ndarray], over: list[np.ndarr
     return records
 
 
-def rest_view(io, kin, cameras: dict, *, frames: int, out_dir: Path, write) -> list[dict]:
+def rest_view(io, kin, cameras: dict, *, frames: int, out_dir: Path, write, arm=None, reference_z_mm=None) -> list[dict]:
     """The one view where the arm stands: no motion."""
-    images = grab(cameras, frames)
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tatbot_session import inspect as ins
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = {role: pool.submit(ins.grab_frames, cam, frames, fresh=True, keep=True)
+                   for role, cam in cameras.items() if getattr(cam, "depth", False)}
+        bursts = {role: future.result() for role, future in pending.items()}
+    images = grab({k: v for k, v in cameras.items() if k not in bursts}, frames)
+    images.update({k: np.median(np.stack(v.colors), axis=0).astype(np.uint8) for k, v in bursts.items()})
     q_at = np.asarray(io.measured(), float)
     for role, image in images.items():
         frame = out_dir / name(0, role)
         write(frame, image)
         keep_depth(cameras[role], frame, q_at)
-    return [{"view": 0, "names": [name(0, role) for role in images], "q": q_at.tolist(),
-             "base_from_tcp": np.asarray(kin.fk(q_at), float).tolist()}]
+        if role in bursts:
+            burst = bursts[role]
+            for i, raw in enumerate(burst.raw_depth):
+                np.savez(out_dir / f"{role}-{i:04}.npz", depth_raw=raw, bgr=burst.colors[i], q=q_at,
+                         meta=json.dumps(burst.meta), stamps=json.dumps(burst.timestamps[i:i+1]))
+    record = {"view": 0, "names": [name(0, role) for role in images], "q": q_at.tolist(),
+              "base_from_tcp": np.asarray(kin.fk(q_at), float).tolist()}
+    if bursts and arm:
+        from tatbot_session import wrist_alignment
+
+        try:
+            record["alignment"] = wrist_alignment.check(arm, bursts, kin, q_at, reference_z_mm)
+        except (OSError, ValueError, KeyError, RuntimeError, TypeError) as exc:
+            record["alignment"] = {"unavailable": str(exc)}
+    return [record]
 
 
-def overhead(camera, frames: int, *, out_dir: Path, write, now_ns) -> dict:
+def overhead(camera, frames: int, *, out_dir: Path, write, now_ns, depth=False) -> dict:
     """`frames` overhead exposures, each newer than the last (camera.capture(after_ns), tatbot_bridge.capture), their
     per-pixel median written as overhead.png; returns its record: the exposures' stamps and the owner's optics."""
     after, images, stamps, metadata = int(now_ns()), [], [], {}
     for _ in range(frames):
         shot = camera.capture(after)
         images.append(np.asarray(shot["image"]))
+        if depth:
+            if shot.get("depth_m") is None:
+                raise RuntimeError("no paired overhead depth")
+            np.savez(out_dir / f"overhead-{len(stamps):04}.npz", depth_m=shot["depth_m"], bgr=images[-1],
+                     meta=json.dumps({"color": shot["metadata"], "depth": shot["depth_metadata"]}),
+                     stamps=json.dumps([{"stamp_ns": int(shot["stamp_ns"])}]))
         stamps.append(int(shot["stamp_ns"]))
         metadata, after = shot["metadata"], int(shot["stamp_ns"]) + 1
     write(out_dir / OVERHEAD, np.median(np.stack(images), axis=0).astype(np.uint8))

@@ -138,6 +138,48 @@ def clusters(d: np.ndarray, k: int | None = None) -> np.ndarray:
     return fcluster(z, t=min(k, n), criterion="maxclust") - 1
 
 
+def _ring_studies(docs: dict[str, dict], looks: dict[str, np.ndarray], base: list[str], cl: np.ndarray,
+                  xy: np.ndarray) -> tuple[list[str], list[list[float]], list[int]]:
+    """Study variants share their source's neighbourhood and sit in a small ring around it, in id order.
+
+    They are not measured: a variant takes no neighbour slot and does not sway the neighbourhood's label.
+    """
+    at = {i: k for k, i in enumerate(base)}
+    ring: dict[str, list[str]] = {}
+    for variant in sorted(i for i in docs if i in looks and docs[i].get("study_of") in at):
+        ring.setdefault(docs[variant]["study_of"], []).append(variant)
+    ids, pos, group = list(base), [list(p) for p in xy], [int(c) for c in cl]
+    for src, variants in ring.items():
+        for j, variant in enumerate(variants):
+            angle = 2 * math.pi * j / len(variants)
+            ids.append(variant)
+            pos.append([xy[at[src]][0] + 0.03 * math.cos(angle), xy[at[src]][1] + 0.03 * math.sin(angle)])
+            group.append(int(cl[at[src]]))
+    return ids, pos, group
+
+
+def _nearest_links(d: np.ndarray) -> list[tuple[int, int]]:
+    """Each base design's nearest neighbours, as unordered index pairs, once."""
+    edges = set()
+    for a in range(len(d)):
+        order = [b for b in np.argsort(d[a]) if b != a][:NEAR]
+        edges.update((min(a, int(b)), max(a, int(b))) for b in order)
+    return sorted(edges)
+
+
+def _neighbourhoods(docs: dict[str, dict], base: list[str], cl: np.ndarray,
+                    totals: dict[str, int]) -> list[dict]:
+    """One row per cluster: its majority style, or its two most common, and the votes on its designs."""
+    groups = []
+    for c in range(int(cl.max()) + 1 if len(cl) else 0):
+        members = [base[k] for k in np.flatnonzero(cl == c)]
+        styles = Counter(docs[m]["genes"]["style"] for m in members).most_common(2)
+        majority = styles[0][1] * 2 > len(members) or len(styles) == 1
+        label = styles[0][0] if majority else f"{styles[0][0]} / {styles[1][0]}"
+        groups.append({"label": label, "size": len(members), "score": sum(totals.get(m, 0) for m in members)})
+    return groups
+
+
 def graph(docs: dict[str, dict], looks: dict[str, np.ndarray], family: dict[str, str], totals: dict[str, int],
           made: str) -> dict:
     """The page's map document: node positions and clusters, and each design's nearest neighbours.
@@ -149,29 +191,9 @@ def graph(docs: dict[str, dict], looks: dict[str, np.ndarray], family: dict[str,
     base = sorted(i for i in docs if i in looks and not docs[i].get("study_of"))
     d = distances(base, docs, looks, family)
     cl = clusters(d)
-    xy = islands(d, cl)
-    at = {i: k for k, i in enumerate(base)}
-    ring: dict[str, list[str]] = {}
-    for v in sorted(i for i in docs if i in looks and docs[i].get("study_of") in at):
-        ring.setdefault(docs[v]["study_of"], []).append(v)
-    ids, pos, group = list(base), [list(p) for p in xy], [int(c) for c in cl]
-    for src, vs in ring.items():
-        for j, v in enumerate(vs):
-            a = 2 * math.pi * j / len(vs)
-            ids.append(v)
-            pos.append([xy[at[src]][0] + 0.03 * math.cos(a), xy[at[src]][1] + 0.03 * math.sin(a)])
-            group.append(int(cl[at[src]]))
-    edges = set()
-    for a in range(len(base)):
-        order = [b for b in np.argsort(d[a]) if b != a][:NEAR]
-        edges.update((min(a, b), max(a, b)) for b in order)
-    groups = []
-    for c in range(int(cl.max()) + 1 if len(cl) else 0):
-        members = [base[k] for k in np.flatnonzero(cl == c)]
-        styles = Counter(docs[m]["genes"]["style"] for m in members).most_common(2)
-        label = styles[0][0] if styles[0][1] * 2 > len(members) or len(styles) == 1 else f"{styles[0][0]} / {styles[1][0]}"
-        groups.append({"label": label, "size": len(members), "score": sum(totals.get(m, 0) for m in members)})
+    ids, pos, group = _ring_studies(docs, looks, base, cl, islands(d, cl))
     # `cluster` indexes into `clusters` (parallel to `ids`), and the pairs in `near` index into `ids`.
     return {"schema": "tatbot.art-map/1", "made": made, "ids": ids,
             "xy": [[round(float(x), 4), round(float(y), 4)] for x, y in pos], "cluster": group,
-            "clusters": groups, "near": [[int(a), int(b), round(float(1 - d[a, b]), 3)] for a, b in sorted(edges)]}
+            "clusters": _neighbourhoods(docs, base, cl, totals),
+            "near": [[a, b, round(float(1 - d[a, b]), 3)] for a, b in _nearest_links(d)]}

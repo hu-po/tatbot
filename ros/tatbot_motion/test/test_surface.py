@@ -280,6 +280,10 @@ def test_a_collar_shadow_can_converge_inside_or_run_away():
     np.testing.assert_allclose(surface.foot(slow)[0], surface.chart.to_chart([[x, 0.]])[0], atol=2e-5)
     np.testing.assert_allclose(surface.foot(high)[0], surface.chart.to_chart(surface._nearest(high))[0])
     assert surface.height_over(high)[0] == high[2]
+    assert surface.contains([0.0, 0.0, 0.003]) is True
+    assert surface.contains([0.020, 0.030, 0.003]) is True
+    assert surface.contains(high) is False
+    assert surface.contains([0.0, 0.0, np.nan]) is False
 
 
 def test_flat_feet_preserve_gap_dtype_and_invalid_projection():
@@ -317,3 +321,117 @@ def test_fit_fields_extra_penalty_pins_rank_deficient_axis_and_keeps_none_exact(
 
     with pytest.raises(ValueError, match="extra_penalty"):
         fit_fields(z, w, [(np.arange(len(z)), xy, extent)], extra, groups=hold, extra_penalty=np.eye(3))
+
+
+def test_fit_height_chooses_stiffer_penalty_on_noisy_overlapping_holds():
+    """Noisy depth patches over a gentle arch choose stiffness > 10 instead of overfitting steep fake normals."""
+    rng = np.random.default_rng(7)
+    centres = np.array([[-0.015, 0.020], [-0.030, 0.015], [0.010, -0.015], [-0.030, -0.015]])
+    hold = np.repeat(np.arange(len(centres)), 300)
+    xy = centres[hold] + rng.uniform(-0.025, 0.025, (len(hold), 2))
+    # Gentle arch (max slope ~6 deg) with 1 mm stereo scatter and per-hold z bias.
+    bias = np.array([0.0005, -0.0008, 0.0006, -0.0005])[hold]
+    z = -0.8 * xy[:, 1] ** 2 + bias + rng.normal(0.0, 0.0012, len(hold))
+    field = fit_height(np.c_[xy, z], groups=hold)
+    assert field.stiffness > 10.0
+    grid = np.stack(np.meshgrid(np.linspace(-0.035, 0.010, 15), np.linspace(-0.020, 0.025, 15)), -1).reshape(-1, 2)
+    eps = 1e-4
+    gx = (field(grid + [eps, 0.0]) - field(grid - [eps, 0.0])) / (2 * eps)
+    gy = (field(grid + [0.0, eps]) - field(grid - [0.0, eps])) / (2 * eps)
+    max_tilt_deg = float(np.degrees(np.arctan(np.hypot(gx, gy))).max())
+    assert max_tilt_deg < 12.0
+
+
+def _two_rings(shift, seed=24):
+    """Two wrist-gauge holds 10 mm apart: each one's skin a ring 8-25 mm about its tip (the pen hides what is nearer),
+    over a 45 mm crest, 20 um of noise and 15 um between the holds; the second hold `shift` along x."""
+    rng = np.random.default_rng(seed)
+    pts = []
+    for k, tip in enumerate(([0.006, -0.006], [-0.002 + shift, 0.002])):
+        r, a = np.sqrt(rng.uniform(0.008 ** 2, 0.025 ** 2, 600)), rng.uniform(0, 2 * np.pi, 600)
+        xy = np.asarray(tip) + np.c_[r * np.cos(a), r * np.sin(a)]
+        crest = np.sqrt(0.045 ** 2 - xy[:, 0] ** 2) - 0.045 + 0.05 * xy[:, 1]
+        pts.append(np.c_[xy, crest + rng.normal(0, 2e-5, 600) + 1.5e-5 * k])
+    return np.concatenate(pts), np.repeat([0, 1], 600)
+
+
+def test_two_holds_bend_no_finer_than_their_rings_can_check():
+    """Each of two holds is predicted from the other's ring alone, and the rings overlap: every penalty a few
+    decades wide predicts them as well, and neither ring holds the skin between the tips the strokes are drawn on.
+    A hold landing 0.05 mm further along then tipped the choice a decade and the skin between the tips by 0.08
+    degrees, sixteen times what the move itself did (in the simulator a 0.07 mm later landing took a fresh set-up
+    from stiffness 1 to 0.1 and the next stroke's lateral p90 from 0.05 to 0.17 mm). Two holds choose no softer
+    than TWO_HOLDS_STIFFNESS."""
+    between = [[0.002, -0.002]]
+    fields = [fit_height(pts, groups=hold, extent=(-0.03, -0.03, 0.03, 0.03))
+              for pts, hold in (_two_rings(shift) for shift in (0.0, 0.00005))]
+    assert fields[0].stiffness == fields[1].stiffness >= 1.0
+    step = np.degrees(np.abs(np.arctan(fields[1].gradient(between)) - np.arctan(fields[0].gradient(between)))).max()
+    assert step < 0.01
+
+
+def test_heights_over_extrapolated_vs_flat_plane():
+    """heights_over_extrapolated matches heights_over inside extent, evaluates normal height over the
+    extrapolated spline outside extent instead of falling back to the flat z=0 plane (reproducing the
+    rim flat-plane bug), and extrapolates smoothly past DomeCap heightfields."""
+    from tatbot_motion import dome
+
+    # Synthetic curved scalp Fit-1 extent [-28.1, -31.5, +19.3, +30.3] mm with tilted spline surface.
+    extent = (-0.0281, -0.0315, 0.0193, 0.0303)
+    gx, gy = np.meshgrid(np.linspace(extent[0], extent[2], 17), np.linspace(extent[1], extent[3], 17))
+    xy = np.column_stack([gx.ravel(), gy.ravel()])
+    # Smoothly tilted plane + mild dome curvature: at s0015 (-0.038, 0.0) extrapolated spline stands ~+2.5 mm,
+    # at s0019 (-0.038, +0.034) extrapolated spline stands ~-2.3 mm.
+    z_fit = 0.0020 + 0.02 * xy[:, 0] - 0.14 * xy[:, 1]
+    field = fit_height(np.column_stack([xy, z_fit]), extent=extent, stiffness=100.0)
+    base = np.eye(4)
+    base[:3, 3] = [0.35, -0.05, 0.12]
+    surf = PageSurface(base, field)
+
+    # Inside extent: bit-identical to heights_over.
+    inside_local = np.array([[0.0, 0.0, 0.0025], [-0.015, 0.010, -0.0010], [0.010, -0.020, 0.0040]])
+    inside_base = inside_local @ base[:3, :3].T + base[:3, 3]
+    np.testing.assert_allclose(surf.heights_over_extrapolated(inside_base), surf.heights_over(inside_base), atol=1e-12)
+
+    # Outside extent: rim points at s0015 (-6.5 mm true normal gap) and s0019 (-1.9 mm true normal gap).
+    rim_xy = np.array([[-0.038, -0.010], [-0.036, 0.036]])
+    h_ext, g_ext = field.value_and_gradient(rim_xy)
+    norm_scale = np.sqrt(1.0 + np.sum(g_ext ** 2, axis=1))
+    target_gaps = np.array([-0.0065, -0.0019])
+    rim_local = np.column_stack([rim_xy, h_ext + target_gaps * norm_scale])
+    rim_base = rim_local @ base[:3, :3].T + base[:3, 3]
+
+    got_ext = surf.heights_over_extrapolated(rim_base)
+    got_flat = surf.heights_over(rim_base)
+    np.testing.assert_allclose(got_ext, target_gaps, atol=1e-9)
+    # heights_over falls back to local[:, 2], differing sharply from the extrapolated spline.
+    np.testing.assert_allclose(got_flat, rim_local[:, 2], atol=1e-12)
+    assert abs(got_flat[0] - got_ext[0]) > 0.0020
+    assert abs(got_flat[1] - got_ext[1]) > 0.0020
+
+    # Empty and non-finite points are handled cleanly (both curved and flat PageSurface(eye(4), None)).
+    assert surf.heights_over_extrapolated(np.zeros((0, 3))).shape == (0,)
+    assert surf.heights_over_extrapolated([]).shape == (0,)
+    nan_pt = np.array([[np.nan, 0.0, 0.0]])
+    assert np.isnan(surf.heights_over_extrapolated(nan_pt)[0])
+    flat_surf = PageSurface(np.eye(4), None)
+    assert flat_surf.heights_over_extrapolated([]).shape == (0,)
+    assert flat_surf.heights_over_extrapolated(np.zeros((0, 3))).shape == (0,)
+    mixed = flat_surf.heights_over_extrapolated(np.array([[np.nan, 0.0, 0.0], [0.005, -0.005, 0.0025]]))
+    assert np.isnan(mixed[0]) and mixed[1] == pytest.approx(0.0025, abs=1e-12)
+
+    # DomeCap heightfield: points outside support_extent (inside dome extent) AND outside dome extent extrapolate smoothly.
+    cap = dome.DomeCap("dome_sphere", (0.0, 0.0, -0.083), (0.083, 0.083, 0.083), 0.0, 1e-4, 2e-3, 1e-4, 1.0)
+    dome_field = cap.to_height_field((-0.035, -0.035, 0.035, 0.035), support_extent=(-0.018, -0.018, 0.018, 0.018))
+    dome_surf = PageSurface(np.eye(4), dome_field)
+    mid_xy = np.array([[0.028, 0.0]])   # past support_extent, inside dome extent
+    far_xy = np.array([[0.042, 0.0]])   # past dome extent
+    mid_h = float(dome_field(mid_xy)[0])
+    far_h, far_g = dome_field.value_and_gradient(far_xy)
+    far_scale = float(np.sqrt(1.0 + np.sum(far_g ** 2)))
+    pts = np.array([[0.028, 0.0, mid_h], [0.042, 0.0, float(far_h[0]) - 0.003 * far_scale]])
+    dome_gaps = dome_surf.heights_over_extrapolated(pts)
+    assert abs(dome_gaps[0]) < 1e-4
+    assert dome_gaps[1] == pytest.approx(-0.003, abs=1e-6)
+    # Flat-plane heights_over would misread the far dome rim point by > 10 mm.
+    assert abs(dome_surf.heights_over(pts)[1] - dome_gaps[1]) > 0.010

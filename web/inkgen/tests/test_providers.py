@@ -81,6 +81,156 @@ def test_gemini_interactions_wire_format_and_image_extraction():
     assert result.png == PNG and result.metadata["model"] == "gemini-3.1-flash-image"
 
 
+def test_gemini_nano_banana_3_uses_interactions_wire_format():
+    pytest.importorskip("PIL")
+    seen = []
+
+    def send(method, url, headers, payload=None, **kwargs):
+        seen.append(payload)
+        return encoded({"steps": [{"type": "model_output", "content": [
+            {"type": "image", "mime_type": "image/png", "data": ENCODED}]}]})
+
+    request = providers.normalize_remote({"provider": "gemini", "model": "gemini-nano-banana-3", "subject": "a rose"})
+    result = providers.generate(request, KEY, send=send)
+    assert seen[0]["model"] == "gemini-nano-banana-3"
+    assert result.png == PNG and result.metadata["model"] == "gemini-nano-banana-3"
+
+
+def test_gemini_nano_banana_3_transparent_wire_format_and_gating():
+    pytest.importorskip("PIL")
+    seen = []
+
+    def send(method, url, headers, payload=None, **kwargs):
+        seen.append(payload)
+        return encoded({"steps": [{"type": "model_output", "content": [
+            {"type": "image", "mime_type": "image/png", "data": ENCODED}]}]})
+
+    request = providers.normalize_remote({
+        "provider": "gemini", "model": "gemini-nano-banana-3", "subject": "a rose", "transparent": True,
+    })
+    assert request.transparent is True
+    assert "fully transparent background" in request.prompt
+    assert "plain white background" not in request.prompt
+    providers.generate(request, KEY, send=send)
+    assert seen[0]["response_format"] == {
+        "type": "image", "mime_type": "image/png", "background": "transparent",
+        "aspect_ratio": "1:1", "image_size": "1K",
+    }
+    with pytest.raises(RequestError, match="gemini-nano-banana-3"):
+        providers.normalize_remote({"provider": "gemini", "model": "gemini-3.1-flash-image", "subject": "a rose", "transparent": True})
+    with pytest.raises(RequestError, match="transparent must be true or false"):
+        providers.normalize_remote({"provider": "gemini", "model": "gemini-nano-banana-3", "subject": "a rose", "transparent": "yes"})
+    req_ar = providers.normalize_remote({
+        "provider": "gemini", "model": "gemini-nano-banana-3", "subject": "a rose", "aspect_ratio": "3:4",
+    })
+    assert req_ar.parameters()["response_format"]["aspect_ratio"] == "3:4"
+    with pytest.raises(RequestError, match="only supported on provider gemini"):
+        providers.normalize_remote({"provider": "openai", "subject": "a rose", "aspect_ratio": "3:4"})
+
+
+def test_gemini_nano_banana_3_edit_wire_format_and_validation():
+    pytest.importorskip("PIL")
+    seen = []
+
+    def send(method, url, headers, payload=None, **kwargs):
+        seen.append(payload)
+        return encoded({"steps": [{"type": "model_output", "content": [
+            {"type": "image", "mime_type": "image/png", "data": ENCODED}]}]})
+
+    request = providers.normalize_edit({
+        "image_base64": ENCODED, "instruction": "swap the rose for a lightning bolt", "transparent": True,
+    })
+    result = providers.edit(request, KEY, send=send)
+    assert seen[0]["model"] == "gemini-nano-banana-3"
+    assert seen[0]["input"][0]["type"] == "image"
+    assert seen[0]["input"][1] == {"type": "text", "text": "swap the rose for a lightning bolt"}
+    assert seen[0]["response_format"]["background"] == "transparent"
+    assert result.metadata["parent_png_sha256"] == request.parent_sha256
+    assert result.metadata["edit_instruction"] == "swap the rose for a lightning bolt"
+    with pytest.raises(RequestError, match="gemini-nano-banana-3"):
+        providers.normalize_edit({"image_base64": ENCODED, "instruction": "tweak", "model": "gemini-3.1-flash-image"})
+    with pytest.raises(RequestError, match="instruction"):
+        providers.normalize_edit({"image_base64": ENCODED, "instruction": "   "})
+    with pytest.raises(RequestError, match="valid image"):
+        providers.normalize_edit({"image_base64": "not-base64!!!", "instruction": "tweak"})
+
+
+def test_gemini_nano_banana_3_decompose_wire_format_and_validation():
+    pytest.importorskip("PIL")
+    seen = []
+
+    def send(method, url, headers, payload=None, **kwargs):
+        seen.append(payload)
+        return encoded({"steps": [{"type": "model_output", "content": [
+            {"type": "image", "mime_type": "image/png", "data": ENCODED},
+            {"type": "image", "mime_type": "image/png", "data": ENCODED},
+        ]}]})
+
+    request = providers.normalize_decompose({
+        "image_base64": ENCODED,
+        "inks": [
+            {"id": "dynamic_black", "hex": "#0C0C0E", "role": "outline"},
+            {"id": "dynamic_fire_red", "hex": "#E02620", "role": "fill"},
+        ],
+    })
+    result = providers.decompose(request, KEY, send=send)
+    assert seen[0]["model"] == "gemini-nano-banana-3"
+    assert "response_format" not in seen[0]
+    assert "#0C0C0E" in seen[0]["input"][1]["text"]
+    assert "#E02620" in seen[0]["input"][1]["text"]
+    assert [ink_id for ink_id, _ in result.layers] == ["dynamic_black", "dynamic_fire_red"]
+    assert result.metadata["schema"] == "tatbot.inkgen-decompose/1"
+    with pytest.raises(RequestError, match="2 to 5"):
+        providers.normalize_decompose({"image_base64": ENCODED, "inks": [{"id": "dynamic_black"}]})
+
+
+def test_gemini_nano_banana_3_preview_skin_wire_format():
+    pytest.importorskip("PIL")
+    seen = []
+
+    def send(method, url, headers, payload=None, **kwargs):
+        seen.append(payload)
+        return encoded({"steps": [{"type": "model_output", "content": [
+            {"type": "image", "mime_type": "image/png", "data": ENCODED}]}]})
+
+    req1 = providers.normalize_skin_preview({"design_image_base64": ENCODED, "width_mm": 50})
+    res1 = providers.preview_skin(req1, KEY, send=send)
+    assert len(seen[0]["input"]) == 2 and res1.metadata["advisory_only"] is True
+    assert res1.metadata["skin_png_sha256"] is None
+
+    req2 = providers.normalize_skin_preview({
+        "design_image_base64": ENCODED, "skin_image_base64": ENCODED,
+        "width_mm": 60, "placement": "outer shoulder", "image_size": "2K",
+    })
+    res2 = providers.preview_skin(req2, KEY, send=send)
+    assert len(seen[1]["input"]) == 3
+    assert seen[1]["response_format"]["image_size"] == "2K"
+    assert res2.metadata["skin_png_sha256"] == req2.skin_sha256
+    with pytest.raises(RequestError, match="1K or 2K"):
+        providers.normalize_skin_preview({"design_image_base64": ENCODED, "image_size": "8K"})
+    req3 = providers.normalize_skin_preview({
+        "design_image_base64": ENCODED, "skin_image_base64": ENCODED,
+        "pose_context": "site Forearm Inner (R), resting pose 'seated upright arm table'",
+        "soma_render": True,
+    })
+    assert "3D mannequin/SOMA" in req3.prompt()
+    assert "seated upright arm table" in req3.prompt()
+    with pytest.raises(RequestError, match="requires skin_image_base64"):
+        providers.normalize_skin_preview({"design_image_base64": ENCODED, "soma_render": True})
+    blank = providers.normalize_skin_preview({
+        "design_image_base64": ENCODED, "skin_image_base64": ENCODED, "placement": "   ",
+    })
+    assert blank.placement == "center of the inner forearm"
+    assert "onto the center of the inner forearm in the first image" in blank.prompt()
+    for bad in ({"placement": ["inner forearm"]}, {"pose_context": {"pose": "seated"}}):
+        with pytest.raises(RequestError):
+            providers.normalize_skin_preview({"design_image_base64": ENCODED, **bad})
+    with pytest.raises(RequestError, match="placement"):
+        providers.normalize_skin_preview({"design_image_base64": ENCODED, "placement": "x" * 121})
+    with pytest.raises(RequestError, match="pose_context"):
+        providers.normalize_skin_preview({"design_image_base64": ENCODED, "pose_context": "y" * 241})
+
+
 def test_fal_queue_and_download_never_forward_credentials_to_image_host(monkeypatch):
     pytest.importorskip("PIL")
     calls = []
@@ -117,6 +267,22 @@ def test_provider_urls_are_restricted(url):
 
 @pytest.mark.parametrize("host", [".fal.media", "cdn..fal.media"])
 def test_empty_subdomain_label_is_refused(host):
+    with pytest.raises(provider_http.ProviderError):
+        provider_http.checked_url(f"https://{host}/output.png", ("fal.media",), subdomains=True)
+
+
+@pytest.mark.parametrize("host", [
+    "127.0.0.1%00.fal.media",
+    "evil.com%00.fal.media",
+    "evil.com%2f.fal.media",
+    "evil.com%23.fal.media",
+])
+def test_encoded_host_bytes_do_not_inherit_the_allowed_suffix(host):
+    """The undecoded host ends with `.fal.media`, so the suffix check used to allow it.
+
+    A `%00` in that host is a different machine: the resolver stops at the null and
+    reads `127.0.0.1` or `evil.com`, not a host under fal.media.
+    """
     with pytest.raises(provider_http.ProviderError):
         provider_http.checked_url(f"https://{host}/output.png", ("fal.media",), subdomains=True)
 

@@ -361,11 +361,18 @@ def inner_edges(clear_m) -> dict:
 def off_print(program: dict, page: dict) -> str | None:
     """Why the program's lines, their width included, leave the clear centre of the print `page` (the effective
     stack.yaml page: its clear_m) and would draw on its border; None when they stay inside."""
+    prog_page = program.get("page") or {}
+    if prog_page.get("kind") == "constellation":
+        if "clear_m" not in prog_page:
+            return None
+        page = {**page, "clear_m": prog_page["clear_m"],
+                "size_m": prog_page.get("size_m", page["size_m"]),
+                "geometry": "program.page"}
     edges = inner_edges(page["clear_m"])
     tools = {r["id"]: r.get("tool") or {} for r in program.get("resources", [])}
     lo, hi = np.full(2, np.inf), np.full(2, -np.inf)
     for op in program.get("ops", []):
-        if op.get("op") == "stroke":
+        if op.get("op") in ("stroke", "stipple", "probe_fan"):
             tool = tools.get(op.get("resource_id"), {})
             radius = max(tool.get("line_width_m") or 0.0, op.get("generation_width_m") or 0.0) / 2.0
             points = np.asarray(op["points_m"], float)[:, :2]
@@ -386,7 +393,7 @@ def off_print(program: dict, page: dict) -> str | None:
 
 def program_box(program: dict | None) -> tuple[np.ndarray, np.ndarray] | None:
     """(centre, half-size) of a program's stroke points in the page frame, metres; None without strokes."""
-    points = [p[:2] for op in (program or {}).get("ops", []) if op.get("op") == "stroke" for p in op["points_m"]]
+    points = [p[:2] for op in (program or {}).get("ops", []) if op.get("op") in ("stroke", "stipple", "probe_fan") for p in op["points_m"]]
     if not points:
         return None
     lo, hi = np.min(points, axis=0), np.max(points, axis=0)

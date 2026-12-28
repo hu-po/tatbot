@@ -275,3 +275,22 @@ def test_constellation_page_supports_sites_bare_references_and_structured_specs(
     }
     with pytest.raises(CompileError, match="clear_m must fit inside size_m"):
         constellation_page(site="scalp", size_m=[0.05, 0.05], clear_m=[0.06, 0.04])
+
+    # ros-touch page.json can be passed directly: unwraps `constellation`, ignores metadata, expands clear_m to hull
+    wide_corners = {"1": [[-0.08, -0.02, 0.0], [0.08, 0.02, 0.0]]}
+    page_json_like = {
+        "source": "constellation",
+        "constellation": {
+            "profile": "rigid",
+            "frame": np.eye(4).tolist(),
+            "reference": {"corners_base": wide_corners},
+            "marker_ids": [1],
+            "marker_sizes_m": {"1": 0.012},
+            "overhead": {},
+            "overhead_bias": {},
+            "reproj_rms_px": 0.9,
+        },
+    }
+    unwrapped = constellation_page(constellation=page_json_like)
+    assert unwrapped["constellation"]["profile"] == "rigid"
+    assert unwrapped["clear_m"][0] >= 0.16 and unwrapped["size_m"][0] >= 0.18

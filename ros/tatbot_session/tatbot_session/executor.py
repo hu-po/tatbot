@@ -13,6 +13,7 @@ numpad's + dips at once. ros/README.md 4.3, 4.4, 6, 8.
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import dataclasses
 import functools
@@ -23,19 +24,23 @@ from concurrent.futures import ThreadPoolExecutor, wait
 
 import numpy as np
 from tatbot_contracts.dip import rinse_drain
-from tatbot_contracts.ros_program import cartridge
+from tatbot_contracts.ros_program import cartridge, pad_m
 from tatbot_description import names
 
 from tatbot_session import (
+    acoustic,
+    aim,
+    body,
     charge,
     config,
-    curved,  # noqa: F401
+    curved,
     gauge,
     geometry,
     hold_record,  # noqa: F401
     machine,
     ready,
     rules,
+    state,
     timing,
     track,
     transit,
@@ -49,11 +54,10 @@ from tatbot_session.executor_common import (
     Cancelled,
     Landed,
     P,
-    PlanSlowdowns,
     SheetMoved,  # noqa: F401
-    _FlyingStroke,  # noqa: F401
+    _FlyingStroke,
     _HoldPlacement,  # noqa: F401
-    _median_move,  # noqa: F401
+    _median_move,
     _past,
     _placed_page,
     _print_from_page,
@@ -67,31 +71,40 @@ from tatbot_session.executor_track import _TrackMixin
 from tatbot_session.lease import in_cap, in_cap_refusal
 from tatbot_session.ports import WALL, Event, SurfaceSource
 
+_WORKER_KIN_CACHE: dict[tuple[str, str], object] = {}
+
+
+def _worker_plan_op(urdf_xml: str, arm: str, op: dict, kwargs: dict, knot_rate: float):
+    """Run plan_op + to_knots in a spawned worker process with a cached Kinematics model (off the session GIL)."""
+    from tatbot_motion import Kinematics, plan_op, to_knots
+
+    key = (arm, urdf_xml)
+    kin = _WORKER_KIN_CACHE.get(key)
+    if kin is None:
+        if len(_WORKER_KIN_CACHE) >= 2:
+            _WORKER_KIN_CACHE.clear()
+        kin = Kinematics(urdf_xml, arm)
+        _WORKER_KIN_CACHE[key] = kin
+    return to_knots(plan_op(op, kin=kin, **kwargs), knot_rate)
+
 
 def _elevated_rest_try(ex, rest: np.ndarray, rest_pose: np.ndarray, base_z: float, q_seed: np.ndarray,
                        clearance, *, five_dof: bool):
     """Try CLEAR_REST_LIFT_M elevations with 6-DOF or 5-DOF free-yaw IK, rejecting far-branch sweeps, dips, or
     collision-guard refusals."""
-    rest_z = float(rest_pose[2, 3])
-    for lift_m in ex.CLEAR_REST_LIFT_M:
-        target = np.array(rest_pose, float)
-        target[2, 3] = base_z + lift_m
-        try:
-            q_hi = (ready.solve_ik_5dof_seeded(ex.kin, target, rest, posture_target=ready.default_seed(ex.kin))
-                    if five_dof else ready.solve_ik_seeded(ex.kin, target, rest))
-        except (ValueError, AttributeError):
-            continue
-        if transit.needs_tuck(ex.kin, q_seed, q_hi) is not None:
-            # from another IK branch the straight sweep crosses the station (the D405 52 mm into the overhead
-            # light from a raised far-branch hold) and the tuck dips: the base swing holds the height instead
-            continue
+    for q_hi, above_m in transit.elevated_rest_candidates(ex.kin, q_seed, rest, ex.CLEAR_REST_LIFT_M,
+                                                          min_z=base_z, five_dof=five_dof):
         traj = ready.pen_up_joint_move(ex.kin, ex.motion, q_seed, q_hi, ex.knot_rate, P.PHASE_TRAVEL)
         if np.min(traj.tip[:, 2] - traj.tip[0, 2]) < -1e-6:
             continue
         if clearance is not None and clearance(ex.arm, traj.q) is not None:
             continue
-        return traj, float(target[2, 3]) - rest_z
+        return traj, above_m
     return None, 0.0
+
+
+class _StanceError(Exception):
+    """(why a probe's part was refused where the arm stands, the ready pose over the page as it now lies it plans from)"""
 
 
 class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
@@ -102,6 +115,7 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
         immutable surface snapshots for planning; planner: where the next stroke is pre-planned (an
         executor with submit(), one worker thread by default); wrist: ports.WristPort, a wrist camera for stencil
         tracking that is not the rig's (None: the rig's, with sensing.wrist real)."""
+        state.reset(self, *state.SCOPES.values())   # what it remembers, each from its start (state.py)
         self.station_reader, self.cap_state_dir = None, None
         self.surface_source, self.wrist_port = surface_source, wrist
         self.node, self.io, self.kin, self.motion, self.stack, self.repo = node, io, kin, motion, stack, repo
@@ -113,147 +127,14 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
         self.busy = threading.Lock()
         self._lock = threading.Lock()  # guards waiting/_wait_id/goal_active/land_requested and every Ask hand-off
         self.decisions: queue.Queue = queue.Queue()
-        self.waiting: str | None = None
-        self._wait_id = 0
-        self.goal_active = False
-        self.land_requested = False
         self.cancelled = lambda: False
         self.feedback = lambda **_: None
-        self.run_dir = None   # set by the node per goal: where locate views are saved
-        self.tracker = None   # stencil tracking (track.py) while a draw's ops run
-        self._chain_snap = None   # the print correction a pen-down chain is planned with (track.Tracker.snapshot)
-        self._stop_why = None   # why the stroke drawing now stops: the sheet moved under it (_moved_under)
-        self._repeats: dict[str, int] = {}   # op id -> its stops in a row that drew nothing on (_stuck)
-        self._jump_seen = -np.inf   # when (self.clock) a held reading last stopped a stroke: an older one stops none
-        # when (self.clock) the page last followed the wrist's readings ahead of the overhead's (_follow_filter): the
-        # overhead's watch and its follow judge the readings since. The older ones read the sheet where it lay before,
-        # which is now a stroke's stop off the page: on the rig (2026-11-12) a 19 mm push the wrist had followed to
-        # 0.5 mm was "held 122 s" by them, and the page was re-tracked for 26 s more.
-        self._wrist_led = -np.inf
-        self._stood = []        # the last hovers' filter sheets standing past page.track.fold_m off the page (_standing)
-        self._retracked = None  # a resume's carried page until a hover confirms it (_carry_retained, _retrack_unread)
-        self._away_s = None     # how long the sheet was out of the cameras' view before the last settled wait
-        self._correction = None   # (mean, largest, print_from_page) correction of the op last dispatched, m
-        self._goal_touch = False   # the draw goal's touch flag, for a page set up again mid-draw
-        self._again = False   # the next setup_page sets the page up again mid-draw (_reacquire): _kept_page
-        self._placing = {}   # the set-up's page and sources the holds place the page on (_place_by_holds)
-        self._afresh = False   # a set-up stopped by a move starts again with no page kept (_set_up)
-        self._approach_high = False   # the first hold on a page set up afresh goes up and over to it (_hold_travel)
-        self._watching, self._watched, self._watch_pts = False, False, None   # the set-up's move watch (_setup_watch)
-        self._wrist_read, self._wrist_role = None, None   # the newest wrist read (_wrist_sheet), for wait.jsonl
-        self._still_from = -np.inf   # the first of the readings a move's wait read the sheet still on (_wait_still)
-        self.tool_id = ""
-        self.machine = None   # the tattoo machine's switch (tatbot_session.machine), set by the node; None: none
         self._machine_lock = threading.Lock()
-        self._machine_on_event = None   # first on request and op, until its confirmation has been recorded
-        self.pen = None       # the draw's tatbot_motion.PenDown; None: motion.yaml's press
-        self._snag = None     # the snag guard level this executor last wrote (snag_guard); None: not yet written
-        self.camera: np.ndarray | None = None
-        self.overhead: np.ndarray | None = None   # the overhead's own pose of the page at setup, before any locate
-        self.overhead_at = 0.0                    # when (self.clock) setup took it
-        self.marks = None     # where the overhead read the print's markers at setup (_mark_reference); None: its pose
-        self.marked_at = 0.0  # when (self.clock) it read them so: the sheet watch's start (_sheet_watch)
-        self._moved = (None, None, {})   # _timed_moves' cache: its reference, the page's normal, reading id -> move
-        self._printed = None  # the print's markers' printed corners, id -> (4, 2) page metres (_layout)
-        self.inked_at = 0.0                       # when (self.clock) the last stroke's goal ended
-        self.placed = None   # {"page", "marks"}: the last page the gauge holds placed, and its markers then (_place)
-        self._resumed = None  # the goal's retained page row (_retained_page): a blind resume starts there (_last_page)
-        self.slid = np.eye(4)   # the sheet's slide the page has followed since setup, in the arm base (_follow_sheet)
-        self._setup_slid = np.eye(4)   # slid at the start of the active page/tracker setup (_followed origin)
-        self.surface_field = None   # a curved page's height field over the page in use (page.surface.mode fitted)
-        self._surface_chart = None  # its chart, unfolded once per field
-        self._patches: dict[int, np.ndarray] = {}   # each gauge hold's surface points in the base (curved.hold_patch)
-        self._hold_low = 0.0      # how far under touch.start_above_m over that page a curved page's holds stand
-        self._tuck_said = None    # the last transit by the tuck, or untucked, the console was told of (_transit)
-        self._provisional = None  # a curved page's skin from its first hold: the others stand along its normals
-        self._start = None        # (that skin, its patch's hull over the page) when firm: the others start over it
-        self._hop_from = None     # (touch, the commanded tip in the base) of the gauge hold the pen was last held at
-        self._retract_cleared_q: np.ndarray | None = None   # last altitude-preserving cleared pose (_clear_retracted_view)
-        self._marks_seen: list = []   # the overhead's marker readings as a first setup began (_marks_over)
-        self._over_skin: list = []    # the setup's over-centre locate views' depth, tip and tcp (_skin_seen, _skin_over)
-        self._heading_deg = None  # optional axial TCP heading in this program's page
-        self._located_heading = None  # the heading those views went at, searched for the ready move (_ready_for)
-        self.anchor_offset = None     # the skin under the last setup's first curved hold less those markers' height
-        self._skins: list = []      # the page in use's curved hover readings: (clock, page xy, skin over the field, op)
-        self._ride = ("", 0.0)      # (op id, m): how much higher than its plan that stroke rides (_ride_over)
-        self._ridden = None         # (chain op ids, print points, m over the ride): its skin's profile along it
-        self._preplan_ridden = None  # the profile the pre-plan was planned on
-        self._set_up_for = ""       # the stroke whose skin along its path set the page up again (_skin_watch)
-        self._held_for = ""         # the stroke whose own hold just stood over its start: its hover reads there
-        self._skin_level = (-np.inf, 0.0)   # the wrist's newest reading of the skin's tilt off the field: (clock, rad)
-        self._lone_holds: set = set()       # holds whose print reading stood alone (_read_moved): no vote, no seed
-        self._unread_said = ""              # the stroke whose unread frames were said to draw on (_unread_in_place)
-        self._gauge_why = ""                # what the last unread hold's frames showed (gauge.WristGauge.why)
-        self._body_said = -np.inf           # when (self.clock) a wait last said what the body observer sees (_note_body)
-        self._body_since: float | None = None   # when (self.clock) it first said the arm still and back in this wait
-        self._fresh = False         # the page was set up and its first hover has not read the skin yet (its path's
-                                    # profile is not judged there: _skin_watch)
-        self._skin_only = False     # hover stops read the skin alone: the wrist reads the print nowhere (_hover_stop)
-        self._unread = 0            # hovers in a row that read no print (_unread_hover)
-        self._skin_since = -np.inf   # oldest overhead evidence eligible after a page change or unread hover
-        self._hover_at = 0.0        # when (self.clock) the newest hover stop began to measure (_unseen_since)
-        self._carry_unread = False  # a hovering pen's page was re-tracked and no hover has read its skin since
-        self._carry_located = False  # the re-tracked page was located again by the wrist's views (_locate_carried)
-        self._track_since = 0.0     # the clock utc the tracker took its gauge holds from (_track_lift starts it again)
-        self.correction = np.eye(4)
-        self._carried_yaw = None    # the heading (turn in its page) of the last page whose holds' offset is carried
-        # The last touched correction, carried into the next setup as its starting page so
-        # subsequent touch legs do not spend time descending across a systematic fixed-camera offset.
-        self.prior_correction = np.eye(4)
-        self.carried: dict | None = None   # where the last accepted page touches found the paper (_carry_paper)
-        self._stopped_page = None
-        self._aborted_pages = []
-        self._setup_index = -1
-        self._hold_overhead = None   # most recent offset already measured by this hold's overhead watch
-        self._hold_fit = None   # original page basis and holds for offline overlap replay
-        self.page_record: dict = {}
-        self.resource: dict | None = None   # the program resource installed now (tool, ink, supply)
-        self.charged: set[str] = set()      # dipping resources dipped during this goal; a resume dips again
-        self.rinsed: str | None = None      # the resource a rinse just took the cartridge to, until its first dip
-        self.cup_return = None              # the page standoff a rinse left, while the arm waits over the cup for that dip
-        self.rinse_keepout = None           # base-frame posts and table height from an onward rinse over the cup
-        self._station_fix = None            # run-scoped overhead palette fix, reused only when the arm hides the tag
-        self.drawn: dict[str, list[list]] = {}     # op id -> each goal's measured pen-down samples (page m)
-        self.drawn_t: dict[str, list[list]] = {}   # op id -> when each of those was taken (s from the goal's first)
-        self.drawn_arc: dict[str, list[list]] = {}  # op id -> the arc the goal commanded then (m along the stroke)
-        self.trims: dict[str, float] = {}   # cartridge (tool id) -> the operator's pen trim (m), in the run's ledger
-        self.trim_end = 0.0                 # the trim the last stroke goal left the arm at
-        self._trim_cap = None               # the deepest trim the stroke in hand takes (_cap_for); None: any
-        self._fold = 0.0                    # the ride the stroke goal's pre-plan was sent by (_ride_fold)
-        self._rise = 0.0                    # how far its surface source's skin rose from its plan's (_risen)
-        self._planned_on: dict = {}         # op id -> the surface source's surface its plan was made on
-        self.ledger = None                  # the running draw's, where trims are written
-        self.depth_held: set[str] = set()   # the cartridges whose depth the operator took at a depth hold, in the ledger
-        self.depth_holding = False          # a depth hold waits for the keys (depth_hold): + takes the depth
-        self._depth_taken = False           # ...and + was pressed
-        self._depth_trips: dict[int, int] = {}   # sample number -> consecutive snag-guard trips in the current depth hold
-        self._hold_from = 0.0               # ...from this trim, where Fn+X puts it back (on_key)
-        self.depth_layers: dict[str, tuple] = {}   # cartridge -> its depth samples' (print xy (K, 2), lift (K,)) the
-        #                                            strokes ride over its trim (depth_hold, curved.Sampled), in the ledger
-        self.dip_scales: dict[str, float] = {}   # resource id -> the operator's dip scale (charge.py), in the ledger
-        self.inked_m = 0.0                  # the line drawn since the last dip in this goal
-        self.dip_asked = False              # the numpad's + asked for a dip that has not begun
-        self.dipping = False                # a dip runs (dip)
-        self.op_now = ""                    # the op the draw's loop runs
-        self._arc_now = 0.0                 # the planned arc the running stroke goal has reached
         self._planner = planner or ThreadPoolExecutor(max_workers=1)
-        self._preplan = None
-        self._land_hold = None   # (joints, snag, told a person) of a landing refused: no lift off the skin (_lift_clear)
-        self._cam = None      # the wrist D405 a goal's setup reads by (setup_camera)
-        self._writes, self._later = ThreadPoolExecutor(max_workers=1), []   # a setup's frames written, prints read
+        self._writes = ThreadPoolExecutor(max_workers=1)                    # a setup's frames written, prints read
         self._reads = ThreadPoolExecutor(max_workers=self.READ_WORKERS)     # (_settle), each camera's print apart
         self.knot_rate = float(stack["session"]["knot_rate_hz"])
-        self.plan_slowdowns = PlanSlowdowns()   # what the planner's slow-downs did to the plans knotted here
-        self.ready_postures: list[str] = []     # go_ready joint-branch summaries for this goal's console tail
-        self._sensing, self._stack_sensing = sensing, None
-        self._constellation_ref = None
-        self._constellation_head_ref = None
-        self._constellation_profile = None
-        self._constellation_overhead_bias = None
-        self._constellation_tracker = None
-        self._constellation_warp = None
-        self._preplan_warp = None
-        self._peel_reacquire_why = ""
+        self._sensing = sensing
 
     # --- plumbing ------------------------------------------------------------------------------
     def event(self, kind: str, text: str = "", op_id: str = "") -> None:
@@ -297,7 +178,7 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
         """Out-of-plane rigid SE(3) frame (Z, pitch, roll) from `warp.se3` with in-plane SE(2) owned by PageFilter."""
         if warp is None or not warp.locked:
             return used
-        slid = np.asarray(getattr(self, "slid", np.eye(4, dtype=float)), float)
+        slid = np.asarray(self.slid, float)
         t_ref_page = np.linalg.inv(slid) @ used
         t_print_base = warp.se3 @ t_ref_page
         delta = np.linalg.inv(used) @ t_print_base
@@ -330,9 +211,17 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
         if self.camera is None:
             return None
         used = self.used()
-        warp = getattr(self, "_constellation_warp", None)
+        # A probe's page stands where its guarded touches met skin, and nothing else moves its height. The stickers' own
+        # out-of-plane move starts at the set-up, before those touches: added to them it counts a sunk neck twice.
+        warp = self._constellation_warp
+        if warp is not None and hasattr(self, "repo") and self._ungaugeable():
+            warp = None
         has_warp = warp is not None and warp.locked
-        base_oop = self._constellation_oop_frame(warp, used) if has_warp else used
+        # When a wrist-depth HeightField (`surface_field`) is fitted on the skin, the wrist depth gauge
+        # (_look_over, _skin_watch, _ride_over, _moving_skin_fit) owns out-of-plane Z/tilt; applying raw
+        # 1-2 marker PnP out-of-plane SE(3) noise on top of `surface_field` injects +/-2 mm Z-jitter into
+        # stroke depth and hover skin-gap checks. Keep OOP SE(3) propagation for flat/unfielded pages.
+        base_oop = self._constellation_oop_frame(warp, used) if (has_warp and self.surface_field is None) else used
         has_oop = has_warp and not np.allclose(base_oop, used, atol=1e-5)
         if self.surface_field is None and not (has_warp and (warp._alpha is not None or has_oop)):
             return None
@@ -345,6 +234,8 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
         """The planners' surface keywords on a curved page (page.surface.pen_lean_deg: the pen square to the page as the
         gauge holds measured it, leaning toward the skin's normal only past that, curved.pen_lean); nothing on a flat
         one, whose calls stay as they were.
+        A press (motion.yaml pen.mode, the mode self.pen was made from) turns the pen to every normal instead
+        (max_deg 0, its smoothing kept): the pressed tip meets the skin square to it. Ride and hover keep the lean.
         A stroke riding its skin along its path (_ride_over) is planned on it (curved.Ridden)."""
         source = getattr(self, "surface_source", None)
         surface = self.surface() if source is None else source.snapshot(op)
@@ -355,12 +246,25 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
             surface = curved.Sampled(surface, *layer)
         if surface is not None and ridden is not None:
             surface = curved.Ridden(surface, ridden[1], ridden[2])
-        return {} if surface is None else {"surface": surface, "lean": curved.pen_lean(self.stack)}
+        if surface is None:
+            return {}
+        lean = curved.pen_lean(self.stack)
+        if (self.motion.get("pen") or {}).get("mode") == "press":
+            lean = dataclasses.replace(lean, max_deg=0.0)
+        return {"surface": surface, "lean": lean}
 
     def _stroke_heading(self) -> dict:
-        if self._heading_deg is None:
-            return {}
-        return {"heading_rad": self.page_record["ready"]["yaw_rad"]}
+        if self._heading_deg is not None:
+            return {"heading_rad": self.page_record["ready"]["yaw_rad"]}
+        try:
+            ungaugeable = hasattr(self, "repo") and self._ungaugeable()
+        except (OSError, KeyError, ValueError):
+            ungaugeable = False
+        if ungaugeable and self.camera is not None:
+            recorded = ((self.page_record or {}).get("ready") or {}).get("heading")
+            if recorded is not None:
+                return {"heading_rad": ready.heading_yaw(self.used(), np.asarray(recorded, float))}
+        return {}
 
     def _depth_layer(self):
         """The depth samples' layer the cartridge on the arm rides (depth_hold), None without one or a lift in it."""
@@ -388,15 +292,19 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
         with self._lock:
             if not self.busy.acquire(blocking=False):
                 return False
-            # a draw's own (_last_page); a landing held before it is held again once its goal moved the arm
-            self.goal_active, self.land_requested, self._resumed, self._land_hold = True, False, None, None
-            self._setup_index = -1
-            self._tuck_said = None   # each goal's transits by the tuck are told again (_transit)
-            self.plan_slowdowns = PlanSlowdowns()   # this goal's plans only
-            self.ready_postures = []                # this goal's go_ready summaries only
+            # nothing of an earlier goal's (state.GOAL): the retained page is a draw's own (_last_page), a landing
+            # held before it is held again once its goal moved the arm, its palette fix is never reused (cap)
+            self.goal_active, self.land_requested = True, False
+            state.reset(self, state.GOAL)
+            self._stop_skin_rise_m = self._pending_gap_rise = None
         from tatbot_session import cap
 
-        cap.guard_station(self, [])   # a Draw or Touch goal never keeps an earlier goal's palette pose (cap.read_station)
+        try:
+            cap.guard_station(self)
+        except Exception as error:
+            # The node only releases goals it acquired. A failed guard restore still owns this lock.
+            self.end_goal()
+            raise RuntimeError(f"cannot restore station guard: {error}") from error
         return True
 
     def end_goal(self) -> None:
@@ -638,11 +546,16 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
     def _confirm_s(self) -> float:
         return float((self.stack.get("machine") or {}).get("confirm_s", 1.0))
 
+    def _machine_powered(self) -> bool:
+        """Whether the current tool/pen actually drives a tattoo machine (rotary pen with stroke_mm, or pen.machine)."""
+        return bool(self.resource and (self.resource.get("tool") or {}).get("stroke_mm")) or (
+            bool(self.pen.machine) if self.pen else False
+        )
+
     def require_off(self, activity):
         """The machine off, as its switch reports it, before motion that must not run it (a dip)."""
         self.machine_off()
-        powered = bool(self.resource and self.resource['tool'].get('stroke_mm')) or (self.pen.machine if self.pen else False)
-        machine.require_off(self.machine, powered, self._confirm_s(), activity)
+        machine.require_off(self.machine, self._machine_powered(), self._confirm_s(), activity)
 
     def prepare_pen(self, program: dict) -> None:
         """Before any motion: the program must be for the fitted tool, and a riding pen needs the tool's stroke
@@ -689,6 +602,7 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
         checked the landing's joint line clear (a calibration at the palette, which this executor knows nothing of:
         tatbot_calib.program.home), so no lift. Why not goes on /tatbot/events whichever way the land came: a Land
         action's or a decide's on an idle arm too."""
+        self.machine_off()
         why = in_cap_refusal(self.arm, self.cap_state_dir)
         if not why and self.io.flag("controller_error"):
             why = ("the controller reports an error, so the driver moves nothing: `tatbot ros up` restarts the stack, "
@@ -716,6 +630,19 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
         page = self.used() if page is None else page
         return float(page[:3, 2] @ (np.asarray(point, float) - page[:3, 3]))
 
+    def _over_setup(self, point) -> float | None:
+        """How far a base point stands over the page as it was set up (m): over its set-up surface when curved
+        (setup_surface), else over the page in use's plane, the in-plane slides it followed included and a locked
+        constellation warp's rise left out: the reference the overhead's marker rise (_mark_moves) is measured from.
+        None with a surface source, whose every snapshot is the live skin."""
+        if getattr(self, "surface_source", None) is not None:
+            return None
+        surface = self.setup_surface()
+        if surface is not None:
+            return float(surface.height_over(np.asarray(point, float))[0])
+        page = self.used()
+        return float(page[:3, 2] @ (np.asarray(point, float) - page[:3, 3]))
+
     def _tool_allows_free_yaw(self) -> bool:
         """True only when no program heading is prescribed and the fitted tool is rotationally symmetric (round)."""
         if self._heading_deg is not None:
@@ -729,12 +656,15 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
         return config.is_round_tool(self.repo, tool_id)
 
     def _plan_lift_with_yaw_fallback(self, *, q_seed, direction, distance_m: float, free_yaw: bool,
-                                     free_yaw_after_m: float = 0.0, **extra):
+                                     free_yaw_after_m: float = 0.0, gentle: bool = True, **extra):
         """Plan a lift with 5-DOF free tool-axis yaw when requested, falling back to 6-DOF if 5-DOF fails
-        to plan (PlanError / JointLimitError) or collision clearance refuses the unwound wrist orientation."""
+        to plan (PlanError / JointLimitError) or collision clearance refuses the unwound wrist orientation. Both
+        attempts keep the gentle start unless `gentle` is False (plan_lift)."""
         from tatbot_motion import plan_lift
         from tatbot_motion.clik import PlanError
 
+        if not gentle:
+            extra = {**extra, "gentle": False}
         if free_yaw:
             yaw_kw = {"free_yaw": True, **({"free_yaw_after_m": free_yaw_after_m} if free_yaw_after_m > 0.0 else {})}
             try:
@@ -823,7 +753,7 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
                     lift := self._clearing_lift(False)) is not None:
                 why = self._lift_steps(*lift, hold)
             return why
-        except Exception as exc:  # noqa: BLE001 - where the tip is unknown: it holds as one near the skin
+        except Exception as exc:
             self.event(Event.KIND_ERROR, f"lift before landing: {exc}")
             return hold(True, str(exc))
 
@@ -933,6 +863,9 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
                 raise Cancelled()
             if status != "cancelled":
                 self.event(Event.KIND_LATCHED if status == "latched" else Event.KIND_ERROR, f"{what}: {text}")
+            if status == "error" and "not sent" in text and not self.io.latched and phase != P.PHASE_DRAW:
+                self.event(Event.KIND_DECISION, f"{what}: pre-motion refusal; landing immediately")
+                self.land()
             trips += (snag := status == "latched" and self.io.latch_reason == names.LATCH_GUARD_SNAG)
             if not (snag and self._withdraw("", trips > 1) and trips < 2) and self.wait_decision(
                     "latched", ledger=ledger) == rules.LAND:
@@ -956,6 +889,7 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
         way = transit.tucked_move(self.kin, self.motion, q_from, q_to, self.knot_rate, P.PHASE_TRAVEL,
                                   clearance=getattr(self.io, "clearance", None), arm=self.arm,
                                   accept=functools.partial(self._no_lower, floor=floor))
+        way = self._above_its_ends(self._clear_of_person(way, q_from, q_to, floor), q_from, q_to, floor)
         info = getattr(way, "info", {}) or {}
         if "tuck_share" not in info and "untucked" not in info:
             self._tuck_said = None
@@ -971,6 +905,75 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
                            "which the collision guard judges")
         return way
 
+    PERSON_CLEAR_M = 0.05    # a travel this far from the person is left as it is: posed places a joint within 1-3 cm
+    PERSON_GAIN_M = 0.01     # another way is worth taking for this much more room
+    PERSON_HEADING_M = (0.03, 0.02)   # a heading that stands this far from them over the page comes first, then this far: a
+    # body stands out of the shapes it is known by (body.shapes) by up to 16 mm over 95% of it
+
+    def _person(self):
+        """`near(rows)`, how close the arm comes along `rows` to the person where the body observer last saw them (m),
+        or None with nobody seen. Always None for a program that does not work on a person (_on_person): whoever is
+        seen then only stands about."""
+        node = getattr(self, "node", None)
+        watch = getattr(node, "body", None)
+        if not self._on_person or watch is None:
+            return None
+        guard = getattr(node, "guard", None) or getattr(node, "person_guard", None)
+        base = node.base_from_world(self.arm, names.WORLD)
+        bones = {} if base is None or guard is None else watch.bones(self.clock.now())
+        if not bones:
+            return None
+        guard.set_person(body.shapes(bones, base), self.arm)
+        return functools.partial(guard.person_gap_m, self.arm)
+
+    def _clear_of_person(self, way, q_from, q_to, floor=None):
+        """`way`, or another pen-up way between its ends that keeps farther from the person where `way` passes nearer to
+        them than PERSON_CLEAR_M and than its own ends stand: the first with that room, else the roomiest. Which of the
+        ways it could go, never whether it goes: with none better it takes `way`."""
+        near = self._person()
+        if near is None or (gap := near(way.q)) >= self.PERSON_CLEAR_M:
+            return way
+        enough = min(self.PERSON_CLEAR_M, near(np.vstack([way.q[:1], way.q[-1:]])) - 0.002)
+        best, room = way, gap + self.PERSON_GAIN_M
+        for other in transit.clear_ways(self.kin, self.motion, q_from, q_to, self.knot_rate, P.PHASE_TRAVEL):
+            if room > enough:
+                break
+            if (found := near(other.q)) > room and self._no_lower(other, way, floor) and not self._refused(other):
+                best, room = other, found
+        if best is not way:
+            self.event(Event.KIND_REPLAN, f"another way there, {room * 1e3:.0f} mm from the person and not "
+                       f"{gap * 1e3:.0f}: {best.t[-1]:.1f} s, not {way.t[-1]:.1f} s")
+        return best
+
+    DIPS_M = 0.02   # a travel over a person or with a probe passes this far under both its ends at most
+
+    def _above_its_ends(self, way, q_from, q_to, floor=None):
+        """`way`, or the first other pen-up way between its ends that does not pass DIPS_M under both of them, else the
+        one that passes least under. The height over the page (_no_lower) follows a tilted page's normal, so a way round
+        to the side of an arm or a leg could keep it and go down into the bed (the inner elbow in simulation, 2026-12-28:
+        8 cm). Nothing the arm reads says where the bed is; its own ends stand clear of it. As with the person, which
+        way it goes and never whether."""
+        def dip(other):
+            z = np.asarray(getattr(other, "tip", ()), float).reshape(-1, 3)[:, 2]
+            z = z[np.isfinite(z)]
+            return float(min(z[0], z[-1]) - z.min()) if len(z) else 0.0
+
+        if not (self._on_person or self._ultrasound(self.resource)) or (under := dip(way)) <= self.DIPS_M:
+            return way
+        near = self._person()
+        room = min(self.PERSON_CLEAR_M, near(way.q)) if near is not None else 0.0
+        best, least = way, under
+        for other in transit.clear_ways(self.kin, self.motion, q_from, q_to, self.knot_rate, P.PHASE_TRAVEL):
+            if (found := dip(other)) < least - 0.001 and self._no_lower(other, way, floor) and not self._refused(other) \
+                    and (near is None or near(other.q) >= room - 0.002):
+                best, least = other, found
+                if least <= self.DIPS_M:
+                    break
+        if best is not way:
+            self.event(Event.KIND_REPLAN, f"another way there, {least * 1e3:.0f} mm under its ends and not "
+                       f"{under * 1e3:.0f}: {best.t[-1]:.1f} s, not {way.t[-1]:.1f} s")
+        return best
+
     def _lift_plans(self, distance, direction=None, where="along the skin's normal"):
         """(plan, length, how) of the first lift that plans: `distance` along `direction` (None: the page's normal)
         and along the pen, then half as far each way. PlanError when none does."""
@@ -985,15 +988,16 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
                 if i == len(tries) - 1:
                     raise
 
-    def lift(self, what: str, ledger=None) -> None:
+    def lift(self, what: str, ledger=None, distance_m: float | None = None) -> None:
         """Straight up along the page normal to the standoff (after a touch, before leaving the page); one the arm
         cannot follow there goes along the pen, then half as far (_lift_plans)."""
-        distance = float(self.motion["touch"]["lift_m"])
+        distance = float(self.motion["touch"]["lift_m"]) if distance_m is None else float(distance_m)
         self.move(lambda: self._lift_plans(distance)[0], P.PHASE_LIFT, what, ledger)
         self._hop_from, self._held_for = None, ""   # off any hold's stand (_hold_travel, _measure_over)
 
     def lift_off(self, what: str, ledger=None) -> None:
         """A tip within the standoff of the page in use lifts along its normal (lift) before it travels."""
+        self._stop_skin_rise_m = self._pending_gap_rise = None
         height = self._height()
         if height is not None and height < float(self.motion["approach"]["standoff_m"]) - 0.001:
             self.lift(what, ledger)
@@ -1015,6 +1019,9 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
 
     def _heading_lean(self) -> float:
         """How far ready.pen_heading leans the pen as it searches this page's heading: ready.LEAN_RAD on a curved page."""
+        override = (self.stack.get("page") or {}).get("heading_lean_rad")
+        if override is not None:
+            return float(override)
         return ready.LEAN_RAD if self._curved() else 0.0
 
     def _dip_heading(self) -> np.ndarray | None:
@@ -1052,18 +1059,60 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
         self._located_heading = self._search_heading(page, seed)
         return (self.tcp() if self._located_heading is None else self._located_heading), seed
 
+    def _heading_tests(self, step_deg: float) -> list:
+        """What the poses of a new heading are put to, strictest first: (whether one pose stands, the last joint's least
+        headroom or None). Off the person first where one is seen, then clear of what the guard knows of alone."""
+        guard, near = getattr(getattr(self, "node", None), "guard", None), self._person()
+
+        def once(ask):   # the same poses come back at every test
+            told: dict[bytes, float] = {}
+
+            def asked(q) -> float:
+                key = np.round(np.asarray(q, float), 4).tobytes()
+                if key not in told:
+                    told[key] = float(ask(q))
+                return told[key]
+            return asked
+
+        if hasattr(guard, "pose_clearance_m"):
+            room = once(functools.partial(guard.pose_clearance_m, self.arm))
+            clear = lambda q, extra: room(q) >= extra   # noqa: E731
+        elif hasattr(guard, "pose_clear"):
+            clear = lambda q, extra: bool(guard.pose_clear(self.arm, q, extra_margin_m=extra))   # noqa: E731
+        elif near is None:
+            return []
+        else:
+            clear = lambda q, extra: True   # noqa: E731
+        roll = ready.ROLL_MARGIN_RAD
+        wide = [] if step_deg > 15.0 else [(0.015, roll)]
+        tests = [(functools.partial(clear, extra=extra), least) for extra, least in (*wide, (0.0, None))]
+        if near is None:
+            return tests
+        off = once(near)
+        (first, least), last, (far, close) = tests[0], tests[-1][0], self.PERSON_HEADING_M
+        return [(lambda q: first(q) and off(q) >= far, least), (lambda q: last(q) and off(q) >= close, None), *tests]
+
     def _search_heading(self, page, seed, *, located_heading=None):
         base_from_world = self.node.base_from_world(self.arm)
         overhead_base = None if base_from_world is None else base_from_world[:3, 3]
         if self._heading_deg is None:
             options = {"prefer": self._dip_heading(), "overhead_base": overhead_base}
         else:
-            options = {"heading_deg": self._heading_deg, "prefer": located_heading, "low_roll": self._low_roll,
+            options = {"heading_deg": self._heading_deg, "heading_tolerance_deg": self._heading_tolerance_deg,
+                       "prefer": located_heading, "low_roll": self._low_roll,
                        "joint_margin_rad": self.motion["clik"]["joint_limit_margin_rad"],
                        "overhead_base": overhead_base}
-        return ready.pen_heading(self.kin, page, self.stack["page"]["clear_m"],
-                                 float(self.motion["approach"]["standoff_m"]), seed,
-                                 lean_rad=self._heading_lean(), **options)
+        clear_m = self.stack["page"]["clear_m"]
+        if self._worked_m is not None:
+            clear_m = np.minimum(clear_m, self._worked_m).tolist()
+        step_deg = float((self.stack.get("page") or {}).get("heading_step_deg", 15.0))
+        search = functools.partial(ready.pen_heading, self.kin, page, clear_m, float(self.motion["approach"]["standoff_m"]),
+                                   seed, lean_rad=self._heading_lean(), step_deg=step_deg, **options)
+        for pose_ok, least_roll in self._heading_tests(step_deg):
+            with contextlib.suppress(ValueError):
+                if (found := search(pose_ok=pose_ok, min_roll_rad=least_roll)) is not None:
+                    return found
+        return search()
 
     def _low_roll(self, yaw, roll):
         self.event(Event.KIND_PAGE, f"prescribed heading {np.degrees(yaw):+.1f} deg leaves "
@@ -1140,28 +1189,41 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
             return self._transit(q, q_hi)
 
         floor = 0.5 * float(self.motion["approach"]["standoff_m"])
-        if self.camera is not None and self.lowest_over_page(make()) < floor:
+        straight = make()
+        refused = self._refused(straight)
+        if self.camera is not None and (refused or self.lowest_over_page(straight) < floor):
             # from a hold over a skin pinned on a raised holder the joint move to rest swept the pen back over it
             # 4 mm up (2026-10-08) and the arm, refusing, hid the page from the overhead until the run gave up:
-            # over the page centre at READY_HIGH_M first, as the ready move goes, then to rest from there
+            # over the page centre at READY_HIGH_M first, as the ready move goes, then to rest from there. So too
+            # for a straight move the collision guard refuses (a touchscreen beside the forearm, 2026-12-16)
             try:
-                up = self.lowest_over_page(high())
+                up_way = high()
+                up = -np.inf if self._refused(up_way) else self.lowest_over_page(up_way)
             except Exception:   # a leg up that cannot be planned is not taken
                 up = -np.inf
             if up < floor:
-                self.event(Event.KIND_PAGE, "the move to rest would pass the pen within {:.0f} mm of the page; "
-                           "not moving".format(floor * 1e3))
+                self.event(Event.KIND_PAGE, (f"the move to rest is refused ({refused})" if refused else
+                           "the move to rest would pass the pen within {:.0f} mm of the page".format(floor * 1e3))
+                           + "; not moving")
                 return
             self.move(high, P.PHASE_TRAVEL, "over the page, high, clearing the cameras' view", ledger)
-            if self.lowest_over_page(make()) < floor:
-                self.event(Event.KIND_PAGE, "the move to rest from over the page would pass the pen within {:.0f} mm "
-                           "of it; holding high".format(floor * 1e3))
+            again = make()
+            if (refused := self._refused(again)) or self.lowest_over_page(again) < floor:
+                self.event(Event.KIND_PAGE, (f"the move to rest from over the page is refused ({refused})" if refused
+                           else "the move to rest from over the page would pass the pen within {:.0f} mm of it"
+                           .format(floor * 1e3)) + "; holding high")
                 return
         self.move(make, P.PHASE_TRAVEL, what, ledger)
 
+    def _refused(self, traj) -> str | None:
+        """Why the collision guard would refuse `traj` (io.clearance), or None: asked before a move to rest is sent,
+        so that a refused way goes another, not to the guard, which latches the run."""
+        clearance = getattr(self.io, "clearance", None)
+        return None if clearance is None or traj is None else clearance(self.arm, np.asarray(traj.q, float))
+
     CLEAR_REST_XY_M = 0.020
-    CLEAR_REST_LIFT_M = (0.0, 0.005, 0.015, 0.030, 0.060)
-    CLEAR_SWING_MIN_R_M = 0.05   # minimum horizontal radius (m) for a well-defined base-swing azimuth
+    CLEAR_REST_LIFT_M = transit.CLEAR_REST_LIFT_M
+    CLEAR_SWING_MIN_R_M = transit.CLEAR_SWING_MIN_R_M   # minimum horizontal radius (m) for a well-defined base-swing azimuth
 
     def _at_elevated_rest(self, rest: np.ndarray, revolute) -> bool:
         """True when already parked over rest's xy and orientation at or above rest's z (within REST_RAD)."""
@@ -1182,7 +1244,7 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
 
     def _at_cleared_retract(self, rest: np.ndarray, revolute) -> bool:
         """True when already parked at an altitude-preserving cleared pose (elevated rest or base swing)."""
-        cleared = getattr(self, "_retract_cleared_q", None)
+        cleared = self._retract_cleared_q
         if cleared is not None:
             measured = self.io.measured()
             if float(np.max(np.abs(measured[revolute] - cleared[revolute]))) <= self.REST_RAD:
@@ -1203,44 +1265,21 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
             return traj, above
         return _elevated_rest_try(self, rest, rest_pose, base_z, q_seed, clearance, five_dof=True)
 
+    _BASE_SWING_FRACTIONS = transit.BASE_SWING_FRACTIONS
+
     def _base_swing_move(self, rest: np.ndarray):
-        """Pure base-joint yaw swing toward rest's azimuth at constant tip height, or (None, 0.0)."""
-        base_joints = list(self.kin.arm_model.of_roles("base"))
-        if len(base_joints) != 1:
-            return None, 0.0
-        base = base_joints[0]
+        """Pure base-joint yaw swing toward rest's azimuth (full, then partial) at constant tip height, or (None, 0.0)."""
         q_seed = np.asarray(self.io.seed(), float)
-        rest_tip = np.asarray(self.kin.fk(rest), float)[:3, 3]
-        here_tip = np.asarray(self.kin.fk(q_seed), float)[:3, 3]
-        r_rest = float(np.hypot(rest_tip[0], rest_tip[1]))
-        r_here = float(np.hypot(here_tip[0], here_tip[1]))
-        if r_rest < self.CLEAR_SWING_MIN_R_M or r_here < self.CLEAR_SWING_MIN_R_M:
-            return None, 0.0
-        az_rest = float(np.arctan2(rest_tip[1], rest_tip[0]))
-        az_here = float(np.arctan2(here_tip[1], here_tip[0]))
-        delta = float(np.angle(np.exp(1j * (az_rest - az_here))))
-        if abs(delta) <= self.REST_RAD:
-            return None, 0.0
-        lo = float(np.asarray(self.kin.lower)[base]) + ready.MARGIN_RAD
-        hi = float(np.asarray(self.kin.upper)[base]) - ready.MARGIN_RAD
         clearance = getattr(self.io, "clearance", None)
-        for sign in (1.0, -1.0):
-            q_swing = q_seed.copy()
-            q_swing[base] = float(np.clip(q_seed[base] + sign * delta, lo, hi))
-            if abs(q_swing[base] - q_seed[base]) <= self.REST_RAD:
-                continue
-            end_tip = np.asarray(self.kin.fk(q_swing), float)[:3, 3]
-            if abs(float(np.hypot(end_tip[0], end_tip[1])) - r_here) > 5e-3:
-                continue   # not a pure rotation about base z
-            az_end = float(np.arctan2(end_tip[1], end_tip[0]))
-            if abs(float(np.angle(np.exp(1j * (az_rest - az_end))))) >= abs(delta) - self.REST_RAD:
-                continue
+        for q_swing, swing_rad in transit.base_swing_candidates(
+                self.kin, q_seed, rest, self._BASE_SWING_FRACTIONS,
+                min_r_m=self.CLEAR_SWING_MIN_R_M, min_delta_rad=self.REST_RAD):
             traj = ready.pen_up_joint_move(self.kin, self.motion, q_seed, q_swing, self.knot_rate, P.PHASE_TRAVEL)
             if np.min(traj.tip[:, 2] - traj.tip[0, 2]) < -1e-6:
                 continue
             if clearance is not None and clearance(self.arm, traj.q) is not None:
                 continue
-            return traj, float(q_swing[base] - q_seed[base])
+            return traj, swing_rad
         return None, 0.0
 
     def _clear_retracted_view(self, make, rest: np.ndarray, what: str, ledger) -> None:
@@ -1254,7 +1293,8 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
 
         def from_retract():
             traj = make()
-            if np.min(traj.tip[:, 2] - traj.tip[0, 2]) >= -1e-6:
+            refused = self._refused(traj)   # past a touchscreen the guard refused it, and the run latched (2026-12-16)
+            if refused is None and np.min(traj.tip[:, 2] - traj.tip[0, 2]) >= -1e-6:
                 cleared[:] = [None]
                 return traj
             elevated, above_m = self._elevated_rest_move(rest, float(traj.tip[0, 2]))
@@ -1269,7 +1309,8 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
                 self.event(Event.KIND_PAGE, f"clearing the cameras' view by swinging the base "
                            f"{np.degrees(swing_rad):+.0f} deg at retracted height so the retracted tip does not dip")
                 return swung
-            raise PlanError("the move to clear the cameras' view would dip below the retracted tip")
+            raise PlanError(f"the move to clear the cameras' view is refused ({refused})" if refused else
+                            "the move to clear the cameras' view would dip below the retracted tip")
 
         try:
             self.move(from_retract, P.PHASE_TRAVEL, what, ledger)
@@ -1291,9 +1332,147 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
         page = self.used() if page is None else page
         return float(np.min((tip - page[:3, 3]) @ page[:3, 2]))
 
-    def go_ready(self, ledger=None) -> None:
+    _READY_REHEAD_OFFSETS_RAD = tuple(np.radians((30.0, -30.0, 60.0, -60.0, 90.0, -90.0, 120.0, -120.0, 150.0, -150.0, 180.0)))
+
+    @staticmethod
+    def _ready_cache_key(height_m: float, q_from, heading) -> tuple[float, bytes, bytes]:
+        return (
+            round(float(height_m), 6),
+            np.round(np.asarray(q_from, float), 4).tobytes(),
+            np.round(np.asarray(heading, float), 4).tobytes(),
+        )
+
+    def _ready_heading_clear(self, page: np.ndarray, height_m: float, standoff_m: float,
+                             heading: np.ndarray, seed: np.ndarray, floor: float, clearance,
+                             cache: dict | None = None):
+        """Return ('both' | 'high' | None) for a candidate ready heading's obstacle clearance."""
+        q_from = self.io.seed()
+        try:
+            q_hi = ready.solve_ik_seeded(self.kin, geometry.tool_down_pose(page, [0.0, 0.0], height_m, heading), seed)
+            traj = self._transit(q_from, q_hi)
+        except ValueError:
+            return None
+        if self.lowest_over_page(traj) < floor or clearance(self.arm, traj.q):
+            return None
+        if cache is not None:
+            cache[self._ready_cache_key(height_m, q_from, heading)] = traj
+        if height_m == standoff_m:
+            return "both"
+        try:
+            q_lo = ready.solve_ik_seeded(self.kin, geometry.tool_down_pose(page, [0.0, 0.0], standoff_m, heading), q_hi)
+        except ValueError:
+            return "high"
+        return "high" if clearance(self.arm, np.atleast_2d(q_lo)) else "both"
+
+    def _rehead_ready(self, height_m: float, standoff_m: float, heading: np.ndarray,
+                      seed: np.ndarray, floor: float, *, cache: dict | None = None) -> np.ndarray:
+        """If the ready transit clips an obstacle and heading is not prescribed, rotate around the pen axis to clear it."""
+        clearance = getattr(self.io, "clearance", None)
+        if clearance is None or self._heading_deg is not None or not self._tool_allows_free_yaw():
+            return heading
+        page = self.used()
+        q_from = self.io.seed()
+        try:
+            q0 = ready.solve_ik_seeded(self.kin, geometry.tool_down_pose(page, [0.0, 0.0], height_m, heading), seed)
+            traj0 = self._transit(q_from, q0)
+            why = clearance(self.arm, traj0.q)
+        except ValueError:
+            return heading
+        if not why:
+            if cache is not None:
+                cache[self._ready_cache_key(height_m, q_from, heading)] = traj0
+            return heading
+        base_yaw = ready.heading_yaw(page, heading)
+        fallback = None
+        for delta in self._READY_REHEAD_OFFSETS_RAD:
+            cand = ready._heading(page, base_yaw + float(delta))
+            grade = self._ready_heading_clear(page, height_m, standoff_m, cand, seed, floor, clearance, cache)
+            if grade == "both":
+                self.event(Event.KIND_PAGE, f"re-headed ready {np.degrees(delta):+.0f} deg to clear obstacle ({why})")
+                return cand
+            if grade == "high" and fallback is None:
+                fallback = (delta, cand)
+        if fallback is not None:
+            self.event(Event.KIND_PAGE, f"re-headed ready {np.degrees(fallback[0]):+.0f} deg to clear obstacle ({why})")
+            return fallback[1]
+        return heading
+
+    READY_LOWER_M = ready.READY_LOWER_M
+
+    def _ready_high(self, standoff_m: float, heading, seed, floor: float, planned: dict) -> tuple[np.ndarray, float]:
+        """(heading, height) of the high ready pose: READY_HIGH_M, else the first of READY_LOWER_M the arm reaches by a
+        way the collision guard passes. A long probe over a head at READY_HIGH_M put link 6 into the overhead's light. The
+        height then holds for this page's later ways over it; one no height clears stays at READY_HIGH_M, refused."""
+        self.READY_HIGH_M = full = type(self).READY_HIGH_M
+        clearance = getattr(self.io, "clearance", None)
+        first = self._rehead_ready(full, standoff_m, heading, seed, floor, cache=planned)
+        why = "the arm does not reach that high there"
+        for height_m in (full, *self.READY_LOWER_M):
+            turned = first if height_m == full else self._rehead_ready(height_m, standoff_m, heading, seed, floor,
+                                                                       cache=planned)
+            try:
+                target = geometry.tool_down_pose(self.used(), [0.0, 0.0], height_m, turned)
+                way = self._ready_cached_transit(planned, height_m, target, seed, turned, consume=False)
+            except ValueError:
+                continue
+            low = height_m != full and self.lowest_over_page(way) < floor   # at full height go_ready lifts clear of it
+            if not low and not (clearance and clearance(self.arm, way.q)):
+                if height_m != full:
+                    self.event(Event.KIND_PAGE, f"ready {height_m * 1e3:.0f} mm over the page, not {full * 1e3:.0f}: {why}")
+                self.READY_HIGH_M = height_m
+                return turned, height_m
+            if height_m == full:
+                why = "something overhead stands in the way there"
+        return first, full
+
+    def _lifted_from_dip(self, way, look, floor: float, low: list, ledger, words: str) -> bool:
+        """Whether the ready move `way` plans dips to the page, lifted then by as much as its pen, passing `low[0]` over
+        it, falls short of `floor`."""
+        try:
+            way()
+            return False
+        except RuntimeError as dip:
+            look()
+            self.event(Event.KIND_REPLAN, f"{dip}: {words}")
+            base = float(self.motion["touch"]["lift_m"])
+            need = base if low[0] is None else max(base, min(0.10, floor - low[0] + 0.02))
+            self.lift("lift before the ready move", ledger, distance_m=need)
+            return True
+
+    def _upright_first(self, way, floor: float, ledger) -> None:
+        """Take the arm by its upright posture where the ready move `way` plans still dips to the page, and the way there
+        does not. Between two branches of the IK the straight joint move swings the pen down beside the page, however far
+        it is lifted first: past an ankle 99 mm under it and 23 mm into the leg, where this way kept 33 mm over the page
+        and 149 mm from the person; five saved scans were refused so in some scene (simulated, 2026-12-27)."""
+        try:
+            way()
+            return
+        except RuntimeError as dip:
+            why = dip
+
+        def upright():
+            return self._transit(self.io.seed(), ready.default_seed(self.kin))
+
+        if self.lowest_over_page(upright()) >= floor:
+            self.event(Event.KIND_REPLAN, f"{why}: by the arm's upright posture")
+            self.move(upright, P.PHASE_TRAVEL, "upright before ready", ledger)
+
+    def _ready_cached_transit(self, planned: dict, height_m: float, target: np.ndarray,
+                              seed: np.ndarray, heading: np.ndarray, *, consume: bool):
+        q_from = self.io.seed()
+        key = self._ready_cache_key(height_m, q_from, heading)
+        traj = planned.pop(key, None) if consume else planned.get(key)
+        if traj is None:
+            traj = self._transit(q_from, ready.solve_over(self.kin, self.used(), height_m, heading, seed,
+                                                          float(self.motion["approach"]["standoff_m"])))
+            if not consume:
+                planned[key] = traj
+        return traj
+
+    def go_ready(self, ledger=None, *, before=None) -> None:
         """Move in joint space to put the tool over the page centre at the standoff.
-        A tip already below the standoff lifts first.
+        A tip already below the standoff lifts first. `before` is called with the move planned and not yet sent
+        (a set-up's last look at the sheet it goes to: _ready_guard); what it raises stops the move unsent.
 
         On a page set up afresh (_approach_high: after a move, and every curved page) it stops at
         READY_HIGH_M instead of descending to the standoff on the overhead's unverified height, while
@@ -1312,28 +1491,42 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
         self.lift_off("lift before the ready move", ledger)
         heading = self.pen_heading()
         seed = self._ready_seed()
+        planned: dict[tuple[float, bytes, bytes], object] = {}
+        if high:
+            heading, target_h = self._ready_high(standoff, heading, seed, floor, planned)
+        else:
+            heading = self._rehead_ready(target_h, standoff, heading, seed, floor, cache=planned)
 
-        def joint_to(height_m):
+        low_ref = [None]
+
+        def joint_to(height_m, *, consume: bool = False):
             target = geometry.tool_down_pose(self.used(), [0.0, 0.0], height_m, heading)
 
             def make():
-                traj = self._transit(self.io.seed(), ready.solve_ik_seeded(self.kin, target, seed))
+                traj = self._ready_cached_transit(planned, height_m, target, seed, heading, consume=consume)
                 low = self.lowest_over_page(traj)
+                low_ref[0] = low
                 if low < floor:
                     raise RuntimeError("the ready move would take the pen {:+.1f} mm over the page (under {:.0f} mm); "
                                        "not moving".format(low * 1e3, floor * 1e3))
                 return traj
             return make
 
-        try:
-            joint_to(target_h)()
-        except RuntimeError as dip:
-            if high:
-                raise
-            self.event(Event.KIND_REPLAN, f"{dip}: over the page centre at {self.READY_HIGH_M * 1e3:.0f} mm first")
-            self.lift("lift before the ready move", ledger)
+        look = before or (lambda: None)   # the planning took seconds: the sheet it goes to, before anything is sent
+
+        def leave():
+            traj = joint_to(target_h, consume=True)()
+            look()
+            return traj
+
+        dips = self._lifted_from_dip(joint_to(target_h), look, floor, low_ref, ledger, "lifting clear before ready" if high
+                                     else f"over the page centre at {self.READY_HIGH_M * 1e3:.0f} mm first")
+        if dips and high:
+            self._upright_first(joint_to(target_h), floor, ledger)
+        elif dips:
             self.move(joint_to(self.READY_HIGH_M), P.PHASE_TRAVEL, "ready, high", ledger)
-        self.move(joint_to(target_h), P.PHASE_TRAVEL, "ready, high" if high else "ready", ledger)
+        self.move(leave, P.PHASE_TRAVEL, "ready, high" if high else "ready", ledger)
+        self._hop_from = None
         reached = self.io.measured()
         summary = self._ready_branch_summary(reached, target_h)
         self.ready_postures.append(summary)
@@ -1444,6 +1637,7 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
         page (_seed_page). A curved page, a resume's too, is set up from fresh
         tracking alone (setup_page): no retained page, no seed (the owner, 2026-11-19: "use fresh recent tracking that
         isn't a long sequence of holds"; a retained page within 6 mm, 5 deg and 3 mm of rise was a second path)."""
+        self._watch_pts = self._drawing(program)
         if self._heading_deg is not None:
             self._resumed = None
             self._new_page(program, touch, ledger)
@@ -1454,7 +1648,7 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
             page = self._resumed = self._static_page()
         elif page is None and not rows and not fresh:
             self._resumed = self._seed_page()
-        if page is not None and self.restore_page(page, ledger):
+        if page is not None and self._same_pad(page) and self.restore_page(page, ledger):
             regauged = self._fresh = self._regauge(program, ledger)   # its first hover's reading on fresh holds or not
             if self.pen is not None:
                 self.page_record["pen"] = dataclasses.asdict(self.pen)
@@ -1463,20 +1657,59 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
         else:
             self._new_page(program, touch, ledger)
 
+    @contextlib.contextmanager
+    def _with_pace(self, program: dict):
+        from tatbot_session import pace as pace_mod
+
+        mode = program.get("draw_pace")
+        if not mode or mode == "strict":
+            yield program
+            return
+        orig_stack, orig_motion, orig_step = self.stack, self.motion, self.HOLD_STEP_M
+        overrides = pace_mod.executor_overrides(mode)
+        orig_attrs = {k: getattr(self, k) for k in overrides}
+        st, mo, prog, step_m = pace_mod.apply(self.stack, self.motion, program, mode)
+        self.stack, self.motion = st, mo
+        if step_m is not None:
+            self.HOLD_STEP_M = step_m
+        for k, v in overrides.items():
+            setattr(self, k, v)
+        self.event(Event.KIND_PAGE, f"pace {mode}: non-interlock speed/sensing preset active")
+        try:
+            yield prog
+        finally:
+            self.stack, self.motion, self.HOLD_STEP_M = orig_stack, orig_motion, orig_step
+            for k, v in orig_attrs.items():
+                setattr(self, k, v)
+
     def draw(self, program: dict, ledger, *, from_op: str = "", touch: bool) -> str:
         """Draw every op not yet done. Returns 'complete'; raises Landed or Cancelled."""
-        self._heading_deg = program.get("page", {}).get("heading_deg")
+        with self._with_pace(program) as active_program:
+            return self._draw_body(active_program, ledger, from_op=from_op, touch=touch)
+
+    def _restore_depth_clearances(self, rows: list[dict]) -> dict[str, float]:
+        """Restore per-cartridge depth-hold clearance baselines from ledger rows (newest eligible take wins)."""
+        clearances: dict[str, float] = {}
+        for row in rows:
+            if row.get("event") == "depth_hold" and row.get("arm") == self.arm and row.get("state") == "taken":
+                val = row.get("hold_tip_clearance_m")
+                if val is not None and np.isfinite(float(val)):
+                    clearances[row["cartridge"]] = float(val)
+                else:
+                    clearances.pop(row["cartridge"], None)
+        return clearances
+
+    def _draw_body(self, program: dict, ledger, *, from_op: str = "", touch: bool) -> str:
+        state.reset(self, state.DRAW)   # nothing of an earlier draw's: a resume's is read from the run's ledger, below
+        self._take_heading(program)
         goal_start = self.clock.utc()
-        self._goal_touch = touch
-        self._stopped_page = None
-        self._aborted_pages.clear()
+        self._goal_touch, self._draw_goal, self.pad_m = touch, True, pad_m(program)
         ops, rows = program["ops"], ledger.rows()
         self._setup_index = max((i for r in rows if r.get("arm") == self.arm
                                  and isinstance(i := (r.get("page") or {}).get("setup_index"), int)), default=-1)
         start = next((i for i, op in enumerate(ops) if op["id"] == from_op), 0) if from_op else 0
-        self.drawn, self.drawn_t, self.drawn_arc = {}, {}, {}
-        self.charged, self.rinsed, self.cup_return, self.rinse_keepout = set(), None, None, None
-        self._station_fix = None
+        self._draw_start = start
+        self._station_fix = self._station_primed_at = None
         tools = {r["id"]: cartridge(r) for r in program["resources"]}
         self.trims = {row.get("cartridge") or tools.get(row["resource"], row["resource"]): float(row["trim_m"])
                       for row in rows if row.get("event") == "pen_trim" and row.get("arm") == self.arm}
@@ -1486,12 +1719,11 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
         self.depth_layers = {row["cartridge"]: (np.asarray(row["layer"]["at_m"], float).reshape(-1, 2),
                                                 np.asarray(row["layer"]["lift_m"], float))
                              for row in rows if row.get("arm") == self.arm and row.get("layer")}   # the last of each
+        self.depth_clearances = self._restore_depth_clearances(rows)
         self._start_trims(program, ledger)
-        self.trim_end, self._fold, self._rise, self._trim_cap = 0.0, 0.0, 0.0, None
-        self.dip_scales, self.inked_m, self.dip_asked, self.op_now = charge.scales(rows, self.arm), 0.0, False, ""
-        self._repeats = {}
+        self._trim_cap = None
+        self.dip_scales = charge.scales(rows, self.arm)
         self.ride_base = float(self.motion["pen"]["ride"]["fraction"])   # this goal's fresh motion.yaml
-        self._snag = None
         self.snag_guard(False)
         res = self._installed(program, rows, start)
         self.prepare_resource(res)
@@ -1500,11 +1732,19 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
         marker = in_cap(self.arm, self.cap_state_dir)
         from tatbot_session import cap
 
-        cap.guard_station(self, [])   # as begin_goal, for a caller that draws without it (sim2, the tests)
+        cap.guard_station(self)   # also covers direct draw callers before a restart withdrawal
         if marker is not None:
             cap.withdraw_after_restart(self, program, marker, ledger)
+        if why := self._await_pictures():   # before the set-up's touches press the skin
+            raise RuntimeError(f"scan refused: {why}. {self.PICTURE_ADVICE}")
+        if why := self._await_bare_lens():
+            raise RuntimeError(f"scan refused: {why}")
         cap.prime_station(self, program, ledger)
-        self._goal_page(program, rows, touch, ledger)
+        acoustic.check(self, program, touch, rows, start)
+        # Each comparison view has its own guarded descent. Never feed an
+        # acoustic pause to page fitting as a force-measured surface.
+        self._goal_page(program, rows, touch and not acoustic.requested(program), ledger)
+        self._preflight_probe_fans(program, rows, start, ledger)
         if kept:
             self.event(Event.KIND_PEN_TRIM, "trims kept from the run: " + ", ".join(
                 f"{res} {trim * 1e3:+.2f} mm" for res, trim in kept))
@@ -1513,7 +1753,6 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
             self.event(Event.KIND_DIP, "dip scales kept from the run: " + ", ".join(
                 f"{res} x{scale:.1f}" for res, scale in sorted(self.dip_scales.items())))
         self.ledger = ledger
-        self._chain_snap = self._correction = None
         self._start_tracking(program, ledger, goal_start)
         try:
             self._run_ops(program, start, ledger)
@@ -1530,14 +1769,19 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
 
     def _track_lift(self, program: dict, op: dict, ledger) -> None:
         """Stencil tracking's measurement at a stroke's lifted end (none when the next op continues pen-down)."""
-        if self.tracker is None or not self.lift_at_end(program, op, ledger.rows(), drawn_m=0.0):   # inked_m has it
+        if self.tracker is None:
+            return
+        if why := self._finish_depth_stop(active=None):
+            self._stop_skin_rise_m = self._pending_gap_rise = None
+            return self._reacquire(program, ledger, why, op["id"])
+        if not self.lift_at_end(program, op, ledger.rows(), drawn_m=0.0):   # inked_m has it
             return
         self.require_off("lifted wrist reading")
 
         def read():
             sent = self.io.active
             if (getattr(sent, "info", {}).get("ends", {}).get("end") == "fly"
-                    and self.tracker.lift_reading):
+                    and self.tracker.lift_reading not in (False, "never")):
                 lift_xy = _FlyingStroke(self, op).wrist_xy(sent.q[-1])
                 self.tracker.after_lift(op, lift_xy=lift_xy)
             else:
@@ -1576,7 +1820,7 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
             if self._rides_measured():   # its hovers are an inking curved page's depth reading: the camera opened again
                 try:
                     self.tracker = track.Tracker.start(self, since=self._track_since, centre=self._drawing(program)[-1])
-                except Exception as again:  # noqa: BLE001 - without it each stroke rides by the readings it has
+                except Exception as again:
                     self.event(Event.KIND_ERROR, f"track: not started again: {again}")
                 if self.tracker is not None:
                     self.event(Event.KIND_PAGE, "track: started again")
@@ -1681,6 +1925,13 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
     # stop was doubled, 2026-10-20), and risen or sunk RETAIN_RISE_M at most: its old field stays under the
     # strokes, a rise is depth, and a hover whose gauge reads no skin has no other bound.
     RETAIN_M, RETAIN_RAD, RETAIN_RISE_M = 0.006, 0.087, 0.003
+
+    def _same_pad(self, page: dict) -> bool:
+        """Whether a retained page was measured with this program's gel pad on the skin, or with none as it has none."""
+        if float(page.get("pad_m", 0.0)) == self.pad_m:
+            return True
+        self.event(Event.KIND_PAGE, "retained page: measured with another gel pad on the skin; setting the page up again")
+        return False
 
     def restore_page(self, page: dict, ledger=None) -> bool:
         """Use a retained page when the overhead still reads its sheet where it was set up (its markers, _mark_moves,
@@ -1916,7 +2167,7 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
         finally:
             self.dipping = False
 
-    def dip(self, op_id: str, index: int, ledger) -> None:
+    def dip(self, op_id: str, index: int, ledger, *, return_tcp=None) -> None:
         """A palette dip for the resource on the arm; an interrupted one withdraws and dips again (continue) or
         lands. It charges the cartridge afresh and answers a numpad dip asked before it began. The first dip after a
         rinse holds the rinse's first_dip_dwell_s, so the rinsed cartridge takes up its new colour."""
@@ -1930,7 +2181,7 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
             resource = {**resource, "dip": {**resource["dip"], "dwell_s": first}}
         self.dipping = True
         try:
-            while not cap.dip(self, resource, op_id, index, ledger):
+            while not cap.dip(self, resource, op_id, index, ledger, return_tcp=return_tcp):
                 pass
             self.rinsed = None
             with self._lock:
@@ -1980,8 +2231,21 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
             self.event(Event.KIND_DIP, f"skipped: {skip}", op["id"])
             return
         ledger.append("sent", self.arm, op=op["id"], index=index)
-        self.dip(op["id"], index, ledger)
+        self.dip(op["id"], index, ledger, return_tcp=self._dip_return_tcp(ops, index))
         ledger.append("done", self.arm, op=op["id"], index=index)
+
+    def _dip_return_tcp(self, ops: list[dict], index: int):
+        """Return standoff directly above the next stroke/stipple's start when one follows this dip, else None."""
+        if self.cup_return is not None or self.camera is None:
+            return None
+        nxt = ops[index + 1] if index + 1 < len(ops) else None
+        if not nxt or nxt.get("op") not in ("stroke", "stipple", "probe_fan") or not nxt.get("points_m"):
+            return None
+        xy0 = nxt["points_m"][0][:2]
+        height_m = self.READY_HIGH_M if self._approach_high else float(self.motion["approach"]["standoff_m"])
+        if not self._approach_high and self.surface_field is not None:
+            height_m += max(0.0, float(self.surface_field([xy0])[0]))
+        return geometry.tool_down_pose(self.used(), xy0, height_m, self.pen_heading())
 
     def _covered(self, ops: list[dict], index: int) -> str | None:
         """Why the compiled dip at `index` is skipped, or None: a replenishing one, in a goal that has dipped, whose
@@ -1995,46 +2259,273 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
         return (f"{self.inked_m * 1e3:.0f} of the {budget * 1e3:.0f} mm a dip draws are drawn and the next "
                 f"{need * 1e3:.0f} mm fit")
 
+    def _fixed_probe_fan_prefix(self, ops: list[dict], rows, start: int) -> list[dict]:
+        """Contiguous pending fixed `probe_fan` ops (no `aim_from`, same resource) from `start`."""
+        idx = ledger_mod.next_index(ops, rows, self.arm, start)
+        if idx is None or self.resource is None:
+            return []
+        res_id = self.resource.get("id")
+        if ops[idx].get("op") == "tool_change" and ops[idx].get("resource_id") == res_id:
+            idx = ledger_mod.next_index(ops, rows, self.arm, idx + 1)
+        if idx is None or ops[idx].get("op") != "probe_fan" or ops[idx].get("aim_from") is not None:
+            return []
+        if ops[idx].get("resource_id") != res_id:
+            return []
+        prefix = []
+        while idx is not None:
+            op = ops[idx]
+            if op.get("op") != "probe_fan" or op.get("aim_from") is not None or op.get("resource_id") != res_id:
+                break
+            prefix.append(dict(op, motion="roll") if op.get("motion") == "compare" else op)
+            idx = ledger_mod.next_index(ops, rows, self.arm, idx + 1)
+        return prefix
+
+    def _probe_fan_candidates(self, yaw_rad: float, q_seed: np.ndarray, *, turns: bool) -> list[tuple[float, np.ndarray]]:
+        """Candidate `(yaw_rad, ik_seed)` pairs to recover a refused `probe_fan` preflight before skin contact.
+        A prescribed heading turns within its tolerance, the nearest to it first. Without `turns` it is never turned
+        round: under a scan that leans to one side that leans it the other way on the skin."""
+        default_q = ready.default_seed(self.kin)
+        yaws = [float(yaw_rad)]
+        if self._heading_deg is not None:
+            asked = np.radians(self._heading_deg)
+            asked += np.pi * round((yaw_rad - asked) / np.pi)   # the way round the arm took it
+            for turn in np.radians(ready.heading_turns(self._heading_tolerance_deg)):
+                yaws.extend(float(asked + turn + way) for way in ((0.0, np.pi) if turns else (0.0,)))
+        elif not turns:
+            pass
+        elif not self._tool_allows_free_yaw():
+            yaws.append(float(yaw_rad + np.pi))
+        else:
+            yaws.extend(float(yaw_rad + d) for d in self._REHEAD_OFFSETS_RAD)
+        seeds = [np.asarray(q_seed, float)]
+        if not np.allclose(default_q, q_seed, atol=1e-3):
+            seeds.append(default_q)
+        return [(y, s) for y in yaws for s in seeds][1:]
+
+    def _preflight_clear_ok(self, q: np.ndarray) -> bool:
+        """Whether candidate ready joints `q` clear configured obstacle collision checks."""
+        clearance = getattr(getattr(self, "io", None), "clearance", None)
+        if clearance is not None and clearance(self.arm, np.atleast_2d(q)):
+            return False
+        guard = getattr(getattr(self, "node", None), "guard", None)
+        return not (guard is not None and hasattr(guard, "pose_clear") and not guard.pose_clear(self.arm, q))
+
+    def _judged(self, ways, base: np.ndarray) -> list[tuple[bool, float, tuple]]:
+        """(whether the wrist would struggle, about how much room the person has, the way) for each way (a scan's part,
+        its yaw, its seed) to fly it, by the poses where it tilts farthest (ready.look_reach). To put the ways in order:
+        planning one in full takes seconds, up to two dozen of them were planned, and somebody lies there."""
+        near, rows = self._person(), []
+        for way in ways:
+            reach = ready.look_reach(self.kin, base, *way[:3])
+            room = float("inf") if near is None or reach is None else float(near(reach[0]))
+            rows.append((reach is None or not reach[1], room, way))
+        return rows
+
+    def _best_first(self, rows: list) -> list:
+        """_judged's rows: the easy before the hard, and of each those that leave PERSON_HEADING_M's least in their own
+        order before the closer ones, the roomiest of these first."""
+        least = self.PERSON_HEADING_M[1]
+        return sorted(rows, key=lambda row: (row[0], row[1] < least, -round(row[1], 2) if row[1] < least else 0.0))
+
+    def _worth_planning(self, hard: bool, room: float, poor: list) -> bool:
+        """Whether a way judged so may do better than the last resorts in hand (_replan_probe_fan's `poor`). Over a
+        thyroid the arm flew its first heading, a camera's housing on the chest, as every other was close too: 12 mm
+        and more roomier (simulated, 2026-12-28)."""
+        if not poor:
+            return True
+        least = self.PERSON_HEADING_M[1]
+        best = least - min(row[0].short_m for row in poor)
+        return not hard and room >= min(best + self.PERSON_GAIN_M, least)
+
+    def _crowded(self, room: float) -> int:
+        """How many of PERSON_HEADING_M's distances this one falls short of."""
+        return sum(room < keep for keep in self.PERSON_HEADING_M)
+
+    def _probe_heading_at(self, fans: list[dict], at, base: np.ndarray, check) -> tuple | None:
+        """(its ready joints, its heading, what `check(fans, joints, yaw)` found) for `fans` flown from the candidate
+        `at` (yaw, seed), flown as asked or slowly; None where the arm cannot stand there or fly them at all."""
+        standoff = float(self.motion["approach"]["standoff_m"])
+        heading = ready._heading(base, at[0])
+
+        def stand(height_m, seed):
+            return ready.solve_ik_seeded(self.kin, geometry.tool_down_pose(base, [0.0, 0.0], height_m, heading), seed)
+
+        try:
+            q = stand(self.READY_HIGH_M if self._approach_high else standoff, at[1])
+            q_ref = stand(standoff, q) if self._approach_high else q
+        except ValueError:
+            return None
+        if not self._preflight_clear_ok(q):
+            return None
+        found = check(fans, q, at[0])
+        return (q_ref, heading, found) if found["complete"] or found.get("slow") else None
+
+    def _stand_at_probe_heading(self, fans: list[dict], at, found: tuple, ledger, check) -> dict:
+        """Take that heading for the page and go to its ready pose; the check again from where the arm then stands."""
+        q_ref, heading, verified = found
+        if not isinstance(self.page_record, dict):
+            self.page_record = {}
+        self.page_record["ready"] = {"q": q_ref.tolist(), "heading": heading.tolist(), "yaw_rad": float(at[0])}
+        self._located_heading = heading
+        if hasattr(self, "go_ready") and ledger is not None:
+            self.go_ready(ledger)
+            stands = self.io.seed() if hasattr(self, "io") and hasattr(self.io, "seed") else q_ref
+            verified = check(fans, np.asarray(stands, float), at[0])
+        return verified
+
+    def _recover_probe_fan_preflight(self, fans: list[dict], result: dict, base: np.ndarray, here: tuple, ledger,
+                                     check, *, turns: bool) -> None:
+        """Search alternate valid ready heading/seed offline before refusing `probe_fan` preflight. One it can only fly
+        slowly (clik.SlowPlanError) is flown so when there is no other."""
+        others = self._probe_fan_candidates(*here, turns=turns)
+        # A look round the arm cannot sweep in full anywhere is flown narrower (_replan_probe_fan), not refused here.
+        looks = [[dict(aim.easier(op)).get(words, op) for op in fans]
+                 for words in dict.fromkeys(w for op in fans for w, _ in aim.easier(op))]
+        ways = [(look[0], *at, look, size) for size, look in enumerate([fans, *looks]) for at in (here, *others)
+                if size or at is not here]
+        slow = (fans, here, None) if result.get("slow") else None
+        for hard, _, (_, *at, look, _) in sorted(self._judged(ways, base), key=lambda row: (
+                row[0], row[2][4], self._crowded(row[1]))):
+            if hard and slow is not None:
+                break
+            if (found := self._probe_heading_at(look, at, base, check)) is None:
+                continue
+            if not found[2]["complete"]:
+                slow = slow or (look, at, found)
+                continue
+            verified = self._stand_at_probe_heading(look, at, found, ledger, check)
+            if not verified["complete"]:
+                result = verified
+                continue
+            self.event(Event.KIND_PAGE, f"preflight: {result['refused']} refused at {np.degrees(here[0]):+.1f} deg "
+                       f"({result['reason']}); switched to {np.degrees(at[0]):+.1f} deg before contact")
+            return
+        if slow is None:
+            raise RuntimeError(f"preflight refused {result['refused']} before skin contact ({result['reason']})")
+        look, at, found = slow
+        if found is not None:
+            result = self._stand_at_probe_heading(look, at, found, ledger, check)
+        self.event(Event.KIND_PAGE, f"preflight: at {np.degrees(at[0]):+.1f} deg, and no quicker way "
+                   f"({result.get('reason', 'as asked')})")
+
+    def _scan_off_person(self, fans: list[dict], result: dict, base: np.ndarray, here: tuple, ledger, check, *,
+                         turns: bool) -> bool:
+        """Whether the arm turned to scan farther from the person: where the scan as it stands passes nearer to them
+        than PERSON_HEADING_M, the first other heading it may take that does not, else the roomiest by PERSON_GAIN_M.
+        With none it scans from where it stands."""
+        enough, gap = self.PERSON_HEADING_M[0], result["person_m"]
+        best, room = None, gap + self.PERSON_GAIN_M
+        ways = [(fans[0], *at) for at in self._probe_fan_candidates(*here, turns=turns)] if gap < enough else ()
+        # Those that may leave room enough first, in their own order, then the others, the roomiest first.
+        for hard, most, (_, *at) in sorted(self._judged(ways, base), key=lambda row: 0.0 if row[1] >= enough else 1.0 - row[1]):
+            if hard or most <= room:
+                continue
+            found = self._probe_heading_at(fans, at, base, check)
+            if found is not None and found[2]["complete"] and found[2]["person_m"] > room:
+                best, room = (at, found), found[2]["person_m"]
+                if room >= enough:
+                    break
+        if best is None or not self._stand_at_probe_heading(fans, *best, ledger, check)["complete"]:
+            return False
+        self.event(Event.KIND_PAGE, f"preflight: the scan at {np.degrees(here[0]):+.1f} deg passes {gap * 1e3:.0f} mm "
+                   f"from the person; switched to {np.degrees(best[0][0]):+.1f} deg, {room * 1e3:.0f} mm")
+        return True
+
+    def _preflight_probe_fans(self, program: dict, rows, start: int, ledger=None) -> None:
+        """Verify fixed `probe_fan` rows end-to-end from the actual ready branch before first skin contact."""
+        kin = getattr(self, "kin", None)
+        if kin is None or not hasattr(kin, "fk") or self.camera is None or self.resource is None:
+            return
+        fans = self._fixed_probe_fan_prefix(program.get("ops") or [], rows, start)
+        if not fans:
+            return
+        from tatbot_motion import contact as motion_contact
+
+        base = self.used()
+        heading_kw = self._stroke_heading()
+        yaw_rad = (float(heading_kw["heading_rad"]) if "heading_rad" in heading_kw
+                   else ready.heading_yaw(base, self.tcp()))
+        q_seed = np.asarray(self.io.seed() if (hasattr(self, "io") and hasattr(self.io, "seed"))
+                            else self._ready_seed(), float)
+        near = self._person()
+        fixed = {"kin": self.kin, "motion": self.motion, "base_from_page": base, "near": near,
+                 "speed_m_s": float(program.get("draw_speed_m_s", 0.0035)),
+                 "surface": self._on_surface(fans[0]).get("surface")}
+
+        def check(fans, q, yaw):
+            return motion_contact.preflight_fans(fans, q_seed=q, heading_rad=yaw, **fixed)
+
+        result, here = check(fans, q_seed, yaw_rad), (yaw_rad, q_seed)
+        turns = not any(map(self._leans, self._pending_fans(program["ops"], rows, start)))
+        if not result["complete"]:
+            self._recover_probe_fan_preflight(fans, result, base, here, ledger, check, turns=turns)
+        elif near is None or not self._scan_off_person(fans, result, base, here, ledger, check, turns=turns):
+            self.event(Event.KIND_PAGE, f"preflight: {len(fans)} fixed probe_fan op(s) clear at "
+                       f"{np.degrees(yaw_rad):+.1f} deg")
+
+    def _pending_fans(self, ops: list[dict], rows, start: int):
+        """The fans from `start` this arm has yet to finish with the head it has on, in order."""
+        idx = ledger_mod.next_index(ops, rows, self.arm, start)
+        while idx is not None and ops[idx].get("resource_id") in (None, self.resource.get("id")):
+            yield ops[idx]
+            idx = ledger_mod.next_index(ops, rows, self.arm, idx + 1)
+
+    def _leans(self, op: dict) -> bool:
+        """Whether a `probe_fan` tilts its lens further to one side than the other: turned round, it would lean the
+        other way on the skin."""
+        return op.get("op") == "probe_fan" and any(abs(sum(r)) > 1e-6 for r in self._fan_ranges(op))
+
+    def _run_op(self, program: dict, ops: list[dict], rows, index: int, ledger) -> None:
+        if self.resource is None:
+            raise RuntimeError("no resource installed on the arm")
+        res, op = self.resource, ops[index]
+        self.op_now = op["id"]
+        self.feedback(phase=P.PHASE_PLAN, op_id=op["id"], index=index)
+        if op["op"] == "tool_change":
+            self.tool_change(program, index, ledger)
+        elif op["resource_id"] != res["id"]:
+            raise RuntimeError(f"op {op['id']} draws with {op['resource_id']}, but {res['id']} is on the "
+                               "arm: its tool change was skipped (--from-op)")
+        elif op["op"] == "dip":
+            self._depth_first(program, index + 1, ledger)   # before the dip inks the needles
+            self.dip_op(ops, index, ledger)
+        elif ledger_mod.op_status(rows, self.arm, op["id"]) == "sent":
+            self.event(Event.KIND_UNCERTAIN, "left `sent` by a crash: decide redraw or skip", op["id"])
+            decision = self.wait_decision("uncertain", op["id"], index, ledger)
+            if decision == rules.LAND:
+                self.land()
+            if decision == rules.SKIP:
+                ledger.append("skipped", self.arm, op=op["id"], index=index)
+            else:
+                ledger.append("aborted", self.arm, op=op["id"], index=index, arc_m=0.0, reason="redraw")
+        elif op.get("motion") == "compare":
+            acoustic.run(self, program, index, ledger)
+        else:
+            self._depth_first(program, index, ledger)
+            if why := self._dip_first(ops, index, ledger_mod.resume_arc(rows, self.arm, op["id"])):
+                self._dip_before(op, index, ledger, why)
+            self.stroke(program, index, ledger)
+
     def _run_ops(self, program: dict, start: int, ledger) -> None:
         ops = program["ops"]
         rows = ledger.rows()
         index = ledger_mod.next_index(ops, rows, self.arm, start)
-        while index is not None:
-            if self.resource is None:
-                raise RuntimeError("no resource installed on the arm")
-            res = self.resource
-            op = ops[index]
-            self.op_now = op["id"]
-            self.feedback(phase=P.PHASE_PLAN, op_id=op["id"], index=index)
-            if op["op"] == "tool_change":
-                self.tool_change(program, index, ledger)
-            elif op["resource_id"] != res["id"]:
-                raise RuntimeError(f"op {op['id']} draws with {op['resource_id']}, but {res['id']} is on the "
-                                   "arm: its tool change was skipped (--from-op)")
-            elif op["op"] == "dip":
-                self._depth_first(program, index + 1, ledger)   # before the dip inks the needles
-                self.dip_op(ops, index, ledger)
-            elif ledger_mod.op_status(rows, self.arm, op["id"]) == "sent":
-                self.event(Event.KIND_UNCERTAIN, "left `sent` by a crash: decide redraw or skip", op["id"])
-                decision = self.wait_decision("uncertain", op["id"], index, ledger)
-                if decision == rules.LAND:
-                    self.land()
-                if decision == rules.SKIP:
-                    ledger.append("skipped", self.arm, op=op["id"], index=index)
-                else:
-                    ledger.append("aborted", self.arm, op=op["id"], index=index, arc_m=0.0, reason="redraw")
-            else:
-                self._depth_first(program, index, ledger)
-                why = self._dip_first(ops, index, ledger_mod.resume_arc(rows, self.arm, op["id"]))
-                if why:
-                    self._dip_before(op, index, ledger, why)
-                self.stroke(program, index, ledger)
-            rows = ledger.rows()
-            index = ledger_mod.next_index(ops, rows, self.arm, start)
+        try:
+            while index is not None:
+                self._run_op(program, ops, rows, index, ledger)
+                rows = ledger.rows()
+                index = ledger_mod.next_index(ops, rows, self.arm, start)
+        finally:
+            self._chained_next = None
+            if hasattr(self.io, "cancel_handoff"):
+                self.io.cancel_handoff()
 
     def lift_at_end(self, program: dict, op: dict, rows, drawn_m: float | None = None) -> bool:
         """Stay down only for the immediate, unstarted continuation; never across a pause or skip, nor a dip the
-        charge makes before it once op has drawn drawn_m more (all of it by default; _dips_before)."""
+        charge makes before it once op has drawn drawn_m more (all of it by default; _dips_before). A pressed probe
+        always lifts: nothing watches its pictures between two goals."""
+        if self._pressed_probe():
+            return True
         ops = program["ops"]
         index = next(i for i, item in enumerate(ops) if item["id"] == op["id"])
         if index + 1 == len(ops):
@@ -2055,18 +2546,299 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
             return False
         return charge.dip_first(self.inked_m + drawn_m, charge.need_m(ops, nxt), budget)
 
+    _REHEAD_OFFSETS_RAD = (np.pi / 2, -np.pi / 2, np.pi, np.pi / 4, -np.pi / 4, 3 * np.pi / 4, -3 * np.pi / 4)
+
+    def _rehead_from(self) -> float:
+        """The heading a stroke's re-heading turns from: the ready yaw a program's heading recorded (_record_ready),
+        else the page's x axis."""
+        return float((self.page_record.get("ready") or {}).get("yaw_rad", 0.0)) if self.page_record else 0.0
+
+    def _rehead_to_clear(self, op: dict, traj, common: dict, pen_down: bool, plan_op, plan_error, extra_yaw=None):
+        """If a pen-up stroke clips an obstacle, try rotating the tool heading around its axis to clear it."""
+        clearance = getattr(self.io, "clearance", None)
+        if pen_down or clearance is None or self._leans(op) or op.get("find_band_mm") is not None:
+            return traj
+        guard = getattr(clearance, "__self__", None)
+
+        def check_traj(tr):
+            if (self.resource is not None and getattr(self, "motion", None)
+                    and hasattr(self, "trimmed")
+                    and (abs(self.trim_end) > 1e-9 or abs(self._plan_trim(tr)) > 1e-9)):
+                checked = self.trimmed(tr, self.trim_end)
+            else:
+                checked = tr
+            if hasattr(guard, "refusal_for_trajectory"):
+                return guard.refusal_for_trajectory(self.arm, checked)
+            return clearance(self.arm, checked.q)
+        why = check_traj(traj)
+        if not why:
+            return traj
+        yaw_kw = extra_yaw or {}
+        for delta in self._REHEAD_OFFSETS_RAD:
+            try:
+                cand = self.knots(plan_op(op, **common, heading_rad=self._rehead_from() + delta, **yaw_kw))
+            except plan_error:
+                continue
+            if not check_traj(cand):
+                self.event(Event.KIND_PAGE, f"re-headed {op['id']} {np.degrees(delta):+.0f} deg to clear obstacle "
+                           f"({why})", op["id"])
+                return cand
+        return traj
+
     def plan(self, program: dict, op: dict, from_arc: float, pen_down: bool, seed: np.ndarray,
-             *, lift_at_end: bool = True, snap=None, pen=None):
-        from tatbot_motion import plan_op
+             *, lift_at_end: bool = True, snap=None, pen=None, hop_from_fly: bool = False):
+        from tatbot_motion import PlanError, plan_op
 
         op, design = _tracked_path(op, snap)
         flying = self._flying(program)
         motion = flying.pop("motion", self.motion)
-        return timing.plan(self, op, snap, lambda: self.knots(plan_op(op, base_from_page=self.used(), q_seed=seed, kin=self.kin,
-                                  motion=motion,
-                                  speed_m_s=float(program.get("draw_speed_m_s", 0.0035)), from_arc_m=from_arc,
-                                  pen_down_at_start=pen_down, lift_at_end=lift_at_end,
-                                  pen=self._ride_pen() if pen is None else pen, **design, **self._on_surface(op), **self._stroke_heading(), **flying)))
+        common = dict(base_from_page=self.used(), q_seed=seed, kin=self.kin, motion=motion,
+                      speed_m_s=float(program.get("draw_speed_m_s", 0.0035)), from_arc_m=from_arc,
+                      pen_down_at_start=pen_down, lift_at_end=lift_at_end,
+                      pen=self._ride_pen() if pen is None else pen, **design, **self._on_surface(op), **flying)
+
+        extra_yaw = {"free_yaw_fallback": True} if self._tool_allows_free_yaw() else {}
+        extra_hop = {"hop_from_fly": True} if hop_from_fly else {}
+        heading = self._stroke_heading()
+
+        def build():
+            try:
+                traj = self._with_room(op, self._plan_op_knots(op, common, heading, extra_yaw, extra_hop, plan_op, PlanError))
+            except PlanError as refused:
+                traj = self._replan_refused(op, common, heading, pen_down, extra_yaw, extra_hop, plan_op, PlanError,
+                                            refused)
+                if traj is None:
+                    raise
+            return self._rehead_to_clear(op, traj, common, pen_down, plan_op, PlanError, extra_yaw=extra_yaw)
+
+        return timing.plan(self, op, snap, build)
+
+    # A round tool's stroke with no program heading keeps the yaw the arm comes with. On the mannequin forearm
+    # (2026-12-17) a chain of hover strokes carried one into a stroke whose lean takes the wrist through its
+    # singularity (joint 6 through 0), which no posture or elbow swivel avoids there: at that yaw joints 5 and 7 could
+    # not keep the tip on its reference (it trailed 3.56 mm) and the run ended. Turned about the pen to -90 deg on the
+    # page, the same stroke crosses it gently and plans. On another set-up of the same page no heading planned it, nor
+    # the free-yaw solve: there the lean itself took the pen's axis through the forearm's, and with the lean's dead-band
+    # 3 deg wider (the pen up to 12 deg off the skin's normal, not 9) it crossed within the bound. The turns go first:
+    # a round tool draws the same at any heading, while a pen leaned off the normal reaches less deep and moves the tip
+    # by the arm's error at that tilt (stack.yaml page.surface.pen_lean_deg).
+    _RELEAN_WIDER_DEG = (3.0, 6.0)
+
+    def _replan_refused(self, op: dict, common: dict, heading: dict, pen_down: bool, extra_yaw: dict, extra_hop: dict,
+                        plan_op, plan_error, refused):
+        """A stroke refused at the arm's heading and lean, planned again: turned _REHEAD_OFFSETS_RAD from _rehead_from
+        as an obstacle turns it, then at the arm's heading with the lean's dead-band _RELEAN_WIDER_DEG wider; the first
+        that plans. None when its heading is not free (a program's, a non-round tool's), when the pen starts down and
+        may not turn, or when nothing plans. Only a lean with a dead-band is widened: a curved page's, not a press pen's,
+        which meets the skin square."""
+        if pen_down:
+            return None
+        if op.get("op") == "probe_fan":
+            return self._replan_probe_fan(op, common, plan_op, plan_error, refused)
+        if not self._tool_allows_free_yaw():
+            return None
+        tries = [(f"re-headed {op['id']} {np.degrees(delta):+.0f} deg", common,
+                  {"heading_rad": self._rehead_from() + delta}) for delta in self._REHEAD_OFFSETS_RAD]
+        lean = common.get("lean")
+        if lean is not None and 0.0 < lean.max_deg < 90.0:
+            tries += [(f"re-leaned {op['id']}: the pen up to {lean.max_deg + wider:.0f} deg off the skin's normal, not "
+                       f"{lean.max_deg:.0f}", {**common, "lean": dataclasses.replace(lean, max_deg=lean.max_deg + wider)},
+                       heading) for wider in self._RELEAN_WIDER_DEG]
+        for what, keywords, at in tries:
+            try:
+                traj = self._plan_op_knots(op, keywords, at, extra_yaw, extra_hop, plan_op, plan_error)
+            except plan_error:
+                continue
+            self.event(Event.KIND_REPLAN, f"{what}: at the arm's heading and lean its plan was refused ({refused})",
+                       op["id"])
+            return traj
+        return None
+
+    def _dispatched(self, program: dict, op: dict, from_arc: float, ledger):
+        """dispatch_plan. A touch can find the skin leaning far from the page the arm took its stance over: leaning
+        after it from there spins the last joint to its limit (a forearm 43 deg off level, 2026-12-27), where a fresh
+        stance flies the part as asked. So a probe's part refused is planned from one first (_fresh_stance), and only
+        then turned or tilted less (_replan_probe_fan)."""
+        if op.get("op") != "probe_fan":
+            return self.dispatch_plan(program, op, from_arc, ledger.rows())
+        self._stance = "may"
+        try:
+            return self.dispatch_plan(program, op, from_arc, ledger.rows())
+        except _StanceError as fresh:
+            refused, stance = fresh.args
+            self._stance = "taken"
+            self.event(Event.KIND_REPLAN, f"{op['id']}: standing over the page afresh, as it now lies: from here its "
+                       f"plan was refused ({refused})", op["id"])
+            self.page_record["ready"] = stance
+            high, self._approach_high = self._approach_high, True
+            try:
+                self.go_ready(ledger)
+            finally:
+                self._approach_high = high
+            return self.dispatch_plan(program, op, from_arc, ledger.rows())
+        finally:
+            self._stance = None
+
+    def _stances(self, yaws, base: np.ndarray) -> list[tuple[float, np.ndarray]]:
+        """(yaw, joints) of the ready poses over the page as it now lies, at each of these headings."""
+        standoff, found = float(self.motion["approach"]["standoff_m"]), []
+        for yaw in yaws:
+            for seed in (self.io.seed(), ready.default_seed(self.kin)):
+                try:
+                    q = ready.solve_over(self.kin, base, self.READY_HIGH_M, ready._heading(base, yaw), seed, standoff)
+                except ValueError:
+                    continue
+                if self._preflight_clear_ok(q):
+                    found.append((yaw, q))
+        return found
+
+    def _way_to_stand(self, q: np.ndarray) -> bool:
+        """Whether go_ready would take the arm to the ready joints `q`, from here or from its upright posture
+        (_upright_first), without the tip dipping to the page. Over an elbow tilted 61 deg neither way led to the
+        stance picked, and the scan was refused, while another stance had one (simulated, 2026-12-28)."""
+        floor = 0.5 * float(self.motion["approach"]["standoff_m"])
+        return any(self.lowest_over_page(self._transit(start, q)) >= floor
+                   for start in (self.io.seed(), ready.default_seed(self.kin)))
+
+    def _fresh_stance(self, op: dict, common: dict, yaws, poor: list, plan_op, plan_error, *, easily: bool) -> dict | None:
+        """The first ready pose over the page as it now lies, at one of these headings, that `op` plans from as asked;
+        or None. The last resorts are put in `poor`, and then only a stance that may do better is tried.
+        `easily`: only one the wrist does not struggle from."""
+        from tatbot_motion.clik import LastResortError
+
+        base = self.used()
+        ways = [(op, *stance) for stance in self._stances(yaws, base)]
+        for hard, room, (_, yaw, q) in self._best_first(self._judged(ways, base)):
+            if hard and easily or not self._worth_planning(hard, room, poor):
+                break
+            stance = {"q": q.tolist(), "heading": ready._heading(base, yaw).tolist(), "yaw_rad": float(yaw)}
+            try:
+                self._with_room(op, self._plan_op_knots(op, {**common, "q_seed": q}, {"heading_rad": yaw}, {}, {}, plan_op,
+                                                        plan_error))
+            except LastResortError as error:
+                if self._way_to_stand(q):
+                    poor.append((error, "", yaw, stance))
+                continue
+            except plan_error:
+                continue
+            if self._way_to_stand(q):
+                return stance
+        return None
+
+    def _replan_probe_fan(self, op: dict, common: dict, plan_op, plan_error, refused):
+        """A probe's part the arm cannot reach as asked, planned again: turned within its heading's tolerance, the
+        nearest first (half round last: it swings the wrist's cameras past the body), then tilted less (aim.easier);
+        the ways the wrist struggles with (_judged) after all others. The page a touch corrects leans otherwise than
+        the one the preflight checked. The turn taken holds for the parts after it, so an angle found is used the way it was found.
+        First of all the arm may stand over the page afresh (_dispatched), and with no turn from where it stands that
+        flies the part whole, afresh at another heading: over a calf that leaned 28 deg more than its page had, no
+        heading was in reach from the old stance (2026-12-27). A pre-plan, made while the arm draws, does none of this
+        and leaves it to the dispatch. A plan that is only slow, or close to the person (clik.LastResortError), is
+        refused as long as there is another. With none the roomiest of them is flown, to the cm, from here rather than
+        from a fresh stance, and then the quickest."""
+        from tatbot_motion.clik import LastResortError
+
+        if self._stance is None:
+            return None
+        base, seed = self.used(), self.io.seed()
+        kept = (self.page_record or {}).get("ready") or {}
+        yaw = float(kept["yaw_rad"]) if "yaw_rad" in kept else ready.heading_yaw(base, self.tcp())
+        poor = [(refused, "", yaw, None)] if isinstance(refused, LastResortError) else []
+        others = {y for y, _ in self._probe_fan_candidates(yaw, seed, turns=not self._leans(op))}
+        turns = [yaw, *sorted(others, key=lambda turned: abs((turned - yaw + np.pi) % (2.0 * np.pi) - np.pi))]
+        turns = list(dict.fromkeys(turns))
+        self._stand_afresh(op, common, turns[:1], poor, plan_op, plan_error, refused, easily=bool(poor))
+        for looks, afresh in (([("", op)], turns[1:]), (aim.easier(op), [])):
+            ways = [(eased, turned, seed, words) for words, eased in looks
+                    for turned in turns if words or turned != yaw]   # not what was refused
+            flown = self._first_flown(ways, common, base, poor, plan_op, plan_error)
+            if flown is not None:
+                traj, words, turned = flown
+                return self._flown_other(op, kept, base, traj, yaw, turned, words, refused)
+            self._stand_afresh(op, common, afresh, poor, plan_op, plan_error, refused, easily=True)
+        if not poor:
+            return None
+        found, words, turned, stance = min(poor, key=lambda row: (
+            round(row[0].short_m, 2), row[3] is not None, row[0].trajectory.duration_s))
+        if stance is not None:
+            raise _StanceError(refused, stance)
+        return self._flown_other(op, kept, base, self.knots(found.trajectory), yaw, turned,
+                                 ", ".join(filter(None, (words, found.words))), refused)
+
+    def _stand_afresh(self, op: dict, common: dict, yaws, poor: list, plan_op, plan_error, refused, *, easily: bool) -> None:
+        """Send the arm to stand over the page afresh (_dispatched), where that may be done and one of these headings
+        then flies `op` as asked."""
+        if self._stance != "may" or not yaws:
+            return
+        stance = self._fresh_stance(op, common, yaws, poor, plan_op, plan_error, easily=easily)
+        if stance is not None:
+            raise _StanceError(refused, stance)
+
+    def _first_flown(self, ways, common: dict, base: np.ndarray, poor: list, plan_op, plan_error):
+        """(the plan, its words, its heading) of the first of `ways` that flies well, the easy and roomy ones first; None
+        with none. The last resorts are put in `poor`, and then only a way that may do better is tried."""
+        from tatbot_motion.clik import LastResortError
+
+        for hard, room, (eased, turned, _, words) in self._best_first(self._judged(ways, base)):
+            if not self._worth_planning(hard, room, poor):
+                break
+            try:
+                return self._with_room(eased, self._plan_op_knots(
+                    eased, common, {"heading_rad": turned}, {}, {}, plan_op, plan_error)), words, turned
+            except LastResortError as error:
+                poor.append((error, words, turned, None))
+            except plan_error:
+                continue
+        return None
+
+    def _with_room(self, op: dict, traj):
+        """`traj`, or clik.ClosePlanError with it in hand where a probe's part would take the arm nearer to the person
+        than PERSON_HEADING_M's least. The preflight judged the page as it lay before the touch: on a neck the touch
+        found 16 deg over, the part flown stood 45 mm nearer than it had said, a camera's housing on the skin
+        (simulated, 2026-12-28)."""
+        from tatbot_motion.clik import ClosePlanError
+        from tatbot_motion.contact import PERSON_KNOTS
+
+        near = self._person() if op.get("op") == "probe_fan" else None
+        gap = float("inf") if near is None else near(traj.q[::PERSON_KNOTS])
+        if gap < self.PERSON_HEADING_M[1]:
+            raise ClosePlanError(f"it would pass {gap * 1e3:.0f} mm from the person", traj, self.PERSON_HEADING_M[1] - gap)
+        return traj
+
+    def _flown_other(self, op: dict, kept: dict, base: np.ndarray, traj, yaw: float, turned: float, words: str, refused):
+        """`traj`, `op` planned another way than asked: said, and its turn kept for the parts after it."""
+        if turned != yaw:
+            kept.update(yaw_rad=float(turned), heading=ready._heading(base, turned).tolist())
+            words = f"turned {np.degrees(turned - yaw):+.0f} deg" + (f", {words}" if words else "")
+        self.event(Event.KIND_REPLAN, f"{op['id']} {words}: as asked its plan was refused ({refused})", op["id"])
+        return traj
+
+    def _plan_op_knots(self, op: dict, common: dict, heading: dict, extra_yaw: dict, extra_hop: dict,
+                       plan_op, plan_error):
+        """Run plan_op + to_knots in the warm worker process when available, falling back inline if needed."""
+        urdf_xml = getattr(self.kin, "urdf_xml", None)
+        can_offload = (
+            isinstance(urdf_xml, str) and bool(urdf_xml)
+            and getattr(self.sensing, "wrist", None) != "sim"
+            and self._cam_lock is not None
+        )
+        if not can_offload:
+            return self.knots(plan_op(op, **common, **heading, **extra_yaw, **extra_hop))
+        worker_kw = {k: v for k, v in {**common, **heading, **extra_yaw, **extra_hop}.items()
+                     if k not in ("kin", "check")}
+        try:
+            traj = self.plan_pool().submit(_worker_plan_op, urdf_xml, self.arm, op, worker_kw, self.knot_rate).result()
+        except plan_error:
+            raise
+        except Exception:
+            return self.knots(plan_op(op, **common, **heading, **extra_yaw, **extra_hop))
+        if (check := common.get("check")) is not None:
+            try:
+                check(traj.q)
+            except plan_error:
+                return self.knots(plan_op(op, **common, **heading, **extra_yaw, **extra_hop))
+        self.plan_slowdowns.add(traj)
+        return traj
 
     def _flying(self, program: dict | None = None) -> dict:
         """plan_op's keywords for stroke ends drawn moving: the motion with draw.ends: fly, the print's clear area
@@ -2097,16 +2869,30 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
             return ""
         return f"; ends {ends['start']}/{ends['end']}" + "".join(f" ({why})" for why in ends["why"])
 
-    def preplan(self, program: dict, index: int, seed: np.ndarray, rows) -> None:
-        """Plan the next stroke while the current one runs, seeded at the current plan's end."""
+    def _fly_chain_allowed(self, program: dict, cur_op: dict, next_op: dict) -> bool:
+        """Whether `cur_op -> next_op` may be pre-planned for seamless fly-to-fly JTC goal splicing."""
+        if not hasattr(self.io, "cancel_handoff"):
+            return False
+        if self.tracker is not None and getattr(self.tracker, "_lift_mode", lambda: "always")() == "always":
+            return False
+        if next_op.get("continues") or self._pressed_probe() or self._hover_on() or self._ridden_for(next_op) is not None:
+            return False
+        return next_op.get("resource_id") == cur_op.get("resource_id")
+
+    def preplan(self, program: dict, index: int, seed: np.ndarray, rows,
+                *, splice_idx: int | None = None, splice_seed: np.ndarray | None = None) -> None:
+        """Plan the next stroke while the current one runs, seeded at the current plan's end (or fly_end splice knot)."""
         ops = program["ops"]
         nxt = ledger_mod.next_index(ops, rows, self.arm, index + 1)
-        drawn = max(0.0, charge.contact_m(ops[index]) - self._arc_now)   # the running stroke's line still to draw
+        drawn = max(0.0, charge.contact_m(ops[index]) - self._arc_from)   # the running stroke's line not yet in inked_m
         if (nxt is None or ops[nxt]["op"] != "stroke" or ledger_mod.op_status(rows, self.arm, ops[nxt]["id"])
                 or self._dips_before(ops, nxt, drawn)):
             self._preplan = None
+            self._preplan_splice = None
             return
         op = ops[nxt]
+        hop = splice_idx is not None and splice_seed is not None and self._fly_chain_allowed(program, ops[index], op)
+        use_seed = splice_seed if hop else seed
         lift = self.lift_at_end(program, op, rows, drawn_m=drawn + charge.contact_m(op))
         snap = self._snap(op)
         hover = self._hover_on() and not op.get("continues")
@@ -2114,15 +2900,19 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
         if pen is not None and self._fold:
             pen = dataclasses.replace(pen, height_m=pen.height_m - self._fold)
         self._preplan_ridden = self._ridden_for(op)   # a continuation riding its chain's skin is pre-planned on it
-        self._preplan_warp = getattr(self, "_constellation_warp", None)
-        self._preplan = (op["id"], self._planner.submit(self._preplanned, program, op, seed, lift, snap, hover, pen), lift,
-                         snap, pen)
+        self._preplan_warp = self._constellation_warp
+        self._preplan_splice = splice_idx if hop else None
+        extra_hop = (True,) if hop else ()
+        self._preplan = (op["id"], self._planner.submit(self._preplanned, program, op, use_seed, lift, snap, hover,
+                                                        pen, *extra_hop), lift, snap, pen)
 
-    def _preplanned(self, program: dict, op: dict, seed: np.ndarray, lift: bool, snap, hover: bool, pen=None):
+    def _preplanned(self, program: dict, op: dict, seed: np.ndarray, lift: bool, snap, hover: bool, pen=None,
+                    hop_from_fly: bool = False):
         """The pre-plan's work: (stencil tracking's hover travel or None, the stroke from its end or from seed)."""
         travel = self.plan_hover(op, seed, snap) if hover else None
         start = seed if travel is None else np.asarray(travel.q[-1])
-        return travel, self.plan(program, op, 0.0, bool(op.get("continues")), start, lift_at_end=lift, snap=snap, pen=pen)
+        return travel, self.plan(program, op, 0.0, bool(op.get("continues")), start, lift_at_end=lift, snap=snap,
+                                 pen=pen, hop_from_fly=hop_from_fly and travel is None)
 
     def _snap(self, op: dict):
         """The correction field an op is planned with: its chain's for a pen-down continuation, else the newest;
@@ -2166,14 +2956,15 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
         lift = self.lift_at_end(program, op, rows, drawn_m=charge.contact_m(op) - from_arc)
         snap = self._snap(op)
         pre, self._preplan, self._fold, self._rise = self._preplan, None, 0.0, 0.0
+        was_splice, self._preplan_splice = self._preplan_splice is not None, None
         self._planned_on = {k: v for k, v in self._planned_on.items() if k == op["id"]}
-        if (pre is not None and pre[0] == op["id"] and pre[2] == lift and from_arc <= 0
+        if (not was_splice and pre is not None and pre[0] == op["id"] and pre[2] == lift and from_arc <= 0
                 and (fold := self._ride_fold(pre[4])) is not None and self._same_field(op, pre[3], snap)
                 and self._preplan_ridden is self._ridden_for(op)   # its skin's profile, read at its hover
                 and (rise := self._same_surface(op, fold)) is not None):
             try:
                 traj = pre[1].result()[1]
-            except Exception as exc:  # noqa: BLE001 - a failed pre-plan is planned again below
+            except Exception as exc:
                 self.event(Event.KIND_REPLAN, f"pre-plan failed: {exc}", op["id"])
                 traj = None
             if traj is not None:
@@ -2223,7 +3014,8 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
         return float(np.clip(used + float(np.mean(risen)), -limit, limit)) - used
 
     def _constellation_surface_points(self, warp, uv: np.ndarray, used: np.ndarray) -> np.ndarray:
-        base = self._constellation_oop_frame(warp, used) if (warp is not None and warp.locked) else used
+        base = (self._constellation_oop_frame(warp, used)
+                if (warp is not None and warp.locked and self.surface_field is None) else used)
         pts_rigid = (base @ np.c_[uv, np.zeros(len(uv)), np.ones(len(uv))].T)[:3].T
         if warp is None or not warp.locked or warp._alpha is None:
             return pts_rigid
@@ -2248,8 +3040,8 @@ class ArmExecutor(_PageMixin, _TrackMixin, _OpsMixin):
         """The rise a pre-plan is sent by (0.0 without a surface source), or None when its surface changed shape
         past page.surface.source_replan_m since, or the rise with `fold` passes the trim's limit: planned again."""
         replan_m = float(curved.config(self.stack)["source_replan_m"])
-        warp_moved = self._warp_changed_m(getattr(self, "_preplan_warp", None),
-                                          getattr(self, "_constellation_warp", None), op)
+        warp_moved = self._warp_changed_m(self._preplan_warp,
+                                          self._constellation_warp, op)
         if warp_moved > replan_m:
             self.event(Event.KIND_REPLAN, "the constellation warp changed since the pre-plan", op["id"])
             return None

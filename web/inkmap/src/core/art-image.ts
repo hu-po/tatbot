@@ -2,8 +2,7 @@
  *  record made from a dropped file. Pure record rules live in art.ts. */
 import * as THREE from "three";
 import { artBox, base64ToBytes, bytesToBase64, jpegOrientation, inkOnly, makeArtRecord, MAX_ART_BYTES, sha256Bytes, type ArtMediaType, type ArtRecord, type ArtSource } from "./art.ts";
-import { artNotes, profileArt, suggestInks, type ArtProfile } from "./art-profile.ts";
-import { inkById, type Ink } from "./inks.ts";
+import { artNotes, suggestInks } from "./art-profile.ts";
 import type { InkmapRender } from "./render-record.ts";
 
 /** Textures stay at most this many pixels on their longer side; 2048 px over a 60 mm design is 34 px/mm. */
@@ -11,7 +10,6 @@ const MAX_TEXTURE_PX = 2048;
 /** A profile reads the art at most this many pixels on its longer side: an ink's fattest spot is millimetres wide. */
 const MAX_PROFILE_PX = 512;
 const canvases = new Map<string, Promise<HTMLCanvasElement>>();
-const profiles = new Map<string, Promise<ArtProfile>>();
 
 async function decode(bytes: Uint8Array, mediaType: ArtMediaType): Promise<ImageBitmap> {
   return createImageBitmap(new Blob([bytes as BlobPart], { type: mediaType }));
@@ -62,21 +60,6 @@ async function profilePixels(record: ArtRecord): Promise<[Uint8ClampedArray, num
   const [canvas, ctx] = context(Math.max(1, Math.round(source.width * scale)), Math.max(1, Math.round(source.height * scale)));
   ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
   return [ctx.getImageData(0, 0, canvas.width, canvas.height).data, canvas.width, canvas.height];
-}
-
-/** The record's inks that Inkmap knows, whose colours it can match. */
-export const knownInks = (record: ArtRecord): Ink[] => (record.palette?.inks ?? []).flatMap((id) => inkById.get(id) ?? []);
-
-/** What the art holds for its own inks; the digest covers them, so a change of inks reads afresh. */
-export function artProfile(record: ArtRecord): Promise<ArtProfile> {
-  let held = profiles.get(record.content_sha256);
-  if (!held) {
-    held = profilePixels(record).then(([rgba, width, height]) => profileArt(rgba, width, height, knownInks(record)));
-    if (profiles.size >= 64) profiles.delete(profiles.keys().next().value!);
-    profiles.set(record.content_sha256, held);
-    held.catch(() => profiles.delete(record.content_sha256));
-  }
-  return held;
 }
 
 /** A texture for one decal; each decal owns its texture because mirroring mutates it. */

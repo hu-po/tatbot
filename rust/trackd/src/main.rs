@@ -15,7 +15,7 @@ use tatbot_visiond::{
     CalibrationBundle, SynchronizedFrameSet, capture_is_current,
     fiducials::{
         AprilTagDetectorFactory, DetectionRoi, EePoseEstimate, EstimatorConfig, FiducialInventory,
-        RustEeTracker, WristLayout,
+        RustEeTracker, TargetSpec, WristLayout,
     },
 };
 use trackd::{evidence, now_unix_ns, p95, subscribe_socket};
@@ -35,8 +35,9 @@ struct Args {
     calibration: PathBuf,
     #[arg(long)]
     wrist_layout: PathBuf,
-    /// Inventory target; non-arm entries must be measured rigid paper layouts.
-    #[arg(long, default_value = "xarm_cube")]
+    /// Inventory target. A rigid end-effector layout on an arm's frame is that arm's tracked pose (the fleet service
+    /// passes the arm's `wrist_target`); any other must be a measured rigid paper layout.
+    #[arg(long)]
     target: String,
     #[arg(long)]
     output: PathBuf,
@@ -78,16 +79,18 @@ fn main() -> Result<()> {
     } else {
         detector
     };
-    let mut tracker =
-        RustEeTracker::new(&calibration, &inventory, layout, EstimatorConfig::default())?;
+    // Stated at the layout's smallest tag; each solve is held to the limit of the smallest tag it used.
+    let config = EstimatorConfig::for_tag_edge(layout.smallest_edge_m())?;
+    let mut tracker = RustEeTracker::new(&calibration, &inventory, layout, config)?;
     let bus = Bus::open(&args.connect).map_err(|e| anyhow::anyhow!("{e}"))?;
     let producer = Producer::this_process(args.node, "trackd");
-    let tracks_ee = args.target == "xarm_cube";
-    let (service_name, schema, topic) = if tracks_ee {
+    let tracked_arm = tracked_arm(inventory.target(&args.target)?);
+    let tracks_ee = tracked_arm.is_some();
+    let (service_name, schema, topic) = if let Some(arm) = &tracked_arm {
         (
             "trackd".into(),
             "tatbot.tracking-pose/1",
-            "tatbot/tracking/ee/xarm".into(),
+            format!("tatbot/tracking/ee/{arm}"),
         )
     } else {
         (
@@ -384,6 +387,44 @@ fn initializer_is_recent(previous: Option<i128>, current: i128, max_age_ms: f64)
     previous
         .and_then(|previous| current.checked_sub(previous))
         .is_some_and(|age| age >= 0 && age as f64 / 1e6 <= max_age_ms)
+}
+
+/// The arm whose pose a target tracks: a rigid end-effector layout's parent frame names it (`xarm/end_effector` is
+/// the xArm's); None for any other target.
+fn tracked_arm(spec: &TargetSpec) -> Option<String> {
+    if spec.role != "rigid_ee" {
+        return None;
+    }
+    spec.parent_frame
+        .as_deref()?
+        .split_once('/')
+        .map(|(arm, _)| arm.to_owned())
+}
+
+#[cfg(test)]
+mod tracked_arm_tests {
+    use super::tracked_arm;
+    use std::path::Path;
+    use tatbot_visiond::fiducials::{FiducialInventory, TargetSpec};
+
+    #[test]
+    fn an_arms_wrist_targets_track_the_arm_and_anchors_do_not() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let real = repo.join("config/fiducials.json");
+        if real.is_file() {
+            let inventory = FiducialInventory::load(real).unwrap();
+            assert_eq!(tracked_arm(inventory.target("xarm_hub").unwrap()).as_deref(), Some("xarm"));
+            assert_eq!(tracked_arm(inventory.target("palette").unwrap()), None);
+        } else {
+            let inventory = FiducialInventory::load(repo.join("config/examples/fiducials.json")).unwrap();
+            assert_eq!(tracked_arm(inventory.target("palette").unwrap()), None);
+            let wrist: TargetSpec = serde_json::from_str(
+                r#"{"role":"rigid_ee","ids":[1],"edge_m":0.0146,"parent_frame":"xarm/end_effector"}"#,
+            )
+            .unwrap();
+            assert_eq!(tracked_arm(&wrist).as_deref(), Some("xarm"));
+        }
+    }
 }
 
 #[cfg(test)]

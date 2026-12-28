@@ -274,10 +274,8 @@ def _argument_problems(v) -> list[str]:
         problems.append(f"{v.name}: argument destination collision")
     for arg in v.argument_spec.arguments:
         for name in arg.names:
-            if name in ("--on", "--ee-tool", "--dry-run", "--explain", "--no-hop"):
+            if name in ("--on", "--ee-tool", "--dry-run", "--explain", "--no-hop", "--json"):
                 problems.append(f"{v.name}: command option collides with global {name}")
-            if name == "--json" and "--output" not in arg.names:
-                problems.append(f"{v.name}: ambiguous command --json (only the deprecated report alias is allowed)")
     return problems
 
 

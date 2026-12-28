@@ -1,7 +1,8 @@
 """An isolated ROS graph for tatbot_session's end-to-end tests: its own rmw_zenohd on a free port, a
 random ROS_DOMAIN_ID, logs under tmp, then robot_state_publisher, ros2_control_node with the given
 description, the three controllers and tatbot_session: the session's part of stack.launch.py.
-tatbot_bringup exec-depends on tatbot_session, so its config is read from the checkout."""
+tatbot_bringup exec-depends on tatbot_session, so its config is read from the checkout.
+The graph is on a lifeline (scripts/lib/lifeline.py): it ends with the test process, even one that is killed."""
 from __future__ import annotations
 
 import contextlib
@@ -90,15 +91,22 @@ def fast_motion(*, mock: bool = False) -> dict:
 
 class Graph:
     def __init__(self, tmp: Path):
+        import tatbot_description  # noqa: F401 - it puts scripts/lib, lifeline's home, on the path
+        from lifeline import Lifeline
+
         self.tmp = tmp
         # The session's runtime record, which each run's meta.json copies: never beside $TATBOT_REPO, where a
         # deployed workspace keeps its live stack's.
         self.runtime_record = tmp / "runtime.json"
         self.procs: list[subprocess.Popen] = []
+        # Each process gets a session of its own, and the session gives its bag recorder one: stop() ends them,
+        # and the lifeline ends them when this process is gone without having stopped them.
+        self.lifeline = Lifeline(tmp / "lifeline.log")
         port = free_port()
         self.env = dict(os.environ, RMW_IMPLEMENTATION="rmw_zenoh_cpp", ROS_DOMAIN_ID=str(random.randint(100, 200)),
                         TATBOT_REPO=str(repo()), TATBOT_LOG_ROOT=str(tmp / "logs"), ROS_LOG_DIR=str(tmp / "ros"),
-                        ZENOH_CONFIG_OVERRIDE=f'connect/endpoints=["tcp/127.0.0.1:{port}"];scouting/multicast/enabled=false')
+                        ZENOH_CONFIG_OVERRIDE=f'connect/endpoints=["tcp/127.0.0.1:{port}"];scouting/multicast/enabled=false',
+                        **self.lifeline.env)
         self.start([str(ZENOHD)], "router", ZENOH_CONFIG_OVERRIDE=
                    f'listen/endpoints=["tcp/127.0.0.1:{port}"];scouting/multicast/enabled=false')
         time.sleep(1.0)
@@ -220,6 +228,7 @@ class Graph:
                 proc.wait()
         for log in sorted(self.tmp.glob("*.log")):
             sys.stdout.write(f"--- {log.name}\n{log.read_text()[-3000:]}\n")
+        self.lifeline.cut()   # what no group above held, such as the recorder of a session that had to be killed
 
 
 def square_program(tmp: Path, *, name: str, sides=(0.010,), pause: bool = False, speed_m_s: float = 0.020) -> Path:
@@ -283,8 +292,19 @@ def square_program(tmp: Path, *, name: str, sides=(0.010,), pause: bool = False,
 
 
 def last_json(text: str) -> dict:
-    assert text.strip(), "no output"
-    return json.loads(text.strip().splitlines()[-1])
+    """Last JSON object line in `text`, ignoring trailing middleware shutdown noise on stdout."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    assert lines, "no output"
+    for line in reversed(lines):
+        if not line.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    raise json.JSONDecodeError("No JSON object line found", lines[-1], 0)
 
 
 def ledger(run_dir) -> list[dict]:

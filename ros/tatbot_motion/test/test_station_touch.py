@@ -10,7 +10,7 @@ import pytest
 from tatbot_motion import station
 
 REPO = Path(__file__).resolve().parents[3]
-PALETTE = REPO / "urdf/palette.urdf"
+PALETTE = REPO / "urdf/merged_palette_v9.urdf"
 POSE = np.array([[-1.0, -0.028, 0.0, 0.289], [0.028, -1.0, 0.0, 0.327], [0.0, 0.0, 1.0, 0.030], [0, 0, 0, 1.0]])
 ROTATION = np.diag([1.0, -1.0, -1.0])
 TCP = np.array([-0.0005, -0.00697, 0.074495])

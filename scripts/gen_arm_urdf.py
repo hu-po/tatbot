@@ -14,21 +14,23 @@ the stack's shape:
   config/xarm-kinematics.yaml, its factory calibration as its control box reports it, in place of the
   model's nominal ones (xarm_ros2's `kinematics_suffix`). The model's 1305 meshes are copied to
   urdf/meshes/xarm7_1305/ (collision OBJ, visual STL) and named relative to urdf/.
-- `xarm/tool_mount` is the nominal end effector, R7 (a printed mount): the pen on link 7's axis, its
-  bore face where the 3RL's tube end measured 168.3 mm from the flange (2026-11-05) less the datasheet's 73 mm
-  protrusion. `xarm/end_effector` is R7's core as one collision cylinder, 80 mm across from the flange to that bore
-  face (its 72 mm wrist adapter and the pen's cradle inside it), and with it the dual-D405 bracket as boxes, one to a
-  slab of its mesh along link 7's x (bracket_collision). The fiducial cube is the collision scene's, from its tags.
-  Its visuals are what the arm carries for the merged rig: R7's wrist adapter and pen cradle
-  (urdf/meshes/ee/r7/) with the dual-D405 bracket in place of R7's D435i bracket, holding R7's re-posed fiducial cube
-  (urdf/meshes/ee/xarm-dual-d405-v5/, its part poses in provenance.json there). R7's camera cable and bracket keep
-  `xarm/joint7` to -108..+108 deg, its limits here, so every planner keeps to them.
-- Both wrist D405s ride link 7 in the bracket's carriers (`xarm/realsense2_*` and `xarm/realsense1_*`, by their
-  vision.toml names): their case, camera link and colour and depth optical frames. Each case is its own collision
-  mesh, and its camera link carries the camera's body as a box and a cylinder where the cable leaves the case
-  (camera_collision). The bracket's boxes and
-  the cables' cylinders are COLLISION_MARGIN_M larger each way than what they enclose; a case and a body are as CAD
-  has them.
+- `xarm/tool_mount` is the nominal end effector: the pen on link 7's axis, at R7's bore face, where the 3RL's tube
+  end measured 168.3 mm from the flange (2026-11-05) less the datasheet's 73 mm protrusion. The hub keeps R7's ports
+  and so this datum; each tool's tip is measured from it.
+- `xarm/end_effector` is the four-port hub (cad/xarm-ee-hub-v1) and what its ports carry (scripts/lib/hub_layout.py
+  FITTED): a camera module per wrist D405 and the light module with its lamp. The tool port's module (the V8 marker
+  flexure, the ultrasound probe module) is the fitted tool's, in its block (scripts/lib/tool_urdf.py). Each part is
+  built on one port
+  (urdf/meshes/ee/xarm-ee-hub-v1/provenance.json) and turned about the tool axis onto the port it is fitted to. Each is
+  a visual and, as its mesh, a collision body, which the collision scene takes as its convex hull. The D405s' cables
+  keep `xarm/joint7` to -108..+108 deg, its limits here, so every planner keeps to them.
+- Both wrist D405s ride their camera modules (`xarm/realsense1_*` and `xarm/realsense2_*`, by their vision.toml
+  names): their case, camera link and colour and depth optical frames, at CAD's pose on the module until each camera's
+  hand-eye is measured. Each case is its own collision mesh, and its camera link carries the camera's body as a box
+  and a cylinder where the cable leaves the case (camera_collision). The cables' cylinders are COLLISION_MARGIN_M
+  larger each way than what they enclose; the prints, a case and a body are as CAD has them.
+- The cable sleeve's printed rings and their straps are visuals on links 0, 4, 5 and 6 (cable_rings), without
+  collision.
 - UFACTORY's world link, `link_eef`, ros2_control, transmissions and Gazebo plugins go: the stack adds its own.
 
 The fitted tool's block is scripts/gen_tool_urdf.py's: run it after this. The fiducial blocks
@@ -49,11 +51,24 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "scripts" / "lib"))
+import hub_layout  # noqa: E402
 import stl_extent  # noqa: E402
+from hub_layout import (  # noqa: E402
+    FITTED,
+    HUB,
+    LAMP_FACE_RGBA,
+    LAMP_RGBA,
+    LINK7_FROM_CAD,
+    MESH_SCALE,
+    MODULE_PARTS,
+    PORT_AZIMUTH_DEG,
+    PRINT_RGBA,
+)
 from urdf_wrist_blocks import urdf_blocks  # noqa: E402
 
 OUT = REPO / "urdf" / "xarm7.urdf"
 MESHES = Path("meshes") / "xarm7_1305"   # relative to urdf/
+RINGS = Path("meshes") / "cable_rings"
 PIN = "d837f2e17f7f36043103b367fca3af8172626245"
 PREFIX = "xarm/"
 # The xacro reads the model from an argument in a serial's format: XS = xArm 7, 1305 = its series. This is a model
@@ -63,43 +78,27 @@ MODEL_CODE = "XS1305" + "00D00000"
 KINEMATICS = REPO / "config" / "xarm-kinematics.yaml"
 KINEMATICS_SUFFIX = "tatbot"   # names it in the package the xacro reads: config/kinematics/user/xarm7_kinematics_<it>.yaml
 MOUNT_ORIGIN = {"rpy": "0 0 0", "xyz": "0 -0.2675 0"}   # nominal mount in the rig frame
-TOOL_MOUNT_Z_M = 0.1683 - 0.073    # R7: tube end from the flange, less the 3RL datasheet's protrusion
-CORE_RADIUS_M = 0.040              # R7's core envelope: its 72 mm wrist adapter and the pen's cradle within
+TOOL_MOUNT_Z_M = 0.1683 - 0.073    # R7's bore face: tube end from the flange, less the 3RL datasheet's protrusion
 # The limited xacro exceeds the XS1305 manual on joints 2, 4 and 6.
 # https://docs.xarm.ufactory.cc/0.preface.html
 JOINT_WINDOWS_RAD = {
     f"{PREFIX}joint2": (math.radians(-117), math.radians(116)),
     f"{PREFIX}joint4": (math.radians(-6), math.radians(225)),
     f"{PREFIX}joint6": (math.radians(-97), math.radians(180)),
-    f"{PREFIX}joint7": (-1.8849556, 1.8849556),   # the dual-D405 cables, +-108 deg (the owner, 2026-11-23; R7's -80..+85 before)
+    f"{PREFIX}joint7": (-1.8849556, 1.8849556),   # the D405s' cables, +-108 deg (the owner, 2026-11-23; R7's -80..+85 before)
 }
-R7_MESHES = Path("meshes") / "ee" / "r7"   # relative to urdf/: R7's printed parts in its CAD frame (mm)
-DUAL_D405 = Path("meshes") / "ee" / "xarm-dual-d405-v5"   # the bracket carrying both D405s, and its part poses
-R7_RETAINED = ("wrist-adapter", "pen-bracket", "pen-cap")   # R7's parts the dual-D405 bracket keeps
-LINK7_FROM_CAD = ((1, 0, 0), (0, 0, 1), (0, -1, 0))   # rows: CAD X, Y, Z -> link 7 X, -Z, Y about the flange centre
-R7_RGBA = "0.13 0.36 0.78 1"        # R7's printed parts and its cube, printed blue
-BRACKET_RGBA = "0.93 0.93 0.91 1"   # the dual-D405 bracket, printed white
 CAMERA_RGBA = "0.12 0.12 0.13 1"    # the D405 cases and bodies
 # Inside the stock D405 case (urdf/meshes/wxai/camera_mount_d405.stl): case -> bottom screw frame -> camera link -> visual.
 CASE_TO_SCREW = ((0.02927207801, 0.0, 0.03824951197), (0.0, 0.3490658503988659, 0.0))
 SCREW_TO_CAMERA = ((0.01085, 0.009, 0.021), (0.0, 0.0, 0.0))
 CAMERA_TO_BODY = ((0.0038, -0.009, 0.0), (1.5707963267948966, 0.0, 1.5707963267948966))
 OPTICAL = ((0.0, 0.0, 0.0), (-math.pi / 2, 0.0, -math.pi / 2))   # a camera frame -> its optical frame (z forward)
-# The D405 in each of the bracket's carrier poses, by its frames' prefix (xarm/<prefix>_color_optical_frame, ...),
-# the camera's vision.toml name: RealSense 2 (wrist_2) rides carrier 1 and RealSense 1 (wrist_1) carrier 2.
-# Placed so, each camera's depth lay level on the surface under the arm, 7 and 12 mm over the overhead's
-# reading of it through the xArm's registration; swapped, both put it 250 mm up (2026-11-08).
-# page.locate.camera selects the session camera.
-CAMERA_CARRIERS = ("realsense2", "realsense1")
-# What the bracket's boxes and the cables' cylinders reach past what they enclose: the bracket is a print whose datums
-# are nominal and which moves a camera about 1 mm with the arm's turn, and no cable is measured. The cases get none:
-# they are stock parts. In the replayed dips, realsense2's case hull cleared the palette camera's envelope by about
-# 16 mm. A bounding box padded by 5 mm violated the station's 10 mm margin in those same dips. The hand-eye of
-# 2026-11-11 put realsense2 (wrist_2) 0.7 mm and realsense1 (wrist_1) 4.5 mm from their CAD poses.
+# What the cables' cylinders reach past what they enclose: no cable is measured. The prints and the cases get none:
+# their convex hulls already stand off their concave faces, and on the dual-D405 bracket before the hub a box padded
+# by 5 mm about a case violated the station's 10 mm margin in replayed dips.
 COLLISION_MARGIN_M = 0.005
-BRACKET_SLABS = 6                  # the bracket's boxes, along link 7's x: 20 mm of its 120 mm reach each
 # The USB-C cable leaves each case at its connector shroud, the case's reach past the camera on the camera link's +y,
-# and turns back along the bracket. Neither the plug nor the turn is in CAD or measured: a plug's overmold with the
+# and turns back toward the wrist. Neither the plug nor the turn is in CAD or measured: a plug's overmold with the
 # start of its bend, read off an overhead frame of the arm (2026-11-10), until someone puts a rule to it.
 CABLE_REACH_M = 0.040
 CABLE_RADIUS_M = 0.008
@@ -231,16 +230,6 @@ def _box(link: ET.Element, extent, margin: float) -> None:
            {"size": " ".join(f"{b - a + 2 * margin:.6g}" for a, b in zip(low, high, strict=True))})
 
 
-def bracket_collision(end_effector: ET.Element) -> None:
-    """The dual-D405 bracket as boxes on the end effector: its mesh cut into BRACKET_SLABS along link 7's x, the
-    way it reaches out from the wrist adapter to the cameras, each slab's box holding all of the mesh in it."""
-    link7_from_cad = _frame(((0, 0, 0), (0, 0, 0)), LINK7_FROM_CAD)
-    mesh = [stl_extent.moved(link7_from_cad, triangle)
-            for triangle in stl_extent.triangles(REPO / "urdf" / DUAL_D405 / "camera-cube-bracket.stl", 0.001)]
-    for extent in stl_extent.slabs(mesh, 0, BRACKET_SLABS):
-        _box(end_effector, extent, COLLISION_MARGIN_M)
-
-
 def camera_collision(case: ET.Element, camera: ET.Element) -> None:
     """A D405's collision, the same for each: its stock case's mesh on the case link (the collision scene takes its
     convex hull); on the camera link the body's mesh as a box, and a cylinder
@@ -270,43 +259,73 @@ def _fixed(robot: ET.Element, name: str, parent: str, child: str, frame) -> ET.E
     return link
 
 
-def end_effector_parts() -> list[tuple[str, Path, list, str, str]]:
-    """(material name, mesh relative to urdf/, CAD <- part 4x4 in metres, mesh scale, rgba) for every printed part the
-    xArm carries: R7's retained adapter and pen cradle, the dual-D405 bracket, and R7's cube where the bracket holds it
-    (its provenance.json). The D405s are wrist_cameras'."""
-    record = json.loads((REPO / "urdf" / DUAL_D405 / "provenance.json").read_text())
-    mm, identity = "0.001 0.001 0.001", _frame(((0, 0, 0), (0, 0, 0)))
-    parts = [(f"r7_{part}", R7_MESHES / f"{part}.stl", identity, mm, R7_RGBA) for part in R7_RETAINED]
-    parts.append(("dual_d405_bracket", DUAL_D405 / "camera-cube-bracket.stl", identity, mm, BRACKET_RGBA))
-    parts.append(("r7_fiducial-cube", R7_MESHES / "fiducial-cube.stl", _metres(record["cube_mesh_to_assembly"]), mm,
-                  R7_RGBA))
-    return parts
+def _hub() -> dict:
+    """The hub's parts as built (urdf/meshes/ee/xarm-ee-hub-v1/provenance.json)."""
+    return hub_layout.built(REPO)
+
+
+def port_turn(degrees: float) -> list:
+    """A turn about the tool axis by `degrees` of link 7 azimuth, in R7's CAD frame (about CAD Y): what carries a
+    part built on one port onto the port that many degrees on from it."""
+    a = math.radians(degrees)
+    return _frame(((0, 0, 0), (0, 0, 0)), ((math.cos(a), 0, -math.sin(a)), (0, 1, 0), (math.sin(a), 0, math.cos(a))))
+
+
+def camera_ports() -> dict[str, str]:
+    """Each wrist D405 (its frames' prefix) by the port its camera module is fitted to."""
+    return {fitted: port for port, fitted in FITTED.items() if fitted not in MODULE_PARTS and fitted != "tool"}
+
+
+def end_effector_parts() -> list[tuple[str, Path, list, str]]:
+    """(name, mesh relative to urdf/, link 7 <- mesh with the mesh in mm, rgba) for each part on the flange: the hub,
+    then each port's (FITTED) but the tool's, turned onto it from the port it was built on."""
+    parts, link7_from_cad = _hub()["parts"], _frame(((0, 0, 0), (0, 0, 0)), LINK7_FROM_CAD)
+    out = [("hub", HUB / parts["hub"]["file"], link7_from_cad, PRINT_RGBA)]
+    for port, fitted in FITTED.items():
+        if fitted == "tool":
+            continue
+        for name in MODULE_PARTS.get(fitted, MODULE_PARTS["camera"]):
+            turn = port_turn(PORT_AZIMUTH_DEG[port] - PORT_AZIMUTH_DEG[parts[name]["built_on"]])
+            rgba = LAMP_FACE_RGBA if name == "rgb62-face" else LAMP_RGBA if name == "rgb62" else PRINT_RGBA
+            out.append((f"{name}{port}", HUB / parts[name]["file"], _matmul(link7_from_cad, turn), rgba))
+    return out
 
 
 def wrist_cameras(robot: ET.Element) -> None:
-    """Each D405 the bracket carries: its stock D405 case on link 7
-    at its carrier pose (CAMERA_CARRIERS), the bottom screw frame, the camera link with the body's visual, and its
-    colour and depth frames with their optical frames. CAD's poses, nominal until the cameras are calibrated. The
-    case and the camera link carry the collision (camera_collision)."""
-    record = json.loads((REPO / "urdf" / DUAL_D405 / "provenance.json").read_text())
+    """Each D405 on its camera module: its stock D405 case on link 7 at CAD's pose on the module, turned onto the
+    module's port, the bottom screw frame, the camera link with the body's visual, and its colour and depth frames
+    with their optical frames. CAD's poses, nominal until each camera's hand-eye is measured. The case and the camera
+    link carry the collision (camera_collision)."""
+    built = _hub()
+    case_on_module = built["d405_case_pose"]["matrix"]   # on the camera module as built
     identity = _frame(((0, 0, 0), (0, 0, 0)))
     link7_from_cad = _frame(((0, 0, 0), (0, 0, 0)), LINK7_FROM_CAD)
-    for prefix, pose in zip(CAMERA_CARRIERS, record["camera_carrier_poses"], strict=True):
+    for prefix, port in sorted(camera_ports().items()):
+        turn = port_turn(PORT_AZIMUTH_DEG[port] - PORT_AZIMUTH_DEG[built["parts"]["camera-module"]["built_on"]])
         name = f"{PREFIX}{prefix}"
         case = _fixed(robot, f"{name}_mount_joint", f"{PREFIX}link7", f"{name}_mount_d405",
-                      _matmul(link7_from_cad, _metres(pose)))
+                      _matmul(link7_from_cad, turn, _metres(case_on_module)))
         _visual(case, f"{prefix}_case", Path("meshes") / "wxai" / "camera_mount_d405.stl", identity, "1 1 1",
                 CAMERA_RGBA)
         _fixed(robot, f"{name}_joint", f"{name}_mount_d405", f"{name}_bottom_screw_frame", _frame(CASE_TO_SCREW))
         camera = _fixed(robot, f"{name}_link_joint", f"{name}_bottom_screw_frame", f"{name}_link",
                         _frame(SCREW_TO_CAMERA))
         _visual(camera, f"{prefix}_body", Path("meshes") / "cameras" / "d405.stl", _frame(CAMERA_TO_BODY),
-                "0.001 0.001 0.001", CAMERA_RGBA)
+                MESH_SCALE, CAMERA_RGBA)
         camera_collision(case, camera)
         for stream in ("color", "depth"):
             _fixed(robot, f"{name}_{stream}_joint", f"{name}_link", f"{name}_{stream}_frame", identity)
             _fixed(robot, f"{name}_{stream}_optical_joint", f"{name}_{stream}_frame",
                    f"{name}_{stream}_optical_frame", _frame(OPTICAL))
+
+
+def cable_rings(robot: ET.Element) -> None:
+    """The printed rings that carry the wrist's cable sleeve, each with its strap, on the links they are strapped to
+    (cad/xarm-cable-saddle-v1/build.py --urdf). Drawn only: no planner or guard reads them."""
+    for name, ring in json.loads((REPO / "urdf" / RINGS / "rings.json").read_text()).items():
+        link = robot.find(f"link[@name='{PREFIX}{'link' + str(ring['link']) if ring['link'] else 'base_link'}']")
+        _visual(link, f"cable_ring_{name}", RINGS / ring["file"], _metres(ring["link_from_ring_mm"]), MESH_SCALE,
+                PRINT_RGBA)
 
 
 def shape(source: ET.Element, mount_origin: dict, checkout: Path) -> tuple[ET.Element, list[tuple[Path, Path]]]:
@@ -335,12 +354,13 @@ def shape(source: ET.Element, mount_origin: dict, checkout: Path) -> tuple[ET.El
             continue
         robot.append(element)
     end_effector = ET.SubElement(robot, "link", {"name": f"{PREFIX}end_effector"})
-    for name, mesh, cad_from_part, scale, rgba in end_effector_parts():
-        _visual(end_effector, name, mesh, _matmul(_frame(((0, 0, 0), (0, 0, 0)), LINK7_FROM_CAD), cad_from_part),
-                scale, rgba)
-    _shape(end_effector, (0, 0, TOOL_MOUNT_Z_M / 2), (0, 0, 0), "cylinder",
-           {"radius": f"{CORE_RADIUS_M:.6g}", "length": f"{TOOL_MOUNT_Z_M:.6g}"})
-    bracket_collision(end_effector)
+    for name, mesh, link7_from_part, rgba in end_effector_parts():
+        _visual(end_effector, name, mesh, link7_from_part, MESH_SCALE, rgba)
+    for name, mesh, link7_from_part, _ in end_effector_parts():
+        collision = ET.SubElement(end_effector, "collision", {"name": f"{PREFIX}{name}"})
+        _origin(collision, link7_from_part)
+        ET.SubElement(ET.SubElement(collision, "geometry"), "mesh",
+                      {"filename": str(mesh), "scale": MESH_SCALE})
     joint = ET.SubElement(robot, "joint", {"name": f"{PREFIX}end_effector_joint", "type": "fixed"})
     ET.SubElement(joint, "origin", {"rpy": "0 0 0", "xyz": "0 0 0"})
     ET.SubElement(joint, "parent", {"link": f"{PREFIX}link7"})
@@ -351,6 +371,7 @@ def shape(source: ET.Element, mount_origin: dict, checkout: Path) -> tuple[ET.El
     ET.SubElement(joint, "parent", {"link": f"{PREFIX}link7"})
     ET.SubElement(joint, "child", {"link": f"{PREFIX}tool_mount"})
     wrist_cameras(robot)
+    cable_rings(robot)
     return robot, meshes
 
 
@@ -359,7 +380,8 @@ HEADER = f"""<?xml version="1.0" ?>
      THIRD_PARTY.md): the xArm 7 (1305 series) as the arm `xarm`, with its own kinematics
      (config/xarm-kinematics.yaml). Do not edit; regenerate, then run
      scripts/gen_tool_urdf.py for the tool block (scripts/vision/export_wrist_tags.py's fiducial blocks carry
-     over). xarm/tool_mount, xarm/end_effector and joint7's limits are R7's (see the script). -->
+     over). xarm/tool_mount is R7's datum, xarm/end_effector the hub and its ports' parts, joint7's limits the
+     wrist cameras' cables' (see the script). -->
 """
 
 

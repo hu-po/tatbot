@@ -9,7 +9,8 @@ opens a `ros-stack` run (tatbot_runlog) and writes into it:
                           its `stack` (or `config`) parameter
   robot_description.urdf  what robot_state_publisher and controller_manager got
   ros/                    ROS_LOG_DIR of every node
-  flight rings            the driver's `flight_path` is the run directory
+  flight rings            the driver's `flight_path` is the run directory; the next stack compresses them to
+                          .bin.zst (scripts/lib/flight_pack.py)
   bag/                    the stack-wide MCAP when `record` is set
 tatbot_session publishes its runtime identity outside the run, to `runtime_record`: by default
 runtime.json in the workspace root holding the repo (~/tatbot-ros/runtime.json), which `tatbot ros
@@ -23,6 +24,7 @@ import sys
 from pathlib import Path
 
 import yaml
+from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
@@ -122,7 +124,27 @@ def effective_stack(args: dict) -> dict:
             for key in path[:-1]:
                 node = node.setdefault(key, {})
             node[path[-1]] = parse(args[name])
+    if stack.get("hardware") == "real":
+        resolve_machine(stack, repo_root(args.get("repo") or None))
     return stack
+
+
+def resolve_machine(stack: dict, repo: Path) -> None:
+    """Resolve the default Pi switch before starting the driver. Preserve explicit relay addresses."""
+    machine = stack.get("machine") or {}
+    if machine.get("switch") != "pi" or machine.get("addr"):
+        return
+
+    import palette_fit
+    import tool_spec
+
+    palette = palette_fit.spec(repo)
+    if palette.relay.machine is not None:
+        raise ValueError("the fitted palette needs machine.addr (tatbot ros up resolves it)")
+    tool = tool_spec.load_active_tool(repo)
+    if tool.kind not in palette.serves or tool.stroke_m is not None or tool.kind == "rotary_pen":
+        raise ValueError(f"{palette.revision} has no machine switch for {tool.tool_id}")
+    machine["switch"] = "none"
 
 
 def check_arms(stack: dict) -> tuple:
@@ -158,6 +180,10 @@ def _open_run(repo: Path, stack: dict):
     for workflow in (names.RUN_WORKFLOW_DRAW, names.RUN_WORKFLOW_TOUCH):
         with contextlib.suppress(Exception):
             tatbot_runlog.prune(workflow, dry_run=False)
+    with contextlib.suppress(Exception):   # the stacks before this one: their flight logs to .zst, idle priority
+        import flight_pack
+
+        flight_pack.start(run.dir.parent, run.dir)
     return run
 
 
@@ -177,9 +203,10 @@ def generate(context, *args, **kwargs):
 
 
 def _optional_nodes(stack: dict, node_params: list, repo: Path) -> list:
-    """The operator's drawing keys (stack.yaml keypad), the Rerun bridge and the arm state publisher, when
-    configured: the last two respawn (they describe the stack, nothing in it waits on them), the Rerun bridge only
-    where it finds the Rerun SDK."""
+    """The operator's drawing keys (stack.yaml keypad), the Rerun bridge, the arm state publisher and the overhead
+    picture's low-rate log, when configured: all but the keys respawn (they describe the stack, nothing in it waits
+    on them), the Rerun bridge only where it finds the Rerun SDK, the overhead log only on real hardware (a mock or
+    sim stack elsewhere must not pull the rig's frames into its bags)."""
     keypad = stack.get("keypad") or {}
     env = _rerun(stack, repo)
     return ([Node(package="tatbot_session", executable="keypad", name=names.KEYPAD_NODE, output="both",
@@ -188,7 +215,43 @@ def _optional_nodes(stack: dict, node_params: list, repo: Path) -> list:
               parameters=node_params, respawn=True, respawn_delay=5.0, additional_env=env)] if env else []) + (
         [Node(package="tatbot_bridge", executable="arm_state", name=names.ARM_STATE_NODE, output="both",
               parameters=node_params, respawn=True, respawn_delay=5.0)]
-        if (stack.get("arm_state") or {}).get("enabled") else [])
+        if (stack.get("arm_state") or {}).get("enabled") else []) + (
+        [Node(package="tatbot_bridge", executable="overhead_log", name=names.OVERHEAD_LOG_NODE, output="both",
+              parameters=node_params, respawn=True, respawn_delay=5.0)]
+        if stack["hardware"] == "real" and float((stack.get("overhead_log") or {}).get("hz", 0)) > 0 else []) + _ultrasound(stack, node_params, repo)
+
+
+def _ultrasound(stack: dict, node_params: list, repo: Path) -> list:
+    """The ultrasound probe's node when stack.yaml enables it and this install has the package, which is not
+    public: a stack without it starts as it always did. `fitted` starts it while the arm's fitted tool is an
+    ultrasound probe (its datasheet's `ultrasound` block), so fitting the probe brings its pictures with the
+    restart the fit makes. Display and recording only; it respawns."""
+    section = stack.get("ultrasound") or {}
+    enabled = section.get("enabled", False)
+    if enabled not in (True, False, "fitted"):
+        raise ValueError(f"stack.yaml ultrasound.enabled is true, false or fitted, not {enabled!r}")
+    if not enabled:
+        return []
+    try:
+        get_package_share_directory("tatbot_ultrasound")
+    except LookupError:
+        if enabled is True:   # `fitted` without the package is every public install: nothing to say
+            print("stack: ultrasound.enabled, but tatbot_ultrasound is not installed: not started", file=sys.stderr)
+        return []
+    if enabled == "fitted":
+        from tatbot_ultrasound_node import fitted
+
+        arm = section.get("arm") or names.ARMS[0]
+        try:
+            probe = fitted.fitted_ultrasound(repo, arm)
+        except Exception as error:   # an unreadable record must not stop the stack: the node is display only
+            print(f"stack: ultrasound not started, {arm}'s fitted tool is unreadable ({error!r})", file=sys.stderr)
+            return []
+        if probe is None:
+            return []
+        print(f"stack: ultrasound for {probe['tool_id']} on {arm}", file=sys.stderr)
+    return [Node(package="tatbot_ultrasound", executable="ultrasound", name=names.ULTRASOUND_NODE, output="both",
+                 parameters=node_params, respawn=True, respawn_delay=5.0)]
 
 
 def _rerun(stack: dict, repo: Path) -> dict | None:
@@ -248,9 +311,13 @@ def _actions(run, repo: Path, stack: dict, arms: tuple, placed: dict) -> list:
              parameters=node_params),
     ]
     processes += _optional_nodes(stack, node_params, repo)
+    if stack["hardware"] == "real" and placed and float((stack.get("overhead_log") or {}).get("hz", 0)) > 0:
+        # Passive observer. The calibration command entry points denote exclusive arm operations.
+        processes.append(ExecuteProcess(cmd=[sys.executable, "-m", "tatbot_calib.registration_watch", str(stack_path)],
+                                        output="both", respawn=True, respawn_delay=5.0))
     if stack.get("record"):
         processes.append(ExecuteProcess(output="both", cmd=[
-            "ros2", "bag", "record", "--storage", "mcap", "--include-hidden-topics",
+            "ros2", "bag", "record", "--storage", "mcap", *names.BAG_STORAGE, "--include-hidden-topics",
             "--output", str(run.dir / "bag"), "--topics", *names.bag_topics(arms)]))
 
     # The run's exit status: 1 when any process failed before shutdown began. A clean or stop-signal

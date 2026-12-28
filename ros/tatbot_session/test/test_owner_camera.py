@@ -168,7 +168,8 @@ def test_open_wrist_camera_follows_wrist_source(monkeypatch):
     monkeypatch.setattr(oc, "OwnerWristCamera", lambda serial, **kw: opened.append(("owner", serial, kw)) or "owner")
     assert ins.open_wrist_camera("s1", stack={}, depth=True) == "device"
     assert ins.open_wrist_camera("s2", stack={"wrist_source": {"mode": "owner", "socket": "/x.sock"}}) == "owner"
-    assert opened[0] == ("device", "s1", {"depth": True})
+    assert opened[0] == ("device", "s1", {"depth": True, "width": 1280, "height": 720, "fps": 5,
+                                           "strict_rate": True})
     assert opened[1][:2] == ("owner", "s2") and opened[1][2]["socket"] == "/x.sock"
     with pytest.raises(ValueError, match="device or owner"):
         ins.open_wrist_camera(stack={"wrist_source": {"mode": "both"}})
@@ -240,10 +241,42 @@ def test_owner_restart_resetting_frame_numbers_does_not_stall_the_camera():
         stream.close()
 
 
+def test_retry_after_interrupted_batch_keeps_restarted_owner_settings():
+    from test_session_inspect import _wire_exposure_packet
+
+    first, restarted = FakeReader(), FakeReader()
+    stream = stream_of(first, restarted)
+    first.sets.put(_wire_exposure_packet(SESSION, 500, 31, 48, [1, 1, 4, 4], "epoch-1"))
+    cam = oc.OwnerWristCamera(SESSION, depth=True, stream=stream, wait_s=2)
+    try:
+        old = cam.grab_frames(1)
+        first.sets.put(EOFError("owner restarted"))
+        restarted.sets.put(_wire_exposure_packet(SESSION, 1, 20, 32, [2, 2, 5, 5], "epoch-2"))
+        stream.next_frame(SESSION, cam.last, timeout_s=2)
+        cam.wait_s = 0  # the first frame is buffered, the second wait times out immediately
+        with pytest.raises(RuntimeError, match="no frame from its owner"):
+            cam.grab_frames(2)
+
+        restarted.sets.put(_wire_exposure_packet(SESSION, 2, 21, 32, [2, 2, 5, 5], "epoch-2"))
+        cam.wait_s = 2
+        retry = cam.grab_frames(1)
+        assert old.meta is not retry.meta
+        for frames, epoch, roi, cap in ((old, "epoch-1", [1, 1, 4, 4], 48), (retry, "epoch-2", [2, 2, 5, 5], 32)):
+            assert frames.meta["capture_epoch"] == epoch
+            assert frames.meta["exposure"]["roi_readback_px"] == roi
+            assert frames.meta["exposure"]["auto_gain_limit"] == cap
+        sample = ins.exposure_sample(retry.meta, retry.timestamps)
+        assert "roi=[2,2,5,5] gain_limit=32 gain=21" in ins.exposure_summary([sample])
+    finally:
+        cam.close()
+        stream.close()
+        restarted.sets.put(EOFError("done"))
+
+
 def _run_grab(cam, errors, observe=None):
     try:
         cam.grab_both(1, observe=observe)
-    except BaseException as exc:  # noqa: BLE001
+    except BaseException as exc:
         errors.append(exc)
 
 

@@ -1,14 +1,16 @@
 ---
 summary: Public safety and responsible-testing boundary
 tags: [safety, responsible-use]
-updated: 2026-11-02
+updated: 2026-12-28
 audience: [all]
 ---
 
 # Safety
 
-Tatbot is an experimental robot tattoo arm. The ROS 2 drawing stack tattoos
-silicone practice skin and human skin with a needle cartridge.
+Tatbot is an experimental robot arm for ultrasound, tattooing, and drawing on
+skin. The ROS 2 stack operates on silicone practice parts and human skin with
+needle cartridges, markers, and wireless ultrasound probes. Nothing in this
+repository is a medical device.
 
 ## Interlocks
 
@@ -17,7 +19,8 @@ These stop or bound motion on every substrate:
 - The [e-stop](estop.md): heartbeat silence freezes every connected arm.
 - The arm controllers' limits.
 - The xArm controller’s collision trip, the plan-time depth bound, and the session’s guarded retract after a trip.
-- The snag guard on a riding needle.
+- The snag guard on a riding needle, and guarded contact touches for ultrasound probes (a probe that loses contact re-touches rather than pressing deeper, and a contact scan lifts off if probe frames stop).
+- Body-observer clearance checks around an observed person during human sessions.
 - Exclusive driver ownership: one process drives an arm at a time.
 
 ## Development practice

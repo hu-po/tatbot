@@ -39,6 +39,6 @@ def load_tool(repo, arm, tool_id):
             "stroke_mm": sheet.get("stroke_mm"), "tip_out_at_top_mm": sheet.get("tip_out_at_top_mm"),
             "contact_reference": (sheet.get("calibration") or {}).get("contact_reference"),
             "cartridge_activation": sheet.get("cartridge_activation") or {"action": "exchange"},
-            "dip_block": sheet.get("dip"),
+            "dip_block": sheet.get("dip"), "kind": sheet.get("kind"),   # both popped by the caller: not program fields
             # recorded only where measured, so a program without it keeps its digest
             **({"fade_lift_mm": fade_lift} if fade_lift is not None else {})}

@@ -24,6 +24,7 @@ from tatbot_motion.dip import (
 )
 
 REPO = Path(__file__).resolve().parents[3]
+pytestmark = pytest.mark.usefixtures("use_capped_palette")
 DOWN = np.diag([1.0, -1.0, -1.0])   # a tcp pointing down the base's -z
 
 
@@ -46,10 +47,12 @@ def make_dip(*, cap=None, tool=None, level=.006, rotation=DOWN, **changes):
 def test_cap_does_not_ignore_a_changed_urdf_joint(tmp_path, mutation):
     import xml.etree.ElementTree as ET
 
-    (tmp_path / 'config').mkdir()
     (tmp_path / 'urdf').mkdir()
-    (tmp_path / 'config/palette.yaml').write_bytes((REPO / 'config/palette.yaml').read_bytes())
-    root = ET.parse(REPO / 'urdf/palette.urdf').getroot()
+    (tmp_path / 'config').mkdir()
+    for rel in ('config/palette.yaml', 'config/palette_geometry.json', 'config/workspace.yaml'):
+        (tmp_path / rel).write_bytes((REPO / rel).read_bytes())
+    (tmp_path / 'config/tools').symlink_to(REPO / 'config/tools')   # the fitted tool, whose palette is the ink one
+    root = ET.parse(REPO / 'urdf/merged_palette_v9.urdf').getroot()
     joint = next(j for j in root.iter('joint') if j.find('child').get('link') == 'inkcap_medium_1')
     if mutation == 'parent':
         joint.find('parent').set('link', 'palette_camera')
@@ -57,7 +60,7 @@ def test_cap_does_not_ignore_a_changed_urdf_joint(tmp_path, mutation):
         joint.set('type', 'revolute')
     else:
         root.append(copy.deepcopy(joint))
-    ET.ElementTree(root).write(tmp_path / 'urdf/palette.urdf')
+    ET.ElementTree(root).write(tmp_path / 'urdf/merged_palette_v9.urdf')
     with pytest.raises(ValueError, match='fixed directly|exactly one'):
         read_cap(tmp_path, 'inkcap_medium_1', np.eye(4))
 
@@ -107,7 +110,7 @@ def test_a_dip_that_cannot_work_is_refused_before_anything_moves(changes, messag
         make_dip(**changes)
 
 
-def test_the_3rl_nozzle_fits_every_cap_size_filled_well():
+def test_the_3rl_nozzle_fits_every_cap_size_filled_well(capped_repo):
     import sys
 
     sys.path.insert(0, str(REPO / 'scripts' / 'lib'))
@@ -118,7 +121,7 @@ def test_the_3rl_nozzle_fits_every_cap_size_filled_well():
     tool, recipe = Tool.from_profile(sheet.profile), resolve_dip(sheet.raw['dip'], 'nighthawk_black')
     slack = []
     for slot in ('inkcap_large_1', 'inkcap_medium_1', 'inkcap_small_1'):
-        cap = read_cap(REPO, slot, np.eye(4))
+        cap = read_cap(capped_repo, slot, np.eye(4))
         for level in (.0005, .7 * (cap.rim_m - cap.inner_floor_m)):   # nearly empty, and filled well
             slack.append(Dip(cap, tool, recipe, level, DOWN).slack_m)
     assert min(slack) > 0.0005
@@ -188,7 +191,7 @@ def test_approach_lifts_rises_crosses_turning_and_comes_down_the_axis(kin, motio
 
 
 @pytest.fixture
-def s1_hold(motion):
+def s1_hold(motion, capped_repo):
     """The measured gauge hold, palette and first stroke of a four-stroke S1 dry-dip program."""
     import tool_spec
     from tatbot_description.transforms import rpy_matrix
@@ -197,8 +200,10 @@ def s1_hold(motion):
     seed = np.array([1.059802, -.468886, -1.068028, .517726, -.628468, .920227, -1.8516])
     page = rpy_matrix([.319426, -.016369, .028565], [.05277, .08748, 1.55938])
     palette = rpy_matrix([.246536, .174253, .011140], [0., 0., 1.97093])
-    cap = read_cap(REPO, 'inkcap_small_1', palette)
-    top = max(centre[2] + (0. if post else radius) for _, centre, radius, post in station.parts(palette))
+    cap = read_cap(capped_repo, 'inkcap_small_1', palette)
+    urdf = station.fitted_palette_urdf(capped_repo)
+    parts = station.parts(palette, palette_urdf=urdf)
+    top = max(centre[2] + (0. if post else radius) for _, centre, radius, post in parts)
     rotation = Rotation.from_euler('z', -30, degrees=True).as_matrix() @ DOWN
     tool = Tool.from_profile(tool_spec.load_tool('lutin-3rl-bugpin', REPO).profile)
     dip = make_dip(cap=cap, tool=tool, rotation=rotation, recipe={'hover_m': .008})
@@ -456,3 +461,21 @@ def test_a_cap_filled_nearly_to_its_rim_is_dipped_just_under_the_rim():
     dip = make_dip(level=.013)
     assert dip.dwell_height_m == pytest.approx(dip.cap.rim_m - RIM_UNDER_M)
     assert dip.dwell_height_m < dip.cap.inner_floor_m + .013 + dip.settings['above_ink_m']
+
+
+@pytest.mark.parametrize('slot', ['rinse_cup', 'inkcap_large_1'])
+def test_no_approach_is_returned_when_the_complete_routes_are_refused(kin, motion, reachable, slot):
+    dip, seed, page = reachable
+    entry = make_dip(cap=Cap(slot, dip.cap.base_from_cap, .0005, .014, .007))
+    tried = []
+
+    def refuse(traj):
+        tried.append(traj.tip[-1])
+        return 'wrist inside keep-out'
+
+    with pytest.raises(RuntimeError, match='wrist inside keep-out'):
+        plan_approach(entry, q_seed=seed, kin=kin, motion=motion, base_from_page=page, station_top_m=.145,
+                      check=lambda *args: None, refusal=refuse)
+    assert len(tried) == (2 if slot == 'rinse_cup' else 1)
+    if slot == 'rinse_cup':
+        assert np.linalg.norm(tried[1] - tried[0]) == pytest.approx(entry.slack_m / 2, abs=1e-4)

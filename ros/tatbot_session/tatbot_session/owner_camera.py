@@ -13,6 +13,8 @@ received after it.
 from __future__ import annotations
 
 import collections
+import json
+import math
 import sys
 import threading
 import time
@@ -23,7 +25,9 @@ import numpy as np
 from tatbot_description import repo_root
 
 sys.path.insert(0, str(repo_root(None) / "scripts/vision"))
-import visiond_wire  # noqa: E402
+import visiond_wire
+
+from tatbot_session.inspect import WristFrames, _camera_role, _valid_roi_px
 
 SOCKET = "/tmp/tatbot-d405-frames.sock"   # visiond's D405 owner socket (rust/visiond/src/main.rs)
 KEEP = 30         # frames kept per camera: 2 s at 15 fps, 6 s at 5
@@ -170,6 +174,163 @@ def decode(frame: Frame) -> tuple[np.ndarray, np.ndarray, float]:
             float(depth_meta["attributes"]["depth_units_m"]))
 
 
+_WIRE_EXPOSURE_FIELDS = (
+    ("actual_exposure_us", "actual_exposure"),
+    ("gain_level", "gain_level"),
+    ("exposure_roi_left", "exposure_roi_left"),
+    ("exposure_roi_right", "exposure_roi_right"),
+    ("exposure_roi_top", "exposure_roi_top"),
+    ("exposure_roi_bottom", "exposure_roi_bottom"),
+)
+
+
+def _parse_wire_number(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(out):
+        return None
+    return int(out) if out.is_integer() else out
+
+
+def _wire_exposure_settings(meta: dict) -> dict:
+    """Translate visiond wire frame exposure attributes into inspect.exposure_sample's keys and units."""
+    attrs = meta.get("attributes") if isinstance(meta, dict) else None
+    if not isinstance(attrs, dict):
+        return {}
+    out = {}
+    for wire_key, dst_key in _WIRE_EXPOSURE_FIELDS:
+        if (val := _parse_wire_number(attrs.get(wire_key))) is not None:
+            out[dst_key] = val
+    return out
+
+
+def _parse_effective_options(raw) -> dict | None:
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _select_owner_sensor_options(parsed: dict) -> dict:
+    sensors = parsed.get("sensors")
+    if not isinstance(sensors, list):
+        return {}
+    sensor = next((s for s in sensors if isinstance(s, dict) and s.get("depth")), None)
+    if sensor is None:
+        sensor = next((s for s in sensors if isinstance(s, dict)), None)
+    options = sensor.get("options") if isinstance(sensor, dict) else None
+    return options if isinstance(options, dict) else {}
+
+
+_LIMIT_FAIL_STATUSES = frozenset({"error", "failed", "unsupported", "partial"})
+
+
+def _norm_status(value) -> str | None:
+    return value.strip().lower() if isinstance(value, str) and value.strip() else None
+
+
+def _nonempty_str(mapping, key: str) -> str | None:
+    if isinstance(mapping, dict) and isinstance(mapping.get(key), str) and mapping[key].strip():
+        return mapping[key].strip()
+    return None
+
+
+def _record_limit_issue(out: dict, stage_key: str, err_key: str, stage: str, err: str | None) -> None:
+    out[stage_key] = stage
+    if err:
+        out[err_key] = err
+
+
+def _extract_one_owner_limit(options: dict, out: dict, opt_key: str, toggle_key: str,
+                             stage_key: str, err_key: str) -> None:
+    opt = options.get(opt_key)
+    if not isinstance(opt, dict):
+        return
+    req, eff = _parse_wire_number(opt.get("requested")), _parse_wire_number(opt.get("effective"))
+    opt_status = _norm_status(opt.get("prestart_status"))
+    tog = options.get(toggle_key)
+    tog_eff = _parse_wire_number(tog.get("effective")) if isinstance(tog, dict) else None
+    tog_status = _norm_status(tog.get("prestart_status")) if isinstance(tog, dict) else None
+    err = _nonempty_str(opt, "prestart_error") or _nonempty_str(tog, "prestart_error")
+    if req is None and opt_status is None and tog_eff != 1:
+        return
+    if opt_status in _LIMIT_FAIL_STATUSES or tog_status in _LIMIT_FAIL_STATUSES:
+        _record_limit_issue(out, stage_key, err_key, "failed", err)
+        return
+    if opt_status == "skipped" or tog_status == "skipped":
+        _record_limit_issue(out, stage_key, err_key, "skipped", err)
+        return
+    if tog_eff == 0 and req is not None:
+        _record_limit_issue(out, stage_key, err_key, "failed", err)
+        return
+    # A status-only toggle can confirm application. Older writers used explicit null for an unsupported toggle.
+    confirmed = tog_eff == 1 or (tog_eff is None and opt_status == "applied" and tog_status == "applied"
+                                 and _parse_wire_number(tog.get("prestart_applied", 1)) == 1)
+    if eff is not None and confirmed:
+        out[opt_key] = float(eff)
+        if opt_status == "applied":
+            out[stage_key] = "pre_start"
+    elif req is not None:
+        if eff is not None:
+            out[opt_key] = float(eff)
+        out[stage_key] = "unconfirmed"
+
+
+def _extract_owner_limits(options: dict, out: dict) -> None:
+    for opt_key, toggle_key, stage_key, err_key in (
+        ("auto_gain_limit", "auto_gain_limit_toggle", "gain_limit_stage", "gain_limit_error"),
+        ("auto_exposure_limit_us", "auto_exposure_limit_toggle", "exposure_limit_stage", "exposure_limit_error"),
+    ):
+        _extract_one_owner_limit(options, out, opt_key, toggle_key, stage_key, err_key)
+
+
+def _extract_owner_roi(options: dict, out: dict) -> None:
+    roi_opt = options.get("auto_exposure_roi")
+    if not isinstance(roi_opt, dict):
+        return
+    if (req_roi := _valid_roi_px(roi_opt.get("requested"))) is not None:
+        out["roi_requested_px"] = req_roi
+    status = _norm_status(roi_opt.get("status"))
+    err = _nonempty_str(roi_opt, "error")
+    confirmed_ok = err is None and status in (None, "applied", "ok")
+    eff_roi = _valid_roi_px(roi_opt.get("effective")) if confirmed_ok else None
+    if eff_roi is not None:
+        out["roi_readback_px"] = eff_roi
+        out["roi_confirmed"] = True
+    elif "roi_requested_px" in out or status is not None or err is not None:
+        out["roi_readback_px"] = None
+        out["roi_confirmed"] = False
+        if err:
+            out["roi_readback_error"] = err
+
+
+def _owner_exposure_metadata(depth_attrs: dict, color_attrs: dict, serial: str) -> dict:
+    """Extract applied exposure controls from visiond's effective_sensor_options attribute."""
+    raw = depth_attrs.get("effective_sensor_options") or color_attrs.get("effective_sensor_options")
+    parsed = _parse_effective_options(raw)
+    out: dict = {}
+    role = ""
+    if parsed is not None:
+        req_cfg = parsed.get("requested") if isinstance(parsed.get("requested"), dict) else {}
+        if isinstance(req_cfg.get("role"), str):
+            role = req_cfg["role"].strip()
+        options = _select_owner_sensor_options(parsed)
+        _extract_owner_limits(options, out)
+        _extract_owner_roi(options, out)
+    if role := role or _camera_role(serial):
+        out["role"] = role
+    return out
+
+
 class OwnerWristCamera:
     """A wrist D405 read from its owner's stream: inspect.WristCamera's surface, with nothing opened here. With no
     `serial`, the one stack.yaml names by role (inspect.configured_serial). The size and rate are the owner's, so
@@ -203,6 +364,11 @@ class OwnerWristCamera:
             self.k_depth, self.depth_scale = self.k, float(depth_meta["attributes"]["depth_units_m"])
             optics = {"fx": float(self.k[0, 0]), "fy": float(self.k[1, 1]), "ppx": float(self.k[0, 2]),
                       "ppy": float(self.k[1, 2]), "model": self.model, "coeffs": self.dist.tolist()}
+            depth_attrs = depth_meta.get("attributes") or {}
+            color_attrs = color_meta.get("attributes") or {}
+            self._last_effective_options_raw = (
+                depth_attrs.get("effective_sensor_options") or color_attrs.get("effective_sensor_options")
+            )
             self.depth_metadata = {"serial": self.serial, "aligned_to_color": True, "depth_units_m": self.depth_scale,
                                    "width": int(intrinsics["width"]), "height": int(intrinsics["height"]),
                                    "color_intrinsics": {"k": self.k.tolist(), "coeffs": self.dist.tolist(),
@@ -210,8 +376,10 @@ class OwnerWristCamera:
                                    "color_from_depth": {"rotation": [1.0, 0, 0, 0, 1.0, 0, 0, 0, 1.0],
                                                         "translation_m": [0.0, 0.0, 0.0],
                                                         "rotation_layout": "column_major"},
-                                   "intrinsics": optics, "source": "owner", "capture_epoch":
-                                       depth_meta["attributes"].get("capture_epoch")}
+                                   "intrinsics": optics, "source": "owner",
+                                   "capture_epoch": depth_attrs.get("capture_epoch")}
+            if exposure := _owner_exposure_metadata(depth_attrs, color_attrs, self.serial):
+                self.depth_metadata["exposure"] = exposure
             self.tap = tap(self) if tap else None
             self.preview = preview() if preview else None
         except BaseException:
@@ -225,27 +393,70 @@ class OwnerWristCamera:
         """n colour frames, and n depth frames in metres (empty without depth), consecutive in the owner's stream:
         `fresh`, the first exposed from this call on (a camera kept while the arm moved reads where it stands now);
         else from the newest kept one. Each frame's capture_timestamps entry carries its exposure."""
-        colors, depths = [], []
+        frames = self.grab_frames(n, observe=observe, fresh=fresh, keep=True)
+        return frames.colors, frames.depths
+
+    def _observe_frame_options(self, frame: Frame) -> tuple[object, dict]:
+        """Publish each change under the grab lock, even if a later frame in the batch times out."""
+        d_attrs = frame.depth[0].get("attributes") or {}
+        c_attrs = frame.color[0].get("attributes") or {}
+        raw_opts = d_attrs.get("effective_sensor_options") or c_attrs.get("effective_sensor_options")
+        epoch = d_attrs.get("capture_epoch")
+        meta = self.depth_metadata
+        if raw_opts != self._last_effective_options_raw or epoch != meta["capture_epoch"]:
+            meta = {**meta, "capture_epoch": epoch}
+            if exposure := _owner_exposure_metadata(d_attrs, c_attrs, self.serial):
+                meta["exposure"] = exposure
+            else:
+                meta.pop("exposure", None)
+            self.depth_metadata = meta
+            self._last_effective_options_raw = raw_opts
+        return raw_opts, meta.get("exposure", {})
+
+    def _finalize_batch_meta(self, batch_exposures: list[tuple[object, dict]], timestamps: list[dict]) -> dict:
+        meta = self.depth_metadata
+        distinct_opts: list[dict] = []
+        last_raw = object()
+        for raw_opts, exp in batch_exposures:
+            if not distinct_opts or raw_opts != last_raw:
+                last_raw = raw_opts
+                distinct_opts.append(dict(exp))
+        if len(distinct_opts) > 1:
+            if timestamps:
+                for stamp, (_, exp) in zip(timestamps, batch_exposures, strict=True):
+                    stamp["exposure"] = dict(exp)
+            meta = dict(meta)
+            meta["exposure_epochs"] = distinct_opts
+        return meta
+
+    def grab_frames(self, n: int, observe=None, fresh: bool = False, *, keep: bool = False) -> WristFrames:
+        """Capture a batch under the device lock. Only legacy grab_both callers publish last-capture attributes."""
+        colors, depths, raw_depth, timestamps, batch_exposures = [], [], [], [], []
         with self.lock:
-            self.capture_timestamps, self.raw_depth = [], []
             exposed_after = time.time_ns() if fresh else None
             if not fresh and (newest := self.stream.newest(self.serial)) is not None:
                 self.last = max(self.last, newest.seq - 1)
+            last_frame = None
             for _ in range(n):
                 frame = self.stream.next_frame(self.serial, self.last, exposed_after, self.wait_s)
+                last_frame = frame
                 self.last, exposed_after = frame.seq, None
+                batch_exposures.append(self._observe_frame_options(frame))
                 color, raw, units = decode(frame)
                 colors.append(color)
                 if self.depth:
-                    self.raw_depth.append(raw)
+                    raw_depth.append(raw)
                     depths.append(raw.astype(np.float32) * units)
-                    self.capture_timestamps.append(self._stamps(frame, observe))
-            self.stamp_ns = frame.exposed_ns[1] if n else time.time_ns()
-            last_depth = self.raw_depth[-1] if self.depth and self.raw_depth else None
-            stamp_ns = self.stamp_ns
+                    timestamps.append(self._stamps(frame, observe))
+            batch_meta = self._finalize_batch_meta(batch_exposures, timestamps)
+            stamp_ns = last_frame.exposed_ns[1] if last_frame is not None else time.time_ns()
+            last_depth = raw_depth[-1] if self.depth and raw_depth else None
+            frames = WristFrames(colors, depths, raw_depth, batch_meta, timestamps, stamp_ns)
+            if keep:
+                self.raw_depth, self.capture_timestamps, self.stamp_ns = raw_depth, timestamps, stamp_ns
         if self.tap is not None and colors:   # references only; the tap thread encodes and publishes
             self.tap.put(colors[-1], last_depth, stamp_ns)
-        return colors, depths
+        return frames
 
     @staticmethod
     def _stamps(frame: Frame, observe) -> dict:
@@ -262,6 +473,8 @@ class OwnerWristCamera:
                 "color_ms": color_ms, "color_domain": color_domain, "depth_ms": depth_ms, "depth_domain": depth_domain,
                 "color_frame_number": frame.number, "depth_frame_number": frame.number,
                 "exposure_start_ns": frame.exposed_ns[0], "exposure_end_ns": frame.exposed_ns[1],
+                "depth_settings": _wire_exposure_settings(depth_meta),
+                "color_settings": _wire_exposure_settings(color_meta),
                 "joints": None if observe is None else observe(), "source": "owner"}
 
     def newest(self):

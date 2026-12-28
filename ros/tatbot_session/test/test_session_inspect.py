@@ -9,10 +9,10 @@ from tatbot_session import inspect as ins
 
 XARM = arm_model.load("ufactory-xarm7")
 REST = np.array(XARM.rest)   # the landed sleep pose
-# a stand-in's model, and the XARM wrist's frames its description lists (inspect.wrist_bodies, cube_frames)
+# a stand-in's model, and the XARM wrist's frames its description lists (inspect.wrist_bodies, tag_frames)
 ON_XARM = {"arm_model": XARM, "n": XARM.n, "revolute": XARM.arm_index,
            "model": SimpleNamespace(frames=[SimpleNamespace(name=f"xarm/{name}") for name in (
-               "wrist_tag4", "wrist_tag5", "wrist_tag30", "realsense1_link", "realsense2_link", "tool_mount")])}
+               "wrist_tag466", "wrist_tag467", "wrist_tag254", "realsense1_link", "realsense2_link", "tool_mount")])}
 
 K = np.array([[640.0, 0, 640.0], [0, 640.0, 360.0], [0, 0, 1]])
 PAGE = g.rpy_matrix([0.33, 0.06, 0.044], [0.02, -0.01, -1.5])
@@ -335,7 +335,7 @@ def test_ink_alignment_ignores_a_neighbouring_drawing():
 
 
 def test_aim_rejects_each_bad_posture_and_takes_the_next_clear_view():
-    """Joint margin, arm reach, pen tilt, wrist turn and range, cube height and side clearance each reject a cheaper view.
+    """Joint margin, arm reach, pen tilt, wrist turn and range, tag height and side clearance each reject a cheaper view.
     The same chooser returns None when that is the only view; removing the arm cap restores the cheaper choice."""
     from types import SimpleNamespace
 
@@ -348,8 +348,8 @@ def test_aim_rejects_each_bad_posture_and_takes_the_next_clear_view():
     # Give the range case a nearby reference so it isolates the range check.
     roll_lower = XARM.wrist_range_rad[-1][0]
     moved = {"joint limit": (1, -8.997), "wrist turn": (4, -1.2), "wrist range": (6, roll_lower - 0.1)}
-    for reason in ("joint limit", "arm reach", "pen tilt", "wrist turn", "wrist range", "cube below mount",
-                   "cube near table", "side"):
+    for reason in ("joint limit", "arm reach", "pen tilt", "wrist turn", "wrist range", "tags below mount",
+                   "tags near table", "side"):
         rejected = bad.copy()
         if reason in moved:
             joint, value = moved[reason]
@@ -360,8 +360,8 @@ def test_aim_rejects_each_bad_posture_and_takes_the_next_clear_view():
                 raise ValueError("URDF lacks frame")
             if name == "xarm/tool_mount":
                 return pose(z=0.100)
-            if name == "xarm/wrist_tag4" and np.array_equal(q, rejected):
-                return pose(z={"cube below mount": 0.110, "cube near table": 0.033}.get(reason, 0.150),
+            if name == "xarm/wrist_tag466" and np.array_equal(q, rejected):
+                return pose(z={"tags below mount": 0.110, "tags near table": 0.033}.get(reason, 0.150),
                             y=0.200 if reason == "side" else 0.0)
             return pose()
 
@@ -369,7 +369,7 @@ def test_aim_rejects_each_bad_posture_and_takes_the_next_clear_view():
                               fk=lambda q, reason=reason, rejected=rejected: pose(60.0 if reason == "pen tilt" and np.array_equal(q, rejected) else 0.0))
         options = {"frame": "cam", "clearance_m": 0.015, "reference": np.zeros(7), "max_y": 0.100,
                    "max_arm_rad": 0.6 if reason == "arm reach" else None, "max_pen_tilt_deg": 45.0,
-                   "cube_up_m": -1.0 if reason == "cube near table" else ins.CUBE_UP_M,
+                   "tags_up_m": -1.0 if reason == "tags near table" else ins.TAGS_UP_M,
                    "tilts_deg": (20,), "distances_m": (0.18,), "rolls_deg": (0,)}
         if reason == "wrist range":
             options["reference"][6] = roll_lower + 0.1
@@ -386,7 +386,7 @@ def test_aim_rejects_each_bad_posture_and_takes_the_next_clear_view():
                           azimuths=(0.0, 1.0), **{**options, "max_arm_rad": None})
             assert np.array_equal(got[0], rejected)
         clear[6] = 0.0
-    assert ins.frames_of(kin, np.zeros(7), ("{arm}/wrist_tag4", "{arm}/missing_frame")) == ["xarm/wrist_tag4"]
+    assert ins.frames_of(kin, np.zeros(7), ("{arm}/wrist_tag466", "{arm}/missing_frame")) == ["xarm/wrist_tag466"]
 
 
 def test_the_wrist_range_holds_rest_and_the_weeks_motion_and_leaves_out_the_turn_into_the_cables():
@@ -410,7 +410,7 @@ def test_the_lower_wrist_camera_is_a_wrist_body_kept_on_the_arms_side_and_over_t
         arm, lower, upper = "xarm", np.full(7, -3.0), np.full(7, 3.0)
         arm_model, n, revolute = XARM, XARM.n, XARM.arm_index
         model = SimpleNamespace(frames=[SimpleNamespace(name=f"xarm/{name}") for name in (
-            "link_6", "wrist_tag4", "wrist_tag5", "wrist_tag30", "realsense1_link", "realsense_link_joint",
+            "link_6", "wrist_tag466", "wrist_tag467", "wrist_tag254", "realsense1_link", "realsense_link_joint",
             "realsense2_link", "tool_mount")])
 
         def frame(self, q, name):
@@ -423,7 +423,7 @@ def test_the_lower_wrist_camera_is_a_wrist_body_kept_on_the_arms_side_and_over_t
 
     kin = Kin()
     body = ins.wrist_bodies(kin)
-    assert body == ["xarm/wrist_tag4", "xarm/wrist_tag5", "xarm/wrist_tag30", "xarm/realsense1_link",
+    assert body == ["xarm/wrist_tag466", "xarm/wrist_tag467", "xarm/wrist_tag254", "xarm/realsense1_link",
                     "xarm/realsense2_link", "xarm/tool_mount"]
     assert "xarm/realsense2_link" in body and "xarm/realsense1_link" in body
 
@@ -491,7 +491,7 @@ def test_a_view_is_chosen_by_the_markers_it_sees_before_its_joint_cost():
                           fk=lambda q: down)
     options = {"frame": "cam", "clearance_m": 0.015, "reference": np.zeros(7), "max_arm_rad": None,
                "tilts_deg": (20,), "distances_m": (0.18,), "rolls_deg": (0,), "azimuths": (0.0, np.pi / 2),
-               "cube_up_m": -1.0}
+               "tags_up_m": -1.0}
     cheap, dear, solved = np.zeros(7), np.array([0.3, 0, 0, 0, 0, 0, 0.0]), []
 
     def solve(kin, target, seed):   # the view toward +y (azimuth 90 deg) costs more
@@ -605,7 +605,7 @@ def _fake_wrist_pipe():
 def _run_grab(cam, errors, observe=None):
     try:
         cam.grab_both(1, observe=observe)
-    except BaseException as exc:  # noqa: BLE001
+    except BaseException as exc:
         errors.append(exc)
 
 
@@ -641,6 +641,32 @@ def test_wrist_camera_grab_both_keeps_depth_for_tap_under_lock():
     assert errors == []
     assert len(published) == 2
     assert {depth for _, depth, _ in published} == {1001, 1002}
+
+
+@pytest.fixture(autouse=True)
+def _cameras_on_usb(monkeypatch):
+    """Every serial these fakes open is on USB: their pyrealsense2 lists no devices (test_an_absent_camera_...)."""
+    monkeypatch.setattr(ins, "_on_usb", lambda rs, serial: True)
+
+
+def test_an_absent_camera_is_refused_before_any_pipeline_starts(monkeypatch):
+    """A D405 not on USB is refused at once: started for an absent camera, the pipeline waits for it at each rate
+    WristCamera tries, about 30 s in all, and the session's safety state stopped publishing while its preview did."""
+    import sys
+
+    events: list[str] = []
+    monkeypatch.setattr(ins.wrist_claim, "Claim", _fake_claim_factory(events))
+    fake = _fake_realsense(events, fail_settle=False)
+    other = SimpleNamespace(get_info=lambda _: "000000000002")
+    fake.context = lambda: SimpleNamespace(query_devices=lambda: [other])
+    monkeypatch.setitem(sys.modules, "pyrealsense2", fake)
+    monkeypatch.undo()   # the autouse stub off: the real check reads the fake's devices
+    monkeypatch.setattr(ins.wrist_claim, "Claim", _fake_claim_factory(events))
+    monkeypatch.setitem(sys.modules, "pyrealsense2", fake)
+    with pytest.raises(RuntimeError, match="No device connected: D405 000000000001 is not on USB"):
+        ins.WristCamera(serial="000000000001", depth=False)
+    assert events == ["claim_acquire", "claim_release"]
+    assert ins._on_usb(fake, "000000000002")
 
 
 def _fake_realsense(events: list, *, fail_settle: bool):
@@ -745,3 +771,1006 @@ def test_camera_open_preserves_first_error_and_releases_acquired_resources(monke
                         preview=fail)
     assert caught.value is original
     assert events == expected
+
+
+def _timed_camera(samples):
+    import threading
+
+    stream = iter(samples)
+
+    def read(timeout_ms):
+        assert 0 < timeout_ms <= 5000
+        color, depth, skew = next(stream)
+        rgb = _fake_wrist_frame(np.full((1, 1, 3), color, np.uint8), color)
+        z = _fake_wrist_frame(np.full((1, 1), depth, np.uint16), depth)
+        z.get_timestamp = lambda: color + skew
+        return SimpleNamespace(get_color_frame=lambda: rgb, get_depth_frame=lambda: z)
+
+    cam = ins.WristCamera.__new__(ins.WristCamera)
+    cam.lock, cam.pipe, cam.align = threading.Lock(), SimpleNamespace(wait_for_frames=read), None
+    cam.depth, cam.depth_scale, cam.tap = True, 1e-4, None
+    return cam
+
+
+def test_wrist_retries_skew_and_duplicates_across_batches():
+    cam = _timed_camera([(1, 15, -.54), (2, 15, -.54), (3, 17, 33), (4, 18, -.54), (5, 19, 0)])
+    cam.grab_frames(1)
+    calls = []
+    frames = cam.grab_frames(2, observe=lambda: calls.append(1))
+    assert len(calls) == 2
+    assert [int(x[0, 0, 0]) for x in frames.colors] == [4, 5]
+    assert [int(x[0, 0]) for x in frames.raw_depth] == [18, 19]
+    assert [len(t["pair_rejections"]) for t in frames.timestamps] == [2, 0]
+
+
+def test_wrist_bad_pairs_are_bounded_and_never_published():
+    cam = _timed_camera([(1, 15, -100), (2, 16, float("nan")), (3, 17, 6)])
+    cam.tap = SimpleNamespace(put=lambda *_: pytest.fail("published stale depth"))
+    with pytest.raises(RuntimeError, match="no fresh wrist RGB-D pair"):
+        cam.grab_both(1)
+
+
+def test_wrist_skew_limit_follows_the_frame_rate():
+    """At a USB 2 link's 5 fps a D405's depth stamps stand a steady 6 ms before its colour (the same exposure): taken.
+    At 30 fps the 5 ms limit stands, and at any rate a pair a whole frame off is refused."""
+    cam = _timed_camera([(1, 15, -6.03), (2, 16, -6.03)])
+    cam.fps = 5
+    frames = cam.grab_frames(2)
+    assert [len(t["pair_rejections"]) for t in frames.timestamps] == [0, 0]
+    cam = _timed_camera([(1, 15, -6.03), (2, 16, -6.03), (3, 17, -6.03)])
+    cam.fps = 30
+    with pytest.raises(RuntimeError, match="depth-color skew -6.030 ms"):
+        cam.grab_frames(1)
+    stamp = {"depth_domain": "Global Time", "color_domain": "Global Time", "depth_ms": 0.0, "color_ms": 200.0}
+    assert ins._pair_error(stamp, None, 5) == "depth-color skew -200.000 ms"
+    assert ins._max_skew_ms(None) == ins._max_skew_ms(30) == 5.0 and ins._max_skew_ms(5) == 25.0
+
+
+def test_wrist_clock_domains_must_match():
+    assert ins._pair_error({"depth_domain": "host", "color_domain": "device"}, None)
+
+
+def test_wrist_exposure_config_validates_bounds_and_rejects_malformed_inputs():
+    from tatbot_description import load_stack
+
+    cfg = ins.wrist_exposure_config(ins.wrist_source(load_stack()).get("exposure"))
+    assert cfg["auto_gain_limit"] == 34.0
+    assert cfg["auto_exposure_limit_us"] is None
+    assert cfg["roi"]["wrist_1"] == (0.35, 0.20, 0.55, 0.75)
+    assert cfg["roi"]["wrist_2"] == (0.45, 0.20, 0.65, 0.75)
+    assert cfg["roi"]["default"] == (0.30, 0.20, 0.70, 0.75)
+
+    assert ins.wrist_exposure_config(None) == {
+        "auto_gain_limit": None, "auto_exposure_limit_us": None,
+        "auto_gain_limit_disable": False, "auto_exposure_limit_disable": False, "roi": {},
+    }
+    assert ins.wrist_exposure_config({"auto_gain_limit": 0, "auto_exposure_limit_us": None}) == {
+        "auto_gain_limit": None, "auto_exposure_limit_us": None,
+        "auto_gain_limit_disable": True, "auto_exposure_limit_disable": True, "roi": {},
+    }
+
+    for bad in [
+        "bad",
+        {"unknown_key": 1},
+        {1: "x", "foo": 2},
+        {"auto_gain_limit": True},
+        {"auto_gain_limit": float("nan")},
+        {"auto_gain_limit": float("inf")},
+        {"auto_gain_limit": 10**401},
+        {"auto_gain_limit": 15.0},
+        {"auto_gain_limit": 249.0},
+        {"auto_exposure_limit_us": False},
+        {"auto_exposure_limit_us": -100.0},
+        {"auto_exposure_limit_us": float("nan")},
+        {"auto_exposure_limit_us": 10**401},
+        {"roi": [0.1, 0.1, 0.9, 0.9]},
+        {"roi": {"": [0.1, 0.1, 0.9, 0.9]}},
+        {"roi": {"wrist_3": [0.1, 0.1, 0.9, 0.9]}},
+        {"roi": {"wrist_1": None}},
+        {"roi": {1: [0.1, 0.1, 0.9, 0.9]}},
+        {"roi": {"wrist_1": [0.5, 0.2, 0.5, 0.7]}},
+        {"roi": {"wrist_1": [-0.1, 0.2, 0.5, 0.7]}},
+        {"roi": {"wrist_1": [0.1, 0.2, 1.1, 0.7]}},
+        {"roi": {"wrist_1": [0.1, 0.2, float("nan"), 0.7]}},
+        {"roi": {"wrist_1": [True, 0.2, 0.5, 0.7]}},
+        {"roi": {"wrist_1": [0.1, 0.2, 0.5]}},
+    ]:
+        with pytest.raises(ValueError):
+            ins.wrist_exposure_config(bad)
+
+
+def test_roi_pixels_maps_normalized_boxes_to_inclusive_stream_bounds():
+    assert ins.roi_pixels((0.35, 0.20, 0.55, 0.75), 1280, 720) == (448, 144, 703, 539)
+    assert ins.roi_pixels((0.45, 0.20, 0.65, 0.75), 1280, 720) == (576, 144, 831, 539)
+    assert ins.roi_pixels((0.35, 0.20, 0.55, 0.75), 640, 360) == (224, 72, 351, 269)
+    assert ins.roi_pixels((0.35, 0.20, 0.55, 0.75), 480, 270) == (168, 54, 263, 202)
+    assert ins.roi_pixels((0.125, 0.125, 0.625, 0.625), 20, 20) == (3, 3, 12, 12)
+    assert ins.roi_pixels((0.0, 0.0, 1.0, 1.0), 2, 2) == (0, 0, 1, 1)
+    with pytest.raises(ValueError):
+        ins.roi_pixels((0.35, 0.20, 0.55, 0.75), 1, 720)
+    with pytest.raises(ValueError):
+        ins.roi_pixels((0.35, 0.20, 0.55, 0.75), True, 720)
+
+
+class _FakeROI:
+    min_x = min_y = max_x = max_y = 0
+
+
+class _FakeExposureSensor:
+    def __init__(self, opts, events: list, *, fail_roi_calls: int = 0):
+        self.opts, self.events, self.fail_roi_calls = opts, events, fail_roi_calls
+        self.values, self.roi, self.roi_attempts = {}, None, 0
+
+    def get_depth_scale(self):
+        return 1e-4
+
+    def supports(self, opt):
+        return opt in {self.opts.enable_auto_exposure, self.opts.auto_gain_limit_toggle, self.opts.auto_gain_limit,
+                       self.opts.auto_exposure_limit_toggle, self.opts.auto_exposure_limit}
+
+    def get_option_range(self, opt):
+        if opt == self.opts.auto_gain_limit:
+            return SimpleNamespace(min=16.0, max=248.0, step=1.0)
+        return SimpleNamespace(min=1.0, max=200000.0, step=1.0)
+
+    def set_option(self, opt, value):
+        self.values[opt] = float(value)
+        self.events.append(("set_option", opt, float(value)))
+
+    def get_option(self, opt):
+        return self.values.get(opt, 0.0)
+
+    def is_roi_sensor(self):
+        return True
+
+    def as_roi_sensor(self):
+        return self
+
+    def set_region_of_interest(self, roi):
+        self.roi_attempts += 1
+        coords = (roi.min_x, roi.min_y, roi.max_x, roi.max_y)
+        self.events.append(("set_roi", coords))
+        if self.roi_attempts <= self.fail_roi_calls:
+            raise RuntimeError("hwmon command 0x75 failed")
+        self.roi = coords
+
+    def get_region_of_interest(self):
+        out = _FakeROI()
+        out.min_x, out.min_y, out.max_x, out.max_y = self.roi
+        return out
+
+
+def _fake_exposure_realsense(events: list, *, serial: str, width: int = 1280, height: int = 720,
+                             fail_roi_calls: int = 0, with_resolve: bool = True):
+    opts = SimpleNamespace(
+        enable_auto_exposure="enable_auto_exposure",
+        auto_gain_limit_toggle="auto_gain_limit_toggle",
+        auto_gain_limit="auto_gain_limit",
+        auto_exposure_limit_toggle="auto_exposure_limit_toggle",
+        auto_exposure_limit="auto_exposure_limit",
+    )
+    meta_keys = SimpleNamespace(
+        actual_exposure="actual_exposure", gain_level="gain_level", auto_exposure="auto_exposure",
+        exposure_roi_left="exposure_roi_left", exposure_roi_right="exposure_roi_right",
+        exposure_roi_top="exposure_roi_top", exposure_roi_bottom="exposure_roi_bottom",
+    )
+    sensor = _FakeExposureSensor(opts, events, fail_roi_calls=fail_roi_calls)
+    intr = SimpleNamespace(fx=650.0, fy=650.0, ppx=width / 2.0, ppy=height / 2.0, coeffs=[0.0] * 5,
+                           model="brown_conrady", width=width, height=height)
+    ext = SimpleNamespace(rotation=[1, 0, 0, 0, 1, 0, 0, 0, 1], translation=[0.0, 0.0, 0.0])
+    vsp = SimpleNamespace(get_intrinsics=lambda: intr, get_extrinsics_to=lambda _: ext)
+    sp = SimpleNamespace(as_video_stream_profile=lambda: vsp)
+    device = SimpleNamespace(
+        supports=lambda _: False,
+        get_info=lambda _: serial,
+        first_depth_sensor=lambda: sensor,
+        query_sensors=lambda: [sensor],
+    )
+    profile = SimpleNamespace(get_device=lambda: device, get_stream=lambda _: sp)
+
+    class Cfg:
+        def enable_device(self, s):
+            pass
+
+        def enable_stream(self, *a):
+            pass
+
+    if with_resolve:
+        Cfg.resolve = lambda self, pipe: (events.append(("resolve",)) or profile)
+
+    wait_count = [0]
+
+    def wait_for_frames(timeout_ms):
+        wait_count[0] += 1
+        if wait_count[0] <= 2:
+            events.append(("wait_frame", wait_count[0]))
+        return None
+
+    pipe = SimpleNamespace(
+        start=lambda c: (events.append(("pipe_start",)) or profile),
+        wait_for_frames=wait_for_frames,
+        stop=lambda: events.append(("pipe_stop",)),
+    )
+    rs = SimpleNamespace(
+        pipeline=lambda: pipe, config=Cfg, align=lambda s: None,
+        stream=SimpleNamespace(color="color", depth="depth"),
+        format=SimpleNamespace(bgr8="bgr8", z16="z16"),
+        camera_info=SimpleNamespace(usb_type_descriptor="usb", serial_number="serial"),
+        option=opts, frame_metadata_value=meta_keys, region_of_interest=_FakeROI,
+    )
+    return rs, sensor, wait_count
+
+
+def test_wrist_camera_sets_prestart_gain_limit_and_post_first_frame_role_roi(monkeypatch):
+    """Auto-gain limit is applied pre-start (toggle before value) and role-specific AE ROI after the first frame,
+    with 1-frame transient retry and full 30-frame settle."""
+    import sys
+
+    events = []
+    rs, sensor, wait_count = _fake_exposure_realsense(events, serial="s-w1", fail_roi_calls=1, with_resolve=True)
+    monkeypatch.setitem(sys.modules, "pyrealsense2", rs)
+    monkeypatch.setattr(ins.wrist_claim, "Claim", _fake_claim_factory([]))
+    monkeypatch.setattr(ins, "_camera_role", lambda serial: "wrist_1" if serial == "s-w1" else "wrist_2")
+
+    exposure = {"auto_gain_limit": 48, "auto_exposure_limit_us": 25000,
+                "roi": {"wrist_1": [0.35, 0.20, 0.55, 0.75], "wrist_2": [0.45, 0.20, 0.65, 0.75]}}
+    cam = ins.WristCamera(serial="s-w1", width=1280, height=720, depth=True, exposure=exposure)
+    cam.close()
+
+    assert wait_count[0] == 30
+    start_idx = events.index(("pipe_start",))
+    assert events.index(("set_option", "auto_gain_limit_toggle", 1.0)) < events.index(("set_option", "auto_gain_limit", 48.0)) < start_idx
+    assert events.index(("set_option", "auto_exposure_limit_toggle", 1.0)) < events.index(("set_option", "auto_exposure_limit", 25000.0)) < start_idx
+    first_roi_idx = events.index(("set_roi", (448, 144, 703, 539)))
+    assert events.index(("wait_frame", 1)) < first_roi_idx < events.index(("wait_frame", 2))
+    assert sensor.roi_attempts == 2
+    assert cam.exposure_applied == {
+        "role": "wrist_1", "auto_gain_limit": 48.0, "auto_exposure_limit_us": 25000.0,
+        "gain_limit_stage": "pre_start", "exposure_limit_stage": "pre_start", "limits_stage": "pre_start",
+        "roi_requested_px": [448, 144, 703, 539], "roi_readback_px": [448, 144, 703, 539], "roi_confirmed": True,
+    }
+    assert cam.depth_metadata["exposure"] == cam.exposure_applied
+
+    # wrist_2 gets the mirrored skin-patch ROI and falls back to post-start limits when cfg.resolve is absent.
+    events2 = []
+    rs2, _, wait_count2 = _fake_exposure_realsense(events2, serial="s-w2", width=640, height=360,
+                                                   fail_roi_calls=0, with_resolve=False)
+    monkeypatch.setitem(sys.modules, "pyrealsense2", rs2)
+    cam2 = ins.WristCamera(serial="s-w2", width=640, height=360, depth=True, exposure=exposure)
+    cam2.close()
+    assert wait_count2[0] == 30
+    assert cam2.exposure_applied["roi_readback_px"] == [288, 72, 415, 269]
+    assert cam2.exposure_applied["auto_gain_limit"] == 48.0
+    assert cam2.exposure_applied["limits_stage"] == "post_start_next_session"
+
+
+def test_wrist_camera_continues_cleanly_when_roi_fails_after_retry(monkeypatch, capsys):
+    import sys
+
+    events = []
+    rs, sensor, wait_count = _fake_exposure_realsense(events, serial="s-err", fail_roi_calls=5, with_resolve=True)
+    monkeypatch.setitem(sys.modules, "pyrealsense2", rs)
+    monkeypatch.setattr(ins.wrist_claim, "Claim", _fake_claim_factory([]))
+    monkeypatch.setattr(ins, "_camera_role", lambda _: "")
+
+    cam = ins.WristCamera(serial="s-err", width=1280, height=720, depth=True,
+                          exposure={"auto_gain_limit": 48, "roi": {"default": [0.30, 0.20, 0.70, 0.75]}})
+    cam.close()
+    assert sensor.roi_attempts == 2 and wait_count[0] == 30
+    assert "AE ROI [384, 144, 895, 539] not set" in capsys.readouterr().err
+    assert cam.exposure_applied["auto_gain_limit"] == 48.0
+    assert cam.exposure_applied["limits_stage"] == "pre_start"
+    assert cam.exposure_applied["roi_requested_px"] == [384, 144, 895, 539]
+    assert cam.exposure_applied["roi_readback_px"] is None
+    assert cam.exposure_applied["roi_confirmed"] is False
+    assert "hwmon" in cam.exposure_applied["roi_error"]
+
+
+def test_exposure_metadata_summary_and_high_saturation_warning(tmp_path):
+    from tatbot_session import drawrun, state
+    from tatbot_session.executor import ArmExecutor
+    from tatbot_session.ports import GaugeRead
+
+    rs = SimpleNamespace(frame_metadata_value=SimpleNamespace(
+        actual_exposure="exp", gain_level="gain", auto_exposure="ae",
+        exposure_roi_left="l", exposure_roi_right="r", exposure_roi_top="t", exposure_roi_bottom="b",
+    ))
+    md = {"exp": 31979, "gain": 31, "ae": 1, "l": 448, "r": 703, "t": 144, "b": 539}
+    frame = SimpleNamespace(supports_frame_metadata=lambda k: k in md, get_frame_metadata=md.__getitem__)
+    assert ins._exposure(rs, frame) == {
+        "actual_exposure": 31979, "gain_level": 31, "auto_exposure": 1,
+        "exposure_roi_left": 448, "exposure_roi_right": 703, "exposure_roi_top": 144, "exposure_roi_bottom": 539,
+    }
+
+    s1 = ins.exposure_sample(
+        {"exposure": {"role": "wrist_1", "roi_px": [448, 144, 703, 539], "auto_gain_limit": 48.0}},
+        [{"depth_settings": {"gain_level": 28, "actual_exposure": 31979}}],
+    )
+    s2 = ins.exposure_sample(
+        {"exposure": {"role": "wrist_1", "roi_readback_px": [448, 144, 703, 539], "auto_gain_limit": 48.0}},
+        [{"depth_settings": {"gain_level": 33, "actual_exposure": 31979}}],
+    )
+    events = []
+    run = SimpleNamespace(dir=tmp_path, event=lambda kind, **fields: events.append((kind, fields)))
+    assert drawrun.record_wrist_exposure(run, [SimpleNamespace(arm="xarm", wrist_exposure=[])]) is None
+    line = drawrun.record_wrist_exposure(run, [SimpleNamespace(arm="xarm", wrist_exposure=[s1, s2, {"gain_min": float("nan")}])])
+    assert line == "wrist exposure (diagnostic): role=wrist_1 roi=[448,144,703,539] gain_limit=48 gain=28..33 exp_us=31979"
+    assert events == [("wrist_exposure", {
+        "role": "wrist_1", "roi_px": [448, 144, 703, 539], "auto_gain_limit": 48.0,
+        "gain_min": 28.0, "gain_max": 33.0, "exp_us_min": 31979.0, "exp_us_max": 31979.0,
+    })]
+    assert line in (tmp_path / "console.log").read_text(encoding="utf-8")
+
+    # High-saturation warning fires at >= 35% and stays quiet below 35%; missing-depth warning fires at >= 60%.
+    def run_hold(sat_share, no_depth_share=0.25):
+        logged = []
+        ex = state.bare(ArmExecutor)
+        ex.arm = "xarm"
+        ex.stack = {"page": {"surface": {"mode": "fitted", "frames": 3}, "height": {"gauge_spread_m": 0.0005}}}
+        ex.motion = {"touch": {"settle_s": 0.0}}
+        ex.clock = SimpleNamespace(now=lambda: 1.0, sleep=lambda s: None)
+        ex.io = SimpleNamespace(measured=lambda: np.zeros(7))
+        ex.kin = SimpleNamespace(fk=lambda q: np.eye(4))
+        ex.node = SimpleNamespace(event=lambda *a, **k: logged.append(k.get("text", "")))
+        ex.page_record = {"setup_index": 0, "gauge": []}
+        ex._hold_travel = lambda *a, **k: None
+        ex._hold_tip = lambda *a, **k: None
+        ex._sensing = SimpleNamespace(
+            wrist="real",
+            gauge=lambda *a, **k: GaugeRead(
+                [0.012, 0.012], np.array([0.0, 0.0, 0.0]), np.array([0.0, 0.0, 1.0]), np.zeros((0, 3)),
+                skin_saturated_share=sat_share, skin_no_depth_share=no_depth_share,
+            ),
+        )
+        ex._gauge_hold(0, [0.0, 0.0], 0.012, np.eye(4), np.eye(4))
+        return logged
+
+    assert any("skin patch saturation 42.0% (>= 35%)" in msg for msg in run_hold(0.42))
+    assert not any("skin patch saturation" in msg for msg in run_hold(0.20))
+    assert any("skin patch missing depth 68.0% (>= 60%)" in msg for msg in run_hold(0.20, 0.68))
+    assert not any("skin patch missing depth" in msg for msg in run_hold(0.20, 0.50))
+
+
+def test_device_roi_unconfirmed_when_getter_fails_and_step_quantization(monkeypatch):
+    """Failed ROI readback must never fabricate confirmed coordinates; frame metadata confirms independently;
+    capability probe RuntimeError, setter TypeError, per-limit fallback and step quantization stay non-fatal."""
+    import sys
+
+    events = []
+    rs, sensor, _ = _fake_exposure_realsense(events, serial="s-w1", width=1280, height=720, with_resolve=True)
+    sensor.get_region_of_interest = lambda: (_ for _ in ()).throw(RuntimeError("getter unavailable"))
+    # Step=2 quantization: requesting 49 clamps/quantizes to 50.
+    sensor.get_option_range = lambda opt: (
+        SimpleNamespace(min=16.0, max=248.0, step=2.0)
+        if opt == sensor.opts.auto_gain_limit else SimpleNamespace(min=1.0, max=200000.0, step=1.0)
+    )
+    monkeypatch.setitem(sys.modules, "pyrealsense2", rs)
+    monkeypatch.setattr(ins.wrist_claim, "Claim", _fake_claim_factory([]))
+    monkeypatch.setattr(ins, "_camera_role", lambda _: "wrist_1")
+
+    cam = ins.WristCamera(
+        serial="s-w1", width=1280, height=720, depth=True,
+        exposure={"auto_gain_limit": 49, "roi": {"wrist_1": [0.35, 0.20, 0.55, 0.75]}},
+    )
+    cam.close()
+    assert cam.exposure_applied["auto_gain_limit"] == 50.0
+    assert cam.exposure_applied["roi_requested_px"] == [448, 144, 703, 539]
+    assert cam.exposure_applied["roi_readback_px"] is None
+    assert cam.exposure_applied["roi_confirmed"] is False
+    assert "getter unavailable" in cam.exposure_applied["roi_readback_error"]
+
+    # Without frame ROI metadata, summary must report roi=unconfirmed, never the requested bounds.
+    s_no_meta = ins.exposure_sample(cam.depth_metadata, [{"depth_settings": {"gain_level": 30}}])
+    assert "roi_px" not in s_no_meta and s_no_meta["roi_unconfirmed"] is True
+    line_unconf = ins.exposure_summary([s_no_meta])
+    assert "roi=unconfirmed" in line_unconf and "[448,144,703,539]" not in line_unconf
+
+    # With frame metadata reporting full-frame ROI, surface the actual camera ROI rather than requested bounds.
+    s_full = ins.exposure_sample(
+        cam.depth_metadata,
+        [{"depth_settings": {"gain_level": 30, "exposure_roi_left": 0, "exposure_roi_top": 0,
+                             "exposure_roi_right": 1279, "exposure_roi_bottom": 719}}],
+    )
+    assert s_full["roi_px"] == [0, 0, 1279, 719]
+    assert s_full["frame_roi_px"] == [0, 0, 1279, 719]
+    line_full = ins.exposure_summary([s_full])
+    assert "roi=[0,0,1279,719]" in line_full and "[448,144,703,539]" not in line_full
+
+    # Capability probe RuntimeError + setter TypeError + cfg.resolve RuntimeError must not abort startup.
+    events2 = []
+    rs2, sensor2, _ = _fake_exposure_realsense(events2, serial="s-probe", with_resolve=True)
+    rs2.config.resolve = lambda self, pipe: (_ for _ in ()).throw(RuntimeError("resolve refused"))
+    sensor2.supports = lambda opt: (_ for _ in ()).throw(RuntimeError("supports failed"))
+    sensor2.set_region_of_interest = lambda roi: (_ for _ in ()).throw(TypeError("bad roi type"))
+    monkeypatch.setitem(sys.modules, "pyrealsense2", rs2)
+    cam2 = ins.WristCamera(
+        serial="s-probe", width=1280, height=720, depth=True,
+        exposure={"auto_gain_limit": 48, "roi": {"default": [0.30, 0.20, 0.70, 0.75]}},
+    )
+    cam2.close()
+    assert cam2.exposure_applied["roi_confirmed"] is False
+
+    # Partial pre-start limit success (gain ok, exposure fails pre-start) still falls back for exposure post-start.
+    events3 = []
+    rs3, sensor3, _ = _fake_exposure_realsense(events3, serial="s-part", with_resolve=True)
+    orig_set = sensor3.set_option
+    exp_failed_once = [False]
+
+    def set_opt(opt, val):
+        if opt == sensor3.opts.auto_exposure_limit and not exp_failed_once[0]:
+            exp_failed_once[0] = True
+            raise RuntimeError("transient pre-start failure")
+        return orig_set(opt, val)
+
+    sensor3.set_option = set_opt
+    monkeypatch.setitem(sys.modules, "pyrealsense2", rs3)
+    cam3 = ins.WristCamera(
+        serial="s-part", width=1280, height=720, depth=True,
+        exposure={"auto_gain_limit": 48, "auto_exposure_limit_us": 20000},
+    )
+    cam3.close()
+    assert cam3.exposure_applied["auto_gain_limit"] == 48.0
+    assert cam3.exposure_applied["auto_exposure_limit_us"] == 20000.0
+    assert cam3.exposure_applied["gain_limit_stage"] == "pre_start"
+    assert cam3.exposure_applied["exposure_limit_stage"] == "post_start_next_session"
+    assert cam3.exposure_applied["limits_stage"] == "mixed"
+    summary3 = ins.exposure_summary([ins.exposure_sample(cam3.depth_metadata, [])])
+    assert "gain_limit=48 " in summary3 and "gain_limit=48(next_session)" not in summary3
+    assert "exp_limit_us=20000(next_session)" in summary3
+
+    # Reverse mixed stage: exposure succeeds pre-start, gain falls back post-start.
+    events4 = []
+    rs4, sensor4, _ = _fake_exposure_realsense(events4, serial="s-part2", with_resolve=True)
+    orig_set4 = sensor4.set_option
+    gain_failed_once = [False]
+
+    def set_opt4(opt, val):
+        if opt == sensor4.opts.auto_gain_limit and not gain_failed_once[0]:
+            gain_failed_once[0] = True
+            raise RuntimeError("transient gain failure")
+        return orig_set4(opt, val)
+
+    sensor4.set_option = set_opt4
+    monkeypatch.setitem(sys.modules, "pyrealsense2", rs4)
+    cam4 = ins.WristCamera(
+        serial="s-part2", width=1280, height=720, depth=True,
+        exposure={"auto_gain_limit": 48, "auto_exposure_limit_us": 20000},
+    )
+    cam4.close()
+    assert cam4.exposure_applied["gain_limit_stage"] == "post_start_next_session"
+    assert cam4.exposure_applied["exposure_limit_stage"] == "pre_start"
+    summary4 = ins.exposure_summary([ins.exposure_sample(cam4.depth_metadata, [])])
+    assert "gain_limit=48(next_session)" in summary4
+    assert "exp_limit_us=20000" in summary4 and "exp_limit_us=20000(next_session)" not in summary4
+
+
+def test_explicit_opt_out_clears_firmware_limit_custom_stack_idle_opener_and_roi_enables_ae(monkeypatch):
+    """Reopening with auto_gain_limit=0 clears the firmware toggle; custom stack without exposure never reloads
+    checkout stack.yaml; idle_feed forwards effective exposure; ROI-only turns AE on from manual mode."""
+    import sys
+
+    from tatbot_session import state
+    from tatbot_session.executor import ArmExecutor
+
+    # Stateful sensor reused across two opens: 48 -> 0 must actively write toggle=0 pre-start.
+    events = []
+    rs, sensor, _ = _fake_exposure_realsense(events, serial="s-stateful", with_resolve=True)
+    monkeypatch.setitem(sys.modules, "pyrealsense2", rs)
+    monkeypatch.setattr(ins.wrist_claim, "Claim", _fake_claim_factory([]))
+    monkeypatch.setattr(ins, "_camera_role", lambda _: "")
+
+    cam1 = ins.WristCamera(serial="s-stateful", width=1280, height=720, depth=True, exposure={"auto_gain_limit": 48})
+    cam1.close()
+    assert sensor.values["auto_gain_limit_toggle"] == 1.0
+    assert sensor.values["auto_gain_limit"] == 48.0
+
+    events.clear()
+    cam2 = ins.WristCamera(serial="s-stateful", width=1280, height=720, depth=True, exposure={"auto_gain_limit": 0})
+    cam2.close()
+    assert sensor.values["auto_gain_limit_toggle"] == 0.0
+    assert events.index(("set_option", "auto_gain_limit_toggle", 0.0)) < events.index(("pipe_start",))
+    assert cam2.exposure_applied == {}
+
+    # Custom stack without exposure must NOT apply checkout stack.yaml defaults.
+    events.clear()
+    sensor.roi = None
+    cam3 = ins.open_wrist_camera("s-unreg", stack={"wrist_source": {"mode": "device"}},
+                                 width=1280, height=720, depth=True)
+    cam3.close()
+    assert cam3.exposure_applied == {}
+    assert not any(ev[0] in ("set_option", "set_roi") for ev in events)
+
+    # ROI-only on a previously manual sensor (auto_exposure=0) must turn auto_exposure on (1.0).
+    events.clear()
+    sensor.values["enable_auto_exposure"] = 0.0
+    cam4 = ins.WristCamera(serial="s-stateful", width=1280, height=720, depth=True,
+                           exposure={"roi": {"default": [0.30, 0.20, 0.70, 0.75]}})
+    cam4.close()
+    assert sensor.values["enable_auto_exposure"] == 1.0
+    assert cam4.exposure_applied["roi_confirmed"] is True
+
+    # Idle opener forwards effective exposure config from self.stack.
+    captured_openers = []
+    monkeypatch.setattr(ins.wrist_tap, "previews", lambda *a, open_camera=None, **kw: captured_openers.append(open_camera) or (lambda: None))
+    monkeypatch.setattr(ins.wrist_claim, "IdleFeed", lambda start, **kw: SimpleNamespace(start=start, kw=kw))
+    ex = state.bare(ArmExecutor)
+    ex.arm = "xarm"
+    ex.repo = ins.repo_root()
+    custom_exp = {"auto_gain_limit": 32, "roi": {"wrist_1": [0.35, 0.20, 0.55, 0.75]}}
+    ex.stack = {
+        "hardware": "real",
+        "wrist_source": {"mode": "device", "exposure": custom_exp},
+        "wrist_tap": {"enabled": True, "preview": {}, "idle": {"enabled": True, "cameras": ["wrist_1"]}},
+    }
+    assert ex.idle_feed() is not None
+    assert captured_openers[-1].keywords["exposure"] == custom_exp
+
+
+def test_owner_camera_partial_device_metadata_multi_camera_summary_and_further_frames(monkeypatch, tmp_path):
+    """OwnerWristCamera forwards effective options and per-frame gain/exposure/ROI; device partial depth settings
+    fall back per field to color; multi-camera summary groups per camera; _further_frames records samples."""
+    import json
+    import queue
+    import time
+
+    from tatbot_session import drawrun, state, track
+    from tatbot_session import owner_camera as oc
+    from tatbot_session.executor import ArmExecutor
+
+    # End-to-end OwnerWristCamera.grab_frames(1) with wire exposure metadata.
+    w, h = 8, 6
+    now = time.time_ns()
+    stamps = {"host_unix_ns": now + 3_000_000, "normalized_unix_ns": now, "source_domain": "RealSenseGlobal"}
+    intrinsics = {"schema": "tatbot.camera-intrinsics/1", "fx": 400.0, "fy": 401.0, "ppx": 4.0, "ppy": 3.0,
+                  "width": w, "height": h, "model": "brown_conrady", "distortion_coefficients": [0.0] * 5}
+    eff_opts = {
+        "requested": {"role": "wrist_1"},
+        "sensors": [{
+            "depth": True, "color": True,
+            "options": {
+                "auto_gain_limit_toggle": {"requested": 1.0, "effective": 1.0},
+                "auto_gain_limit": {"requested": 48.0, "effective": 48.0, "prestart_status": "applied"},
+                "auto_exposure_roi": {"requested": [448, 144, 703, 539], "effective": [448, 144, 703, 539], "status": "applied"},
+            },
+        }],
+    }
+    attrs = {
+        "device_serial": "s-owner-w1", "frame_number": "1", "intrinsics": json.dumps(intrinsics),
+        "actual_exposure_us": "31979", "gain_level": "31",
+        "exposure_roi_left": "448", "exposure_roi_top": "144",
+        "exposure_roi_right": "703", "exposure_roi_bottom": "539",
+        "effective_sensor_options": json.dumps(eff_opts), "capture_epoch": "ep-1",
+    }
+    color = {"metadata": {"sensor_name": "realsense1_color", "sequence": 1, "timestamps": stamps,
+                          "attributes": attrs,
+                          "profile": {"width": w, "height": h, "fps_num": 15, "fps_den": 1, "format": "Bgr8"}},
+             "payload": {"Video": {"format": "Bgr8", "width": w, "height": h, "bytes": w * h * 3}}}
+    depth = {"metadata": {"sensor_name": "realsense1_depth", "sequence": 1, "timestamps": stamps,
+                          "attributes": {**attrs, "aligned_to": "realsense1_color", "depth_units_m": "0.0001"},
+                          "profile": {"width": w, "height": h, "fps_num": 15, "fps_den": 1, "format": "Z16"}},
+             "payload": {"Depth": {"width": w, "height": h, "bytes": w * h * 2}}}
+    header = {"magic": "tatbot-vision-frame-set", "version": 1, "sequence": 1,
+              "timestamp_basis": "normalized_unix_ns", "timestamp_ns": now, "maximum_skew_ns": 0,
+              "frames": [color, depth]}
+    payloads = [np.zeros((h, w, 3), np.uint8).tobytes(), np.full((h, w), 1000, "<u2").tobytes()]
+
+    q_sets: queue.Queue = queue.Queue()
+    q_sets.put((header, payloads))
+    reader = SimpleNamespace(
+        receive_raw=lambda: q_sets.get(timeout=5),
+        close=lambda: None,
+    )
+    stream = oc.OwnerStream("/nowhere.sock", keep=4, connect=lambda: reader)
+    cam = oc.OwnerWristCamera("s-owner-w1", depth=True, stream=stream, wait_s=2.0)
+    try:
+        frames = cam.grab_frames(1)
+        sample = ins.exposure_sample(frames.meta, frames.timestamps)
+        assert sample is not None
+        assert sample["role"] == "wrist_1"
+        assert sample["roi_px"] == [448, 144, 703, 539]
+        assert sample["frame_roi_px"] == [448, 144, 703, 539]
+        assert sample["auto_gain_limit"] == 48.0
+        assert sample["gain_min"] == 31 and sample["gain_max"] == 31
+        assert sample["exp_us_min"] == 31979 and sample["exp_us_max"] == 31979
+    finally:
+        cam.close()
+        stream.close()
+
+    # Device-mode partial depth_settings (only auto_exposure) falls back per field to color_settings.
+    partial = ins.exposure_sample(
+        {"serial": "s-dev"},
+        [{"depth_settings": {"auto_exposure": 1}, "color_settings": {"gain_level": 29, "actual_exposure": 15000}}],
+    )
+    assert partial["gain_min"] == 29 and partial["exp_us_min"] == 15000
+
+    # Two-camera summary preserves camera identity with zero cross-attribution.
+    w1_s = ins.exposure_sample(
+        {"exposure": {"role": "wrist_1", "roi_readback_px": [448, 144, 703, 539]}},
+        [{"depth_settings": {"gain_level": 70}}],
+    )
+    w2_s = ins.exposure_sample(
+        {"exposure": {"role": "wrist_2"}},
+        [{"depth_settings": {"gain_level": 20}}],
+    )
+    stats = ins.exposure_stats([w1_s, w2_s])
+    assert stats == {"cameras": [
+        {"role": "wrist_1", "roi_px": [448, 144, 703, 539], "gain_min": 70.0, "gain_max": 70.0},
+        {"role": "wrist_2", "gain_min": 20.0, "gain_max": 20.0},
+    ]}
+    line = ins.exposure_summary([w1_s, w2_s])
+    assert line == "wrist exposure (diagnostic): role=wrist_1 roi=[448,144,703,539] gain=70; role=wrist_2 gain=20"
+
+    # Further-camera grabs record exposure samples tagged with that view's role.
+    ex = state.bare(ArmExecutor)
+    ex.arm = "xarm"
+    ex.stack = {"page": {"locate": {"cameras": ["wrist_2"]}}}
+    ex._cam = SimpleNamespace()
+    ex.run_dir = None
+    ex._constellation_primary_cal = lambda: {}
+    other_frames = ins.WristFrames(
+        [np.zeros((2, 2, 3), np.uint8)], [np.zeros((2, 2), np.float32)], [np.zeros((2, 2), np.uint16)],
+        {"serial": "s-w2"}, [{"depth_settings": {"gain_level": 24, "actual_exposure": 12000}}], 1,
+    )
+    other_cam = SimpleNamespace(grab_frames=lambda n, fresh=True: other_frames)
+    monkeypatch.setattr(track, "views", lambda _ex, roles, cal: [{"role": "wrist_2"}])
+    monkeypatch.setattr(track, "view_camera", lambda _cam, view: other_cam)
+    out = ex._further_frames(None, np.zeros(7), 1, allow_uncalibrated=True)
+    assert len(out) == 1
+    assert len(ex.wrist_exposure) == 1
+    assert ex.wrist_exposure[0]["role"] == "wrist_2"
+    assert ex.wrist_exposure[0]["gain_min"] == 24
+    # Suppress unused tmp_path lint while verifying record_wrist_exposure handles multi-camera cleanly.
+    recorded = []
+    run = SimpleNamespace(dir=tmp_path, event=lambda kind, **fields: recorded.append((kind, fields)))
+    assert drawrun.record_wrist_exposure(run, [SimpleNamespace(arm="xarm", wrist_exposure=[w1_s, w2_s])]) == line
+
+
+def test_malformed_skin_shares_and_none_wrist_exposure_closeout(tmp_path):
+    """Malformed skin shares must never raise or emit invalid warnings while preserving valid gauge heights;
+    wrist_exposure=None on a partial executor must never interrupt release_arms or finalization."""
+    from tatbot_session import drawrun, state
+    from tatbot_session.executor import ArmExecutor
+    from tatbot_session.ports import GaugeRead
+
+    for bad_sat in ("bad", float("inf"), True):
+        logged = []
+        ex = state.bare(ArmExecutor)
+        ex.arm = "xarm"
+        ex.stack = {"page": {"surface": {"mode": "fitted", "frames": 3}, "height": {"gauge_spread_m": 0.0005}}}
+        ex.motion = {"touch": {"settle_s": 0.0}}
+        ex.clock = SimpleNamespace(now=lambda: 1.0, sleep=lambda s: None)
+        ex.io = SimpleNamespace(measured=lambda: np.zeros(7))
+        ex.kin = SimpleNamespace(fk=lambda q: np.eye(4))
+        ex.node = SimpleNamespace(event=lambda *a, _logged=logged, **k: _logged.append(k.get("text", "")))
+        ex.page_record = {"setup_index": 0, "gauge": []}
+        ex._hold_travel = lambda *a, **k: None
+        ex._hold_tip = lambda *a, **k: None
+        ex._sensing = SimpleNamespace(
+            wrist="real",
+            gauge=lambda *a, _sat=bad_sat, **k: GaugeRead(
+                [0.012, 0.012], np.array([0.0, 0.0, 0.0]), np.array([0.0, 0.0, 1.0]), np.zeros((0, 3)),
+                skin_saturated_share=_sat, skin_no_depth_share=0.25,
+            ),
+        )
+        read = ex._gauge_hold(0, [0.0, 0.0], 0.012, np.eye(4), np.eye(4))
+        assert read is not None and read["height_m"] == pytest.approx(0.012)
+        assert "skin_saturated_share" not in read
+        assert ex.wrist_gauge_skin == []
+        assert not any("skin patch saturation" in msg for msg in logged)
+
+    # Two-executor closeout with wrist_exposure=None must release BOTH arms and finalize cleanly.
+    ended = []
+
+    def fake_ex(arm, exp):
+        return SimpleNamespace(
+            arm=arm,
+            plan_slowdowns=SimpleNamespace(snapshot=lambda: None),
+            wrist_exposure=exp,
+            pipeline_trace="t",
+            io=SimpleNamespace(pipeline_trace="t"),
+            end_goal=lambda a=arm: ended.append(a),
+        )
+
+    ex1 = fake_ex("xarm_a", None)
+    ex2 = fake_ex("xarm_b", [{"role": "wrist_1", "gain_min": 25.0, "gain_max": 25.0}])
+    snaps = drawrun.release_arms([ex1, ex2])
+    assert ended == ["xarm_a", "xarm_b"]
+    assert snaps[0].wrist_exposure == []
+    events = []
+    run = SimpleNamespace(dir=tmp_path, event=lambda kind, **fields: events.append((kind, fields)))
+    line = drawrun.record_wrist_exposure(run, snaps)
+    assert line == "wrist exposure (diagnostic): role=wrist_1 gain=25"
+    # Direct call with wrist_exposure=None must also succeed.
+    assert drawrun.record_wrist_exposure(run, [SimpleNamespace(arm="xarm_a", wrist_exposure=None)]) is None
+
+
+def _wire_exposure_packet(serial: str, number: int, gain: int, limit: int, roi: list[int], epoch: str):
+    import json
+    import time
+
+    w, h = 8, 6
+    now = time.time_ns()
+    stamps = {"host_unix_ns": now + 3_000_000, "normalized_unix_ns": now, "source_domain": "RealSenseGlobal"}
+    intrinsics = {"schema": "tatbot.camera-intrinsics/1", "fx": 400.0, "fy": 401.0, "ppx": 4.0, "ppy": 3.0,
+                  "width": w, "height": h, "model": "brown_conrady", "distortion_coefficients": [0.0] * 5}
+    eff_opts = {
+        "requested": {"role": "wrist_1"},
+        "sensors": [{
+            "depth": True, "color": True,
+            "options": {
+                "auto_gain_limit_toggle": {"requested": 1.0, "effective": 1.0, "prestart_status": "applied"},
+                "auto_gain_limit": {"requested": float(limit), "effective": float(limit), "prestart_status": "applied"},
+                "auto_exposure_roi": {"requested": roi, "effective": roi, "status": "applied"},
+            },
+        }],
+    }
+    attrs = {
+        "device_serial": serial, "frame_number": str(number), "intrinsics": json.dumps(intrinsics),
+        "actual_exposure_us": "31979", "gain_level": str(gain),
+        "exposure_roi_left": str(roi[0]), "exposure_roi_top": str(roi[1]),
+        "exposure_roi_right": str(roi[2]), "exposure_roi_bottom": str(roi[3]),
+        "effective_sensor_options": json.dumps(eff_opts), "capture_epoch": epoch,
+    }
+    color = {"metadata": {"sensor_name": "realsense1_color", "sequence": number, "timestamps": stamps,
+                          "attributes": attrs,
+                          "profile": {"width": w, "height": h, "fps_num": 15, "fps_den": 1, "format": "Bgr8"}},
+             "payload": {"Video": {"format": "Bgr8", "width": w, "height": h, "bytes": w * h * 3}}}
+    depth = {"metadata": {"sensor_name": "realsense1_depth", "sequence": number, "timestamps": stamps,
+                          "attributes": {**attrs, "aligned_to": "realsense1_color", "depth_units_m": "0.0001"},
+                          "profile": {"width": w, "height": h, "fps_num": 15, "fps_den": 1, "format": "Z16"}},
+             "payload": {"Depth": {"width": w, "height": h, "bytes": w * h * 2}}}
+    header = {"magic": "tatbot-vision-frame-set", "version": 1, "sequence": number,
+              "timestamp_basis": "normalized_unix_ns", "timestamp_ns": now, "maximum_skew_ns": 0,
+              "frames": [color, depth]}
+    payloads = [np.zeros((h, w, 3), np.uint8).tobytes(), np.full((h, w), 1000, "<u2").tobytes()]
+    return header, payloads
+
+
+def test_owner_roi_status_and_unconfirmed_or_failed_limit_reporting():
+    """Owner ROI status takes precedence over stale effective coordinates; failed/skipped/unconfirmed limits
+    never appear as bare active caps."""
+    import json
+
+    from tatbot_session import owner_camera as oc
+
+    for status in ("unavailable", "unconfirmed", "error", "failed", "skipped", "applied", "ok"):
+        out: dict = {}
+        oc._extract_owner_roi({
+            "auto_exposure_roi": {
+                "requested": [224, 96, 351, 359],
+                "effective": [0, 0, 639, 479],
+                "status": status,
+                "error": "first frameset wait failed: timeout",
+            }
+        }, out)
+        assert out["roi_confirmed"] is False
+        assert out["roi_readback_px"] is None
+        assert out["roi_readback_error"] == "first frameset wait failed: timeout"
+        line = ins.exposure_summary([ins.exposure_sample({"exposure": out}, [])])
+        assert "roi=unconfirmed" in line and "[0,0,639,479]" not in line
+
+    # Frame metadata remains independent evidence when owner ROI failed.
+    failed_roi_meta = {"exposure": {"roi_requested_px": [224, 96, 351, 359], "roi_readback_px": None, "roi_confirmed": False}}
+    stamps = [{"depth_settings": {"exposure_roi_left": 0, "exposure_roi_top": 0,
+                                  "exposure_roi_right": 639, "exposure_roi_bottom": 479}}]
+    assert "roi=[0,0,639,479]" in ins.exposure_summary([ins.exposure_sample(failed_roi_meta, stamps)])
+
+    def owner_line(opts: dict) -> tuple[dict, str]:
+        raw = json.dumps({"requested": {"role": "wrist_1"}, "sensors": [{"depth": True, "options": opts}]})
+        meta = oc._owner_exposure_metadata({"effective_sensor_options": raw}, {}, "s-1")
+        return meta, ins.exposure_summary([ins.exposure_sample({"exposure": meta}, [])])
+
+    # Pre-start error with cached register readback and missing toggle -> failed, never bare gain_limit=48.
+    m_err, l_err = owner_line({
+        "auto_gain_limit": {"requested": 48, "effective": 48, "prestart_status": "error",
+                            "prestart_applied": None, "prestart_error": "read only"},
+        "auto_gain_limit_toggle": {"requested": 1, "effective": None},
+    })
+    assert "auto_gain_limit" not in m_err and m_err["gain_limit_stage"] == "failed"
+    assert m_err["gain_limit_error"] == "read only"
+    assert "gain_limit=failed" in l_err and "gain_limit=48" not in l_err
+
+    # Pre-start skipped (unresolved profile) -> skipped, never bare gain_limit=48.
+    m_skip, l_skip = owner_line({
+        "auto_gain_limit": {"requested": 48, "effective": 48, "prestart_status": "skipped",
+                            "prestart_applied": None, "prestart_error": "profile unresolved"},
+        "auto_gain_limit_toggle": {"requested": 1, "effective": None, "prestart_status": "skipped"},
+    })
+    assert "auto_gain_limit" not in m_skip and m_skip["gain_limit_stage"] == "skipped"
+    assert "gain_limit=skipped" in l_skip and "gain_limit=48" not in l_skip
+
+    # Unavailable toggle with missing pre-start toggle confirmation -> unconfirmed, never bare gain_limit=48.
+    m_unconf, l_unconf = owner_line({
+        "auto_gain_limit": {"requested": 48, "effective": 48, "prestart_status": "applied"},
+        "auto_gain_limit_toggle": {"requested": 1, "effective": None},
+    })
+    assert m_unconf["gain_limit_stage"] == "unconfirmed"
+    assert "gain_limit=48(unconfirmed)" in l_unconf
+
+    # Confirmed pre-start on both limit and toggle (even if toggle readback is None) -> confirmed bare gain_limit=48.
+    m_ok, l_ok = owner_line({
+        "auto_gain_limit": {"requested": 48, "effective": 48, "prestart_status": "applied"},
+        "auto_gain_limit_toggle": {"requested": 1, "effective": None, "prestart_status": "applied"},
+    })
+    assert m_ok["auto_gain_limit"] == 48.0 and m_ok["gain_limit_stage"] == "pre_start"
+    assert "gain_limit=48" in l_ok and "(" not in l_ok.split("gain_limit=48", 1)[1]
+
+
+@pytest.mark.parametrize(("opt_status", "toggle_status", "toggle_readback", "expected"), [
+    ("skipped", "applied", 0, "skipped"),
+    ("applied", "skipped", 0, "skipped"),
+    ("failed", "skipped", 0, "failed"),
+    ("applied", "applied", None, "48(unconfirmed)"),
+    ("applied", "applied", 1, "48"),
+])
+def test_owner_gain_cap_with_explicitly_null_prestart_toggle(opt_status, toggle_status, toggle_readback, expected):
+    from tatbot_session import owner_camera as oc
+
+    exposure = {}
+    oc._extract_owner_limits({
+        "auto_gain_limit": {"requested": 48, "effective": 48, "prestart_status": opt_status},
+        "auto_gain_limit_toggle": {"requested": 1, "effective": toggle_readback,
+                                   "prestart_status": toggle_status, "prestart_applied": None},
+    }, exposure)
+    sample = ins.exposure_sample({"exposure": exposure}, [])
+    assert ins.exposure_summary([sample]) == f"wrist exposure (diagnostic): gain_limit={expected}"
+
+
+def test_rollup_groups_gain_by_frame_metering_roi_when_getter_stays_fixed():
+    getter = [1, 1, 4, 4]
+    meta = {"exposure": {"roi_requested_px": getter, "roi_readback_px": getter, "roi_confirmed": True}}
+    samples = []
+    for roi, gain in ((getter, 31), ([0, 0, 7, 5], 70)):
+        settings = {"exposure_roi_left": roi[0], "exposure_roi_top": roi[1], "exposure_roi_right": roi[2],
+                    "exposure_roi_bottom": roi[3], "gain_level": gain}
+        samples.append(ins.exposure_sample(meta, [{"depth_settings": settings}]))
+    assert ins.exposure_summary(samples) == "wrist exposure (diagnostic): roi=[1,1,4,4] gain=31; roi=[0,0,7,5] gain=70"
+
+
+def test_confirmed_getter_roi_survives_rollup_and_changed_settings_stay_coherent(monkeypatch):
+    """Confirmed getter ROI without frame ROI metadata stays confirmed through exposure_summary; two captures
+    with different settings on one camera never combine into a chimeric ROI+limit pair."""
+    import sys
+
+    # Exact fae7 reproducer 1: confirmed getter ROI, empty timestamps.
+    s = ins.exposure_sample(
+        {"exposure": {"roi_requested_px": [1, 1, 4, 4], "roi_readback_px": [1, 1, 4, 4], "roi_confirmed": True}},
+        [],
+    )
+    line = ins.exposure_summary([s])
+    assert line == "wrist exposure (diagnostic): roi=[1,1,4,4]"
+
+    # Normal WristCamera open with confirmed getter and gain-only frame metadata.
+    events = []
+    rs, _, _ = _fake_exposure_realsense(events, serial="s-conf", with_resolve=True)
+    monkeypatch.setitem(sys.modules, "pyrealsense2", rs)
+    monkeypatch.setattr(ins.wrist_claim, "Claim", _fake_claim_factory([]))
+    monkeypatch.setattr(ins, "_camera_role", lambda _: "wrist_1")
+    cam = ins.WristCamera(
+        serial="s-conf", width=1280, height=720, depth=True,
+        exposure={"auto_gain_limit": 48, "roi": {"default": [0.35, 0.20, 0.55, 0.75]}},
+    )
+    cam.close()
+    s_dev = ins.exposure_sample(cam.depth_metadata, [{"depth_settings": {"gain_level": 30}}])
+    line_dev = ins.exposure_summary([s_dev])
+    assert "roi=[448,144,703,539]" in line_dev and "roi=unconfirmed" not in line_dev
+
+    # Exact fae7 reproducer 2: changed settings across captures remain coherent epochs, never chimeric.
+    s1 = ins.exposure_sample(
+        {"exposure": {"role": "wrist_1", "roi_requested_px": [1, 1, 4, 4], "roi_readback_px": [1, 1, 4, 4],
+                      "roi_confirmed": True, "auto_gain_limit": 48.0, "gain_limit_stage": "pre_start"}},
+        [{"depth_settings": {"gain_level": 31, "exposure_roi_left": 1, "exposure_roi_top": 1,
+                             "exposure_roi_right": 4, "exposure_roi_bottom": 4}}],
+    )
+    s2 = ins.exposure_sample(
+        {"exposure": {"role": "wrist_1", "roi_requested_px": [2, 2, 5, 5], "roi_readback_px": [2, 2, 5, 5],
+                      "roi_confirmed": True, "auto_gain_limit": 32.0, "gain_limit_stage": "pre_start"}},
+        [{"depth_settings": {"gain_level": 20, "exposure_roi_left": 2, "exposure_roi_top": 2,
+                             "exposure_roi_right": 5, "exposure_roi_bottom": 5}}],
+    )
+    stats = ins.exposure_stats([s1, s2])
+    assert isinstance(stats, dict) and len(stats["cameras"]) == 2
+    assert stats["cameras"][0]["roi_px"] == [1, 1, 4, 4] and stats["cameras"][0]["auto_gain_limit"] == 48.0
+    assert stats["cameras"][1]["roi_px"] == [2, 2, 5, 5] and stats["cameras"][1]["auto_gain_limit"] == 32.0
+    summary = ins.exposure_summary([s1, s2])
+    assert "roi=[1,1,4,4] gain_limit=48 gain=31" in summary
+    assert "roi=[2,2,5,5] gain_limit=32 gain=20" in summary
+    assert "roi=[1,1,4,4] gain_limit=32" not in summary
+
+
+def test_owner_restart_preserves_prior_capture_meta_and_mid_batch_epochs():
+    """Owner restart never mutates previously returned WristFrames.meta, and a multi-frame batch crossing
+    an owner restart associates each frame with its own settings epoch."""
+    import queue
+
+    from tatbot_session import owner_camera as oc
+
+    q1: queue.Queue = queue.Queue()
+    q2: queue.Queue = queue.Queue()
+    q3: queue.Queue = queue.Queue()
+    readers = iter([q1, q2, q3])
+
+    def connect():
+        q = next(readers)
+
+        def recv():
+            item = q.get(timeout=5)
+            if isinstance(item, BaseException):
+                raise item
+            return item
+
+        return SimpleNamespace(receive_raw=recv, close=lambda: None)
+
+    q1.put(_wire_exposure_packet("s-restart", 500, 31, 48, [1, 1, 4, 4], "ep-1"))
+    stream = oc.OwnerStream("/nowhere.sock", keep=4, connect=connect)
+    cam = oc.OwnerWristCamera("s-restart", depth=True, stream=stream, wait_s=2.0)
+    try:
+        a = cam.grab_frames(1)
+        q1.put(EOFError("owner restarted"))
+        q2.put(_wire_exposure_packet("s-restart", 1, 20, 32, [2, 2, 5, 5], "ep-2"))
+        b = cam.grab_frames(1)
+        assert a.meta is not b.meta
+        assert a.meta["exposure"]["auto_gain_limit"] == 48.0
+        assert a.meta["exposure"]["roi_readback_px"] == [1, 1, 4, 4]
+        assert b.meta["exposure"]["auto_gain_limit"] == 32.0
+        assert b.meta["exposure"]["roi_readback_px"] == [2, 2, 5, 5]
+        # Re-sampling capture `a` after `b` still reflects epoch 1.
+        a_resamp = ins.exposure_sample(a.meta, a.timestamps)
+        assert a_resamp["auto_gain_limit"] == 48.0 and a_resamp["roi_px"] == [1, 1, 4, 4]
+
+        # Multi-frame batch crossing a restart preserves both epochs per frame.
+        q2.put(_wire_exposure_packet("s-restart", 2, 22, 32, [2, 2, 5, 5], "ep-2"))
+        q2.put(EOFError("owner restarted mid-batch"))
+        q3.put(_wire_exposure_packet("s-restart", 1, 18, 24, [3, 3, 6, 6], "ep-3"))
+        batch = cam.grab_frames(2)
+        assert batch.timestamps[0]["exposure"]["auto_gain_limit"] == 32.0
+        assert batch.timestamps[0]["exposure"]["roi_readback_px"] == [2, 2, 5, 5]
+        assert batch.timestamps[1]["exposure"]["auto_gain_limit"] == 24.0
+        assert batch.timestamps[1]["exposure"]["roi_readback_px"] == [3, 3, 6, 6]
+        s_batch = ins.exposure_sample(batch.meta, batch.timestamps)
+        line_batch = ins.exposure_summary([s_batch])
+        assert "roi=[2,2,5,5] gain_limit=32 gain=22" in line_batch
+        assert "roi=[3,3,6,6] gain_limit=24 gain=18" in line_batch
+        assert "roi=[2,2,5,5] gain_limit=24" not in line_batch
+    finally:
+        q3.put(EOFError("done"))
+        cam.close()
+        stream.close()
+
+
+def test_role_serial_attribution_and_decimal_tie_roi_parity(monkeypatch):
+    """Serial-selected further views keep their view role even if owner advertises a mismatched role;
+    distinct serials with the same role never merge; decimal ROI tie matches Rust f64 conversion."""
+    from tatbot_session import state, track
+    from tatbot_session.executor import ArmExecutor
+
+    # Decimal tie parity with Rust f64 conversion on 480x270.
+    assert ins.roi_pixels((0.2, 0.35, 0.8, 0.75), 480, 270) == (96, 95, 383, 202)
+
+    # _further_frames preserves view role="wrist_2" and records owner_role disagreement.
+    ex = state.bare(ArmExecutor)
+    ex.arm = "xarm"
+    ex.stack = {"page": {"locate": {"cameras": ["wrist_2"]}}}
+    ex._cam = SimpleNamespace()
+    ex.run_dir = None
+    ex._constellation_primary_cal = lambda: {}
+    w1 = ins.exposure_sample({"serial": "primary", "exposure": {"role": "wrist_1"}}, [{"depth_settings": {"gain_level": 70}}])
+    ex.wrist_exposure.append(w1)
+    frame = ins.WristFrames([], [], [], {"serial": "secondary", "exposure": {"role": "wrist_1"}},
+                            [{"depth_settings": {"gain_level": 20}}], 1)
+    cam = SimpleNamespace(serial="secondary", grab_frames=lambda n, fresh=True: frame)
+    ex._cam.preview = SimpleNamespace(cameras=[cam])
+    monkeypatch.setattr(track, "views", lambda *args: [{"role": "wrist_2", "serial": "secondary"}])
+    ex._further_frames(None, np.zeros(7), 1, allow_uncalibrated=True)
+    summary = ins.exposure_summary(ex.wrist_exposure)
+    assert "role=wrist_1 gain=70" in summary
+    assert "role=wrist_2 owner_role=wrist_1 gain=20" in summary
+    assert "gain=20..70" not in summary
+
+    # Even without _further_frames, two distinct serials sharing the same role never merge.
+    s_a = ins.exposure_sample({"serial": "primary", "exposure": {"role": "wrist_1"}}, [{"depth_settings": {"gain_level": 70}}])
+    s_b = ins.exposure_sample({"serial": "secondary", "exposure": {"role": "wrist_1"}}, [{"depth_settings": {"gain_level": 20}}])
+    line_same_role = ins.exposure_summary([s_a, s_b])
+    assert "role=wrist_1 serial=primary gain=70" in line_same_role
+    assert "role=wrist_1 serial=secondary gain=20" in line_same_role
+    assert "gain=20..70" not in line_same_role

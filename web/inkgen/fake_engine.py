@@ -47,7 +47,7 @@ class FakeImage:
     def __init__(self, data: bytes) -> None:
         self.data = data
 
-    def save(self, buffer, format: str = "PNG") -> None:  # noqa: A002 - PIL's spelling
+    def save(self, buffer, format: str = "PNG") -> None:
         if format.upper() != "PNG":
             raise ValueError("the fake image is a PNG")
         buffer.write(self.data)

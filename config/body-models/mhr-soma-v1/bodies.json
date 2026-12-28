@@ -1,0 +1,99 @@
+{
+  "schema": "tatbot.bodies/1",
+  "model_spec_sha256": "234a951c4e534b5ec7826907eaf2ee86d1d287f62e26e530b85e1dff5d44bd1d",
+  "pose_asset_sha256": "2572d5af286c04e1ab5af81e1223590fabf84b63392c42c01198213943cb8b40",
+  "fit_sha256": {"female-small": {"prone-feet-over-edge-relaxed": "af791adaaf2d73ff0609234b5c929ea3359ffa503f4c9b637588c8613ac59f8c", "prone-relaxed": "af791adaaf2d73ff0609234b5c929ea3359ffa503f4c9b637588c8613ac59f8c", "side-lying-arm-overhead-left-relaxed": "c7e90ddd18370e7e87083a83e2f1fd7242529d0dd6b6c3ef48eea12bbd632501", "side-lying-arm-overhead-right-relaxed": "95da47dd05c8feea5b2af68d595bf8bc8cd1b5baed723f7dddde6e3768d8e122", "supine-arm-overhead-left-oblique-relaxed": "6bec1e0a0b0deb27e67eb2b9f264fbb32d07ee2ed95af3abcc1ae68d2f670a60", "supine-arm-overhead-right-oblique-relaxed": "251eeb6e20d1187fb08a84c827cc3e86be61e158f8fd90a315812c8987fac342"}, "female-average": {"prone-feet-over-edge-relaxed": "3dd4877b3e6de6bf48d60413447bac4317070d9bd3e6cb68f3869700163ab6cf", "prone-relaxed": "d26a12d2359a87030c0fb9e887f21f31467ea2c3095fd58f843f627998cff89a", "side-lying-arm-overhead-left-relaxed": "c7e90ddd18370e7e87083a83e2f1fd7242529d0dd6b6c3ef48eea12bbd632501", "side-lying-arm-overhead-right-relaxed": "95da47dd05c8feea5b2af68d595bf8bc8cd1b5baed723f7dddde6e3768d8e122"}, "female-large": {"left-lateral-cardiac-relaxed": "19a22affc1af327449e460f25ee089e42d06287dc69f14981947863a859600d0", "prone-feet-over-edge-relaxed": "95b9ecac488c20d83c647e37b98cd7c04d6fce961ca60ca0a5f122c72dbe102a", "prone-relaxed": "902674243cc03ea10055798282f2ef74a85cb1a2cb1f9285ab18743caedf8ef5", "side-lying-arm-overhead-left-relaxed": "f3d6ff44fde8c019085b6b5ca088c2c998ad060f82488d40c72578296ea515b7", "side-lying-arm-overhead-right-relaxed": "c72eb424f710d7e18b03922af762a31369ba9746397d0194c1fb38c5b4a4235d", "supine-arm-abducted-elbow-flexed-left-relaxed": "6f85c9c0e67893a7c945989743d708d9593101106efe6da78a9428929706c189", "supine-arm-abducted-elbow-flexed-right-relaxed": "9bdbbdf1110ce2bea9145f9ffaf3712255469bab2b03333893d461e322c1f959", "supine-arm-overhead-left-oblique-relaxed": "c07ed812b1782754c14c83351083913f1adea8c686e8888b6f6b379a764a60d8", "supine-arm-overhead-left-relaxed": "52502918deb91c554a199ce7aeeb94158dc4ddfe16c8f8dc7c77e95200631469", "supine-arm-overhead-right-oblique-relaxed": "4b08ccb23a18c3fbc70acf577508f8d08d78bb266949ae001e1e44f132c9ada8", "supine-arm-overhead-right-relaxed": "97591c31787a3081ade3b80264cb2767f7ff35431d25680d91f5f5660aa5cd76", "supine-knee-bent-relaxed": "f0bc00c61b8d0a56fd070cd3fa382cbb24e08f8f4157a9eb5d1f81514ababb7a", "supine-knee-bolster-relaxed": "272691a6ead8ceb762be4a0fdc3679a512b80736273939b95cc13a72de0b94e4", "supine-leg-externally-rotated-left-relaxed": "61088ebb089dfcf50dc9708784494633faa9caf64fb138d1dec65fded2127f3d", "supine-leg-externally-rotated-right-relaxed": "99fb87d1049d11c61b68ba0e068fcb6251f4aba5dd8b95b02e71fa37d2dd54f4", "supine-neck-extended-center-relaxed": "d319492ec3ce2287746dd893e4d629e9d8aa6b939bb7248e1c51bf4c8768925e", "supine-neck-extended-left-relaxed": "d319492ec3ce2287746dd893e4d629e9d8aa6b939bb7248e1c51bf4c8768925e", "supine-neck-extended-right-relaxed": "776892031f570f53f4bfcf01f880f104bbb0bfcf9f18a30b8ea8dc31fc8cd4d2", "supine-relaxed": "5bd59f037f119c17443118748c2d278a392e1e2d2740605f1c32ac36bb526343"}, "male-large": {"prone-feet-over-edge-relaxed": "fddc29fa7a5482d04cdc442b85d232398164a2d348e50f999b1e6610669cc747", "prone-relaxed": "7f5cf7cb6069fce4ec134c5e790393bb15533af9b726ae1361fd08d8a759d1be", "side-lying-arm-overhead-left-relaxed": "2d8fd52d9363990a04a30dc0bb39bfc404c14505df4d8f911837fb28539ab514", "side-lying-arm-overhead-right-relaxed": "12d0b32340d91a2373ad3c13ed4c0450cd6b8df743eb711b59978d29ee93bd73", "supine-arm-abducted-elbow-flexed-left-relaxed": "935295c00fbd769d71457ab3ad36d0dc9bc100b18cbec2559c053eda2f385aef", "supine-arm-abducted-elbow-flexed-right-relaxed": "9feaf6ed666e734e18e1caf84526c94b180df4bf05d17300789713d1cd313698", "supine-arm-overhead-left-oblique-relaxed": "ae00918e56fab9f150d21bbf8dfb0d9f0b20e03398e966a0ae84d0ee8dd78074", "supine-arm-overhead-left-relaxed": "27925d8f5c1d1f7f836e2fbd48040f65f433b3533b5d6438c8f6d8a398f0a653", "supine-arm-overhead-right-oblique-relaxed": "efd3a9984105fc5649f32b43b44b956cc675f05d515e37bef41a77016ed7f5cc", "supine-arm-overhead-right-relaxed": "0e3c3ae043831acdda34a327703db44e4d753881c6a6bc738136742c04b852cc", "supine-knee-bolster-relaxed": "f667cb0bedf83cb8301041fc3b13b2315d51ccf44c1911dbf449588968c9aa84", "supine-leg-externally-rotated-left-relaxed": "86a3616288913e32be095e634b31fc9927529502dddee90b76f8b1a75937f7b4", "supine-leg-externally-rotated-right-relaxed": "0b416bc588af3488d4e9550560c95756b81104c3f17c959cfce650046872b1be", "supine-neck-extended-center-relaxed": "ca5c1b49114c298cfc76f6becd675be7c823b3b35a55a39c22b05d7b5839533d", "supine-neck-extended-left-relaxed": "ca5c1b49114c298cfc76f6becd675be7c823b3b35a55a39c22b05d7b5839533d", "supine-neck-extended-right-relaxed": "eedf091c82e1e2b8759e72475391f8a6384c8b9a40ba8538974f7d53585a1140", "supine-relaxed": "9feaf6ed666e734e18e1caf84526c94b180df4bf05d17300789713d1cd313698"}},
+  "bodies": [
+    {
+      "id": "reference",
+      "label": "the model's average body",
+      "sex": null,
+      "height_m": 1.7381,
+      "volume_m3": 0.08272,
+      "human_visual": "accepted_reference",
+      "coefficients": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      "scales": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      "rest_surface_sha256": "caa66dff9b3625771c8f4c35bfe59556d30acdc3800880106f98f0ce75c49a95",
+      "identity_sha256": "ed4b000260e5e5598ea00848b6f664a828a241e1791afa292e12b8db54d1a993",
+      "surfaces_sha256": null
+    },
+    {
+      "id": "female-small",
+      "label": "small woman, slim",
+      "sex": "female",
+      "height_m": 1.5021,
+      "volume_m3": 0.04959,
+      "human_visual": "pending",
+      "coefficients": [-1.437, -0.495, 0.397, -0.736, -1.061, 0.26, 0.699, 0.426, -0.139, -0.099, 0.277, 0.011, 0.042, 0.735, 0.336, 0.013, -0.007, 0.697, -0.336, 0.046, -1.16, 0.29, 0.78, 0.54, -0.96, 1.07, 0.7, 0.7, 0.75, 1.1, 1.5, -0.61, 0.05, 1.5, -1.34, 0.33, -0.69, -0.02, 0.47, -1.5, 0, 0, 0, 0, 0],
+      "scales": [0, 0, 0, -0.83, -0.07, -0.557, -0.106, -0.429, -0.129, -0.129, 0.002, 0, 0, -0.716, -0.723, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      "rest_surface_sha256": "768bf8c4f33ac0c6fd948472b2c8cb619262628b3b25689c8ea133d080b18df0",
+      "identity_sha256": "a077c7100f1f53419d19f92de942693cc1f94eabca45be317fda9d4b044e23f0",
+      "surfaces_sha256": "f9f461a935327622f4fc31e3f3ae698885a83451668b3e6c2d5117bd1e6fb041"
+    },
+    {
+      "id": "female-average",
+      "label": "average woman",
+      "sex": "female",
+      "height_m": 1.6149,
+      "volume_m3": 0.07312,
+      "human_visual": "pending",
+      "coefficients": [-0.152, 0.384, -0.344, -0.931, -0.884, 0.213, 0.571, 0.407, 0.213, -0.309, 0.181, -0.318, 0.031, 0.422, 0.372, 0.167, -0.166, 0.252, -0.222, -0.29, -0.79, -1.5, 0.6, 0.74, -0.31, 0.37, 1.5, 1.06, 0.71, 0.69, -0.86, 0.96, -1.5, -0.33, -0.44, -1.5, -0.11, 1.5, -0.34, -1.21, 0, 0, 0, 0, 0],
+      "scales": [0, 0, 0, -0.528, -0.002, -0.39, -0.005, -0.241, -0.065, -0.065, -0.177, 0, 0, -0.353, -0.379, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      "rest_surface_sha256": "5ee6f021a77a8adf59c0d3818f0705f17136f786922405c0db7134cdf57fca9a",
+      "identity_sha256": "e8a552bd00b86cc302e03d50a86ba9dc1c812f946f6d60a6063e9d6c74756a33",
+      "surfaces_sha256": "3f14ef1f85034d954f1259c195978eba70dbca82d176b9711749425b3db2c5f0"
+    },
+    {
+      "id": "female-large",
+      "label": "large woman",
+      "sex": "female",
+      "height_m": 1.6672,
+      "volume_m3": 0.10568,
+      "human_visual": "pending",
+      "coefficients": [1.35, 2.29, -1.737, -2.372, -2.224, 0.868, 1.101, 0.257, 0.351, -0.839, -0.649, -0.526, 0.167, 0.181, 0.301, 0.588, -0.478, 0.028, -0.06, -0.811, 0.63, 1.5, 0.96, -1.08, -0.59, 0.86, -0.04, 1.19, -1.5, 1.5, 1.5, -1.45, -0.3, -0.6, -0.37, 1, -0.49, -0.89, 0.76, 1.41, 0, 0, 0, 0, 0],
+      "scales": [0, 0, 0, -0.537, 0.094, -0.289, 0.014, -0.149, -0.041, -0.041, -0.573, 0, 0, -0.165, -0.236, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      "rest_surface_sha256": "23a3a00ccca113d7119a1c71cab37f0675a1b27b613aee4458c1354e03166e47",
+      "identity_sha256": "ffe621bacc8baab3c78ef30a574b3e2a7c7666eef19411a59cdbbb66ce14b3c0",
+      "surfaces_sha256": "464068a0a7c938a7575412db139ae59556602b966cf4122b6ffcc02d0cad4421"
+    },
+    {
+      "id": "male-lean",
+      "label": "tall man, lean",
+      "sex": "male",
+      "height_m": 1.8036,
+      "volume_m3": 0.06977,
+      "human_visual": "pending",
+      "coefficients": [-0.969, -0.582, 1.479, -2.135, -0.896, 0.374, 0.933, 1.115, 0.692, -0.002, 0.582, 0.029, -0.238, 0.791, 0.859, 0.197, 0.121, 0.313, -0.423, -0.292, 1.1, -1.28, 0.65, -1.2, 1.07, -1.5, -0.71, -0.61, -1.5, 0.85, -1.5, -1.31, -0.56, 0.74, -0.81, 1.5, -0.02, -0.29, 0.45, -0.13, 0, 0, 0, 0, 0],
+      "scales": [0, 0, 0, 0.158, 0.121, 0.509, -0.18, 0.145, 0.029, 0.029, 0.224, 0, 0, 0.168, 0.163, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      "rest_surface_sha256": "f92470ec0fb479a2bbd917331b9ba29a5b2d785f706fd94a48cc48f99b4883b5",
+      "identity_sha256": "08dfe40a658a2e0e04f80b4e51e4f947726bc6ab4a0caf86144fb18fb36dcff3",
+      "surfaces_sha256": "93cb1146e7341326fac9043d771c00c80dcab9ecf350898aff8bd15b0616d8a9"
+    },
+    {
+      "id": "male-average",
+      "label": "average man",
+      "sex": "male",
+      "height_m": 1.7546,
+      "volume_m3": 0.08735,
+      "human_visual": "pending",
+      "coefficients": [0.194, -0.577, 0.374, -1.176, -0.824, 0.178, 0.637, 0.528, 0.656, -0.269, 0.364, -0.489, -0.359, 0.408, 0.389, 0.2, -0.148, 0.04, -0.352, -0.385, 0.56, 0.56, -0.62, -0.01, 0, 0.06, 1.5, -0.28, -0.29, -0.46, 1.04, -0.41, -0.09, 0.88, 0.76, -0.97, 1.5, 0.28, 0.95, 0.33, 0, 0, 0, 0, 0],
+      "scales": [0, 0, 0, -0.05, 0.115, 0.1, -0.011, 0.07, 0.003, 0.003, -0.01, 0, 0, 0.053, 0.029, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      "rest_surface_sha256": "cac0acce1bf7e9e0c8db84c79b95dd72bd80ba677bd14087b477d52ba1d2efc7",
+      "identity_sha256": "1b00eb6c73b08e63dd9836e6c7953ad78433ddf32a90c0b2f10824a902c77253",
+      "surfaces_sha256": "9173bbff0f6885b4ff8f44b1725e6abd188999adab61b119cf5171f20ab920b7"
+    },
+    {
+      "id": "male-large",
+      "label": "tall man, large",
+      "sex": "male",
+      "height_m": 1.8297,
+      "volume_m3": 0.11951,
+      "human_visual": "pending",
+      "coefficients": [1.499, -0.018, -0.537, -1.574, -1.144, 0.324, 0.585, 0.569, 0.921, -0.38, 0.268, -0.538, -0.337, 0.118, 0.373, 0.179, -0.332, -0.246, -0.271, -0.776, -0.06, 1.25, 1.5, -0.05, -0.24, 1.06, 0.06, 0.81, 1.5, 0.56, 1.09, -1.5, 1.05, -0.16, -0.94, -0.15, -1.18, -1.17, -1.5, -0.64, 0, 0, 0, 0, 0],
+      "scales": [0, 0, 0, 0.204, 0.086, 0.093, 0.125, 0.198, 0.044, 0.044, -0.198, 0, 0, 0.317, 0.275, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      "rest_surface_sha256": "eb9e2224abd72f84add1860aae2ecf59ae0987ca83c60b78f1ad3d4fa0187869",
+      "identity_sha256": "1fffc79ed6f3cd260cdde33895ac68489b9fb93b6eb73130d155b973542a7d59",
+      "surfaces_sha256": "aff2f714209ceeeb35286c51132789c01489b9d413d24a3a5db159ded75ce4b5"
+    }
+  ]
+}

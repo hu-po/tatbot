@@ -1,7 +1,7 @@
 """Ink, inkcaps, palette, and consumables — the registry and the charge model.
 
     ink catalog     config/inks.yaml          hand-written
-    palette         config/palette.yaml       hand-written, rarely
+    palette         config/palette.yaml       hand-written, rarely: each palette's caps (palette_fit: which is on)
     palette load    config/palette_load.yaml  written by scripts/ink.py (session fact)
     inventory       config/inventory.yaml     written by scripts/ink.py (bottle/cartridge/caps)
     ledger          ~/tatbot-logs/ink/ledger.jsonl   append-only, every dip/stroke/fill/weigh
@@ -47,6 +47,7 @@ from pathlib import Path
 
 # A plain sibling import: scripts put scripts/lib on sys.path, and the sim
 # installs this directory as tatbot-scriptlib. Both reach the same file.
+import palette_fit
 import tool_spec as _tool_spec
 
 parse_simple_yaml = _tool_spec.parse_simple_yaml
@@ -229,11 +230,31 @@ def _parse_cap_sizes(raw_sizes: dict) -> dict[str, CapSize]:
     return sizes
 
 
-def load_palette(repo: Path | str = REPO) -> dict[str, PaletteSlot]:
+def palette_doc(repo: Path | str = REPO, revision: str | None = None, *, kind: str | None = None) -> dict:
+    """config/palette.yaml as one palette sees it: `sizes`, and `slots` the palette's caps beside the slots every
+    palette shares (the rinse cup). The palette is `revision`, else the one serving the tool kind `kind`, else the
+    fitted one (palette_fit); a file that lists no palette's caps needs none of them."""
     data = _read(PALETTE_RELPATH, repo)
-    sizes = _parse_cap_sizes(data.get("sizes") or {})
+    palettes, own = data.get("palettes") or {}, {}
+    if palettes:
+        revision = revision or (palette_fit.serving(repo, kind) if kind else None) or palette_fit.fitted(repo)
+        own = (palettes.get(revision) or {}).get("slots") or {}
+    return {"sizes": data.get("sizes") or {}, "slots": {**own, **(data.get("slots") or {})}}
+
+
+def other_palettes_slots(repo: Path | str = REPO) -> set[str]:
+    """The caps of every palette but the fitted one: a load may still name them, from while one was on."""
+    palettes = _read(PALETTE_RELPATH, repo).get("palettes") or {}
+    fitted = palette_fit.fitted(repo) if palettes else None
+    return {slot for revision, entry in palettes.items() if revision != fitted
+            for slot in (entry or {}).get("slots") or {}}
+
+
+def load_palette(repo: Path | str = REPO, revision: str | None = None) -> dict[str, PaletteSlot]:
+    data = palette_doc(repo, revision)
+    sizes = _parse_cap_sizes(data["sizes"])
     slots: dict[str, PaletteSlot] = {}
-    for slot_id, d in (data.get("slots") or {}).items():
+    for slot_id, d in data["slots"].items():
         size = sizes.get(d.get("size"))
         if size is None:
             raise ValueError(f"{PALETTE_RELPATH}: slot {slot_id}: unknown size {d.get('size')!r}")
@@ -248,10 +269,15 @@ def load_palette(repo: Path | str = REPO) -> dict[str, PaletteSlot]:
 
 def load_palette_load(repo: Path | str = REPO,
                       palette: dict[str, PaletteSlot] | None = None) -> dict[str, SlotLoad]:
+    """The fitted palette's slots as recorded. A slot of another palette is left out (write_palette_load keeps it, so
+    its caps' contents are still known when that palette goes back on)."""
     data = _read(LOAD_RELPATH, repo)
     palette = palette or load_palette(repo)
     out = {}
+    others = other_palettes_slots(repo)
     for slot_id, d in (data.get("slots") or {}).items():
+        if slot_id in others and slot_id not in palette:
+            continue
         if slot_id not in palette:
             raise ValueError(f"{LOAD_RELPATH}: {slot_id} is not a slot in {PALETTE_RELPATH}")
         ink = d.get("ink")
@@ -533,11 +559,14 @@ class Prep:
 
 
 def _open_bottle(inventory: dict, ink_id: str) -> str | None:
+    """A bottle of this ink to pour from: the first opened one that still holds
+    some, else the first bottle. An empty opened bottle is not taken while a
+    later opened one still has ink."""
     best = None
     for bid, b in (inventory.get("bottles") or {}).items():
         if b.get("ink") != ink_id or b.get("retired"):
             continue
-        if b.get("opened") and (best is None or (b.get("remaining_ml") or 0) > 0):
+        if b.get("opened") and (b.get("remaining_ml") or 0) > 0:
             return bid
         best = best or bid
     return best
@@ -693,14 +722,17 @@ def dip_plunge_m(policy: InkPolicy, slot: PaletteSlot, fill_ul: float) -> float:
 # --- where the caps are ----------------------------------------------------------------
 
 
-def palette_layout_from_urdf(repo: Path | str = REPO) -> dict[str, tuple[float, float, float]]:
-    """Cap support-floor offsets in metres from the standalone palette URDF.
+def palette_layout_from_urdf(repo: Path | str = REPO,
+                             revision: str | None = None) -> dict[str, tuple[float, float, float]]:
+    """Cap support-floor offsets in metres from the fitted (or named) palette's URDF.
     Use palette_rim_layout for dipping; these are not seated cap rims.
     """
     import xml.etree.ElementTree as ET
 
-    relpath = palette_geometry(repo)["urdf"]
+    relpath = palette_geometry(repo, revision)["urdf"]
     root = ET.parse(Path(repo) / relpath).getroot()
+    if root.find("link[@name='palette_root']") is None:
+        raise ValueError(f"{relpath}: no palette_root link")
     out = {}
     for joint in root.findall("joint"):
         child = joint.find("child")
@@ -714,28 +746,28 @@ def palette_layout_from_urdf(repo: Path | str = REPO) -> dict[str, tuple[float, 
         raw_xyz = origin.get("xyz") if origin is not None else None
         xyz = [float(v) for v in (raw_xyz or "0 0 0").split()]
         out[name] = (xyz[0], xyz[1], xyz[2])
-    if not out:
-        raise ValueError(f"{relpath}: no inkcap_* joints under palette_root")
-    return out
+    return out   # empty on a palette with no caps
 
 
-def palette_geometry(repo: Path | str = REPO) -> dict:
-    """Installed asset metadata; measurement fields must never be inferred from CAD."""
-    return json.loads((Path(repo) / "config/palette_geometry.json").read_text())
+def palette_geometry(repo: Path | str = REPO, revision: str | None = None) -> dict:
+    """The fitted (or named) palette's entry in config/palette_geometry.json, with its `revision`; measurement fields
+    must never be inferred from CAD."""
+    revision = revision or palette_fit.fitted(repo)
+    return {"revision": revision, **palette_fit.registry(repo)["palettes"][revision]}
 
 
-def palette_rim_layout(repo: Path | str = REPO) -> dict:
-    """CAD XY plus the rim Z of each cap in the palette_root frame.
+def palette_rim_layout(repo: Path | str = REPO, revision: str | None = None) -> dict:
+    """CAD XY plus the rim Z of each cap in the palette_root frame (the fitted palette's, or `revision`'s).
 
     Rim Z is the pocket floor plus the cap's OUTER height — the outside is what
     rests in the pocket, so using the bore depth would sit every rim a wall
     thickness low. An explicit entry in palette_geometry.json's rim_z_m
     overrides the computed value for that cap.
     """
-    layout = palette_layout_from_urdf(repo)
-    geometry = palette_geometry(repo)
+    layout = palette_layout_from_urdf(repo, revision)
+    geometry = palette_geometry(repo, revision)
     rims = geometry.get("rim_z_m", {})
-    slots = load_palette(repo)
+    slots = load_palette(repo, revision)
     out = {}
     for name, (x, y, floor) in layout.items():
         z = rims.get(name, floor + slots[name].size.height_m + slots[name].size.seat_m)
@@ -950,11 +982,12 @@ def _write_atomic(path: Path, text: str) -> None:
 def write_palette_load(load: dict[str, SlotLoad], repo: Path | str = REPO,
                        note: str | None = None) -> Path:
     path = Path(repo) / LOAD_RELPATH
+    kept = _other_palettes_load(path, repo, set(load))
     body = {
         "schema_version": SCHEMA_VERSION,
         "utc": utc_stamp(),
         "note": note if note is not None else _existing_note(path),
-        "slots": {
+        "slots": kept | {
             s.slot_id: {
                 "ink": s.ink_id or NO_INK,
                 "fill_ul": round(s.fill_ul, 1),
@@ -968,6 +1001,14 @@ def write_palette_load(load: dict[str, SlotLoad], repo: Path | str = REPO,
     }
     _write_atomic(path, _preserve_header(path) + "\n".join(_emit(body)) + "\n")
     return path
+
+
+def _other_palettes_load(path: Path, repo: Path | str, written: set[str]) -> dict:
+    """The recorded contents of caps on palettes not fitted now, which a write of the fitted one's keeps."""
+    if not path.is_file():
+        return {}
+    others = other_palettes_slots(repo) - written
+    return {slot: d for slot, d in (_read(LOAD_RELPATH, repo).get("slots") or {}).items() if slot in others}
 
 
 def write_inventory(inv: dict, repo: Path | str = REPO) -> Path:

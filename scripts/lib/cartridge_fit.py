@@ -13,7 +13,8 @@ is `carried`, not measured: a fresh 3RL seated its tube's end ~2 mm across and 2
 
 It also keeps each type's last whole calibration (`stored`: the tip and both wrist gauges of a `calib cartridge`, and
 the cartridge it measured, `instance`). Fitting that type again restores it (`restored`) unless the fit names another
-instance: a new cartridge, measured afresh. The same 3RL taken out and put back read its tip 0.035 mm from before at
+instance: a new cartridge, measured afresh. A stored wrist gauge goes back only to a camera that has not moved since
+(tatbot_cli.ros_cartridge). The same 3RL taken out and put back read its tip 0.035 mm from before at
 the palette camera (2026-11-20), where a calibration takes ~6 min. Stdlib only: tool_spec imports this.
 """
 from __future__ import annotations
