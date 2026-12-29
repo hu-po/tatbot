@@ -40,7 +40,7 @@ Every tracker emits validated `tatbot.track-reading/1` rows (`scripts/lib/track_
 
 ### Page-filter replay
 
-`tatbot track filter-replay` (`scripts/vision/track_filter_replay.py`) replays a draw run through `PageFilter` (`internal/evidence/page_replay.py`), substituting a relative tracker's motions from each camera's first post-setup anchor (`--tip prefix` held out by default) and scoring each stop at its exact capture cutoff.
+`tatbot track filter-replay` (`scripts/vision/track_filter_replay.py`) replays a draw run through `PageFilter`, substituting a relative tracker's motions from each camera's first post-setup anchor (`--tip prefix` held out by default) and scoring each stop at its exact capture cutoff.
 
 ### Post-run shadow
 
@@ -64,8 +64,6 @@ changes the camera pose even if its stream settings stay the same.
 
 - **On a person** the arm picks, of the moves and pen headings it could take, those that keep farther from their body; their arm held still can end a wait; and a neck, whose stickers have no direction, lies the way the skeleton says. The joints the depth did not confirm are the model's guesses. Nothing is refused because of the skeleton.
 - **On a practice part** none of it is read, nor is the head pose: the person it sees is standing behind the bench.
-
-The kiosk has the same switch under **View**, **Site**, and says it with every drawing and scan.
 
 ## Motion authority
 

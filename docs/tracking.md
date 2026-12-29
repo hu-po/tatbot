@@ -66,12 +66,11 @@ Both readings go into every constellation solve. `page.track.curved_weight` (`ro
 
 The model file is not in the repository. Install it on the overhead camera's node at `~/.local/share/tatbot/models/curved-sticker-v3/curved_sticker.onnx`; `config/pose-models/curved-sticker-v3.json` holds its sha256, and other bytes are refused. Without it the detector goes on alone.
 
-## Replay and simulator scoring
+## Replay scoring
 
 - `tatbot track replay` (`scripts/vision/track_replay.py`) replays stored wrist frames through dense/feature matchers and emits `tatbot.track-reading/1` rows and a scoreboard.
 - `tatbot track sources` (`scripts/vision/track_sources.py`) compares the overhead's two sticker readers on finished draws.
 - `tatbot track filter-replay` (`scripts/vision/track_filter_replay.py`) replays recorded runs through `PageFilter` with substituted relative wrist motions.
 - `tatbot track shadow <run-id>` runs shadow replay trackers over a finished draw's stored frames without modifying the live draw path.
-- `tatbot sim2 report trackers <campaign>` (`python/tatbot_sim2/src/tatbot_sim2/reports/trackers.py`) scores `track-readings.jsonl` against simulator ground truth, reporting error quantiles and uncertainty calibration (MSE over stated variance).
 
 See [Vision](vision.md) for camera ingestion, synchronization, calibration, and coordinate conventions, and [Fiducials](fiducials.md) for marker families and inventory.

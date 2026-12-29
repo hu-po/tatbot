@@ -9,31 +9,71 @@ audience: [dev, artist, contributor]
 
 ![Cross-section of skin under a tattoo needle and an ultrasound probe](images/banner.jpg)
 
-Tatbot is an open robotics project for ultrasound, tattooing, and drawing on
-skin. This site documents the public technical interfaces: the ROS 2 execution
-stack, tool and calibration contracts, vision and fiducial tracking, Inkmap,
-contribution workflow, and safety scope.
+Tatbot builds robot arms that work on human skin: ultrasound, tattooing and
+drawing. These pages document the software: the ROS 2 stack that moves the arm,
+the cameras that track the skin, and the tools that turn artwork into robot paths.
+
+```{list-table}
+:widths: 1 1 1
+:width: 100%
+:header-rows: 0
+
+* - [![A robot arm scanning a human neck with ultrasound](images/ultrasound.webp)](https://tatbot.ai/robotic-ultrasound/)
+  - [![A robot arm tattooing a tiger on a forearm](images/tattooing.webp)](https://tatbot.ai/tattoo-robot/)
+  - [![A robot arm drawing on a forearm with UV markers, then the drawing glowing in the dark](images/drawing.webp)](https://tatbot.ai/robot-drawing-on-skin/)
+* - [Ultrasound](https://tatbot.ai/robotic-ultrasound/)
+  - [Tattooing](https://tatbot.ai/tattoo-robot/)
+  - [Drawing](https://tatbot.ai/robot-drawing-on-skin/)
+```
+
+To place a design without a robot, open
+[Inkmap](https://huggingface.co/spaces/tatbot/inkmap) in a browser. To build or
+test any part of the code, start with [development](development.md).
 
 ```{toctree}
 :maxdepth: 1
-:caption: Contents
+:caption: Start here
 
 development
-contributing
 architecture
+contributing
 safety
-estop
+```
+
+```{toctree}
+:maxdepth: 1
+:caption: Robot
+
 robot
 tools
+palette
+estop
+bill-of-materials
+```
+
+```{toctree}
+:maxdepth: 1
+:caption: Cameras and tracking
+
 vision
 tracking
 fiducials
-palette
+```
+
+```{toctree}
+:maxdepth: 1
+:caption: Designs and artwork
+
 inkmap
 inklang
-design-format
 art
-bill-of-materials
+design-format
+```
+
+```{toctree}
+:maxdepth: 1
+:caption: Reference
+
 Command reference <cli>
 release-notes
 ```

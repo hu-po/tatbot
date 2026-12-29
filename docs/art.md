@@ -149,7 +149,7 @@ whose deposition follows the tone along each stroke:
   only. Outlines stay DBV3 lines: a whole design shaded at a 0.6 mm pitch turns its fine lines into dashes.
 - **Cartridge.** `--tool` (default `lutin-3rl-bugpin`) sets the mark. The needle count and diameter are the
   datasheet's; round liner or magnum is its `config/sim2/tools/` file's; the tips lie as the simulator lays
-  them (`tatbot_site.needle.groups`), a liner converged to 0.89 of a full ring and a magnum weaved (M1).
+  them, a liner converged to 0.89 of a full ring and a magnum weaved (M1).
   A 3RL lays about 0.55 mm whichever way it moves, an 11RL about 1.15 mm.
   A magnum lays its row only across it: the 9M 3.15 mm, the 5M 1.75 mm, and either about 0.5 mm along it.
   The render sweeps a magnum's row, so its swaths stop square.
