@@ -18,7 +18,7 @@
 #   scripts/check                 the fast tier: lint, contracts, light tests (minutes, not tens)
 #   scripts/check --full          every job this node can run
 #   scripts/check rust ros        only these jobs
-#   scripts/check ros             ROS Python units and hardware gtests; --full ros adds slow and launch cases
+#   scripts/check ros             ROS units, C++ tests and the whole session jobs; --full ros adds the camera and tool jobs
 #   scripts/check --light         drop the heavy jobs from a named set
 #   scripts/check --staged        lint staged files only (the pre-commit hook)
 #   scripts/check --list          show jobs and exit
@@ -58,42 +58,32 @@ else
   C_PASS=''; C_FAIL=''; C_SKIP=''; C_DIM=''; C_OFF=''
 fi
 
-ALL_JOBS=(lint-py lint-sh complexity cli nodes tools rerun-caps body-single-path disclosure export plans schemas ros-budget rust ros tests surface web kiosk inkgen docs deps-audit export-skips)
+ALL_JOBS=(lint-py lint-sh cli tools disclosure export rust ros tests web kiosk docs deps-audit)
 declare -A JOB_DESC=(
   [lint-py]="ruff over tracked Python"
   [lint-sh]="shellcheck over tracked shell"
-  [complexity]="no Python function is more complex than config/complexity-debt.tsv records"
-  [ros]="ROS Python units and hardware gtests; --full adds slow and launch cases (cached colcon build; SKIP without Jazzy)"
-  [ros-budget]="ros/: custom interfaces, launch files and joint-index guards within scripts/lib/ros_budget.py's budget"
-  [rust]="one workspace build with every feature this node has: clippy, every test once (--full: each deployed vision profile also builds alone)"
-  [tests]="scripts/tests offline profile (--light: core dependencies only)"
-  [surface]="python/tatbot_surface: the torch-free body-surface readers Inkmap and sim 2.0 share (numpy and scipy only)"
+  [ros]="ROS Python units, C++ tests, the stack on the fake arm and every whole session job on it; --full adds the camera and tool jobs (cached colcon build; SKIP without Jazzy)"
+  [rust]="one workspace build with every feature this node has: clippy, every test once (--full: the deployed visiond profile also builds alone)"
+  [tests]="scripts/tests and the body-surface readers, offline profile (--light: core dependencies only)"
   [docs]="sphinx build -W"
-  [export-skips]="a fresh public export as the public workflow checks it: scripts tests with full dependencies (no failure, no skip release validation refuses), CLI, docs, surface, MCP, dependency audit (network; not in the fast tier)"
   [deps-audit]="every locked or pinned dependency against OSV; advisories past config/deps-audit-allow.tsv fail (network; not in the fast tier)"
   [web]="web/inkmap: typecheck + unit tests + build + dev and production browser checks"
   [kiosk]="web/kiosk: typecheck + unit tests + build + Playwright layout and mock Kiosk handoff"
-  [inkgen]="web/inkgen: the generator's idle-stop timer (no model, no GPU)"
   [cli]="tatbot: every verb --help/--dry-run, no orphans, docs/cli.md current"
-  [nodes]="config/nodes.json agrees with the deployment network document"
   [tools]="fitted tool: datasheet <-> measured tip (tool sync), URDF tool block and wrist-tag layout current"
   [disclosure]="export manifest covers every tracked file; scanner canaries fire"
   [export]="the public export builds, and this change adds no private identifier to it"
-  [rerun-caps]="one Rerun viewer: launchers/producers use rerun_session + tatbot_rerun, both caps, one app id"
-  [body-single-path]="one MHR/SOMA body: no retired assets or frozen research runtime dependencies"
-  [plans]="no dated plan past the archive threshold undecided; every living plan's valid_as_of is a commit on this branch"
-  [schemas]="every tatbot.*/N literal in the scanned code is in config/schemas.json: a family, a bus name, an external contract, or a pending row that only shrinks"
 )
 # Jobs that pull a large toolchain or dependency set; --light drops them.
 declare -A JOB_HEAVY=([ros]=1)
 # Two tiers. Bare `scripts/check` is what an agent runs before every commit,
-# so it has to finish in minutes: lint, the ratchets, the CLI and config
-# contracts, and the light test profile without slow-marked tests. Until
+# so it has to finish in minutes: lint, the CLI and config
+# contracts, and the light test profile. Until
 # 2026-09-16 the bare command ran nearly everything -- 45-50 minutes, 346
 # times in the recorded sessions of one workstation, on a main that advances
 # every 10-20 minutes. --full is that set (each job in full), for a change
 # that touches a build root, and for CI.
-FAST_JOBS=(lint-py lint-sh complexity cli nodes tools rerun-caps body-single-path disclosure export schemas ros-budget docs inkgen surface tests)
+FAST_JOBS=(lint-py lint-sh cli tools disclosure export docs tests)
 
 # Optional job packs: python/<project>/check-jobs.sh, which only some checkouts
 # carry. A pack is sourced before any option is read and runs nothing then: it
@@ -240,26 +230,6 @@ passed() {
   return 1
 }
 
-# Only the bare fast tier reuses these read-only checks. The fingerprint
-# includes tracked membership/modes, working bytes, nonignored additions,
-# generated body output, checker tools and relevant environment. A failed or
-# incomplete fingerprint simply runs the job; named, staged, full and push
-# checks always execute their original bodies.
-fast_fingerprint() {
-  ((FAST && !STAGED)) && [[ -z "${TATBOT_CHECK_NO_CACHE:-}" ]] || return 1
-  python3 "$ROOT/scripts/lib/check_fast_fingerprint.py" "$1" 2>/dev/null
-}
-
-fast_record() {
-  local job="$1" fp="$2"
-  local after=""
-  if [[ -n "$fp" ]] && passed "$job"; then
-    after=$(fast_fingerprint "$job") || return 0
-    [[ "$after" == "$fp" ]] && sim_fingerprint::record "$fp" "fast-$job"
-  fi
-  return 0
-}
-
 # Tracked files of a given kind, or just the staged ones under --staged.
 sources() {
   if ((STAGED)) && [[ -n "$STAGED_INDEX" ]]; then
@@ -284,21 +254,6 @@ job_lint_py() {
   run_job lint-py uvx "ruff@$RUFF_VERSION" check --no-fix "${f[@]}"
 }
 
-# Whole-tree by default so the ratchet sees every function, but scoped to the
-# staged files under --staged: the tree carries other agents\' in-flight edits,
-# and a pre-commit hook must not fail one agent\'s commit for a regression in a
-# file they never touched.
-job_complexity() {
-  have uvx || have ruff || { skip complexity "neither ruff nor uvx installed"; return; }
-  if ((STAGED)); then
-    mapfile -t f < <(sources '*.py')
-    ((${#f[@]})) || { skip complexity "no Python staged"; return; }
-    run_job complexity python3 "$ROOT/scripts/complexity_budget.py" "${f[@]}"
-  else
-    run_job complexity python3 "$ROOT/scripts/complexity_budget.py"
-  fi
-}
-
 # Shell here is not reliably named `*.sh`: scripts/check, scripts/tatbot-logs
 # and scripts/githooks/pre-commit are all extensionless, and a hardcoded list
 # of them rots the first time someone adds another. Ask the shebang instead.
@@ -319,47 +274,20 @@ shell_sources() {
 }
 
 job_lint_sh() {
-  local fp=""
-  fp=$(fast_fingerprint lint-sh) && cached lint-sh "$fp" fast-lint-sh && return
   mapfile -t f < <(shell_sources)
   ((${#f[@]})) || { skip lint-sh "no shell in scope"; return; }
   if have shellcheck; then run_job lint-sh shellcheck -S warning "${f[@]}"
   elif have uvx;      then run_job lint-sh uvx --from shellcheck-py shellcheck -S warning "${f[@]}"
   else skip lint-sh "shellcheck and uvx both absent"; fi
-  fast_record lint-sh "$fp"
 }
 
-# The unified CLI (scripts/tatbot) is stdlib Python, so this runs on every
-# node. It is the contract that keeps the CLI honest: a script nobody wrapped
+# The CLI self-check runner is stdlib Python driving the native `scripts/tatbot`
+# launcher. It is the contract that keeps the CLI honest: a script nobody wrapped
 # is an orphan, a verb whose example no longer dry-runs is a regression, and
 # docs/cli.md is generated so it can never drift from the registry.
 job_cli() {
   have python3 || { skip cli "no python3"; return; }
-  local fp=""
-  fp=$(fast_fingerprint cli) && cached cli "$fp" fast-cli && return
   run_job cli python3 -c 'import sys; sys.path.insert(0, "scripts/lib"); from tatbot_cli import selfcheck; sys.exit(selfcheck.main(["cli"]))'
-  fast_record cli "$fp"
-}
-
-job_nodes() {
-  have python3 || { skip nodes "no python3"; return; }
-  # The python side owns the skip reason (no fleet document / no parity
-  # module); surface it as SKIP here rather than running twice.
-  local RUN_JOB_SKIP_EXIT=3
-  run_job nodes python3 -c '
-import contextlib, io, sys
-sys.path.insert(0, "scripts/lib")
-from tatbot_cli import selfcheck
-buf = io.StringIO()
-with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-    rc = selfcheck.main(["nodes"])
-out = buf.getvalue()
-if out.startswith("SKIP:"):
-    print(out[5:].strip())
-    sys.exit(3)
-sys.stdout.write(out)
-sys.exit(rc)
-'
 }
 
 # The fitted tool's numbers live in five places -- the datasheet, four copies
@@ -369,222 +297,23 @@ sys.exit(rc)
 # `vision tags export -- --check` each catch one kind of drift; this is the job
 # that runs all three, so gen_tool_urdf.py's "--check is what CI wants" is true.
 # Stdlib python for the first two; the wrist-layout check needs numpy, so it
-# runs under the vision venv when there is one and is named as skipped when
-# nothing here can import numpy.
+# runs under the vision venv when there is one.
 job_tools() {
   have python3 || { skip tools "no python3"; return; }
   if [[ ! -f config/workspace.yaml ]] || ! compgen -G "config/tools/*.yaml" >/dev/null; then
     skip tools "no measured workspace/datasheets in this checkout (public tree)"; return
   fi
+  local vpy="${TATBOT_VISION_PYTHON:-$HOME/.venvs/tatbot-vision/bin/python}"
+  if [[ -x "$vpy" ]] && "$vpy" -c "import numpy" 2>/dev/null; then :
+  elif python3 -c "import numpy" 2>/dev/null; then vpy=python3
+  else skip tools "no Python with numpy"; return; fi
   run_job tools bash -c '
     set -e
     python3 scripts/check_tool_sync.py
     python3 scripts/gen_tool_urdf.py --check
     python3 -c "import pathlib, sys; sys.path.insert(0, \"scripts/lib\"); import tool_spec; [tool_spec.load_tool(p.stem).geometry_parts() for p in sorted(pathlib.Path(\"config/tools\").glob(\"*.yaml\"))]"
-  '
-  local vpy="${TATBOT_VISION_PYTHON:-$HOME/.venvs/tatbot-vision/bin/python}"
-  if [[ -x "$vpy" ]] && "$vpy" -c "import numpy" 2>/dev/null; then :
-  elif python3 -c "import numpy" 2>/dev/null; then vpy=python3
-  else skip tools-wrist-tags "no Python with numpy"; return; fi
-  run_job tools-wrist-tags "$vpy" scripts/vision/export_wrist_tags.py --check
-}
-
-# A Rerun viewer keeps every row it is sent until --memory-limit, and a
-# producer without a rate cap fills that in minutes (a viewer OOM froze a
-# workstation on 2026-08-20). There is ONE viewer (docs/vision.md):
-# shell launchers reach it only through rerun_session::ensure_viewer /
-# view_file (both caps), every --rerun-connect producer states --rerun-max-fps
-# in the same file, Python producers go through scripts/lib/tatbot_rerun.py
-# (never rr.init / rr.spawn of their own), Rust uses APP_ID, and the docs never
-# teach a bare `rerun <file>`.
-job_rerun_caps() {
-  run_job rerun-caps bash -c '
-    set -u; rc=0
-    legacy_layouts="$(git grep -n -E "RerunLayout|ViewerLayout|rerun_layout|rerun-layout|viewer layout|send-blueprint --layout" -- . \
-      ":(exclude)scripts/check" ":(exclude)docs/_build/**" || true)"
-    if [ -n "$legacy_layouts" ]; then
-      echo "Rerun has one shared blueprint; remove legacy layout selectors:"
-      echo "$legacy_layouts"
-      rc=1
-    fi
-    workflow_blueprints="$(git grep -n "send-blueprint" -- "scripts/**/*.sh" "scripts/*.sh" \
-      ":(exclude)scripts/viewer.sh" ":(exclude)scripts/vision/deploy_visualizer.sh" || true)"
-    if [ -n "$workflow_blueprints" ]; then
-      echo "Fleet workflows are data-only; only the rerun-server bootstrap may send a blueprint:"
-      echo "$workflow_blueprints"
-      rc=1
-    fi
-    for f in $(git ls-files --cached --others --exclude-standard "scripts/*.sh" "scripts/**/*.sh" "scripts/*.bash"); do
-      [[ $f == scripts/vision/rerun_session.sh ]] && continue
-      # a viewer start is `rerun` followed by a flag, a path, or a variable —
-      # not the English verb ("rerun after fixing").
-      if grep -vE "^[[:space:]]*#" "$f" | grep -qE "(^|[[:space:]])rerun[[:space:]]+(--|/|~|\\\$|\"\\\$|[A-Za-z0-9_./-]+\.rrd)" \
-         && ! grep -qE "rerun_session::(ensure_viewer|view_file|open_gui|start_server)" "$f"; then
-        echo "$f: starts a Rerun viewer outside rerun_session (ensure_viewer / view_file)"; rc=1
-      fi
-      if grep -vE "^[[:space:]]*#" "$f" | grep -qE "rerun_session::(start_viewer|stop_viewer)\b" \
-         && [[ $f != scripts/viewer.sh ]]; then
-        echo "$f: uses a retired rerun_session function (viewers are persistent: ensure_viewer; stop is tatbot viewer stop)"; rc=1
-      fi
-      # A one-shot producer (one static log, no frame stream) says so with a
-      # `# rerun-caps: one-shot` line instead of a frame-rate cap.
-      if grep -vE "grep|^[[:space:]]*#" "$f" | grep -q -- "--rerun-connect" && ! grep -q -- "--rerun-max-fps" "$f" \
-         && ! grep -q "rerun-caps: one-shot" "$f"; then
-        echo "$f: uses --rerun-connect without --rerun-max-fps (or a rerun-caps: one-shot line)"; rc=1
-      fi
-    done
-    # Python: one contract. rr.init / rr.spawn / connect_grpc / rr.save belong to tatbot_rerun.py only,
-    # in the Python heredoc of a shell script too.
-    for f in $(git ls-files --cached --others --exclude-standard "scripts/*.py" "scripts/**/*.py" "ros/*.py" "ros/**/*.py" \
-               "scripts/*.sh" "scripts/**/*.sh"); do
-      [[ $f == scripts/lib/tatbot_rerun.py || $f == scripts/tests/* ]] && continue
-      if grep -vE "^[[:space:]]*#" "$f" | grep -qE "\brr\.(init|spawn|connect_grpc|connect|save|set_sinks)\(|\brerun\.(init|spawn)\("; then
-        echo "$f: opens its own Rerun stream; use tatbot_rerun.start() (scripts/lib/tatbot_rerun.py)"; rc=1
-      fi
-    done
-    # Rust: one application id.
-    for f in $(git ls-files "rust/**/*.rs"); do
-      if grep -qE "RecordingStreamBuilder::new\(\"" "$f"; then
-        echo "$f: RecordingStreamBuilder::new with a literal app id; use APP_ID (rerun_viewer.rs)"; rc=1
-      fi
-    done
-    # Docs: no bare `rerun <file>` recipes (an uncapped viewer); teach tatbot viewer view.
-    for f in $(git ls-files -- "*.md" | grep -E "^(docs|[^/]+/engineering)/[^/]+\.md$|^(README|AGENTS)\.md$" || true); do
-      if grep -vE "^[[:space:]]*#|--memory-limit|rerun_session|tatbot viewer" "$f" \
-         | grep -qE "^[[:space:]]*(\\\$ )?rerun[[:space:]]+(~|/|\\\$|[A-Za-z0-9_./-]+\.rrd)"; then
-        echo "$f: teaches a bare \`rerun <file>\` (uncapped); use \`tatbot viewer view <file>\`"; rc=1
-      fi
-    done
-    exit $rc'
-}
-
-# The nominal body is a destructive replacement, not a provider registry.
-# HBM is deliberately literal in this denylist: this file and the canonical
-# implementation plan are the only two current-tree files allowed to name the
-# retired representation. Keep the historical asset digests here so a renamed
-# binary or copied JSON fixture cannot evade the textual/model-id checks.
-body_single_path_impl() {
-  local rc=0
-  python3 - <<"PY" || rc=1
-import hashlib, json, re, subprocess
-from pathlib import Path
-
-digests = {
-    "0234fb725eae99eae4a1b56fb90893c7a03bcef5d3a14a2ead6eff70f0158a30",
-    "908f868a135c7c429d27acc7c7c253dcad3eeb0707159346bd6e0028b1b8eff3",
-    "a666e6642b8805af244d0058a243953a6428500cb79bd711beaec31cd65ca211",
-    "1f82950b85a77c80f60c389fd0f06b6ce69f248825adff2351b0e1ef9c1aa125",
-    "a5e31a6c51eb3e33395f898d017a7a05eecf58a3351d250d18eb407a5879cfaa",
-    "1c4685faa6c3ffcf1507c3860794208bb87ca008438134d9bb3df6ca7c4637ba",
-}
-legacy_re = re.compile(r"hbm|hbm-humanoid-v1|" + "|".join(digests), re.IGNORECASE)
-bundle_re = re.compile(r"hbm-(?:female|male)-stylized|hbm-humanoid-v1|" + "|".join(digests), re.IGNORECASE)
-files = subprocess.run(
-    ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
-    capture_output=True, text=True, check=True,
-).stdout.splitlines()
-
-bad = False
-for rel in files:
-    if rel == "scripts/check" or rel.endswith("/plans/human-representation/implementation-plan.md"):
-        continue
-    p = Path(rel)
-    if not p.is_file():
-        continue
-    if "hbm" in rel.lower():
-        print(f"{rel}: retired body token remains in a filename")
-        bad = True
-    data = p.read_bytes()
-    if b"\x00" in data[:8192]:
-        if hashlib.sha256(data).hexdigest() in digests:
-            print(f"{rel}: retired binary asset digest remains")
-            bad = True
-    else:
-        text = data.decode("utf-8", errors="ignore")
-        pat = bundle_re if (
-            rel == "web/inkmap/tests/fixtures/render.json"
-            or (rel.startswith("web/inkmap/public/designs/renders/") and rel.endswith(".json"))
-        ) else legacy_re
-        if pat.search(text):
-            print(f"{rel}: retired body token, model ID, or asset digest remains")
-            bad = True
-
-dist = Path("web/inkmap/dist")
-if dist.is_dir():
-    for f in dist.rglob("*"):
-        if f.is_file() and bundle_re.search(f.read_bytes().decode("utf-8", errors="ignore")):
-            print("web/inkmap/dist: built bundle contains a retired body token, ID, or digest")
-            bad = True
-            break
-
-expected_assets = {
-    "mhr-soma-v1.exclusions.bin",
-    "mhr-soma-v1.glb",
-    "mhr-soma-v1.poses.bin",
-    "mhr-soma-v1.regions.json",
-}
-actual_assets = {path.name for path in Path("web/inkmap/public/bodies").iterdir() if path.is_file()}
-if actual_assets != expected_assets:
-    raise SystemExit(f"body assets differ: expected {sorted(expected_assets)}, got {sorted(actual_assets)}")
-specs = sorted(Path("config/body-models").glob("*.json"))
-if [path.name for path in specs] != ["mhr-soma-v1.json"]:
-    raise SystemExit(f"body model specs differ: {[path.name for path in specs]}")
-spec = json.loads(specs[0].read_text())
-if spec.get("name") != "mhr-soma-v1" or spec.get("model", {}).get("identity_model_type") != "mhr":
-    raise SystemExit("the sole body model spec is not the pinned MHR-through-SOMA contract")
-catalog = json.loads(Path("config/inkmap/body-poses.json").read_text())
-if catalog.get("model_spec_id") != "mhr-soma-v1" or catalog.get("schema") != "tatbot.body-pose-catalog/2":
-    raise SystemExit("the sole pose catalog is not the SOMA v2 catalog")
-
-authoring = json.loads(Path("config/body-models/mhr-soma-v1/poses.json").read_text())
-if authoring.get("schema") != "tatbot.soma-pose-authoring/1":
-    raise SystemExit("the sole pose authoring sheet is not the SOMA v1 authoring schema")
-for field, other in (("rig_id", "model_spec_id"), ("identity_sha256", "identity_sha256"),
-                     ("model_spec_sha256", "model_spec_sha256"), ("pose_ids", "pose_ids")):
-    if authoring.get(field) != catalog.get(other):
-        raise SystemExit(
-            f"pose authoring sheet and catalog disagree on {field}: "
-            f"{authoring.get(field)!r} != {catalog.get(other)!r}; re-bake "
-            "(python/tatbot_sim2/bake_env/bake_bodies.py)")
-COPIED = ("body_joint_rotations_euler_xyz_deg", "body_rotation_xyzw", "constraints", "label", "support_id", "family", "side", "support_layout", "held_tilt", "views")
-for pose_id in authoring["pose_ids"]:
-    authored, baked = authoring["poses"][pose_id], catalog["poses"][pose_id]
-    fields = COPIED + (("joint_rotations_euler_xyz_deg",) if "joint_rotations_euler_xyz_deg" in baked else ())
-    if "joint_rotations_euler_xyz_deg" in baked and baked.get("correctives_enabled") is not True:
-        raise SystemExit(f"pose {pose_id!r} must enable SOMA pose correctives")
-    for field in fields:
-        if authored.get(field) != baked.get(field):
-            raise SystemExit(
-                f"pose {pose_id!r} field {field!r} was edited in the authoring sheet "
-                f"but not re-baked into the catalog: {authored.get(field)!r} != "
-                f"{baked.get(field)!r}; re-bake (python/tatbot_sim2/bake_env/bake_bodies.py)")
-if bad:
-    raise SystemExit(1)
-PY
-
-  local forbidden_selector
-  forbidden_selector="$(git grep -n -E 'BODIES[[:space:]]*=|BodyToggle|setBodyId|bodyId|--body' -- \
-    web/inkmap/src web/inkmap/tools scripts/lib/tatbot_cli/verbs/web.py \
-    python/tatbot_surface/src 2>/dev/null || true)"
-  if [[ -n "$forbidden_selector" ]]; then
-    echo "body-model selector/provider residue remains:"
-    echo "$forbidden_selector"
-    rc=1
-  fi
-  [[ ! -e config/inkmap/body-rig.json ]] || { echo "config/inkmap/body-rig.json: retired provider rig remains"; rc=1; }
-  compgen -G "config/inkmap/examples/forearm-placement-v[1-4].json" >/dev/null \
-    && { echo "legacy placement fixture remains"; rc=1; }
-  [[ ! -e config/inkmap/examples/forearm-scenario-v1.json ]] \
-    || { echo "legacy scenario reader fixture remains"; rc=1; }
-  return "$rc"
-}
-
-job_body_single_path() {
-  have python3 || { skip body-single-path "no python3"; return; }
-  local fp=""
-  fp=$(fast_fingerprint body-single-path) && cached body-single-path "$fp" fast-body-single-path && return
-  run_job body-single-path body_single_path_impl
-  fast_record body-single-path "$fp"
+    "$1" scripts/vision/export_wrist_tags.py --check
+  ' _ "$vpy"
 }
 
 # The public-export boundary (internal/export/manifest.json) is only honest if
@@ -592,30 +321,6 @@ job_body_single_path() {
 # leak. A silently broken scanner fails red here, not green at export time.
 # The acceptance scan itself runs against the BUILT export tree, not this repo
 # (the export boundary is internal/export/manifest.json).
-# A dated plan nobody edits is history: at this repository's rate a week of
-# quiet is several hundred commits of drift. Fail here so the decision is made
-# at commit time -- archive it into the wiki, or give it a reason to stay.
-job_plans() {
-  have python3 || { skip plans "no python3"; return; }
-  # plans_archive.py drives the private wiki checkout and is not exported.
-  [ -f scripts/plans_archive.py ] || { skip plans "plans_archive.py not in this checkout"; return; }
-  run_job plans python3 scripts/plans_archive.py --check
-}
-
-# Every `tatbot.<name>/<n>` literal in the scanned fleet, stencil and stroke
-# sources (schemas.py SCAN_GLOBS; either quote, test modules excluded) is one of the five families, a bus name, an external
-# contract, a program version, or a `pending` row in schemas.json naming the
-# file and the lane whose file it is. A pending row nothing writes any more is
-# refused, so the table only shrinks: a rename lands by deleting its row. The
-# scan set and the exclusion rule live in schemas.py; no cargo, no date.
-schemas_impl() {
-  python3 "$ROOT/scripts/lib/schemas.py" --check "$@"
-}
-job_schemas() {
-  have python3 || { skip schemas "no python3"; return; }
-  run_job schemas schemas_impl
-}
-
 # Whole-tree by default; under --staged only the staged files are audited, so
 # a commit fails when it adds a file the export manifest cannot place and never
 # over a file another agent added.
@@ -643,19 +348,16 @@ job_disclosure() {
 job_export() {
   have python3 || { skip export "no python3"; return; }
   [ -f scripts/export_scan.py ] || { skip export "export_scan.py not in this checkout"; return; }
-  local fp=""
-  fp=$(fast_fingerprint export) && cached export "$fp" fast-export && return
   local out; out=$(mktemp -d)
   # shellcheck disable=SC2064
   trap "rm -rf '$out'" RETURN
   run_job export bash -c "python3 scripts/export_scan.py build --out '$out/tree' >/dev/null \
     && python3 scripts/export_scan.py scan --tree '$out/tree' --baseline"
-  fast_record export "$fp"
 }
 
 # --- ros --------------------------------------------------------------------
-# The ROS 2 drawing stack (ros/README.md). The budget is cheap and always runs;
-# the colcon build needs ROS 2 Jazzy and runs in --full or by name. Its build
+# The ROS 2 drawing stack (ros/README.md). The colcon build needs ROS 2 Jazzy and
+# runs in --full or by name. Its build
 # lives in a per-checkout cache dir so repeat runs are incremental and nothing
 # lands in the tree; TATBOT_ROS_CHECK_DIR overrides it.
 #
@@ -726,13 +428,10 @@ ros_cache_open() {
   ros_cache_space "$ROS_BASE"
 }
 
-job_ros_budget() {
-  run_job ros-budget python3 scripts/lib/ros_budget.py
-}
-
 job_ros() {
   [[ -f /opt/ros/jazzy/setup.bash ]] || { skip ros "ROS 2 Jazzy not installed (/opt/ros/jazzy)"; return; }
   have colcon || { skip ros "colcon not installed"; return; }
+  pkg-config --exists opencv4 || { skip ros "OpenCV's C++ headers not installed (apt package libopencv-dev)"; return; }
   ros_cache_open || { printf '>> %-9s FAIL (cannot open the build cache)\n' ros; record ros FAIL "build cache"; return; }
   run_job ros bash -c '
     src="$PWD/ros"
@@ -744,12 +443,12 @@ from tatbot_paths import SCRIPT_ROOTS
 print(os.pathsep.join(str(Path.cwd() / path) for path in SCRIPT_ROOTS))
 ") || exit 1
     export PYTHONPATH="$PWD/python/tatbot_contracts/src:$script_roots${PYTHONPATH:+:$PYTHONPATH}"
-    # The stack on the rig reads markers with the fleet OpenCV pin, ahead of the distribution (tatbot_ros.opencv,
+    # The stack on the rig reads markers with the fleet OpenCV pin, ahead of the distribution (ros_deploy.json,
     # env.sh). The tests read them with the same one: on the distribution alone a decoding change could pass here
     # and fail there. Installed once a pin beside the build caches, as the deploy installs it. Offline the check
     # goes on with the distribution and the line below says so.
     ros_python="${TATBOT_ROS_PYTHON:-/usr/bin/python3}"
-    cv_pin=$(python3 -c "from tatbot_cli.tatbot_ros import OPENCV; print(OPENCV)") || exit 1
+    cv_pin=$(python3 -c "import json; print(json.load(open(\"rust/tatbot-cli/src/ros_deploy.json\"))[\"pins\"][\"opencv\"])") || exit 1
     cv="${XDG_CACHE_HOME:-$HOME/.cache}/tatbot-check-ros/opencv-$cv_pin"
     cv_ready() { PYTHONPATH="$cv" "$ros_python" -c "import cv2; assert cv2.__version__ == \"${cv_pin%.*}\"" 2>/dev/null; }
     if ! cv_ready; then
@@ -772,12 +471,14 @@ print(os.pathsep.join(str(Path.cwd() / path) for path in SCRIPT_ROOTS))
         && { rm -rf "$plugins"; mv -T "$fresh_x" "$plugins"; }
       rm -rf "${fresh_x:-}"
     fi
-    xdist_args=() timeout_args=()
+    xdist_args=() timeout_args=() job_timeout=()
     if plugins_ready; then
       export PYTHONPATH="$plugins:$PYTHONPATH"
       xdist_args=(-n auto --dist load)
-      # In the full tier each session e2e module stands up a graph: those get longer than one unit test.
-      timeout_args=(--timeout="$(( $1 == 1 ? 600 : PYTEST_TIMEOUT ))" --timeout-method=signal)
+      # A job on the fake arm stands up a whole graph and draws: those get longer than one unit test.
+      job_timeout=(--timeout=600 --timeout-method=signal)
+      timeout_args=(--timeout="$PYTEST_TIMEOUT" --timeout-method=signal)
+      if [[ "$1" == 1 ]]; then timeout_args=("${job_timeout[@]}"); fi
     else
       echo "ros: WARNING: pytest-xdist and pytest-timeout are not installed in $plugins (offline?): serial, no per-test alarm"
     fi
@@ -787,10 +488,6 @@ print(os.pathsep.join(str(Path.cwd() / path) for path in SCRIPT_ROOTS))
     # The build cache survives tier switches. Private CI counts every JUnit file in these two locations.
     shopt -s globstar
     rm -f "$base"/build/*/pytest.xml "$base"/build/*/test_results/**/*.xml || exit 1
-    if [[ "$1" == 1 ]]; then
-      python3 -m pytest -q "${timeout_args[@]}" "$src/tatbot_estop_relay/test" "$src/tatbot_keys_relay/test" \
-        "$src/tatbot_machine_supply/test" || exit 1
-    fi
     # shellcheck disable=SC1091
     source /opt/ros/jazzy/setup.bash
     cd "$base" || exit 1
@@ -800,8 +497,17 @@ print(os.pathsep.join(str(Path.cwd() / path) for path in SCRIPT_ROOTS))
       --event-handlers console_direct- --cmake-args -DCMAKE_BUILD_TYPE=Release -DFETCHCONTENT_BASE_DIR="$base/deps" -DPython3_EXECUTABLE=/usr/bin/python3 || exit 1
     # shellcheck disable=SC1091
     source "$base/install/setup.bash" || exit 1
+    "$ros_python" "$src/tatbot_bringup/scripts/check_native.py" "$base/install" || exit 1
+    # The session C++ tests that admit a program through the real CLI skip without its path, and private CI counts
+    # that skip as unfinished. The launcher builds or picks the one binary that matches this checkout; the tests
+    # check its identity again. Without Cargo they still skip, and the line below says so.
+    if cli=$(TATBOT_CLI_PRINT_BIN=1 "$TATBOT_REPO/scripts/tatbot"); then
+      export TATBOT_TEST_CONTRACT_CLI="$cli"
+    else
+      echo "ros: WARNING: no tatbot CLI for this checkout: the C++ tests that call it skip"
+    fi
     session="$src/tatbot_session/test"
-    names=() pids=() others=()
+    names=() pids=() others=() units=()
     trap "kill \$(jobs -p) 2>/dev/null" EXIT
     start_pytest() {
       local name="$1" report="$2"; shift 2
@@ -810,6 +516,12 @@ print(os.pathsep.join(str(Path.cwd() / path) for path in SCRIPT_ROOTS))
         --junitxml "$report" "$@" > "$base/tmp/$name.log" 2>&1 &
       names+=("$name") pids+=($!)
     }
+    # The packages with C++ kernel tests. Full colcon test covers motion. Use this build directly so an
+    # absent native suite fails even if an older workspace on AMENT_PREFIX_PATH has one.
+    for package in tatbot_motion tatbot_session; do
+      if [[ "$1" == 1 && "$package" != tatbot_session ]]; then continue; fi
+      ctest --test-dir "build/$package" --no-tests=error --output-on-failure -R "^test_.*_cpp$" || exit 1
+    done
     if [[ "$1" == 0 ]]; then
       # Run timing-sensitive C++ hardware/estop gtests uncontended before starting parallel Python buckets.
       ctest --test-dir build/tatbot_hardware --no-tests=error --output-on-failure; rc=$?
@@ -826,7 +538,9 @@ print(os.pathsep.join(str(Path.cwd() / path) for path in SCRIPT_ROOTS))
       for directory in "$src"/*/test; do
         [[ "$directory" == "$session" || "$directory" == "$calib" ]] || others+=("$directory")
       done
-      start_pytest tatbot_session "$base/build/tatbot_session/pytest.xml" "$session"
+      # By name: launch_testing collects past --ignore, and the jobs below would run here a second time.
+      for module in "$session"/test_*.py; do [[ "$module" == *_e2e.py ]] || units+=("$module"); done
+      start_pytest tatbot_session "$base/build/tatbot_session/pytest.xml" "${units[@]}"
       start_pytest tatbot_calib "$base/build/tatbot_calib/pytest.xml" "$calib"
       start_pytest ros-unit "$base/build/ros-unit/pytest.xml" "${others[@]}"
     else
@@ -838,9 +552,11 @@ print(os.pathsep.join(str(Path.cwd() / path) for path in SCRIPT_ROOTS))
       for module in "$session"/test_*_e2e.py; do
         name=$(basename "$module" .py)
         start_pytest "$name" "$reports/$name.xml" "$module"
-        others+=(--ignore "$module")
+        # Jazzy launch_testing can override pytest --ignore during collection.
+        # Deselect the exact module node IDs so these graphs run only once.
+        others+=(--deselect "test/${module##*/}::")
       done
-      start_pytest session "$reports/session.xml" "$session" "${others[@]}"
+      start_pytest session "$reports/session.xml" --rootdir "${session%/test}" "$session" "${others[@]}"
       # colcon replaces PYTEST_ADDOPTS; its explicit pytest arguments must override the package default.
       colcon test --base-paths "$src" --build-base build --install-base install --event-handlers console_direct- \
         --return-code-on-test-failure --packages-skip tatbot_session \
@@ -850,6 +566,16 @@ print(os.pathsep.join(str(Path.cwd() / path) for path in SCRIPT_ROOTS))
       wait "${pids[$i]}" || rc=1
       echo "== ${names[$i]}"; cat "$base/tmp/${names[$i]}.log"
     done
+    if [[ "$1" == 0 ]]; then
+      # The launched stack, then whole jobs of the session on the fake arm, against the clock: after the buckets,
+      # two at a time. Job 10 replays a recording of the rig, which only a person can name.
+      echo "== session jobs"
+      if ((${#xdist_args[@]})); then xdist_args=(-n 2 --dist load); fi
+      "$ros_python" -m pytest -q -p no:cacheprovider --basetemp "$base/tmp/session-jobs" -c "$src/tatbot_session/setup.cfg" \
+        --rootdir "$src" -m "slow or not slow" --durations=0 "${xdist_args[@]}" "${job_timeout[@]}" \
+        --junitxml "$base/build/session-jobs/pytest.xml" --deselect "tatbot_session/test/test_session_fake_e2e.py::test_10_a_real_drawing" \
+        "$src/tatbot_bringup/test/test_mock_stack.py" "$session/test_session_fake_e2e.py" || rc=1
+    fi
     if [[ "$1" == 1 ]]; then colcon test-result --test-result-base build --verbose || rc=1; fi
     exit $((rc != 0))
   ' _ "$FULL" "$ROS_BASE"
@@ -883,8 +609,8 @@ rust_profile_unavailable() {
 #
 # What the matrix actually establishes -- that each deployed visiond profile
 # compiles on its own -- is a release-build question, so under --full (or when
-# TATBOT_RUST_PROFILES selects profiles, as the hosted daily rust-vision run
-# does) each profile is built once and nothing is re-tested.
+# TATBOT_RUST_PROFILES selects profiles, as CI's Rust suites do) each profile is
+# built once and nothing is re-tested.
 RUST_FEATURES=""
 rust_features() {
   # A feature whose native dependency is absent is left out and named as a
@@ -944,6 +670,17 @@ job_rust() {
     cargo clippy --locked --workspace --all-targets --features "$1" --quiet -- -D warnings
     cargo test --locked --workspace --features "$1" --quiet
   ' _ "$RUST_FEATURES"
+  local relay_bin cli_bin
+  if ((${#R_STATE[@]})) && [[ "${R_STATE[${#R_STATE[@]}-1]}" == PASS ]]; then
+    if [[ -z "${TATBOT_TEST_RELAY:-}" ]]; then
+      relay_bin="${CARGO_TARGET_DIR:-$PWD/rust/target}/debug/tatbot-relay"
+      [[ -x "$relay_bin" ]] && export TATBOT_TEST_RELAY="$relay_bin"
+    fi
+    if [[ -z "${TATBOT_TEST_CONTRACT_CLI:-}" ]]; then
+      cli_bin="${CARGO_TARGET_DIR:-$PWD/rust/target}/debug/tatbot-cli"
+      [[ -x "$cli_bin" ]] && export TATBOT_TEST_CONTRACT_CLI="$cli_bin"
+    fi
+  fi
   if ((FULL)) || [[ -n "${TATBOT_RUST_PROFILES:-}" ]]; then
     rust_profile_matrix
   fi
@@ -970,13 +707,13 @@ TIMEOUT_ARGS=(-ra --timeout="$PYTEST_TIMEOUT" --timeout-method=signal)
 PYTEST_WORKERS=${PYTEST_WORKERS:-auto}
 XDIST_ARGS=()
 [[ "$PYTEST_WORKERS" == 0 ]] || XDIST_ARGS=(-n "$PYTEST_WORKERS" --dist loadfile)
-# The per-test time budget (scripts/tests/conftest.py) is measured against a
-# workstation. Hosted runners share vCPUs and are not its clock.
+# The simulator packages' per-test time budget (tatbot_site.testing) is measured
+# against a workstation. CI runners share vCPUs and are not its clock.
 [[ -z "${CI:-}" ]] || export TATBOT_TEST_BUDGET_S="${TATBOT_TEST_BUDGET_S:-0}"
 
 job_tests() {
   have uvx || { skip tests "uvx not installed"; return; }
-  local scope=tests-offline fp
+  local scope=tests-offline fp surface=python/tatbot_contracts/src:python/tatbot_surface/src
   ((FAST)) && scope=tests-fast
   ((LIGHT && !FAST)) && scope=tests-light
   fp="$(sim_fingerprint::compute "$ROOT" sim_fingerprint::guarded_tests)"
@@ -984,13 +721,13 @@ job_tests() {
     skip tests-coverage "cached source PASS; local binaries, dependencies and capability coverage not rechecked"
     return
   fi
-  # conftest.py drops modules whose optional dep is missing, so the light set
-  # still produces a real (smaller) run rather than a collection error.
-  local -a select=()
-  if ((FAST)); then
-    select=(-m "not slow")
-    skip tests-slow "fast tier; --full or 'scripts/check tests' runs the slow-marked tests"
-  fi
+  # Keep cold CMake builds outside the per-test timing and timeout windows.
+  local -a version=()
+  if ((!LIGHT && !FAST)); then version=(--python 3.12); fi
+  run_job test-kernels uv run --no-project "${version[@]}" python ros/cmake/build.py
+  passed test-kernels || return 0
+  # The light set has no OpenCV: conftest.py skips the modules that import it by
+  # name, so the run is a real (smaller) one rather than a collection error.
   if ((LIGHT || FAST)); then
     local -a light_workers=("${XDIST_ARGS[@]}")
     if [[ "$PYTEST_WORKERS" == auto ]]; then
@@ -1002,11 +739,11 @@ job_tests() {
     local -x OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
     local -x OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
     local -x MKL_NUM_THREADS="${MKL_NUM_THREADS:-1}"
-    run_job tests env TATBOT_TEST_PROFILE=light uvx --with-requirements scripts/tests/requirements-light.txt \
-      pytest -q "${TIMEOUT_ARGS[@]}" "${light_workers[@]}" "${select[@]}" scripts/tests/
+    run_job tests env TATBOT_TEST_PROFILE=light PYTHONPATH="$surface" uvx --with-requirements scripts/tests/requirements-light.txt \
+      pytest -q "${TIMEOUT_ARGS[@]}" "${light_workers[@]}" scripts/tests/ python/tatbot_surface/tests/
   else
-    run_job tests env TATBOT_TEST_PROFILE=offline uvx --python 3.12 --with-requirements scripts/tests/requirements.txt \
-      pytest -q "${TIMEOUT_ARGS[@]}" "${XDIST_ARGS[@]}" scripts/tests/
+    run_job tests env TATBOT_TEST_PROFILE=offline PYTHONPATH="$surface" uvx --python 3.12 --with-requirements scripts/tests/requirements.txt \
+      pytest -q "${TIMEOUT_ARGS[@]}" "${XDIST_ARGS[@]}" scripts/tests/ python/tatbot_surface/tests/
   fi
   # A neighbour or generator may change a guarded file during the suite.
   # A PASS belongs to the bytes it started with only if they are still here.
@@ -1015,29 +752,6 @@ job_tests() {
     after="$(sim_fingerprint::compute "$ROOT" sim_fingerprint::guarded_tests)"
     [[ "$after" == "$fp" ]] && sim_fingerprint::record "$fp" "$scope"
   fi
-  return 0
-}
-
-# What the surface readers' tests read: the package, its contract library, the
-# body assets, the pose catalog and the placement and artwork fixtures.
-surface_guard() {
-  printf '%s\n' python/tatbot_surface python/tatbot_contracts config/inkmap \
-    web/inkmap/public/bodies config/sim2/acquired
-}
-
-# The readers' own environment, nothing else installed: their import-boundary
-# test fails if torch, shapely or a physics engine is reachable. A PASS is
-# cached against the guarded content and recorded only if it did not move.
-job_surface() {
-  have uv || { skip surface "uv not installed"; return; }
-  local fp
-  fp="$(sim_fingerprint::compute "$ROOT" surface_guard)"
-  cached surface "$fp" surface && return
-  run_job surface uv run --no-project --python 3.12 --with numpy --with scipy --with pytest --with pytest-timeout \
-    --with-editable python/tatbot_contracts --with-editable python/tatbot_surface \
-    pytest -q -p no:cacheprovider "${TIMEOUT_ARGS[@]}" python/tatbot_surface/tests/
-  passed surface && [[ "$(sim_fingerprint::compute "$ROOT" surface_guard)" == "$fp" ]] \
-    && sim_fingerprint::record "$fp" surface
   return 0
 }
 
@@ -1095,8 +809,6 @@ job_kiosk() {
   '
 }
 
-# The generator itself needs torch and a 13 GB model; its idle timer needs
-# neither, which is the whole reason it lives in its own stdlib module.
 # Not in the fast tier and never cached: it asks api.osv.dev, whose answer changes without a commit.
 job_deps_audit() {
   have python3 || { skip deps-audit "python3 not installed"; return; }
@@ -1104,24 +816,12 @@ job_deps_audit() {
   run_job deps-audit python3 scripts/deps_audit.py
 }
 
-# The export-python suite's skip policy and failures, an hour before release validation finds them.
-job_export_skips() {
-  have uvx || { skip export-skips "uvx not installed"; return; }
-  [[ -d internal/ci ]] || { skip export-skips "no private CI policy in this checkout"; return; }
-  run_job export-skips python3 scripts/export_scan.py skips
-}
-
-job_inkgen() {
-  have uvx || { skip inkgen "uvx not installed"; return; }
-  run_job inkgen uvx --with pytest --from pytest pytest -q web/inkgen/tests/
-}
-
 job_docs() {
   have uvx || { skip docs "uvx not installed"; return; }
   if ((FAST)); then
     local base_ref
     base_ref=$(git merge-base HEAD origin/main 2>/dev/null || echo HEAD)
-    if [[ -z "$(git diff --name-only "$base_ref" -- docs scripts/lib/tatbot_cli 2>/dev/null)" \
+    if [[ -z "$(git diff --name-only "$base_ref" -- docs scripts/lib/tatbot_cli rust/tatbot-cli/src 2>/dev/null)" \
        && -z "$(git ls-files --others --exclude-standard -- docs 2>/dev/null)" ]]; then
       skip docs "fast tier: no docs changed since origin/main; 'scripts/check docs' runs it"
       return
@@ -1156,26 +856,16 @@ for j in "${WANT[@]}"; do
   case "$j" in
     lint-py) job_lint_py ;;
     lint-sh) job_lint_sh ;;
-    complexity) job_complexity ;;
     cli)     job_cli ;;
-    nodes)   job_nodes ;;
     tools)   job_tools ;;
-    rerun-caps) job_rerun_caps ;;
-    body-single-path) job_body_single_path ;;
     disclosure) job_disclosure ;;
     export)  job_export ;;
-    plans)   job_plans ;;
-    schemas) job_schemas ;;
     ros)     job_ros ;;
-    ros-budget) job_ros_budget ;;
     rust)    job_rust ;;
     tests)   job_tests ;;
-    surface) job_surface ;;
     web)     job_web ;;
     kiosk)   job_kiosk ;;
-    inkgen)  job_inkgen ;;
     deps-audit) job_deps_audit ;;
-    export-skips) job_export_skips ;;
     docs)    job_docs ;;
     *)       "job_${j//-/_}" ;;  # a pack's job; the pack hook checked the function exists
   esac

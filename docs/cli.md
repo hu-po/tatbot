@@ -34,7 +34,6 @@ Use `--explain` on a command to see its declared gates.
 | --- | --- |
 | `offline` | files only |
 | `sensor` | hardware observations |
-| `remote` | changes another node or a long-running service |
 
 ## Verbs
 
@@ -80,9 +79,9 @@ Use `--explain` on a command to see its declared gates.
 
 | verb | tier | runs on | wraps | summary |
 | --- | --- | --- | --- | --- |
-| `profile show` | `offline` | this checkout | `scripts/lib/tatbot_profile.py` | the resolved hardware profile: backend, xArm controller, e-stop, provenance |
-| `profile list` | `offline` | this checkout | `scripts/lib/tatbot_profile.py` | the profiles this checkout carries |
-| `profile check` | `offline` | this checkout | `scripts/lib/tatbot_profile.py` | can the resolved profile drive hardware? (exit 3 if not) |
+| `profile show` | `offline` | this checkout | native | the resolved hardware profile: backend, xArm controller, e-stop, provenance |
+| `profile list` | `offline` | this checkout | native | the profiles this checkout carries |
+| `profile check` | `offline` | this checkout | native | can the resolved profile drive hardware? (exit 3 if not) |
 
 ### `tatbot art` — palette-aware design: ink gamut, predicted appearance and minutes
 
@@ -93,6 +92,7 @@ Use `--explain` on a command to see its declared gates.
 | `art profile` | `offline` | this checkout | `scripts/art.sh`, `scripts/art.py`, `scripts/lib/drawing_python.sh`, `scripts/lib/drawing_python.py`, `python/tatbot_art/src/tatbot_art/cli.py`, `python/tatbot_art/src/tatbot_art/inks.py`, `python/tatbot_art/src/tatbot_art/profile.py`, `python/tatbot_art/src/tatbot_art/timing.py` | drawing, descent, lift, travel, dipping and rinse time from a saved compiled program |
 | `art separate` | `offline` | this checkout | `scripts/art.sh`, `scripts/art.py`, `scripts/lib/drawing_python.sh`, `scripts/lib/drawing_python.py`, `python/tatbot_art/src/tatbot_art/cli.py`, `python/tatbot_art/src/tatbot_art/inks.py`, `python/tatbot_art/src/tatbot_art/separate.py`, `python/tatbot_art/src/tatbot_art/acquire.py`, `python/tatbot_art/src/tatbot_art/offset.py`, `python/tatbot_art/src/tatbot_art/pipeline.py`, `python/tatbot_art/src/tatbot_art/brief.py` | a flat-colour image into per-ink DBV3 layers, a compiled program and a predicted render |
 | `art tiles` | `offline` | this checkout | `scripts/art.sh`, `scripts/art.py`, `scripts/lib/drawing_python.sh`, `scripts/lib/drawing_python.py`, `python/tatbot_art/src/tatbot_art/cli.py`, `python/tatbot_art/src/tatbot_art/inks.py`, `python/tatbot_art/src/tatbot_art/tiles.py`, `python/tatbot_art/src/tatbot_art/pipeline.py`, `python/tatbot_art/src/tatbot_art/loop.py` | a round composed for a page frame, each design separated at its size and compiled |
+| `art line` | `offline` | this checkout | `scripts/art.sh`, `scripts/art.py`, `scripts/lib/drawing_python.sh`, `scripts/lib/drawing_python.py`, `python/tatbot_art/src/tatbot_art/cli.py`, `python/tatbot_art/src/tatbot_art/offset.py` | a line drawing with every line drawn once along its middle, for a marker |
 | `art stock-renders` | `offline` | this checkout | `scripts/art.sh`, `scripts/art.py`, `scripts/lib/drawing_python.sh`, `scripts/lib/drawing_python.py`, `python/tatbot_art/src/tatbot_art/cli.py`, `python/tatbot_art/src/tatbot_art/inks.py`, `python/tatbot_art/src/tatbot_art/brief.py`, `python/tatbot_art/src/tatbot_art/pipeline.py` | Inkmap's robot renders of its stock designs, each through DBV3 at its width |
 | `art tone` | `offline` | this checkout | `scripts/art.sh`, `scripts/art.py`, `scripts/lib/drawing_python.sh`, `scripts/lib/drawing_python.py`, `python/tatbot_art/src/tatbot_art/cli.py`, `python/tatbot_art/src/tatbot_art/inks.py`, `python/tatbot_art/src/tatbot_art/tone.py` | measure the hatch fill's grey-to-coverage response with a DBV3 step wedge |
 | `art shade` | `offline` | this checkout | `scripts/art.sh`, `scripts/art.py`, `scripts/lib/drawing_python.sh`, `scripts/lib/drawing_python.py`, `python/tatbot_art/src/tatbot_art/cli.py`, `python/tatbot_art/src/tatbot_art/inks.py`, `python/tatbot_art/src/tatbot_art/shade.py`, `python/tatbot_art/src/tatbot_art/cartridge.py`, `python/tatbot_art/src/tatbot_art/render.py`, `ros/tatbot_motion/tatbot_motion/estimate.py` | a tone image as whip strokes or pendulum zigzags whose deposition fades with the tone, rendered |
@@ -107,9 +107,8 @@ Use `--explain` on a command to see its declared gates.
 
 | verb | tier | runs on | wraps | summary |
 | --- | --- | --- | --- | --- |
-| `track replay` | `offline` | this checkout | `scripts/vision/track_replay.py` | replay stored wrist frames through offline trackers and write reading rows and a scoreboard |
+| `track replay` | `offline` | this checkout | `scripts/vision/track_replay.py` | replay the wrist frames a run stored through offline trackers and write reading rows and a scoreboard; only the Python session stored any (runs up to December 2026) |
 | `track status` | `offline` | this checkout | native | show the resolved tracking context, profile rule, and per-tracker mode |
-| `track shadow` | `remote` | this checkout | `scripts/vision/track_shadow.py` | score a finished draw’s stored wrist frames on the GPU owner and publish shadow readings to its log |
 | `track overhead-replay` | `offline` | this checkout | `scripts/vision/overhead_replay.py` | replay recorded overhead RGB-D frames through the head-pose observer and score stability |
 
 ## Bash completion
@@ -142,11 +141,12 @@ tatbot inkmap resolve --prompt 'left upper inner forearm'
 tatbot profile show
 tatbot profile list
 tatbot profile check
-tatbot art swatch --inks golden_yellow,bright_red,light_green,light_purple,true_black --out '<path>'
+tatbot art swatch --inks dynamic_canary_yellow,dynamic_fire_red,dynamic_green,dynamic_violet,dynamic_black --out '<path>'
 tatbot art render '<path>' --substrate skin-3 --out '<path>'
 tatbot art profile '<path>' --out '<path>'
-tatbot art separate flash.png --inks golden_yellow,bright_red,light_green,blue_sky,true_black --width-mm 60 --out '<path>' --app '<path>'
+tatbot art separate flash.png --inks dynamic_canary_yellow,dynamic_fire_red,dynamic_green,dynamic_blue,dynamic_black --width-mm 60 --out '<path>' --app '<path>'
 tatbot art tiles --plan '<path>' --corpus '<path>' --frame forearm18 --out '<path>' --app '<path>'
+tatbot art line '<path>' --width-mm 40 --mark-mm 3 --out '<path>'
 tatbot art stock-renders --app '<path>' --out '<path>'
 tatbot art tone --app '<path>' --out '<path>'
 tatbot art shade '<path>' --width-mm 30 --technique pendulum --tool '<tool-id>' --out '<path>'
@@ -158,6 +158,5 @@ tatbot art promote --designs '<path>' --votes '<path>' --corpus '<path>' --out '
 tatbot art bundle --votes '<path>' --corpus '<path>' --out '<path>'
 tatbot track replay '<path>' --out '<path>'
 tatbot track status
-tatbot track shadow '<run-id>'
 tatbot track overhead-replay '<path>' --model-dir '<path>' --out '<path>'
 ```

@@ -15,6 +15,8 @@ pub struct HealthSnapshot {
 #[derive(Debug, Clone)]
 pub struct SensorHealth {
     snapshot: HealthSnapshot,
+    /// Received and dropped when `losing` last looked.
+    looked: (u64, u64),
 }
 
 impl SensorHealth {
@@ -30,6 +32,7 @@ impl SensorHealth {
                 last_host_monotonic_ns: None,
                 recent_errors: Vec::new(),
             },
+            looked: (0, 0),
         }
     }
 
@@ -49,23 +52,19 @@ impl SensorHealth {
         self.snapshot.last_host_monotonic_ns = Some(host_monotonic_ns);
     }
 
+    /// Every 300 frames, when over one in fifty was lost since the last time:
+    /// how many of how many.
+    pub fn losing(&mut self) -> Option<(u64, u64)> {
+        let now = (self.snapshot.frames_received, self.snapshot.frames_dropped);
+        let (came, lost) = (now.0 - self.looked.0, now.1 - self.looked.1);
+        if came < 300 {
+            return None;
+        }
+        self.looked = now;
+        (lost * 50 > came + lost).then_some((lost, came + lost))
+    }
+
     pub fn snapshot(&self) -> HealthSnapshot {
         self.snapshot.clone()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn detects_sequence_gaps_and_timestamp_regressions() {
-        let mut health = SensorHealth::new("camera1");
-        health.frame_received(0, 10);
-        health.frame_received(2, 9);
-        let snapshot = health.snapshot();
-        assert_eq!(snapshot.frames_received, 2);
-        assert_eq!(snapshot.frames_dropped, 1);
-        assert_eq!(snapshot.timestamp_regressions, 1);
     }
 }

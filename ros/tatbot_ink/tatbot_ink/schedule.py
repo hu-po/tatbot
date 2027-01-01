@@ -10,7 +10,7 @@ import math
 import numpy as np
 
 from tatbot_ink.errors import CompileError
-from tatbot_ink.segment import arc_lengths, split, split_timed
+from tatbot_ink.segment import arc_lengths, moved, split, split_timed
 
 
 def physical_sections(points, *, capacity_m, remaining_m):
@@ -23,7 +23,7 @@ def physical_sections(points, *, capacity_m, remaining_m):
     points = np.asarray(points, float)
     if points.ndim != 2 or points.shape[1:] != (2,) or len(points) < 2 or not np.isfinite(points).all():
         raise CompileError('material scheduling requires a finite 2D polyline')
-    points = points[np.r_[True, np.linalg.norm(np.diff(points, axis=0), axis=1) > 0]]
+    points = moved(points)
     arc = arc_lengths(points)
     length = float(arc[-1])
     if length <= 0:

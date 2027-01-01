@@ -1,0 +1,189 @@
+[
+  {
+    "verb": "status",
+    "tier": "sensor",
+    "audience": "primary",
+    "summary": "each lamp's look, the rule that chose it, its link and any claim; a lamp without rules reads back its state, or for a Bluetooth lamp whether it advertises",
+    "disposition": "what each lamp shows and why, and whether it can be reached",
+    "doc": "docs/lights.md",
+    "wraps": [
+      "scripts/lib/tatbot_light.py",
+      "scripts/lib/tatbot_light_driver.py",
+      "scripts/lib/tatbot_light_looks.py",
+      "scripts/lib/tatbot_light_rules.py",
+      "config/lights.json"
+    ],
+    "example": [],
+    "invariants": [
+      "Each lamp is driven from the node holding its role in config/lights.json, the driver sent down ssh's stdin and run by the system python3; nothing is installed there.",
+      "Lighting only: it moves nothing, and no motion verb waits on it."
+    ],
+    "effects": ["network", "read_files", "remote_exec", "sensor_read"],
+    "arguments": [
+      {"name": "lamps", "nargs": "*", "metavar": "LAMP", "help": "lamps by id in config/lights.json (default: every lamp)"}
+    ],
+    "order": ["lamps"]
+  },
+  {
+    "verb": "on",
+    "tier": "remote",
+    "audience": "primary",
+    "summary": "switch lamps on at their configured white, or at a stated brightness, white or colour",
+    "disposition": "lights the scene the cameras read",
+    "doc": "docs/lights.md",
+    "wraps": [
+      "scripts/lib/tatbot_light.py",
+      "scripts/lib/tatbot_light_driver.py",
+      "scripts/lib/tatbot_light_looks.py",
+      "scripts/lib/tatbot_light_rules.py",
+      "config/lights.json"
+    ],
+    "example": ["ee", "--brightness", "60"],
+    "invariants": [
+      "Each lamp is driven from the node holding its role in config/lights.json, the driver sent down ssh's stdin and run by the system python3; nothing is installed there.",
+      "Lighting only: it moves nothing, and no motion verb waits on it.",
+      "A lamp with rules is the light service's on its node: this claims the look there, where the lamp's rules place a claim (a reading still gets its white), until `tatbot light auto`, --for runs out or the service restarts. Where no service answers, and for a lamp without rules, it writes to the lamp directly.",
+      "With no brightness or colour stated, a lamp goes to its configured white, never to whatever it was last left at."
+    ],
+    "effects": ["network", "read_files", "remote_exec", "remote_write"],
+    "arguments": [
+      {"name": "lamps", "nargs": "*", "metavar": "LAMP", "help": "lamps by id in config/lights.json (default: every lamp)"},
+      {"name": "--brightness", "type": "int", "help": "percent, 1-100 (default the lamp's configured white)"},
+      {"name": "--kelvin", "type": "int", "help": "white in kelvin (default the lamp's configured white)"},
+      {"name": "--hue", "type": "int", "help": "colour lamps: hue in degrees, 0-360"},
+      {"name": "--sat", "type": "int", "help": "colour lamps: saturation in percent (default 100)"},
+      {"name": "--for", "dest": "for_s", "metavar": "TIME", "help": "a lamp with rules: the claim ends itself after 90, 90s, 10m or 2h"}
+    ],
+    "order": ["lamps", "brightness", "kelvin", "hue", "sat", "for"]
+  },
+  {
+    "verb": "off",
+    "tier": "remote",
+    "audience": "primary",
+    "summary": "switch lamps off; a Bluetooth lamp keeps its radio up for the next on",
+    "disposition": "darkens the lamps at the end of a session",
+    "doc": "docs/lights.md",
+    "wraps": [
+      "scripts/lib/tatbot_light.py",
+      "scripts/lib/tatbot_light_driver.py",
+      "scripts/lib/tatbot_light_looks.py",
+      "scripts/lib/tatbot_light_rules.py",
+      "config/lights.json"
+    ],
+    "example": [],
+    "invariants": [
+      "Each lamp is driven from the node holding its role in config/lights.json, the driver sent down ssh's stdin and run by the system python3; nothing is installed there.",
+      "Lighting only: it moves nothing, and no motion verb waits on it.",
+      "A lamp with rules is the light service's on its node: this claims the look there, where the lamp's rules place a claim (a reading still gets its white), until `tatbot light auto`, --for runs out or the service restarts. Where no service answers, and for a lamp without rules, it writes to the lamp directly."
+    ],
+    "effects": ["network", "read_files", "remote_exec", "remote_write"],
+    "arguments": [
+      {"name": "lamps", "nargs": "*", "metavar": "LAMP", "help": "lamps by id in config/lights.json (default: every lamp)"},
+      {"name": "--for", "dest": "for_s", "metavar": "TIME", "help": "a lamp with rules: the claim ends itself after 90, 90s, 10m or 2h"}
+    ],
+    "order": ["lamps", "for"]
+  },
+  {
+    "verb": "show",
+    "tier": "remote",
+    "audience": "primary",
+    "summary": "show lamps a named look from config/lights.json",
+    "disposition": "a named look on demand: a colour for a demo, a pattern to try",
+    "doc": "docs/lights.md",
+    "wraps": [
+      "scripts/lib/tatbot_light.py",
+      "scripts/lib/tatbot_light_driver.py",
+      "scripts/lib/tatbot_light_looks.py",
+      "scripts/lib/tatbot_light_rules.py",
+      "config/lights.json"
+    ],
+    "example": ["stopped", "ee", "--for", "10m"],
+    "invariants": [
+      "Each lamp is driven from the node holding its role in config/lights.json, the driver sent down ssh's stdin and run by the system python3; nothing is installed there.",
+      "Lighting only: it moves nothing, and no motion verb waits on it.",
+      "A lamp with rules is the light service's on its node: this claims the look there, where the lamp's rules place a claim (a reading still gets its white), until `tatbot light auto`, --for runs out or the service restarts. Where no service answers, and for a lamp without rules, it writes to the lamp directly.",
+      "A look of more than one tone needs the light service to play it: with none on the lamp's node it is refused, exit 2, and nothing is sent."
+    ],
+    "effects": ["network", "read_files", "remote_exec", "remote_write"],
+    "arguments": [
+      {"name": "look", "metavar": "LOOK", "help": "a look by its name in config/lights.json (`tatbot light looks`)"},
+      {"name": "lamps", "nargs": "*", "metavar": "LAMP", "help": "lamps by id in config/lights.json (default: every lamp)"},
+      {"name": "--for", "dest": "for_s", "metavar": "TIME", "help": "a lamp with rules: the claim ends itself after 90, 90s, 10m or 2h"}
+    ],
+    "order": ["look", "lamps", "for"]
+  },
+  {
+    "verb": "auto",
+    "tier": "remote",
+    "audience": "primary",
+    "summary": "release what on, off or show claimed: each lamp shows what its rules choose",
+    "disposition": "hands a claimed lamp back to its rules",
+    "doc": "docs/lights.md",
+    "wraps": [
+      "scripts/lib/tatbot_light.py",
+      "scripts/lib/tatbot_light_driver.py",
+      "scripts/lib/tatbot_light_looks.py",
+      "scripts/lib/tatbot_light_rules.py",
+      "config/lights.json"
+    ],
+    "example": ["ee"],
+    "invariants": [
+      "Each lamp is driven from the node holding its role in config/lights.json, the driver sent down ssh's stdin and run by the system python3; nothing is installed there.",
+      "Lighting only: it moves nothing, and no motion verb waits on it."
+    ],
+    "effects": ["network", "read_files", "remote_exec", "remote_write"],
+    "arguments": [
+      {"name": "lamps", "nargs": "*", "metavar": "LAMP", "help": "lamps with rules, by id (default: every one)"}
+    ],
+    "order": ["lamps"]
+  },
+  {
+    "verb": "looks",
+    "tier": "offline",
+    "audience": "primary",
+    "summary": "the looks in config/lights.json, one line each",
+    "disposition": "what each named look shows, before choosing one",
+    "doc": "docs/lights.md",
+    "wraps": [
+      "scripts/lib/tatbot_light.py",
+      "scripts/lib/tatbot_light_driver.py",
+      "scripts/lib/tatbot_light_looks.py",
+      "scripts/lib/tatbot_light_rules.py",
+      "config/lights.json"
+    ],
+    "example": [],
+    "invariants": [
+      "Reads config/lights.json in this checkout and nothing else: no lamp, node or service is asked."
+    ],
+    "effects": ["read_files"],
+    "arguments": [],
+    "order": []
+  },
+  {
+    "verb": "explain",
+    "tier": "offline",
+    "audience": "primary",
+    "summary": "which of a ruled lamp's rules wins for the stated facts, and what the lamp is sent as that look begins",
+    "disposition": "why a lamp shows what it shows: try a rule change before it reaches the rig",
+    "doc": "docs/lights.md",
+    "wraps": [
+      "scripts/lib/tatbot_light.py",
+      "scripts/lib/tatbot_light_driver.py",
+      "scripts/lib/tatbot_light_looks.py",
+      "scripts/lib/tatbot_light_rules.py",
+      "config/lights.json"
+    ],
+    "example": ["ee", "--fact", "goal=true", "--hour", "19"],
+    "invariants": [
+      "Reads config/lights.json in this checkout and nothing else: no lamp, node or service is asked.",
+      "The facts are the ones stated, plus the hour: now, unless --hour or --fact hour=H."
+    ],
+    "effects": ["read_files"],
+    "arguments": [
+      {"name": "lamps", "nargs": "*", "metavar": "LAMP", "help": "lamps with rules, by id (default: every one)"},
+      {"name": "--fact", "action": "append", "default": [], "metavar": "K=V", "help": "a fact as it would be reported: goal=true, latch_reason=8, stopped=stall (repeatable)"},
+      {"name": "--hour", "type": "float", "help": "the hour of the day, 0-24 (default: now)"}
+    ],
+    "order": ["lamps", "fact", "hour"]
+  }
+]

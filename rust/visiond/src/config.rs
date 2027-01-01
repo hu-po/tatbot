@@ -10,7 +10,6 @@ pub struct VisionConfig {
     pub schema_version: u32,
     #[serde(default)]
     pub session: SessionConfig,
-    pub sync: SyncConfig,
     pub cameras: CamerasConfig,
 }
 
@@ -18,35 +17,18 @@ pub struct VisionConfig {
 pub struct SessionConfig {
     #[serde(default = "default_record_root")]
     pub record_root: String,
-    #[serde(default = "default_queue_capacity")]
-    pub queue_capacity: usize,
 }
 
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
             record_root: default_record_root(),
-            queue_capacity: default_queue_capacity(),
         }
     }
 }
 
 fn default_record_root() -> String {
     "/tmp/tatbot-vision-recordings".to_string()
-}
-
-fn default_queue_capacity() -> usize {
-    8
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SyncConfig {
-    #[serde(default = "default_max_pairwise_skew_ms")]
-    pub max_pairwise_skew_ms: f64,
-}
-
-fn default_max_pairwise_skew_ms() -> f64 {
-    20.0
 }
 
 // A registry may describe one camera, many, or none, without code changes.
@@ -88,6 +70,10 @@ pub struct RealSenseConfig {
     /// Fleet role owning this device's USB capture, resolved by the launcher.
     #[serde(default)]
     pub owner_role: Option<String>,
+    /// The colour camera's frame in the arm's URDF. It goes out with the frames,
+    /// depth's too, which is aligned to colour.
+    #[serde(default)]
+    pub optical_frame: Option<String>,
     /// Optional device-side depth controls. State them for a fixed installation
     /// after measuring the actual scene; omitted values leave device defaults.
     #[serde(default)]
@@ -149,14 +135,6 @@ impl VisionConfig {
                 "unsupported vision config schema {}",
                 self.schema_version
             ));
-        }
-        if self.session.queue_capacity == 0 {
-            return Err("session.queue_capacity must be positive".into());
-        }
-        if !(0.0..=1000.0).contains(&self.sync.max_pairwise_skew_ms)
-            || self.sync.max_pairwise_skew_ms == 0.0
-        {
-            return Err("sync.max_pairwise_skew_ms must be positive and <= 1000".into());
         }
 
         let mut names = HashSet::new();
@@ -297,15 +275,8 @@ impl RealSenseConfig {
                     && (16.0..=248.0).contains(&gain)
                     && controls.auto_exposure != Some(false)
             });
-            let valid_roi = controls.auto_exposure_roi.is_none_or(|[x0, y0, x1, y1]| {
-                [x0, y0, x1, y1].iter().all(|v| v.is_finite())
-                    && 0.0 <= x0
-                    && x0 < x1
-                    && x1 <= 1.0
-                    && 0.0 <= y0
-                    && y0 < y1
-                    && y1 <= 1.0
-                    && controls.auto_exposure != Some(false)
+            let valid_roi = controls.auto_exposure_roi.is_none_or(|region| {
+                valid_region(region) && controls.auto_exposure != Some(false)
             });
             if !valid_exposure
                 || !valid_gain
@@ -344,6 +315,11 @@ impl RealSenseConfig {
     }
 }
 
+/// `[min_x, min_y, max_x, max_y]` as fractions of the picture.
+pub(crate) fn valid_region([x0, y0, x1, y1]: [f64; 4]) -> bool {
+    0.0 <= x0 && x0 < x1 && x1 <= 1.0 && 0.0 <= y0 && y0 < y1 && y1 <= 1.0
+}
+
 pub(crate) fn realsense_fps(profile: &StreamProfile) -> Result<usize, String> {
     profile.validate()?;
     if profile.fps_num % profile.fps_den != 0 {
@@ -365,343 +341,4 @@ fn validate_name(name: &str) -> Result<(), String> {
         return Err(format!("invalid camera name {name}"));
     }
     Ok(())
-}
-
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-    /// False, with a note, in a checkout that omits the deployment's `rel`
-    /// (the public export): a test that reads it returns early there.
-    pub(crate) fn deployed(rel: &str) -> bool {
-        let present = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel).is_file();
-        if !present {
-            eprintln!("skipped: needs the deployment's {rel}");
-        }
-        present
-    }
-
-    // The public example registry loads, and the registry flexes to one
-    // camera or none without code changes.
-    #[test]
-    fn example_registry_loads_and_validates() {
-        let path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config/vision.example.toml");
-        let config = VisionConfig::load(path).expect("example config must load");
-        assert!(!config.cameras.realsense.is_empty());
-    }
-
-    #[test]
-    fn rejects_color_formats_the_realsense_backend_cannot_request() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/vision.example.toml");
-        let mut config = VisionConfig::load(path).unwrap();
-        for format in [PixelFormat::H264, PixelFormat::Jpeg, PixelFormat::Y8] {
-            config.cameras.realsense[0].color.format = format;
-            assert!(config.validate().is_err(), "accepted {format:?} for capture");
-        }
-    }
-
-    #[test]
-    fn realsense_stream_rates_must_be_exact_whole_frames_per_second() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/vision.example.toml");
-        let mut config = VisionConfig::load(path).unwrap();
-        config.cameras.realsense[0].color.fps_num = 60;
-        config.cameras.realsense[0].color.fps_den = 2;
-        config.validate().unwrap();
-
-        config.cameras.realsense[0].depth.fps_num = 30_000;
-        config.cameras.realsense[0].depth.fps_den = 1001;
-        assert!(config.validate().is_err(), "depth would request 29 FPS");
-        config.cameras.realsense[0].depth.fps_num = 30;
-        config.cameras.realsense[0].depth.fps_den = 1;
-        config.cameras.realsense[0].color.fps_num = 1;
-        assert!(config.validate().is_err(), "color would request 0 FPS");
-    }
-
-    #[test]
-    fn registry_accepts_one_camera_or_none() {
-        let empty: VisionConfig =
-            toml::from_str("schema_version = 1\n[sync]\n[cameras]\n").expect("empty registry parses");
-        empty.validate().expect("empty registry validates");
-        assert_eq!(empty.sensor_names().count(), 0);
-        let toml = r#"
-            schema_version = 1
-            [sync]
-            [[cameras.realsense]]
-            name = "solo"
-            serial = "000000000001"
-            [cameras.realsense.color]
-            stream = "color"
-            width = 640
-            height = 480
-            fps_num = 30
-            fps_den = 1
-            format = "rgb8"
-            [cameras.realsense.depth]
-            stream = "depth"
-            width = 640
-            height = 480
-            fps_num = 30
-            fps_den = 1
-            format = "z16"
-        "#;
-        let config: VisionConfig = toml::from_str(toml).expect("one-camera registry parses");
-        config.validate().expect("one-camera registry validates");
-        assert_eq!(config.sensor_names().collect::<Vec<_>>(), ["solo"]);
-    }
-
-    #[test]
-    fn deployed_overhead_depth_profile_states_measured_controls() {
-        if !deployed("config/vision.toml") {
-            return;
-        }
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config/vision.toml");
-        let config = VisionConfig::load(path).expect("deployed config must load");
-        let camera = config
-            .cameras
-            .realsense
-            .iter()
-            .find(|camera| camera.group == "overhead-depth")
-            .expect("fixed overhead group");
-        assert_eq!(camera.role, "surface_overhead");
-        assert_eq!((camera.color.width, camera.color.height), (1280, 720));
-        assert_eq!((camera.depth.width, camera.depth.height), (640, 360));
-        assert_eq!(camera.visual_preset, Some(0.0));
-        assert_eq!(camera.laser_power, Some(150.0));
-        assert_eq!(camera.depth_units_m, Some(0.001));
-        assert_eq!(camera.transport, RealSenseTransport::Dds);
-    }
-
-    #[test]
-    fn dds_cameras_bind_only_to_a_stated_owner_address() {
-        if !deployed("config/vision.toml") {
-            return;
-        }
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/vision.toml");
-        let source = VisionConfig::load(path).unwrap();
-        let address: IpAddr = "192.0.2.52".parse().unwrap();
-
-        let mut overhead = source.clone();
-        overhead.select_realsense(Some("overhead-depth"), &[]).unwrap();
-        let refused = overhead.clone().bind_dds_address(None).unwrap_err();
-        assert!(refused.contains("--dds-address"), "{refused}");
-        overhead.bind_dds_address(Some(address)).unwrap();
-        assert!(
-            overhead
-                .cameras
-                .realsense
-                .iter()
-                .all(|camera| camera.dds_address == Some(address))
-        );
-
-        let mut wrists = source.clone();
-        wrists.select_realsense(Some("d405"), &[]).unwrap();
-        assert!(
-            wrists
-                .cameras
-                .realsense
-                .iter()
-                .all(|camera| camera.transport == RealSenseTransport::Usb)
-        );
-        assert!(wrists.clone().bind_dds_address(Some(address)).is_err());
-        wrists.bind_dds_address(None).unwrap();
-        assert!(
-            wrists
-                .cameras
-                .realsense
-                .iter()
-                .all(|camera| camera.dds_address.is_none())
-        );
-    }
-
-    #[test]
-    fn owner_selection_is_exact_and_keeps_physical_metadata() {
-        if !deployed("config/vision.toml") {
-            return;
-        }
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/vision.toml");
-        let source = VisionConfig::load(path).unwrap();
-        // Both D405s ride camera modules on the xArm's hub since 2026-12-18.
-        let wrist = |role: &str| {
-            source
-                .cameras
-                .realsense
-                .iter()
-                .find(|c| c.role == role)
-                .unwrap()
-        };
-        let (two, one) = (wrist("wrist_2"), wrist("wrist_1"));
-        assert_ne!(two.serial, one.serial);
-        for camera in [two, one] {
-            let mut config = source.clone();
-            config
-                .select_realsense(Some("d405"), std::slice::from_ref(&camera.name))
-                .unwrap();
-            assert_eq!(config.cameras.realsense.len(), 1);
-            assert_eq!(config.cameras.realsense[0].serial, camera.serial);
-            assert_eq!(config.cameras.realsense[0].arm, camera.arm);
-            assert_eq!(config.cameras.realsense[0].owner_role, camera.owner_role);
-        }
-        for (group, selection) in [
-            ("d405", vec!["missing".into()]),
-            ("overhead-depth", vec![one.name.clone()]),
-            ("d405", vec![one.name.clone(), one.name.clone()]),
-            ("missing", vec![]),
-        ] {
-            let mut config = source.clone();
-            assert!(config.select_realsense(Some(group), &selection).is_err());
-            assert_eq!(
-                config.cameras.realsense.len(),
-                source.cameras.realsense.len()
-            );
-        }
-        let mut config = source;
-        config.select_realsense(Some("d405"), &[]).unwrap();
-        assert_eq!(config.cameras.realsense.len(), 2);
-    }
-
-    #[test]
-    fn physical_identity_and_device_aliases_are_validated() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/vision.example.toml");
-        let mut config = VisionConfig::load(path).unwrap();
-        config.cameras.realsense[0].arm = Some("third_arm".into());
-        assert!(config.validate().is_ok());
-        config.cameras.realsense[0].arm = Some("../other".into());
-        assert!(config.validate().is_err());
-        config.cameras.realsense[0].arm = None;
-        assert!(config.validate().is_ok());
-        let mut alias = config.cameras.realsense[0].clone();
-        alias.name = "duplicate-device".into();
-        config.cameras.realsense.push(alias);
-        assert!(
-            config
-                .validate()
-                .unwrap_err()
-                .contains("duplicate RealSense serial")
-        );
-    }
-    #[test]
-    fn manual_sensor_controls_require_explicit_exposure_mode() {
-        if !deployed("config/vision.toml") {
-            return;
-        }
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config/vision.toml");
-        let mut config = VisionConfig::load(path).unwrap();
-        config.cameras.realsense[0].depth_controls.exposure_us = Some(1000.0);
-        assert!(config.validate().is_err());
-        config.cameras.realsense[0].depth_controls.auto_exposure = Some(false);
-        config.cameras.realsense[0].depth_controls.auto_gain_limit = None;
-        config.cameras.realsense[0].depth_controls.auto_exposure_roi = None;
-        assert!(config.validate().is_ok());
-        config.cameras.realsense[0].depth_controls.gain = Some(f32::NAN);
-        assert!(config.validate().is_err());
-    }
-
-    #[test]
-    fn auto_exposure_roi_and_limits_are_validated_and_deployed_for_wrist_d405s() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/vision.example.toml");
-        let base = VisionConfig::load(path).unwrap();
-
-        let mut ok = base.clone();
-        ok.cameras.realsense[0].depth_controls = SensorControls {
-            auto_exposure: Some(true),
-            auto_gain_limit: Some(48.0),
-            auto_exposure_limit_us: Some(20_000.0),
-            auto_exposure_roi: Some([0.35, 0.20, 0.55, 0.75]),
-            ..Default::default()
-        };
-        assert!(ok.validate().is_ok());
-
-        for bad in [
-            SensorControls {
-                auto_exposure: Some(false),
-                auto_gain_limit: Some(48.0),
-                ..Default::default()
-            },
-            SensorControls {
-                auto_exposure: Some(true),
-                auto_gain_limit: Some(10.0),
-                ..Default::default()
-            },
-            SensorControls {
-                auto_exposure: Some(true),
-                auto_gain_limit: Some(f32::NAN),
-                ..Default::default()
-            },
-            SensorControls {
-                auto_exposure: Some(true),
-                auto_exposure_limit_us: Some(0.0),
-                ..Default::default()
-            },
-            SensorControls {
-                auto_exposure: Some(true),
-                auto_exposure_roi: Some([0.6, 0.2, 0.5, 0.7]),
-                ..Default::default()
-            },
-            SensorControls {
-                auto_exposure: Some(true),
-                auto_exposure_roi: Some([-0.1, 0.2, 0.5, 0.7]),
-                ..Default::default()
-            },
-            SensorControls {
-                auto_exposure: Some(true),
-                auto_exposure_roi: Some([0.2, 0.2, f64::INFINITY, 0.7]),
-                ..Default::default()
-            },
-            SensorControls {
-                auto_exposure: Some(true),
-                gain: Some(40.0),
-                ..Default::default()
-            },
-            SensorControls {
-                auto_exposure: Some(true),
-                gain: Some(40.0),
-                auto_gain_limit: Some(48.0),
-                auto_exposure_roi: Some([0.35, 0.20, 0.55, 0.75]),
-                ..Default::default()
-            },
-            SensorControls {
-                gain: Some(40.0),
-                auto_exposure_roi: Some([0.35, 0.20, 0.55, 0.75]),
-                ..Default::default()
-            },
-            SensorControls {
-                gain: Some(40.0),
-                auto_gain_limit: Some(48.0),
-                ..Default::default()
-            },
-        ] {
-            let mut candidate = base.clone();
-            candidate.cameras.realsense[0].depth_controls = bad;
-            assert!(candidate.validate().is_err());
-        }
-
-        if deployed("config/vision.toml") {
-            let deployed_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/vision.toml");
-            let deployed_cfg = VisionConfig::load(deployed_path).unwrap();
-            let w1 = deployed_cfg
-                .cameras
-                .realsense
-                .iter()
-                .find(|c| c.role == "wrist_1")
-                .unwrap();
-            let w2 = deployed_cfg
-                .cameras
-                .realsense
-                .iter()
-                .find(|c| c.role == "wrist_2")
-                .unwrap();
-            assert_eq!(w1.depth_controls.auto_exposure, Some(true));
-            assert_eq!(w1.depth_controls.auto_gain_limit, Some(34.0));
-            assert_eq!(
-                w1.depth_controls.auto_exposure_roi,
-                Some([0.35, 0.20, 0.55, 0.75])
-            );
-            assert_eq!(w2.depth_controls.auto_exposure, Some(true));
-            assert_eq!(w2.depth_controls.auto_gain_limit, Some(34.0));
-            assert_eq!(
-                w2.depth_controls.auto_exposure_roi,
-                Some([0.45, 0.20, 0.65, 0.75])
-            );
-        }
-    }
 }

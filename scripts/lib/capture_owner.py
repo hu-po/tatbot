@@ -150,35 +150,32 @@ class OwnerCameras(list):
         profile, geometry = _frame_profile(attr, depth, color)
         if cam.profile is not None and cam.profile != profile:
             raise ValueError('owner camera profile changed during capture')
-        return (cam, depth, color, dm, frame_number, profile, geometry)
+        return depth, color, dm, frame_number, profile, geometry
 
     def begin_capture(self, count):
         if not 1 <= count <= 255:
             raise ValueError('owner median batch requires 1..255 distinct frames')
-        requested_ns = time.time_ns()
-        deadline = time.monotonic() + 5.0
+        requested_ns, started = time.time_ns(), time.monotonic()
+        deadline = started + 5.0   # with no new frame of a camera still waited for
         self.batch = {'requested_wall_ns': requested_ns, 'unmatched_rgbd_sets': 0,
                       'frames_per_camera': count}
         for cam in self:
             cam.depths.clear()
             cam.records.clear()
-        while any(len(cam.depths) < count for cam in self):
+        while waiting := [cam for cam in self if len(cam.depths) < count]:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError('D405 owner did not supply a fresh complete median batch; '
+                raise TimeoutError('visiond sent no fresh frame in 5 s of '
+                                   f'{", ".join(cam.role for cam in waiting)}; '
                                    f'unmatched RGBD sets: {self.batch["unmatched_rgbd_sets"]}')
             self.reader.socket.settimeout(remaining)
-            frame_set = self.reader.receive()
+            frame_set = self.reader.receive()   # one camera's frames, or several cameras'
             by_serial = _depth_by_serial(frame_set)
-            candidates = []
-            for cam in self:
-                candidate = self._fresh_frame(cam, frame_set, by_serial.get(cam.serial), requested_ns)
-                if candidate is None:
-                    break
-                candidates.append(candidate)
-            if len(candidates) != len(self):
-                continue
-            for cam, depth, color, dm, number, profile, geometry in candidates:
+            for cam in waiting:
+                fresh = self._fresh_frame(cam, frame_set, by_serial.get(cam.serial), requested_ns)
+                if fresh is None:
+                    continue
+                depth, color, dm, number, profile, geometry = fresh
                 cam.profile, cam.intrinsics = profile, geometry
                 cam.units_m = profile['units_m']
                 cam.last_frame = number
@@ -186,4 +183,5 @@ class OwnerCameras(list):
                 cam.color = cv2.cvtColor(color['image'], cv2.COLOR_BGR2RGB)
                 cam.color_metadata = color.get('image_metadata', color['metadata'])
                 cam.records.append({'set_sequence': frame_set['sequence'], 'metadata': dm})
-        self.batch['elapsed_s'] = 5.0 - (deadline - time.monotonic())
+                deadline = time.monotonic() + 5.0
+        self.batch['elapsed_s'] = time.monotonic() - started

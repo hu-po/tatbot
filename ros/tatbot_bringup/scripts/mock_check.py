@@ -12,11 +12,11 @@ against it, then:
   4. a small FollowJointTrajectory goal (0.05 rad on joint1, and back)
      SUCCEEDS, the measured joints moved and end where it ended, and the arm is not latched
      afterwards (JTC SUCCESS alone is not execution: a latched driver holds while the goal
-     "succeeds", every JTC tolerance being unchecked).
+     "succeeds", every JTC tolerance being unchecked);
+  5. the session is still running under this launch.
+The default fixture uses a simulated machine switch with optional observers and keypad disabled.
 Extra NAME:=VALUE arguments override the launch's (later wins), e.g. `hardware:=fake` runs the same
-checks on TatbotArm with its fake SDK. The session's runtime record always goes to the logs
-directory, never beside $TATBOT_REPO, where a deployed workspace keeps its live stack's. It prints one
-JSON line and stops everything it started (process groups, SIGINT then SIGKILL); a check that is killed
+checks on TatbotArm with its fake SDK. It prints one JSON line and stops everything it started (process groups, SIGINT then SIGKILL); a check that is killed
 first leaves nothing running either (scripts/lib/lifeline.py).
 Exit 0 only when every check passed. Needs a sourced workspace holding tatbot_bringup.
 """
@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -35,6 +36,12 @@ from pathlib import Path
 
 RATE_WINDOW_S = 5.0
 RATE_MIN_HZ = 360.0  # 400 Hz within 10 %: the ros2_control_node loop on a loaded dev host
+
+
+def activation_attempts(log: str) -> list:
+    """The controllers each start of the activation client reported, in order: a lost reply restarts it."""
+    starts = re.split(r"activate_controllers: \S+ did not reply \(start \d+ of \d+\)", log)
+    return [re.findall(r"Activated (\w+)", text) for text in starts]
 
 
 def free_port() -> int:
@@ -61,6 +68,7 @@ def stop(proc: subprocess.Popen, sig: int = signal.SIGINT, grace_s: float = 10.0
             return
         deadline = time.monotonic() + wait
         while time.monotonic() < deadline:
+            proc.poll()  # Reap a finished leader so a zombie alone cannot keep the group alive.
             try:
                 os.killpg(proc.pid, 0)
             except ProcessLookupError:
@@ -205,8 +213,21 @@ def checks(arms: list[str], timeout_s: float) -> dict:
     return result
 
 
-def main(argv: list[str]) -> int:
+def mock_config(logs: Path) -> Path:
+    import yaml
+    from tatbot_description import load_stack
 
+    stack = load_stack()
+    stack["keypad"]["port"] = 0
+    for key in ("arm_state", "ultrasound", "rerun"):
+        stack[key]["enabled"] = False
+    stack["overhead_log"]["hz"] = 0
+    path = logs / "mock.yaml"
+    path.write_text(yaml.safe_dump(stack))
+    return path
+
+
+def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="mock_check.py")
     parser.add_argument("--domain", type=int, default=52)
     parser.add_argument("--port", type=int, default=0, help="router port; 0 = a free port")
@@ -221,7 +242,10 @@ def main(argv: list[str]) -> int:
     import tatbot_description  # noqa: F401 - it puts scripts/lib, lifeline's home, on the path
     from ament_index_python.packages import get_package_prefix
     from lifeline import Lifeline
+    from tatbot_contracts.process import interpreter_snapshot
 
+    if not any(arg.startswith("config:=") for arg in ns.launch_args):
+        ns.launch_args.append(f"config:={mock_config(logs)}")
     lifeline = Lifeline(logs / "lifeline.log")   # the router and the launch end with this check, also when it is killed
     env = dict(os.environ, RMW_IMPLEMENTATION="rmw_zenoh_cpp", ROS_DOMAIN_ID=str(ns.domain), **lifeline.env)
     env["ZENOH_CONFIG_OVERRIDE"] = f"connect/endpoints={endpoint};scouting/multicast/enabled=false"
@@ -233,20 +257,25 @@ def main(argv: list[str]) -> int:
     result: dict = {"domain": ns.domain, "port": port, "logs": str(logs)}
     try:
         time.sleep(1.0)
-        # runtime_record last: no extra argument can point it at a live stack's record. rerun:=false before
-        # the caller's arguments: a check never draws into the fleet viewer's standing recording unless asked.
+        # rerun:=false before the caller's arguments: a check never draws into the fleet viewer's standing
+        # recording unless asked.
         launch = start(["ros2", "launch", "tatbot_bringup", "stack.launch.py", "hardware:=mock",
-                        "estop_source:=none", "page_source:=fixed", "touch:=false", "rerun:=false",
-                        *ns.launch_args, f"runtime_record:={logs / 'runtime.json'}"],
+                        "estop_source:=none", "page_source:=fixed", "touch:=false", "rerun:=false", *ns.launch_args],
                        env, logs / "launch.log")
         os.environ.update(env)  # rclpy reads the RMW, domain and zenoh endpoint from here
         result.update(checks(arms, ns.timeout))
+        # Inspect the launched stack while it is alive. The Python test driver
+        # and the private router are separate from this process tree.
+        result["runtime_snapshot"] = interpreter_snapshot(launch.pid)
+        result["session_ok"] = any(row["executable"] == "session" for row in result["runtime_snapshot"]["processes"])
     finally:
         if launch is not None:
             stop(launch)
         stop(router, signal.SIGTERM, 2.0)
         lifeline.cut()
-    for line in (logs / "launch.log").read_text(errors="replace").splitlines():
+    log = (logs / "launch.log").read_text(errors="replace")
+    result["activation_attempts"] = activation_attempts(log)
+    for line in log.splitlines():
         if "ros-stack run " in line:
             result["ros_stack_run"] = line.split("ros-stack run ", 1)[1].split(":", 1)[0]
             break

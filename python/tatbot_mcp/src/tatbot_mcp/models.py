@@ -55,9 +55,11 @@ class ArmSafetySnapshot(BaseModel):
     latched: bool = False
     latch_reason: str = "none"
     controller_error: bool = False
-    landed: bool = True
+    control_box_stop: bool = False   # that error is the red button on the arm's control box, in or since released
+    landed: bool | None = True   # None: the arm's program is off, so nobody knows
     held_over_skin_reason: str | None = None
-    page_visible: bool = True
+    page_visible: bool | None = True   # None: as above
+    overhead_moved: bool = False   # since it was calibrated: a run holds for it as it starts, so the chat starts none
     ready_to_draw: bool = False  # only a computed snapshot says ready
     blockers: list[str] = Field(default_factory=list)   # what stops a drawing
     calibration_blockers: list[str] = Field(default_factory=list)   # what stops a calibration: it needs no stickers
@@ -80,13 +82,14 @@ class TaskSnapshot(BaseModel):
     program: str | None = None
     rehearse: bool = False
     minutes: float = 0.0
-    ops_done: int = 0
+    ops_done: int = 0   # strokes, or a scan's passes: no change of tool and no dip. A resumed run counts the earlier ones too
     ops_total: int | None = None
+    drew: bool = False   # its lines, or part of one, are on the skin: also those of the run it went on with
     step: str | None = None
     held_reason: str | None = None
     error: str | None = None
     not_landed_reason: str | None = None
-    refused: bool = False   # it failed before it did anything it was asked to: declined, not broken
+    refused: bool = False   # it failed before it did anything it was asked to
 
 
 class RobotEvent(BaseModel):
@@ -114,6 +117,8 @@ class LiveState(BaseModel):
     fitted_tool_kind: ToolKind = "unknown"
     faults: list[str] = Field(default_factory=list)
     active_scan: TaskSnapshot | None = None
+    # The arm computer's Wi-Fi link to the ultrasound probe, which is on when joined: known with the arm's software off too.
+    probe_wifi: Literal["joined", "away"] | None = None
     palette: dict[str, str] = Field(default_factory=dict)
     event_cursor: int = 0
     recent_events: list[RobotEvent] = Field(default_factory=list)
@@ -262,6 +267,8 @@ class CalibrationPart(BaseModel):
     state: Literal["due", "current", "blocked"]
     why: str
     minutes: int
+    touches: bool = False   # the tool meets the palette's touch probe
+    moved: bool = False     # the overhead camera no longer stands where its calibration has it
 
 
 class CalibrateResult(BaseModel):
@@ -287,6 +294,7 @@ class CalibrateResult(BaseModel):
     ran_steps: list[str] = Field(default_factory=list)
     skipped_steps: list[str] = Field(default_factory=list)
     checklist: list[str] = Field(default_factory=list)
+    faults: list[str] = Field(default_factory=list)
     fitted_tool: str | None = None
     target: ToolSwapTarget | None = None
     message: str = ""
@@ -332,7 +340,6 @@ class MilestoneResult(BaseModel):
     ok: bool = True
     recorded: str | None = None
     timeline: str = ""
-    warning: str | None = None
     exit_code: int = 0
 
 
@@ -354,6 +361,27 @@ class RigPowerResult(BaseModel):
     rig_asleep: bool = False
     nodes: dict[str, Any] = Field(default_factory=dict)
     notes: list[str] = Field(default_factory=list)
+    message: str = ""
+    exit_code: int = 0
+
+
+class PlaceResult(BaseModel):
+    """Structured output for ``choose_place``: where drawings go from now on."""
+
+    ok: bool = True
+    place: str
+    body_site: str | None = None   # the part of a body it is drawn as; None for the block
+    works_on: Literal["person", "practice"] | None = None
+    spot: str | None = None        # where on it, in words, when one was asked for
+    message: str = ""
+    exit_code: int = 0
+
+
+class SpotResult(BaseModel):
+    """Where on the limb the next drawing or scan goes."""
+
+    ok: bool = True
+    spot: str = ""        # in words, from the middle: "35 mm toward the wrist"
     message: str = ""
     exit_code: int = 0
 

@@ -2,37 +2,37 @@
   <a href="https://tatbot.ai/">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/logos/dark.svg">
-      <img src="docs/logos/light.svg" alt="tatbot" width="200">
+      <img src="docs/logos/light.svg" alt="tatbot" width="220">
     </picture>
   </a>
 </div>
 <div align="center">
-  <a href="https://github.com/hu-po/tatbot/blob/main/LICENSE"><img src="https://img.shields.io/github/license/hu-po/tatbot.svg?v" alt="license"></a>
-  <a href="https://hu-po.github.io/tatbot/"><img src="https://img.shields.io/badge/docs-blue.svg" alt="documentation"></a>
+  <a href="https://github.com/hu-po/tatbot/blob/main/LICENSE"><img src="https://img.shields.io/github/license/hu-po/tatbot.svg?color=6534c7&style=flat" alt="license"></a>
+  <a href="https://hu-po.github.io/tatbot/"><img src="https://img.shields.io/badge/docs-6534c7.svg?style=flat" alt="documentation"></a>
   <a href="https://poly.cam/capture/89a7df7a-9871-493c-aed9-289028c1e38e" target="_blank" rel="noopener noreferrer">
-    <img src="https://img.shields.io/badge/Polycam-v6%20splat-734F96.svg?style=flat" alt="Polycam v6 splat">
+    <img src="https://img.shields.io/badge/Polycam-v6%20splat-14847c.svg?style=flat" alt="Polycam v6 splat">
   </a>
   <a href="https://huggingface.co/tatbot/datasets">
-    <img alt="Datasets" src="https://img.shields.io/badge/HF-Datasets-yellow">
+    <img alt="Datasets" src="https://img.shields.io/badge/HF-Datasets-6534c7.svg?style=flat">
   </a>
   <a href="https://huggingface.co/spaces/tatbot/inkmap">
-    <img alt="Inkmap" src="https://img.shields.io/badge/HF-Inkmap-yellow">
+    <img alt="Inkmap" src="https://img.shields.io/badge/HF-Inkmap-14847c.svg?style=flat">
   </a>
   <br>
   <a href="https://x.com/tatbots">
-    <img src="https://img.shields.io/badge/x.com-%40tatbots-000000.svg?logo=x&logoColor=white&style=flat" alt="X @tatbots">
+    <img src="https://img.shields.io/badge/x.com-%40tatbots-0c1016.svg?logo=x&logoColor=c7b4fb&style=flat" alt="X @tatbots">
   </a>
   <a href="https://www.tiktok.com/@tatbottok">
-    <img src="https://img.shields.io/badge/TikTok-%40tatbottok-000000.svg?logo=tiktok&logoColor=white&style=flat" alt="TikTok @tatbottok">
+    <img src="https://img.shields.io/badge/TikTok-%40tatbottok-0c1016.svg?logo=tiktok&logoColor=c7b4fb&style=flat" alt="TikTok @tatbottok">
   </a>
   <a href="https://www.instagram.com/tatbots/">
-    <img src="https://img.shields.io/badge/Insta-%40tatbots-E4405F.svg?logo=instagram&logoColor=white&style=flat" alt="Instagram @tatbots">
+    <img src="https://img.shields.io/badge/Insta-%40tatbots-0c1016.svg?logo=instagram&logoColor=c7b4fb&style=flat" alt="Instagram @tatbots">
   </a>
   <a href="https://www.youtube.com/@tatbot">
-    <img src="https://img.shields.io/badge/YouTube-%40tatbot-FF0000.svg?logo=youtube&logoColor=white&style=flat" alt="YouTube @tatbot">
+    <img src="https://img.shields.io/badge/YouTube-%40tatbot-0c1016.svg?logo=youtube&logoColor=c7b4fb&style=flat" alt="YouTube @tatbot">
   </a>
   <a href="https://www.linkedin.com/company/tatbot/">
-    <img src="https://img.shields.io/badge/LinkedIn-tatbot-0A66C2.svg?style=flat" alt="LinkedIn tatbot">
+    <img src="https://img.shields.io/badge/LinkedIn-tatbot-0c1016.svg?logo=linkedin&logoColor=c7b4fb&style=flat" alt="LinkedIn tatbot">
   </a>
 </div>
 

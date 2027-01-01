@@ -39,7 +39,7 @@ def _find_repo_root(explicit: str | None) -> Path:
 
 def _build_backend(args: argparse.Namespace, repo: Path):
     if args.backend == "mock":
-        return MockBackend(profile=args.profile)
+        return MockBackend(profile=args.profile, station_dir=Path(args.station_dir) if args.station_dir else None)
     if args.backend == "sim2":
         return Sim2Backend(repo_root=repo, sim_mode=args.sim_mode, sim_node=args.sim_node, profile=args.profile)
     station_dir = Path(args.station_dir) if args.station_dir else None
@@ -88,6 +88,7 @@ def _cmd_ui(args: argparse.Namespace) -> int:
         model_url=args.model_url,
         model=args.model,
         vision_enabled=bool(getattr(args, "vision", False)),
+        turn_guard_enabled=not bool(getattr(args, "no_turn_guard", False)),
         stream=True,
         sim_context=args.sim_context,
     )
@@ -217,7 +218,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         help="Adapter spec (repeatable): oracle, oracle-proactive, claude:<model>, codex:<model>, agy:<model>, "
         "kiosk:<provider or base_url>::<model>, kiosk-sim:<provider or base_url>::<model>, "
-        "kiosk-sim-fast:<base_url>::<model> (append -stream to the adapter name for SSE)",
+        "kiosk-sim-fast:<base_url>::<model> (append -unguarded to disable TurnGuard and/or -stream for SSE)",
     )
     p_eval.add_argument("--suite", action="append", choices=("station", "disruptions", "sim2", "poses", "ultrasound", "heldout", "neck", "visits", "guidance", "phantom"))
     p_eval.add_argument("--seed", type=int, default=7, help="Pose pairing, visit, guidance or phantom seed")
@@ -228,7 +229,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Select a fixed scan site for Sim 2 visits")
     p_eval.add_argument("--sim2-body", help="Select the simulated body for a SonoBench position")
     p_eval.add_argument("--sim2-scans", type=Path, help="Drive Sim 2 for ultrasound visits and record episodes here")
-    p_eval.add_argument("--pose-records", type=Path, help="Directory of recorded Sim 2 batch summaries")
+    p_eval.add_argument("--pose-records", type=Path, help="Directory of recorded Sim 2 run summaries")
     p_eval.add_argument("--case", action="append", help="Restrict to specific case ID(s)")
     p_eval.add_argument("--reps", type=int, default=1)
     p_eval.add_argument("--out", help="JSON output path (required for phantom), or HTML for --phantom-report")
@@ -245,13 +246,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--stt-url", help="OpenAI-compatible speech-to-text endpoint for the talk button (omit: no button)")
     p_ui.add_argument("--stt-model", default="whisper-large-v3-turbo", help="Model ID served at --stt-url")
     p_ui.add_argument("--tts-url", help="OpenAI-compatible text-to-speech endpoint (omit: no spoken answers)")
-    p_ui.add_argument("--tts-voice", default="clear", help="Voice ID served at --tts-url")
+    p_ui.add_argument("--tts-voice", default="am_onyx", help="Voice ID served at --tts-url")
     p_ui.add_argument("--profile", choices=("observe", "station", "sim"), default="station")
     p_ui.add_argument("--backend", choices=("mock", "real", "sim2"), default="mock")
     p_ui.add_argument("--approval", choices=("elicit", "operator", "auto", "deny"), default="elicit")
     p_ui.add_argument("--sim-context", choices=("compact", "fast"),
                       help="Only simulation tools and guide. Fast requests zero temperature and enable_thinking=false.")
     p_ui.add_argument("--vision", action="store_true", help="Forward camera_snapshot images to multimodal VLM endpoints")
+    p_ui.add_argument(
+        "--no-turn-guard",
+        action="store_true",
+        help="Disable client-side regex TurnGuard heuristics (keeps backend interlocks and server approvals)",
+    )
     p_ui.add_argument("--station-dir", help="Optional station data directory for previews and real backend")
     p_ui.add_argument("--sim-mode", choices=("offline_fixture", "live_cli"), default="offline_fixture")
     p_ui.add_argument("--sim-node", help="Optional sim2 owner node when sim-mode=live_cli")

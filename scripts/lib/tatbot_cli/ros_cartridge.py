@@ -214,7 +214,8 @@ def _next_steps(rec, state, measured):
             todo.append(f"tatbot ros calib cartridge: the stored calibration's gauges for {', '.join(stale)} were not "
                         "put back (a fit restores a gauge only while its camera stands where it did)")
     elif state == "carried":
-        todo.append("tatbot ros calib cartridge: the tip across its axis from the palette camera's sweep, then every "
+        todo.append("tatbot ros calib cartridge: the tip across its axis from the palette camera's sweep, or a felt "
+                    "marker's from the touch probe on a palette without a camera, then every "
                     "wrist gauge pinned at it; when it refuses, the step it names")
     else:
         for role, gauge in measured["gauges"].items():

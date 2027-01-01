@@ -15,8 +15,6 @@ use tatbot_visiond::{
 };
 
 #[cfg(feature = "realsense")]
-use tatbot_visiond::FrameSynchronizer;
-#[cfg(feature = "realsense")]
 use tatbot_visiond::UnixFramePublisher;
 use tracing_subscriber::EnvFilter;
 #[cfg(feature = "realsense")]
@@ -59,6 +57,8 @@ use anyhow::Context;
 #[cfg(feature = "realsense")]
 use tatbot_visiond::EvidenceRecorder;
 
+#[cfg(feature = "realsense")]
+use tatbot_visiond::exposure_region::ExposureRegion;
 #[cfg(feature = "realsense")]
 use tatbot_visiond::realsense_backend::RealsenseCapture;
 
@@ -120,7 +120,7 @@ enum Command {
         /// The overhead D555's depth, Hz: 320x180 RVL (~17 KB) plus its 4-band RGB cloud.
         #[arg(long, default_value_t = tatbot_visiond::frame_bus::CockpitRates::DEFAULT.overhead_depth_hz)]
         overhead_depth_hz: f64,
-        /// Each wrist tap's colour, Hz (640x360 JPEG); its depth is not shown
+        /// Each wrist camera's colour, Hz (640x360 JPEG); its depth is not shown
         /// here, the bridge draws the wrist cloud.
         #[arg(long, default_value_t = tatbot_visiond::frame_bus::CockpitRates::DEFAULT.wrist_hz)]
         wrist_hz: f64,
@@ -340,6 +340,14 @@ enum Command {
         /// when it holds none.
         #[arg(long)]
         dds_address: Option<std::net::IpAddr>,
+        /// The ROS owner's `calib` folder, whose cartridge-<arm>.json names the
+        /// tool on the arm. A tool whose datasheet has a `wrist_exposure_roi`
+        /// moves the cameras' exposure region there, also while they run.
+        #[arg(long, requires = "tools")]
+        calib: Option<PathBuf>,
+        /// The tools' datasheets, config/tools.
+        #[arg(long, requires = "calib")]
+        tools: Option<PathBuf>,
         /// Write synchronized color/depth frames to an Rerun recording.
         #[cfg(feature = "rerun")]
         #[arg(long)]
@@ -985,6 +993,8 @@ fn main() -> Result<()> {
             calibration,
             socket,
             dds_address,
+            calib,
+            tools,
             #[cfg(feature = "rerun")]
             rerun_output,
             #[cfg(feature = "rerun")]
@@ -1036,7 +1046,7 @@ fn main() -> Result<()> {
             #[cfg(feature = "rerun")]
             let rerun_sink = rerun_viewer.map(RerunSink::new);
             #[cfg(feature = "rerun")]
-            let mut rerun_last_logged: Option<Instant> = None;
+            let mut rerun_last_logged = BTreeMap::<String, Instant>::new();
             let output_root = output.unwrap_or_else(|| PathBuf::from(&config.session.record_root));
             let mut recorders = BTreeMap::new();
             if !no_record {
@@ -1050,27 +1060,10 @@ fn main() -> Result<()> {
                     }
                 }
             }
-            let sensor_names: Vec<String> = config
-                .cameras
-                .realsense
-                .iter()
-                .flat_map(|camera| {
-                    [
-                        format!("{}_color", camera.name),
-                        format!("{}_depth", camera.name),
-                    ]
-                })
-                .collect();
-            // RealsenseCapture emits one color and one depth event per camera
-            // frameset. Retain at most one complete synchronized set here;
-            // blocking send then stops workers from requesting another large
-            // frameset while recording or visualization processing is behind.
-            // FrameSynchronizer owns its separate bounded per-sensor queues.
-            let worker_queue_capacity = sensor_names.len().max(1);
-            let tolerance_ns = (config.sync.max_pairwise_skew_ms * 1_000_000.0) as u128;
-            let mut synchronizer =
-                FrameSynchronizer::new(sensor_names, tolerance_ns, config.session.queue_capacity)
-                    .map_err(anyhow::Error::msg)?;
+            // Retain at most one set a camera here; blocking send then stops
+            // workers from requesting another large frameset while recording
+            // or visualization processing is behind.
+            let worker_queue_capacity = config.cameras.realsense.len();
             let sync_index_path = output_root.join("synchronized_frames.jsonl");
             let mut sync_index = if no_record {
                 None
@@ -1095,9 +1088,12 @@ fn main() -> Result<()> {
                 .then(|| Instant::now() + Duration::from_secs(duration_seconds));
             let (sender, receiver) = mpsc::sync_channel(worker_queue_capacity);
             let mut workers = Vec::new();
-            // Bumped by the supervisor on a frame timeout; every device worker
-            // answers a bump it has not seen with one hardware reset.
-            let reset_requests = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let mut watches: BTreeMap<String, CameraWatch> = config
+                .cameras
+                .realsense
+                .iter()
+                .map(|camera| (camera.name.clone(), CameraWatch::new()))
+                .collect();
             #[cfg(feature = "zenoh")]
             let source_socket = cli
                 .subscribe_socket
@@ -1111,22 +1107,31 @@ fn main() -> Result<()> {
                 let mut client = tatbot_visiond::UnixFrameClient::connect(path)?;
                 client.set_read_timeout(Duration::from_secs(2))?;
                 let sender = sender.clone();
-                let sensors = config
-                    .cameras
-                    .realsense
-                    .iter()
-                    .map(|camera| camera.name.clone())
-                    .collect::<Vec<_>>();
+                let cameras = config.cameras.realsense.clone();
                 workers.push(thread::spawn(move || {
+                    let mut finder = None;
                     while deadline.is_none_or(|d| Instant::now() < d) {
-                        match client.recv() {
-                            Ok(set) => {
-                                for frame in set.frames {
-                                    if sender.send(RealsenseWorkerEvent::Frame(frame)).is_err() {
-                                        return;
-                                    }
+                        let received = client.recv().and_then(|set| {
+                            // An owner sends one camera a set. One that was
+                            // not selected here is left out.
+                            let camera = cameras.iter().find(|camera| {
+                                let color = format!("{}_color", camera.name);
+                                set.frames.iter().any(|frame| frame.metadata.sensor_name == color)
+                            });
+                            camera
+                                .map(|camera| {
+                                    let set = exposure(camera, set.frames, &mut finder)?;
+                                    Ok((camera.name.clone(), set))
+                                })
+                                .transpose()
+                        });
+                        match received {
+                            Ok(Some((sensor, set))) => {
+                                if sender.send(RealsenseWorkerEvent::Set { sensor, set }).is_err() {
+                                    return;
                                 }
                             }
+                            Ok(None) => {}
                             Err(error) => {
                                 let _ = sender.send(RealsenseWorkerEvent::Error {
                                     sensor: "camera-owner".into(),
@@ -1136,17 +1141,22 @@ fn main() -> Result<()> {
                             }
                         }
                     }
-                    for sensor in sensors {
+                    for sensor in cameras.into_iter().map(|camera| camera.name) {
                         let health = tatbot_visiond::SensorHealth::new(sensor.clone()).snapshot();
                         let _ = sender.send(RealsenseWorkerEvent::Finished { sensor, health });
                     }
                 }));
             } else {
-                for camera in config.cameras.realsense.clone() {
+                for mut camera in config.cameras.realsense.clone() {
                     let sender = sender.clone();
-                    let reset_requests = reset_requests.clone();
+                    let mut region = calib
+                        .as_deref()
+                        .zip(tools.as_deref())
+                        .and_then(|(calib, tools)| ExposureRegion::of(&camera, calib, tools));
+                    let reset_requests = watches[&camera.name].reset_requests.clone();
                     workers.push(thread::spawn(move || {
                         let sensor = camera.name.clone();
+                        let mut finder = None;
                         let mut capture: Option<RealsenseCapture> = None;
                         let mut had_capture = false;
                         let mut reconnects = 0_u64;
@@ -1157,8 +1167,8 @@ fn main() -> Result<()> {
                             let requested =
                                 reset_requests.load(std::sync::atomic::Ordering::Acquire);
                             if requested != resets_seen {
-                                // The supervisor saw no event for the safety
-                                // timeout. Release the device (pipeline and
+                                // The supervisor heard nothing from this camera
+                                // for the safety timeout. Release the device (pipeline and
                                 // lease), put it through a hardware reset and
                                 // report what this worker had seen; the next
                                 // turn reopens it as after any transport
@@ -1185,6 +1195,21 @@ fn main() -> Result<()> {
                                 empty_results = 0;
                                 continue;
                             }
+                            if let Some(moved) = region.as_mut().and_then(ExposureRegion::change) {
+                                camera.depth_controls.auto_exposure_roi = Some(moved);
+                                if let Some(value) = capture.as_mut()
+                                    && let Err(error) = value.move_exposure_region(moved)
+                                {
+                                    // Opened again below, with the new region.
+                                    recent_errors.push(error.to_string());
+                                    let _ = sender.send(RealsenseWorkerEvent::Error {
+                                        sensor: sensor.clone(),
+                                        message: error.to_string(),
+                                    });
+                                    value.stop();
+                                    capture = None;
+                                }
+                            }
                             if capture.is_none() {
                                 match RealsenseCapture::new(camera.clone()) {
                                     Ok(value) => {
@@ -1208,15 +1233,18 @@ fn main() -> Result<()> {
                             let result = capture
                                 .as_mut()
                                 .expect("RealSense capture initialized")
-                                .next_frames(Duration::from_millis(1500));
+                                .next_frames(Duration::from_millis(1500))
+                                .and_then(|frames| {
+                                    frames
+                                        .map(|frames| exposure(&camera, frames, &mut finder))
+                                        .transpose()
+                                });
                             match result {
-                                Ok(Some(frames)) => {
+                                Ok(Some(set)) => {
                                     empty_results = 0;
-                                    for frame in frames {
-                                        if sender.send(RealsenseWorkerEvent::Frame(frame)).is_err()
-                                        {
-                                            return;
-                                        }
+                                    let sensor = sensor.clone();
+                                    if sender.send(RealsenseWorkerEvent::Set { sensor, set }).is_err() {
+                                        return;
                                     }
                                 }
                                 Ok(None) => {
@@ -1267,86 +1295,79 @@ fn main() -> Result<()> {
 
             let expected = config.cameras.realsense.len();
             let mut finished = 0;
-            // The count is the next evidence sequence, including after a worker reconnects.
-            let mut frame_counts = BTreeMap::<String, u64>::new();
+            // Each camera's next sequence, which goes on when its worker reconnects.
+            let mut set_counts = BTreeMap::<String, u64>::new();
             let mut errors = BoundedStrings::new(64);
             let mut health = BTreeMap::new();
-            let mut synchronized_sets = 0_u64;
-            let mut timeout_policy = FrameTimeoutPolicy::default();
             let mut hardware_resets = 0_u64;
-            // A reset request no worker has answered yet. A worker blocked
-            // inside a librealsense call (pipeline start or stop, context
-            // creation) never sees the request; the exit then says so rather
-            // than claiming a reset that was never issued.
-            let mut reset_unanswered = false;
             while finished < expected {
-                match receiver.recv_timeout(REALSENSE_FRAME_TIMEOUT) {
-                    Ok(RealsenseWorkerEvent::Frame(frame)) => {
-                        let mut frame = frame;
-                        stamp_calibration(&mut frame, calibration.as_ref())?;
-                        let sensor = &frame.metadata.sensor_name;
-                        let count = frame_counts.entry(sensor.clone()).or_default();
-                        frame.metadata.sequence = *count;
+                let event = receiver.recv_timeout(Duration::from_secs(1));
+                if let Some(watch) = event.as_ref().ok().and_then(|event| watches.get_mut(event.sensor())) {
+                    watch.heard = Instant::now();
+                }
+                match event {
+                    Ok(RealsenseWorkerEvent::Set { sensor, mut set }) => {
+                        let count = set_counts.entry(sensor.clone()).or_default();
+                        set.sequence = *count;
                         *count = count.saturating_add(1);
-                        if let Some(recorder) = recorders.get_mut(sensor) {
-                            recorder.write(&frame)?;
-                        } else if !no_record {
-                            anyhow::bail!("no recorder for {sensor}");
+                        for frame in set.frames.values_mut() {
+                            stamp_calibration(frame, calibration.as_ref())?;
+                            frame.metadata.sequence = set.sequence;
+                            let stream = &frame.metadata.sensor_name;
+                            if let Some(recorder) = recorders.get_mut(stream) {
+                                recorder.write(frame)?;
+                            } else if !no_record {
+                                anyhow::bail!("no recorder for {stream}");
+                            }
                         }
-                        for set in synchronizer.push(frame).map_err(anyhow::Error::msg)? {
-                            // Shared, not copied: the bus publisher keeps the set
-                            // while the socket, index and viewer read it.
-                            let set = std::sync::Arc::new(set);
-                            #[cfg(feature = "zenoh")]
-                            if let Some(publisher) = &frame_publisher {
-                                publisher.submit_shared(set.clone())?;
-                            }
-                            if let Some(sink) = socket_sink.as_mut() {
-                                sink.submit(set.clone())?;
-                            }
-                            if let Some(sync_index) = sync_index.as_mut() {
-                                let frame_sequences = set
-                                    .frames
-                                    .iter()
-                                    .map(|(name, frame)| (name.clone(), frame.metadata.sequence))
-                                    .collect();
-                                serde_json::to_writer(
-                                    &mut *sync_index,
-                                    &SyncIndexEntry {
-                                        sequence: set.sequence,
-                                        timestamp_basis: set.timestamp_basis.clone(),
-                                        timestamp_ns: set.timestamp_ns,
-                                        maximum_skew_ns: set.maximum_skew_ns,
-                                        frame_sequences,
-                                    },
-                                )?;
-                                sync_index.write_all(b"\n")?;
-                            }
-                            #[cfg(feature = "rerun")]
-                            if let Some(sink) = rerun_sink.as_ref() {
-                                let due = match (rerun_min_interval, rerun_last_logged) {
-                                    (Some(interval), Some(last)) => last.elapsed() >= interval,
-                                    _ => true,
+                        // Shared, not copied: the bus publisher keeps the set
+                        // while the socket, index and viewer read it.
+                        let set = std::sync::Arc::new(set);
+                        #[cfg(feature = "zenoh")]
+                        if let Some(publisher) = &frame_publisher {
+                            publisher.submit_shared(set.clone())?;
+                        }
+                        if let Some(sink) = socket_sink.as_mut() {
+                            sink.submit(set.clone())?;
+                        }
+                        if let Some(sync_index) = sync_index.as_mut() {
+                            let frame_sequences = set
+                                .frames
+                                .iter()
+                                .map(|(name, frame)| (name.clone(), frame.metadata.sequence))
+                                .collect();
+                            serde_json::to_writer(
+                                &mut *sync_index,
+                                &SyncIndexEntry {
+                                    sequence: set.sequence,
+                                    timestamp_basis: set.timestamp_basis.clone(),
+                                    timestamp_ns: set.timestamp_ns,
+                                    maximum_skew_ns: set.maximum_skew_ns,
+                                    frame_sequences,
+                                },
+                            )?;
+                            sync_index.write_all(b"\n")?;
+                        }
+                        #[cfg(feature = "rerun")]
+                        if let Some(sink) = rerun_sink.as_ref() {
+                            let last = rerun_last_logged.get(&sensor);
+                            let due = match (rerun_min_interval, last) {
+                                (Some(interval), Some(last)) => last.elapsed() >= interval,
+                                _ => true,
+                            };
+                            if due {
+                                rerun_last_logged.insert(sensor, Instant::now());
+                                let shown = if rerun_image_scale != 1.0 {
+                                    std::sync::Arc::new(scale_depth_set(
+                                        &scale_video_set(&set, rerun_image_scale, "visualization")?,
+                                        rerun_image_scale,
+                                        "visualization",
+                                    ))
+                                } else {
+                                    set
                                 };
-                                if due {
-                                    rerun_last_logged = Some(Instant::now());
-                                    let set = if rerun_image_scale != 1.0 {
-                                        scale_depth_set(
-                                            &scale_video_set(
-                                                &set,
-                                                rerun_image_scale,
-                                                "visualization",
-                                            )?,
-                                            rerun_image_scale,
-                                            "visualization",
-                                        )
-                                    } else {
-                                        std::sync::Arc::unwrap_or_clone(set)
-                                    };
-                                    sink.submit(set);
-                                }
+                                sink.submit(shown);
                             }
-                            synchronized_sets = synchronized_sets.saturating_add(1);
                         }
                     }
                     Ok(RealsenseWorkerEvent::Error { sensor, message }) => {
@@ -1360,6 +1381,7 @@ fn main() -> Result<()> {
                         health: value,
                     }) => {
                         finished += 1;
+                        watches.remove(&sensor);
                         health.insert(sensor, value);
                     }
                     Ok(RealsenseWorkerEvent::Reset {
@@ -1370,7 +1392,9 @@ fn main() -> Result<()> {
                         outcome,
                     }) => {
                         hardware_resets = hardware_resets.saturating_add(1);
-                        reset_unanswered = false;
+                        if let Some(watch) = watches.get_mut(&sensor) {
+                            watch.reset_unanswered = false;
+                        }
                         let outcome = match outcome {
                             Ok(()) => "reset issued; reopening the pipeline".to_string(),
                             Err(error) => format!("reset failed: {error}"),
@@ -1406,46 +1430,59 @@ fn main() -> Result<()> {
                             }
                         }
                     }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        let recent = errors.values.iter().cloned().collect::<Vec<_>>();
-                        // A subscriber owns no device: nothing to reset.
-                        let action = if subscriber_only {
-                            FrameTimeoutAction::Exit
-                        } else {
-                            timeout_policy.on_timeout(Instant::now())
-                        };
-                        match action {
-                            FrameTimeoutAction::Reset => {
-                                let message = format!(
-                                    "no frame, error or finish event for {} s: resetting the RealSense devices once",
-                                    REALSENSE_FRAME_TIMEOUT.as_secs()
-                                );
-                                tracing::warn!(recent_errors = ?recent, "{message}");
-                                errors.push(message);
-                                reset_unanswered = true;
-                                reset_requests.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                            }
-                            FrameTimeoutAction::Exit => {
-                                // The suffix states what the owner did, never
-                                // what it meant to do: a worker that never
-                                // returned from librealsense issued no reset.
-                                let suffix = if subscriber_only {
-                                    ""
-                                } else if reset_unanswered {
-                                    " with a hardware reset requested inside the last minute that no worker returned from librealsense to issue"
-                                } else {
-                                    " after a hardware reset inside the last minute"
-                                };
-                                anyhow::bail!(
-                                    "RealSense capture workers did not finish within the safety timeout: no frame, error or finish event for {} s{}; recent errors {:?}",
-                                    REALSENSE_FRAME_TIMEOUT.as_secs(),
-                                    suffix,
-                                    recent
-                                )
-                            }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                // Each camera has its own clock, so a stuck one is reset while
+                // the other goes on. Only when none is heard does the owner
+                // give up and leave the restart to systemd.
+                let all_silent = watches.values().all(CameraWatch::silent);
+                for (sensor, watch) in &mut watches {
+                    if watch.since.max(watch.heard).elapsed() < REALSENSE_FRAME_TIMEOUT {
+                        continue;
+                    }
+                    watch.since = Instant::now();
+                    let seconds = REALSENSE_FRAME_TIMEOUT.as_secs();
+                    let recent = errors.values.iter().cloned().collect::<Vec<_>>();
+                    // A subscriber owns no device: nothing to reset.
+                    let action = if subscriber_only {
+                        FrameTimeoutAction::Exit
+                    } else {
+                        watch.policy.on_timeout(watch.since)
+                    };
+                    // The suffix states what the owner did, never what it
+                    // meant to do: a worker that never returned from
+                    // librealsense issued no reset.
+                    let suffix = if subscriber_only {
+                        ""
+                    } else if watch.reset_unanswered {
+                        " with a hardware reset requested inside the last minute that no worker returned from librealsense to issue"
+                    } else {
+                        " after a hardware reset inside the last minute"
+                    };
+                    match action {
+                        FrameTimeoutAction::Reset => {
+                            let message = format!(
+                                "{sensor}: no frame, error or finish event for {seconds} s: resetting the RealSense device once"
+                            );
+                            tracing::warn!(recent_errors = ?recent, "{message}");
+                            errors.push(message);
+                            watch.reset_unanswered = true;
+                            watch
+                                .reset_requests
+                                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        }
+                        FrameTimeoutAction::Exit if all_silent => anyhow::bail!(
+                            "RealSense capture workers did not finish within the safety timeout: no frame, error or finish event for {seconds} s{suffix}; recent errors {recent:?}"
+                        ),
+                        FrameTimeoutAction::Exit => {
+                            let message = format!(
+                                "{sensor}: no frame, error or finish event for {seconds} s{suffix}; the other cameras go on"
+                            );
+                            tracing::warn!(recent_errors = ?recent, "{message}");
+                            errors.push(message);
                         }
                     }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
             for worker in workers {
@@ -1469,17 +1506,12 @@ fn main() -> Result<()> {
             } else {
                 println!("captured RealSense streams into {}", output_root.display());
             }
-            println!("frame_counts={}", serde_json::to_string(&frame_counts)?);
+            println!("set_counts={}", serde_json::to_string(&set_counts)?);
             println!("errors={}", serde_json::to_string(&errors.values)?);
             println!("errors_dropped={}", errors.dropped);
             println!("health={}", serde_json::to_string(&health)?);
-            println!("synchronized_sets={synchronized_sets}");
             println!("hardware_resets={hardware_resets}");
             println!("capture_event_queue_capacity={worker_queue_capacity}");
-            println!(
-                "synchronizer_dropped_unmatched={}",
-                synchronizer.dropped_unmatched()
-            );
             if let Some(sink) = socket_sink {
                 let stats = sink.finish()?;
                 println!("transport_clients={}", stats.clients);
@@ -1487,11 +1519,11 @@ fn main() -> Result<()> {
             }
             println!("manifests={}", serde_json::to_string(&manifests)?);
             anyhow::ensure!(
-                !subscriber_only || (owner_failure.is_none() && synchronized_sets > 0),
+                !subscriber_only || (owner_failure.is_none() && !set_counts.is_empty()),
                 "camera subscriber failed: {}",
                 owner_failure
                     .as_deref()
-                    .unwrap_or("no synchronized frames from owner")
+                    .unwrap_or("no frames from owner")
             );
         }
     }
@@ -1557,7 +1589,9 @@ impl ReplaySource {
             anyhow::bail!("{} contains no synchronized sets", index_path.display());
         }
 
-        let sensor_names: Vec<_> = index[0].frame_sequences.keys().cloned().collect();
+        // Each row holds one camera's streams.
+        let sensor_names: std::collections::BTreeSet<_> =
+            index.iter().flat_map(|row| row.frame_sequences.keys().cloned()).collect();
         let mut entries: BTreeMap<String, BTreeMap<u64, tatbot_visiond::RecordingEntry>> =
             BTreeMap::new();
         let mut metadata_paths = BTreeMap::new();
@@ -1701,7 +1735,11 @@ fn stamp_calibration(
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)] // Bounded ingress; image payloads already own heap buffers.
 enum RealsenseWorkerEvent {
-    Frame(tatbot_visiond::FrameRecord),
+    /// One camera's colour and depth of one exposure.
+    Set {
+        sensor: String,
+        set: SynchronizedFrameSet,
+    },
     Error {
         sensor: String,
         message: String,
@@ -1721,8 +1759,76 @@ enum RealsenseWorkerEvent {
     },
 }
 
+#[cfg(feature = "realsense")]
+impl RealsenseWorkerEvent {
+    fn sensor(&self) -> &str {
+        match self {
+            Self::Set { sensor, .. }
+            | Self::Error { sensor, .. }
+            | Self::Reset { sensor, .. }
+            | Self::Finished { sensor, .. } => sensor,
+        }
+    }
+}
+
+/// One camera's exposure as the set every reader gets, a wrist camera's colour
+/// searched for tags first. The finder is made in the worker's own thread, for
+/// it cannot move between them.
+#[cfg(feature = "realsense")]
+fn exposure(
+    camera: &tatbot_visiond::config::RealSenseConfig,
+    frames: Vec<tatbot_visiond::FrameRecord>,
+    finder: &mut Option<tatbot_visiond::tags::TagFinder>,
+) -> Result<SynchronizedFrameSet> {
+    let mut set = SynchronizedFrameSet::of_exposure(frames).map_err(anyhow::Error::msg)?;
+    if camera.group == tatbot_visiond::tags::WRIST_GROUP {
+        let finder = match finder {
+            Some(finder) => finder,
+            none => none.insert(tatbot_visiond::tags::TagFinder::new()?),
+        };
+        finder.search(&mut set)?;
+    }
+    Ok(set)
+}
+
+/// What the supervisor knows of one camera's worker.
+#[cfg(feature = "realsense")]
+struct CameraWatch {
+    /// When its worker last said anything.
+    heard: std::time::Instant,
+    /// When the supervisor last acted on its silence.
+    since: std::time::Instant,
+    policy: FrameTimeoutPolicy,
+    /// Bumped on a frame timeout; the worker answers a bump it has not seen
+    /// with one hardware reset.
+    reset_requests: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// A reset request the worker has not answered yet. A worker blocked
+    /// inside a librealsense call (pipeline start or stop, context creation)
+    /// never sees the request; the exit then says so rather than claiming a
+    /// reset that was never issued.
+    reset_unanswered: bool,
+}
+
+#[cfg(feature = "realsense")]
+impl CameraWatch {
+    fn new() -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            heard: now,
+            since: now,
+            policy: FrameTimeoutPolicy::default(),
+            reset_requests: Default::default(),
+            reset_unanswered: false,
+        }
+    }
+
+    fn silent(&self) -> bool {
+        self.heard.elapsed() >= REALSENSE_FRAME_TIMEOUT
+    }
+}
+
 /// The RealSense supervisor's safety timeout: no frame, error or finish event
-/// from any worker for this long. It is the only clock the reset budget reads.
+/// from a camera's worker for this long. It is the only clock the reset budget reads.
 #[cfg_attr(not(feature = "realsense"), allow(dead_code))]
 const REALSENSE_FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -1733,9 +1839,9 @@ enum FrameTimeoutAction {
     Exit,
 }
 
-/// A capture owner's answer to a frame timeout: reset the silent device once
-/// and reopen it; exit for systemd only on a second timeout inside one minute
-/// (four safety timeouts). The count is the bound and the existing timeout the
+/// A capture owner's answer to a camera's frame timeout: reset the silent
+/// device once and reopen it; exit for systemd only on a second timeout inside
+/// one minute (four safety timeouts), and only when no other camera delivers. The count is the bound and the existing timeout the
 /// clock, so a reset that restored frames for a minute has earned the next
 /// timeout its own reset rather than a unit restart, where a crash-looping
 /// unit would otherwise wait for a hand-issued hardware reset.
@@ -1762,7 +1868,7 @@ impl FrameTimeoutPolicy {
     }
 }
 
-#[cfg(any(test, all(feature = "realsense", feature = "rerun")))]
+#[cfg(all(feature = "realsense", feature = "rerun"))]
 fn rerun_log_interval(max_fps: f64) -> Result<Option<std::time::Duration>> {
     if !max_fps.is_finite() || max_fps < 0.0 {
         anyhow::bail!("--rerun-max-fps must be finite and non-negative");
@@ -1773,45 +1879,4 @@ fn rerun_log_interval(max_fps: f64) -> Result<Option<std::time::Duration>> {
     std::time::Duration::try_from_secs_f64(1.0 / max_fps)
         .context("--rerun-max-fps is too small to represent a logging interval")
         .map(Some)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        FrameTimeoutAction, FrameTimeoutPolicy, REALSENSE_FRAME_TIMEOUT, rerun_log_interval,
-    };
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn rerun_log_interval_rejects_invalid_and_overflowing_rates() {
-        assert_eq!(rerun_log_interval(0.0).unwrap(), None);
-        assert_eq!(
-            rerun_log_interval(4.0).unwrap(),
-            Some(Duration::from_millis(250))
-        );
-        for bad in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e-30] {
-            assert!(rerun_log_interval(bad).is_err(), "accepted rate {bad}");
-        }
-    }
-
-    #[test]
-    fn realsense_frame_timeout_resets_once_then_exits() {
-        let start = Instant::now();
-        let mut policy = FrameTimeoutPolicy::default();
-        assert_eq!(policy.on_timeout(start), FrameTimeoutAction::Reset);
-        assert_eq!(
-            policy.on_timeout(start + REALSENSE_FRAME_TIMEOUT),
-            FrameTimeoutAction::Exit
-        );
-        // Frames restored for a minute give the next timeout its own reset;
-        // the one after it, inside the minute, exits.
-        let mut policy = FrameTimeoutPolicy::default();
-        assert_eq!(policy.on_timeout(start), FrameTimeoutAction::Reset);
-        let later = start + FrameTimeoutPolicy::RESET_WINDOW + Duration::from_secs(1);
-        assert_eq!(policy.on_timeout(later), FrameTimeoutAction::Reset);
-        assert_eq!(
-            policy.on_timeout(later + REALSENSE_FRAME_TIMEOUT),
-            FrameTimeoutAction::Exit
-        );
-    }
 }

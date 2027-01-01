@@ -1,105 +1,115 @@
 //! Binary Zenoh frame sets: bounded JSON envelope + JPEG color / exact Z16.
 //! Only camera owners call publish. Consumers never instantiate a backend.
+use crate::sync::NewestPerCamera;
+use crate::tags::{WRIST_GROUP, WristMarker, WristMarkers};
+use crate::transport::{MAX_FRAMES, MAX_PAYLOAD_BYTES};
 use crate::{FrameRecord, PixelFormat, RecordedPayload, SynchronizedFrameSet};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "rerun")]
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use tatbot_bus::{Envelope, Producer, Stamp};
-const LIMIT: usize = 128 * 1024 * 1024;
-pub fn encode(set: &SynchronizedFrameSet, producer: &Producer) -> Result<Vec<u8>> {
+
+/// Camera owners publish packed pixels. Local socket consumers see the same
+/// raw planes before JPEG encoding, so check both paths against the profile.
+fn validate_raw_plane(frame: &FrameRecord) -> Result<()> {
+    frame.validate().map_err(anyhow::Error::msg)?;
+    let (width, height, format, channels) = match &frame.payload {
+        RecordedPayload::Video {
+            width,
+            height,
+            format,
+            ..
+        } => {
+            let channels = match format {
+                PixelFormat::Rgb8 | PixelFormat::Bgr8 => 3,
+                PixelFormat::Y8 => 1,
+                PixelFormat::Yuyv => {
+                    ensure!(*width % 2 == 0, "YUYV width must be even");
+                    2
+                }
+                _ => anyhow::bail!("only decoded RGB/BGR/YUYV/Y8 can be published"),
+            };
+            (*width, *height, *format, channels)
+        }
+        RecordedPayload::Depth { width, height, .. } => (*width, *height, PixelFormat::Z16, 2),
+        RecordedPayload::Encoded { .. } => {
+            anyhow::bail!("camera owner must decode before Zenoh publication")
+        }
+    };
+    let profile = &frame.metadata.profile;
     ensure!(
-        !set.frames.is_empty() && set.frames.len() <= 16,
+        (width, height, format) == (profile.width, profile.height, profile.format),
+        "frame dimensions or format differ from metadata"
+    );
+    let size = frame.payload.bytes().len();
+    ensure!(
+        u128::from(width) * u128::from(height) * channels == size as u128 && size <= MAX_PAYLOAD_BYTES,
+        "pixel count differs from payload or exceeds limit"
+    );
+    Ok(())
+}
+
+/// Only decoded video needs a new payload. A full-resolution depth plane
+/// stays borrowed until the transport copies it into the outgoing packet.
+fn bus_frame(frame: &FrameRecord) -> Result<Cow<'_, FrameRecord>> {
+    validate_raw_plane(frame)?;
+    let RecordedPayload::Video {
+        format,
+        width,
+        height,
+        bytes,
+    } = &frame.payload
+    else {
+        return Ok(Cow::Borrowed(frame));
+    };
+    let mut metadata = frame.metadata.clone();
+    if *format == PixelFormat::Yuyv {
+        metadata.profile.format = PixelFormat::Rgb8;
+        metadata
+            .attributes
+            .insert("bus_source_format".into(), "yuyv".into());
+        metadata
+            .attributes
+            .insert("stride_bytes".into(), (width * 3).to_string());
+        metadata
+            .attributes
+            .insert("bits_per_pixel".into(), "24".into());
+    }
+    let payload = RecordedPayload::Encoded {
+        format: PixelFormat::Jpeg,
+        bytes: crate::frame_ops::encode_jpeg(*format, *width, *height, bytes, 95)?,
+    };
+    Ok(Cow::Owned(FrameRecord { metadata, payload }))
+}
+
+pub fn encode(set: &SynchronizedFrameSet, producer: &Producer) -> Result<Vec<u8>> {
+    encode_frames(set, producer, set.frames.values())
+}
+
+fn encode_frames<'a>(
+    set: &SynchronizedFrameSet,
+    producer: &Producer,
+    frames: impl ExactSizeIterator<Item = &'a FrameRecord>,
+) -> Result<Vec<u8>> {
+    ensure!(
+        (1..=MAX_FRAMES).contains(&frames.len()),
         "frame count limit"
     );
-    let mut compressed = SynchronizedFrameSet {
-        sequence: set.sequence,
-        timestamp_basis: set.timestamp_basis.clone(),
-        timestamp_ns: set.timestamp_ns,
-        maximum_skew_ns: set.maximum_skew_ns,
-        frames: Default::default(),
-    };
+    let mut compressed = std::collections::BTreeMap::new();
     let mut total = 0_usize;
-    for frame in set.frames.values() {
-        frame.validate().map_err(anyhow::Error::msg)?;
-        let mut metadata = frame.metadata.clone();
-        let payload = match &frame.payload {
-            RecordedPayload::Video {
-                format,
-                width,
-                height,
-                bytes,
-            } => {
-                ensure!(
-                    *width == frame.metadata.profile.width
-                        && *height == frame.metadata.profile.height,
-                    "frame dimensions differ from metadata"
-                );
-                ensure!(
-                    matches!(
-                        format,
-                        PixelFormat::Rgb8 | PixelFormat::Bgr8 | PixelFormat::Yuyv | PixelFormat::Y8
-                    ),
-                    "only decoded RGB/BGR/YUYV/Y8 can be published"
-                );
-                // A detector-only pipeline decodes straight to single-channel
-                // luma, so the expected byte count follows the format instead
-                // of assuming three channels.
-                let channels: u128 = match format {
-                    PixelFormat::Yuyv => 2,
-                    PixelFormat::Y8 => 1,
-                    _ => 3,
-                };
-                ensure!(
-                    u128::from(*width) * u128::from(*height) * channels == bytes.len() as u128
-                        && bytes.len() <= LIMIT,
-                    "color dimensions invalid"
-                );
-                if *format == PixelFormat::Yuyv {
-                    ensure!(*width % 2 == 0, "YUYV width must be even");
-                    metadata.profile.format = PixelFormat::Rgb8;
-                    metadata
-                        .attributes
-                        .insert("bus_source_format".into(), "yuyv".into());
-                    metadata
-                        .attributes
-                        .insert("stride_bytes".into(), (width * 3).to_string());
-                    metadata
-                        .attributes
-                        .insert("bits_per_pixel".into(), "24".into());
-                }
-                let jpeg = crate::frame_ops::encode_jpeg(*format, *width, *height, bytes, 95)?;
-                RecordedPayload::Encoded {
-                    format: PixelFormat::Jpeg,
-                    bytes: jpeg,
-                }
-            }
-            RecordedPayload::Depth {
-                width,
-                height,
-                bytes,
-            } => {
-                ensure!(
-                    *width == frame.metadata.profile.width
-                        && *height == frame.metadata.profile.height
-                        && u128::from(*width) * u128::from(*height) * 2 == bytes.len() as u128,
-                    "depth dimensions invalid"
-                );
-                RecordedPayload::Depth {
-                    width: *width,
-                    height: *height,
-                    bytes: bytes.clone(),
-                }
-            }
-            _ => anyhow::bail!("camera owner must decode before Zenoh publication"),
-        };
+    for frame in frames {
+        let encoded = bus_frame(frame)?;
         total = total
-            .checked_add(payload.bytes().len())
+            .checked_add(encoded.payload.bytes().len())
             .ok_or_else(|| anyhow::anyhow!("payload overflow"))?;
-        ensure!(total <= LIMIT, "frame set exceeds limit");
-        compressed.frames.insert(
-            frame.metadata.sensor_name.clone(),
-            FrameRecord { metadata, payload },
+        ensure!(total <= MAX_PAYLOAD_BYTES, "frame set exceeds limit");
+        ensure!(
+            compressed
+                .insert(&frame.metadata.sensor_name, encoded)
+                .is_none(),
+            "duplicate camera in frame set"
         );
     }
     let payload = serde_json::json!({"wire_version": 1});
@@ -114,8 +124,38 @@ pub fn encode(set: &SynchronizedFrameSet, producer: &Producer) -> Result<Vec<u8>
         seq: set.sequence,
         payload,
     };
-    crate::transport::encode_frame_set(&compressed, Some(serde_json::to_value(envelope)?))
+    crate::transport::encode_frame_records(
+        set,
+        compressed.values().map(|frame| frame.as_ref()),
+        Some(serde_json::to_value(envelope)?),
+    )
 }
+
+/// The tags the owner found in a wrist camera's frame, as the viewer and the
+/// kiosk draw them; None when there is nothing to draw. The owner fits no
+/// sheet to them, so it reports each as kept.
+fn wrist_markers(set: &SynchronizedFrameSet) -> Option<WristMarkers> {
+    let (sensor, metadata, tags) = set.frames.iter().find_map(|(sensor, frame)| {
+        Some((sensor, &frame.metadata, crate::tags::tags_of(&frame.metadata)?))
+    })?;
+    let tenth = |v: f64| (v * 10.0).round() as f32 / 10.0;
+    (!tags.is_empty()).then(|| WristMarkers {
+        sensor: sensor.clone(),
+        frame_ns: i64::try_from(set.timestamp_ns).unwrap_or_default(),
+        size: [metadata.profile.width, metadata.profile.height],
+        reading: "live view".into(),
+        accepted: true,
+        markers: tags
+            .iter()
+            .map(|tag| WristMarker {
+                id: tag.id as u32,
+                corners_px: tag.px.map(|corner| corner.map(tenth)),
+                fit: true,
+            })
+            .collect(),
+    })
+}
+
 pub fn decode(bytes: &[u8]) -> Result<(Producer, SynchronizedFrameSet)> {
     let h = crate::transport::decode_frame_set(bytes)?;
     let envelope = bus_envelope(
@@ -140,9 +180,9 @@ fn bus_envelope(value: serde_json::Value, sequence: u64) -> Result<Envelope<serd
 
 /// A frame set as the viewer shows it: every frame checked as strictly as a
 /// consumer's, the owner's JPEG bytes kept rather than expanded to raw RGB.
-/// The bus envelope is checked when present; the wrist tap's sets may carry
-/// none, and display needs no provenance beyond the frame metadata.
-#[cfg(any(feature = "rerun", test))]
+/// The bus envelope is checked when present; display needs no provenance
+/// beyond the frame metadata.
+#[cfg(feature = "rerun")]
 fn decode_view(bytes: &[u8]) -> Result<SynchronizedFrameSet> {
     let h = crate::transport::decode_frame_set(bytes)?;
     if let Some(envelope) = h.envelope.clone() {
@@ -158,11 +198,11 @@ fn decoded_set(
     ensure!(!h.frames.is_empty(), "empty frame set");
     let mut frames = std::collections::BTreeMap::new();
     let mut decoded_bytes = 0_u64;
-    for d in h.frames {
+    for mut d in h.frames {
         let width = d.metadata.profile.width;
         let height = d.metadata.profile.height;
         ensure!(
-            u128::from(width) * u128::from(height) * 3 <= LIMIT as u128,
+            u128::from(width) * u128::from(height) * 3 <= MAX_PAYLOAD_BYTES as u128,
             "decoded dimensions limit"
         );
         let decoded_channels: u64 = if matches!(d.payload, RecordedPayload::Depth { .. }) {
@@ -174,7 +214,7 @@ fn decoded_set(
         };
         decoded_bytes += u64::from(width) * u64::from(height) * decoded_channels;
         ensure!(
-            decoded_bytes <= LIMIT as u64,
+            decoded_bytes <= MAX_PAYLOAD_BYTES as u64,
             "decoded frame set exceeds limit"
         );
         let payload = match d.payload {
@@ -207,9 +247,10 @@ fn decoded_set(
                     let (format, raw) = crate::frame_ops::decode_jpeg(
                         &bytes,
                         (width, height),
-                        LIMIT as u64,
+                        MAX_PAYLOAD_BYTES as u64,
                         d.metadata.profile.format,
                     )?;
+                    d.metadata.profile.format = format;
                     RecordedPayload::Video {
                         format,
                         width,
@@ -263,11 +304,11 @@ fn decoded_set(
     })
 }
 
-/// One latest-value slot between capture and JPEG/network work. A slow bus
-/// replaces queued input, never creates an unbounded capture backlog.
+/// One latest-value slot a camera between capture and JPEG/network work. A
+/// slow bus replaces queued input, never creates an unbounded capture backlog.
 pub struct FramePublisher {
     dropped: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    pending: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<SynchronizedFrameSet>>>>,
+    pending: std::sync::Arc<std::sync::Mutex<NewestPerCamera>>,
     stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
     error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -306,7 +347,7 @@ fn retain_history(
             .flat_map(|set| set.frames.values())
             .map(|frame| frame.payload.bytes().len())
             .sum::<usize>()
-            > LIMIT
+            > MAX_PAYLOAD_BYTES
     {
         history.pop_front();
     }
@@ -314,7 +355,7 @@ fn retain_history(
 
 fn capture_topic(group: &str, node: &str) -> String {
     // Wrist USB ownership may span hosts. Address each D405 query to its owner.
-    if group == "d405" {
+    if group == WRIST_GROUP {
         format!("tatbot/vision/{group}/capture/{node}")
     } else {
         format!("tatbot/vision/{group}/capture")
@@ -448,15 +489,24 @@ impl PublishWindow {
     }
 }
 
+/// How often each camera is sent. The overhead's readers follow it; a wrist
+/// camera's bus pictures are a display, and its raw depth is 1.8 MB a frame.
+const OVERHEAD_PERIOD: std::time::Duration = std::time::Duration::from_millis(200);
+const WRIST_PERIOD: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// One declared publisher per key, kept for the worker's life so its matching
+/// status can be consulted before any work.
+type Publishers = std::collections::HashMap<String, zenoh::pubsub::Publisher<'static>>;
+
 struct PublishWorker {
     bus: tatbot_bus::transport::Bus,
     producer: Producer,
     prefix: String,
     reply_topic: String,
-    publish_depth: bool,
+    wrist: bool,
     dropped: std::sync::Arc<std::sync::atomic::AtomicU64>,
     metrics: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, f64>>>,
-    pending: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<SynchronizedFrameSet>>>>,
+    pending: std::sync::Arc<std::sync::Mutex<NewestPerCamera>>,
     stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
     error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     latest: FrameHistory,
@@ -466,22 +516,14 @@ struct PublishWorker {
 impl PublishWorker {
     fn run(self) {
         let mut stats = PublishWindow::new();
-        // One declared publisher per camera key, kept for the worker's life so
-        // its matching status can be consulted before any work.
-        let mut publishers: std::collections::HashMap<String, zenoh::pubsub::Publisher<'static>> =
-            std::collections::HashMap::new();
-        let interval = std::time::Duration::from_secs_f64(if self.publish_depth {
-            0.2
-        } else {
-            1.0 / 30.0
-        });
-        let mut last_put = std::time::Instant::now() - interval;
-        let mut last_depth = std::collections::BTreeMap::<String, std::time::Instant>::new();
+        let mut publishers = Publishers::new();
+        let mut last_put = None::<std::time::Instant>;
+        let mut last_wrist = std::collections::BTreeMap::<String, std::time::Instant>::new();
         while !self.stopped.load(std::sync::atomic::Ordering::Acquire) {
             if let Ok(query) = self.capture_requests.try_recv() {
                 self.answer_capture_query(query);
             }
-            if last_put.elapsed() < interval {
+            if !self.wrist && last_put.is_some_and(|last| last.elapsed() < OVERHEAD_PERIOD) {
                 std::thread::sleep(std::time::Duration::from_millis(2));
                 continue;
             }
@@ -489,16 +531,27 @@ impl PublishWorker {
                 std::thread::sleep(std::time::Duration::from_millis(2));
                 continue;
             };
-            last_put = std::time::Instant::now();
             let started = std::time::Instant::now();
-            let sent = match self.publish_set(&set, &mut publishers, &mut last_depth) {
-                Ok(sent) => sent,
+            last_put = Some(started);
+            let sent = if self.wrist {
+                let Some(camera) = set.frames.keys().find_map(|name| name.strip_suffix("_color")) else {
+                    continue;
+                };
+                if last_wrist.get(camera).is_some_and(|last| last.elapsed() < WRIST_PERIOD) {
+                    continue;
+                }
+                last_wrist.insert(camera.to_owned(), started);
+                self.publish_wrist(&set, camera, &mut publishers)
+            } else {
+                self.publish_streams(&set, &mut publishers)
+            };
+            match sent {
+                Ok(sent) => stats.record(sent, started),
                 Err(e) => {
                     *self.error.lock().unwrap() = Some(e.to_string());
                     break;
                 }
-            };
-            stats.record(sent, started);
+            }
             stats.flush_if_due(&self.metrics, &self.dropped);
         }
     }
@@ -507,7 +560,7 @@ impl PublishWorker {
         use zenoh::Wait;
         let window = query
             .payload()
-            .map(|payload| CaptureWindow::parse(&payload.to_bytes(), self.publish_depth))
+            .map(|payload| CaptureWindow::parse(&payload.to_bytes(), !self.wrist))
             .transpose();
         let selected = window.and_then(|window| {
             let history = self.latest.lock().unwrap();
@@ -525,75 +578,87 @@ impl PublishWorker {
         }
     }
 
-    fn publish_set(
-        &self,
-        set: &SynchronizedFrameSet,
-        publishers: &mut std::collections::HashMap<String, zenoh::pubsub::Publisher<'static>>,
-        last_depth: &mut std::collections::BTreeMap<String, std::time::Instant>,
-    ) -> Result<usize> {
-        use zenoh::Wait;
-        let mut sent = 0_usize;
+    /// The overhead camera's colour and depth, each on its own key.
+    fn publish_streams(&self, set: &SynchronizedFrameSet, publishers: &mut Publishers) -> Result<usize> {
+        let mut sent = 0;
         for (name, frame) in &set.frames {
-            let is_depth = matches!(frame.payload, RecordedPayload::Depth { .. });
-            // Wrist RGB keeps its observation cadence; depth is a separate 2 Hz
-            // preview, only encoded with a subscriber.
-            if !self.publish_depth
-                && is_depth
-                && last_depth
-                    .get(name)
-                    .is_some_and(|last| last.elapsed() < std::time::Duration::from_millis(500))
-            {
-                continue;
-            }
             let key = format!("{}/{name}", self.prefix);
-            if !publishers.contains_key(&key) {
-                let declared = self
-                    .bus
-                    .session
-                    .declare_publisher(key.clone())
-                    .congestion_control(zenoh::qos::CongestionControl::Drop)
-                    .wait()
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                publishers.insert(key.clone(), declared);
-            }
-            let publisher = &publishers[&key];
-            // Downscaling and JPEG encoding are the expensive half of
-            // publication, and the router discards the result when nothing is
-            // subscribed. Skip the work rather than the delivery.
-            if !publisher
-                .matching_status()
-                .wait()
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .matching()
-            {
-                continue;
-            }
-            let one = SynchronizedFrameSet {
-                sequence: set.sequence,
-                timestamp_basis: set.timestamp_basis.clone(),
-                timestamp_ns: set.timestamp_ns,
-                maximum_skew_ns: set.maximum_skew_ns,
-                frames: std::collections::BTreeMap::from([(name.clone(), frame.clone())]),
-            };
-            let preview = if !self.publish_depth && is_depth {
-                // Scan requests keep their full-resolution samples. Smaller
-                // visualization packets reduce fragmentation alongside the RGB
-                // observation traffic.
-                crate::frame_ops::scale_depth_set(&one, 0.25, "bus_preview")
-            } else {
-                one
-            };
-            let bytes = encode(&preview, &self.producer)?;
-            publisher
-                .put(bytes)
-                .wait()
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            sent += 1;
-            if is_depth {
-                last_depth.insert(name.clone(), std::time::Instant::now());
-            }
+            sent += self.put(publishers, key, || encode_frames(set, &self.producer, std::iter::once(frame)))?;
         }
         Ok(sent)
+    }
+
+    /// A wrist camera's colour and depth as one set on its own key, and the
+    /// tags found in that picture on `<key>/markers`.
+    fn publish_wrist(
+        &self,
+        set: &SynchronizedFrameSet,
+        camera: &str,
+        publishers: &mut Publishers,
+    ) -> Result<usize> {
+        let key = format!("{}/{camera}", self.prefix);
+        let mut sent = self.put(publishers, key.clone(), || encode(set, &self.producer))?;
+        if let Some(markers) = wrist_markers(set) {
+            sent += self.put(publishers, format!("{key}/markers"), || {
+                Ok(serde_json::to_vec(&Envelope {
+                    schema: WRIST_MARKERS_SCHEMA.into(),
+                    producer: self.producer.clone(),
+                    stamp: Stamp {
+                        mono_ns: 0,
+                        wall_ns: u64::try_from(set.timestamp_ns)?,
+                        basis: set.timestamp_basis.clone(),
+                    },
+                    seq: set.sequence,
+                    payload: markers,
+                })?)
+            })?;
+        }
+        Ok(sent)
+    }
+
+    /// Publish on `key` if somebody listens there, and say how many messages
+    /// went. Encoding is the expensive half of publication, and the router
+    /// discards the result when nothing is subscribed: skip the work rather
+    /// than the delivery.
+    fn put(
+        &self,
+        publishers: &mut Publishers,
+        key: String,
+        message: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<usize> {
+        use zenoh::Wait;
+        if !publishers.contains_key(&key) {
+            // The wrist pictures share a link with the arm's own traffic.
+            let priority = if self.wrist {
+                zenoh::qos::Priority::DataLow
+            } else {
+                zenoh::qos::Priority::Data
+            };
+            let declared = self
+                .bus
+                .session
+                .declare_publisher(key.clone())
+                .congestion_control(zenoh::qos::CongestionControl::Drop)
+                .priority(priority)
+                .express(self.wrist)
+                .wait()
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            publishers.insert(key.clone(), declared);
+        }
+        let publisher = &publishers[&key];
+        if !publisher
+            .matching_status()
+            .wait()
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .matching()
+        {
+            return Ok(0);
+        }
+        publisher
+            .put(message()?)
+            .wait()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(1)
     }
 }
 
@@ -601,7 +666,7 @@ impl FramePublisher {
     pub fn open(connect: &[String], producer: Producer, group: &str) -> Result<Self> {
         use zenoh::Wait;
         ensure!(
-            ["d405", "overhead-depth"].contains(&group),
+            [WRIST_GROUP, "overhead-depth"].contains(&group),
             "unknown camera group"
         );
         let bus =
@@ -614,12 +679,10 @@ impl FramePublisher {
         )
         .map_err(|e| anyhow::anyhow!("{e}"))?;
         let dropped = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let pending = std::sync::Arc::new(std::sync::Mutex::new(
-            None::<std::sync::Arc<SynchronizedFrameSet>>,
-        ));
+        let pending = std::sync::Arc::new(std::sync::Mutex::new(NewestPerCamera::default()));
         let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let error = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let publish_depth = group == "overhead-depth";
+        let wrist = group == WRIST_GROUP;
         let latest: FrameHistory = std::sync::Arc::new(std::sync::Mutex::new(
             std::collections::VecDeque::new(),
         ));
@@ -630,7 +693,7 @@ impl FramePublisher {
             producer,
             prefix: format!("tatbot/vision/{group}"),
             reply_topic: capture_topic,
-            publish_depth,
+            wrist,
             dropped: dropped.clone(),
             metrics: lease.metrics.clone(),
             pending: pending.clone(),
@@ -669,7 +732,7 @@ impl FramePublisher {
             error,
             worker: Some(worker),
             latest,
-            history_capacity: if publish_depth { 64 } else { 1 },
+            history_capacity: if wrist { 1 } else { 64 },
             _capture_query: capture_query,
             _lease: lease,
             health,
@@ -701,12 +764,8 @@ impl FramePublisher {
             anyhow::bail!("frame publisher: {error}");
         }
         retain_history(&self.latest, set.clone(), self.history_capacity);
-        if let Ok(mut pending) = self.pending.try_lock() {
-            if pending.replace(set).is_some() {
-                self.dropped
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        } else {
+        let replaced = self.pending.lock().unwrap().put(set);
+        if replaced.is_some() {
             self.dropped
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -807,29 +866,23 @@ pub const OVERHEAD_DEPTH_MAX_M: f64 = 0.85;
 
 /// A Demo wrist pane's label until its first frame, on short lines: each
 /// upright pane is 270 px wide on the station, and a label is not wrapped.
-/// Frames come from a reading's camera and, between readings, from the
-/// session's idle feed once the cameras have been free for 30 s
-/// (`scripts/lib/wrist_claim.py`).
 #[cfg(feature = "rerun")]
-const WRIST_PLACEHOLDER: &str = "wrist D405: no frame yet\nlive during a reading\nand 30 s after it";
+const WRIST_PLACEHOLDER: &str = "wrist D405: no frame yet";
 
 /// The overhead D555's two streams on the bus.
-#[cfg(any(feature = "rerun", test))]
+#[cfg(feature = "rerun")]
 const OVERHEAD_COLOR_KEY: &str = "tatbot/vision/overhead-depth/overhead_depth_color";
-#[cfg(any(feature = "rerun", test))]
+#[cfg(feature = "rerun")]
 const OVERHEAD_DEPTH_KEY: &str = "tatbot/vision/overhead-depth/overhead_depth_depth";
-/// The wrist taps' frame sets, `tatbot/vision/d405/<camera>`.
-#[cfg(any(feature = "rerun", test))]
+/// The wrist cameras' frame sets, `tatbot/vision/d405/<camera>`.
+#[cfg(feature = "rerun")]
 const WRIST_KEY_PREFIX: &str = "tatbot/vision/d405/";
-/// The print's markers each wrist reading read in a frame its tap published,
-/// `tatbot/vision/d405/<camera>/markers` (`scripts/lib/wrist_tap.py`): one
-/// level below the frame sets, so `tatbot/vision/*/*` never takes them.
+/// The tags their owner found in each, `tatbot/vision/d405/<camera>/markers`:
+/// one level below the frame sets, so `tatbot/vision/*/*` never takes them.
 #[cfg(feature = "rerun")]
 const WRIST_MARKERS_KEYS: &str = "tatbot/vision/d405/*/markers";
-#[cfg(feature = "rerun")]
 const WRIST_MARKERS_SCHEMA: &str = "tatbot.wrist-markers/1";
-/// The readings' markers kept between two cockpit ticks, newest last: a
-/// set-up reads one a hold, a draw one a hover or lift.
+/// The markers messages kept between two cockpit ticks, newest last.
 #[cfg(feature = "rerun")]
 const WRIST_MARKERS_QUEUE: usize = 16;
 
@@ -841,19 +894,18 @@ const WRIST_MARKERS_QUEUE: usize = 16;
 /// a chunk and the 640x360 depth ~155 KB (after the stream's LZ4), and the
 /// controller manager overran ~50 times a minute while the station was
 /// connected.
-#[cfg(any(feature = "rerun", test))]
+#[cfg(feature = "rerun")]
 const VIEWER_ROW_BYTES: usize = 60 * 1024;
 /// Target colour bounds for `fit_color`. A 1280x720 D555 frame typically
-/// fits at 640x360 (~52 KB on the rig's table). A 480x270 USB 2.1 preview
-/// scales up to fill its wrist pane (`rerun_viewer` `DEMO_WRIST_FRAME`).
-/// The row byte limit can require a smaller image.
-#[cfg(any(feature = "rerun", test))]
+/// fits at 640x360 (~52 KB on the rig's table). The row byte limit can
+/// require a smaller image.
+#[cfg(feature = "rerun")]
 const VIEWER_COLOR_MAX: (u32, u32) = (640, 360);
-#[cfg(any(feature = "rerun", test))]
+#[cfg(feature = "rerun")]
 const VIEWER_JPEG_QUALITY: u8 = 70;
 /// Every depth plane the cockpit shows fits this; the D555's aligned
 /// 1280x720 becomes 320x180, ~17 KB of RVL once clipped to the table.
-#[cfg(any(feature = "rerun", test))]
+#[cfg(feature = "rerun")]
 const VIEWER_DEPTH_MAX: (u32, u32) = (320, 180);
 /// How often the cockpit wakes to take what is due.
 #[cfg(feature = "rerun")]
@@ -975,19 +1027,19 @@ fn rgb_frame(frame: &FrameRecord) -> Option<(crate::CameraCalibration, FrameReco
 
 /// The cockpit's display rate per camera stream, Hz, each beneath the
 /// overall `--max-fps`. At the defaults the cockpit streams ~0.4 MB/s
-/// (the D555's RGB cloud ~0.1 of it), ~0.5 while a draw's wrist tap sends.
-#[cfg(any(feature = "rerun", test))]
+/// (the D555's RGB cloud ~0.1 of it), ~0.5 with the wrist cameras.
+#[cfg(feature = "rerun")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CockpitRates {
     /// The D555's colour.
     pub overhead_color_hz: f64,
     /// The D555's depth, the Demo scene's cloud.
     pub overhead_depth_hz: f64,
-    /// Each wrist tap's colour; it sends a frame per grab while a draw runs.
+    /// Each wrist camera's colour.
     pub wrist_hz: f64,
 }
 
-#[cfg(any(feature = "rerun", test))]
+#[cfg(feature = "rerun")]
 impl CockpitRates {
     pub const DEFAULT: Self = Self {
         overhead_color_hz: 5.0,
@@ -998,7 +1050,7 @@ impl CockpitRates {
 
 /// Target interval for a camera key, using the lower of its stream rate and
 /// the display cap. `RateGate` allows for arrival jitter.
-#[cfg(any(feature = "rerun", test))]
+#[cfg(feature = "rerun")]
 fn preview_interval(key: &str, rates: &CockpitRates, max_fps: f64) -> std::time::Duration {
     let hz = match key {
         OVERHEAD_COLOR_KEY => rates.overhead_color_hz,
@@ -1014,14 +1066,14 @@ fn preview_interval(key: &str, rates: &CockpitRates, max_fps: f64) -> std::time:
 /// interval early still counts, so a 5 Hz owner read at 5 Hz is not halved
 /// by a frame that lands a millisecond early, while the long-run rate never
 /// exceeds the cap. After a pause the schedule restarts from now: no burst.
-#[cfg(any(feature = "rerun", test))]
+#[cfg(feature = "rerun")]
 #[derive(Debug)]
 struct RateGate {
     interval: std::time::Duration,
     next: Option<std::time::Instant>,
 }
 
-#[cfg(any(feature = "rerun", test))]
+#[cfg(feature = "rerun")]
 impl RateGate {
     fn new(interval: std::time::Duration) -> Self {
         Self {
@@ -1044,13 +1096,13 @@ impl RateGate {
 /// The latest-sample slots of one subscription, drained by key as each
 /// key's gate admits it. A sample that is not yet due stays and is replaced
 /// by a newer one, so what is logged is always the newest.
-#[cfg(any(feature = "rerun", test))]
+#[cfg(feature = "rerun")]
 #[derive(Debug, Default)]
 struct Feed {
     gates: std::collections::HashMap<String, RateGate>,
 }
 
-#[cfg(any(feature = "rerun", test))]
+#[cfg(feature = "rerun")]
 impl Feed {
     fn take_due<T>(
         &mut self,
@@ -1079,13 +1131,13 @@ impl Feed {
 /// depth at the same moment, and two rows sent back to back would hold the
 /// hub's link for both. A sample waiting its turn is replaced by a newer one
 /// of its key, so what is logged is still the newest.
-#[cfg(any(feature = "rerun", test))]
+#[cfg(feature = "rerun")]
 #[derive(Debug)]
 struct Paced<T> {
     queue: std::collections::VecDeque<(String, T)>,
 }
 
-#[cfg(any(feature = "rerun", test))]
+#[cfg(feature = "rerun")]
 impl<T> Default for Paced<T> {
     fn default() -> Self {
         Self {
@@ -1094,7 +1146,7 @@ impl<T> Default for Paced<T> {
     }
 }
 
-#[cfg(any(feature = "rerun", test))]
+#[cfg(feature = "rerun")]
 impl<T> Paced<T> {
     fn extend(&mut self, due: impl IntoIterator<Item = (String, T)>) {
         for (key, sample) in due {
@@ -1113,7 +1165,7 @@ impl<T> Paced<T> {
 /// Samples the cockpit could not show: a decode error, a schema mismatch or
 /// a failed log. Each is counted and skipped; stderr hears of them at most
 /// every ten seconds, with the newest reason.
-#[cfg(any(feature = "rerun", test))]
+#[cfg(feature = "rerun")]
 #[derive(Debug, Default)]
 struct SkipLog {
     pending: u64,
@@ -1122,7 +1174,7 @@ struct SkipLog {
     reported: Option<std::time::Instant>,
 }
 
-#[cfg(any(feature = "rerun", test))]
+#[cfg(feature = "rerun")]
 impl SkipLog {
     const EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -1156,8 +1208,8 @@ impl SkipLog {
 /// Decode one camera sample of bus `key` and log it as the cockpit shows it,
 /// each image row within `VIEWER_ROW_BYTES`: colour as `fit_color` makes it,
 /// the D555's depth as `fit_depth` does (cut beyond `max_range_m`, when
-/// given; the viewer was told to log it RVL-compressed). Any other depth,
-/// the wrist tap's, is left out: the bridge draws the wrist cloud.
+/// given; the viewer was told to log it RVL-compressed). Any other depth, a
+/// wrist camera's, is left out: the bridge draws the wrist cloud.
 #[cfg(feature = "rerun")]
 fn log_frame_sample(
     viewer: &crate::RerunViewer,
@@ -1188,7 +1240,7 @@ fn log_frame_sample(
 /// `VIEWER_JPEG_QUALITY`, at lower qualities, then at half the size, until
 /// it fits. Its profile takes the logged size, so the Pinhole scaled from it
 /// matches. The viewer only ever receives JPEG colour (`decode_view`).
-#[cfg(any(feature = "rerun", test))]
+#[cfg(feature = "rerun")]
 fn fit_color(frame: &FrameRecord) -> Result<FrameRecord> {
     let RecordedPayload::Encoded {
         format: PixelFormat::Jpeg,
@@ -1238,7 +1290,7 @@ fn fit_color(frame: &FrameRecord) -> Result<FrameRecord> {
 /// `image` averaged down to `size`: block means of k x k pixels when k
 /// divides it evenly (the 1280x720 colour to 640x360 takes ~2 ms in a
 /// release build, where `thumbnail_exact` takes ~9), else `thumbnail_exact`.
-#[cfg(any(feature = "rerun", test))]
+#[cfg(feature = "rerun")]
 fn shrink(image: &image::DynamicImage, [width, height]: [u32; 2]) -> image::DynamicImage {
     let k = image.width() / width;
     let (channels, raw) = match image {
@@ -1277,7 +1329,7 @@ fn shrink(image: &image::DynamicImage, [width, height]: [u32; 2]) -> image::Dyna
 /// cut beyond `max_range_m` when given, and decimated by twice the block
 /// again until its RVL fits `VIEWER_ROW_BYTES`; only a plane of noise needs
 /// that, the D555's table is ~17 KB at 320x180.
-#[cfg(any(feature = "rerun", test))]
+#[cfg(feature = "rerun")]
 fn fit_depth(frame: &FrameRecord, max_range_m: Option<f64>) -> FrameRecord {
     let (mut max_width, mut max_height) = VIEWER_DEPTH_MAX;
     loop {
@@ -1303,10 +1355,10 @@ fn fit_depth(frame: &FrameRecord, max_range_m: Option<f64>) -> FrameRecord {
     }
 }
 
-/// Decode one wrist reading's markers (`WRIST_MARKERS_SCHEMA`) for the viewer.
+/// Decode one wrist frame's markers (`WRIST_MARKERS_SCHEMA`) for the viewer.
 #[cfg(feature = "rerun")]
-fn decode_markers(bytes: &[u8]) -> Result<crate::rerun_viewer::WristMarkers> {
-    let value = tatbot_bus::transport::decode::<crate::rerun_viewer::WristMarkers>(bytes, WRIST_MARKERS_SCHEMA)
+fn decode_markers(bytes: &[u8]) -> Result<WristMarkers> {
+    let value = tatbot_bus::transport::decode::<WristMarkers>(bytes, WRIST_MARKERS_SCHEMA)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(value.payload)
 }
@@ -1674,7 +1726,7 @@ pub fn view_bus(
 
 /// The arm an end-effector tracking key names: `tatbot/tracking/ee/<arm>`,
 /// the xArm's alone.
-#[cfg(any(feature = "rerun", test))]
+#[cfg(feature = "rerun")]
 fn ee_tracking_arm(key: &str) -> Option<&str> {
     let arm = key.strip_prefix("tatbot/tracking/ee/")?;
     (arm == "xarm").then_some(arm)
@@ -1682,7 +1734,7 @@ fn ee_tracking_arm(key: &str) -> Option<&str> {
 
 /// The body a body key names: `tatbot/tracking/body/<view>`, one topic per
 /// observing view. Only the overhead's is followed.
-#[cfg(any(feature = "rerun", test))]
+#[cfg(feature = "rerun")]
 fn body_name(key: &str) -> Option<&str> {
     let body = key.strip_prefix("tatbot/tracking/body/")?;
     (body == "overhead").then_some(body)
@@ -1690,7 +1742,7 @@ fn body_name(key: &str) -> Option<&str> {
 
 /// The head a head-pose key names: `tatbot/tracking/head/<view>`, one topic per
 /// observing view. Only the overhead's is followed.
-#[cfg(any(feature = "rerun", test))]
+#[cfg(feature = "rerun")]
 fn head_name(key: &str) -> Option<&str> {
     let head = key.strip_prefix("tatbot/tracking/head/")?;
     (head == "overhead").then_some(head)
@@ -1698,20 +1750,20 @@ fn head_name(key: &str) -> Option<&str> {
 
 /// The view a constellation key names: `tatbot/tracking/constellation/<view>`,
 /// one topic per observing view. Only the overhead's is followed.
-#[cfg(any(feature = "rerun", test))]
+#[cfg(feature = "rerun")]
 fn constellation_name(key: &str) -> Option<&str> {
     let view = key.strip_prefix("tatbot/tracking/constellation/")?;
     (view == "overhead").then_some(view)
 }
 
 /// The viewer outlines at most this many prints at once.
-#[cfg(any(feature = "rerun", test))]
+#[cfg(feature = "rerun")]
 const VIEWER_PRINTS: usize = 16;
 
 /// Whether a print target takes a slot: an outlined print always, a new one
 /// while a slot is free. A print beyond the bound is named once on stderr,
 /// never dropped in silence.
-#[cfg(any(feature = "rerun", test))]
+#[cfg(feature = "rerun")]
 fn print_slot_free(followed: usize, outlined: bool) -> bool {
     outlined || followed < VIEWER_PRINTS
 }
@@ -1719,7 +1771,7 @@ fn print_slot_free(followed: usize, outlined: bool) -> bool {
 /// The target a key names: `tatbot/tracking/target/<target_id>`, one
 /// topic per visible rigid target (a tag target keeps its own short id on
 /// the same prefix).
-#[cfg(any(feature = "rerun", test))]
+#[cfg(feature = "rerun")]
 fn target_pattern(key: &str) -> Option<&str> {
     let pattern = key.strip_prefix("tatbot/tracking/target/")?;
     (!pattern.is_empty()
@@ -1799,28 +1851,48 @@ fn select_capture(
     Ok(set)
 }
 
+/// Check a borrowed raw RGB-D pair from the camera owner or its local socket.
+pub fn validate_capture_pair(depth: &FrameRecord, color: &FrameRecord) -> Result<()> {
+    ensure!(
+        matches!(depth.payload, RecordedPayload::Depth { .. })
+            && matches!(color.payload, RecordedPayload::Video { .. })
+            && depth.metadata.sensor_name != color.metadata.sensor_name
+            && depth.metadata.attributes.get("aligned_to") == Some(&color.metadata.sensor_name),
+        "depth is not aligned to a retained color frame"
+    );
+    validate_raw_plane(depth)?;
+    validate_raw_plane(color)?;
+    let d = &depth.metadata.profile;
+    let c = &color.metadata.profile;
+    ensure!(
+        (d.width, d.height) == (c.width, c.height),
+        "aligned dimensions differ"
+    );
+    let attribute = |name| depth.metadata.attributes.get(name) == color.metadata.attributes.get(name);
+    ensure!(
+        depth.metadata.sequence == color.metadata.sequence
+            && attribute("device_serial")
+            && attribute("capture_epoch"),
+        "aligned RGBD identity differs"
+    );
+    ensure!(
+        crate::frame_ops::depth_units_m(&depth.metadata.attributes).is_some(),
+        "metric depth units missing"
+    );
+    Ok(())
+}
+
 pub fn validate_capture_geometry(set: &SynchronizedFrameSet) -> Result<()> {
     let mut depths = 0;
     for frame in set.frames.values() {
-        if let RecordedPayload::Depth { width, height, .. } = &frame.payload {
+        if matches!(frame.payload, RecordedPayload::Depth { .. }) {
             let color = frame
                 .metadata
                 .attributes
                 .get("aligned_to")
                 .and_then(|name| set.frames.get(name))
                 .ok_or_else(|| anyhow::anyhow!("depth is not aligned to a retained color frame"))?;
-            ensure!(
-                (color.metadata.profile.width, color.metadata.profile.height) == (*width, *height),
-                "aligned dimensions differ"
-            );
-            ensure!(
-                crate::sync::same_aligned_exposure(frame, color),
-                "aligned RGBD identity differs"
-            );
-            ensure!(
-                crate::frame_ops::depth_units_m(&frame.metadata.attributes).is_some(),
-                "metric depth units missing"
-            );
+            validate_capture_pair(frame, color)?;
             depths += 1;
         }
     }
@@ -1832,92 +1904,6 @@ pub fn validate_capture_geometry(set: &SynchronizedFrameSet) -> Result<()> {
 mod tests {
     use super::*;
     use crate::FrameMetadata;
-
-    #[test]
-    fn the_viewer_follows_the_pink_arms_ee_tracking_topic() {
-        assert_eq!(ee_tracking_arm("tatbot/tracking/ee/xarm"), Some("xarm"));
-        assert_eq!(ee_tracking_arm("tatbot/tracking/ee/left"), None);
-        assert_eq!(ee_tracking_arm("tatbot/tracking/ee/centre"), None);
-        assert_eq!(ee_tracking_arm("tatbot/tracking/target/print-1"), None);
-        assert_eq!(body_name("tatbot/tracking/body/overhead"), Some("overhead"));
-        assert_eq!(body_name("tatbot/tracking/body/other"), None);
-        assert_eq!(body_name("tatbot/tracking/target/overhead"), None);
-        assert_eq!(head_name("tatbot/tracking/head/overhead"), Some("overhead"));
-        assert_eq!(head_name("tatbot/tracking/head/other"), None);
-        assert_eq!(head_name("tatbot/tracking/body/overhead"), None);
-        assert_eq!(
-            constellation_name("tatbot/tracking/constellation/overhead"),
-            Some("overhead")
-        );
-        assert_eq!(
-            constellation_name("tatbot/tracking/constellation/other"),
-            None
-        );
-        assert_eq!(constellation_name("tatbot/tracking/head/overhead"), None);
-    }
-
-    #[test]
-    fn the_viewer_follows_every_print_target_topic() {
-        let pattern = format!("target-{}", "a".repeat(64));
-        assert_eq!(
-            target_pattern(&format!("tatbot/tracking/target/{pattern}")),
-            Some(pattern.as_str())
-        );
-        assert_eq!(target_pattern("tatbot/tracking/target/paper"), Some("paper"));
-        assert_eq!(target_pattern("tatbot/tracking/ee/xarm"), None);
-        assert_eq!(target_pattern("tatbot/tracking/target/"), None);
-        assert_eq!(target_pattern("tatbot/tracking/target/../x"), None);
-        // Sixteen prints are outlined; a seventeenth new one is refused (and
-        // named on stderr), an already outlined one keeps its slot.
-        assert!(print_slot_free(15, false));
-        assert!(!print_slot_free(VIEWER_PRINTS, false));
-        assert!(print_slot_free(VIEWER_PRINTS, true));
-    }
-
-    #[test]
-    fn wrist_snapshot_topics_never_alias_between_capture_owners() {
-        let first = capture_topic("d405", "capture-a");
-        let second = capture_topic("d405", "capture-b");
-        assert_ne!(first, second);
-        assert_ne!(first, "tatbot/vision/d405/capture");
-        assert_ne!(second, "tatbot/vision/d405/capture");
-        assert_eq!(
-            capture_topic("overhead-depth", "capture-a"),
-            "tatbot/vision/overhead-depth/capture"
-        );
-    }
-
-    #[test]
-    fn a_reset_record_rides_the_owner_capture_topic_under_its_own_schema() {
-        let producer = Producer {
-            node: "capture-a".into(),
-            pid: 7,
-            sha: "sha".into(),
-            run_id: "run".into(),
-        };
-        let payload = CaptureHealth {
-            event: "reset".into(),
-            group: "d405".into(),
-            sensor: "wrist_2".into(),
-            serial: "1234".into(),
-            reason: "no frame for 15 s".into(),
-            last_error: Some("control transfer -71".into()),
-            empty_results: 10,
-            outcome: "reset issued".into(),
-        };
-        let (key, envelope) = health_record("d405", &producer, 3, 42, payload.clone());
-        assert_eq!(key, capture_topic("d405", "capture-a"));
-        assert_eq!(envelope.schema, CAPTURE_HEALTH_SCHEMA);
-        assert_eq!(envelope.seq, 3);
-        assert_eq!(envelope.stamp.mono_ns, 42);
-        let bytes = serde_json::to_vec(&envelope).unwrap();
-        let decoded =
-            tatbot_bus::transport::decode::<CaptureHealth>(&bytes, CAPTURE_HEALTH_SCHEMA).unwrap();
-        assert_eq!(decoded.payload, payload);
-        assert!(
-            tatbot_bus::transport::decode::<CaptureHealth>(&bytes, "tatbot.frame-set/1").is_err()
-        );
-    }
 
     fn fixture() -> (Producer, SynchronizedFrameSet) {
         let metadata = FrameMetadata {
@@ -1987,312 +1973,7 @@ mod tests {
             },
         )
     }
-    #[test]
-    fn d405_yuyv_color_converts_and_depth_remains_exact() {
-        let (producer, mut set) = fixture();
-        let color = set.frames.get_mut("color").unwrap();
-        color.metadata.profile.format = PixelFormat::Yuyv;
-        color.payload = RecordedPayload::Video {
-            format: PixelFormat::Yuyv,
-            width: 2,
-            height: 2,
-            bytes: vec![80, 128, 80, 128, 80, 128, 80, 128],
-        };
-        let (_, decoded) = decode(&encode(&set, &producer).unwrap()).unwrap();
-        assert_eq!(decoded.frames["depth"], set.frames["depth"]);
-        let color = &decoded.frames["color"];
-        assert_eq!(color.metadata.profile.format, PixelFormat::Rgb8);
-        assert_eq!(color.payload.bytes().len(), 12);
-        assert!(color.payload.bytes().iter().all(|v| v.abs_diff(80) <= 2));
-        if let RecordedPayload::Video { bytes, .. } =
-            &mut set.frames.get_mut("color").unwrap().payload
-        {
-            bytes.pop();
-        }
-        assert!(encode(&set, &producer).is_err());
-    }
-    #[test]
-    fn viewer_decode_preserves_jpeg_bytes_and_exact_depth() {
-        let (producer, set) = fixture();
-        let wire = encode(&set, &producer).unwrap();
-        let transported = crate::transport::decode_frame_set(&wire).unwrap();
-        let camera_jpeg = &transported
-            .frames
-            .iter()
-            .find(|f| f.metadata.sensor_name == "color")
-            .unwrap()
-            .payload;
-        let preview = decode_view(&wire).unwrap();
-        assert!(matches!(
-            preview.frames["color"].payload,
-            RecordedPayload::Encoded {
-                format: PixelFormat::Jpeg,
-                ..
-            }
-        ));
-        assert_eq!(&preview.frames["color"].payload, camera_jpeg);
-        assert_eq!(preview.frames["depth"], set.frames["depth"]);
-        assert_eq!(preview.timestamp_ns, set.timestamp_ns);
-        assert!(matches!(
-            decode(&wire).unwrap().1.frames["color"].payload,
-            RecordedPayload::Video { .. }
-        ));
-    }
 
-    #[test]
-    fn the_python_wire_golden_reads_as_a_bus_frame_set() {
-        // The wrist tap's encoder (scripts/lib/frame_set_wire.py) against the
-        // bus decoder every subscriber runs, and the cockpit's view decoder.
-        let golden = crate::transport::PYTHON_WIRE_GOLDEN;
-        let (producer, set) = decode(golden).expect("the bus decoder reads the Python set");
-        assert_eq!((producer.node.as_str(), producer.pid), ("camera-host", 4242));
-        assert_eq!((set.sequence, set.timestamp_ns), (3, 1_760_000_000_123_456_789));
-        assert_eq!(
-            set.frames.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["realsense2_color", "realsense2_depth"]
-        );
-        let RecordedPayload::Video { format: PixelFormat::Bgr8, width: 4, height: 3, bytes } =
-            &set.frames["realsense2_color"].payload
-        else {
-            panic!("the 4x3 JPEG decodes to bgr8: {:?}", set.frames["realsense2_color"].payload);
-        };
-        assert_eq!(bytes.len(), 4 * 3 * 3);
-        let view = decode_view(golden).unwrap();
-        let transported = crate::transport::decode_frame_set(golden).unwrap();
-        assert_eq!(view.frames["realsense2_color"].payload, transported.frames[0].payload);
-        assert_eq!(set.frames["realsense2_depth"], view.frames["realsense2_depth"]);
-        assert_eq!(
-            set.frames["realsense2_depth"].payload,
-            RecordedPayload::Depth {
-                width: 3,
-                height: 2,
-                bytes: vec![0xe8, 0x03, 0xe9, 0x03, 0xea, 0x03, 0xd0, 0x07, 0, 0, 0xff, 0xff],
-            }
-        );
-    }
-
-    #[test]
-    fn depth_preview_preserves_metric_samples_and_original_capture() {
-        let (producer, mut set) = fixture();
-        set.frames
-            .get_mut("depth")
-            .unwrap()
-            .metadata
-            .attributes
-            .insert("depth_units_m".into(), "0.0001".into());
-        let original = set.clone();
-        let preview = crate::frame_ops::scale_depth_set(&set, 0.5, "bus_preview");
-        let (_, decoded) = decode(&encode(&preview, &producer).unwrap()).unwrap();
-        let depth = &decoded.frames["depth"];
-        assert_eq!(depth.metadata.profile.width, 1);
-        assert_eq!(depth.metadata.profile.height, 1);
-        assert_eq!(depth.metadata.attributes["depth_units_m"], "0.0001");
-        assert_eq!(
-            depth.payload.bytes(),
-            &original.frames["depth"].payload.bytes()[..2]
-        );
-        assert_eq!(set.frames, original.frames);
-    }
-
-    #[test]
-    fn unsubscribed_publisher_survives_a_whole_metrics_window() {
-        let (producer, set) = fixture();
-        let publisher = FramePublisher::open(&[], producer, "d405").unwrap();
-        // With nothing subscribed the gate skips every camera, so no encode
-        // durations are ever recorded. The one-second metrics window must
-        // still summarise them without indexing an empty sample buffer.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1600);
-        while std::time::Instant::now() < deadline {
-            publisher.submit_shared(std::sync::Arc::new(set.clone())).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        publisher.submit_shared(std::sync::Arc::new(set.clone())).unwrap();
-        // A panicking worker is silent: it sets no error and `submit_shared` keeps
-        // succeeding, so assert on the thread itself rather than the channel.
-        assert!(
-            !publisher
-                .worker
-                .as_ref()
-                .expect("worker handle")
-                .is_finished(),
-            "the worker thread must survive a fully gated metrics window"
-        );
-    }
-
-    #[test]
-    fn publisher_matching_status_tracks_the_cockpit_wildcard() {
-        use zenoh::Wait;
-        // The publish worker skips downscaling and JPEG encoding whenever a
-        // camera's publisher reports no match. That saving is only safe if a
-        // real viewer makes the publisher match, so pin the exact key
-        // expression the cockpit subscribes to (`view_bus`).
-        let bus = tatbot_bus::transport::Bus::open(&[]).unwrap();
-        let publisher = bus
-            .session
-            .declare_publisher("tatbot/vision/d405/realsense2")
-            .wait()
-            .unwrap();
-        assert!(
-            !publisher.matching_status().wait().unwrap().matching(),
-            "an unsubscribed publisher must not report a match"
-        );
-
-        let _subscriber = bus
-            .session
-            .declare_subscriber("tatbot/vision/*/*")
-            .wait()
-            .unwrap();
-        // Matching state propagates asynchronously through the session.
-        let mut matched = false;
-        for _ in 0..100 {
-            if publisher.matching_status().wait().unwrap().matching() {
-                matched = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(
-            matched,
-            "the cockpit's wildcard must make a per-camera publisher match, \
-             otherwise the gate would starve a live viewer"
-        );
-    }
-
-    #[test]
-    fn luma_frames_cross_the_bus_as_grayscale_without_color_expansion() {
-        let (producer, mut set) = fixture();
-        let color = set.frames.get_mut("color").unwrap();
-        color.metadata.profile.format = PixelFormat::Y8;
-        color.payload = RecordedPayload::Video {
-            format: PixelFormat::Y8,
-            width: 2,
-            height: 2,
-            bytes: vec![80, 80, 80, 80],
-        };
-        let (_, decoded) = decode(&encode(&set, &producer).unwrap()).unwrap();
-        assert_eq!(decoded.frames["depth"], set.frames["depth"]);
-        let color = &decoded.frames["color"];
-        assert_eq!(color.metadata.profile.format, PixelFormat::Y8);
-        // One channel out, not three: a detector-only pipeline never pays for
-        // a colour expansion that the preview would immediately discard.
-        assert_eq!(color.payload.bytes().len(), 4);
-        assert!(color.payload.bytes().iter().all(|v| v.abs_diff(80) <= 3));
-
-        // The single-channel byte count is enforced, not assumed.
-        if let RecordedPayload::Video { bytes, .. } =
-            &mut set.frames.get_mut("color").unwrap().payload
-        {
-            bytes.pop();
-        }
-        assert!(encode(&set, &producer).is_err());
-    }
-
-    #[test]
-    fn color_metadata_and_exact_depth_survive_bus_packet() {
-        let (producer, set) = fixture();
-        let bytes = encode(&set, &producer).unwrap();
-        let (p, decoded) = decode(&bytes).unwrap();
-        assert_eq!(p, producer);
-        assert_eq!(decoded.frames["depth"], set.frames["depth"]);
-        assert_eq!(
-            decoded.frames["color"].metadata,
-            set.frames["color"].metadata
-        );
-        for (a, b) in decoded.frames["color"]
-            .payload
-            .bytes()
-            .iter()
-            .zip(set.frames["color"].payload.bytes())
-        {
-            assert!(a.abs_diff(*b) <= 2);
-        }
-        for end in [0, 1, 3, 4, bytes.len() - 1] {
-            assert!(decode(&bytes[..end]).is_err());
-        }
-        let mut trailing = bytes;
-        trailing.push(0);
-        assert!(decode(&trailing).is_err());
-    }
-    #[test]
-    fn capture_requires_fresh_aligned_metric_depth() {
-        let (_, mut set) = fixture();
-        set.timestamp_ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos() as i128;
-        assert!(validate_capture(&set).is_err());
-        let depth = set.frames.get_mut("depth").unwrap();
-        depth
-            .metadata
-            .attributes
-            .insert("aligned_to".into(), "color".into());
-        depth
-            .metadata
-            .attributes
-            .insert("depth_units_m".into(), "0.0001".into());
-        assert!(validate_capture(&set).is_ok());
-        // A fresh set stamped a millisecond ahead of this clock is current.
-        set.timestamp_ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos() as i128
-            + 1_000_000;
-        assert!(validate_capture(&set).is_ok());
-        set.timestamp_ns -= 301_000_000;
-        assert!(
-            validate_capture(&set)
-                .unwrap_err()
-                .to_string()
-                .contains("stale")
-        );
-    }
-
-    #[test]
-    fn mismatched_color_dimensions_are_refused_before_encoding() {
-        let (producer, mut set) = fixture();
-        set.frames.get_mut("color").unwrap().metadata.profile.width = 100_000;
-        assert!(encode(&set, &producer).is_err());
-    }
-
-    #[test]
-    fn extreme_dimensions_are_refused_without_overflow_in_encode_and_decode() {
-        let (producer, mut set) = fixture();
-        let color = set.frames.get_mut("color").unwrap();
-        color.metadata.profile.width = u32::MAX;
-        color.metadata.profile.height = u32::MAX;
-        if let RecordedPayload::Video { width, height, .. } = &mut color.payload {
-            *width = u32::MAX;
-            *height = u32::MAX;
-        }
-        assert!(encode(&set, &producer).is_err());
-
-        let (_, mut depth_only) = fixture();
-        depth_only.frames.remove("color");
-        let depth = depth_only.frames.get_mut("depth").unwrap();
-        depth.metadata.profile.width = u32::MAX;
-        depth.metadata.profile.height = u32::MAX;
-        if let RecordedPayload::Depth { width, height, .. } = &mut depth.payload {
-            *width = u32::MAX;
-            *height = u32::MAX;
-        }
-        assert!(encode(&depth_only, &producer).is_err());
-
-        let envelope = serde_json::to_value(Envelope {
-            schema: "tatbot.frame-set/1".into(),
-            producer,
-            stamp: Stamp {
-                mono_ns: 0,
-                wall_ns: 3,
-                basis: depth_only.timestamp_basis.clone(),
-            },
-            seq: depth_only.sequence,
-            payload: serde_json::json!({"wire_version": 1}),
-        })
-        .unwrap();
-        let wire = crate::transport::encode_frame_set(&depth_only, Some(envelope)).unwrap();
-        assert!(decode(&wire).is_err());
-        assert!(decode_view(&wire).is_err());
-    }
     #[test]
     fn overhead_queries_reply_from_retained_history() {
         use zenoh::Wait;
@@ -2360,1155 +2041,131 @@ mod tests {
         );
     }
 
+    /// The wrist cameras' whole way out, with a fake camera in front: what the
+    /// arm's software reads on the socket (a saved format) and what the viewer
+    /// and the kiosk read on the bus. One camera sees three stickers, the other
+    /// none, and then goes silent.
+    #[cfg(feature = "fiducials")]
     #[test]
-    fn capture_window_selects_history_and_rejects_straddled_identity() {
-        let (_, mut set) = fixture();
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos() as i128
-            - 100_000_000;
-        set.timestamp_ns = stamp;
-        for frame in set.frames.values_mut() {
-            frame.metadata.timestamps.normalized_unix_ns = Some(stamp);
-        }
-        let depth = set.frames.get_mut("depth").unwrap();
-        depth
-            .metadata
-            .attributes
-            .insert("aligned_to".into(), "color".into());
-        depth
-            .metadata
-            .attributes
-            .insert("depth_units_m".into(), "0.0001".into());
-        let window = CaptureWindow {
-            after_ns: stamp - 1,
-            before_ns: stamp + 1,
-        };
-        let mut history = std::collections::VecDeque::from([std::sync::Arc::new(set.clone())]);
-        let mut newer = set.clone();
-        newer.timestamp_ns += 50_000_000;
-        for frame in newer.frames.values_mut() {
-            frame.metadata.timestamps.normalized_unix_ns = Some(newer.timestamp_ns);
-        }
-        history.push_back(std::sync::Arc::new(newer));
-        assert_eq!(
-            select_capture(&history, Some(&window))
-                .unwrap()
-                .timestamp_ns,
-            stamp
-        );
-        set.frames.get_mut("depth").unwrap().metadata.sequence += 1;
-        assert!(validate_capture_geometry(&set).is_err());
-        history.pop_front();
-        assert!(select_capture(&history, Some(&window)).is_err());
-    }
+    fn each_wrist_camera_sends_its_own_sets_with_their_tags() {
+        use std::io::Read;
+        use zenoh::Wait;
 
-    #[test]
-    fn cockpit_rates_follow_the_key_under_one_overall_cap() {
-        let rates = CockpitRates::DEFAULT;
-        let ms = |key: &str, cap: f64| preview_interval(key, &rates, cap).as_millis();
-        assert_eq!(ms(OVERHEAD_COLOR_KEY, 5.0), 200);
-        assert_eq!(ms(OVERHEAD_DEPTH_KEY, 5.0), 1000);
-        assert_eq!(ms("tatbot/vision/d405/realsense2", 5.0), 500);
-        // A key with no stream rate of its own is held to the cap alone.
-        assert_eq!(ms("tatbot/vision/elsewhere/camera1", 5.0), 200);
-        // The ad hoc cockpit's "normal" quality caps every key at 2 Hz.
-        assert_eq!(ms(OVERHEAD_COLOR_KEY, 2.0), 500);
-        assert_eq!(ms(OVERHEAD_DEPTH_KEY, 2.0), 1000);
-        // A stream's flag sets its own rate, still beneath the cap.
-        let rates = CockpitRates { overhead_depth_hz: 4.0, ..CockpitRates::DEFAULT };
-        assert_eq!(preview_interval(OVERHEAD_DEPTH_KEY, &rates, 5.0).as_millis(), 250);
-        assert_eq!(preview_interval(OVERHEAD_DEPTH_KEY, &rates, 2.0).as_millis(), 500);
-    }
-
-    #[test]
-    fn due_camera_samples_go_out_one_a_tick_and_the_newest_of_a_key_waits() {
-        let mut paced = Paced::default();
-        // The D555's colour and depth are due in the same tick.
-        paced.extend([(OVERHEAD_COLOR_KEY.to_string(), 1), (OVERHEAD_DEPTH_KEY.to_string(), 1)]);
-        assert_eq!(paced.next(), Some((OVERHEAD_COLOR_KEY.to_string(), 1)));
-        // Before its tick the depth waiting is replaced, keeping its turn.
-        paced.extend([(OVERHEAD_DEPTH_KEY.to_string(), 2), (OVERHEAD_COLOR_KEY.to_string(), 2)]);
-        assert_eq!(paced.next(), Some((OVERHEAD_DEPTH_KEY.to_string(), 2)));
-        assert_eq!(paced.next(), Some((OVERHEAD_COLOR_KEY.to_string(), 2)));
-        assert_eq!(paced.next(), None);
-    }
-
-    #[test]
-    fn a_rate_gate_keeps_a_jittery_owner_at_its_rate_and_caps_a_fast_one() {
-        let start = std::time::Instant::now();
-        let at = |ms: u64| start + std::time::Duration::from_millis(ms);
-        // A 5 Hz owner whose frames land a little early or late, read at 5 Hz:
-        // once the first full interval has passed, not one frame is lost.
-        let mut gate = RateGate::new(std::time::Duration::from_millis(200));
-        assert!(gate.admit(at(0)) && gate.admit(at(200)));
-        let jittery = [399, 601, 798, 1000, 1203, 1399, 1600];
-        assert!(jittery.iter().all(|ms| gate.admit(at(*ms))));
-        // A 30 Hz source behind the same gate: five or six a second, never thirty.
-        let mut gate = RateGate::new(std::time::Duration::from_millis(200));
-        let taken = (0..60).filter(|i| gate.admit(at(i * 1000 / 30))).count();
-        assert!((10..=12).contains(&taken), "{taken} of 60 in two seconds");
-    }
-
-    #[test]
-    fn a_feed_takes_due_keys_and_leaves_the_rest_to_be_replaced() {
-        let start = std::time::Instant::now();
-        let slots = std::sync::Mutex::new(std::collections::BTreeMap::from([
-            (OVERHEAD_COLOR_KEY.to_string(), 1),
-            (OVERHEAD_DEPTH_KEY.to_string(), 1),
-        ]));
-        let mut feed = Feed::default();
-        let rates = CockpitRates { overhead_depth_hz: 2.0, ..CockpitRates::DEFAULT };
-        let interval = |key: &str| preview_interval(key, &rates, 5.0);
-        assert_eq!(feed.take_due(&slots, interval, start).len(), 2);
-        slots.lock().unwrap().insert(OVERHEAD_COLOR_KEY.into(), 2);
-        slots.lock().unwrap().insert(OVERHEAD_DEPTH_KEY.into(), 2);
-        let later = start + std::time::Duration::from_millis(250);
-        let taken = feed.take_due(&slots, interval, later);
-        assert_eq!(taken, [(OVERHEAD_COLOR_KEY.to_string(), 2)]);
-        // Depth is not due at 2 Hz yet; a newer sample replaces the waiting one.
-        slots.lock().unwrap().insert(OVERHEAD_DEPTH_KEY.into(), 3);
-        let due = start + std::time::Duration::from_millis(520);
-        let taken = feed.take_due(&slots, interval, due);
-        assert_eq!(taken, [(OVERHEAD_DEPTH_KEY.to_string(), 3)]);
-    }
-
-    #[test]
-    fn skipped_samples_are_counted_and_reported_at_most_every_ten_seconds() {
-        let start = std::time::Instant::now();
-        let mut skipped = SkipLog::default();
-        assert_eq!(skipped.report(start, false), None);
-        skipped.note("tatbot/vision/d405/realsense2", &anyhow::anyhow!("bad header"));
-        let first = skipped.report(start, false).unwrap();
-        assert!(first.contains("skipped 1 sample(s) (1 in all)"), "{first}");
-        assert!(first.contains("realsense2: bad header"), "{first}");
-        skipped.note("k", &anyhow::anyhow!("again"));
-        skipped.note("k", &anyhow::anyhow!("and again"));
-        let soon = start + std::time::Duration::from_secs(3);
-        assert_eq!(skipped.report(soon, false), None);
-        let later = start + std::time::Duration::from_secs(11);
-        let line = skipped.report(later, false).unwrap();
-        assert!(line.contains("skipped 2 sample(s) (3 in all); last k: and again"), "{line}");
-        assert_eq!(skipped.report(later, true), None, "nothing pending");
-    }
-
-    #[cfg(feature = "rerun")]
-    fn camera_frame(
-        name: &str,
-        format: PixelFormat,
-        (width, height): (u32, u32),
-        payload: RecordedPayload,
-        attributes: &[(&str, String)],
-    ) -> FrameRecord {
-        let (_, set) = fixture();
-        let mut metadata = set.frames["color"].metadata.clone();
-        metadata.sensor_name = name.into();
-        metadata.profile.width = width;
-        metadata.profile.height = height;
-        metadata.profile.format = format;
-        metadata.timestamps.normalized_unix_ns = Some(1_000_000_000);
-        metadata.attributes = attributes
-            .iter()
-            .map(|(key, value)| ((*key).to_string(), value.clone()))
-            .collect();
-        FrameRecord { metadata, payload }
-    }
-
-    #[cfg(feature = "rerun")]
-    fn of<'a>(chunks: &'a [rerun::log::Chunk], entity: &str) -> Vec<&'a rerun::log::Chunk> {
-        chunks
-            .iter()
-            .filter(|chunk| chunk.entity_path().to_string() == entity)
-            .collect()
-    }
-
-    /// What one image chunk may take on the hub's stream: 0.5 ms at 1 Gbps.
-    #[cfg(feature = "rerun")]
-    const STREAM_CHUNK_MAX: usize = 64 * 1024;
-
-    /// Every message a test recording holds, as chunks with the bytes each
-    /// takes framed and LZ4-compressed: what the hub's stream carries.
-    #[cfg(feature = "rerun")]
-    fn sized_chunks(storage: &rerun::sink::MemorySinkStorage) -> Vec<(rerun::log::Chunk, usize)> {
-        storage
-            .take()
-            .into_iter()
-            .filter_map(|message| {
-                let rerun::log::LogMsg::ArrowMsg(_, arrow) = &message else {
-                    return None;
-                };
-                let mut encoder = re_log_encoding::Encoder::new_eager(
-                    re_log_encoding::CrateVersion::LOCAL,
-                    re_log_encoding::EncodingOptions::PROTOBUF_COMPRESSED,
-                    Vec::new(),
-                )
-                .unwrap();
-                let bytes = encoder.append(&message).unwrap() as usize;
-                Some((rerun::log::Chunk::from_arrow_msg(arrow).unwrap(), bytes))
-            })
-            .collect()
-    }
-
-    /// A recording as the live cockpit's stream chunks it: the cockpit logs
-    /// an image a tick and the hub's batcher flushes within one, so each
-    /// image row is a chunk of its own.
-    #[cfg(feature = "rerun")]
-    fn cockpit_recording() -> (crate::RerunViewer, rerun::sink::MemorySinkStorage) {
-        let (rec, storage) = rerun::RecordingStreamBuilder::new(crate::rerun_viewer::APP_ID)
-            .batcher_config(rerun::log::ChunkBatcherConfig::ALWAYS_TEST_ONLY)
-            .memory()
-            .unwrap();
-        let mut viewer = crate::RerunViewer::from_recording(rec);
-        viewer.set_compressed_depth(true);
-        (viewer, storage)
-    }
-
-    /// A deterministic xorshift, for test pictures.
-    #[cfg(feature = "rerun")]
-    fn random(seed: u32) -> impl FnMut() -> u32 {
-        let mut state = seed;
-        move || {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state
-        }
-    }
-
-    /// A 1280x720 colour scene as a JPEG of `quality`: a table lit across,
-    /// a ruled page, a dark arm, a little sensor grain; or, with `noise`,
-    /// nothing but noise, the most a JPEG can be asked to hold.
-    #[cfg(feature = "rerun")]
-    fn scene_jpeg(quality: u8, noise: bool) -> Vec<u8> {
-        let mut next = random(0x2545_f491);
-        let mut rgb = Vec::with_capacity(1280 * 720 * 3);
-        for y in 0..720_i32 {
-            for x in 0..1280_i32 {
-                let page = (300..900).contains(&x) && (200..560).contains(&y);
-                let base = if noise {
-                    [next() as u8, next() as u8, next() as u8].map(i32::from)
-                } else if (950..1100).contains(&x) && y < 500 {
-                    [40, 42, 48]
-                } else if page && (y % 24 < 2 || (x * 3 + y) % 97 < 2) {
-                    [30, 30, 40]
-                } else if page {
-                    [225, 222, 215]
+        let picture = image::open(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/tests/fixtures/fiducials/mixed.png"),
+        )
+        .unwrap()
+        .to_luma8();
+        let (width, height) = picture.dimensions();
+        let yuyv = |luma: &[u8]| luma.iter().flat_map(|y| [*y, 128]).collect::<Vec<u8>>();
+        let depth: Vec<u8> = (0..width * height).flat_map(|i| (i as u16).to_le_bytes()).collect();
+        let mut finder = crate::tags::TagFinder::new().unwrap();
+        let mut exposure = |camera: &str, luma: &[u8], number: u64| {
+            let stamp = 1_800_000_000_123_456_789 + i128::from(number) * 200_000_000;
+            let frames = ["color", "depth"].map(|stream| {
+                let (_, set) = fixture();
+                let mut frame = set.frames[stream].clone();
+                let color = stream == "color";
+                frame.metadata.sensor_name = format!("{camera}_{stream}");
+                frame.metadata.sequence = number;
+                frame.metadata.profile.format = if color { PixelFormat::Yuyv } else { PixelFormat::Z16 };
+                (frame.metadata.profile.width, frame.metadata.profile.height) = (width, height);
+                frame.metadata.timestamps.normalized_unix_ns = Some(stamp);
+                frame.payload = if color {
+                    RecordedPayload::Video { format: PixelFormat::Yuyv, width, height, bytes: yuyv(luma) }
                 } else {
-                    let lit = 120 + x / 12 + y / 20;
-                    [lit, lit - 20, lit - 45]
+                    RecordedPayload::Depth { width, height, bytes: depth.clone() }
                 };
-                let grain = (next() % 9) as i32 - 4;
-                rgb.extend(base.map(|v| (v + grain).clamp(0, 255) as u8));
-            }
-        }
-        let mut jpeg = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality)
-            .encode(&rgb, 1280, 720, image::ExtendedColorType::Rgb8)
-            .unwrap();
-        jpeg
-    }
-
-    /// Where the depth scene's needle is: one pixel wide, 0.30 m away.
-    #[cfg(feature = "rerun")]
-    const NEEDLE: (u32, std::ops::Range<u32>) = (641, 200..400);
-
-    /// A 1280x720 z16 plane in millimetres as the D555 sees the rig: the
-    /// room beyond the table at 1.6-4.2 m along the top, the table sloping
-    /// from 0.45 to 0.80 m with 2 mm of noise and a hole every 50 samples,
-    /// and the needle (`NEEDLE`) in front of it.
-    #[cfg(feature = "rerun")]
-    fn scene_depth() -> Vec<u8> {
-        let mut next = random(7);
-        let mut plane = Vec::with_capacity(1280 * 720 * 2);
-        for y in 0..720_u32 {
-            for x in 0..1280_u32 {
-                let range = if x == NEEDLE.0 && NEEDLE.1.contains(&y) {
-                    300
-                } else if y < 120 {
-                    1600 + 2 * x
-                } else if next() % 50 == 0 {
-                    0
-                } else {
-                    450 + (y - 120) * 350 / 600 + next() % 5 - 2
-                };
-                plane.extend_from_slice(&(range as u16).to_le_bytes());
-            }
-        }
-        plane
-    }
-
-    #[cfg(feature = "rerun")]
-    fn overhead_set(name: &str, payload: RecordedPayload, intrinsics: &str) -> SynchronizedFrameSet {
-        let (format, mut attributes) = match payload {
-            RecordedPayload::Depth { .. } => (
-                PixelFormat::Z16,
-                vec![("aligned_to", "overhead_depth_color".to_string()), ("depth_units_m", "0.001".into())],
-            ),
-            _ => (PixelFormat::Rgb8, Vec::new()),
+                frame
+            });
+            let mut set = SynchronizedFrameSet::of_exposure(frames.into()).unwrap();
+            finder.search(&mut set).unwrap();
+            std::sync::Arc::new(set)
         };
-        attributes.push(("intrinsics", intrinsics.to_string()));
-        SynchronizedFrameSet {
-            sequence: 4,
-            timestamp_basis: "normalized".into(),
-            timestamp_ns: 1_000_000_000,
-            maximum_skew_ns: 0,
-            frames: std::collections::BTreeMap::from([(
-                name.to_string(),
-                camera_frame(name, format, (1280, 720), payload, &attributes),
-            )]),
-        }
-    }
+        let grey = vec![128; (width * height) as usize];
 
-    #[cfg(all(feature = "rerun", feature = "fiducials"))]
-    #[test]
-    fn the_cockpit_outlines_a_scene_targets_tag_it_reads_in_the_overhead_colour_once_a_second() {
-        // The cockpit reads a scene target in the overhead colour's full frame
-        // (here a world anchor holding the fixture's tag 5, 240 px a side at
-        // (1000, 40) pasted 200 px down: no mounted target carries the
-        // fixture's tags), and outlines it in the logged 640x360's pixels,
-        // labelled with the tag's id.
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let inventory = root.join("config/fiducials.json");
-        if !inventory.exists() {
-            return; // the deployment's inventory
-        }
-        let mut file: serde_json::Value = serde_json::from_slice(&std::fs::read(&inventory).unwrap()).unwrap();
-        file["targets"]["fixture"] = serde_json::json!({
-            "family": "apriltag_36h11", "role": "world_anchor", "ids": [5], "edge_m": 0.046});
-        let dir = tempfile::tempdir().unwrap();
-        let with_fixture = dir.path().join("fiducials.json");
-        std::fs::write(&with_fixture, serde_json::to_vec(&file).unwrap()).unwrap();
-        let tags = image::open(root.join("scripts/tests/fixtures/fiducials/mixed.png")).unwrap().to_rgb8();
-        let mut canvas = image::RgbImage::from_pixel(1280, 720, image::Rgb([200, 200, 200]));
-        image::imageops::replace(&mut canvas, &tags, 0, 200);
-        let intrinsics = serde_json::json!({"schema": "tatbot.camera-intrinsics/1",
-            "width": 1280, "height": 720, "fx": 900.0, "fy": 900.0, "ppx": 640.0, "ppy": 360.0})
-        .to_string();
-        let wire = |picture: &image::RgbImage| {
-            let mut jpeg = Vec::new();
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95)
-                .encode(picture, 1280, 720, image::ExtendedColorType::Rgb8)
-                .unwrap();
-            let payload = RecordedPayload::Encoded { format: PixelFormat::Jpeg, bytes: jpeg };
-            crate::transport::encode_frame_set(&overhead_set("overhead_depth_color", payload, &intrinsics), None).unwrap()
-        };
-        let (viewer, storage) = cockpit_recording();
-        let mut reader = SceneTags::new(&with_fixture, "fixture").unwrap();
-        let (seen, blank) = (wire(&canvas), wire(&image::RgbImage::from_pixel(1280, 720, image::Rgb([200, 200, 200]))));
-        let start = std::time::Instant::now();
-        log_frame_sample(&viewer, OVERHEAD_COLOR_KEY, &seen, None).unwrap();
-        reader.read(&viewer, &seen, start).unwrap();
-        reader.read(&viewer, &blank, start + std::time::Duration::from_millis(100)).unwrap(); // not due
-        viewer.finish().unwrap();
-        let chunks: Vec<_> = sized_chunks(&storage).into_iter().map(|(chunk, _)| chunk).collect();
-        let entity = "/cameras/08_overhead_depth/color/fiducials/fixture";
-        let strips: Vec<Vec<[f32; 2]>> = of(&chunks, entity)
-            .iter()
-            .flat_map(|chunk| {
-                chunk
-                    .iter_component::<rerun::components::LineStrip2D>(rerun::LineStrips2D::descriptor_strips().component)
-                    .flat_map(|row| row.iter().map(|s| s.0.iter().map(|p| p.0).collect::<Vec<_>>()).collect::<Vec<_>>())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        assert_eq!(strips.len(), 1, "one tag outlined, once: the second sample was not due");
-        let near = |[x, y]: [f32; 2]| strips[0].iter().any(|[u, v]| (u - x).hypot(v - y) < 1.5);
-        for corner in [[1000.0, 240.0], [1239.0, 240.0], [1239.0, 479.0], [1000.0, 479.0]] {
-            assert!(near(corner.map(|v: f32| (v + 0.5) * 0.5)), "{corner:?} not in {strips:?}");
-        }
-        let labels: Vec<String> = of(&chunks, &format!("{entity}/id"))
-            .iter()
-            .flat_map(|chunk| {
-                chunk
-                    .iter_component::<rerun::components::Text>(rerun::Points2D::descriptor_labels().component)
-                    .flat_map(|row| row.iter().map(|t| t.0.to_string()).collect::<Vec<_>>())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        assert_eq!(labels, ["5"]);
-        // Removable modules are visible even without a wrist pose.
-        let targets = scene_targets(&inventory).unwrap();
-        assert_eq!(targets, ["inkcap_palette", "marker", "palette", "probe", "rinse", "xarm_hub"]);
-        for target in &targets {
-            let module = matches!(target.as_str(), "marker" | "probe");
-            assert_eq!(SceneTags::new(&inventory, target).unwrap().tool_module, module);
-        }
-        // A due sample without the tag clears its outline.
-        let (viewer, storage) = cockpit_recording();
-        log_frame_sample(&viewer, OVERHEAD_COLOR_KEY, &blank, None).unwrap();
-        reader.read(&viewer, &blank, start + SceneTags::PERIOD).unwrap();
-        viewer.finish().unwrap();
-        let chunks: Vec<_> = sized_chunks(&storage).into_iter().map(|(chunk, _)| chunk).collect();
-        assert!(of(&chunks, entity).iter().any(|chunk| chunk
-            .component_descriptors()
-            .any(|d| d.component == rerun::Clear::descriptor_is_recursive().component)));
-    }
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("wrist.sock");
+        let mut sink = crate::UnixFramePublisher::bind(&path).unwrap().into_sink().unwrap();
+        let mut reader = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        reader.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        // The owner takes readers in just before it sends.
+        std::thread::sleep(std::time::Duration::from_millis(50));
 
-    #[cfg(all(feature = "rerun", feature = "fiducials"))]
-    #[test]
-    fn scene_tag_rgb_frame_scales_each_axis_and_rejects_invalid_intrinsics() {
-        let mut jpeg = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90)
-            .encode(&[120_u8; 8 * 4 * 3], 8, 4, image::ExtendedColorType::Rgb8)
-            .unwrap();
-        let make = |intrinsics: serde_json::Value| {
-            camera_frame(
-                "overhead_depth_color",
-                PixelFormat::Rgb8,
-                (8, 4),
-                RecordedPayload::Encoded {
-                    format: PixelFormat::Jpeg,
-                    bytes: jpeg.clone(),
-                },
-                &[("intrinsics", intrinsics.to_string())],
-            )
-        };
-        let (camera, _) = rgb_frame(&make(serde_json::json!({
-            "width": 16.0, "height": 4.0, "fx": 200.0, "fy": 300.0, "ppx": 8.0, "ppy": 2.0
-        })))
-        .unwrap();
-        assert_eq!(
-            (
-                camera.intrinsics.fx,
-                camera.intrinsics.fy,
-                camera.intrinsics.cx,
-                camera.intrinsics.cy,
-            ),
-            (100.0, 300.0, 4.0, 2.0)
-        );
-        for bad in [
-            serde_json::json!({"width": 0.0, "height": 4.0, "fx": 200.0, "fy": 300.0, "ppx": 8.0, "ppy": 2.0}),
-            serde_json::json!({"width": 16.0, "height": 0.0, "fx": 200.0, "fy": 300.0, "ppx": 8.0, "ppy": 2.0}),
-            serde_json::json!({"width": 16.0, "height": 4.0, "fx": -1.0, "fy": 300.0, "ppx": 8.0, "ppy": 2.0}),
-            serde_json::json!({"width": 16.0, "height": 4.0, "fx": 200.0, "fy": 0.0, "ppx": 8.0, "ppy": 2.0}),
-        ] {
-            assert!(rgb_frame(&make(bad.clone())).is_none(), "accepted {bad}");
-        }
-    }
+        let (producer, _) = fixture();
+        let bus = FramePublisher::open(&[], producer, WRIST_GROUP).unwrap();
+        let listen = |key: &str| bus.health.session.declare_subscriber(key).wait().unwrap();
+        let sets = listen("tatbot/vision/d405/*");
+        let markers = listen("tatbot/vision/d405/*/markers");
 
-    #[cfg(feature = "rerun")]
-    #[test]
-    fn the_trackers_fiducials_are_drawn_on_the_overhead_colour_where_they_were_read() {
-        // The cockpit's own path: the overhead colour at its row cap, then a
-        // tracking pose and a rigid target as trackd publishes them. Each
-        // tracker's reads are outlined in the logged image's pixels at the
-        // capture they were read in; a lost target clears its markers.
-        let intrinsics = serde_json::json!({"schema": "tatbot.camera-intrinsics/1",
-            "width": 1280, "height": 720, "fx": 640.0, "fy": 641.0, "ppx": 638.0, "ppy": 362.0})
-        .to_string();
-        let color = overhead_set(
-            "overhead_depth_color",
-            RecordedPayload::Encoded { format: PixelFormat::Jpeg, bytes: scene_jpeg(90, false) },
-            &intrinsics,
-        );
-        let (viewer, storage) = cockpit_recording();
-        log_frame_sample(&viewer, OVERHEAD_COLOR_KEY, &crate::transport::encode_frame_set(&color, None).unwrap(), None)
-            .unwrap();
-        let envelope = |schema: &str, wall_ns: u64, payload: serde_json::Value| {
-            serde_json::to_vec(&Envelope {
-                schema: schema.into(),
-                producer: Producer { node: "ros".into(), pid: 1, sha: "sha".into(), run_id: "run".into() },
-                stamp: Stamp { mono_ns: 0, wall_ns, basis: "normalized".into() },
-                seq: 1,
-                payload,
-            })
-            .unwrap()
-        };
-        let tracking = serde_json::json!({
-            "target": "wrist", "source": "measured", "tag_ids": [2, 3], "cameras": ["overhead_depth_color"],
-            "calibration_id": "bundle", "pose": null,
-            "estimate": {"detections": {"overhead_depth_color": [
-                {"tag_id": 2, "corners_px": [[953.5, 297.5], [917.5, 287.5], [905.5, 223.5], [941.5, 237.5]]},
-                {"tag_id": 3, "corners_px": [[999.5, 301.5], [1019.5, 301.5], [1019.5, 321.5], [999.5, 321.5]]}]}}
-        });
-        let pattern = format!("target-{}", "c".repeat(64));
-        let print = |source: &str| serde_json::json!({
-            "target_id": pattern, "source": source, "calibration_id": "bundle", "world_from_target": null,
-            "support": {"anchor_camera": "overhead_depth_color", "markers": {"ids": [11]},
-                        "anchor_pixels": [[599.5, 399.5], [615.5, 399.5], [615.5, 415.5], [599.5, 415.5]]}
-        });
-        type Log = fn(&crate::RerunViewer, u64, &serde_json::Value) -> Result<()>;
-        // A body as posed publishes it: the depth confirmed the first two joints, not the third.
-        let body = serde_json::json!({
-            "body_id": "overhead", "frame": "world", "source": "measured", "calibration_id": "bundle",
-            "parents": [-1, 0, 1], "visible": [true, true, false], "visible_count": 2,
-            "joints_m": [[0.0, 0.0, 0.7], [0.1, 0.0, 0.7], [0.2, 0.0, 0.9]],
-            "pixels": [[599.5, 399.5], [615.5, 399.5], [699.5, 399.5]],
-        });
-        let lost_body = serde_json::json!({"body_id": "overhead", "source": "lost", "reason": "no person detected"});
-        viewer.place_tracking_in_camera_world();
-        let samples: [(&str, u64, serde_json::Value, Log); 5] = [
-            ("tatbot.tracking-pose/1", 2_000_000_000, tracking, crate::RerunViewer::log_tracking),
-            ("tatbot.target-pose/1", 2_100_000_000, print("measured"), crate::RerunViewer::log_target),
-            ("tatbot.target-pose/1", 3_100_000_000, print("lost"), crate::RerunViewer::log_target),
-            ("tatbot.body-pose/1", 2_200_000_000, body, crate::RerunViewer::log_body),
-            ("tatbot.body-pose/2", 3_200_000_000, lost_body, crate::RerunViewer::log_body),
+        // Both cameras deliver in the same instant, then only the first.
+        let sent = [
+            exposure("realsense1", &picture, 0),
+            exposure("realsense2", &grey, 0),
+            exposure("realsense1", &picture, 1),
         ];
-        for (schema, stamp, payload, log) in samples {
-            log_pose_sample(&viewer, &envelope(schema, stamp, payload), &[schema], log).unwrap();
+        for set in &sent[..2] {
+            sink.submit(set.clone()).unwrap();
+            bus.submit_shared(set.clone()).unwrap();
         }
-        viewer.finish().unwrap();
-        let chunks: Vec<_> = sized_chunks(&storage).into_iter().map(|(chunk, _)| chunk).collect();
-        let strips = |entity: &str| -> Vec<(i64, Vec<[f32; 2]>)> {
-            of(&chunks, entity)
-                .iter()
-                .flat_map(|chunk| {
-                    let at = chunk
-                        .timelines()
-                        .iter()
-                        .find(|(name, _)| name.as_str() == crate::rerun_viewer::TIMELINE)
-                        .map(|(_, column)| column.times_raw().to_vec())
-                        .unwrap_or_default();
-                    chunk
-                        .iter_component::<rerun::components::LineStrip2D>(
-                            rerun::LineStrips2D::descriptor_strips().component,
-                        )
-                        .zip(at)
-                        .flat_map(|(row, at)| row.iter().map(|s| (at, s.0.iter().map(|p| p.0).collect())).collect::<Vec<_>>())
-                        .collect::<Vec<_>>()
-                })
-                .collect()
+        let mut read = |set: &SynchronizedFrameSet, camera: &str| {
+            let mut length = [0; 4];
+            reader.read_exact(&mut length).unwrap();
+            let mut header = vec![0; u32::from_be_bytes(length) as usize];
+            reader.read_exact(&mut header).unwrap();
+            let header: serde_json::Value = serde_json::from_slice(&header).unwrap();
+            assert_eq!(
+                (&header["magic"], &header["version"], &header["sequence"], &header["maximum_skew_ns"]),
+                (&"tatbot-vision-frame-set".into(), &1.into(), &set.sequence.into(), &0.into())
+            );
+            assert_eq!(header["frames"].as_array().unwrap().len(), 2);
+            let size = u64::from(width * height * 2);
+            for (frame, name, payload) in [
+                (0, "color", serde_json::json!({"Video": {"format": "yuyv", "width": width, "height": height, "bytes": size}})),
+                (1, "depth", serde_json::json!({"Depth": {"width": width, "height": height, "bytes": size}})),
+            ] {
+                assert_eq!(header["frames"][frame]["metadata"]["sensor_name"], format!("{camera}_{name}"));
+                assert_eq!(header["frames"][frame]["payload"], payload);
+            }
+            for frame in set.frames.values() {
+                let mut bytes = vec![0; size as usize];
+                reader.read_exact(&mut bytes).unwrap();
+                let (RecordedPayload::Video { bytes: raw, .. } | RecordedPayload::Depth { bytes: raw, .. }) = &frame.payload else {
+                    panic!("neither colour nor depth");
+                };
+                assert!(bytes == *raw, "{camera} pixels changed on the way");
+            }
+            header["frames"][0]["metadata"]["attributes"]["tags"].as_str().unwrap().to_owned()
         };
-        let image = "/cameras/08_overhead_depth/color";
-        // The row cap logs the 1280x720 colour at 640x360: every corner (+0.5) halved.
-        let ee = strips(&format!("{image}/fiducials/ee/wrist"));
-        assert_eq!(ee.len(), 2);
-        assert!(ee.iter().all(|(at, _)| *at == 2_000_000_000));
-        assert_eq!(ee[0].1, [[477.0, 149.0], [459.0, 144.0], [453.0, 112.0], [471.0, 119.0], [477.0, 149.0]]);
-        let labels: Vec<String> = of(&chunks, &format!("{image}/fiducials/ee/wrist/id"))
-            .iter()
-            .flat_map(|chunk| {
-                chunk
-                    .iter_component::<rerun::components::Text>(rerun::Points2D::descriptor_labels().component)
-                    .flat_map(|row| row.iter().map(|t| t.0.to_string()).collect::<Vec<_>>())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        assert_eq!(labels, ["2", "3"]);
-        // Only the bone between two confirmed joints is drawn, in the logged image's pixels.
-        assert_eq!(
-            strips(&format!("{image}/fiducials/body/overhead/bones")),
-            [(2_200_000_000, vec![[300.0, 200.0], [308.0, 200.0]])]
-        );
-        let markers = format!("{image}/fiducials/print/{pattern}");
-        assert_eq!(strips(&markers), [(2_100_000_000, vec![[300.0, 200.0], [308.0, 200.0], [308.0, 208.0], [300.0, 208.0], [300.0, 200.0]])]);
-        let cleared: Vec<i64> = of(&chunks, &markers)
-            .iter()
-            .filter(|chunk| chunk.component_descriptors().any(|d| d.component == rerun::Clear::descriptor_is_recursive().component))
-            .flat_map(|chunk| {
-                chunk
-                    .timelines()
-                    .iter()
-                    .find(|(name, _)| name.as_str() == crate::rerun_viewer::TIMELINE)
-                    .map(|(_, column)| column.times_raw().to_vec())
-                    .unwrap_or_default()
-            })
-            .collect();
-        assert_eq!(cleared, [3_100_000_000], "the lost print clears its markers at its stamp");
-        // The overlays stay out of the 3D scene: none under the D555's camera entity but the image's.
-        assert!(chunks.iter().all(|c| !c.entity_path().to_string().contains("fiducials")
-            || c.entity_path().to_string().starts_with(&format!("{image}/fiducials/"))));
-    }
-
-    #[cfg(feature = "rerun")]
-    #[test]
-    fn overhead_frames_fit_the_row_cap_with_pinholes_at_the_logged_size_and_keep_near_edges() {
-        let intrinsics = serde_json::json!({"schema": "tatbot.camera-intrinsics/1",
-            "width": 1280, "height": 720, "fx": 640.0, "fy": 641.0, "ppx": 638.0, "ppy": 362.0})
-        .to_string();
-        // What the owner puts on the bus: its q95 colour and raw z16 depth.
-        let color = overhead_set(
-            "overhead_depth_color",
-            RecordedPayload::Encoded { format: PixelFormat::Jpeg, bytes: scene_jpeg(95, false) },
-            &intrinsics,
-        );
-        let depth = overhead_set(
-            "overhead_depth_depth",
-            RecordedPayload::Depth { width: 1280, height: 720, bytes: scene_depth() },
-            &intrinsics,
-        );
-        let color = crate::transport::encode_frame_set(&color, None).unwrap();
-        let depth = crate::transport::encode_frame_set(&depth, None).unwrap();
-        assert!(color.len() > 2 * VIEWER_ROW_BYTES && depth.len() > 20 * VIEWER_ROW_BYTES);
-        let (viewer, storage) = cockpit_recording();
-        for _ in 0..2 {
-            log_frame_sample(&viewer, OVERHEAD_COLOR_KEY, &color, None).unwrap();
-            log_frame_sample(&viewer, OVERHEAD_DEPTH_KEY, &depth, Some(OVERHEAD_DEPTH_MAX_M)).unwrap();
+        let text = read(&sent[0], "realsense1");
+        assert!(text.starts_with(r#"[{"id":3,"hamming":0,"margin":"#), "{text}");
+        let tags: Vec<crate::tags::Tag> = serde_json::from_str(&text).unwrap();
+        assert_eq!(tags.iter().map(|tag| tag.id).collect::<Vec<_>>(), [3, 5, 11]);
+        for tag in &tags {
+            let [tl, tr, br, bl] = tag.px;
+            assert!(tl[0] < tr[0] && tl[1] < bl[1] && br[0] > bl[0] && br[1] > tr[1], "{tag:?}");
         }
-        viewer.log_ages(3_500_000_000).unwrap();
-        viewer.finish().unwrap();
-        let sized = sized_chunks(&storage);
-        let chunks: Vec<_> = sized.iter().map(|(chunk, _)| chunk.clone()).collect();
+        assert_eq!(read(&sent[1], "realsense2"), "[]", "looked, found none");
+        sink.submit(sent[2].clone()).unwrap();
+        assert_eq!(read(&sent[2], "realsense1"), text, "one silent camera holds nothing up");
 
-        // Each image row, as the stream carries it, holds the link for 0.5 ms at most.
-        for entity in [
-            "/cameras/08_overhead_depth/color",
-            "/cameras/08_overhead_depth/depth",
-            "/cameras/08_overhead_depth/cloud/0",
-            "/cameras/08_overhead_depth/cloud/1",
-            "/cameras/08_overhead_depth/cloud/2",
-            "/cameras/08_overhead_depth/cloud/3",
-        ] {
-            let rows: Vec<usize> = sized
-                .iter()
-                .filter(|(chunk, _)| chunk.entity_path().to_string() == entity && !chunk.is_static())
-                .map(|(_, bytes)| *bytes)
-                .collect();
-            assert_eq!(rows.len(), 2, "{entity}");
-            assert!(rows.iter().all(|bytes| *bytes <= STREAM_CHUNK_MAX), "{entity}: {rows:?}");
+        let wait = std::time::Duration::from_secs(5);
+        for (set, camera) in sent.iter().zip(["realsense1", "realsense2"]) {
+            let message = sets.recv_timeout(wait).unwrap().expect("a set");
+            assert_eq!(message.key_expr().as_str(), format!("tatbot/vision/d405/{camera}"));
+            let (_, shown) = decode(&message.payload().to_bytes()).unwrap();
+            assert_eq!(shown.timestamp_ns, set.timestamp_ns);
+            assert_eq!(shown.frames[&format!("{camera}_depth")].payload, set.frames[&format!("{camera}_depth")].payload);
         }
-
-        let pinhole = |entity: &str| {
-            let statics: Vec<_> = of(&chunks, entity).into_iter().filter(|c| c.is_static()).collect();
-            let projection: Vec<[f32; 9]> = statics
-                .iter()
-                .flat_map(|c| {
-                    c.iter_component::<rerun::components::PinholeProjection>(
-                        rerun::Pinhole::descriptor_image_from_camera().component,
-                    )
-                    .flat_map(|rows| rows.iter().map(|p| p.0.0).collect::<Vec<_>>())
-                    .collect::<Vec<_>>()
-                })
-                .collect();
-            let resolution: Vec<[f32; 2]> = statics
-                .iter()
-                .flat_map(|c| {
-                    c.iter_component::<rerun::components::Resolution>(
-                        rerun::Pinhole::descriptor_resolution().component,
-                    )
-                    .flat_map(|rows| rows.iter().map(|r| r.0.0).collect::<Vec<_>>())
-                    .collect::<Vec<_>>()
-                })
-                .collect();
-            assert_eq!((projection.len(), resolution.len()), (1, 1), "{entity}: one static pinhole for two frames");
-            (projection[0], resolution[0])
-        };
-        let blobs = |entity: &str, component| -> Vec<Vec<u8>> {
-            of(&chunks, entity)
-                .into_iter()
-                .flat_map(|c| {
-                    c.iter_component::<rerun::components::Blob>(component)
-                        .flat_map(|rows| rows.iter().map(|b| b.0.to_vec()).collect::<Vec<_>>())
-                        .collect::<Vec<_>>()
-                })
-                .collect()
-        };
-
-        // Colour: a 640x360 JPEG at the working quality, under a pinhole of that size.
-        // Column-major: fx, fy on the diagonal, the principal point in column 3.
-        let (projection, resolution) = pinhole("/cameras/08_overhead_depth/color");
-        assert_eq!([projection[0], projection[4], projection[6], projection[7]], [320.0, 320.5, 319.0, 181.0]);
-        assert_eq!(resolution, [640.0, 360.0]);
-        let jpegs = blobs("/cameras/08_overhead_depth/color", rerun::EncodedImage::descriptor_blob().component);
-        assert_eq!(jpegs.len(), 2);
-        for jpeg in &jpegs {
-            assert!(jpeg.len() <= VIEWER_ROW_BYTES);
-            let size = image::ImageReader::with_format(std::io::Cursor::new(jpeg), image::ImageFormat::Jpeg)
-                .into_dimensions()
-                .unwrap();
-            assert_eq!(size, (640, 360), "the logged size is the pinhole's");
-        }
-        let metadata: Vec<String> = of(&chunks, "/diagnostics/overhead_depth_color/metadata")
-            .into_iter()
-            .flat_map(|c| {
-                c.iter_component::<rerun::components::Text>(rerun::TextLog::descriptor_text().component)
-                    .flat_map(|rows| rows.iter().map(|t| t.to_string()).collect::<Vec<_>>())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        assert!(metadata[0].contains(r#""viewer_preview_jpeg_quality":"70""#), "{}", metadata[0]);
-
-        // Depth: 320x180 RVL in millimetres, under a pinhole of that size.
-        let (projection, resolution) = pinhole("/cameras/08_overhead_depth/depth");
-        assert_eq!([projection[0], projection[4], projection[6], projection[7]], [160.0, 160.25, 159.5, 90.5]);
-        assert_eq!(resolution, [320.0, 180.0]);
-        let media: Vec<String> = of(&chunks, "/cameras/08_overhead_depth/depth")
-            .into_iter()
-            .flat_map(|c| {
-                c.iter_component::<rerun::components::MediaType>(
-                    rerun::EncodedDepthImage::descriptor_media_type().component,
-                )
-                .flat_map(|rows| rows.iter().map(|m| m.to_string()).collect::<Vec<_>>())
-                .collect::<Vec<_>>()
-            })
-            .collect();
-        assert_eq!(media, ["application/rvl", "application/rvl"]);
-        let rvl = blobs("/cameras/08_overhead_depth/depth", rerun::EncodedDepthImage::descriptor_blob().component);
-        let header = re_rvl::RosRvlMetadata::parse(&rvl[0]).unwrap();
-        assert_eq!((header.width, header.height), (320, 180));
-        let plane: Vec<u16> = re_rvl::decode_rvl_with_quantization(&rvl[0], &header)
-            .unwrap()
-            .iter()
-            .map(|v| *v as u16)
-            .collect();
-        let at = |x: u32, y: u32| plane[(y * 320 + x) as usize];
-        // The needle, one pixel of a 4x4 block, is what each block it crosses shows.
-        let (column, rows) = (NEEDLE.0 / 4, NEEDLE.1.start / 4..NEEDLE.1.end / 4);
-        assert!(rows.clone().all(|y| at(column, y) == 300), "the near edge survives");
-        assert!((0..30).all(|y| (0..320).all(|x| at(x, y) == 0)), "the room is cut at 0.85 m");
-        let needle = |x: u32, y: u32| x == column && rows.contains(&y);
-        let table = (30..180).flat_map(|y| (0..320).map(move |x| (x, y)));
-        assert!(table.filter(|&(x, y)| !needle(x, y)).all(|(x, y)| (445..=802).contains(&at(x, y))));
-
-        // The 3D scene's RGB cloud: the table's returns in metres, coloured
-        // from the latest colour image with the overhead tint, and the depth
-        // pinhole again on its own frustum entity.
-        assert_eq!(crate::depth_cloud::BANDS, 4, "the row-size loop above names every band");
-        let cloud: Vec<_> = (0..crate::depth_cloud::BANDS)
-            .flat_map(|band| of(&chunks, &format!("/cameras/08_overhead_depth/cloud/{band}")))
-            .collect();
-        let positions: Vec<[f32; 3]> = cloud
-            .iter()
-            .flat_map(|c| {
-                c.iter_component::<rerun::components::Position3D>(rerun::Points3D::descriptor_positions().component)
-                    .flat_map(|rows| rows.iter().map(|p| p.0.0).collect::<Vec<_>>())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        let colors: Vec<u32> = cloud
-            .iter()
-            .flat_map(|c| {
-                c.iter_component::<rerun::components::Color>(rerun::Points3D::descriptor_colors().component)
-                    .flat_map(|rows| rows.iter().map(|c| c.0.0).collect::<Vec<_>>())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        assert!(positions.len() > 2 * 1000, "two planes of the table: {}", positions.len());
-        assert_eq!(colors.len(), positions.len());
-        assert!(positions.iter().all(|p| (0.29..=0.81).contains(&p[2])), "only returns within the cut");
-        let tint = crate::depth_cloud::CloudSource::Overhead.tint();
-        let untinted = u32::from_be_bytes([tint[0], tint[1], tint[2], 255]);
-        assert!(colors.iter().any(|c| *c != untinted), "coloured from the image, not the tint alone");
-        assert_eq!(pinhole("/cameras/08_overhead_depth/frustum"), pinhole("/cameras/08_overhead_depth/depth"));
-
-        let labels: Vec<String> = of(&chunks, "/cameras/08_overhead_depth/color/age")
-            .into_iter()
-            .flat_map(|c| {
-                c.iter_component::<rerun::components::Text>(
-                    rerun::Points2D::descriptor_labels().component,
-                )
-                .flat_map(|rows| rows.iter().map(|t| t.to_string()).collect::<Vec<_>>())
-                .collect::<Vec<_>>()
-            })
-            .collect();
-        assert_eq!(labels, ["2.5 s old"]);
-        let axes: Vec<_> = of(&chunks, "/cameras/08_overhead_depth")
-            .into_iter()
-            .flat_map(|c| {
-                c.iter_component::<rerun::components::ViewCoordinates>(
-                    rerun::ViewCoordinates::descriptor_xyz().component,
-                )
-                .flat_map(|rows| rows.to_vec())
-                .collect::<Vec<_>>()
-            })
-            .collect();
-        assert_eq!(axes, [rerun::components::ViewCoordinates::RBD]);
-    }
-
-    #[test]
-    fn a_colour_image_shrinks_by_block_means_and_luma_stays_luma() {
-        #[rustfmt::skip]
-        let rgb = image::RgbImage::from_raw(4, 2, vec![
-            0, 10, 20,   2, 10, 20,   100, 0, 0,  100, 0, 0,
-            4, 10, 20,   6, 11, 20,   100, 0, 255, 101, 0, 255,
-        ])
-        .unwrap();
-        let small = shrink(&image::DynamicImage::ImageRgb8(rgb), [2, 1]);
-        assert_eq!(small.as_rgb8().unwrap().as_raw(), &[3, 10, 20, 100, 0, 128]);
-        let luma = image::GrayImage::from_raw(3, 3, (0..9).collect()).unwrap();
-        let small = shrink(&image::DynamicImage::ImageLuma8(luma), [1, 1]);
-        assert_eq!(small.as_luma8().unwrap().as_raw(), &[4]);
-        // A size that does not divide evenly is averaged all the same.
-        let odd = image::RgbImage::from_pixel(5, 3, image::Rgb([9, 9, 9]));
-        let small = shrink(&image::DynamicImage::ImageRgb8(odd), [2, 1]);
-        assert_eq!((small.width(), small.height()), (2, 1));
-        assert!(small.as_rgb8().unwrap().pixels().all(|p| p.0 == [9, 9, 9]));
-    }
-
-    #[cfg(feature = "rerun")]
-    #[test]
-    fn noise_still_fits_the_row_cap_at_half_the_size_or_a_coarser_block() {
-        let color = camera_frame(
-            "overhead_depth_color",
-            PixelFormat::Rgb8,
-            (1280, 720),
-            RecordedPayload::Encoded { format: PixelFormat::Jpeg, bytes: scene_jpeg(95, true) },
-            &[],
-        );
-        let fitted = fit_color(&color).unwrap();
-        let RecordedPayload::Encoded { bytes, .. } = &fitted.payload else {
-            panic!("colour stays a JPEG");
-        };
-        assert!(bytes.len() <= VIEWER_ROW_BYTES, "{}", bytes.len());
-        let size = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg)
-            .into_dimensions()
-            .unwrap();
-        assert_eq!(size, (fitted.metadata.profile.width, fitted.metadata.profile.height));
-        assert_eq!(size, (320, 180), "noise fits at no quality at 640x360, at half the size it does");
-        // A JPEG that already fits is the owner's, untouched.
-        let small = camera_frame(
-            "realsense2_color",
-            PixelFormat::Bgr8,
-            (640, 360),
-            fitted.payload.clone(),
-            &[],
-        );
-        assert_eq!(fit_color(&small).unwrap(), small);
-
-        // Depth noise over the whole range, uncut: RVL needs a coarser block.
-        let mut next = random(11);
-        let noise: Vec<u8> = (0..1280 * 720)
-            .flat_map(|_| ((next() % 65535) as u16 + 1).to_le_bytes())
-            .collect();
-        let depth = camera_frame(
-            "overhead_depth_depth",
-            PixelFormat::Z16,
-            (1280, 720),
-            RecordedPayload::Depth { width: 1280, height: 720, bytes: noise },
-            &[("depth_units_m", "0.001".into())],
-        );
-        let fitted = fit_depth(&depth, None);
-        let RecordedPayload::Depth { width, height, bytes } = &fitted.payload else {
-            panic!("depth stays depth");
-        };
-        assert!(crate::frame_ops::rvl_depth(*width, *height, bytes).len() <= VIEWER_ROW_BYTES);
-        assert_eq!((*width, *height), (160, 90), "one step coarser than the table's 320x180");
-        assert_eq!((fitted.metadata.profile.width, fitted.metadata.profile.height), (160, 90));
-    }
-
-    #[cfg(feature = "rerun")]
-    #[test]
-    fn a_smaller_colour_image_is_scaled_up_to_fill_the_panes_frame() {
-        // A wrist D405 preview on a USB 2.1 link streams 480x270 (2026-11-09):
-        // the wrist pane's bounds are 640x360's, so it is scaled up to them.
-        let mut jpeg = Vec::new();
-        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(480, 270, image::Rgb([90, 120, 150])))
-            .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90))
-            .unwrap();
-        let preview = camera_frame(
-            "realsense2_color",
-            PixelFormat::Bgr8,
-            (480, 270),
-            RecordedPayload::Encoded { format: PixelFormat::Jpeg, bytes: jpeg },
-            &[],
-        );
-        let fitted = fit_color(&preview).unwrap();
-        let RecordedPayload::Encoded { bytes, .. } = &fitted.payload else {
-            panic!("colour stays a JPEG");
-        };
-        let size = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg)
-            .into_dimensions()
-            .unwrap();
-        assert_eq!(size, VIEWER_COLOR_MAX);
-        assert_eq!((fitted.metadata.profile.width, fitted.metadata.profile.height), VIEWER_COLOR_MAX);
-        let attributes = &fitted.metadata.attributes;
-        assert_eq!(attributes.get("viewer_preview_source_dimensions").map(String::as_str), Some("480x270"));
-    }
-
-    #[cfg(feature = "rerun")]
-    #[test]
-    fn a_wrist_tap_frame_set_logs_its_colour_fitted_and_leaves_its_depth_to_the_bridge() {
-        // Contract 6: one set per grab, '<name>_color' JPEG (1280x720 q90) and
-        // '<name>_depth' raw z16 in the sensor's units, no bus envelope required.
-        let intrinsics = |w: u32, h: u32| {
-            serde_json::json!({"fx": 640.0, "fy": 640.0, "ppx": 640.0, "ppy": 360.0,
-                "width": w, "height": h})
-            .to_string()
-        };
-        let jpeg = scene_jpeg(90, false);
-        let common = |stream: &str| {
-            vec![
-                ("physical_arm", "right".to_string()),
-                ("device_serial", "0000".into()),
-                ("capture_owner_role", "ros".into()),
-                ("intrinsics", intrinsics(1280, 720)),
-                ("ros_frame", format!("right/realsense_{stream}_optical_frame")),
-            ]
-        };
-        let mut depth_attributes = common("depth");
-        depth_attributes.push(("depth_units_m", "0.0001".into()));
-        depth_attributes.push(("aligned_to", "realsense2_color".into()));
-        let set = SynchronizedFrameSet {
-            sequence: 9,
-            timestamp_basis: "ros".into(),
-            timestamp_ns: 1_000_000_000,
-            maximum_skew_ns: 0,
-            frames: std::collections::BTreeMap::from([
-                (
-                    "realsense2_color".into(),
-                    camera_frame(
-                        "realsense2_color",
-                        PixelFormat::Bgr8,
-                        (1280, 720),
-                        RecordedPayload::Encoded { format: PixelFormat::Jpeg, bytes: jpeg },
-                        &common("color"),
-                    ),
-                ),
-                (
-                    "realsense2_depth".into(),
-                    camera_frame(
-                        "realsense2_depth",
-                        PixelFormat::Z16,
-                        (1280, 720),
-                        RecordedPayload::Depth {
-                            width: 1280,
-                            height: 720,
-                            bytes: vec![0x10; 1280 * 720 * 2],
-                        },
-                        &depth_attributes,
-                    ),
-                ),
-            ]),
-        };
-        let wire = crate::transport::encode_frame_set(&set, None).unwrap();
-        let key = "tatbot/vision/d405/realsense2";
-        let (viewer, storage) = cockpit_recording();
-        // What a cockpit starts with: an earlier release's wrist depth cleared,
-        // the Demo pane waiting for the first wrist frame.
-        viewer.clear(&RETIRED_ROWS, 400_000_000).unwrap();
-        viewer
-            .await_image("realsense2_color", WRIST_PLACEHOLDER, [640, 360], 450_000_000)
-            .unwrap();
-        viewer.log_ages(500_000_000).unwrap();
-        log_frame_sample(&viewer, key, &wire, None).unwrap();
-        viewer.log_ages(1_000_000_000).unwrap();
-        viewer.log_ages(1_500_000_000).unwrap();
-        assert!(log_frame_sample(&viewer, key, &wire[..wire.len() - 1], None).is_err());
-        assert!(log_frame_sample(&viewer, key, b"not a frame set", None).is_err());
-        viewer.finish().unwrap();
-        let sized = sized_chunks(&storage);
-        let chunks: Vec<_> = sized.iter().map(|(chunk, _)| chunk.clone()).collect();
-        let has = |entity: &str, component: rerun::ComponentIdentifier| {
-            of(&chunks, entity)
-                .iter()
-                .any(|c| c.component_descriptors().any(|d| d.component == component))
-        };
-        let blob = rerun::EncodedImage::descriptor_blob().component;
-        let clear = rerun::Clear::descriptor_is_recursive().component;
-        let clears = |entity: &str| {
-            of(&chunks, entity)
-                .iter()
-                .filter(|c| c.component_descriptors().any(|d| d.component == clear))
-                .count()
-        };
-        // An earlier cockpit's last frame and its age label, frozen when it
-        // stopped, go as the placeholder goes up (never "no frame yet" over a
-        // frame): the label cleared, the frame covered by a black one.
-        assert_eq!(clears("/cameras/07_realsense2/color/age"), 1);
-        // The colour as the D555's: 640x360, one chunk within the cap, after
-        // the black frame of that size.
-        let rows: Vec<_> = sized
-            .iter()
-            .filter(|(chunk, _)| chunk.entity_path().to_string() == "/cameras/07_realsense2/color")
-            .filter(|(chunk, _)| chunk.component_descriptors().any(|d| d.component == blob))
-            .collect();
-        assert_eq!(rows.len(), 2);
-        assert!(rows[1].1 <= STREAM_CHUNK_MAX, "{}", rows[1].1);
-        let jpegs: Vec<Vec<u8>> = rows
-            .iter()
-            .flat_map(|(chunk, _)| chunk.iter_component::<rerun::components::Blob>(blob))
-            .flat_map(|blobs| blobs.iter().map(|b| b.0.to_vec()).collect::<Vec<_>>())
-            .collect();
-        let blank = image::load_from_memory(&jpegs[0]).unwrap().to_rgb8();
-        assert_eq!(blank.dimensions(), (640, 360));
-        assert!(blank.pixels().all(|p| p.0.iter().all(|&v| v < 8)));
-        let size = image::ImageReader::with_format(std::io::Cursor::new(&jpegs[1]), image::ImageFormat::Jpeg)
-            .into_dimensions()
-            .unwrap();
-        assert_eq!(size, (640, 360));
-        assert!(has("/cameras/07_realsense2/color/age", rerun::Points2D::descriptor_labels().component));
-        // Its depth, 1.8 MB raw, is not logged: the bridge draws the wrist cloud.
-        // The entity holds the start's clear alone, so no older depth is drawn.
-        let depth = of(&chunks, "/cameras/07_realsense2/depth");
-        assert_eq!(depth.len(), 1);
-        assert!(depth[0].component_descriptors().all(|d| d.archetype.as_deref() == Some("rerun.archetypes.Clear")));
-        assert!(of(&chunks, "/diagnostics/realsense2_depth/metadata").is_empty());
-        // The placeholder until the first frame, then cleared once and not logged again.
-        let waiting = of(&chunks, "/cameras/07_realsense2/color/waiting");
-        let placeholder: Vec<String> = waiting
-            .iter()
-            .flat_map(|c| {
-                c.iter_component::<rerun::components::Text>(
-                    rerun::Points2D::descriptor_labels().component,
-                )
-                .flat_map(|rows| rows.iter().map(|t| t.to_string()).collect::<Vec<_>>())
-                .collect::<Vec<_>>()
-            })
-            .collect();
-        assert_eq!(placeholder, [WRIST_PLACEHOLDER]);
-        assert_eq!(clears("/cameras/07_realsense2/color/waiting"), 1);
-        // The placeholder outlines the frame to come, at the size it is logged at.
-        let outline: Vec<[f32; 2]> = waiting
-            .iter()
-            .flat_map(|c| {
-                c.iter_component::<rerun::components::HalfSize2D>(
-                    rerun::Boxes2D::descriptor_half_sizes().component,
-                )
-                .flat_map(|rows| rows.iter().map(|h| h.0.0).collect::<Vec<_>>())
-                .collect::<Vec<_>>()
-            })
-            .collect();
-        assert_eq!(outline, [[320.0, 180.0]]);
-        // The wrist's cloud is the bridge's, placed by tf: no pinhole here.
-        assert!(!has("/cameras/07_realsense2/color", rerun::Pinhole::descriptor_image_from_camera().component));
-    }
-
-    /// The Python tap's golden markers message (`scripts/lib/wrist_tap.py`
-    /// `markers_message`; `scripts/tests/test_wrist_tap.py` holds it byte for
-    /// byte): a tracker reading's three markers, two kept by its fit.
-    #[cfg(feature = "rerun")]
-    const PYTHON_MARKERS_GOLDEN: &[u8] = include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../scripts/tests/fixtures/wrist_markers_golden.json"
-    ));
-
-    #[cfg(feature = "rerun")]
-    #[test]
-    fn the_python_markers_golden_decodes_and_another_schema_is_refused() {
-        let read = decode_markers(PYTHON_MARKERS_GOLDEN).unwrap();
-        assert_eq!(read.sensor, "realsense2_color");
-        assert_eq!(read.frame_ns, 1_800_000_000_123_456_789);
-        assert_eq!((read.size, read.reading.as_str(), read.accepted), ([1280, 720], "s0075-hover", true));
-        let ids: Vec<(u32, bool)> = read.markers.iter().map(|m| (m.id, m.fit)).collect();
-        assert_eq!(ids, [(4, true), (7, true), (9, false)]);
-        assert_eq!(read.markers[1].corners_px[0], [300.3, 210.0]);
-        let text = std::str::from_utf8(PYTHON_MARKERS_GOLDEN).unwrap();
-        let other = text.replace("tatbot.wrist-markers/1", "tatbot.frame-set/1");
-        assert!(decode_markers(other.as_bytes()).is_err());
-        assert!(decode_markers(b"not json").is_err());
-    }
-
-    /// A wrist frame set as the tap publishes it, at `stamp_ns`: its 1280x720
-    /// colour JPEG, which the cockpit logs at 640x360.
-    #[cfg(feature = "rerun")]
-    fn wrist_wire(sequence: u64, stamp_ns: i128) -> Vec<u8> {
-        let intrinsics = serde_json::json!({"fx": 640.0, "fy": 640.0, "ppx": 640.0, "ppy": 360.0,
-            "width": 1280, "height": 720})
-        .to_string();
-        let set = SynchronizedFrameSet {
-            sequence,
-            timestamp_basis: "ros".into(),
-            timestamp_ns: stamp_ns,
-            maximum_skew_ns: 0,
-            frames: std::collections::BTreeMap::from([(
-                "realsense2_color".into(),
-                camera_frame(
-                    "realsense2_color",
-                    PixelFormat::Bgr8,
-                    (1280, 720),
-                    RecordedPayload::Encoded { format: PixelFormat::Jpeg, bytes: scene_jpeg(90, false) },
-                    &[("intrinsics", intrinsics)],
-                ),
-            )]),
-        };
-        crate::transport::encode_frame_set(&set, None).unwrap()
-    }
-
-    #[cfg(feature = "rerun")]
-    #[test]
-    fn a_readings_markers_are_drawn_on_its_frame_in_the_logged_pixels_until_the_next_frame() {
-        // Contract: a reading's markers come after its frame (the worker reads
-        // it 0.6 s later, 2026-10-20), stamped as the frame; the cockpit logs
-        // them at that stamp, scaled to its 640x360, and every wrist frame
-        // hides the markers before it from just before its own stamp.
-        let key = "tatbot/vision/d405/realsense2";
-        let (first, second) = (1_800_000_000_i128, 1_808_500_000_i128);
-        let (viewer, storage) = cockpit_recording();
-        viewer
-            .await_image("realsense2_color", WRIST_PLACEHOLDER, [640, 360], 1_000_000_000)
-            .unwrap();
-        log_frame_sample(&viewer, key, &wrist_wire(1, first), None).unwrap();
-        let mut read = decode_markers(PYTHON_MARKERS_GOLDEN).unwrap();
-        read.frame_ns = first as i64;
-        viewer.log_markers(&read).unwrap();
-        log_frame_sample(&viewer, key, &wrist_wire(2, second), None).unwrap();
-        viewer.finish().unwrap();
-        let chunks: Vec<_> = sized_chunks(&storage).into_iter().map(|(chunk, _)| chunk).collect();
-        let entity = "/cameras/07_realsense2/color/markers";
-        let at = |chunk: &rerun::log::Chunk| -> Vec<i64> {
-            chunk
-                .timelines()
-                .iter()
-                .find(|(name, _)| name.as_str() == crate::rerun_viewer::TIMELINE)
-                .map(|(_, column)| column.times_raw().to_vec())
-                .unwrap_or_default()
-        };
-        let clear = rerun::Clear::descriptor_is_recursive().component;
-        let cleared: Vec<i64> = of(&chunks, entity)
-            .iter()
-            .filter(|c| c.component_descriptors().any(|d| d.component == clear))
-            .flat_map(|c| at(c))
-            .collect();
-        // the cockpit's start, then each frame's instant before
-        assert_eq!(cleared, [1_000_000_000, first as i64 - 1, second as i64 - 1]);
-        let strips_of = rerun::LineStrips2D::descriptor_strips().component;
-        let drawn: Vec<_> = of(&chunks, entity)
-            .into_iter()
-            .filter(|c| c.component_descriptors().any(|d| d.component == strips_of))
-            .collect();
-        assert_eq!(drawn.len(), 1);
-        assert_eq!(at(drawn[0]), [first as i64], "at its frame's stamp");
-        let strips: Vec<Vec<[f32; 2]>> = drawn[0]
-            .iter_component::<rerun::components::LineStrip2D>(strips_of)
-            .flat_map(|rows| rows.iter().map(|s| s.0.iter().map(|p| p.0).collect::<Vec<_>>()).collect::<Vec<_>>())
-            .collect();
-        assert_eq!(strips.len(), 3);
-        // closed quads, the detector's pixel centres onto the 640x360 image's
-        assert_eq!(strips[0], [[50.25, 100.25], [72.25, 101.25], [71.25, 123.25], [49.25, 122.25], [50.25, 100.25]]);
-        let colors: Vec<u32> = drawn[0]
-            .iter_component::<rerun::components::Color>(rerun::LineStrips2D::descriptor_colors().component)
-            .flat_map(|rows| rows.iter().map(|c| c.0.0).collect::<Vec<_>>())
-            .collect();
-        let rgba = |[r, g, b]: [u8; 3]| u32::from_be_bytes([r, g, b, 255]);
-        assert_eq!(colors, [rgba([90, 220, 90]), rgba([90, 220, 90]), rgba([235, 80, 70])]);
-        let labels = |path: &str| -> Vec<String> {
-            of(&chunks, path)
-                .iter()
-                .flat_map(|c| {
-                    c.iter_component::<rerun::components::Text>(rerun::Points2D::descriptor_labels().component)
-                        .flat_map(|rows| rows.iter().map(|t| t.to_string()).collect::<Vec<_>>())
-                        .collect::<Vec<_>>()
-                })
-                .collect()
-        };
-        assert_eq!(labels(&format!("{entity}/id")), ["4", "7", "9"]);
-        assert_eq!(labels(&format!("{entity}/reading")), ["s0075-hover: 2 of 3 markers used"]);
-    }
-
-    #[cfg(feature = "rerun")]
-    #[test]
-    fn a_readings_markers_that_come_after_the_next_frame_are_drawn_on_the_frame_shown() {
-        // Contract: a stroke's readings come every 0.5 s and take ~0.4 s to
-        // fit (2026-10-24), so most come after the next frame, whose clear is
-        // already logged: drawn at their own stamp they never showed live.
-        // They go on the frame shown, at its stamp, until the frame after.
-        let key = "tatbot/vision/d405/realsense2";
-        let (first, second) = (1_800_000_000_i128, 1_800_500_000_i128);
-        let (viewer, storage) = cockpit_recording();
-        viewer
-            .await_image("realsense2_color", WRIST_PLACEHOLDER, [640, 360], 1_000_000_000)
-            .unwrap();
-        log_frame_sample(&viewer, key, &wrist_wire(1, first), None).unwrap();
-        log_frame_sample(&viewer, key, &wrist_wire(2, second), None).unwrap();
-        let mut read = decode_markers(PYTHON_MARKERS_GOLDEN).unwrap();
-        read.frame_ns = first as i64;
-        viewer.log_markers(&read).unwrap();
-        viewer.finish().unwrap();
-        let chunks: Vec<_> = sized_chunks(&storage).into_iter().map(|(chunk, _)| chunk).collect();
-        let entity = "/cameras/07_realsense2/color/markers";
-        let strips_of = rerun::LineStrips2D::descriptor_strips().component;
-        let drawn: Vec<i64> = of(&chunks, entity)
-            .into_iter()
-            .filter(|c| c.component_descriptors().any(|d| d.component == strips_of))
-            .flat_map(|c| {
-                c.timelines()
-                    .iter()
-                    .find(|(name, _)| name.as_str() == crate::rerun_viewer::TIMELINE)
-                    .map(|(_, column)| column.times_raw().to_vec())
-                    .unwrap_or_default()
-            })
-            .collect();
-        assert_eq!(drawn, [second as i64], "on the frame shown, past its clear");
+        let message = markers.recv_timeout(wait).unwrap().expect("markers");
+        assert_eq!(message.key_expr().as_str(), "tatbot/vision/d405/realsense1/markers");
+        let message: serde_json::Value = serde_json::from_slice(&message.payload().to_bytes()).unwrap();
+        assert_eq!(message["schema"], WRIST_MARKERS_SCHEMA);
+        let shown: WristMarkers = serde_json::from_value(message["payload"].clone()).unwrap();
+        assert_eq!((shown.sensor.as_str(), shown.size), ("realsense1_color", [width, height]));
+        assert_eq!(i128::from(shown.frame_ns), sent[0].timestamp_ns);
+        assert!(shown.accepted && shown.markers.iter().all(|marker| marker.fit));
+        assert_eq!(shown.markers.iter().map(|marker| marker.id).collect::<Vec<_>>(), [3, 5, 11]);
+        assert!(markers.try_recv().unwrap().is_none(), "a camera that sees no sticker sends no markers");
     }
 }

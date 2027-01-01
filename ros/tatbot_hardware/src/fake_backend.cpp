@@ -1,6 +1,7 @@
 #include "tatbot_hardware/backend.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <stdexcept>
 #include <tuple>
@@ -54,6 +55,8 @@ void FakeBackend::command(const Vec7 & q, const Vec7 & qd)
       delayed_.pop_front();
     }
   }
+  const double now = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+  const double page_z = o_.page_z - o_.page_sinks_m_s * std::max(0.0, now - o_.page_sinks_from);
   Vec7 next = state_.q;
   for (size_t i = 0; i < kJoints; ++i) {
     next[i] += o_.dt * (feed[i] + (target[i] - state_.q[i]) / o_.tau);
@@ -61,16 +64,19 @@ void FakeBackend::command(const Vec7 & q, const Vec7 & qd)
   if (o_.page_stiffness_n_m > 0 && o_.fk) {
     // A sprung page: the tip goes through, and the joints feel J^T f (finite-difference Jacobian).
     const TipPose tip = o_.fk(next);
-    const double depth = std::max(0.0, o_.page_z - tip.p[2]);
+    const double depth = std::max(0.0, page_z - tip.p[2]);
     for (size_t j = 0; j < kJoints; ++j) {
       Vec7 dq = next;
       dq[j] += 1e-6;
       const TipPose pj = o_.fk(dq);
       double tau = 0;
       for (size_t i = 0; i < 3; ++i) {tau += (pj.p[i] - tip.p[i]) / 1e-6 * o_.page_stiffness_n_m * depth * tip.z[i];}
+      const double keeps = std::exp(-o_.dt / kWanders_s);
+      wander_[j] = keeps * wander_[j] + std::sqrt(1.0 - keeps * keeps) * std::normal_distribution<double>(0.0, 1.0)(chance_);
+      if (std::fabs(feed[j]) > o_.friction_rad_s) {tau += o_.wander_nm[j] * wander_[j] - std::copysign(o_.friction_nm[j], feed[j]);}
       state_.effort[j] = tau;
     }
-  } else if (o_.fk && o_.fk(next).p[2] < o_.page_z && o_.fk(next).p[2] < o_.fk(state_.q).p[2]) {
+  } else if (o_.fk && o_.fk(next).p[2] < page_z && o_.fk(next).p[2] < o_.fk(state_.q).p[2]) {
     next = state_.q;   // the paper stops the tip; the commanded pose runs ahead of it
   }
   for (size_t i = 0; i < kJoints; ++i) {state_.qd[i] = (next[i] - state_.q[i]) / o_.dt;}

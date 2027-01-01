@@ -8,11 +8,6 @@ schema_version = 1
 # Development-only default — recordings vanish on reboot. Deploys set a real
 # disk here or via TATBOT_VISIOND_RECORD_ROOT (env beats this file).
 record_root = "/tmp/tatbot-vision-recordings"
-queue_capacity = 8
-
-[sync]
-# The widest gap between two cameras' frames that still counts as one set.
-max_pairwise_skew_ms = 40.0
 
 [[cameras.realsense]]
 name = "realsense2"
@@ -28,17 +23,17 @@ depth_optical_frame = "xarm/realsense2_depth_optical_frame"
 
 [cameras.realsense.color]
 stream = "color"
-width = 640
-height = 480
-fps_num = 30
+width = 1280
+height = 720
+fps_num = 5
 fps_den = 1
 format = "yuyv"
 
 [cameras.realsense.depth]
 stream = "depth"
-width = 640
-height = 480
-fps_num = 30
+width = 1280
+height = 720
+fps_num = 5
 fps_den = 1
 format = "z16"
 
@@ -55,16 +50,16 @@ depth_optical_frame = "xarm/realsense1_depth_optical_frame"
 
 [cameras.realsense.color]
 stream = "color"
-width = 640
-height = 480
-fps_num = 30
+width = 1280
+height = 720
+fps_num = 5
 fps_den = 1
 format = "yuyv"
 
 [cameras.realsense.depth]
 stream = "depth"
-width = 640
-height = 480
-fps_num = 30
+width = 1280
+height = 720
+fps_num = 5
 fps_den = 1
 format = "z16"

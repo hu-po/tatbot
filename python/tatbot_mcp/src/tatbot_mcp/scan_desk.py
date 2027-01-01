@@ -14,12 +14,12 @@ from typing import Any
 from tatbot_mcp.approval import ApprovalGate
 from tatbot_mcp.backend import RobotBackend, ScanPlan
 from tatbot_mcp.models import StopOrLandResult, UltrasoundScanResult
-from tatbot_mcp.scan_sites import listed, planned_sites, site_words
+from tatbot_mcp.scan_sites import listed, planned_sites, site_words, starting_words
 
 ANSWER_S = 8.0   # the kiosk's page waits 15 s for an answer
 CHECKING = "Checking the robot before the scan."
 ASKING = "Waiting for an OK to start the scan."
-STARTING = "Starting the scan. The robot is getting ready: hold still."
+WAKING = "Starting the arm's software first. It takes about a minute, and then the scan starts."
 
 
 @dataclass
@@ -84,13 +84,18 @@ class ScanDesk:
             decision = await self.gate.request("ultrasound_scan", summary, ctx)
             if not decision.approved:
                 return _said("start", "refused", decision.reason or "The scan was not approved.", ok=False, code=3)
-        self._plan, self._words = plan, STARTING
+        if plan.software_off:   # until it runs nobody can read the probe, the emergency stop or the arm
+            self._words = WAKING
+            if (refused := await asyncio.to_thread(self.backend.wake_for_scan)) is not None:
+                return refused
+            plan.checked_at = float("-inf")   # so the start reads everything again
+        self._plan, self._words = plan, starting_words(plan.site)
         return await asyncio.to_thread(self.backend.execute_scan, plan)
 
     def _no_plan(self, site: str) -> UltrasoundScanResult:
         """The button, on a site the screen shows and nothing can scan."""
-        return _said("start", "refused", f"There is no scan for the {site_words(site)} yet. Open View, then Site, and choose "
-                                         "another place.", ok=False, code=2)
+        return _said("start", "refused", f"There is no scan for the {site_words(site)} yet. "
+                     "Tap its name at the top of the screen and choose another place.", ok=False, code=2)
 
     async def status(self) -> UltrasoundScanResult:
         if self.starting and self._plan is None:
@@ -99,7 +104,9 @@ class ScanDesk:
             self._untold = False
             if not (told := self._start.result()).ok:
                 return told
-        return await asyncio.to_thread(self.backend.ultrasound_scan, action="status")
+        now = await asyncio.to_thread(self.backend.ultrasound_scan, action="status")
+        # Until the robot has the run, the last one's end, or none at all, is not this one's.
+        return _said("status", "running", self._words) if self.starting and now.status != "running" else now
 
     async def stop(self, *, by_button: bool = False) -> UltrasoundScanResult:
         if self.starting and self._plan is None:

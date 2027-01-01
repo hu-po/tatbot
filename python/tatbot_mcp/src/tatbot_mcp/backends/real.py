@@ -23,14 +23,21 @@ import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
 from tatbot_mcp.backend import (
+    BOX_STOP_WORDS,
+    BOX_STOPPED,
     CALIB_STEPS,
     CARTRIDGE_STEP,
+    DEPTH_HOLD_WORDS,
+    DESIGN_MM,
     DRAWING_ONLY,
     LIVE_DEMO_MIN,
+    PALETTE_UNREAD,
+    PROBE_FITTED,
     SWAP_TOOL_IDS,
     DrawPlan,
     ScanPlan,
@@ -39,11 +46,14 @@ from tatbot_mcp.backend import (
     cartridge_step_result,
     closeup_failed,
     closeup_refusal,
+    design_size_mm,
     draw_changed_while_waiting,
     explain_fault_from_state,
     guided_swap_result,
+    held_words,
     is_palette_slot,
     live_faults,
+    log_words,
     normalize_design_key,
     parse_palette_updates,
     program_sha256,
@@ -63,7 +73,15 @@ from tatbot_mcp.backend import (
 from tatbot_mcp.backends.cmd import CmdResult, Runner
 from tatbot_mcp.backends.cmd import last_json_object as _last_json_object
 from tatbot_mcp.backends.cmd import tail as _tail
-from tatbot_mcp.backends.real_scan import RealScan
+from tatbot_mcp.backends.real_scan import (
+    WAKE_S,
+    RealScan,
+    is_scan_program,
+    landing_kept,
+    not_landed_words,
+    over_skin,
+)
+from tatbot_mcp.backends.spot_keeper import NOT_LEARNED, SpotKeeper, write_spot_page
 from tatbot_mcp.models import (
     ArmSafetySnapshot,
     BackendKind,
@@ -80,6 +98,7 @@ from tatbot_mcp.models import (
     MakeDesignResult,
     MilestoneResult,
     PaletteResult,
+    PlaceResult,
     PowerOffResult,
     ProfileKind,
     RigPowerAction,
@@ -97,7 +116,9 @@ from tatbot_mcp.models import (
 from tatbot_mcp.placement import (
     FOREARM_LAYOUT_FILE,
     Placement,
+    at_spot,
     check_centred_placement,
+    choose_place,
     corridor_from_layout,
     design_extent,
     is_forearm_site,
@@ -108,18 +129,21 @@ from tatbot_mcp.placement import (
     not_drawn_on,
     read_layout_file,
 )
+from tatbot_mcp.spots import Board, Shape, SpotWord, design_shape
 
 # How a fitted marker draws, as in the paint-marker runs on a real forearm that worked: the balanced pace lifts a pen
 # that is no needle with skin that reads over the field and drops a needle's slow touchdowns, stroke ends move rather
 # than stop on the skin, and nobody sits under minutes of wrist-camera views after the drawing. A program compiled
 # from the fitted marker carries no substrate, so `tatbot ros draw` would choose none of this by itself.
 HOLD_BUTTONS = " On this screen: Down until the tip touches, then Take depth."
+MARKER_LINE_MM = 3.0   # its line on silicone with the depth taken by hand, about 1 mm past the touch
 MARKER_RUN_OPTIONS = ("--pace=balanced", "--ends=fly", "--no-inspect")
 # Every drawing that meets the skin starts at a depth hold, set by hand (owner, 2026-12-16): the pen stops over its
 # first stroke, Fn+S lowers it until the tip touches, Fn+W lifts it, Fn+E takes the depth for the whole run. ROS owns
 # the first sample's height (pen.trim.hold.start_m) and the ledger owns a resumed trim.
 DEPTH_HOLD = "--depth-hold"
 STOPPED_BEFORE_START = "The drawing was stopped, or the chat was cleared, before it started. The arm did not draw."
+LAST_PROBE_FILE = "last-probe"   # in the station directory: the ultrasound probe the arm had last
 # A head's page is where the overhead camera last found bare skin on it: kept this long, so that the drawing sent is the
 # one that was approved, and measured again after it or once the head may have moved.
 HEAD_PAGE_FILE, HEAD_PAGE_TTL_S = "head-page.json", 300.0
@@ -157,7 +181,7 @@ CONSTELLATION_WATCH_S: dict[str, float] = {"enroll": 20.0, "measure": 5.0, "stat
 
 
 @dataclass
-class RealBackend(RealScan):
+class RealBackend(RealScan, SpotKeeper):
     """Thin adapter delegating directly to ``tatbot`` and ``station/bin/*``."""
 
     repo_root: Path
@@ -178,6 +202,7 @@ class RealBackend(RealScan):
     _tool_refresh: threading.Thread | None = field(default=None, init=False)
     _ros_generation: int = field(default=0, init=False)   # counts invalidations; a reading from before one is dropped
     _ros_refresh_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
+    _wake_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
     _tool_cache: str | None = field(default=None, init=False)
     _tool_cache_at: float = field(default=0.0, init=False)
     _seen_tasks: dict[str, str] = field(default_factory=dict, init=False)
@@ -195,6 +220,13 @@ class RealBackend(RealScan):
     probe_bone_visible: bool | None = field(default=None, init=False)
     forearm_layout: dict[str, Any] | None = None
     last_placement_mm: tuple[float, float] | None = field(default=None, init=False)
+    # The design the 3D limb shows at the spot, and since when: a clear drops it.
+    _shown_design: tuple[Path, float] | None = field(default=None, init=False)
+    _spot_shown: tuple[Any, ...] | None = field(default=None, init=False)
+    _spot_board: Board = field(default_factory=Board, init=False)
+    _drawn_program: str | None = field(default=None, init=False)   # the run whose drawing was kept last
+    _spot_words: str = field(default="", init=False)               # where the draw being prepared goes on the limb
+    _limb_shapes: dict[str, bool] = field(default_factory=dict, init=False)   # the scan sites the arm has measured
 
     def _run(self, argv: list[str], timeout_s: float) -> CmdResult:
         if self.runner is not None:
@@ -315,7 +347,9 @@ class RealBackend(RealScan):
                 profile=self.profile,
                 reachable=False,
                 unreachable_reason=err or "ros status unavailable",
-                arm=ArmSafetySnapshot.unreachable(err or "ros status unavailable"),
+                # nothing is known of the arm: not that it has landed, nor what the overhead sees
+                arm=ArmSafetySnapshot.unreachable(err or "ros status unavailable").model_copy(
+                    update={"landed": None, "page_visible": None}),
                 rig_asleep=asleep,
                 active_draw=self._this_visitors(draw),
                 active_calibrate=self._this_visitors(cal),
@@ -332,6 +366,7 @@ class RealBackend(RealScan):
             arm_snap.ready_to_draw = False
         if arm_snap.landed:
             self._land_refused_reason = None
+        self.show_spot()
         state = LiveState(
             backend="real",
             profile=self.profile,
@@ -343,6 +378,7 @@ class RealBackend(RealScan):
             fitted_tool=fitted_tool,
             fitted_tool_kind=fitted_kind,
             active_scan=self._visitors_scan(),
+            probe_wifi=_probe_wifi(status),
         )
         state.faults = live_faults(state)
         return state
@@ -397,22 +433,29 @@ class RealBackend(RealScan):
         self._seen_tasks[verb] = key
         if prev == key:
             return
+        if snap.status != "running":
+            self._refresh_ros_status_soon()   # as a scan's (real_scan._set_scan)
+        if verb == "draw" and _drew_nothing(snap):
+            self._forget_undrawn(snap.program)
+        what = "calibration" if verb == "calibrate" else "drawing"
         # A drawing that meets the skin starts already held, so the first read is the hold, and it can
         # finish straight from there. Either one is a change the kiosk's chat has to hear.
         if snap.status == "held" and snap.held_reason:
-            self._push_event("task_held", f"The {verb} is HELD: {snap.held_reason}.{HOLD_BUTTONS if 'depth hold' in snap.held_reason else ''}", snap.task_id)
+            buttons = HOLD_BUTTONS if snap.held_reason.startswith(DEPTH_HOLD_WORDS) else ""
+            self._push_event("task_held", f"The {what} waits: {snap.held_reason}.{buttons}", snap.task_id)
             return
         was_open = prev is not None and (
             prev.startswith(f"{snap.task_id}:running:") or prev.startswith(f"{snap.task_id}:held:")
         )
         if was_open and snap.status not in ("running", "held"):
-            what = "calibration" if verb == "calibrate" else verb
-            summary = " ".join(part for part in (what, snap.design, snap.status) if part)
-            if snap.status == "failed" and snap.error:
-                summary += f": {snap.error}"
+            named = f"{what} of {snap.design}" if verb == "draw" and snap.design else what
+            ended = {"completed": "is finished", "cancelled": "was stopped"}.get(snap.status, "stopped")
+            error = snap.error.rstrip(". ") if snap.status == "failed" and snap.error else ""
+            summary = (calibration_stopped(error) if error and verb == "calibrate"
+                       else f"The {named} {ended}: {error}." if error else f"The {named} {ended}.")
             if snap.not_landed_reason:
-                left = "the arm did not land" if verb == "calibrate" else "arm held over skin"
-                summary += f" ({left}: {snap.not_landed_reason})"
+                summary += (" The arm did not land. Keep clear of it and ask the operator to land it." if verb == "calibrate"
+                            else not_landed_words(snap.not_landed_reason))
             kind_map: dict[str, Literal["task_finished", "task_cancelled", "task_failed"]] = {
                 "completed": "task_finished",
                 "cancelled": "task_cancelled",
@@ -469,6 +512,9 @@ class RealBackend(RealScan):
         data = _last_json_object(res.stdout)
         if res.code != 0 or not data or not data.get("ok") or not data.get("data_base64"):
             err = (data or {}).get("error") or _tail(res.combined, 4) or f"exit {res.code}"
+            if "no live wrist frame" in str(err):
+                err = ("The wrist cameras send pictures only while the arm is working, and it is not using this one now. "
+                       "That says nothing about whether the camera or its cable works.")
             return (
                 CameraSnapshotResult(ok=False, camera=camera, message=str(err), exit_code=res.code or 5, error=str(err)),
                 None,
@@ -505,15 +551,19 @@ class RealBackend(RealScan):
         if raw is None:
             why = re.search(r"^photo: (.+)$", res.combined, re.MULTILINE)
             spoken = f"No picture: {why.group(1)}." if why else (_tail(res.combined, 4) or "The picture failed.")
+            if self.live_state(force_ros=True).arm.control_box_stop:   # a person's doing, said as such
+                spoken = " ".join(("No picture.", *BOX_STOP_WORDS))
             return closeup_failed(spoken, res.code or 5), None
         return CameraSnapshotResult(
             camera="drawing", bytes_len=len(raw), source="wrist_camera",
             message="A close-up of the newest drawing is on the screen. The arm has landed again.",
         ), raw
 
-    def designs(self, action: Literal["list", "show"] = "list", design: str | None = None) -> DesignsResult:
+    def designs(
+        self, action: Literal["list", "show"] = "list", design: str | None = None, *, in_air: bool = False,
+    ) -> DesignsResult:
         if action == "list":
-            return self._list_designs()
+            return self._list_designs(in_air=in_air)
         if not design or not design.strip():
             return DesignsResult(ok=False, action="show", message="Specify a design name.", exit_code=2)
         resolved = self._resolve_design(normalize_design_key(design))
@@ -526,6 +576,7 @@ class RealBackend(RealScan):
         program = target / "prepared" / "program.json"
         if program.is_file():
             self._run([self._station_bin("station-preview"), str(program)], 30.0)
+        self._shown_design = target, time.time()   # the 3D limb shows it where it would go
         minutes = _minutes_of(target)
         entry = DesignEntry(name=target.name, kind=kind, minutes=minutes)
         suffix = f" (about {minutes} min)" if minutes else ""
@@ -538,12 +589,13 @@ class RealBackend(RealScan):
             exit_code=0,
         )
 
-    def _list_designs(self) -> DesignsResult:
+    def _list_designs(self, *, in_air: bool = False) -> DesignsResult:
         res = self._run([self._station_bin("station-demo")], 30.0)
         base = self._station_root()
         entries = _parse_demo_list(res.stdout, base / "demo") if res.code == 0 else []
         entries.extend(_list_station_designs(base / "designs"))
-        if self._marker_fitted():   # a layered design is drawn in palette inks, which a marker does not dip
+        # A layered design is drawn in palette inks, which a marker does not dip; in the air it dips nothing.
+        if self._marker_fitted() and not in_air:
             entries = [e for e in entries if not _is_layered(e.kind, base / "designs" / e.name)]
         return DesignsResult(
             ok=res.code == 0 or bool(entries),
@@ -552,6 +604,18 @@ class RealBackend(RealScan):
             message=_tail(res.combined, 20) if res.code else f"{len(entries)} design(s) available.",
             exit_code=0 if (res.code == 0 or entries) else res.code,
         )
+
+    def _line_options(self) -> list[str]:
+        """A design made for the marker has each line once; one for a needle goes round both edges of it."""
+        marker = tool_kind_for(self._drawing_tool_id(), self.repo_root) == "marker"
+        return ["--mark-mm", f"{MARKER_LINE_MM:g}"] if marker else []
+
+    def _drawing_tool_id(self) -> str | None:
+        """The tool a design is traced and compiled for: the one fitted, or the marker while that one draws nothing.
+        A design is made before the tools are changed, and with the ultrasound probe on none could be (2026-12-31)."""
+        fitted = self._fitted_tool_id()
+        draws = tool_kind_for(fitted, self.repo_root) not in ("ultrasound_probe", "laser")
+        return fitted if draws else SWAP_TOOL_IDS["marker"]
 
     def _marker_fitted(self) -> bool:
         return tool_kind_for(self._fitted_tool_id(), self.repo_root) == "marker"
@@ -596,10 +660,16 @@ class RealBackend(RealScan):
         if kind == "station" and not (target / "jobs").is_dir():
             # A rehearsal too: a program kept from another tool, site or head moves the arm somewhere else.
             return self._compile_black_station_design(target, dry_dips=dry_dips)
-        if in_air and existing.is_file() and _program_has_dips_if_needed(existing, dry_dips):
+        spot, self._spot_words, why = self._spot_for(_design_shape(target))
+        if why:
+            return None, None, False, why
+        if (in_air and existing.is_file() and _program_has_dips_if_needed(existing, dry_dips)
+                and _program_spot(existing) == spot):
             return str(existing), _minutes_of(target), is_default, ""
         arg = target.name if kind == "demo" else str(target)
-        prep = self._run([self._station_bin("station-demo"), "prepare", arg], 180.0)
+        at_spot = [] if spot is None else [
+            "--site", str(self._active_site_id()), "--constellation", str(write_spot_page(target / "prepared", spot))]
+        prep = self._run([self._station_bin("station-demo"), "prepare", arg, *at_spot], 180.0)
         match = re.search(r"tatbot ros draw (\S+)", prep.stdout)
         if prep.code != 0 or not match:
             return None, None, False, _clean_ink_error(_tail(prep.combined, 6))
@@ -634,9 +704,25 @@ class RealBackend(RealScan):
         data = _last_json_object(res.stdout) if res.code == 0 else None
         tool_id = (data or {}).get("tool_id")
         fitted = str(tool_id) if tool_id else None
+        self._note_probe(fitted)
         if generation == self._ros_generation:   # not from before a tool change
             self._tool_cache, self._tool_cache_at = fitted, now
         return fitted
+
+    def _last_probe(self) -> str | None:
+        """The ultrasound probe the arm had last. It has two heads, and "I put the probe back on" names neither."""
+        if self.station_dir is None:
+            return None
+        with contextlib.suppress(OSError):
+            tool = (self.station_dir / LAST_PROBE_FILE).read_text(encoding="utf-8").strip()
+            return tool if tool_kind_for(tool, self.repo_root) == "ultrasound_probe" else None
+        return None
+
+    def _note_probe(self, fitted: str | None) -> None:
+        if self.station_dir is None or tool_kind_for(fitted, self.repo_root) != "ultrasound_probe" or fitted == self._last_probe():
+            return
+        with contextlib.suppress(OSError):
+            (self.station_dir / LAST_PROBE_FILE).write_text(f"{fitted}\n", encoding="utf-8")
 
     def _refuse_marker_colour(self, size_mm: int, design: str | None = None) -> MakeDesignResult | None:
         fitted = self._fitted_tool_id()
@@ -648,8 +734,8 @@ class RealBackend(RealScan):
             size_mm=size_mm,
             colour=True,
             message=(
-                f"A single-colour marker ({fitted}) is fitted; ask for a single-colour outline instead, "
-                "or fit a tattoo cartridge for multi-colour designs."
+                "The marker on the arm draws in one colour. Ask for the design as a one-colour outline; several colours need "
+                "the tattoo pen."
             ),
             exit_code=2,
         )
@@ -670,7 +756,7 @@ class RealBackend(RealScan):
         out_dir = target / "prepared" / f"dry-dips-{dry_dips.lower()}" if dry_dips else target / "prepared"
         program = out_dir / "program.json"
         summary_path = out_dir / "summary.json"
-        fitted_tool = self._fitted_tool_id()
+        fitted_tool = self._drawing_tool_id()
         # The kiosk's body site goes into the program (`ros compile --site`): its constellation profile comes from it,
         # and without one a forearm was scanned as a scalp, one sticker patch and the design centred inside it.
         site = self._active_site_id()
@@ -684,11 +770,17 @@ class RealBackend(RealScan):
             if page is None:
                 return None, None, False, why
         self.last_placement_mm = at_mm
+        spot, self._spot_words, why = self._spot_for(_design_shape(target))
+        if why:
+            return None, None, False, why
         if (program.is_file() and summary_path.is_file() and _program_matches_tool(program, fitted_tool)
                 and _program_site(program) == site and _summary_at_mm(summary_path) == at_mm
+                and _program_spot(program) == spot
                 and (page is None or program.stat().st_mtime >= page.stat().st_mtime)):
             return str(program), _minutes_of_summary(summary_path), False, ""
         argv = self._compile_argv(target, out_dir, fitted_tool, dry_dips, site, at_mm)
+        if page is None and spot is not None:
+            page = write_spot_page(out_dir, spot)
         if page is not None:
             argv.extend(["--constellation", str(page)])
         res = self._run(argv, 180.0)
@@ -773,21 +865,21 @@ class RealBackend(RealScan):
             self._run([self._station_bin("station-preview"), program], 30.0)
         return MakeDesignResult(
             ok=True, design=design_dir.name, size_mm=size_mm, colour=colour,
-            minutes=minutes, message=f"Created {design_dir.name} ({size_mm} mm, about {minutes or '?'} min).",
+            minutes=minutes, message=f"Created {design_dir.name} ({size_mm} mm, {_takes(minutes)}).",
         )
 
     def make_design(
         self,
         subject: str,
-        size_mm: int = 35,
+        size_mm: int | None = None,
         colour: bool = False,
         decompose: bool = False,
         site_id: str | None = None,
     ) -> MakeDesignResult:
-        clamped = max(20, min(60, int(size_mm)))
+        clamped = design_size_mm(size_mm, colour, self._widest_design_mm() if size_mm is None else None)
         if colour and (refused := self._refuse_marker_colour(clamped)) is not None:
             return refused
-        argv = [self._station_bin("station-design"), subject, "--size-mm", str(clamped)]
+        argv = [self._station_bin("station-design"), subject, "--size-mm", str(clamped), *self._line_options()]
         if site_id:
             argv += ["--site", site_id]
         if colour:
@@ -797,7 +889,13 @@ class RealBackend(RealScan):
         if not colour and self.design_options > 1:
             return self._design_options(argv, clamped)
         res = self._run(argv, 300.0)
-        return self._finish_station_design(res.stdout, res.combined, res.code, clamped, colour)
+        return self._show_made(self._finish_station_design(res.stdout, res.combined, res.code, clamped, colour))
+
+    def _show_made(self, made: MakeDesignResult) -> MakeDesignResult:
+        """The design just made is what the 3D limb shows where it would go."""
+        if made.ok and made.design and (resolved := self._resolve_design(made.design)) is not None:
+            self._shown_design = resolved[1], time.time()
+        return made
 
     def _design_options(self, argv: list[str], size_mm: int) -> MakeDesignResult:
         """`design_options` pictures of one request, each a design of its own, traced and compiled, for the visitor
@@ -811,8 +909,9 @@ class RealBackend(RealScan):
             made = list(pool.map(one, range(self.design_options)))
         good = [m for m in made if m.ok and m.design]
         if len(good) < 2:
-            return good[0] if good else made[0]
-        listed = "; ".join(f"option {i}: {m.design} (about {m.minutes or '?'} min)" for i, m in enumerate(good, 1))
+            return self._show_made(good[0] if good else made[0])
+        self._shown_design = None   # until one is picked, neither is what goes there
+        listed = "; ".join(f"option {i}: {m.design} ({_takes(m.minutes)})" for i, m in enumerate(good, 1))
         return good[0].model_copy(update={
             "options": [m.design for m in good],
             "message": f"Made {len(good)} options, shown side by side on the screen: {listed}. Ask which one the "
@@ -837,16 +936,16 @@ class RealBackend(RealScan):
                 exit_code=2,
             )
         layered = (target / "jobs").is_dir() if colour is None else colour
-        kept = size_mm if size_mm is not None else _design_width_mm(target)
-        clamped = max(20, min(60, int(kept if kept is not None else (40 if layered else 35))))
+        kept = size_mm if size_mm is not None else _design_asked_mm(target)
+        clamped = design_size_mm(kept, layered)
         if layered and (refused := self._refuse_marker_colour(clamped, target.name)) is not None:
             return refused
         argv = [self._station_bin("station-design"), instruction, "--edit", str(target),
-                "--size-mm", str(clamped)]
+                "--size-mm", str(clamped), *self._line_options()]
         if colour:
             argv.append("--colour")
         res = self._run(argv, 300.0)
-        return self._finish_station_design(res.stdout, res.combined, res.code, clamped, layered)
+        return self._show_made(self._finish_station_design(res.stdout, res.combined, res.code, clamped, layered))
 
     def preview_on_skin(
         self,
@@ -932,13 +1031,37 @@ class RealBackend(RealScan):
     def _launch_draw(self, argv: list[str], mark: tuple[int, float | None]) -> CmdResult:
         """Send a draw, unless a stop or a clear came first. A stop that came while it was being sent is passed on to
         the run it started: nothing was running yet for that stop to reach."""
-        if self._stop_mark() != mark:
+        off = self._wake_for_draw() if self._stop_mark() == mark else None
+        if self._stop_mark() != mark:   # also one that came while the arm's software was starting
             return CmdResult(3, "", STOPPED_BEFORE_START)
+        if off is not None:
+            return off
         res = self._run(argv, 150.0)
         self._invalidate_ros_cache()
         if res.code == 0 and self._stops != mark[0]:
             return CmdResult(3, "", self._execute_cancel().message)
         return res
+
+    def _wake_for_draw(self) -> CmdResult | None:
+        """Start the arm's software for an approved drawing when it is off, as a scan and a calibration do; or why not."""
+        if self.live_state().arm.stack_up:
+            return None
+        with self._wake_lock:
+            state = self.live_state(force_ros=True)
+            if not state.reachable:
+                return CmdResult(5, "", "I cannot reach the robot, so I have not started the drawing.")
+            if state.arm.stack_up:
+                return None
+            failed = self._start_software(then="Once it is out, ask for the drawing again.")
+            if failed is not None:
+                return CmdResult(failed.exit_code or 5, "", failed.message)
+            until = time.monotonic() + WAKE_S
+            while time.monotonic() < until:
+                if self.live_state(force_ros=True).arm.stack_up:
+                    return None
+                time.sleep(self.cancel_poll_s)
+        return CmdResult(5, "", "I started the arm's software, but the arm is not answering yet. Ask for the drawing again in a "
+                                "minute.")
 
     def discard_draw_plan(self, plan: DrawPlan | None = None) -> None:
         self._draw_pending = False
@@ -984,11 +1107,11 @@ class RealBackend(RealScan):
             # A resume that drew nothing starts that design again, compiled for the site as it is now,
             # still the directory this plan resolved.
             if plan.drew_nothing:
-                return plan.site_id == self._active_site_id() and self._design_key_still(
+                return plan.site_id == self._place() and self._design_key_still(
                     plan.resolved_design, plan.resolved_design,
                 )
             return True
-        return self._design_key_still(plan.design, plan.resolved_design) and plan.site_id == self._active_site_id()
+        return self._design_key_still(plan.design, plan.resolved_design) and plan.site_id == self._place()
 
     def _design_key_still(self, key: str | None, resolved_name: str | None) -> bool:
         found = self._resolve_design(normalize_design_key(key or ""))
@@ -1018,7 +1141,7 @@ class RealBackend(RealScan):
             resolved_design=resolved_design,
             program=program,
             program_sha256=program_sha256(program),
-            site_id=self._active_site_id(),
+            site_id=self._place(),
             resume_task=None if prev is None else prev.task_id,
             rehearse=in_air if prev is None else bool(prev.rehearse),
             ops_done=0 if prev is None else int(prev.ops_done or 0),
@@ -1068,12 +1191,11 @@ class RealBackend(RealScan):
     ) -> tuple[DrawResult | None, str, DrawPlan | None]:
         fitted = self._fitted_tool_id()
         if tool_kind_for(fitted, self.repo_root) == "ultrasound_probe":
-            msg = f"An ultrasound probe ({fitted}) is fitted; fit a marker or tattoo cartridge before drawing."
-            return DrawResult(ok=False, status="refused", design=design, message=msg, exit_code=2), "", None
+            return DrawResult(ok=False, status="refused", design=design, message=PROBE_FITTED, exit_code=2), "", None
         if fitted is not None and fitted == self._swap_unfinished:
             msg = "The tool change did not finish: say again that the tool is on, so that I can finish it before drawing."
             return DrawResult(ok=False, status="refused", design=design, message=msg, exit_code=2), "", None
-        if why := not_drawn_on(self._active_site_id()):
+        if why := not_drawn_on(self._place()):
             return DrawResult(ok=False, status="refused", design=design, message=why, exit_code=2), "", None
         cap = _normalize_dry_dip_cap(dry_dips)
         if dry_dips and cap is None:
@@ -1134,10 +1256,11 @@ class RealBackend(RealScan):
         if isinstance(opened, DrawResult):
             return opened, "", None
         kind, target = opened
-        if _is_layered(kind, target) and tool_kind_for(fitted, self.repo_root) == "marker":
+        if _is_layered(kind, target) and tool_kind_for(fitted, self.repo_root) == "marker" and (not in_air or cap):
             msg = (f"{target.name} is drawn with tattoo inks, and a marker is fitted. "
                    "Offer to make a new single-colour design of it instead.")
             return DrawResult(ok=False, status="refused", design=target.name, message=msg, exit_code=2), "", None
+        self._shown_design = target, time.time()
         refused = self._refuse_unclear_forearm(target)
         if refused is not None:
             return refused, "", None
@@ -1146,7 +1269,7 @@ class RealBackend(RealScan):
             if err and err.startswith("compile failed"):
                 return DrawResult(ok=False, status="failed", design=target.name, message=err, exit_code=1), "", None
             station_single = kind == "station" and not (target / "jobs").is_dir()
-            if station_single or (err and "does not fit clear of the stickers" in err):
+            if station_single or (err and ("does not fit clear of the stickers" in err or err == NOT_LEARNED)):
                 return DrawResult(ok=False, status="refused", design=target.name, message=err, exit_code=2), "", None
             return DrawResult(ok=False, status="missing_inks", design=target.name, message=err, exit_code=3), "", None
         if _over_live_demo(minutes, long_ok=long_ok, is_default=is_default):
@@ -1155,7 +1278,9 @@ class RealBackend(RealScan):
             design, in_air=in_air, dry_dips=cap, long_ok=long_ok, resume=False, from_stroke=from_stroke,
             resolved_design=target.name, program=program, fitted_tool=fitted,
         )
-        summary = f"{target.name}{_air_mode(in_air, cap)}, about {minutes or '?'} min"
+        summary = f"{target.name}{_air_mode(in_air, cap)}, {_takes(minutes)}"
+        if self._spot_words:
+            summary += f", {self._spot_words}"
         if self.last_placement_mm is not None and self.last_placement_mm != (0.0, 0.0):
             x_mm, y_mm = self.last_placement_mm
             summary += f" --at={x_mm:.1f},{y_mm:.1f}"
@@ -1184,22 +1309,30 @@ class RealBackend(RealScan):
         mode = f" in the air (dry dips over {dry_dips})" if (rehearse and dry_dips) else (" in the air" if rehearse else "")
         if _drew_nothing(prev) and not from_stroke:
             return None, f"draw {prev.design}{mode} again from the start: the last run drew nothing", prev
-        where = f"from {from_stroke}" if from_stroke else "where it stopped"
+        where = "where it stopped"
+        if from_stroke:
+            strokes, asked = _stroke_asked(prev.program, from_stroke)
+            if asked is None:
+                return _no_such_stroke(strokes, prev), "", None
+            where = f"from stroke {asked + 1} of {len(strokes)}"
         return None, f"resume {prev.design or 'drawing'}{mode} {where}", prev
 
     def _active_site_id(self) -> str | None:
+        """The body site a drawing is laid out for: the chosen place's own, or None where that is no part of a body (the
+        block), which the state file goes on naming the last body site beside."""
         if self.station_dir is None:
             return None
+        from tatbot_mcp.ui.places import body_site
         from tatbot_mcp.ui.scene import SITE_STATE_FILE, load_site_state
 
-        loaded = load_site_state(self.station_dir / SITE_STATE_FILE)
-        return loaded[0] if loaded is not None else None
+        loaded, place = load_site_state(self.station_dir / SITE_STATE_FILE), self._place()
+        return loaded[0] if loaded is not None and (place is None or body_site(place)) else None
 
-    def _works_on(self) -> str:
-        """A person or a practice part, as the screen was told: every drawing and scan says which to the robot."""
-        from tatbot_mcp.ui.scene import WORKS_ON_STATE_FILE, load_works_on
+    def _place(self) -> str | None:
+        """The place the screen shows: that site, or a practice part."""
+        from tatbot_mcp.ui.scene import SITE_STATE_FILE, load_place
 
-        return load_works_on(self.station_dir / WORKS_ON_STATE_FILE if self.station_dir is not None else None)
+        return load_place(self.station_dir / SITE_STATE_FILE) if self.station_dir is not None else None
 
     def _head_page(self, target: Path) -> tuple[Path | None, tuple[float, float], str]:
         """The page a design is drawn on on a head and its centre there (`tatbot ros constellation patch`): its file for
@@ -1230,8 +1363,8 @@ class RealBackend(RealScan):
         return read_layout_file(self.station_dir / FOREARM_LAYOUT_FILE, site)
 
     def _forearm_placement(self, target: Path) -> Placement | None:
-        if not is_forearm_site(self._active_site_id()):
-            return None
+        if not is_forearm_site(self._active_site_id()) or self._chosen_spot() is not None:
+            return None   # at a chosen spot, _spot_for checks it there
         layout = self._read_forearm_layout()
         if layout is None:
             return None
@@ -1240,6 +1373,19 @@ class RealBackend(RealScan):
             layout["stickers"], forearm_width_mm=layout.get("forearm_width_mm"), patches=layout.get("patches"),
         )
         return check_centred_placement(strokes, layout["stickers"], corridor, width_mm=width)
+
+    def _widest_design_mm(self) -> float | None:
+        """The widest square clear of the stickers and the edge of the forearm on the screen; None where nothing says."""
+        layout = self._read_forearm_layout() if is_forearm_site(self._active_site_id()) else None
+        if layout is None:
+            return None
+        corridor = corridor_from_layout(
+            layout["stickers"], forearm_width_mm=layout.get("forearm_width_mm"), patches=layout.get("patches"),
+        )
+        half = DESIGN_MM / 2.0
+        square = [[(-half, -half), (half, -half), (half, half), (-half, half), (-half, -half)]]
+        placed = check_centred_placement(square, layout["stickers"], corridor, width_mm=DESIGN_MM)
+        return None if placed.ok else placed.max_width_mm
 
     def _refuse_unclear_forearm(self, target: Path) -> DrawResult | None:
         placed = self._forearm_placement(target)
@@ -1313,8 +1459,7 @@ class RealBackend(RealScan):
         if changed is not None:
             return changed
         if tool_kind == "ultrasound_probe":
-            msg = f"An ultrasound probe ({fitted}) is fitted; fit a marker or tattoo cartridge before drawing."
-            return DrawResult(ok=False, status="refused", design=design, message=msg, exit_code=2)
+            return DrawResult(ok=False, status="refused", design=design, message=PROBE_FITTED, exit_code=2)
         if resume:
             if unreadable_from_stroke(from_stroke):
                 return DrawResult(ok=False, status="refused", message="from_stroke needs a stroke number.", exit_code=2)
@@ -1335,12 +1480,14 @@ class RealBackend(RealScan):
         if res.code == 0:
             self._land_refused_reason = None
             Path(program).with_name(HEAD_PAGE_FILE).unlink(missing_ok=True)   # that skin is drawn on now
+            if not in_air and (drawn := self._resolve_design(design_name)) is not None:
+                self._note_drawn(_design_shape(drawn[1]), program)
         return DrawResult(
             ok=res.code == 0,
             status="started" if res.code == 0 else ("refused" if res.code == 3 else "failed"),
             task=self._run_progress("draw"),
             design=design_name,
-            message=_tail(res.combined, 10),
+            message=_launch_words(res),
             exit_code=res.code,
         )
 
@@ -1411,7 +1558,9 @@ class RealBackend(RealScan):
     def _draw_options(self, tool_kind: str, in_air: bool, cap: str | None) -> list[str]:
         """A new run's `tatbot ros draw` options: a person or a practice part, the kiosk's site, a rehearsal and its dry dips, a marker's run
         options, and the depth hold every drawing that meets the skin starts at."""
-        options = ["--works-on", self._works_on()]
+        from tatbot_mcp.ui.places import works_on
+
+        options = ["--works-on", works_on(self._place())]
         if site_id := self._active_site_id():
             options.extend(["--site", site_id])
         if in_air:
@@ -1439,9 +1588,10 @@ class RealBackend(RealScan):
         if marker and not (in_air or prev.rehearse):
             argv.append("--no-inspect")   # a resume keeps the run's pace and ends; only the inspection is asked again
         if from_stroke:
-            digits = re.search(r"\d+", from_stroke)
-            if digits:
-                argv.extend(["--from-op", f"s{int(digits.group(0)):04d}"])
+            strokes, asked = _stroke_asked(prev.program, from_stroke)
+            if asked is None:
+                return _no_such_stroke(strokes, prev)
+            argv.extend(["--from-op", strokes[asked]])
         res = self._launch_draw(argv, mark)
         if res.code == 0:
             self._land_refused_reason = None
@@ -1450,12 +1600,12 @@ class RealBackend(RealScan):
             status="resumed" if res.code == 0 else "failed",
             task=self._run_progress("draw"),
             design=prev.design,
-            message=_tail(res.combined, 10),
+            message=_launch_words(res),
             exit_code=res.code,
         )
 
-    def prepare_stop_or_land(self) -> tuple[StopOrLandResult | None, bool, str]:
-        self._stops += 1
+    def prepare_stop_or_land(self, *, land: bool = True) -> tuple[StopOrLandResult | None, bool, str]:
+        self._stops += 1   # a draw prepared or approved before this does not start
         draw = self._run_progress("draw")
         if draw and draw.status in ("running", "held"):
             return None, False, ""
@@ -1478,10 +1628,12 @@ class RealBackend(RealScan):
                 False,
                 "",
             )
+        if not land:
+            return StopOrLandResult(ok=True, status="cancelled", message="Nothing was running; the arm was not asked to land."), False, ""
         state = self.live_state(force_ros=True)
         if state.reachable and state.arm.landed:
             return StopOrLandResult(ok=True, status="already_landed", message="Arm is already landed."), False, ""
-        if self._land_refused_reason:
+        if self._land_refused_reason or state.arm.held_over_skin_reason:   # the second: a drawing's own landing was refused
             return None, True, "land the arm from over the skin (everyone must be clear of the needles)"
         return None, True, "land the arm"
 
@@ -1496,17 +1648,19 @@ class RealBackend(RealScan):
         refused = re.search(r'not landing:\s*([^"]*?)(?:\. The arm holds there|")', res.combined)
         if res.code == 0:
             self._land_refused_reason = None
-            return StopOrLandResult(ok=True, status="landed", message=_tail(res.combined, 6))
+            return StopOrLandResult(ok=True, status="landed", message="The arm has landed.")
+        if refused and (kept := landing_kept(refused.group(1))):   # it may stand anywhere, not over skin
+            return StopOrLandResult(ok=False, status="failed", exit_code=res.code, message=kept.strip())
         if refused:
-            self._land_refused_reason = refused.group(1)
+            self._land_refused_reason = why = over_skin(refused.group(1))
             return StopOrLandResult(
                 ok=False,
                 status="held_over_skin",
-                held_over_skin_reason=refused.group(1),
-                message=f"NOT landed ({refused.group(1)}). Clear needles before asking to land again.",
+                held_over_skin_reason=why,
+                message=f"NOT landed: {why}. Clear needles before asking to land again.",
                 exit_code=res.code,
             )
-        return StopOrLandResult(ok=False, status="failed", message=_tail(res.combined, 6), exit_code=res.code)
+        return StopOrLandResult(ok=False, status="failed", message=_LAND_FAILED.get(res.code, _LAND_FAILED[1]), exit_code=res.code)
 
     def _execute_cancel(self) -> StopOrLandResult:
         res, reached = self._cancel_until_reached()
@@ -1515,7 +1669,7 @@ class RealBackend(RealScan):
                 ok=False,
                 status="failed",
                 task=self._run_progress("draw"),
-                message=_tail(res.combined, 6) or "Cancel command failed; suggest the e-stop.",
+                message="The stop did not reach the arm. Press the emergency stop.",
                 exit_code=res.code,
             )
         snap = self._wait_cancel_settle()
@@ -1525,21 +1679,24 @@ class RealBackend(RealScan):
                        "The drawing has not taken the stop and may still start. Press the red emergency stop.")
             return StopOrLandResult(ok=reached, status="cancelled" if reached else "failed", task=snap,
                                     message=message, exit_code=0 if reached else 5)
-        if snap and snap.not_landed_reason:
-            self._land_refused_reason = snap.not_landed_reason
+        if snap and (held := over_skin(snap.not_landed_reason)):
+            self._land_refused_reason = held
             return StopOrLandResult(
                 ok=True,
                 status="held_over_skin",
                 task=snap,
-                held_over_skin_reason=snap.not_landed_reason,
-                message=f"Stopped, but arm holds over skin ({snap.not_landed_reason}); clear needles before landing.",
+                held_over_skin_reason=held,
+                message=f"Stopped, but arm holds over skin ({held}); clear needles before landing.",
                 exit_code=0,
             )
+        if snap and snap.not_landed_reason:
+            return StopOrLandResult(ok=True, status="cancelled", task=snap, exit_code=0,
+                                    message="Stopped drawing." + not_landed_words(snap.not_landed_reason))
         return StopOrLandResult(
             ok=True,
             status="cancelled",
             task=snap,
-            message="Stopped drawing; arm lifted and landed." if snap else _tail(res.combined, 6),
+            message="Stopped drawing; arm lifted and landed." if snap else "Stopped.",
             exit_code=0,
         )
 
@@ -1623,20 +1780,26 @@ class RealBackend(RealScan):
             spoken = "I could not read the last fault. There may be none."
             return CalibrateResult(ok=True, status="explained", action="explain_fault", spoken=spoken, message=spoken)
 
-    def restart_stack(self) -> CalibrateResult:
+    def _start_software(self, **words: str) -> CalibrateResult | None:
+        """(Re)start the arm's software, or say why it did not start."""
         refused = restart_refusal(self.live_state(force_ros=True))
         if refused is not None:
             return refused
         res = self._run([self._tatbot(), "ros", "up", "--hardware", "real", "--estop", "udp"], 180.0)
         self._invalidate_ros_cache()
-        if (stop := stop_pressed_result("restart_stack", res.combined)) is not None:
+        if (stop := stop_pressed_result("restart_stack", res.combined, **words)) is not None:
             return stop
-        if res.code != 0:
-            spoken = _tail(res.combined, 6) or "Restarting the drawing software failed."
-            status = "refused" if res.code in (3, 6) else "failed"
-            return CalibrateResult(
-                ok=False, status=status, action="restart_stack", spoken=spoken, message=spoken, exit_code=res.code,
-            )
+        if res.code == 0:
+            return None
+        spoken = _tail(res.combined, 6) or "Restarting the drawing software failed."
+        return CalibrateResult(
+            ok=False, status="refused" if res.code in (3, 6) else "failed", action="restart_stack", spoken=spoken,
+            message=spoken, exit_code=res.code,
+        )
+
+    def restart_stack(self) -> CalibrateResult:
+        if (failed := self._start_software()) is not None:
+            return failed
         state = self.live_state(force_ros=True)
         if not (state.reachable and state.arm.stack_up):   # `ros up` ends well when the stack has not answered yet
             spoken = "I restarted the drawing software, but the arm is not answering yet. Ask me again in a minute."
@@ -1687,7 +1850,7 @@ class RealBackend(RealScan):
         if not state.arm.estop_ok or state.arm.latched:   # the record is written before the arm has to land
             return _swap_failed("The arm has to be landed before I record a tool: release the emergency stop, move clear "
                                 "and press LAND, then tell me again that the tool is on.", target, 3, "refused")
-        tool_id = SWAP_TOOL_IDS[target]
+        tool_id = (self._last_probe() if target == "ultrasound_probe" else None) or SWAP_TOOL_IDS[target]
         if unfinished and state.fitted_tool_kind == target:   # recorded already: a second fit would restart nothing
             argv = [self._tatbot(), "ros", "up", "--hardware", "real", "--estop", "udp"]
         else:
@@ -1696,8 +1859,10 @@ class RealBackend(RealScan):
         self._invalidate_ros_cache()
         if res.code != 0:
             self._swap_unfinished = tool_id
-            if (stop := stop_pressed_result("guide_tool_swap", res.combined)) is not None:
-                return stop.model_copy(update={"target": target})
+            on_record = self.live_state(force_ros=True).fitted_tool   # it is written before the stack restarts
+            if (stop := stop_pressed_result("guide_tool_swap", res.combined, target=target,
+                                            recorded=on_record if on_record == tool_id else None)) is not None:
+                return stop
             return _swap_failed("I could not finish the tool change, so do not draw yet. Check that the arm is landed, "
                                 "then tell me again that the tool is on.", target, res.code, "failed", _tail(res.combined, 6))
         self._swap_unfinished = None
@@ -1726,8 +1891,7 @@ class RealBackend(RealScan):
     def milestone(self, name: str | None = None, note: str | None = None, at: str | None = None) -> MilestoneResult:
         if not name:
             res = self._run([self._station_bin("station-timeline")], 60.0)
-            warn = "CHECK BEFORE MORE DIPS" if "CHECK BEFORE MORE DIPS" in res.stdout else None
-            return MilestoneResult(ok=res.code == 0, timeline=_tail(res.stdout, 40), warning=warn, exit_code=res.code)
+            return MilestoneResult(ok=res.code == 0, timeline=_tail(res.stdout, 40), exit_code=res.code)
         argv = [self._station_bin("station-mark")]
         if at:
             argv.extend(["--at", at])
@@ -1747,13 +1911,43 @@ class RealBackend(RealScan):
             self._push_event("info", result.message, None)
         return result
 
+    def choose_place(self, place: str | None = None, spot: SpotWord | None = None) -> PlaceResult:
+        """`choose_place`, kept where the kiosk's page and the next drawing both read it, then the spot on that limb."""
+        shown = self._place() or self._active_site_id()
+        chosen = self._choose_place(place) if place or not shown else PlaceResult(place=shown)
+        return chosen if not chosen.ok or spot is None else at_spot(chosen, self.choose_spot(spot))
+
+    def _shape(self) -> Shape | None:
+        """What would go at the spot now: the fitted probe's reach, or the design last made or shown."""
+        tool = self._fitted_tool_id(old_ok=True)
+        if tool_kind_for(tool, self.repo_root) == "ultrasound_probe":
+            return self._scan_shape(str(self._place() or self._active_site_id()), str(tool))
+        from tatbot_mcp.ui.scene import VISITOR_STATE_FILE, load_visitor_reset
+
+        target, since = self._shown_design or (None, 0.0)
+        cleared = load_visitor_reset(self.station_dir / VISITOR_STATE_FILE) if self.station_dir is not None else None
+        if target is None or not target.is_dir() or (cleared is not None and since < cleared):
+            return None
+        return _design_shape(target)
+
+    def _choose_place(self, place: str | None) -> PlaceResult:
+        chosen = choose_place(place or "")
+        if chosen.ok and self.station_dir is not None:
+            from tatbot_mcp.ui.places import body_site
+            from tatbot_mcp.ui.scene import SITE_STATE_FILE, load_site_state, save_site_state
+
+            path = self.station_dir / SITE_STATE_FILE
+            shown = (load_site_state(path) or ("forearm:left", True))[0]
+            save_site_state(path, body_site(chosen.place, shown) or shown, False, place=chosen.place)
+        return chosen
+
     def constellation(self, action: ConstellationAction = "status") -> ConstellationResult:
         """`tatbot ros constellation` for the kiosk's body site, the record a draw on a limb sets its page up from.
         Moves nothing: it watches the overhead for CONSTELLATION_WATCH_S, enroll while the person moves the limb."""
         site = self._active_site_id()
         if not site and action != "status":
             return ConstellationResult(ok=False, action=action, status="refused", exit_code=2,
-                                       message="No body site is chosen yet: say where the design goes first.")
+                                       message="The place chosen is no part of a body, so there is no limb to learn.")
         argv = [self._tatbot(), "ros", "constellation", action, "--json", *(["--site", site] if site else [])]
         res = self._run(argv, CONSTELLATION_WATCH_S[action] + 60.0)
         result = _constellation_from_cmd(action, site, res)
@@ -1786,7 +1980,6 @@ class RealBackend(RealScan):
         *,
         runspec: str = "acceptance",
         seed: int | None = None,
-        driver: Literal["batch", "ros"] = "batch",
     ) -> SimRunResult:
         return SimRunResult(
             ok=False,
@@ -1818,6 +2011,12 @@ class RealBackend(RealScan):
         if self.runner is not None:
             return {}
         return _zenoh_ultrasound_status(self.repo_root)
+
+
+def _probe_wifi(status: dict[str, Any]) -> Literal["joined", "away"] | None:
+    """The arm computer's link to the probe's own access point; None where it keeps no such connection."""
+    link = str(status.get("probe_wifi") or "")
+    return ("joined" if link == "activated" else "away") if link else None
 
 
 def _zenoh_ultrasound_status(repo_root: Path, *, timeout_s: float = 1.5) -> dict[str, Any]:
@@ -1911,6 +2110,18 @@ def _design_name_from_program(program: str | None) -> str | None:
     return Path(program).name
 
 
+# Why LAND did not land, by the command's exit code, when the session gave no reason of its own: the page shows these as they
+# are, and it showed the command's last lines.
+_LAND_FAILED = {
+    6: "The arm did not land: another session has it now. Keep clear of it and ask the operator.",
+    5: "The arm did not land: its computer did not answer. Keep clear of it and ask the operator.",
+    1: "The arm did not land, and it did not say why. Keep clear of it and ask the operator.",
+}
+
+# How a run ends that a person stopped: Stop, LAND in a stroke, and LAND where it waited.
+_STOPPED_BY_A_PERSON = ("cancelled", "stopped to land", "landed (the operator chose to land)")
+
+
 def _task_from_progress(verb: Literal["draw", "setup"], data: dict[str, Any]) -> TaskSnapshot:
     raw_status = str(data.get("status", "none"))
     if data.get("held"):
@@ -1919,11 +2130,13 @@ def _task_from_progress(verb: Literal["draw", "setup"], data: dict[str, Any]) ->
         status = "running"
     elif raw_status == "ok":
         status = "completed"
-    elif data.get("ended") == "cancelled":
+    elif data.get("ended") in _STOPPED_BY_A_PERSON:
         status = "cancelled"
     else:
         status = "failed"
     program = data.get("program")
+    # A calibration names its own next step, and a scan's words say what to do (real_scan._running_words).
+    words = held_words if verb == "draw" and not is_scan_program(program) else log_words
     return TaskSnapshot(
         task_id=str(data.get("run")),
         verb="draw" if verb == "draw" else "calibrate",
@@ -1934,8 +2147,9 @@ def _task_from_progress(verb: Literal["draw", "setup"], data: dict[str, Any]) ->
         minutes=float(data.get("minutes") or 0.0),
         ops_done=int(data.get("ops_done") or 0),
         ops_total=data.get("ops"),
+        drew=bool(data.get("ops_done") or data.get("resumes") or data.get("drew")),
         step=data.get("step"),
-        held_reason=data.get("held"),
+        held_reason=words(data["held"]) if data.get("held") else None,
         error=_failed_error(verb, data) if status == "failed" else data.get("error"),
         not_landed_reason=data.get("not_landed"),
     )
@@ -1951,12 +2165,40 @@ def _swap_failed(
 # What a program on the arm's node says of a wrist camera, in words for the people at the kiosk; {camera} is the step's.
 _CAMERA_REASONS = (
     (r"is not on USB|No device connected|Couldn't resolve requests", "{camera} is not connected, so check its USB cable"),
-    (r"no frame from its owner|no fresh wrist RGB-D pair",
-     "{camera} is not sending usable pictures, so unplug its USB cable and plug it back in"),
+    # one dropout does not make a dead cable: told to replug it, the assistant would not try again (2026-12-29)
+    (r"Frame didn't arrive|no frame from (?:its owner|visiond)|no fresh wrist RGB-D pair",
+     "{camera} stopped sending pictures, so ask me again; if it happens twice, unplug its USB cable and plug it back in"),
     (r"missing palette tag|holds saw the palette tag|too few usable views of the tag",
      "{camera} lost sight of the palette's fiducial, so check that nothing is covering it"),
+    # not the palette's own parts, what it stands on, or the space no camera sees: nothing to move it away from
+    (r"no complete paired wrist route.*: the (?!palette|stool|floor|behind|unseen)(?P<what>[\w ]+) is in the way",
+     "the arm has no room for all its views of the palette beside the {what}, so move the palette a few centimetres away "
+     "from there"),
     (r"no complete paired wrist route",
-     "the arm cannot reach all its views of the palette where it stands, so move the palette a little"),
+     "the arm cannot reach all its views of the palette where it stands, so turn or move the palette a little"),
+    (r"under the floor at",
+     "the tool would have had to go lower than it is allowed to, so it stopped: check that the tool sits all the way in "
+     "its holder, then ask again"),
+    # before the search's own reason: what it was aimed by had moved (tatbot_calib.moved, convex_reference)
+    (r"overhead camera has moved since it was calibrated",
+     "the overhead camera has moved since it was calibrated, so keep it where it is now and ask me again: I will "
+     "calibrate it first"),
+    (r"the palette or (that|the overhead) camera (has )?moved",
+     "the palette or the overhead camera moved while I was measuring, so I stopped: check that both stand firmly, then "
+     "ask me again"),
+    (r"preflight: .*not sent",
+     "the arm cannot reach the palette's touch probe where it stands, so turn or move the palette a little"),
+    # the lens is 8 mm wide, and the overhead's place alone put it 4 mm aside (2026-12-30): not the tool's seat
+    (r"no contact within the guarded station search; no compatible optical ball reference",
+     "the wrist cameras could not agree where the palette's touch probe stands, so the tool came down beside it: ask me "
+     "again, and if it happens twice, move the palette a few centimetres further from the arm"),
+    (r"no contact within the guarded station search",
+     "the tool on the arm never met the palette's touch probe: check that it is the tool I have recorded, and that it "
+     "sits all the way in its holder"),
+    # palette.rs reload: the measurement is saved, and asked how it went the kiosk offered to measure it again
+    (r"it started with, and it did not restart",
+     "what I measured is saved, but the drawing software did not restart to use it: ask me to restart the drawing "
+     "software, and nothing needs measuring again"),
     (r"no safety state", "the drawing software is not running"),
     (r"latched: estop\b|emergency stop was pressed", "the emergency stop was pressed"),
     (r"latched: estop_stale|stop button stopped answering",
@@ -1970,6 +2212,7 @@ _CAMERA_REASONS = (
 )
 # What a step prints as it goes, which is never why it failed: a kiosk gave a fit's own numbers as the reason.
 _PROGRESS_LINE = re.compile(r"# |hold \d+: tags ")
+_SAID_NOTHING = "its program ended without saying why, so the operator has to read its log"
 
 
 def _failed_error(verb: str, data: dict[str, Any]) -> str | None:
@@ -1979,21 +2222,29 @@ def _failed_error(verb: str, data: dict[str, Any]) -> str | None:
     was blamed for the overhead one's covered view."""
     error = data.get("error") or _ended_error(data.get("ended"))
     step = data.get("step")
-    if verb != "setup" or not error or not step:
+    if verb != "setup":
+        return log_words(str(error or _SAID_NOTHING))
+    if not error or not step:
         return error
     said = re.sub(r"^\d\d:\d\d:\d\d (stopped: )?", "", str(data.get("last") or "")).strip()
     if _PROGRESS_LINE.match(said):
         said = ""
     why = str(error).split("; once fixed, resume", 1)[0]
     if re.search(r"failed \(exit \d+\)$|\(the line above says why\)$", why):
-        why = said or "its program ended without saying why, so the operator has to read its log"
-    if why.startswith("the overhead camera"):
-        return why
+        why = said or _SAID_NOTHING
     seen = re.search(r"wrist camera \d", step)
     for pattern, words in _CAMERA_REASONS:
-        if re.search(pattern, why):
-            return words.format(camera=seen.group() if seen else "a wrist camera")
+        if found := re.search(pattern, why):
+            return words.format(camera=seen.group() if seen else "a wrist camera", **found.groupdict())
+    if why.startswith("the overhead camera"):
+        return why
     return f"could not {step}: {why}"
+
+
+def _launch_words(res: CmdResult) -> str:
+    """What a drawing's command said: when it did not start, its own reason in words for the people at the kiosk."""
+    said = re.findall(r"^(?:tatbot ros draw|tatbot_session client): (.+)$", res.combined, re.MULTILINE) if res.code else []
+    return f"The drawing did not start: {log_words(said[-1])}." if said else _tail(res.combined, 10)
 
 
 def _why_not_started(res: CmdResult, task: TaskSnapshot | None) -> str:
@@ -2010,10 +2261,14 @@ def _why_not_started(res: CmdResult, task: TaskSnapshot | None) -> str:
 
 
 def _ended_error(ended: Any) -> str | None:
-    """Why a run failed, from its progress record's `ended` (``"error: constellation placement refused: ..."``):
-    its `error` stays empty for a refusal the stack itself made, and the kiosk said only "failed"."""
+    """Why a run failed, from its progress record's `ended` (``"error: constellation placement refused: ..."``,
+    ``"landed (the xarm arm's way brings ...)"`` of one that stopped by itself and landed, or ``"not landed: ..."`` of
+    one that could not): its `error` stays empty for a refusal the stack itself made, and the kiosk said only "failed"."""
     text = str(ended or "").strip()
-    return text.removeprefix("error:").strip() or None if text.startswith("error:") else None
+    if held := re.fullmatch(r"not landed: (.+?)(?:\. The arm holds there.*)?", text, re.DOTALL):
+        return f"the arm did not land: {log_words(held[1])}"
+    why = re.fullmatch(r"error:\s*(.+)|landed \((.+)\)", text, re.DOTALL)
+    return (why[1] or why[2]).strip() if why else None
 
 
 def _arm_snapshot_from_status(
@@ -2028,12 +2283,20 @@ def _arm_snapshot_from_status(
     # Not the lights: they run beside the stack, and a restart neither starts nor stops them.
     units = [state for name, state in (status.get("units") or {}).items() if "light" not in name]
     # Units that run with no arm answering are no stack: every missing safety field would read as healthy.
-    stack_up = bool(units) and all(u == "active" for u in units) and bool(safety)
+    running = bool(units) and all(u == "active" for u in units)
+    stack_up = running and bool(safety)
     page_measured = int((((status.get("page") or {}).get("summary") or {}).get("measured")) or 0)
+    # With the program off nobody knows. One that runs and gives no reading keeps its LAND button.
+    page_visible = page_measured > 0 if running else None
     last = draw or scan   # the newest run is one or the other
-    held_reason = land_refused or (last.not_landed_reason if last and last.status != "running" else None)
-    landed = bool(safety.get("landed", False))
-    blockers = _collect_blockers(stack_up, safety, held_reason, landed, page_measured, draw, cal, scan)
+    held_reason = land_refused or (over_skin(last.not_landed_reason) if last and last.status != "running" else None)
+    landed = bool(safety.get("landed", False)) if running else None
+    # At rest nothing latches: the driver has closed its session, and only the controller itself knows of the button. So
+    # it is with the software down: a start refused for the button leaves it so (2026-12-31).
+    box_stop = status.get("control_box_stop") is True and (
+        not safety or (safety.get("controller_error") is True and safety.get("latch_reason") == "controller_error")
+        or (landed is True and safety.get("latched") is False))
+    blockers = _collect_blockers(stack_up, safety, held_reason, landed, page_visible, draw, cal, scan, box_stop)
     return ArmSafetySnapshot(
         arm=arm_name,
         stack_up=stack_up,
@@ -2041,37 +2304,48 @@ def _arm_snapshot_from_status(
         latched=bool(safety.get("latched", False)),
         latch_reason=str(safety.get("latch_reason") or "none"),
         controller_error=bool(safety.get("controller_error", False)),
+        control_box_stop=box_stop,
         landed=landed,
         held_over_skin_reason=held_reason if not landed else None,
-        page_visible=page_measured > 0,
+        page_visible=page_visible,
+        overhead_moved=_overhead_moved(status.get("registration_watch")),
         ready_to_draw=not blockers,
         blockers=blockers,
         calibration_blockers=[why for why in blockers if why not in DRAWING_ONLY],
     )
 
 
+def _overhead_moved(watch: Any) -> bool:
+    """Whether the arm's program would hold a run for the overhead camera's place, as it reads the watch itself
+    (tatbot_session native: follow.cpp alarm)."""
+    return isinstance(watch, dict) and watch.get("wrist_alert") is True and (watch.get("last") or {}).get("high") is True
+
+
 def _collect_blockers(
     stack_up: bool,
     safety: dict[str, Any],
     held_reason: str | None,
-    landed: bool,
-    page_measured: int,
+    landed: bool | None,
+    page_visible: bool | None,
     draw: TaskSnapshot | None,
     cal: TaskSnapshot | None,
     scan: TaskSnapshot | None = None,
+    box_stop: bool = False,
 ) -> list[str]:
     blockers: list[str] = []
-    if not stack_up:
+    if not stack_up and not box_stop:
         blockers.append(DRAWING_ONLY[0])
     if not safety.get("estop_ok", True):
         blockers.append("e-stop is pressed")
-    if safety.get("latched"):
+    if box_stop:   # the latch and the controller's error are both that button's
+        blockers.extend((BOX_STOPPED,) if stack_up else (BOX_STOPPED, PALETTE_UNREAD))
+    elif safety.get("latched"):
         blockers.append(f"arm is latched ({safety.get('latch_reason', 'unknown')})")
-    if safety.get("controller_error"):
+    if safety.get("controller_error") and not box_stop:
         blockers.append("controller error active")
     if held_reason and not landed:
         blockers.append("arm holds over skin after refused landing")
-    if page_measured <= 0:
+    if page_visible is False:
         blockers.append(DRAWING_ONLY[1])
     if (draw and draw.status in ("running", "held")) or (cal and cal.status == "running"):
         blockers.append("another run is active")
@@ -2259,15 +2533,48 @@ def _air_mode(in_air: bool, cap: str | None) -> str:
     return ""
 
 
+def _stroke_asked(program: str, from_stroke: str) -> tuple[list[str], int | None]:
+    """A program's strokes, and which of them "stroke 4" is: the fourth, as they are counted for the person. An op's number
+    counts the dips and the changes of tool before it too; an op named by its id is that one."""
+    strokes = [str(op["id"]) for op in _read_json(Path(program)).get("ops") or () if op.get("op") not in ("tool_change", "dip")]
+    named = next((k for k, op in enumerate(strokes) if re.search(rf"\b{re.escape(op)}\b", from_stroke)), None)
+    if named is not None:
+        return strokes, named
+    number = re.search(r"\d+", from_stroke)
+    return strokes, int(number[0]) - 1 if number and 1 <= int(number[0]) <= len(strokes) else None
+
+
+def _no_such_stroke(strokes: list[str], prev: TaskSnapshot) -> DrawResult:
+    return DrawResult(ok=False, status="refused", design=prev.design, exit_code=2,
+                      message=f"The last drawing has {len(strokes)} stroke{'' if len(strokes) == 1 else 's'}, and that is none of them.")
+
+
 def _drew_nothing(prev: TaskSnapshot) -> bool:
-    """A finished run that ended before its first op (a refused placement, a page lost in its setup)."""
-    return prev.status not in ("running", "held") and not prev.ops_done and bool(prev.design)
+    """A finished run that ended before its first stroke (a refused placement, a page lost in its setup). Not one that
+    stopped within its first stroke, nor one that went on with an older run: their lines are on the skin."""
+    return prev.status not in ("running", "held") and not prev.ops_done and not prev.drew and bool(prev.design)
 
 
 def _program_site(program_path: Path) -> str | None:
     """The body site a compiled program was placed for (`placement.site`), or None."""
     site = (_read_json(program_path).get("placement") or {}).get("site")
     return str(site) if site else None
+
+
+def _design_shape(design_dir: Path) -> Shape:
+    made = [f.stat().st_mtime for name in ("job.json", "acq", "acq/artwork.json", "prepared/program.json")
+            if (f := design_dir / name).exists()]
+    return _read_shape(design_dir, max(made, default=0.0))
+
+
+@lru_cache(maxsize=8)
+def _read_shape(design_dir: Path, _made: float) -> Shape:
+    return design_shape(design_dir.name, load_design_strokes(design_dir)[0])
+
+
+def _program_spot(program_path: Path) -> dict[str, Any] | None:
+    """The spot on the limb a compiled program is for (`page.constellation.spot`), or None for the middle."""
+    return ((_read_json(program_path).get("page") or {}).get("constellation") or {}).get("spot")
 
 
 def _at_flag(at_mm: tuple[float, float]) -> str:
@@ -2282,6 +2589,10 @@ def _summary_at_mm(summary_path: Path) -> tuple[float, float]:
         return float(raw[0]), float(raw[1])
     except (TypeError, ValueError, IndexError):
         return 0.0, 0.0
+
+
+def _takes(minutes: int | None) -> str:
+    return "time not known" if minutes is None else f"about {minutes} min" if minutes else "under a minute of drawing"
 
 
 def _minutes_of(design_dir: Path) -> int | None:
@@ -2318,11 +2629,11 @@ def _is_layered(kind: str, design_dir: Path) -> bool:
     return kind == "demo" or (design_dir / "jobs").is_dir()
 
 
-def _design_width_mm(design_dir: Path) -> int | None:
-    """The width a station design was asked for, from its trace job or its first layer's."""
+def _design_asked_mm(design_dir: Path) -> int | None:
+    """The size a station design was asked for: an outline's longer side, or the width of a colour design's layers."""
     for job in (design_dir / "job.json", *sorted(design_dir.glob("jobs/*/job.json"))):
         size = _read_json(job).get("size_mm")
-        width = size[0] if isinstance(size, list) and size else size
+        width = (max(size) if job.parent == design_dir else size[0]) if isinstance(size, list) and size else size
         if isinstance(width, (int, float)):
             return round(width)
     return None

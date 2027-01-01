@@ -8,6 +8,7 @@ import type { ArtRecord } from "../core/art.ts";
 import { bindArtwork, MAX_REPLAY_BYTES, parseReplay, poseArtwork, replayTissuePrior, type ReplayFrame } from "../core/pose-replay.ts";
 import type { Placement } from "../core/schema.ts";
 import { useStore } from "../store.ts";
+import { AMBER_LIGHT, MINT, SURFACE_ELEVATED } from "../../../shared/palette.ts";
 import { TissueCredit } from "./TissueCredit.tsx";
 import { PriorMetrics, useAnatomyField } from "./TissuePanel.tsx";
 
@@ -159,8 +160,8 @@ function Player({ frames }: { frames: ReplayFrame[] }) {
       {art && result.patch && placement && <>
         <p>Anchor face {placement.anchor.face} · {frame.faces.includes(placement.anchor.face) ? "supported" : "lost"}</p>
         <svg viewBox="0 0 1 1" preserveAspectRatio="none" role="img" aria-label="Patch coverage in artwork coordinates"
-          style={{ width: 100, aspectRatio: String(placement.size_mm[0] / placement.size_mm[1]), maxHeight: 120, background: "#383c40" }}>
-          <path fill="#78b8ab" d={art.supportedPath} /><path fill="#ffac77" d={art.missingPath} /></svg>
+          style={{ width: 100, aspectRatio: String(placement.size_mm[0] / placement.size_mm[1]), maxHeight: 120, background: SURFACE_ELEVATED }}>
+          <path fill={MINT} d={art.supportedPath} /><path fill={AMBER_LIGHT} d={art.missingPath} /></svg>
         <p>{art.supportedFaces.length} / {result.patch.chartFaces.length} patch faces supported by the limb model. Green shows posed faces, orange shows missing faces.
           Skin visibility is unknown on both.</p>
         <ReplayTissuePrior frameState={frame.state} supportedFaces={art.supportedFaces} patchFaces={result.patch.chartFaces.length} />

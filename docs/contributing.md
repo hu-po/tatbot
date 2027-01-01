@@ -16,17 +16,16 @@ software, a data format, or an experiment.
 - Keep generated files tied to their generator.
 - Keep private deployment details and raw experiment evidence out of public
   documentation.
-- For safety-sensitive code, preserve the fail-closed behavior and add a no-arm
-  regression test first.
+- For an [interlock](safety.md), keep the fail-closed behavior and test it without an arm.
 
 ## Submit a change
 
 ```bash
-scripts/check --light
+scripts/check
 git diff --check
 ```
 
-Use an imperative commit subject with a component prefix. Explain the measured
+Use Conventional Commits with a component tag (e.g., `feat(ros):`, `fix(visiond):`). Explain the measured
 behavior, test command, and any remaining uncertainty in the change description.
 
 ## Art and data

@@ -45,20 +45,3 @@ impl Display for Rs2TimestampDomain {
         write!(f, "{}", self.as_str())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use num_traits::FromPrimitive;
-
-    #[test]
-    fn all_variants_exist() {
-        for i in 0..sys::rs2_timestamp_domain_RS2_TIMESTAMP_DOMAIN_COUNT as i32 {
-            assert!(
-                Rs2TimestampDomain::from_i32(i).is_some(),
-                "Rs2TimestampDomain variant for ordinal {} does not exist.",
-                i,
-            );
-        }
-    }
-}

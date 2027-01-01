@@ -1,7 +1,7 @@
 ---
 summary: Public Tatbot software architecture
 tags: [architecture, components]
-updated: 2026-12-28
+updated: 2026-12-30
 audience: [dev, contributor]
 ---
 
@@ -35,10 +35,12 @@ enrolled limb's measured sticker/skin prior ── page setup for its site
 
 - `ros/` owns autonomous execution on skin: the ROS 2 Jazzy stack that
   compiles acquired artwork or scan paths, calibrates tools (needle cartridges,
-  markers, and flat-lens ultrasound probes), registers the page, keeps clear of
-  the observed person, touches the surface, and executes (`ros/README.md`).
+  markers, and flat-lens ultrasound probes), registers the page, measures
+  the skin's height, and executes (`ros/README.md`).
 - `rust/visiond/` and `rust/trackd/` own camera capture, synchronization,
   fiducial tracking, and replay data.
+- `rust/tatbot-cli/` owns the `tatbot` command. `rust/tatbot-relay/` owns the
+  e-stop relay, machine switch and bench supply services.
 - `python/tatbot_mcp/` owns the MCP server that exposes robot status,
   calibration, drawing, and scanning to agent harnesses.
 - `python/tatbot_art/` owns artwork separation, palette selection, and
@@ -70,8 +72,6 @@ the limb's measured sticker and overhead-depth skin prior to place that page.
 An Inkmap body placement or the nominal body model alone supplies neither that
 measured mapping nor execution authority.
 
-The old `ExecutionProgram/1` schema and synthetic fixtures remain readable
-for historical inspection, but its standalone compiler has been retired.
 Research and learned modules cannot write samples or import motion authority.
 
 The pinned [MHR-through-SOMA model spec](../config/body-models/mhr-soma-v1.json)
@@ -110,6 +110,5 @@ hardware qualification.
 
 ## Change guide
 
-Start with the smallest component README, add or update a focused test, then
-run `scripts/check --light`. If an interface crosses components, document the
-schema and compatibility rule before changing both sides.
+Start with the smallest component README, then run `scripts/check --light`. If an
+interface crosses components, change both sides together.

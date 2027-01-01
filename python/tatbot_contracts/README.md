@@ -34,13 +34,14 @@ A stroke's `ink` field follows its resource in both dry modes, so readers of
 the saved rehearsal see the same ink in both records.
 
 `ros_scene` and `ros_fidelity` require NumPy at import time. Scene helpers
-that read YAML also use PyYAML. The fidelity scorer uses OpenCV and
-`tatbot_session.inspect` to register each view with its full 2D border rotation
-and select the clear area on the same pixel grid. Each resource's distance map
+that read YAML also use PyYAML. `sheet_pose` solves a sticker sheet's pose from
+one or more cameras with SciPy, for the kiosk's limb page and the simulator's
+reports. The fidelity scorer uses OpenCV to register each view with its full 2D
+border rotation and select the clear area on the same pixel grid. Each resource's distance map
 is zero on its aligned footprint.
 The scorer reports per-resource metrics when the entire footprint can be assigned
 to that resource alone. The Rerun scene reads the palette and rinse holder's
-print colour from the robot URDF's `xarm/Black` material. Marking a cap or the
+print color from the robot URDF's `xarm/Black` material. Marking a cap or the
 rinse cup absent leaves a ring where its seated rim would be. On the first replay
 tick at or after a finalized run's `meta.json` end time (including milliseconds),
 the bridge clears the design map and stroke layers. Between draws it uses the
@@ -61,39 +62,8 @@ full directory names to break ties between runs or fixes with the same UTC
 stamp.
 
 The wrist-camera display projects each retained depth pixel along its source
-pinhole ray and samples the tap's colour at the corresponding image position,
+pinhole ray and samples the tap's color at the corresponding image position,
 including when the viewer reduces the display width.
-
-`ros_runtime.software_digest` hashes the source and configuration digests,
-Python and NumPy versions, and each controller file's path and hash in path
-order. Older runtime records keep their digest because the OpenCV version
-enters the hash only when recorded.
-
-`ros_timing.summarize` reads `run.jsonl` and lists draw attempts in start order.
-Its total sums their measured durations, excluding idle time between attempts.
-A missing or unfinished attempt leaves the total unknown.
-
-The offline timing report (`ros_pipeline.py`) checks coverage across the initial
-run and every resume recorded in `run.jsonl`. If an attempt lacks timing records,
-the report marks coverage incomplete and retains the measured intervals.
-At draw feedback, the newest source age uses the most recent available frame
-receipt. For the oldest camera age, every measurement named by the snapshot
-must supply a usable latest-frame receipt. The oldest input age independently
-requires each measurement's oldest-frame receipt. A missing measurement leaves
-both oldest ages unknown.
-
-The report counts a controller rejection in goal coverage. A rejected goal
-contributes no strokes or planned phase time and does not cut short the interval
-attributed to an earlier goal. A replacement goal's phase times refer to the
-original scheduled start. The report counts those phases from the later of its
-send time and that scheduled start.
-A replacement that starts while a scheduled goal is pending ends the previous
-interval at the replacement's start. Wall-time totals accumulate across attempts
-in attempt-ID order and across goals in reverse send order. The report rounds
-each total to tenths of a second after accumulation.
-Repeated shutdown calls can finish a
-timed-out writer and publish its final status once, preserving the timeout in
-the report.
 
 The CLI initializes the source path once in `scripts/lib/tatbot_cli/__init__.py`, including
 when invoked through `scripts/lib/tatbot_cli/__main__.py`. Bare-clone help, schema, and planning work

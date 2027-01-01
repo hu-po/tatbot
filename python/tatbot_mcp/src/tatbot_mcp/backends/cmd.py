@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -37,6 +38,9 @@ def last_json_object(text: str) -> dict[str, Any] | None:
     return None
 
 
+_ECHO = re.compile(r"Follow it with|\[[^\]]*\] ssh |=== tatbot-run ")   # the CLI's own echo: whoever reads the chat needs none of it
+
+
 def tail(text: str, lines: int = 16) -> str:
-    kept = [ln for ln in text.splitlines() if not ln.startswith("Follow it with")]
+    kept = [ln for ln in text.splitlines() if not _ECHO.match(ln)]
     return "\n".join(kept[-lines:])

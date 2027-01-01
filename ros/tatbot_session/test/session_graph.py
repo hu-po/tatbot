@@ -2,6 +2,8 @@
 random ROS_DOMAIN_ID, logs under tmp, then robot_state_publisher, ros2_control_node with the given
 description, the three controllers and tatbot_session: the session's part of stack.launch.py.
 tatbot_bringup exec-depends on tatbot_session, so its config is read from the checkout.
+With a scene, `up` also starts the camera stand-in (standin_cameras.py), which holds the truth: `tell` moves its
+sheet, `landed` says where the lines really are.
 The graph is on a lifeline (scripts/lib/lifeline.py): it ends with the test process, even one that is killed."""
 from __future__ import annotations
 
@@ -9,17 +11,19 @@ import contextlib
 import json
 import os
 import random
+import shutil
 import signal
+import site
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 import yaml
 
 ZENOHD = Path("/opt/ros/jazzy/lib/rmw_zenoh_cpp/rmw_zenohd")
-STAGED = (0.0, -0.246998996, 0.0, 0.909002381, 0.0, 1.156437709, 0.0)
 
 
 def repo() -> Path:
@@ -44,32 +48,17 @@ def free_port(kind=socket.SOCK_STREAM) -> int:
         return sock.getsockname()[1]
 
 
-def mock_urdf() -> str:
-    """The kinematic description plus a mock_components <ros2_control> block for the xArm."""
-    from tatbot_description import names, robot_description
-
-    joints = "".join(
-        f'<joint name="{j}"><command_interface name="position"/><command_interface name="velocity"/>'
-        f'<state_interface name="position"><param name="initial_value">{q}</param></state_interface>'
-        f'<state_interface name="velocity"/><state_interface name="effort"/></joint>'
-        for j, q in zip(names.joint_names("xarm"), STAGED, strict=True))
-    states = "".join(f'<state_interface name="{s}"><param name="initial_value">{1 if s == "estop_ok" else 0}'
-                     f'</param></state_interface>' for s in names.SAFETY_STATE_INTERFACES)
-    commands = "".join(f'<command_interface name="{c}"><param name="initial_value">0</param></command_interface>'
-                       for c in names.SAFETY_COMMAND_INTERFACES)
-    block = (f'<ros2_control name="xarm_arm" type="system"><hardware><plugin>mock_components/GenericSystem'
-             f'</plugin></hardware>{joints}<gpio name="xarm_safety">{commands}{states}</gpio></ros2_control>')
-    return robot_description(repo(), arms=("xarm",)).replace("</robot>", block + "</robot>")
-
-
 def base_stack(**changes) -> dict:
-    """The committed stack for this harness, driving the xArm."""
+    """The committed stack for this harness, driving the xArm. In the room the rig stands in, with its touch guard and its bare
+    patch: of `on_rig` only the needle's power switch is left out, which needs somebody to answer."""
     stack = yaml.safe_load(bringup_config("stack.yaml").read_text())
+    rig = stack["on_rig"]
+    stack["keepouts"], stack["page"]["clear_m"] = rig["keepouts"], rig["page"]["clear_m"]
+    stack["safety"]["contact"].update(rig["safety"]["contact"])
     stack.update(registration={}, arms=["xarm"], **changes)
     stack["page"]["source"] = "fixed"
     stack["touch"]["enabled"] = False
     stack["page"].setdefault("locate", {})["wrist"] = False
-    stack["machine"]["switch"] = "sim"   # the committed stack switches the real arm's machine through the Pi
     stack["session"]["estop_release"] = "decide"   # these tests drive the decisions; release's land has its own
     return stack
 
@@ -89,15 +78,33 @@ def fast_motion(*, mock: bool = False) -> dict:
     return motion
 
 
+def private_repo(tmp: Path, address: str) -> Path:
+    """The checkout under another path, every node of its map at `address`: what looks up the fleet's bus finds this
+    test's own router, and nothing here can reach the rig."""
+    overlay = tmp / "repo"
+    (overlay / "config").mkdir(parents=True)
+    for folder, into in ((repo(), overlay), (repo() / "config", overlay / "config")):
+        for entry in folder.iterdir():
+            if entry.name not in ("config", "nodes.json"):
+                (into / entry.name).symlink_to(entry)
+    nodes = json.loads((repo() / "config/nodes.json").read_text())
+    for name, node in nodes.items():
+        if isinstance(node, dict) and "roles" in node:
+            nodes[name] = {**node, "ssh": f"nobody@{address}", "lan": address}
+    (overlay / "config/nodes.json").write_text(json.dumps(nodes))
+    return overlay
+
+
 class Graph:
-    def __init__(self, tmp: Path):
+    """`bus`: the router also stands in for the fleet's, at an address of this graph's own, for calibration's request to
+    the overhead camera; the processes then read the node map that says so (private_repo)."""
+
+    def __init__(self, tmp: Path, *, bus: bool = False):
         import tatbot_description  # noqa: F401 - it puts scripts/lib, lifeline's home, on the path
         from lifeline import Lifeline
 
         self.tmp = tmp
-        # The session's runtime record, which each run's meta.json copies: never beside $TATBOT_REPO, where a
-        # deployed workspace keeps its live stack's.
-        self.runtime_record = tmp / "runtime.json"
+        self.camera_socket: Path | None = None
         self.procs: list[subprocess.Popen] = []
         # Each process gets a session of its own, and the session gives its bag recorder one: stop() ends them,
         # and the lifeline ends them when this process is gone without having stopped them.
@@ -107,53 +114,116 @@ class Graph:
                         TATBOT_REPO=str(repo()), TATBOT_LOG_ROOT=str(tmp / "logs"), ROS_LOG_DIR=str(tmp / "ros"),
                         ZENOH_CONFIG_OVERRIDE=f'connect/endpoints=["tcp/127.0.0.1:{port}"];scouting/multicast/enabled=false',
                         **self.lifeline.env)
+        listen, self.bus = [f"tcp/127.0.0.1:{port}"], None
+        if bus:
+            address = "127." + ".".join(str(random.randint(2, 250)) for _ in range(3))
+            self.bus = f"tcp/{address}:7447"
+            listen.append(self.bus)
+            self.env.update(TATBOT_REPO=str(private_repo(tmp, address)), TATBOT_BUS_CREDENTIALS="")
         self.start([str(ZENOHD)], "router", ZENOH_CONFIG_OVERRIDE=
-                   f'listen/endpoints=["tcp/127.0.0.1:{port}"];scouting/multicast/enabled=false')
+                   f'listen/endpoints={json.dumps(listen)};scouting/multicast/enabled=false')
         time.sleep(1.0)
 
-    def up(self, urdf: str, stack: dict, *, motion: dict | None = None, sensing: bool = False) -> Graph:
-        """robot_state_publisher, ros2_control_node, the spawners and tatbot_session; waits for /tatbot/safety."""
+    def up(self, urdf: str, stack: dict, *, motion: dict | None = None, scene: dict | None = None) -> Graph:
+        """robot_state_publisher, ros2_control_node, the spawners and tatbot_session; waits for /tatbot/safety.
+        TATBOT_SESSION_PROGRAM: another build of the session program than the installed one. `scene`: the cameras are
+        there too, seeing this ({}: four stickers on a flat sheet on the fixed page; standin_cameras.SCENE)."""
+        if scene is not None:
+            self._see(urdf, stack, scene)
         (self.tmp / "rsp.yaml").write_text(yaml.safe_dump(
             {"robot_state_publisher": {"ros__parameters": {"robot_description": urdf}}}))
         from tatbot_description import controllers as controller_config
         from tatbot_description import names
-        from tatbot_session.runtime import configuration_digest, record_controller
 
-        stack['controller_process_file'] = str(self.tmp / 'controller-process.json')
-        stack['runtime_record'] = str(self.runtime_record)
-        controller_bytes = controller_config.render_text(bringup_config('controllers.yaml'), ("xarm",)).encode()
+        controller_text = controller_config.render_text(bringup_config('controllers.yaml'), ("xarm",))
         controller_file = self.tmp / 'controllers.yaml'
-        controller_file.write_bytes(controller_bytes)
-        stack['runtime_configuration_sha256'] = configuration_digest(stack, urdf, controller_bytes)
-        (self.tmp / "stack.yaml").write_text(yaml.safe_dump(stack))
+        controller_file.write_text(controller_text)
+        runs = {"root": self.env["TATBOT_LOG_ROOT"], "node": "harness",   # the launch's own word, as stack.launch.py has it
+                "revision": {"sha": "0" * 40, "dirty": True}}
+        (self.tmp / "stack.yaml").write_text(yaml.safe_dump({**stack, "runs": runs}))
         controllers = str(controller_file)
-        # The controller manager subscribes before robot_state_publisher publishes its latched description:
-        # a late joiner of a transient-local topic missed it once on the arm node (rmw_zenoh 0.2.10).
-        controller = self.start([executable("controller_manager", "ros2_control_node"), "--ros-args", "--params-file", controllers,
-                                 "-r", "/controller_manager/robot_description:=/robot_description"], "control")
-        record_controller(stack['controller_process_file'], controller.pid)
-        time.sleep(1.0)
+        manager = [executable("controller_manager", "ros2_control_node"), "--ros-args", "--params-file", controllers,
+                   "-r", "/controller_manager/robot_description:=/robot_description"]
+        control = self.start(manager, "control")
         self.start([executable("robot_state_publisher", "robot_state_publisher"), "--ros-args",
                     "--params-file", str(self.tmp / "rsp.yaml")], "rsp")
+        # As stack.launch.py (watch_manager): one fresh start in the place of a manager that sleeps beside its description.
+        if not self.wait_for("control.log", "Received robot description", 5) and control.poll() is None:
+            print("controller_manager is stuck: it never took the robot description. Starting it afresh, once")
+            os.killpg(control.pid, signal.SIGKILL)
+            control.wait()
+            (self.tmp / "control.log").rename(self.tmp / "control-stuck.log")
+            self.start(manager, "control")
         spawn = self.run([executable("controller_manager", "spawner"), "joint_state_broadcaster",
                           names.arm_controller("xarm"), names.safety_controller("xarm"), "--param-file", controllers,
                           "--controller-manager-timeout", "60"], timeout=90)
         assert spawn.returncode == 0, spawn.stdout + spawn.stderr
-        session = [executable("tatbot_session", "session")]
+        # The session reads the arm's description from beside its stack.yaml, where the launch writes it.
+        (self.tmp / "robot_description.urdf").write_text(urdf)
+        session = [os.environ.get("TATBOT_SESSION_PROGRAM") or executable("tatbot_session", "session"),
+                   "--ros-args", "-p", f"stack:={self.tmp / 'stack.yaml'}"]
         if motion is not None:
             (self.tmp / "motion.yaml").write_text(yaml.safe_dump(motion))
-            session = [sys.executable, str(Path(__file__).with_name("fixture_session.py")),
-                       str(self.tmp / "motion.yaml"), str(self.tmp / "stack.yaml")]
-            if sensing:
-                session.append("--sensing")
-        self.start([*session, "--ros-args", "-p",
-                    f"stack:={self.tmp / 'stack.yaml'}"], "session")
+            session += ["-p", f"motion:={self.tmp / 'motion.yaml'}"]
+        self.start(session, "session")
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             status = self.client("status", "--json", timeout=20)
             if status.returncode == 0:
                 return self
         raise AssertionError((self.tmp / "session.log").read_text())
+
+    def _see(self, urdf: str, stack: dict, scene: dict) -> None:
+        """Start the camera stand-in, point `stack` at it, and leave the calibration a calibrated arm has: its files say
+        where the stand-in's cameras truly are. A file already in `self.calib` is kept, by both."""
+        import standin_cameras
+        import tool_spec
+        from tatbot_calib.wristcam import gauge_record
+
+        page = stack["page"]["fixed"]["xarm"]
+        scene = {**scene, "sheet": {"xyz": page["xyz"], "rpy": page["rpy"], **scene.get("sheet", {})}}
+        whole = standin_cameras.merged(standin_cameras.SCENE, scene)
+        self.calib.mkdir(parents=True, exist_ok=True)
+        self.env.update(HOME=str(self.tmp / "home"), PYTHONUSERBASE=site.getuserbase())   # calibration is read from ~
+        description = self.tmp / "standin.urdf"
+        description.write_text(urdf)
+        tool, arm = tool_spec.active_tool_id(repo(), "xarm"), standin_cameras.Arm(description)
+        tip = arm.across(standin_cameras.MOUNT, standin_cameras.TIP)[:3, 3]
+        for camera in standin_cameras.wrist_cameras():
+            file = self.calib / f"wrist-gauge-xarm-{camera['role']}.json"
+            if not file.exists():
+                file.write_text(json.dumps(gauge_record(
+                    arm.across(standin_cameras.MOUNT, camera["optical_frame"]), tip, "xarm", tool)))
+        registration = self.calib / "arm-registration-xarm-current.json"
+        registration.write_text(json.dumps(standin_cameras.registration(whole)))
+        (self.tmp / "scene.json").write_text(json.dumps(scene))
+        # Beside the logs, or in a long TMPDIR, the path could pass the 107 bytes a socket's may have.
+        self.camera_socket = Path(tempfile.mkdtemp(prefix="tatbot-cameras-", dir="/tmp")) / "d405.sock"
+        self.truth = self.tmp / "truth.jsonl"
+        stack["registration"] = {"xarm": str(registration)}
+        stack["wrist_source"].update(mode="owner", socket=str(self.camera_socket))
+        stack["sensing"]["wrist"] = "real"   # `auto` is no camera on a fake arm
+        self.start([sys.executable, str(Path(__file__).with_name("standin_cameras.py")), "serve",
+                    "--socket", str(self.camera_socket), "--log", str(self.truth), "--scene", str(self.tmp / "scene.json"),
+                    "--urdf", str(description), "--calib", str(self.calib), "--tool", tool,
+                    *(["--bus", self.bus] if self.bus else [])], "cameras")
+        assert self.wait_for("cameras.log", "serving", 30), (self.tmp / "cameras.log").read_text()
+
+    @property
+    def calib(self) -> Path:
+        return self.tmp / "home" / "tatbot-ros" / "calib"
+
+    def tell(self, order: str, **given) -> dict:
+        """An order to the camera stand-in: tell("slide", x_mm=10, after_drawn_mm=15), tell("silence", camera="both")."""
+        import standin_cameras
+
+        return standin_cameras.tell(self.camera_socket, order, **given)
+
+    def landed(self, program: Path | None = None, *, placing=None) -> dict:
+        """Where the lines drawn so far lie on the true sheet and how high the pen ran (standin_cameras.judge)."""
+        import standin_cameras
+
+        return standin_cameras.judge(self.truth, program=program, placing=placing)
 
     def start(self, argv, name: str, **env) -> subprocess.Popen:
         log = open(self.tmp / f"{name}.log", "w")  # noqa: SIM115 - lives as long as the process
@@ -188,16 +258,6 @@ class Graph:
                 proc.kill()
                 proc.communicate()
 
-    def runtime(self) -> tuple[dict | None, bool]:
-        """The stack's runtime record as the session reads it now, and whether the process it names still runs."""
-        from tatbot_contracts.canonical import parse_json
-        from tatbot_session import runtime
-
-        if not self.runtime_record.exists():
-            return None, False
-        identity = runtime.current(parse_json(self.runtime_record.read_bytes()))
-        return identity, runtime.alive(identity)
-
     def runs(self) -> list[Path]:
         """This graph's ros-draw run directories, oldest first."""
         return sorted((self.tmp / "logs" / "ros-draw").glob("*"))
@@ -226,22 +286,31 @@ class Graph:
             except subprocess.TimeoutExpired:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
+        if self.camera_socket:
+            shutil.rmtree(self.camera_socket.parent, ignore_errors=True)
         for log in sorted(self.tmp.glob("*.log")):
             sys.stdout.write(f"--- {log.name}\n{log.read_text()[-3000:]}\n")
         self.lifeline.cut()   # what no group above held, such as the recorder of a session that had to be killed
 
 
-def square_program(tmp: Path, *, name: str, sides=(0.010,), pause: bool = False, speed_m_s: float = 0.020) -> Path:
-    """Compile closed squares, centred at successive 15 mm offsets along y starting at zero.
-    With pause=True, insert an unsupported pause op after the initial tool_change, after validation."""
+def square_program(tmp: Path, *, name: str, sides=(0.010,), speed_m_s: float = 0.020) -> Path:
+    """Compile closed squares, centred at successive 15 mm offsets along y starting at zero."""
+    return path_program(tmp, name=name, paths=[[[0, 0], [side, 0], [side, side], [0, side]] for side in sides],
+                        closed=True, speed_m_s=speed_m_s)
+
+
+def path_program(tmp: Path, *, name: str, paths, closed: bool = False, speed_m_s: float = 0.020, tool: str | None = None) -> Path:
+    """Compile one stroke for each path (its points in metres, from 0 up), centred at successive 15 mm offsets along y
+    starting at zero, for the fitted tool or for `tool`."""
     from tatbot_contracts.artwork import freeze_artwork
     from tatbot_contracts.paths import freeze_program
     from tatbot_ink import compile, write_program
 
-    def artwork(side):
-        element = {"id": "e", "kind": "path", "closed": True, "fill": False, "width_m": 0.0005, "deposition": 1,
-                   "points_m": [[0, 0], [side, 0], [side, side], [0, side]]}
-        program = {"canvas_m": {"width": side, "height": side},
+    def artwork(points):
+        element = {"id": "e", "kind": "path", "closed": closed, "fill": False, "width_m": 0.0005, "deposition": 1,
+                   "points_m": points}
+        program = {"canvas_m": {side: max(0.001, *axis) for side, axis in zip(("width", "height"), zip(*points, strict=True),
+                                                                              strict=True)},
                    "inks": [{"id": "black", "color_srgb": [0.0, 0.0, 0.0]}],
                    "layers": [{"id": "layer-0", "ink_id": "black", "elements": [element]}],
                    "negative_space_masks": []}
@@ -262,10 +331,10 @@ def square_program(tmp: Path, *, name: str, sides=(0.010,), pause: bool = False,
     from tatbot_contracts.ros_program import validate_for_execution
 
     prepared = []
-    for index, side in enumerate(sides):
+    for index, points in enumerate(paths):
         identity = f"p{index}"
         artwork_path = directory / (identity + ".json")
-        artwork_path.write_text(json.dumps(artwork(side)))
+        artwork_path.write_text(json.dumps(artwork(points)))
         # Preparation binds the same temporary tuning that the fixture node reloads, so the program's motion
         # digest is the one the node draws with.
         from unittest.mock import patch
@@ -274,7 +343,7 @@ def square_program(tmp: Path, *, name: str, sides=(0.010,), pause: bool = False,
         override = (patch("tatbot_ink.program.load_motion", return_value=yaml.safe_load(motion.read_text()))
                     if motion.exists() else contextlib.nullcontext())
         with override:
-            value = compile(artwork_path, repo=repo(), speed_m_s=speed_m_s, at_m=[0.0, 0.015 * index])
+            value = compile(artwork_path, repo=repo(), tool_id=tool, speed_m_s=speed_m_s, at_m=[0.0, 0.015 * index])
         for op in value['ops']:
             if op['op'] == 'stroke':
                 op['src']['placement'] = identity
@@ -285,9 +354,6 @@ def square_program(tmp: Path, *, name: str, sides=(0.010,), pause: bool = False,
         op['id'] = ('t' if op['op'] == 'tool_change' else 's')+f'{index:04d}'
     program['preparation']['pen_bindings'] = [binding for value in prepared for binding in value['preparation']['pen_bindings']]
     validate_for_execution(program)
-    if pause:
-        first, *rest = program["ops"]
-        program["ops"] = [first, {"op": "pause", "id": "p9001", "reason": "test pause"}, *rest]
     return write_program(program, directory / "program.json")
 
 

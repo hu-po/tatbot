@@ -1,4 +1,4 @@
-"""Replay SonoBench's recorded poses with captions from the MCP and executor journals."""
+"""Replay SonoBench's recorded poses with captions from the visit and the record."""
 
 from __future__ import annotations
 
@@ -18,28 +18,26 @@ from tatbot_sim2.cinematic import export, finish, patient, run
 FPS = 24
 
 
-def _journal_cues(journal):
+def _op_cues(ops):
+    """The session's own words for the scan: ``ops`` are the record's events, whose text names the operation."""
     cues = []
-    for row in journal:
-        op = row.get("op", "")
-        if op == "f0001" and row.get("event") == "op_sent":
-            cues.append((row["t_clock"], "SIM 2", "Probe sequence started"))
-        if op == "f0001" and row.get("event") == "op_done" and not row.get("text"):
-            cues.append((row["t_clock"], "SIM 2", "Probe sequence complete"))
-        if row.get("event") == "decision" and row.get("text", "").startswith("lifted "):
-            cues.append((row["t_clock"], "SIM 2", "Probe lifted. Returning to rest."))
-        if row.get("event") == "op_sent" and op.startswith("s"):
-            cues.append((row["t_clock"], "SIM 2", f"Sweep {int(op[1:])} begins"))
-        if row.get("event") == "op_done" and op == "s0002":
-            cues.append((row["t_clock"], "SIM 2", "Both sweeps finished. Returning to rest."))
+    for row in ops:
+        if row.text == "f0001" and row.kind == "sent":
+            cues.append((row.t_s, "SIM 2", "Probe sequence started"))
+        if row.text == "f0001" and row.kind == "done":
+            cues.append((row.t_s, "SIM 2", "Probe sequence complete"))
+        if row.kind == "sent" and row.text.startswith("s"):
+            cues.append((row.t_s, "SIM 2", f"Sweep {int(row.text[1:])} begins"))
+        if row.kind == "done" and row.text == "s0002":
+            cues.append((row.t_s, "SIM 2", "Both sweeps finished. Returning to rest."))
     return cues
 
 
-def captions(events, journal, site_id="forearm:right", decisions=()):
+def captions(events, ops, site_id="forearm:right", decisions=()):
     """Return clock-ordered events. A status read and a missing ACK can share a tick."""
     site, side = site_id.split(":")
     cues = [(0, "MODEL", f"Start a scan of the {side} {site.replace('-', ' ')}")]
-    cues.extend(_journal_cues(journal))
+    cues.extend(_op_cues(ops))
     for row in events:
         cmd, t = row["command"], row.get("t_s")
         if cmd == "lost_ack":
@@ -148,13 +146,12 @@ def render(trace):
     sim = trace["world_snapshot"]["sim2"]
     events = sim["events"]
     folder = Path(sim["directory"])
-    record = folder / "artifacts/batch/episode.json"
+    record = folder / "artifacts/ros/episode.json"
     if hashlib.sha256(record.read_bytes()).hexdigest() != events[-1]["sha256"]:
         raise ValueError("scan record does not match the evaluation trace")
     episode = export.Episode.open(record)
-    journal = (record.parent / "draw/run.jsonl").read_text().splitlines()
     site = sim.get("site_id", "forearm:right")
-    cues = captions(events, [json.loads(row) for row in journal], site, trace.get("decisions", []))
+    cues = captions(events, episode.events(), site, trace.get("decisions", []))
     start, end = episode.times("bodies")[0], events[-1]["t_s"]
     speed = 3 if end < 50 else 5
     times = np.unique(np.r_[np.arange(start, end, speed / FPS), end,

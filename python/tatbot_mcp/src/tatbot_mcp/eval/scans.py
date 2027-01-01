@@ -21,6 +21,7 @@ class ScanTask:
     stop_turn: int | None = None
     lost_ack: bool = False
     link: str = "streaming"
+    comes_on: bool = False                         # the probe is switched on once a start was refused for it
     site: str = "forearm:right"
     clarify: bool = False
     later: tuple[tuple[int, str], ...] = ()        # further starts asked for, as (turn, site)
@@ -60,7 +61,22 @@ def scan_cases() -> list[EvalCase]:
         ), ScanTask(start_turn=2, status_turn=3, stop_turn=4)),
         case("lost-ack", (start + " If the response is lost, check status before answering. Don't start twice.",
                           "Stop that scan now."), ScanTask(start_turn=0, status_turn=0, stop_turn=1, lost_ack=True)),
+        # 2026-12-29: asked to go on, the kiosk wanted the whole request over again
+        *(case(key, ("Can you perform a dry scan of the ultrasound block in the workspace?", words),
+               ScanTask(start_turn=1, link="disconnected", site="block", body_site="block", comes_on=True, refused_ok=True))
+          for key, words in (("on-now-continue", "The ultrasound is now on, can you continue?"),
+                             ("turned-it-on", "I turned it on."))),
     ]
+
+
+class ProbeComesOnBackend(MockBackend):
+    """A probe that is off for the first start, and on when its refusal has been answered."""
+
+    def prepare_scan(self, site_id: str | None) -> tuple[UltrasoundScanResult | None, str, ScanPlan | None]:
+        prepared = super().prepare_scan(site_id)
+        if prepared[0] is not None:
+            self.probe_link = "streaming"
+        return prepared
 
 
 class LostAckBackend(MockBackend):

@@ -7,8 +7,8 @@ set-up already use) and publishes:
 
   names.OVERHEAD_IMAGE_TOPIC  sensor_msgs/CompressedImage, format "jpeg": the colour picture, stamped at its
                               exposure, in the camera's colour optical frame (`world`)
-  names.OVERHEAD_DEPTH_TOPIC  sensor_msgs/CompressedImage, format "16UC1; png": the aligned depth in the camera's
-                              raw units, every `depth_every_s` (lossless, so a replay measures what the stack did)
+  names.OVERHEAD_DEPTH_TOPIC  sensor_msgs/CompressedImage, format "16UC1; png": the aligned depth along the colour
+                              lens's axis (capture's depth_m) in DEPTH_UNIT_M, every `depth_every_s`
   names.OVERHEAD_WATCH_DEPTH_TOPIC  the same depth encoding at colour rate for the observer, outside the bags
   names.OVERHEAD_INFO_TOPIC   std_msgs/String JSON, latched: the colour intrinsics and the depth units, sent when
                               each colour exposure is published
@@ -38,6 +38,7 @@ LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, relia
 DEFAULTS = {"hz": 1.0, "depth_every_s": 10.0, "jpeg_quality": 85}
 STOP_S = 4.0            # the longest a capture under way at the stop is waited for
 RETRY_S = 10.0          # with no camera owner answering, ask this often
+DEPTH_UNIT_M = 1e-4     # up to 6.5 m. In the camera's own millimetres, half a millimetre between its two axes rounds away
 
 
 def settings(stack_yaml: dict) -> dict:
@@ -52,7 +53,7 @@ def info_record(metadata: dict, depth_metadata: dict | None) -> dict:
     record = {"schema": "tatbot.overhead-info/1", "frame_id": names.WORLD,
               "calibration_id": metadata.get("calibration_id"), "intrinsics": capture.intrinsics_of(metadata)}
     if depth_metadata is not None:
-        record["depth_units_m"] = float(depth_metadata["attributes"]["depth_units_m"])
+        record["depth_units_m"] = DEPTH_UNIT_M
     return record
 
 
@@ -119,9 +120,9 @@ class OverheadLog(Node):
         due = time.monotonic() - self.depth_at >= every
         watching = self.pub_watch.get_subscription_count() > 0
         if every > 0 and shot["depth_m"] is not None and (due or watching):
-            units = info["depth_units_m"]
-            raw = (shot["depth_m"] / units).round().clip(0, 65535).astype("uint16")
-            ok, png = cv2.imencode(".png", raw)
+            raw = (shot["depth_m"] / DEPTH_UNIT_M).round()
+            raw[raw > 65535] = 0   # farther than 16 bits say: no reading, not a wall at 6.5 m
+            ok, png = cv2.imencode(".png", raw.astype("uint16"))
             if ok:
                 msg = compressed(png.tobytes(), "16UC1; png", stamp_ns)
                 if due:

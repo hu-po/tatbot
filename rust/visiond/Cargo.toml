@@ -9,10 +9,12 @@ description = "Tatbot 2.0 sensor capture, timestamping, and evidence service"
 
 [features]
 default = []
-zenoh = ["dep:tatbot-bus", "dep:zenoh", "dep:image"]
-realsense = ["dep:realsense-rust"]
-rerun = ["dep:rerun", "dep:urdf-rs", "dep:image", "dep:rayon", "dep:re_log_encoding", "dep:re_log_types"]
-fiducials = ["dep:apriltag", "dep:nalgebra", "dep:rayon"]
+zenoh = ["dep:tatbot-bus", "dep:zenoh", "dep:image", "dep:yuv"]
+# A wrist camera's owner searches its frames for tags before it sends them, so
+# it is never built without the detector.
+realsense = ["dep:realsense-rust", "fiducials"]
+rerun = ["dep:rerun", "dep:urdf-rs", "dep:image", "dep:yuv", "dep:rayon", "dep:re_log_encoding", "dep:re_log_types"]
+fiducials = ["dep:apriltag", "dep:nalgebra", "dep:rmpfit", "dep:rayon"]
 
 [dependencies]
 tatbot-bus = { path = "../tatbot-bus", features = ["zenoh"], optional = true }
@@ -24,6 +26,7 @@ hex = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 sha2 = "0.10"
+serde_yaml = "0.9"
 toml = "1.2.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
@@ -31,10 +34,13 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 realsense-rust = { version = "=1.3.0", optional = true }
 rerun = { version = "0.36.0", optional = true }
 image = { version = "0.25", optional = true, default-features = false, features = ["jpeg"] }
+# No features: they gain nothing on ARM, where every camera is.
+yuv = { version = "0.8.23", optional = true, default-features = false }
 rayon = { version = "1", optional = true }
 urdf-rs = { version = "0.9", optional = true }
 apriltag = { version = "0.4", optional = true }
 nalgebra = { version = "0.33", optional = true }
+rmpfit = { version = "2.0.3", optional = true }
 
 # Match the deployed Rerun wire/schema version; use upstream decoders.
 re_log_encoding = { version = "=0.36.0", optional = true, features = ["encoder", "decoder"] }
@@ -43,5 +49,3 @@ re_log_types = { version = "=0.36.0", optional = true }
 [dev-dependencies]
 tempfile = "3"
 image = { version = "0.25", default-features = false, features = ["png"] }
-# The viewer's own RVL decoder, to read the cockpit's compressed depth back.
-re_rvl = "=0.36.0"

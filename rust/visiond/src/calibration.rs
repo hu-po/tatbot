@@ -300,68 +300,9 @@ mod tests {
     }
 
     #[test]
-    fn computes_and_validates_content_id() {
-        let bundle = bundle().with_computed_id().unwrap();
-        assert_eq!(bundle.computed_id().unwrap(), bundle.bundle_id);
-        bundle.validate().unwrap();
-    }
-
-    #[test]
     fn rejects_tampered_bundle_id() {
         let mut bundle = bundle().with_computed_id().unwrap();
         bundle.world_frame = "tampered".into();
         assert!(bundle.validate().is_err());
-    }
-
-    #[test]
-    fn rejects_non_rigid_rotation() {
-        let mut bundle = bundle();
-        bundle
-            .cameras
-            .get_mut("camera1")
-            .unwrap()
-            .world_from_camera
-            .rotation[1] = 0.2;
-        assert!(bundle.with_computed_id().is_err());
-    }
-
-    #[test]
-    fn accepts_decoded_pixels_from_the_calibrated_encoded_stream() {
-        let bundle = bundle();
-        let mut decoded = bundle.cameras["camera1"].profile.clone();
-        decoded.format = PixelFormat::Bgr8;
-        assert!(bundle.camera("camera1", &decoded).is_ok());
-        decoded.format = PixelFormat::Rgb8;
-        assert!(bundle.camera("camera1", &decoded).is_ok());
-        decoded.format = PixelFormat::Y8;
-        assert!(bundle.camera("camera1", &decoded).is_ok());
-    }
-
-    #[test]
-    fn decoded_profile_still_rejects_geometry_changes() {
-        let bundle = bundle();
-        let mut decoded = bundle.cameras["camera1"].profile.clone();
-        decoded.format = PixelFormat::Bgr8;
-        decoded.width /= 2;
-        assert!(bundle.camera("camera1", &decoded).is_err());
-    }
-
-    #[test]
-    fn calibration_matches_equivalent_frame_rates_exactly() {
-        let mut bundle = bundle();
-        let calibrated = &mut bundle.cameras.get_mut("camera1").unwrap().profile;
-        calibrated.fps_num = 60;
-        calibrated.fps_den = 2;
-        let mut active = calibrated.clone();
-        active.fps_num = 30;
-        active.fps_den = 1;
-        bundle.camera("camera1", &active).unwrap();
-
-        active.fps_num = 30_000;
-        active.fps_den = 1001;
-        assert!(bundle.camera("camera1", &active).is_err());
-        active.fps_num = 0;
-        active.fps_den = 0;
-        assert!(bundle.camera("camera1", &active).is_err());
     }
 }

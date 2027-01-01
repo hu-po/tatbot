@@ -1,7 +1,7 @@
 """Whether an emergency stop is pushed in: the arm's own, the red button on its control box, and with RELAY PORT also
 the palette's button.
 
-Sent to the ros node on stdin (`python3 - ADDRESS [RELAY PORT]`), so it uses the standard library alone. The palette's
+Sent to the ros node on stdin (`python3 - ADDRESS [RELAY PORT | --reported]`), so it uses the standard library alone. The palette's
 button is heard from its relay (ros/tatbot_estop_relay), as the driver hears it. The arm's controller reports
 the stop as an error while the button is in and goes on reporting it once it is out, until something clears it.
 Clearing it tells the two apart: with the button in it is back in the next reports. A clear moves nothing (the motors
@@ -67,6 +67,13 @@ def check(address, lock=DRIVER_LOCK):
             return "pressed" if code in STOPS else "released"
 
 
+def reported(address):
+    """Whether the controller reports a stop, pushed in or left over: a running driver's error told apart from any other,
+    sending nothing."""
+    with socket.create_connection((address, REPORT_PORT), timeout=2.0) as reports:
+        return _error_code(reports) in STOPS
+
+
 def button(relay, port, wait_s=0.5):
     """The palette's button: "pressed" or "released" once three frames in a row agree, as the driver counts them (its
     relay sends 100 a second), "silent" when they never do. "driven": a running driver holds the port and reads it."""
@@ -93,10 +100,11 @@ def button(relay, port, wait_s=0.5):
 
 if __name__ == "__main__":
     said = {}
+    only_reported = sys.argv[2:] == ["--reported"]
     try:
-        said["stop"] = check(sys.argv[1])
+        said["stop"] = reported(sys.argv[1]) if only_reported else check(sys.argv[1])
     except (OSError, EOFError, ValueError) as error:
         said.update(stop="unknown", why=str(error))
-    if len(sys.argv) > 2:
+    if len(sys.argv) > 2 and not only_reported:
         said["button"] = button(sys.argv[2], int(sys.argv[3]))
     print(json.dumps(said))

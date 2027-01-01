@@ -30,20 +30,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from tatbot_mcp.backend import CAMERA_MOVED_WORDS, DEPTH_HOLD_WORDS
+from tatbot_mcp.ui import places, ultrasound
 from tatbot_mcp.ui import splats as kiosk_splats
-from tatbot_mcp.ui import ultrasound
 from tatbot_mcp.ui.scene import (
     CONSTELLATION_STATE_FILE,
     SITE_PRESETS,
     TRIM_LIMIT_M,
-    WORKS_ON,
-    WORKS_ON_STATE_FILE,
     load_constellation_state,
+    load_place,
     load_site_state,
-    load_works_on,
     patch_height,
     save_site_state,
-    save_works_on,
 )
 from tatbot_mcp.ui.splats import SplatRelay
 from tatbot_mcp.ui.ultrasound import UltrasoundRelay
@@ -836,24 +834,26 @@ class LiveSceneBridge:
     _body_joints: int = field(default=0, init=False)
     _body_at: float = field(default=0.0, init=False)
     _body_joint_pos: dict[str, list[float]] = field(default_factory=dict, init=False)
-    works_on: str = field(default="person", init=False)
+    _place: str | None = field(default=None, init=False)   # chosen by hand or by a scan, where it is not the site itself
     _inferred_site_candidate: str | None = field(default=None, init=False)
     _inferred_site_streak: int = field(default=0, init=False)
     _head_tracked: bool = field(default=False, init=False)
     _head_world: list[list[float]] | None = field(default=None, init=False)
     _head_at: float = field(default=0.0, init=False)
     _mcp_draw_active: bool = field(default=False, init=False)
+    _mcp_latched: bool = field(default=False, init=False)
+    _mcp_draw_held: str = field(default="", init=False)   # why the drawing or scan waits, in a visitor's words
     _mcp_draw_design: str | None = field(default=None, init=False)
     ultrasound: UltrasoundRelay = field(default_factory=UltrasoundRelay, init=False)
     splats: SplatRelay = field(default_factory=SplatRelay, init=False)
     _splat_clear_pub: Any = field(default=None, init=False)
 
     def __post_init__(self) -> None:
-        self.works_on = load_works_on(self._works_on_path)
         loaded = load_site_state(self.state_path)
         if loaded is not None:
             self.site_id, site_auto = loaded
             self._site_user_selected = not site_auto
+            self._place = None if site_auto else load_place(self.state_path)
         elif self.state_path is not None:
             # The site the screen starts on is the one a draw is compiled for: nobody has to tap it first.
             save_site_state(self.state_path, self.site_id, True)
@@ -871,22 +871,14 @@ class LiveSceneBridge:
             self._thread.join(timeout=2.0)
             self._thread = None
 
-    def set_works_on(self, works_on: str) -> dict[str, Any]:
-        """A person, or a practice part: with that, neither the body nor the head tracker says anything here."""
-        if works_on not in WORKS_ON:
-            return {"ok": False, "error": f"works_on is one of {', '.join(WORKS_ON)}"}
-        with self._lock:
-            if works_on != self.works_on:
-                self.works_on = works_on
-                self._inferred_site_candidate, self._inferred_site_streak = None, 0
-                self._clear_fallback_anchor()
-                self.plan_version += 1
-            save_works_on(self._works_on_path, works_on)
-        return {"ok": True, "works_on": works_on}
+    @property
+    def place_id(self) -> str:
+        """The place chosen, or the body site the camera or a run chose."""
+        return self._place or self.site_id
 
     @property
-    def _works_on_path(self) -> Path | None:
-        return None if self.state_path is None else self.state_path.parent / WORKS_ON_STATE_FILE
+    def works_on(self) -> str:
+        return places.works_on(self.place_id)
 
     def _person_joints(self, now: float) -> dict[str, list[float]]:
         """The body tracker's fresh joints of the person worked on; {} over a practice part, whoever it sees."""
@@ -899,7 +891,7 @@ class LiveSceneBridge:
             with self._lock:
                 was_manual = self._site_user_selected
                 prev_site = self.site_id
-                self._site_user_selected = False
+                self._site_user_selected, self._place = False, None
                 self._inferred_site_candidate = None
                 self._inferred_site_streak = 0
                 hint = (self._ros_plan or {}).get("site_hint")
@@ -916,19 +908,19 @@ class LiveSceneBridge:
                 self._reanchor_fallback(now)
                 save_site_state(self.state_path, self.site_id, True)
             return {"ok": True, "site_id": self.site_id, "site_auto": True}
-        if site_id not in SITE_PRESETS:
-            return {"ok": False, "error": f"unknown site {site_id!r}"}
+        if not places.is_place(site_id):
+            return {"ok": False, "error": f"unknown place {site_id!r}"}
         with self._lock:
             was_auto = not self._site_user_selected
             self._site_user_selected = True
             self._inferred_site_candidate = None
             self._inferred_site_streak = 0
-            if site_id != self.site_id or was_auto:
-                self.site_id = site_id
+            if site_id != self.place_id or was_auto:
+                self.site_id, self._place = places.body_site(site_id, self.site_id) or self.site_id, site_id
                 self.plan_version += 1
             self._reanchor_fallback(now)
-            save_site_state(self.state_path, self.site_id, False)
-        return {"ok": True, "site_id": self.site_id, "site_auto": False}
+            save_site_state(self.state_path, self.site_id, False, place=site_id)
+        return {"ok": True, "site_id": self.site_id, "site_auto": False, "place": site_id}
 
     def _clear_fallback_anchor(self, *, clear_corners: bool = False) -> None:
         self._constellation_anchor = None
@@ -955,11 +947,17 @@ class LiveSceneBridge:
         self.clear_splats()
         return {"ok": True, "epoch": epoch}
 
+    def waits_for_camera(self) -> bool:
+        """Whether the run waits because the overhead camera moved, which only a calibration puts right."""
+        return self._mcp_draw_held.startswith(CAMERA_MOVED_WORDS)
+
     def sync_live(self, live: dict[str, Any] | None) -> None:
         if not isinstance(live, dict):
             return
         draw, scan = live.get("active_draw"), live.get("active_scan")
         with self._lock:
+            self._mcp_latched = bool((live.get("arm") or {}).get("latched"))
+            self._mcp_draw_held = next((str(run["held_reason"]) for run in (scan, draw) if isinstance(run, dict) and run.get("held_reason")), "")
             if isinstance(scan, dict) and scan.get("status") in ("running", "held"):
                 self._mcp_draw_active = True   # the arm moves for a scan as for a drawing
             elif isinstance(draw, dict):
@@ -1669,6 +1667,18 @@ class LiveSceneBridge:
             return None
         return limb
 
+    def page_from_limb(self) -> list[list[float]] | None:
+        """The measured limb's frame in the page the view is drawn in now, by its stickers in view: a run lays its own
+        page. None without a measured layout, two of its stickers in view, or a fit within LIMB_FIT_MAX_RMS_M."""
+        with self._lock:
+            layout = ((self.limb_status() or {}).get("layout")) or {}
+            pairs = [(layout[str(tid)], tag.corners_local) for tid, tag in self._tags.items()
+                     if len(layout.get(str(tid)) or ()) == 4]
+        if len(pairs) < 2:
+            return None
+        fit, rms = rigid_fit([p for limb, _page in pairs for p in limb], [p for _limb, page in pairs for p in page])
+        return fit if rms <= LIMB_FIT_MAX_RMS_M else None
+
     def _enrolled_now(self, now: float) -> dict[str, Any] | None:
         """The limb's enrolled stickers for the 3D view: the watch's, while it reports; else the constellation tool's."""
         limb = self.limb_status(now)
@@ -1752,8 +1762,7 @@ class LiveSceneBridge:
                 "design": design,
                 "site": preset,
                 "site_auto": not self._site_user_selected,
-                "works_on": self.works_on,
-                "available_sites": [{"id": k, "label": v["label"]} for k, v in SITE_PRESETS.items()],
+                **places.for_plan(self.place_id),
                 "page": page,
                 "strokes": strokes,
                 "fiducials_nominal": nominal,
@@ -1825,12 +1834,14 @@ class LiveSceneBridge:
             if rf is not None:
                 return {**rf, **live}
             active = self._mcp_draw_active
+            keys = active and not self._mcp_latched   # a latched arm answers none, as in the arm's own frame
+            depth_hold = keys and self._mcp_draw_held.startswith(DEPTH_HOLD_WORDS)   # taken with the dip key, not with Continue
             return {
                 "schema": "tatbot.kiosk-scene/1",
                 **live,
                 "sim_mode": "drawing" if active else "idle",
                 "t_s": round(now - self._started_s, 3),
-                "phase": "DRAW" if active else "IDLE",
+                "phase": "TRAVEL" if active else "IDLE",
                 "op_index": 0,
                 "op_total": 0,
                 "active_op_id": "",
@@ -1844,16 +1855,16 @@ class LiveSceneBridge:
                     "used_m": 0.0,
                     "limit_m": TRIM_LIMIT_M,
                     "held": False,
-                    "hold": False,
+                    "hold": depth_hold,
                     "sample": None,
                     "dip_scale": 1.0,
                     "note": "",
                 },
                 "controls": {
-                    "active": active,
-                    "can_trim": active,
-                    "can_dip": active,
-                    "can_continue": active,
-                    "can_reset": active,
+                    "active": keys,
+                    "can_trim": keys,
+                    "can_dip": keys,
+                    "can_continue": keys and bool(self._mcp_draw_held) and not (depth_hold or self.waits_for_camera()),
+                    "can_reset": keys,
                 },
             }

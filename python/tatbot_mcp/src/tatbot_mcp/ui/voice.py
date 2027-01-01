@@ -25,6 +25,7 @@ _NON_SPEECH = re.compile(r"\[[^\]]*\]|\([^)]*\)")
 _CODE_BLOCK = re.compile(r"```[^\n]*\n?.*?```", re.DOTALL)
 _URL = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
 _MARKDOWN_LINK = re.compile(r"\[([^]]+)]\([^)]*\)")
+_DESIGN_NAME = re.compile(r"\b\d{8}-\d{6}-([a-z0-9]+(?:-[a-z0-9]+)*)")   # said as its words, as the page shows it
 MAX_SPEECH_CHARS = 200   # one sentence, some 12 s aloud
 MAX_PAIR_CHARS = 140     # a second sentence is said only when both are short
 LONG_QUESTION_CHARS = 90
@@ -73,6 +74,7 @@ def _sentences(text: str) -> list[tuple[str, bool]]:
     """The reply's sentences without its markup, each with whether it stands in a list. A line's end ends one too."""
     text = _CODE_BLOCK.sub(" ", text)
     text = _MARKDOWN_LINK.sub(r"\1", text)
+    text = _DESIGN_NAME.sub(lambda name: name[1].replace("-", " "), text)
     text = _URL.sub(" ", text)
     found = []
     for raw in text.splitlines():
@@ -126,8 +128,8 @@ class Synthesizer:
     """An OpenAI-compatible text-to-speech endpoint: ``POST {base_url}/audio/speech``."""
 
     base_url: str
-    model: str = "darian-clear"
-    voice: str = "clear"
+    model: str = "kokoro"
+    voice: str = "am_onyx"
     timeout_s: float = 30.0
 
     async def synthesize(self, text: str) -> bytes:

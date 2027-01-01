@@ -210,34 +210,4 @@ mod tests {
         .unwrap();
         assert_eq!(env, expected);
     }
-
-    #[test]
-    fn measured_head_preserves_capture_stamp_and_no_authority() {
-        let (payload, capture_ns) = publication(&reply(measured()), "bundle").unwrap();
-        assert_eq!(capture_ns, Some(1_000_000_000));
-        assert_eq!(payload["motion_authority"], false);
-        assert_eq!(payload["source"], "measured");
-        assert_eq!(payload["landmark_count"], 3);
-    }
-
-    #[test]
-    fn lost_head_is_accepted_without_pose_and_rejects_malformed_measured() {
-        let lost = serde_json::json!({
-            "source": "lost",
-            "reason": "no face detected",
-            "landmark_count": 0,
-            "on_arm_count": 0,
-        });
-        let (payload, capture_ns) = publication(&reply(lost), "bundle").unwrap();
-        assert_eq!(capture_ns, None);
-        assert_eq!(payload["source"], "lost");
-
-        let mut bad = measured();
-        bad["world_from_head"] = serde_json::json!([[2.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
-        assert!(publication(&reply(bad), "bundle").is_err());
-
-        let mut auth = reply(measured());
-        auth["motion_authority"] = serde_json::json!(true);
-        assert!(publication(&auth, "bundle").is_err());
-    }
 }

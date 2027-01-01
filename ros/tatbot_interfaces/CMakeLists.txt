@@ -12,6 +12,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "action/Touch.action"
   "action/Land.action"
   "srv/Decide.srv"
+  "srv/LocatePalette.srv"
   "msg/Event.msg"
   "msg/SafetyState.msg"
   "msg/Page.msg"

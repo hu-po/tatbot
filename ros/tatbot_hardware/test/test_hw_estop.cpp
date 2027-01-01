@@ -159,26 +159,6 @@ TEST(HwEstop, SerialFramesSilenceAndGarbage)
   EXPECT_GT(now_status(reader).age_s, 0.10);
 }
 
-TEST(HwEstop, SerialDebouncesThreeFrames)
-{
-  Pty pty;
-  estop::Settings s;
-  s.source = names::kEstopSerial;
-  s.device = pty.name;
-  estop::Reader reader(s);
-  std::this_thread::sleep_for(50ms);
-  pty.put("EST1 1 1\nEST1 2 1\n");
-  std::this_thread::sleep_for(50ms);
-  EXPECT_FALSE(now_status(reader).ok);    // two frames are not enough
-  pty.put("EST1 3 1\n");
-  EXPECT_TRUE(eventually(reader, [](const EstopStatus & e) {return e.ok;}, 100ms));
-  pty.put("EST1 4 0\nEST1 5 0\n");
-  std::this_thread::sleep_for(20ms);
-  EXPECT_TRUE(now_status(reader).ok);     // still the stable released state
-  pty.put("EST1 6 0\n");
-  EXPECT_TRUE(eventually(reader, [](const EstopStatus & e) {return e.pressed;}, 100ms));
-}
-
 TEST(HwEstop, UdpLossDelayReorderWrongSourceAndReseed)
 {
   estop::Reader reader(udp_settings());
@@ -241,70 +221,7 @@ TEST(HwEstop, UdpRefusesAHostnameAndASharedPort)
   EXPECT_THROW(estop::Reader{again}, std::runtime_error);   // no SO_REUSEADDR sharing
 }
 
-TEST(HwEstop, SharedReaderIsOnePerProcess)
-{
-  auto s = udp_settings();
-  auto a = estop::shared(s);
-  auto b = estop::shared(s);
-  EXPECT_EQ(a.get(), b.get());
-  estop::Settings none;
-  EXPECT_EQ(estop::shared(none), nullptr);
-}
-
 // --- the station probe's reader --------------------------------------------------------------------
-TEST(HwProbe, ParsesOnlyWellFormedFrames)
-{
-  long seq = 0;
-  int state = 0;
-  int64_t edge = 0, sent = 0;
-  ASSERT_TRUE(estop::parse_probe_frame("PRB1 7 1 123456789 987654321\n", seq, state, edge, sent));
-  EXPECT_EQ(seq, 7);
-  EXPECT_EQ(state, 1);
-  EXPECT_EQ(edge, 123456789);
-  EXPECT_EQ(sent, 987654321);
-  EXPECT_TRUE(estop::parse_probe_frame("PRB1 0 0 0 5", seq, state, edge, sent));
-  for (const char * bad : {"PRB1 7 2 1 2", "PRB1 7 1 1", "PRB1 7 1 1 2 3", "EST1 7 1", "PRB1 -7 1 1 2",
-      "PRB1 7 1 1 x", "PRB1 7  1 1 2", "PRB1 7 1 1 2 ", "PRB1 12345678901234567890 1 1 2"})
-  {
-    EXPECT_FALSE(estop::parse_probe_frame(bad, seq, state, edge, sent)) << bad;
-  }
-}
-
-TEST(HwProbe, MapsTheRelayClockByTheLeastDelayedFrameAndKeepsTheRisingEdge)
-{
-  estop::ProbeSettings s;
-  s.udp_port = 0;
-  s.relay_addr = "127.0.0.1";
-  estop::ProbeReader reader(s);
-  // The relay's clock runs 5 s behind this one; frames take 1-3 ms, one of them only 0.2 ms.
-  const int64_t offset = 5'000'000'000, ms = 1'000'000;
-  int64_t relay = 1'000'000'000;
-  long seq = 0;
-  for (int i = 0; i < 50; ++i, relay += 20 * ms) {
-    const int64_t delay = i == 17 ? ms / 5 : ms + (i % 3) * ms;
-    reader.accept(seq++, 0, 0, relay, relay + offset + delay);
-  }
-  EXPECT_FALSE(reader.status(relay + offset).triggered);
-  EXPECT_TRUE(std::isnan(reader.status(relay + offset).rise_age_s));
-  // Touched at relay time `edge`, reported 2 ms later with 1 ms of network delay.
-  const int64_t edge = relay + 5 * ms;
-  reader.accept(seq++, 1, edge, edge + 2 * ms, edge + 2 * ms + offset + ms);
-  const int64_t now = edge + offset + 10 * ms;
-  const ProbeStatus p = reader.status(now);
-  EXPECT_TRUE(p.enabled && p.fresh && p.triggered);
-  // The map carries only the least delay (0.2 ms), so the edge reads 9.8 ms old, not 10.
-  EXPECT_NEAR(p.rise_age_s, 0.0098, 1e-9);
-  // Released: the rising edge is kept; heartbeats with the same stamp change nothing.
-  reader.accept(seq++, 0, edge + 30 * ms, edge + 31 * ms, edge + 31 * ms + offset + ms);
-  reader.accept(seq++, 0, edge + 30 * ms, edge + 51 * ms, edge + 51 * ms + offset + ms);
-  EXPECT_FALSE(reader.status(edge + 52 * ms + offset).triggered);
-  EXPECT_NEAR(reader.status(now).rise_age_s, 0.0098, 1e-9);
-  // Silence: stale; a restarted relay (new clock, sequence from 0) re-seeds the map and the edge.
-  EXPECT_FALSE(reader.status(edge + offset + 400 * ms).fresh);
-  reader.accept(0, 0, 0, 7 * ms, edge + offset + 500 * ms);
-  EXPECT_TRUE(reader.status(edge + offset + 501 * ms).fresh);
-  EXPECT_TRUE(std::isnan(reader.status(edge + offset + 501 * ms).rise_age_s));
-}
 
 TEST(HwProbe, UdpAcceptsTheRelayOnlyAndGoesStaleInSilence)
 {

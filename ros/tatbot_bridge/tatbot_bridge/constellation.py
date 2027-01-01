@@ -1,12 +1,5 @@
-"""The overhead constellation observer's corner stream (`constellationd`, `tatbot.overhead-corners/1`).
-
-Read-only: parsed into a dict of `{tag_id: (4, 3) world_corners}` and sigma so
-`tatbot_bridge` can transform them into the arm's base frame and publish
-`/tatbot/constellation_overhead` (`std_msgs/msg/String` JSON) without granting
-motion authority or adding a custom `.msg` interface.
-
-Pure Python, no ROS import: the node and the tests share it.
-"""
+"""The overhead constellation observer's corner stream on the bus (`constellationd`, `tatbot.overhead-corners/1`), for
+the kiosk's limb page and `page_watch`. The session gets the same readings from the C++ bridge, over ROS."""
 from __future__ import annotations
 
 import json
@@ -54,18 +47,6 @@ def _parse_sigma(payload: dict) -> float | None:
     return sigma_m
 
 
-def _parse_curved(curved_raw) -> dict[int, np.ndarray]:
-    """The curved-sticker model's world corners by tag. One that does not parse is left out: it is a second reading."""
-    curved: dict[int, np.ndarray] = {}
-    for key, reading in (curved_raw.items() if isinstance(curved_raw, dict) else ()):
-        try:
-            corners = _parse_corners({key: reading["corners_world"]}, "measured")
-        except (KeyError, TypeError, ValueError):
-            corners = None
-        curved.update(corners or {})
-    return curved
-
-
 def parse(data: bytes | str) -> dict | None:
     """Parse one `tatbot.overhead-corners/1` envelope into stamp, source, corners_world, and sigma_m.
 
@@ -94,7 +75,6 @@ def parse(data: bytes | str) -> dict | None:
             "source": source,
             "corners_world": corners,
             "sigma_m": sigma_m,
-            "curved_world": _parse_curved(payload.get("curved")) if source == "measured" else {},
         }
     except (ValueError, KeyError, TypeError, AttributeError):
         return None
@@ -106,28 +86,3 @@ def base_from_world_corners(world_from_arm_base: np.ndarray,
     base_from_world = np.linalg.inv(np.asarray(world_from_arm_base, dtype=float))
     rot, trans = base_from_world[:3, :3], base_from_world[:3, 3]
     return {int(mid): np.asarray(pts, dtype=float) @ rot.T + trans for mid, pts in corners_world.items()}
-
-
-def encode_ros_payload(
-    parsed: dict,
-    *,
-    frame: str,
-    corners: dict[int, np.ndarray],
-    curved: dict[int, np.ndarray] | None = None,
-    body_turns: list[dict] | None = None,
-) -> str:
-    """Serialize one `/tatbot/constellation_overhead` JSON string payload."""
-    msg: dict = {
-        "schema": SCHEMA,
-        "stamp_ns": int(parsed["stamp_ns"]),
-        "capture_ns": int(parsed["capture_ns"]),
-        "frame": frame,
-        "source": parsed["source"],
-        "sigma_m": float(parsed["sigma_m"]),
-        "corners": {str(mid): np.asarray(pts, dtype=float).tolist() for mid, pts in sorted(corners.items())},
-    }
-    if curved:
-        msg["curved"] = {str(mid): np.asarray(pts, dtype=float).tolist() for mid, pts in sorted(curved.items())}
-    if body_turns:
-        msg["body"] = {"turns": body_turns}
-    return json.dumps(msg, allow_nan=False, separators=(",", ":"))

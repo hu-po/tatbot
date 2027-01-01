@@ -217,13 +217,6 @@ When `TURNSTILE_SECRET` is set, `POST /api/generate`, `POST /api/edit`,
 verification returns 403. A verifier outage or unreadable verdict returns
 503. Each response includes the JSON error and the API's CORS headers.
 
-Run the model-free suite, including the HTTP and Gradio adapters, from the
-repository root with the API dependencies:
-
-```sh
-uvx --with pytest --with-requirements web/inkgen/requirements.txt.api pytest -q web/inkgen/tests/
-```
-
 On a configured fleet, `tatbot inkgen ctl -- status` checks the background
 process on the node with the `inkgen` role. The same command accepts
 `start`, `stop` or `logs` in place of `status`. Use

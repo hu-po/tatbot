@@ -88,7 +88,7 @@ A successful path records three independently versioned contracts:
   every face label, per-region chart, and reviewed default anchor.
 - The **resolution** records resolver name/version/policy, body and surface,
   the concrete `anchor.face` and three barycentric weights, actual leaf site
-  and `region_uv`, any explicit `choice`, and — for a relative placement — the
+  and `region_uv`, any explicit `choice`, and (for a relative placement) the
   `relative` walk record. An unresolved result carries candidates or named
   issues instead of an invented anchor.
 
@@ -174,8 +174,8 @@ land between faces, so its accuracy is bounded by the mesh: across every leaf
 site, all five directional kinds, and offsets from 1 cm to 30 cm on the fixed
 MHR-through-SOMA body, `|achieved_m - requested_m|` stays within twice the
 atlas's longest centroid-to-centroid step (`AtlasIndex.surfaceStepLimit()`). A
-requested offset near or below that step is therefore satisfied only coarsely
-— check `achieved_m` and the atlas's reported step limit rather than assuming
+requested offset near or below that step is therefore satisfied only coarsely:
+check `achieved_m` and the atlas's reported step limit rather than assuming
 the request was met exactly.
 
 ## Anchor precision
@@ -235,7 +235,6 @@ visual anchor review. The checked-in
 
 ```bash
 npm --prefix web/inkmap run check
-uvx pytest -q scripts/tests/test_inklang.py
 ```
 
 InkLang and Inkmap are design tools. A valid resolution does not

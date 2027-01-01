@@ -20,6 +20,9 @@ while read -r _local_ref _local_sha remote_ref _remote_sha; do
   [[ "$remote_ref" == refs/heads/main ]] && to_main=1
 done
 ((to_main)) || exit 0
+# `tatbot work land` already ran `scripts/check export` (or honored --no-check);
+# direct `git push origin main` outside `work land` still runs it here.
+[[ "${TATBOT_SKIP_PRE_PUSH_EXPORT:-}" == "1" ]] && exit 0
 # The public export gate costs 11 seconds and is the only check that catches a
 # stale substitution rule or an unmatched manifest path. A red CI nobody reads
 # prevents nothing: run it here so the author who breaks it is the one who is

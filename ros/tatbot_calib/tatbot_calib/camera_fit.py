@@ -9,9 +9,13 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 
 import numpy as np
+from scipy.optimize import least_squares
+
+from tatbot_calib import geometry
 
 MIN_HOLDS = 4                 # a camera keeps at least this many views, however badly they fit
-OUTLIER_PX = 3.0              # a view the fit misses by more than this (rms over its corners) is left out
+OUTLIER_PX = 3.0              # a view the fit misses by no more than this (rms over its corners) always stays
+OUTLIER_MEDIANS = 2.0         # past that, a view goes when it misses by more than this many times the median view
 
 
 @dataclass(frozen=True)
@@ -38,45 +42,26 @@ class Fit:
         return float(np.sqrt(np.mean(np.concatenate(self.errors) ** 2)))
 
 
-def _matrix(x) -> np.ndarray:
-    from scipy.spatial.transform import Rotation
-
-    out = np.eye(4)
-    out[:3, :3], out[:3, 3] = Rotation.from_rotvec(x[:3]).as_matrix(), x[3:]
-    return out
-
-
-def _vector(pose) -> np.ndarray:
-    from scipy.spatial.transform import Rotation
-
-    return np.r_[Rotation.from_matrix(pose[:3, :3]).as_rotvec(), pose[:3, 3]]
-
-
 def corner_errors(views: Views, camera: np.ndarray, tag: np.ndarray, model: np.ndarray) -> np.ndarray:
     """Signed pixel errors of the tag's corners at each view, with the supplied poses and no refitting."""
-    import cv2
-
     camera_from_base = np.linalg.inv(views.mounts @ camera)
     points = np.einsum("nij,jk->nki", camera_from_base, tag @ np.c_[model, np.ones(len(model))].T)[:, :, :3]
-    seen, _ = cv2.projectPoints(points.reshape(-1, 1, 3), np.zeros(3), np.zeros(3), views.k, views.dist)
-    return seen.reshape(-1, len(model), 2) - views.pixels
+    return geometry.project(points, views.k, views.dist).reshape(-1, len(model), 2) - views.pixels
 
 
 def fit(cameras: list[Views], tag: np.ndarray, model: np.ndarray) -> Fit:
     """Least squares over every view's tag corners in the images (a view's PnP depth, ~1-2 mm at 20-25 cm, no longer
     averages in as a pose), from each camera's seed and `tag`."""
-    from scipy.optimize import least_squares
-
     def poses(x):
-        *at, base_from_tag = (_matrix(row) for row in x.reshape(-1, 6))
+        *at, base_from_tag = geometry.pose(x.reshape(-1, 6))
         return at, base_from_tag
 
     def errors(x):
         at, base_from_tag = poses(x)
         return [corner_errors(views, camera, base_from_tag, model) for views, camera in zip(cameras, at, strict=True)]
 
-    start = np.concatenate([_vector(views.seed) for views in cameras] + [_vector(tag)])
-    x = least_squares(lambda x: np.concatenate(errors(x)).ravel(), start, loss="soft_l1", f_scale=1.0).x
+    start = np.concatenate([geometry.vector(views.seed) for views in cameras] + [geometry.vector(tag)])
+    x = least_squares(lambda x: np.concatenate(errors(x)).ravel(), start, x_scale="jac", loss="soft_l1").x
     return Fit(*poses(x), errors(x))
 
 
@@ -84,9 +69,17 @@ def view_px(errors: np.ndarray) -> np.ndarray:
     return np.sqrt(np.mean(errors ** 2, axis=(1, 2)))
 
 
+def cut_px(px: np.ndarray) -> float:
+    """Past how many px a view is an outlier among these. The camera's bracket gives with the arm's turn, so a whole
+    run can scatter past OUTLIER_PX. Cut there, a run of 20 views (2026-12-30) kept 4, any one of which moved the tip
+    6 mm; all 20 together held it within 1.6 mm."""
+    return max(OUTLIER_PX, OUTLIER_MEDIANS * float(np.nanmedian(np.asarray(px, float))))
+
+
 def kept(px: np.ndarray) -> np.ndarray:
-    """The views a fit keeps, by each one's rms px: those past OUTLIER_PX go, the worst first, down to MIN_HOLDS."""
-    worst = [row for row in np.argsort(-px) if px[row] > OUTLIER_PX][:max(0, len(px) - MIN_HOLDS)]
+    """The views a fit keeps, by each one's rms px: those past cut_px go, the worst first, down to MIN_HOLDS."""
+    px, cut = np.asarray(px, float), cut_px(px)
+    worst = [row for row in np.argsort(-px) if px[row] > cut][:max(0, len(px) - MIN_HOLDS)]
     return np.setdiff1d(np.arange(len(px)), worst)
 
 

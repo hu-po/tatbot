@@ -14,9 +14,9 @@ npm run check   # typecheck + unit tests + build + dev & prod browser suites
 npm run dev
 ```
 
-- `http://127.0.0.1:4180/` — Chat Studio (3D studio environment, InkLang placement, Rig QA overlay, Setup Guide, brief/card export).
-- `http://127.0.0.1:4180/?showcase=1` — procedural pose gallery (`public/showcase/manifest.json`).
-- `http://127.0.0.1:4180/?replay=1` — local body-pose replay viewer.
+- `http://127.0.0.1:4180/`: Chat Studio (3D studio environment, InkLang placement, Rig QA overlay, Setup Guide, brief/card export).
+- `http://127.0.0.1:4180/?showcase=1`: procedural pose gallery (`public/showcase/manifest.json`).
+- `http://127.0.0.1:4180/?replay=1`: local body-pose replay viewer.
 
 The development and production browser suites switch between all three Surface
 task modes, send each preview to a loopback Node HTTP fixture, and check the

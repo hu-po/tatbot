@@ -3,7 +3,7 @@
 <package format="3">
   <name>tatbot_motion</name>
   <version>0.1.0</version>
-  <description>Program op -> timed Cartesian samples -> joint trajectory (CLIK on pinocchio), with native C++ Pinocchio/Coal acceleration and pure-Python fallback.</description>
+  <description>Program op -> timed Cartesian samples -> joint trajectory (CLIK on pinocchio) in C++17 (tatbot_motion_core + _native pybind11) with thin Python bindings.</description>
   <maintainer email="hello@tatbot.ai">hu-po</maintainer>
   <license>MIT</license>
 
@@ -12,8 +12,12 @@
 
   <build_depend>pybind11_vendor</build_depend>
   <build_depend>eigen</build_depend>
+  <build_depend>boost</build_depend>
   <build_depend>pinocchio</build_depend>
   <build_depend>coal</build_depend>
+  <build_depend>python3-scipy</build_depend>
+  <build_depend>python3-numpy</build_depend>
+  <build_depend>yaml_cpp_vendor</build_depend>
 
   <exec_depend>python3-numpy</exec_depend>
   <exec_depend>python3-opencv</exec_depend>
@@ -21,11 +25,13 @@
   <exec_depend>python3-yaml</exec_depend>
   <exec_depend>pinocchio</exec_depend>
   <exec_depend>coal</exec_depend>
+  <exec_depend>yaml_cpp_vendor</exec_depend>
   <exec_depend>ament_index_python</exec_depend>
   <exec_depend>tatbot_description</exec_depend>
   <!-- tatbot_contracts.dip (dip.py, rinse.py) and tool_spec (collision.py) are repo-local modules
        ($TATBOT_REPO/python/tatbot_contracts/src and $TATBOT_REPO/scripts/lib on PYTHONPATH): no rosdep key -->
 
+  <test_depend>ament_cmake_gtest</test_depend>
   <test_depend>ament_cmake_pytest</test_depend>
   <test_depend>python3-pytest</test_depend>
 

@@ -181,8 +181,7 @@ def latch_item(safety, now_s):
 
 
 def wrist_item(wrist, feedback, now_s):
-    """The wrist D405's frames come from a reading's camera or, between readings, the session's idle feed (closed
-    while the rig sleeps): an old frame is a warning only while a draw runs."""
+    """An old wrist frame is a warning only while a draw runs."""
     if wrist is None:
         return "wrist: no frame yet", OFF
     if _fresh(wrist, now_s, WRIST_FRESH_S):

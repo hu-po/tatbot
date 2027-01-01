@@ -24,7 +24,11 @@ sim_fingerprint::guarded() {
     ros/tatbot_ink \
     ros/tatbot_motion \
     ros/tatbot_description \
-    ros/tatbot_session \
+    ros/tatbot_session/include \
+    ros/tatbot_session/src \
+    ros/tatbot_session/native \
+    ros/tatbot_calib \
+    ros/tatbot_bridge \
     ros/tatbot_bringup/config/stack.yaml \
     web/inkmap/public/bodies \
     web/inkmap/src/core \

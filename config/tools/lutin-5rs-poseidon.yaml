@@ -35,6 +35,7 @@ tip_detail:
   color: "0.80 0.81 0.84 1"
   contact_radius_m: 0.00075
 
+round_about_axis: true     # a round shader: its needles stand in a circle
 tip_mesh: pen_tip.stl
 tip_mesh_scale: [1.0, 1.0, 0.78]
 

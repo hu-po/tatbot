@@ -1,0 +1,111 @@
+{ (
+  _r="{root_q}"
+  _r="${_r%/}"
+  _rc=$(cd -P -- "$_r" 2>/dev/null && pwd -P || printf '%s' "$_r")
+  _dom="{domain}"
+  _rtr="tcp/127.0.0.1:{router_port}"
+  _ep="sim_endpoint:=tcp://127.0.0.1:{endpoint_port}"
+  _emit={emit}
+  _hits=""
+  # Fail safe when /proc cannot be inspected: never let a running lane look idle.
+  if [ ! -r /proc/self/cmdline ]; then
+    [ "$_emit" -eq 1 ] && printf '%s\n' unknown
+    exit 0
+  fi
+  for _d in /proc/[0-9]*; do
+    _p=${_d#/proc/}
+    [ "$_p" = "$$" ] || [ "$_p" = "${BASHPID:-}" ] && continue
+    [ -r "$_d/cmdline" ] || continue
+    _ticks=""
+    if [ -r "$_d/stat" ]; then
+      IFS= read -r _st < "$_d/stat" 2>/dev/null || continue
+      _st=${_st##*) }
+      case "$_st" in (Z*) continue ;; esac
+      read -r -a _sf <<< "$_st"
+      _ticks=${_sf[19]:-}
+    fi
+    _a=()
+    mapfile -d '' -t _a < "$_d/cmdline" 2>/dev/null || continue
+    [ "${#_a[@]}" -ge 2 ] || continue
+    _kind=""
+    _bad=0
+    _a0b=${_a[0]##*/}
+    _i=-1
+    case "$_a0b" in
+      (python|python3|python3.*)
+        if [ "${#_a[@]}" -ge 4 ] && [ "${_a[1]##*/}" = "ros2" ] && [ "${_a[2]}" = "launch" ]; then
+          _i=3
+        fi
+        ;;
+      (ros2)
+        if [ "${#_a[@]}" -ge 3 ] && [ "${_a[1]}" = "launch" ]; then
+          _i=2
+        fi
+        ;;
+    esac
+    if [ "$_i" -ge 0 ]; then
+      if [ "${_a[$_i]}" = "tatbot_bringup" ] && [ "${#_a[@]}" -gt $((_i + 1)) ] && [ "${_a[$((_i + 1))]}" = "stack.launch.py" ]; then
+        _kind="launch"
+      else
+        case "${_a[$_i]}" in
+          ("$_r"/install/*/stack.launch.py|"$_rc"/install/*/stack.launch.py|"$_r"/repo/*/stack.launch.py|"$_rc"/repo/*/stack.launch.py)
+            _kind="launch"
+            ;;
+        esac
+      fi
+    fi
+    [ -n "$_kind" ] || continue
+    _ep_ok=0
+    for _arg in "${_a[@]:1}"; do
+      case "$_arg" in
+        (--dry-run|--help|-h|--show-args|--show-arguments|-s|--print-description|-p|--parameters-only)
+          _bad=1; break ;;
+        (hardware:=sim) ;;
+        (hardware:=*) _bad=1; break ;;
+        (repo:="$_r"/repo|repo:="$_rc"/repo) ;;
+        (repo:=*) _bad=1; break ;;
+        ("$_ep") _ep_ok=1 ;;
+        (sim_endpoint:=*) _bad=1; break ;;
+      esac
+    done
+    [ "$_bad" -eq 0 ] || continue
+    _env_unreadable=0
+    _es=0; _er=0; _ed=0; _ez=0
+    if [ -r "$_d/environ" ]; then
+      _e=()
+      mapfile -d '' -t _e < "$_d/environ" 2>/dev/null || _env_unreadable=1
+      for _kv in "${_e[@]}"; do
+        case "$_kv" in
+          (TATBOT_ROS_SIM_ROOT="$_r"|TATBOT_ROS_SIM_ROOT="$_rc") _es=1 ;;
+          (TATBOT_ROS_SIM_ROOT=*) _bad=1; break ;;
+          (TATBOT_REPO="$_r"/repo|TATBOT_REPO="$_rc"/repo) _er=1 ;;
+          (TATBOT_REPO=*) _bad=1; break ;;
+          (ROS_DOMAIN_ID="$_dom") _ed=1 ;;
+          (ROS_DOMAIN_ID=*) _bad=1; break ;;
+          (TATBOT_ROS_ROUTER="$_rtr") _ez=1 ;;
+          (TATBOT_ROS_ROUTER=*) _bad=1; break ;;
+        esac
+      done
+    else
+      _env_unreadable=1
+    fi
+    [ "$_bad" -eq 0 ] || continue
+    # Fail safe when a non-conflicting launcher's environ cannot be read.
+    _hit=""
+    if [ "$_env_unreadable" -eq 1 ]; then
+      _hit="unknown"
+    elif [ "$_ep_ok" -eq 1 ] || { [ "$_es" -eq 1 ] && [ "$_er" -eq 1 ] && [ "$_ed" -eq 1 ] && [ "$_ez" -eq 1 ]; }; then
+      _hit="${_p}:${_ticks}"
+    fi
+    if [ -n "$_hit" ]; then
+      [ "$_emit" -eq 0 ] && exit 0
+      _hits="${_hits:+${_hits} }${_hit}"
+    fi
+  done
+  if [ -n "$_hits" ]; then
+    printf '%s\n' "$_hits"
+    exit 0
+  fi
+  [ "$_emit" -eq 1 ] && printf '%s\n' down
+  exit 1
+); }

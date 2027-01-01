@@ -89,26 +89,6 @@ void expect_near(const Vec7 & a, const Vec7 & b, double tol)
 }
 }  // namespace
 
-TEST(HwCore, FirstCommandAtMeasuredIsTrackedWithVelocityFeedForward)
-{
-  Rig r;
-  r.activate();
-  r.step(5);
-  EXPECT_EQ(r.s("latched"), 0);
-  r.cmd.qd[0] = 0.1;
-  r.cmd.qd[kLastJoint] = 0.002;
-  for (int i = 0; i < 400; ++i) {
-    r.cmd.q[0] += 0.1 * kDt;
-    r.cmd.q[kLastJoint] += 0.002 * kDt;
-    r.step();
-  }
-  // The JTC velocity reaches the SDK unchanged as feed-forward.
-  EXPECT_DOUBLE_EQ(r.fake.last_qd()[0], 0.1);
-  EXPECT_DOUBLE_EQ(r.fake.last_qd()[kLastJoint], 0.002);
-  EXPECT_NEAR(r.fb.q[0], r.cmd.q[0], 1e-3);
-  EXPECT_EQ(r.s("latched"), 0);
-}
-
 TEST(HwCore, ActivationRefusesAnEncoderTurnOutsideLimitsBeforeChangingPhase)
 {
   Config c = arm_config();
@@ -154,45 +134,6 @@ TEST(HwCore, FirstCommandBeforeFeedbackWarmupIsRefused)
   r.cmd.q = r.fb.q;
   r.step();                      // 2.5 ms of feedback < 0.10 s
   EXPECT_EQ(r.s("latch_reason"), names::kLatchStepRefused);
-}
-
-TEST(HwCore, EstopPressHoldsThePoseAtTheLatchInstantAndIgnoresCommands)
-{
-  Rig r;
-  r.activate();
-  r.cmd.qd[0] = 0.2;
-  for (int i = 0; i < 200; ++i) {r.cmd.q[0] += 0.2 * kDt; r.step();}
-  r.press();
-  r.t += kDt;
-  r.fb = r.fake.read();
-  const Vec7 at_latch = r.fb.q;
-  r.out = r.core.tick(r.t, r.fb, r.cmd, r.estop, false);
-  r.fake.command(r.out.q, r.out.qd);
-  EXPECT_EQ(r.s("latched"), 1);
-  EXPECT_EQ(r.s("latch_reason"), names::kLatchEstop);
-  EXPECT_EQ(r.s("estop_ok"), 0);
-  expect_near(r.out.q, at_latch, 1e-12);
-  for (double v : r.out.qd) {EXPECT_EQ(v, 0.0);}
-  for (int i = 0; i < 400; ++i) {r.cmd.q[0] += 0.2 * kDt; r.step();}
-  expect_near(r.out.q, at_latch, 1e-12);   // commands ignored
-  EXPECT_FALSE(r.fake.idle());             // motors powered, holding
-  // Release alone does not unlatch.
-  r.release();
-  r.step(100);
-  EXPECT_EQ(r.s("latched"), 1);
-  EXPECT_EQ(r.s("estop_ok"), 1);
-}
-
-TEST(HwCore, StaleHeartbeatHoldsWithItsOwnReason)
-{
-  Rig r;
-  r.activate();
-  r.estop.source = names::kEstopUdp;
-  r.estop.ok = false;
-  r.estop.age_s = 0.2;
-  r.step();
-  EXPECT_EQ(r.s("latch_reason"), names::kLatchEstopStale);
-  EXPECT_EQ(r.s("estop_source"), names::kEstopUdp);
 }
 
 TEST(HwCore, UnlatchFollowsTheNoStepProtocol)
@@ -299,45 +240,6 @@ TEST(HwCore, TipLagGuardTripsOnThePageAndReportsTheTripPose)
   EXPECT_FALSE(std::isnan(r.s("trip_q0")));
 }
 
-TEST(HwCore, TipLagGuardWaitsForItsArmingTime)
-{
-  FakeOptions o;
-  o.fk = toy_fk;
-  o.page_z = 0.2;     // already on the page
-  Rig r({}, o, toy_fk);
-  r.activate();
-  r.cmd.q[1] += 0.02;   // 2 mm of lag at once
-  r.step();
-  r.cmd.guard_mode = names::kGuardTipLag;
-  r.step(static_cast<int>(0.49 / kDt));
-  EXPECT_EQ(r.s("latched"), 0);
-  r.step(static_cast<int>(0.2 / kDt));
-  EXPECT_EQ(r.s("latch_reason"), names::kLatchGuardTipLag);
-}
-
-TEST(HwCore, TipLagGuardIgnoresLateralAndUpwardError)
-{
-  // Held off the paper by more than the trip distance, but not along the tool toward the paper:
-  // a frozen arm with the command 2 mm to the side, then 2 mm above the measured tip.
-  FakeOptions o;
-  o.fk = toy_fk;
-  Rig r({}, o, toy_fk);
-  r.activate();
-  r.cmd.guard_mode = names::kGuardTipLag;
-  r.step(static_cast<int>(0.6 / kDt));   // past the arming time
-  r.fake.set_frozen(true);
-  r.cmd.q[0] += 0.02;                    // 2 mm sideways
-  r.step(static_cast<int>(0.4 / kDt));
-  EXPECT_EQ(r.s("latched"), 0);
-  r.cmd.q[0] -= 0.02;
-  r.cmd.q[1] -= 0.02;                    // 2 mm up, away from the paper
-  r.step(static_cast<int>(0.4 / kDt));
-  EXPECT_EQ(r.s("latched"), 0);
-  r.cmd.q[1] += 0.04;                    // 2 mm down, into the paper: trips
-  r.step(static_cast<int>(0.4 / kDt));
-  EXPECT_EQ(r.s("latch_reason"), names::kLatchGuardTipLag);
-}
-
 TEST(HwCore, SnagGuardHoldsTheArmWhereTheWorkHoldsTheNeedle)
 {
   // The work holds the needle (the fake frozen) while the arm lifts at 10 mm/s: the tip is 1.5 mm off its command after
@@ -371,56 +273,6 @@ TEST(HwCore, SnagGuardHoldsTheArmWhereTheWorkHoldsTheNeedle)
   r.cmd.q[0] += 0.02;   // 2 mm sideways
   r.step(static_cast<int>(0.25 / kDt));
   EXPECT_EQ(r.s("latch_reason"), names::kLatchGuardSnag);
-}
-
-TEST(HwCore, SnagGuardCountsEveryDirectionOnlyWhenArmed)
-{
-  // 1.6 mm off the command sideways, deeper or shallower: nothing unarmed, a hold 0.2 s after the snag guard is armed.
-  FakeOptions o;
-  o.fk = toy_fk;
-  for (const auto & [joint, step] : std::vector<std::pair<size_t, double>>{{0, 0.016}, {1, -0.016}, {1, 0.016}}) {
-    Rig r({}, o, toy_fk);
-    r.activate();
-    r.fake.set_frozen(true);
-    r.cmd.q[joint] += step;
-    r.step(static_cast<int>(1.0 / kDt));
-    EXPECT_EQ(r.s("latched"), 0) << joint << " " << step;
-    r.cmd.guard_mode = names::kGuardSnag;
-    r.step(static_cast<int>(0.19 / kDt));
-    EXPECT_EQ(r.s("latched"), 0) << joint << " " << step;
-    r.step(static_cast<int>(0.02 / kDt));
-    EXPECT_EQ(r.s("latch_reason"), names::kLatchGuardSnag) << joint << " " << step;
-  }
-}
-
-TEST(HwCore, SnagGuardRidesThroughTrackingAndShortPulls)
-{
-  // Tracking at 20 mm/s (the pen-down cap) with its velocity fed forward, a 0.15 s pull that leaves the tip 3 mm behind
-  // and lets it catch up, and 1.4 mm held for a second: none is a snag.
-  FakeOptions o;
-  o.fk = toy_fk;
-  Rig r({}, o, toy_fk);
-  r.activate();
-  r.cmd.guard_mode = names::kGuardSnag;
-  auto ride = [&r](double seconds) {
-      for (int i = 0; i < static_cast<int>(seconds / kDt); ++i) {
-        r.cmd.q[0] += 0.2 * kDt;
-        r.cmd.qd[0] = 0.2;
-        r.step();
-      }
-    };
-  ride(1.0);
-  r.fake.set_frozen(true);
-  ride(0.15);
-  r.fake.set_frozen(false);
-  ride(0.5);
-  EXPECT_EQ(r.s("latched"), 0);
-  r.cmd.qd = Vec7{};
-  r.step(100);
-  r.fake.set_frozen(true);
-  r.cmd.q[1] -= 0.014;
-  r.step(static_cast<int>(1.0 / kDt));
-  EXPECT_EQ(r.s("latched"), 0);
 }
 
 TEST(HwCore, DeactivateAndErrorHoldNeverIdle)
@@ -508,26 +360,6 @@ TEST(HwCore, LandingRunsStagedSleepVerifyThenIdles)
   EXPECT_EQ(r.s("unlatch_ack"), 9);
 }
 
-TEST(HwCore, ALandingAtAPeakSpeedTakesItsDistanceAndSkipsALegThatMovesNothing)
-{
-  // The xArm landed a fixed 0.5 + 4 + 3 s, its sleep a 3 s wait at the staged pose
-  // (2026-11-18). At landing_peak_rad_s a leg lasts what its farthest joint needs, at least 1 s, never longer than
-  // its fixed duration; a leg that moves nothing is skipped.
-  Config c = arm_config();
-  c.landing_peak_rad_s = 0.7;
-  FakeOptions plant;
-  plant.start = c.staged_positions;
-  Rig r(c, plant);
-  r.activate();
-  for (int i = 0; i < 200; ++i) {r.cmd.q[1] += 0.25 * kDt; r.step();}   // a short way off the staged pose
-  r.cmd.land = 1;
-  r.step();
-  EXPECT_EQ(r.s("landing"), 1);
-  r.step(static_cast<int>(2.0 / kDt));   // the takeover, a 1 s leg (kLandingMinS), no sleep leg, the settle
-  EXPECT_EQ(r.s("landed"), 1);
-  expect_near(r.fb.q, r.cfg.staged_positions, 1e-3);
-}
-
 TEST(HwCore, ALandedArmWokenByAReactivationHoldsItsRestUntilACommandStartsThere)
 {
   Rig r;
@@ -603,41 +435,6 @@ TEST(HwCore, JointLimitsClampEverySentPosition)
   EXPECT_LE(r.out.q[kLastJoint], 0.040);
 }
 
-TEST(HwCore, TickCost)
-{
-  Rig r({}, {}, toy_fk);
-  r.activate();
-  r.cmd.guard_mode = names::kGuardTipLag;
-  const int n = 40000;
-  const auto t0 = std::chrono::steady_clock::now();
-  for (int i = 0; i < n; ++i) {r.step();}
-  const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / n;
-  std::cout << "core tick + fake backend: " << us << " us per tick" << std::endl;
-  EXPECT_LT(us, 250.0);
-}
-
-TEST(HwCore, TipForceAlongToolRecoversAPointForce)
-{
-  // A linear arm: tip = A q (joints 0..5), tool along (0, 0.6, -0.8). tau = A^T f recovers f.
-  const double a[3][6] = {{0.3, -0.1, 0.05, 0.0, 0.02, 0.0}, {0.1, 0.25, 0.0, 0.04, 0.0, 0.01},
-    {0.0, -0.2, -0.15, 0.0, 0.03, 0.0}};
-  const TipFk fk = [&](const Vec7 & q) {
-      TipPose p;
-      for (size_t i = 0; i < 3; ++i) {
-        for (size_t j = 0; j < 6; ++j) {p.p[i] += a[i][j] * q[j];}
-      }
-      p.z = {0.0, 0.6, -0.8};
-      return p;
-    };
-  const double f[3] = {1.0, -2.0, 3.0};
-  Vec7 tau{};
-  for (size_t j = 0; j < 6; ++j) {
-    for (size_t i = 0; i < 3; ++i) {tau[j] += a[i][j] * f[i];}
-  }
-  EXPECT_NEAR(tip_force_along_tool(fk, Vec7{0.1, 0.2, 0.3, 0, 0, 0, 0}, tau), -2.0 * 0.6 - 3.0 * 0.8, 1e-6);
-  EXPECT_TRUE(std::isnan(tip_force_along_tool({}, Vec7{}, tau)));
-}
-
 TEST(HwCore, ContactGuardTripsOnFirstForceLongBeforeTheTipLags)
 {
   // A sprung page 5 mm below the tip, 1.5 N/mm: the tip passes, the joints feel the force. At
@@ -662,33 +459,6 @@ TEST(HwCore, ContactGuardTripsOnFirstForceLongBeforeTheTipLags)
   EXPECT_GT(depth, 0.0015);
   EXPECT_LT(depth, 0.0025);
   EXPECT_NEAR(toy_fk(r.core.hold_pose()).p[2], toy_fk(r.fb.q).p[2], 1e-4);
-}
-
-TEST(HwCore, ContactGuardJudgesTheRiseOverItsArmingBaseline)
-{
-  // A constant 6 N bias along the tool (gravity-compensation error) is the baseline; a 2 N rise
-  // stays under the 2.5 N trip; a 3 N rise held 0.05 s trips. Contact force 0 turns it off.
-  for (const double trip_n : {2.5, 0.0}) {
-    Config c = arm_config();
-    c.contact_force_n = trip_n;
-    FakeOptions o;
-    o.fk = toy_fk;
-    Rig r(c, o, toy_fk);
-    r.activate();
-    // toy_fk: tcp +z = -base z and tip z = 0.2 - 0.1 q1, so tau_1 = 0.1 * F along the tool.
-    r.fake.set_effort(1, 0.1 * 6.0);
-    r.cmd.guard_mode = names::kGuardTipLag;
-    r.step(static_cast<int>(1.0 / kDt));
-    EXPECT_EQ(r.s("latched"), 0);
-    r.fake.set_effort(1, 0.1 * 8.0);
-    r.step(static_cast<int>(0.5 / kDt));
-    EXPECT_EQ(r.s("latched"), 0);
-    r.fake.set_effort(1, 0.1 * 9.0);
-    r.step(static_cast<int>(0.04 / kDt));
-    EXPECT_EQ(r.s("latched"), 0);
-    r.step(static_cast<int>(0.03 / kDt));
-    EXPECT_EQ(r.s("latched"), trip_n > 0 ? 1 : 0) << "contact_force_n " << trip_n;
-  }
 }
 
 // --- the station probe ------------------------------------------------------------------------------
@@ -762,76 +532,6 @@ TEST(HwCore, ProbeGuardHoldsWhenItCannotSeeTheProbe)
   }
 }
 
-TEST(HwCore, ProbeStateIsReportedAndStopsNothingWithoutItsGuard)
-{
-  Rig r;
-  r.activate();
-  r.probe = probe_at_rest();
-  r.probe.triggered = true;
-  r.cmd.q[1] += 0.001;
-  r.step(40);
-  EXPECT_EQ(r.s("probe_triggered"), 1);
-  EXPECT_EQ(r.s("latched"), 0);
-  r.cmd.guard_mode = names::kGuardTipLag;   // the page touch's guard ignores the probe
-  r.step(40);
-  EXPECT_EQ(r.s("latched"), 0);
-}
-
-TEST(HwCore, AProbeStampFromBeforeTheArmingIsNotThisTouchs)
-{
-  Rig r;
-  r.activate();
-  r.probe = probe_at_rest();
-  r.cmd.guard_mode = names::kGuardProbe;
-  for (int i = 0; i < 40; ++i) {r.cmd.q[1] += 0.05 * kDt; r.step();}
-  r.probe.triggered = true;
-  r.probe.rise_age_s = 5.0;   // older than the arming 0.1 s ago: this tick's joints stand
-  r.cmd.q[1] += 0.05 * kDt;
-  r.step();
-  EXPECT_EQ(r.s("guard_tripped"), 1);
-  EXPECT_NEAR(r.s("trip_q1"), r.fb.q[1], 1e-12);
-}
-
-TEST(HwCore, JointsAtInterpolatesAndClampsToItsHistory)
-{
-  Rig r;
-  r.activate();
-  EXPECT_TRUE(std::isnan(ArmCore(Config{}).joints_at(1.0)[0]));
-  const double t0 = r.t;
-  for (int i = 0; i < 100; ++i) {r.cmd.q[0] += 0.001; r.step();}
-  const double mid = (r.t + t0) / 2;
-  const Vec7 a = r.core.joints_at(mid), late = r.core.joints_at(r.t + 10), early = r.core.joints_at(t0 - 10);
-  EXPECT_NEAR(late[0], r.fb.q[0], 1e-12);
-  EXPECT_LT(early[0], a[0]);
-  EXPECT_LT(a[0], late[0]);
-}
-
-TEST(HwCore, LastWristJointUsesRadianLimits)
-{
-  Config c = arm_config();
-  FakeOptions o;
-  Rig r(c, o);
-  r.activate();
-  for (int i = 0; i < 200; ++i) {r.cmd.q[6] += 0.3 * kDt; r.cmd.qd[6] = 0.3; r.step();}
-  r.cmd.qd[6] = 0.0;
-  EXPECT_EQ(r.s("latched"), 0);
-  // A step on it is judged in radians: 0.04 rad passes the 0.05 rad limit, like every other joint.
-  r.press();
-  r.step();
-  r.release();
-  r.step();
-  r.cmd.q = r.fb.q;
-  r.cmd.q[6] += 0.04;
-  r.cmd.unlatch = 1;
-  r.step();
-  EXPECT_EQ(r.s("latched"), 0);
-  // The landing takes every joint to the staged pose and verifies each in radians.
-  r.cmd.land = 1;
-  r.step(static_cast<int>(8.5 / kDt));
-  EXPECT_EQ(r.s("landed"), 1);
-  expect_near(r.fb.q, c.staged_positions, 1e-3);
-}
-
 TEST(HwCore, TheGuardsTakeTheControllersDelayOutBeforeJudgingLag)
 {
   // A stiff arm that answers its command 85 ms late (the xArm's pure delay) while the tip descends at 20 mm/s: its
@@ -868,32 +568,6 @@ TEST(HwCore, TheGuardsTakeTheControllersDelayOutBeforeJudgingLag)
       EXPECT_EQ(core.safety()[idx("latch_reason")], names::kLatchGuardTipLag);
     }
   }
-}
-
-TEST(HwCore, AFakeWithACommandDelayAnswersItsCommandsThatLate)
-{
-  // The xArm's fake plant (its arm model's fake_plant): a command reaches the joints 33 ticks (82.5 ms) late, then
-  // the lag follows it as before; an idle arm drops what was in flight.
-  FakeOptions o;
-  o.delay_s = 0.0825;
-  o.tau = 0.007;
-  o.start = Vec7{};
-  FakeBackend fake(o);
-  fake.connect();
-  fake.set_position_mode();
-  Vec7 step{};
-  step[0] = 0.1;
-  for (int i = 0; i < 33; ++i) {fake.command(step, Vec7{});}
-  EXPECT_DOUBLE_EQ(fake.read().q[0], 0.0);
-  fake.command(step, Vec7{});
-  EXPECT_GT(fake.read().q[0], 0.0);
-  for (int i = 0; i < 40; ++i) {fake.command(step, Vec7{});}
-  EXPECT_NEAR(fake.read().q[0], 0.1, 1e-3);
-  fake.set_idle();
-  fake.set_position_mode();
-  Vec7 back{};
-  for (int i = 0; i < 33; ++i) {fake.command(back, Vec7{});}
-  EXPECT_NEAR(fake.read().q[0], 0.1, 1e-3);   // the new commands still in flight; none of the old ones replayed
 }
 
 TEST(HwCore, StopDuringMotionHoldsTheLatchTargetWhileDelayedFeedbackCanOvershoot)

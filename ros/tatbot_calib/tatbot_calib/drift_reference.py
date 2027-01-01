@@ -103,7 +103,8 @@ def depth_delta(info, frame, seen, inventory, identity, transform, center):
     if (raw is None or raw.dtype != np.uint16 or raw.shape != (intr["height"], intr["width"])
             or not 0 < units < 1):
         raise ValueError("invalid depth geometry or units")
-    point = station.tag_centre_by_depth(corners[0], raw.astype(np.float32) * units, *capture.k_dist(intr))
+    plane = station.tag_by_depth(corners[0], raw.astype(np.float32) * units, *capture.k_dist(intr))
+    point = None if plane is None else plane[0]
     if point is None or not np.isfinite(point).all():
         raise ValueError("insufficient palette depth")
     return float((point - center) @ transform[:3, 2] * 1000)

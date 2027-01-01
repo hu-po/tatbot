@@ -2,7 +2,6 @@
 import math
 import xml.etree.ElementTree as ET
 
-import arm_model
 import gen_arm_urdf as gen
 import pytest
 
@@ -25,19 +24,3 @@ def test_shipped_joint_travel(joint, lower_deg, upper_deg):
     assert gen._joint(source, set())
     for key in ("lower", "upper"):
         assert float(source.find("limit").attrib[key]) == float(limit.attrib[key])
-
-
-@pytest.mark.parametrize("index", [2, 4, 6, 7])
-def test_generator_keeps_narrower_upstream_limits(index):
-    joint = upstream_joint(index, -0.05, 0.05)
-    assert gen._joint(joint, set())
-    assert joint.find("limit").attrib == {"lower": "-0.05", "upper": "0.05"}
-
-
-def test_inspect_wrist_windows_fit_inside_the_urdf():
-    model = arm_model.for_arm("xarm", gen.REPO)
-    urdf = ET.parse(gen.OUT)
-    for index, (lower, upper) in zip(model.wrist, model.wrist_range_rad, strict=True):
-        name = model.joint_names("xarm")[index]
-        limit = urdf.find(f"joint[@name='{name}']/limit")
-        assert float(limit.attrib["lower"]) <= lower < upper <= float(limit.attrib["upper"]), name

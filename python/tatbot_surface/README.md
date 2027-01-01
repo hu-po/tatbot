@@ -8,7 +8,7 @@ engine, renderer or Node bridge.
 |---|---|
 | `gltf_surface` | the checked-in SOMA mid GLB as canonical faces and vertices, digest-checked |
 | `rig` | `load_body_rig()` reads the rest surface, then hashes and decodes the named poses from a single read of the pose cache |
-| `anatomy` | `load_anatomy_field()`: the hash-bound per-face tissue prior (`web/inkmap/public/bodies/anatomy/mhr-soma-v1.anatomy.{json,bin}`), checks the declared 0.1 mm encoding and payload digest, returns SI metres with `prior_only` authority |
+| `anatomy` | `load_anatomy_field()`: the hash-bound per-face tissue prior (`web/inkmap/public/bodies/anatomy/mhr-soma-v1.anatomy.{json,bin}`), checks the declared 0.1 mm encoding and payload digest, returns SI meters with `prior_only` authority |
 | `tracked` | `read_body_pose()` poses visible limb faces from one body observation and looks up their tissue priors at a world point within a caller-supplied distance |
 | `lod` | `refine_surface_longest_edge()`, `save_lod_bundle()`, `load_lod_bundle()`: derived conforming Rivara longest-edge LoD within the selected faces with `parent_face`/`parent_bary` point correspondence and linear `pose_vertices` transfer without changing `topology_sha256` |
 | `surface_trace` | unfolds a patch around an anchor, checks a design footprint, compiles metric strokes to face/barycentric anchors |
@@ -43,9 +43,9 @@ the rectangle.
 Clipping keeps a vertex on a box plane once. A triangle touching the box
 along an edge or at a single vertex has zero clipped area. Trace compilation
 resamples strokes in the rest-surface chart at a maximum step of
-`min(0.9 * max_step_m, 0.00045)` metres. Pose deformation can stretch the
+`min(0.9 * max_step_m, 0.00045)` meters. Pose deformation can stretch the
 distance between adjacent anchors beyond `max_step_m`. The compiler promotes
-half-precision strokes to float32 for submillimetre spacing and integer strokes
+half-precision strokes to float32 for submillimeter spacing and integer strokes
 to float64 to avoid wraparound. Floating-point strokes at float32 or higher
 retain their input precision.
 
@@ -96,13 +96,12 @@ source digests and the fine manifest’s `canonical_manifest_sha256` stay in syn
 `uv run --no-project --with numpy --with scipy python scripts/build_body_anatomy.py --check --archive <zip>`
 compares the manifest, binary and notice with a fresh build.
 
-Tests: `python/tatbot_surface/tests`, run by `scripts/check surface` (fast
-tier, numpy and scipy only) and the `surface` CI suite.
+Tests: `python/tatbot_surface/tests`, run by `scripts/check tests`.
 
 `lod.py` refines the selected canonical faces by longest-edge bisection.
 Refinement raises `SurfaceLodError` if a midpoint rounds to an endpoint.
 The patch is conforming internally. Its boundary can acquire midpoints along
-edges shared with unrefined neighbours. Each fine face stores its canonical
+edges shared with unrefined neighbors. Each fine face stores its canonical
 `parent_face` and its three corners’ `parent_bary` weights. An edge or vertex
 can belong to several children, so an address round trip preserves the surface
 point and can return a different child.

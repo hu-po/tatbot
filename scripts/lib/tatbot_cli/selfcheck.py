@@ -1,4 +1,4 @@
-"""What `scripts/check cli` and `scripts/check nodes` run. Stdlib only, no pytest.
+"""What `scripts/check cli` runs. Stdlib only, no pytest.
 
 - every verb answers --help and its registered example answers --dry-run with
   the node and tool it needs; an unconfigured public fleet must refuse ownership;
@@ -7,50 +7,143 @@
   wrapped by a verb or listed with a reason in config/cli-orphans.txt, and every
   listed path still exists;
 - docs/cli.md is what `schema --md` generates now (and, on a private tree, its complete table what `--md --full` does);
-- (nodes) config/nodes.json agrees with the deployment network document
-  (tatbot_cli.nodes_parity, present only where a fleet is described), and
-  every rig-LAN address in the node registry and the rig endpoints in the profiles
-  lives in the `__rig__` subnet it names (tatbot_cli.rig_addressing).
 """
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
+from collections import Counter
 from pathlib import Path
 
+from tatbot_paths import repo_root
+
 from tatbot_cli import EXIT_WRONG_NODE, nodes
-from tatbot_cli.registry import all_verbs, repo_root
+
+_SELF_REPO = Path(__file__).resolve().parents[3]
+_WORKERS = min(8, max(1, os.cpu_count() or 1))
+AUDIENCES = ("primary", "advanced", "compatibility", "internal", "experimental")
+GROUPS = ("operator", "development", "administration")
+OUTPUT_MODES = ("text", "json", "json-lines")
+VISIBILITIES = ("private", "public")
+GLOBAL_FLAGS = ("--on", "--ee-tool", "--dry-run", "--explain", "--no-hop", "--json")
 
 
-def _shim(repo: Path) -> list[str]:
-    return [sys.executable, str(repo / "scripts" / "lib" / "tatbot_cli")]
+def _launcher(repo: Path) -> list[str]:
+    cand = repo / "scripts" / "tatbot"
+    return [str(cand if cand.is_file() else _SELF_REPO / "scripts" / "tatbot")]
+
+
+def _run_subprocess(repo: Path, args: list[str], env: dict | None = None) -> subprocess.CompletedProcess:
+    e = dict(os.environ)
+    e.update(env or {})
+    return subprocess.run(_launcher(repo) + list(args), capture_output=True, text=True, env=e, timeout=60)
 
 
 def _run(repo: Path, args: list[str], env: dict | None = None) -> subprocess.CompletedProcess:
-    e = dict(os.environ)
-    e.update(env or {})
-    return subprocess.run(_shim(repo) + args, capture_output=True, text=True, env=e, timeout=60)
+    """Invoke `scripts/tatbot` in a subprocess (honoring caller TATBOT_REPO)."""
+    return _run_subprocess(repo, args, env)
 
 
-def check_root_help(repo: Path) -> list[str]:
-    """Compare rendered rows with the registry, independently of grouping tables."""
+def _schema(repo: Path) -> dict:
+    result = _run_subprocess(repo, ["--json", "schema"])
+    if result.returncode != 0:
+        raise RuntimeError(f"schema --json exited {result.returncode}: {(result.stderr or result.stdout).strip()[:300]}")
+    return json.loads(result.stdout)
+
+
+def _catalog_dir(repo: Path) -> Path:
+    cand = repo / "rust" / "tatbot-cli" / "src"
+    if (cand / "commands.json").is_file():
+        return cand
+    return _SELF_REPO / "rust" / "tatbot-cli" / "src"
+
+
+def _declared_catalog(repo: Path) -> tuple[dict[str, tuple[str, ...]], set[str], list[str]]:
+    """Read declared commands (name -> wraps) and all wraps from the checkout's JSON catalogs."""
+    cat = _catalog_dir(repo)
+    commands: dict[str, tuple[str, ...]] = {}
+    wraps: set[str] = set()
+    problems: list[str] = []
+    for filename in ("commands.json", "private_commands.json"):
+        path = cat / filename
+        if not path.is_file():
+            continue
+        data = json.loads(path.read_text())
+        for row in data.get("commands", ()):
+            name = row["name"]
+            if name in commands:
+                problems.append(f"duplicate command declaration: {name}")
+            row_wraps = tuple(row.get("wraps", ()))
+            commands[name] = row_wraps
+            wraps.update(row_wraps)
+    for noun, filename in (("art", "art.json"), ("art", "art_extra.json"), ("light", "light.json")):
+        path = cat / filename
+        if not path.is_file():
+            continue
+        for row in json.loads(path.read_text()):
+            name = f"{noun} {row['verb']}".strip()
+            if name in commands:
+                problems.append(f"duplicate command declaration: {name}")
+            row_wraps = tuple(row.get("wraps", ()))
+            commands[name] = row_wraps
+            wraps.update(row_wraps)
+    return commands, wraps, problems
+
+
+def example_role(repo: Path, verb: dict) -> str | None:
+    """The role `verb`'s registered example needs, matching the CLI's dynamic owner rules."""
+    if verb.get("role"):
+        return verb["role"]
+    if verb.get("name") == "vision capture":
+        import wrist_cameras
+
+        arm = "xarm"
+        cameras = [camera for camera in wrist_cameras.registry(repo) if camera.get("arm") == arm]
+        retained = wrist_cameras.CAPTURE_ROLES.get(arm, ())
+        unretained = [camera["role"] for camera in cameras if camera["role"] not in retained]
+        owners = {camera["owner_role"] for camera in cameras}
+        if not cameras or unretained or len(owners) != 1:
+            raise ValueError(
+                f"the {arm} arm's wrist cameras have no single capture owner in the vision registry "
+                f"(roles {[c['role'] for c in cameras] or 'none'}, retained {list(retained)}, "
+                f"owner roles {sorted(owners) or 'none'})"
+            )
+        return owners.pop()
+    return None
+
+
+def _example_tokens(verb: dict) -> tuple[list[str], str | None]:
+    example = verb.get("example") or ""
+    if not example:
+        return [], None
+    tokens = shlex.split(example)
+    prefix = ["tatbot", *verb["name"].split()]
+    if tokens[:len(prefix)] != prefix:
+        return [], f"{verb['name']}: malformed example {example!r} (expected prefix {' '.join(prefix)!r})"
+    return tokens[len(prefix):], None
+
+
+def check_root_help(repo: Path, *, schema_doc: dict | None = None) -> list[str]:
+    """Compare rendered rows with the schema, independently of grouping tables."""
     result = _run(repo, ["--help"])
     if result.returncode:
         return [f"root help: exit {result.returncode}: {result.stderr.strip()[:200]}"]
     rows = re.findall(r"^  ([a-z][a-z0-9-]*)\s{2,}.*\[[^\n]+\]$", result.stdout, re.MULTILINE)
-    expected = {v.noun for v in all_verbs()}
+    doc = schema_doc if schema_doc is not None else _schema(repo)
+    expected = {v["noun"] for v in doc["verbs"]}
     problems = [f"root help: missing noun {noun}" for noun in sorted(expected - set(rows))]
     problems += [f"root help: unexpected noun {noun}" for noun in sorted(set(rows) - expected)]
     problems += [f"root help: duplicate noun {noun}" for noun in sorted(set(rows)) if rows.count(noun) != 1]
     return problems
 
 
-def check_plan_effects(repo: Path) -> list[str]:
+def check_plan_effects(repo: Path, *, schema_doc: dict | None = None) -> list[str]:
     """A few behavioral expectations, deliberately independent of effect callbacks."""
     cases = [
         # Always `uv run`: a verb that prefers an existing venv plans setup effects only on a node without one.
@@ -60,7 +153,8 @@ def check_plan_effects(repo: Path) -> list[str]:
         ("status", [], {"read_files"}, {"remote_exec"}),
         ("status", ["--fleet"], {"remote_exec", "network"}, {"write_files", "delete_files"}),
     ]
-    available = {v.name for v in all_verbs()}
+    doc = schema_doc if schema_doc is not None else _schema(repo)
+    available = {v["name"] for v in doc["verbs"]}
     problems = []
     for name, args, required, forbidden in cases:
         if name not in available:
@@ -84,48 +178,58 @@ def check_plan_effects(repo: Path) -> list[str]:
     return problems
 
 
-def check_help_and_dry_run(repo: Path) -> list[str]:
-    """Every verb answers --help and its example dry-runs; that is two isolated
-    CLI processes per verb, so they run concurrently -- the probes share
-    nothing but the read-only checkout."""
+def check_help_and_dry_run(repo: Path, *, schema_doc: dict | None = None) -> list[str]:
+    """Every verb answers --help and its example dry-runs."""
+    doc = schema_doc if schema_doc is not None else _schema(repo)
     nmap = nodes.load(repo)
     public_checkout = not (repo / "config" / "profiles" / "tatbot.json").is_file()
-    verbs = list(all_verbs())
-    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 2)) as pool:
-        results = pool.map(lambda v: _verb_problems(repo, v, nmap, public_checkout), verbs)
-    return [problem for problems in results for problem in problems]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=_WORKERS) as pool:
+        grouped = list(pool.map(lambda v: _verb_problems(repo, v, nmap, public_checkout), doc["verbs"]))
+    return [problem for batch in grouped for problem in batch]
 
 
-def _verb_problems(repo: Path, v, nmap, public_checkout: bool) -> list[str]:
+def _verb_problems(repo: Path, v: dict, nmap: dict, public_checkout: bool) -> list[str]:
     problems = []
-    argv = [v.noun, *v.verb.split()]
+    name = v["name"]
+    argv = name.split()
+    example, example_error = _example_tokens(v)
+    if example_error:
+        problems.append(example_error)
     r = _run(repo, argv + ["--help"])
     if r.returncode != 0:
-        problems.append(f"{v.name}: --help exit {r.returncode}: {r.stderr.strip()[:200]}")
-    from tatbot_cli.cli import example_role
-    role = example_role(v)
+        problems.append(f"{name}: --help exit {r.returncode}: {r.stderr.strip()[:200]}")
+    if example_error:
+        return problems
+    role = example_role(repo, v)
     role_nodes = nodes.nodes_with(nmap, role) if role else []
     node = role_nodes[0] if role_nodes else (next(iter(nmap), "") or "localnode")
     env = {"TATBOT_NODE": node, "TATBOT_EE_TOOL": "lutin-3rl-bugpin"}
     if public_checkout:
         env["TATBOT_PROFILE"] = "example"
-    if any(a.startswith("<") for a in v.example):
+    if any(a.startswith("<") for a in example):
         return problems  # placeholder example: no fleet described here to run it against
     if role and nmap and not role_nodes:
         return problems  # no node in this fleet holds the role (a retired owner): nothing to run it on
     routing = ["--no-hop"] if public_checkout and not nmap else []
-    r = _run(repo, ["--json", "--dry-run", *routing, *argv, *v.example], env)
-    missing_owner = role if public_checkout and not nmap and v.auto_hop else None
-    expected = {0, 3} if public_checkout and v.name == "profile check" else {0}
+    r = _run(repo, ["--json", "--dry-run", *routing, *argv, *example], env)
+    auto_hop = bool(v.get("requirements", {}).get("auto_hop"))
+    missing_owner = role if public_checkout and not nmap and auto_hop else None
+    expected = {0, 3} if public_checkout and name == "profile check" else {0}
     if missing_owner:
         expected = {EXIT_WRONG_NODE}
-    return problems + _example_result_problems(v, r, expected, missing_owner)
+    return problems + _example_result_problems(name, example, r, expected, missing_owner)
 
 
-def _example_result_problems(v, r, expected: set[int], missing_owner: str | None) -> list[str]:
+def _example_result_problems(
+    name: str,
+    example: list[str],
+    r: subprocess.CompletedProcess,
+    expected: set[int],
+    missing_owner: str | None,
+) -> list[str]:
     problems = []
     if r.returncode not in expected:
-        problems.append(f"{v.name}: --dry-run {' '.join(v.example)} exit {r.returncode}: {(r.stderr or r.stdout).strip()[:300]}")
+        problems.append(f"{name}: --dry-run {' '.join(example)} exit {r.returncode}: {(r.stderr or r.stdout).strip()[:300]}")
     elif missing_owner:
         try:
             error = json.loads(r.stderr)
@@ -133,7 +237,7 @@ def _example_result_problems(v, r, expected: set[int], missing_owner: str | None
             assert error["code"] == EXIT_WRONG_NODE and error["gate"] == "node"
             assert missing_owner in re.findall(r"[a-z][a-z0-9-]*", error["reason"])
         except (ValueError, KeyError, TypeError, AssertionError):
-            problems.append(f"{v.name}: invalid missing-owner refusal contract")
+            problems.append(f"{name}: invalid missing-owner refusal contract")
     elif r.returncode == 0:
         try:
             plan = json.loads(r.stdout)
@@ -142,7 +246,7 @@ def _example_result_problems(v, r, expected: set[int], missing_owner: str | None
             assert isinstance(plan["requirements"]["network"], bool)
             assert plan["argv"] if plan["kind"] == "exec" else not plan["argv"]
         except (ValueError, KeyError, AssertionError, TypeError):
-            problems.append(f"{v.name}: invalid JSON plan contract")
+            problems.append(f"{name}: invalid JSON plan contract")
     return problems
 
 
@@ -187,7 +291,7 @@ def _read_orphans(repo: Path) -> tuple[dict[str, str], list[str]]:
 def check_orphans(repo: Path) -> list[str]:
     # A helper keeps its declared owner when a filtered checkout lacks another
     # launcher required by that verb. Help still lists only available commands.
-    wrapped = {w for v in all_verbs(include_unavailable=True) for w in v.wraps}
+    _, wrapped, _ = _declared_catalog(repo)
     listed, problems = _read_orphans(repo)
     for path in entry_points(repo):
         if path in wrapped or path in listed:
@@ -206,34 +310,37 @@ def check_orphans(repo: Path) -> list[str]:
     return problems
 
 
-def check_docs(repo: Path) -> list[str]:
-    from tatbot_cli import doclinks, schema
-    want = schema.as_markdown(repo)
+def _check_generated_doc(repo: Path, path: Path, schema_args: list[str], label: str) -> list[str]:
+    rendered = _run(repo, ["schema", *schema_args])
+    if rendered.returncode != 0:
+        return [f"schema {' '.join(schema_args)}: exit {rendered.returncode}: {rendered.stderr.strip()[:200]}"]
+    have = path.read_text() if path.is_file() else ""
+    if have.rstrip("\n") != rendered.stdout.rstrip("\n"):
+        return [f"{label} is stale — regenerate: scripts/tatbot schema {' '.join(schema_args)} > {label}"]
+    return []
+
+
+def check_docs(repo: Path, *, schema_doc: dict | None = None) -> list[str]:
+    from tatbot_cli import doclinks
+
     doc = repo / "docs" / "cli.md"
-    have = doc.read_text() if doc.is_file() else ""
-    problems = []
-    if have.rstrip("\n") != want.rstrip("\n"):
-        problems.append("docs/cli.md is stale — regenerate: scripts/tatbot schema --md > docs/cli.md")
-    # The complete private table lives only on the private tree (the export drops internal/).
-    full_doc = repo / "internal" / "reference" / "cli-full.md"
-    if full_doc.is_file() and full_doc.read_text().rstrip("\n") != schema.as_markdown(repo, full=True).rstrip("\n"):
-        problems.append(f"{full_doc.relative_to(repo)} is stale — regenerate: "
-                        f"scripts/tatbot schema --md --full > {full_doc.relative_to(repo)}")
+    problems = _check_generated_doc(repo, doc, ["--md"], "docs/cli.md")
     # The command audit is generated from the registry and the audience table,
     # so it describes what this checkout provides rather than a past review.
     audit = repo / "internal" / "reference" / "cli-disposition.md"
-    if audit.is_file() and audit.read_text().rstrip("\n") != schema.as_disposition(repo).rstrip("\n"):
-        # Name the file by the path already resolved above: the exported tree
-        # has no such directory, so a literal would be a dead link in it.
-        problems.append(f"{audit.relative_to(repo)} is stale — regenerate: "
-                        f"scripts/tatbot schema --disposition > {audit.relative_to(repo)}")
+    if audit.is_file():
+        problems += _check_generated_doc(repo, audit, ["--disposition"], str(audit.relative_to(repo)))
     # A public export leaves the operations guides out, so there a verb may name one that is absent.
     exported = not (repo / "internal").is_dir()
-    guides = [v.doc for v in all_verbs() if v.doc and not (exported and not (repo / v.doc.split("#")[0]).is_file())]
+    schema = schema_doc if schema_doc is not None else _schema(repo)
+    guides = [
+        v["doc"] for v in schema["verbs"]
+        if v.get("doc") and not (exported and not (repo / v["doc"].split("#")[0]).is_file())
+    ]
     paths = {repo / g.split("#")[0] for g in guides}
     paths.add(doc)
-    if full_doc.is_file():
-        paths.update((full_doc, full_doc.with_name("cli-contract.md"), audit))
+    if audit.is_file():
+        paths.update((audit, audit.with_name("cli-contract.md")))
     problems.extend(doclinks.check(repo, paths))
     for guide in guides:
         problem = doclinks.target_problem(repo, repo / "registry.md", guide)
@@ -242,66 +349,69 @@ def check_docs(repo: Path) -> list[str]:
     return problems
 
 
-def _declaration_problems(v, nouns, audiences) -> list[str]:
+def _declaration_problems(v: dict, nouns: set[str]) -> list[str]:
     """What a command must declare about itself."""
+    name = v["name"]
     problems = []
-    if v.noun not in nouns:
-        problems.append(f"{v.name}: missing noun declaration")
-    if v.group not in ("operator", "development", "administration"):
-        problems.append(f"{v.name}: unknown help group {v.group}")
-    if not v.effects:
-        problems.append(f"{v.name}: effects must be declared")
-    if v.output not in ("text", "json", "json-lines"):
-        problems.append(f"{v.name}: invalid output capability {v.output}")
-    if v.visibility not in ("private", "public"):
-        problems.append(f"{v.name}: invalid visibility {v.visibility}")
-    if v.audience not in audiences:
-        problems.append(f"{v.name}: unknown help audience {v.audience!r}")
-    if not v.disposition:
-        problems.append(f"{v.name}: no entry in tatbot_cli/audience.py — every command needs a "
+    if v.get("noun") not in nouns:
+        problems.append(f"{name}: missing noun declaration")
+    if v.get("group") not in GROUPS:
+        problems.append(f"{name}: unknown help group {v.get('group')}")
+    if not v.get("effects"):
+        problems.append(f"{name}: effects must be declared")
+    output = (v.get("output") or {}).get("result")
+    if output not in OUTPUT_MODES:
+        problems.append(f"{name}: invalid output capability {output}")
+    if v.get("visibility") not in VISIBILITIES:
+        problems.append(f"{name}: invalid visibility {v.get('visibility')}")
+    if v.get("audience") not in AUDIENCES:
+        problems.append(f"{name}: unknown help audience {v.get('audience')!r}")
+    if not v.get("disposition"):
+        problems.append(f"{name}: no audience in the command declaration — every command needs a "
                         "stated audience and the reason it sits there")
     return problems
 
 
-def _argument_problems(v) -> list[str]:
+def _argument_problems(v: dict) -> list[str]:
     """A command's own options never collide with each other or with a global."""
+    name = v["name"]
+    arguments = v.get("arguments") or ()
     problems = []
-    flags = [flag for arg in v.argument_spec.arguments for flag in arg.names if flag.startswith("-")]
+    flags = [flag for arg in arguments for flag in arg.get("option_strings", ()) if flag.startswith("-")]
     if len(flags) != len(set(flags)):
-        problems.append(f"{v.name}: duplicate owned option")
-    destinations = [a.schema()["name"] for a in v.argument_spec.arguments]
+        problems.append(f"{name}: duplicate owned option")
+    destinations = [arg["name"] for arg in arguments]
     if len(destinations) != len(set(destinations)) or {"_verb", "_sub"}.intersection(destinations):
-        problems.append(f"{v.name}: argument destination collision")
-    for arg in v.argument_spec.arguments:
-        for name in arg.names:
-            if name in ("--on", "--ee-tool", "--dry-run", "--explain", "--no-hop", "--json"):
-                problems.append(f"{v.name}: command option collides with global {name}")
+        problems.append(f"{name}: argument destination collision")
+    for arg in arguments:
+        for opt in arg.get("option_strings", ()):
+            if opt in GLOBAL_FLAGS:
+                problems.append(f"{name}: command option collides with global {opt}")
     return problems
 
 
-def check_registry(repo: Path) -> list[str]:
+def check_registry(repo: Path, *, schema_doc: dict | None = None) -> list[str]:
     """Require an explicit, serializable interface contract for every command."""
-    from collections import Counter
-
-    from tatbot_cli import schema
-    from tatbot_cli.audience import AUDIENCES, DISPOSITION
-    from tatbot_cli.registry import NOUNS
-
-    problems = []
-    names = {v.name for v in all_verbs(include_unavailable=True)}
-    # A public export leaves the operations verb modules out; their lines in the audience table stay behind.
-    exported = not (repo / "internal").is_dir()
-    for listed in sorted(set() if exported else set(DISPOSITION) - names):
-        problems.append(f"tatbot_cli/audience.py lists {listed!r}, which is not a command")
-    verbs = all_verbs()
-    counts = Counter(v.name for v in verbs)
+    declared, _, problems = _declared_catalog(repo)
+    doc = schema_doc if schema_doc is not None else _schema(repo)
+    verbs = doc["verbs"]
+    noun_set = {entry["noun"] for entry in doc["nouns"]}
+    counts = Counter(v["name"] for v in verbs)
+    expected_available = {
+        name for name, wraps in declared.items()
+        if not wraps or all((repo / w).exists() for w in wraps)
+    }
+    for missing in sorted(expected_available - set(counts)):
+        problems.append(f"schema omits declared available command: {missing}")
+    for undeclared in sorted(set(counts) - set(declared)):
+        problems.append(f"schema lists undeclared command: {undeclared}")
     for v in verbs:
-        if counts[v.name] != 1:
-            problems.append(f"duplicate command: {v.name}")
-        problems += _declaration_problems(v, NOUNS, AUDIENCES)
+        if counts[v["name"]] != 1:
+            problems.append(f"duplicate command: {v['name']}")
+        problems += _declaration_problems(v, noun_set)
         problems += _argument_problems(v)
     try:
-        json.dumps(schema.as_dict(repo))
+        json.dumps(doc)
     except (TypeError, ValueError) as exc:
         problems.append(f"schema is not JSON serializable: {exc}")
     return problems
@@ -309,32 +419,28 @@ def check_registry(repo: Path) -> list[str]:
 
 def main(argv: list[str]) -> int:
     repo = repo_root()
-    what = argv[0] if argv else "cli"
-    if what == "nodes":
-        from tatbot_cli import rig_addressing
-        problems, rig_skip = rig_addressing.check(repo)
-        for line in rig_addressing.remaining(repo):
-            print(f"nodes: still on the old rig subnet: {line}")
-        try:
-            from tatbot_cli import nodes_parity
-        except ImportError:
-            nodes_parity = None
-        if nodes_parity is None:
-            parity_skip = "no nodes_parity module (no fleet document for this checkout)"
-        else:
-            parity_problems, parity_skip = nodes_parity.check(repo)
-            problems += parity_problems
-        if rig_skip and parity_skip:
-            print(f"SKIP: {rig_skip}; {parity_skip}")
-            return 0
+    smoke = _run_subprocess(repo, ["--help"])
+    problems = (
+        [f"cli subprocess smoke: exit {smoke.returncode}: {smoke.stderr.strip()[:200]}"]
+        if smoke.returncode else []
+    )
+    verb_count = 0
+    try:
+        schema_doc = _schema(repo)
+    except (RuntimeError, ValueError) as exc:
+        problems.append(str(exc))
     else:
-        problems = (check_root_help(repo) + check_plan_effects(repo)
-                    + check_help_and_dry_run(repo) + check_orphans(repo) + check_docs(repo)
-                    + check_registry(repo))
+        problems += (
+            check_root_help(repo, schema_doc=schema_doc)
+            + check_plan_effects(repo, schema_doc=schema_doc)
+            + check_help_and_dry_run(repo, schema_doc=schema_doc)
+            + check_orphans(repo)
+            + check_docs(repo, schema_doc=schema_doc)
+            + check_registry(repo, schema_doc=schema_doc)
+        )
+        verb_count = len(schema_doc["verbs"])
     for p in problems:
         print(p, file=sys.stderr)
     if not problems:
-        n = len(all_verbs())
-        print(f"cli: {n} command contracts, JSON plans, ownership and local documentation links pass" if what != "nodes"
-              else "nodes: config/nodes.json agrees with the network document and every rig-LAN address is in __rig__")
+        print(f"cli: {verb_count} command contracts, JSON plans, ownership and local documentation links pass")
     return 1 if problems else 0

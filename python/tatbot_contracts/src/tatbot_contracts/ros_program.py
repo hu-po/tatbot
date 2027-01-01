@@ -22,13 +22,13 @@ from .dip import validate_dip, validate_rinse
 FORMAT = 'tatbot-program'
 VERSION = 2
 OPS = ('tool_change', 'dip', 'stroke', 'stipple', 'probe_fan')
-PROBE_FAN_MOTIONS = ('sweep', 'roll', 'wobble', 'compare')
+PROBE_FAN_MOTIONS = ('sweep', 'roll', 'wobble')
 ARMS = ('xarm',)   # the arms the ROS stack drives (tatbot_description.names.ARMS; a test keeps them equal)
 DIAGNOSTIC = 'native-diagnostic-to-ros/2'   # directly authored calibration shapes, not DBV3 artwork
 PAGE_KINDS = ('constellation',)
 COMPLIANCE_PROFILES = ('rigid', 'scalp_rigid', 'forearm_medium', 'abdomen_spongy')
-TUBE_MM = (2.0, 15.0)    # a compared tube's diameter (tatbot_ultrasound.comparison scores its walls apart from its core)
 PAD_M = (0.010, 0.040)   # a gel pad's thickness: thinner, the page's own height error hides whether the pad is there
+SPOT_M = (0.2, 0.06)            # a spot on a limb, along and across it, at most this far from the middle
 
 
 ENDS = ('stop', 'fly')   # how a stroke's ends are drawn (motion.yaml draw.ends; a program's draw_ends over it)
@@ -41,12 +41,11 @@ NEEDLELESS_HOVER_M = (0.0005, 0.020)   # passive non-needle probes (ultrasound, 
 
 def rehearsal(program, height_m=None, dip_slot=None, real_dips=False):
     """The same program drawn in the air: every resource's pen held `height_m` (else motion.yaml pen.hover.height_m)
-    over the measured page with the tattoo machine off (pen_mode hover), no palette cap and no dip op, so the page
-    setup, the gauge holds, the hover stops, the page's tracking and every stroke run as they will with ink, and
-    nothing touches the skin. Resources of one tool become one ink (it carries none), so their tool changes go on
-    without landing, and no tool change carries a wipe. With `dip_slot` (a
-    palette cap) every dip op stays and every dipping resource dips at that cap, dry (tatbot_session.cap: to its
-    hover and back, the machine off). With `real_dips` every resource keeps its own cap, ink and rinse, and each dip
+    over the measured page (pen_mode hover; a needle's machine runs over the strokes), no palette cap and no dip op,
+    so the page setup, the gauge holds, the hover stops, the page's tracking and every stroke run as they will with
+    ink, and nothing touches the skin. Resources of one tool become one ink (it carries none), so their tool changes
+    go on without landing, and no tool change carries a wipe. With `dip_slot` (a palette cap) every dip op stays and
+    every dipping resource dips at that cap, dry (to its hover and back, the machine off). With `real_dips` every resource keeps its own cap, ink and rinse, and each dip
     and rinse goes into its cap as it will with ink (`dip_in_cap`), the machine off: the dips practised over empty
     caps. The source program's digest is kept as `rehearsal.of`; validated as any program."""
     if real_dips and dip_slot is not None:
@@ -168,7 +167,7 @@ def placed_at_site(program, site):
 
 
 def _hover(resource, height_m):
-    """A rehearsal's resource: its pen held over the page, at `height_m` when given, the machine off."""
+    """A rehearsal's resource: its pen held over the page, at `height_m` when given."""
     resource['pen_mode'] = 'hover'
     resource.pop('ride_fraction', None)
     if height_m is None:
@@ -306,14 +305,37 @@ def _constellation_reference(ref):
 
 
 def _constellation_page(cfg):
-    if not isinstance(cfg, dict) or not set(cfg) <= {'frame', 'reference', 'profile', 'pad'}:
-        raise ValueError('page.constellation must be a dict with optional frame, reference, profile and pad')
+    if not isinstance(cfg, dict) or not set(cfg) <= {'frame', 'reference', 'profile', 'pad', 'spot'}:
+        raise ValueError('page.constellation must be a dict with optional frame, reference, profile, pad and spot')
+    if cfg.get('spot') is not None:
+        limb_spot(cfg)
     if 'profile' in cfg and (not isinstance(cfg['profile'], str) or cfg['profile'] not in COMPLIANCE_PROFILES):
         raise ValueError(f"page.constellation.profile must be one of {', '.join(COMPLIANCE_PROFILES)}")
     if 'frame' in cfg:
         _matrix_4x4(cfg['frame'], 'page.constellation.frame')
     if 'reference' in cfg:
         _constellation_reference(cfg['reference'])
+
+
+def limb_spot(cfg) -> dict | None:
+    """Where on a measured limb the page's centre goes, `page.constellation.spot`: {'toward': [sticker ids of one end
+    patch], 'along_m': from the middle of the clear stretch toward that patch, 'across_m': to its left, looking down on
+    the skin}. None: the middle. The stickers name the end, because which of a limb's ends its frame runs toward is
+    not the same every time it is learned. A stack from before it refuses the program and does not draw in the middle."""
+    spot = (cfg or {}).get('spot')
+    if spot is None:
+        return None
+    if not isinstance(spot, dict) or set(spot) != {'toward', 'along_m', 'across_m'}:
+        raise ValueError("page.constellation.spot must be {'toward': sticker ids, 'along_m': metres, 'across_m': metres}")
+    toward = spot['toward']
+    if not isinstance(toward, (list, tuple)) or not toward or any(type(m) is not int or m < 0 for m in toward):
+        raise ValueError('page.constellation.spot.toward must be the sticker ids of one end of the limb')
+    for key, most in (('along_m', SPOT_M[0]), ('across_m', SPOT_M[1])):
+        if type(spot[key]) not in (int, float) or not math.isfinite(spot[key]) or abs(spot[key]) > most:
+            raise ValueError(f'page.constellation.spot.{key} must be within {most * 1e3:g} mm of the middle')
+    if 'frame' in cfg or 'reference' in cfg:
+        raise ValueError('page.constellation.spot is on the limb as measured: it goes with no frame or reference')
+    return spot
 
 
 def pad_m(program) -> float:
@@ -401,33 +423,6 @@ def _validate(program):
     _ops(program['ops'], resources, page)
     _pad(program, resources)
     _diagnostic(program, resources)
-    if any(op.get("motion") == "compare" for op in program["ops"]):
-        _comparison(program, resources)
-
-
-def _comparison(program, resources):
-    ops = program["ops"]
-    op = ops[-1]
-    if (len(ops) != 2 or ops[0]["op"] != "tool_change" or op["op"] != "probe_fan"
-            or op.get("motion") != "compare" or not op.get("cross_plane")
-            or op["points_m"] != [[0, 0]] or op.get("press_m") != 0 or op.get("dwell_s") != 5
-            or op.get("fan_deg") != [0, 0] or op.get("rock_deg") != [0, 0]):
-        raise ValueError("compare requires one level, unpressed cross-plane station with a five second hold limit")
-    resource = resources[op["resource_id"]]
-    if (program["substrate"] != "silicon_skin" or len(resources) != 1
-            or resource["tool"]["id"] != "eagleview-dual-linear" or resource["pen_mode"] != "press"
-            or program.get("start_trim_m", 0) != 0 or program.get("draw_pace", "strict") != "strict"):
-        raise ValueError("compare requires the linear bench probe with zero trim and strict pace")
-    if "watch_px" in program["preparation"]:
-        pair = program["preparation"]["watch_px"]
-        if (not isinstance(pair, list) or len(pair) != 4 or any(type(i) is not int or i < 0 for i in pair)
-                or (pair[0] - pair[2]) ** 2 + (pair[1] - pair[3]) ** 2 < 57 ** 2):
-            raise ValueError("watch_px needs two overhead pixel centers at least 57 pixels apart")
-    diameter = _number(program["preparation"].get("diameter_mm", 5.0), "diameter_mm")
-    if not TUBE_MM[0] <= diameter <= TUBE_MM[1]:
-        raise ValueError(f"compare takes a tube {TUBE_MM[0]:g} to {TUBE_MM[1]:g} mm across")
-    if _number(program["preparation"]["target_mm"], "target_mm") < (shallowest := 5.5 + diameter / 2):
-        raise ValueError(f"compare target must be at least {shallowest:g} mm deep")
 
 
 def _resources(items) -> dict:

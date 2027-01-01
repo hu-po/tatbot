@@ -5,7 +5,6 @@ Schema: ``tatbot.kiosk-scene/1`` (display-only telemetry + gated ``TBK1`` key fo
 
 from __future__ import annotations
 
-import contextlib
 import json
 import math
 import os
@@ -17,15 +16,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from tatbot_mcp.scan_sites import is_practice, planned_sites
 from tatbot_mcp.ui.splats import MockSplatSimulator, SplatRelay
 from tatbot_mcp.ui.ultrasound import UltrasoundRelay, normalize_flow_mode
 from tatbot_mcp.ui.ultrasound import mock_message as mock_ultrasound
 from tatbot_mcp.ui.ultrasound import mock_status as mock_ultrasound_status
 
-DrawingKey = Literal["up", "down", "reset", "dip", "fewer_dips", "enter"]
+DrawingKey = Literal["up", "down", "reset", "dip", "fewer_dips", "enter", "redraw", "skip"]
 SimMode = Literal["drawing", "depth_hold", "paused", "idle"]
 
-DRAWING_KEYS: tuple[DrawingKey, ...] = ("up", "down", "reset", "dip", "fewer_dips", "enter")
+DRAWING_KEYS: tuple[DrawingKey, ...] = ("up", "down", "reset", "dip", "fewer_dips", "enter", "redraw", "skip")
 TRIM_STEP_M = 0.00025
 TRIM_LIMIT_M = 0.004
 SKIN_HOLD_M = -0.0025
@@ -63,11 +63,11 @@ SITE_STATE_FILE = "kiosk-site.json"
 SITE_MANUAL_TTL_S = 4 * 3600.0
 
 
-def load_site_state(path: Path | None, *, now_unix_s: float | None = None) -> tuple[str, bool] | None:
-    """Load persisted `(site_id, site_auto)` from a station state file, or None if absent/invalid.
+def _read_site_state(path: Path | None, now_unix_s: float | None) -> tuple[str, bool, str] | None:
+    """The saved `(site_id, site_auto, place)`, or None if absent/invalid.
 
-    A manual site lock (`site_auto=False`) older than `SITE_MANUAL_TTL_S` expires back to `site_auto=True`
-    so a previous day's scalp/limb selection never overrides the live body tracker in the next session.
+    A choice made by hand older than `SITE_MANUAL_TTL_S` goes back to `site_auto=True`, so a previous day's limb never
+    overrides the live body tracker in the next session. A practice part stays: over one there is nobody to track.
     """
     if path is None or not path.is_file():
         return None
@@ -78,9 +78,13 @@ def load_site_state(path: Path | None, *, now_unix_s: float | None = None) -> tu
         return None
     if not isinstance(data, dict):
         return None
-    site_id = data.get("site_id")
+    site_id, place = data.get("site_id"), data.get("place")
     if not isinstance(site_id, str) or site_id not in SITE_PRESETS:
         return None
+    if place not in planned_sites():
+        place = site_id
+    if is_practice(place):
+        return site_id, False, place
     site_auto = bool(data.get("site_auto", True))
     if not site_auto:
         now_s = time.time() if now_unix_s is None else float(now_unix_s)
@@ -88,11 +92,25 @@ def load_site_state(path: Path | None, *, now_unix_s: float | None = None) -> tu
         stamp = float(updated) if isinstance(updated, (int, float)) and math.isfinite(updated) else mtime
         if now_s - stamp > SITE_MANUAL_TTL_S:
             site_auto = True
-    return site_id, site_auto
+    return site_id, site_auto, site_id if site_auto else place
 
 
-def save_site_state(path: Path | None, site_id: str, site_auto: bool, *, now_unix_s: float | None = None) -> None:
-    """Atomically persist `(site_id, site_auto)` so station restarts keep the active site."""
+def load_site_state(path: Path | None, *, now_unix_s: float | None = None) -> tuple[str, bool] | None:
+    """The body site a drawing is laid out for, and whether the camera chooses it."""
+    kept = _read_site_state(path, now_unix_s)
+    return None if kept is None else kept[:2]
+
+
+def load_place(path: Path | None, *, now_unix_s: float | None = None) -> str | None:
+    """The place the screen shows: that site, a silicone copy of it, or one with no body here ("block", "belly")."""
+    kept = _read_site_state(path, now_unix_s)
+    return None if kept is None else kept[2]
+
+
+def save_site_state(
+    path: Path | None, site_id: str, site_auto: bool, *, place: str | None = None, now_unix_s: float | None = None,
+) -> None:
+    """Atomically persist the choice so station restarts keep it."""
     if path is None or site_id not in SITE_PRESETS:
         return
     try:
@@ -103,38 +121,13 @@ def save_site_state(path: Path | None, site_id: str, site_auto: bool, *, now_uni
             "schema": SITE_STATE_SCHEMA,
             "site_id": site_id,
             "site_auto": bool(site_auto),
+            "place": place or site_id,
             "updated_unix_s": round(now_s, 3),
         }
         tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp, path)
     except OSError:
         return
-
-
-WORKS_ON_STATE_SCHEMA = "tatbot.kiosk-works-on/1"
-WORKS_ON_STATE_FILE = "kiosk-works-on.json"
-WORKS_ON = ("person", "practice")
-
-
-def load_works_on(path: Path | None) -> str:
-    """What the robot works on, as the screen was last told: a "person", or a "practice" part (a silicone limb or head,
-    an ultrasound block). With a practice part no tracker of people is read: they see whoever stands behind it. It
-    stays as told, over a restart too, and the screen shows it all the while; a file that cannot be read is a person."""
-    try:
-        told = json.loads(path.read_text(encoding="utf-8"))["works_on"] if path is not None else None
-    except (OSError, ValueError, KeyError, TypeError):
-        told = None
-    return "practice" if told == "practice" else "person"
-
-
-def save_works_on(path: Path | None, works_on: str) -> None:
-    if path is None:
-        return
-    with contextlib.suppress(OSError):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(json.dumps({"schema": WORKS_ON_STATE_SCHEMA, "works_on": works_on}) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
 
 
 VISITOR_STATE_SCHEMA = "tatbot.kiosk-visitor/1"
@@ -346,8 +339,7 @@ class MockSceneEngine:
     _dip_requested: bool = field(default=False, init=False)
     _last_key_note: str = field(default="", init=False)
     _last_backend_draw_status: str = field(default="", init=False)
-    works_on: str = "person"
-    works_on_path: Path | None = None
+    place: str | None = None      # the place chosen, where it is not the body site itself
     ultrasound_on: bool = False   # a loaded ultrasound surface task turns the mock probe picture on
     ultrasound_mode: str = "b"    # mock imaging mode: b, colour, or power
     ultrasound: UltrasoundRelay = field(default_factory=UltrasoundRelay, init=False)
@@ -355,7 +347,6 @@ class MockSceneEngine:
     _mock_splats: MockSplatSimulator = field(default_factory=MockSplatSimulator, init=False)
 
     def __post_init__(self) -> None:
-        self.works_on = load_works_on(self.works_on_path)
         self._stroke_lengths = [_polyline_length(s["points_m"]) for s in self.strokes]
         if self.strokes:
             self._tip_xy = tuple(self.strokes[self._op_index]["points_m"][0])  # type: ignore[assignment]
@@ -364,10 +355,16 @@ class MockSceneEngine:
     def stream_interval_s(self) -> float:
         return 0.066 if self.sim_mode != "idle" else 0.35
 
+    @property
+    def place_id(self) -> str:
+        return self.place or self.site_id
+
     def _preset(self) -> dict[str, Any]:
         return SITE_PRESETS.get(self.site_id, SITE_PRESETS["forearm:left"])
 
     def plan_payload(self) -> dict[str, Any]:
+        from tatbot_mcp.ui import places
+
         preset = self._preset()
         radius = float(preset["radius_m"])
         nx, ny = 21, 21
@@ -379,8 +376,7 @@ class MockSceneEngine:
             "design": self.design,
             "site": preset,
             "site_auto": False,
-            "works_on": self.works_on,
-            "available_sites": [{"id": k, "label": v["label"]} for k, v in SITE_PRESETS.items()],
+            **places.for_plan(self.place_id),
             "page": {
                 "width_m": self.width_m,
                 "height_m": self.height_m,
@@ -394,6 +390,21 @@ class MockSceneEngine:
             "strokes": self.strokes,
             "fiducials_nominal": _build_border_fiducials(self.width_m, self.height_m, radius),
         }
+
+    def page_from_limb(self) -> list[list[float]]:
+        """The practice limb's frame in the page: its x runs down the page, from the wrist's stickers to the elbow's."""
+        return [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+
+    def limb_status(self) -> dict[str, Any] | None:
+        """The practice arm as the limb watch would report it, measured: the stickers at the page's two ends."""
+        if not self.site_id.startswith("forearm"):
+            return None
+        tags = {int(t["id"]): t["corners_m"] for t in _build_border_fiducials(
+            self.width_m, self.height_m, float(self._preset()["radius_m"]))}
+        patches = [[10, 11, 12], [14, 15, 16]]
+        layout = {str(m): [[-c[1], c[0], c[2]] for c in tags[m]] for patch in patches for m in patch}
+        return {"site": self.site_id, "state": "ready", "note": "", "stickers": sorted(tags), "patches": patches,
+                "ends": [11, 15], "layout": layout, "lies_deg": -90.0, "changed": 1.0}
 
     def clear_splats(self) -> dict[str, Any]:
         self._mock_splats.reset()
@@ -413,18 +424,12 @@ class MockSceneEngine:
             self.ultrasound.put_status(mock_ultrasound_status(now, mode=mode))
         return mode
 
-    def set_works_on(self, works_on: str) -> dict[str, Any]:
-        if works_on not in WORKS_ON:
-            return {"ok": False, "error": f"works_on is one of {', '.join(WORKS_ON)}"}
-        self.plan_version += works_on != self.works_on
-        self.works_on = works_on
-        save_works_on(self.works_on_path, works_on)
-        return {"ok": True, "works_on": works_on}
-
     def set_demo(self, *, site_id: str | None = None, sim_mode: str | None = None) -> dict[str, Any]:
+        from tatbot_mcp.ui import places
+
         changed_plan = False
-        if site_id and site_id in SITE_PRESETS and site_id != self.site_id:
-            self.site_id = site_id
+        if site_id and places.is_place(site_id) and site_id != self.place_id:
+            self.site_id, self.place = places.body_site(site_id, self.site_id) or self.site_id, site_id
             self.plan_version += 1
             self._trail.clear()
             changed_plan = True
@@ -474,7 +479,7 @@ class MockSceneEngine:
         return max(self.trim_m, SKIN_HOLD_M)
 
     def _can_accept_key(self, key: DrawingKey) -> bool:
-        if self.sim_mode == "idle":
+        if self.sim_mode == "idle" or key in ("redraw", "skip"):   # the mock never asks that
             return False
         if self.sim_mode == "paused":
             return key in ("enter", "reset", "up", "down")
@@ -640,6 +645,7 @@ class MockSceneEngine:
             },
             "trail": list(self._trail),
             "fiducials": fiducials,
+            "limb": self.limb_status(),
             "trim": {
                 "m": self.trim_m,
                 "used_m": used_m,

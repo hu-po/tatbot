@@ -5,10 +5,7 @@ import copy
 import shutil
 
 import yaml
-from ink_designs import REPO, artwork, program
-from tatbot_ink.input import read_input
-
-SPEED = .0035
+from ink_designs import REPO
 
 
 def dip_block():
@@ -42,19 +39,6 @@ def fixture_repo(path):
     motion.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(REPO / 'ros/tatbot_motion/config/motion.yaml', motion)
     return path
-
-
-def capped_repo(path):
-    """This checkout's config: a needle tool's programs compile against merged palette v9's caps (palette_fit)."""
-    shutil.copytree(REPO / 'config', path / 'config')
-    motion = path / 'ros/tatbot_motion/config/motion.yaml'
-    motion.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(REPO / 'ros/tatbot_motion/config/motion.yaml', motion)
-    return path
-
-
-def drawing(layers):
-    return read_input(artwork(program(layers)))
 
 
 def resource(identity, *, tool='refill', ink='black', mode='press', **extra):

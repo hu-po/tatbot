@@ -196,8 +196,15 @@ TatbotArm::CallbackReturn TatbotArm::on_init(
     fake_page_ = p.count("fake_page_z") && !p.at("fake_page_z").empty();
     fake_page_z_ = num("fake_page_z", 0.0);
     fake_page_stiffness_ = num("fake_page_stiffness_n_m", 0.0);
+    fake_page_sinks_m_s_ = num("fake_page_sinks_m_s", 0.0);
+    fake_page_sinks_from_ = num("fake_page_sinks_from", 0.0);
     fake_plant_.delay_s = num("fake_delay_s", fake_plant_.delay_s);
     fake_plant_.tau = num("fake_lag_s", fake_plant_.tau);
+    fake_plant_.friction_nm = kXArmFriction_nm, fake_plant_.wander_nm = kXArmWander_nm, fake_plant_.friction_rad_s = kXArmFrictionFrom_rad_s;
+    if (p.count("fake_friction_nm")) {                // another world's: every joint's alike, and it does not wander
+      fake_plant_.friction_nm.fill(num("fake_friction_nm", 0.0)), fake_plant_.wander_nm.fill(0.0);
+      fake_plant_.friction_rad_s = num("fake_friction_rad_s", 0.0);
+    }
     controller_query_period_s_ = num("controller_query_period_s", controller_query_period_s_);
     sim_options_.arm = arm_;
     sim_options_.endpoint = text("sim_endpoint", "");
@@ -321,6 +328,8 @@ TatbotArm::CallbackReturn TatbotArm::on_configure(const State &)
         options.fk = fk_;
         options.page_z = fake_page_z_;
         options.page_stiffness_n_m = fake_page_stiffness_;
+        options.page_sinks_m_s = fake_page_sinks_m_s_;
+        options.page_sinks_from = fake_page_sinks_from_;
       }
       auto fake = std::make_unique<FakeBackend>(options);
       fake_ = fake.get();

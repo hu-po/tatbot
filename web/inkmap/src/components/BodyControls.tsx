@@ -8,7 +8,7 @@ export function SkinTonePicker() {
   return (
     <div className="tones" role="radiogroup" aria-label="skin tone">
       {SKIN_TONES.map((hex) => <button key={hex} type="button" role="radio" aria-checked={isActive(hex)} className={isActive(hex) ? "tone active" : "tone"} style={{ background: hex }} title={hex} onClick={() => setSkinTone(hex)} />)}
-      <label className="tone custom" title="custom colour" style={{ background: skinTone }}>
+      <label className="tone custom" title="custom color" style={{ background: skinTone }}>
         <input type="color" value={skinTone} onChange={(event) => setSkinTone(event.target.value)} aria-label="custom skin tone" />
         <span>+</span>
       </label>

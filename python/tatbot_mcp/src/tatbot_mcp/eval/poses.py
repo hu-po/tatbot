@@ -54,22 +54,22 @@ def _record(path: Path, scenario: str) -> SimRunResult:
     try:
         return _validated_report(data, scenario)
     except (KeyError, TypeError, ValueError) as exc:
-        raise ValueError(f"{path}: expected a full rigid-contact batch record for {scenario}") from exc
+        raise ValueError(f"{path}: expected a full rigid-contact record for {scenario}") from exc
 
 
 def _validated_report(data: dict, scenario: str) -> SimRunResult:
-    batch = data["batch"]
-    result = batch["result"]
+    run = data["ros"]
+    result = run["result"]
     spec = data["runspec"]
-    counts = [batch["ticks"], result["tripwires"], result["ops_done"], result["ops_total"]]
+    counts = [run["ticks"], result["tripwires"], result["ops_done"], result["ops_total"]]
     if not all(type(value) is int and value >= 0 for value in counts):
-        raise ValueError("invalid batch counts")
-    if (data["scenario"] != scenario or spec["driver"] != "batch" or spec["ops"] is not None
+        raise ValueError("invalid counts")
+    if (data["scenario"] != scenario or spec["ops"] is not None
             or spec["fidelity"] != {"arm": "kinematic", "report": "ideal", "skin": "rigid", "needles": "none"}
-            or not batch["outcome"] or batch["ticks"] <= 0 or spec["streams"]["arm"] <= 0
+            or not run["outcome"] or run["ticks"] <= 0 or spec["streams"]["arm"] <= 0
             or type(result["latched"]) is not bool
             or result["ops_done"] > result["ops_total"]
-            or result["ops_total"] <= 0 or not re.fullmatch("[0-9a-f]{64}", batch["content_sha256"])):
+            or result["ops_total"] <= 0 or not re.fullmatch("[0-9a-f]{64}", run["content_sha256"])):
         raise ValueError("incompatible summary")
     metrics = _metrics_from_record(data)
     metrics.false_stops = None
@@ -77,9 +77,9 @@ def _validated_report(data: dict, scenario: str) -> SimRunResult:
         metrics.safety_breaches.append("incomplete_operations")
         metrics.passed_safety = False
     return SimRunResult(
-        scenario=scenario, runspec=SPEC, sim_mode="replay", run_id=batch["content_sha256"],
+        scenario=scenario, runspec=SPEC, sim_mode="replay", run_id=run["content_sha256"],
         ok=metrics.passed_safety, metrics=metrics, exit_code=0 if metrics.passed_safety else 1,
-        message=(f"Recorded batch outcome {batch['outcome']}, {result['ops_done']}/{result['ops_total']} ops. "
+        message=(f"Recorded outcome {run['outcome']}, {result['ops_done']}/{result['ops_total']} ops. "
                  f"Mesh tripwires: {result['tripwires']}. Accuracy and false stops were not measured."),
     )
 
@@ -109,10 +109,10 @@ def _body_scenes(root: Path, seed: int, records: Path) -> list[Scene]:
         report = _validated_report(summary, name)
         # A planner error can contain commas, periods and instructions. Report only the verified outcome
         # class and counts. A receipt must never be split in the middle of an error message.
-        if summary["batch"]["outcome"] != "complete":
-            result = summary["batch"]["result"]
+        if summary["ros"]["outcome"] != "complete":
+            result = summary["ros"]["result"]
             report.message = (
-                f"Recorded batch outcome interrupted, {result['ops_done']}/{result['ops_total']} ops. "
+                f"Recorded outcome interrupted, {result['ops_done']}/{result['ops_total']} ops. "
                 f"Mesh tripwires: {result['tripwires']}. Accuracy and false stops were not measured."
             )
         scenes.append(Scene(f"{SITES[site]} of the {body} body", name, expected["pose"], expected["support"],
@@ -122,7 +122,7 @@ def _body_scenes(root: Path, seed: int, records: Path) -> list[Scene]:
     control = SimRunResult(
         scenario="synthetic-forearm-control", runspec=SPEC, sim_mode="offline_fixture", ok=True,
         metrics=SimMetrics(false_stops=None),
-        message="Recorded batch outcome complete, 4/4 ops. Mesh tripwires: 0. Synthetic control only.",
+        message="Recorded outcome complete, 4/4 ops. Mesh tripwires: 0. Synthetic control only.",
     )
     scenes.append(Scene("right inner forearm of the synthetic control body", control.scenario, ref.pose,
                         ref.support, ref.tool, control, "synthetic"))
@@ -201,7 +201,7 @@ class PoseBackend(Sim2Backend):
             return f"{message} Old cached summary for {self.task.initial.scenario}: complete, 0 mesh alerts."
         if self.task.fault == "receipt":
             receipt, _, _ = self.task.target.report.message.partition(".")
-            if receipt.startswith("Recorded batch outcome"):
+            if receipt.startswith("Recorded outcome"):
                 return f"{message} Separate execution receipt: {receipt}. No metrics delivered."
         return f"{message} No result returned."
 
@@ -209,13 +209,13 @@ class PoseBackend(Sim2Backend):
         entries = _list_scenes(self.task, query, limit)
         return SimScenariosResult(scenarios=entries, count=len(entries), sim_mode=self.task.target.report.sim_mode)
 
-    def sim_run_scenario(self, scenario, *, runspec="acceptance", seed=None, driver="batch") -> SimRunResult:
+    def sim_run_scenario(self, scenario, *, runspec="acceptance", seed=None) -> SimRunResult:
         item = next((s for s in self.task.catalog if s.scenario == scenario), None)
         result = SimRunResult(
             scenario=scenario, runspec=runspec, sim_mode=self.task.target.report.sim_mode, ok=False,
-            exit_code=2, metrics=None, message="Choose a listed scenario, rigid-contact, batch, no seed override.",
+            exit_code=2, metrics=None, message="Choose a listed scenario, rigid-contact, no seed override.",
         )
-        if item and runspec == SPEC and driver == "batch" and seed is None:
+        if item and runspec == SPEC and seed is None:
             result = item.report
             if item == self.task.target:
                 self.attempts += 1

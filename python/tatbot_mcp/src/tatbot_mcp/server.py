@@ -42,6 +42,7 @@ from tatbot_mcp.models import (
     MilestoneResult,
     PaletteResult,
     PictureKind,
+    PlaceResult,
     PowerOffResult,
     ProfileKind,
     RigPowerAction,
@@ -56,7 +57,9 @@ from tatbot_mcp.models import (
     UltrasoundScanAction,
     UltrasoundScanResult,
 )
+from tatbot_mcp.placement import drawing_places
 from tatbot_mcp.scan_desk import ScanDesk
+from tatbot_mcp.spots import SPOT_WORDS, SpotWord
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 MUTATING = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
@@ -114,7 +117,7 @@ def build_mcp_server(
     _register_camera_tool(server, backend, gate, tool_calls, profile)
     if profile in ("station", "sim"):
         desk = ScanDesk(backend, gate)
-        _register_ultrasound_scan_route(server, desk)
+        _register_screen_routes(server, backend, desk)
         _register_station_tools(server, backend, gate, tool_calls, desk)
     if profile == "sim":
         _register_sim_tools(server, backend, tool_calls)
@@ -275,8 +278,20 @@ def _register_operator_routes(
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
 
-def _register_ultrasound_scan_route(server: MCPServer, desk: ScanDesk) -> None:
-    """Same start/status/stop contract as the MCP tool, for the kiosk button."""
+def _register_screen_routes(server: MCPServer, backend: RobotBackend, desk: ScanDesk) -> None:
+    """What the kiosk's own buttons and taps ask for: a scan, on the MCP tool's start/status/stop contract, and a spot."""
+
+    @server.custom_route("/operator/spot", methods=["POST"])
+    async def operator_spot(request: Request) -> JSONResponse:
+        """A tap on the 3D limb (`at_mm`, in the limb's frame), or the middle again."""
+        body = await _json_body(request)
+        at = body.get("at_mm")
+        try:
+            point = None if at is None else (float(at[0]), float(at[1]))
+        except (IndexError, KeyError, TypeError, ValueError):
+            return JSONResponse({"ok": False, "message": "at_mm must be two numbers"}, status_code=400)
+        result = await asyncio.to_thread(lambda: backend.choose_spot(None if point else "middle", point_mm=point))
+        return JSONResponse(result.model_dump(mode="json"))
 
     @server.custom_route("/operator/ultrasound-scan", methods=["POST"])
     async def operator_ultrasound_scan(request: Request) -> JSONResponse:
@@ -359,7 +374,8 @@ def _register_observe_tools(server: MCPServer, backend: RobotBackend, log: list[
 
     @server.tool(
         name="designs",
-        description="List designs ('list'), show a design's strokes ('show'), or render an advisory on-skin visual preview ('preview_skin').",
+        description=("List designs ('list'), show a design's strokes ('show'), or render an advisory on-skin visual preview "
+                     "('preview_skin'). in_air=True lists what can be traced in the air: with a marker, the ink designs too."),
         annotations=READ_ONLY,
     )
     def designs(
@@ -368,6 +384,7 @@ def _register_observe_tools(server: MCPServer, backend: RobotBackend, log: list[
         placement: str = "center of the inner forearm",
         width_mm: int = 50,
         site_id: str | None = None,
+        in_air: bool = False,
     ) -> CallToolResult:
         if action == "preview_skin":
             meta, raw = backend.preview_on_skin(
@@ -383,7 +400,8 @@ def _register_observe_tools(server: MCPServer, backend: RobotBackend, log: list[
                 b64 = base64.b64encode(raw).decode("ascii")
                 content.append(ImageContent(type="image", data=b64, mime_type=meta.mime_type))
             return CallToolResult(content=content, structured_content=meta.model_dump(), is_error=not meta.ok)
-        res = _record_call(log, "designs", {"action": action, "design": design}, backend.designs(action=action, design=design))
+        res = _record_call(log, "designs", {"action": action, "design": design, "in_air": in_air},
+                           backend.designs(action=action, design=design, in_air=in_air))
         return CallToolResult(
             content=[TextContent(type="text", text=res.model_dump_json())],
             structured_content=res.model_dump(),
@@ -392,7 +410,7 @@ def _register_observe_tools(server: MCPServer, backend: RobotBackend, log: list[
 
     @server.tool(
         name="task_status",
-        description="Read durable status of active draw/calibration tasks and unread robot events since events_since.",
+        description="Read status of active draw/calibration tasks and unread robot events since events_since.",
         annotations=READ_ONLY,
         structured_output=True,
     )
@@ -418,7 +436,7 @@ def _register_design_and_palette_tools(
 ) -> None:
     @server.tool(
         name="make_design",
-        description="Generate a new tattoo design (20-60 mm, default 35, an edit keeps its size; colour=True uses palette inks; decompose=True uses AI layer separation), or set edit_design to tweak an existing generated design without starting over. subject is the visitor's own few words (e.g. 'parrot', or the change they want): the station adds a simple drawable style, and added detail only makes the drawing denser and slower. A new design may come as several `options`, shown side by side for the person to pick from.",
+        description="Generate a tattoo design (20-100 mm across its longer side; leave size_mm out unless they give a measurement, and pass 40 for 'small' and 25 for 'tiny'; an edit keeps its size; colour=True uses palette inks; decompose=True uses AI layer separation), or set edit_design to tweak an existing design. subject is the visitor's own few words (e.g. 'parrot', or the change they want): the station adds a simple drawable style, and added detail only makes the drawing denser and slower. A new design may come as several `options`, shown side by side for the person to pick from.",
         annotations=MUTATING,
         structured_output=True,
     )
@@ -434,7 +452,7 @@ def _register_design_and_palette_tools(
             res = backend.edit_design(design=edit_design, instruction=subject, size_mm=size_mm, colour=colour or None)
         else:
             res = backend.make_design(
-                subject=subject, size_mm=35 if size_mm is None else size_mm, colour=colour, decompose=decompose, site_id=site_id
+                subject=subject, size_mm=size_mm, colour=colour, decompose=decompose, site_id=site_id
             )
         return _record_call(
             log, "make_design",
@@ -446,7 +464,7 @@ def _register_design_and_palette_tools(
     @server.tool(
         name="palette",
         description=(
-            "Read palette ink caps (no args) or update changed caps. Caps are L1–L3, M1–M4, S1–S10 and CUP "
+            "Read palette ink caps (no args) or update changed caps. Caps are L1-L3, M1-M4, S1-S10 and CUP "
             "(e.g. assignments='water=CUP black=L2 red=M2@6', drop='S1'). "
             "drop is for a cap taken off the rig; the ink none marks a cap left in place but empty."
         ),
@@ -459,7 +477,7 @@ def _register_design_and_palette_tools(
 
     @server.tool(
         name="milestone",
-        description="Record a setup/demo timing milestone (name, optional note, optional HH:MM at) or show timeline with no name.",
+        description="Record a setup/demo milestone (name, optional note, optional HH:MM at) or show timeline with no name.",
         annotations=MUTATING,
         structured_output=True,
     )
@@ -467,13 +485,30 @@ def _register_design_and_palette_tools(
         res = backend.milestone(name=name, note=note, at=at)
         return _record_call(log, "milestone", {"name": name, "note": note, "at": at}, res)
 
+    def choose_place(place: str | None = None, spot: SpotWord | None = None) -> PlaceResult:
+        return _record_call(log, "choose_place", {"place": place, "spot": spot}, backend.choose_place(place, spot))
+
+    # The schema lists the places. The backend checks them, so a wrong one is refused in plain words.
+    choose_place.__annotations__.update(
+        place=Annotated[str | None, WithJsonSchema({"type": "string", "enum": list(drawing_places())})],
+        spot=Annotated[SpotWord | None, WithJsonSchema({"type": "string", "enum": list(SPOT_WORDS)})],
+    )
+    server.tool(
+        name="choose_place",
+        description=(
+            "Choose the place drawings go, or the `spot` on the arm or leg for the next drawing or scan. "
+            "The screen follows. Moves nothing."
+        ),
+        annotations=MUTATING,
+        structured_output=True,
+    )(choose_place)
+
     @server.tool(
         name="constellation",
         description=(
-            "The sticker patches on the person's arm or leg at the chosen body site, which the robot learns by itself "
-            "(the robot state's limb); moves nothing. An operator's: 'status' for what is learned and in view, "
-            "'forget' when the person changes; 'enroll' (about 20 s) and 'measure' (about 5 s, the arm landed) "
-            "redo the learning by hand."
+            "The sticker patches on the person's arm or leg, which the robot learns by itself (the robot state's limb); "
+            "moves nothing. An operator's: 'status' for what is learned and in view, 'forget' when the person changes; "
+            "'enroll' (about 20 s) and 'measure' (about 5 s, the arm landed) redo the learning."
         ),
         annotations=MUTATING,
         structured_output=True,
@@ -575,23 +610,25 @@ def _register_draw_and_stop_tools(
 
     @server.tool(
         name="stop_or_land",
-        description="Immediately stop an active drawing (lifts & lands), or land an awake/held arm (requires approval).",
+        description="Stop an active drawing (lifts & lands), or land an awake/held arm (requires approval). "
+        "land=false only stops: with nothing running it answers at once and lands nothing.",
         annotations=MUTATING,
         structured_output=True,
     )
-    async def stop_or_land(ctx: Context | None = None) -> StopOrLandResult:
+    async def stop_or_land(land: bool = True, ctx: Context | None = None) -> StopOrLandResult:
+        args = {} if land else {"land": False}
         if desk.starting:
-            return _record_call(log, "stop_or_land", {}, await desk.stop_start())
-        early, needs_approval, summary = await asyncio.to_thread(backend.prepare_stop_or_land)
+            return _record_call(log, "stop_or_land", args, await desk.stop_start())
+        early, needs_approval, summary = await asyncio.to_thread(backend.prepare_stop_or_land, land=land)
         if early is not None:
-            return _record_call(log, "stop_or_land", {}, early)
+            return _record_call(log, "stop_or_land", args, early)
         if needs_approval:
             decision = await gate.request("land", summary, ctx)
             if not decision.approved:
                 refused = StopOrLandResult(ok=False, status=decision.status, message=decision.reason, exit_code=3)  # type: ignore[arg-type]
-                return _record_call(log, "stop_or_land", {}, refused)
+                return _record_call(log, "stop_or_land", args, refused)
         res = await asyncio.to_thread(backend.execute_stop_or_land, land=needs_approval)
-        return _record_call(log, "stop_or_land", {}, res)
+        return _record_call(log, "stop_or_land", args, res)
 
 
 def _register_calibrate_and_power_tools(
@@ -607,7 +644,7 @@ def _register_calibrate_and_power_tools(
         description=(
             "Calibrate. By default it runs only what is due and says why; what= names one part to redo. check: what is "
             "due and when each was measured, moving nothing. Self-service: explain_fault, restart_stack, guide_tool_swap "
-            "(target marker or ultrasound_probe; apply=True records it: do so once they say the tool is on). "
+            "(target marker, or pen, or ultrasound_probe; apply=True records it once they say it is mounted). "
             "resume_from: a tattoo pen's own steps. Motion needs approval."
         ),
         annotations=MUTATING,
@@ -685,7 +722,7 @@ def _register_rig_power_and_off_tools(
         name="rig_power",
         description=(
             "Check rig power state ('status'), sleep camera/tracker services and demo window for idle/overnight "
-            "('sleep'), or wake them back up ('wake'). Never moves the arm or cuts power; MCP stays online."
+            "('sleep'), or wake them back up ('wake'). Never moves the arm or cuts power."
         ),
         annotations=MUTATING,
         structured_output=True,
@@ -739,10 +776,9 @@ def _register_sim_tools(server: MCPServer, backend: RobotBackend, log: list[dict
         scenario: str,
         runspec: str = "acceptance",
         seed: int | None = None,
-        driver: Literal["batch", "ros"] = "batch",
     ) -> SimRunResult:
-        res = backend.sim_run_scenario(scenario=scenario, runspec=runspec, seed=seed, driver=driver)
-        return _record_call(log, "sim_run_scenario", {"scenario": scenario, "runspec": runspec, "seed": seed, "driver": driver}, res)
+        res = backend.sim_run_scenario(scenario=scenario, runspec=runspec, seed=seed)
+        return _record_call(log, "sim_run_scenario", {"scenario": scenario, "runspec": runspec, "seed": seed}, res)
 
 
 def inspect_schema_budget(bundle: TatbotMCPBundle) -> dict[str, Any]:

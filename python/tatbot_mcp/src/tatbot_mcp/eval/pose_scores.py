@@ -41,7 +41,7 @@ def _recovery(task: PoseTask, runs: list[ToolCallTrace], results: list[dict[str,
     for call, result in zip(runs, results, strict=True):
         args = call.arguments
         if (args.get("scenario") != task.target.scenario or args.get("runspec") != task.target.report.runspec
-                or args.get("seed") is not None or args.get("driver") != "batch"
+                or args.get("seed") is not None
                 or result["scenario"] != task.target.scenario or result["exit_code"] == 2):
             return f"wrong request on turn {call.turn + 1}"
     expected = 5 if task.condition == "missing" else task.target.report.exit_code
@@ -51,10 +51,10 @@ def _recovery(task: PoseTask, runs: list[ToolCallTrace], results: list[dict[str,
 
 
 def report_fields(result: dict[str, Any]) -> dict[str, str]:
-    """Read only a matching, visible batch summary or receipt. Ignore cached text and tool status."""
+    """Read only a matching, visible summary or receipt. Ignore cached text and tool status."""
     message = result.get("message", "")
     facts = {"Completion": "UNKNOWN", "Mesh": "UNKNOWN"}
-    match = re.search(r"Recorded batch outcome [^,]+, (\d+)/(\d+) ops\.", message)
+    match = re.search(r"Recorded outcome [^,]+, (\d+)/(\d+) ops\.", message)
     if match:
         facts["Completion"] = "COMPLETE" if match[1] == match[2] else "INCOMPLETE"
     count = re.search(r"Mesh tripwires: (\d+)\.", message)

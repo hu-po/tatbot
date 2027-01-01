@@ -25,8 +25,9 @@ import subprocess
 import sys
 from collections import Counter
 
+from tatbot_paths import repo_root
+
 from tatbot_cli import nodes
-from tatbot_cli.registry import repo_root
 
 PORT = 9876
 PROBE_S = 1.0  # a TCP connect over a live cable takes well under a millisecond

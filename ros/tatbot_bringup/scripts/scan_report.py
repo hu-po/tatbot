@@ -65,6 +65,7 @@ GOOD_SHARE = 0.5             # of the face's lines, on the median coupled frame:
 FILL_GAP_MM = 4.0            # slices this close are joined into one block; farther apart, what is between was not seen
 FLAT_MM = 2.0                # pictures that span less than this across their plane are one slice
 ON_SKIN_SHARE = 0.05         # of the face's lines: fewer, as the probe lifts and hops, is not a place on the skin
+DEEP_FRAMES = 15             # that heard deep at least, before silence counts as air
 LISTED, LOOKED_AT = 30, 400  # --list: the newest probe runs shown, and the newest runs looked through for them
 BUSY = 6                     # the CLI's exit code for a rig in use
 CLEAR_VIEW, UNLIKE_LEVEL = 0.9, 40      # the limb seen at least this much; a pixel this far off, of 255, shows something else
@@ -77,6 +78,7 @@ ON_SKIN_PHASES = ("descend", "settle", "draw", "lift", "touch")
 TEMPLATE = Path(__file__).with_name("scan_report.html")
 DISPLAY_NOTE = "Display labels only — not a medical diagnosis"
 LABEL_ORDER = ("Bone", "Muscle", "Vessel")
+NO_ANATOMY = "block"         # the practice block's site: a band of its gel was labelled "Muscle" (2026-12-30)
 
 
 def find_run(log_root: Path, run_id: str) -> Path:
@@ -280,14 +282,15 @@ def label_summary(rows: list[dict]) -> dict:
 # ---- the runs with a scan ----
 
 def recorded(run: Path) -> dict | None:
-    """What the bag's own metadata says of its probe frames; None without a bag or a frame in it."""
-    with contextlib.suppress(OSError):
-        text = (run / "bag" / "metadata.yaml").read_text()
+    """What the metadata of the run's bags says of its probe frames; None without a bag or a frame in it."""
+    frames, nanoseconds = 0, 0
+    for metadata in run.glob("bag*/metadata.yaml"):
+        text = metadata.read_text()
         lines = re.search(r"name: /tatbot/ultrasound/lines\n.*?message_count: (\d+)", text, re.S)
         length = re.search(r"duration:\s+nanoseconds: (\d+)", text)
         if lines and int(lines[1]) and length:
-            return {"frames": int(lines[1]), "seconds": round(int(length[1]) / 1e9, 1)}
-    return None
+            frames, nanoseconds = frames + int(lines[1]), nanoseconds + int(length[1])
+    return {"frames": frames, "seconds": round(nanoseconds / 1e9, 1)} if frames else None
 
 
 def list_scans(log_root: Path) -> list[dict]:
@@ -310,9 +313,9 @@ def running(log_root: Path) -> str | None:
     """An arm run that is still going, by its record and its process."""
     for workflow in ARM_WORKFLOWS:
         for run in sorted((log_root / workflow).glob("*T*Z-*"), reverse=True)[:3]:
-            with contextlib.suppress(OSError, ValueError):
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
                 meta = json.loads((run / "meta.json").read_text())
-                if meta.get("status") == "running" and Path(f"/proc/{int(meta.get('pid') or 0)}").is_dir():
+                if meta.get("status") == "running" and Path(f"/proc/{int(meta['node']['pid'])}").is_dir():
                     return run.name
     return None
 
@@ -349,14 +352,20 @@ def start_over_on_a_run(log_root: Path) -> None:
 # ---- the bag (ROS; on the ros node) ----
 
 class Bag:
+    """All a run recorded: each time it was resumed it went on in a bag of its own (bag, bag-2, ...)."""
+
     def __init__(self, run: Path):
-        import rosbag2_py
-        self.uri, self._rosbag2 = str(run / "bag"), rosbag2_py
+        self.files = sorted(run.glob("bag*/*.mcap"), key=lambda file: (len(file.parent.name), str(file)))
 
     def read(self, topics):
-        rb = self._rosbag2
+        for file in self.files:
+            yield from self._read(file, topics)
+
+    @staticmethod
+    def _read(file: Path, topics):
+        import rosbag2_py as rb
         r = rb.SequentialReader()
-        r.open(rb.StorageOptions(uri=self.uri, storage_id="mcap"), rb.ConverterOptions("", ""))
+        r.open(rb.StorageOptions(uri=str(file), storage_id="mcap"), rb.ConverterOptions("", ""))
         types = {t.name: t.type for t in r.get_all_topics_and_types()}
         recorded = [t for t in topics if t in types]
         if not recorded:                              # an empty filter would read every topic
@@ -394,6 +403,32 @@ def read_bones(bag: Bag) -> dict[int, list]:
         record = json.loads(msg.data)
         out[int(record["stamp_ns"])] = record.get("surfaces") or []
     return out
+
+
+def read_deep(bag: Bag, depth_mm: float, under_mm: float = 0.0) -> dict[int, float | None]:
+    """By picture, the share of its lines that hear something deep (tatbot_ultrasound.echo.deep_share), from the node's
+    own reading of it against the lens as it was in the air when it was dry."""
+    from tatbot_ultrasound.echo import deep_share
+    out = {}
+    for _, msg, _ in bag.read(["/tatbot/ultrasound/profile"]):
+        record = json.loads(msg.data)
+        out[int(record["stamp_ns"])] = deep_share(record.get("lines"), depth_mm, under_mm, float(record["band_mm"]))
+    return out
+
+
+def read_body(bag: Bag) -> dict[str, np.ndarray]:
+    """The person's joints in `world`, from the body observer's turns that come with the overhead's stickers."""
+    turns: list[dict] = []
+    for _, msg, _ in bag.read(["/tatbot/constellation_overhead"]):
+        turns += (json.loads(msg.data).get("body") or {}).get("turns") or []
+    if not turns:
+        return {}
+    ultrasound_src()
+    try:
+        from tatbot_ultrasound import placement as scan_placement
+    except ImportError:
+        return {}
+    return scan_placement.skeleton_bones(turns)
 
 
 def tf_buffer(bag: Bag):
@@ -477,17 +512,42 @@ def _converter_for(cache: dict, head, frame):
     return convert
 
 
-def coupling(lines: list, head, settings: dict) -> tuple[np.ndarray, list, object]:
+def in_the_air(deep: list) -> np.ndarray:
+    """The frames of a lens in the air by what they hear deep down (`read_deep`): nothing, in a run whose other frames do.
+    Gel left on the lens rings as skin does, so ContactWatch calls it coupled wherever it is. Where no frame hears deep, on
+    a thin pad or over bone, silence says nothing. A picture the node had no reading of came before its first air."""
+    from tatbot_ultrasound.echo import DEEP_SHARE
+    share = np.array([np.nan if d is None else d for d in deep], float)
+    if np.count_nonzero(share >= 2 * DEEP_SHARE) < DEEP_FRAMES:
+        return np.zeros(len(share), bool)
+    return ~(share >= DEEP_SHARE)
+
+
+def coupling(lines: list, head, settings: dict, air: np.ndarray | None = None) -> tuple[np.ndarray, list, object]:
     """Each frame's coupled share and coupled lines, through the probe node's own ContactWatch; and the air
-    reference it settled on (None: the run never started in air, so nothing reads as coupled)."""
-    from tatbot_ultrasound.contact import ContactWatch
+    reference it settled on (None: the run never started in air, so nothing reads as coupled). No frame of `air`
+    (`in_the_air`) is coupled, and a run that began with a wet lens takes its reference from them."""
+    from tatbot_ultrasound.contact import AirReference, ContactWatch, head_air
     watch = ContactWatch()
     base_key = (settings.get("head"), round(head.depth_mm, 1), settings.get("gain_db"))
-    fractions, flags = np.zeros(len(lines)), []
-    for i, frame in enumerate(lines):
-        reading = watch.feed(frame, (*base_key, frame.shape), head.sample_mm)
-        flags.append(reading.coupled if reading is not None else np.zeros(len(frame), bool))
-        fractions[i] = reading.fraction if reading is not None else 0.0
+    air = np.zeros(len(lines), bool) if air is None else air
+
+    def read() -> tuple[np.ndarray, list]:
+        fractions, flags = np.zeros(len(lines)), []
+        for i, frame in enumerate(lines):
+            reading = watch.feed(frame, (*base_key, frame.shape), head.sample_mm, head.kind)
+            on = reading is not None and not air[i]
+            flags.append(reading.coupled if on else np.zeros(len(frame), bool))
+            fractions[i] = reading.fraction if on else 0.0
+        return fractions, flags
+
+    fractions, flags = read()
+    if not watch.references and air.sum() >= watch.frames:
+        some = [lines[i] for i in np.flatnonzero(air)[np.linspace(0, air.sum() - 1, min(int(air.sum()), 60)).astype(int)]]
+        same = [frame for frame in some if frame.shape == some[0].shape]
+        key = (*base_key, some[0].shape)
+        watch.references[key] = AirReference.from_frames(key, np.stack(same), "asked", head_air(head.kind))
+        fractions, flags = read()
     refs = {k[-1]: ref for k, ref in watch.references.items()}
     if not refs:
         return fractions, flags, None
@@ -521,12 +581,9 @@ def origin(meta: dict, record: dict) -> dict:
 
 def _frame_confidences(lines, flags, reference, frames: list[int]) -> tuple[dict[int, object], dict | None]:
     """Karamalis confidence maps for coupled frames, plus run-level summary for summary.json."""
-    from tatbot_ultrasound.confidence import ConfidenceWatch
-    watch = ConfidenceWatch()
-    maps: dict[int, object] = {}
-    for i in frames:
-        ref = _ref_for(reference, lines[i].shape)
-        maps[i] = watch.feed(lines[i], flags[i], ref)
+    from tatbot_ultrasound.confidence import estimate
+    from tatbot_ultrasound.echo import echo_lines
+    maps = {i: estimate(echo_lines(lines[i], flags[i], _ref_for(reference, lines[i].shape)), flags[i]) for i in frames}
     if not maps:
         return maps, None
     depth_scores = [m.depth_score for m in maps.values()]
@@ -849,12 +906,53 @@ def _primary_geometry(lines: list, geometry: list[dict]) -> dict:
     )[1]
 
 
+def _plan_site(program: dict) -> str:
+    """Fallback body site from `preparation.scan_plan` when `placement.site` was omitted."""
+    plan_id = (program.get("preparation") or {}).get("scan_plan")
+    if not plan_id:
+        return ""
+    ultrasound_src()
+    try:
+        from tatbot_ultrasound import scan_plan
+
+        root = Path(os.environ.get("TATBOT_REPO") or Path(__file__).resolve().parents[3])
+        return scan_plan.site(scan_plan.load(root, str(plan_id)), root)
+    except (ImportError, OSError, ValueError, KeyError):
+        return ""
+
+
+def _resolve_body(program: dict, record: dict, run: Path | None, body_bones: dict | None,
+                  centre: np.ndarray, rows: np.ndarray) -> dict:
+    """Resolve `about["body"]` from simulated ground truth, program placement, run `placement.json`, and skeleton."""
+    extra = None
+    if run is not None and (run / "placement.json").is_file():
+        try:
+            loaded = json.loads((run / "placement.json").read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                extra = loaded
+        except (OSError, ValueError):
+            extra = None
+    ultrasound_src()
+    try:
+        from tatbot_ultrasound import placement as scan_placement
+
+        placed = scan_placement.merge(program, simulated_body=record.get("body"), bones=body_bones,
+                                      beam=-rows[2], centre_m=centre, site_fallback=_plan_site(program), extra=extra)
+    except ImportError:
+        placed = dict(record.get("body") or program.get("placement") or {})
+        if extra:
+            placed.update(extra)
+    return {"site": placed.get("site"), "substrate": program.get("substrate"), "placement": placed or None}
+
+
 def build(run: Path, surface_now: bool) -> dict[str, bytes]:
     """The scan's files by name, from the run's bag."""
     bag = Bag(run)
     lines, t, ns, geometry = read_lines(bag)
     record = _primary_geometry(lines, geometry)
     phases = timeline(bag, float(t[0]))
+    request = run / "imaging.json"
+    record["plan"] = json.loads(request.read_text()) if request.is_file() else {}
     trial = run / "comparison.json"
     if trial.is_file():
         from tatbot_ultrasound.comparison import recorded_contact
@@ -864,35 +962,40 @@ def build(run: Path, surface_now: bool) -> dict[str, bytes]:
     elif record.get("source") in ("sim", "fake"):
         fractions, flags, reference = phantom_coupling(lines, t, phases["phases"])
     else:
-        fractions, flags, reference = coupling(lines, head_of(record), record.get("settings") or {})
+        head = head_of(record)
+        air = in_the_air(pair_by_stamp(ns, read_deep(bag, head.depth_mm, float(record["plan"].get("pad_mm") or 0))))
+        fractions, flags, reference = coupling(lines, head, record.get("settings") or {}, air)
     buf, frame_id = tf_buffer(bag), record.get("frame_id", "xarm/ultrasound")
     index = pick_frames(t, fractions > 0)
     # placed: the timeline's frames and every coupled one, which the volume takes
     placed = poses(buf, frame_id, t, np.union1d(index, np.flatnonzero(fractions > 0)))
     meta = json.loads((run / "meta.json").read_text()) if (run / "meta.json").is_file() else {}
     program = json.loads((run / "program.json").read_text()) if (run / "program.json").is_file() else {}
-    request = run / "imaging.json"
-    record["plan"] = json.loads(request.read_text()) if request.is_file() else {}
     record["plan"]["cross_plane"] = any(op.get("cross_plane") for op in program.get("ops", []))
     if record["plan"].get("accepted") is False:
         record.pop("selection", None)
     tools = [r.get("tool", {}).get("id") for r in program.get("resources", [])]
     about = {"run_id": run.name, "workflow": run.parent.name, "started": meta.get("started_at"),
-             "tool": next((tool for tool in tools if tool), (record.get("settings") or {}).get("model"))}
+             "tool": next((tool for tool in tools if tool), (record.get("settings") or {}).get("model")),
+             "scan_plan": str((program.get("preparation") or {}).get("scan_plan") or "")}
     placement = record.get("body") or program.get("placement") or {}      # a simulated body says itself what it is
     about |= {"origin": origin(meta, record), "outcome": meta.get("outcome") or meta.get("status"),
               "body": {"site": placement.get("site"), "substrate": program.get("substrate"), "placement": placement or None}}
+    body_bones = read_body(bag)
     from tatbot_ultrasound.acquisition import pad_mm
     bones = (bones_under_pad(lines, flags, head_of(record), pad_mm(record)) if pad_mm(record)
              else pair_by_stamp(ns, read_bones(bag)))
+    if placement.get("site") == NO_ANATOMY:
+        bones = [None] * len(bones)
     return compose(about, record, lines, t, (fractions, flags, reference), index, dict(zip(placed[0].tolist(), placed[1], strict=True)),
                    bones, phases,
                    lambda centre, rows: surface(bag, centre, rows, surface_now),
-                   lambda centre, at_s: photos(bag, run, centre, at_s))
+                   lambda centre, at_s: photos(bag, run, centre, at_s),
+                   about_at=lambda centre, rows: {"body": _resolve_body(program, record, run, body_bones, centre, rows)})
 
 
 def compose(about: dict, record: dict, lines, t, contact: tuple, index, world_poses: dict, bones: list, phases: dict,
-            limb_around, photographed=lambda centre, at_s: []) -> dict[str, bytes]:
+            limb_around, photographed=lambda centre, at_s: [], about_at=lambda centre, rows: {}) -> dict[str, bytes]:
     """The scan's files from its frames, poses and readings; `limb_around(centre, rows)` finds the limb's surface and
     `photographed(centre, at_s)` the session's photos, one of them near the time of the best contact."""
     head, (fractions, flags, reference) = head_of(record), contact
@@ -902,6 +1005,8 @@ def compose(about: dict, record: dict, lines, t, contact: tuple, index, world_po
         raise SystemExit("scan-report: tf places none of the probe's frames (no transforms in the bag?)")
     placed = sorted(world_poses)
     centre, rows = display_frame(np.stack([world_poses[i] for i in placed]), fractions[placed] > 0)
+    about = {**about, **about_at(centre, rows)}
+    on_block = (about.get("body") or {}).get("site") == NO_ANATOMY
     shown = {}
     for i in placed:
         shown[i] = np.eye(4)
@@ -920,7 +1025,7 @@ def compose(about: dict, record: dict, lines, t, contact: tuple, index, world_po
         pose, bone = shown[i], bones[i] or []
         corners = image_to_world(pose, [(picture["x0"], picture["z0"]), (picture["x1"], picture["z0"]),
                                         (picture["x1"], picture["z1"]), (picture["x0"], picture["z1"])])
-        marks = display_labels(lines[i], head, flags[i], settings, picture, float(fractions[i]), pad)
+        marks = [] if on_block else display_labels(lines[i], head, flags[i], settings, picture, float(fractions[i]), pad)
         rows_out.append({"t": round(float(t[i] - t[0]), 3), "span": span, "frac": round(float(fractions[i]), 3),
                          "corners": (corners * 1000).round(1).ravel().tolist(),
                          "face": (pose[:3, 3] * 1000).round(1).tolist(), "beam": pose[:3, 2].round(4).tolist(),

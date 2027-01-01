@@ -110,7 +110,7 @@ def depth(shots, end_px, cone_px, about_m: float) -> float | None:
     gauge._points reads them): each frame's line through the pen's depth BACK_PX back from its end, taken at the end,
     and the frames' median. Only depth within NEAR_M of `about_m` (the fit's) is the pen's: past its edge a pixel reads
     the background, centimetres on. None when fewer than MIN_FRAMES show the pen."""
-    from tatbot_session import gauge
+    from tatbot_calib import gauge
 
     end_px, cone_px = np.asarray(end_px, float), np.asarray(cone_px, float)
     back = (cone_px - end_px) / np.linalg.norm(cone_px - end_px)
@@ -128,14 +128,6 @@ def depth(shots, end_px, cone_px, about_m: float) -> float | None:
         near = [np.median(points[on_pen][steps == a, 2]) for a in at]
         ends.append(float(np.polyval(np.polyfit(at, near, 1), 0.0)))
     return float(np.median(ends)) if len(ends) >= MIN_FRAMES else None
-
-
-def image(points_cam, k, dist) -> np.ndarray:
-    """Camera-frame points' pixels through the colour stream's intrinsics."""
-    import cv2
-
-    pts = np.asarray(points_cam, float).reshape(-1, 1, 3)
-    return cv2.projectPoints(pts, np.zeros(3), np.zeros(3), np.asarray(k, float), np.asarray(dist, float))[0].reshape(-1, 2)
 
 
 def point(pixel, k, dist, depth_m: float) -> np.ndarray:

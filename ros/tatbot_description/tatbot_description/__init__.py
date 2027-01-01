@@ -4,8 +4,7 @@
 urdf/xarm7.urdf, `<arm>/tcp` from config/workspace.yaml as the ROS owner fits it
 (scripts/lib/cartridge_fit.py: its cartridge and tip over git's, the tool block rendered from them), and the
 fixed `world -> <arm>/base_link` joints from the adopted registrations) is plain ElementTree. Only
-the `<ros2_control>` blocks (hardware != None) run xacro, through the `xacro` Python module, on
-urdf/ros2_control.xacro. tatbot_motion calls it with hardware=None; stack.launch.py with a hardware.
+the `<ros2_control>` blocks (hardware != None) use xacro, on urdf/ros2_control.xacro. tatbot_motion calls it with hardware=None; stack.launch.py with a hardware.
 """
 from __future__ import annotations
 
@@ -272,6 +271,10 @@ def hardware_params(repo: str | Path | None, arm: str, stack: dict, hardware: st
         params["fake_page_z"] = float(stack["page"]["fixed"][arm]["xyz"][2])
         if fake.get("page_stiffness_n_m"):
             params["fake_page_stiffness_n_m"] = float(fake["page_stiffness_n_m"])
+        if fake.get("page_sinks_m_s"):   # a job's: from this unix time on
+            params.update(fake_page_sinks_m_s=float(fake["page_sinks_m_s"]), fake_page_sinks_from=float(fake["page_sinks_from"]))
+        if "friction_nm" in fake:   # another arm's than the xArm's own (tatbot_hardware backend.hpp): 0 for none
+            params.update(fake_friction_nm=float(fake["friction_nm"]), fake_friction_rad_s=float(fake.get("friction_rad_s", 0.0)))
     if hardware == "sim":
         params.update(sim_endpoint=str(sim["endpoint"]), sim_keepalive_s=float(sim.get("keepalive_s", 0.1)),
                       sim_reply_timeout_s=float(sim.get("reply_timeout_s", 30.0)))
@@ -353,14 +356,12 @@ def ros2_control_xml(repo: str | Path | None, arm: str, hardware: str, stack: di
     """One arm's `<ros2_control>` element, rendered from urdf/ros2_control.xacro by the xacro module."""
     import xacro
 
-    initial = []
-    if hardware == "mock":  # GenericSystem starts where the real arm rests
-        initial = [repr(float(v)) for v in rest_positions(repo, arm)]
+    initial = rest_positions(repo, arm) if hardware == "mock" else ()   # GenericSystem starts where the real arm rests
     mappings = {
         "arm": arm,
         "hardware": hardware,
         "joints": " ".join(names.joint_names(arm)),
-        "initial": " ".join(initial),
+        "initial": " ".join(repr(float(v)) for v in initial),
         "safety_states": " ".join(names.SAFETY_STATE_INTERFACES),
         "safety_commands": " ".join(names.SAFETY_COMMAND_INTERFACES),
         "params": ";".join(f"{k}={v}" for k, v in hardware_params(repo, arm, stack, hardware).items()),

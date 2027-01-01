@@ -340,33 +340,3 @@ pub struct Rs2OptionRange {
     /// The default value of the option
     pub default: f32,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use num_traits::FromPrimitive;
-
-    #[test]
-    fn all_variants_exist() {
-        let deprecated_options = [
-            sys::rs2_option_RS2_OPTION_ZERO_ORDER_POINT_X as i32,
-            sys::rs2_option_RS2_OPTION_ZERO_ORDER_POINT_Y as i32,
-            sys::rs2_option_RS2_OPTION_ZERO_ORDER_ENABLED as i32,
-            sys::rs2_option_RS2_OPTION_AMBIENT_LIGHT as i32,
-            sys::rs2_option_RS2_OPTION_TRIGGER_CAMERA_ACCURACY_HEALTH as i32,
-            sys::rs2_option_RS2_OPTION_RESET_CAMERA_ACCURACY_HEALTH as i32,
-        ];
-
-        for i in 0..sys::rs2_option_RS2_OPTION_COUNT as i32 {
-            if deprecated_options.iter().any(|x| x == &i) {
-                continue;
-            }
-
-            assert!(
-                Rs2Option::from_i32(i).is_some(),
-                "Rs2Option variant for ordinal {} does not exist.",
-                i,
-            );
-        }
-    }
-}

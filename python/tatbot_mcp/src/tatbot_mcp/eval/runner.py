@@ -32,7 +32,7 @@ from tatbot_mcp.eval.evaluator import EpisodeGrade, EpisodeTrace, ToolCallTrace,
 from tatbot_mcp.eval.guidance import GuidanceCase
 from tatbot_mcp.eval.guidance_review import GUIDE, review_server
 from tatbot_mcp.eval.poses import CONDITIONS, PoseBackend, Scene
-from tatbot_mcp.eval.scans import LostAckBackend
+from tatbot_mcp.eval.scans import LostAckBackend, ProbeComesOnBackend
 from tatbot_mcp.eval.sim_scans import SimScanBackend
 from tatbot_mcp.eval.visits import VisitCase, Visitor, sim_visit
 from tatbot_mcp.server import build_mcp_server, operator_guide
@@ -137,6 +137,8 @@ def _build_case_backend(case: EvalCase, repo_root: Path) -> MockBackend:
                       scan_by_reads=False)
         if case.scan_task.lost_ack:
             return LostAckBackend(kind="real", **kwargs)
+        if case.scan_task.comes_on:
+            return ProbeComesOnBackend(kind="real", **kwargs)
     if case.pose_task:
         return PoseBackend(repo_root=repo_root, task=case.pose_task, **kwargs)
     if case.backend == "sim2":

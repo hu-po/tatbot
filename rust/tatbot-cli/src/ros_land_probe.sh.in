@@ -1,0 +1,7 @@
+
+{unit_up} || exit 0
+echo "args=$(sed -n 's/^TATBOT_ROS_ARGS=//p' {root}/stack.env 2>/dev/null)"
+echo "effective=$(sed -n 's/^TATBOT_ROS_EFFECTIVE=//p' {root}/stack.env 2>/dev/null)"
+lock=unknown; held=$(lslocks -n -u -o PATH 2>/dev/null) && {{ echo "$held" | grep -qx {driver_lock} && lock=held || lock=free; }}
+echo "driver_lock=$lock"
+{client_status}

@@ -1,7 +1,7 @@
 {
   "//": "The rig's lamps and what they show (docs/lights.md), read by scripts/lib/tatbot_light_rules.py. `tatbot light` drives each lamp from the node holding its `role` in config/nodes.json: a USB lamp from the node its cable is on, a Bluetooth lamp from one within radio range. A lamp's `white` is what `tatbot light on` sets when no brightness or colour is stated, so the cameras see the same light every time.",
   "//looks": "`looks`: a look is a tone (the lamp's own white, a white by kelvin, a colour by hue in degrees and sat in percent, or dark; brightness in percent) and the pattern that plays it. scripts/lib/tatbot_light_looks.py lists the patterns and their fields; `tatbot light looks` prints these.",
-  "//rules": "A lamp's `rules`: the first rule whose `when` holds shows its look, and none means dark. scripts/lib/tatbot_light_rules.py lists the conditions, and `tatbot light explain` says which rule wins for a set of facts. The light service on the lamp's node (scripts/lib/tatbot_light_service.py, listening on `service.port` on 127.0.0.1) plays them over the facts the drawing session reports (ros/tatbot_session/tatbot_session/light.py) and the ones it reads itself. The `claims` rule marks where a look claimed with `tatbot light on|off|show` sits among them. A lamp without rules is one shot: it shows what `tatbot light` last set.",
+  "//rules": "A lamp's `rules`: the first rule whose `when` holds shows its look, and none means dark. scripts/lib/tatbot_light_rules.py lists the conditions, and `tatbot light explain` says which rule wins for a set of facts. The light service on the lamp's node (scripts/lib/tatbot_light_service.py, listening on `service.port` on 127.0.0.1) plays them over the facts the drawing session reports and the ones it reads itself. The `claims` rule marks where a look claimed with `tatbot light on|off|show` sits among them. A lamp without rules is one shot: it shows what `tatbot light` last set.",
   "//faults": "A stop shows why. A latch flashes its reason's number (SafetyState.LATCH_*: 1 e-stop, 2 e-stop silent, 4 stall, 5 over-velocity, 6 tip lag, 7 probe, 9 deactivated, 10 step refused, 11 snag), tens long and units short, so 11 is one long flash and one short. A controller error, latched or not, is a short flash every 0.8 s. Any other stop is the steady red. Every flash here is slower than three a second. `hot` takes the work light from amber to red as the hottest motor goes from 40 to 55 C: two weeks of flight logs never read past 39.",
   "//white": "The end-effector lamp's white is 10%, measured on the rig with a pale silicone forearm (2026-12-12). At 50% the lamp saturated 37 to 51% of the skin in the wrist camera and its stereo depth put skin up to 20 mm behind the surface, which two of four set-up holds carried into the fitted field; at 10% the same holds lay 0.5 to 2.1 mm off the field. The overhead camera also read the constellation stickers under the lamp in every sample at 10%, in 9 of 20 at 25% and in none at 40% or 50%.",
   "//timezone": "`timezone`, an IANA name, is the zone the `hour` fact is read in: the rig's own, whichever clock the node that drives the lamp keeps. Left out, it is that node's clock.",
@@ -15,7 +15,6 @@
       "white": {"brightness": 10, "kelvin": 5600},
       "where": "on the xArm's end-effector, lighting the wrist cameras' view",
       "rules": [
-        {"layer": "reading", "when": {"fact": "reading"}, "show": "white"},
         {"layer": "fault", "when": {"all": [{"fact": "stopped", "is": "controller_error"}, {"fact": "goal", "within_s": 60}]}, "show": "controller"},
         {"layer": "fault", "when": {"all": [{"fact": "latch_reason", "above": 0}, {"fact": "goal", "within_s": 60}]}, "show": "latch"},
         {"layer": "fault", "when": {"all": [{"fact": "stopped"}, {"fact": "goal", "within_s": 60}]}, "show": "stopped"},
@@ -32,7 +31,7 @@
       "model": "litra-glow",
       "role": "station",
       "white": {"brightness": 40, "kelvin": 5600},
-      "where": "on top of the station touchscreen"
+      "where": "at the station"
     }
   },
   "looks": {

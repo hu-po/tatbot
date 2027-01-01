@@ -10,7 +10,7 @@ Wants=network-online.target
 Type=simple
 User=@USER@
 SupplementaryGroups=input
-ExecStart=/usr/bin/python3 @DIR@/tatbot_keys_relay.py @ARGS@
+ExecStart=@DIR@/tatbot-relay --keys @ARGS@
 Restart=always
 RestartSec=1
 

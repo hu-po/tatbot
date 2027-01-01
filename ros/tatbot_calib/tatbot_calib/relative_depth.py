@@ -6,14 +6,7 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
-from tatbot_calib import joint_registration, paired_route, wristcam
-
-
-def _poses(rows):
-    poses = np.repeat(np.eye(4)[None], len(rows), axis=0)
-    poses[:, :3, :3] = Rotation.from_rotvec(rows[:, 3:]).as_matrix()
-    poses[:, :3, 3] = rows[:, :3]
-    return poses
+from tatbot_calib import geometry, joint_registration, paired_route, wristcam
 
 
 def _initial(train, corners):
@@ -24,7 +17,7 @@ def _initial(train, corners):
         ok, r, t = cv2.solvePnP(np.ascontiguousarray(corners[:3].T), np.asarray(pixels), *train.optics[0])
         if not ok:
             raise ValueError("cannot initialize the square in the first optical frame")
-        guesses.append(wristcam._pose(cv2.Rodrigues(r)[0], t.ravel()))
+        guesses.append(geometry.pose(np.r_[r.ravel(), t.ravel()]))
     return np.stack(guesses)
 
 
@@ -32,18 +25,17 @@ def _fit(train, corners, seed):
     initial = _initial(train, corners)
 
     def unpack(x):
-        delta = _poses(x.reshape(-1, 6))
+        delta = geometry.pose(x.reshape(-1, 6))
         # The first camera defines the reference frame. Only the second can move.
-        eyes = np.stack([np.eye(4), np.linalg.inv(delta[0] @ seed)])
-        return eyes, initial @ delta[1:]
+        return np.stack([np.eye(4), np.linalg.inv(delta[0] @ seed)]), initial @ delta[1:]
 
-    def residual(x):
+    def residuals(x):
         eyes, tags = unpack(x)
         pixels = train.project_errors(eyes, tags @ corners)
         return np.r_[pixels.ravel(), (train.depth_delta(eyes) / train.pair_scale).ravel()]
 
     start = np.zeros(6 * (len(initial) + 1))
-    fit = least_squares(residual, start, loss="soft_l1", f_scale=wristcam.OUTLIER_PX, x_scale="jac", max_nfev=75)
+    fit = least_squares(residuals, start, loss="soft_l1", f_scale=wristcam.OUTLIER_PX, x_scale="jac", max_nfev=75)
     if not fit.success or not np.isfinite(fit.x).all() or np.linalg.matrix_rank(fit.jac) < len(start):
         raise ValueError("underconstrained or failed relative depth fit")
     return unpack(fit.x)[0]

@@ -13,15 +13,15 @@ from tatbot_bridge import capture, stack
 from tatbot_description import names, repo_root
 from tatbot_description.lifecycle import run_until_stopped
 
-from tatbot_calib import drift_reference, register
+from tatbot_calib import drift_reference, moved, register
 
 SECOND = 1_000_000_000
 # The held-out aligned and displaced captures separated below 2 and above 6 px at 1280.
 # This is an advisory image residual, not an estimate of tip error.
-LIMIT_PX = 4.0
+LIMIT_PX = moved.LIMIT_PX
+CONFIRM = 3
 WINDOW_NS = 150_000_000
 MAX_GAP_NS = 75_000_000
-CONFIRM = 3
 DEPTH_LIMIT_MM = 2.0
 
 
@@ -78,6 +78,8 @@ class Evidence:
             raise ValueError("no wrist tags")
         score = float(np.median(list(by_tag.values())))
         limit = LIMIT_PX * width / 1280
+        if not (np.isfinite(score) and limit > 0):   # a NaN is never over the limit: it would count as aligned
+            raise ValueError("invalid corners or image width")
         return self._update(stamp, int(score > limit), median_px=score, limit_px=limit, tags_px=by_tag)
 
     def depth(self, stamp, delta_mm):
@@ -88,6 +90,16 @@ class Evidence:
 
     def summary(self, status):
         return {"status": status, "alert": self.alert, "last": self.last, "count": self.count}
+
+
+def palette_ids(inventory) -> tuple:
+    """The fitted palette's own tag, or none where no palette is fitted."""
+    from tatbot_motion import station
+
+    try:
+        return tuple(inventory.target(station.palette_target(station.fitted_palette_urdf(repo_root()))).ids)
+    except (OSError, ValueError, KeyError):
+        return ()
 
 
 class Watch:
@@ -104,6 +116,7 @@ class Watch:
         target = register.wrist_target(repo_root(), arm)
         self.target = inventory.target(target)
         self.inventory = inventory
+        self.palette, self.palette_ids = None, palette_ids(inventory)
         self.detector = FiducialDetector.from_inventory(
             inventory, DetectorConfig(min_side_px=8., refinement="edges", cell_margin=0.30))
         self.history = deque(maxlen=120)
@@ -167,6 +180,7 @@ class Watch:
         if image is None or image.shape[:2] != (intr["height"], intr["width"]) or frame.header.frame_id != names.WORLD:
             raise ValueError("image geometry changed")
         seen = self.detector.detect(capture.COLOR, image, stamp)
+        self.palette = moved.palette_seen(seen, self.palette_ids, stamp, intr["width"])   # also as the arm moves
         self.depth_status = self.check_depth(stamp, depth, seen)
         q = still_joints(self.history, stamp)
         tags = {int(d.tag_id): d.corners_px for d in seen}
@@ -178,7 +192,7 @@ class Watch:
         return self.evidence.observe(stamp, scores, intr["width"])
 
     def report(self, stamp, frame, depth=None):
-        self.depth_status = self.installed_status = None
+        self.depth_status = self.installed_status = self.palette = None
         try:
             if frame is None or not 0 <= time.time_ns() - stamp < 2 * SECOND:
                 raise ValueError("no fresh image")
@@ -188,7 +202,7 @@ class Watch:
         alert = self.evidence.alert or self.depth.alert
         row = {**self.evidence.summary(status), "arm": self.kin.arm, "run": self.run.name,
                "updated_ns": time.time_ns(), "registration": self.digest, "reference": self.reference,
-               "alert": alert, "wrist_alert": self.evidence.alert,
+               "alert": alert, "wrist_alert": self.evidence.alert, "palette": self.palette,
                "installed": self.installed.summary(self.installed_status or status),
                "depth": self.depth.summary(self.depth_status or status)}
         line = json.dumps(row, allow_nan=False) + "\n"

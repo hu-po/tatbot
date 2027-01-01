@@ -267,6 +267,20 @@ def load_palette(repo: Path | str = REPO, revision: str | None = None) -> dict[s
     return slots
 
 
+def cap_alias(slot: str) -> str:
+    """A cap's short name: its size's initial and its number (inkcap_large_1 -> L1, inkcap_small_10 -> S10), as the
+    scene labels it. The rinse cup, off the palette, is CUP."""
+    if not slot.startswith("inkcap_"):
+        return slot.rsplit("_", 1)[-1].upper()
+    name = slot.removeprefix("inkcap_")
+    return f"{name[0].upper()}{name.rsplit('_', 1)[-1]}"
+
+
+def cap_aliases(palette: dict[str, PaletteSlot]) -> dict[str, str]:
+    """{short name: slot} for every cap of the installed palette (config/palette.yaml)."""
+    return {cap_alias(slot): slot for slot in palette}
+
+
 def load_palette_load(repo: Path | str = REPO,
                       palette: dict[str, PaletteSlot] | None = None) -> dict[str, SlotLoad]:
     """The fitted palette's slots as recorded. A slot of another palette is left out (write_palette_load keeps it, so

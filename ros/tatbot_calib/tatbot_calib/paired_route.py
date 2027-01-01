@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 
 from tatbot_calib import approach_plan as ap
 from tatbot_calib import halo, register
@@ -68,12 +69,41 @@ def _routes(tag, home):
             yield (a + offset, b + offset), True
 
 
-def plan(exp, start, first=None):
-    """The first whole route the arm can take, trying the pair of headings `first` before the square's own."""
-    asked = [] if first is None else [(tuple(first), False), (tuple(first), True)]
-    for pair, split in [*asked, *_routes(exp.tag, register.rest_heading_deg(exp.cal.kin))]:
+def _takes(partner, pair) -> bool:
+    """Whether the arm's other wrist camera can take these headings too, in either of a route's two ways."""
+    exp, start = partner
+    for split in (False, True):
         try:
-            return list(_steps(exp, start, pair, split))
+            for _step in _steps(exp, start, pair, split):
+                pass
+            return True
+        except (RuntimeError, ValueError):
+            continue
+    return False
+
+
+def plan(exp, start, first=None, partner=None):
+    """The first whole route the arm can take, trying the pair of headings `first` before the square's own. With a
+    `partner`, (the other wrist camera's route, its start), one that camera can repeat goes first: two routes make no
+    pair, and the ball's height is lost (2026-12-30, a palette 0.3 m from the arm's base). Without any route, the error
+    names what stopped the one that got furthest, where that was something in the room."""
+    asked = [] if first is None else [(tuple(first), False), (tuple(first), True)]
+    furthest, stopped, alone = -1, "", None
+    for pair, split in [*asked, *_routes(exp.tag, register.rest_heading_deg(exp.cal.kin))]:
+        steps = []
+        try:
+            for step in _steps(exp, start, pair, split):
+                steps.append(step)
+            if partner is None or _takes(partner, pair):
+                return steps
+            exp.cal.say(f"paired headings {pair}: the other wrist camera cannot take them")
+            alone = alone or steps
         except (RuntimeError, ValueError) as error:
             exp.cal.say(f"skip paired headings {pair} (split={split}): {error}")
-    raise ValueError("no complete paired wrist route at this palette position")
+            if len(steps) > furthest:
+                furthest, stopped = len(steps), str(error)
+    if alone is not None:
+        return alone
+    near = re.search(r"mm from (\w+), under the \d+ mm obstacle clearance", stopped)
+    raise ValueError("no complete paired wrist route at this palette position"
+                     + (f": the {near[1].replace('_', ' ')} is in the way" if near else ""))

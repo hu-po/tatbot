@@ -1,0 +1,90 @@
+{
+  "name": "tatbot",
+  "version": 1,
+  "wordmark": {
+    "display": "tatbot",
+    "prose": "Tatbot",
+    "font": "Manrope",
+    "weight": 700,
+    "tracking": "-0.03em"
+  },
+  "mark": {
+    "name": "Seed of Life",
+    "viewBox": "0 0 36 36",
+    "circles": [
+      [18, 18, 6],
+      [24, 18, 6],
+      [21, 23.196, 6],
+      [15, 23.196, 6],
+      [12, 18, 6],
+      [15, 12.804, 6],
+      [21, 12.804, 6]
+    ],
+    "icon": {
+      "background": "#0c1016",
+      "radius": 8,
+      "stroke": "#c7b4fb",
+      "strokeWidth": 1.2
+    },
+    "inlineStrokeWidth": 1.65
+  },
+  "typography": {
+    "display": {
+      "family": "Manrope",
+      "fallback": "\"Manrope\", \"Inter\", system-ui, -apple-system, sans-serif",
+      "weights": [400, 500, 600, 700]
+    },
+    "body": {
+      "family": "Inter",
+      "fallback": "\"Inter\", system-ui, -apple-system, \"Segoe UI\", sans-serif",
+      "weights": [400, 500, 600, 700]
+    },
+    "mono": {
+      "family": "IBM Plex Mono",
+      "fallback": "\"IBM Plex Mono\", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+      "weights": [400, 700]
+    }
+  },
+  "palette": {
+    "dark": {
+      "name": "Mineral Slate",
+      "deep": "#080b10",
+      "bg": "#0c1016",
+      "surface": "#141a23",
+      "surfaceElevated": "#1c2431",
+      "line": "rgba(226, 234, 248, 0.09)",
+      "lineStrong": "rgba(226, 234, 248, 0.17)",
+      "ink": "#f4f2ec",
+      "reading": "#dfe3ec",
+      "muted": "#97a1b2",
+      "dim": "#6f7a8b",
+      "accent": "#c7b4fb",
+      "accentHover": "#ddd1fd",
+      "accentInk": "#0e1118",
+      "accentTint": "rgba(199, 180, 251, 0.14)",
+      "secondary": "#58d5c9",
+      "secondaryHover": "#a6e8e1",
+      "warn": "#f59e0b",
+      "warnHi": "#fcd98a",
+      "err": "#ef4444",
+      "errHi": "#f39a9a"
+    },
+    "light": {
+      "name": "Print Paper",
+      "paper": "#ffffff",
+      "tint": "#f3f0fc",
+      "darkBand": "#0c1016",
+      "line": "#ded6ed",
+      "lineStrong": "#c6b3e5",
+      "ink": "#191626",
+      "muted": "#554f66",
+      "accent": "#6534c7",
+      "accentHover": "#5126a8",
+      "secondary": "#14847c",
+      "warn": "#b45309",
+      "warnTint": "#fef3c7",
+      "err": "#dc2626",
+      "errTint": "#fee2e2"
+    }
+  }
+}

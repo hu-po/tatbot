@@ -75,7 +75,10 @@ class ConversionRefusedError(BatchError):
 
 
 def _slug(text: str) -> str:
-    return re.sub(r"-+", "-", re.sub(r"[^a-z0-9]+", "-", text.lower())).strip("-")[:40] or "item"
+    words = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    if len(words) > 40:   # whole words: History shows this name to people
+        words = words[:41].rpartition("-")[0] or words[:40]
+    return words or "item"
 
 
 def _derive_seed(job_seed: int, key: str) -> int:

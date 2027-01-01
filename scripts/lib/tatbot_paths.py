@@ -30,10 +30,8 @@ from pathlib import Path
 # only decides which shadows a same-named third-party package (none do today).
 SCRIPT_ROOTS = ("scripts/lib", "scripts", "scripts/vision")
 # The ROS drawing stack's packages the drawing is planned with: what `tatbot ros compile` runs offline,
-# importing the planner the robot draws with. tatbot_session is here
-# for its pure modules (ready, geometry); its executor and nodes import ROS.
-DRAWING_ROOTS = ("ros/tatbot_ink", "ros/tatbot_motion", "ros/tatbot_description", "ros/tatbot_session",
-                 "python/tatbot_contracts/src")
+# importing the planner the robot draws with.
+DRAWING_ROOTS = ("ros/tatbot_ink", "ros/tatbot_motion", "ros/tatbot_description", "python/tatbot_contracts/src")
 _ROOT: Path | None = None  # the checkout bootstrap() settled on, once per process
 
 
@@ -84,7 +82,10 @@ def repo_root() -> Path:
     """The checkout this file lives in, or TATBOT_REPO when set."""
     env = os.environ.get("TATBOT_REPO")
     if env:
-        p = Path(env).expanduser().resolve()
+        try:
+            p = Path(env).expanduser().resolve()
+        except (OSError, RuntimeError) as exc:
+            raise PathConfigError(f"TATBOT_REPO={env} cannot be resolved: {exc}") from exc
         if not (p / "config").is_dir():
             raise PathConfigError(
                 f"TATBOT_REPO={env} is not a tatbot checkout (no config/ inside)")

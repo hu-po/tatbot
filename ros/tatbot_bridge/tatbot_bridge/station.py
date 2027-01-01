@@ -6,7 +6,7 @@ import datetime as dt
 import hashlib
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import cv2
@@ -20,6 +20,10 @@ DARK_GRAY = 30.0
 
 class UnmeasuredError(RuntimeError):
     """The station cannot be measured now."""
+
+
+class UnseenError(UnmeasuredError):
+    """The palette's tag was not in the shots: the arm, or a hand, may be over it."""
 
 
 class PaletteMismatchError(UnmeasuredError):
@@ -67,9 +71,10 @@ def _save_observation(run_dir, i, shot, save_depth):
 
 
 def observe(repo: Path, arm: str, shots: int, run_dir: Path, registration_path, *, camera=None, save_depth=False,
-            hover=False):
+            hover=False, until=None):
     """Measure the palette in the arm's base from at least `shots` D555 captures. `hover`: for a run that touches
-    nothing, a measured probe whose two ranges disagree is placed at the higher one (measured_poses).
+    nothing, a measured probe whose two ranges disagree is placed at the higher one (measured_poses). `until`
+    (time.monotonic): no capture starts after it.
 
     Continue up to `3 * shots` until `max(2, shots // 2)` palette poses qualify.
     If any capture places the palette by depth, only depth placements count.
@@ -105,6 +110,8 @@ def observe(repo: Path, arm: str, shots: int, run_dir: Path, registration_path, 
         for i in range(3 * shots):
             if i >= shots and _enough(_solved(view, holder, looks), need, identity, shots):
                 break
+            if until is not None and time.monotonic() >= until:
+                break
             shot = camera.capture(time.time_ns())
             if shot["metadata"].get("calibration_id") != registration.get("calibration_id"):
                 raise UnmeasuredError(f"the D555's frames are in camera bundle "
@@ -124,14 +131,15 @@ def observe(repo: Path, arm: str, shots: int, run_dir: Path, registration_path, 
         rows = _solved(view, holder, looks)
         with (run_dir / "shots.jsonl").open("w") as out:
             out.writelines(json.dumps(row) + "\n" for row in rows)
+    floor = _check_lean(view, looks)
     poses = _poses(rows)
     if len(poses) < need:
         why = _placement_reasons(rows)
         gray = float(np.median([row["gray"] for row in rows if "gray" in row] or [255.0]))
         dark = (f"; the frames average gray {gray:.0f} of 255, and under {DARK_GRAY:.0f} the tag has not been found: "
                 "the room may need a light" if gray < DARK_GRAY else "")
-        raise UnmeasuredError(f"the D555 measured the palette tag in {len(poses)} of {len(rows)} shots "
-                              f"({'; '.join(why)}){dark}")
+        error = UnseenError if view.unseen in why else UnmeasuredError
+        raise error(f"the D555 measured the palette tag in {len(poses)} of {len(rows)} shots ({'; '.join(why)}){dark}")
     first = dt.datetime.fromtimestamp(rows[0]["stamp_ns"] / 1e9, dt.timezone.utc)
     # the camera's optical centre in the arm base: the post it stands on is the wrist's to keep clear of (reach)
     camera = np.linalg.inv(np.asarray(registration["world_from_arm_base"], float))[:3, 3]
@@ -139,7 +147,8 @@ def observe(repo: Path, arm: str, shots: int, run_dir: Path, registration_path, 
               "rms_px": max(row.get("rms_px", 0.0) for row in rows), "overhead_camera_m": camera.round(4).tolist(),
               "palette_identity": identity,
               "registration_sha256": hashlib.sha256(raw).hexdigest(),
-              "placed_by_depth": sum(row.get("placed_by") == "depth" for row in rows)}
+              "tag_px": np.median([row["corners"] for row in rows if "corners" in row], axis=0).mean(axis=0).tolist(),
+              "placed_by_depth": sum(row.get("placed_by") == "depth" for row in rows), **floor}
     if "probe_m" in identity:
         poses, detail["range_check"] = measured_poses(rows, need, hover=hover)
     found = station.from_poses(arm, poses, first.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
@@ -149,6 +158,25 @@ def observe(repo: Path, arm: str, shots: int, run_dir: Path, registration_path, 
     (run_dir / 'station.json').write_text(json.dumps(found.as_dict(), indent=1)+'\n')
     _check_identity(target, seat, palette_urdf, identity)
     return found
+
+
+def _check_lean(view, looks) -> dict:
+    """Refuse a leaning palette when the floor leans too: then the overhead camera has moved, not the palette. On
+    2026-12-29 a camera moved after its registration read a nearly level palette as leaning 18 degrees, and 20 cm
+    high. Returns what the fix records of the floor."""
+    lean = station.lean_rad(view.up)
+    if lean <= station.MAX_TILT_RAD:
+        return {}
+    sight = next((sight for _, sight, _ in reversed(looks) if sight.depth is not None and sight.k is not None), None)
+    floor = None if sight is None else station.floor_lean(sight.depth, sight.k, sight.dist, view.camera_from_base)
+    if floor is None:
+        raise UnmeasuredError(f"the palette reads {np.degrees(lean):.0f} deg off level, and without the overhead's depth "
+                              "nothing shows whether it leans or the camera has moved")
+    if floor > station.FLOOR_LEVEL_RAD:
+        raise UnmeasuredError(f"the overhead camera has moved since it was calibrated (the floor reads "
+                              f"{np.degrees(floor):.0f} deg off level, the palette {np.degrees(lean):.0f}): measure where it "
+                              "stands again (tatbot ros register)")
+    return {"floor_lean_deg": round(float(np.degrees(floor)), 2)}
 
 
 def _solved(view, holder, looks) -> list[dict]:
@@ -184,9 +212,13 @@ def measured_poses(rows, need, *, hover=False):
         raise UnmeasuredError("measured probe needs independent overhead depth")
     depth, _, _ = station.mean_standing([r["base_from_palette"] for r in pairs], "depth palette")
     poses = [r["corner_pose"] for r in pairs]
+    if hover:
+        poses = _steady_highest(poses, need)
     optical, _, _ = station.mean_standing(poses, "optical palette")
     shift = depth[:3, 3] - optical[:3, 3]
     check = {"placement": "corners", "depth_minus_corners_m": shift.tolist()}
+    if len(poses) < len(pairs):
+        check["corners_left_out"] = len(pairs) - len(poses)
     if np.isfinite(shift).all() and abs(shift[2]) <= station.FIX_HEIGHT_M:
         return poses, check
     if not hover or not np.isfinite(shift).all() or abs(shift[2]) > station.HOVER_APART_M:
@@ -198,9 +230,22 @@ def measured_poses(rows, need, *, hover=False):
                                                      "placed_minus_corners_m": shift.tolist()}
 
 
+def _steady_highest(poses, need) -> list:
+    """The corner poses to hover by. A change of the light during the look makes the tag seem to change its size, so its
+    range drifts though the palette stands still, as its depth has just shown. The highest shots that agree are kept: the
+    side clear of the palette. All of them when they agree already, or too few do."""
+    try:
+        station.mean_standing(poses, "optical palette")
+        return poses
+    except ValueError:
+        top = max(float(pose[2][3]) for pose in poses)
+        kept = [pose for pose in poses if top - float(pose[2][3]) <= station.SHOTS_AGREE_M]
+        return kept if len(kept) >= need else poses
+
+
 def _poses(rows, key: str = "base_from_palette") -> list:
     """The shots' poses: those placed by depth when any are, since a shot placed by depth and one by its corners
-    alone differ by the light's error (station.tag_centre_by_depth)."""
+    alone differ by the light's error (station.tag_by_depth)."""
     by_depth = [row for row in rows if row.get("placed_by") == "depth"]
     return [row[key] for row in (by_depth or rows) if key in row]
 
@@ -225,13 +270,15 @@ def _stretched(image):
 
 @dataclass
 class _Sight:
-    """What one capture showed of a tag: its corners, the lean they show, and its centre by depth in the base."""
+    """What one capture showed of a tag: its corners, the leans they fit (station.tag_leans), and its centre by depth in
+    the base."""
     stamp_ns: int
     corners: np.ndarray | None = None
     k: np.ndarray | None = None
     dist: np.ndarray | None = None
     centre: np.ndarray | None = None
-    up: np.ndarray | None = None
+    leans: list = field(default_factory=list)
+    depth: np.ndarray | None = None
 
 
 class _TagView:
@@ -250,6 +297,7 @@ class _TagView:
         self.target, self.palette_tag = target, palette_tag
         self.model = tag_model_corners(target.edge_m)
         self.camera_from_base = _pose(registration["world_from_arm_base"])
+        self.up = np.array(station.UP)   # the lean the captures share, once solved
 
     def look(self, shot: dict, detections) -> _Sight:
         seen = [d for d in detections if d.tag_id in self.target.ids]
@@ -259,30 +307,42 @@ class _TagView:
             return _Sight(shot["stamp_ns"])
         k, dist = register.k_dist(register.intrinsics_of(shot["metadata"]))
         sight = _Sight(shot["stamp_ns"], np.asarray(seen[0].corners_px, float), k, dist)
+        # the range by depth, not by the tag's apparent size (station.tag_by_depth)
+        sight.depth, normal = shot.get("depth_m"), None
+        depth = sight.depth
+        if depth is not None and (plane := station.tag_by_depth(sight.corners, depth, k, dist)) is not None:
+            base_from_camera = np.linalg.inv(self.camera_from_base)
+            sight.centre, normal = (base_from_camera @ np.append(plane[0], 1.0))[:3], base_from_camera[:3, :3] @ plane[1]
         if self.leans:
-            sight.up = station.lean_by_corners(sight.corners, k, dist, self.camera_from_base, self.model,
-                                               self.palette_tag)
-        if (depth := shot.get("depth_m")) is None:
-            return sight
-        # the range by depth, not by the tag's apparent size (station.tag_centre_by_depth)
-        if (centre := station.tag_centre_by_depth(sight.corners, depth, k, dist)) is not None:
-            sight.centre = (np.linalg.inv(self.camera_from_base) @ np.append(centre, 1.0))[:3]
+            sight.leans = station.tag_leans(sight.corners, k, dist, self.camera_from_base, self.model, self.palette_tag,
+                                            normal)
         return sight
 
     def solve(self, sights: list[_Sight]) -> list[dict]:
-        """One row per capture, all standing along the captures' mean lean: one capture's own is noisy enough to
-        shift its corners' range by millimetres."""
-        ups = [sight.up for sight in sights if sight.up is not None]
-        up = np.mean(ups, axis=0) if ups else np.array(station.UP)
-        return [self._pose(sight, up / np.linalg.norm(up)) for sight in sights]
+        """One row per capture, all standing along the lean the captures share: one capture's own is noisy enough to
+        shift its corners' range by millimetres, and may be the tag's mirror image."""
+        up, why = np.array(station.UP), None
+        if any(sight.leans for sight in sights):
+            try:
+                up = station.shared_lean([sight.leans for sight in sights])
+            except ValueError as error:
+                why = str(error)
+            if station.lean_rad(up) > station.MAX_LEAN_RAD:
+                why = (f"the palette leans {np.degrees(station.lean_rad(up)):.0f} deg from the arm's vertical, over "
+                       f"{np.degrees(station.MAX_LEAN_RAD):.0f}")
+        self.up = up
+        return [self._pose(sight, up, why) for sight in sights]
 
-    def _pose(self, sight: _Sight, up: np.ndarray) -> dict:
+    def _pose(self, sight: _Sight, up: np.ndarray, why: str | None = None) -> dict:
         row = {"stamp_ns": sight.stamp_ns}
         if sight.corners is None:
             return {**row, "why": self.unseen}
         row["corners"] = sight.corners.tolist()
-        if sight.up is not None:
-            row["lean_deg"] = round(float(np.degrees(station.lean_rad(sight.up))), 2)
+        if sight.leans:
+            own = max((lean for lean, _ in sight.leans), key=lambda lean: lean @ up)
+            row["lean_deg"] = round(float(np.degrees(station.lean_rad(own))), 2)
+        if why is not None:
+            return {**row, "why": why}
         try:
             pose, rms = station.standing_pose(sight.corners, sight.k, sight.dist, self.camera_from_base, self.model,
                                               self.palette_tag, up=up)

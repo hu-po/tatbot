@@ -30,9 +30,9 @@ OSV = "https://api.osv.dev/v1"
 TOML_LOCKS = (("crates.io", "rust/Cargo.lock"), ("PyPI", "python/tatbot_sim2/uv.lock"),
               ("PyPI", "python/tatbot_mcp/uv.lock"),
               ("PyPI", "scripts/lib/drawing_python.py.lock"))
-NPM_LOCKS = ("web/inkmap/package-lock.json",)
+NPM_LOCKS = ("web/inkmap/package-lock.json", "web/kiosk/package-lock.json")
 PIN_GLOBS = ("docs/requirements.txt", "config/body-models/*.requirements.txt", "web/inkgen/requirements.txt*",
-             "scripts/tests/requirements*.txt", "scripts/vision/requirements-*.txt")
+             "scripts/tests/requirements*.txt", "scripts/station_voice_requirements.txt", "scripts/vision/requirements-*.txt")
 PIN = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?==([^\s;\\]+)")
 
 

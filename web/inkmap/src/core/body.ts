@@ -16,7 +16,6 @@ export const MID_FACE_COUNT = 36_108;
 export interface BodySpec {
   id: typeof MODEL_SPEC_ID;
   path: string;
-  posePath: string;
   eyeHeight: number;
   modelSpecSha256: typeof MODEL_SPEC_SHA256;
   identitySha256: typeof REFERENCE_IDENTITY_SHA256;
@@ -28,7 +27,6 @@ export interface BodySpec {
 export const BODY_SPEC: BodySpec = {
   id: MODEL_SPEC_ID,
   path: "bodies/mhr-soma-v1.glb",
-  posePath: "bodies/mhr-soma-v1.poses.bin",
   eyeHeight: 1.72,
   modelSpecSha256: MODEL_SPEC_SHA256,
   identitySha256: REFERENCE_IDENTITY_SHA256,
@@ -67,6 +65,9 @@ function sourceAttribute(geometry: THREE.BufferGeometry): THREE.BufferAttribute 
   }
   return source;
 }
+
+/** The body point behind each triangle corner. */
+export const vertexOfCorner = (geometry: THREE.BufferGeometry): ArrayLike<number> => sourceAttribute(geometry).array;
 
 function canonicalIndexedPositions(geometry: THREE.BufferGeometry): Float32Array {
   const position = geometry.getAttribute("position") as THREE.BufferAttribute;

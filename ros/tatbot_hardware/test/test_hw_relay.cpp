@@ -1,6 +1,7 @@
-// End to end: an emulated Pico on a pty -> the real relay (tatbot_estop_relay.py, a child
+// End to end: an emulated Pico on a pty -> the relay (native binary or reference, a child
 // process) -> UDP -> the driver's e-stop reader. Loss, delay, reorder, wrong source, relay death
 // and a rebooted Pico.
+#include <cstdlib>
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <gtest/gtest.h>
@@ -80,6 +81,11 @@ pid_t start_relay(const std::string & device, int port)
   const pid_t pid = fork();
   if (pid == 0) {
     const std::string dest = "127.0.0.1:" + std::to_string(port);
+    if (const char * binary = std::getenv("TATBOT_TEST_RELAY")) {
+      execl(binary, binary, "--device", device.c_str(), "--dest", dest.c_str(),
+        static_cast<char *>(nullptr));
+      _exit(127);
+    }
     execlp("python3", "python3", RELAY_SCRIPT, "--device", device.c_str(), "--dest", dest.c_str(),
       static_cast<char *>(nullptr));
     _exit(127);

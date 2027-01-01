@@ -24,13 +24,12 @@ along the tool). Pure numpy.
 """
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 from tatbot_contracts.convex_calibration import BALL_RADIUS_M as BALL_RADIUS_M
 from tatbot_description.transforms import rpy_matrix
-from tatbot_motion.timelaw import axis_rotation
 
 KEEP_OUT_CAP_M = 0.0025   # the original lateral overtravel checked on every touch route
 ENVELOPE_CHECKED_M = 0.120   # axial length sampled from the tool end when checking station clearance. On merged
@@ -38,8 +37,20 @@ ENVELOPE_CHECKED_M = 0.120   # axial length sampled from the tool end when check
                              # the probe-ball centre in the palette frame
 
 
+class Enveloped:
+    """A tool's outside: its `envelope` ((h, r), ...), or `wall_radius_m` all the way where it has none."""
+
+    def radius_at(self, h):
+        """The outside radius h up the axis from the tool's end (a number or an array)."""
+        return np.interp(h, *zip(*(self.envelope or ((0.0, self.wall_radius_m),)), strict=True))
+
+    def widest_m(self, up_to_m: float) -> float:
+        """The widest outside radius from the tool's end up to up_to_m."""
+        return float(np.max(self.radius_at(np.linspace(0.0, up_to_m, int(up_to_m / 0.0005) + 2))))
+
+
 @dataclass(frozen=True)
-class Halo:
+class Halo(Enveloped):
     """A rigid tube's end: its sides, with the axial reference on its ring. Metres."""
     wall_radius_m: float    # calibration.wall_radius_m: the ring's outside, where side touches meet the ball
     hole_radius_m: float    # calibration.face_radius_m: the hole inside the ring
@@ -77,16 +88,9 @@ class Halo:
         """A hole wider than the ball lets it rise inside, clear of the ring."""
         return self.hole_radius_m > BALL_RADIUS_M
 
-    def radius_at(self, h: float) -> float:
+    def radius_at(self, h):
         """The tool's outside radius h up the axis from the end plane: its envelope, never inside the wall."""
-        if not self.envelope:
-            return self.wall_radius_m
-        heights, radii = zip(*self.envelope, strict=True)
-        return max(self.wall_radius_m, float(np.interp(h, heights, radii)))
-
-    def widest_m(self, up_to_m: float) -> float:
-        """The tool's widest outside radius from the end plane up to up_to_m."""
-        return max(self.radius_at(h) for h in np.linspace(0.0, up_to_m, int(up_to_m / 0.0005) + 2))
+        return np.maximum(super().radius_at(h), self.wall_radius_m)
 
 
 @dataclass(frozen=True)
@@ -112,9 +116,9 @@ class TouchPlan:
 def tool_pose(position, yaw_rad: float, tilt_rad: float = 0.0, tilt_axis_rad: float = 0.0) -> np.ndarray:
     """A tcp pose pointing down (+z toward the table), turned yaw_rad about the vertical and then tilted tilt_rad
     about the horizontal axis at tilt_axis_rad."""
-    out = rpy_matrix(position, [math.pi, 0., yaw_rad])
-    tilt = axis_rotation([math.cos(tilt_axis_rad), math.sin(tilt_axis_rad), 0.], tilt_rad)
-    out[:3, :3] = tilt @ out[:3, :3]
+    out = rpy_matrix(position, [np.pi, 0.0, yaw_rad])
+    axis = np.array([np.cos(tilt_axis_rad), np.sin(tilt_axis_rad), 0.0])
+    out[:3, :3] = Rotation.from_rotvec(tilt_rad * axis).as_matrix() @ out[:3, :3]
     return out
 
 
@@ -125,19 +129,32 @@ def _across(axis: np.ndarray, heading: np.ndarray) -> tuple[np.ndarray, np.ndarr
     return d, np.cross(axis, d)
 
 
+UPRIGHT = (0.0, 0.0, 1.0)
+LIFT_MARGIN_M = 0.002
+
+
+def drift_m(direction: np.ndarray, height_m: float, up=UPRIGHT) -> float:
+    """How far along a side touch's direction, toward the stylus, the tool drifts as it rises along `up` (the real
+    vertical, where the station leans from it) until its end, `height_m` under the ball's centre, is over the ball."""
+    return max(0.0, float(np.asarray(up) @ direction)) / float(up[2]) * (height_m + BALL_RADIUS_M + LIFT_MARGIN_M)
+
+
 def side_touches(ball: np.ndarray, rotation: np.ndarray, heading: np.ndarray, halo: Halo, side_radius_m: float,
-                 standoff_m: float = 0.010, height_m: float | None = None, kind: str = "side") -> list[TouchPlan]:
+                 standoff_m: float = 0.010, height_m: float | None = None, kind: str = "side",
+                 up=UPRIGHT) -> list[TouchPlan]:
     """Four side touches (+-d, +-p across the axis) with the ball `height_m` up the wall from its end: each starts
-    standoff_m short of the expected contact. A "search" touch finds the stylus and goes to no fit."""
+    standoff_m short of the expected contact, and farther by what the tool drifts toward the stylus as the executor
+    lowers it there along the real vertical `up` (drift_m). A "search" touch finds the stylus and goes to no fit."""
     axis = rotation[:, 2]
     h = halo.side_height_m if height_m is None else height_m
     d, p = _across(axis, np.asarray(heading, float))
     plans = []
     for label, u in (("+d", d), ("-d", -d), ("+p", p), ("-p", -p)):
-        end = ball + h * axis - (side_radius_m + standoff_m) * u   # the end plane's centre at the start
+        short = standoff_m + drift_m(u, h, up)
+        end = ball + h * axis - (side_radius_m + short) * u   # the end plane's centre at the start
         start = np.eye(4)
         start[:3, :3], start[:3, 3] = rotation, end
-        plans.append(TouchPlan(kind, label, start, u, standoff_m))
+        plans.append(TouchPlan(kind, label, start, u, short))
     return plans
 
 
@@ -161,21 +178,29 @@ def route(here: np.ndarray, plan: TouchPlan, clearance_m: float, extra_m: float 
             start + (plan.prior_m + extra_m) * plan.direction]
 
 
-def meets(points: list[np.ndarray], axis: np.ndarray, zones, halo: Halo, floor_m: float = 0.0,
-          margin_m: float = 0.003):
+def meets(points, axis, zones, halo: Halo, floor_m: float = 0.0, margin_m: float = 0.003):
     """The first station part (station.parts) the tool would meet along the polyline of end-plane centres, or
-    None. The tool is its envelope from the end up ENVELOPE_CHECKED_M along -axis, never narrower than floor_m (a
-    wall the side touches measured wider). A post is met by any of the tool over it lower than its top."""
+    None. `axis` is the tool's all the way, or one per leg: a joint move's hundreds of knots are one call. The tool is
+    its envelope from the end up ENVELOPE_CHECKED_M along -axis, never narrower than floor_m (a wall the side touches
+    measured wider). A post is met by any of the tool over it lower than its top."""
+    points = np.asarray(points, float)
+    legs = np.diff(points, axis=0)
+    axes = np.broadcast_to(np.asarray(axis, float), legs.shape)
+    places = np.array([[*centre, r] for _, centre, r, _ in zones], float)
+    if not all(np.isfinite(part).all() for part in (points, axes, places, floor_m, margin_m)):
+        raise ValueError("the tool's way or a station part has no place")   # every comparison below would pass it
     heights = np.arange(0.0, ENVELOPE_CHECKED_M + 1e-9, 0.0025)
-    radii = np.array([max(halo.radius_at(h), floor_m) for h in heights])
-    for a, b in zip(points[:-1], points[1:], strict=True):
-        ends = a + np.linspace(0.0, 1.0, max(1, int(np.linalg.norm(b - a) / 0.001)) + 1)[:, None] * (b - a)
-        tool = ends[:, None, :] - heights[None, :, None] * np.asarray(axis, float)   # (steps, heights, xyz)
-        for name, centre, r, post in zones:
-            if post:
-                near = np.hypot(*(tool[..., :2] - centre[:2]).transpose(2, 0, 1)) < r + radii + margin_m
-                if np.any(near & (tool[..., 2] < centre[2] + margin_m)):
-                    return name
-            elif np.any(np.linalg.norm(tool - centre, axis=2) < r + radii + margin_m):
-                return name
-    return None
+    reach = np.maximum(halo.radius_at(heights), floor_m) + margin_m
+    counts = np.maximum(1, (np.linalg.norm(legs, axis=1) / 0.001).astype(int)) + 1   # each leg's samples, both ends in
+    leg = np.repeat(np.arange(len(legs)), counts)
+    along = (np.arange(len(leg)) - (np.cumsum(counts) - counts)[leg]) / (counts[leg] - 1)
+    tool = (points[leg] + along[:, None] * legs[leg])[:, None] - heights[:, None] * axes[leg][:, None]   # (samples, heights, xyz)
+    met = []
+    for n, (name, centre, r, post) in enumerate(zones):
+        off = tool - centre
+        near = np.sum(off[..., :2 if post else 3] ** 2, axis=2) < (r + reach) ** 2
+        if post:
+            near &= off[..., 2] < margin_m
+        if near.any():
+            met.append((leg[near.any(axis=1).argmax()], n, name))
+    return min(met)[2] if met else None

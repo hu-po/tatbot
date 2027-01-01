@@ -15,6 +15,18 @@ fake:
                         # the joints report its force, so Touch trips the contact guard; 0 = a hard stop
 profile: tatbot         # config/profiles/<profile>.json names each arm's controller address
 
+on_rig:                 # laid over the keys below on hardware real only: what holds where the rig stands now. The mock
+                        # and the simulator never read it (stack.launch.py effective_stack)
+  keepouts: config/sim2/portable-room-obstacles.yaml   # the room's shapes the arm keeps out of; without this key the
+                        # calibrated rig's (config/sim2/rig-scene-obstacles.yaml); none = no keep-outs
+  safety:
+    contact:
+      force_n: 2.0      # the ultrasound probe on skin: a guarded touch stops lighter than a pen's
+  page:
+    clear_m: [0.010, 0.010]   # a small bare patch, for a page that states no drawable area
+  machine:
+    switch: pi                # the palette Pi's machine relay, `tatbot ros relay-install --machine`
+
 rt:
   priority: 80          # SCHED_FIFO for the SDK threads and the 400 Hz loop
   cpus: []              # set to pin the SDK threads and controller manager to these cores
@@ -41,8 +53,8 @@ probe:                          # the palette's touch probe: PRB1 frames
 
 machine:                        # the tattoo machine's power switch (ros/README.md 4.4): motion.yaml pen.mode ride runs the
                                 # machine through it. It switches the machine of the one arm `arms` drives
-  switch: pi                    # none | pi (the palette Pi's machine relay, `tatbot ros relay-install --machine`) |
-                                # sim (answers at once: mock and fake hardware)
+  switch: sim                   # none | sim (answers at once and switches nothing: no mock or fake stack starts the
+                                # real palette's machine) | pi (on_rig)
   addr: ""                      # "" = the `lan` of the relay node of the palette carrying the switch (the palette
                                 # Pi), resolved by the CLI; its GPIO line is that palette's `relay.machine` (header
                                 # pin 15; HIGH = commanded on, LOW = commanded off). A palette without one sends none
@@ -57,7 +69,7 @@ machine:                        # the tattoo machine's power switch (ros/README.
     volts: 6.5                  # recommended Ambition Lutin + 3RL silicone operating voltage (6.0-7.0 V)
     amps: 1.5                   # current limit with motor-inrush headroom
 
-keypad:                         # the operator's drawing keys, on the station keyboard (tatbot_session.keypad, ros/README.md 4.4, 6):
+keypad:                         # the operator's drawing keys, on the station keyboard (tatbot_session keypad, ros/README.md 4.4, 6):
                                 # Fn+W lifts the pen a motion.yaml pen.trim step, Fn+S presses it, Fn+X resets, Fn+Enter continues.
                                 # Fn+E accepts a depth hold. While drawing it requests a dip and shortens later dip intervals.
                                 # Fn+Q lengthens the dip interval for the current resource.
@@ -102,171 +114,27 @@ page:
   source: constellation         # fixed | constellation
   size_m: [0.128, 0.172]        # nominal page size fallback when a program or constellation omits one
   clear_m: [0.090, 0.134]       # nominal drawable area fallback inside size_m
-  body:                         # the body observer's arm and hand joints beside a wait's own verdict, in the run's
-    mode: shorten               # events and the page's bag ("body (log only, moves nothing)", tatbot_session.body).
-                                # shorten: a wait for a still sheet also ends once they have said the arm still and
-                                # back within 20 mm of where it stood for BODY_STILL_S (a few seconds; the page is set
-                                # up afresh as always). log: the log alone. off: not subscribed. Both also carry where
-                                # the person lies, for the arm to pick ways that keep clear of them. Read for a run on
-                                # a person alone (tatbot ros draw --works-on), never over a practice part
-  replan_translation_m: 0.050   # a sheet the overhead's markers read moved more since setup (slide and rise along
-  replan_rotation_rad: 0.17     # the page's normal together, or turned) is set up again before the next stroke, the
-                                # overhead placing it as at a first setup: never kept on the last holds' height
-  carry_max_s: 43200.0          # the paper the last accepted touches found (~/tatbot-logs/page-touched-<arm>.json)
-  carry_move_m: 0.015           # starts the next touches while this young and the cameras' page this near it
-  max_lost_s: 10.0              # a draw refuses a lost page whose last measurement is older: the pose it stands
-                                # for may be another page (a one-off reading of a page being placed stood for an hour).
-                                # Every stop was doubled (2026-10-20: "if it's 1 millimeter, make it 2"): 5 s
-                                # before, and each of page.track's and page.surface's below was half of it
-  wait_s: 60.0                  # a draw or touch waits this long at run start for a fresh measurement before refusing (1 min at most, 2026-10-21)
-  static_run: ""                # a ros-draw run id: the sheet is fixed on its mount, and each fresh run draws on the page
-                                # that run measured (pose, markers, surface), gauged again, no overhead confirming or
-                                # moving it; pair with track.mode log. For a print a first ink covered past the overhead's
-                                # reading (the chicano TATBOT's black, 2026-11-10: 1 marker of 17)
+  body:                         # the body observer's arm and hand joints, on /tatbot/constellation_overhead and in the run's bag:
+    mode: on                    # where the person lies, for the arm to keep clear of them, and whether the limb lies still.
+                                # off: nobody listens to them. Read for a run on a person alone (tatbot ros draw
+                                # --works-on), never over a practice part
+  max_lost_s: 10.0              # a wrist picture is judged with what the overhead camera read of the stickers at most this
+                                # long before it, and alone where it read none
   fixed:                        # page.source fixed: nominal <arm>/base_link <- page pose (mock, bench fallback)
     xarm: {xyz: [0.400, 0.0, 0.150], rpy: [0.0, 0.0, -1.5708]}   # nominal, in the air: centred where its rest puts
                                 # the pen, turned as the demo table's, 150 mm over the base's mounting plane, so a fixed
                                 # page is hovered clear of whatever table the base stands on until the cameras place
                                 # it (one skin's crest was 13 mm under that plane)
-  locate:                       # the page pose fused from the overhead cameras and the wrist D405 (README 4.3)
-    wrist: true                 # before the touches, read the print's markers with the wrist camera
-    holds: true                 # after them, where each gauge hold's wrist frames put the tip on the print (camera
-                                # geometry only) moves the page onto it
-    over_m: [0.050, 0.100]      # the first views (inspect.over_centre): the pen square to the page over its centre
-                                # this high at the ready move's heading and branch, both wrist D405s reading the print,
-                                # the next height only while too few read it; the nearest's depth stands the first
-                                # curved hold over the skin. [] = the top-down views alone
-    over_enough: 2              # camera reads placing the print that end them (the two D405s of one view) before poses
-    poses: 3                    # rest-near views from the arm's own side of the page (inspect.top_down, inspect.aim),
-                                # when the over-centre views read too little
-    frames: 5                   # per view, median-stacked
-    settle_s: 0.5               # after a view's move: the joints stood within one encoder count (0.4-0.7 mrad) 0.5 s
-                                # after every view and hold move of a setup (2026-10-24's bag); 0.8 before
-    clearance_m: 0.015          # the pen at least this far over the page in a view pose
-    side_margin_m: 0.0          # camera and wrist links at base y <= the page centre's minus this
-    camera: wrist_1             # main camera, precision for setup and live for stroke tracking
-    cameras: [wrist_2]          # the further wrist D405s each locate view and each gauge hold also read, by role,
-                                # through the session camera's preview (wrist_tap.preview): their print readings join
-                                # the views' and each hold's (one vote a hold), their heights a hold's when they agree
-                                # with the session camera's (page.height.gauge_spread_m); [] = the session camera alone
-    overhead_sigma_m: 0.004     # the fixed-camera chain: registration median ~4 mm (README 4.3)
-    overhead_sigma_rad: 0.026   # 1.5 deg: the two arms' registrations disagreed by 2.6 deg
-    wrist_floor_m: 0.002        # the wrist camera's CAD mount pose, not yet measured (the post-draw
-    wrist_floor_rad: 0.0175     # inspect's ink-vs-plan shift measures it); floors on the fit's sigma
-  track:                        # constellation tracking (README 4.4, tatbot_session.track): off | log | correct
-    mode: correct               # log: the wrist D405 stays open through a draw's strokes and records readings
-                                # correct: also warps each stroke's points by the solved WarpField / PageFilter
-    trackers: {}                # per-tracker mode overrides (off | shadow | fused); default resolved via tracking-profiles.yaml
+  locate:
+    camera: wrist_1             # the wrist D405 (vision.toml role) whose calibration a reading takes when none is named
+  track:                        # following the sheet while a stroke runs; the balanced and fast paces widen these
+    stop_m: 0.005               # a stroke stops and lifts once the sheet slid past this at the pen from where it was
+                                # planned: a skin pushed ~30 mm round a bottle mid-stroke was drawn on for 8 s (2026-10-24)
+    replan_m: 0.001             # the next stroke, planned ahead, is planned again when the sheet moved more than this since
+    hover_stop: true            # every stroke starts from a stop over its start, with a wrist picture of the sheet there.
+                                # false: the pen may go from one stroke into the next without a stop (ros/README.md 4.4)
     curved_weight: 0.1          # the curved-sticker model's overhead reading of a sticker, weighed against the
-                                # detector's (1: alike, 0: logged only). Both go into every constellation solve;
-                                # `tatbot track sources <run>` says how far each stood from the rest of the evidence
-    near_m: 0.0                 # a wrist reading's markers weigh 1 / (1 + (d / near_m)^2) in its fit of the print, d
-                                # each one's distance from the pen; 0: all alike. Unproven: fitted alike, a curved
-                                # silicone print's markers miss one rigid move by 0.8-1.6 mm rms and ink lay 0.6-2 mm
-                                # off its plan (2026-11-28), but 0.025 was only tried on a sheet whose near markers
-                                # were all inked over, where it changed nothing
-    hover_stop: true            # correct: stop over each stroke's start and measure before it descends, so the
-                                # stroke takes the field at its own start (a sheet moved between strokes too)
-    hover_every_s: 30.0         # a stroke that follows a stroke within this long of the last hover stop goes down on
-                                # that stop's measurement, no look or hover of its own (_measured_lately): they took
-                                # ~6 s of every ~14 s stroke on a still print, and the owner asked for one every 3-6
-                                # strokes by their duration (2026-11-21). Only when the overhead read the sheet in
-                                # place since the last stroke ended (_overhead_vouches). 0: before every stroke
-    second_view_m: 0.005        # a jump there, or a view between the print's markers, is measured again this far
-                                # toward the page centre
-    look_m: 0.015               # a curved stroke's look stands this far over its hover and reads the skin alone
-                                # before the hold and hover come lower (_look_over; the owner, 2026-11-19: never
-                                # travel to a height the skin may have left; a mount raised between strokes stood
-                                # level with the tip at a 10 mm hover)
-    stays_m: 0.010              # a hover's gauge miss whose frame reads the print this near the holds keeps the page
-                                # (_print_stays): it reads no depth, so not doubled with the stops (40 of 43 read 2.9 mm)
-    reach_m: 0.020              # a page without the print's markers kept: its pose this far off is set up again (10 mm,
-    reach_rad: 0.10             # 0.05 rad until every stop was doubled, 2026-10-20)
-    follow_m: 0.0015            # a page without the print's markers kept, without hover stops: the page follows the
-    follow_rad: 0.015           # overhead's poses once the part not yet followed passes these (their median of five:
-    follow_max_m: 0.020         # ~0.5 mm, turns in whole degrees), up to these between strokes; most of them farther
-    follow_max_rad: 0.2         # (picked up and put down) is set up again. A half-skin jumped 2-5 deg (2026-10-06)
-    watch:                      # with the print's markers kept (geometry.sheet_watch, README 4.4 Page motion): a person's
-                                # forearm swayed 0.4-0.9 mm over ~20 s, drifted 0.5-1.5 mm/min and stepped 1-4 mm,
-                                # breathing 0.1-0.3 mm (2026-10-19/20, the overhead at 1 Hz)
-      follow_s: 20.0            # the drift: the median of this many seconds of readings (a gap holds the newest) ...
-      follow_m: 0.001           # ... moves the page before a stroke once it moves the drawing past this or turns past
-      follow_rad: 0.0175        # this; below it the filter carries it (track.Tracker._feed)
-      gate_s: 10.0              # a move: this median off_m from where the page follows the sheet, rise_m along the
-      hold_s: 10.0              # page's normal or a marker bend_m off the rigid move, held this long up to the newest
-      off_m: 0.007              # reading, sets the page up again; not yet held, the stroke waits up to 15 s, lifted
-      rise_m: 0.0025            # (out of the overhead's view if it reads nothing). The page lags the sheet up to
-      bend_m: 0.006             # follow_m: 3 mm fired on 3 of 31 references of a lively forearm, 3.5 on none. Each but
-      total_m: 0.020            # rise_m doubled (2026-10-20); rise_m is depth, and a hover whose gauge reads no
-      total_rad: 0.10           # skin has no other bound: the 3RL's needles reach 4 mm from a tube 5 mm over the field.
-      roll_m: 0.003             # bend_m is also the most a re-track carries: a forearm slid 32 mm read its markers bent
-                                # 3.5 mm off the rigid move, and the 3 mm then set it up afresh (6 min, 2026-11-18).
-                                # A curved page moved total_m (or turned total_rad) from its holds is set up again (the
-                                # skin's shape under the strokes is the holds'; a flat page's page.replan_*). One whose
-                                # follow would put the strokes roll_m under the skin were the print turned round the arm
-                                # (its shape staying; the overhead reads it as the same slide) is set up instead: a left
-                                # forearm's 3 mm across it read 0.6 mm (2026-10-20). 1 mm set a forearm up afresh on a
-                                # 2.6 mm overhead reading, inside its own 2 mm sigma (2026-11-18); every stroke's hover
-                                # reads its skin and the stroke rides it, so the follow's own error is measured anyway
-    stop_m: 0.005               # a stroke drawing stops and lifts once the filter's correction at the pen moves past this
-                                # from the one it draws with: a skin pushed ~30 mm round a bottle mid-stroke (2026-10-24)
-                                # was read within 5 s and drawn on 8 s more; it goes on from its arc after the checks
-                                # between strokes. The filter's own correction moves ~1 mm stroke to stroke on a
-                                # curved skin (p90). A reading this far from where the filter has the print, held
-                                # for a second to agree, stops it too. 0: never
-    fold_m: 0.0025              # under stop_m, the filter's sheet standing this far off the page at three hovers in a
-                                # row (within 1 mm of each other) is followed too: after a 22 deg turn's follow it stood
-                                # 4-6 mm off for 24 strokes, the skin's field 5 mm off the skin (2026-11-18). 0: never
-    retrack_bend_m: 0.010       # a re-track's markers bent past this off its rigid move are set up afresh (the watch's
-                                # bend_m without it): 6.1 mm on a rigid fake skin refused a carry, 2:44 (2026-11-18)
-    retrack_m: 0.050            # a move the print's markers read (the watch, a hover that lost the print) carries the
-                                # page and its skin by it, settled, up to this at the drawing; the next hover's reading
-                                # confirms it, else and past it the page is set up afresh (2 min 27 s for a forearm's
-                                # 45 mm move, 2026-10-24). 0: always set up afresh
-    away:                       # the sheet out of the overhead's view (ArmExecutor._settled_moves): a person's limb taken
-      retreat_s: 4.0            # out to stretch. Unread this long, the arm waits clear of the view however long it takes,
-      moving_s: 60.0            # no holds; back, still readings end the wait and set up afresh.
-      carry_m: 0.150            # wrist-still search radius around the page when watching for a moved sheet
-      say_s: 30.0               # while it waits, said this often
-    retrack_hover_m: 0.150      # a hovering pen's (a rehearsal's) re-track carries the page this far and through this
-    retrack_hover_rad: 3.15     # turn: nothing is inked on the carry's error (a 76 mm move carried 10 mm off its holds'
-                                # page, replayed 2026-10-24), which the hovers' readings take out; each set-up afresh
-                                # of a pushed skin took ~2 min (2026-11-14). An inking pen keeps retrack_m and 20 deg
-    replan_m: 0.001            # a pre-plan whose correction moved more than this by its dispatch is planned again:
-                                # 0.3 mm replanned 3-6 strokes of a still silicone run on the wrist's own scatter
-    off_plan_m: 0.0015          # correct: when the last off_plan_count strokes all ended farther than this from the
-    off_plan_count: 2           # plan, one way, the page follows the overhead's markers at once (no pause); three
-                                # 3 mm off one way set the page up again (ArmExecutor.OFF_SETUP)
-    filter:                     # page_filter.PageFilter's keys over its replay-tuned defaults (drift_m_min, floor_m,
-      hold_m: 0.0015            # overhead_m, bias_m, hold_m, gate, moving_m, ...): one Kalman filter of the wrist's
-                                # fits and the overhead's marker moves, the page's follows in its model (README 4.4),
-                                # what each stroke is corrected by. hold_m 1.5 mm lets curved warmup holds seed the
-                                # 2x2 spatial gradient before stroke 1 (replayed on 2026-11-29 forearm stag: 0.19 mm
-                                # median error from stroke 1 vs 3.0 mm default)
-    cameras: []                 # the filter's further wrist D405s (vision.toml roles), read beside the session's at
-                                # every hover and lift through the camera wrist_tap.preview opens, each with an offset
-                                # state of its own and its gauge calibration (wrist-gauge-<arm>-<role>.json, else the
-                                # session camera's carried by the URDF). [] until a rig run shows a further camera's
-                                # offset agreeing with the session's: on the chicano TATBOT's black (2026-11-10)
-                                # wrist_1's 250 reads, its gauge then the URDF's, sat (+1.85, -4.29) mm off the plan
-                                # where the session wrist_2's sat (+0.19, +0.05); on the red, through the black's ink,
-                                # wrist_2 read 1-2 markers and wrist_1's offset, not yet learned, steered a stroke 3.8 mm
-    fallback_cameras: []        # opt-in observable-only fallback wrist D405s polled in while_drawing only when the
-                                # session camera yields no accepted moving pose (no PageFilter.add). Active on a page
-                                # only when >= 2 distinct paired accepted holds have max_dist_to_median <= 1.0 mm in XY
-                                # (median XY and yaw offset applied before stop_m and turn_gate checks). [] on the rig
-                                # until a rig run verifies the inter-camera hand-eye offset on the live mount
-    stroke_s: 0.5               # the filter's wrist reading while a stroke draws, every this many seconds besides its
-                                # stops (0: at the stops alone): the session camera's frame, the joints as it arrived,
-                                # weighed filter.moving_m (3 mm) more than a stop's and no stop's. A curved page's
-                                # tracking watch (page.surface.track_correct off) takes them too, to stop a stroke only
-    lift_reading: true          # true/'always': a fresh frame at each stroke's lifted end (capture overlapped with
-                                # worker drain). 'adaptive' (used by pace balanced/fast): skip the stationary grab when
-                                # while_drawing already logged an accepted reading on that stroke, falling back
-                                # otherwise. false/'never': the stroke's last reading while it drew stands for its end
-                                # (track.off_plan). Replayed over the E1 run of 2026-11-16 (503 strokes, 7 drawing
-                                # readings each at the median), no taken lift reading was a stroke's only fresh one; it
-                                # sat 0.54 mm (median) from the last drawing reading
+                                # detector's (1: alike, 0: logged only)
   inspect:                      # the post-draw wrist views (tatbot ros inspect)
     ink_prior_m: [-0.0065, -0.0005]   # the ink-vs-plan shift the right arm draws with (the wrist mount plus
                                 # the arm; a page trim moves ink and plan together): -5.2..-8.0 x, -1.7..0 y
@@ -278,101 +146,44 @@ page:
     closeup_approach_m: 0.040   # high the camera is ~170 mm from the paper (~3.9 px/mm), its pose pinned by the
     closeup_step_m: 0.012       # wrist gauge; holds at the drawing's centre and this far to each side of it
     closeup_tol_m: 0.0015       # ink within this of the plan counts for it
-  surface:                      # fitted surface (README 4.3, tatbot_session.curved): the only wrist-sensed mode (a flat
-    mode: fitted                # sheet is a zero-curvature fitted surface). No holds in the set-up;
-                                # each stroke's start gets one just before it descends, shared by the strokes starting
-                                # within 20 mm of it since the last move (the owner, 2026-11-19), the gauge reads the
-                                # skin under the tip as a quadric, and a height field fitted to the skin the holds so
-                                # far see (tatbot_motion.surface) carries every stroke point along its own normal, in
-                                # the print's arc-length mm. Every set-up failure of 2026-11-18 came from the set-up's
-                                # holds, and a move during them
-    warmup_holds: 5             # holds taken on an unplaced curved page before stroke 1 (up to 5: far point, up to two
-                                # perpendicular flank points, uncovered ends past SUPPORT_M (40 mm), design
-                                # centroid/crest, any remaining slot past HOLD_SHARE_M, and stroke start), seeding both
-                                # the 2-D surface extent/curvature and PageFilter's 2x2 spatial gradient before inking
-    frames: 15                  # depth frames per curved gauge hold (median; a quarter each end left out of the
-                                # agreement): silicone scatters a frame's reading 0.2-0.5 mm (page.height.gauge_frames
-                                # is the flat page's); 25 took 5 s a hold from the session D405 at 5 fps on its USB 2
-                                # link, 2 min of a person holding still over a setup's holds (2026-11-18) ...
-    pool: 5                     # ... read in pooled fives (gauge.pool, each pixel's median): under window glare on a
-                                # pale skin single frames spread 4 mm, pooled fives ~1 mm (2026-10-08)
-    pen_lean_deg: 9.0           # the strokes hold the pen square to the gauge holds' plane while the skin's normal is
-                                # within this of it, and lean it only as far as keeps it this far off the normal: no
-                                # turn at all over a gently curved skin, half the turning round a forearm (11-17: the
-                                # half-skin and the wrist band turned it up to 13 deg within a stroke, 20 between).
-                                # 0: turned to every normal (10-13 to 11-17); 90: always square. 15 until 11-23, then 9
-                                # (the owner: follow a bottle's skin more). 9 deg off the normal reaches cos 9 = 99% as deep; the arm's error moves with the tilt, ~1.1 mm per 8.6 deg
-                                # (ride and hover; a press pen is turned to every normal, ArmExecutor._on_surface)
+  surface:                      # the skin: a height field fitted to what the wrist camera's holds saw of it
+    mode: fitted                # a flat sheet is a field without curvature
+    warmup_holds: 5             # holds before the first stroke, its start among them
+    frames: 15                  # depth frames per hold (median; a quarter each end left out of the agreement): silicone
+                                # scatters a frame's reading 0.2-0.5 mm ...
+    pool: 5                     # ... read in pooled fives, each pixel's median: under window glare on a pale skin single
+                                # frames spread 4 mm, pooled fives ~1 mm (2026-10-08)
+    pen_lean_deg: 9.0           # the strokes hold the pen square to the holds' plane while the skin's normal is within this
+                                # of it, and lean it only as far as keeps it this far off the normal. 0: turned to every
+                                # normal, as a pressed pen always is; 90: always square. 9 deg off the normal reaches
+                                # cos 9 = 99% as deep; the arm's error moves with the tilt, ~1.1 mm per 8.6 deg
     pen_lean_smooth_m: 0.005    # the normals the pen leans toward, averaged along the stroke this far either side:
                                 # the fitted field's bumps turned it back and forth 1-7 deg about the skin's curve
-    source_follow: goal         # with a surface source (ports.SurfaceSource: the simulator's tracked runs; the rig has
-                                # none): goal | dispatch | off. A pre-plan's surface is read again at dispatch and its
-                                # mean rise sent by the trim (dispatch), and through the goal the rise at the stroke's
-                                # start, then under the pen, is eased in five times a second (goal); off: a plan
-    source_replan_m: 0.0003     # keeps its surface. A skin whose shape changed more than this is planned again
-    rigid:                      # hover skin-depth guards and pooling on a fitted surface (ArmExecutor._skin_watch):
-      skin_m: 0.002             # the hover's skin about the tip this far off the field, net of what the pen already
-                                # rides higher by (the operator's trim, + up): a warning
-      skin_stop_m: 0.0025       # the skin's part this far over it (depth keys pressed deeper never count: a set-up
-                                # keeps them; keys pressed up take theirs out), the needles that much deeper than keyed:
-                                # the page is set up again, at once where an inking pen's would go deeper, else when the
-                                # next hover reads it too. Not the 5 mm first asked for (2026-10-20): the 3RL rides its tube 5 mm
-                                # over the field and its needles reach 4, so 5 mm over would put the whole reach in;
-                                # 2.5 mm is the operator's deepest rung (needles 1.5 mm in, 2026-10-07), which the keys
-                                # alone reach at a trim of -2.5 mm (motion.yaml pen.trim.limit_m). Judged gross at 2 mm,
-                                # it stopped a tattoo twice at 1.6 and 1.1 mm net of the lift keyed (2026-10-20)
-      trim_stop_m: 0.0025       # the deepest the depth keys take a needle stroke past its plan over the skin read
-                                # along it (ArmExecutor._cap_for; a sink read along it adds to it). Its own key, apart
-                                # from skin_stop_m: 2.5 mm stopped the keys short at a depth hold on silicone, and it
-                                # was set to 3, then 3.3 once a second pass at 3 looked good (2026-11-11): the 3RL's
-                                # needles 2.3 mm past the gauged skin. motion.yaml pen.ride rides there itself
-                                # (2026-11-17), and 0 past the plan held the 5RL's depth hold at the ride on a forearm
-                                # where the owner wanted 1-2 mm more (2026-11-20):
-                                # the keys go 2.5 mm deeper than the ride, and a sink read along a stroke still adds
-      skin_stop_under_m: 0.005  # this far under it (keys pressed up never count, keys pressed deeper take theirs
-                                # out), the needles short of the skin, at two hovers in a row: set up
-                                # again (2 mm -> 5 mm; a still forearm read -1.6..+0.7 mm, 2026-10-20)
-      hover_frames: 5           # depth frames pooled at a curved hover stop or lift (single frames spread 4 mm
-                                # under glare, pooled fives ~1 mm, 2026-10-08)
-      skin_follow_m: 0.0        # a drawing pen lifts by what the wrist's moving readings put the skin over the field
-                                # past this band, never under its plan (ArmExecutor._follow_gap). 0: it keeps its
-                                # plan; the balanced and fast paces set 1 mm for a pen that is no needle. A person's
+    rigid:                      # the gap between the skin the wrist reads and the field, before and during a stroke
+      skin_stop_m: 0.0025       # the skin this far over the field, net of what the pen already rides higher by, puts the
+                                # needles that much deeper: the page is set up again. Not 5 mm: the 3RL rides its tube 5 mm
+                                # over the field and its needles reach 4, so 5 mm over would put the whole reach in
+      skin_stop_under_m: 0.005  # this far under it, the needles short of the skin: set up again (a still forearm read
+                                # -1.6..+0.7 mm, 2026-10-20)
+      skin_follow_m: 0.0        # a drawing pen lifts by what the skin stands over the field past this band, never under its
+                                # plan. 0: it keeps its plan; the balanced and fast paces set 1 mm for a marker. A person's
                                 # forearm read up to 4.7 mm over the field under a pressing felt marker (2026-12-13)
-    follow_m: 0.012             # the overhead's pose watch of a curved page without its print's markers kept (page.track
-                                # follow_*'s stead): its match of a
-    follow_rad: 0.21            # print on a raised surface scatters +-3-4 mm and +-5 deg pose to pose (the forearm,
-    follow_max_m: 0.024         # 2026-10-07), and the watch measures from the median of its poses during the setup;
-    follow_max_rad: 0.42        # it follows nothing smaller than follow_m (followed noise of 4.4 mm shifted the
-                                # swallow's last strokes), and sets the page up again only past twice that (2026-10-20: every stop doubled)
-  height:                       # the page height along its normal, fused from every sensor (README 4.3)
-    overhead_sigma_m: 0.010     # the overhead page in the arm frame: plane RMS ~1 mm, but the arm registration puts
-                                # it 1-5 mm above the touched page (two runs on 2026-09-26),
-                                # and ~9 mm over repeated runs on 2026-10-02: the touches carry the height
-    wrist_depth_bias_m: -0.0022 # the wrist D405's locate-view page plane over the paper the wrist gauge finds: it read
-                                # +10.7 mm (2026-10-04) while the tcp carried the ballpoint's length, 12.3 mm longer
-                                # than the 3RL's; the measured tip moves the gauge holds' touches of 2026-10-22 up
-                                # 12.8-13.1 mm along the page's normal. It sets where the gauge's hovers and touches
-                                # start and how far a blind page rises (lower is higher); every run with a flat page
-                                # logs it ("planes:") and names a move over 2 mm
-    wrist_depth_sigma_m: 0.003  # before touches only: 0.5 mm plane RMS, two views 0.5 mm apart
+      trim_stop_m: 0.0025       # the deepest the depth keys take a needle stroke past its plan over the skin read along it.
+                                # Its own key, apart from skin_stop_m: 2.5 mm past the ride is what a forearm needed
+                                # (2026-11-20), and motion.yaml pen.ride rides at the plan itself
+  height:                       # the page's height along its normal
     touch_sigma_m: 0.002        # each touch's first contact: the torque force drifts ~+-2 N in air (~1.5 mm)
-    gauge: use                  # the wrist gauge (README 4.3, tatbot_session.gauge): off | check (held where each
-                                # touch starts, recorded beside it) | use (the page from the gauge, no descent). At
-                                # one heading its hover and its trips in the air put the paper within 0.1-0.4 mm of
-                                # each other; the arm's own tip height moves ~1.3 mm per 20 deg of the tool's turn
-    gauge_frames: 5             # depth frames per gauge hold; their median
     gauge_spread_m: 0.0005      # a hold whose frames disagree more is taken again 4 mm to either side (good: <0.3 mm)
-    warn_m: 0.002               # a source farther than this from the fused height is named in a warning
   trim:                         # per-arm page trim in the page frame, metres, from the drawn centre cross
-                                # Before them it was empirical and per sheet (+6.6, -2.4, +2.6 mm in x, 2026-10-03/04)
     xarm: [0.0, 0.0]
 
 registration:                   # adopted world <- <arm>/base_link; `tatbot ros deploy` copies these
   xarm: ~/tatbot-ros/calib/arm-registration-xarm-current.json
 
 touch:
-  enabled: true                 # three page touches at the start of every run (README 4.3): the contact
-                                # guard stops ~1.2 mm into the arm's give and the session fits first contact
+  enabled: true                 # the page may be touched for its height (README 4.3): three touches where no wrist gauge
+                                # reads it, on a fixed page or with a tool that has none, and under every pass of a scan.
+                                # The contact guard stops ~1.2 mm into the arm's give and the session fits first contact
   points: 3
   fit_tilt: false               # true: tilt from the three touches; false: the camera's tilt, the touches' height
   spread_m: 0.020               # touches at (-s,-s) (s,-s) (0,s) about the page centre (a drawing shrinks it to fit
@@ -384,17 +195,17 @@ session:
                                 # first), 2026-10-24; decide: it waits for `tatbot ros decide continue|land` as
                                 # every other latch does (resume_timeout_s)
   knot_rate_hz: 100             # FollowJointTrajectory knots; JTC interpolates at 400 Hz
-  goal_log: false               # true: every goal sent, as sent, into the run's goals.jsonl (tatbot_session.ledger)
+  goal_log: false               # true: every goal sent, as sent, into the run's goals.jsonl
 
-sensing:                        # how the session senses the page from the wrist (tatbot_session.gauge.sensing)
-  wrist: auto                   # auto (real on real hardware, else none) | real (the D405) | sim | none
-  truth: null                   # sim: the simulator's surface (surface-truth.npz) the gauge reads
-  noise_m: 0                    # sim: each gauge frame's height noise (m, 1 sigma)
+sensing:                        # how the session senses the page from the wrist
+  wrist: auto                   # auto (real on real hardware, else none) | real (visiond's socket, or who plays it) | none
 
 sim:                            # hardware sim: the simulator the driver steps and takes its time from
   endpoint: null                # tcp://127.0.0.1:<port>, set by the lane
   keepalive_s: 0.1              # the driver steps the simulator this long after its control loop last did
   epoch_utc: 1800000000.0       # the Unix seconds the simulator's time starts at (the run's utc)
+  senses: null                  # the unix socket where a simulator with cameras tells what the bridge would: tatbot_bridge
+                                # sim_bridge then runs in the bridge's place. The lane sets it
 
 rerun:                          # tatbot_rerun: the drawing scene into the fleet viewer's standing recording (display only)
   enabled: true                 # started only where it finds rerun-sdk (<root>/rerun-sdk, `tatbot ros deploy`); respawns
@@ -432,34 +243,5 @@ ultrasound:                     # tatbot_ultrasound: the wireless probe's pictur
 record: false                   # stack-wide MCAP (names.bag_topics) in the ros-stack run's bag/;
                                 # each Draw and Touch run records its own bag regardless
 
-wrist_source:                   # who opens the wrist D405s (inspect.open_wrist_camera; ros/README.md, beside the
-  mode: device                  # wrist tap). device: inspect.WRIST_PROFILES selects the mode in each
-                                # process (the claim, the idle feed, ~2 s of auto exposure per goal). owner: their owner
-                                # (visiond) streams them all the time and every reading takes frames from its socket
-  socket: /tmp/tatbot-d405-frames.sock   # owner: visiond's D405 socket
-  keep: 30                      # owner: frames kept per camera (2 s at 15 fps)
-  wait_s: 5.0                   # owner: a reading fails when no frame comes in this long
-  exposure:                     # device mode D405 auto-exposure controls (inspect.WristCamera): meter on the skin
-                                # patch beside the tip instead of the dark room background and black machine body,
-                                # which drove gain from 28-34 to 59-75 and saturated 71-84% of the skin in dim rooms
-    auto_gain_limit: 34         # hardware auto-gain ceiling (16..248; 0/null = uncapped): clean pale-silicone runs
-                                # use 19-34; gain >= 35 already saturates 38-53% of the skin patch and drops depth
-    auto_exposure_limit_us: null  # optional hardware auto-exposure ceiling (us; null = device/fps default)
-    roi:                        # normalized [min_x, min_y, max_x, max_y] in [0, 1] per vision.toml camera role
-      wrist_1: [0.35, 0.20, 0.55, 0.75]   # skin patch left of tip; excludes machine (>0.55) and room margins
-      wrist_2: [0.45, 0.20, 0.65, 0.75]   # 180 deg opposite wrist_1: skin patch right of tip; excludes machine (<0.45)
-      default: [0.30, 0.20, 0.70, 0.75]   # fallback for any wrist camera role not named above
-
-wrist_tap:                     # the demo viewer's wrist D405 pane (scripts/lib/wrist_tap.py), display only: the session
-  enabled: true                 # republishes each grab_both's last frames on tatbot/vision/d405/<camera>, off at its
-                                # first error; false = no tap at all
-  poll: false                   # true: also a frame at 2 Hz while grab_both takes none, under the camera's lock. It
-                                # competes with grab_both for frames (a polled frame is one the session does not get,
-                                # and grab_both waits while a poll copies its frames), so it stays off
-  preview:                      # display-only D405s, by vision.toml role on the same arm, open while the session's
-    cameras: [wrist_2]          # live profile, also read at page.locate views and gauge holds
-  idle:                         # both D405s on the viewer between readings (scripts/lib/wrist_claim.py IdleFeed): the
-    enabled: true               # session opens them as previews (the size above) once no reading has claimed them for
-    quiet_s: 30.0               # quiet_s and the rig is awake. Any reading's camera, in the session or in another
-    cameras: [wrist_1, wrist_2] # process (calib, the `ros` client verbs, `vision capture`), claims them and the feed
-                                # lets go first, within its 0.5 s look and a pipeline stop; false = draw-only panes
+wrist_source:                   # the wrist D405s are visiond's; every reading takes its frames from this socket
+  socket: /tmp/tatbot-d405-frames.sock

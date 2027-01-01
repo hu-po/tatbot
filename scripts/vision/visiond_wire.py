@@ -33,12 +33,13 @@ def payload_descriptor(payload: dict) -> tuple[str, dict]:
 def exposure_ns(metadata: dict) -> tuple[int, int] | None:
     """A frame's exposure as (start, end) in host unix ns: the owner's normalized source stamp ends it and the
     frame's `actual_exposure_us` attribute is its length (0 when the owner reports none). None when the source
-    clock is not normalized to unix time. ValueError for a malformed stamp or an exposure outside 0-100 ms."""
+    clock is not normalized to unix time. ValueError for a malformed stamp or an exposure outside 0-200 ms, the time
+    between two frames at 5 fps: a D405 over something dark exposes for up to 165 ms."""
     end = metadata["timestamps"].get("normalized_unix_ns")
     if end is None:
         return None
     length = float((metadata.get("attributes") or {}).get("actual_exposure_us", 0)) * 1000
-    if type(end) is not int or not np.isfinite(length) or not 0 <= length <= 100_000_000:
+    if type(end) is not int or not np.isfinite(length) or not 0 <= length <= 200_000_000:
         raise ValueError("invalid owner exposure timing")
     return end - int(length), end
 

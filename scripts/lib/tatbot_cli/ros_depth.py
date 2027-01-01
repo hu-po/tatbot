@@ -9,9 +9,9 @@ import numpy as np
 from rgbd_geometry import depth_points, page_height_from_depth, wrist_clearance, wrist_frame_age
 
 
-def observe(io):
-    q, at = io.observed()
-    return {'q': q.tolist(), 'measured_monotonic_s': at}
+def observe(rig):
+    q = rig.joints()
+    return {'q': q.tolist(), 'measured_monotonic_s': time.monotonic()}
 
 
 def base_points(cam, depths, base_from_depth):
@@ -26,11 +26,11 @@ def base_points(cam, depths, base_from_depth):
     return pts @ base_from_depth[:3, :3].T + base_from_depth[:3, 3], median
 
 
-def retain(cam, images, depths, kin, q, page, out, *, depth_frame, color_frame, reference=None, overhead=None):
-    """Keep all paired native frames, optical calibration and the exact FK/reference used by the fit. `depth_frame` and
-    `color_frame` are the camera's optical frames on its arm (tatbot_session.inspect.camera_frame)."""
+def retain(cam, images, depths, kin, q, page, out, *, frame, reference=None, overhead=None):
+    """Keep all paired frames, optical calibration and the exact FK/reference used by the fit. `frame` is the colour
+    camera's optical frame on its arm (tatbot_calib.inspect.camera_frame): the depth is laid onto its pixels."""
     evaluated = (reference or {}).get('captured_at_monotonic_s', time.monotonic())
-    base_from_depth = kin.frame(q, depth_frame)
+    base_from_depth = kin.frame(q, frame)
     base_from_tcp = kin.fk(q)
     stack = np.asarray(depths, float)
     stack[stack <= 0] = np.nan
@@ -59,51 +59,51 @@ def retain(cam, images, depths, kin, q, page, out, *, depth_frame, color_frame, 
     arrays = {'depth_m': np.asarray(depths), 'depth_raw': np.asarray(cam.raw_depth), 'rgb_bgr': np.asarray(images),
               'q': q, 'base_from_depth': base_from_depth, 'base_from_tcp': base_from_tcp,
               'base_from_page': page, 'k_depth': cam.k_depth,
-              'base_from_color': kin.frame(q, color_frame)}
+              'base_from_color': base_from_depth}
     samples = [t['joints']['q'] for t in times if t.get('joints')]
     if samples:
         arrays.update(q_frames=np.asarray(samples),
-                      base_from_depth_frames=np.asarray([kin.frame(np.asarray(sample), depth_frame) for sample in samples]),
+                      base_from_depth_frames=np.asarray([kin.frame(np.asarray(sample), frame) for sample in samples]),
                       base_from_tcp_frames=np.asarray([kin.fk(np.asarray(sample)) for sample in samples]))
     if overhead is not None:
         arrays['overhead_rgb_bgr'] = overhead['image']
         if overhead['depth_m'] is not None:
-            arrays['overhead_depth_m'] = overhead['depth_m']
+            arrays['overhead_depth_m'] = overhead['depth_sent_m']   # beside its metadata, which says along which axis
     np.savez_compressed(out.with_suffix('.npz'), **arrays)
-    meta = {'schema': 'tatbot.wrist-page-depth/1', 'frame': depth_frame, 'camera': cam.depth_metadata,
+    meta = {'schema': 'tatbot.wrist-page-depth/1', 'frame': frame, 'camera': cam.depth_metadata,
             'timestamps': times, 'height_fit': fit, 'observation': diagnostics, 'clearance': result, 'evaluated_monotonic_s': evaluated,
             'reference': reference, 'overhead': None if overhead is None else overhead['metadata'],
             'overhead_depth_metadata': None if overhead is None else overhead.get('depth_metadata'),
-            'coordinates': 'native depth optical frame; FK shares arm error with the TCP',
+            'coordinates': 'colour optical frame, the depth laid onto its pixels; FK shares arm error with the TCP',
             'reference_lifetime': 'this capture only; no carried correction or calibration adoption'}
     out.with_suffix('.json').write_text(json.dumps(meta, indent=2, allow_nan=False)+'\n')
     return fit, diagnostics, result
 
 
-def stationary(node, io, kin, page, out_dir, args):
-    """Capture at the current held pose; motion remains exclusively in native Touch/Draw actions."""
+def stationary(rig, page, out_dir, args):
+    """Capture where the arm stands (`rig`, tatbot_calib.program.Rig); it is not asked to move."""
     from rosidl_runtime_py.convert import message_to_ordereddict
-    from tatbot_bridge import capture
-    from tatbot_description import names, repo_root
-    from tatbot_interfaces.msg import Page, SafetyState
-    from tatbot_session import config, inspect, runtime
+    from tatbot_bridge import capture, config
+    from tatbot_calib import inspect
+    from tatbot_description import repo_root, robot_description
+    from tatbot_interfaces.msg import Page
+    from tatbot_motion import Kinematics
 
-    pages, safety = [], []
-    subscriptions = [node.create_subscription(Page, names.PAGE_TOPIC, pages.append, 10),
-                     node.create_subscription(SafetyState, names.SAFETY_TOPIC,
-                                              lambda msg: safety.append(msg) if msg.arm == args.arm else None, 10)]
+    kin = Kinematics(robot_description(None, arms=(args.arm,)), args.arm)
     camera = overhead_camera = None
     try:
-        io.wait(lambda: bool(safety and pages), timeout=3.)
-        if not safety or not safety[-1].machine_off:
+        tracked_page = rig.page(timeout_s=3.)
+        rig.spin(0.3)
+        if rig.safety is None or not rig.safety.machine_off:
             raise RuntimeError('stationary depth capture requires fresh native machine-off evidence')
         before = time.time_ns()
         camera = inspect.open_wrist_camera(args.serial, depth=True)
-        images, depths = camera.grab_both(args.frames, observe=lambda: observe(io))
-        q = io.measured()
-        reference = {'run': args.run, 'page': page, 'runtime': json.loads(runtime.workspace_record(repo_root(None)).read_text()),
+        images, depths = camera.grab_both(args.frames, observe=lambda: observe(rig))
+        q = rig.joints()
+        reference = {'run': args.run, 'page': page,
                      'tool': config.tool_datasheet(repo_root(None), config.fitted_tool(repo_root(None), args.arm)).raw,
-                     'safety': message_to_ordereddict(safety[-1]), 'tracked_page': message_to_ordereddict(pages[-1]) if pages else None}
+                     'safety': message_to_ordereddict(rig.safety),
+                     'tracked_page': None if tracked_page is None else message_to_ordereddict(tracked_page)}
         reference['captured_at_monotonic_s'] = time.monotonic()
         tracked = reference['tracked_page']
         if tracked is not None:
@@ -121,12 +121,9 @@ def stationary(node, io, kin, page, out_dir, args):
             reference['overhead_fallback'] = str(error)
         stem = out_dir/'depth'
         _, _, result = retain(camera, images, depths, kin, q, np.asarray(page['used']), stem,
-                              depth_frame=inspect.camera_frame(args.arm, 'depth'),
-                              color_frame=inspect.camera_frame(args.arm), reference=reference, overhead=overhead)
+                              frame=inspect.camera_frame(args.arm), reference=reference, overhead=overhead)
         print(json.dumps({'ok': True, 'capture': str(stem.with_suffix('.npz')), 'clearance': result}))
     finally:
-        for subscription in subscriptions:
-            node.destroy_subscription(subscription)
         if camera is not None:
             camera.close()
         if overhead_camera is not None:

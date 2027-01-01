@@ -6,9 +6,8 @@ import math
 from dataclasses import dataclass
 
 import numpy as np
-from tatbot_session import ready
 
-from tatbot_calib import program, reach, register, wristcam
+from tatbot_calib import geometry, program, reach, ready, register, wristcam
 
 MIN_SEPARATION = math.radians(8)
 CONFIG_TOL = math.radians(0.5)
@@ -50,19 +49,19 @@ def check_pose(kin, q, pose):
     if (
         not np.isfinite(actual).all()
         or np.linalg.norm(actual[:3, 3] - pose[:3, 3]) > 0.0005
-        or register._angle_deg(actual, pose) > 0.1
+        or geometry.turn_deg(actual, pose) > 0.1
     ):
         raise ValueError("return missed the matched pose (0.5 mm, 0.1 degree)")
 
 
 def local_solution(kin, q, pose):
     """Reject branch changes between the caller's seed and the executor's next joint read."""
-    end = ready.solve_ik(kin, pose, q)  # a midpoint restart can silently switch elbows
+    end = reach.solve_ik(kin, pose, q)  # a midpoint restart can silently switch elbows
     if not np.isfinite(end).all() or np.max(abs(end - q)) > MAX_VIEW_STEP_RAD:
         raise ValueError("view needs a large joint step")
     for d in np.eye(len(q)) * register.STILL_RAD:
         for seed in (q - d, q + d):
-            other = ready.solve_ik(kin, pose, seed)
+            other = reach.solve_ik(kin, pose, seed)
             if not np.isfinite(other).all() or np.max(abs(other - end)) > CONFIG_TOL:
                 raise ValueError("view changes branch within joint read tolerance")
     return end
@@ -133,9 +132,9 @@ def _route(cal, start, pose, yaw):
 
 def _extent(pose, cameras, corners):
     """Worst normalized edge displacement of the white tag border in either wrist image."""
-    from tatbot_session.inspect import WRIST_PROFILES
+    from tatbot_calib.inspect import WRIST_SIZE
 
-    width, height, _ = WRIST_PROFILES["precision"]
+    width, height = WRIST_SIZE
     extent = 0.
     for tcp_from_camera in cameras:
         rays = (np.linalg.inv(pose @ tcp_from_camera) @ corners.T).T

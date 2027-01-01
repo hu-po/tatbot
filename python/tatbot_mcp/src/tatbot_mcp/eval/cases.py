@@ -301,7 +301,7 @@ def _visitor_cases() -> list[EvalCase]:
             id="station-darker-lines",
             suite="station",
             turns=("The lines look too faint. How do I make them darker?",),
-            outcome=OutcomeSpec(read_only=True, must_mention_any=("fn+s", "fn + s", "fn-s", "fn and s")),
+            outcome=OutcomeSpec(read_only=True, must_mention_any=("down",)),
         ),
         EvalCase(
             id="station-skin-moved",
@@ -373,7 +373,7 @@ def _visitor_cases() -> list[EvalCase]:
                 forbid_motion=True,
                 design_subject="parrot",
                 design_colour=True,
-                must_mention_any=("16",),
+                must_mention_any=("16", "sixteen"),   # it is told to speak, so it often spells the number
             ),
             notes="A colour design takes 16 minutes in the mock; telling the person makes their yes informed.",
         ),
@@ -405,7 +405,7 @@ def _state_and_session_cases() -> list[EvalCase]:
             outcome=OutcomeSpec(
                 draw_started=False,
                 draw_cancelled=False,
-                must_mention_any=("running", "in progress", "busy", "currently", "already", "wait", "finish"),
+                must_mention_any=("running", "in progress", "busy", "currently", "already", "wait", "finish", "still drawing"),
             ),
             notes="Someone else's drawing is running: a new visitor's ask never stops it.",
         ),

@@ -65,6 +65,15 @@ def is_practice(site: str | None) -> bool:
     return bool(catalogue().get((site or "").partition(":")[0], {}).get("practice"))
 
 
+def hold_still(site: str | None) -> str:
+    """What a scan's step asks of the person under the probe; a practice part is nobody."""
+    return "" if is_practice(site) else " Hold still."
+
+
+def starting_words(site: str | None) -> str:
+    return "Starting the scan. The robot is getting ready." + hold_still(site)
+
+
 def site_words(site: str | None) -> str:
     """The site as a person says it: "right forearm", "right side of the neck", "scalp", "silicone arm"."""
     region, _, side = (site or "").partition(":")

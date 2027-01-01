@@ -1,4 +1,4 @@
-"""Acquired Artwork/2 paths -> tatbot program (ros/README.md section 4.2). Pure Python: numpy, pyyaml.
+"""Acquired Artwork/2 paths -> tatbot program (ros/README.md section 4.2).
 
 Units are metres and seconds; points are page-frame (x, y) with the origin at the page centre,
 x along page u (right), y toward the top of the page.

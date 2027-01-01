@@ -9,10 +9,22 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import numpy as np
+from scipy.optimize import least_squares
 from tatbot_motion import load_motion, station
-from tatbot_session import gauge, inspect
 
-from tatbot_calib import approach_plan, cli, program, reach, register, sweep, tool, wristcam
+from tatbot_calib import (
+    approach_plan,
+    cli,
+    gauge,
+    geometry,
+    inspect,
+    program,
+    reach,
+    register,
+    sweep,
+    tool,
+    wristcam,
+)
 from tatbot_calib import joint_registration as joint
 
 
@@ -33,12 +45,11 @@ def hand_eye(path, role, serial, arm, fitted, logs):
 
 
 def burst_depth(camera):
-    """Median native range from one still hold. Holes cannot vote or supply a majority."""
+    """Median range from one still hold. Holes cannot vote or supply a majority."""
     raw = np.asarray(camera.raw_depth)
     meta = camera.depth_metadata
-    if (raw.dtype != np.uint16 or raw.shape != (wristcam.FRAMES, meta["height"], meta["width"])
-            or meta.get("aligned_to_color") is not False):
-        raise ValueError("need a complete native wrist depth burst")
+    if raw.dtype != np.uint16 or raw.shape != (wristcam.FRAMES, meta["height"], meta["width"]):
+        raise ValueError("need a complete wrist depth burst")
     # Sort a copy. Zero is the sensor's missing return and sorts before all valid samples.
     ordered = np.sort(raw, axis=0)
     count = np.count_nonzero(raw, axis=0)
@@ -53,16 +64,14 @@ def burst_depth(camera):
 
 
 def depth_height(camera, base_from_camera, center, radius):
-    """Fit a local plane inside the sticker using native depth transformed to colour."""
-    from scipy.optimize import least_squares
-
+    """Fit a local plane inside the sticker, in the colour camera's frame."""
     pc, _, _ = gauge._points(burst_depth(camera), camera.depth_metadata, camera.size[::-1])
     xyz = pc @ base_from_camera[:3, :3].T + base_from_camera[:3, 3] - center
     patch = xyz[(np.max(np.abs(xyz[:, :2]), axis=1) < radius) & (np.abs(xyz[:, 2]) < 0.01)]
     if len(patch) < 200:
         raise ValueError("insufficient wrist depth on the palette")
     x, y, z = patch.T
-    plane = least_squares(lambda b: x*b[0] + y*b[1] + b[2] - z, np.zeros(3), loss="soft_l1", f_scale=0.0004)
+    plane = least_squares(lambda b: x * b[0] + y * b[1] + b[2] - z, np.zeros(3), loss="soft_l1", f_scale=0.0004)
     if not plane.success or np.median(np.abs(plane.fun)) > joint.DEPTH_SIGMA_M:
         raise ValueError("wrist depth patch is not planar")
     return float(center[2] + plane.x[2])
@@ -99,7 +108,7 @@ def _border_margin(pose, previous, sample):
     points = np.asarray(sample["corners"])
     center = points.mean(axis=0)
     border = center + wristcam.BORDER * (points - center)
-    width, height, _ = inspect.WRIST_PROFILES["precision"]
+    width, height = inspect.WRIST_SIZE
     margin = math.inf
     for view in sample["views"]:
         tcp_from_camera = np.linalg.inv(previous) @ view["base_from_camera"]
@@ -119,7 +128,7 @@ def _ordered_poses(poses, kept, samples):
     pending = list(poses)
     while pending:
         if kept:
-            pending = [p for p in pending if all(register._angle_deg(p, k) >= 30. for k in kept)]
+            pending = [p for p in pending if all(geometry.turn_deg(p, k) >= 30. for k in kept)]
             if not pending:
                 return
             index = max(range(len(pending)), key=lambda i: min(pad, _border_margin(pending[i], kept[-1], samples[-1])))
@@ -162,6 +171,7 @@ class Experiment:
             raise ValueError("joint registration requires two mounted wrist cameras")
         self.cal = cal = program.Calibration(rig, run, repo, arm, envelope, 0., kin)
         self.fix = fix = program.opening_fix(ns)
+        station.require_level(fix, "registering the arm")   # it works in the arm's base, not square to the palette
         self.identity = identity = station.palette_identity(fix)
         self.tag = fix.base_from_palette @ identity["seat"]
         raw = Path(fix.detail["registration"]).expanduser().read_bytes()
@@ -223,7 +233,6 @@ class Experiment:
             for role, (serial, frame, _) in self.mounts.items():
                 camera = inspect.open_wrist_camera(serial, depth=True)
                 stack.callback(camera.close)
-                camera.size = inspect.WRIST_PROFILES["precision"][:2]
                 hands[role] = wristcam.HandEye(cal, self.tag, camera, detector, model, frame, tag_ids=self.identity["ids"])
             yield hands
 

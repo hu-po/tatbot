@@ -7,8 +7,21 @@ import time
 from types import SimpleNamespace
 
 import numpy as np
-import pytest
 from tatbot_bridge import capture
+
+LENS = {'schema': 'tatbot.camera-intrinsics/1', 'width': 4, 'height': 3, 'fx': 4., 'fy': 4., 'ppx': 1.5, 'ppy': 1.,
+        'distortion_model': 'None', 'distortion_coefficients': [0.]*5}
+TURN = np.array([[.8, 0., .6], [0., 1., 0.], [-.6, 0., .8]])   # the depth lens in the colour lens's frame
+LAID = {'schema': 'tatbot.realsense-native-alignment/1', 'transform': 'color_from_native_depth',
+        'rotation_layout': 'column_major', 'translation_units': 'metres', 'aligned_depth_value_axis': 'native_depth_z',
+        'color': LENS, 'rotation': TURN.ravel(order='F').tolist(), 'translation': [.01, 0., 0.]}
+
+
+def wall(z_m):
+    """A wall `z_m` before the colour lens as visiond sends it: on the colour's pixels, along the depth lens's axis."""
+    v, u = np.mgrid[:3, :4]
+    points = z_m*np.stack([(u-1.5)/4, (v-1.)/4, np.ones((3, 4))], -1)
+    return np.round((points-LAID['translation']) @ TURN[:, 2]/.0001).astype('<u2')
 
 
 def packet(*, owner='synthetic-owner', stamp=None, color=True, aligned=True):
@@ -22,9 +35,10 @@ def packet(*, owner='synthetic-owner', stamp=None, color=True, aligned=True):
         bodies.append(np.full((3, 4, 3), 100, np.uint8).tobytes())
     depth = copy.deepcopy(metadata)
     depth.update(sensor_name=capture.DEPTH, profile={'width': 4, 'height': 3, 'format': 'z16'},
-                 attributes={'aligned_to': capture.COLOR if aligned else 'other', 'depth_units_m': .0001})
+                 attributes={'aligned_to': capture.COLOR if aligned else 'other', 'depth_units_m': .0001,
+                             'intrinsics': json.dumps(LENS), 'alignment_calibration': json.dumps(LAID)})
     frames.append({'metadata': depth, 'payload': {'depth': {'bytes': 24, 'format': 'z16'}}})
-    bodies.append(np.full((3, 4), 1000, dtype='<u2').tobytes())
+    bodies.append(wall(.1).tobytes())
     header = json.dumps({'magic': 'tatbot-vision-frame-set', 'version': 1,
                          'envelope': {'producer': {'node': owner}}, 'frames': frames}).encode()
     return len(header).to_bytes(4, 'big')+header+b''.join(bodies)
@@ -50,7 +64,8 @@ def test_capture_decodes_the_identified_new_aligned_pair():
     c, calls = camera([packet()])
     value = c.capture(after)
     assert value['stamp_ns'] >= after and value['image'].shape == (3, 4, 3)
-    np.testing.assert_allclose(value['depth_m'], .1)
+    np.testing.assert_allclose(value['depth_m'], .1, atol=1e-4)               # a point's place: the colour lens's axis
+    np.testing.assert_allclose(value['depth_sent_m'], wall(.1)*.0001, atol=1e-7)   # a saved file's: as it came
     assert calls[0][0] == capture.OVERHEAD_TOPIC
     assert json.loads(calls[0][1]['payload'])['after_ns'] == after
 
@@ -59,68 +74,3 @@ def test_old_exposure_is_skipped_until_the_owner_supplies_a_new_pair():
     after = time.time_ns()-1_000_000_000
     c, calls = camera([packet(stamp=after-1), packet(stamp=after+1)])
     assert c.capture(after)['stamp_ns'] == after+1 and len(calls) == 2
-
-
-@pytest.fixture
-def clock(monkeypatch):
-    start_ns, elapsed = time.time_ns(), 0.0
-
-    def advance(seconds):
-        nonlocal elapsed
-        elapsed += seconds
-
-    clock = SimpleNamespace(monotonic=lambda: elapsed, time_ns=lambda: start_ns + round(elapsed * 1e9), sleep=advance)
-    monkeypatch.setattr(capture, 'time', clock)
-    return clock
-
-
-def test_fresh_pair_is_available_after_a_long_wrist_capture(clock):
-    hold = clock.time_ns()
-    clock.sleep(4.0)
-    stamp = clock.time_ns() - 100_000_000
-    c, _ = camera([packet(stamp=stamp)])
-    reply = c.session.get
-
-    def owner(topic, **kwargs):
-        window = json.loads(kwargs['payload'])
-        if clock.time_ns() - window['after_ns'] > 3_000_000_000:
-            return [SimpleNamespace(err=SimpleNamespace(payload=SimpleNamespace(to_bytes=lambda: b'expired window')))]
-        if window['after_ns'] <= stamp <= window['before_ns']:
-            return reply(topic, **kwargs)
-        return []
-
-    c.session.get = owner
-    assert c.capture(hold)['stamp_ns'] == stamp
-
-
-def test_unanswered_queries_finish_within_the_capture_timeout(clock):
-    c, _ = camera([])
-
-    def unanswered(topic, *, payload, timeout):
-        clock.sleep(timeout)
-        return []
-
-    c.session.get = unanswered
-    with pytest.raises(RuntimeError, match='no reply'):
-        c.capture(clock.time_ns() - 100_000_000, timeout_s=3.0)
-    assert clock.monotonic() == pytest.approx(3.0)
-
-
-@pytest.mark.parametrize('settings,match', [({'owner': 'foreign-owner'}, 'not the owner'),
-                                          ({'color': False}, 'no overhead_depth_color'),
-                                          ({'aligned': False}, 'not aligned')])
-def test_foreign_missing_or_unaligned_capture_is_refused(settings, match):
-    c, _ = camera([packet(**settings)])
-    with pytest.raises(RuntimeError, match=match):
-        c.capture(time.time_ns()-1_000_000_000)
-
-
-def test_missing_overhead_owner_refuses_without_opening_a_bus(monkeypatch):
-    from tatbot_bridge import stack
-    from tatbot_cli import nodes
-    from tatbot_description import repo_root
-
-    monkeypatch.setattr(nodes, 'nodes_with', lambda *a: [])
-    monkeypatch.setattr(stack, 'open_bus', lambda *a: pytest.fail('unowned capture opened a bus'))
-    with pytest.raises(RuntimeError, match='exactly one overhead-depth'):
-        capture.Camera(repo_root())

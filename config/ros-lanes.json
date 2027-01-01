@@ -1,0 +1,6 @@
+{
+  "lanes": 40,
+  "domain": 60,
+  "router_port": 7460,
+  "endpoint_port": 7650
+}

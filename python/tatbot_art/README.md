@@ -1,10 +1,10 @@
 # tatbot-art
 
-The art studio's library: what each ink looks like (`inks`), the colours a palette load can draw by tint
+The art studio's library: what each ink looks like (`inks`), the colors a palette load can draw by tint
 and two-ink hatching (`gamut`), a predicted render of a `tatbot-program` on paper, silicone or skin (`render`),
-and separation of a flat-colour image into per-ink layers and a program (`separate`, `acquire`, `pipeline`).
+and separation of a flat-color image into per-ink layers and a program (`separate`, `acquire`, `pipeline`).
 Each DBV3 or offset layer job records the SHA-256 of its `input/source.png` in `job.json` or `offset.json`, respectively.
-An offset job also records the ink's resolved sRGB colour and the source scale in pixels per millimetre.
+An offset job also records the ink's resolved sRGB color and the source scale in pixels per millimeter.
 Changing either creates a new acquisition even when the layer mask and rounded canvas dimensions stay the same.
 `tatbot art bundle` checks the acquired layers' content digests against `inks.yaml` before writing, clears stale layer, program and preview files when reusing an output directory, and copies the layers byte for byte before compiling.
 The Flash Wall (`gallery.html`) uses `loop` for scoring and proposals, `pyramid` for promotions and `atlas` for its map.

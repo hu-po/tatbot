@@ -82,21 +82,13 @@ class Model:
         return np.concatenate([self.tip0, [0.0, 0.0], ball0, sides])
 
 
-def _distances(tip, axis, ball, contacts, frame_at) -> np.ndarray:
+def _mounts(contacts, frame_at) -> np.ndarray:
+    return np.array([frame_at(np.asarray(c.q, float)) for c in contacts])
+
+
+def _distances(tip, axis, ball, mounts) -> np.ndarray:
     """Each contact's distance from the ball's centre to the axis line."""
-    out = np.empty(len(contacts))
-    for i, contact in enumerate(contacts):
-        mount = frame_at(np.asarray(contact.q, float))
-        a_w, u_w = mount[:3, :3] @ tip + mount[:3, 3], mount[:3, :3] @ axis
-        out[i] = np.linalg.norm(np.cross(ball - a_w, u_w))
-    return out
-
-
-def contact_residuals(x, model: Model, contacts, frame_at) -> np.ndarray:
-    """Each contact's miss in metres: its distance to the axis less its side radius."""
-    tip, axis, ball, sides = model.unpack(x)
-    distance = _distances(tip, axis, ball, contacts, frame_at)
-    return np.array([distance[i] - sides[_key(c, model.keys)] for i, c in enumerate(contacts)])
+    return np.linalg.norm(np.cross(ball - (mounts[:, :3, :3] @ tip + mounts[:, :3, 3]), mounts[:, :3, :3] @ axis), axis=1)
 
 
 def fit(contacts, frame_at, *, tip0, axis0, ball0, side0, sigma_tip=0.010, sigma_axis=0.1, sigma_ball=0.010,
@@ -106,32 +98,31 @@ def fit(contacts, frame_at, *, tip0, axis0, ball0, side0, sigma_tip=0.010, sigma
     contact sees the ball's height, which without one ran off 40 km and took the tip with it. `per_axis`: a side
     radius per attitude and pair axis."""
     model = Model(tip0, axis0, side_keys(contacts, per_axis))
-    b0 = np.asarray(ball0, float)
+    b0, mounts = np.asarray(ball0, float), _mounts(contacts, frame_at)
+    side = [8 + model.keys.index(_key(c, model.keys)) for c in contacts]
+
+    def misses(x):   # metres: each contact's distance to the axis less its side radius
+        tip, axis, ball, _ = model.unpack(x)
+        return _distances(tip, axis, ball, mounts) - x[side]
 
     def residuals(x):
-        tip, _, ball, _ = model.unpack(x)
-        prior = [*((tip - model.tip0) / sigma_tip), *(x[3:5] / sigma_axis), *((ball - b0) / sigma_ball)]
-        return np.concatenate([contact_residuals(x, model, contacts, frame_at) / SIGMA_CONTACT_M, prior])
+        return np.concatenate([misses(x) / SIGMA_CONTACT_M, (x[:3] - model.tip0) / sigma_tip, x[3:5] / sigma_axis,
+                               (x[5:8] - b0) / sigma_ball])
 
-    result = least_squares(residuals, model.x0(ball0, side0), x_scale="jac", method="trf")
+    result = least_squares(residuals, model.x0(ball0, side0), x_scale="jac")
     tip, axis, ball, sides = model.unpack(result.x)
-    miss = contact_residuals(result.x, model, contacts, frame_at)
+    miss = misses(result.x)
     sides = {key: float(r) for key, r in sides.items()}
     return Fit(tip, axis, ball, float(np.mean(list(sides.values()))), {"side": float(np.sqrt(np.mean(miss ** 2)))},
-               _sigma(result, len(contacts), len(result.x)), miss, sides)
+               _sigma(result, len(contacts)), miss, sides)
 
 
-def _sigma(result, n_contacts: int, n_params: int) -> dict:
+def _sigma(result, n_contacts: int) -> dict:
     """1-sigma of the tip (3), the axis tilt (rad) and the ball (3) from the Jacobian, scaled by the fit's
     residual scatter when it exceeds the assumed contact sigma."""
-    j = result.jac
-    dof = max(1, n_contacts - n_params)
+    dof = max(1, n_contacts - len(result.x))
     scale = max(1.0, float(np.sum(result.fun[:n_contacts] ** 2)) / dof)
-    try:
-        cov = np.linalg.pinv(j.T @ j) * scale
-    except np.linalg.LinAlgError:
-        return {}
-    s = np.sqrt(np.clip(np.diag(cov), 0.0, None))
+    s = np.sqrt(np.clip(np.diag(np.linalg.pinv(result.jac.T @ result.jac)) * scale, 0.0, None))
     return {"tip_m": s[0:3].tolist(), "axis_rad": float(np.hypot(s[3], s[4])), "ball_m": s[5:8].tolist()}
 
 
@@ -157,7 +148,7 @@ def leave_one_group_out(contacts, frame_at, **kwargs) -> dict:
         if len(kept) < 8:
             continue
         fitted = fit(kept, frame_at, **kwargs)
-        distances = _distances(fitted.tip, fitted.axis, fitted.ball, held, frame_at)
+        distances = _distances(fitted.tip, fitted.axis, fitted.ball, _mounts(held, frame_at))
         miss = _pair_residuals(held, distances) if kwargs.get("per_axis") else distances - fitted.side_radius
         if len(miss):
             out[group] = float(np.sqrt(np.mean(miss ** 2)))

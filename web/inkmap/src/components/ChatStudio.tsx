@@ -397,7 +397,7 @@ export function ChatStudio() {
         const srcB64 = await designPathToBase64(activeDesign.path);
         const res = await editFlash(conn, {
           imageBase64: srcB64,
-          instruction: `${action.instruction}. Keep all unmentioned parts of the artwork, line weight and colours unchanged on a transparent background.`,
+          instruction: `${action.instruction}. Keep all unmentioned parts of the artwork, line weight and colors unchanged on a transparent background.`,
           aspectRatio: cc.aspectRatio,
           transparent: true,
         });
@@ -565,7 +565,7 @@ export function ChatStudio() {
                   <h3>Ink Style</h3>
                   <div className="studio-toggle">
                     <button type="button" className={!useColour ? "active" : ""} onClick={() => setUseColour(false)}>Black ink</button>
-                    <button type="button" className={useColour ? "active" : ""} onClick={() => setUseColour(true)}>Full colour (all {STUDIO_INKS.length} inks)</button>
+                    <button type="button" className={useColour ? "active" : ""} onClick={() => setUseColour(true)}>Full color (all {STUDIO_INKS.length} inks)</button>
                   </div>
                   {useColour && (
                     <div className="studio-inks">

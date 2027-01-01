@@ -13,11 +13,14 @@ _KEEP_GOING = re.compile(
     r"(?: (?:you|want|say|mean|need|have|it|this|that|to|ever|please|let|make|me|us)){0,4} (?:stop\w*|halt|abort|cancel)\b"
     r"|\b(?:until|unless|if|before|after|when|once) (?:\w+ ){0,3}(?:stops?|halts?|cancels?)\b"
     r"|\bstop (?:worrying|laughing|smiling|talking|shaking|by|signs?)\b")
-# Said of the button, not to the robot: "the emergency stop is released, go on" stopped what it asked for.
+# Said of the button, not to the robot: "the emergency stop is released, go on" stopped what it asked for, and so did "I
+# reset the e-stop, go on" and "e-stop is not pressed anymore, go on".
 _BUTTON = r"(?:(?:emergency |e[- ]?)stops?(?: buttons?)?|stop buttons?)"
 _RELEASED = re.compile(
-    rf"\b{_BUTTON}(?:'s|'re)?(?: (?:is|are|was|were|has|have|been|now|both|already)){{0,3}} (?:released|out|off|clear|free)\b"
-    rf"|\b(?:released|let go of|twisted(?: out)?|pulled(?: out)?)(?: (?:the|both|that|your|red|palette's|arm's)){{0,3}} {_BUTTON}(?: out)?\b")
+    rf"\b{_BUTTON}(?:'s|'re)?(?: (?:is|are|was|were|has|have|been|now|both|already|back)){{0,3}}"
+    r" (?:released|out|off|clear|free|reset|up|unlocked|fine|ok(?:ay)?|(?:not|no longer) (?:pressed|in|down))\b"
+    rf"|\b(?:released|reset|unlocked|let go of|twisted(?: out)?|pulled(?: out)?)(?: (?:the|both|that|your|red|palette's|arm's))"
+    rf"{{0,3}} {_BUTTON}(?: out| up)?\b")
 _CRY = re.compile(r"\b(?:ow+|ouch|owie|argh+|aa+h+)\b")
 _PAIN = re.compile(
     r"\b(?:hurts?|hurting|painful|pain|too hard|too much pressure|pinch(?:es|ing)|chok(?:es?|ing)|dizzy|faint"

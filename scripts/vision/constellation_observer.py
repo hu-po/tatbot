@@ -36,6 +36,8 @@ from tatbot_contracts.constellation_lift import (  # noqa: E402
     DEPTH_BAND_M,
     DEPTH_COMPACT_RETRY_HALF_PX,
     DEPTH_MIN_MIRRORED_PX,
+    DEPTH_OWN_BAND_M,
+    DEPTH_OWN_RADIUS_PX,
     DEPTH_WINDOW_HALF_PX,
     MAX_CORNER_PLANE_DISTANCE_M,
     MAX_EDGE_ASPECT,
@@ -266,7 +268,12 @@ def _lift_marker(
     edge_bounds: tuple[float, float],
     max_plane_m: float = MAX_CORNER_PLANE_DISTANCE_M,
 ) -> tuple[np.ndarray | None, str]:
-    depth = skin_read.corner_depth(
+    """A sticker's corners in the world, or None and why not.
+
+    Depth comes from windows centred on the corners. Where those give no sticker's shape, as at the edge of a limb or a
+    block, it is read again from the sticker's own pixels and held to the same shape.
+    """
+    centred = skin_read.corner_depth(
         rgbd['depth_m'],
         corners_px,
         half=DEPTH_WINDOW_HALF_PX,
@@ -274,6 +281,26 @@ def _lift_marker(
         retry_half=DEPTH_COMPACT_RETRY_HALF_PX,
         retry_min_samples=DEPTH_MIN_MIRRORED_PX,
     )
+    points, status = _lift_at(centred, corners_px, rgbd, root_from_camera, arm_segs, edge_bounds, max_plane_m)
+    if status not in ('no_depth', 'bad_edge', 'nonplanar'):
+        return points, status
+    own = skin_read.own_corner_depth(
+        rgbd['depth_m'], corners_px, radius_px=DEPTH_OWN_RADIUS_PX, start_band_m=DEPTH_BAND_M, band_m=DEPTH_OWN_BAND_M,
+    )
+    again, own_status = _lift_at(own, corners_px, rgbd, root_from_camera, arm_segs, edge_bounds, max_plane_m)
+    return (again, own_status) if own_status in ('ok', 'on_arm') else (None, status)
+
+
+def _lift_at(
+    depth: np.ndarray | None,
+    corners_px: np.ndarray,
+    rgbd: dict,
+    root_from_camera: np.ndarray,
+    arm_segs: list[tuple[np.ndarray, np.ndarray]],
+    edge_bounds: tuple[float, float],
+    max_plane_m: float,
+) -> tuple[np.ndarray | None, str]:
+    """`_lift_marker` at the corner depths given."""
     if depth is None:
         return None, 'no_depth'
     pts_cam = skin_read._ray(rgbd['rays'], corners_px) * depth[:, None]
@@ -296,6 +323,10 @@ def _lift_marker(
 # A sticker the detector lost is looked for in a square this many times as wide as it was last seen. On 23 lost ones
 # (one scene, 2026-12-26) the model read 11 at 1.4 to 1.5, fewer either side, and none in the 36 px square used before.
 LOST_REGION_SCALE = 1.45
+# Half the side of the square the detector looks in again for a sticker it has just lost: three contrast tiles across. On
+# 20 frames of two days (2026-12-28) and nine shifts of the square, 64 to 80 px across found 97% of the stickers in them;
+# 56 px, two tiles, 84% and 96 px, four, 90%.
+SECOND_LOOK_HALF_PX = 3 * LOCAL_CLAHE_TILE_PX // 2
 # A still scene, against the last capture: stickers within STILL_PX (their jitter stays under 1.5 px), and at most
 # STILL_SHARE of a small grey copy of the picture more than STILL_LEVELS brighter or darker.
 STILL_PX = 2.5
@@ -605,6 +636,27 @@ class LiveConstellation:
                 return found
         return {}
 
+    def _look_again(self, bgr: np.ndarray, timestamp_ns: int, found: dict[int, np.ndarray]) -> None:
+        """Add to `found` each sticker kept lately and missed now that a look at only the spot it was in still reads.
+
+        Whether the detector reads a sticker of 2 px a cell turns on where the contrast tiles fall on it, so one that
+        has not moved drops out of some turns. Only the same sticker is taken, so this adds no false one.
+        """
+        if self._track_gamma_det is None:
+            return
+        h, w = bgr.shape[:2]
+        for tid, last_px in self._lately_lost(found).items():
+            x, y = np.round(last_px.mean(axis=0)).astype(int)
+            x0, x1 = max(0, x - SECOND_LOOK_HALF_PX), min(w, x + SECOND_LOOK_HALF_PX)
+            y0, y1 = max(0, y - SECOND_LOOK_HALF_PX), min(h, y + SECOND_LOOK_HALF_PX)
+            if x0 >= x1 or y0 >= y1:
+                continue
+            spot = _local_clahe(bgr[y0:y1, x0:x1], gamma=True)
+            read = self._track_gamma_det.detect('overhead', spot, timestamp_ns, crop_offset=(x0, y0), full_shape=(h, w))
+            same = [d.corners_px for d in read if int(d.tag_id) == tid]
+            if len(same) == 1 and _colliding_id(same[0].mean(axis=0), found, tid) is None:
+                found[tid] = same[0]
+
     def _filter_transients(
         self,
         corners_world: dict[int, np.ndarray],
@@ -721,6 +773,7 @@ class LiveConstellation:
             self._emit_shadow(frame, rgbd, capture_ns, {}, {}, {})
             self._track_roi = None
             return lost('no markers detected', capture_ns=capture_ns)
+        self._look_again(frame['image'], capture_ns, detected)
         arm_segs = _arm_segments(self.arm_states, np.linalg.inv(root_from_camera), capture_ns)
         corners_world: dict[int, np.ndarray] = {}
         kept_pixels: dict[int, np.ndarray] = {}

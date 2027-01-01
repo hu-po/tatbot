@@ -20,9 +20,9 @@ from tatbot_contracts.ros_progress import PAGE_ARC
 from tatbot_contracts.ros_scene import mapped, sent_print_from_page
 from tatbot_motion import dose as stroke_dose
 from tatbot_motion.plan import FLY, STOP, blend_corners, corner_blend_m
-from tatbot_motion.timelaw import arc_lengths
 
 from tatbot_ink import passes
+from tatbot_ink.segment import arc_lengths, moved
 
 DRAWN_MODEL = "tatbot-dose-drawn/1"
 DRAWN_BIN_M = 0.001       # the drawn dose's bins, the millimetre the lab reads ends and turns by: FK of the encoders
@@ -106,8 +106,7 @@ def _continuous(program: dict, motion: dict, doses: dict):
         if op["op"] != "stroke" or op["id"] not in doses:
             previous_resource = None
             continue
-        pts = _line(op, motion)
-        pts = pts[passes._moved(pts)]
+        pts = moved(_line(op, motion))
         w, d = float(width[op["id"]]), doses[op["id"]]
         if (op.get("continues") and groups and previous_resource == op["resource_id"]
                 and groups[-1][0] == w and np.array_equal(groups[-1][1][-1][0][-1], pts[0])):
@@ -169,7 +168,7 @@ def _covered(program: dict, motion: dict, doses: dict):
     for width, parts in groups:
         added.extend(_dwells(parts, width, origin, cell, nx))
         points, s, laid, even, cuts = _sample_contact(parts, cell)
-        flat, sample, again = passes._sweep(points, arc_lengths(points), s, width, origin, cell, nx)
+        flat, sample, again = passes._sweep(points, s, width, origin, cell, nx)
         touched, at = _visit_groups(flat, sample, again, cuts)
         n = len(touched)
         times = np.bincount(at[again], minlength=n)
@@ -275,9 +274,10 @@ def headline(dose: dict) -> str:
 
 
 def _non_decreasing(values) -> np.ndarray:
-    """The least-squares non-decreasing fit of `values` (pool adjacent violators)."""
+    """The least-squares non-decreasing fit of `values` (pool adjacent violators): scipy.optimize.isotonic_regression,
+    which the arm node's SciPy (1.11) does not have yet."""
     levels, sizes = [], []
-    for value in np.asarray(values, float):
+    for value in values:
         levels.append(value)
         sizes.append(1)
         while len(levels) > 1 and levels[-2] > levels[-1]:
@@ -296,15 +296,18 @@ def along(line, samples, arcs) -> np.ndarray:
     comes back beside itself a needle's width away; within that fraction of a corner the offset is read along the
     segment the command is on."""
     line, arcs = np.asarray(line, float), np.asarray(arcs, float)
+    samples = np.asarray(samples, float).reshape(-1, 2)
+    if arcs.shape != (len(samples),):
+        raise ValueError("expected one arc per sample")
     knots = arc_lengths(line)
-    keep = np.r_[True, np.diff(knots) > 0]
+    keep = np.r_[True, np.diff(knots) > 0]   # two vertices a rounding apart share an arc, and have no direction
     line, knots = line[keep], knots[keep]
     if len(line) < 2:
         return arcs.copy()
     k = np.clip(np.searchsorted(knots, arcs, side="right") - 1, 0, len(line) - 2)
     direction = (line[k + 1] - line[k]) / (knots[k + 1] - knots[k])[:, None]
     commanded = line[k] + direction * (arcs - knots[k])[:, None]
-    return arcs + ((np.asarray(samples, float).reshape(-1, 2) - commanded) * direction).sum(axis=1)
+    return arcs + ((samples - commanded) * direction).sum(axis=1)
 
 
 def _timed(meta: stroke_dose.StrokeDose, goals: list[dict], arcs) -> stroke_dose.StrokeDose:

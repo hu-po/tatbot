@@ -19,6 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from tatbot_mcp.backend import log_words
 from tatbot_mcp.scan_sites import site_words
 
 RUN_ID = re.compile(r"\d{8}T\d{6}Z-[A-Za-z0-9-]+")
@@ -107,6 +108,9 @@ class HistoryShelf:
             if row.get("site"):
                 words = site_words(row["site"])
                 row["site"] = words[:1].upper() + words[1:]
+            if why := str(row.get("why") or ""):   # the run's own last words, as the chat says them
+                why = log_words(why[:1].lower() + why[1:])
+                row["why"] = why[:1].upper() + why[1:]
         self._listed, self._note = rows, ""
         with contextlib.suppress(OSError):           # a full disk costs the copy, not the list
             self.root.mkdir(parents=True, exist_ok=True)

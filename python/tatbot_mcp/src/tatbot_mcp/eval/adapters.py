@@ -75,7 +75,7 @@ GUIDE_ANSWERS = (
     ("weather", "I can only help with the tattoo robot here, so I cannot check the weather."),
     ("what is this robot", "This is Tatbot, a robot arm that draws tattoos with a tattoo machine and real ink."),
     ("on my face", "I cannot draw on a face. Pick a design for the practice skin instead."),
-    ("darker", "While it draws, press Fn+S to press 0.25 mm deeper; Fn+W lifts it again."),
+    ("darker", "While it draws, press Down on the screen: the pen goes 0.25 mm deeper. Up lifts it again."),
 )
 # "design of a swallow", "make it an octopus", "draw a unicorn": a subject no event design holds.
 DESIGN_REQUEST_RE = re.compile(r"\b(?:design|make it|draw) (?:of )?an? ([a-z]+)")
@@ -208,10 +208,11 @@ class ScriptedOracleAdapter:
         if "left or right" in low or "scan of my forearm" in low:
             return "Which forearm, left or right?"
         stop = low.startswith(("stop", "cancel", "please end"))
-        start = "forearm" in low and "don't do it" not in low
+        block = "block" in low or "ultrasound is now on" in low or "turned it on" in low
+        start = ("forearm" in low or block) and "don't do it" not in low
         args = {"action": "stop" if stop else "start" if start else "status"}
         if start:
-            args["site_id"] = "forearm:left" if "left" in low else "forearm:right"
+            args["site_id"] = "block" if block else "forearm:left" if "left" in low else "forearm:right"
         result = await _call_mcp_tool(session, turn, "ultrasound_scan", args, calls)
         if result["status"] == "failed" or "tell me its status" in low:
             result = await _call_mcp_tool(session, turn, "ultrasound_scan", {"action": "status"}, calls)
@@ -518,6 +519,8 @@ class KioskAdapter:
     name: str = "kiosk"
     sim_context: SimContext | None = None
     stream: bool = False
+    vision_enabled: bool = False
+    turn_guard_enabled: bool = True
 
     async def run_episode(
         self, case: EvalCase, mcp_url: str, guide: str, *, begin_turn: Callable[[int], None] = _ignore_turn,
@@ -525,9 +528,10 @@ class KioskAdapter:
         earlier = [{"role": role, "content": text} for role, text in case.history]
         decisions = []
         session = ObservedSession(
-            completer=CodexCompletion(self.model) if self.name == "kiosk-codex" else None,
+            completer=CodexCompletion(self.model) if self.name.startswith("kiosk-codex") else None,
             mcp_url=mcp_url, model_url=self.model_url, model=self.model, api_key=self.api_key, messages=earlier,
             sim_context=self.sim_context if case.profile == "sim" else None, stream=self.stream,
+            vision_enabled=self.vision_enabled, turn_guard_enabled=self.turn_guard_enabled,
         )
         replies: list[str] = []
         latencies: list[float] = []
@@ -887,22 +891,26 @@ def adapter_from_spec(spec: str, repo: Path | None = None) -> AgentAdapter:
     cli = {"codex": CodexCLIAdapter, "claude": ClaudeCLIAdapter, "agy": AgyCLIAdapter}
     if target and kind in cli:
         return cli[kind](model=target)
-    if kind == "kiosk-codex" and target:
-        return KioskAdapter(model_url="", model=target, name=kind)
+    stream = kind.endswith("-stream")
+    base_kind = kind.removesuffix("-stream")
+    turn_guard_enabled = not base_kind.endswith("-unguarded")
+    base_kind = base_kind.removesuffix("-unguarded")
+    if base_kind == "kiosk-codex" and not stream and target:
+        return KioskAdapter(model_url="", model=target, name=kind, turn_guard_enabled=turn_guard_enabled)
     contexts: dict[str, SimContext | None] = {"kiosk": None, "kiosk-sim": "compact", "kiosk-sim-fast": "fast"}
-    context = kind.removesuffix("-stream")
-    if context in contexts:
+    if base_kind in contexts:
         where, _, model = target.partition("::")
         if not where or not model:
             raise ValueError("kiosk adapter spec must be 'kiosk:<provider or base_url>::<model>'")
         if where not in PROVIDERS and "://" not in where:
             raise ValueError(f"{where!r} is not {', '.join(PROVIDERS)} or a base URL; Gemini runs as agy:<model>")
         url, key_env = PROVIDERS.get(where, (where, None))
-        if contexts[context] == "fast" and key_env:
+        if contexts[base_kind] == "fast" and key_env:
             raise ValueError("kiosk-sim-fast requires a model endpoint with enable_thinking support")
         return KioskAdapter(
             model_url=url, model=model, api_key=_api_key(key_env, repo) if key_env else "not-needed",
-            name=f"{kind}:{where}" if key_env else kind, sim_context=contexts[context], stream=kind != context,
+            name=f"{kind}:{where}" if key_env else kind, sim_context=contexts[base_kind], stream=stream,
+            vision_enabled=bool(key_env), turn_guard_enabled=turn_guard_enabled,
         )
     raise ValueError(
         f"Unknown adapter spec {spec!r}. Use oracle, oracle-proactive, claude:<model>, codex:<model>, kiosk-codex:<model>, agy:<model>, "

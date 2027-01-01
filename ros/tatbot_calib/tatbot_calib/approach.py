@@ -120,22 +120,33 @@ REAIM_M = 0.003   # the route leaves the tag a few millimetres inside the pictur
 PAST_TAG_M = 0.006   # the tag's white border came within 6 px of the picture's edge, and once was cut (2026-12-27): ~20 px
 
 
-def _past_tag(hand):
-    """Which way across the tool, at heading zero, the route passes the tag's centre: toward the top of this camera's
-    picture, where the tag stands, so its border keeps off the edge and still off the lens below it."""
-    mount = np.asarray(hand.gauge["mount_from_camera"], float) if hand.gauge else hand.cad_mount()
-    up = -(halo.tool_pose(np.zeros(3), 0.0)[:3, :3] @ hand.cal.mount_in_tcp @ mount[:3, :3])[:2, 1]
+def _past_tag(cal, mount):
+    """Which way across the tool, at heading zero, the route passes the tag's centre: toward the top of the picture of a
+    camera at `mount`, where the tag stands, so its border keeps off the edge and still off the lens below it."""
+    up = -(halo.tool_pose(np.zeros(3), 0.0)[:3, :3] @ cal.mount_in_tcp @ mount[:3, :3])[:2, 1]
     return PAST_TAG_M * up / np.linalg.norm(up)
+
+
+def _plan(exp, partner_start):
+    """This camera's route, one the arm's other wrist camera can take after it where there is such a route."""
+    from types import SimpleNamespace
+
+    from tatbot_calib import paired_route
+
+    cal = exp.cal
+    partner = None
+    if cal.partner_mount is not None:
+        partner = SimpleNamespace(cal=cal, tag=exp.tag, past=_past_tag(cal, cal.partner_mount)), partner_start
+    return paired_route.plan(exp, cal.rig.joints(), cal.partner_headings, partner)
 
 
 def _first_look(hand, opening, exp):
     """Aim the route where this camera sees the tag, through its mount in force, when the overhead's fix is off: on
     2026-12-27 a fix 8 mm out put the tag's edge out of the picture at the route's 15th view. What the arm keeps clear
     of moves with the tag, and neither goes under the fix's height, which is the higher of the overhead's two."""
-    from tatbot_calib import paired_route
-
     cal = hand.cal
-    steps = paired_route.plan(exp, cal.rig.joints(), cal.partner_headings)
+    rest = cal.rig.joints()
+    steps = _plan(exp, rest)
     if not hand.gauge:
         return steps
     for number, step in enumerate(steps):
@@ -155,7 +166,7 @@ def _first_look(hand, opening, exp):
         exp.tag = exp.tag.copy()
         exp.tag[:3, 3] += shift
         cal.ball = cal.ball + shift   # the station's parts are carried with it (Calibration.station_now)
-    return paired_route.plan(exp, cal.rig.joints(), cal.partner_headings)
+    return _plan(exp, rest)
 
 
 def reference_holds(hand, opening):
@@ -164,7 +175,8 @@ def reference_holds(hand, opening):
 
     cal = hand.cal
     joint_capture.enable_palette_retry({"reference": hand})
-    steps = _first_look(hand, opening, SimpleNamespace(cal=cal, tag=hand.base_from_tag, past=_past_tag(hand)))
+    mount = np.asarray(hand.gauge["mount_from_camera"], float) if hand.gauge else hand.cad_mount()
+    steps = _first_look(hand, opening, SimpleNamespace(cal=cal, tag=hand.base_from_tag, past=_past_tag(cal, mount)))
     (cal.run.dir / "approach-plan.json").write_text(json.dumps([s.record() for s in steps]))
     cal.reference_schedule = []
     for number, step in enumerate(steps):
@@ -180,13 +192,13 @@ def reference_holds(hand, opening):
     return hand.holds
 
 
-def _native_depth(folder, number, hands, views):
-    """Keep unaligned D405 samples and their projection metadata for independent replay."""
+def _keep_depth(folder, number, hands, views):
+    """Keep the D405 depth samples and their projection metadata for independent replay."""
     for (role, hand), view in zip(hands.items(), views, strict=True):
         camera = hand.camera
         meta = camera.depth_metadata
-        if meta["aligned_to_color"] or not camera.raw_depth:
-            raise ValueError(f"{role} needs native depth")
+        if not camera.raw_depth:
+            raise ValueError(f"{role} took no depth")
         name = f"{role}-{number}.npz"
         np.savez_compressed(folder / name, raw=np.stack(camera.raw_depth))
         view.update(role=role, depth_file=name, depth_metadata=meta, stamp_ns=camera.stamp_ns)
@@ -253,7 +265,7 @@ def _capture(exp, hands, camera, detector, step, number, q, delta):
         "center_mm": (corners.mean(axis=0) * 1000).tolist(),
     }
     if step.heading_deg is not None:
-        _native_depth(cal.run.dir, number, hands, views)
+        _keep_depth(cal.run.dir, number, hands, views)
         _palette_depth(exp, hands, views, corners.mean(axis=0))
         row["heading_deg"] = step.heading_deg
     if step.sample:

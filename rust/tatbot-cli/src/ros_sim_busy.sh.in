@@ -1,0 +1,6 @@
+
+systemctl --user list-units 'tatbot-ci-job-*' --state=active --no-legend 2>/dev/null | grep -q . && echo "busy=a CI job runs on this node"
+for e in docker podman; do command -v $e >/dev/null && $e ps -q --filter label=tatbot.ci.run 2>/dev/null | grep -q . && echo "busy=a CI container runs on this node"; done
+[ -x {run_sh} ] && {run_sh} running {root} 2>/dev/null && echo "busy=lane {lane} is up: TATBOT_ROS_LANE={lane} tatbot ros down first, or another lane"
+[ -f {root}/env.sh ] && [ -f {root}/install/setup.bash ] || echo "missing=1"
+true

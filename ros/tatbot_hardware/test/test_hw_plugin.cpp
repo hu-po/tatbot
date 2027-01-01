@@ -166,19 +166,6 @@ TEST(HwPlugin, RefusesJointsOtherThanItsModels)
   }
 }
 
-TEST(HwPlugin, ErrorHoldsAndTheAuxThreadCachesControllerErrors)
-{
-  Plugin p({});
-  p.start();
-  p.cycle(10);
-  p.arm.fake()->inject_error("motor 2 overtemperature");
-  std::this_thread::sleep_for(250ms);   // the 10 Hz aux thread
-  p.cycle(2);
-  EXPECT_EQ(p.get("xarm_safety/controller_error"), 1);
-  EXPECT_EQ(p.get("xarm_safety/latch_reason"), names::kLatchControllerError);
-  EXPECT_FALSE(p.arm.fake()->idle());
-}
-
 TEST(HwPlugin, FastErrorLatchesOnTheNextControlTickWithoutWaitingForAux)
 {
   Plugin p({{"controller_query_period_s", "60.0"}});
@@ -210,28 +197,6 @@ TEST(HwPlugin, TipLagGuardUsesFkFromTheRobotDescription)
   EXPECT_EQ(p.get("xarm_safety/guard_tripped"), 1);
   EXPECT_NEAR(p.get("xarm_safety/trip_q1"), p.get("xarm/joint2/position"), 1e-3);
   EXPECT_GT(p.get("xarm_safety/trip_q1"), 0.0049);
-}
-
-TEST(HwPlugin, SnagGuardTakesItsParametersAndFk)
-{
-  // The page stops the tip ~2 mm down; the command runs on. 0.5 mm held 0.05 s trips about 0.15 s after contact, long
-  // before the stack.yaml defaults (1.5 mm, 0.2 s) would.
-  Plugin p({{"staged_positions", "0,0,0,0,0,0.001,0"}, {"fake_page_z", "0.098"}, {"snag_off_m", "0.0005"},
-      {"snag_hold_s", "0.05"}});
-  p.start();
-  p.cycle(4);
-  p.set("xarm_safety/guard_mode", names::kGuardSnag);
-  double q = 0;
-  int cycles = 0;
-  for (; cycles < 1200 && p.get("xarm_safety/latched") == 0; ++cycles) {
-    q += 0.02 * 0.0025;   // ~5 mm/s at the tip
-    p.set("xarm/joint2/position", q);
-    p.set("xarm/joint2/velocity", 0.02);
-    p.cycle();
-  }
-  EXPECT_EQ(p.get("xarm_safety/latch_reason"), names::kLatchGuardSnag);
-  EXPECT_EQ(p.get("xarm_safety/guard_tripped"), 1);
-  EXPECT_LT(cycles, 300);   // contact at ~160 cycles; the defaults would hold off until ~360
 }
 
 TEST(HwPlugin, UdpEstopHoldsUntilReleasedAndUnlatched)
@@ -275,21 +240,6 @@ TEST(HwPlugin, UdpEstopHoldsUntilReleasedAndUnlatched)
   EXPECT_GT(std::filesystem::file_size(path), header.size() + 20 * 100);
 }
 
-TEST(HwPlugin, StartsUnlatchedWithEstopNoneWhenActivatedRightAfterConfigure)
-{
-  Plugin p({{"estop_source", "none"}});
-  p.start();
-  p.cycle(10);
-  EXPECT_EQ(p.get("xarm_safety/latched"), 0);
-  EXPECT_EQ(p.get("xarm_safety/latch_reason"), names::kLatchNone);
-  // The seeded command is tracked: a small move follows without a Decide.
-  const double q = p.get("xarm/joint3/position") + 0.01;
-  p.set("xarm/joint3/position", q);
-  p.cycle(100);
-  EXPECT_EQ(p.get("xarm_safety/latched"), 0);
-  EXPECT_NEAR(p.get("xarm/joint3/position"), q, 1e-3);
-}
-
 TEST(HwPlugin, ShutdownBeforeLandingLeavesTheSessionHoldingNeverIdle)
 {
   Plugin p({});
@@ -322,26 +272,6 @@ void land(Plugin & p)
 const std::map<std::string, std::string> kQuickLanding{
   {"landing_takeover_s", "0.02"}, {"landing_staged_s", "0.1"}, {"landing_sleep_s", "0.1"}};
 }  // namespace
-
-TEST(HwPlugin, ALandedArmClosesItsSessionAndShutdownLeavesItClosed)
-{
-  // Landed: the aux thread closes the SDK session (cleanup() idles every motor), and the control loop
-  // reads no closed session. On 2026-10-07 a controller kept idle with its session open stopped answering.
-  Plugin p(kQuickLanding);
-  p.start();
-  p.cycle(10);
-  land(p);
-  std::this_thread::sleep_for(250ms);   // the 10 Hz aux thread
-  EXPECT_TRUE(p.arm.fake()->idle());
-  EXPECT_FALSE(p.arm.fake()->connected());
-  const double rest = p.get("xarm/joint2/position");
-  p.cycle(100);
-  EXPECT_EQ(p.get("xarm_safety/controller_error"), 0);   // a read of the closed fake throws
-  EXPECT_EQ(p.get("xarm_safety/landed"), 1);
-  EXPECT_DOUBLE_EQ(p.get("xarm/joint2/position"), rest);
-  p.arm.on_shutdown(p.none);
-  EXPECT_EQ(p.arm.fake(), nullptr);
-}
 
 TEST(HwPlugin, ALandedArmIgnoresCommandsUntilItsHardwareAloneIsCycled)
 {

@@ -7,7 +7,7 @@ HTTP API and the page) hold the timer, health probes and page loads do not.
 
 Disabled (`timeout_s == 0`) on a Space, where the Hub owns the lifecycle.
 
-Stdlib only, and no model import, so `web/inkgen/tests/test_idle.py` can drive
+Stdlib only, and no model import, so a test can drive
 the whole thing with an injected clock on any node.
 """
 from __future__ import annotations

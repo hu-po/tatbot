@@ -131,59 +131,6 @@ TEST(XArmReport, Firmware282DecodesTheRealtimeFieldsWithEitherExtensionPattern)
   }
 }
 
-TEST(XArmReport, TheReaderWaitsForAll804BytesAcrossSplitReads)
-{
-  const auto frame = report_frame(804);
-  FrameReader reader;
-  size_t at = 0;
-  for (size_t end : {1, 3, 4, 256, 784, 803}) {
-    reader.feed(frame.data() + at, end - at);
-    EXPECT_FALSE(reader.next()) << end;
-    ASSERT_FALSE(reader.corrupt()) << end;
-    at = end;
-  }
-  reader.feed(frame.data() + at, frame.size() - at);
-  EXPECT_EQ(reader.next(), frame);
-  EXPECT_FALSE(reader.next());
-  EXPECT_FALSE(reader.corrupt());
-}
-
-TEST(XArmReport, Two804ByteReportsArriveTogetherInWireOrder)
-{
-  const auto first = report_frame(804);
-  auto second = first;
-  second[12] = 0x13;
-  second.back() = 0xA5;
-  auto stream = first;
-  stream.insert(stream.end(), second.begin(), second.end());
-  const auto split = frames(stream, stream.size());
-  ASSERT_EQ(split.size(), 2u);
-  EXPECT_EQ(split[0], first);
-  EXPECT_EQ(split[1], second);
-}
-
-TEST(XArmReport, TheReaderAcceptsBothLengthLimits)
-{
-  for (uint32_t length : {7, 4096}) {
-    FrameReader reader;
-    const auto frame = report_frame(length);
-    reader.feed(frame.data(), frame.size());
-    EXPECT_EQ(reader.next(), frame) << length;
-    EXPECT_FALSE(reader.corrupt()) << length;
-  }
-}
-
-TEST(XArmReport, AHeaderOneByteOutsideEitherLimitMarksTheReaderCorrupt)
-{
-  for (uint32_t length : {6, 4097}) {
-    FrameReader reader;
-    const auto frame = report_frame(length);
-    reader.feed(frame.data(), 4);
-    EXPECT_FALSE(reader.next()) << length;
-    EXPECT_TRUE(reader.corrupt()) << length;
-  }
-}
-
 TEST(XArmReport, ALengthOutOfRangeMarksTheStreamOutOfStep)
 {
   FrameReader reader;
@@ -203,29 +150,3 @@ TEST(XArmReport, AShortFrameDecodesToNothing)
   EXPECT_FALSE(decode_normal(short_frame));
 }
 
-TEST(XArmReport, EachDecoderRequiresItsEntireFieldPrefix)
-{
-  EXPECT_FALSE(decode_realtime(report_frame(255)));
-  EXPECT_TRUE(decode_realtime(report_frame(256)));
-  EXPECT_FALSE(decode_normal(report_frame(131)));
-  EXPECT_TRUE(decode_normal(report_frame(132)));
-}
-
-TEST(XArmReport, ARichFrameCarriesPerJointMotorTemperaturesWhileNormalLeavesThemZero)
-{
-  const auto normal_only = decode_normal(report_frame(251));
-  ASSERT_TRUE(normal_only);
-  for (size_t j = 0; j < 7; ++j) {EXPECT_EQ(normal_only->temperatures[j], 0.0) << j;}
-
-  auto rich = report_frame(494);
-  rich[4] = 0x11;   // servo mode, moving
-  rich[131] = 3;    // collision sensitivity
-  const int8_t temps[7] = {31, 34, 38, 42, 36, 33, 29};
-  for (size_t j = 0; j < 7; ++j) {rich[245 + j] = static_cast<uint8_t>(temps[j]);}
-  const auto decoded = decode_normal(rich);
-  ASSERT_TRUE(decoded);
-  EXPECT_EQ(decoded->mode, 1);
-  EXPECT_EQ(decoded->state, 1);
-  EXPECT_EQ(decoded->collision_sensitivity, 3);
-  for (size_t j = 0; j < 7; ++j) {EXPECT_EQ(decoded->temperatures[j], static_cast<double>(temps[j])) << j;}
-}

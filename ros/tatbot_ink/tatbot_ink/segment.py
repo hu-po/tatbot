@@ -9,24 +9,41 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from tatbot_motion.timelaw import arc_lengths, resample_polyline_by_arclength
 
 from tatbot_ink.errors import CompileError
 
 CUT_WINDOW_FRACTION = 0.2
 CORNER_MIN_RAD = math.radians(5.0)
 MAX_PIECES = 10_000
+SAME_POINT_M = 1e-9
+
+
+def arc_lengths(points) -> np.ndarray:
+    """Arc length at each vertex of a polyline, from 0."""
+    return np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))))
+
+
+def polyline_length(points) -> float:
+    return float(arc_lengths(points)[-1])
+
+
+def moved(points: np.ndarray) -> np.ndarray:
+    """A polyline without the vertices that repeat the one before them."""
+    return points[np.concatenate(([True], np.any(np.diff(points, axis=0) != 0, axis=1)))]
 
 
 def resample(points: np.ndarray, s) -> np.ndarray:
     """Points of a polyline at arc lengths `s`."""
-    return resample_polyline_by_arclength(points, s)[0]
+    arc = arc_lengths(points)
+    return np.column_stack([np.interp(s, arc, axis) for axis in np.transpose(points)])
 
 
 def cut_points(stroke: np.ndarray, arc: np.ndarray, count: int, max_length: float) -> np.ndarray:
     """count + 1 arc positions from 0 to the length, interior cuts moved to nearby sharp corners."""
     stroke = np.asarray(stroke, float)
     arc = np.asarray(arc, float)
+    if stroke.ndim != 2 or stroke.shape[1] != 2:
+        raise CompileError("expected a stroke of 2D points")
     length = float(arc[-1])
     uniform = np.linspace(0.0, length, count + 1)
     if count < 2 or len(stroke) < 3:
@@ -55,8 +72,9 @@ def split(points: np.ndarray, max_length_m: float, arc_start_m: float = 0.0) -> 
     Consecutive pieces share their cut point. A stroke within the budget comes back whole.
     """
     points = np.asarray(points, float)
-    keep = np.r_[True, np.linalg.norm(np.diff(points, axis=0), axis=1) > 0.0]
-    points = points[keep]
+    if points.ndim != 2 or points.shape[1] != 2:
+        raise CompileError("expected a stroke of 2D points")
+    points = moved(points)
     if len(points) < 2:
         raise CompileError("a stroke has no length")
     arc = arc_lengths(points)
@@ -71,13 +89,10 @@ def split(points: np.ndarray, max_length_m: float, arc_start_m: float = 0.0) -> 
     cuts = cut_points(points, arc, count, max_length_m)
     ends = resample(points, cuts)
     ends[0], ends[-1] = points[0], points[-1]
-    pieces = []
-    for index in range(count):
-        lo, hi = float(cuts[index]), float(cuts[index + 1])
-        interior = points[(arc > lo) & (arc < hi)]
-        piece = np.vstack([ends[index], interior, ends[index + 1]])
-        pieces.append((piece, (arc_start_m + lo, arc_start_m + hi)))
-    return pieces
+    # A vertex a rounding away from a cut is the cut: kept, it would be a corner the pen slows down for.
+    return [(np.vstack([ends[index], points[(arc > lo + SAME_POINT_M) & (arc < hi - SAME_POINT_M)], ends[index + 1]]),
+             (arc_start_m + float(lo), arc_start_m + float(hi)))
+            for index, (lo, hi) in enumerate(zip(cuts[:-1], cuts[1:], strict=True))]
 
 
 def split_timed(points, max_seconds, speed, motion):

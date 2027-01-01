@@ -55,7 +55,7 @@ ROUTER_KEY = "zenohd"
 WINDOW_OPEN = ("--memory-limit", "3GB", "--fullscreen")
 # systemd-run names this VIEWER_WINDOW_UNIT (tatbot-viewer-window); systemctl's Id carries .service.
 WINDOW_UNIT = "tatbot-viewer-window.service"
-# The ROS 2 drawing stack (tatbot_cli.tatbot_ros.UNITS): `tatbot ros up|down` own it, sleep never does.
+# The ROS 2 drawing stack (`tatbot_cli.ros_status.UNITS`): `tatbot ros up|down` own it, sleep never does.
 DRAWING_STACK = ("tatbot-ros-router.service", "tatbot-ros.service")
 
 

@@ -6,7 +6,7 @@
   "validation": {
     "placements": 5,
     "body_asset_sha256": "e0431426524852e6e9822b9fef8401537da8887796aed5521f1abfccb4a9a716",
-    "pose_asset_sha256": "2572d5af286c04e1ab5af81e1223590fabf84b63392c42c01198213943cb8b40",
+    "pose_asset_sha256": "a42cdd6174fe347981eb8cbb5c324b42a051b3f183f2ac6bfe91ea69a6905c8d",
     "visual_review": "pending"
   },
   "coverage": {

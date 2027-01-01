@@ -21,15 +21,29 @@ ALIGN_RADIUS_M = .008   # the right arm's ink sat -7.3..+0.6 mm from the plan on
 
 
 def identity():
-    from tatbot_session import inspect
+    path = Path(__file__)
+    return {'schema': SCHEMA, 'sources': {path.name: hashlib.sha256(path.read_bytes()).hexdigest()}}
 
-    return {'schema': SCHEMA, 'sources': {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in (Path(__file__), Path(inspect.__file__))}}
+
+def page_grid(extent_m, px_per_mm: float):
+    """Page-frame (x, y) of every pixel centre of a page image covering extent_m = (xmin, ymin, xmax,
+    ymax), row 0 at ymax (the top of the print), column 0 at xmin."""
+    xmin, ymin, xmax, ymax = extent_m
+    step = 1e-3 / px_per_mm
+    xs = xmin + (np.arange(int(round((xmax - xmin) / step))) + 0.5) * step
+    ys = ymax - (np.arange(int(round((ymax - ymin) / step))) + 0.5) * step
+    return np.meshgrid(xs, ys)
+
+
+def to_image_px(points_m, extent_m, px_per_mm: float) -> np.ndarray:
+    """Page-frame metres -> page-image pixel coordinates (float)."""
+    xmin, _, _, ymax = extent_m
+    p = np.asarray(points_m, dtype=float).reshape(-1, 2)
+    return np.c_[(p[:, 0] - xmin) * 1000 * px_per_mm, (ymax - p[:, 1]) * 1000 * px_per_mm]
 
 
 def _registered(image, border, centre, extent, ppm, gx, gy):
     import cv2
-    from tatbot_session.inspect import to_image_px
 
     scale = np.asarray(border['scale'], float)
     angle = border['theta_rad']
@@ -69,7 +83,6 @@ def _observed(image, roi, ppm):
 
 def _expected(program, shape, extent, ppm):
     import cv2
-    from tatbot_session.inspect import to_image_px
 
     center = np.zeros(shape, np.uint8)
     mask, count = np.zeros(shape, np.uint8), np.zeros(shape, np.uint32)
@@ -179,7 +192,6 @@ def _resources(program, shape, extent, ppm, bounds, ink, aggregate):
 
 
 def measure(image, program, border, centre, extent, ppm):
-    from tatbot_session.inspect import page_grid
 
     if border is None or 'scale' not in border:
         return {'valid': False, 'reason': 'independent printed-border registration unavailable'}

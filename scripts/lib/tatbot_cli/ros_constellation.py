@@ -11,7 +11,7 @@ from the overhead's sticker readings (`/tatbot/constellation_overhead`). Moves n
                                                 --fresh forgets every limb kept first, a new visitor's
     unwatch
 
-The record (tatbot_session.limb_constellation) lives in ~/tatbot-ros/calib/constellations/, which deploy never
+The record (tatbot_cli.limb_constellation) lives in ~/tatbot-ros/calib/constellations/, which deploy never
 touches; a draw on that site sets its page up from it. Prints one JSON line, `ok` false with the exit code and why
 when it refuses.
 """
@@ -35,8 +35,10 @@ WATCH_LOGS = Path("~/tatbot-logs/limb-watch")
 WATCH_EVERY_S = 1.0                         # the watch looks again this often
 
 
-def fiducial_config(repo: Path) -> tuple[set[int], list[float]]:
-    """The constellation sticker ids and edge sizes (config/fiducials.json), as the session reads them."""
+def fiducial_config(repo: Path, *, limb: bool = False) -> tuple[set[int], list[float]]:
+    """The constellation sticker ids and edge sizes (config/fiducials.json), as the session reads them. A `limb` (an arm
+    or a leg) carries none of a fixture's own: the practice block beside the silicone arm, both still, lent it two of
+    its stickers, and the middle of the arm was 24 mm to the side at that end (2026-12-31)."""
     data = json.loads((repo / "config" / "fiducials.json").read_text())
     cfg = data.get("constellation") or {}
     allowed: set[int] = set()
@@ -45,7 +47,20 @@ def fiducial_config(repo: Path) -> tuple[set[int], list[float]]:
     excluded = {int(i) for i in cfg.get("excluded_ids") or (0, 1, 4, 5, 30)}
     for target in (data.get("targets") or {}).values():
         excluded.update(int(i) for i in target.get("ids") or ())
+    if limb:
+        excluded.update(int(i) for ids in (cfg.get("fixture_ids") or {}).values() for i in ids)
     return allowed - excluded, [float(v) for v in (cfg.get("edge_sizes_m") or [0.012, 0.020])]
+
+
+def body_turns(reading: str) -> dict[int, dict]:
+    """The body observer's turns that came with an overhead reading: stamp -> bone -> (its place in the world, m, and
+    whether it was seen or guessed)."""
+    turns = {}
+    for turn in (json.loads(reading).get("body") or {}).get("turns") or ():
+        bones = {name: (np.asarray(v[:3], float) / 1000.0, bool(v[3])) for name, v in (turn.get("bones") or {}).items()}
+        if bones:
+            turns[int(turn["stamp_ns"])] = bones
+    return turns
 
 
 def collect(seconds: float, allowed: set[int], bodies: dict[int, dict] | None = None) -> list[dict[int, list]]:
@@ -55,7 +70,6 @@ def collect(seconds: float, allowed: set[int], bodies: dict[int, dict] | None = 
     from rclpy.node import Node
     from rclpy.qos import qos_profile_sensor_data
     from std_msgs.msg import String
-    from tatbot_session import body
 
     frames: list[dict[int, list]] = []
 
@@ -66,7 +80,7 @@ def collect(seconds: float, allowed: set[int], bodies: dict[int, dict] | None = 
             return
         frames.append({int(m): c for m, c in corners.items() if int(m) in allowed})
         if bodies is not None:
-            bodies.update({stamp: bones for stamp, _age, _joints, bones in body.turns(msg.data) if bones})
+            bodies.update(body_turns(msg.data))
 
     rclpy.init()
     node = Node("tatbot_constellation_cli")
@@ -155,12 +169,13 @@ def collect_still(seconds: float, allowed: set[int], repo: Path, arm: str = "xar
 
 
 def patch(ns, repo: Path, arm: str = "xarm") -> dict:
-    """Where a design --width-mm by --height-mm goes on the head under the overhead camera (tatbot_session.head_patch),
+    """Where a design --width-mm by --height-mm goes on the head under the overhead camera (tatbot_cli.head_patch),
     from its depth, its picture and its sticker readings of the next second."""
     import cv2
     from tatbot_bridge import capture
-    from tatbot_session import head_patch
-    from tatbot_session.limb_constellation import RefusedError
+
+    from tatbot_cli import head_patch
+    from tatbot_cli.limb_constellation import RefusedError
 
     if not (ns.width_mm > 0 and ns.height_mm > 0):
         return {"ok": False, "code": EXIT_USAGE, "message": "patch needs --width-mm and --height-mm, both over 0"}
@@ -195,7 +210,8 @@ def patch(ns, repo: Path, arm: str = "xarm") -> dict:
 def _registration(arm: str) -> dict:
     """The arm's adopted registration (its world_from_arm_base and the camera bundle it was made in)."""
     from tatbot_bridge import stack
-    from tatbot_session.limb_constellation import RefusedError
+
+    from tatbot_cli.limb_constellation import RefusedError
 
     path = stack.registration_path(stack.load(), arm)
     if path is None or not path.is_file():
@@ -205,7 +221,7 @@ def _registration(arm: str) -> dict:
 
 def _check_still(arm: str, joints_read: int, away: list[str]) -> None:
     """Refuse a measure whose arm left rest, or never reported."""
-    from tatbot_session.limb_constellation import RefusedError
+    from tatbot_cli.limb_constellation import RefusedError
 
     if not joints_read or away:
         raise RefusedError(f"the {arm} arm was {away[0] if away else 'not reported'} while measuring, and away from "
@@ -214,7 +230,7 @@ def _check_still(arm: str, joints_read: int, away: list[str]) -> None:
 
 def _check_bundle(arm: str, shots: list[dict], registration: dict) -> None:
     """Refuse shots that are not in the camera bundle the arm is registered in."""
-    from tatbot_session.limb_constellation import RefusedError
+    from tatbot_cli.limb_constellation import RefusedError
 
     bundles = {shot["metadata"].get("calibration_id") for shot in shots}
     if bundles != {registration.get("calibration_id")}:
@@ -229,8 +245,8 @@ def overhead_points(depths, k, dist, base_from_world, stride: int = 1) -> np.nda
 
 def lifted_pixels(depths, k, dist, base_from_world, stride: int = 1) -> tuple[np.ndarray, np.ndarray]:
     """The overhead's points in the arm base from still shots' aligned depth: every `stride`th pixel's median depth
-    over them, lifted along its undistorted ray as the set-up lifts overhead stickers
-    (executor_page._lift_overhead_markers). Every pixel: at 0.76 m a pixel spans about 0.8 mm of skin, and every
+    over them, lifted along its undistorted ray as the drawing's set-up
+    does. Every pixel: at 0.76 m a pixel spans about 0.8 mm of skin, and every
     second one left about one point in each of the prior's 2 mm cells, which want three. With each point's (u, v)."""
     import warnings
 
@@ -257,7 +273,7 @@ def watch_seconds(given: float | None, default: float) -> float:
 def saved_constellations() -> list[tuple[str, dict | None]]:
     """Each constellation on disk as (the site it was enrolled under, its record). The file is that site's slug
     (`forearm:left` is `forearm-left.json`); a file that is not a constellation is (its name, None)."""
-    from tatbot_session import limb_constellation as lc
+    from tatbot_cli import limb_constellation as lc
 
     found = []
     for path in sorted(lc.STORE.expanduser().glob("*.json")):
@@ -284,10 +300,12 @@ def watch_run(site: str, repo: Path, arm: str = "xarm") -> int:
     from contextlib import closing
 
     from tatbot_bridge import arm_state, capture, constellation, stack
-    from tatbot_session import limb_constellation as lc
 
-    allowed, sizes = fiducial_config(repo)
+    from tatbot_cli import limb_constellation as lc
+
+    allowed, sizes = fiducial_config(repo, limb=is_limb(site, repo))
     registration = _registration(arm)
+    recalibrated = False
     world_from_base = np.asarray(registration["world_from_arm_base"], float)
     watch = lc.LimbWatch(site, sizes, limb=is_limb(site, repo))
     inbox: queue.SimpleQueue = queue.SimpleQueue()   # bus callbacks run on the bus's threads: the loop alone feeds it
@@ -306,12 +324,25 @@ def watch_run(site: str, repo: Path, arm: str = "xarm") -> int:
                     add, t, value = inbox.get_nowait()
                     add(t, value)
                 publish(watch.step(time.time(), skin, on_measuring=publish))
+                if recalibrated := _registered_anew(arm, registration):
+                    break
         finally:
             for subscriber in subscribers:
                 subscriber.undeclare()
             cam.close()
             _write_status(watch.status("stopped", ""))
+    if recalibrated:   # the same watch again, with where the camera stands now
+        os.execv(sys.executable, sys.orig_argv)
     return 0
+
+
+def _registered_anew(arm: str, registration: dict) -> bool:
+    from tatbot_cli.limb_constellation import RefusedError
+
+    try:
+        return _registration(arm) != registration
+    except (RefusedError, OSError, ValueError):   # being written
+        return False
 
 
 def _bus_feeds(watch, inbox, world_from_base: np.ndarray, allowed: set[int]):
@@ -339,10 +370,15 @@ def _skin_reader(cam, arm: str, registration: dict, world_from_base: np.ndarray)
     """skin(): four overhead RGB-D shots 0.3 s apart, lifted to skin points in the arm base (`overhead_points`)."""
     from tatbot_bridge import capture
 
+    from tatbot_cli.limb_constellation import RefusedError
+
     def skin() -> np.ndarray:
         shots, after = [], time.time_ns()
         for _ in range(4):
-            shot = cam.capture(after)
+            try:
+                shot = cam.capture(after)
+            except RuntimeError as missed:   # it ended the watch, and the kiosk could place nothing after (2026-12-31)
+                raise RefusedError("the overhead camera gave no picture just now") from missed
             after = int(shot["stamp_ns"]) + 1
             shots.append(shot)
             time.sleep(0.3)
@@ -414,7 +450,7 @@ def start_watch(site: str, repo: Path, *, fresh: bool) -> dict:
     visitor's limb is none of the last one's."""
     import subprocess
 
-    from tatbot_session import limb_constellation as lc
+    from tatbot_cli import limb_constellation as lc
 
     replaced = stop_watch()
     forgot = []
@@ -447,8 +483,7 @@ def limb_deg(record: dict, frames: list[dict[int, list]]) -> float | None:
     """Which way the limb lies now on the page a draw would set up from these stickers, in the page's degrees; None
     until the overhead reads a sticker at each end. A program for the probe turns its lens by it: the page's own axes
     follow the arm's base, not the limb."""
-    from tatbot_session import limb_constellation as lc
-    from tatbot_session.constellation import fit_constellation_frame
+    from tatbot_cli import limb_constellation as lc
 
     if len(record.get("patches") or ()) != 2:
         return None
@@ -458,7 +493,7 @@ def limb_deg(record: dict, frames: list[dict[int, list]]) -> float | None:
     if not pair:
         return None
     a, b = (np.mean([seen[int(m)] for m in patch if int(m) in seen], axis=(0, 1)) for patch in record["patches"])
-    along = fit_constellation_frame(seen)[:3, :3].T @ (b - a)
+    along = lc.sheet_frame(seen)[:3, :3].T @ (b - a)
     return round(float(np.degrees(np.arctan2(along[1], along[0]))), 1)
 
 
@@ -466,15 +501,14 @@ def stickers_deg(record: dict, frames: list[dict[int, list]]) -> float | None:
     """The way the stickers in view lie on the page, in its degrees: the long way of their layout, or 0 for one sticker.
     It is all there is to go by on a practice block, or on a part whose stickers make one patch and nothing tracks;
     None with none of them in view."""
-    from tatbot_session import limb_constellation as lc
-    from tatbot_session.constellation import fit_constellation_frame
+    from tatbot_cli import limb_constellation as lc
 
     read = {m: np.median([np.asarray(f[m], float).reshape(4, 3) for f in frames if m in f], axis=0)
             for m in {m for f in frames for m in f}}
     seen, _pair, _missing = lc.setup_view(record, read)
     if not seen:
         return None
-    centres = np.array([np.mean(c, axis=0) for c in seen.values()]) @ fit_constellation_frame(seen)[:3, :3]
+    centres = np.array([np.mean(c, axis=0) for c in seen.values()]) @ lc.sheet_frame(seen)[:3, :3]
     spread = centres[:, :2] - centres[:, :2].mean(axis=0)
     along = np.linalg.svd(spread)[2][0] if len(seen) > 1 else np.array([1.0, 0.0])
     return round((float(np.degrees(np.arctan2(along[1], along[0]))) + 90.0) % 180.0 - 90.0, 1)
@@ -491,8 +525,7 @@ def tracked_deg(site: str, record: dict, frames: list[dict[int, list]], turns: l
     behind the bench is seen too. It says nothing of a practice head; who asks knows which it is.
 
     On three pictures of one person lying down it was within 7 deg of their neck's own middle line (2026-12-27)."""
-    from tatbot_session import limb_constellation as lc
-    from tatbot_session.constellation import fit_constellation_frame
+    from tatbot_cli import limb_constellation as lc
 
     line = TRACKED_LINES.get(site.partition(":")[0])
     rows = [{n: (base_from_world @ np.r_[np.asarray(at, float), 1.0])[:3] for n, (at, _seen) in bones.items()}
@@ -507,7 +540,7 @@ def tracked_deg(site: str, record: dict, frames: list[dict[int, list]], turns: l
     share = np.clip((middle - root) @ (head - root) / max(float((head - root) @ (head - root)), 1e-9), 0.0, 1.0)
     if np.linalg.norm(root + share * (head - root) - middle) > TRACKED_NEAR_M:
         return None
-    page = fit_constellation_frame(seen)[:3, :3]
+    page = lc.sheet_frame(seen)[:3, :3]
     way = np.array([(page.T @ (r[line[1]] - r[line[0]]))[:2] for r in rows])
     way = way[np.linalg.norm(way, axis=1) > 1e-6]
     turn = np.exp(1j * np.arctan2(way[:, 1], way[:, 0]))
@@ -521,7 +554,7 @@ def _tracked(site: str, record: dict, frames: list[dict[int, list]], bodies: dic
     """`tracked_deg` of the turns that came with `frames`, through the arm's registration; None without one."""
     if not bodies or site.partition(":")[0] not in TRACKED_LINES:
         return None
-    from tatbot_session.limb_constellation import RefusedError
+    from tatbot_cli.limb_constellation import RefusedError
 
     try:
         base_from_world = np.linalg.inv(np.asarray(_registration("xarm")["world_from_arm_base"], float))
@@ -532,7 +565,7 @@ def _tracked(site: str, record: dict, frames: list[dict[int, list]], bodies: dic
 
 def _keeping(ns, repo: Path) -> dict:
     """forget, watch and unwatch: what is kept, and who keeps learning it."""
-    from tatbot_session import limb_constellation as lc
+    from tatbot_cli import limb_constellation as lc
 
     if ns.action == "forget":
         return {"ok": True, "action": "forget", "site": ns.site, "forgot": lc.forget(ns.site)}
@@ -542,9 +575,9 @@ def _keeping(ns, repo: Path) -> dict:
 
 
 def run(ns, repo: Path) -> dict:
-    from tatbot_session import limb_constellation as lc
+    from tatbot_cli import limb_constellation as lc
 
-    allowed, sizes = fiducial_config(repo)
+    allowed, sizes = fiducial_config(repo, limb=bool(ns.site) and is_limb(ns.site, repo))
     if ns.action in ("enroll", "measure", "forget", "watch") and not ns.site:
         return {"ok": False, "code": EXIT_USAGE, "message": f"{ns.action} needs --site (a body site, e.g. forearm:left)"}
     if ns.action == "patch":

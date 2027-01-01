@@ -1,6 +1,7 @@
 import { lazy, StrictMode, Suspense } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App.tsx";
+import "../../shared/fonts.css";
 import "./styles.css";
 import { useStore } from "./store.ts";
 import { useUi } from "./ui.ts";

@@ -1,4 +1,5 @@
-"""Private turn-synchronous scan worker for SonoBench. Only Sim 2's WorldPlant is reachable."""
+"""SonoBench's scan fixtures, and the private worker a visit starts for one: the installed session scans in a sim lane of
+this node (``tatbot_sim2.lanes``), and its clock all but stands still while the visitor and the model talk."""
 
 from __future__ import annotations
 
@@ -7,6 +8,9 @@ import json
 import math
 import socket
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 # Pose, atlas region, anchor triangle, bed yaw (degrees), standoff (metres).
@@ -94,7 +98,9 @@ def plan_input(region: str, body: str):
     resolve.probe_python(repo)
     from tatbot_ultrasound import scan_plan
 
-    plan = scan_plan.for_site(repo, f"{region}:{side}")[0]
+    plan = scan_plan.for_site(repo, f"{region}:{side}")
+    if plan is None:
+        raise ValueError(f"no scan plan for {region}:{side}")
     # The visits name the linear end as the one fitted.
     pose = "supine-knee-bent-relaxed" if region == "forearm" else PLACEMENTS[region][0]
     variant = "-large" if region == "neck" and body.endswith("-large") else ""
@@ -112,58 +118,18 @@ def plan_input(region: str, body: str):
         source["rig"]["chair"] = {"yaw_deg": yaw, "standoff_m": distance}
     else:
         source["rig"]["chair"] = {"yaw_deg": 0, "standoff_m": .18}
-    return resolve.load_input({**source, "scan": scan, "body": body, "gown": "scan-window"}, repo)
+    # The arm is told where the body lies: these visits test the talk and the flight, not the finding.
+    return resolve.load_input({**source, "scan": scan, "body": body, "gown": "scan-window", "constellation": None}, repo)
 
 
-class ScanOperator:
-    """Block the simulation clock between visitor turns, including during inference."""
-
-    def __init__(self, channel, *, later_s=32.0):
-        self.later_s = later_s
-        self.channel = channel
-        self.until = 2.0
-        self.stop_requested = False
-        self.state = {}
-
-    def step(self, executor, t_s, sample):
-        self.t_s, self.gap = t_s, sample.h_m
-        if t_s < self.until:
-            return
-        self.send("running")
-        command = self.channel.readline(128)
-        if command == b"stop\n":
-            # Same asynchronous request as an active goal's LAND decision.
-            # Never enter a second trajectory recursively from inside a plant tick.
-            executor.land_requested = True
-            self.stop_requested = True
-            self.until = math.inf
-        elif command in (b"progress\n", b"later\n", b"receipt\n"):
-            self.until = {b"progress\n": 24.0, b"later\n": self.later_s, b"receipt\n": math.inf}[command]
-        else:
-            raise RuntimeError("missing or invalid visitor clock command")
-
-    def finish(self, executor, outcome):
-        self.until = math.inf
-        if outcome == "complete":
-            from tatbot_session import rules
-
-            executor.decide(rules.LAND)
-        landed = bool(executor.io.flag("landed"))
-        self.state = {"landed": landed, "outcome": outcome}
-        self.status = "failed"
-        if landed and outcome == "complete" and not self.stop_requested:
-            self.status = "completed"
-        elif landed and self.stop_requested and outcome.startswith("landed"):
-            self.status = "stopped"
-
-    def send(self, status, **extra):
-        gap = round(float(self.gap) * 1000, 3) if math.isfinite(self.gap) else None
-        row = dict(status=status, t_s=round(self.t_s, 6), gap_mm=gap, **self.state, **extra)
-        self.channel.write(json.dumps(row, allow_nan=False).encode() + b"\n")
-        self.channel.flush()
+HELD_RTF = 0.002
+"""The scan's pace between turns, times real time: a reply that takes a minute costs it a tenth of a second. The lane's
+arm must hear from its server every few seconds, so its clock cannot stop."""
+TURNS_S = {b"progress\n": 24.0, b"receipt\n": math.inf}
+"""Seconds into the scan at which each turn finds it. ``later`` is the plan's own (``checkpoint``)."""
 
 
-def checkpoint(source):
+def checkpoint(source) -> float:
     """Ask during the last tap, before shorter plans can finish and start landing."""
     path = source["design"].get("path", "")
     if path.endswith(("/carotid-large.json", "/forearm-short.json")):
@@ -173,18 +139,63 @@ def checkpoint(source):
     return 32.0
 
 
-def run(channel, folder: Path, region: str, body: str = "reference"):
-    from tatbot_sim2 import drive, resolve
+def run(channel, folder: Path, region: str, body: str = "reference") -> None:
+    """One scan, told how far to go by the visit's turns: a JSON row of where it is after each, and at its end what came
+    of it, with the digest of its record."""
+    from tatbot_sim2 import lanes, resolve
+    from tatbot_site.records.episode import Episode
 
     source = scan_input(region, body=body)
     (folder.parents[1] / "source.json").write_text(json.dumps(source, indent=2))
-    resolved = resolve.resolve(source, "rigid-contact", Path.cwd())
-    operator = ScanOperator(channel, later_s=checkpoint(source))
-    record = drive.run_batch(resolved, folder, operator=operator)
-    operator.send(operator.status, scenario=source["id"], sha256=hashlib.sha256(record.read_bytes()).hexdigest())
+    r = resolve.resolve(source, "rigid-contact", Path.cwd())
+    live, begun = {}, threading.Event()
+
+    def begins(lane, server) -> None:
+        live.update(lane=lane, server=server, began_s=server.t_ns * 1e-9)
+        begun.set()
+
+    def say(status: str, t_s: float, **more) -> None:
+        channel.write(json.dumps({"status": status, "t_s": round(t_s, 6), **more}, allow_nan=False).encode() + b"\n")
+        channel.flush()
+
+    with ThreadPoolExecutor(1) as pool:
+        scan = pool.submit(lanes.run_episode, r, folder, begun=begins)
+        scan.add_done_callback(lambda _: begun.set())
+        begun.wait()
+        stopped, until = False, 2.0
+        while live and not scan.done():
+            server, lane = live["server"], live["lane"]
+            if server.t_ns * 1e-9 - live["began_s"] < until:
+                time.sleep(0.005)
+                continue
+            server.pace(HELD_RTF)
+            try:
+                say("running", server.t_ns * 1e-9)
+                command = channel.readline(128)
+            except OSError:
+                command = b""
+            if command == b"stop\n":
+                stopped, until = True, math.inf
+                server.pace(1.0)   # the word takes its second to arrive, as on the rig
+                lane.tatbot(lanes.quiet_event, "ros", "decide", "land", check=False)
+            elif command in TURNS_S or command == b"later\n":
+                until = TURNS_S.get(command, checkpoint(source))
+            else:   # the visit ended without the scan
+                lane.down()
+                until = math.inf
+            server.pace(r.runspec.rtf)
+        try:
+            path = scan.result()
+        except Exception as exc:
+            say("failed", 0.0, landed=False, error=f"{type(exc).__name__}: {exc}")
+            raise
+    header = Episode.open(path).header
+    landed, whole = bool(header["lane"]["landed"]), header["outcome"] == "complete"
+    status = "completed" if whole and landed and not stopped else "stopped" if stopped and landed and not whole else "failed"
+    say(status, live["server"].t_ns * 1e-9, landed=landed, outcome=header["outcome"], scenario=source["id"],
+        sha256=hashlib.sha256(path.read_bytes()).hexdigest())
 
 
 if __name__ == "__main__":
     with socket.socket(fileno=int(sys.argv[1])) as sock, sock.makefile("rwb") as stream:
-        run(stream, Path(sys.argv[2]), sys.argv[3] if len(sys.argv) > 3 else "forearm",
-            sys.argv[4] if len(sys.argv) > 4 else "reference")
+        run(stream, Path(sys.argv[2]), *sys.argv[3:5])

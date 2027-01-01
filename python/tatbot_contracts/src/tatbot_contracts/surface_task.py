@@ -389,41 +389,6 @@ def from_inkmap_brief(
     )
 
 
-def make_surface_task(
-    site: str,
-    *,
-    width_mm: float = 60.0,
-    height_mm: float = 60.0,
-    task_mode: str = "line_draw",
-    tool: str | dict[str, Any] | ToolFootprint | None = None,
-    name: str | None = None,
-    task_id: str | None = None,
-    pose_override: str | None = None,
-    scan_pattern: str | None = None,
-    repo: Path | str | None = None,
-) -> SurfaceTaskSpec:
-    """Build a validated SurfaceTaskSpec from any canonical site ID, kiosk ID, or alias."""
-    site_id = body_sites.canonical_site_id(site, repo=repo)
-    if not site_id:
-        raise ValueError(f"unknown body site: {site!r}")
-    if tool is None and task_mode == "ultrasound_scan":
-        resolved_tool = TOOL_FOOTPRINT_PRESETS["ultrasound_linear_20x5"]
-    else:
-        resolved_tool = resolve_tool_footprint(tool)
-    return SurfaceTaskSpec(
-        task_id=task_id or f"{site_id}:{task_mode}",
-        name=name or f"{site_id} ({task_mode})",
-        site_id=site_id,
-        kiosk_site_id=body_sites.resolve_kiosk_site(site_id, repo=repo),
-        task_mode=task_mode,
-        width_mm=width_mm,
-        height_mm=height_mm,
-        tool=resolved_tool,
-        pose_override=pose_override,
-        scan_pattern=scan_pattern,
-    )
-
-
 def _limb_radius_mm(task: SurfaceTaskSpec, repo: Path | str | None) -> float | None:
     if not task.kiosk_site_id:
         return None

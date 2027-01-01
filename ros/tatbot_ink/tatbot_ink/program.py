@@ -15,7 +15,6 @@ from tatbot_contracts.ros_program import FORMAT, VERSION, validate_for_execution
 from tatbot_description import repo_root
 from tatbot_motion import load_motion
 from tatbot_motion.estimate import estimate_duration
-from tatbot_motion.timelaw import polyline_length
 
 from tatbot_ink import dose, order, passes
 from tatbot_ink.errors import CompileError
@@ -31,6 +30,7 @@ from tatbot_ink.place import (
 )
 from tatbot_ink.resources import bind_resources, borrowed_dips, fitted_bindings
 from tatbot_ink.schedule import line_per_dip, schedule_ops
+from tatbot_ink.segment import polyline_length
 
 DEFAULT_SPEED_M_S = 0.0035
 MAX_SEGMENT_S = 60.0

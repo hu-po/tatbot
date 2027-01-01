@@ -6,6 +6,7 @@
 
 pub mod calibration;
 pub mod config;
+pub mod exposure_region;
 #[cfg(feature = "zenoh")]
 pub mod frame_bus;
 pub mod frame_ops;
@@ -14,6 +15,7 @@ pub mod ownership;
 pub mod record;
 pub mod sync;
 pub mod systemd;
+pub mod tags;
 pub mod time;
 pub mod transport;
 
@@ -48,8 +50,8 @@ pub use record::{EvidenceRecorder, RecordedPayload, RecordingEntry, read_recordi
 #[cfg(feature = "rerun")]
 pub use rerun_viewer::{RerunSink, RerunViewer};
 pub use sync::{
-    ClockOffsetEstimator, FrameSynchronizer, PairwiseSyncReport, SyncAssessment,
-    SynchronizedFrameSet, pairwise_sync_report,
+    ClockOffsetEstimator, PairwiseSyncReport, SyncAssessment, SynchronizedFrameSet,
+    pairwise_sync_report,
 };
 pub use time::{ClockSample, TimestampDomain, capture_is_current};
 pub use transport::{CONNECT_WINDOW, ReceivedFrameSet, UnixFrameClient, UnixFramePublisher};

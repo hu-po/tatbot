@@ -16,8 +16,7 @@
   <exec_depend>python3-scipy</exec_depend>
 
   <test_depend>ament_cmake_pytest</test_depend>
-  <test_depend>liburdfdom-tools</test_depend>
-  <test_depend>pinocchio</test_depend>
+  <test_depend>rclpy</test_depend>
 
   <export>
     <build_type>ament_cmake</build_type>

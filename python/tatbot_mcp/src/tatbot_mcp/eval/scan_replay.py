@@ -35,7 +35,7 @@ def _verify(folder, receipt, site, body):
     from tatbot_site.records import io
     from tatbot_site.records.episode import Episode
 
-    path = folder / "artifacts/batch/episode.json"
+    path = folder / "artifacts/ros/episode.json"
     if hashlib.sha256(path.read_bytes()).hexdigest() != receipt:
         raise ValueError("scan receipt does not match episode")
     source = json.loads((folder / "source.json").read_text())
@@ -65,15 +65,11 @@ def _verify(folder, receipt, site, body):
     return source, path, trajectory_sha256(episode)
 
 
-def _clock(path, events):
-    """Times on the recorded plant clock, never wall-time inference latencies."""
-    lines = (path.parent / "draw/run.jsonl").read_text().splitlines()
-    journal = [json.loads(line) for line in lines]
+def _clock(events):
+    """Times on the World's clock, never wall-time inference latencies."""
     return {
         "request_sim_s": next((e["t_s"] for e in events if e["command"] == "request_stop"), None),
-        "landing_decision_sim_s": next((e["t_clock"] for e in journal if e.get("text") == "landing"), None),
-        "lifted_sim_s": next((e["t_clock"] for e in journal if e.get("text", "").startswith("lifted ")), None),
-        "landed_sim_s": next((e["t_clock"] for e in journal if e.get("event") == "landed"), None),
+        "ended_sim_s": events[-1]["t_s"],
     }
 
 
@@ -103,7 +99,7 @@ def score(item, measurements=None):
         design = source["design"]
         row.update(scene=scene, plan_sha256=design["sha256"], head=design["head"], side=design["side"],
                    support=json.loads((path.parent / "inputs/scenario.json").read_text())["support_id"],
-                   gown=source["gown"], **_clock(path, events))
+                   gown=source["gown"], **_clock(events))
     row.update(trajectory_sha256=digest, status=events[-1]["status"])
     # Matching episode receipts cover the validated sidecars too. Check every
     # recording before sharing just the expensive clearance measurements.

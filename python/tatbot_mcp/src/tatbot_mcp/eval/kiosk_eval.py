@@ -80,8 +80,8 @@ class ObservedSession(KioskSession):
         self.decision = {"turn": turn, "actor": "kiosk", "events": []}
         self.before = self.shadow = None
 
-    async def _read_live(self, session):
-        live = await super()._read_live(session)
+    async def _read_live(self, session, how="live"):
+        live = await super()._read_live(session, how)
         if self.before is None:
             self.before = live
         return live

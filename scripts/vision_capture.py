@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wrist D405 captures without an executor (`tatbot vision capture`).
+"""Wrist D405 captures without the drawing stack (`tatbot vision capture`).
 
 Each capture is capture-<k>.npz (per-pixel median depth of 8 to 255 frames per
 camera, the depth intrinsics, the depth unit, one colour frame, the joints it
@@ -10,9 +10,9 @@ listed there.
     vision_capture.py once <dir> --k 1 --joints j1..j7
     vision_capture.py once ... --fake          # tilted-plane synthetic depth
 
-Direct capture runs in the wrist camera owner's system Python. It stores the
-D405's native Z16 samples and their measured metres per unit from the active
-depth sensor. Synthetic capture needs only numpy.
+The frames come from visiond's wrist socket, on the cameras' node: visiond is the
+one program that opens them. Each camera's depth is aligned to its colour, stored
+as raw Z16 with its metres per unit. Synthetic capture needs only numpy.
 
 This process never touches the arm.
 """
@@ -30,7 +30,7 @@ from pathlib import Path
 
 import numpy as np
 
-DEPTH_W, DEPTH_H, DEPTH_FPS = 640, 480, 30
+DEPTH_W, DEPTH_H = 640, 480   # the synthetic camera's
 MIN_FRAMES = 8
 MAX_FRAMES = 255  # valid_<role> stores the number of samples in a uint8.
 D405_UNITS_M = 0.0001
@@ -42,7 +42,6 @@ from tatbot_paths import bootstrap  # noqa: E402
 bootstrap()
 
 import arm_model  # noqa: E402
-import wrist_claim  # noqa: E402
 from wrist_cameras import capture_roles, optical_frames  # noqa: E402
 
 ARM = "xarm"
@@ -74,45 +73,6 @@ def valid_mask(raw: np.ndarray) -> np.ndarray:
 
 
 # --- cameras -----------------------------------------------------------------
-
-
-class RealSense:
-    """One serial-bound D405 supplying native depth and RGB from the same frameset."""
-
-    def __init__(self, role: str, serial: str):
-        import pyrealsense2 as rs
-
-        self.role, self.serial = role, serial
-        cfg = rs.config()
-        cfg.enable_device(serial)
-        cfg.enable_stream(rs.stream.depth, DEPTH_W, DEPTH_H, rs.format.z16, DEPTH_FPS)
-        cfg.enable_stream(rs.stream.color, DEPTH_W, DEPTH_H, rs.format.rgb8, DEPTH_FPS)
-        self.pipe = rs.pipeline()
-        profile = self.pipe.start(cfg)
-        try:
-            self.units_m = float(profile.get_device().first_depth_sensor().get_depth_scale())
-            if not np.isfinite(self.units_m) or self.units_m <= 0:
-                raise ValueError(f"{role}: invalid device depth scale {self.units_m}")
-            i = profile.get_stream(rs.stream.depth).as_video_stream_profile().get_intrinsics()
-            self.intrinsics = np.array([i.fx, i.fy, i.ppx, i.ppy, i.width, i.height], dtype=np.float64)
-            for _ in range(DEPTH_FPS):  # one second for auto-exposure before the retained burst
-                self.pipe.wait_for_frames()
-        except BaseException:
-            self.pipe.stop()
-            raise
-        self.color_frame = None
-
-    def read_depth(self) -> np.ndarray:
-        frames = self.pipe.wait_for_frames()
-        self.color_frame = frames.get_color_frame()
-        return np.asanyarray(frames.get_depth_frame().get_data()).copy()
-
-    def read_color(self) -> np.ndarray | None:
-        return np.asanyarray(self.color_frame.get_data()).copy() if self.color_frame else None
-
-    def close(self) -> None:
-        self.color_frame = None
-        self.pipe.stop()
 
 
 # The synthetic plane's tilt per role: the xArm's two carriers look at it from either side.
@@ -150,26 +110,16 @@ class FakeCamera:
         pass
 
 
-def open_cameras(fake: bool, from_owner: bool) -> list:
-    """Open the xArm's registered cameras or the selected synthetic or owner feed."""
-    if fake and from_owner:
-        raise ValueError('fake and owner capture are mutually exclusive')
+def open_cameras(fake: bool) -> list:
+    """The xArm's registered cameras from visiond's feed, or synthetic ones."""
     roles = capture_roles(REPO).get(ARM)
     if not roles:
         raise ValueError(f'{ARM}: no wrist camera is configured')
-    if from_owner:
-        from capture_owner import OwnerCameras
-        cams = OwnerCameras(registry_cameras(), repo=REPO)
-    elif fake:
+    if fake:
         cams = [FakeCamera(r, seed=i) for i, r in enumerate(roles)]
     else:
-        cams = []
-        with contextlib.ExitStack() as opening:
-            for role, serial in registry_cameras().items():
-                cam = RealSense(role, serial)
-                opening.callback(cam.close)
-                cams.append(cam)
-            opening.pop_all()  # all cameras opened; the caller owns them now
+        from capture_owner import OwnerCameras
+        cams = OwnerCameras(registry_cameras(), repo=REPO)
     for c in cams:
         fx, fy, ppx, ppy, w, h = c.intrinsics
         print(f"vision_capture: {c.role} ({c.serial}) depth {int(w)}x{int(h)} fx {fx:.1f} fy {fy:.1f} "
@@ -278,9 +228,7 @@ def main(argv=None) -> int:
     o.add_argument("--k", type=int, default=1)
     o.add_argument("--joints", type=float, nargs="+", metavar="J",
                    help="the arm's joint readings, rad, in its model's order (config/arm-models; default zeros)")
-    source = o.add_mutually_exclusive_group()
-    source.add_argument("--fake", action="store_true", help="synthetic tilted-plane depth; no cameras opened")
-    source.add_argument("--from-owner", action="store_true", help="subscribe to the existing D405 owner; never open a camera")
+    o.add_argument("--fake", action="store_true", help="synthetic tilted-plane depth; no cameras read")
     o.add_argument("--frames", type=int, default=MIN_FRAMES,
                    help=f"frames per camera per capture ({MIN_FRAMES} to {MAX_FRAMES})")
     a = ap.parse_args(argv)
@@ -292,11 +240,8 @@ def main(argv=None) -> int:
     joints = a.joints or [0.0] * count
     if len(joints) != count:
         ap.error(f"--joints takes the {ARM}'s {count} joints, not {len(joints)}")
-    # the devices themselves: claimed first, so the drawing stack's idle viewer feed lets go of them (wrist_claim)
     with contextlib.ExitStack() as stack:
-        if not (a.fake or a.from_owner):
-            stack.callback(wrist_claim.Claim().release)
-        cams = open_cameras(a.fake, a.from_owner)
+        cams = open_cameras(a.fake)
         for cam in cams:
             stack.callback(cam.close)
         path = capture(cams, a.dir, a.k, joints, time.time(), a.frames)

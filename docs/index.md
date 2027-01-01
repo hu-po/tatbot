@@ -75,5 +75,6 @@ design-format
 :caption: Reference
 
 Command reference <cli>
+brand
 release-notes
 ```

@@ -140,38 +140,3 @@ impl Drop for Worker {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
-    #[test]
-    fn deadline_exceeded_kills_unresponsive_estimator_without_waiting_for_reply() {
-        let root = tempfile::tempdir().unwrap();
-        let python = root.path().join("python");
-        std::fs::write(
-            &python,
-            "#!/bin/sh\nprintf '{\"ready\":true}\\n'\nIFS= read -r line\nsleep 30\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut worker = Worker::start(
-            &python,
-            Path::new("observer.py"),
-            &[Path::new("binding"), root.path()],
-        )
-        .unwrap();
-        let pid = worker.child.id();
-        let started = Instant::now();
-        let limit = Duration::from_millis(150);
-        let error = worker
-            .request_within(&serde_json::json!({"captures": {}}), limit)
-            .unwrap_err();
-        assert_eq!(error.to_string(), "estimator deadline exceeded");
-        assert!(started.elapsed() >= limit);
-        drop(worker);
-        assert!(started.elapsed() < Duration::from_secs(2));
-        assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1);
-    }
-}

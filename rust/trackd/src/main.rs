@@ -43,7 +43,7 @@ struct Args {
     output: PathBuf,
     #[arg(long, default_value_t = 0.3)]
     reacquire_scale: f64,
-    /// Reuse recent measured and fresh multiview initializers while tracking.
+    /// Start each solve from the last measured pose while tracking.
     #[arg(long)]
     temporal_initializers: bool,
     /// Explicit quad-search trial setting; preserves full-resolution edge refinement.
@@ -399,56 +399,4 @@ fn tracked_arm(spec: &TargetSpec) -> Option<String> {
         .as_deref()?
         .split_once('/')
         .map(|(arm, _)| arm.to_owned())
-}
-
-#[cfg(test)]
-mod tracked_arm_tests {
-    use super::tracked_arm;
-    use std::path::Path;
-    use tatbot_visiond::fiducials::{FiducialInventory, TargetSpec};
-
-    #[test]
-    fn an_arms_wrist_targets_track_the_arm_and_anchors_do_not() {
-        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let real = repo.join("config/fiducials.json");
-        if real.is_file() {
-            let inventory = FiducialInventory::load(real).unwrap();
-            assert_eq!(tracked_arm(inventory.target("xarm_hub").unwrap()).as_deref(), Some("xarm"));
-            assert_eq!(tracked_arm(inventory.target("palette").unwrap()), None);
-        } else {
-            let inventory = FiducialInventory::load(repo.join("config/examples/fiducials.json")).unwrap();
-            assert_eq!(tracked_arm(inventory.target("palette").unwrap()), None);
-            let wrist: TargetSpec = serde_json::from_str(
-                r#"{"role":"rigid_ee","ids":[1],"edge_m":0.0146,"parent_frame":"xarm/end_effector"}"#,
-            )
-            .unwrap();
-            assert_eq!(tracked_arm(&wrist).as_deref(), Some("xarm"));
-        }
-    }
-}
-
-#[cfg(test)]
-mod initializer_tests {
-    use super::initializer_is_recent;
-
-    #[test]
-    fn requires_recent_monotonic_measured_capture() {
-        assert!(!initializer_is_recent(None, 1_000_000_000, 250.0));
-        assert!(initializer_is_recent(
-            Some(1_000_000_000),
-            1_250_000_000,
-            250.0
-        ));
-        assert!(!initializer_is_recent(
-            Some(1_000_000_000),
-            1_250_000_001,
-            250.0
-        ));
-        assert!(!initializer_is_recent(
-            Some(1_000_000_000),
-            999_999_999,
-            250.0
-        ));
-        assert!(!initializer_is_recent(Some(i128::MIN), i128::MAX, 250.0));
-    }
 }

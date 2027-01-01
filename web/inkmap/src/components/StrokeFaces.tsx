@@ -7,8 +7,9 @@ import { faceVertexIndices, anchorToPoint, type Anchor } from "../core/anchor.ts
 import { selectionView } from "../core/selection-view.ts";
 import type { StrokeOverlay } from "../core/stroke-overlay.ts";
 import { useStore } from "../store.ts";
+import { AMBER, DARK_INK, MINT, MINT_LIGHT, PURPLE } from "../../../shared/palette.ts";
 
-const colors = { intended: "#48d2da", deposit: "#d7549e", fallback: "#ffcb5a" };
+const colors = { intended: MINT, deposit: PURPLE, fallback: AMBER };
 
 function Faces({ points, color }: { points: Vector3[]; color: string }) {
   const geom = useMemo(() => new BufferGeometry().setFromPoints(points), [points]);
@@ -67,9 +68,9 @@ export function StrokeFaces({ overlay, selected }: { overlay: StrokeOverlay; sel
       polygonOffset polygonOffsetFactor={-6} polygonOffsetUnits={-6} />}
     <points renderOrder={2} raycast={() => null}>
       <bufferGeometry><bufferAttribute attach="attributes-position" args={[layers.spots, 3]} /></bufferGeometry>
-      <pointsMaterial color="#562044" size={3} sizeAttenuation={false} depthWrite={false} toneMapped={false} />
+      <pointsMaterial color={DARK_INK} size={3} sizeAttenuation={false} depthWrite={false} toneMapped={false} />
     </points>
-    <Line points={layers.path} color="#0b575c" lineWidth={3} renderOrder={2}
+    <Line points={layers.path} color={MINT_LIGHT} lineWidth={3} renderOrder={2}
       polygonOffset polygonOffsetFactor={-6} polygonOffsetUnits={-6} />
     {match && strike.target && <Line points={[strike.target, match.deposit].map(a => anchorToPoint(geom, a).p)}
       color="white" lineWidth={2} depthTest={false} renderOrder={4} />}

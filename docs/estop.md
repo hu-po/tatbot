@@ -1,7 +1,7 @@
 ---
 summary: Public safety scope for the hardware e-stop interface
 tags: [safety, hardware]
-updated: 2026-12-10
+updated: 2026-12-30
 audience: [dev, contributor]
 ---
 
@@ -14,15 +14,20 @@ drawing driver reads the heartbeat over serial or UDP.
 
 - The driver requires a fresh heartbeat with a stable released state for motion.
 - On a stable press or heartbeat timeout, the driver latches a hold at the
-  arm's measured joint positions. Releasing the button alone leaves the hold in place.
+  arm's measured joint positions. Releasing the button never goes on with
+  a drawing. One that it stopped lifts its pen and lands at the release
+  (`session.estop_release: land` in `stack.yaml`). An arm that was not drawing
+  holds until `tatbot ros decide`.
 - Recovery must re-seed command state from measured state before resuming.
 - The e-stop is a motion stop, not a guarantee that power is removed.
 
 The firmware and consumer implementations are in
 `firmware/estop_pico/`, the drawing
 driver's reader (`ros/tatbot_hardware/src/estop.cpp`) and the network
-relay (`ros/tatbot_estop_relay/`). Keep their protocol and timeout tests
-together with code changes.
+relay (`ros/tatbot_estop_relay/`, `rust/tatbot-relay/`). Their protocol and
+timeout tests are `ros/tatbot_hardware/test/test_hw_estop.cpp`,
+`test_hw_relay.cpp`, `rust/tatbot-relay/tests/` and
+`scripts/tests/test_estop_firmware.py`. Change them together with the code.
 
 On the `ros` node, `tatbot status` builds its `estop_heartbeat` row from the
 drawing arm's `SafetyState` through the same local client `tatbot ros status`

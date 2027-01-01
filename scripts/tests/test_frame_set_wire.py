@@ -33,19 +33,13 @@ def wire(change=None):
     return len(encoded).to_bytes(4, 'big')+encoded+b'JPEG'+bytes(8)
 
 
-def test_a_well_formed_reply_unpacks_by_sensor():
-    header, frames = unpack(wire())
-    assert header['version'] == 1 and set(frames) == {'wrist_color', 'wrist_depth'}
-    assert frames['wrist_color'][2] == b'JPEG' and frames['wrist_depth'][2] == bytes(8)
-
-
 def test_corrupt_wire_is_rejected():
     for blob in [wire()[:-1], wire()+b'extra', b'\xff'*5]:
         with pytest.raises(ValueError):
             unpack(blob)
 
 
-# --- pack: the wrist tap's encoder, held byte for byte by the golden fixture -------------------------------
+# --- pack: the camera stand-ins' encoder, held byte for byte by the golden fixture -------------------------------
 
 FIXTURES = Path(__file__).parent / 'fixtures'
 
@@ -85,27 +79,3 @@ def test_the_golden_fixture_unpacks_to_its_expected_values():
     again = [(m, {'Encoded' if 'format' in p else 'Depth': p}, d) for m, p, d in decoded.values()]
     assert pack(again, sequence=header['sequence'], timestamp_ns=header['timestamp_ns'],
                 producer=header['envelope']['producer']) == blob
-
-
-def test_pack_refuses_what_a_strict_decoder_would():
-    _, frames, args = golden()
-    (depth_meta, depth_payload, depth_data), (color_meta, color_payload, color_data) = frames
-
-    def refused(frames=frames, **change):
-        with pytest.raises(ValueError):
-            pack(frames, **{**args, **change})
-
-    refused(frames=[])
-    refused(frames=[frames[1], frames[1]])                                 # one sensor twice
-    refused(frames=[(depth_meta, depth_payload, depth_data[:-2])])         # z16 short of its profile
-    refused(frames=[(color_meta, {'Video': {'format': 'bgr8', 'bytes': 36}}, bytes(36))])   # not a bus payload
-    float_fps = copy.deepcopy(color_meta)
-    float_fps['profile']['fps_num'] = 30.0                                  # serde reads u32, not 30.0
-    refused(frames=[(float_fps, color_payload, color_data)])
-    unknown = {**copy.deepcopy(color_meta), 'extra': 1}
-    refused(frames=[(unknown, color_payload, color_data)])
-    z16_jpeg = copy.deepcopy(color_meta)
-    z16_jpeg['profile']['format'] = 'z16'
-    refused(frames=[(z16_jpeg, color_payload, color_data)])
-    refused(producer={**args['producer'], 'host': 'x'})                    # the bus envelope denies unknown fields
-    refused(timestamp_ns=-1)

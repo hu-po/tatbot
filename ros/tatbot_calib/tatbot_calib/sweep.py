@@ -47,7 +47,7 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 from tatbot_description.transforms import rpy_matrix
 
-from tatbot_calib import halo, program, reach, station
+from tatbot_calib import halo, program, reach, square, station
 from tatbot_calib.tool import ToolRefusedError, fitted_tool
 
 PARK_OVER_M = 0.006       # the tip over the ball's top at the park, as the palette camera measures it (settle_park); the
@@ -806,7 +806,7 @@ class Sweep:
         """The yaws the arm parks at from rest with the planner's joint margin, its wrist clear of the posts and the
         station (reach._margin), and joint 7 inside its limits through the turns. A park breaks visibility ties
         toward near_deg. The wrist gauge samples by raw visibility."""
-        from tatbot_session import ready
+        from tatbot_calib import ready
 
         margin = float(self.cal.motion["clik"]["joint_limit_margin_rad"])
         ranked = []
@@ -828,9 +828,7 @@ class Sweep:
         part on the executor's way (up, across, down) or stand within BALL_CLEAR_M of the fix's ball, or the way fails
         Calibration.way_check (no plan, the floor, the arm against itself, the camera's post, the arm against the
         station)."""
-        here = self.kin.fk(self.cal.rig.joints())[:3, 3]
-        top = max(here[2], pose[2, 3] + self.cal.clearance_m)
-        way = [here, np.array([here[0], here[1], top]), np.array([pose[0, 3], pose[1, 3], top]), pose[:3, 3]]
+        way = reach.over(self.kin, self.kin.fk(self.cal.rig.joints())[:3, 3], pose[:3, 3], self.cal.clearance_m)
         zone = halo.meets(way, pose[:3, 2], self.cal.zones(), self.cal.halo, self.cal.wall_floor())
         clear = self.ball_gap(pose)
         if zone is not None or clear < BALL_CLEAR_M:
@@ -915,7 +913,7 @@ class Sweep:
         """The reference still and a still at `over`, then one at the sighting SIGHT_STEP_M under it: the tip's
         height over the ball's top there, as the palette camera measures it at the scale the step shows (step_seen);
         down to PARK_OVER_M over it, the park, and its still. The park's pose."""
-        from tatbot_session import ready
+        from tatbot_calib import ready
 
         rows = self._sight_pair(over, sighting)
         lower_seen, height, drop = self._measure_sight_drop(rows)
@@ -1002,19 +1000,15 @@ class Sweep:
         the fix's ball and off the station's parts, and passes Calibration.rows_check. A shift, turn or tilt moves the
         tip millimetres about the park, and the station's way (move) rose, crossed and came down for each: 5-8 s of a
         hold, against ~1 s for the joint move (2026-11-20)."""
-        from tatbot_session import ready
-
         try:
-            way = ready.view_move(self.kin, self.cal.motion, self.cal.rig.joints(), pose, 100.0)
+            way = reach.view_move(self.kin, self.cal.motion, self.cal.rig.joints(), pose)
             self.cal.rows_check(label, way.q)
         except (ValueError, RuntimeError):
             return False
-        tcps = [self.kin.fk(row) for row in way.q]
+        tcps = np.array([self.kin.fk(row) for row in way.q])
         if min(self.ball_gap(tcp) for tcp in tcps) < BALL_CLEAR_M:
             return False
-        zones = self.cal.zones()
-        return all(halo.meets([a[:3, 3], b[:3, 3]], a[:3, 2], zones, self.cal.halo, self.cal.wall_floor()) is None
-                   for a, b in zip(tcps[:-1], tcps[1:], strict=True))
+        return halo.meets(tcps[:, :3, 3], tcps[:-1, :3, 2], self.cal.zones(), self.cal.halo, self.cal.wall_floor()) is None
 
     def hold(self, label: str, kind: str, pose: np.ndarray) -> None:
         """A hold and its still, by one joint move when it is near (near), else by the station's way (move); one the
@@ -1368,7 +1362,7 @@ class Sweep:
         length gets wrong: the dip commands the same tcp. The writer refuses a measured ball Z more than 12 mm from the overhead
         fix before saving it. The height is stored in the arm base frame after subtracting the vertical displacement
         due to the TCP change since the touch. X and Y are preserved."""
-        touch = station.load_touch(self.cal.arm)
+        touch = square.load_touch(self.cal)
         program._preflight(self.cal)
         self.park()
         row = parked(self.holds)
@@ -1381,14 +1375,14 @@ class Sweep:
             self.cal.say(f"height: refused: the ball {off * 1000:+.1f} mm from the overhead fix's, past "
                          f"{station.FIX_HEIGHT_CAMERA_M * 1000:.0f}: the tip or the ball misread, or the registration off")
             return 3
-        if station.load_touch(self.cal.arm).as_dict() != touch.as_dict():
+        if square.load_touch(self.cal).as_dict() != touch.as_dict():
             raise station.StaleStationError("the station touch changed during the height measurement")
         carry_z = float((np.asarray(touch.rotation, float) @ (self.tip0 - np.asarray(touch.tcp_m, float)))[2])
         before = float(touch.ball[2]) + carry_z
         touch.ball = np.array([touch.ball[0], touch.ball[1], ball_z - carry_z])
         touch.height_source = f"the palette camera, {self.cal.run.dir.name} (the tip{TIP_BY[row['tip_by']] or ', in focus'})"
-        touch.write(self.cal.run.dir / "station-touch.json")
-        touch.write()
+        square.write_touch(self.cal, touch, self.cal.run.dir / "station-touch.json")
+        square.write_touch(self.cal, touch)
         self.cal.say(f"height: the ball's top at z {top_z * 1000:.2f} mm by the palette camera; the station touch's "
                      f"ball moved {(ball_z - before) * 1000:+.2f} mm to it")
         return 0
@@ -1428,15 +1422,16 @@ def _report(run: str, out: dict, held: dict, moved: dict, tip0) -> str:
 def equip(cal: program.Calibration, fix: station.StationFix, motion: dict, *, inflate: bool = False) -> None:
     """The way checks' inputs as `calib run` sets them: the executor's motion settings, the wrist's bodies, the
     overhead camera's post, the collision guard (its keep-outs grown by their safety margins when `inflate`), the
-    arm's registration, the installed tip, and the station."""
+    arm's registration, the installed tip, and the station. `fix` is in `cal`'s frame."""
     cal.motion, cal.bodies = motion, reach.wrist_bodies(cal.kin, cal.arm)
-    cal.posts = program.overhead_posts(cal.repo, fix)
+    cal.posts = program.overhead_posts(cal.repo, square.record_in_base(cal.kin, fix))
     cal.guard, text = program._guard(cal.repo, motion, cal.arm, inflate=inflate)
-    cal.world_from_base = program.world_from_base(cal.repo, cal.arm)
+    cal.world_from_here = program.world_from_here(cal.repo, cal.arm, cal.kin)
     cal.clearance_m = float(motion["probe"]["clearance_m"])
     zero = np.zeros(cal.kin.n)
     mount_from_tcp = np.linalg.inv(cal.kin.frame(zero, f"{cal.arm}/tool_mount")) @ cal.kin.fk(zero)
     cal.tip0, cal.mount_in_tcp = mount_from_tcp[:3, 3], mount_from_tcp[:3, :3].T
+    program.say_lean(cal)
     cal.say(f"S0: {text}")
     program.place_station(cal, fix)
 
@@ -1454,8 +1449,11 @@ def run(args) -> int:
     sys.path.insert(0, str(repo / "scripts" / "lib"))
     import tatbot_runlog
 
-    fix = program.opening_fix(args)
-    kin = Kinematics(robot_description(None, arms=(args.arm,)), args.arm)
+    try:
+        fix = program.opening_fix(args)
+    except station.StaleStationError as error:
+        return program.refuse(error)
+    kin, fix = square.to_palette(Kinematics(robot_description(None, arms=(args.arm,)), args.arm), fix)
     run_log = program.open_run_log(tatbot_runlog, args, tool, "sweep", METHOD)
     cal = program.Calibration(None, run_log, repo, args.arm, halo_tip, 0.0, kin)
     code = 1

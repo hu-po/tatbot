@@ -40,3 +40,6 @@ outputs/
 # simulator. Nothing reads them any more and Vite would ship them from public/:
 # delete any a checkout still has. Ignored so none is committed by accident.
 web/inkmap/public/showcase/*.scenario.json
+
+# a colcon --symlink-install build started from the root leaves this
+symlink_install_manifest.txt

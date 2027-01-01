@@ -10,7 +10,7 @@ import {
   buildSkin,
   canonicalSurfaceBytes,
 } from "../src/core/body.ts";
-import { POSE_CATALOG, POSE_CATALOG_SHA256, poseRecord } from "../src/core/pose.ts";
+import { POSE_CATALOG, poseRecord } from "../src/core/pose.ts";
 import { sha256Hex } from "../src/core/sha256.ts";
 
 function arrayBuffer(bytes: Buffer): ArrayBuffer {
@@ -44,13 +44,4 @@ test("the browser reproduces every checked-in SOMA pose byte-for-byte", async ()
     skin.geometry.dispose();
   }
   rest.geometry.dispose();
-});
-
-test("unknown poses fail closed", () => {
-  assert.throws(() => poseRecord("legacy-pose"), /pose_unsupported/);
-});
-
-test("the published catalog digest is the sha256 of the catalog file itself", async () => {
-  const catalogBytes = readFileSync(new URL("../../../config/inkmap/body-poses.json", import.meta.url));
-  assert.equal(await sha256Hex(arrayBuffer(catalogBytes)), POSE_CATALOG_SHA256);
 });

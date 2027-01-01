@@ -13,8 +13,17 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from tatbot_motion import timelaw as tl
-from tatbot_motion.plan import FLY, STOP, _cfg, _fly_ends, drawing_time_law, flying_law, stroke_ends
+from tatbot_motion import _kernels
+from tatbot_motion.plan import (
+    FLY,
+    STOP,
+    _cfg,
+    drawing_time_law,
+    fly_ends,
+    flying_law,
+    polyline_length,
+    stroke_ends,
+)
 
 MODEL = "tatbot-dose/1"
 JOIN = "join"        # an end joined pen-down to the neighbouring op: eased on the skin, no descent or lift
@@ -40,12 +49,12 @@ def dwell_s(motion: dict) -> tuple[float, float]:
     key = json.dumps([motion["approach"], motion["corners"], motion["control_rate_hz"], band_m(motion)], sort_keys=True)
     if key not in _dwell_cache:
         dt, retime = _cfg(motion)
-        approach, eye, band = motion["approach"], np.eye(3), band_m(motion)
+        approach, band = motion["approach"], band_m(motion)
         standoff, final = float(approach["standoff_m"]), float(approach["final_m"])
-        down, _, _ = tl.pen_up_leg(np.array([[0.0, 0.0, standoff], [0.0, 0.0, final], [0.0, 0.0, 0.0]]), eye, eye,
-                                   [approach["descend_m_s"], approach["final_m_s"]], retime, dt, gentle_end=True)
-        up, _, _ = tl.pen_up_leg(np.array([[0.0, 0.0, 0.0], [0.0, 0.0, standoff]]), eye, eye, [approach["lift_m_s"]],
-                                 _cfg(motion, lift=True)[1], dt, gentle_start=True)
+        leg = _kernels.native.pen_up_leg   # its last two: gentle at the start, at the end
+        down = leg([[0.0, 0.0, standoff], [0.0, 0.0, final], [0.0, 0.0, 0.0]],
+                   [approach["descend_m_s"], approach["final_m_s"]], retime, dt, False, True)
+        up = leg([[0.0, 0.0, 0.0], [0.0, 0.0, standoff]], [approach["lift_m_s"]], _cfg(motion, lift=True)[1], dt, True, False)
         _dwell_cache[key] = (float((down[:, 2] < band).sum() * dt), float((up[:, 2] < band).sum() * dt))
     return _dwell_cache[key]
 
@@ -129,12 +138,12 @@ def stroke(points_m, cruise_m_s: float, motion: dict, *, joined: bool = False, l
     """The dose of a stroke along `points_m` (its page polyline, closed back to its start when it is closed) drawn
     at `cruise_m_s`, as plan_op plans it under `motion`: its ends stop or fly by draw.ends, an end `joined` pen-down
     to the op before it (or, without `lift_at_end`, to the one after) is eased on the skin with no dwell, and a
-    flying end whose run would leave the page's clear area (`clear_m`) stops (plan._fly_ends). `settle_s` is the
+    flying end whose run would leave the page's clear area (`clear_m`) stops (plan.fly_ends). `settle_s` is the
     pen's dwell at touchdown (motion.yaml pen.<mode>.settle_s)."""
     hz = rate_hz(motion) if hz is None else float(hz)
-    dt, retime = _cfg(motion)
+    dt = 1.0 / float(motion["control_rate_hz"])
     points = np.asarray(points_m, float)
-    length = tl.polyline_length(points)
+    length = polyline_length(points)
     down_s, up_s = dwell_s(motion)
     start, end = JOIN if joined else STOP, STOP if lift_at_end else JOIN
     if length <= 1e-6:   # a dot: a pen-down dwell of twice the shortest ease
@@ -143,25 +152,25 @@ def stroke(points_m, cruise_m_s: float, motion: dict, *, joined: bool = False, l
                           hz * ((0.0 if joined else down_s + settle_s) + hold), hz * (up_s if lift_at_end else 0.0),
                           start, end, 0, hold)
     fly = stroke_ends(motion)
-    fly_start, fly_end, _ = _fly_ends(fly, points, points, clear_m, cruise_m_s, joined=joined, from_arc_m=0.0,
-                                      lift_at_end=lift_at_end)
+    fly_start, fly_end = fly_ends(fly, points, clear_m, cruise_m_s, joined=joined, lift_at_end=lift_at_end)
     if fly_start or fly_end:
-        _, s, lift, s0 = flying_law(points, cruise_m_s, motion, fly, fly_start, fly_end)
-        corners = int((tl.corner_speed_limits(*tl.polyline_turn_angles(points), cruise_m_s, retime.corner_accel_m_s2,
-                                              retime.window_s) < cruise_m_s).sum())
+        s, lift, s0, corners = flying_law(points, cruise_m_s, motion, fly, fly_start, fly_end)
         marking = np.flatnonzero(lift < fly.band_m)   # one stretch: in through the band, along, out through it
         at = np.r_[0.0, s][marking[0]:marking[-1] + 2] - s0
         start, end = FLY if fly_start else start, FLY if fly_end else end
     else:
-        _, s, _, info = drawing_time_law(points, cruise_m_s, motion)
-        at, corners = np.r_[0.0, s], int(info["limited_vertices"])
-    # the time the pen spends in each bin: its arc at every control tick, read back at the bin edges
-    lo = min(0.0, float(np.floor(at[0] / BIN_M + 1e-9)) * BIN_M)
-    edges = lo + BIN_M * np.arange(int(np.ceil((max(length, at[-1]) - lo) / BIN_M - 1e-9)) + 1)
-    rising = at + 1e-15 * np.arange(len(at))   # a pen at rest for a tick still gets an abscissa of its own
-    reached = np.interp(edges, rising, dt * np.arange(len(at)))
-    reached[-1] = dt * (len(at) - 1)           # the last bin holds the ticks spent on its far edge
-    pokes = np.diff(reached) * hz
+        s, corners = drawing_time_law(points, cruise_m_s, motion)
+        at = np.r_[0.0, s]
+    edges, pokes, drawing_s = _bin_pokes(at, length, dt, hz)
     return StrokeDose(hz, cruise_m_s, length, edges, pokes,
                       hz * (down_s + settle_s) if start == STOP else 0.0, hz * up_s if end == STOP else 0.0,
-                      start, end, corners, float(reached[-1]))
+                      start, end, corners, drawing_s)
+
+
+def _bin_pokes(at, length, dt, hz):
+    """The pen's arc `at` each control tick, read back at the bin edges: (edges, pokes in each bin, the time over it)."""
+    ticks, first = np.arange(len(at)), min(0.0, np.floor(at[0] / BIN_M + 1e-9) * BIN_M)
+    edges = first + BIN_M * np.arange(np.ceil((max(length, at[-1]) - first) / BIN_M - 1e-9) + 1)
+    reached = np.interp(edges, at + 1e-15 * ticks, dt * ticks)   # rising even where the pen stands still
+    reached[-1] = dt * ticks[-1]
+    return edges, hz * np.diff(reached), float(reached[-1])

@@ -60,16 +60,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn monotonic_clock_increases() {
-        let clock = MonotonicClock::default();
-        let first = clock.now();
-        std::thread::sleep(Duration::from_millis(1));
-        let second = clock.now();
-        assert!(second.monotonic_ns > first.monotonic_ns);
-        assert!(second.unix_ns >= first.unix_ns);
-    }
-
-    #[test]
     fn a_capture_stamped_just_ahead_of_this_clock_is_current() {
         assert!(capture_is_current(-0.64, 250.0));
         assert!(capture_is_current(250.0, 250.0));

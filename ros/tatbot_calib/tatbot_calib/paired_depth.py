@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import numpy as np
-from tatbot_session import gauge
 
-from tatbot_calib import joint_registration, wristcam
+from tatbot_calib import gauge, joint_registration, wristcam
 
 # Same native working interval as gauge._points. Avoid the printed border and
 # neighboring surfaces by using the inner 65% of the observed tag width.
@@ -38,10 +37,12 @@ def _geometry(meta, raw):
     w, h = meta["width"], meta["height"]
     intr = rgbd_geometry.camera_intrinsics(meta["intrinsics"], w, h)
     rgbd_geometry.validate_intrinsics(intr)
-    if meta["aligned_to_color"] or ex["rotation_layout"] != "column_major" or any(intr["distortion_coefficients"]):
-        raise ValueError("expected rectified native depth with column-major extrinsics")
+    if ex["rotation_layout"] != "column_major":
+        raise ValueError("expected column-major extrinsics")
+    if not meta["aligned_to_color"] and any(intr["distortion_coefficients"]):
+        raise ValueError("expected rectified native depth")
     if raw.shape != (wristcam.FRAMES, h, w) or raw.dtype != np.uint16:
-        raise ValueError("incomplete native depth burst")
+        raise ValueError("incomplete depth burst")
     rot = np.asarray(ex["rotation"], float).reshape(3, 3, order="F")
     t = np.asarray(ex["translation_m"], float).reshape(3)
     unit = float(meta["depth_units_m"])
@@ -51,7 +52,21 @@ def _geometry(meta, raw):
     return rot, t, unit, np.array([intr["fx"], intr["fy"]]), np.array([intr["ppx"], intr["ppy"]])
 
 
-def _patch(raw, meta, mid, quad):
+def _aligned_points(raw, meta, unit, quad):
+    """The quad's depth when it was laid onto the colour's pixels: the same grid, so only the lens is undone."""
+    import cv2
+
+    colour = meta["color_intrinsics"]
+    corners = cv2.projectPoints(np.c_[quad, np.ones(4)], np.zeros(3), np.zeros(3), np.asarray(colour["k"], float),
+                                np.asarray(colour["coeffs"], float))[0].reshape(-1, 2)
+    x, y = np.maximum(0, np.floor(corners.min(axis=0)).astype(int))
+    right, bottom = np.maximum(0, np.ceil(corners.max(axis=0)).astype(int) + 1)
+    depth = gauge.pool(raw[:, y:bottom, x:right]) * unit
+    j, i = np.nonzero(depth)
+    return gauge.colour_points(meta, i + x, j + y, depth[j, i])
+
+
+def _native_points(raw, meta, quad):
     rot, t, unit, f, c = _geometry(meta, raw)
     # Bound the native crop at both ends of the color frustum, then project
     # actual depths back into the quad. Depth and color are different grids.
@@ -65,7 +80,12 @@ def _patch(raw, meta, mid, quad):
     depth = gauge.pool(raw[:, y:bottom, x:right]) * unit
     j, i = np.nonzero(depth)
     xy = (np.c_[i + x, j + y] - c) / f
-    points = (np.c_[xy, np.ones(len(xy))] * depth[j, i, None]) @ rot.T + t
+    return (np.c_[xy, np.ones(len(xy))] * depth[j, i, None]) @ rot.T + t
+
+
+def _patch(raw, meta, mid, quad):
+    points = (_aligned_points(raw, meta, _geometry(meta, raw)[2], quad) if meta["aligned_to_color"]
+              else _native_points(raw, meta, quad))
     points = points[(points[:, 2] > _NEAR) & (points[:, 2] < _FAR)]
     xy = points[:, :2] / points[:, 2:]
     inside = np.ones(len(points), bool)
@@ -91,7 +111,7 @@ def _plane(points, mid, edge_m):
     import cv2
 
     if len(points) < gauge.PAPER_MIN_POINTS:
-        raise UnsupportedPlaneError("insufficient native depth on tag")
+        raise UnsupportedPlaneError("insufficient depth on tag")
     z = points[:, 2]
     rays = points / z[:, None]
     keep = abs(z - np.median(z)) < edge_m
@@ -126,7 +146,7 @@ def measure(view, raw, serial, edge_m):
     color = meta["color_intrinsics"]
     if (meta["serial"] != serial or not np.array_equal(view["k"], color["k"])
             or not np.array_equal(view["dist"], color["coeffs"])):
-        raise ValueError("native depth camera does not match color observation")
+        raise ValueError("the depth's camera does not match the color observation")
     mid, quad = _target(view)
     return _plane(_patch(raw, meta, mid, quad), mid, edge_m)
 

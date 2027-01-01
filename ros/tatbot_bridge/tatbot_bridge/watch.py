@@ -79,7 +79,12 @@ def main(argv=None) -> int:
             if row["source"] == "measured" and a.until_measured:
                 measured_seen.set()
 
-    with closing(stack.open_bus(endpoint)) as bus:
+    try:
+        bus = stack.open_bus(endpoint)
+    except RuntimeError as error:
+        print(error, file=sys.stderr)
+        return 5
+    with closing(bus):
         sub = bus.declare_subscriber(constellation.TOPIC, on_sample)
         try:
             measured_seen.wait(a.seconds)

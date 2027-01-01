@@ -3,18 +3,19 @@
 Tool contact envelopes are checked by halo.meets; the wrist bodies must also
 clear the overhead camera's post by CLEARANCE_M. The shared measured station
 model places that post using the arm registration. Joint/Cartesian paths use
-tatbot_motion and tatbot_session.ready, matching executor motion.
+tatbot_motion and tatbot_calib.ready, matching executor motion.
 """
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from typing import NamedTuple
 
 import numpy as np
 from tatbot_motion.collision import PALETTE_BODY_MARGIN_M
 from tatbot_motion.station import overhead_post, overhead_posts  # noqa: F401 -- existing calibration API
 
-from tatbot_calib import halo
+from tatbot_calib import halo, square
 
 # The wrist's bodies as spheres (wrist_bodies): one about each of the wrist's tags (the hub's stickers on its rim
 # and its camera modules' tags), each wrist D405 with its case, and the wrist's links as its arm model states them
@@ -33,8 +34,8 @@ def rest(kin) -> np.ndarray:
 
 def wrist_bodies(kin, arm: str) -> list[tuple[str, float]]:
     """(frame, radius) for each of the wrist's bodies: its tags and the wrist cameras its description has
-    (tatbot_session.inspect), and the links its model names."""
-    from tatbot_session import inspect
+    (tatbot_calib.inspect), and the links its model names."""
+    from tatbot_calib import inspect
 
     return ([(name, TAG_RADIUS_M) for name in inspect.tag_frames(kin)]
             + [(name, CAMERA_RADIUS_M) for name in inspect.camera_links(kin)]
@@ -43,8 +44,8 @@ def wrist_bodies(kin, arm: str) -> list[tuple[str, float]]:
 
 def wrist_clearance(kin, q, bodies, posts) -> float:
     """The smallest gap (m) between a wrist body's sphere and a post's surface at joints q; +inf without posts. A
-    body over a post's top is clear of it."""
-    gap = math.inf
+    body over a post's top is clear of it. The posts stand on the floor: in the arm's base, whatever `kin`'s frame."""
+    gap, kin = math.inf, square.real(kin)
     for name, radius in bodies:
         centre = kin.frame(np.asarray(q, float), name)[:3, 3]
         for post in posts:
@@ -57,13 +58,14 @@ def wrist_clearance(kin, q, bodies, posts) -> float:
 def planned_path(kin, motion: dict, q, target: np.ndarray, rate_hz: float = 100.0) -> np.ndarray:
     """The joints, row by row, along the way the executor plans to `target` under the probe guard: the joint move
     over it when `q` starts within the CLIK margin of a revolute limit, then the Cartesian planner's travel through
-    the clearance plane (tatbot_session.ready.station_way, tatbot_motion.plan_travel). A touch's own leg past its
+    the clearance plane (tatbot_calib.ready.station_way, tatbot_motion.plan_travel). A touch's own leg past its
     start is not in it. Raises ValueError (no joints over the start, or a joint move the executor refuses for
     dipping) or tatbot_motion's PlanError (the planner refuses the travel)."""
     from tatbot_motion import plan_travel
-    from tatbot_session import ready
 
-    q = np.asarray(q, float)
+    from tatbot_calib import ready
+
+    q, target, kin = np.asarray(q, float), square.in_base(kin, target), square.real(kin)
     q_over, via = ready.station_way(kin, motion, q, target)
     rows = [q[None, :]]
     if q_over is not None:
@@ -75,6 +77,56 @@ def planned_path(kin, motion: dict, q, target: np.ndarray, rate_hz: float = 100.
         q = q_over
     rows.append(np.asarray(plan_travel(q_seed=q, base_from_tcp=target, kin=kin, motion=motion, via=via).q))
     return np.vstack(rows)
+
+
+def solve_ik(kin, pose: np.ndarray, q) -> np.ndarray:
+    """The joints for `pose` from the seed q, solved in the arm's base as the executor solves them."""
+    from tatbot_calib import ready
+
+    return ready.solve_ik(square.real(kin), square.in_base(kin, pose), q)
+
+
+def view_move(kin, motion: dict, q, pose: np.ndarray, rate_hz: float = 100.0):
+    """The one joint move the executor makes to a view at `pose` (Touch MODE_VIEW), planned in the arm's base as it plans
+    it. RuntimeError where it refuses that move: the tip would dip under its lower end."""
+    from tatbot_calib import ready
+
+    arm = square.real(kin)
+    move = ready.view_move(arm, motion, q, square.in_base(kin, pose), rate_hz)
+    if ready.station_dip(arm, move, q, move.q[-1]) is not None:
+        raise RuntimeError("the joint move dips")
+    return move
+
+
+def route(kin, here: np.ndarray, plan: halo.TouchPlan, clearance_m: float,
+          extra_m: float = halo.KEEP_OUT_CAP_M) -> list[np.ndarray]:
+    """halo.route in `kin`'s frame: up, across and down are the arm base's, as the executor goes."""
+    if square.base_from(kin) is None:
+        return halo.route(here, plan, clearance_m, extra_m)
+    at = square.in_base(kin, np.append(here, 1.0))[:3]
+    way = halo.route(at, in_base(kin, plan), clearance_m, extra_m)
+    return [square.from_base(kin, np.append(point, 1.0))[:3] for point in way]
+
+
+def over(kin, here: np.ndarray, there: np.ndarray, clearance_m: float) -> list[np.ndarray]:
+    """The executor's way from `here` to `there` (the tool end's points in `kin`'s frame): up, across and down along the
+    arm base's vertical, `clearance_m` over the goal."""
+    a, b = (square.in_base(kin, np.append(point, 1.0))[:3] for point in (here, there))
+    top = max(a[2], b[2] + clearance_m)
+    way = [a, np.array([a[0], a[1], top]), np.array([b[0], b[1], top]), b]
+    return [square.from_base(kin, np.append(point, 1.0))[:3] for point in way]
+
+
+def in_base(kin, plan: halo.TouchPlan) -> halo.TouchPlan:
+    """A touch of `kin`'s frame as the executor is sent it."""
+    turn = square.base_from(kin)
+    return plan if turn is None else replace(plan, start=turn @ plan.start, direction=turn[:3, :3] @ plan.direction)
+
+
+def travel_m(kin, motion: dict, plan: halo.TouchPlan, extra_m: float = 0.0) -> float:
+    """How far a touch travels: to its cap along and across the stylus (z in `kin`'s frame), and no farther than the
+    executor's own cap, which takes the stylus to stand along the arm base's z."""
+    return min(plan.travel_m(motion, extra_m), in_base(kin, plan).travel_m(motion, extra_m))
 
 
 def nearest_first(kin, joints, pool: list, room):
@@ -94,7 +146,7 @@ def nearest_first(kin, joints, pool: list, room):
 
 def _turn(kin, pose: np.ndarray, q: np.ndarray) -> float:
     """The largest joint's turn from q to the IK of `pose` seeded there; inf without one."""
-    from tatbot_session import ready
+    from tatbot_calib import ready
 
     try:
         return float(np.max(np.abs(ready.solve_ik_seeded(kin, pose, q)[kin.revolute] - q[kin.revolute])))
@@ -125,7 +177,7 @@ def _clearance(kin, rows, bodies, posts, station=None) -> float | None:
 def _standing(kin, pose: np.ndarray, bodies, posts, station=None) -> tuple[float, float] | None:
     """(the joint margin in rad, the clearance in m (_clearance)) the arm keeps at `pose` by IK from rest; None where
     it has no IK there or _clearance refuses it."""
-    from tatbot_session import ready
+    from tatbot_calib import ready
 
     try:
         q = ready.solve_ik_seeded(kin, pose, rest(kin))
@@ -168,10 +220,11 @@ def dips_cleared(kin, ball: np.ndarray, heading_deg: float, caps, clear) -> list
     heading with the arm's bodies clear of the station: the tool down each cap's axis, as a dip turns it, from its
     hover to the rim, `clear` (rows of joints -> m: the bodies but the tool and its needle, which the cap's bore is
     checked for) PALETTE_BODY_MARGIN_M at each height. A dip and a rinse go only at the touch's heading
-    (tatbot_session.cap), so a heading that fouls a cap leaves that cap undippable until the station is touched
+    (the session's cap judge), so a heading that fouls a cap leaves that cap undippable until the station is touched
     again."""
-    from tatbot_motion import timelaw
-    from tatbot_session import ready
+    from scipy.spatial.transform import Rotation
+
+    from tatbot_calib import ready
 
     upright = halo.tool_pose(ball, math.radians(heading_deg), 0.0)
     try:
@@ -181,7 +234,8 @@ def dips_cleared(kin, ball: np.ndarray, heading_deg: float, caps, clear) -> list
     cleared = []
     for cap in caps:
         pose, q = np.eye(4), over_ball
-        pose[:3, :3] = timelaw.align_rotation(upright[:3, 2], -cap.axis) @ upright[:3, :3]
+        tool, down = upright[:3, 2], -cap.axis   # the shortest turn from one to the other, as a quaternion
+        pose[:3, :3] = Rotation.from_quat([*np.cross(tool, down), 1.0 + tool @ down]).as_matrix() @ upright[:3, :3]
         try:
             for height in np.linspace(cap.rim_m + DIP_HOVER_M, cap.rim_m, 3):
                 pose[:3, 3] = (cap.base_from_cap @ [0.0, 0.0, height, 1.0])[:3]
@@ -231,7 +285,7 @@ def _bound(kin, ball, heading: float, attitudes, margin_rad: float, bodies, post
 def choose_heading(kin, arm: str, motion: dict, ball: np.ndarray, attitudes, margin_rad: float, posts=(),
                    station=None, caps=()) -> Heading:
     """The base heading (degrees, every HEADING_STEP_DEG) for the station touch, and so for every dip and rinse after
-    it (tatbot_session.cap). A heading qualifies when S1 upright over the ball stands from rest with the planner's
+    it (the session's cap judge). A heading qualifies when S1 upright over the ball stands from rest with the planner's
     joint margin and the executor plans the way there that Calibration.approach takes (approach_clearance), both
     with the wrist CLEARANCE_M off the posts and the arm's bodies PALETTE_BODY_MARGIN_M off the station's parts as
     `station` reads them (rows of joints -> m; tatbot_calib.program.station_scene's leaves the tool and its needle

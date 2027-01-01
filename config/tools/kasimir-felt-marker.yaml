@@ -46,8 +46,9 @@ seat_tolerance_deg: 15.0
 ink:
   mode: cartridge
 
-# Contact-free optical sweep is the primary calibration path (do not crush the
-# felt nib on the metal station ball).
+# The palette camera's sweep measures the whole tip, contact-free. On a palette
+# without a camera the nib's side meets the station ball, which measures the tip
+# across its axis alone. Never bring the nib down on the ball: it would crush.
 calibration:
   contact_reference: mechanical_nose
   accuracy_profile: felt-marker
@@ -64,5 +65,5 @@ measured:
   utc: 2026-12-10T00:00:00Z
   method: "Nominal body from an earlier optical sighting; the fitted tip comes from the installed mount's calibration"
   note: |
-    Tip position varies with seating. Use the complete contact-free sweep
-    after installing or changing the marker mount.
+    Tip position varies with seating: tatbot ros setup --only tool. Use the
+    complete contact-free sweep after installing or changing the marker mount.

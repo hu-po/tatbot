@@ -30,10 +30,10 @@ image:
   neutral, CIELAB L\* above 85 and chroma under 12), padded by 3% of the image's
   longer side, halves rounded to even. A placement's width is this rectangle's
   width.
-- `source`: `stock`, `imported` or `generated`, with an identifier, licence,
+- `source`: `stock`, `imported` or `generated`, with an identifier, license,
   attribution and, for generated art, the prompt, model and generator.
-- `palette`: the catalogue inks (one to five) and style it was made for, or
-  `null`. Inkmap suggests inks for imported art from its colours, and the artist can
+- `palette`: the catalog inks (one to five) and style it was made for, or
+  `null`. Inkmap suggests inks for imported art from its colors, and the artist can
   change them.
 
 The content digest is the SHA-256 of the canonical UTF-8 JSON, including the
@@ -69,7 +69,7 @@ A placement file distinguishes two surface hashes:
 
 - `asset_sha256` identifies the complete GLB bytes for provenance.
 - `rest_surface_sha256` identifies the canonical indexed vertices (18,056),
-  Z-up XYZ quantized to little-endian signed integer 10-micrometre units,
+  Z-up XYZ quantized to little-endian signed integer 10-micrometer units,
   behind face/barycentric anchors. A rig or material export may change
   the asset hash without changing what an anchor means.
 
@@ -153,10 +153,10 @@ That is why Inkmap places the image and the brief names the width.
 
 `tatbot ros compile artwork.json` turns one acquisition, or several drawn as
 layers (one per ink, on one canvas), into the ROS 2 stack's `program.json` and
-a `preview.svg`. By default the canvas is centred on the nominal 128 × 172 mm
+a `preview.svg`. By default the canvas is centered on the nominal 128 × 172 mm
 constellation page. `--site SITE` or `--constellation FILE` configures the
 page site and constellation reference.
-`--at=X,Y` places the canvas centre at those page coordinates in millimetres,
+`--at=X,Y` places the canvas center at those page coordinates in millimeters,
 with positive X to the right and positive Y toward the top of the page.
 The compile, its refusals and the program format are in `ros/README.md`
 section 4.2. A preview is not a

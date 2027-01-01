@@ -21,25 +21,67 @@ myst_heading_anchors = 4
 
 exclude_patterns = ["_build", "Thumbs.db", ".DS_Store"]
 
-# Furo theme configuration
+# Furo theme configuration — unified Tatbot Mineral Slate (dark) & Print Paper (light)
 html_theme = "furo"
 html_favicon = "logos/favicon.svg"
+html_static_path = ["_static", "logos"]
+html_css_files = ["tatbot.css"]
 
 html_theme_options = {
-    "sidebar_hide_name": False,
+    "light_logo": "light.svg",
+    "dark_logo": "dark.svg",
+    "sidebar_hide_name": True,
     "light_css_variables": {
-        "color-brand-primary": "#000000",
-        "color-brand-content": "#404040",
-        "font-stack": "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif",
-        "font-stack--monospace": "'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace",
+        "color-brand-primary": "#6534c7",
+        "color-brand-content": "#6534c7",
+        "color-background-primary": "#ffffff",
+        "color-background-secondary": "#f8f7fc",
+        "color-background-hover": "#f3f0fc",
+        "color-background-border": "#ded6ed",
+        "color-foreground-primary": "#191626",
+        "color-foreground-secondary": "#554f66",
+        "color-foreground-muted": "#554f66",
+        "color-sidebar-background": "#faf9fd",
+        "color-sidebar-brand-text": "#191626",
+        "color-code-background": "#f3f0fc",
+        "color-code-foreground": "#191626",
+        "font-stack": "'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif",
+        "font-stack--headings": "'Manrope', 'Inter', system-ui, -apple-system, sans-serif",
+        "font-stack--monospace": "'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
     },
     "dark_css_variables": {
-        "color-brand-primary": "#ffffff",
-        "color-brand-content": "#b0b0b0",
-        "color-sidebar-background": "#000000",
-        "color-sidebar-brand-text": "#ffffff",
+        "color-brand-primary": "#c7b4fb",
+        "color-brand-content": "#c7b4fb",
+        "color-background-primary": "#0c1016",
+        "color-background-secondary": "#141a23",
+        "color-background-hover": "#1c2431",
+        "color-background-border": "rgba(226, 234, 248, 0.12)",
+        "color-foreground-primary": "#f4f2ec",
+        "color-foreground-secondary": "#dfe3ec",
+        "color-foreground-muted": "#97a1b2",
+        "color-sidebar-background": "#080b10",
+        "color-sidebar-brand-text": "#f4f2ec",
+        "color-code-background": "#141a23",
+        "color-code-foreground": "#dfe3ec",
+        "color-admonition-background": "#141a23",
     },
     "footer_icons": [
+        {
+            "name": "tatbot.ai",
+            "url": "https://tatbot.ai/",
+            "html": """
+                <svg viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="1.8">
+                    <circle cx="18" cy="18" r="6"/>
+                    <circle cx="24" cy="18" r="6"/>
+                    <circle cx="21" cy="23.196" r="6"/>
+                    <circle cx="15" cy="23.196" r="6"/>
+                    <circle cx="12" cy="18" r="6"/>
+                    <circle cx="15" cy="12.804" r="6"/>
+                    <circle cx="21" cy="12.804" r="6"/>
+                </svg>
+            """,
+            "class": "",
+        },
         {
             "name": "GitHub",
             "url": "https://github.com/hu-po/tatbot",

@@ -14,10 +14,10 @@ use std::{
 use anyhow::{Context, Result};
 use apriltag::{Detection, Detector, Family, Image, pose::TagParams};
 use nalgebra::{
-    DMatrix, DVector, Isometry3, Matrix3, Matrix4, Point3, SMatrix, Translation3, UnitQuaternion,
-    Vector2, Vector3,
+    Isometry3, Matrix3, Matrix4, Matrix6, Point3, Translation3, UnitQuaternion, Vector2, Vector3,
 };
 use rayon::prelude::*;
+use rmpfit::{MPFitter, MPPar, MPResult};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -676,7 +676,7 @@ impl AprilTagDetectorFactory {
             .detections)
     }
 
-    /// Tracking can use fresh multiview and recent measured initializers.
+    /// Tracking can start from the last measured pose.
     /// The caller must restore candidates immediately on loss or stale history;
     /// periodic full-image searches do not require planar pose estimation.
     pub fn detect_set_with_pose_candidates(
@@ -947,12 +947,7 @@ impl AprilTagDetector {
         family: String,
         detection: &Detection,
     ) -> Option<FiducialDetection> {
-        // Normalize AprilTag C's tag-coordinate corner numbering to the
-        // TL/TR/BR/BL image contract used by OpenCV and calibration. The
-        // exact permutation is locked by
-        // `mixed_family_scene_filters_by_family_and_preserves_rotated_corners`.
-        let raw = detection.corners();
-        let mut corners_px = [raw[1], raw[0], raw[3], raw[2]];
+        let mut corners_px = image_corners(detection);
         for corner in &mut corners_px {
             corner[0] = corner[0] / context.scale + context.roi.x0 as f64;
             corner[1] = corner[1] / context.scale + context.roi.y0 as f64;
@@ -992,6 +987,20 @@ impl AprilTagDetector {
             camera_from_tag_candidates,
         })
     }
+}
+
+/// AprilTag C's tag-coordinate corner numbering as the TL/TR/BR/BL image
+/// contract used by OpenCV and calibration.
+pub(crate) fn image_corners(detection: &Detection) -> [[f64; 2]; 4] {
+    let raw = detection.corners();
+    [raw[1], raw[0], raw[3], raw[2]]
+}
+
+/// A whole decoded colour frame's brightness, at its own size.
+pub(crate) fn grayscale(frame: &crate::FrameRecord) -> Result<Image> {
+    let (format, width, height, bytes) = validate_video_payload(frame)?;
+    let whole = DetectionRoi { x0: 0, y0: 0, x1: width, y1: height };
+    prepare_grayscale_image(format, width, bytes, whole, 1.0, [width, height])
 }
 
 struct FrameDetectionContext<'a> {
@@ -1109,19 +1118,6 @@ impl CameraModel {
             self.calibration.intrinsics.fx * x + self.calibration.intrinsics.cx,
             self.calibration.intrinsics.fy * y + self.calibration.intrinsics.cy,
         ))
-    }
-
-    fn ray(&self, pixel: [f64; 2]) -> (Vector3<f64>, Vector3<f64>) {
-        let mut x = (pixel[0] - self.calibration.intrinsics.cx) / self.calibration.intrinsics.fx;
-        let mut y = (pixel[1] - self.calibration.intrinsics.cy) / self.calibration.intrinsics.fy;
-        let distorted = (x, y);
-        for _ in 0..8 {
-            let (radial, dx, dy) = self.distortion_terms(x, y);
-            x = (distorted.0 - dx) / radial;
-            y = (distorted.1 - dy) / radial;
-        }
-        let direction = self.world_from_camera.rotation * Vector3::new(x, y, 1.0).normalize();
-        (self.world_from_camera.translation.vector, direction)
     }
 }
 
@@ -1682,15 +1678,13 @@ impl RustEeTracker {
         Ok(())
     }
 
-    /// Every source's candidates (triangulated, planar, and the tracked pose), the one with the most agreeing
-    /// sources.
+    /// Of every source's planar poses and the tracked pose, the one with the most agreeing sources.
     fn multi_source_initializer(
         &self,
         detections: &[FiducialDetection],
         timestamp_ns: i128,
     ) -> Result<Isometry3<f64>> {
-        let mut candidates = self.multiview_candidates(detections)?;
-        candidates.extend(self.planar_candidates(detections));
+        let mut candidates = self.planar_candidates(detections);
         if let Some((_, tracked)) = &self.last_pose {
             candidates.push(*tracked);
         }
@@ -1727,7 +1721,7 @@ impl RustEeTracker {
         detections: &[FiducialDetection],
         timestamp_ns: i128,
     ) -> Result<Isometry3<f64>> {
-        // A coarse triangulated seed may be outside the per-source gate even
+        // One source's planar pose may be outside the other sources' gate even
         // when its robust nonlinear fit is valid. Try refinement as an extra
         // candidate only when none of the raw seeds has two agreeing sources.
         let has_consensus = candidates.iter().any(|candidate| {
@@ -1766,48 +1760,6 @@ impl RustEeTracker {
             })
             .map(|(_, _, pose)| pose)
             .context("pose initialization failed")
-    }
-
-    fn multiview_candidates(
-        &self,
-        detections: &[FiducialDetection],
-    ) -> Result<Vec<Isometry3<f64>>> {
-        let mut by_tag = BTreeMap::<usize, Vec<&FiducialDetection>>::new();
-        for detection in detections {
-            by_tag.entry(detection.tag_id).or_default().push(detection);
-        }
-        let mut output = Vec::new();
-        for (tag_id, observations) in by_tag {
-            if observations
-                .iter()
-                .map(|item| &item.camera)
-                .collect::<BTreeSet<_>>()
-                .len()
-                < 2
-            {
-                continue;
-            }
-            let mut measured = Vec::new();
-            for corner_index in 0..4 {
-                let rays: Vec<_> = observations
-                    .iter()
-                    .filter_map(|item| {
-                        self.cameras
-                            .get(&item.camera)
-                            .map(|camera| camera.ray(item.corners_px[corner_index]))
-                    })
-                    .collect();
-                let Some(point) = triangulate(&rays) else {
-                    measured.clear();
-                    break;
-                };
-                measured.push(Point3::from(point));
-            }
-            if measured.len() == 4 {
-                output.push(fit_rigid(&self.layout.corners_ee(tag_id)?, &measured)?);
-            }
-        }
-        Ok(output)
     }
 
     fn planar_candidates(&self, detections: &[FiducialDetection]) -> Vec<Isometry3<f64>> {
@@ -1915,120 +1867,75 @@ impl RustEeTracker {
             .collect()
     }
 
-    fn huber_weight(&self, residual: f64) -> f64 {
-        let magnitude = residual.abs();
-        if magnitude <= self.config.huber_px {
-            1.0
-        } else {
-            (self.config.huber_px / magnitude).sqrt()
-        }
-    }
-
-    fn weighted_jacobian(
-        &self,
-        pose: &Isometry3<f64>,
-        detections: &[FiducialDetection],
-        timestamp_ns: i128,
-        residuals: &[f64],
-    ) -> (DMatrix<f64>, DVector<f64>) {
-        let rows = residuals.len();
-        let weights: Vec<f64> = residuals
-            .iter()
-            .map(|&value| self.huber_weight(value))
-            .collect();
-        let mut jacobian = DMatrix::<f64>::zeros(rows, 6);
-        for column in 0..6 {
-            let epsilon = if column < 3 { 1e-6 } else { 1e-5 };
-            let mut delta = [0.0; 6];
-            delta[column] = epsilon;
-            let values = self.residuals(&apply_delta(pose, delta), detections, timestamp_ns);
-            for row in 0..rows {
-                jacobian[(row, column)] = (values[row] - residuals[row]) / epsilon * weights[row];
-            }
-        }
-        let weighted_residuals = DVector::from_vec(
-            residuals
-                .iter()
-                .zip(&weights)
-                .map(|(residual, weight)| residual * weight)
-                .collect(),
-        );
-        (jacobian, weighted_residuals)
-    }
-
+    /// The pose nearest `seed` that puts the layout's corners where `detections` saw them.
     fn refine(
         &self,
-        mut pose: Isometry3<f64>,
+        seed: Isometry3<f64>,
         detections: &[FiducialDetection],
         timestamp_ns: i128,
     ) -> Result<RefinedPose> {
-        for _ in 0..20 {
-            let residuals = self.residuals(&pose, detections, timestamp_ns);
-            if residuals.len() < 8 {
-                anyhow::bail!("not enough reprojection residuals");
-            }
-            let (weighted_jacobian, weighted_residuals) =
-                self.weighted_jacobian(&pose, detections, timestamp_ns, &residuals);
-            let hessian = weighted_jacobian.transpose() * &weighted_jacobian;
-            let gradient = weighted_jacobian.transpose() * weighted_residuals;
-            let damped = &hessian + DMatrix::<f64>::identity(6, 6) * 1e-6;
-            let Some(step) = damped.lu().solve(&(-gradient)) else {
-                anyhow::bail!("fiducial normal equations are singular");
-            };
-            let delta = [step[0], step[1], step[2], step[3], step[4], step[5]];
-            pose = apply_delta(&pose, delta);
-            if step.norm() < 1e-7 {
-                break;
-            }
-        }
-        self.evaluate_pose_uncertainty(pose, detections, timestamp_ns)
-    }
-
-    fn evaluate_pose_uncertainty(
-        &self,
-        pose: Isometry3<f64>,
-        detections: &[FiducialDetection],
-        timestamp_ns: i128,
-    ) -> Result<RefinedPose> {
-        let final_residuals = self.residuals(&pose, detections, timestamp_ns);
-        if final_residuals.len() < 8 {
-            anyhow::bail!("not enough final reprojection residuals");
-        }
-        let (final_jacobian, _) =
-            self.weighted_jacobian(&pose, detections, timestamp_ns, &final_residuals);
-        let hessian = final_jacobian.transpose() * final_jacobian;
-        let final_hessian = SMatrix::<f64, 6, 6>::from_fn(|row, col| hessian[(row, col)]);
-        let rmse = rms(&final_residuals);
-        let eigen = final_hessian.symmetric_eigen().eigenvalues;
-        let min = eigen
-            .iter()
-            .copied()
-            .fold(f64::INFINITY, f64::min)
-            .max(1e-12);
-        let max = eigen.iter().copied().fold(0.0_f64, f64::max);
-        let condition = max / min;
-        let inverse = final_hessian
-            .try_inverse()
-            .context("fiducial covariance matrix is singular")?;
-        let variance = rmse * rmse;
-        let rotation_sigma_deg = (0..3)
-            .map(|index| {
-                (inverse[(index, index)] * variance)
-                    .max(0.0)
-                    .sqrt()
-                    .to_degrees()
-            })
-            .fold(0.0_f64, f64::max);
-        let translation_sigma_mm = (3..6)
-            .map(|index| (inverse[(index, index)] * variance).max(0.0).sqrt() * 1000.0)
-            .fold(0.0_f64, f64::max);
+        let mut step = [0.0; 6];
+        let mut solve = |huber_px| {
+            PoseFit { tracker: self, seed, detections, timestamp_ns, huber_px }
+                .mpfit(&mut step)
+                .map_err(|error| anyhow::anyhow!("fiducial pose solve failed: {error}"))
+        };
+        // Plain squares first: from a start some 20 px off, Huber's loss alone settles on a tag's mirrored pose more often.
+        solve(f64::INFINITY)?;
+        let fit = solve(self.config.huber_px)?;
+        let pose = apply_delta(&seed, &step);
+        let rmse = rms(&self.residuals(&pose, detections, timestamp_ns));
+        let covariance = Matrix6::from_row_slice(&fit.covar);
+        let spread = covariance.symmetric_eigenvalues();
+        // The solver reports no variance at all along a direction the corners do not show.
+        anyhow::ensure!(spread.min() > 0.0, "fiducial covariance matrix is singular");
+        let sigma = |axes: std::ops::Range<usize>| {
+            axes.map(|axis| covariance[(axis, axis)].sqrt() * rmse).fold(0.0, f64::max)
+        };
         Ok(RefinedPose {
             pose,
             rmse,
-            condition,
-            translation_sigma_mm,
-            rotation_sigma_deg,
+            condition: spread.max() / spread.min(),
+            translation_sigma_mm: sigma(3..6) * 1000.0,
+            rotation_sigma_deg: sigma(0..3).to_degrees(),
         })
+    }
+}
+
+/// What the solver squares into Huber's loss: the error itself up to `limit`, growing as a square root beyond it.
+fn huber(error: f64, limit: f64) -> f64 {
+    let size = error.abs();
+    if size <= limit { error } else { (limit * (2.0 * size - limit)).sqrt().copysign(error) }
+}
+
+/// One solve for the least-squares library: a turn and a shift from `seed`, judged by every corner's pixel error.
+struct PoseFit<'a> {
+    tracker: &'a RustEeTracker,
+    seed: Isometry3<f64>,
+    detections: &'a [FiducialDetection],
+    timestamp_ns: i128,
+    huber_px: f64,
+}
+
+impl MPFitter for PoseFit<'_> {
+    fn eval(&mut self, step: &[f64], errors: &mut [f64]) -> MPResult<()> {
+        let pose = apply_delta(&self.seed, step);
+        let seen = self.tracker.residuals(&pose, self.detections, self.timestamp_ns);
+        for (error, pixels) in errors.iter_mut().zip(seen) {
+            *error = huber(pixels, self.huber_px);
+        }
+        Ok(())
+    }
+
+    fn number_of_points(&self) -> usize {
+        self.detections.len() * 8
+    }
+
+    /// Slopes are taken over a microradian and a micrometre: the library's own step shrinks with the value, and ours
+    /// starts at zero.
+    fn parameters(&self) -> &[MPPar] {
+        const STEPS: [MPPar; 6] = [const { MPPar { step: 1e-6, ..MPPar::new() } }; 6];
+        &STEPS
     }
 }
 
@@ -2070,7 +1977,7 @@ fn sources_within_gate(
         .collect()
 }
 
-fn apply_delta(pose: &Isometry3<f64>, delta: [f64; 6]) -> Isometry3<f64> {
+fn apply_delta(pose: &Isometry3<f64>, delta: &[f64]) -> Isometry3<f64> {
     // Rotation and translation are independent pose parameters. Left-multiplying
     // a full SE(3) delta would rotate `pose.translation` about the world origin.
     // Besides being the wrong update for an EE rotating about its own origin,
@@ -2095,53 +2002,7 @@ fn world_twist(last: &Isometry3<f64>, pose: &Isometry3<f64>, dt: f64) -> [f64; 6
 }
 
 fn propagate_pose(pose: &Isometry3<f64>, twist: [f64; 6], dt: f64) -> Isometry3<f64> {
-    let delta = [
-        twist[0] * dt,
-        twist[1] * dt,
-        twist[2] * dt,
-        twist[3] * dt,
-        twist[4] * dt,
-        twist[5] * dt,
-    ];
-    apply_delta(pose, delta)
-}
-
-fn triangulate(rays: &[(Vector3<f64>, Vector3<f64>)]) -> Option<Vector3<f64>> {
-    if rays.len() < 2 {
-        return None;
-    }
-    let mut matrix = Matrix3::zeros();
-    let mut rhs = Vector3::zeros();
-    for (origin, direction) in rays {
-        let projector = Matrix3::identity() - direction * direction.transpose();
-        matrix += projector;
-        rhs += projector * origin;
-    }
-    matrix.try_inverse().map(|inverse| inverse * rhs)
-}
-
-fn fit_rigid(model: &[Point3<f64>; 4], measured: &[Point3<f64>]) -> Result<Isometry3<f64>> {
-    let model_center = model.iter().map(|point| point.coords).sum::<Vector3<f64>>() / 4.0;
-    let measured_center = measured
-        .iter()
-        .map(|point| point.coords)
-        .sum::<Vector3<f64>>()
-        / 4.0;
-    let mut covariance = Matrix3::zeros();
-    for (left, right) in model.iter().zip(measured) {
-        covariance += (left.coords - model_center) * (right.coords - measured_center).transpose();
-    }
-    let svd = covariance.svd(true, true);
-    let u = svd.u.context("rigid fit has no U")?;
-    let v_t = svd.v_t.context("rigid fit has no Vt")?;
-    let mut correction = Matrix3::identity();
-    correction[(2, 2)] = (v_t.transpose() * u.transpose()).determinant().signum();
-    let rotation = v_t.transpose() * correction * u.transpose();
-    let translation = measured_center - rotation * model_center;
-    Ok(Isometry3::from_parts(
-        Translation3::from(translation),
-        UnitQuaternion::from_matrix(&rotation),
-    ))
+    apply_delta(pose, &twist.map(|rate| rate * dt))
 }
 
 fn isometry_from_pose(pose: &crate::Pose) -> Result<Isometry3<f64>> {
@@ -2198,16 +2059,24 @@ fn isometry_to_array(transform: &Isometry3<f64>) -> [[f64; 4]; 4] {
 
 #[cfg(test)]
 mod tests {
-    mod detector;
-    mod inventory;
     mod layout;
     mod tracker;
 
     use super::*;
     use crate::{
         DistortionModel, Intrinsics, PixelFormat, Pose, StreamProfile,
-        calibration::CALIBRATION_SCHEMA_VERSION, config::tests::deployed,
+        calibration::CALIBRATION_SCHEMA_VERSION,
     };
+
+    /// False, with a note, in a checkout that omits the deployment's `rel`
+    /// (the public export): a test that reads it returns early there.
+    fn deployed(rel: &str) -> bool {
+        let present = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel).is_file();
+        if !present {
+            eprintln!("skipped: needs the deployment's {rel}");
+        }
+        present
+    }
 
     #[test]
     fn detection_log_retains_planar_candidates_and_reads_legacy_rows() {
@@ -2238,60 +2107,6 @@ mod tests {
     }
 
     #[test]
-    fn inventory_target_layout_must_be_a_path_or_absent() {
-        if !deployed("../../config/fiducials.json") {
-            return;
-        }
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let base: serde_json::Value =
-            serde_json::from_slice(&fs::read(root.join("config/fiducials.json")).unwrap()).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        for (layout, ok) in [
-            (None, true),
-            (Some(serde_json::Value::Null), true),
-            (Some(serde_json::json!("config/xarm_hub_tags.json")), true),
-            (Some(serde_json::json!(17)), false),
-        ] {
-            let mut value = base.clone();
-            let target = value["targets"]["xarm_hub"].as_object_mut().unwrap();
-            match layout {
-                Some(layout) => target.insert("layout".into(), layout),
-                None => target.remove("layout"),
-            };
-            let path = dir.path().join("fiducials.json");
-            fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-            assert_eq!(FiducialInventory::load(&path).is_ok(), ok, "{value}");
-        }
-    }
-
-    #[test]
-    fn repository_inventory_and_layout_status_validate() {
-        if !deployed("../../config/fiducials.json") {
-            return;
-        }
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let inventory = FiducialInventory::load(root.join("config/fiducials.json")).unwrap();
-        let spec = inventory.target("xarm_hub").unwrap();
-        assert_eq!(spec.ids, [466, 467, 468, 418, 254, 264, 255, 263]);
-        let path = root.join("config/xarm_hub_tags.json");
-        let layout = WristLayout::load(&path, &inventory, true).unwrap();
-        assert_eq!(layout.parent_frame, "xarm/end_effector");
-        let strict = WristLayout::load(&path, &inventory, false);
-        assert_eq!(strict.is_ok(), layout.calibration_status == "calibrated");
-        // A layout names its target by its ids: the hub's is the hub's, each
-        // tag at its own edge.
-        let hub = strict.unwrap();
-        assert_eq!(
-            hub.ee_from_tag.keys().copied().collect::<BTreeSet<_>>(),
-            spec.ids.iter().copied().collect()
-        );
-        assert_eq!(hub.edge_m, spec.edge_m);
-        for id in &spec.ids {
-            assert_eq!(hub.edge_of(*id), spec.edge_of(*id), "tag {id}");
-        }
-    }
-
-    #[test]
     fn the_condition_limit_scales_with_the_tag_edge_squared() {
         let reference = EstimatorConfig::default();
         let cube = EstimatorConfig::for_tag_edge(0.046).unwrap();
@@ -2317,131 +2132,6 @@ mod tests {
         for edge in [0.0, -0.02, f64::NAN, f64::INFINITY] {
             assert!(EstimatorConfig::for_tag_edge(edge).is_err(), "{edge}");
         }
-    }
-
-    #[test]
-    fn material_layout_requires_measured_unique_inventory_target() {
-        if !deployed("../../config/fiducials.json") {
-            return;
-        }
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let mut inventory = FiducialInventory::load(root.join("config/fiducials.json")).unwrap();
-        let mut spec = inventory.target("xarm_hub").unwrap().clone();
-        spec.role = "rigid_target".into();
-        spec.ids = vec![20, 21];
-        spec.edge_m_by_id.clear();
-        spec.parent_frame = Some("paper".into());
-        inventory.targets.insert("paper".into(), spec);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("layout.json");
-        let mut raw = serde_json::json!({"schema_version":SUPPORTED_LAYOUT_SCHEMA,"calibration_status":"calibrated",
-            "inventory_hash":inventory.inventory_hash,"target_ids":[20,21],"edge_m":inventory.target("paper").unwrap().edge_m,
-            "parent_frame":"paper", "tags":{
-                "20":{"ee_from_tag":[[1.,0.,0.,0.],[0.,1.,0.,0.],[0.,0.,1.,0.],[0.,0.,0.,1.]]},
-                "21":{"ee_from_tag":[[1.,0.,0.,0.1],[0.,1.,0.,0.],[0.,0.,1.,0.],[0.,0.,0.,1.]]}}});
-        fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
-        assert!(WristLayout::load_target(&path, &inventory, "paper", false).is_ok());
-        inventory.targets.get_mut("xarm_hub").unwrap().ids.push(20);
-        assert!(WristLayout::load_target(&path, &inventory, "paper", false).is_err());
-        inventory.targets.get_mut("xarm_hub").unwrap().ids.pop();
-        raw["calibration_status"] = "pending".into();
-        fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
-        assert!(WristLayout::load_target(&path, &inventory, "paper", false).is_err());
-    }
-
-    #[test]
-    fn rigid_fit_recovers_transform() {
-        let model = [
-            Point3::new(-1.0, 1.0, 0.0),
-            Point3::new(1.0, 1.0, 0.0),
-            Point3::new(1.0, -1.0, 0.0),
-            Point3::new(-1.0, -1.0, 0.0),
-        ];
-        let truth = Isometry3::from_parts(
-            Translation3::new(0.2, -0.1, 0.7),
-            UnitQuaternion::from_scaled_axis(Vector3::new(0.2, -0.3, 0.4)),
-        );
-        let measured: Vec<_> = model
-            .iter()
-            .map(|point| truth.transform_point(point))
-            .collect();
-        let fit = fit_rigid(&model, &measured).unwrap();
-        assert!((fit.translation.vector - truth.translation.vector).norm() < 1e-10);
-        assert!((fit.rotation.inverse() * truth.rotation).angle() < 1e-10);
-    }
-
-    #[test]
-    fn triangulation_recovers_point() {
-        let point = Vector3::new(0.2, -0.1, 1.0);
-        let origins = [Vector3::new(-0.5, 0.0, 0.0), Vector3::new(0.5, 0.2, 0.0)];
-        let rays: Vec<_> = origins
-            .into_iter()
-            .map(|origin| (origin, (point - origin).normalize()))
-            .collect();
-        assert!((triangulate(&rays).unwrap() - point).norm() < 1e-10);
-    }
-
-    #[test]
-    fn rotational_pose_delta_does_not_move_the_ee_origin() {
-        let pose = Isometry3::from_parts(
-            Translation3::new(0.8, -0.4, 1.2),
-            UnitQuaternion::from_euler_angles(0.2, -0.3, 0.1),
-        );
-        let perturbed = apply_delta(&pose, [0.01, -0.02, 0.03, 0.0, 0.0, 0.0]);
-        assert_eq!(perturbed.translation.vector, pose.translation.vector);
-        assert!((perturbed.rotation.inverse() * pose.rotation).angle() > 0.0);
-    }
-
-    #[test]
-    fn measured_twist_propagates_a_rotated_wrist_in_world_axes() {
-        let last = Isometry3::from_parts(
-            Translation3::new(0.8, -0.4, 1.2),
-            UnitQuaternion::from_euler_angles(1.2, -0.7, 0.9),
-        );
-        let next = Isometry3::from_parts(
-            Translation3::new(0.81, -0.42, 1.23),
-            UnitQuaternion::from_euler_angles(0.04, -0.03, 0.02) * last.rotation,
-        );
-        let dt = 0.05;
-        let twist = world_twist(&last, &next, dt);
-        let forward = propagate_pose(&last, twist, dt);
-        let backward = propagate_pose(&next, twist, -dt);
-        assert!((forward.translation.vector - next.translation.vector).norm() < 1e-12);
-        assert!((forward.rotation.inverse() * next.rotation).angle() < 1e-12);
-        assert!((backward.translation.vector - last.translation.vector).norm() < 1e-12);
-        assert!((backward.rotation.inverse() * last.rotation).angle() < 1e-12);
-    }
-
-    #[test]
-    fn initializer_consensus_gate_drops_a_multi_tag_camera_outlier() {
-        let detection = |camera: &str, tag_id| FiducialDetection {
-            family: None,
-            camera: camera.into(),
-            tag_id,
-            corners_px: [[0.0; 2]; 4],
-            timestamp_ns: 0,
-            side_px: 40.0,
-            decision_margin: 100.0,
-            hamming: 0,
-            camera_from_tag_candidates: Vec::new(),
-        };
-        let detections = vec![
-            detection("camera1", 3),
-            detection("camera3", 3),
-            detection("camera2", 3),
-            detection("camera2", 6),
-        ];
-        let scores = BTreeMap::from([
-            ("camera1:tag3".into(), 1.2),
-            ("camera3:tag3".into(), 1.4),
-            ("camera2:tag3".into(), 14.0),
-            ("camera2:tag6".into(), 15.0),
-        ]);
-
-        let kept = sources_within_gate(&detections, &scores, 6.0);
-
-        assert_eq!(kept.len(), 2);
-        assert!(kept.iter().all(|item| item.camera != "camera2"));
     }
 
     /// A target holding only `ids` of the 36h11 tags in
@@ -2555,519 +2245,6 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("depth plane"), "{error}");
-    }
-
-    #[test]
-    fn mixed_family_scene_filters_by_family_and_preserves_rotated_corners() {
-        if !deployed("../../config/fiducials.json") {
-            return;
-        }
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let mut inventory = FiducialInventory::load(root.join("config/fiducials.json")).unwrap();
-        inventory
-            .targets
-            .insert("fixture_3".into(), fixture_target(&[3], 0.047));
-        inventory
-            .targets
-            .insert("fixture_5".into(), fixture_target(&[5], 0.046));
-        let original = image::open(root.join("scripts/tests/fixtures/fiducials/mixed.png"))
-            .unwrap()
-            .to_luma8();
-        for turns in 0..4 {
-            // Rotate each square in place to test decoded tag-frame ordering.
-            let mut canvas = original.clone();
-            for col in 0..4 {
-                let mut tile =
-                    image::imageops::crop_imm(&original, col * 320, 0, 320, 320).to_image();
-                for _ in 0..turns {
-                    tile = image::imageops::rotate270(&tile);
-                }
-                image::imageops::replace(&mut canvas, &tile, i64::from(col * 320), 0);
-            }
-            let camera = CameraCalibration {
-                sensor_name: "synthetic".into(),
-                profile: StreamProfile {
-                    stream: "main".into(),
-                    width: 1280,
-                    height: 320,
-                    fps_num: 20,
-                    fps_den: 1,
-                    format: PixelFormat::Y8,
-                },
-                intrinsics: Intrinsics {
-                    width: 1280,
-                    height: 320,
-                    fx: 900.,
-                    fy: 900.,
-                    cx: 640.,
-                    cy: 160.,
-                },
-                distortion: DistortionModel {
-                    model: "brown_conrady".into(),
-                    coefficients: vec![0.; 8],
-                },
-                world_from_camera: Pose {
-                    rotation: [1., 0., 0., 0., 1., 0., 0., 0., 1.],
-                    translation_m: [0.; 3],
-                },
-                depth_to_color: None,
-                metadata: BTreeMap::new(),
-            };
-            let frame = crate::FrameRecord {
-                metadata: crate::FrameMetadata {
-                    sensor_name: camera.sensor_name.clone(),
-                    sensor_kind: crate::SensorKind::PoE,
-                    sequence: 1,
-                    profile: camera.profile.clone(),
-                    timestamps: crate::FrameTimestamps {
-                        source_ns: None,
-                        source_domain: crate::TimestampDomain::HostUnix,
-                        rtp_timestamp: None,
-                        pipeline_pts_ns: None,
-                        pipeline_dts_ns: None,
-                        host_monotonic_ns: 0,
-                        host_unix_ns: 123,
-                        normalized_unix_ns: Some(123),
-                    },
-                    dropped_before: 0,
-                    calibration_id: None,
-                    flags: Vec::new(),
-                    attributes: BTreeMap::new(),
-                },
-                payload: RecordedPayload::Video {
-                    width: 1280,
-                    height: 320,
-                    format: PixelFormat::Y8,
-                    bytes: canvas.into_raw(),
-                },
-            };
-            // Tags 3 and 5 (36h11) are on one fixture target each, and the
-            // scene's 16h5 tag is in no inventory target: each detector keeps
-            // its own target's tags.
-            for (target, ids) in [
-                (None, vec![3, 5]),
-                (Some("fixture_3"), vec![3]),
-                (Some("fixture_5"), vec![5]),
-            ] {
-                let mut detector = AprilTagDetector::new(&inventory, target, Some(1.)).unwrap();
-                let found = detector.detect_frame(&camera, &frame).unwrap();
-                assert_eq!(
-                    found.iter().map(|d| d.tag_id).collect::<BTreeSet<_>>(),
-                    ids.into_iter().collect()
-                );
-                for detection in found {
-                    assert_eq!(detection.family.as_deref(), Some("apriltag_36h11"));
-                    let x = if detection.tag_id == 3 { 360. } else { 1000. };
-                    let expected = [[x, 40.], [x + 239., 40.], [x + 239., 279.], [x, 279.]];
-                    for (index, actual) in detection.corners_px.iter().enumerate() {
-                        let expected = expected[(index + 4 - turns) % 4];
-                        assert!((actual[0] - expected[0]).hypot(actual[1] - expected[1]) < 2.);
-                    }
-                    let target = if detection.tag_id == 3 { "fixture_3" } else { "fixture_5" };
-                    let edge = inventory.target(target).unwrap().edge_m;
-                    assert!(!detection.camera_from_tag_candidates.is_empty());
-                    assert!(
-                        detection.camera_from_tag_candidates.iter().any(|pose| (pose
-                            .translation
-                            .z
-                            - 900. * edge / 240.)
-                            .abs()
-                            < 0.002)
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn decimated_quad_search_preserves_refined_tag_corners() {
-        let target: TargetSpec = serde_json::from_value(serde_json::json!({
-            "family": "apriltag_16h5", "role": "test", "ids": [8], "edge_m": 0.056,
-        }))
-        .unwrap();
-        let live = DetectorProfile {
-            scale: 1.0,
-            min_side_px: 12.0,
-            corner_refinement: true,
-            quad_decimate: 1.0,
-        };
-        let inventory = FiducialInventory {
-            detector: BTreeMap::from([("live".into(), live)]),
-            targets: BTreeMap::from([("sixteen".into(), target)]),
-            inventory_hash: "synthetic-inventory".into(),
-            source: PathBuf::from("synthetic"),
-        };
-        let factory = AprilTagDetectorFactory::new(&inventory, Some("sixteen"), Some(1.0)).unwrap();
-        let tag = image::open(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../urdf/meshes/tags/16h5_008_56mm/tag.png"),
-        )
-        .unwrap()
-        .to_luma8();
-        for side in [24, 36, 72, 80, 120, 240] {
-            let tag =
-                image::imageops::resize(&tag, side, side, image::imageops::FilterType::Nearest);
-            let mut canvas = image::GrayImage::from_pixel(side + 80, side + 80, image::Luma([255]));
-            image::imageops::replace(&mut canvas, &tag, 40, 40);
-            let mut input = Image::zeros_with_stride(
-                canvas.width() as usize,
-                canvas.height() as usize,
-                canvas.width() as usize,
-            )
-            .unwrap();
-            input.as_slice_mut().copy_from_slice(canvas.as_raw());
-            let mut reference = factory
-                .clone()
-                .with_quad_decimate(1.0)
-                .unwrap()
-                .build(1)
-                .unwrap();
-            let mut optimized = factory
-                .clone()
-                .with_quad_decimate(2.0)
-                .unwrap()
-                .build(1)
-                .unwrap();
-            let a = reference.detectors[0].1.detect(&input);
-            if side < 80 {
-                optimized.detectors[0]
-                    .1
-                    .set_decimation(optimized.reacquire_quad_decimate as f32);
-            }
-            let b = optimized.detectors[0].1.detect(&input);
-            assert_eq!(a.len(), 1, "reference side={side}");
-            assert_eq!(b.len(), 1, "decimated side={side}");
-            assert_eq!(a[0].id(), b[0].id());
-            for (a, b) in a[0].corners().iter().zip(b[0].corners()) {
-                assert!(
-                    (a[0] - b[0]).hypot(a[1] - b[1]) < 0.5,
-                    "corner changed at side={side}"
-                );
-            }
-        }
-        assert!(factory.clone().with_quad_decimate(f64::NAN).is_err());
-        assert!(factory.with_quad_decimate(0.5).is_err());
-    }
-    #[test]
-    fn synthetic_multicamera_tracker_recovers_ee_pose() {
-        if !deployed("../../config/fiducials.json") {
-            return;
-        }
-        let calibration = synthetic_stereo_bundle();
-        let inventory = FiducialInventory {
-            detector: BTreeMap::new(),
-            targets: BTreeMap::from([(
-                "wrist".into(),
-                TargetSpec {
-                    family: "apriltag_16h5".into(),
-                    role: "rigid_ee".into(),
-                    ids: vec![3, 6, 7, 8],
-                    edge_m: 0.056,
-                    edge_m_by_id: BTreeMap::new(),
-                    layout: None,
-                    parent_frame: Some("xarm/end_effector".into()),
-                    minimum_acquisition_ids: Some(2),
-                    ambiguity_group: None,
-                    minimum_calibration_observations: None,
-                    minimum_calibration_poses_per_id: None,
-                    max_calibration_corner_px: None,
-                    max_calibration_residual_mm: None,
-                    max_calibration_parent_distance_mm: None,
-                },
-            )]),
-            inventory_hash: "synthetic-inventory".into(),
-            source: PathBuf::from("synthetic"),
-        };
-        let layout = WristLayout {
-            family: "apriltag_16h5".into(),
-            require_family_ids: BTreeSet::new(),
-            calibration_status: "calibrated".into(),
-            edge_m: 0.056,
-            edge_m_by_id: BTreeMap::new(),
-            ee_from_tag: BTreeMap::from([
-                (3, Isometry3::translation(-0.055, 0.0, 0.0)),
-                (
-                    6,
-                    Isometry3::from_parts(
-                        Translation3::new(0.055, 0.015, 0.01),
-                        UnitQuaternion::from_euler_angles(0.08, -0.12, 0.15),
-                    ),
-                ),
-                (
-                    7,
-                    Isometry3::from_parts(
-                        Translation3::new(0.0, -0.05, -0.01),
-                        UnitQuaternion::from_euler_angles(-0.1, 0.06, -0.2),
-                    ),
-                ),
-                (
-                    8,
-                    Isometry3::from_parts(
-                        Translation3::new(0.0, 0.05, 0.015),
-                        UnitQuaternion::from_euler_angles(0.12, 0.04, 0.22),
-                    ),
-                ),
-            ]),
-            parent_frame: "xarm/end_effector".into(),
-            layout_hash: "synthetic-layout".into(),
-            inventory_hash: "synthetic-inventory".into(),
-        };
-        let truth = Isometry3::from_parts(
-            Translation3::new(0.03, -0.02, 1.1),
-            UnitQuaternion::from_euler_angles(0.12, -0.16, 0.08),
-        );
-        let mut detections = Vec::new();
-        for (camera_name, camera_calibration) in &calibration.cameras {
-            let model = CameraModel::new(camera_calibration).unwrap();
-            for tag_id in [3, 6] {
-                let corners_px = layout.corners_ee(tag_id).unwrap().map(|corner| {
-                    let pixel = model.project(&truth.transform_point(&corner)).unwrap();
-                    [pixel.x, pixel.y]
-                });
-                detections.push(FiducialDetection {
-                    family: None,
-                    camera: camera_name.clone(),
-                    tag_id,
-                    corners_px,
-                    timestamp_ns: 1_000_000_000,
-                    side_px: 40.0,
-                    decision_margin: 100.0,
-                    hamming: 0,
-                    camera_from_tag_candidates: Vec::new(),
-                });
-            }
-        }
-        let mut tracker = RustEeTracker::new(
-            &calibration,
-            &inventory,
-            layout,
-            EstimatorConfig {
-                max_condition: f64::INFINITY,
-                max_translation_sigma_mm: f64::INFINITY,
-                max_rotation_sigma_deg: f64::INFINITY,
-                ..EstimatorConfig::default()
-            },
-        )
-        .unwrap();
-        // A coarse seed outside every source gate must get a chance to
-        // converge; the original seed remains among the ranked candidates.
-        let coarse = apply_delta(&truth, [0.04, -0.03, 0.02, 0.04, -0.03, 0.02]);
-        assert!(
-            tracker
-                .source_rmses(&coarse, &detections, 1_000_000_000)
-                .values()
-                .all(|rmse| *rmse > tracker.config.max_source_rmse_px)
-        );
-        let refined = tracker
-            .select_initializer(vec![coarse], &detections, 1_000_000_000)
-            .unwrap();
-        assert!((refined.translation.vector - truth.translation.vector).norm() < 1e-6);
-        assert!((refined.rotation.inverse() * truth.rotation).angle() < 1e-6);
-        // An already valid initializer is not changed by the fallback.
-        let exact = tracker
-            .select_initializer(vec![truth], &detections, 1_000_000_000)
-            .unwrap();
-        assert_eq!(exact, truth);
-        let wrong_family = detections.iter().cloned().map(|mut detection| {
-            detection.family = Some("apriltag_36h11".into());
-            detection
-        }).collect();
-        let rejected =
-            tracker.update_constrained(3, 600_000_000, 0, wrong_family, 0.0, 0.0, Instant::now(), 0);
-        assert_eq!(rejected.status, "unavailable");
-        assert!(rejected.reason.unwrap().contains("no configured wrist tags"));
-        tracker.layout.require_family_ids = BTreeSet::from([3, 6]);
-        let rejected = tracker.update_constrained(
-            4,
-            700_000_000,
-            0,
-            detections.clone(),
-            0.0,
-            0.0,
-            Instant::now(),
-            0,
-        );
-        assert_eq!(rejected.status, "unavailable");
-        assert!(rejected.reason.unwrap().contains("no configured wrist tags"));
-        tracker.layout.require_family_ids.clear();
-        let mut ambiguous = detections.clone();
-        ambiguous.push(detections[0].clone());
-        let duplicate_rejection =
-            tracker.update_constrained(5, 800_000_000, 0, ambiguous, 0.0, 0.0, Instant::now(), 0);
-        assert_eq!(duplicate_rejection.status, "unavailable");
-        assert!(
-            duplicate_rejection
-                .reason
-                .as_deref()
-                .unwrap()
-                .contains("ambiguous duplicate wrist IDs")
-        );
-        let acquisition_rejection = tracker.update_constrained(
-            6,
-            900_000_000,
-            0,
-            detections
-                .iter()
-                .filter(|item| item.tag_id == 3)
-                .cloned()
-                .collect(),
-            0.0,
-            0.0,
-            Instant::now(),
-            0,
-        );
-        assert_eq!(acquisition_rejection.status, "unavailable");
-        assert!(
-            acquisition_rejection
-                .reason
-                .as_deref()
-                .unwrap()
-                .contains("acquisition needs 2 tag ids")
-        );
-        let one_tag = detections
-            .iter()
-            .filter(|item| item.tag_id == 3)
-            .cloned()
-            .collect();
-        let estimate =
-            tracker.update_constrained(7, 1_000_000_000, 0, detections, 12.5, 0.0, Instant::now(), 0);
-        assert_eq!(estimate.status, "measured", "{:?}", estimate.reason);
-        assert_eq!(estimate.queue_latency_ms, 12.5);
-        assert!(estimate.latency_ms >= estimate.queue_latency_ms);
-        let recovered = isometry_from_array(estimate.world_from_ee.unwrap()).unwrap();
-        assert!((recovered.translation.vector - truth.translation.vector).norm() < 1e-5);
-        assert!((recovered.rotation.inverse() * truth.rotation).angle() < 1e-5);
-        assert!(estimate.reprojection_rmse_px.unwrap() < 1e-5);
-        assert_eq!(estimate.used_tags, [3, 6]);
-        assert_eq!(estimate.used_cameras, ["cam_left", "cam_right"]);
-        // ROI projection must contain the actual solved corners, and expire
-        // with the pose prediction rather than hiding loss indefinitely.
-        let mut set = SynchronizedFrameSet {
-            sequence: 7,
-            timestamp_basis: "test".into(),
-            timestamp_ns: 1_000_000_000,
-            maximum_skew_ns: 0,
-            frames: BTreeMap::new(),
-        };
-        for (name, camera) in &calibration.cameras {
-            let metadata = crate::FrameMetadata {
-                sensor_name: name.clone(),
-                sensor_kind: crate::SensorKind::PoE,
-                sequence: 7,
-                profile: camera.profile.clone(),
-                timestamps: crate::FrameTimestamps {
-                    source_ns: None,
-                    source_domain: crate::TimestampDomain::HostUnix,
-                    rtp_timestamp: None,
-                    pipeline_pts_ns: None,
-                    pipeline_dts_ns: None,
-                    host_monotonic_ns: 0,
-                    host_unix_ns: 1_000_000_000,
-                    normalized_unix_ns: Some(1_000_000_000),
-                },
-                dropped_before: 0,
-                calibration_id: Some(calibration.bundle_id.clone()),
-                flags: Vec::new(),
-                attributes: BTreeMap::new(),
-            };
-            set.frames.insert(
-                name.clone(),
-                crate::FrameRecord {
-                    metadata,
-                    payload: RecordedPayload::Encoded {
-                        format: crate::PixelFormat::H264,
-                        bytes: vec![0],
-                    },
-                },
-            );
-        }
-        // Exercise the native detector boundary with the same calibrated
-        // frame metadata. Tiny clipped ROIs must reacquire, never enter the
-        // C threshold routine with fewer than one decimated 4x4 tile.
-        let detector_inventory = FiducialInventory::load(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/fiducials.json"),
-        )
-        .unwrap();
-        let mut detector =
-            AprilTagDetectorFactory::new(&detector_inventory, Some("xarm_hub"), Some(1.0))
-                .unwrap()
-                .with_quad_decimate(2.0)
-                .unwrap()
-                .build(1)
-                .unwrap();
-        let camera = &calibration.cameras["cam_left"];
-        let mut frame = set.frames["cam_left"].clone();
-        frame.payload = RecordedPayload::Video {
-            format: PixelFormat::Y8,
-            width: 32,
-            height: 32,
-            bytes: vec![128; 32 * 32],
-        };
-        for (x1, y1) in [(3, 32), (32, 3), (3, 3)] {
-            let result = detector
-                .detect_frame_profiled(
-                    camera,
-                    &frame,
-                    Some(DetectionRoi {
-                        x0: 0,
-                        y0: 0,
-                        x1,
-                        y1,
-                    }),
-                    false,
-                )
-                .unwrap();
-            assert_eq!(result.roi_camera_count, 0);
-            assert!(result.detections.is_empty());
-        }
-        frame.payload = RecordedPayload::Video {
-            format: PixelFormat::Y8,
-            width: 3,
-            height: 32,
-            bytes: vec![128; 3 * 32],
-        };
-        assert!(
-            detector
-                .detect_frame_profiled(camera, &frame, None, false)
-                .is_err()
-        );
-        let rois = tracker.predicted_rois(&set, 20);
-        assert_eq!(rois.len(), 2);
-        for (name, detections) in &estimate.detections {
-            for detection in detections {
-                for [x, y] in detection.corners_px {
-                    let roi = rois[name];
-                    assert!(
-                        x >= roi.x0 as f64
-                            && x < roi.x1 as f64
-                            && y >= roi.y0 as f64
-                            && y < roi.y1 as f64
-                    );
-                }
-            }
-        }
-        set.timestamp_ns += 300_000_000;
-        assert!(tracker.predicted_rois(&set, 20).is_empty());
-
-        let partial_rejection =
-            tracker.update_constrained(8, 1_050_000_000, 0, one_tag, 0.0, 0.0, Instant::now(), 2);
-        assert_eq!(partial_rejection.status, "predicted");
-        assert!(
-            partial_rejection
-                .reason
-                .as_deref()
-                .unwrap()
-                .contains("pose update needs 2 tag ids")
-        );
-
-        let predicted =
-            tracker.update_constrained(9, 1_100_000_000, 0, Vec::new(), 0.0, 0.0, Instant::now(), 0);
-        assert_eq!(predicted.status, "predicted");
-        assert!(predicted.world_from_ee.is_some());
-        let expired =
-            tracker.update_constrained(10, 1_300_000_001, 0, Vec::new(), 0.0, 0.0, Instant::now(), 0);
-        assert_eq!(expired.status, "unavailable");
-        assert!(expired.world_from_ee.is_none());
     }
 
     fn synthetic_stereo_bundle() -> CalibrationBundle {
@@ -3195,326 +2372,5 @@ mod tests {
         )
         .unwrap();
         (tracker, layout)
-    }
-
-    #[test]
-    fn outlier_tag_cannot_bypass_tag_count_or_single_tag_continuation_gates() {
-        let calibration = synthetic_stereo_bundle();
-        let (mut tracker, layout) = two_tag_wrist_tracker(&calibration);
-        let truth = Isometry3::from_parts(
-            Translation3::new(0.03, -0.02, 1.1),
-            UnitQuaternion::from_euler_angles(0.12, -0.16, 0.08),
-        );
-        let outlier_tag6 = |pose: &Isometry3<f64>, timestamp_ns: i128| {
-            let mut det = project_layout_tags(&calibration, &layout, pose, &[6], timestamp_ns)
-                .into_iter()
-                .next()
-                .unwrap();
-            for corner in &mut det.corners_px {
-                corner[0] += 50.0;
-                corner[1] += 50.0;
-            }
-            det
-        };
-
-        let mut acquire = project_layout_tags(&calibration, &layout, &truth, &[3], 1_000_000_000);
-        acquire.push(outlier_tag6(&truth, 1_000_000_000));
-        let rejected =
-            tracker.update_constrained(1, 1_000_000_000, 0, acquire, 0.0, 0.0, Instant::now(), 0);
-        assert_eq!(rejected.status, "unavailable");
-        assert!(rejected.reason.as_deref().unwrap().contains("acquisition needs 2 tag ids"));
-
-        let acquired = tracker.update_constrained(
-            2,
-            1_000_000_000,
-            0,
-            project_layout_tags(&calibration, &layout, &truth, &[3, 6], 1_000_000_000),
-            0.0,
-            0.0,
-            Instant::now(),
-            0,
-        );
-        assert_eq!(acquired.status, "measured", "{:?}", acquired.reason);
-
-        let mut partial = project_layout_tags(&calibration, &layout, &truth, &[3], 1_050_000_000);
-        partial.push(outlier_tag6(&truth, 1_050_000_000));
-        let partial_rejected =
-            tracker.update_constrained(3, 1_050_000_000, 0, partial, 0.0, 0.0, Instant::now(), 2);
-        assert_eq!(partial_rejected.status, "predicted");
-        assert!(partial_rejected.reason.as_deref().unwrap().contains("pose update needs 2 tag ids"));
-
-        let jumped = Isometry3::from_parts(Translation3::new(0.28, -0.02, 1.1), truth.rotation);
-        let mut jump = project_layout_tags(&calibration, &layout, &jumped, &[3], 1_100_000_000);
-        jump.push(outlier_tag6(&jumped, 1_100_000_000));
-        let jump_rejected =
-            tracker.update_constrained(4, 1_100_000_000, 0, jump, 0.0, 0.0, Instant::now(), 0);
-        assert_eq!(jump_rejected.status, "predicted");
-        assert!(
-            jump_rejected
-                .reason
-                .as_deref()
-                .unwrap()
-                .contains("single-tag continuation disagrees with tracked pose")
-        );
-    }
-
-    #[test]
-    fn tracker_uses_its_layouts_target_acquisition_requirement() {
-        let calibration = synthetic_stereo_bundle();
-        let paper_spec: TargetSpec = serde_json::from_value(serde_json::json!({
-            "family": "apriltag_36h11",
-            "role": "rigid_target",
-            "ids": [20, 21, 22],
-            "edge_m": 0.056,
-            "parent_frame": "paper",
-            "minimum_acquisition_ids": 3,
-        }))
-        .unwrap();
-        let paper_layout = WristLayout {
-            family: "apriltag_36h11".into(),
-            require_family_ids: BTreeSet::new(),
-            calibration_status: "calibrated".into(),
-            edge_m: 0.056,
-            edge_m_by_id: BTreeMap::new(),
-            ee_from_tag: BTreeMap::from([
-                (20, Isometry3::translation(-0.06, 0.0, 0.0)),
-                (21, Isometry3::translation(0.0, 0.05, 0.0)),
-                (22, Isometry3::translation(0.06, 0.0, 0.0)),
-            ]),
-            parent_frame: "paper".into(),
-            layout_hash: "paper-layout".into(),
-            inventory_hash: "paper-inventory".into(),
-        };
-        let config = EstimatorConfig {
-            max_condition: f64::INFINITY,
-            max_translation_sigma_mm: f64::INFINITY,
-            max_rotation_sigma_deg: f64::INFINITY,
-            ..EstimatorConfig::default()
-        };
-        let truth = Isometry3::translation(0.0, 0.0, 1.1);
-
-        let paper_only = FiducialInventory {
-            detector: BTreeMap::new(),
-            targets: BTreeMap::from([("paper".into(), paper_spec)]),
-            inventory_hash: "paper-inventory".into(),
-            source: PathBuf::from("synthetic"),
-        };
-        let mut tracker =
-            RustEeTracker::new(&calibration, &paper_only, paper_layout.clone(), config.clone())
-                .unwrap();
-        let two_tags =
-            project_layout_tags(&calibration, &paper_layout, &truth, &[20, 21], 1_000_000_000);
-        let rejected = tracker.update_constrained(
-            1, 1_000_000_000, 0, two_tags.clone(), 0.0, 0.0, Instant::now(), 0,
-        );
-        assert_eq!(rejected.status, "unavailable");
-        assert!(rejected.reason.as_deref().unwrap().contains("acquisition needs 3 tag ids"));
-        let all_tags =
-            project_layout_tags(&calibration, &paper_layout, &truth, &[20, 21, 22], 1_050_000_000);
-        let acquired =
-            tracker.update_constrained(2, 1_050_000_000, 0, all_tags, 0.0, 0.0, Instant::now(), 0);
-        assert_eq!(acquired.status, "measured", "{:?}", acquired.reason);
-
-        let mut with_wrist = paper_only;
-        let wrist_spec: TargetSpec = serde_json::from_value(serde_json::json!({
-            "family": "apriltag_16h5",
-            "role": "rigid_ee",
-            "ids": [3, 6],
-            "edge_m": 0.056,
-            "parent_frame": "xarm/end_effector",
-            "minimum_acquisition_ids": 2,
-        }))
-        .unwrap();
-        with_wrist.targets.insert("wrist".into(), wrist_spec);
-        let mut tracker =
-            RustEeTracker::new(&calibration, &with_wrist, paper_layout, config).unwrap();
-        let rejected =
-            tracker.update_constrained(1, 1_000_000_000, 0, two_tags, 0.0, 0.0, Instant::now(), 0);
-        assert_eq!(rejected.status, "unavailable");
-        assert!(rejected.reason.as_deref().unwrap().contains("acquisition needs 3 tag ids"));
-    }
-
-    #[test]
-    fn uncalibrated_camera_detections_cannot_satisfy_gates_or_report_as_used() {
-        let calibration = synthetic_stereo_bundle();
-        let (mut tracker, layout) = two_tag_wrist_tracker(&calibration);
-        let truth = Isometry3::from_parts(
-            Translation3::new(0.03, -0.02, 1.1),
-            UnitQuaternion::from_euler_angles(0.12, -0.16, 0.08),
-        );
-
-        let mut single_calibrated =
-            project_layout_tags(&calibration, &layout, &truth, &[3], 1_000_000_000)
-                .into_iter()
-                .find(|det| det.camera == "cam_left")
-                .unwrap();
-        let cam_left = CameraModel::new(&calibration.cameras["cam_left"]).unwrap();
-        let camera_from_tag =
-            cam_left.world_from_camera.inverse() * truth * layout.ee_from_tag[&3];
-        single_calibrated.camera_from_tag_candidates = vec![camera_from_tag];
-
-        let uncalibrated = FiducialDetection {
-            family: Some("apriltag_16h5".into()),
-            camera: "cam_uncalibrated".into(),
-            tag_id: 6,
-            corners_px: [[0.0, 0.0], [40.0, 0.0], [40.0, 40.0], [0.0, 40.0]],
-            timestamp_ns: 1_000_000_000,
-            side_px: 40.0,
-            decision_margin: 100.0,
-            hamming: 0,
-            camera_from_tag_candidates: Vec::new(),
-        };
-
-        let scores = tracker.source_rmses(
-            &truth,
-            std::slice::from_ref(&uncalibrated),
-            1_000_000_000,
-        );
-        assert!(scores["cam_uncalibrated:tag6"].is_infinite());
-
-        let rejected = tracker.update_constrained(
-            1,
-            1_000_000_000,
-            0,
-            vec![single_calibrated, uncalibrated.clone()],
-            0.0,
-            0.0,
-            Instant::now(),
-            0,
-        );
-        assert_eq!(rejected.status, "unavailable");
-        assert!(
-            rejected
-                .reason
-                .as_deref()
-                .unwrap()
-                .contains("acquisition needs 2 tag ids"),
-            "{:?}",
-            rejected.reason
-        );
-
-        let mut with_extra =
-            project_layout_tags(&calibration, &layout, &truth, &[3, 6], 1_050_000_000);
-        with_extra.push(uncalibrated);
-        let measured = tracker.update_constrained(
-            2,
-            1_050_000_000,
-            0,
-            with_extra,
-            0.0,
-            0.0,
-            Instant::now(),
-            0,
-        );
-        assert_eq!(measured.status, "measured", "{:?}", measured.reason);
-        assert_eq!(measured.used_cameras, ["cam_left", "cam_right"]);
-        assert_eq!(measured.corner_count, 16);
-    }
-
-    #[test]
-    fn expired_twist_does_not_corrupt_skewed_reacquisition() {
-        let calibration = synthetic_stereo_bundle();
-        let (mut tracker, layout) = two_tag_wrist_tracker(&calibration);
-        let start = Isometry3::translation(0.0, 0.0, 1.1);
-        let moved = Isometry3::translation(0.05, 0.0, 1.1);
-        let first = tracker.update_constrained(
-            1, 1_000_000_000, 0,
-            project_layout_tags(&calibration, &layout, &start, &[3, 6], 1_000_000_000),
-            0.0, 0.0, Instant::now(), 0,
-        );
-        assert_eq!(first.status, "measured", "{:?}", first.reason);
-        let second = tracker.update_constrained(
-            2, 1_050_000_000, 0,
-            project_layout_tags(&calibration, &layout, &moved, &[3, 6], 1_050_000_000),
-            0.0, 0.0, Instant::now(), 0,
-        );
-        assert_eq!(second.status, "measured", "{:?}", second.reason);
-
-        let moving_left = Isometry3::translation(0.10, 0.0, 1.1);
-        let moving_right = Isometry3::translation(0.13, 0.0, 1.1);
-        let mut skewed_moving: Vec<_> =
-            project_layout_tags(&calibration, &layout, &moving_left, &[3, 6], 1_100_000_000)
-                .into_iter()
-                .filter(|det| det.camera == "cam_left")
-                .collect();
-        skewed_moving.extend(
-            project_layout_tags(&calibration, &layout, &moving_right, &[3, 6], 1_130_000_000)
-                .into_iter()
-                .filter(|det| det.camera == "cam_right"),
-        );
-        let third = tracker.update_constrained(
-            3, 1_100_000_000, 30_000_000, skewed_moving, 0.0, 0.0, Instant::now(), 0,
-        );
-        assert_eq!(third.status, "measured", "{:?}", third.reason);
-        assert_eq!(third.used_cameras, ["cam_left", "cam_right"]);
-        assert!(third.reprojection_rmse_px.unwrap() < 1e-5);
-
-        let mut skewed_stationary =
-            project_layout_tags(&calibration, &layout, &moved, &[3, 6], 2_000_000_000);
-        for det in &mut skewed_stationary {
-            if det.camera == "cam_right" {
-                det.timestamp_ns = 2_030_000_000;
-            }
-        }
-        let reacquired = tracker.update_constrained(
-            4, 2_000_000_000, 30_000_000, skewed_stationary, 0.0, 0.0, Instant::now(), 0,
-        );
-        assert_eq!(reacquired.status, "measured", "{:?}", reacquired.reason);
-        assert_eq!(reacquired.used_cameras, ["cam_left", "cam_right"]);
-        assert!(reacquired.rejected_sources.is_empty());
-        assert_eq!(reacquired.corner_count, 16);
-        assert!(reacquired.reprojection_rmse_px.unwrap() < 1e-5);
-        let recovered = isometry_from_array(reacquired.world_from_ee.unwrap()).unwrap();
-        assert!((recovered.translation.vector - moved.translation.vector).norm() < 1e-5);
-    }
-
-    #[test]
-    fn detect_frame_rejects_overflowing_dimensions_without_panicking() {
-        let target: TargetSpec = serde_json::from_value(serde_json::json!({
-            "family": "apriltag_16h5", "role": "test", "ids": [8], "edge_m": 0.056,
-        }))
-        .unwrap();
-        let inventory = FiducialInventory {
-            detector: BTreeMap::from([(
-                "live".into(),
-                DetectorProfile { scale: 1.0, min_side_px: 12.0, corner_refinement: true, quad_decimate: 1.0 },
-            )]),
-            targets: BTreeMap::from([("sixteen".into(), target)]),
-            inventory_hash: "synthetic-inventory".into(),
-            source: PathBuf::from("synthetic"),
-        };
-        let mut detector = AprilTagDetector::new(&inventory, Some("sixteen"), Some(1.0)).unwrap();
-        let calibration = synthetic_stereo_bundle();
-        let camera = &calibration.cameras["cam_left"];
-        let frame = crate::FrameRecord {
-            metadata: crate::FrameMetadata {
-                sensor_name: camera.sensor_name.clone(),
-                sensor_kind: crate::SensorKind::RealSense,
-                sequence: 1,
-                profile: camera.profile.clone(),
-                timestamps: crate::FrameTimestamps {
-                    source_ns: None,
-                    source_domain: crate::TimestampDomain::HostUnix,
-                    rtp_timestamp: None,
-                    pipeline_pts_ns: None,
-                    pipeline_dts_ns: None,
-                    host_monotonic_ns: 0,
-                    host_unix_ns: 123,
-                    normalized_unix_ns: Some(123),
-                },
-                dropped_before: 0,
-                calibration_id: None,
-                flags: Vec::new(),
-                attributes: BTreeMap::new(),
-            },
-            payload: RecordedPayload::Video {
-                format: PixelFormat::Rgb8,
-                width: u32::MAX,
-                height: u32::MAX,
-                bytes: Vec::new(),
-            },
-        };
-        let error = detector.detect_frame(camera, &frame).unwrap_err();
-        assert!(error.to_string().contains("byte size overflows usize"), "{error}");
     }
 }

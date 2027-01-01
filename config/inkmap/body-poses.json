@@ -18,7 +18,7 @@
     "face_count": 36108,
     "format": "little-endian-float32-expanded-face-xyz",
     "path": "bodies/mhr-soma-v1.poses.bin",
-    "sha256": "2572d5af286c04e1ab5af81e1223590fabf84b63392c42c01198213943cb8b40",
+    "sha256": "a42cdd6174fe347981eb8cbb5c324b42a051b3f183f2ac6bfe91ea69a6905c8d",
     "size": 94891824,
     "vertices_per_pose": 108324
   },
@@ -1778,7 +1778,7 @@
       ],
       "byte_length": 1299888,
       "byte_offset": 5199552,
-      "chunk_sha256": "68623393235414efbde23979171b5fd0b0fcc6defda4df57cf6fdf3246383c3c",
+      "chunk_sha256": "853382a56eeaffd38e17e52bac88a927155d0c58fd13de2f61b7658afe14771f",
       "constraints": [
         "left forearm remains extended toward the named armrest",
         "right forearm rests palm down on the other armrest",
@@ -1797,7 +1797,7 @@
           0
         ],
         "LeftForeArm": [
-          -65,
+          0,
           -10,
           -10
         ],
@@ -1839,14 +1839,14 @@
       },
       "label": "reclined with left arm supported",
       "quality": {
-        "edge_length_ratio_p001": 0.403186,
-        "edge_length_ratio_p99": 1.312125,
+        "edge_length_ratio_p001": 0.434669,
+        "edge_length_ratio_p99": 1.200995,
         "max_joint_rotation_deg": 67,
-        "triangle_area_ratio_p01": 0.570323,
-        "triangle_area_ratio_p99": 1.368842
+        "triangle_area_ratio_p01": 0.677139,
+        "triangle_area_ratio_p99": 1.255497
       },
       "support_id": "tattoo-chair-left-armrest-v1",
-      "surface_sha256": "58d8bcb743d758466cbeec16bb15375c49788ea8c5d451b4e7246f2662921f33"
+      "surface_sha256": "afaa266d54f4664fb04beb1e3523e9d41e847fd6f23bd3293b4bd1472edaeb6e"
     },
     "reclined-left-arm-supported-relaxed": {
       "body_rotation_xyzw": [

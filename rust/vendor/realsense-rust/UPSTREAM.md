@@ -12,3 +12,4 @@ constant, and `Context::with_settings`. The overhead owner uses
 method. Enabling it directly requires librealsense2 SDK 2.58.4 or newer.
 `AUTHORS.md` has its trailing blank line removed to pass the repository
 whitespace check.
+The upstream inline unit tests are left out.

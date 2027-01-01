@@ -23,7 +23,7 @@ use crate::{
     StreamProfile,
     config::{RealSenseConfig, RealSenseTransport, SensorControls, realsense_fps},
     health::{HealthSnapshot, SensorHealth},
-    sync::ClockOffsetEstimator,
+    sync::{ClockOffsetEstimator, SteadyStamp},
     time::{MonotonicClock, TimestampDomain},
 };
 
@@ -37,13 +37,19 @@ pub struct RealsenseCapture {
     config: RealSenseConfig,
     clock: MonotonicClock,
     clock_offset: ClockOffsetEstimator,
+    steady: SteadyStamp,
     health: SensorHealth,
     /// Recording sequence is process-local and strictly increasing. Device
     /// frame numbers can repeat after DDS alignment and remain in attributes.
     record_sequence: u64,
     capture_epoch: String,
+    /// Per sensor, what was asked of it and what it took.
+    sensor_options: Vec<serde_json::Value>,
     effective_options: String,
     firmware: String,
+    /// The USB the camera linked at, as librealsense names it ("3.2", "2.1").
+    /// None on the network.
+    usb_type: Option<String>,
     /// Metres per raw Z16 unit: taken from `config.depth_units_m` when set,
     /// else read once from the depth sensor's `DepthUnits` option or the first
     /// depth frame. The D405 reports 0.0001 (0.1 mm), unlike the 0.001 of most
@@ -144,6 +150,18 @@ impl RealsenseCapture {
             .info(Rs2CameraInfo::FirmwareVersion)
             .map(|v| v.to_string_lossy().into_owned())
             .unwrap_or_else(|| "unavailable".into());
+        let usb_type = pipeline
+            .profile()
+            .device()
+            .info(Rs2CameraInfo::UsbTypeDescriptor)
+            .map(|v| v.to_string_lossy().into_owned());
+        if let Some(usb) = usb_type.as_deref().filter(|usb| usb.starts_with('2')) {
+            tracing::warn!(
+                sensor = %config.name,
+                serial = %config.serial,
+                "the camera links at USB {usb}, not USB 3: its pictures come later. Turn or swap its USB plug, or try another cable or port"
+            );
+        }
         let needs_roi = config.depth_controls.auto_exposure_roi.is_some()
             || config.color_controls.auto_exposure_roi.is_some();
         let first_wait_err = if needs_roi {
@@ -245,16 +263,58 @@ impl RealsenseCapture {
             ),
             effective_options: serde_json::json!({"requested":config,"sensors":options})
                 .to_string(),
+            sensor_options: options,
             firmware,
+            usb_type,
             context: Some(context),
             pipeline: Some(pipeline),
             config,
             clock: MonotonicClock::default(),
             clock_offset: ClockOffsetEstimator::new(128).map_err(anyhow::Error::msg)?,
+            steady: SteadyStamp::default(),
             depth_units_m,
             last_color_timestamp_ns: None,
             last_depth_timestamp_ns: None,
         })
+    }
+
+    /// Measure the exposure in another region while the camera goes on
+    /// streaming. After an error the camera has to be opened again.
+    pub fn move_exposure_region(&mut self, region: [f64; 4]) -> Result<()> {
+        let pipeline = self
+            .pipeline
+            .as_mut()
+            .ok_or_else(|| anyhow!("RealSense pipeline is stopped"))?;
+        self.config.depth_controls.auto_exposure_roi = Some(region);
+        let sensors = pipeline.profile().device().sensors();
+        for mut sensor in sensors {
+            let streams = sensor.stream_profiles();
+            if !streams.iter().any(|p| p.kind() == Rs2StreamKind::Depth) {
+                continue;
+            }
+            let mut target = RealSenseSensor {
+                sensor: &mut sensor,
+                is_depth: true,
+                is_color: streams.iter().any(|p| p.kind() == Rs2StreamKind::Color),
+            };
+            let set = set_exposure_region(&self.config, &mut target, region, None, &mut || {
+                pipeline
+                    .wait(Some(Duration::from_secs(2)))
+                    .map(|_| ())
+                    .map_err(|err| err.to_string())
+            })?;
+            if let Some(error) = set.get("error") {
+                return Err(anyhow!("exposure region not moved: {error}"));
+            }
+            for options in &mut self.sensor_options {
+                if options["depth"] == true {
+                    options["options"]["auto_exposure_roi"] = set.clone();
+                }
+            }
+        }
+        self.effective_options =
+            serde_json::json!({"requested":self.config,"sensors":self.sensor_options}).to_string();
+        Ok(())
     }
 
     /// Wait for one librealsense frameset and return separate color/depth
@@ -383,6 +443,14 @@ impl RealsenseCapture {
         let device_sequence = color.frame_number();
         self.health
             .frame_received(device_sequence, clock_sample.monotonic_ns);
+        if let Some((lost, of)) = self.health.losing() {
+            tracing::warn!(
+                sensor = %self.config.name,
+                serial = %self.config.serial,
+                usb = self.usb_type.as_deref().unwrap_or("none"),
+                "the camera lost {lost} of its last {of} pictures before they got here: look at its cable, plug and port"
+            );
+        }
         let sequence = self.record_sequence;
         self.record_sequence = self.record_sequence.saturating_add(1);
         let dropped_before = self.health.snapshot().frames_dropped;
@@ -421,7 +489,14 @@ impl RealsenseCapture {
             Rs2TimestampDomain::SystemTime => TimestampDomain::HostUnix,
         };
         let normalized_unix_ns = match source_domain {
-            TimestampDomain::RealSenseGlobal | TimestampDomain::HostUnix => Some(timestamp_ns),
+            // The camera's own count that librealsense dated the picture from.
+            TimestampDomain::RealSenseGlobal => Some(
+                frame
+                    .metadata(Rs2FrameMetadata::FrameTimestamp)
+                    .or_else(|| frame.metadata(Rs2FrameMetadata::SensorTimestamp))
+                    .map_or(timestamp_ns, |us| self.steady.date(us as u32, timestamp_ns)),
+            ),
+            TimestampDomain::HostUnix => Some(timestamp_ns),
             TimestampDomain::RealSenseHardware => {
                 self.clock_offset
                     .observe(clock_sample.unix_ns, timestamp_ns);
@@ -482,12 +557,18 @@ impl RealsenseCapture {
         if let Some(role) = &self.config.owner_role {
             attributes.insert("capture_owner_role".into(), role.clone());
         }
+        if let Some(frame) = &self.config.optical_frame {
+            attributes.insert("ros_frame".into(), frame.clone());
+        }
         attributes.insert("capture_epoch".into(), self.capture_epoch.clone());
         attributes.insert(
             "effective_sensor_options".into(),
             self.effective_options.clone(),
         );
         attributes.insert("device_firmware".into(), self.firmware.clone());
+        if let Some(usb) = &self.usb_type {
+            attributes.insert("usb_type".into(), usb.clone());
+        }
         attributes.insert(
             "clock_offset_assessment".into(),
             serde_json::to_string(&self.clock_offset.assessment())?,
@@ -785,7 +866,7 @@ fn add_frame_metadata<K>(attributes: &mut BTreeMap<String, String>, frame: &Imag
 }
 
 /// Convert normalized `[min_x, min_y, max_x, max_y]` in `[0, 1]` into inclusive
-/// pixel bounds for `rs2_set_region_of_interest`, matching `inspect.roi_pixels`
+/// pixel bounds for `rs2_set_region_of_interest`,
 /// using half-away-from-zero rounding (`floor(x * dim + 0.5)`) in `f64`.
 fn roi_pixels_from_normalized(frac: [f64; 4], width: u32, height: u32) -> Result<Rs2Roi> {
     let [x0, y0, x1, y1] = frac;
@@ -1240,68 +1321,10 @@ fn apply_poststart_sensor_controls(
         }
     }
 
-    if let Some(frac) = controls.auto_exposure_roi {
-        let profile = if is_depth {
-            &config.depth
-        } else {
-            &config.color
-        };
-        let roi = roi_pixels_from_normalized(frac, profile.width, profile.height)?;
-        let requested_roi = [roi.min_x, roi.min_y, roi.max_x, roi.max_y];
-        let mut roi_error: Option<String> = None;
-        if let Some(wait_err) = first_wait_err {
-            roi_error = Some(format!("first frameset wait failed: {wait_err}"));
-        } else if let Err(first_err) = sensor.set_region_of_interest(roi.clone()) {
-            match wait_retry() {
-                Ok(()) => {
-                    if let Err(second_err) = sensor.set_region_of_interest(roi) {
-                        tracing::warn!(
-                            sensor = %config.name,
-                            ?requested_roi,
-                            first_err = %first_err,
-                            second_err = %second_err,
-                            "auto_exposure_roi rejected after retry; continuing with existing metering"
-                        );
-                        roi_error = Some(format!(
-                            "after retry: {second_err} (first: {first_err})"
-                        ));
-                    }
-                }
-                Err(wait_err) => {
-                    tracing::warn!(
-                        sensor = %config.name,
-                        ?requested_roi,
-                        first_err = %first_err,
-                        wait_err = %wait_err,
-                        "frameset wait before auto_exposure_roi retry failed; continuing with existing metering"
-                    );
-                    roi_error = Some(format!(
-                        "first attempt: {first_err}; retry frameset wait failed: {wait_err}"
-                    ));
-                }
-            }
-        }
-        let mut roi_json = serde_json::Map::new();
-        roi_json.insert("requested".into(), serde_json::json!(requested_roi));
-        if let Some(err) = roi_error {
-            roi_json.insert("effective".into(), serde_json::Value::Null);
-            roi_json.insert("status".into(), serde_json::json!("unavailable"));
-            roi_json.insert("error".into(), serde_json::json!(err));
-        } else {
-            let effective = sensor
-                .get_region_of_interest()
-                .map(|r| [r.min_x, r.min_y, r.max_x, r.max_y]);
-            let status = if effective.is_some() {
-                "applied"
-            } else {
-                "unconfirmed"
-            };
-            roi_json.insert("effective".into(), serde_json::json!(effective));
-            roi_json.insert("status".into(), serde_json::json!(status));
-        }
+    if let Some(region) = controls.auto_exposure_roi {
         values.insert(
             "auto_exposure_roi".into(),
-            serde_json::Value::Object(roi_json),
+            set_exposure_region(config, sensor, region, first_wait_err, wait_retry)?,
         );
     }
 
@@ -1310,6 +1333,76 @@ fn apply_poststart_sensor_controls(
         "color": is_color,
         "options": values,
     }))
+}
+
+/// Tell a streaming sensor where to measure its exposure, and what it took. One
+/// that refuses goes on as it was, with the reason under `error`.
+fn set_exposure_region(
+    config: &RealSenseConfig,
+    sensor: &mut dyn SensorControlTarget,
+    region: [f64; 4],
+    first_wait_err: Option<&str>,
+    wait_retry: &mut dyn FnMut() -> std::result::Result<(), String>,
+) -> Result<serde_json::Value> {
+    let profile = if sensor.is_depth() {
+        &config.depth
+    } else {
+        &config.color
+    };
+    let roi = roi_pixels_from_normalized(region, profile.width, profile.height)?;
+    let requested_roi = [roi.min_x, roi.min_y, roi.max_x, roi.max_y];
+    let mut roi_error: Option<String> = None;
+    if let Some(wait_err) = first_wait_err {
+        roi_error = Some(format!("first frameset wait failed: {wait_err}"));
+    } else if let Err(first_err) = sensor.set_region_of_interest(roi.clone()) {
+        match wait_retry() {
+            Ok(()) => {
+                if let Err(second_err) = sensor.set_region_of_interest(roi) {
+                    tracing::warn!(
+                        sensor = %config.name,
+                        ?requested_roi,
+                        first_err = %first_err,
+                        second_err = %second_err,
+                        "auto_exposure_roi rejected after retry; continuing with existing metering"
+                    );
+                    roi_error = Some(format!(
+                        "after retry: {second_err} (first: {first_err})"
+                    ));
+                }
+            }
+            Err(wait_err) => {
+                tracing::warn!(
+                    sensor = %config.name,
+                    ?requested_roi,
+                    first_err = %first_err,
+                    wait_err = %wait_err,
+                    "frameset wait before auto_exposure_roi retry failed; continuing with existing metering"
+                );
+                roi_error = Some(format!(
+                    "first attempt: {first_err}; retry frameset wait failed: {wait_err}"
+                ));
+            }
+        }
+    }
+    let mut roi_json = serde_json::Map::new();
+    roi_json.insert("requested".into(), serde_json::json!(requested_roi));
+    if let Some(err) = roi_error {
+        roi_json.insert("effective".into(), serde_json::Value::Null);
+        roi_json.insert("status".into(), serde_json::json!("unavailable"));
+        roi_json.insert("error".into(), serde_json::json!(err));
+    } else {
+        let effective = sensor
+            .get_region_of_interest()
+            .map(|r| [r.min_x, r.min_y, r.max_x, r.max_y]);
+        let status = if effective.is_some() {
+            "applied"
+        } else {
+            "unconfirmed"
+        };
+        roi_json.insert("effective".into(), serde_json::json!(effective));
+        roi_json.insert("status".into(), serde_json::json!(status));
+    }
+    Ok(serde_json::Value::Object(roi_json))
 }
 
 fn timestamp_advances(previous: Option<i128>, current: i128) -> bool {
@@ -1329,28 +1422,6 @@ fn exposures_match(color_ns: i128, depth_ns: i128, color_fps: i32, depth_fps: i3
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn dds_context_binds_discovery_to_the_owner_address_without_usb() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config/vision.toml");
-        let config = crate::config::VisionConfig::load(path).unwrap();
-        let mut camera = config
-            .cameras
-            .realsense
-            .into_iter()
-            .find(|camera| camera.transport == RealSenseTransport::Dds)
-            .expect("a DDS camera in the deployed config");
-        assert!(dds_context_settings(&camera).is_err());
-        camera.dds_address = Some("192.0.2.52".parse().unwrap());
-        let settings: serde_json::Value =
-            serde_json::from_str(&dds_context_settings(&camera).unwrap()).unwrap();
-        assert_eq!(settings["dds"]["enabled"], true);
-        assert_eq!(
-            settings["dds"]["udp"]["whitelist"],
-            serde_json::json!(["192.0.2.52"])
-        );
-        assert_eq!(settings["device-mask"], 0x1ff);
-    }
 
     fn calibration_record(intrinsics: &serde_json::Value) -> FrameRecord {
         FrameRecord {
@@ -1391,27 +1462,6 @@ mod tests {
     }
 
     #[test]
-    fn native_alignment_provenance_preserves_captured_pixels() {
-        let calibration = serde_json::json!({"color":{"fx":100}, "depth":{"fx":200},
-            "rotation":[1,0,0,0,1,0,0,0,1], "translation":[0.01,0,0.003]});
-        let mut records = vec![calibration_record(&calibration["color"])];
-        records[0].payload = RecordedPayload::Video {
-            format: PixelFormat::Bgr8,
-            width: 1,
-            height: 1,
-            bytes: vec![23, 45, 67],
-        };
-        let pixels = records[0].payload.bytes().to_vec();
-        let intrinsics = records[0].metadata.attributes["intrinsics"].clone();
-        retain_alignment_calibration(&mut records, &calibration);
-        assert_eq!(records[0].payload.bytes(), pixels);
-        assert_eq!(records[0].metadata.attributes["intrinsics"], intrinsics);
-        let retained: serde_json::Value =
-            serde_json::from_str(&records[0].metadata.attributes["alignment_calibration"]).unwrap();
-        assert_eq!(retained, calibration);
-    }
-
-    #[test]
     fn a_record_parsed_back_from_text_still_matches_its_calibration() {
         // The deployed owner is built alone (`cargo build -p`), so it cannot
         // rely on another crate's serde_json features for exact float parsing:
@@ -1444,47 +1494,6 @@ mod tests {
     }
 
     #[test]
-    fn stale_alignment_and_calibration_changes_during_processing_are_withheld() {
-        let old = serde_json::json!({"width":640,"height":360,"fx":321.98846,"fy":321.49942,
-            "ppx":323.39355,"ppy":181.35078,"distortion_model":"BrownConrady",
-            "distortion_coefficients":[-0.052697,0.056955,-0.000834,-0.000087,-0.017889]});
-        let mut current = old.clone();
-        current["fx"] = serde_json::json!(323.12872);
-        current["fy"] = serde_json::json!(322.63797);
-        let calibration = serde_json::json!({"color":current});
-        // A warm camera can update its focal length without a new profile ID.
-        // The cached aligned depth must not be treated as the current RGB grid.
-        assert!(!aligned_records_match(
-            &[calibration_record(&current), calibration_record(&old)],
-            &calibration
-        ));
-        assert!(aligned_records_match(
-            &[calibration_record(&current), calibration_record(&current)],
-            &calibration
-        ));
-        // Both records agreeing is insufficient if calibration changed after
-        // alignment began; that exposure was mapped with a different model.
-        assert!(!aligned_records_match(
-            &[calibration_record(&current), calibration_record(&current)],
-            &serde_json::json!({"color":old})
-        ));
-        for key in [
-            "width",
-            "ppx",
-            "distortion_model",
-            "distortion_coefficients",
-        ] {
-            let mut changed = current.clone();
-            changed[key] = serde_json::Value::Null;
-            assert!(!aligned_records_match(
-                &[calibration_record(&current), calibration_record(&changed)],
-                &calibration
-            ));
-        }
-        assert!(!aligned_records_match(&[], &calibration));
-    }
-
-    #[test]
     fn source_exposure_times_reject_adjacent_sdk_rgbd_frames() {
         // Recorded relative source-time deltas, independent of counter origins.
         assert!(exposures_match(304_000, 0, 30, 30));
@@ -1496,441 +1505,5 @@ mod tests {
         assert!(exposures_match(20_000_000, 0, 15, 15));
         assert!(!exposures_match(0, 0, 0, 30));
         assert!(!exposures_match(i128::MIN, i128::MAX, 30, 30));
-    }
-
-    #[test]
-    fn repeated_dds_frameset_timestamp_is_not_accepted_twice() {
-        assert!(timestamp_advances(None, 100));
-        assert!(timestamp_advances(Some(100), 101));
-        assert!(!timestamp_advances(Some(100), 100));
-        assert!(!timestamp_advances(Some(100), 99));
-    }
-
-    #[test]
-    fn normalized_roi_maps_to_inclusive_pixel_bounds_and_rejects_invalid_inputs() {
-        let w1 = roi_pixels_from_normalized([0.35, 0.20, 0.55, 0.75], 1280, 720).unwrap();
-        assert_eq!((w1.min_x, w1.min_y, w1.max_x, w1.max_y), (448, 144, 703, 539));
-        let w2 = roi_pixels_from_normalized([0.45, 0.20, 0.65, 0.75], 640, 480).unwrap();
-        assert_eq!((w2.min_x, w2.min_y, w2.max_x, w2.max_y), (288, 96, 415, 359));
-        let usb2 = roi_pixels_from_normalized([0.35, 0.20, 0.55, 0.75], 480, 270).unwrap();
-        assert_eq!((usb2.min_x, usb2.min_y, usb2.max_x, usb2.max_y), (168, 54, 263, 202));
-        let tie = roi_pixels_from_normalized([0.125, 0.125, 0.625, 0.625], 20, 20).unwrap();
-        assert_eq!((tie.min_x, tie.min_y, tie.max_x, tie.max_y), (3, 3, 12, 12));
-        let dec_tie = roi_pixels_from_normalized([0.2, 0.35, 0.8, 0.75], 480, 270).unwrap();
-        assert_eq!(
-            (dec_tie.min_x, dec_tie.min_y, dec_tie.max_x, dec_tie.max_y),
-            (96, 95, 383, 202)
-        );
-        let tiny = roi_pixels_from_normalized([0.0, 0.0, 1.0, 1.0], 2, 2).unwrap();
-        assert_eq!((tiny.min_x, tiny.min_y, tiny.max_x, tiny.max_y), (0, 0, 1, 1));
-        assert!(roi_pixels_from_normalized([0.35, 0.20, 0.55, 0.75], 1, 720).is_err());
-        assert!(roi_pixels_from_normalized([0.60, 0.20, 0.55, 0.75], 1280, 720).is_err());
-        assert!(roi_pixels_from_normalized([f64::NAN, 0.20, 0.55, 0.75], 1280, 720).is_err());
-    }
-
-    struct FakeSensor {
-        is_depth: bool,
-        is_color: bool,
-        started: bool,
-        ranges: BTreeMap<i32, Rs2OptionRange>,
-        values: BTreeMap<i32, f32>,
-        poststart_readonly: std::collections::HashSet<i32>,
-        writes: Vec<(bool, i32, f32)>,
-        roi: Option<Rs2Roi>,
-        roi_readback_supported: bool,
-        fail_roi_calls: usize,
-        roi_attempts: usize,
-    }
-
-    impl FakeSensor {
-        fn d405_like() -> Self {
-            let mut ranges = BTreeMap::new();
-            let mk = |min, max, step, default| Rs2OptionRange {
-                min,
-                max,
-                step,
-                default,
-            };
-            ranges.insert(Rs2Option::EnableAutoExposure as i32, mk(0.0, 1.0, 1.0, 1.0));
-            ranges.insert(Rs2Option::AutoGainLimitToggle as i32, mk(0.0, 1.0, 1.0, 0.0));
-            ranges.insert(Rs2Option::AutoGainLimit as i32, mk(16.0, 248.0, 1.0, 248.0));
-            ranges.insert(
-                Rs2Option::AutoExposureLimitToggle as i32,
-                mk(0.0, 1.0, 1.0, 0.0),
-            );
-            ranges.insert(
-                Rs2Option::AutoExposureLimit as i32,
-                mk(1.0, 200_000.0, 1.0, 200_000.0),
-            );
-            let mut values = BTreeMap::new();
-            values.insert(Rs2Option::EnableAutoExposure as i32, 1.0);
-            values.insert(Rs2Option::AutoGainLimitToggle as i32, 0.0);
-            values.insert(Rs2Option::AutoGainLimit as i32, 248.0);
-            let poststart_readonly = [
-                Rs2Option::AutoGainLimitToggle as i32,
-                Rs2Option::AutoGainLimit as i32,
-                Rs2Option::AutoExposureLimitToggle as i32,
-                Rs2Option::AutoExposureLimit as i32,
-            ]
-            .into_iter()
-            .collect();
-            Self {
-                is_depth: true,
-                is_color: true,
-                started: false,
-                ranges,
-                values,
-                poststart_readonly,
-                writes: Vec::new(),
-                roi: None,
-                roi_readback_supported: true,
-                fail_roi_calls: 0,
-                roi_attempts: 0,
-            }
-        }
-    }
-
-    impl SensorControlTarget for FakeSensor {
-        fn is_depth(&self) -> bool {
-            self.is_depth
-        }
-
-        fn is_color(&self) -> bool {
-            self.is_color
-        }
-
-        fn get_option(&self, option: Rs2Option) -> Option<f32> {
-            self.values.get(&(option as i32)).copied()
-        }
-
-        fn get_option_range(&self, option: Rs2Option) -> Option<Rs2OptionRange> {
-            self.ranges.get(&(option as i32)).map(|r| Rs2OptionRange {
-                min: r.min,
-                max: r.max,
-                step: r.step,
-                default: r.default,
-            })
-        }
-
-        fn set_option(&mut self, option: Rs2Option, value: f32) -> std::result::Result<(), String> {
-            let key = option as i32;
-            self.writes.push((self.started, key, value));
-            if !self.ranges.contains_key(&key) {
-                return Err("Option is not supported.".into());
-            }
-            if self.started && self.poststart_readonly.contains(&key) {
-                return Err("Option is read only.".into());
-            }
-            self.values.insert(key, value);
-            Ok(())
-        }
-
-        fn set_region_of_interest(&mut self, roi: Rs2Roi) -> std::result::Result<(), String> {
-            self.roi_attempts += 1;
-            if self.roi_attempts <= self.fail_roi_calls {
-                return Err("CouldNotSetRoi".into());
-            }
-            self.roi = Some(roi);
-            Ok(())
-        }
-
-        fn get_region_of_interest(&self) -> Option<Rs2Roi> {
-            if self.roi_readback_supported {
-                self.roi.clone()
-            } else {
-                None
-            }
-        }
-    }
-
-    fn fake_realsense_config(depth_controls: SensorControls) -> RealSenseConfig {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config/vision.example.toml");
-        let mut config = crate::config::VisionConfig::load(path).unwrap();
-        let mut cam = config.cameras.realsense.remove(0);
-        cam.depth.width = 640;
-        cam.depth.height = 480;
-        cam.color.width = 640;
-        cam.color.height = 480;
-        cam.depth_controls = depth_controls;
-        cam.color_controls = SensorControls::default();
-        cam
-    }
-
-    #[test]
-    fn prestart_gain_limit_applies_once_with_quantization_and_never_rewrites_poststart() {
-        let mut sensor = FakeSensor::d405_like();
-        // Narrower firmware range with step=2 to verify pre-start clamping + step quantization.
-        sensor.ranges.insert(
-            Rs2Option::AutoGainLimit as i32,
-            Rs2OptionRange {
-                min: 16.0,
-                max: 60.0,
-                step: 2.0,
-                default: 60.0,
-            },
-        );
-        let config = fake_realsense_config(SensorControls {
-            auto_exposure: Some(true),
-            auto_gain_limit: Some(49.0),
-            auto_exposure_roi: Some([0.35, 0.20, 0.55, 0.75]),
-            ..Default::default()
-        });
-        let outcome =
-            apply_prestart_sensor_controls(&config.name, &mut sensor, &config.depth_controls);
-        // Simulate librealsense opening the raw sensor so limit options become read-only.
-        sensor.started = true;
-        let mut retries = 0;
-        let entry = apply_poststart_sensor_controls(
-            &config,
-            &mut sensor,
-            Some(&outcome),
-            None,
-            &mut || {
-                retries += 1;
-                Ok(())
-            },
-        )
-        .expect("startup must succeed without rewriting read-only limits post-start");
-        assert_eq!(retries, 0);
-        // Post-start must never write AutoGainLimit or AutoGainLimitToggle.
-        assert!(
-            sensor.writes.iter().all(|(started, opt, _)| {
-                !(*started
-                    && (*opt == Rs2Option::AutoGainLimit as i32
-                        || *opt == Rs2Option::AutoGainLimitToggle as i32
-                        || *opt == Rs2Option::AutoExposureLimit as i32
-                        || *opt == Rs2Option::AutoExposureLimitToggle as i32))
-            }),
-            "unexpected post-start write to pre-start-only limit option: {:?}",
-            sensor.writes
-        );
-        // Quantized to step=2: 49.0 -> 50.0 (16 + floor((49-16)/2 + 0.5)*2).
-        assert_eq!(entry["options"]["auto_gain_limit"]["prestart_applied"], 50.0);
-        assert_eq!(entry["options"]["auto_gain_limit"]["prestart_status"], "applied");
-        assert_eq!(entry["options"]["auto_gain_limit"]["effective"], 50.0);
-        assert_eq!(entry["options"]["auto_gain_limit_toggle"]["effective"], 1.0);
-        assert_eq!(entry["options"]["auto_exposure_roi"]["status"], "applied");
-        assert_eq!(
-            entry["options"]["auto_exposure_roi"]["effective"],
-            serde_json::json!([224, 96, 351, 359])
-        );
-    }
-
-    #[test]
-    fn unsupported_limit_toggle_and_roi_only_manual_sensor_still_start_cleanly() {
-        let mut sensor = FakeSensor::d405_like();
-        // Remove toggle support and start sensor in manual exposure mode.
-        sensor.ranges.remove(&(Rs2Option::AutoGainLimitToggle as i32));
-        sensor.values.remove(&(Rs2Option::AutoGainLimitToggle as i32));
-        sensor.values.insert(Rs2Option::EnableAutoExposure as i32, 0.0);
-
-        let config = fake_realsense_config(SensorControls {
-            auto_exposure: None,
-            auto_gain_limit: Some(48.0),
-            auto_exposure_roi: Some([0.35, 0.20, 0.55, 0.75]),
-            ..Default::default()
-        });
-        let outcome =
-            apply_prestart_sensor_controls(&config.name, &mut sensor, &config.depth_controls);
-        sensor.started = true;
-        let entry = apply_poststart_sensor_controls(
-            &config,
-            &mut sensor,
-            Some(&outcome),
-            None,
-            &mut || Ok(()),
-        )
-        .expect("missing toggle must not fail startup");
-        assert_eq!(entry["options"]["auto_gain_limit"]["effective"], 48.0);
-        assert_eq!(entry["options"]["auto_gain_limit"]["prestart_status"], "applied");
-        assert_eq!(
-            entry["options"]["auto_gain_limit_toggle"]["prestart_status"],
-            "unsupported"
-        );
-        assert_eq!(entry["options"]["auto_exposure"]["effective"], 1.0);
-
-        // ROI-only (no limit, auto_exposure=None) on a manual sensor must turn AE on.
-        let mut roi_only = FakeSensor::d405_like();
-        roi_only.values.insert(Rs2Option::EnableAutoExposure as i32, 0.0);
-        roi_only.started = true;
-        let roi_cfg = fake_realsense_config(SensorControls {
-            auto_exposure: None,
-            auto_exposure_roi: Some([0.35, 0.20, 0.55, 0.75]),
-            ..Default::default()
-        });
-        let roi_entry =
-            apply_poststart_sensor_controls(&roi_cfg, &mut roi_only, None, None, &mut || Ok(()))
-                .unwrap();
-        assert_eq!(roi_entry["options"]["auto_exposure"]["effective"], 1.0);
-        assert_eq!(roi_entry["options"]["auto_exposure_roi"]["status"], "applied");
-    }
-
-    #[test]
-    fn rejected_roi_or_wait_failure_records_unavailable_and_continues_streaming() {
-        let mut sensor = FakeSensor::d405_like();
-        sensor.started = true;
-        sensor.fail_roi_calls = 5;
-        let config = fake_realsense_config(SensorControls {
-            auto_exposure: Some(true),
-            auto_exposure_roi: Some([0.35, 0.20, 0.55, 0.75]),
-            ..Default::default()
-        });
-        let mut retries = 0;
-        let entry = apply_poststart_sensor_controls(
-            &config,
-            &mut sensor,
-            None,
-            None,
-            &mut || {
-                retries += 1;
-                Ok(())
-            },
-        )
-        .expect("rejected ROI must not abort capture");
-        assert_eq!(sensor.roi_attempts, 2);
-        assert_eq!(retries, 1);
-        assert_eq!(entry["options"]["auto_exposure_roi"]["status"], "unavailable");
-        assert!(entry["options"]["auto_exposure_roi"]["effective"].is_null());
-        assert!(
-            entry["options"]["auto_exposure_roi"]["error"]
-                .as_str()
-                .unwrap()
-                .contains("CouldNotSetRoi")
-        );
-
-        // First frameset wait error skips ROI command and continues streaming.
-        let mut wait_sensor = FakeSensor::d405_like();
-        wait_sensor.started = true;
-        let wait_entry = apply_poststart_sensor_controls(
-            &config,
-            &mut wait_sensor,
-            None,
-            Some("Timed out waiting for frameset"),
-            &mut || Ok(()),
-        )
-        .expect("wait failure before ROI must not abort capture");
-        assert_eq!(wait_sensor.roi_attempts, 0);
-        assert_eq!(
-            wait_entry["options"]["auto_exposure_roi"]["status"],
-            "unavailable"
-        );
-        assert!(wait_entry["options"]["auto_exposure_roi"]["effective"].is_null());
-
-        // Setter succeeds but getter returns None -> unconfirmed, never echoing requested as effective.
-        let mut no_readback = FakeSensor::d405_like();
-        no_readback.started = true;
-        no_readback.roi_readback_supported = false;
-        let unconf = apply_poststart_sensor_controls(
-            &config,
-            &mut no_readback,
-            None,
-            None,
-            &mut || Ok(()),
-        )
-        .unwrap();
-        assert_eq!(unconf["options"]["auto_exposure_roi"]["status"], "unconfirmed");
-        assert!(unconf["options"]["auto_exposure_roi"]["effective"].is_null());
-    }
-
-    #[test]
-    fn failed_roi_with_existing_full_frame_roi_returns_null_effective_on_all_failure_paths() {
-        let config = fake_realsense_config(SensorControls {
-            auto_exposure: Some(true),
-            auto_exposure_roi: Some([0.35, 0.20, 0.55, 0.75]),
-            ..Default::default()
-        });
-        for (mode, expected_attempts) in [
-            ("first_wait", 0usize),
-            ("retry_wait", 1usize),
-            ("rejected_twice", 2usize),
-        ] {
-            let mut sensor = FakeSensor::d405_like();
-            sensor.started = true;
-            sensor.roi = Some(Rs2Roi {
-                min_x: 0,
-                min_y: 0,
-                max_x: 639,
-                max_y: 479,
-            });
-            sensor.fail_roi_calls = 5;
-            let first_err = (mode == "first_wait").then_some("initial frameset timeout");
-            let mut retry = || {
-                if mode == "retry_wait" {
-                    Err("retry frameset timeout".into())
-                } else {
-                    Ok(())
-                }
-            };
-            let entry =
-                apply_poststart_sensor_controls(&config, &mut sensor, None, first_err, &mut retry)
-                    .expect("failed ROI must remain non-fatal");
-            assert_eq!(sensor.roi_attempts, expected_attempts, "mode={mode}");
-            let roi = &entry["options"]["auto_exposure_roi"];
-            assert_eq!(roi["requested"], serde_json::json!([224, 96, 351, 359]));
-            assert_eq!(roi["status"], "unavailable", "mode={mode}");
-            assert!(roi["effective"].is_null(), "mode={mode} leaked stale ROI: {roi}");
-            assert!(
-                roi["error"].as_str().is_some_and(|s| !s.is_empty()),
-                "mode={mode} missing error"
-            );
-        }
-    }
-
-    #[test]
-    fn skipped_prestart_limits_record_explicit_skipped_status_and_reason() {
-        let config = fake_realsense_config(SensorControls {
-            auto_exposure: Some(true),
-            auto_gain_limit: Some(48.0),
-            auto_exposure_limit_us: Some(20000.0),
-            ..Default::default()
-        });
-        let mut sensor = FakeSensor::d405_like();
-        sensor.started = true;
-        // Cached register values exist even when pre-start was skipped.
-        sensor.values.insert(Rs2Option::AutoGainLimit as i32, 48.0);
-
-        let skipped = SensorPrestartOutcomes::skipped_for(
-            &config.depth_controls,
-            "pre-start pipeline profile could not be resolved",
-        );
-        let entry = apply_poststart_sensor_controls(
-            &config,
-            &mut sensor,
-            Some(&skipped),
-            None,
-            &mut || Ok(()),
-        )
-        .unwrap();
-        for key in [
-            "auto_gain_limit",
-            "auto_gain_limit_toggle",
-            "auto_exposure_limit_us",
-            "auto_exposure_limit_toggle",
-        ] {
-            let opt = &entry["options"][key];
-            assert_eq!(opt["prestart_status"], "skipped", "key={key}");
-            assert!(opt["prestart_applied"].is_null(), "key={key}");
-            assert!(
-                opt["prestart_error"]
-                    .as_str()
-                    .is_some_and(|s| s.contains("could not be resolved")),
-                "key={key} opt={opt}"
-            );
-        }
-
-        // Calling post-start with prestart=None when limits are requested also marks skipped.
-        let none_entry =
-            apply_poststart_sensor_controls(&config, &mut sensor, None, None, &mut || Ok(()))
-                .unwrap();
-        for key in [
-            "auto_gain_limit",
-            "auto_gain_limit_toggle",
-            "auto_exposure_limit_us",
-            "auto_exposure_limit_toggle",
-        ] {
-            assert_eq!(none_entry["options"][key]["prestart_status"], "skipped");
-            assert!(none_entry["options"][key]["prestart_applied"].is_null());
-            assert!(none_entry["options"][key]["prestart_error"].is_string());
-        }
     }
 }

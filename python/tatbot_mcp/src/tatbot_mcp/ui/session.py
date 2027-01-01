@@ -4,7 +4,7 @@ Bridges any OpenAI-compatible model endpoint (local llama.cpp Qwen/Inkling/Llama
 cloud API) to a running ``tatbot-mcp`` server over Streamable HTTP:
 - Supports both native MCP 2.x Elicitation (``--approval elicit``) AND standalone daemon
   out-of-band operator approvals (``--approval operator`` at ``/operator/approvals``) so
-  even external MCP clients (Claude, Codex, AGY, voice) trigger the touchscreen modal.
+  even external MCP clients (Claude, Codex, AGY, voice) trigger the kiosk's modal.
 - Captures native MCP ``ImageContent`` returned by ``camera_snapshot`` for inline display
   (and forwards images to multimodal VLMs when ``vision_enabled=True``).
 """
@@ -71,6 +71,28 @@ STATE_NOTE = (
 TOOL_WAIT_TICK_S = 2.0
 STOP_LOST = "The stop did not reach the robot. Press the emergency stop."
 _TYPED_STATE_TAG = re.compile(rf"<\s*/?\s*{STATE_TAG}\b[^>]*>?", re.IGNORECASE)
+
+
+_NO_ANSWER = "unknown: the robot does not answer"
+_SOFTWARE_OFF = "not read: the arm's software is off"
+
+
+def _as_read(state: dict[str, Any]) -> dict[str, Any]:
+    """The robot's state for the model. With the arm's software off nothing reads the emergency stop, the latch or the
+    controller, and with the robot not answering nothing is read at all: their fields hold defaults, and the chat told a
+    visitor that the stop was OK (2026-12-31). A value something did read stays."""
+    arm = state.get("arm")
+    if not isinstance(arm, dict):
+        return state
+    if state.get("reachable") is False:
+        unread = dict.fromkeys(("stack_up", "estop_ok", "latched", "latch_reason", "controller_error", "landed"), _NO_ANSWER)
+    elif arm.get("stack_up") is False:
+        unread = {key: _SOFTWARE_OFF for key in ("latched", "controller_error") if arm.get(key) is not True}
+        if arm.get("estop_ok") is True:
+            unread["estop_ok"] = f"{_SOFTWARE_OFF}, so it may be pressed or not"
+    else:
+        return state
+    return {**state, "arm": {**arm, **unread}}
 
 
 def _arm_stopped(live: dict[str, Any]) -> bool:
@@ -241,6 +263,7 @@ class KioskSession:
     model: str = "qwen4-35b-a3b"
     api_key: str = "not-needed"
     vision_enabled: bool = False
+    turn_guard_enabled: bool = True
     max_tool_rounds: int = 8
     timeout_s: float = 120.0
     completer: ChatCompleter | None = None
@@ -249,9 +272,13 @@ class KioskSession:
     stream: bool = False
     # More of the robot's state than the MCP server holds, for each visitor message: the kiosk's limb watch's (the
     # scene reads it off the fleet bus).
-    state_extras: Callable[[], dict[str, Any]] | None = None
-    # Whether the screen's switch says the robot works on a practice part and not on a person.
+    state_extras: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+    # Whether the place on the screen is a practice part, and not a part of a person.
     on_practice: Callable[[], bool] = lambda: False
+    # Told the place `choose_place` chose, for the screen to go there.
+    on_place: Callable[[str], None] = lambda _place: None
+    # Told the part a visitor asks to scan, whatever then keeps it from starting: that is put right on this part.
+    on_scan: Callable[[str], None] = lambda _site: None
     messages: list[dict[str, Any]] = field(default_factory=list)
     pending_approvals: dict[str, PendingApproval] = field(default_factory=dict)
     snapshots: dict[str, tuple[str, bytes]] = field(default_factory=dict)
@@ -262,6 +289,7 @@ class KioskSession:
     _guide: str = ""
     _oa_tools: list[dict[str, Any]] = field(default_factory=list)
     _catalog_titles: dict[str, str] = field(default_factory=dict, init=False)
+    _designs_told: set[str] = field(default_factory=set, init=False)   # every design the tools named in this conversation
     _chat_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _chat_generation: int = field(default=0, init=False)
     _guard: TurnGuard = field(default_factory=lambda: TurnGuard(None), init=False)
@@ -350,8 +378,9 @@ class KioskSession:
     def reset_chat(self) -> None:
         self._chat_generation += 1
         self._catalog_titles.clear()
+        self._designs_told.clear()
         self._asides.clear()
-        self._guard.request = None   # the next visitor's "right" answers no question of this one's
+        self._guard.forget(ran=True)   # the next visitor's "right" answers no question of this one's
         self.messages = [{"role": "system", "content": self._system_prompt()}] if self._guide else []
 
     async def overhead_snapshot(self) -> tuple[int, dict[str, Any]]:
@@ -370,6 +399,16 @@ class KioskSession:
             "width": meta["width"], "height": meta["height"], "src": f"data:{image[0]};base64,{image[1]}",
         }
 
+    async def choose_spot(self, at_mm: tuple[float, float] | None) -> dict[str, Any]:
+        """Put the next drawing or scan at a point of the limb, or back in the middle (``POST /operator/spot``)."""
+        body = {} if at_mm is None else {"at_mm": [round(v, 1) for v in at_mm]}
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.post(f"{self._operator_base_url()}/operator/spot", json=body)
+            return dict(resp.json())
+        except (httpx.HTTPError, ValueError):
+            return {"ok": False, "message": "The kiosk could not reach the robot's service."}
+
     async def ultrasound_scan(self, action: str, site_id: str | None = None) -> dict[str, Any]:
         """Start, narrate, or stop a scan through ``POST /operator/ultrasound-scan``."""
         if action not in ("start", "status", "stop"):
@@ -385,18 +424,21 @@ class KioskSession:
             return _scan_failure("The kiosk could not reach the scan service.")
         return _scan_http_result(resp)
 
-    async def stop_now(self) -> dict[str, Any]:
-        """Direct operator stop control calling ``stop_or_land`` over MCP."""
+    async def stop_now(self, land: bool = False, *, only_stop: bool = False) -> dict[str, Any]:
+        """Direct operator stop control calling ``stop_or_land`` over MCP. A landing is answered at rest, 14 s after the
+        press from a latch (2026-12-31); a stop has to be confirmed sooner. ``only_stop`` stops what runs or is about to
+        start and never asks to land an arm at rest."""
+        self._guard.forget()   # "ready" after this takes up no scan
         async def _call() -> dict[str, Any]:
             async with (
                 streamable_http_client(self.mcp_url) as (read, write),
                 self._client_session(read, write) as session,
             ):
                 await session.initialize()
-                res = await session.call_tool("stop_or_land", {})
+                res = await session.call_tool("stop_or_land", {"land": False} if only_stop else {})
                 return extract_structured(res)
 
-        return await asyncio.wait_for(_call(), timeout=8.0)
+        return await asyncio.wait_for(_call(), timeout=40.0 if land else 8.0)
 
     def _client_session(self, read: Any, write: Any) -> ClientSession:
         return ClientSession(read, write, elicitation_callback=self._on_elicit, client_info=KIOSK_CLIENT_INFO)
@@ -499,8 +541,13 @@ class KioskSession:
             ):
                 await session.initialize()
                 await self._ensure_initialized(session)
-                self._guard = self._guard.next_turn(user_text, _scan_sites(self._oa_tools), practice=self.on_practice(),
-                                                    said_stop=says_stop(user_text))
+                if self.turn_guard_enabled:
+                    self._guard = self._guard.next_turn(
+                        user_text, _scan_sites(self._oa_tools), practice=self.on_practice(),
+                        said_stop=says_stop(user_text),
+                    )
+                else:
+                    self._guard = TurnGuard(None, said_stop=says_stop(user_text))
                 live = await self._read_live(session)
                 if _arm_stopped(live):   # the last reading may be older than the release this visitor tells of
                     look = asyncio.ensure_future(self._read_live(session, "fresh"))
@@ -511,14 +558,20 @@ class KioskSession:
                 if self._chat_generation != gen:
                     return
                 if self.state_extras is not None:
-                    live = {**live, **(self.state_extras() or {})}
+                    live = {**live, **(self.state_extras(live) or {})}
+                if self.turn_guard_enabled:
+                    self._guard.palette = dict(live.get("palette") or {})
+                if self._guard.site and not any((live.get(run) or {}).get("status") in ("running", "held")
+                                                for run in ("active_draw", "active_scan", "active_calibrate")):
+                    self.on_scan(self._guard.site)
                 self.messages += self._asides
                 self._asides.clear()
                 self.messages.append(self._visitor_message(user_text, live))
                 async for item in self._run_turn_rounds(session, tool_log, gen):
                     if item["type"] == "_reply":
                         reply = item["reply"]
-                        self._guard.reply(reply)
+                        if self.turn_guard_enabled:
+                            self._guard.reply(reply)
                     else:
                         yield item
                 if self._chat_generation != gen:
@@ -530,8 +583,7 @@ class KioskSession:
                 "type": "reply",
                 "reply": reply,
                 "tool_calls": tool_log,
-                "preview_design": _extract_preview_design(tool_log),
-                "preview_options": _extract_preview_options(tool_log),
+                **self._pictures(tool_log, reply),
                 "snapshot_url": _extract_snapshot_url(tool_log),
                 "live": live,
             }
@@ -547,7 +599,7 @@ class KioskSession:
         stop, hurts = says_stop(user_text), says_it_hurts(user_text)
         if self.sim_context or not (stop or hurts):
             return
-        self._guard.request = None   # a "right" after this answers nothing
+        self._guard.forget()   # a "right" after this answers nothing
         refused = stop and await self._start_nothing_more()
         try:
             async with (
@@ -589,6 +641,18 @@ class KioskSession:
         with suppress(Exception):   # the stop is done; the page's badge can wait for its next look
             reply["live"] = await self._read_live(session)
         yield reply
+
+    def _pictures(self, tool_log: list[dict[str, Any]], reply: str) -> dict[str, Any]:
+        """The pictures shown under a reply: what `make_design` made this turn, else the saved designs the reply names.
+        Asked to pick between two, a visitor has to see them (2026-12-28: two hearts were offered by name alone)."""
+        self._designs_told |= _designs_in(tool_log)
+        design, options = _extract_preview_design(tool_log), _extract_preview_options(tool_log)
+        if not options and not any(item["tool"] == "make_design" for item in tool_log):
+            named = _named_in(reply, self._designs_told)
+            options = named if len(named) > 1 else []
+            if len(named) == 1 and named[0] in _designs_in(tool_log):   # not at each later word on the same drawing
+                design = named[0]
+        return {"preview_design": design, "preview_options": options}
 
     def _stop_reply(self, user_text: str, reply: str, tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         self._asides += [{"role": "user", "content": _TYPED_STATE_TAG.sub("", user_text)}, {"role": "assistant", "content": reply}]
@@ -731,7 +795,7 @@ class KioskSession:
         words = _TYPED_STATE_TAG.sub("", user_text)
         if self.sim_context:
             return {"role": "user", "content": words}
-        return {"role": "user", "content": f"{words}\n\n<{STATE_TAG}>\n{json.dumps(live, sort_keys=True)}\n</{STATE_TAG}>"}
+        return {"role": "user", "content": f"{words}\n\n<{STATE_TAG}>\n{json.dumps(_as_read(live), sort_keys=True)}\n</{STATE_TAG}>"}
 
     async def _ensure_initialized(self, session: ClientSession) -> None:
         if not self._guide:
@@ -783,10 +847,24 @@ class KioskSession:
         live = await self._read_live(session) if motion_request(fn["name"], args) else None
         if self._active_turn_gen is not None and self._chat_generation != self._active_turn_gen:
             raise asyncio.CancelledError
-        denied = self._guard.check(fn["name"], args, live)
+        if self.turn_guard_enabled:
+            denied = self._guard.check(fn["name"], args, live)
+        elif live is not None and self._guard.stopped:
+            denied = {
+                "ok": False,
+                "status": "refused",
+                "guard": "repeat",
+                "message": "No further starts this turn. Check status once if the result is uncertain.",
+                "dispatched": False,
+            }
+        else:
+            denied = None
         res = None if denied else await session.call_tool(fn["name"], args)
         payload = denied if denied else extract_structured(res)
-        self._guard.answered(fn["name"], payload)
+        if self.turn_guard_enabled:
+            self._guard.answered(fn["name"], payload)
+        if fn["name"] == "choose_place" and payload.get("ok"):
+            self.on_place(str(payload["place"]))
         image_block = _extract_first_image(res) if res is not None else None
         snap_url: str | None = None
         if image_block is not None:
@@ -804,11 +882,11 @@ class KioskSession:
         tool_log.append(entry)
         if self._active_turn_gen is not None and self._chat_generation != self._active_turn_gen:
             return entry
-        told = self._sim_observation(entry, tool_log) if self.sim_context == "fast" else payload
+        told = self._sim_observation(entry, tool_log) if self.sim_context == "fast" else _as_read(payload)
         if image_block is not None and not self.vision_enabled:
             # The station's model reads no images: it described a wrist picture it never saw (2026-12-16).
             told = {**payload, "picture": "shown to the person on the kiosk's screen; you cannot see it, so never "
-                                          "describe it: say it is on the screen, and ask them what they see"}
+                                          "describe it or quiz them on it: say it is on the screen"}
         self.messages.append(
             {
                 "role": "tool",
@@ -1051,6 +1129,25 @@ def _extract_preview_options(tool_log: list[dict[str, Any]]) -> list[str]:
             options = [str(name) for name in res.get("options") or []]
             return options if len(options) > 1 else []
     return []
+
+
+def _designs_in(tool_log: list[dict[str, Any]]) -> set[str]:
+    """Every design these tool answers name."""
+    names: set[str] = set()
+    for item in tool_log:
+        res = item.get("result") or {}
+        if item["tool"] == "designs":
+            names |= {str(d["name"]) for d in [*(res.get("designs") or []), res.get("shown") or {}] if d.get("name")}
+        elif item["tool"] == "make_design":
+            names |= {str(name) for name in [*(res.get("options") or []), res.get("design")] if name}
+    return names
+
+
+def _named_in(reply: str, designs: set[str]) -> list[str]:
+    """The designs a reply names, in its own order. One's name may begin another's ("...-heart", "...-heart-2")."""
+    longest_first = "|".join(re.escape(name) for name in sorted(designs, key=len, reverse=True))
+    found = re.findall(rf"(?<![\w-])(?:{longest_first})(?![\w-])", reply) if designs else []
+    return list(dict.fromkeys(found))
 
 
 def _extract_snapshot_url(tool_log: list[dict[str, Any]]) -> str | None:

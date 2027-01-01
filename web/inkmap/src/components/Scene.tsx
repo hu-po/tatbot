@@ -14,9 +14,11 @@ import {
   canonicalTopologyBytes,
   disposeSkinOverlay,
   sha256Hex,
+  vertexOfCorner,
   type BodySpec,
 } from "../core/body.ts";
 import { POSE_CATALOG, poseRecord } from "../core/pose.ts";
+import { bodyFile, poseChunk } from "../core/body-asset.ts";
 import { anchorToPoint, posedFrame, pointToAnchor } from "../core/anchor.ts";
 import { buildDecal } from "../core/decal.ts";
 import { selectionView } from "../core/selection-view.ts";
@@ -26,6 +28,7 @@ import { useSettled } from "../settled.ts";
 import { useUi } from "../ui.ts";
 import { artTexture, renderTexture } from "../core/art-image.ts";
 import type { Placement } from "../core/schema.ts";
+import { BG, MINT, PURPLE, PURPLE_LIGHT, RED, SURFACE } from "../../../shared/palette.ts";
 import { AtlasIndex, parseAtlas, validateExclusionMask, type RegionRef } from "../core/atlas.ts";
 import type { OrbitControls as OrbitControlsImpl } from "three/examples/jsm/controls/OrbitControls.js";
 import type { StudioSetupOverlaySpec } from "../../../shared/studio-scene/contract.ts";
@@ -65,7 +68,7 @@ export function Scene({
       dpr={1}
       frameloop="demand"
     >
-      <color attach="background" args={["#1b1d22"]} />
+      <color attach="background" args={[BG]} />
       {neutralLight
         ? <><ambientLight intensity={1.25} /><directionalLight position={[0, -4, 5]} intensity={0.75} /></>
         : <><hemisphereLight args={["#ffffff", "#3a3f4a", 1.0]} /><directionalLight position={[3, -4, 6]} intensity={1.5} /></>}
@@ -241,7 +244,7 @@ function ShowcaseSiteMarker() {
   return (
     <mesh position={marker.position} quaternion={marker.quaternion} raycast={() => null}>
       <ringGeometry args={[marker.scale * 0.58, marker.scale * 0.7, 40]} />
-      <meshBasicMaterial color="#61e8ff" transparent opacity={0.9} depthTest={false} />
+      <meshBasicMaterial color={MINT} transparent opacity={0.9} depthTest={false} />
     </mesh>
   );
 }
@@ -286,31 +289,18 @@ function Body({ spec, poseId }: { spec: BodySpec; poseId: string }) {
         if (topologySha256 !== spec.topologySha256 || topologySha256 !== POSE_CATALOG.topology_sha256) {
           throw new Error(`body_topology_mismatch: loaded ${topologySha256.slice(0, 12)}…`);
         }
-        if (POSE_CATALOG.rest_asset.path !== spec.path || POSE_CATALOG.pose_asset.path !== spec.posePath) {
-          throw new Error("body_model_unpinned: browser paths differ from the pose catalog");
+        if (POSE_CATALOG.rest_asset.path !== spec.path) {
+          throw new Error("body_model_unpinned: the browser body differs from the pose catalog's");
         }
         const pose = poseRecord(poseId);
         const t1 = performance.now();
-        const [bytes, poseBytes] = await Promise.all([
-          fetch(spec.path).then((response) => response.arrayBuffer()),
-          fetch(spec.posePath).then((response) => response.arrayBuffer()),
-        ]);
+        const [bytes, corners] = await Promise.all([bodyFile(spec.path), poseChunk(poseId, vertexOfCorner(restSkin.geometry))]);
         const t2 = performance.now();
-        const [assetSha256, poseAssetSha256] = await Promise.all([
-          sha256Hex(bytes),
-          sha256Hex(poseBytes),
-        ]);
-        if (
-          assetSha256 !== POSE_CATALOG.rest_asset.sha256
-          || bytes.byteLength !== POSE_CATALOG.rest_asset.size
-          || poseAssetSha256 !== POSE_CATALOG.pose_asset.sha256
-          || poseBytes.byteLength !== POSE_CATALOG.pose_asset.size
-        ) throw new Error("body_asset_hash_mismatch: browser body or pose cache");
-        const poseChunk = poseBytes.slice(pose.byte_offset, pose.byte_offset + pose.byte_length);
-        if (await sha256Hex(poseChunk) !== pose.chunk_sha256) {
-          throw new Error(`body_asset_hash_mismatch: pose ${poseId}`);
+        const assetSha256 = await sha256Hex(bytes);
+        if (assetSha256 !== POSE_CATALOG.rest_asset.sha256 || bytes.byteLength !== POSE_CATALOG.rest_asset.size) {
+          throw new Error("body_asset_hash_mismatch: browser body");
         }
-        const skin = buildPosedSkin(restSkin, poseChunk);
+        const skin = buildPosedSkin(restSkin, corners);
         if (await sha256Hex(canonicalSurfaceBytes(skin.geometry)) !== pose.surface_sha256) {
           throw new Error(`body_rest_surface_mismatch: pose ${poseId}`);
         }
@@ -326,22 +316,18 @@ function Body({ spec, poseId }: { spec: BodySpec; poseId: string }) {
           assetSha256,
           surfaceSha256,
           topologySha256,
-          poseAssetSha256,
           poseId,
           nominalBounds,
         };
-        const [res, exclusionResponse] = await Promise.all([
-          fetch(`bodies/${spec.id}.regions.json`),
-          fetch(POSE_CATALOG.exclusion_asset.path),
+        const [regions, exclusionBytes] = await Promise.all([
+          bodyFile(`bodies/${spec.id}.regions.json`),
+          bodyFile(POSE_CATALOG.exclusion_asset.path),
         ]);
-        if (!res.ok) throw new Error(`body_asset_missing: region atlas HTTP ${res.status}`);
-        if (!exclusionResponse.ok) throw new Error(`body_asset_missing: exclusion mask HTTP ${exclusionResponse.status}`);
-        const exclusionBytes = await exclusionResponse.arrayBuffer();
         if (
           exclusionBytes.byteLength !== POSE_CATALOG.exclusion_asset.size
           || await sha256Hex(exclusionBytes) !== POSE_CATALOG.exclusion_asset.sha256
         ) throw new Error("body_asset_hash_mismatch: upstream exclusion mask");
-        const raw = parseAtlas(await res.json(), restSkin.centroids.length / 3);
+        const raw = parseAtlas(JSON.parse(new TextDecoder().decode(regions)), restSkin.centroids.length / 3);
         if (
           raw.body.model_spec_id !== spec.id
           || raw.body.model_spec_sha256 !== spec.modelSpecSha256
@@ -445,7 +431,7 @@ function AtlasOverlay() {
     const nFaces = src.count / 3;
     for (let f = 0; f < nFaces; f++) {
       const ref = atlas.regionOf(f);
-      const c = ref ? regionColor(ref) : new THREE.Color("#15161a");
+      const c = ref ? regionColor(ref) : new THREE.Color(SURFACE);
       for (let v = 0; v < 3; v++) { colors[9 * f + 3 * v] = c.r; colors[9 * f + 3 * v + 1] = c.g; colors[9 * f + 3 * v + 2] = c.b; }
     }
     return buildSkinOverlay(body.skin.geometry, colors);
@@ -483,7 +469,7 @@ function RegionHighlight() {
   if (!geometry) return null;
   return (
     <mesh geometry={geometry} raycast={() => null}>
-      <meshBasicMaterial color="#5b8cff" transparent opacity={0.5} depthWrite={false} polygonOffset polygonOffsetFactor={-3} polygonOffsetUnits={-3} />
+      <meshBasicMaterial color={PURPLE} transparent opacity={0.5} depthWrite={false} polygonOffset polygonOffsetFactor={-3} polygonOffsetUnits={-3} />
     </mesh>
   );
 }
@@ -529,7 +515,7 @@ function SelectionControls() {
       raycast={() => undefined}
     >
       <bufferGeometry><bufferAttribute attach="attributes-position" args={[rulerEndpoints, 3]} /></bufferGeometry>
-      <lineBasicMaterial color="#ffe071" depthTest={false} />
+      <lineBasicMaterial color={PURPLE_LIGHT} depthTest={false} />
     </lineSegments>
     <Html center position={handlePosition} zIndexRange={[12, 0]}>
       <div className="surface-handles" onPointerDown={event => event.stopPropagation()}>
@@ -579,7 +565,7 @@ function tileTexture([width, height]: readonly [number, number]): THREE.CanvasTe
   canvas.width = 512; canvas.height = Math.round(512 * height / width);
   const ctx = canvas.getContext("2d")!;
   ctx.lineWidth = canvas.width / width;   // 1 mm
-  ctx.strokeStyle = "#61e8ff";
+  ctx.strokeStyle = PURPLE;
   ctx.setLineDash([4 * ctx.lineWidth, 2 * ctx.lineWidth]);
   ctx.strokeRect(ctx.lineWidth / 2, ctx.lineWidth / 2, canvas.width - ctx.lineWidth, canvas.height - ctx.lineWidth);
   const texture = new THREE.CanvasTexture(canvas);
@@ -707,7 +693,7 @@ function Decal({ placement, ghost = false, invalid = false }: { placement: Place
         polygonOffsetUnits={-4}
         roughness={0.9}
         // The handles, ruler and toolbar mark the selection: a tint would misstate the inks while they are judged.
-        emissive={invalid ? "#ff2020" : "#000000"}
+        emissive={invalid ? RED : "#000000"}
         emissiveIntensity={invalid ? 0.6 : 0}
       />}
     </mesh>

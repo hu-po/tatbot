@@ -8,8 +8,8 @@ from collections import Counter
 
 import numpy as np
 
-from tatbot_motion import load_motion, timelaw
-from tatbot_motion.plan import drawing_time_law
+from tatbot_motion import load_motion
+from tatbot_motion.plan import drawing_time_law, polyline_length
 
 
 def drawing_seconds(op, speed, motion):
@@ -17,10 +17,10 @@ def drawing_seconds(op, speed, motion):
     if op.get("closed") and not np.array_equal(points[0], points[-1]):
         points = np.concatenate([points, points[:1]])
     dt = 1 / motion["control_rate_hz"]
-    if timelaw.polyline_length(points) <= 1e-6:
+    if polyline_length(points) <= 1e-6:
         return max(1, round(2 * motion["draw"]["min_ease_s"] / dt)) * dt
-    t, _, _, _ = drawing_time_law(points, min(speed, motion["tip_speed"]["pen_down_max_m_s"]), motion)
-    return len(t) * dt  # the solver dispatches one sample per fixed control tick
+    s, _ = drawing_time_law(points, min(speed, motion["tip_speed"]["pen_down_max_m_s"]), motion)
+    return len(s) * dt  # the solver dispatches one sample per fixed control tick
 
 
 def _workflow_kind(op):

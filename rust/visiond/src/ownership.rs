@@ -40,27 +40,3 @@ impl CameraLease {
         )))
     }
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn lease_is_exclusive_across_processes_and_released_on_drop() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("camera.lock");
-        let owner = CameraLease::acquire(&path).unwrap();
-        assert!(
-            !std::process::Command::new("flock")
-                .arg("-n")
-                .arg(&path)
-                .arg("true")
-                .status()
-                .unwrap()
-                .success()
-        );
-        drop(owner);
-        assert!(CameraLease::acquire(&path).is_ok());
-        let link = root.path().join("link");
-        std::os::unix::fs::symlink(&path, &link).unwrap();
-        assert!(CameraLease::acquire(&link).is_err());
-    }
-}

@@ -1,6 +1,72 @@
 # Release notes
 
-## 2026-12-28 — v0.15.0
+## 2027-01-01: v0.16.0
+
+### One C++ Program Runs the Arm
+
+The Python drawing session is gone. `session` (`ros/tatbot_session/native`)
+takes its place: one C++ program that sets the page up, draws, dips, follows
+the skin, scans, and lands, with no Python in it. `visiond` (Rust) is now the
+only program that opens the overhead and wrist cameras. The planner that writes
+ultrasound scan programs is not part of this repository.
+
+General-purpose code we had written ourselves now comes from established
+libraries: Eigen, OpenCV, Boost, and OpenSSL in C++, `serde` in Rust, and NumPy
+and SciPy in the calibration and ink packages, which are plain Python again.
+The ROS packages shrink by about 78,000 lines.
+
+**What has been tried.** On the real arm the new session has run on silicone
+and a gel block only: touches, page set-ups on a head and a forearm, four small
+marker drawings, and three ultrasound scans. One of the drawings lay 5 to 8 mm
+off, because a wrist camera misread the stickers on a steep side. That is
+repaired, but the repair has been tested on the simulated arm only. No needle
+has been used with it, and it has not run on a person.
+
+### Following the Skin
+
+- Every reading is compared with the page's own set-up, and one picture that
+  shows the sheet or the skin somewhere else is enough to lift the pen.
+- When the overhead and wrist cameras contradict each other, a sheet the
+  overhead sees lying still counts as still.
+- The way home keeps clear of skin that no camera measured.
+- After an emergency stop in a drawing, releasing the button lifts the pen and
+  lands the arm (`session.estop_release` in `stack.yaml`). It never goes on
+  with the drawing.
+
+See [tracking](tracking.md) and `ros/README.md`.
+
+### Calibration Notices What Moved
+
+Overhead calibration finds a camera that has been moved before it plans its
+tour, calibrates square to a palette that leans, and stops its touches when the
+camera or the palette moves.
+
+### The CLI Is Rust
+
+`scripts/tatbot` now runs a native program (`rust/tatbot-cli`) and builds it on
+first use, so a fresh clone needs Cargo. The new `tatbot art line` draws each
+line of a line drawing once, along its middle, for a marker. `tatbot remote`
+and `tatbot track shadow` are gone.
+
+`rust/tatbot-relay` holds the e-stop relay, machine switch, and bench supply
+services in Rust. The `tatbot_machine_supply` package is gone.
+
+### MCP Server
+
+- A visitor can choose where on an arm or a leg a drawing goes.
+- Stops, refusals, and holds are explained in plain words.
+
+### Look and Language
+
+The docs and Inkmap share one palette and set of typefaces
+([brand](brand.md)), and the docs use US English.
+
+### Security
+
+`tiny_http`, `zbus`, and `zvariant` take their advisory fixes, which cleared
+four findings in this repository's dependency audit.
+
+## 2026-12-28: v0.15.0
 
 ### Ultrasound Probe Support in the ROS 2 Stack
 
@@ -50,12 +116,12 @@ e-stop plainly), along with SonoBench evaluation and replay tooling.
 
 - `web/inkgen` adds a local `klein` provider (FLUX.2 [klein] 4B), edit,
   decompose, and skin-preview routes, and Turnstile protection on POST routes.
-- `python/tatbot_art` refines offset fills, inward spirals, and colour-catalog
+- `python/tatbot_art` refines offset fills, inward spirals, and color-catalog
   shading.
 - Press-mode marker datasheets (`uv-paint-stick` and `kasimir-felt-marker`)
   join `config/tools/`.
 
-## 2026-12-08 — v0.14.0
+## 2026-12-08: v0.14.0
 
 ### A Smaller Repository
 
@@ -73,14 +139,14 @@ Drawing stops when the stickers show the skin tilting out of plane.
 
 ### Inks
 
-The ink catalogue gains the twelve-colour Dynamic OG set.
+The ink catalog gains the twelve-color Dynamic OG set.
 
 ### Checks
 
 This repository's CI now runs the MCP server's tests. `serde_json` moves to
 1.0.157 and `cookie` to 0.18.3 for their security advisories.
 
-## 2026-12-07 — v0.13.1
+## 2026-12-07: v0.13.1
 
 ### Public Checks Pass
 
@@ -90,7 +156,7 @@ body-surface tests skip where the files they compare against are not
 published. `filelock` moves to 4.3.2 and `cross-spawn` to 7.1.2 for their
 security advisories.
 
-## 2026-12-07 — v0.13.0
+## 2026-12-07: v0.13.0
 
 ### One Arm: the UFACTORY xArm 7
 
@@ -102,7 +168,7 @@ silicone practice skin, behind the interlocks listed in [Safety](safety.md).
 
 ### Tracking
 
-[Vision](vision.md) gains a catalogue of tracking methods with their measured
+[Vision](vision.md) gains a catalog of tracking methods with their measured
 errors, and `tatbot track replay` compares trackers on stored wrist frames.
 The stack can also follow a constellation of dot stickers on the skin, and
 the overhead camera observes body and head pose.
@@ -124,7 +190,7 @@ tools.
 The README is badges and links. The documentation is 18 pages; operations
 guides and the release notes from before v0.10.0 are no longer published.
 
-## 2026-11-13 — v0.12.0
+## 2026-11-13: v0.12.0
 
 ### A Second Drawing Arm: the UFACTORY xArm 7
 
@@ -175,17 +241,17 @@ an archive of the marks reached and proposes the next batch. It replaces
 
 ### Art Pipeline
 
-`tatbot art` and `python/tatbot_art` take a flat-colour image to something
-the robot can draw: an ink catalogue with swatches and predicted renders,
+`tatbot art` and `python/tatbot_art` take a flat-color image to something
+the robot can draw: an ink catalog with swatches and predicted renders,
 separation into per-ink DrawingBotV3 layers, offset fills that draw each
 region one pass per mark, whip and pendulum shading, bundles that place
 several designs on one page with one cap map, and a voting wall for rounds of
 proposed designs (`docs/art.md`). The repository ships agent skills for
-colour, DrawingBotV3 recipes and three tattoo styles under `.claude/skills/`.
+color, DrawingBotV3 recipes and three tattoo styles under `.claude/skills/`.
 
 ### Inkmap and Inkgen
 
-Inkmap places a colour design as one layer set, shows the robot's render on
+Inkmap places a color design as one layer set, shows the robot's render on
 the body before approval, estimates time, dips and lost detail while sizing,
 says which stencil a size fits, and exports a tattoo brief that `tatbot art`
 separates at its placed width. The paper and cylinder editors are removed.
@@ -217,7 +283,7 @@ stack's line-of-code cap are deleted.
 
 The plugin's filelock is updated for a published advisory.
 
-## 2026-10-24 — v0.11.0
+## 2026-10-24: v0.11.0
 
 ### Drawing on Curved Skin
 
@@ -292,7 +358,7 @@ password and an access-control list (`docs/fleet.md`). The drawing keys are
 taken from the station alone. The inkgen Space moves to gradio 6.30 with exact
 pins and takes no uploads.
 
-## 2026-10-06 — v0.10.0
+## 2026-10-06: v0.10.0
 
 ### ROS 2 Drawing Stack
 

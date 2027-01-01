@@ -68,11 +68,11 @@ def overhead(calib, runs, arm):
 
 
 def wrist(calib, arm):
-    """{kind: {camera role: {"utc", "serial"}}} of the camera mounts measured on the palette's tag."""
+    """{kind: {camera role: {"utc", "serial", "spread_m"}}} of the camera mounts measured on the palette's tag."""
     found = {}
     for kind, name in WRIST_FILES.items():
         records = {path.stem.removeprefix(f"{name}-{arm}-"): _read(path) for path in calib.glob(f"{name}-{arm}-*.json")}
-        found[kind] = {role: {"utc": record.get("utc"), "serial": record.get("serial")}
+        found[kind] = {role: {"utc": record.get("utc"), "serial": record.get("serial"), "spread_m": record.get("tip_spread_m")}
                        for role, record in records.items() if record.get("independent_hand_eye")}
     return found
 

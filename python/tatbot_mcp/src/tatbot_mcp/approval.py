@@ -7,7 +7,7 @@ Supported modes:
 - ``elicit``: native MCP 2.x Elicitation over the caller's session (fail-closed if unsupported).
 - ``operator``: out-of-band operator broker hosted on the MCP server (``/operator/approvals``),
   so ANY external agent (kiosk, Claude, Codex, AGY, voice) triggers the physical operator UI.
-- ``auto``: headless evaluation / simulation mode.
+- ``auto``: approve automatically. Used for evaluation and by the station launcher by default.
 - ``deny``: hard read-only lock refusing all motion and power actions.
 """
 

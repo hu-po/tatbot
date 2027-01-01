@@ -1,0 +1,10 @@
+# Where the palette stands now, read by the overhead camera. Served at /tatbot/locate_palette by tatbot_bridge's
+# locate_palette, which moves nothing: whoever asks keeps the arm off the palette's tag.
+int32 shots          # pictures to start with, at least 2; up to three times as many when too few place the palette
+float64 timeout_s    # no picture is started later than this
+---
+bool ok
+string message       # why not, when ok is false
+string record_json   # ok: the fix calibration writes too, station.json (tatbot.station-fix/1; <arm>/base_link, m).
+                     # Else {"failure": "wrong_palette"}: another palette than the fitted one stands there, stop.
+                     # {"failure": "unseen"}: its tag is covered. {"failure": "unmeasured"}: anything else

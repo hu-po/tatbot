@@ -41,7 +41,7 @@ from pathlib import Path
 
 import numpy as np
 
-from tatbot_calib import program, reach, seen, station, wristcam
+from tatbot_calib import geometry, program, reach, seen, square, station, wristcam
 from tatbot_calib.tool import ToolRefusedError, fitted_tool
 
 HOLDS_WANTED = 2 * seen.MIN_FRAMES   # each half of a camera's frames is read on its own as well
@@ -61,7 +61,7 @@ def read_end(gauge: dict, frames, shots, k, dist) -> dict:
     """The pen's end in one camera's frames, looked for where the camera's gauge has the last cartridge's: its pixel,
     how far each half of the frames puts it from all of them (px), its depth and the tip in the camera. `why` says
     what was not made out."""
-    tip_px, cone_px = seen.image([gauge["tip_cam_m"], gauge["cone_end_cam_m"]], k, dist)
+    tip_px, cone_px = geometry.project([gauge["tip_cam_m"], gauge["cone_end_cam_m"]], k, dist)
     end, halves = seen.read(frames, tip_px, cone_px)
     if end is None:
         return {"why": f"the pen's end was not made out in its {len(frames)} frames"}
@@ -188,7 +188,7 @@ def held_gauge(gauge: dict, tcp, *, arm: str, tool: str, run: str, why: str) -> 
 def carried(cal: program.Calibration, fix, tool_id: str, tcp) -> str | None:
     """Why the station touch would not carry the tcp `tcp` (station.touched_palette), or None."""
     try:
-        touch = station.load_touch(cal.arm)
+        touch = square.load_touch(cal)
         station.touched_palette(touch, fix, tool_id=tool_id, tcp_m=tcp, joint_offsets=station.joint_offsets(cal.repo,
                                 cal.arm), palette_urdf=station.fitted_palette_urdf(cal.repo),
                                 same_body=station.same_machine(cal.repo, touch.tool_id, tool_id))
@@ -265,7 +265,7 @@ class Pass:
             before = self.cal.rig.joints()
             taken = {}
             for role, camera in self.cameras.items():
-                colors, _ = camera.grab_both(1, fresh=True)
+                colors, _ = camera.grab_both(1)
                 taken[role] = (colors[0], (camera.raw_depth[0], camera.depth_metadata))
             if float(np.max(np.abs(self.cal.rig.joints() - before)[self.cal.kin.revolute])) > MOVED_RAD:
                 self.cal.say(f"{label}: the arm moved")
@@ -297,7 +297,7 @@ def run(args) -> int:
         print(json.dumps({"ok": False, "refused": True, "message": str(error)}))
         return 3
     fix = program.opening_fix(args)
-    kin = Kinematics(robot_description(None, arms=(args.arm,)), args.arm)
+    kin, fix = square.to_palette(Kinematics(robot_description(None, arms=(args.arm,)), args.arm), fix)
     run_log = program.open_run_log(tatbot_runlog, args, tool, "swap", "swap")
     cal = program.Calibration(None, run_log, repo, args.arm, halo_tip, 0.0, kin)
     code = 1
@@ -324,8 +324,8 @@ def measure_pass(cal, args, fix, tool, before, cleanup) -> dict:
     """Take the holds and return the candidate. The caller owns the cameras and rig until retreat finishes."""
     from fiducials import load_inventory, tag_model_corners
     from tatbot_motion import load_motion
-    from tatbot_session import inspect as ins
 
+    from tatbot_calib import inspect as ins
     from tatbot_calib import sweep
 
     repo = cal.repo

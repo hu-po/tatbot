@@ -9,34 +9,33 @@ use tatbot_visiond::{FrameRecord, ReceivedFrameSet};
 /// The capture group, fleet role and request key of the overhead RGB-D view.
 pub const OVERHEAD: &str = "overhead-depth";
 
-/// Every frame of the overhead set written digest-bound beside its manifest
-/// entry, with the exposure window the frames span.
-fn frame_entries(
-    directory: &Path,
-    frames: &[FrameRecord],
-) -> Result<(serde_json::Map<String, serde_json::Value>, (i128, i128))> {
-    ensure!(
-        !frames.is_empty() && frames.len() <= 5,
-        "live capture frame count"
-    );
-    let mut window: Option<(i128, i128)> = None;
-    let mut entries = serde_json::Map::new();
-    for (index, frame) in frames.iter().enumerate() {
-        let name = &frame.metadata.sensor_name;
-        ensure!(!entries.contains_key(name), "duplicate sensor {name}");
-        let stamp = frame
+/// Validate the one permitted pair in place before hashing or writing any pixels.
+fn capture_window(frames: &[FrameRecord], calibration: &str) -> Result<(i128, i128)> {
+    let [first, second] = frames else {
+        anyhow::bail!("expected one overhead RGBD pair");
+    };
+    let (color, depth) = match (
+        first.metadata.sensor_name.as_str(),
+        second.metadata.sensor_name.as_str(),
+    ) {
+        ("overhead_depth_color", "overhead_depth_depth") => (first, second),
+        ("overhead_depth_depth", "overhead_depth_color") => (second, first),
+        _ => anyhow::bail!("unexpected or duplicate overhead sensor"),
+    };
+    tatbot_visiond::frame_bus::validate_capture_pair(depth, color)?;
+    let stamp = |frame: &FrameRecord| {
+        ensure!(
+            frame.metadata.calibration_id.as_deref() == Some(calibration),
+            "camera calibration identity differs"
+        );
+        frame
             .metadata
             .timestamps
             .normalized_unix_ns
-            .ok_or_else(|| anyhow::anyhow!("camera timestamp missing"))?;
-        window = Some(window.map_or((stamp, stamp), |(a, b)| (a.min(stamp), b.max(stamp))));
-        let filename = format!("{OVERHEAD}-{index}.pixels");
-        let bytes = frame.payload.bytes();
-        std::fs::write(directory.join(&filename), bytes)?;
-        entries.insert(name.clone(), serde_json::json!({"metadata":frame.metadata,
-            "payload_file":filename, "payload_bytes":bytes.len(), "sha256":hex::encode(Sha256::digest(bytes))}));
-    }
-    Ok((entries, window.expect("at least one frame")))
+            .ok_or_else(|| anyhow::anyhow!("camera timestamp missing"))
+    };
+    let (a, b) = (stamp(first)?, stamp(second)?);
+    Ok((a.min(b), a.max(b)))
 }
 
 /// The overhead set as the estimator reads it: `tatbot.session-surface/1` kind `live-capture`,
@@ -48,29 +47,25 @@ pub fn write_capture(
     producer: &serde_json::Value,
     calibration: &str,
 ) -> Result<PathBuf> {
-    for frame in &set.frames {
-        let name = &frame.metadata.sensor_name;
-        ensure!(
-            frame.metadata.calibration_id.as_deref() == Some(calibration),
-            "camera calibration identity differs"
+    let (after_ns, before_ns) = capture_window(&set.frames, calibration)?;
+    let mut frames = serde_json::Map::new();
+    let mut pixels = Vec::with_capacity(set.frames.len());
+    for (index, frame) in set.frames.iter().enumerate() {
+        let filename = format!("{OVERHEAD}-{index}.pixels");
+        let bytes = frame.payload.bytes();
+        let metadata = serde_json::to_value(&frame.metadata)?;
+        frames.insert(
+            frame.metadata.sensor_name.clone(),
+            serde_json::json!({
+                "metadata": metadata, "payload_file": filename, "payload_bytes": bytes.len(),
+                "sha256": hex::encode(Sha256::digest(bytes)),
+            }),
         );
-        ensure!(
-            ["overhead_depth_color", "overhead_depth_depth"].contains(&name.as_str()),
-            "unexpected overhead sensor"
-        );
+        pixels.push((filename, bytes));
     }
-    let (frames, (after_ns, before_ns)) = frame_entries(directory, &set.frames)?;
-    tatbot_visiond::frame_bus::validate_capture_geometry(&tatbot_visiond::SynchronizedFrameSet {
-        sequence: set.sequence,
-        timestamp_basis: set.timestamp_basis.clone(),
-        timestamp_ns: set.timestamp_ns,
-        maximum_skew_ns: set.maximum_skew_ns,
-        frames: set
-            .frames
-            .iter()
-            .map(|f| (f.metadata.sensor_name.clone(), f.clone()))
-            .collect(),
-    })?;
+    for (filename, bytes) in pixels {
+        std::fs::write(directory.join(filename), bytes)?;
+    }
     let path = directory.join(format!("{OVERHEAD}.json"));
     std::fs::write(
         &path,

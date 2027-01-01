@@ -12,22 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-
-def _pose(v) -> np.ndarray:
-    """A 4x4 pose from a rotation vector and a translation (6)."""
-    import cv2
-
-    out = np.eye(4)
-    out[:3, :3], out[:3, 3] = cv2.Rodrigues(np.asarray(v[:3], float))[0], v[3:6]
-    return out
-
-
-def _vector(pose: np.ndarray) -> np.ndarray:
-    import cv2
-
-    pose = np.asarray(pose, float)
-    return np.concatenate([cv2.Rodrigues(pose[:3, :3])[0].ravel(), pose[:3, 3]])
-
+from tatbot_calib import geometry
 
 ROBUST_PX = 2.0              # soft-L1 scale: a corner this far off counts less than squared
 STILL_RAD = 2e-3             # a hold whose joints moved more than this during its capture is not used (register's)
@@ -113,9 +98,11 @@ class Chain:
         return tuple(self.kin.arm_model.calibrated_offsets)
 
     def models(self) -> dict:
-        """What compare weighs: the chain rigid, its tags' seat free, the seat and the calibrated joints free, and
+        """What compare weighs: the chain rigid, its tags' seat free, the seat and any calibrated joints free, and
         for a target of several tags each tag free on its own (stickers placed by hand)."""
-        out = {"rigid": ((), None), "seat": ((), "seat"), "seat+joints": (self.free, "seat")}
+        out = {"rigid": ((), None), "seat": ((), "seat")}
+        if self.free:
+            out["seat+joints"] = (self.free, "seat")
         if len(self.target.ids) > 1:
             out["tags"] = ((), "tags")
         return out
@@ -127,13 +114,31 @@ class Chain:
                @ self.parent_from_tag[s["tag"]])
         return (tag @ self.tag_corners[s["tag"]].T).T[:, :3]
 
+    def _projector(self, run: Run, fixed_dq=None):
+        """The run's corner residuals (px, 8 per sighting) at a camera and the shared terms, prepared once per fit.
+        A fixed joint correction also fixes the parent poses."""
+        if not run.sightings:
+            return lambda camera6, dq, seat: np.empty(0)
+        observed = np.array([s["pixels"] for s in run.sightings], float).reshape(-1, 2)
+        tags, tag_of = np.unique([s["tag"] for s in run.sightings], return_inverse=True)
+        on_parent = np.array([self.parent_from_tag[t] @ self.tag_corners[t].T for t in tags])
+        joints, row = np.unique([s["q"] for s in run.sightings], axis=0, return_inverse=True)
+
+        def parents(dq):
+            return np.array([self.kin.frame(q + dq, self.target.parent_frame) for q in joints])[row.ravel()]
+
+        fixed = parents(fixed_dq) if fixed_dq is not None else None
+
+        def errors(camera6, dq, seat):
+            placed = (np.array([_place(seat, t) for t in tags]) @ on_parent)[tag_of]
+            points = geometry.pose(camera6) @ (parents(dq) if fixed is None else fixed) @ placed
+            return (geometry.project(points[:, :3].transpose(0, 2, 1), run.k, run.dist) - observed).ravel()
+
+        return errors
+
     def errors(self, run: Run, camera6, dq, seat) -> np.ndarray:
         """Each sighting's corners as projected less as detected (px, 8 per sighting)."""
-        import cv2
-
-        out = [(cv2.projectPoints(self.corners(s, dq, seat).reshape(-1, 1, 3), camera6[:3], camera6[3:6], run.k,
-                                  run.dist)[0].reshape(4, 2) - s["pixels"]).ravel() for s in run.sightings]
-        return np.concatenate(out) if out else np.zeros(0)
+        return self._projector(run)(camera6, dq, seat)
 
 
 def _norms(errors) -> np.ndarray:
@@ -147,8 +152,8 @@ def _shared(x, n: int, free, seat, joints: int, tags=()) -> tuple[np.ndarray, np
     dq[list(free)] = x[6 * n:6 * n + len(free)]
     rest = x[6 * n + len(free):]
     if mode == "tags":
-        return dq, {t: _pose(rest[6 * i:6 * i + 6]) for i, t in enumerate(tags)}
-    return dq, (_pose(rest) if mode == "seat" else np.eye(4))
+        return dq, dict(zip(tags, geometry.pose(rest.reshape(-1, 6)), strict=True))
+    return dq, (geometry.pose(rest) if mode == "seat" else np.eye(4))
 
 
 def _prior(x, n: int, free, seat, tags) -> np.ndarray:
@@ -164,12 +169,16 @@ def _solve(chain: Chain, runs, free, seat, x0=None):
     from scipy.optimize import least_squares
 
     n, tags = len(runs), chain.target.ids
+    fixed = None if free else np.zeros(chain.kin.n)
+    projectors = [chain._projector(r, fixed) for r in runs]
 
     def residuals(x):
         dq, placement = _shared(x, n, free, seat, chain.kin.n, tags)
-        return np.concatenate([*(chain.errors(r, x[6 * i:6 * i + 6], dq, placement) for i, r in enumerate(runs)),
-                               _prior(x, n, free, seat, tags)])
-    start = np.r_[np.concatenate([_vector(r.camera_from_base) for r in runs]),
+        parts = [project(x[6 * i:6 * i + 6], dq, placement) for i, project in enumerate(projectors)]
+        parts.append(_prior(x, n, free, seat, tags))
+        return np.concatenate(parts)
+
+    start = np.r_[np.concatenate([geometry.vector(r.camera_from_base) for r in runs]),
                   np.zeros(len(free) + _placement_size(_mode(seat), tags))]
     return least_squares(residuals, start if x0 is None else x0, loss="soft_l1", f_scale=ROBUST_PX)
 
@@ -183,8 +192,9 @@ def _camera_alone(chain: Chain, run: Run, dq, seat):
     """A run's camera <- base alone, the shared terms held."""
     from scipy.optimize import least_squares
 
-    return least_squares(lambda x: chain.errors(run, x, dq, seat), _vector(run.camera_from_base), loss="soft_l1",
-                         f_scale=ROBUST_PX)
+    project = chain._projector(run, dq)
+    return least_squares(lambda x: project(x, dq, seat), geometry.vector(run.camera_from_base),
+                         loss="soft_l1", f_scale=ROBUST_PX)
 
 
 def fit(chain: Chain, runs: list[Run], free=None, seat=True) -> dict:
@@ -206,7 +216,7 @@ def fit(chain: Chain, runs: list[Run], free=None, seat=True) -> dict:
         placement_sd = placement_sd.tolist()
     return {"dq": dq, "seat": pose, "sigma": {**dict(zip(names, sd[:len(free)].tolist(), strict=True)),
                                               **({"seat": placement_sd} if mode else {})},
-            "cameras": {r.name: _pose(result.x[6 * i:6 * i + 6]) for i, r in enumerate(runs)},
+            "cameras": {r.name: geometry.pose(result.x[6 * i:6 * i + 6]) for i, r in enumerate(runs)},
             "median_px": float(np.median(norms)), "p95_px": float(np.percentile(norms, 95)),
             "corners": int(len(norms)), "x": result.x}
 
@@ -267,7 +277,7 @@ def summary(chain: Chain, fitted: dict, free, seat) -> dict:
 
 def _placement_row(chain: Chain, pose: np.ndarray, sd) -> dict:
     """A placement correction for the report: on the parent frame, in mm and deg, with its sigma."""
-    x6 = _vector(pose)
+    x6 = geometry.vector(pose)
     return {"parent_frame": chain.target.parent_frame, "parent_from_measured": pose.tolist(),
             "mm": np.round(x6[3:] * 1e3, 2).tolist(), "deg": np.round(np.degrees(x6[:3]), 3).tolist(),
             "sigma_mm": np.round(np.asarray(sd[3:]) * 1e3, 2).tolist(),
@@ -278,16 +288,13 @@ def layout_record(chain: Chain, runs: list[Run], fitted: dict) -> dict:
     """The placed layout (seat or per tag) as the wrist solve scripts/vision/export_wrist_tags.py adopts: each tag on
     the parent frame, the sightings behind it and their corner error, in px and as millimetres at the corner's
     depth."""
-    import cv2
-
     px, mm, poses = [], [], {}
     for run in runs:
-        camera6 = _vector(fitted["cameras"][run.name])
-        rotation = cv2.Rodrigues(camera6[:3])[0]
-        for s in run.sightings:
+        camera6 = geometry.vector(fitted["cameras"][run.name])
+        rotation = geometry.pose(camera6)[:3, :3]
+        errors = _norms(chain.errors(run, camera6, fitted["dq"], fitted["seat"])).reshape(-1, 4)
+        for s, err in zip(run.sightings, errors, strict=True):
             points = chain.corners(s, fitted["dq"], fitted["seat"])
-            err = _norms(chain.errors(Run(run.name, run.k, run.dist, [s], None), camera6, fitted["dq"],
-                                      fitted["seat"]))
             depth = (rotation @ points.T).T[:, 2] + camera6[5]
             px += err.tolist()
             mm += (err * depth / float(np.mean(np.diag(run.k)[:2])) * 1e3).tolist()
@@ -306,15 +313,16 @@ NOISE_PX = 0.8   # the corner error a plan is judged at: the rigid fits' median 
 def information(c: Chain, k, dist, camera_from_base, q, tags, step: float = 1e-5, seat="seat") -> np.ndarray:
     """A hold's rows of the Jacobian at the measured chain: d(corner px)/d(camera 6, c.free, the placement: the seat's
     6 or each tag's 6) for the tags it would show from camera_from_base (forward differences)."""
-    import cv2
+    sightings = [{"q": np.asarray(q, float), "tag": t, "pixels": np.zeros((4, 2))} for t in tags]
+    x0 = np.r_[geometry.vector(camera_from_base), np.zeros(len(c.free) + _placement_size(_mode(seat), c.target.ids))]
 
-    sightings = [{"q": np.asarray(q, float), "tag": t} for t in tags]
-    x0 = np.r_[_vector(camera_from_base), np.zeros(len(c.free) + _placement_size(_mode(seat), c.target.ids))]
+    run = Run("info", k, dist, sightings, camera_from_base)
+    project = c._projector(run, None if c.free else np.zeros(c.kin.n))
 
     def pixels(x):
         dq, placement = _shared(x, 1, c.free, seat, c.kin.n, c.target.ids)
-        return np.concatenate([cv2.projectPoints(c.corners(s, dq, placement).reshape(-1, 1, 3), x[:3], x[3:6], k,
-                                                 dist)[0].ravel() for s in sightings])
+        return project(x[:6], dq, placement)  # arm-model: not joints, camera6
+
     base = pixels(x0)
     columns = []
     for i in range(len(x0)):

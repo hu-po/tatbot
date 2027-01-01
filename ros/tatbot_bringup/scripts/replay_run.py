@@ -3,7 +3,8 @@
 
     python3 replay_run.py RUN_ID [--rate R] [--no-viewer]
 
-The bags are what a run keeps; Rerun only shows. This plays the run's bag/ into the stack's own Rerun bridge
+The bags are what a run keeps; Rerun only shows. This plays the run's bag/, and the bag-2/ and on of a run that was
+resumed, into the stack's own Rerun bridge
 (tatbot_rerun, `replay:=true`, `bus:=off`) and writes what it draws to <run>/replay.rrd, then streams that file
 into the fleet viewer as its own recording, `replay-<run id>`, never into the live one. The bridge draws the robot
 from the URDF of the ros-stack run the draw ran under (the newest one that started before it), its strokes from the
@@ -60,17 +61,18 @@ def isolated_env(root: Path) -> dict:
     return env
 
 
-def commands(run: Path, stack: Path, rate: float) -> tuple[list[str], list[str], list[str]]:
-    """The router, the bridge and the player, each at low priority."""
+def commands(run: Path, stack: Path, rate: float) -> tuple[list[str], list[str], list[list[str]]]:
+    """The router, the bridge and the player of each bag, all at low priority."""
     nice = ["nice", "-n", "10"]
     router = [*nice, "ros2", "run", "rmw_zenoh_cpp", "rmw_zenohd"]
     # quoted: a bare `off` or `true` reaches the bridge's string parameters as a YAML boolean
     bridge = [*nice, "ros2", "run", "tatbot_rerun", "rerun_bridge", "--ros-args", "-p", f"config:={stack / 'stack.yaml'}",
               "-p", f"output:={run / 'replay.rrd'}", "-p", "bus:='off'", "-p", "replay:='true'",
               "-p", "use_sim_time:=true"]
-    play = [*nice, "ros2", "bag", "play", str(run / "bag"), "--clock", "100", "--rate", f"{rate:g}",
-            "--disable-keyboard-controls"]
-    return router, bridge, play
+    bags = sorted(run.glob("bag*/*.mcap"), key=lambda file: (len(file.parent.name), str(file)))
+    plays = [[*nice, "ros2", "bag", "play", "--storage", "mcap", str(bag), "--clock", "100", "--rate", f"{rate:g}",
+              "--disable-keyboard-controls"] for bag in bags]
+    return router, bridge, plays
 
 
 def stop(proc: subprocess.Popen, timeout: float = 15.0) -> None:
@@ -106,7 +108,7 @@ def main(argv=None) -> int:
     run = find_run(log_root, args.run_id)
     stack = stack_run(log_root, args.run_id)
     env = isolated_env(repo.parent)
-    router, bridge, play = commands(run, stack, args.rate)
+    router, bridge, plays = commands(run, stack, args.rate)
     print(f"replay: {run.name} under {stack.name}'s stack, at {args.rate:g}x, into {run / 'replay.rrd'}")
     procs = []
     try:
@@ -115,14 +117,14 @@ def main(argv=None) -> int:
         for argv_, env_ in ((router, router_env), (bridge, env)):
             procs.append(subprocess.Popen(argv_, env=env_, start_new_session=True))
             time.sleep(SETTLE_S / 2)
-        played = subprocess.run(play, env=env).returncode
+        codes = [subprocess.run(play, env=env).returncode for play in plays]
         time.sleep(2.0)                            # the bridge's last frames out to the file
     finally:
         for proc in reversed(procs):
             stop(proc)
-    if played != 0:
-        print(f"replay: ros2 bag play exited {played}", file=sys.stderr)
-        return played
+    if any(codes):
+        print(f"replay: ros2 bag play exited {codes}", file=sys.stderr)
+        return 1
     if not args.no_viewer:
         forward(run / "replay.rrd", args.run_id, repo)
     return 0

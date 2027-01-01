@@ -54,7 +54,7 @@ def search(cal):
     travel = float(cal.motion["touch"]["max_travel_m"]) - float(cal.motion["probe"]["axial_cap_m"])
     rot = halo.tool_pose(np.zeros(3), cal.heading)[:3, :3]
     opening = np.array(cal.ball, float)
-    lowest = station.ball_heights(cal.fix)[0] - float(cal.fix.ball[2]) - station.FIX_HEIGHT_M
+    lowest = station.ball_heights(cal.fix, both=True)[0] - float(cal.fix.ball[2]) - station.FIX_HEIGHT_M
     for above in [*np.arange(travel - step, 0., -step), *np.arange(0., lowest, -station.FIX_HEIGHT_M), lowest]:
         aimed = opening + [0., 0., above]
         yield lens_model.vertical_touches(aimed, rot, cal.halo, [(0., 0.)], standoff_m=step)[0]

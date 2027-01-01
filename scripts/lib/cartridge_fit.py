@@ -36,7 +36,7 @@ NOMINAL = "nominal"              # ... when its tool was fitted with no tip meas
 
 
 def calib_dir(repo) -> Path:
-    """The ROS owner's measured state: `calib/` beside its deployed `repo/` (tatbot_ros.deploy makes both)."""
+    """The ROS owner's measured state: `calib/` beside its deployed `repo/` (`tatbot ros deploy` makes both)."""
     return Path(repo).expanduser().resolve().parent / "calib"
 
 

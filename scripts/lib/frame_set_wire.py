@@ -1,5 +1,6 @@
 """The vision frame-set wire (tatbot-vision-frame-set v1): `unpack`, read by the ROS station calibration and the
-Rerun bridge, and `pack`, the ROS wrist tap's encoder.
+Rerun bridge, and what plays the cameras for a session: `pack` for the bus, `wrist_set` and `FrameSetServer` for the
+wrist cameras' socket (the drawing session's stand-in and the simulator).
 
 The Rust producer owns the format (rust/visiond/src/transport.rs encode_frame_set; the bus envelope in
 frame_bus.rs). `pack` writes a bus frame set, JPEG colour and z16 depth, the way serde writes it: compact JSON,
@@ -10,7 +11,14 @@ scripts/tests/fixtures/frame_set_wire_golden.bin.
 """
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import select
+import socket
+import threading
+import time
+from pathlib import Path
 
 MAGIC, VERSION = 'tatbot-vision-frame-set', 1
 SCHEMA = 'tatbot.frame-set/1'                 # the bus envelope's schema
@@ -183,3 +191,102 @@ def pack(frames, *, sequence: int, timestamp_ns: int, producer: dict | None = No
     if len(encoded) > MAX_HEADER_BYTES or len(blob) > max_bytes:
         raise ValueError(f'frame set of {len(blob)} bytes (header {len(encoded)}) exceeds the wire budget')
     return blob
+
+
+# --- the wrist cameras' socket ------------------------------------------------------------------------
+
+DEPTH_UNIT_M = 1e-4                           # a D405's z16
+
+
+def wrist_set(name: str, yuyv, z16, tags: list[dict], *, serial: str, epoch: str, sequence: int, end_ns: int,
+              exposure_s: float, intrinsics: dict, fps: int = 5, attributes=None, host_ns: int | None = None) -> list:
+    """What visiond writes to its socket for one wrist camera's exposure, as buffers to send in this order: the length
+    and the header, the colour picture (raw YUYV, h x w x 2) and the depth aligned to it (little-endian 0.1 mm, h x w).
+    `end_ns`: the end of the exposure, on the session's ROS clock; `host_ns`: when the camera's owner had it, if later.
+    `tags`: what was found in the picture, rows of {id, hamming, margin, px}; px runs top left, top right, bottom right,
+    bottom left of the tag, and a pixel's centre is at one half (rust/visiond/src/tags.rs). `intrinsics`: a
+    tatbot.camera-intrinsics/1 record."""
+    width, height = intrinsics['width'], intrinsics['height']
+    common = {'device_timestamp_ms': str(end_ns / 1e6), 'frame_number': str(sequence), 'stride_bytes': str(2 * width),
+              'bits_per_pixel': '16', 'device_serial': serial, 'capture_epoch': epoch, 'effective_sensor_options': '{}',
+              'clock_absolute_accuracy_verified': 'false', 'intrinsics': json.dumps(intrinsics),
+              'actual_exposure_us': str(round(exposure_s * 1e6)), 'gain_level': '16', **(attributes or {})}
+    frames, sent = [], []
+    for stream, fmt, picture, more in (
+            ('color', 'yuyv', yuyv, {'tags': json.dumps(tags)}),
+            ('depth', 'z16', z16, {'aligned_to': f'{name}_color', 'depth_units_m': str(DEPTH_UNIT_M)})):
+        data = memoryview(picture).cast('B')
+        if len(data) != 2 * width * height:
+            raise ValueError(f'{name} {stream}: {len(data)} bytes are no {width}x{height} {fmt} picture')
+        metadata = frame_metadata(f'{name}_{stream}', sequence=sequence, stream=stream, width=width, height=height,
+                                  fmt=fmt, unix_ns=end_ns, monotonic_ns=time.monotonic_ns(), fps=fps,
+                                  attributes={**common, **more})
+        metadata['timestamps'] |= {'source_domain': 'real_sense_global', 'host_unix_ns': host_ns or end_ns}
+        size = {'width': width, 'height': height, 'bytes': len(data)}
+        frames.append({'metadata': metadata, 'payload': {'Video': {'format': fmt, **size}} if stream == 'color' else {'Depth': size}})
+        sent.append(data)
+    header = json.dumps({'magic': MAGIC, 'version': VERSION, 'sequence': sequence, 'timestamp_basis': BASIS,
+                         'timestamp_ns': end_ns, 'maximum_skew_ns': 0, 'frames': frames}, separators=(',', ':')).encode()
+    return [len(header).to_bytes(4, 'big') + header, *sent]
+
+
+class FrameSetServer:
+    """visiond's socket: every set goes to every reader, and one that does not take it within `client_s` is dropped."""
+
+    def __init__(self, path: Path, client_s: float = 0.020, dropped=lambda why: None):
+        self.path, self.client_s, self.dropped = Path(path), client_s, dropped
+        self.clients: list[tuple[socket.socket, threading.Lock]] = []
+        self.open()
+
+    def open(self) -> None:
+        self.path.unlink(missing_ok=True)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.epoch, self.sequence = f'{os.getpid()}-{time.time_ns()}', {}
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.server.bind(str(self.path))
+        self.server.listen(8)
+        threading.Thread(target=self._accept, args=(self.server,), daemon=True).start()
+
+    def _accept(self, server: socket.socket) -> None:
+        with contextlib.suppress(OSError):
+            while True:
+                client, _ = server.accept()
+                client.setblocking(False)
+                self.clients = [*self.clients, (client, threading.Lock())]
+
+    def close(self) -> None:
+        with contextlib.suppress(OSError):
+            self.server.shutdown(socket.SHUT_RDWR)
+        self.server.close()
+        self.path.unlink(missing_ok=True)
+        clients, self.clients = self.clients, []
+        for client, _ in clients:
+            client.close()
+
+    def next(self, camera: str) -> int:
+        """The number of this camera's next set."""
+        self.sequence[camera] = self.sequence.get(camera, 0) + 1
+        return self.sequence[camera]
+
+    def send(self, parts) -> int:
+        """To every reader; how many took it."""
+        served = 0
+        for client, lock in self.clients:
+            with lock:
+                until = time.monotonic() + self.client_s
+                try:
+                    for part in map(memoryview, parts):
+                        while part:
+                            try:
+                                part = part[client.send(part):]
+                            except BlockingIOError:
+                                left = until - time.monotonic()
+                                if left <= 0 or not select.select([], [client], [], left)[1]:
+                                    raise TimeoutError(
+                                        f'a reader did not take a set within {self.client_s * 1000:g} ms') from None
+                    served += 1
+                except OSError as error:
+                    self.clients = [c for c in self.clients if c[0] is not client]
+                    client.close()
+                    self.dropped(str(error))
+        return served

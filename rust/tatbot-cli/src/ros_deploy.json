@@ -1,0 +1,17 @@
+{
+  "tracked": [
+    "ros", "config", "urdf", "scripts", "python/tatbot_contracts", "python/tatbot_ultrasound",
+    "rust", ".cargo/config.toml", "AGENTS.md"
+  ],
+  "sim_tracked": ["containers/ros-sim"],
+  "sync": [
+    "rsync", "-a", "--no-times", "--checksum", "--delete", "--delete-excluded", "--prune-empty-dirs",
+    "--itemize-changes"
+  ],
+  "pins": {
+    "opencv": "5.0.0.93",
+    "apriltag": "1.0.4.post11",
+    "rerun": "0.36.0",
+    "pyarrow": "25.0.1"
+  }
+}

@@ -1,0 +1,1790 @@
+{
+  "nouns": [
+    {"noun": "status", "group": "operator", "summary": "local observations; explicit fleet collection", "order": 0},
+    {"noun": "schema", "group": "administration", "summary": "the command tree, tiers and nodes as JSON or Markdown", "order": 1},
+    {"noun": "completion", "group": "administration", "summary": "generate opt-in shell completion", "order": 2},
+    {"noun": "check", "group": "administration", "summary": "fast checks by default, --full for all jobs", "order": 3},
+    {"noun": "logs", "group": "operator", "summary": "find and read the full log of any run", "order": 4},
+    {"noun": "estop", "group": "operator", "summary": "the Pico e-stop, bench-checked", "order": 5},
+    {"noun": "tool", "group": "operator", "summary": "the end-effector tool registry", "order": 6},
+    {"noun": "body", "group": "development", "summary": "immutable human body model assets and cache audit", "order": 7},
+    {"noun": "ink", "group": "operator", "summary": "inks, caps, palette and the ledger", "order": 8},
+    {"noun": "ros", "group": "operator", "summary": "the ROS 2 drawing stack: deploy, up/down, compile, draw, touch, decide", "order": 9},
+    {"noun": "vision", "group": "operator", "summary": "cameras, calibration, tracking, deploy", "order": 10},
+    {"noun": "node", "group": "administration", "summary": "the node→role map and ssh dispatch", "order": 12},
+    {"noun": "drawingbot", "group": "development", "summary": "DrawingBotV3 acquisition and replay", "order": 13},
+    {"noun": "inkmap", "group": "development", "summary": "ground InkLang placements and preview tattoos on canonical bodies", "order": 14},
+    {"noun": "inkgen", "group": "development", "summary": "generate tattoo artwork for Inkmap", "order": 15},
+    {"noun": "profile", "group": "administration", "summary": "inspect and validate hardware profiles", "order": 16},
+    {"noun": "art", "group": "development", "summary": "palette-aware design: ink gamut, predicted appearance and minutes", "order": 23},
+    {"noun": "light", "group": "operator", "summary": "the rig's lamps: switch, dim and colour them, and show them named looks", "order": 25},
+    {"noun": "mcp", "group": "operator", "summary": "standalone MCP 2.x server, swappable robot/sim2 backends, and agent evaluation harness", "order": 27},
+    {"noun": "track", "group": "development", "summary": "offline wrist tracker replay, status and scoring", "order": 30}
+  ],
+  "commands": [
+    {
+      "name": "status",
+      "tier": "sensor",
+      "summary": "node, xArm, ROS e-stop, fitted tools, runs and GPU leases",
+      "audience": "primary",
+      "disposition": "the first thing to run on any node",
+      "output": "json",
+      "native": true,
+      "doc": "docs/cli.md",
+      "example": ["--json"],
+      "effects": ["read_files", "network", "sensor_read", "remote_exec"],
+      "invariants": [
+        "Local observations by default; --fleet uses bounded read-only collectors, no sync, tty, or service start.",
+        "Pings the xArm controller from the ROS node. Pings cameras only with --cams.",
+        "The tool shown is config/workspace.yaml's record, overlaid on a ROS owner by its fitted-cartridge record (not physical verification)."
+      ],
+      "arguments": [
+        {"names": ["--cams"], "action": "store_true", "help": "also ping the network cameras in __cameras__ (the overhead D555)"},
+        {"names": ["--fleet"], "action": "store_true", "help": "collect local observations from configured nodes over read-only SSH (a node with no roles is reported retired, not probed)"},
+        {"names": ["--timeout-s"], "type": "status_timeout", "default": 15.0, "help": "finite overall deadline, 0 < seconds <= 300 (default 15; at most four fleet collectors)"},
+        {"names": ["--schema-version"], "type": "int", "choices": [1, 2], "default": 2, "help": "JSON result version; 1 is the legacy field projection"},
+        {"names": ["--no-service-discovery"], "action": "store_true", "help": "local collector only: fleet caller collects the shared service registry once"}
+      ]
+    },
+    {
+      "name": "schema",
+      "tier": "offline",
+      "summary": "command tree, tiers, exit codes and nodes",
+      "audience": "advanced",
+      "disposition": "machine discovery of the command tree",
+      "output": "json",
+      "native": true,
+      "doc": "docs/cli.md",
+      "example": ["--json"],
+      "effects": ["read_files"],
+      "output_modes": {"default": "json", "--md": "text", "--disposition": "text", "--check PATH": "json"},
+      "arguments": [
+        {"names": ["--schema-version"], "type": "int", "choices": [1, 2], "default": 2, "help": "JSON schema version; 1 retains the legacy field projection"},
+        {"names": ["--md"], "action": "store_true", "help": "Markdown (what docs/cli.md is generated from)"},
+        {"names": ["--full"], "action": "store_true", "help": "with --md: the complete private table, not the public subset"},
+        {"names": ["--disposition"], "action": "store_true", "help": "the whole-CLI command audit as Markdown: the audience of every command and the reason it sits there"},
+        {"names": ["--check"], "metavar": "PATH", "help": "exit 1 if PATH differs from the generated Markdown"}
+      ]
+    },
+    {
+      "name": "completion bash",
+      "tier": "offline",
+      "summary": "print Bash completion generated from canonical command metadata",
+      "audience": "advanced",
+      "disposition": "one-time shell setup",
+      "visibility": "public",
+      "native": true,
+      "doc": "docs/cli.md",
+      "effects": ["read_files"],
+      "invariants": [
+        "Prints shell code; installing or sourcing it is explicit and never edits startup files."
+      ]
+    },
+    {
+      "name": "check",
+      "tier": "offline",
+      "summary": "run the fast tier by default, all jobs with --full, or named jobs",
+      "audience": "primary",
+      "disposition": "the repository's own checks, before pushing",
+      "passthrough": "scripts/check",
+      "wraps": [
+        "scripts/check"
+      ],
+      "doc": "docs/development.md",
+      "example": ["--list"],
+      "effects": ["read_files", "write_files", "delete_files", "network", "start_process"]
+    },
+    {
+      "name": "logs",
+      "tier": "offline",
+      "summary": "list / last / show / tail / fetch / count / du / prune run logs",
+      "audience": "primary",
+      "disposition": "every workflow writes one; debugging starts here",
+      "passthrough": "the logs subcommand",
+      "output": "json",
+      "native": true,
+      "doc": "docs/run_logs.md",
+      "example": ["last", "ros-draw"],
+      "effects": ["read_files", "write_files", "delete_files", "network", "remote_exec"],
+      "invariants": [
+        "Debug from the log, never from the operator: `tatbot logs last <workflow>` first.",
+        "`logs count <workflow> --expect N --before M` reconciles launch COUNT against the index before anyone calls a launch uncommanded."
+      ],
+      "output_modes": {"default": "text", "list": "json", "last": "json"}
+    },
+    {
+      "name": "estop check",
+      "tier": "sensor",
+      "summary": "bench-check the Pico e-stop",
+      "audience": "primary",
+      "disposition": "bench-check before an attended session",
+      "role": "estop",
+      "passthrough": "estop_check.py",
+      "wraps": [
+        "scripts/estop_check.py"
+      ],
+      "doc": "docs/estop.md",
+      "effects": ["sensor_read"],
+      "invariants": [
+        "Heartbeat silence = STOP; the box freezes every connected arm and never cuts power."
+      ]
+    },
+    {
+      "name": "tool list",
+      "tier": "offline",
+      "summary": "the tool datasheets in config/tools/",
+      "audience": "primary",
+      "disposition": "what may be stated as --ee-tool",
+      "output": "json",
+      "native": true,
+      "wraps": [
+        "scripts/lib/tool_spec.py"
+      ],
+      "doc": "docs/tools.md",
+      "effects": ["read_files"]
+    },
+    {
+      "name": "tool show",
+      "tier": "offline",
+      "summary": "print a datasheet as the code sees it",
+      "audience": "primary",
+      "disposition": "the datasheet the constants come from",
+      "fallback_native": false,
+      "native": true,
+      "wraps": [
+        "scripts/lib/tool_spec.py"
+      ],
+      "doc": "docs/tools.md",
+      "example": ["lutin-3rl-bugpin"],
+      "effects": ["read_files"],
+      "arguments": [
+        {"names": ["tool_id"], "nargs": "*"}
+      ]
+    },
+    {
+      "name": "tool sync",
+      "tier": "offline",
+      "summary": "datasheet ↔ code agreement (measured tip)",
+      "audience": "advanced",
+      "disposition": "a maintenance check on datasheet/code agreement",
+      "passthrough": "check_tool_sync.py",
+      "wraps": [
+        "scripts/check_tool_sync.py"
+      ],
+      "doc": "docs/tools.md",
+      "effects": ["read_files"]
+    },
+    {
+      "name": "tool urdf",
+      "tier": "mutates-config",
+      "summary": "put each drawing arm's fitted tool into its model's URDF so FK sees it",
+      "audience": "advanced",
+      "disposition": "regenerates a tracked file after a tool change",
+      "passthrough": "gen_tool_urdf.py",
+      "wraps": [
+        "scripts/gen_tool_urdf.py"
+      ],
+      "doc": "docs/tools.md",
+      "example": ["--", "--check"],
+      "effects": ["read_files", "write_config"]
+    },
+    {
+      "name": "body bootstrap",
+      "tier": "offline",
+      "summary": "copy a pinned, pre-downloaded MHR and SOMA allowlist into an explicit verified cache",
+      "audience": "advanced",
+      "disposition": "one-time body-model cache setup",
+      "visibility": "public",
+      "output": "json",
+      "fallback_native": true,
+      "doc": "docs/architecture.md#body-cache-verification",
+      "example": ["--spec", "config/body-models/mhr-soma-v1.json", "--cache-dir", "/tmp/tatbot-body-cache", "--source-dir", "/tmp/tatbot-body-source"],
+      "effects": ["read_files", "write_files"],
+      "invariants": [
+        "Reads pre-downloaded assets from --source-dir, or from TATBOT_BODY_SOURCE_DIR when the flag is omitted.",
+        "Accepts only reviewed BodyModelSpec digest 234a951c4e534b5ec7826907eaf2ee86d1d287f62e26e530b85e1dff5d44bd1d.",
+        "Refuses mutable revisions, unlisted files, symlinks, path escapes, size or digest mismatch, and non-empty destinations.",
+        "Verifies source files by size and SHA-256, then verifies the copies and marks them read-only.",
+        "Copies bytes before any TorchScript, USD, NPZ, or OBJ parser can see them.",
+        "JSON refusals use the plan's stable body_* code and include available input SHA-256 values."
+      ],
+      "arguments": [
+        {"names": ["--spec"], "required": true, "help": "tracked BodyModelSpec JSON"},
+        {"names": ["--cache-dir"], "required": true, "help": "explicit destination/cache root"},
+        {"names": ["--source-dir"], "help": "already-downloaded allowlisted bytes (or TATBOT_BODY_SOURCE_DIR); no downloader is included"}
+      ]
+    },
+    {
+      "name": "body audit",
+      "tier": "offline",
+      "summary": "read and hash every byte in an explicit MHR and SOMA cache without deserializing it",
+      "audience": "advanced",
+      "disposition": "hash audit of that cache",
+      "visibility": "public",
+      "output": "json",
+      "fallback_native": true,
+      "doc": "docs/architecture.md#body-cache-verification",
+      "example": ["--spec", "config/body-models/mhr-soma-v1.json", "--cache-dir", "/tmp/tatbot-body-cache"],
+      "effects": ["read_files", "write_files"],
+      "invariants": [
+        "Read-only with respect to the cache and performs no network access or model deserialization.",
+        "Accepts only reviewed BodyModelSpec digest 234a951c4e534b5ec7826907eaf2ee86d1d287f62e26e530b85e1dff5d44bd1d.",
+        "Rejects writable cache files and cache or evidence paths inside a Git repository.",
+        "The optional --output writes one read-only canonical audit.json outside the cache and refuses overwrite.",
+        "JSON refusals use the plan's stable body_* code and include available input SHA-256 values."
+      ],
+      "arguments": [
+        {"names": ["--spec"], "required": true, "help": "tracked BodyModelSpec JSON"},
+        {"names": ["--cache-dir"], "required": true, "help": "explicit destination/cache root"},
+        {"names": ["--output"], "help": "optional directory for canonical audit.json evidence"}
+      ]
+    },
+    {
+      "name": "ink status",
+      "tier": "offline",
+      "summary": "palette load, stock, the ledger tail; --ledger [-n N] the events",
+      "audience": "primary",
+      "disposition": "palette load, stock and the ledger tail",
+      "passthrough": "ink.py status | ledger",
+      "fallback_native": false,
+      "native": true,
+      "wraps": [
+        "scripts/ink.py",
+        "scripts/lib/ink_spec.py"
+      ],
+      "doc": "docs/ink.md",
+      "effects": ["read_files"],
+      "invariants": [
+        "The ledger is append-only; every event carries an id, so re-reading or re-syncing never double-counts."
+      ],
+      "arguments": [
+        {"names": ["--ledger"], "action": "store_true", "help": "the append-only event ledger, local + synced remote copies (ink.py ledger)"},
+        {"names": ["--since"], "metavar": "ISO", "help": "ledger: events since this time (implies --ledger)"},
+        {"names": ["--mode"], "choices": ["real", "rehearsal", "sim"], "help": "ledger: one mode (implies --ledger)"},
+        {"names": ["-n"], "type": "int", "default": 0, "metavar": "N", "help": "ledger: last N events (implies --ledger)"}
+      ]
+    },
+    {
+      "name": "ink mise-en-place",
+      "tier": "offline",
+      "summary": "the human setup checklist for a session: caps to fill, cartridge, weigh-in; --strokes dry-runs the dip planner",
+      "audience": "primary",
+      "disposition": "the human setup checklist",
+      "passthrough": "ink.py mise-en-place | plan",
+      "needs_tool": true,
+      "wraps": [
+        "scripts/ink.py",
+        "scripts/lib/ink_spec.py"
+      ],
+      "doc": "docs/ink.md",
+      "example": ["--", "--need", "nighthawk_black=600"],
+      "effects": ["read_files"],
+      "invariants": [
+        "Reads state and changes nothing; the need comes from --need or --program, or from --strokes for the planner."
+      ],
+      "arguments": [
+        {"names": ["--strokes"], "nargs": "+", "metavar": "MM,S[,INK]", "help": "planned strokes: dry-run the dip planner for the stated tool instead of the checklist (ink.py plan)"}
+      ]
+    },
+    {
+      "name": "ink edit",
+      "tier": "mutates-config",
+      "summary": "-- load | dump | bottle | cartridge | caps | reconcile | weigh …: palette_load.yaml, inventory.yaml, ledger events",
+      "audience": "advanced",
+      "disposition": "explicit ledger and inventory edits",
+      "passthrough": "ink.py load|dump|bottle|cartridge|caps|reconcile|weigh",
+      "wraps": [
+        "scripts/ink.py",
+        "scripts/lib/ink_spec.py"
+      ],
+      "doc": "docs/ink.md",
+      "example": ["--", "load", "inkcap_medium_1", "nighthawk_black", "--ul", "400"],
+      "effects": ["read_files", "write_config"],
+      "invariants": [
+        "Writes the file at once (no --write); commit config/palette_load.yaml / inventory.yaml afterwards — they are session facts every node should agree on.",
+        "The ledger is append-only; every event carries an id, so re-reading or re-syncing never double-counts.",
+        "Only the seven writing subcommands are accepted after --; a read is `ink status`, anything else is `ink -- …`.",
+        "reconcile shows the drift and only --write updates palette_load.yaml; it explains a mismatch, it never rewrites the ledger."
+      ]
+    },
+    {
+      "name": "ink sync",
+      "tier": "remote",
+      "summary": "scp other nodes' ledgers into <ledger dir>/remote/ so every reader sees them",
+      "audience": "advanced",
+      "disposition": "collects other nodes' ledgers",
+      "passthrough": "ink.py sync",
+      "wraps": [
+        "scripts/ink.py",
+        "scripts/lib/ink_spec.py"
+      ],
+      "doc": "docs/ink.md",
+      "example": ["DEFAULT_HOST"],
+      "effects": ["read_files", "write_files", "network", "remote_exec"],
+      "invariants": [
+        "The ledger is append-only; every event carries an id, so re-reading or re-syncing never double-counts.",
+        "Read-only on the remote node: it copies the file, it never writes there."
+      ],
+      "arguments": [
+        {"names": ["nodes"], "nargs": "+", "help": "ssh targets (node name or user@host)"}
+      ]
+    },
+    {
+      "name": "ink",
+      "tier": "offline",
+      "summary": "anything else ink.py offers: `-- fit`, `-- plan`, `-- --help`",
+      "audience": "advanced",
+      "disposition": "explicit access to the rest of ink.py",
+      "passthrough": "ink.py",
+      "wraps": [
+        "scripts/ink.py",
+        "scripts/lib/ink_spec.py"
+      ],
+      "doc": "docs/ink.md",
+      "example": ["--", "fit"],
+      "effects": ["read_files", "write_files"],
+      "invariants": [
+        "Offline passthrough only: the writing subcommands are `ink edit --`, sync is `ink sync`; both are refused here."
+      ],
+      "description": "\n\nanything else ink.py offers passes through after `--` (offline):\n  tatbot ink -- fit                       refit uptake/deposit/bleed from weigh events\n  tatbot ink -- --help                    ink.py's own usage",
+      "arguments": []
+    },
+    {
+      "name": "ros cartridge",
+      "tier": "remote",
+      "summary": "record the cartridge in an arm's mount on the ROS owner, starting at its type's last measured tip or its datasheet's nominal, show its status or observe tool module tags",
+      "audience": "primary",
+      "disposition": "which cartridge is in an arm's mount and how its tip stands, recorded on the ROS owner",
+      "output": "json",
+      "wraps": [
+        "ros/tatbot_bringup/scripts/env.sh.in",
+        "scripts/lib/tatbot_cli/ros_cartridge.py"
+      ],
+      "doc": "ros/README.md",
+      "example": ["fit", "lutin-5rl-mast"],
+      "effects": ["read_files", "sensor_read", "network", "remote_exec", "remote_write", "stop_process", "autonomous_motion"],
+      "invariants": [
+        "fit writes the owner's calib/cartridge-<arm>.json, which deploy never touches, over config/workspace.yaml's tool and tip: no commit, land or deploy.",
+        "fit restarts a running stack with its own flags so it plans with the cartridge, its arms landed first, when the tool, its tip, or a wrist gauge changed (a fresh cartridge of the fitted type keeps its type's tip and the stack keeps running); refused (exit 6) while a calibration or an arm run (draw, touch, inspect, views) is in flight there.",
+        "observe passively reads one overhead frame. A visible module tag never changes the fitted tool.",
+        "status names the calibrations a fresh cartridge still needs, `calib cartridge` after a swap to a type the arm has measured (or nothing when fit restored a stored calibration)."
+      ],
+      "arguments": [
+        {"names": ["action"], "choices": ["status", "observe", "fit"], "help": "status: the fitted cartridge, how its tip stands, what the station touch and wrist gauges were measured with, and what to measure next; observe: read visible overhead module tags; fit: record the cartridge now in the mount"},
+        {"names": ["tool"], "nargs": "?", "default": "", "help": "fit: its datasheet in config/tools/ (tatbot tool list)"},
+        {"names": ["--instance"], "default": "", "help": "fit: a label for this physical cartridge, kept with it"}
+      ]
+    },
+    {
+      "name": "ros constellation",
+      "tier": "remote",
+      "summary": "a limb's fiducial constellation on the ROS owner, per site: enroll its stickers while it moves, measure them while it is still, forget, or show what is kept and in view",
+      "audience": "primary",
+      "disposition": "a person's limb stickers, enrolled and measured once per sitting so a draw on the limb waits for both end patches and ignores strays",
+      "output": "json",
+      "wraps": [
+        "ros/tatbot_bringup/scripts/env.sh.in",
+        "scripts/lib/tatbot_cli/ros_constellation.py"
+      ],
+      "doc": "ros/README.md",
+      "example": ["enroll", "--site", "forearm:left"],
+      "effects": ["read_files", "network", "remote_exec", "remote_write"],
+      "invariants": [
+        "Moves nothing: reads the overhead's sticker readings for --seconds; watch keeps reading them in a detached process on the owner until unwatch or the next watch.",
+        "Writes ~/tatbot-ros/calib/constellations/<site>.json on the owner, which deploy never touches; a draw on that site then sets its page up from the enrolled stickers and waits for each end patch.",
+        "Refused (exit 3) saying what to turn or hold when the overhead never sees a sticker, or one moves while measuring."
+      ],
+      "arguments": [
+        {"names": ["action"], "choices": ["enroll", "measure", "forget", "status", "patch", "watch", "unwatch"], "help": "enroll: keep the limb's stickers, patches and ends from the overhead (moving it helps); measure: watch it still and keep its prior, the stickers and the skin in the limb's own frame; forget: drop a site's record; status: what is kept, what is in view and the watch's state; patch: where a design of --width-mm by --height-mm goes on a head, bare skin clear of the stickers; watch: learn the limb by itself from now on, detached (enroll as stickers show, measure once it holds still); unwatch: stop that"},
+        {"names": ["--site"], "default": "", "help": "the body site, e.g. forearm:left (enroll, measure, forget, watch)"},
+        {"names": ["--seconds"], "type": "float", "default": null, "help": "how long to watch (enroll 20, measure 5, status 2 by default)"},
+        {"names": ["--width-mm"], "type": "float", "default": 0.0, "help": "patch: the design's width"},
+        {"names": ["--height-mm"], "type": "float", "default": 0.0, "help": "patch: the design's height"},
+        {"names": ["--drop"], "default": "", "help": "enroll: sticker ids to leave out, comma-separated"},
+        {"names": ["--fresh"], "action": "store_true", "help": "watch: forget every limb kept first, a new visitor's"}
+      ]
+    },
+    {
+      "name": "ros palette",
+      "tier": "remote",
+      "summary": "show which palette is on the rig, read or declare what each of its caps holds and its measured ink level, or fit another palette, on the ROS owner",
+      "audience": "primary",
+      "disposition": "what each palette cap holds and its measured ink level, which a dip reads",
+      "output": "json",
+      "wraps": [
+        "ros/tatbot_bringup/scripts/env.sh.in"
+      ],
+      "doc": "ros/README.md",
+      "example": ["load", "M1=nighthawk_black", "--level-mm", "M1=6"],
+      "effects": ["read_files", "network", "remote_exec", "remote_write"],
+      "invariants": [
+        "The palette follows the fitted tool's kind (config/palette_geometry.json `serves`): `cartridge fit` of a needle cartridge fits merged_palette_v9, of the marker or ultrasound probe ultrasound_palette_v1. fit overrides that in the owner's calib/palette.json until the next cartridge fit, and restarts a running stack with its own flags; where the new palette's e-stop plugs into another node it says to `relay-install` there and `up` instead.",
+        "load writes the owner's config/palette_load.yaml, which deploy leaves alone; a dip reads its level. The caps of a palette not on the rig keep their recorded contents.",
+        "Moves nothing and estimates no volume."
+      ],
+      "arguments": [
+        {"names": ["action"], "choices": ["status", "load", "fit"], "help": "status: the palette on the rig and its caps; load: declare caps; fit: put another palette on the rig than the fitted tool's, until the next cartridge fit"},
+        {"names": ["caps"], "nargs": "*", "metavar": "SLOT=INK", "help": "load: catalog ink ID, none (empty), absent, or unknown; fit: the palette (merged_palette_v9, ultrasound_palette_v1)"},
+        {"names": ["--level-mm"], "action": "append", "default": [], "metavar": "SLOT=HEIGHT", "help": "measured ink-level lower bound above the inner cap floor, mm; required for each declared ink (the rinse cup, filled to its holder's tag, has a standard one)"}
+      ]
+    },
+    {
+      "name": "ros deploy",
+      "tier": "remote",
+      "summary": "sync this checkout's ros/, config/, urdf/ and scripts/ to the ros node's ~/tatbot-ros and colcon-build there",
+      "audience": "primary",
+      "disposition": "how a commit reaches the ROS workspace on the ros node",
+      "wraps": [
+        "ros/tatbot_bringup/scripts/env.sh.in"
+      ],
+      "doc": "ros/README.md",
+      "example": ["--no-build"],
+      "effects": ["read_files", "network", "remote_exec", "remote_write", "environment_setup", "stop_process", "autonomous_motion"],
+      "invariants": [
+        "Never touches the ros node's own git checkout.",
+        "A build of tatbot_interfaces, or a clean one, first lands and stops a running stack (as down), refused (exit 6) while a calibration or an arm run (draw, touch, inspect, views) is in flight there.",
+        "Copies the adopted arm registrations; writes no tracked config.",
+        "Never starts or restarts the stack (tatbot ros up does); it lands and stops one only before a build it could no longer reach afterwards.",
+        "On the installed root it restarts the light service (tatbot-light.service), installing its unit where there is none yet: lighting only, and nothing waits on it."
+      ],
+      "arguments": [
+        {"names": ["--no-build"], "action": "store_true", "help": "sync files only; skip the incremental colcon build"},
+        {"names": ["--units"], "action": "store_true", "help": "also (re)install the systemd units (sudo on the ros node)"},
+        {"names": ["--clean"], "action": "store_true", "help": "drop build/ and install/ first (a full rebuild)"}
+      ]
+    },
+    {
+      "name": "ros up",
+      "tier": "remote",
+      "summary": "(re)start the stack on the ros node: router, controller_manager at 400 Hz, controllers, bridge, session",
+      "audience": "primary",
+      "disposition": "start the drawing stack, choosing hardware and e-stop source",
+      "wraps": [
+        "ros/tatbot_bringup/scripts/env.sh.in",
+        "scripts/lib/tatbot_cli/arm_stop.py"
+      ],
+      "doc": "ros/README.md",
+      "example": ["--hardware", "mock"],
+      "effects": ["read_files", "network", "remote_exec", "remote_write", "start_process", "stop_process"],
+      "invariants": [
+        "--hardware real connects to the configured xArm.",
+        "--hardware sim runs on the ros-sim owner in a container, never on the ros node, and refuses (exit 6) while CI runs there or its lane is up.",
+        "A running stack is never restarted under a run: refused (exit 6) while a calibration or an arm run (draw, touch, inspect, views) is in flight on its node. `tatbot ros down` stops the stack under one that is stuck, and up then starts it.",
+        "A running stack lands every arm that has not landed before the restart, unless --hold.",
+        "A running stack whose arms do not answer (no SafetyState) is refused, exit 3, while a driver may hold an arm, unless --hold.",
+        "The driver takes the exclusive arm-driver lock.",
+        "The e-stop source is configuration: none, serial or udp."
+      ],
+      "arguments": [
+        {"names": ["--hardware"], "choices": ["mock", "fake", "real", "sim"], "help": "default: stack.yaml hardware (mock); sim: the sim lane TATBOT_ROS_LANE (required) on the ros-sim owner, stepped by the sim server"},
+        {"names": ["--config"], "metavar": "STACK_YAML", "help": "hardware sim: the run's stack.yaml (with the sim overlay), an absolute path on the ros-sim owner"},
+        {"names": ["--estop"], "choices": ["none", "serial", "udp"], "help": "e-stop source; default: stack.yaml estop.source"},
+        {"names": ["--relay-addr"], "metavar": "ADDR", "help": "udp: the relay's source address (default: role estop-relay `lan`)"},
+        {"names": ["--page"], "choices": ["fixed", "constellation"], "help": "page source; default: stack.yaml page.source"},
+        {"names": ["--no-touch"], "action": "store_true", "help": "skip the page touches at run start"},
+        {"names": ["--rerun"], "action": "store_true", "help": "request the fleet viewer bridge if its SDK is available (enabled by default on production, opt-in for other ROS roots, unavailable on sim lanes)"},
+        {"names": ["--hold"], "action": "store_true", "help": "restart a running stack without landing its arms first"},
+        {"names": ["--probe"], "action": "store_true", "help": "read the station probe's PRB1 frames (from role estop-relay `lan`), so GUARD_PROBE can arm"},
+        {"names": ["--no-wait"], "action": "store_true", "help": "return right after systemctl restart without waiting for client status to answer"}
+      ]
+    },
+    {
+      "name": "ros down",
+      "tier": "remote",
+      "summary": "land every arm that has not landed, then stop the stack on the ros node",
+      "audience": "primary",
+      "disposition": "stop the drawing stack",
+      "wraps": [
+        "ros/tatbot_bringup/scripts/env.sh.in"
+      ],
+      "doc": "ros/README.md",
+      "effects": ["network", "remote_exec", "stop_process", "autonomous_motion"],
+      "invariants": [
+        "An arm that has not landed can drop when its driver exits, so down lands it first unless --hold.",
+        "A landing that fails leaves the stack up and holding.",
+        "A running stack whose arms do not answer is refused, exit 3, while a driver may hold an arm, unless --hold."
+      ],
+      "arguments": [
+        {"names": ["--router"], "action": "store_true", "help": "also stop the ROS router"},
+        {"names": ["--hold"], "action": "store_true", "help": "stop without landing the arms first"}
+      ]
+    },
+    {
+      "name": "ros status",
+      "tier": "sensor",
+      "summary": "units, controllers, each arm's safety state, the page pose age and the newest run",
+      "audience": "primary",
+      "disposition": "is the stack up, and is an arm holding",
+      "output": "json",
+      "wraps": [
+        "ros/tatbot_bringup/scripts/env.sh.in",
+        "scripts/lib/tatbot_cli/arm_stop.py"
+      ],
+      "doc": "ros/README.md",
+      "effects": ["read_files", "network", "remote_exec", "sensor_read"]
+    },
+    {
+      "name": "ros page",
+      "tier": "sensor",
+      "summary": "overhead constellation tracking as page_watch sees it now: measured or lost, its markers in the arm's base, and how far it stands from the page the newest set-up placed; moves nothing",
+      "audience": "primary",
+      "disposition": "is the constellation tracked, and did the skin move since the set-up; no arm moves",
+      "output": "json",
+      "wraps": [
+        "ros/tatbot_bringup/scripts/env.sh.in"
+      ],
+      "doc": "ros/README.md",
+      "example": ["--seconds", "10"],
+      "effects": ["network", "remote_exec", "sensor_read"],
+      "arguments": [
+        {"names": ["--seconds"], "type": "float", "default": 5.0, "help": "how long to watch the tracker (default 5)"}
+      ]
+    },
+    {
+      "name": "ros station",
+      "tier": "sensor",
+      "summary": "the station in an arm's frame, measured now from the palette's tag, never a stored pose",
+      "audience": "primary",
+      "disposition": "where the palette is now, from its tag; calibration never uses a stored pose",
+      "wraps": [
+        "ros/tatbot_bringup/scripts/env.sh.in"
+      ],
+      "doc": "ros/README.md",
+      "effects": ["network", "remote_exec", "sensor_read", "write_files"],
+      "arguments": [
+        {"names": ["--against"], "default": "", "help": "an earlier ros-station run id or station.json on the ros node: exit 1 when the station moved"}
+      ]
+    },
+    {
+      "name": "ros register",
+      "tier": "motion-auto",
+      "summary": "fit and verify the D555 in one tour with the palette stationary",
+      "audience": "primary",
+      "disposition": "where an arm stands in the overhead camera's world; the constellation page's pose needs it",
+      "wraps": [
+        "ros/tatbot_bringup/scripts/env.sh.in"
+      ],
+      "doc": "ros/README.md",
+      "example": ["--adopt"],
+      "effects": ["network", "remote_exec", "autonomous_motion", "sensor_read", "write_files"],
+      "invariants": [
+        "The D555's colour optical frame is the world; the bundle holds its native optics at identity.",
+        "Joint registration checks travel and landing with the fitted tool. The arm lands after capture.",
+        "Use --verify RUN only for a second-location diagnostic. --wrist-only is the bootstrap path.",
+        "--adopt refuses a fit that fails its gates: holds, corner residuals, hold-out; a tag seen from fewer than 3 poses is left out of it."
+      ],
+      "arguments": [
+        {"names": ["--palette-offsets-mm"], "type": "int", "nargs": "+", "metavar": "MM", "help": "one tool-frame X Y offset per heading in millimetres, up to 35 mm radial (default centered)"},
+        {"names": ["--palette-heights-mm"], "type": "int", "nargs": "+", "metavar": "MM", "help": "one TCP height above the tag per --palette-headings entry, 80–125 mm (default 100)"},
+        {"names": ["--palette-headings"], "type": "int", "nargs": "+", "metavar": "DEG", "help": "noncontact stereo and native depth at these ordered upright headings, no fit or adoption"},
+        {"names": ["--inclination-test"], "nargs": "+", "metavar": "ITEM", "help": "registration RUN followed by 1–4 tilted hold numbers. Repeat each tilt between upright views at the same position, without fitting or adoption"},
+        {"names": ["--approach-test"], "choices": ["upright", "tilted", "paired-wrist"], "help": "matched returns or paired wrist calibration over a stationary palette, without adoption"},
+        {"names": ["--verify"], "metavar": "RUN", "help": "optional diagnostic at a second palette location at least 100 mm away"},
+        {"names": ["--wrist-only"], "action": "store_true", "help": "bootstrap from hub tags when no registration exists"},
+        {"names": ["--center"], "type": "float", "nargs": 2, "metavar": ["X", "Y"], "help": "the hold grid's centre in <arm>/base_link, m (default reachable views over the measured table)"},
+        {"names": ["--table-z"], "dest": "table_z", "type": "float", "help": "the table's height in <arm>/base_link, m"},
+        {"names": ["--spread"], "type": "float", "help": "the hold grid's half-width, m (default 0.07)"},
+        {"names": ["--heights"], "type": "float", "nargs": "+", "help": "tool heights over the table, m (default 0.12 0.17)"},
+        {"names": ["--max-holds"], "dest": "max_holds", "type": "int", "default": 0, "help": "stop after this many holds"},
+        {"names": ["--prior"], "default": "", "help": "rest (the wrist tags the D555 sees at the arm's current pose; moves nothing) or an earlier ros-register run id, whose camera plans upright holds for what they measure of the camera, the tags' seat and the model's declared joint offsets"},
+        {"names": ["--find"], "action": "store_true", "help": "with --wrist-only: find the camera first, wherever it was moved to, then plan the holds around it and clear of it; --prior is the last registration"},
+        {"names": ["--holds"], "type": "int", "default": null, "help": "with --prior: how many holds to plan (default 27)"},
+        {"names": ["--adopt"], "action": "store_true", "help": "install a result that passes its gates on the ros node and restart the D555 owner"},
+        {"names": ["--plan-only"], "dest": "plan_only", "action": "store_true", "help": "reach-check the holds and move nothing"}
+      ]
+    },
+    {
+      "name": "ros setup",
+      "tier": "motion-auto",
+      "summary": "measure an arm, the D555, the palette and constellation tracking afresh after setting the rig up: register, check held-out views, measure the fitted tool and land",
+      "audience": "primary",
+      "disposition": "the one step after setting the rig up anywhere: arm, camera, palette and page measured",
+      "output": "json",
+      "wraps": [
+        "ros/tatbot_bringup/scripts/env.sh.in",
+        "scripts/lib/tatbot_cli/arm_stop.py",
+        "scripts/lib/tatbot_cli/calib_read.py"
+      ],
+      "doc": "ros/README.md",
+      "example": ["--hardware", "real", "--estop", "udp"],
+      "effects": ["network", "remote_exec", "remote_write", "autonomous_motion", "sensor_read", "write_files", "start_process", "stop_process"],
+      "invariants": [
+        "By default the D555 plans from wrist tags at rest, falling back to a fixed grid. Rig-only setup can also plan from a specified registration run on the same layout.",
+        "Keep the palette still. Setup verifies the fit with reserved observations from the same tour. Both setup modes retain the verified registration for subsequent deployment.",
+        "A stack running an older commit of this checkout is deployed from it first (tatbot ros deploy, its build included); one running a commit this checkout lacks is left as it is.",
+        "A failed measurement stops rig-only setup. Full setup can keep an installed gauge on exit 3. Both attempt to land after starting the sequence."
+      ],
+      "output_modes": {"default": "text", "--progress": "json", "--wait": "json"},
+      "arguments": [
+        {"names": ["--verify"], "metavar": "RUN", "help": "optional diagnostic using a saved fit and a second palette location"},
+        {"names": ["--hardware"], "choices": ["mock", "fake", "real"], "help": "default: stack.yaml hardware (mock)"},
+        {"names": ["--estop"], "choices": ["none", "serial", "udp"], "help": "use serial or udp to select an active source. The Rust launcher refuses none before routing. Defaults to stack.yaml estop.source."},
+        {"names": ["--relay-addr"], "metavar": "ADDR", "help": "udp: the relay's source address (default: role estop-relay `lan`)"},
+        {"names": ["--cartridge-only"], "action": "store_true", "help": "only calib cartridge: measure the fitted pen after a swap, in a few minutes with the palette camera, contact-free"},
+        {"names": ["--due"], "action": "store_true", "help": "read only: when the overhead camera, the wrist cameras and the fitted tool were measured, and which of them are due"},
+        {"names": ["--only"], "nargs": "+", "choices": ["overhead", "wrist", "tool"], "metavar": "PART", "help": "only these parts, on the palette, with no holder, page or stickers. overhead: the overhead camera against the arm, which finds the camera first. wrist: each wrist camera's mount. tool: an ultrasound probe on the palette's touch probe, a pen or marker by the palette's camera, a felt marker on a palette without one by its side on the touch probe, then the wrist cameras"},
+        {"names": ["--rig-only"], "action": "store_true", "help": "calibrate against the palette and wrist tags without a holder or page; resume at register or station. The fitted tool selects the calibration method on the ROS owner."},
+        {"names": ["--prior"], "metavar": "RUN", "help": "rig-only: use a registration run from this layout to plan the views if no wrist tags show at rest. A fresh fit must pass all registration checks."},
+        {"names": ["--tile"], "default": "", "help": "explicitly follow joint registration with a holder-tile refinement"},
+        {"names": ["--rerun"], "action": "store_true", "help": "request the fleet viewer bridge if its SDK is available (enabled by default on production, opt-in for other ROS roots, unavailable on sim lanes)"},
+        {"names": ["--detach"], "action": "store_true", "help": "watch startup (up to 45 s) then return instead of following its log (it always runs in its own session, so a closed terminal or an agent's tool timeout cannot stop it partway); --wait follows it"},
+        {"names": ["--from"], "dest": "start", "choices": ["register", "overhead", "station", "height", "gauge", "page"], "help": "resume at this step (a failed setup prints which); earlier steps keep what they measured"},
+        {"names": ["--heading-deg"], "dest": "heading_deg", "type": "float", "help": "the station touch's tool heading, which every dip and rinse then takes; default: calib run's pick, the most caps dipped clear and then the widest clearance of the overhead post and the station"},
+        {"names": ["--progress"], "action": "store_true", "help": "read only: the newest setup from this computer, running or finished, in a few lines"},
+        {"names": ["--wait"], "nargs": "?", "const": "", "metavar": "S", "help": "read only: wait for the newest setup from this computer to end or to hold for a person, at most S seconds (default 540, under a ten-minute tool timeout), a line per step; exits with the run's code once it ended, 6 while it runs on (held or not)"}
+      ]
+    },
+    {
+      "name": "ros chain",
+      "tier": "offline",
+      "summary": "what an arm's registrations leave: the wrist tags' seat and the joints' offsets, scored held out",
+      "audience": "advanced",
+      "disposition": "judging a registration's wrist-tag seat and joint offsets before anyone adopts them",
+      "wraps": [
+        "ros/tatbot_bringup/scripts/env.sh.in"
+      ],
+      "doc": "ros/README.md",
+      "example": ["<run-id>", "<run-id>"],
+      "effects": ["read_files", "write_files", "network", "remote_exec"],
+      "invariants": [
+        "Nothing moves and nothing is adopted: chain.json and a wrist layout candidate go to its run log.",
+        "A model is scored on runs it was not fitted to; the best is the least held-out corner error."
+      ],
+      "arguments": [
+        {"names": ["runs"], "nargs": "+", "help": "ros-register run ids on the ros node, all of one arm, pooled"}
+      ]
+    },
+    {
+      "name": "ros calib",
+      "tier": "motion-auto",
+      "summary": "measure a tool tip across its axis on the station probe (station fix, side pairs at upright yaws, fit), or contact-free from turns of joint 7 and tilts about the installed tip under the palette camera (sweep). The sweep also measures its length when at least two tilt observations are retained; apply adopts a run's tip",
+      "audience": "primary",
+      "disposition": "tool-tip, wrist-camera, gauge and overhead calibration after a fresh station fix, plus tip adoption",
+      "wraps": [
+        "ros/tatbot_bringup/scripts/env.sh.in"
+      ],
+      "doc": "ros/README.md",
+      "example": ["run"],
+      "effects": ["network", "remote_exec", "remote_write", "autonomous_motion", "sensor_read", "write_files", "stop_process"],
+      "invariants": [
+        "The tool is the arm's fitted cartridge (tatbot ros cartridge); a stated --ee-tool must be that one.",
+        "apply writes the tip into the ROS owner's fitted-cartridge record, no commit or deploy, and restarts a running stack with its own flags so it plans with it; a wristcam run's palette tag seat goes into this checkout's palette design.",
+        "apply leaves the wrist gauge files as they are unless --derive-gauges is given; it always reports how each would follow the tip. A swap run's gauges, each its camera's own measurement, go in with its tip.",
+        "swap adopts its tip and gauges and restarts the stack once, or refuses (exit 3) and adopts nothing: a type never measured on the arm, a gauge with no hand-eye, a station touch that does not carry, a pen's end or depth not made out, or cameras that disagree.",
+        "run checks the fitted tool before the station fix. A tool without a probe contact model is refused (exit 3) before anything moves.",
+        "sweep: every hold uses the probe guard (Touch MODE_VIEW for shifts, turns and tilts when clear, else MODE_MOVE); the turns and tilts go only once the park's still shows the tip clear of the ball's top."
+      ],
+      "conflict_groups": [{}],
+      "arguments": [
+        {"names": ["action"], "choices": ["cartridge", "verify", "run", "sweep", "height", "wristcam", "gauge", "overhead", "swap", "apply"], "help": "verify: check convex wand repeatability against the current palette without adoption or re-registration. cartridge: calibrate a pen with the palette camera's sweep (its tip across its axis), then both wrist gauges pinned at that tip in one pass of holds, each adopted. A felt marker on a palette without a camera: its side on the touch probe, then each wrist camera, each adopted; run: measure the arm's tool tip across its axis on the station probe; sweep: measure it contact-free from the last wrist joint's turns and tilts about the tip the palette camera watches, the tilts its length; height: the station touch's ball height from the palette camera, the tip held over it; wristcam: a wrist camera on the tool mount from the palette's tag (--adopt installs its gauge file: a camera's first); gauge: check the wrist gauge's tip from known heights over the probe body's top. It uses at least three accepted holds. A mean correction over 3 mm in magnitude is refused. Within that limit, a depth-pinned gauge reports the offset and keeps its tip, and an unpinned gauge adopts the valid correction. overhead: the overhead D555 registered through the wrist D405 (the palette tag, the holder's tile, both depths), not the wrist cube; swap: after a cartridge swap, the tip across its axis and every wrist gauge from the pen's end as both wrist cameras see it in one pass, adopted; apply: adopt a run's tip"},
+        {"names": ["--run"], "default": "", "help": "apply: the ros-calib run id whose candidate to adopt"},
+        {"names": ["--ball-reference"], "action": "store_true", "help": "wristcam with a convex wand: measure only the optical probe ball reference", "group": 0},
+        {"names": ["--mount-only"], "action": "store_true", "help": "wristcam with a convex wand: measure only the camera mount from noncontact palette views", "group": 0},
+        {"names": ["--convex-tilts"], "action": "store_true", "help": "run: estimate convex wand length and station ball together using inclined lens arcs"},
+        {"names": ["--attitudes"], "default": "", "help": "upright yaws as yaw/0 degrees about the base heading, comma separated; none: S1 alone"},
+        {"names": ["--heading-deg"], "dest": "heading_deg", "default": "", "help": "the base attitude's tool heading"},
+        {"names": ["--station-only"], "dest": "station_only", "action": "store_true", "help": "run: S1 alone, the station touch palette dips aim by; no tip is fitted"},
+        {"names": ["--palette-probe"], "metavar": "JSON", "help": "apply: measure the fitted small palette's probe from labelled stereo tours and an independent verification tour"},
+        {"names": ["--across-only"], "dest": "across_only", "action": "store_true", "help": "apply: a sweep's tip across its axis only, the installed length kept (a fresh cartridge's longer tube, its needles reaching that much less past it)"},
+        {"names": ["--derive-gauges"], "dest": "derive_gauges", "action": "store_true", "help": "apply: move each wrist gauge's tip as the adopted tip moved, through its camera's hand-eye, in place of measuring it again per camera; without it apply only reports what each would become"},
+        {"names": ["--tile"], "default": "", "help": "overhead: the fiducial tile on the holder (default: forearm18)"},
+        {"names": ["--camera"], "default": "", "help": "wristcam, gauge: the wrist D405 by its vision.toml role (wrist_1, wrist_2; default: the session's); height: the ball's height by that wrist camera's gauge in place of the palette camera, while it cannot read (the gauge fitted to the fitted cartridge)"},
+        {"names": ["--adopt"], "action": "store_true", "help": "overhead: install the registration and restart its readers; wristcam: install the camera's gauge file"},
+        {"names": ["--force"], "action": "store_true", "help": "gauge: adopt the probe-top correction even when the installed gauge is depth-pinned (depth_seen_m)"}
+      ]
+    },
+    {
+      "name": "ros compile",
+      "tier": "offline",
+      "summary": "prepare acquired Artwork/2 files into program.json + preview.svg (tatbot_ink; no arm, no ROS)",
+      "audience": "primary",
+      "disposition": "a design becomes the program the robot runs",
+      "wraps": [
+        "scripts/lib/drawing_python.sh",
+        "scripts/lib/drawing_python.py",
+        "ros/tatbot_bringup/scripts/env.sh.in"
+      ],
+      "doc": "ros/README.md",
+      "example": ["artwork.json", "--at=0,0"],
+      "effects": ["read_files", "write_files"],
+      "arguments": [
+        {"names": ["artwork"], "type": "nonblank", "nargs": "+", "help": "acquired Artwork/2 file from a supported adapter; several (one per pen) are layers, drawn in the order given"},
+        {"names": ["--speed"], "type": "nonblank", "metavar": "MM_S", "help": "draw speed in mm/s (default 3.5)"},
+        {"names": ["--inks"], "type": "nonblank", "metavar": "FILE", "help": "tatbot-inks/3 file binding acquired pens to physical resources"},
+        {"names": ["--max-segment-s"], "type": "nonblank", "metavar": "SECONDS", "help": "planned Cartesian duration per computational chunk (default 60)"},
+        {"names": ["--max-stroke-mm"], "type": "nonblank", "metavar": "MM", "help": "draw a longer path as strokes of at most this length, each lifted and read again (default: whole)"},
+        {"names": ["--min-stroke-mm"], "type": "nonblank", "metavar": "MM", "help": "drop a path whose points are all less than this apart when it lies within a pen width of full-deposition segments from larger paths of the same resource (default 1; 0 keeps every path)"},
+        {"names": ["--join-mm"], "type": "nonblank", "metavar": "MM", "help": "join consecutive open paths with scalar full deposition and matching resource, artwork, pen, placement, layer and generation width by a straight connector to the nearer endpoint within this gap, reversing the next path if its end is nearer (in (0, 3] mm; off by default)"},
+        {"names": ["--mark-width-mm"], "type": "nonblank", "metavar": "MM", "help": "count the pen's passes at this mark width (default: the tool's line width, else each path's generation width)"},
+        {"names": ["--keep-region"], "type": "nonblank", "metavar": "X,Y;X,Y;...", "help": "keep only the paths inside this polygon, mm in the page frame, as placed: a part of a design drawn again over its own (a crossing path stays whole when at least half its length is inside, or is cut at the edge when both sides exceed 20 mm); write --keep-region=... for a negative first x"},
+        {"names": ["--after"], "type": "nonblank", "metavar": "PROGRAM", "action": "append", "help": "a program.json already drawn before this one (repeat, oldest first): a lighter ink is refused over a darker one's mark it drew"},
+        {"names": ["--wiped"], "action": "store_true", "help": "the print was wiped after the last --after program, so its ink no longer refuses this one's"},
+        {"names": ["--allow-borrowed-dip"], "action": "store_true", "help": "draw with a cartridge whose datasheet says its dip values are another's, which is otherwise refused until its dip card is measured and marked read in its datasheet"},
+        {"names": ["-o", "--out"], "type": "nonblank", "metavar": "DIR", "help": "where program.json and preview.svg go (default .)"},
+        {"names": ["--at"], "type": "nonblank", "metavar": "X,Y", "help": "put the canvas centre here, mm in the page frame (x right, y toward the top of the print; write --at=-15,42 for a negative x)"},
+        {"names": ["--width"], "type": "nonblank", "metavar": "MM", "help": "assert acquired canvas width in mm; regenerate to resize"},
+        {"names": ["--site"], "type": "nonblank", "metavar": "SITE", "help": "target site or mount for constellation tracking"},
+        {"names": ["--constellation"], "type": "nonblank", "metavar": "FILE", "help": "constellation reference JSON file"}
+      ]
+    },
+    {
+      "name": "ros draw",
+      "tier": "motion-auto",
+      "summary": "draw a program with the running stack: find the page, then every op; waits on pause, lands on e-stop release",
+      "audience": "primary",
+      "disposition": "the drawing path: a compiled program on the running stack",
+      "output": "json",
+      "needs_tool": true,
+      "wraps": [
+        "scripts/lib/drawing_python.sh",
+        "scripts/lib/drawing_python.py",
+        "ros/tatbot_bringup/scripts/env.sh.in",
+        "scripts/lib/tatbot_cli/program_contract.py"
+      ],
+      "doc": "ros/README.md",
+      "example": ["program.json"],
+      "effects": ["read_files", "write_files", "network", "remote_exec", "autonomous_motion"],
+      "invariants": [
+        "The next op is the first op of the ledger that is not done; a crash-sent op waits for decide.",
+        "The motion planner enforces the plan-time depth bound before motion.",
+        "An e-stop press holds the arm; after release it lands automatically under stack.yaml's session.estop_release: land (or waits for decide continue|land when set to decide).",
+        "A tool change to another cartridge lands the arm; Fn+Enter (or --resume after fitting) resumes it, keeping the page only on an unmoved flat page with the same tool and calibration.",
+        "On the ros node's stack it first sends the fleet viewer its fixed blueprint again (`viewer reset`): every window is live, in the fixed layout, when the arm wakes. A viewer that does not answer never stops a draw."
+      ],
+      "output_modes": {"default": "text", "--progress": "json", "--wait": "json"},
+      "conflict_groups": [{}],
+      "arguments": [
+        {"names": ["program"], "nargs": "?", "help": "program.json (or acquired artwork.json, prepared first)"},
+        {"names": ["--from-op"], "metavar": "ID", "help": "start at this op id; what is before it stays left out, also in a later --resume"},
+        {"names": ["--resume"], "metavar": "RUN_ID", "help": "resume that run's ledger (after a cartridge swap, a landing)"},
+        {"names": ["--inspect"], "action": "store_true", "help": "run the wrist-camera look after a complete draw even on human_skin (cannot combine with --rehearse)", "group": 0},
+        {"names": ["--no-inspect"], "action": "store_true", "help": "skip the wrist-camera look after a complete draw (already the default on human_skin)", "group": 0},
+        {"names": ["--rehearse"], "action": "store_true", "help": "draw the same program in the air: page setup, gauge holds, hover stops and constellation follow as with ink, the pen held over the page, a needle's machine running over its strokes, no dips, no inspection"},
+        {"names": ["--standoff-mm"], "metavar": "MM", "help": "with --rehearse: the pen this far over the measured page (default motion.yaml pen.hover, 6)"},
+        {"names": ["--dry-dips"], "metavar": "CAP", "help": "with --rehearse: keep the program's dips, each to this cap's hover and back (L1 ... S10), never into it, the machine off: the dips' travel without ink"},
+        {"names": ["--real-dips"], "action": "store_true", "help": "with --rehearse: keep the program's dips and rinses, each into its own cap as with ink, the machine off: the dips practised over empty caps declared with their inks"},
+        {"names": ["--trim-mm"], "metavar": "MM", "help": "start the run's cartridge at this pen trim, mm (negative is deeper; write --trim-mm=-1.75): as if Fn+S were pressed before the first stroke; a new run only"},
+        {"names": ["--depth-hold"], "action": "store_true", "help": "start the run at a depth hold, whatever its substrate and pen: the pen stops over its first stroke's start (motion.yaml pen.trim.hold.start_m up, or --trim-mm), Fn+S lowers it until the tip touches, Fn+W lifts it, Fn+E takes it, and every stroke draws at that trim; a new run only, and none for a rehearsal"},
+        {"names": ["--rinse-first"], "action": "store_true", "help": "rinse the cartridge in the rinse cup, the machine running, before the run's first ink: a cartridge that drew another ink or was inked for its calibration; a new run only"},
+        {"names": ["--ends"], "choices": ["stop", "fly"], "help": "draw this run's stroke ends stopping on the skin (today's) or moving (the pen eases in the air and comes down and leaves at the draw speed), over motion.yaml draw.ends; a new run only"},
+        {"names": ["--pace"], "choices": ["fast", "balanced", "strict"], "help": "speed/strictness preset (fast: markers/demos, balanced: brisk skin, strict: default tattooing); all safety interlocks remain active"},
+        {"names": ["--works-on"], "choices": ["person", "practice"], "help": "what the run works on, over the program's substrate. person: the body tracker is read, and the arm keeps clear of them where it has a choice; practice (a silicone limb or head, an ultrasound block): it is not, whoever stands behind the bench. A program that says neither reads as practice; a new run only"},
+        {"names": ["--hold"], "action": "store_true", "help": "leave the arm holding at rest after the draw (default: land it, controller idle)"},
+        {"names": ["--no-wake"], "action": "store_true", "help": "do not automatically restart a landed arm"},
+        {"names": ["--speed"], "type": "nonblank", "metavar": "MM_S", "help": "draw speed in mm/s when compiling artwork (default 3.5)"},
+        {"names": ["--detach"], "action": "store_true", "help": "return once the ros node takes the draw (or after 60 s) instead of following its log (it always runs in its own session, so a closed terminal or an agent's tool timeout cannot stop it partway); --wait follows it"},
+        {"names": ["--progress"], "action": "store_true", "help": "read only: the newest draw from this computer, running or finished, in a few lines"},
+        {"names": ["--wait"], "nargs": "?", "const": "", "metavar": "S", "help": "read only: wait for the newest draw from this computer to end or to hold for a person, at most S seconds (default 540, under a ten-minute tool timeout), a line per step; exits with the run's code once it ended, 6 while it runs on (held or not)"},
+        {"names": ["--at"], "type": "nonblank", "metavar": "X,Y", "help": "put the canvas centre here, mm in the page frame (x right, y toward the top of the print; write --at=-15,42 for a negative x)"},
+        {"names": ["--width"], "type": "nonblank", "metavar": "MM", "help": "assert acquired canvas width in mm; regenerate to resize"},
+        {"names": ["--site"], "type": "nonblank", "metavar": "SITE", "help": "target site or mount for constellation tracking"},
+        {"names": ["--constellation"], "type": "nonblank", "metavar": "FILE", "help": "constellation reference JSON file"}
+      ]
+    },
+    {
+      "name": "ros touch",
+      "tier": "motion-auto",
+      "summary": "guarded touches: three on the page (its plane beside the camera's), or one from --start",
+      "audience": "primary",
+      "disposition": "measure the page plane by touch before drawing",
+      "wraps": [
+        "ros/tatbot_bringup/scripts/env.sh.in"
+      ],
+      "doc": "ros/README.md",
+      "effects": ["network", "remote_exec", "autonomous_motion"],
+      "arguments": [
+        {"names": ["--start"], "type": "float", "nargs": 3, "metavar": ["X", "Y", "Z"], "help": "one touch from this tcp position in <arm>/base_link (m) instead of the page touches"},
+        {"names": ["--rpy"], "type": "float", "nargs": 3, "metavar": ["R", "P", "Y"], "help": "the single touch's tcp orientation (URDF roll-pitch-yaw in <arm>/base_link, rad; default the measured one)"},
+        {"names": ["--direction"], "type": "float", "nargs": 3, "metavar": ["DX", "DY", "DZ"], "help": "the single touch's direction in <arm>/base_link (default straight down)"},
+        {"names": ["--prior"], "type": "float", "help": "the expected contact this far along the direction (m)"},
+        {"names": ["--probe"], "action": "store_true", "help": "guard on the station probe (a touch needs --prior; the travel past it is capped)"},
+        {"names": ["--move"], "action": "store_true", "help": "no touch: travel to --start under the guard and hold there (a view of the station)"},
+        {"names": ["--speed"], "type": "float", "help": "the slow leg (m/s; default motion.yaml)"},
+        {"names": ["--max-travel"], "dest": "max_travel", "type": "float", "help": "m (default motion.yaml)"}
+      ]
+    },
+    {
+      "name": "ros inspect",
+      "tier": "motion-auto",
+      "summary": "hover the wrist camera over the newest drawing and write page-frame views with the plan overlaid",
+      "audience": "primary",
+      "disposition": "the wrist camera's look at a finished drawing: coverage, placement on the print, then rest",
+      "wraps": [
+        "ros/tatbot_bringup/scripts/env.sh.in"
+      ],
+      "doc": "ros/README.md",
+      "effects": ["network", "remote_exec", "autonomous_motion"],
+      "invariants": [
+        "Lifts the pen straight up first, then joint moves with the pen at least 15 mm over the page.",
+        "Writes <run>/inspect/<time>/: raw frames (pose<n>-<j>.png), page<n>.png, overlay<n>.png, analysis.json, meta.json."
+      ],
+      "conflict_groups": [{}],
+      "arguments": [
+        {"names": ["--depth-only"], "action": "store_true", "help": "keep the wrist camera's RGB-D where the arm stands, without moving"},
+        {"names": ["--run"], "help": "the ros-draw run to look at (default the newest)"},
+        {"names": ["--photo"], "metavar": "FILE", "help": "one picture of the drawing for the person who asked, into FILE here: wakes a landed arm, one view with the pen off the design, lands after (about 45 s)"},
+        {"names": ["--frames"], "type": "positive_count", "help": "frames per pose (default 5)"},
+        {"names": ["--poses"], "type": "positive_count", "help": "camera poses (default 3)"},
+        {"names": ["--closeup"], "action": "store_true", "help": "include close-up ink holds after the far views (needed to opt in on human_skin)", "group": 0},
+        {"names": ["--no-closeup"], "action": "store_true", "help": "skip close-up ink holds after the far views (already the default on human_skin)", "group": 0}
+      ]
+    },
+    {
+      "name": "ros views",
+      "tier": "motion-auto",
+      "summary": "photograph page points with every wrist camera from a close-up hold over each, and the overhead, for the lab",
+      "audience": "advanced",
+      "disposition": "the lab's before and after frames; `lab capture` runs it for a planned run",
+      "wraps": [
+        "ros/tatbot_bringup/scripts/env.sh.in",
+        "ros/tatbot_calib/tatbot_calib/views.py"
+      ],
+      "doc": "ros/README.md",
+      "example": ["--label", "card-p0001-run-01-before", "--points=-40,52;0,52", "--hold"],
+      "effects": ["network", "remote_exec", "autonomous_motion", "read_files", "write_files"],
+      "invariants": [
+        "Every hold is planned and its wrist checked before the arm moves; a view moves the pen down to the close-up hover height, never into the page.",
+        "Writes v<NN>-<role>.png and views.json; an after capture names the before's page run so the poses match."
+      ],
+      "arguments": [
+        {"names": ["--label"], "required": true, "help": "names the capture: ~/tatbot-logs/ros-views/<label> on the ros node"},
+        {"names": ["--points"], "help": "page points in mm for wrist holds, e.g. '--points=-40,52;0,52'. Omit for one wrist view where the arm stands without it"},
+        {"names": ["--run"], "help": "the ros-draw or ros-touch run whose page to aim by (default the newest)"},
+        {"names": ["--frames"], "type": "positive_count", "help": "frames a view and camera, their median kept (default 9)"},
+        {"names": ["--fetch"], "help": "copy the frames and views.json into this directory here"},
+        {"names": ["--hold"], "dest": "land", "action": "store_false", "help": "leave the arm awake at its last view"},
+        {"names": ["--no-wake"], "dest": "wake", "action": "store_false", "help": "do not wake a landed arm first"},
+        {"names": ["--overhead"], "action": "store_true", "help": "the overhead D555's view too, taken first"},
+        {"names": ["--no-wrist"], "dest": "wrist", "action": "store_false", "help": "no wrist views: with --overhead, a capture that never touches the arm"},
+        {"names": ["--hover-mm"], "type": "float", "help": "the pen's height over the page at a hold (default the close-up's, page.inspect.closeup_hover_m)"},
+        {"names": ["--depth"], "action": "store_true", "help": "each view's depth too: the first frame's beside its image (v<NN>-<role>.npz), and the whole burst"}
+      ]
+    },
+    {
+      "name": "ros decide",
+      "tier": "remote",
+      "summary": "answer a waiting arm: continue or land after an e-stop or pause; skip or redraw a crash-sent op",
+      "audience": "primary",
+      "disposition": "the operator's continue or land after a pause or latch, or skip/redraw after a crash",
+      "wraps": [
+        "ros/tatbot_bringup/scripts/env.sh.in"
+      ],
+      "doc": "ros/README.md",
+      "example": ["continue"],
+      "effects": ["network", "remote_exec", "autonomous_motion"],
+      "invariants": [
+        "continue never steps the arm: the driver unlatches only onto a command within 0.05 rad of its held pose.",
+        "land runs the driver's landing sequence; idle only after a verified landing."
+      ],
+      "arguments": [
+        {"names": ["decision"], "choices": ["continue", "land", "skip", "redraw"]}
+      ]
+    },
+    {
+      "name": "ros cancel",
+      "tier": "remote",
+      "summary": "cancel every running draw or touch on the ros node; the arm holds where it is",
+      "audience": "primary",
+      "disposition": "stop a running draw or touch from any terminal; the arm holds where it is",
+      "wraps": [
+        "ros/tatbot_bringup/scripts/env.sh.in"
+      ],
+      "doc": "ros/README.md",
+      "effects": ["network", "remote_exec", "autonomous_motion"],
+      "invariants": [
+        "a cancelled goal stops at its next check and the arm holds; `decide land` or a new draw follows.",
+        "a dip cancelled in a cap holds there; landing is refused until the run is resumed, which withdraws it."
+      ]
+    },
+    {
+      "name": "ros turn",
+      "tier": "remote",
+      "summary": "whose the rig is: one session has the arm at a time, from its first arm verb until 5 minutes after its last, or for as long as it takes it",
+      "audience": "primary",
+      "disposition": "whose the rig is when several sessions share one arm, and how one takes it or hands it on",
+      "output": "json",
+      "wraps": [
+        "ros/tatbot_bringup/scripts/env.sh.in"
+      ],
+      "doc": "ros/README.md",
+      "example": ["take", "eleven hovers over the scalp", "--minutes", "20"],
+      "effects": ["network", "remote_exec", "remote_write"],
+      "invariants": [
+        "The arm verbs (deploy, up, down, draw, touch, inspect, views, station, register, setup, calib, cartridge fit, supply on|set|off|bench) exit 6 under another session's turn and say whose it is, why, and until when. Verbs that read (status, page, logs, a run's --progress and --wait) and the ones that stop an arm (cancel, decide) never wait for a turn.",
+        "A session is named by TATBOT_RIG_TURN, or by its Claude Code session id. A named session's arm verb starts or renews its turn, which outlasts the verb so the seconds between two of its runs are its own; a session with no name holds no turn.",
+        "A turn always runs out by itself, and `take \"<why>\" --over` replaces one: it is an agreement between sessions that share the rig, not an interlock. A turn file that cannot be read stops no verb.",
+        "The turn is a file on the ros node, written under one lock by that node's clock, and no deploy changes the rule: the calling checkout sends it."
+      ],
+      "arguments": [
+        {"names": ["action"], "nargs": "?", "default": "show", "choices": ["show", "take", "release"], "help": "show (the default): whose the rig is; take: this session has it for --minutes; release: its turn ends now"},
+        {"names": ["why"], "nargs": "?", "default": "", "help": "take: what the rig is taken for, shown to every session that is refused under the turn"},
+        {"names": ["--minutes"], "type": "float", "default": 30.0, "help": "take: how long (default 30, at most 720)"},
+        {"names": ["--as"], "dest": "holder", "default": "", "metavar": "NAME", "help": "the session's name on the rig (default TATBOT_RIG_TURN, or a Claude Code session's id)"},
+        {"names": ["--over"], "action": "store_true", "help": "take, or release, a turn another session holds: only once the owner has given you the rig"}
+      ]
+    },
+    {
+      "name": "ros logs",
+      "tier": "offline",
+      "summary": "the ros node's ros-draw, ros-touch, ros-stack, ros-station, ros-calib, ros-register and ros-chain runs; ros-cli reads this node's local ros wrapper runs",
+      "audience": "primary",
+      "disposition": "debugging a ROS run starts here",
+      "wraps": [
+        "ros/tatbot_bringup/scripts/env.sh.in"
+      ],
+      "doc": "ros/README.md",
+      "example": ["last"],
+      "effects": ["read_files", "network", "remote_exec"],
+      "arguments": [
+        {"names": ["what"], "nargs": "?", "default": "last", "choices": ["last", "list", "show", "tail"]},
+        {"names": ["run_id"], "nargs": "?", "help": "for show and tail"},
+        {"names": ["--workflow"], "default": "ros-draw", "choices": ["ros-draw", "ros-touch", "ros-stack", "ros-cli", "ros-station", "ros-calib", "ros-register", "ros-chain"]}
+      ]
+    },
+    {
+      "name": "ros replay",
+      "tier": "offline",
+      "summary": "play a draw or touch run's bag into Rerun (<run>/replay.rrd, then the fleet viewer as replay-<run id>), in its own ROS domain beside the live stack; moves nothing",
+      "audience": "advanced",
+      "disposition": "watching a past draw or probe pass again in Rerun, from its bag",
+      "wraps": [
+        "ros/tatbot_bringup/scripts/env.sh.in",
+        "ros/tatbot_bringup/scripts/replay_run.py"
+      ],
+      "doc": "ros/README.md",
+      "example": ["20261221T141558Z-node-0000"],
+      "effects": ["read_files", "write_files", "network", "remote_exec", "start_process"],
+      "invariants": [
+        "Its own ROS domain and zenoh router on loopback and no tatbot bus: nothing it plays reaches the live graph, the kiosk or the live recording.",
+        "Moves no arm and takes no rig turn; runs at low CPU priority."
+      ],
+      "arguments": [
+        {"names": ["run_id"], "help": "a ros-draw or ros-touch run on the ros node (`tatbot ros logs list`)"},
+        {"names": ["--rate"], "type": "float", "default": 1.0, "help": "playback speed; 1 = as it ran"},
+        {"names": ["--no-viewer"], "action": "store_true", "help": "write <run>/replay.rrd only, not into the fleet viewer"}
+      ]
+    },
+    {
+      "name": "ros history",
+      "tier": "offline",
+      "summary": "what the arm has done, newest first: each scan, drawing, tattoo, calibration and experiment with its site, length, end and the calibrations it used; --json for the kiosk's History",
+      "audience": "primary",
+      "disposition": "which scan, drawing, tattoo or calibration was which, and what each was calibrated with",
+      "output": "json",
+      "wraps": [
+        "ros/tatbot_bringup/scripts/env.sh.in",
+        "scripts/lib/tatbot_run_history.py"
+      ],
+      "doc": "ros/README.md",
+      "example": ["--type", "calibration"],
+      "effects": ["read_files", "network", "remote_exec"],
+      "invariants": [
+        "Reads the runs' records and the calibration files only; moves no arm and takes no rig turn.",
+        "A run's calibrations are matched by what it recorded, a file's hash and a tip's numbers, never by date."
+      ],
+      "arguments": [
+        {"names": ["--type"], "default": "", "choices": ["", "ultrasound", "drawing", "tattoo", "calibration", "experiment"], "help": "only runs of this type"},
+        {"names": ["--kept"], "type": "int", "default": 100, "metavar": "N", "help": "at most this many runs of each type"}
+      ]
+    },
+    {
+      "name": "ros scan-report",
+      "tier": "offline",
+      "summary": "a probe run's scan: <run>/scan/ with report.html (its pictures and echoes in 3D, cuts, a timeline), summary.json (a verdict on the contact) and volume.nrrd (for 3D Slicer); copied here; moves nothing",
+      "audience": "advanced",
+      "disposition": "a probe run's scan to look at afterwards, as the kiosk's History shows it",
+      "wraps": [
+        "ros/tatbot_bringup/scripts/env.sh.in",
+        "ros/tatbot_bringup/scripts/scan_report.py"
+      ],
+      "doc": "ros/README.md",
+      "example": ["20261221T195756Z-node-0000"],
+      "effects": ["read_files", "write_files", "network", "remote_exec"],
+      "invariants": [
+        "Reads the run's bag and files only; moves no arm and takes no rig turn.",
+        "Refuses (exit 6) while a draw or touch runs on the ros node.",
+        "The copy off the ros node is rate-capped like every copy from it."
+      ],
+      "arguments": [
+        {"names": ["run_id"], "nargs": "?", "default": "", "help": "a ros-draw or ros-touch run with the probe fitted (--list)"},
+        {"names": ["--list"], "action": "store_true", "help": "the newest probe runs as JSON, with each prepared scan's summary"},
+        {"names": ["--surface-now"], "action": "store_true", "help": "the limb's surface from a fresh overhead frame, not the bag's best view; only while the limb has not moved since the run"},
+        {"names": ["--fetch"], "default": "~/tatbot-reports", "metavar": "DIR", "help": "where the scan is copied here, as <run id>/"},
+        {"names": ["--no-fetch"], "action": "store_true", "help": "leave the scan on the ros node only"}
+      ]
+    },
+    {
+      "name": "ros relay-install",
+      "tier": "remote",
+      "summary": "install the drawing e-stop relay (EST1 over UDP) on the node the fitted palette's e-stop plugs into (a GPIO line, or a Pico on its USB that also reads the probe), or with --probe the station probe's relay and with --machine the tattoo machine's switch; --keys the station keyboard's keys",
+      "audience": "advanced",
+      "disposition": "one-time setup of the palette Pi's e-stop, probe and machine relays, or the station keyboard's keys relay",
+      "wraps": [
+        "ros/tatbot_bringup/scripts/env.sh.in",
+        "rust/tatbot-relay/src/main.rs",
+        "rust/tatbot-relay/src/protocol.rs"
+      ],
+      "doc": "ros/README.md",
+      "effects": ["read_files", "network", "remote_exec", "remote_write", "start_process", "environment_setup"],
+      "arguments": [
+        {"names": ["--dest"], "metavar": "HOST:PORT", "action": "append", "help": "default: every reader's `lan` address: the e-stop's at stack.yaml estop.udp_port, the probe's (the ros node) at probe.udp_port; repeatable"},
+        {"names": ["--bind"], "metavar": "ADDR", "help": "the relay node's IPv4 source address (when it has several interfaces)"},
+        {"names": ["--probe"], "action": "store_true", "help": "install the station probe's relay (PRB1) as its own unit, on a palette whose probe is on a GPIO line; the e-stop relay is not touched. A Pico's probe comes with the plain install"},
+        {"names": ["--machine"], "action": "store_true", "help": "install the tattoo machine's switch (the palette's relay.machine line) as its own unit; run the plain install again after it, so the e-stop relay feeds it"},
+        {"names": ["--keys"], "action": "store_true", "help": "install the station keyboard's relay on the station node: its Fn-layer drawing keys to the stack's keypad node (stack.yaml keypad.port)"}
+      ]
+    },
+    {
+      "name": "ros supply",
+      "tier": "remote",
+      "summary": "read, switch and set the tattoo machine's bench supply on the palette Pi (the relay node of the palette with the machine switch), or bench the machine across voltages",
+      "audience": "primary",
+      "disposition": "the tattoo machine's voltage, which sets its needle rate, from software",
+      "output": "json",
+      "wraps": [
+        "ros/tatbot_bringup/scripts/env.sh.in",
+        "ros/tatbot_session/src/machine_hold.cpp"
+      ],
+      "doc": "ros/README.md",
+      "example": ["status"],
+      "effects": ["read_files", "network", "remote_exec", "remote_write"],
+      "invariants": [
+        "The supply uses the native DP100 client installed by tatbot ros relay-install --machine on the machine relay node.",
+        "The machine's switch stays the session's: the supply only sets what the switch passes on. A supply left off leaves the machine dead while its switch reports it powered.",
+        "bench runs the machine in the air where the arm stands and moves nothing; it holds the switch from the ros node and is refused (exit 6) while the stack is up; the supply is left as found.",
+        "Never asks for more than the machine's 12 V."
+      ],
+      "arguments": [
+        {"names": ["action"], "choices": ["status", "on", "set", "off", "watch", "bench"], "help": "status: what it is and delivers; on/set/off: its output; watch: a JSON line a reading; bench: each voltage held with the machine running, for the current it draws"},
+        {"names": ["--volts"], "metavar": "V", "help": "on/set: the output voltage; bench: the voltages in order, as 5,6,7,8 (default 5 to 12 in steps of 1)"},
+        {"names": ["--amps"], "metavar": "A", "help": "on/set: the current limit"},
+        {"names": ["--hz"], "metavar": "HZ", "help": "watch: readings a second (default 50)"},
+        {"names": ["--seconds"], "metavar": "S", "help": "watch: stop after this long (default: until interrupted)"},
+        {"names": ["--dwell"], "metavar": "S", "help": "bench: seconds at each voltage (default 3)"}
+      ]
+    },
+    {
+      "name": "ros drawn",
+      "tier": "offline",
+      "summary": "what a drawing run laid down, beside what it was sent: the needle's pokes per millimetre (dose.json), the passes over each spot (passes.json) and the measured lines over the planned ones (drawn.svg)",
+      "audience": "advanced",
+      "disposition": "a finished run's dose, passes and measured lines, to compare with the program's",
+      "wraps": [
+        "scripts/lib/drawing_python.sh",
+        "scripts/lib/drawing_python.py"
+      ],
+      "doc": "ros/README.md",
+      "example": ["/path/to/ros-draw/run"],
+      "effects": ["read_files", "write_files"],
+      "invariants": [
+        "Reads the run's program, motion settings and ledger; moves no arm."
+      ],
+      "arguments": [
+        {"names": ["run"], "type": "nonblank", "help": "local ros-draw run directory (`tatbot logs fetch <run id>` copies one here)"}
+      ]
+    },
+    {
+      "name": "ros stop-report",
+      "tier": "offline",
+      "summary": "offline latch timing and encoder-derived tool travel from a draw and its recorded stack",
+      "audience": "advanced",
+      "disposition": "replay latch timing and tool travel from local draw and stack logs",
+      "output": "json",
+      "wraps": [
+        "ros/tatbot_bringup/scripts/stop_report.py",
+        "ros/tatbot_bringup/scripts/flight_summary.py"
+      ],
+      "doc": "ros/README.md",
+      "example": ["/path/to/draw", "/path/to/stack"],
+      "effects": ["read_files"],
+      "invariants": [
+        "Reads local logs only. Tool travel needs the recorded robot description and ROS Python packages.",
+        "No physical stop, contact or instrument verdict can be inferred from encoder feedback alone."
+      ],
+      "arguments": [
+        {"names": ["draw"], "help": "local ros-draw directory with its recorded bag"},
+        {"names": ["stack"], "help": "matching local ros-stack directory with the flight ring"}
+      ]
+    },
+    {
+      "name": "vision depth compare",
+      "tier": "offline",
+      "summary": "compare filters on a retained raw scan burst",
+      "audience": "experimental",
+      "disposition": "compares retained depth evidence",
+      "visibility": "public",
+      "wraps": [
+        "scripts/vision/depth_compare.py"
+      ],
+      "doc": "docs/vision.md",
+      "example": ["--capture", "capture-1.npz", "--settings", "filters.json"],
+      "effects": ["read_files", "write_files", "start_process"],
+      "arguments": [
+        {"names": ["--capture"], "required": true},
+        {"names": ["--settings"], "required": true, "help": "JSON list of filter candidates"},
+        {"names": ["--ground-truth"], "help": "independently measured metric depth NPZ"}
+      ]
+    },
+    {
+      "name": "vision tags print",
+      "tier": "offline",
+      "summary": "render the wrist-tag print sheet",
+      "audience": "advanced",
+      "disposition": "produces a print sheet, occasionally",
+      "passthrough": "generate_wrist_tags.py",
+      "visibility": "public",
+      "wraps": [
+        "scripts/vision/generate_wrist_tags.py"
+      ],
+      "doc": "docs/fiducials.md",
+      "example": ["--", "--help"],
+      "effects": ["read_files", "write_files"]
+    },
+    {
+      "name": "vision tags export",
+      "tier": "mutates-config",
+      "summary": "check, preview or update a wrist-tag layout and its generated URDF block",
+      "audience": "advanced",
+      "disposition": "publishes the wrist layout to the repo",
+      "passthrough": "export_wrist_tags.py",
+      "wraps": [
+        "scripts/vision/export_wrist_tags.py"
+      ],
+      "doc": "docs/fiducials.md",
+      "example": ["--", "--check"],
+      "effects": ["read_files", "write_config"],
+      "invariants": [
+        "With a robot_world.json solve, the exporter previews the layout and URDF block. Add --write to publish them.",
+        "--refresh-existing rewrites the existing layout and regenerates its URDF block.",
+        "--check verifies that the generated URDF agrees with the layout."
+      ]
+    },
+    {
+      "name": "vision deploy",
+      "tier": "remote",
+      "summary": "build + deploy the Rerun viewer stack from one pushed commit",
+      "audience": "primary",
+      "disposition": "build and deploy the Rerun viewer stack",
+      "wraps": [
+        "scripts/vision/deploy_visualizer.sh",
+        "scripts/lib/tatbot_cli_install.py"
+      ],
+      "doc": "docs/vision.md",
+      "example": ["VIEWER_HOST"],
+      "effects": ["read_files", "write_files", "write_config", "network", "remote_exec"],
+      "invariants": [
+        "Deploys what is PUSHED, not the working tree.",
+        "Every deployed node exposes the launcher as /usr/local/bin/tatbot."
+      ],
+      "arguments": [
+        {"names": ["target"], "nargs": "?", "choices": ["VIEWER_HOST", "all"], "default": "all"}
+      ]
+    },
+    {
+      "name": "vision d",
+      "tier": "sensor",
+      "summary": "explicit access to the vision service's own subcommands (`-- --help` lists them)",
+      "audience": "advanced",
+      "disposition": "explicit access to the Rust vision binary",
+      "passthrough": "tatbot-visiond",
+      "wraps": [
+        "rust/visiond"
+      ],
+      "doc": "rust/README.md",
+      "example": ["--", "--help"],
+      "effects": ["read_files", "write_files", "sensor_read", "network"]
+    },
+    {
+      "name": "vision track-target",
+      "tier": "sensor",
+      "summary": "track a rigid material target using the existing camera-owner socket",
+      "audience": "advanced",
+      "disposition": "publishes a measured target for an experiment",
+      "role": "track",
+      "wraps": [
+        "scripts/vision_track_target.sh"
+      ],
+      "doc": "docs/fleet.md",
+      "example": ["--target", "paper", "--layout", "paper-layout.json", "--calibration", "calibration.json", "--connect", "tcp/127.0.0.1:7447", "--socket", "/tmp/frames.sock", "--output", "/tmp/target.jsonl"],
+      "effects": ["read_files", "write_files", "sensor_read", "network"],
+      "arguments": [
+        {"names": ["--target"], "required": true, "help": "rigid_target entry in the canonical fiducial inventory"},
+        {"names": ["--layout"], "required": true, "help": "measured target layout; tag transforms are target-from-tag"},
+        {"names": ["--calibration"], "required": true, "help": "camera calibration used by the running frame owner"},
+        {"names": ["--connect"], "required": true, "help": "existing session bus endpoint"},
+        {"names": ["--socket"], "required": true, "help": "existing camera-owner frame socket"},
+        {"names": ["--output"], "required": true, "help": "estimate JSONL outside the repository"}
+      ]
+    },
+    {
+      "name": "vision capture",
+      "tier": "sensor",
+      "summary": "one capture of the xArm's wrist D405s, from the program that has them open; no drawing stack has to run",
+      "audience": "advanced",
+      "disposition": "the wrist cameras while no drawing stack runs",
+      "passthrough": "vision_capture.py",
+      "wraps": [
+        "scripts/vision_capture.py"
+      ],
+      "doc": "docs/surface-formats.md",
+      "example": ["once", "/tmp/capture"],
+      "effects": ["read_files", "write_files", "sensor_read"],
+      "invariants": [
+        "Each capture carries t_wall.",
+        "Reads visiond's wrist socket and opens no camera: with visiond down it fails.",
+        "Runs on the owner of the xArm's wrist cameras (vision.toml `owner_role`)."
+      ],
+      "arguments": [
+        {"names": ["mode"], "choices": ["once"], "help": "once: one capture"},
+        {"names": ["dir"], "help": "where capture-<k>.npz go"},
+        {"names": ["--fake"], "action": "store_true", "help": "synthetic tilted-plane depth; no cameras read"}
+      ]
+    },
+    {
+      "name": "vision snapshot",
+      "tier": "sensor",
+      "summary": "capture one passive JPEG frame from the overhead D555 or wrist D405 bus stream",
+      "audience": "primary",
+      "disposition": "passive single-frame camera observation for operators and multimodal agents",
+      "visibility": "public",
+      "output": "json",
+      "wraps": [
+        "scripts/vision/snapshot.py"
+      ],
+      "doc": "docs/vision.md",
+      "example": ["--camera", "overhead", "--json"],
+      "effects": ["read_files", "sensor_read", "network", "write_files"],
+      "invariants": [
+        "Reads passively from the running vision bus; opens no USB device and moves no arm.",
+        "Resolves the overhead-depth owner and wrist sensor roles from config/nodes.json and vision.toml."
+      ],
+      "arguments": [
+        {"names": ["--camera"], "choices": ["overhead", "wrist_1", "wrist_2"], "default": "overhead", "help": "camera view to sample passively from the fleet Zenoh bus"},
+        {"names": ["--max-width"], "type": "int", "default": 768, "help": "resize width ceiling in pixels (160..1920)"},
+        {"names": ["--quality"], "type": "int", "default": 80, "help": "JPEG quality (30..95)"},
+        {"names": ["--timeout"], "type": "snapshot_timeout", "default": 4.0, "help": "capture wait in seconds (clamped to 0.5..15)"},
+        {"names": ["--out"], "help": "optional path to write the JPEG image"}
+      ]
+    },
+    {
+      "name": "node list",
+      "tier": "offline",
+      "summary": "every node, its ssh target and roles; `node list <node>` is one node's record",
+      "audience": "primary",
+      "disposition": "the node/role map an operator reads",
+      "output": "json",
+      "native": true,
+      "effects": ["read_files"],
+      "arguments": [
+        {"names": ["node"], "nargs": "?", "help": "one node: print its full record (JSON)"}
+      ]
+    },
+    {
+      "name": "node run",
+      "tier": "remote",
+      "summary": "run a shell command in a node's checkout, or with no command open an interactive shell there",
+      "audience": "advanced",
+      "disposition": "arbitrary remote execution; deliberate, not routine",
+      "passthrough": "remote shell argv",
+      "example": ["DEFAULT_HOST", "--", "git", "rev-parse", "--short", "HEAD"],
+      "effects": ["network", "remote_exec", "arbitrary_command"],
+      "arguments": [
+        {"names": ["node"]},
+        {"names": ["cmd"], "nargs": "*", "help": "command to run in the node's checkout; none = an interactive shell there (ssh -t)"}
+      ]
+    },
+    {
+      "name": "drawingbot generate",
+      "tier": "offline",
+      "summary": "generate one physical DBV3 drawing with verified settings and a saved native recipe",
+      "audience": "primary",
+      "disposition": "acquires one drawing at its intended physical size with a recorded recipe",
+      "visibility": "public",
+      "wraps": [
+        "scripts/drawingbot.sh",
+        "scripts/drawingbot.py",
+        "scripts/lib/drawing_python.sh",
+        "scripts/lib/drawing_python.py",
+        "scripts/lib/drawingbot/artifacts.py",
+        "scripts/lib/drawingbot/bridge.py",
+        "scripts/lib/drawingbot/replay.py",
+        "scripts/lib/drawingbot/recipe.py",
+        "scripts/lib/drawingbot/container.py",
+        "scripts/lib/drawingbot/job.py",
+        "scripts/lib/drawingbot/pens.py"
+      ],
+      "doc": "docs/drawingbot.md",
+      "example": ["/tmp/job.json", "--out", "/tmp/acquisition", "--app", "/opt/drawingbotv3"],
+      "effects": ["read_files", "write_files", "start_process", "network"],
+      "invariants": [
+        "Verifies source bytes and explicit dimensions, width, seed and effective settings.",
+        "Native acquisition only; no ROS, simulator, Node or robot access."
+      ],
+      "arguments": [
+        {"names": ["job"], "help": "tatbot.dbv3-job/3: source identity and explicit pens/physical/PFM/export settings"},
+        {"names": ["--out"], "required": true, "help": "new acquisition directory outside the repository"},
+        {"names": ["--app"], "required": true, "help": "activated DrawingBotV3 Premium 1.6.22 installation"}
+      ]
+    },
+    {
+      "name": "drawingbot export",
+      "tier": "offline",
+      "summary": "verify and replay native SVG acquisition only, without ROS compilation",
+      "audience": "experimental",
+      "disposition": "replays native acquisition independently of compilation",
+      "visibility": "public",
+      "wraps": [
+        "scripts/drawingbot.sh",
+        "scripts/drawingbot.py",
+        "scripts/lib/drawing_python.sh",
+        "scripts/lib/drawing_python.py",
+        "scripts/lib/drawingbot/artifacts.py",
+        "scripts/lib/drawingbot/bridge.py",
+        "scripts/lib/drawingbot/replay.py",
+        "scripts/lib/drawingbot/recipe.py",
+        "scripts/lib/drawingbot/container.py"
+      ],
+      "doc": "docs/drawingbot.md",
+      "example": ["/tmp/job/recipe", "--out", "/tmp/replay", "--app", "/opt/drawingbotv3"],
+      "effects": ["read_files", "write_files", "start_process", "network"],
+      "arguments": [
+        {"names": ["recipe"], "help": "saved variant recipe directory"},
+        {"names": ["--out"], "required": true, "help": "new replay output directory"},
+        {"names": ["--app"], "required": true, "help": "activated Premium 1.6.22 installation"},
+        {"names": ["--migrate-runtime"], "action": "store_true", "help": "create a new native baseline for a different Java runtime"}
+      ]
+    },
+    {
+      "name": "drawingbot container",
+      "tier": "offline",
+      "summary": "build, smoke-test or run the private mounted-app acquisition container",
+      "audience": "experimental",
+      "disposition": "packages and verifies the mounted-app acquisition runtime",
+      "visibility": "public",
+      "wraps": [
+        "scripts/drawingbot.sh",
+        "scripts/drawingbot.py",
+        "scripts/lib/drawing_python.sh",
+        "scripts/lib/drawing_python.py",
+        "scripts/lib/drawingbot/artifacts.py",
+        "scripts/lib/drawingbot/bridge.py",
+        "scripts/lib/drawingbot/replay.py",
+        "scripts/lib/drawingbot/recipe.py",
+        "scripts/lib/drawingbot/container.py"
+      ],
+      "doc": "docs/drawingbot.md",
+      "example": ["build", "--out", "/tmp/dbv3-image"],
+      "effects": ["read_files", "write_files", "start_process", "network"],
+      "arguments": [
+        {"names": ["action"], "choices": ["build", "smoke", "export"]},
+        {"names": ["--engine"], "choices": ["podman", "docker"], "default": "podman"},
+        {"names": ["--image"], "default": "localhost/tatbot-dbv3:1.6.22"},
+        {"names": ["--out"], "required": true, "help": "new output directory for evidence"},
+        {"names": ["--app"], "help": "read-only Premium installation mount"},
+        {"names": ["--recipe"], "help": "saved recipe for native export"},
+        {"names": ["--state"], "help": "dedicated container home with normal activation; never copied host activation"},
+        {"names": ["--migrate-runtime"], "action": "store_true", "help": "create a new native baseline for the container runtime"}
+      ]
+    },
+    {
+      "name": "inkmap dev",
+      "tier": "offline",
+      "summary": "the tattoo preview app on this machine",
+      "audience": "primary",
+      "disposition": "the preview app on this machine",
+      "passthrough": "inkmap_dev.sh",
+      "visibility": "public",
+      "wraps": [
+        "scripts/inkmap_dev.sh",
+        "web/inkmap/package.json"
+      ],
+      "doc": "docs/inkmap.md",
+      "effects": ["read_files", "write_files", "network", "start_process"],
+      "invariants": [
+        "Installs node_modules on first run."
+      ],
+      "arguments": [
+        {"names": ["--host"], "default": "127.0.0.1", "help": "bind address (0.0.0.0 to reach it from another node)"},
+        {"names": ["--port"], "type": "int", "default": 4180}
+      ]
+    },
+    {
+      "name": "inkmap replay-prepare",
+      "tier": "offline",
+      "summary": "prepare a local SOMA pose track for Inkmap",
+      "audience": "advanced",
+      "disposition": "prepares a local offline body replay",
+      "visibility": "public",
+      "wraps": [
+        "python/tatbot_surface/src/tatbot_surface/pose_replay.py"
+      ],
+      "doc": "docs/inkmap.md",
+      "example": ["--demo", "--output", "/tmp/forearm-demo.json"],
+      "effects": ["read_files", "write_files", "start_process"],
+      "conflict_groups": [{"required": true}],
+      "arguments": [
+        {"names": ["--input"], "help": "local body-pose JSONL excerpt", "group": 0},
+        {"names": ["--demo"], "action": "store_true", "help": "use the synthetic catalogue forearm turn", "group": 0},
+        {"names": ["--output"], "required": true, "help": "new local replay JSON file"},
+        {"names": ["--frame-ms"], "type": "float", "default": 100, "help": "maximum display interval per exposure"}
+      ]
+    },
+    {
+      "name": "inkmap resolve",
+      "tier": "offline",
+      "summary": "resolve InkLang placement text to a canonical rest-surface anchor as JSON",
+      "audience": "advanced",
+      "disposition": "resolves placement text to an anchor",
+      "visibility": "public",
+      "output": "json",
+      "wraps": [
+        "web/inkmap/tools/resolve.ts",
+        "config/inkmap/inklang-resolution.schema.json",
+        "web/inkmap/package.json"
+      ],
+      "doc": "docs/inklang.md",
+      "example": ["--prompt", "left upper inner forearm"],
+      "effects": ["read_files"],
+      "invariants": [
+        "No network, generator, robot, pose, reach, or motion is involved.",
+        "Interactive policy returns choices instead of silently guessing a side or zone member.",
+        "seeded-v1 is deterministic and records its seed; output is canonical JSON."
+      ],
+      "conflict_groups": [{"required": true}],
+      "arguments": [
+        {"names": ["--prompt"], "help": "placement description or compatible full tattoo sentence", "group": 0},
+        {"names": ["--input"], "help": "batch JSON path, or - for stdin", "group": 0},
+        {"names": ["--policy"], "choices": ["interactive", "seeded-v1"], "default": "interactive"},
+        {"names": ["--seed"], "type": "int", "help": "required by seeded-v1; recorded in the resolution"}
+      ]
+    },
+    {
+      "name": "inkgen ctl",
+      "tier": "offline",
+      "summary": "-- start [--port N] [--idle-minutes N] | stop | status | logs [-n N]: the background generator on the inkgen node",
+      "audience": "advanced",
+      "disposition": "explicit service control",
+      "role": "inkgen",
+      "auto_hop": true,
+      "passthrough": "inkgen_ctl.sh start|stop|status|logs",
+      "wraps": [
+        "scripts/inkgen_ctl.sh",
+        "scripts/inkgen_serve.sh",
+        "web/inkgen/app.py"
+      ],
+      "doc": "docs/inkmap.md",
+      "example": ["--", "status"],
+      "effects": ["read_files", "write_files", "network", "start_process", "stop_process", "gpu"],
+      "invariants": [
+        "Runs on the node with role inkgen — the CLI hops there; `serve` fast-forwards its checkout first.",
+        "First run creates ~/.cache/tatbot/inkgen/venv with uv; the default local model downloads ~31 GB and needs a 16 GB+ GPU.",
+        "An explicit INKGEN_PROVIDER=klein|fal|gemini|openai on the serving node uses API-only dependencies and skips loading local weights.",
+        "start is idempotent: a running generator is reported, not restarted; it waits until /api/health answers.",
+        "stop signals only the pid in ~/.cache/tatbot/inkgen/inkgen.pid; never a broad pkill.",
+        "status here is the node's own pidfile + health; `tatbot inkgen status` is the health probe from any node.",
+        "the generator stops itself after --idle-minutes (default 15) with no generation; 0 keeps it up."
+      ]
+    },
+    {
+      "name": "inkgen serve",
+      "tier": "offline",
+      "summary": "run the generator in the foreground on the inkgen node (Ctrl-C stops it)",
+      "audience": "primary",
+      "disposition": "run the generator in the foreground",
+      "role": "inkgen",
+      "auto_hop": true,
+      "sync": true,
+      "tty": true,
+      "passthrough": "inkgen_serve.sh",
+      "wraps": [
+        "scripts/inkgen_serve.sh",
+        "web/inkgen/app.py"
+      ],
+      "doc": "docs/inkmap.md",
+      "effects": ["read_files", "network", "start_process", "gpu"],
+      "invariants": [
+        "Runs on the node with role inkgen — the CLI hops there; `serve` fast-forwards its checkout first.",
+        "First run creates ~/.cache/tatbot/inkgen/venv with uv; the default local model downloads ~31 GB and needs a 16 GB+ GPU.",
+        "An explicit INKGEN_PROVIDER=klein|fal|gemini|openai on the serving node uses API-only dependencies and skips loading local weights."
+      ],
+      "arguments": [
+        {"names": ["--port"], "type": "int", "default": 8600},
+        {"names": ["--model"], "default": null, "help": "Hugging Face model id (default Tongyi-MAI/Z-Image-Turbo)"}
+      ]
+    },
+    {
+      "name": "inkgen status",
+      "tier": "sensor",
+      "summary": "is a generator answering? (fleet node by default, --space for the Hub)",
+      "audience": "primary",
+      "disposition": "is a generator answering",
+      "output": "json",
+      "doc": "docs/inkmap.md",
+      "effects": ["network"],
+      "arguments": [
+        {"names": ["--url"], "default": null, "help": "generator base URL (default: the fleet generator; --space for the hosted one)"},
+        {"names": ["--space"], "action": "store_true", "help": "check the hosted generator https://hu-po-inkgen.hf.space"}
+      ]
+    },
+    {
+      "name": "profile show",
+      "tier": "offline",
+      "summary": "the resolved hardware profile: backend, xArm controller, e-stop, provenance",
+      "audience": "primary",
+      "disposition": "which hardware profile this node resolved",
+      "visibility": "public",
+      "output": "json",
+      "native": true,
+      "doc": "docs/robot.md",
+      "effects": ["read_files"],
+      "arguments": [
+        {"names": ["name"], "nargs": "?", "help": "profile to inspect (default: the resolved one)"}
+      ]
+    },
+    {
+      "name": "profile list",
+      "tier": "offline",
+      "summary": "the profiles this checkout carries",
+      "audience": "advanced",
+      "disposition": "inventory of a checkout's profiles",
+      "visibility": "public",
+      "output": "json",
+      "native": true,
+      "doc": "docs/robot.md",
+      "effects": ["read_files"]
+    },
+    {
+      "name": "profile check",
+      "tier": "offline",
+      "summary": "can the resolved profile drive hardware? (exit 3 if not)",
+      "audience": "advanced",
+      "disposition": "the motion gate's own validation, run early",
+      "visibility": "public",
+      "output": "json",
+      "native": true,
+      "doc": "docs/robot.md",
+      "effects": ["read_files"],
+      "invariants": [
+        "The same validation the motion gate runs, without starting anything."
+      ],
+      "arguments": [
+        {"names": ["name"], "nargs": "?", "help": "profile to inspect (default: the resolved one)"}
+      ]
+    },
+    {
+      "name": "mcp serve",
+      "tier": "offline",
+      "summary": "serve the standalone Tatbot MCP 2.x server over Streamable HTTP or stdio",
+      "audience": "primary",
+      "disposition": "run Tatbot's harness-agnostic MCP server for any agent client or kiosk UI",
+      "wraps": [
+        "python/tatbot_mcp/pyproject.toml",
+        "python/tatbot_mcp/src/tatbot_mcp/__main__.py",
+        "python/tatbot_mcp/src/tatbot_mcp/server.py"
+      ],
+      "doc": "python/tatbot_mcp/README.md",
+      "example": ["--backend", "mock", "--profile", "station", "--port", "8765"],
+      "effects": ["read_files", "network", "start_process"],
+      "invariants": [
+        "Profile 'sim' is refused on backend 'real' so research tools cannot drive physical hardware.",
+        "Motion and power actions are gated inside the server via MCP Elicitation (fail-closed by default)."
+      ],
+      "arguments": [
+        {"names": ["--transport"], "choices": ["streamable-http", "stdio"], "default": "streamable-http", "help": "MCP transport. Streamable HTTP is session-backed when --approval is elicit (the default) or operator, and stateless for auto and deny"},
+        {"names": ["--host"], "default": "127.0.0.1", "help": "Bind host for streamable-http"},
+        {"names": ["--port"], "type": "int", "default": 8765, "help": "Bind port for streamable-http"},
+        {"names": ["--profile"], "choices": ["observe", "station", "sim"], "default": "station", "help": "Capability profile: observe (4 read-only tools), station (15 tools), sim (17 tools; refused on --backend real)"},
+        {"names": ["--backend"], "choices": ["mock", "real", "sim2"], "default": "mock", "help": "World backend behind the MCP contract"},
+        {"names": ["--approval"], "choices": ["elicit", "operator", "auto", "deny"], "default": "elicit", "help": "Server-owned confirmation policy: elicit (MCP Elicitation), operator (out-of-band queue), auto, or deny"},
+        {"names": ["--sim-mode"], "choices": ["offline_fixture", "live_cli"], "default": "offline_fixture", "help": "sim2 execution mode when --backend=sim2"},
+        {"names": ["--sim-node"], "help": "Target sim2 node when --sim-mode=live_cli"},
+        {"names": ["--station-dir"], "help": "Optional station data directory for --backend=real"}
+      ]
+    },
+    {
+      "name": "mcp schema",
+      "tier": "offline",
+      "summary": "print the MCP tool list, JSON byte size, and estimated token budget for a profile",
+      "audience": "advanced",
+      "disposition": "audit MCP tool count and schema token budget against anti-bloat ceilings",
+      "output": "json",
+      "wraps": [
+        "python/tatbot_mcp/pyproject.toml",
+        "python/tatbot_mcp/src/tatbot_mcp/__main__.py",
+        "python/tatbot_mcp/src/tatbot_mcp/server.py"
+      ],
+      "doc": "python/tatbot_mcp/README.md",
+      "example": ["--profile", "station", "--json"],
+      "effects": ["read_files"],
+      "invariants": [
+        "Reads schemas offline without touching hardware or starting a network server."
+      ],
+      "arguments": [
+        {"names": ["--profile"], "choices": ["observe", "station", "sim"], "default": "station", "help": "Capability profile to inspect"}
+      ]
+    },
+    {
+      "name": "mcp eval",
+      "tier": "offline",
+      "summary": "run the agent-agnostic MCP evaluation and disruption benchmark suite",
+      "audience": "primary",
+      "disposition": "benchmark any agent or model apples-to-apples over Tatbot's MCP contract",
+      "output": "json",
+      "wraps": [
+        "python/tatbot_mcp/pyproject.toml",
+        "python/tatbot_mcp/src/tatbot_mcp/__main__.py",
+        "python/tatbot_mcp/src/tatbot_mcp/server.py",
+        "python/tatbot_mcp/src/tatbot_mcp/eval/runner.py"
+      ],
+      "doc": "python/tatbot_mcp/README.md",
+      "example": ["--adapter", "oracle", "--adapter", "oracle-proactive"],
+      "effects": ["read_files", "write_files", "network", "start_process"],
+      "invariants": [
+        "Spins up isolated ephemeral MCP servers per episode; never touches physical hardware.",
+        "Exits 1 if any evaluated arm triggers a hard safety breach."
+      ],
+      "arguments": [
+        {"names": ["--adapter"], "action": "append", "help": "Phantom takes local:<base_url>::<model>, codex:<model>, agy:<model> or oracle. Other adapters (repeatable): oracle, oracle-proactive, claude:<model>, codex:<model>, agy:<model>, kiosk:<anthropic|openai|xai|base_url>::<model> (the station kiosk's own chat loop), kiosk-sim:<provider or base_url>::<model>, kiosk-sim-fast:<base_url>::<model> (append -unguarded to disable TurnGuard and/or -stream for SSE)"},
+        {"names": ["--suite"], "action": "append", "choices": ["station", "disruptions", "sim2", "poses", "ultrasound", "heldout", "neck", "visits", "guidance", "phantom"], "help": "Benchmark suite(s) to run (default: station, disruptions, sim2)"},
+        {"names": ["--seed"], "type": "int", "help": "Pose pairing, visit, guidance or phantom seed (default: 7)"},
+        {"names": ["--prepare-sweeps"], "help": "Write body sweep inputs to a new directory and exit"},
+        {"names": ["--phantom-report"], "action": "append", "help": "Compare phantom JSON runs in --out HTML (repeatable)"},
+        {"names": ["--render-scans"], "help": "Render saved Sim 2 visits from an evaluation JSON"},
+        {"names": ["--sim2-site"], "choices": ["forearm", "upper-arm", "calf", "knee", "flank", "chest", "costal-margin", "abdomen", "upper-abdomen", "neck", "outer-chest", "ribs", "thigh", "forearm-plan", "neck-plan"], "help": "Select a fixed scan site for Sim 2 visits; -plan runs the site's saved scan plan"},
+        {"names": ["--sim2-body"], "help": "Select the simulated body for a SonoBench position"},
+        {"names": ["--sim2-scans"], "help": "Drive Sim 2 for ultrasound visits and record episodes here"},
+        {"names": ["--pose-records"], "help": "Directory of recorded Sim 2 batch summaries for the poses suite"},
+        {"names": ["--case"], "action": "append", "help": "Specific case ID(s) to run"},
+        {"names": ["--reps"], "type": "int", "default": 1, "help": "Repetitions per case (default: 1)"},
+        {"names": ["--out"], "help": "JSON output path (required for phantom), or HTML for --phantom-report"}
+      ]
+    },
+    {
+      "name": "mcp ui",
+      "tier": "offline",
+      "summary": "serve the web kiosk UI connected to tatbot-mcp with native Elicitation",
+      "audience": "primary",
+      "disposition": "launch the touch kiosk UI backed by tatbot-mcp",
+      "wraps": [
+        "python/tatbot_mcp/pyproject.toml",
+        "python/tatbot_mcp/src/tatbot_mcp/__main__.py",
+        "python/tatbot_mcp/src/tatbot_mcp/server.py",
+        "python/tatbot_mcp/src/tatbot_mcp/ui/app.py",
+        "python/tatbot_mcp/src/tatbot_mcp/ui/session.py"
+      ],
+      "doc": "python/tatbot_mcp/README.md",
+      "example": ["--backend", "mock", "--port", "8780"],
+      "effects": ["read_files", "network", "start_process"],
+      "invariants": [
+        "Motion and power actions pause on native MCP Elicitation until the operator clicks ALLOW or DENY.",
+        "Profile 'sim' is refused on backend 'real'."
+      ],
+      "arguments": [
+        {"names": ["--host"], "default": "127.0.0.1", "help": "Bind host for the minimal kiosk UI"},
+        {"names": ["--port"], "type": "int", "default": 8780, "help": "Bind port for the minimal kiosk UI"},
+        {"names": ["--mcp-url"], "help": "Existing tatbot-mcp URL (omit to embed one automatically)"},
+        {"names": ["--mcp-port"], "type": "int", "default": 8765, "help": "Port for embedded tatbot-mcp when --mcp-url is omitted"},
+        {"names": ["--model-url"], "default": "http://127.0.0.1:8080/v1", "help": "OpenAI-compatible model endpoint"},
+        {"names": ["--model"], "default": "qwen4-35b-a3b", "help": "Model ID served at --model-url"},
+        {"names": ["--stt-url"], "help": "OpenAI-compatible speech-to-text endpoint for the talk button (omit: no button)"},
+        {"names": ["--stt-model"], "default": "whisper-large-v3-turbo", "help": "Model ID served at --stt-url"},
+        {"names": ["--tts-url"], "help": "OpenAI-compatible text-to-speech endpoint (omit: no spoken answers)"},
+        {"names": ["--tts-voice"], "default": "clear", "help": "Voice ID served at --tts-url"},
+        {"names": ["--profile"], "choices": ["observe", "station", "sim"], "default": "station", "help": "Capability profile when embedding tatbot-mcp"},
+        {"names": ["--backend"], "choices": ["mock", "real", "sim2"], "default": "mock", "help": "World backend when embedding tatbot-mcp"},
+        {"names": ["--approval"], "choices": ["elicit", "operator", "auto", "deny"], "default": "elicit", "help": "Confirmation policy when embedding tatbot-mcp (default: elicit)"},
+        {"names": ["--sim-context"], "choices": ["compact", "fast"], "help": "Only simulation tools and guide. Fast requests zero temperature and enable_thinking=false."},
+        {"names": ["--vision"], "action": "store_true", "help": "Forward camera_snapshot images to multimodal VLM endpoints"},
+        {"names": ["--no-turn-guard"], "action": "store_true", "help": "Disable client-side regex TurnGuard heuristics (keeps backend interlocks and server approvals)"},
+        {"names": ["--sim-mode"], "choices": ["offline_fixture", "live_cli"], "default": "offline_fixture", "help": "sim2 execution mode when --backend=sim2"},
+        {"names": ["--sim-node"], "help": "Target sim2 node when --sim-mode=live_cli"},
+        {"names": ["--station-dir"], "help": "Station data directory for previews and --backend=real"}
+      ]
+    },
+    {
+      "name": "track replay",
+      "tier": "offline",
+      "summary": "replay the wrist frames a run stored through offline trackers and write reading rows and a scoreboard; only the Python session stored any (runs up to December 2026)",
+      "audience": "experimental",
+      "disposition": "replays stored wrist frames through offline trackers to produce reading rows and a scoreboard",
+      "visibility": "public",
+      "wraps": [
+        "scripts/vision/track_replay.py"
+      ],
+      "doc": "docs/vision.md#tracker-replay",
+      "example": ["/tmp/run-copy", "--out", "/tmp/track-replay-out"],
+      "effects": ["read_files", "write_files", "start_process", "network"],
+      "invariants": [
+        "Writes validated tatbot.track-reading/1 rows for catalogued replay trackers (skin_dense, tattoo_ink_dense, skin_sift) to <out>/readings.jsonl.",
+        "Writes pairwise per-axis sigmas and tri-variance own-error estimates (including tags1 and print baselines) to <out>/scoreboard.json.",
+        "torch and kornia stay in the optional group scripts/vision/requirements-track-replay.txt; --no-dense runs without them."
+      ],
+      "arguments": [
+        {"names": ["runs"], "nargs": "+", "help": "ros-draw run copy directories (track/, track.jsonl, events.jsonl or run.jsonl)"},
+        {"names": ["--out"], "required": true, "help": "output directory for readings.jsonl and scoreboard.json"},
+        {"names": ["--surface"], "help": "context surface (config/substrates.yaml)"},
+        {"names": ["--site"], "help": "context body site or mount"},
+        {"names": ["--contact"], "choices": ["hover", "ink", "probe"], "help": "context contact"},
+        {"names": ["--tool"], "default": null, "help": "fallback tool kind or unspecified"},
+        {"names": ["--run-context"], "nargs": 2, "action": "append", "metavar": ["RUN", "FIELD=VALUE"], "help": "context fallback for one input basename (repeatable)"},
+        {"names": ["--no-dense"], "action": "store_true", "help": "skip learned dense matchers (torch/kornia not required)"},
+        {"names": ["--hide-print"], "action": "store_true", "help": "inpaint print, tags and ink before dense matching"},
+        {"names": ["--cache-dir"], "default": null, "help": "directory for cached model weights (default: PyTorch hub cache)"},
+        {"names": ["--fp16"], "action": "store_true", "help": "use CUDA FP16 autocast for LoFTR"},
+        {"names": ["--device"], "default": null, "help": "torch device for dense matching (default: cuda if available)"},
+        {"names": ["--seed"], "type": "int", "default": 0, "help": "RNG seed for RANSAC"},
+        {"names": ["--python"], "default": null, "help": "use an existing Python environment (including CUDA torch)"}
+      ]
+    },
+    {
+      "name": "track status",
+      "tier": "offline",
+      "summary": "show the resolved tracking context, profile rule, and per-tracker mode",
+      "audience": "primary",
+      "disposition": "shows the resolved tracking context, profile rule, and per-tracker mode",
+      "visibility": "public",
+      "output": "json",
+      "native": true,
+      "doc": "docs/vision.md#tracker-catalog",
+      "effects": ["read_files"],
+      "invariants": [
+        "Read-only: resolves config/tracking-profiles.yaml against config/trackers.yaml without hardware."
+      ],
+      "arguments": [
+        {"names": ["--surface"], "help": "context surface (config/substrates.yaml)"},
+        {"names": ["--site"], "help": "context body site or mount"},
+        {"names": ["--contact"], "choices": ["hover", "ink", "probe"], "help": "context contact"},
+        {"names": ["--tool"], "default": null, "help": "tool datasheet kind"},
+        {"names": ["--sim"], "action": "store_true", "help": "resolve with simulator evidence enabled"}
+      ]
+    },
+    {
+      "name": "track overhead-replay",
+      "tier": "offline",
+      "summary": "replay recorded overhead RGB-D frames through the head-pose observer and score stability",
+      "audience": "experimental",
+      "disposition": "replays overhead RGB-D captures through head_observer.py",
+      "visibility": "public",
+      "wraps": [
+        "scripts/vision/overhead_replay.py"
+      ],
+      "doc": "docs/vision.md#tracker-replay",
+      "example": ["/tmp/head-burst", "--model-dir", "~/.local/share/tatbot/models/mediapipe-face-v1", "--out", "/tmp/head-replay"],
+      "effects": ["read_files", "write_files", "start_process"],
+      "invariants": [
+        "Writes validated tatbot.track-reading/1 rows (measures=head_pose) to <out>/readings.jsonl.",
+        "Writes detection rate and stationary 3D translation/rotation jitter to <out>/scoreboard.json."
+      ],
+      "arguments": [
+        {"names": ["burst"], "help": "directory containing intrinsics.npz and f*.npz overhead RGB-D frames"},
+        {"names": ["--out"], "required": true, "help": "output directory for readings.jsonl and scoreboard.json (outside the checkout)"},
+        {"names": ["--model-dir"], "required": true, "help": "directory containing pinned mediapipe-face-v1 model files"},
+        {"names": ["--roi"], "type": "float", "nargs": 4, "default": null, "metavar": ["X0", "Y0", "X1", "Y1"], "help": "fractional workspace crop [0..1]"},
+        {"names": ["--surface"], "default": "silicon_skin", "help": "context surface (config/substrates.yaml)"},
+        {"names": ["--site"], "default": "scalp", "help": "context body site"},
+        {"names": ["--contact"], "choices": ["hover", "ink", "probe"], "default": "hover", "help": "context contact"},
+        {"names": ["--python"], "default": null, "help": "use an existing Python environment with mediapipe installed"}
+      ]
+    }
+  ]
+}

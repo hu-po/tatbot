@@ -1,6 +1,0 @@
-# Functions over the C901 complexity threshold, with the score each has today.
-# Regenerate with `scripts/complexity_budget.py --update`; see that file's
-# docstring. An entry is debt to delete by simplifying, not a permanent
-# exemption -- the number may only go down.
-#
-# path	function	complexity

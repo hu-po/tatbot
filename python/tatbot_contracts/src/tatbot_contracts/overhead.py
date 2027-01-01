@@ -13,6 +13,9 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 SCENE = "config/sim2/rig-scene-obstacles.yaml"
+# What holds the overhead camera: a post under it, the table's boom solved from the camera's pose, or whatever the
+# scene lists among its obstacles (a boom on its own foot), with nothing under the camera to keep off.
+MOUNTS = ("post", "boom", "listed")
 
 
 def _pose(part):
@@ -104,15 +107,17 @@ def read_scene(repo, path=SCENE):
         spec = yaml.load(stream, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader)) or {}
     if spec.get("schema") != "tatbot.sim-scene-obstacles/1":
         raise ValueError(f"{path}: not a tatbot.sim-scene-obstacles/1 obstacle spec")
-    if spec.get("overhead_mount", "post") not in ("boom", "post"):
-        raise ValueError(f"{path}: overhead_mount must be post or boom")
+    if spec.get("overhead_mount", "post") not in MOUNTS:
+        raise ValueError(f"{path}: overhead_mount must be one of {', '.join(MOUNTS)}")
+    if not isinstance(spec.get("obstacles"), list):   # an empty room says so: a misspelt key is not one
+        raise ValueError(f"{path}: it has no list of obstacles")
     return spec
 
 
 def resolve_scene(repo, spec, base_from_optical=None):
     """Base-frame primitives with nominal dimensions, local position uncertainty and transit margins.
 
-    Fixed survey envelopes remain in the guard alongside the articulated hardware. A post scene
+    Fixed survey envelopes remain in the guard alongside the articulated hardware. A post or listed scene
     supplies its own primitives. A nominal scene (None) has only the camera head.
     """
     fixed = list(spec.get("obstacles") or ()) if spec is not None else []

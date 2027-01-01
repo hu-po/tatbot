@@ -134,7 +134,7 @@ def lan_ip(repo: Path | None = None) -> str | None:
         out = subprocess.run(["ip", "-4", "-o", "addr"], capture_output=True, text=True, timeout=5, check=False).stdout
     except (OSError, subprocess.SubprocessError):
         return None
-    from tatbot_cli.registry import repo_root
+    from tatbot_paths import repo_root
 
     return pick_lan_ip(out, rig_subnet(repo or repo_root()))
 
@@ -268,9 +268,14 @@ def example_node(role: str | None = None) -> str:
     instead of being frozen into source (the selfcheck skips dry-running an
     example that still holds a placeholder).
     """
-    from tatbot_cli.registry import repo_root
+    from tatbot_paths import PathConfigError, repo_root
 
-    nmap = load(repo_root())
+    # Allow the parser to finish identifying global flags before main
+    # reports a bad checkout. Examples are never routing inputs.
+    try:
+        nmap = load(repo_root())
+    except PathConfigError:
+        return "<node>"
     if role:
         for name, rec in nmap.items():
             if role in rec.get("roles", []):

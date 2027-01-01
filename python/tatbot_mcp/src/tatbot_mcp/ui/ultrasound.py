@@ -2,7 +2,8 @@
 
 The live scene bridge reads ``tatbot.kiosk-ultrasound/1`` from the tatbot bus (``ros/tatbot_rerun`` builds
 the messages from the stack's ultrasound topics); the mock scene draws a fixed synthetic picture under its
-mock tip once an ultrasound surface task is loaded, with a probe that streams on the skin. Display only.
+mock tip once an ultrasound surface task is loaded, with a probe that streams on the skin. The status relay keeps
+the node's advisory exposure clocks and guidance for the kiosk. Display only.
 """
 
 from __future__ import annotations
@@ -19,6 +20,30 @@ TOPIC = "tatbot/display/kiosk/ultrasound"
 VOLUME_TOPIC = "tatbot/display/kiosk/ultrasound_volume"
 STATUS_TOPIC = "tatbot/display/kiosk/ultrasound_status"
 SCHEMA = "tatbot.kiosk-ultrasound/1"
+EXPOSURE_LEVELS = ("ok", "check_face_temp", "long_session")
+
+
+def exposure_status(message: dict[str, Any]) -> dict[str, Any] | None:
+    """The node's advisory exposure clocks in the kiosk status, with no control meaning."""
+    value = message.get("exposure")
+    if not isinstance(value, dict):
+        return None
+    continuous_value, session_value = value.get("continuous_s", 0.0), value.get("session_s", 0.0)
+    if isinstance(continuous_value, bool) or isinstance(session_value, bool):
+        return None
+    try:
+        continuous, session = float(continuous_value), float(session_value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(continuous) or not math.isfinite(session):
+        return None
+    continuous, session = max(0.0, continuous), max(0.0, session)
+    level = str(value.get("level", "ok"))
+    if level not in EXPOSURE_LEVELS:
+        return None
+    guidance = value.get("guidance", "")
+    return {"continuous_s": round(continuous, 1), "session_s": round(session, 1), "level": level,
+            "guidance": guidance if isinstance(guidance, str) else "", "advisory": True}
 
 
 class UltrasoundRelay:
@@ -52,6 +77,12 @@ class UltrasoundRelay:
     def put_status(self, message: dict[str, Any]) -> None:
         if message.get("schema") != SCHEMA or message.get("kind") != "status":
             return
+        message = dict(message)
+        exposure = exposure_status(message)
+        if exposure is not None:
+            message["exposure"] = exposure
+        else:
+            message.pop("exposure", None)
         with self._lock:
             self.status, self.status_version = message, self.status_version + 1
 
@@ -199,4 +230,5 @@ def mock_status(t_s: float, mode: str = "b") -> dict[str, Any]:
     """The mock probe's state: streaming, its face on the skin."""
     mode = normalize_flow_mode(mode)
     return {"schema": SCHEMA, "kind": "status", "stamp_s": round(t_s, 4), "source": "mock", "link": "streaming",
-            "contact": 1.0, "air": "auto", "fps": 12.5, "head_mismatch": False, "mode": mode}
+            "contact": 1.0, "air": "auto", "fps": 12.5, "head_mismatch": False, "mode": mode,
+            "exposure": {"continuous_s": 0.0, "session_s": 0.0, "level": "ok", "guidance": "", "advisory": True}}

@@ -57,7 +57,7 @@ def _miss(lens, fit, mount):
     point = mount[:3, :3].T @ (fit.ball - mount[:3, 3]) - fit.tip
     if abs(point[0]) >= lens.lens_chord_x_m / 2 or abs(point[1]) >= lens.lens_width_y_m / 2:
         raise ValueError("predicted contact outside the acoustic lens")
-    return lens_model._surface_residual(fit.tip, fit.ball, fit.lens_radius_x_m, lens.lens_radius_y_m, mount)
+    return float(lens_model.surface_misses(fit.tip, fit.ball, fit.lens_radius_x_m, lens.lens_radius_y_m, mount[None])[0])
 
 
 def _arc_shift(lens, contacts, frame_at, fit):
@@ -66,24 +66,20 @@ def _arc_shift(lens, contacts, frame_at, fit):
     Subtract each arc's mean miss. Keep the overall upright mean to anchor
     height. This second solve only checks stability, never corrects the tip.
     """
-    mounts = [frame_at(c.q) for c in contacts]
-    upright = [i for i, m in enumerate(mounts) if m[2, 2] <= -0.999]
-    groups = {}
-    for i, c in enumerate(contacts):
-        groups.setdefault(c.group, []).append(i)
+    mounts = np.array([frame_at(c.q) for c in contacts])
+    upright = mounts[:, 2, 2] <= -0.999
+    arcs = [np.array([c.group == group for c in contacts]) for group in {c.group for c in contacts}]
 
-    def residual(x):
-        tip, ball, radius = x[:3], x[3:-1], x[-1]
-        misses = np.array([lens_model._surface_residual(tip, ball, radius, lens.lens_radius_y_m, m)
-                           for m in mounts])
+    def residuals(x):
+        misses = lens_model.surface_misses(x[:3], x[3:6], x[6], lens.lens_radius_y_m, mounts)  # arm-model: not joints
         anchor = np.mean(misses[upright])
-        for indices in groups.values():
-            misses[indices] -= np.mean(misses[indices])
+        for group in arcs:
+            misses[group] -= np.mean(misses[group])
         return np.append(misses, anchor) / lens_model.SIGMA_APEX_CONTACT_M
 
     x0 = np.r_[fit.tip, fit.ball, fit.lens_radius_x_m]
-    result = least_squares(residual, x0, bounds=(np.r_[np.full(6, -np.inf), lens.lens_chord_x_m / 2],
-                                               np.r_[np.full(6, np.inf), .150]))
+    result = least_squares(residuals, x0, x_scale="jac", bounds=(np.r_[np.full(6, -np.inf), lens.lens_chord_x_m / 2],
+                                                                 np.r_[np.full(6, np.inf), 0.150]))
     if not result.success or np.any(result.active_mask) or np.linalg.matrix_rank(result.jac) != len(x0):
         raise ValueError("arc shapes do not independently determine a convex apex")
     shift = float(np.linalg.norm(result.x[:3] - fit.tip))

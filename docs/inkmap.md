@@ -65,35 +65,11 @@ npm run dev
 The app should work with local fixtures and no private service. Keep generated
 images and personal designs outside Git unless their license permits sharing.
 See [design format](design-format.md) for the exact contract and current gates.
-Hugging Face upload is separately gated by the recorded `inkmap_deployment`
-and `public_release` approvals. The deployment script enforces both before
-reading credentials or building/uploading; CI skips upload while either is
-pending. `tatbot inkmap deploy -- --check-gates` is a read-only gate check.
-
-Prepare a portable candidate before requesting either approval:
-
-```bash
-tatbot inkmap release-prepare --output-dir /tmp/inkmap-release
-tatbot inkmap release-audit /tmp/inkmap-release/release-manifest.json \
-  --require-current-source
-```
-
-Preparation runs the full Inkmap typecheck/unit/build/development-browser/
-production-browser suite, then copies the complete static bundle outside the
-repository. Its manifest hashes every bundle file plus the source revision,
-schemas, body/design assets, build inputs, runtime endpoint, and
-disable-consumer rollback. Bound source paths are relative to the checkout and
-must resolve to existing files inside it, including the nested anatomy assets.
-The release-gates file is recorded as a snapshot
-digest, not a bound input, because approval edits that file by design. It
-remains `prepared_not_authorized`; it neither edits approvals nor deploys.
-An approval binds the packet by writing the manifest's `content_sha256` into
-its `evidence_sha256`; `--require-current-source` then accepts the gates file
-only if it is byte-identical to the snapshot or differs by approvals that bind
-exactly this packet. Deployment runs that same audit against the current
-checkout before it reads credentials, so a packet whose bundle, schemas, or
-body assets no longer match the source cannot be uploaded:
-`tatbot inkmap deploy --artifact-dir /tmp/inkmap-release`.
+Pushes to `main` touching `web/inkmap/` run `npm run check` and deploy the static
+bundle to Hugging Face Spaces via `tatbot inkmap deploy` when `HF_TOKEN` is set.
+The Space keeps every version of every file, up to 1 GB in all. The build therefore writes
+each body pose as its own 0.2 MB file, so a new version stores only the poses that changed,
+and it refuses any file over 10 MB.
 
 ## The editor
 
@@ -158,8 +134,8 @@ supply the five-pose showcase. The former DBV3 defaults `dbv3-sprout` and `dbv3-
 same name stem beside an image is read as its `tatbot.art-generation/1` sidecar
 (the art corpus writes one for every generated image): its prompt, model and
 generator become the record's source, and its subject becomes the name. An
-image without one is recorded as imported, with no licence. Either way its inks
-are suggested from its colours ([below](#fit-and-cost)). Import says when the box
+image without one is recorded as imported, with no license. Either way its inks
+are suggested from its colors ([below](#fit-and-cost)). Import says when the box
 misleads: a small mark away from the design stretches it, so the design is less
 than the width set, and a pale background that did not read as paper would be
 drawn as ink. These are notices, as the pipeline's rule is what sizes the art.
@@ -167,14 +143,14 @@ SVG and DBV3
 `artwork.json` are refused by name. A record over 8 MB is refused.
 
 Size is free up to 300 mm on the longer side. A placement's width is the art's
-drawn width in millimetres, kept to 0.1 mm (the pipeline separates at 10 px/mm),
+drawn width in millimeters, kept to 0.1 mm (the pipeline separates at 10 px/mm),
 and its height follows the art's aspect. A design starts 60 mm wide, or 120 mm
 tall if that is smaller, so a strip starts on the limb. Resizing changes nothing but that number: the strokes are
 made later, at the chosen size, so line spacing and pen width stay right at
 any size. Rotation and mirror are part of the placement.
 
-The pinned reference body uses metres (Z up); its rest-mesh height is about
-1.738 m, so a placement's millimetres have a real metric meaning on that model.
+The pinned reference body uses meters (Z up); its rest-mesh height is about
+1.738 m, so a placement's millimeters have a real metric meaning on that model.
 It is one nominal body, not a size estimate for the person being drawn on.
 Mapping to a person's measured surface is a separate input boundary.
 
@@ -185,22 +161,22 @@ design its page cannot hold.
 
 - **Page frame.** Each standard frame (`config/page-frames.json`) says whether the design fits it, and
   by how much it does not. The
-  compile centres a design on its page and never turns it, so a design fits by its own width and height. The chosen
+  compile centers a design on its page and never turns it, so a design fits by its own width and height. The chosen
   frame is drawn on the body round the design, and **Fit to …** sets the widest size that fits.
 - **Time and dips.** An estimate from the art's inked area and its inks, before any strokes exist: 0.072 min per
   inked mm² and 2.6 min per ink, 0.04 dips per inked mm² and one per ink. Fitted to 52 corpus separations, its median
   error is 10% and one in ten is over a third out. A [robot render](#the-robot-render) replaces it with the real figure.
 - **Wraps.** How far the skin turns across the design along its more curved axis, on the rest surface.
-- **Detail.** A colour may be lost when its fattest spot is under 1 mm in radius at the chosen width: the pipeline
-  opens thin colour and then fills inside a half line's margin. The darkest ink is not judged, since its lines are
-  widened to one drawn line. Over the corpus's 124 colour-ink cases this caught 7 of the 8 inks that drew nothing and
+- **Detail.** A color may be lost when its fattest spot is under 1 mm in radius at the chosen width: the pipeline
+  opens thin color and then fills inside a half line's margin. The darkest ink is not judged, since its lines are
+  widened to one drawn line. Over the corpus's 124 color-ink cases this caught 7 of the 8 inks that drew nothing and
   flagged 4 that drew, so it is a warning.
 - **Overlaps.** Other designs whose art rectangles share this one's skin, here and in the placement list. Each
   design is its own separation and page program, so two on the same skin are two sessions drawn over each other.
-  The panel refreshes after edits settle and lists a neighbour when at least 3% of either rectangle overlaps.
-- **Inks.** What the art pipeline will load: the art record's `palette`. Imported art starts with the catalogue inks
-  nearest its colours, at most five; change them here. The list is `config/inkmap/inks.json`: every catalogue ink's id,
-  name and colour, which a test holds to `config/inks.yaml`. It is what could be loaded, not what is. The lining blacks
+  The panel refreshes after edits settle and lists a neighbor when at least 3% of either rectangle overlaps.
+- **Inks.** What the art pipeline will load: the art record's `palette`. Imported art starts with the catalog inks
+  nearest its colors, at most five; change them here. The list is `config/inkmap/inks.json`: every catalog ink's id,
+  name and color. Change it with `config/inks.yaml`. It is what could be loaded, not what is. The lining blacks
   (so one black design does not suggest three blacks) and cap mixes are offered but never suggested.
 
 ### Tissue prior for a placement
@@ -236,7 +212,7 @@ on a synthetic finger.
 ### The robot render
 
 Source art is what was asked for. A **robot render** is what the robot is predicted to draw: the heavier lines, the
-muted colour and whatever a size lost. The strokes do not exist until DBV3 makes them, so it takes a round trip:
+muted color and whatever a size lost. The strokes do not exist until DBV3 makes them, so it takes a round trip:
 
 ```bash
 tatbot art separate --brief inkmap-brief.json --out sep --app /opt/drawingbotv3
@@ -306,8 +282,8 @@ the backup. A project of another version has no migration: one saved in the
 browser gives way to a new project, and **Open project** refuses such a file.
 
 Rotation is stored in radians, as the placement contract has it; the degree box
-is a display at the edge. (A degrees round trip is lossy — 30° becomes
-29.999999999999996 — which would have moved a design nobody edited.)
+is a display at the edge. (A degrees round trip is lossy: 30° becomes
+29.999999999999996, which would have moved a design nobody edited.)
 
 The stored rotation is measured from the body's up on the rest surface, which on
 an arm is nearly square to the skin and of no use to a person. So the box reads
@@ -380,7 +356,7 @@ landing page.
 
 ### Serving policy
 
-Both public entries — the HTTP API and the page — pass through one admission
+Both public entries (the HTTP API and the page) pass through one admission
 policy and one inference gate (`web/inkgen/serving.py`, stdlib, model-free):
 
 - **Admission** is the visitor quota: per address per minute
@@ -407,8 +383,7 @@ policy and one inference gate (`web/inkgen/serving.py`, stdlib, model-free):
   To switch the local model, restart with `INKGEN_MODEL`.
 
 `INKGEN_FAKE_ENGINE=1` serves all of this without weights (`fake_engine.py`,
-a deterministic PNG per seed): the adapter tests in `web/inkgen/tests/` drive
-the real routes and page callbacks with it.
+a deterministic PNG per seed).
 
 A fleet generator is meant to come and go. It stops itself after 15 minutes
 with no generation (`ctl -- start --idle-minutes N`, `0` keeps it up;
@@ -424,7 +399,7 @@ is listening on the default port. A timeout, HTTP error or invalid health reply 
 `inkgen` observation `unknown` and the report incomplete.
 
 Which generator answers is an explicit choice, never a search. There are four
-kinds — the managed **fleet** worker (the only one anything here starts), an
+kinds: the managed **fleet** worker (the only one anything here starts), an
 **endpoint** a caller named (`tatbot inkgen status --url`, batch's `--api`;
 probed, never started, never woken), the public **Space** (`--space`, or the interactive default when no
 node carries the role), and none at all.
@@ -438,10 +413,10 @@ scripts/inkgen_deploy.sh --prepare-dir ~/tatbot-release/inkgen-rc   # no upload
 tatbot inkgen deploy -- --artifact-dir ~/tatbot-release/inkgen-rc
 ```
 
-Preparation copies exactly the payload the Space runs — `app.py`, `contracts.py`,
+Preparation copies exactly the payload the Space runs (`app.py`, `contracts.py`,
 `configuration.py`, `provider_http.py`, `providers.py`, `klein.py`, `engine.py`,
 `serving.py`, `fake_engine.py`, `batch.py`, `idle.py`,
-`requirements.txt`, `README.md` — stamps it
+`requirements.txt`, `README.md`), stamps it
 with `build.json` naming the source commit, imports the model-free half from the
 copy with this repository off `sys.path` entirely, hashes everything into a
 `tatbot.inkgen-release-candidate/1` manifest, and stops. A payload that only
@@ -453,7 +428,7 @@ manifest digest and build stamp agree with the prepared metadata.
 
 A failed `hf upload` fails the deploy: nothing pipes its exit status away.
 `/api/health` reports the payload's build stamp and the script waits for
-*that* stamp — a healthy previous revision is a failure, not a pass.
+*that* stamp; a healthy previous revision is a failure, not a pass.
 
 ### Batch generation
 
@@ -512,9 +487,8 @@ Named joint/support constraints live in
 `config/body-models/mhr-soma-v1/poses.json`. The deterministic reference GLB,
 expanded posed-face cache, upstream not-skin exclusion mask, and
 `config/inkmap/body-poses.json` catalog are checked in so normal browser
-development does not need licensed source assets. The body bake writes them, and
-`scripts/check body-single-path` refuses an authoring-sheet edit the
-catalog does not carry. The browser renders
+development does not need licensed source assets. The body bake writes them:
+bake again after an edit to the authoring sheet. The browser renders
 chart-clipped triangles from an intrinsic rest-surface unfold and replays the
 same face/barycentric addresses on posed vertices; a chart overlap or
 insufficient girth refuses instead of projecting through the far side.

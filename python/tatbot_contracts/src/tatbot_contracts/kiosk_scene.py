@@ -2,7 +2,7 @@
 
 Schema: ``tatbot.kiosk-scene/1`` (display only; zero ROS, Rerun, or motion authority).
 This module builds the JSON snapshots; the Rerun bridge publishes them on
-``tatbot/display/kiosk/{plan,frame}``. The portrait touchscreen uses them for live
+``tatbot/display/kiosk/{plan,frame}``. The kiosk's page uses them for live
 skin curvature, EE tip pose, recent and upcoming trajectory, and Z-offset trim,
 without Rerun's gRPC buffer or a raw depth cloud.
 """
@@ -16,7 +16,7 @@ import numpy as np
 
 from tatbot_contracts import body_sites
 from tatbot_contracts import ros_scene as scene
-from tatbot_contracts.ros_progress import FINISHED, last_events
+from tatbot_contracts.ros_progress import FINISHED, last_events, op_status
 
 SCHEMA = "tatbot.kiosk-scene/1"
 PLAN_TOPIC = "tatbot/display/kiosk/plan"
@@ -241,14 +241,15 @@ def _stroke_index_and_done(run: Any, feedback: dict[str, Any] | None) -> tuple[i
 
 
 def _shown_phase(feedback, *, drawing: bool, hold: bool, latched: bool) -> str:
-    """The phase the portrait shows. A latch wins, then a depth hold, then an arm that is not drawing."""
+    """The phase the portrait shows. A latch wins, then a depth hold, then an arm that is not drawing. A run that has
+    sent no stroke yet is on its way to the skin, not on it."""
     if latched:
         return "LATCHED"
     if hold:
         return "DEPTH_HOLD"
     if not drawing:
         return "IDLE"
-    return str((feedback or {}).get("phase") or "DRAW")
+    return str((feedback or {}).get("phase") or "TRAVEL")
 
 
 def _sim_mode(phase: str, *, drawing: bool, hold: bool) -> str:
@@ -269,14 +270,21 @@ def _pen_trim(trim) -> tuple[float, float, float, bool, list | None]:
     return commanded, taken, limit, bool((trim or {}).get("hold")), sample
 
 
-def _frame_controls(*, phase: str, drawing: bool, hold: bool, latched: bool, trim_m: float) -> dict[str, bool]:
+def _asks_redraw(run: Any, feedback: dict[str, Any] | None) -> bool:
+    """The arm waits over a stroke that was being drawn when the session ended: only `redraw` or `skip` answers that."""
+    rows, op = getattr(run, "rows", None), (feedback or {}).get("op_id")
+    return bool(rows) and op in getattr(run, "planned", {}) and op_status(rows, run.arm, op) == "sent"
+
+
+def _frame_controls(*, phase: str, drawing: bool, hold: bool, latched: bool, trim_m: float, redraw: bool) -> dict[str, bool]:
     """Keys the portrait offers. A latch offers none; reset only while a trim is set."""
     can_adjust = not latched and (drawing or hold or phase == "PAUSED")
     return {
         "active": can_adjust,
         "can_trim": can_adjust,
         "can_dip": not latched and (drawing or hold),
-        "can_continue": not latched and phase == "PAUSED",   # a depth hold is taken with the dip key
+        "can_continue": not latched and phase == "PAUSED" and not redraw,   # a depth hold is taken with the dip key
+        "can_redraw": not latched and phase == "PAUSED" and redraw,
         "can_reset": can_adjust and abs(trim_m) > 1e-6,
     }
 
@@ -329,6 +337,7 @@ def build_frame_message(
             "dip_scale": 1.0,
             "note": "",
         },
-        "controls": _frame_controls(phase=phase, drawing=drawing, hold=hold, latched=latched, trim_m=trim_m),
+        "controls": _frame_controls(phase=phase, drawing=drawing, hold=hold, latched=latched, trim_m=trim_m,
+                                    redraw=_asks_redraw(run, feedback)),
         "safety": safety,
     }

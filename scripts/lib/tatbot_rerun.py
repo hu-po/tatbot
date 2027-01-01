@@ -237,6 +237,88 @@ def start(workflow: str, args: argparse.Namespace | None = None, *, connect: str
     return rr
 
 
+class NeverWaits:
+    """The `rerun` module for a producer whose other work must go on while the viewer hub takes nothing.
+
+    `rerun.log` waits for as long as the hub does not read, and one slow window is enough to stop the hub (2026-12-29:
+    the ROS stack's bridge stood still in it, and the kiosk, which reads the ultrasound probe through that bridge, said
+    that nothing read it). Here a thread of its own logs the rows, in order and each at the time it was given, and once
+    `limit` of them wait the next are dropped. Static rows are sent once, so they are never dropped. Only for a live
+    hub: a file, or a replay, has to hold every row."""
+
+    def __init__(self, rerun_module, say=print, *, limit: int = 256):
+        import threading
+        from collections import deque
+
+        self._rr, self._say, self._limit = rerun_module, say, limit
+        self._rows, self._wake, self._busy = deque(), threading.Condition(), False
+        self._at, self._stalled, self._failed = threading.local(), False, False
+        self.dropped = 0
+        threading.Thread(target=self._send, name="rerun-rows", daemon=True).start()
+
+    def __getattr__(self, name):   # the archetypes and the rest
+        return getattr(self._rr, name)
+
+    def set_time(self, timeline: str, **when) -> None:
+        self._at.time = (timeline, when)
+
+    def log(self, entity, *components, static: bool = False, **options) -> None:
+        with self._wake:
+            if not static and len(self._rows) >= self._limit:
+                self.dropped += 1
+                first, self._stalled = not self._stalled, True
+            else:
+                first = False
+                self._rows.append((getattr(self._at, "time", None), entity, components, static, options))
+                self._wake.notify_all()
+        if first:
+            self._say("rerun: the viewer hub takes no rows; dropping them until it does (display only)")
+
+    def get_global_data_recording(self) -> NeverWaits:
+        return self
+
+    def flush(self, *, timeout_sec: float) -> None:
+        """As a recording's: RuntimeError when the rows have not reached the hub in that time."""
+        until = time.monotonic() + timeout_sec
+        with self._wake:
+            if not self._wake.wait_for(lambda: not self._rows and not self._busy, timeout_sec):
+                raise RuntimeError("rows still wait for the viewer hub")
+        self._rr.get_global_data_recording().flush(timeout_sec=max(until - time.monotonic(), 0.1))
+
+    def _send(self) -> None:
+        while True:
+            with self._wake:
+                self._busy = False
+                self._wake.notify_all()
+                self._wake.wait_for(lambda: self._rows)
+                (at, entity, components, static, options), self._busy = self._rows.popleft(), True
+                caught_up = self._stalled and len(self._rows) < self._limit // 2
+                if caught_up:
+                    self._stalled = False
+            if caught_up:
+                self._say(f"rerun: the viewer hub takes rows again ({self.dropped} dropped so far)")
+            try:
+                if at is None:
+                    self._rr.reset_time()
+                else:
+                    self._rr.set_time(at[0], **at[1])
+                self._rr.log(entity, *components, static=static, **options)
+            except Exception as error:
+                if not self._failed:
+                    self._failed = True
+                    self._say(f"rerun: {entity}: {error!r} (logged once; display only)")
+
+
+_never_waits: NeverWaits | None = None   # what `never_wait` made: set_capture_time stamps its rows
+
+
+def never_wait(rerun_module, say=print) -> NeverWaits:
+    """`start`'s module as one that never waits for the hub, for this process's rows and capture times alike."""
+    global _never_waits
+    _never_waits = NeverWaits(rerun_module, say)
+    return _never_waits
+
+
 def forward_file(path: str | os.PathLike, connect: str, recording_id: str) -> None:
     """Stream a recorded .rrd into the fleet viewer as `recording_id`, data only: no
     producer rows of its own, nothing but the file and the recording's shared name."""
@@ -343,7 +425,9 @@ class HubStatics:
 def set_capture_time(t_ns: int) -> None:
     """Stamp the shared wall-clock timeline (nanoseconds since the epoch)."""
     import numpy as np
-    import rerun as rr
+
+    if (rr := _never_waits) is None:
+        import rerun as rr
 
     rr.set_time(TIMELINE, timestamp=np.datetime64(int(t_ns), "ns"))
 

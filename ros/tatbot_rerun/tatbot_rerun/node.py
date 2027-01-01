@@ -12,7 +12,7 @@ On restart or bag replay, ros_scene reads planned strokes from the program and m
 on the node clock. Draw feedback supplies the current stroke. Wrist frames arrive separately on the tatbot bus.
 A display handler logs its first error. A bridge that cannot start idles. If its hub disconnects, the bridge exits 0
 so launch can respawn it with a fresh connection. The stream opens only through
-$TATBOT_REPO/scripts/lib/tatbot_rerun.py start() (scripts/check rerun-caps); never a viewer.
+$TATBOT_REPO/scripts/lib/tatbot_rerun.py start(); never a viewer.
 
 Parameters (strings; '' = stack.yaml / the fleet viewer): config, arms, max_hz, connect, output, bus: the tatbot
 bus for the wrist feeds and the kiosk ('' = the fleet's router, `off` = none: a replay or mock run on another host
@@ -159,6 +159,8 @@ class RerunBridge(Node):
                                 recording_id=self.tr.STANDING_RECORDING, view_coordinates=False)
         if connect:
             self.tr.watch_sink(self.get_logger().warning)
+            if not self.replay:   # a hub that stalls costs the viewer's rows, never what the kiosk reads from this node
+                self.rr = self.tr.never_wait(self.rr, self.get_logger().warning)
         self.connect = connect
         self.paths = {arm: scene.TipPath() for arm in self.arms}
         self.wrist_state_path = self.log_root / "rerun-wrist.json"
@@ -594,7 +596,7 @@ class RerunBridge(Node):
         optical = None if np.allclose(world_from_base, np.eye(4)) else np.linalg.inv(world_from_base)
         path = keepouts_spec(self.stack) or SCENE
         for part, pose in placed(self.repo, optical, boom=measured, table=measured, path=path):
-            color = [round(255 * c) for c in part["rgba"]]
+            color = [round(255 * c) for c in part.get("rgba", (0.5, 0.5, 0.5, 1.0))]
             args = {"centers": [pose[:3, 3]], "quaternions": [matrix_quat(pose)], "colors": [color]}
             if part["kind"] == "box":
                 obj = self.rr.Boxes3D(sizes=[part["size_m"]], fill_mode="solid", **args)
@@ -681,7 +683,7 @@ class RerunBridge(Node):
                                                            media_type=self.rr.MediaType.MARKDOWN))
 
     def _open_wrist(self):
-        """Each arm's wrist D405s from the tatbot bus (the session's tap and its previews:
+        """Each arm's wrist D405s from the tatbot bus (their owner visiond's
         tatbot/vision/d405/<camera>), on its own thread; any failure turns the feed off. The one page.locate.camera
         names is <arm>/wrist_d405 and the status board's wrist; another is <arm>/wrist_d405_<its role less wrist_>."""
         try:
@@ -833,7 +835,7 @@ class RerunBridge(Node):
 
 
 def _decode_jpeg(data: bytes):
-    """The wrist tap's colour JPEG as RGB, or None: the stack's cv2, imported where it is used so the bridge
+    """A wrist frame's colour JPEG as RGB, or None: the stack's cv2, imported where it is used so the bridge
     runs, tint-coloured, on a node without it."""
     try:
         import cv2

@@ -44,3 +44,7 @@ def render_text(path: str | Path, arms) -> str:
     rendered = render(yaml.safe_load(Path(path).read_text()), arms)
     return (f"# {Path(path).name} rendered for {','.join(arms)} by tatbot_description.controllers\n"
             + yaml.safe_dump(rendered, sort_keys=False))
+
+
+def activation_order(arms) -> list[str]:
+    return [names.JOINT_STATE_BROADCASTER, *(name(arm) for arm in arms for name, _ in PER_ARM.values())]

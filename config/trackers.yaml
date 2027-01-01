@@ -21,8 +21,8 @@
 #   far is the error at_m away from the features, where it was measured.
 # - status: `fused` is weighed by the session's page filter today, and its
 #   filter block names that filter's own parameters (ros/tatbot_session
-#   page_filter.PageFilter, the authority: scripts/tests holds the block
-#   equal to its defaults); `published` is on the bus with no say over
+#   page_filter.PageFilter, the authority: keep the block equal to its
+#   defaults); `published` is on the bus with no say over
 #   motion; `replayed` has been run on recorded frames only.
 # - measured_on lists every context a number here was taken in. A context
 #   that is not listed is unmeasured, whatever the number says: the loader

@@ -14,6 +14,12 @@ schema_version: 2
 mount: tool_mount
 hub_module: probe   # cad/xarm-ultrasound-mount-v2 on the hub's tool port, in this tool's URDF block
 wrist_gauge: false   # the wrist gauge pins a pen's tip; the lens has none: the page height comes from touches
+# Where visiond has each wrist camera measure its exposure while this tool is fitted, in place of vision.toml's
+# auto_exposure_roi (fractions of the picture, [min_x, min_y, max_x, max_y]): the work above the probe's head. The
+# probe and its holder are black and fill the picture below y 0.36.
+wrist_exposure_roi:
+  wrist_1: [0.30, 0.04, 0.70, 0.33]
+  wrist_2: [0.30, 0.04, 0.70, 0.33]
 tool_id: eagleview-dual-convex
 kind: ultrasound_probe
 substrate: silicon_skin

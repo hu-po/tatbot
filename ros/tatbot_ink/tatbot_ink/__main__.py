@@ -4,6 +4,9 @@ Writes DIR/program.json and DIR/preview.svg (DIR defaults to the current directo
 program's stats as one JSON line. --speed is mm/s like the CLI (`tatbot ros compile --speed 3.5`).
 Repeat --after once per prior program, oldest first. --wiped applies to the last one and requires --after.
 --out is an alias for -o.
+
+python -m tatbot_ink drawn RUN reads a ros-draw run's program, motion settings and ledger, and writes beside them
+what the pen did: dose.json (dose.drawn), passes.json (planned and drawn, tatbot_ink.passes) and drawn.svg.
 """
 from __future__ import annotations
 
@@ -12,11 +15,42 @@ import json
 import sys
 from pathlib import Path
 
+import yaml
 from tatbot_description import repo_root
 from tatbot_description.names import ARMS
 
 from tatbot_ink import CompileError, compile, write_preview, write_program
 from tatbot_ink.place import MIN_STROKE_M
+
+
+def drawn(run: Path) -> int:
+    from tatbot_contracts import ros_drawn, ros_progress
+
+    from tatbot_ink import dose, passes
+
+    meta = json.loads((run / "meta.json").read_text())
+    if meta["status"] == "running" and Path(f"/proc/{meta['node']['pid']}").is_dir():
+        print(f"tatbot_ink drawn: {run.name} is still being drawn (process {meta['node']['pid']})", file=sys.stderr)
+        return 1
+    program = json.loads((run / "program.json").read_text())
+    motion = yaml.safe_load((run / "motion.yaml").read_text())
+    rows = ros_progress.read(run / "ledger.jsonl")
+    lines = ros_drawn.from_rows(rows, program["arm"])
+    if not lines:
+        print(f"tatbot_ink drawn: {run.name} drew nothing", file=sys.stderr)
+        return 1
+    page = yaml.safe_load((repo_root(None) / "ros/tatbot_bringup/config/stack.yaml").read_text())["page"]
+    ros_drawn.write(run / "drawn.svg", program, lines, size_m=page["size_m"], clear_m=page["clear_m"])
+    counted = {"planned": passes.summary(passes.program_lines(program)),
+               "drawn": passes.summary(passes.drawn_lines(program, lines)), "marks": passes.marks(program)}
+    (run / "passes.json").write_text(json.dumps(counted) + "\n")
+    record = dose.drawn(program, motion, ros_drawn.timed_from_rows(rows, program["arm"]))
+    if record is None:
+        print("dose drawn: the ledger does not say when its samples were taken")
+        return 0
+    (run / "dose.json").write_text(json.dumps(record) + "\n")
+    print(dose.drawn_headline(record))
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -62,7 +96,13 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--allow-borrowed-dip", action="store_true",
                      help="Permit a resource to dip using borrowed settings (dip.card.status borrowed).")
     run.add_argument("-o", "--out", type=Path, default=Path("."), help="output directory (default .)")
+    report = commands.add_parser("drawn", help="a finished ros-draw run -> dose.json, passes.json and drawn.svg beside it")
+    report.add_argument("run", type=Path, help="the run's directory")
     args = parser.parse_args(argv)
+    if args.command == "drawn":
+        if not (args.run / "program.json").is_file():
+            parser.error(f"{args.run} is no ros-draw run: it has no program.json")
+        return drawn(args.run)
     try:
         at_m = None if args.at is None else [float(v) / 1000.0 for v in args.at.split(",")]
         if at_m is not None and len(at_m) != 2:

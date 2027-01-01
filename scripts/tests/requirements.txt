@@ -1,20 +1,14 @@
-# Dependency set for the scripts/ test suite.
+# Dependency set for the scripts/ test suite and the CI image's Python (internal/ci/Dockerfile.general).
 #
-# This file exists because the set used to live only in a hand-typed command in
-# AGENTS.md, and that command was wrong: it installed pytest/numpy/scipy and
-# nothing else, so nine modules failed to import and the suite never ran green.
-# A declared set can be fixed once; an incantation gets re-typed wrong.
-#
-# scripts/tests/conftest.py derives what each module imports and skips
-# what is absent in the light profile. The full offline profile requires every
-# declared dependency.
+# The light profile (requirements-light.txt) names and skips the modules that need
+# OpenCV; with this set every module must load.
 
 -r requirements-light.txt
 
-# Fiducial/vision tests: ee_fiducial, ee_tracker_io, fiducial_inventory.
+# The overhead observers.
 opencv-python-headless==5.0.0.93
 
 threadpoolctl==3.6.0
 
-# test_stencil_rerun logs display caps into a recording spy. Match the viewer version.
+# Match the viewer version.
 rerun-sdk==0.36.0

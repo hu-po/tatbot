@@ -418,7 +418,7 @@ class Bluez:
 
 class NeewerLink:
     """One Neewer by its advertised name: found and connected on first use, then kept connected for each send,
-    so a caller that changes it often (the drawing session, ros/tatbot_session/tatbot_session/light.py) reaches it
+    so a caller that changes it often (the light service) reaches it
     in about a tenth of a second. A dropped or aborted connection is made again, the light looked for again from
     the second attempt in case BlueZ forgot it. Every frame sets a state, so a frame sent twice is harmless.
     A connection someone else made (another link to the same light) is used and left up."""

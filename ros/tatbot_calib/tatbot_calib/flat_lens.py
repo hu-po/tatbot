@@ -23,9 +23,14 @@ from tatbot_motion import station
 
 from tatbot_calib import convex_lens, convex_plan, convex_reference, halo
 
+# A face leaning past about 5 degrees meets the ball farther down at one end than its plan expects, so a touch that met
+# nothing is tried once more this much deeper, at the same slow feed and under the same contact guard. The search for the
+# first contact is not: its own starts already step down to where it ends.
+LEAN_REACH_M = 0.003
+
 
 @dataclass(frozen=True)
-class FlatLens:
+class FlatLens(halo.Enveloped):
     """A flat lens on the end of a probe's nose, in metres. `lens_chord_x_m` is the array's length along mount x and
     `lens_width_y_m` its elevation along y: the names the station code reads off a convex lens."""
     lens_chord_x_m: float
@@ -51,12 +56,6 @@ class FlatLens:
     def wall_radius_m(self) -> float:
         return 0.5 * max(self.lens_chord_x_m, self.lens_width_y_m)
 
-    def radius_at(self, h: float) -> float:
-        if not self.envelope:
-            return self.wall_radius_m
-        heights, radii = zip(*self.envelope, strict=True)
-        return float(np.interp(h, heights, radii))
-
     def sag_m(self, dx_m: float, dy_m: float = 0.0) -> float:
         return 0.0
 
@@ -80,7 +79,7 @@ def _plans(cal, ball) -> list[halo.TouchPlan]:
 
 def _press(cal, plan) -> np.ndarray | None:
     """One guarded slow touch: the mount's pose at the trigger, or None when the ball was not met."""
-    result = cal.touch(plan, "flat lens", (0.0,))
+    result = cal.touch(plan, "flat lens", (0.0, LEAN_REACH_M) if plan.kind == "face" else (0.0,))
     if result is None or not result["tripped"]:
         return None
     if result["message"] != "touched":
@@ -95,19 +94,24 @@ def _search(cal) -> np.ndarray:
         mount = _press(cal, plan)
         if mount is not None:
             return mount
-    raise ValueError("no contact within the guarded station search")
+    seen = {"ball_m", "across_m"} & set(cal.optical_ball)   # aimed by the wrist cameras: then it is not the aim
+    unseen = "" if seen else f"; {cal.optical_ball.get('unavailable', 'the wrist cameras did not see the ball')}"
+    raise ValueError(f"no contact within the guarded station search{unseen}")
 
 
 MAX_ASIDE_M = 0.020   # the wrist cameras' ball this far aside of the overhead's is no ranging error of the overhead's
 
 
 def aim(cal) -> None:
-    """Put the ball, and the station's parts with it, where both wrist cameras saw it across the table. Its height stays
-    the overhead fix's: the search comes down onto it from above whichever is right. Without their reading the
-    overhead's place stands."""
-    if "ball_m" not in cal.optical_ball:
+    """Put the ball, and the station's parts with it, where both wrist cameras saw it across the table, also when they
+    differ over its height (2026-12-28: that threw their place away too, and the lens, 8 mm wide, came down 5 mm beside
+    the ball). Its height stays the overhead fix's: the search comes down onto it from above whichever is right. Without
+    their reading the overhead's place stands, unless they read it and it has moved since."""
+    convex_reference.require_still(cal.optical_ball)
+    seen = cal.optical_ball.get("ball_m") or cal.optical_ball.get("across_m")
+    if seen is None:
         return
-    aside = np.asarray(cal.optical_ball["ball_m"], float)[:2] - cal.ball[:2]
+    aside = np.asarray(seen, float)[:2] - cal.ball[:2]
     if not np.linalg.norm(aside) <= MAX_ASIDE_M:
         raise ValueError(f"the wrist cameras put the ball {np.linalg.norm(aside) * 1000:.0f} mm aside of where the overhead "
                          f"camera does (limit {MAX_ASIDE_M * 1000:.0f} mm)")
@@ -121,7 +125,7 @@ def preview(cal) -> None:
     The ends are entered from the middle contact at the same height, as the run enters them: the lens is only as low
     as the palette it met (2026-12-27: from the lowest search pose, a higher palette's tag plate blocked every end)."""
     convex_plan.check_search(cal, "flat search", cal.rig.joints())
-    lowest, highest = (z - float(cal.fix.ball[2]) for z in station.ball_heights(cal.fix))
+    lowest, highest = (z - float(cal.fix.ball[2]) for z in station.ball_heights(cal.fix, both=True))
     for dz in (lowest - limits.FIX_HEIGHT_M, 0.0, highest + limits.FIX_HEIGHT_M):
         trial = convex_plan.at_height(cal, cal.ball + [0.0, 0.0, dz])
         *ends_, middle = _plans(trial, trial.ball)
@@ -130,20 +134,18 @@ def preview(cal) -> None:
 
 def solve(cal, mounts: list[np.ndarray]) -> dict:
     """The lean along the array, how well the middle repeats, and the length when the wrist cameras saw the ball."""
-    heights = np.array([mount[2, 3] for mount in mounts])
-    first, low, high, again = heights
+    first, low, high, again = (float(mount[2, 3]) for mount in mounts)
     at = ends(cal.halo)
     # over the ball a longer spot of the face holds the mount higher
-    lean = math.atan2(high - low, at[1] - at[0])
-    fit = {"lean_x_rad": lean, "repeat_m": abs(float(again - first)),
-           "flat_miss_m": float(0.5 * (low + high) - 0.5 * (first + again))}
+    fit = {"lean_x_rad": math.atan2(high - low, at[1] - at[0]), "repeat_m": abs(again - first),
+           "flat_miss_m": 0.5 * (low + high) - 0.5 * (first + again)}
     reference = cal.optical_ball
     if "ball_m" in reference:
         readings = []
         for mount in (mounts[0], mounts[3]):
-            point = mount[:3, :3].T @ (np.asarray(reference["ball_m"]) - mount[:3, 3])
-            if (abs(point[0] - cal.tip0[0]) >= cal.halo.lens_chord_x_m / 2
-                    or abs(point[1] - cal.tip0[1]) >= cal.halo.lens_width_y_m / 2):
+            point = mount[:3, :3].T @ (np.asarray(reference["ball_m"], float) - mount[:3, 3])
+            if not (abs(point[0] - cal.tip0[0]) < cal.halo.lens_chord_x_m / 2
+                    and abs(point[1] - cal.tip0[1]) < cal.halo.lens_width_y_m / 2 and np.isfinite(point[2])):
                 raise ValueError("the ball the wrist cameras saw stands off the lens: check the head's seat")
             readings.append(float(point[2] - halo.BALL_RADIUS_M))
         fit.update(length_m=float(np.mean(readings)), length_source=limits.LENGTH_SOURCE,

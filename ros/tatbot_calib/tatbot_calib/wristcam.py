@@ -25,7 +25,10 @@ Every hold is a probe-guarded Touch through Calibration.go_to, kept clear of the
 nearest of the holds still wanted first (reach.nearest_first). The run writes holds.jsonl, frames/, candidate.json
 and report.md; --adopt installs the gauge file (the old one kept beside it as .replaced-<utc>): the best fit the holds
 give, its spread (how far leaving one hold out moves the tip in the camera) recorded as its uncertainty. The mounts
-are as rigid as they can be (2026-11-09), so a wider spread is the camera's, not a reason to keep none.
+are as rigid as they can be (2026-11-09), so an ordinary spread is the camera's, not a reason to keep none. Past
+MAX_SPREAD_M the holds do not settle the mount at all, and the installed gauge stays: 74 kept gauges spread 4.1 mm at
+most but for two, and the worse of those, four holds left of a palette that moved in the run, put the camera 20 mm
+from its mount (2026-12-28).
 """
 from __future__ import annotations
 
@@ -37,16 +40,19 @@ import time
 from pathlib import Path
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 from tatbot_calib import (
     camera_fit,
     convex_lens,
     convex_reference,
     flat_lens,
+    geometry,
     halo,
     program,
     reach,
     seen,
+    square,
     station,
 )
 from tatbot_calib.camera_fit import MIN_HOLDS, OUTLIER_PX
@@ -54,6 +60,7 @@ from tatbot_calib.tool import ToolRefusedError, fitted_tool
 
 HOLDS_WANTED = 24             # the fit's holds: the xArm's printed bracket moves the camera ~1 mm with the arm's turn,
                               # which more holds average (2026-11-09: 1.1-1.7 mm leave-one-out over 10 of 15)
+MAX_SPREAD_M = 0.005          # past this, leaving one hold out turns the answer over: the installed gauge stays
 TRIES = 4 * HOLDS_WANTED      # candidates tried at most: a refused way costs a check, a hold that sees nothing a move
 FRAMES = 5
 SETTLE_S = 1.0
@@ -89,24 +96,17 @@ OTHER_MOUNT_DEG = 15.0
 
 def limit_room(kin, q) -> float:
     """How far joints q stand inside their guarded limits (rad): the least over the revolute joints."""
-    from tatbot_session import ready
+    from tatbot_calib import ready
 
     r, q, guard = kin.revolute, np.asarray(q, float), ready.MARGIN_RAD / 2.0
     lower, upper = np.asarray(kin.lower, float)[r] + guard, np.asarray(kin.upper, float)[r] - guard
     return float(np.min(np.minimum(q[r] - lower, upper - q[r])))
 
 
-def _pose(r: np.ndarray, t) -> np.ndarray:
-    out = np.eye(4)
-    out[:3, :3], out[:3, 3] = r, np.asarray(t, float)
-    return out
-
-
 def mean_pose(poses: list[np.ndarray]) -> np.ndarray:
-    from scipy.spatial.transform import Rotation
-
-    return _pose(Rotation.from_matrix([p[:3, :3] for p in poses]).mean().as_matrix(),
-                 np.mean([p[:3, 3] for p in poses], axis=0))
+    out = np.mean(poses, axis=0)
+    out[:3, :3] = Rotation.from_matrix([p[:3, :3] for p in poses]).mean().as_matrix()
+    return out
 
 
 def solve_mount(holds: list[dict], base_from_tag: np.ndarray) -> list[np.ndarray]:
@@ -133,7 +133,7 @@ def gauge_record(mount_from_camera: np.ndarray, tip_mount, arm: str, tool: str, 
                  *, observed_tip=None) -> dict:
     """The wrist gauge's file from the camera's mount and the tcp: the tip, the pen's axis (toward the skin) and its
     cone end in the camera's frame. `wide`: a wide end's `end_radius_m` and `body_radius_m` (wide_end), by which the
-    gauge finds its wall and keeps its body out of the skin (tatbot_session.gauge)."""
+    gauge finds its wall and keeps its body out of the skin (tatbot_calib.gauge)."""
     camera_from_mount = np.linalg.inv(mount_from_camera)
     tip = camera_from_mount[:3, :3] @ np.asarray(tip_mount, float) + camera_from_mount[:3, 3]
     if observed_tip is not None:
@@ -169,9 +169,10 @@ def gauge_mount(gauge: dict, cad: np.ndarray, tip_mount) -> np.ndarray:
     camera_from_mount = np.linalg.inv(gauge.get("mount_from_camera", cad))
     have, want = camera_from_mount[:3, 2], np.asarray(gauge["axis_cam"], float) / np.linalg.norm(gauge["axis_cam"])
     axis = np.cross(have, want)
-    r = halo.axis_rotation(axis / max(np.linalg.norm(axis), 1e-12), math.atan2(np.linalg.norm(axis), have @ want)) \
-        @ camera_from_mount[:3, :3]
-    return np.linalg.inv(_pose(r, np.asarray(gauge["tip_cam_m"], float) - r @ np.asarray(tip_mount, float)))
+    turn = axis / max(np.linalg.norm(axis), 1e-12) * math.atan2(np.linalg.norm(axis), have @ want)
+    camera_from_mount[:3, :3] = Rotation.from_rotvec(turn).as_matrix() @ camera_from_mount[:3, :3]
+    camera_from_mount[:3, 3] = np.asarray(gauge["tip_cam_m"], float) - camera_from_mount[:3, :3] @ np.asarray(tip_mount, float)
+    return np.linalg.inv(camera_from_mount)
 
 
 def on_another_mount(gauge: dict, cad: np.ndarray) -> str | None:
@@ -180,8 +181,7 @@ def on_another_mount(gauge: dict, cad: np.ndarray) -> str | None:
     if "mount_from_camera" not in gauge:
         return None
     measured = np.asarray(gauge["mount_from_camera"], float)
-    apart = float(np.linalg.norm(measured[:3, 3] - cad[:3, 3]))
-    turned = math.degrees(math.acos(np.clip((np.trace(measured[:3, :3].T @ cad[:3, :3]) - 1.0) / 2.0, -1.0, 1.0)))
+    apart, turned = float(np.linalg.norm(measured[:3, 3] - cad[:3, 3])), geometry.turn_deg(measured, cad)
     if apart < OTHER_MOUNT_M and turned < OTHER_MOUNT_DEG:
         return None
     return (f"the installed gauge's camera stands {apart * 1000:.0f} mm and {turned:.0f} deg from the robot model's "
@@ -193,12 +193,7 @@ def spread(poses: list[np.ndarray], *, accepts=None, wanted: int | None = None) 
     tool turns between them. Rounded to 0.1 mm, ties go to the earlier pose on every node."""
     if not poses:
         return []
-    xyz, rot = np.array([p[:3, 3] for p in poses]), np.array([p[:3, :3] for p in poses])
-
-    def far(i):
-        turn = np.arccos(np.clip((np.einsum("nij,ij->n", rot, rot[i]) - 1.0) / 2.0, -1.0, 1.0))
-        return np.linalg.norm(xyz - xyz[i], axis=1) + 0.05 * turn
-
+    at = np.array(poses, float)
     # Rejected poses do not count towards coverage. Stop as soon as the run has enough checked views.
     near = np.full(len(poses), np.inf)
     order = []
@@ -210,7 +205,8 @@ def spread(poses: list[np.ndarray], *, accepts=None, wanted: int | None = None) 
         order.append(i)
         if len(order) == wanted:
             break
-        near = np.minimum(near, far(i))
+        near = np.minimum(near, np.linalg.norm(at[:, :3, 3] - at[i, :3, 3], axis=1)
+                          + 0.05 * np.radians(geometry.turn_deg(at[i], at)))
     return order
 
 
@@ -226,18 +222,16 @@ class HandEye:
         self.tag_ids = tuple(int(i) for i in tag_ids)
         self.holds: list[dict] = []
 
-    def cad_mount(self, q=None) -> np.ndarray:
+    def cad_mount(self, q=None, frame=None) -> np.ndarray:
         q = np.zeros(self.kin.n) if q is None else np.asarray(q, float)   # the camera rides the wrist, the mount the tool
-        return np.linalg.inv(self.kin.frame(q, f"{self.cal.arm}/tool_mount")) @ self.kin.frame(q, self.frame)
+        return np.linalg.inv(self.kin.frame(q, f"{self.cal.arm}/tool_mount")) @ self.kin.frame(q, frame or self.frame)
 
     def image(self, pts) -> np.ndarray | None:
         """Points in the camera's frame in its image (px), None when one stands within 20 mm of its plane."""
-        import cv2
-
         pts = np.atleast_2d(np.asarray(pts, float))
         if np.any(pts[:, 2] < 0.02):
             return None
-        return cv2.projectPoints(pts, np.zeros(3), np.zeros(3), self.camera.k, self.camera.dist)[0].reshape(-1, 2)
+        return geometry.project(pts, self.camera.k, self.camera.dist)
 
     def unseen(self, camera_from_base: np.ndarray, pen_px, cap) -> str | None:
         """Why the camera would not see the whole palette tag, or None (IMAGE_MARGIN_PX, MAX_VIEW_DEG, its white border
@@ -297,7 +291,7 @@ class HandEye:
     def holds_at(self, pose: np.ndarray) -> bool:
         """Whether the arm, IK from rest, holds `pose` HOLD_MARGIN_RAD inside its guarded joint limits and clear of
         what way_check refuses (rows_check)."""
-        from tatbot_session import ready
+        from tatbot_calib import ready
 
         try:
             q = ready.solve_ik_seeded(self.kin, pose, reach.rest(self.kin))
@@ -315,7 +309,7 @@ class HandEye:
     def grab(self, label: str, q) -> dict | None:
         import cv2
 
-        colors, _ = self.camera.grab_both(FRAMES, fresh=True)
+        colors, _ = self.camera.grab_both(FRAMES)
         out = self.cal.run.dir / "frames"
         out.mkdir(exist_ok=True)
         cv2.imwrite(str(out / f"{len(self.holds):02d}-{label}.jpg"), colors[0], [cv2.IMWRITE_JPEG_QUALITY, 92])
@@ -336,7 +330,7 @@ class HandEye:
         if not ok:
             return None
         return {"label": label, "q": np.asarray(q, float).tolist(), "frames": len(corners), "pixels": pixels,
-                "camera_from_tag": _pose(cv2.Rodrigues(rvec)[0], tvec.ravel()),
+                "camera_from_tag": geometry.pose(np.r_[rvec.ravel(), tvec.ravel()]),
                 "base_from_mount": self.kin.frame(q, f"{self.cal.arm}/tool_mount")}
 
     def _move(self, label, pose, opening):
@@ -401,13 +395,13 @@ class HandEye:
 
 
 def solve(holds: list[dict], base_from_tag: np.ndarray, hand: HandEye, tip0, old: dict | None):
-    """fit_mount over the holds, those it misses past OUTLIER_PX left out (MIN_HOLDS kept), each left out once more
-    for the spread: (the holds kept, report's record and lines)."""
+    """fit_mount over the holds, those it misses past camera_fit.cut_px left out (MIN_HOLDS kept), each left out once
+    more for the spread: (the holds kept, report's record and lines)."""
     k, dist = hand.camera.k, hand.camera.dist
     fitted, median_px, per_hold, tag = fit_mount(holds, base_from_tag, hand.model, k, dist,
                                                  mean_pose(solve_mount(holds, base_from_tag)))
     each = ", ".join(f"{h['label']} {px:.1f}" for h, px in zip(holds, per_hold, strict=True))
-    rows = camera_fit.kept(per_hold)
+    rows, cut = camera_fit.kept(per_hold), camera_fit.cut_px(per_hold)
     dropped = [h["label"] for i, h in enumerate(holds) if i not in rows]
     if dropped:
         holds = [holds[i] for i in rows]
@@ -418,12 +412,11 @@ def solve(holds: list[dict], base_from_tag: np.ndarray, hand: HandEye, tip0, old
     tests = [camera_fit.corner_errors(camera_views([h], k, dist, m), m, t, hand.model)
              for h, (m, _, _, t) in zip(holds, omitted, strict=True)]
     result["held_out_rms_px"] = float(np.sqrt(np.mean(np.square(tests))))
-    moved = np.linalg.inv(base_from_tag) @ tag
-    turned = math.degrees(math.acos(np.clip((np.trace(moved[:3, :3]) - 1.0) / 2.0, -1.0, 1.0)))
+    turned = geometry.turn_deg(base_from_tag, tag)
     result.update(median_px=median_px, dropped=dropped, base_from_tag=tag.tolist(),
                   tag_off_touch_m=float(np.linalg.norm(tag[:3, 3] - base_from_tag[:3, 3])), tag_turned_deg=turned)
     lines.insert(0, f"- the tag's corners fit every hold to {median_px:.2f} px (median)"
-                 + (f"; left out, past {OUTLIER_PX:.0f} px rms: {', '.join(dropped)}" if dropped else ""))
+                 + (f"; left out, past {cut:.1f} px rms: {', '.join(dropped)}" if dropped else ""))
     lines.insert(1, f"- each hold against one fit of all of them, px rms: {each}")
     lines.insert(2, f"- the tag stands {result['tag_off_touch_m'] * 1000:.1f} mm and {turned:.2f} deg from where the "
                     "starting palette pose put it")
@@ -483,7 +476,7 @@ def pin(result: dict, frames, shots, tip_mount, k, dist) -> str:
     """Measure the tip in camera coordinates. Leave the palette hand-eye unchanged."""
     fit = np.asarray(result["mount_from_camera"], float)
     record = gauge_record(fit, tip_mount, "", "")
-    tip_px, cone_px = seen.image([record["tip_cam_m"], record["cone_end_cam_m"]], k, dist)
+    tip_px, cone_px = geometry.project([record["tip_cam_m"], record["cone_end_cam_m"]], k, dist)
     end, halves = seen.read(frames, tip_px, cone_px)
     if end is None:
         return f"- the pen's end was not made out in the {len(frames)} frames: the fit's mount is kept as it is"
@@ -505,13 +498,18 @@ def pin(result: dict, frames, shots, tip_mount, k, dist) -> str:
             + f"; observed minus projected tip {np.round(moved * 1000, 2).tolist()} mm in camera")
 
 
-def _adoption_refusal(result: dict) -> str | None:
+def _adoption_refusal(result: dict, *, sees_tip: bool) -> str | None:
+    """Why this fit is not installed, and what to do about it. `sees_tip`: a pen or marker, whose end the camera reads."""
+    spread = result["tip_spread_m"]
+    if not spread <= MAX_SPREAD_M:
+        return (f"the holds do not settle where the camera sits: leaving one out moves the tip {spread * 1000:.1f} mm, over "
+                f"{MAX_SPREAD_M * 1000:.0f}. Keep the palette and the arm's stand still and repeat wristcam.")
+    if not sees_tip:
+        return None
     why = _spread_refusal(result.get("tip_seen_apart_px"))
-    if why:
-        return why
-    if result.get("tip_seen_depth_m") is None:
-        return "the tip depth was not read"
-    return None
+    if why is None and result.get("tip_seen_depth_m") is None:
+        why = "the tip depth was not read"
+    return why and f"{why}. Repeat wristcam with an opaque or inked tip."
 
 
 def hand_eye_path(gauge_path: Path) -> Path:
@@ -523,10 +521,9 @@ def rig_comparison(fix, touched, palette_from_tag, measured_tag) -> dict:
     """Compare the wrist bundle's free tag pose to the D555, before any tip pixel adjustment."""
     expected = fix.base_from_palette @ palette_from_tag
     shift = measured_tag[:3, 3] - expected[:3, 3]
-    cos = (np.trace(expected[:3, :3].T @ measured_tag[:3, :3]) - 1) / 2
     return {"station_utc": fix.measured_utc, "registration_sha256": fix.detail.get("registration_sha256"),
             "wrist_minus_overhead_m": shift.tolist(), "distance_m": float(np.linalg.norm(shift)),
-            "turn_deg": math.degrees(math.acos(float(np.clip(cos, -1, 1)))),
+            "turn_deg": geometry.turn_deg(expected, measured_tag),
             "touch_minus_overhead_m": None if touched is fix else (np.asarray(touched.ball) - fix.ball).tolist()}
 
 
@@ -546,9 +543,10 @@ def _finish(cal, gauge_path, result, record, lines, adopt: bool) -> int:
     mount_only = record.get("mount_only", False)
     if mount_only:
         gauge_path = hand_eye_path(gauge_path)
-    why = _adoption_refusal(result) if adopt and not mount_only and "end_radius_m" not in record else None
+    sees_tip = not mount_only and "end_radius_m" not in record
+    why = _adoption_refusal(result, sees_tip=sees_tip) if adopt else None
     if why:
-        lines.append(f"- gauge adoption refused: {why}. Repeat wristcam with an opaque or inked tip.")
+        lines.append(f"- gauge adoption refused: {why}")
     return _publish(cal, gauge_path, result, record, lines, adopt, "hand_eye" if mount_only else "gauge", why)
 
 
@@ -576,7 +574,7 @@ def _save_reference(cal, fix, urdf, hand, holds, result, lines, args, serial, to
     path = convex_reference.reference_path(cal.arm, args.camera)
     why = None
     try:
-        convex_reference.check_observation(record, args.camera, serial, fix, offsets)
+        convex_reference.check_observation(record, args.camera, serial, square.record_in_base(cal.kin, fix), offsets)
     except (ValueError, station.StaleStationError) as exc:
         why = str(exc)
         lines.append(f"- optical reference refused: {why}")
@@ -589,7 +587,8 @@ def _save_reference(cal, fix, urdf, hand, holds, result, lines, args, serial, to
 
 def _observation(fix, urdf, hand, holds, result, offsets, role, serial) -> dict:
     views = camera_views(holds, hand.camera.k, hand.camera.dist, np.asarray(result["mount_from_camera"]))
-    return convex_reference.observation(fix, urdf, views, hand.model, result["base_from_tag"], offsets, role, serial)
+    row = convex_reference.observation(fix, urdf, views, hand.model, result["base_from_tag"], offsets, role, serial)
+    return convex_reference.turned(row, square.base_from(hand.kin))   # the other camera's run has its own frame
 
 
 def final_alignment(holds, kept, hand, result, record, lines):
@@ -620,11 +619,11 @@ def _save_fit(cal, hand, holds, base_from_tag, fix, touched, urdf, old, gauge_pa
         _rig_fit_check(holds, result, hand)
         check = rig_comparison(fix, touched, station.palette_from_tag(urdf, require_confirmed=True), measured)
         result["rig_check"] = check
-        lines.append(f"- wrist minus D555 in base (mm) {np.round(np.array(check['wrist_minus_overhead_m']) * 1000, 2)}"
+        lines.append(f"- wrist minus D555 in the run's frame (mm) {np.round(np.array(check['wrist_minus_overhead_m']) * 1000, 2)}"
                      f", {check['turn_deg']:.2f} deg apart (diagnostic)")
         if check["touch_minus_overhead_m"] is not None:
             delta = np.array(check["touch_minus_overhead_m"]) * 1000
-            lines.append(f"- station touch minus D555 in base (mm) {np.round(delta, 2)}")
+            lines.append(f"- station touch minus D555 in the run's frame (mm) {np.round(delta, 2)}")
     if touched is not fix:
         seat = tag_seat(touched.base_from_palette, touched.ball, base_from_tag, measured)
         result["tag_seat"] = {**seat, "palette": palette}   # whose seat it is
@@ -667,8 +666,8 @@ def _mount_only(args, halo_tip) -> bool:
 def run(args) -> int:
     from tatbot_description import repo_root, robot_description
     from tatbot_motion import Kinematics, load_motion
-    from tatbot_session import inspect as ins
 
+    from tatbot_calib import inspect as ins
     from tatbot_calib import sweep
 
     repo = repo_root(None)
@@ -684,8 +683,13 @@ def run(args) -> int:
     from fiducials import load_inventory, tag_model_corners
     from fiducials.detector import DetectorConfig, FiducialDetector
 
-    fix = program.opening_fix(args, hover=mount_only)
-    kin = Kinematics(robot_description(None, arms=(args.arm,)), args.arm)
+    # The optical fit solves the tag pose freely. It cannot establish the tip or a station touch.
+    optical = mount_only or (getattr(args, "rig_only", False) and tool.kind == "marker")
+    try:
+        fix = program.opening_fix(args, hover=optical)
+    except station.StaleStationError as error:
+        return program.refuse(error)
+    kin, fix = square.to_palette(Kinematics(robot_description(None, arms=(args.arm,)), args.arm), fix)
     run_log = program.open_run_log(tatbot_runlog, args, tool, "wristcam", "wristcam")
     cal = program.Calibration(None, run_log, repo, args.arm, halo_tip, 0.0, kin)
     camera, code = None, 1
@@ -696,8 +700,6 @@ def run(args) -> int:
         sweep.equip(cal, fix, load_motion(), inflate=True)
         if mount_only and not cal.world_parts():
             raise RuntimeError("mount-only needs a registered station collision scene")
-        # The optical fit solves the tag pose freely. It cannot establish the tip or a station touch.
-        optical = mount_only or (getattr(args, "rig_only", False) and tool.kind == "marker")
         touched = fix if optical else program.touched_fix(cal, fix, tool.tool_id)
         if touched is fix and not optical:
             if isinstance(halo_tip, LENSES):
@@ -736,6 +738,10 @@ def run(args) -> int:
         cal.ball_reference = getattr(args, "ball_reference", False)
         cal.partner_headings = (convex_reference.partner_headings(repo, args.arm, args.camera)
                                 if cal.ball_reference else None)
+        # The camera that goes first takes a route the other can repeat: two routes give the ball no height.
+        other = (program.partner_camera(repo, args.arm, args.camera)
+                 if cal.ball_reference and cal.partner_headings is None else None)
+        cal.partner_mount = None if other is None else hand.cad_mount(frame=other)
         holds = hand.run(opening=(fix, args.run_started)) if mount_only else hand.run()
         if len(holds) < MIN_HOLDS:
             cal.say(f"only {len(holds)} holds saw the palette tag, {MIN_HOLDS} needed: nothing measured")

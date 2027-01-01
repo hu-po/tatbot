@@ -18,10 +18,10 @@ rule for which ink goes first (lightest to darkest).
 from __future__ import annotations
 
 import numpy as np
-from tatbot_motion.timelaw import arc_lengths
 
 from tatbot_ink import passes
 from tatbot_ink.errors import CompileError
+from tatbot_ink.segment import polyline_length, resample
 
 LIGHTER_L = 10.0      # an ink this much lighter in L* than one drawn before it is the lighter of the two
 TOUCH_MM2 = 0.5       # marks overlapping by more than this touch; under it is the raster's own rounding at an edge
@@ -64,38 +64,27 @@ def runs(program: dict, *, wiped_after: bool = False) -> list[dict]:
 
 
 def _mask(lines, origin, shape) -> np.ndarray:
-    """The cells of a raster (origin, CELL_M) within half a mark of any line."""
+    """The cells of a raster (origin, CELL_M) whose centres lie within half a mark of any line."""
     mask = np.zeros(shape, bool)
     for points, width in lines:
-        points = points[np.r_[True, np.linalg.norm(np.diff(points, axis=0), axis=1) > 0]]
-        arc = arc_lengths(points)
-        s = np.linspace(0.0, arc[-1], int(np.ceil(arc[-1] / CELL_M)) + 2)
-        xy = np.c_[np.interp(s, arc, points[:, 0]), np.interp(s, arc, points[:, 1])] - origin
-        reach = int(np.ceil(width / 2 / CELL_M))
-        offsets = np.arange(-reach, reach + 1)
-        disc = (offsets[:, None] ** 2 + offsets[None, :] ** 2) * CELL_M ** 2 <= (width / 2) ** 2
-        dr, dc = np.nonzero(disc)
-        centre = np.unique(np.floor(xy / CELL_M).astype(int), axis=0)
-        near = ((centre >= -reach) & (centre < np.array(shape[::-1]) + reach)).all(axis=1)
-        centre = centre[near]   # only what can reach the raster: two inks' boxes often share a corner
-        for part in np.array_split(centre, max(1, len(centre) // 20000)):   # bounded memory on metres of line
-            rows = part[:, 1, None] + offsets[dr][None, :]
-            cols = part[:, 0, None] + offsets[dc][None, :]
-            inside = (rows >= 0) & (rows < shape[0]) & (cols >= 0) & (cols < shape[1])
-            mask[rows[inside], cols[inside]] = True
+        length = polyline_length(points)
+        xy = resample(points, np.linspace(0.0, length, int(np.ceil(length / width * 12)) + 2))
+        inside = (xy - width / 2 > origin) & (xy + width / 2 < origin + np.multiply(shape[::-1], CELL_M))
+        mask.flat[passes._footprints(xy[inside.all(axis=1)], width, origin, CELL_M, shape[1])[0]] = True
     return mask
 
 
 def overlap_mm2(first: list, then: list) -> float:
     """The area two sets of (points m, width m) lines' marks share, mm2."""
-    reach = max(width for _, width in [*first, *then]) / 2 + CELL_M
-    lo = np.maximum(np.vstack([p for p, _ in first]).min(axis=0), np.vstack([p for p, _ in then]).min(axis=0)) - reach
-    hi = np.minimum(np.vstack([p for p, _ in first]).max(axis=0), np.vstack([p for p, _ in then]).max(axis=0)) + reach
+    # A shared cell lies within half a mark of the box both sets' lines meet in, and what covers it within half a mark
+    # of that. Half a mark more keeps the footprint of every line that counts on the raster.
+    room = 1.5 * max(width for _, width in [*first, *then]) + CELL_M
+    boxes = [(every.min(axis=0), every.max(axis=0)) for every in (np.vstack([p for p, _ in s]) for s in (first, then))]
+    lo, hi = np.maximum(boxes[0][0], boxes[1][0]) - room, np.minimum(boxes[0][1], boxes[1][1]) + room
     if (hi <= lo).any():
-        return 0.0   # their boxes do not meet
+        return 0.0
     shape = tuple(np.ceil((hi - lo) / CELL_M).astype(int)[::-1] + 1)
-    shared = _mask(first, lo, shape) & _mask(then, lo, shape)
-    return float(shared.sum()) * (CELL_M * 1000) ** 2
+    return float((_mask(first, lo, shape) & _mask(then, lo, shape)).sum()) * (CELL_M * 1000) ** 2
 
 
 def check(program: dict, earlier=()) -> dict:

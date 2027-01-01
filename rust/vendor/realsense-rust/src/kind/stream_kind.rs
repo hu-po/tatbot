@@ -61,20 +61,3 @@ impl std::fmt::Display for Rs2StreamKind {
         write!(f, "{}", string)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use num_traits::FromPrimitive;
-
-    #[test]
-    fn all_variants_exist() {
-        for i in 0..sys::rs2_stream_RS2_STREAM_COUNT as i32 {
-            assert!(
-                Rs2StreamKind::from_i32(i).is_some(),
-                "Rs2StreamKind variant for ordinal {} does not exist.",
-                i,
-            );
-        }
-    }
-}

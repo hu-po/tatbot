@@ -8,12 +8,12 @@ After=network.target
 [Service]
 Type=simple
 User=@USER@
-ExecStart=/usr/bin/python3 @DIR@/tatbot_estop_relay.py @ARGS@
+ExecStart=@DIR@/tatbot-relay @ARGS@
 Restart=always
 RestartSec=1
 Nice=-10
 # Silence is a stop, so a busy or full computer must not hold the relay up: it runs ahead of ordinary programs (it
-# sleeps between frames), stays in RAM (the script locks itself there) and is never the one killed to free memory.
+# sleeps between frames), stays in RAM (the relay locks itself there) and is never the one killed to free memory.
 CPUSchedulingPolicy=rr
 CPUSchedulingPriority=20
 LimitMEMLOCK=infinity

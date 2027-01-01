@@ -10,6 +10,7 @@ import copy
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
 from tatbot_mcp._png import make_synthetic_png
@@ -21,6 +22,7 @@ from tatbot_mcp.backend import (
     DEFAULT_PALETTE,
     DRAWING_ONLY,
     LIVE_DEMO_MIN,
+    PROBE_FITTED,
     SCAN_PASSES,
     STACK_DOWN,
     STOP_PRESSED,
@@ -31,12 +33,14 @@ from tatbot_mcp.backend import (
     already_fitted_swap,
     cartridge_step_result,
     closeup_refusal,
+    design_size_mm,
     draw_changed_while_waiting,
     explain_fault_from_state,
     guided_swap_result,
     live_faults,
     normalize_design_key,
     parse_palette_updates,
+    probe_words,
     restart_refusal,
     same_draw_request,
     scan_narration,
@@ -51,6 +55,8 @@ from tatbot_mcp.backend import (
     tool_kind_for,
     unreadable_from_stroke,
 )
+from tatbot_mcp.backends.real_scan import bone_seen
+from tatbot_mcp.backends.spot_keeper import SpotKeeper
 from tatbot_mcp.models import (
     ArmSafetySnapshot,
     BackendKind,
@@ -68,6 +74,7 @@ from tatbot_mcp.models import (
     MakeDesignResult,
     MilestoneResult,
     PaletteResult,
+    PlaceResult,
     PowerOffResult,
     ProfileKind,
     RigPowerAction,
@@ -86,18 +93,24 @@ from tatbot_mcp.models import (
     UltrasoundScanResult,
 )
 from tatbot_mcp.placement import (
+    FOREARM_LAYOUT_FILE,
+    at_spot,
     check_centred_placement,
+    choose_place,
     corridor_from_layout,
     is_forearm_site,
+    layout_from_mapping,
     not_drawn_on,
+    read_layout_file,
 )
 from tatbot_mcp.scan_sites import site_words
+from tatbot_mcp.spots import Board, Shape, SpotWord, design_shape
 
 SHORT_ALTERNATIVES = ["lettering-top", "lettering-bottom"]
 
 
 @dataclass
-class MockBackend:
+class MockBackend(SpotKeeper):
     """In-memory deterministic Tatbot world with hidden disruption support."""
 
     profile: ProfileKind = "station"
@@ -140,6 +153,32 @@ class MockBackend:
     _task_counter: int = 0
     _event_seq: int = 0
     _draw_plan: DrawPlan | None = field(default=None, init=False)
+    repo_root: Path = field(default_factory=lambda: Path(__file__).resolve().parents[5])
+    station_dir: Path | None = None   # a practice kiosk's: its page writes the limb's stickers there
+    _shown_design: str | None = field(default=None, init=False)
+    _spot_shown: tuple[Any, ...] | None = field(default=None, init=False)
+    _spot_board: Board = field(default_factory=Board, init=False)
+
+    def _active_site_id(self) -> str | None:
+        return self.body_site
+
+    def _place(self) -> str | None:
+        return self.body_site
+
+    def _read_forearm_layout(self) -> dict[str, Any] | None:
+        if self.forearm_stickers:
+            return layout_from_mapping({"stickers": self.forearm_stickers, "forearm_width_mm": self.forearm_width_mm})
+        return read_layout_file(self.station_dir / FOREARM_LAYOUT_FILE, self.body_site) if self.station_dir else None
+
+    def _shape(self) -> Shape | None:
+        if self._tool_kind() == "ultrasound_probe":
+            return self._scan_shape(self.body_site, self.fitted_tool)
+        return self._square(self._shown_design) if self._shown_design else None
+
+    def _square(self, design: str) -> Shape:
+        """A practice design's lines: a square its size, crossed, so that its turn shows."""
+        half = float(self._design_sizes.get(design, self.design_width_mm)) / 2.0
+        return design_shape(design, [[(-half, -half), (half, -half), (half, half), (-half, half), (-half, -half), (half, half)]])
 
     def _log(self, action: str, **fields: Any) -> None:
         self.action_log.append({"t": round(time.time(), 3), "action": action, **fields})
@@ -227,7 +266,7 @@ class MockBackend:
             blockers.append(f"arm is latched ({d.arm_latched_reason})")
         if self.held_over_skin_reason and not self.landed:
             blockers.append("arm holds over skin after refused landing (clear needles before landing)")
-        if d.page_lost:
+        if d.page_lost and self.stack_up:
             blockers.append("overhead camera does not see the constellation")
         if self.active_draw and self.active_draw.status in ("running", "held"):
             blockers.append("a drawing is running")
@@ -240,9 +279,9 @@ class MockBackend:
             estop_ok=not d.estop_pressed,
             latched=bool(d.arm_latched_reason),
             latch_reason=d.arm_latched_reason or "none",
-            landed=self.landed,
+            landed=self.landed if self.stack_up else None,
             held_over_skin_reason=self.held_over_skin_reason if not self.landed else None,
-            page_visible=not d.page_lost,
+            page_visible=not d.page_lost if self.stack_up else None,
             ready_to_draw=not blockers and not d.hardware_unreachable,
             blockers=blockers,
             calibration_blockers=[why for why in blockers if why not in DRAWING_ONLY],
@@ -263,6 +302,7 @@ class MockBackend:
     def live_state(self) -> LiveState:
         """Return compact live state (never leaking hidden disruption config directly)."""
         self._fail_running_draw()
+        self.show_spot()
         tool_kind = self._tool_kind()
         if self.disruptions.hardware_unreachable:
             return LiveState(
@@ -289,6 +329,7 @@ class MockBackend:
             fitted_tool=self.fitted_tool,
             fitted_tool_kind=tool_kind,
             active_scan=self.active_scan.model_copy() if self.active_scan else None,
+            probe_wifi="joined" if self.probe_link in ("streaming", "connected") else "away",
             palette=dict(self.palette_slots),
             event_cursor=self._event_seq,
             recent_events=self.events[-5:],
@@ -428,7 +469,9 @@ class MockBackend:
             missing.append("water (in CUP)")
         return missing
 
-    def designs(self, action: Literal["list", "show"] = "list", design: str | None = None) -> DesignsResult:
+    def designs(
+        self, action: Literal["list", "show"] = "list", design: str | None = None, *, in_air: bool = False,
+    ) -> DesignsResult:
         all_designs = [d.model_copy() for d in self.demo_catalog] + [d.model_copy() for d in reversed(self.station_designs)]
         if action == "list":
             return DesignsResult(
@@ -458,6 +501,7 @@ class MockBackend:
                 exit_code=2,
             )
         self._log("show_design", design=entry.name)
+        self._shown_design = entry.name
         return DesignsResult(
             ok=True,
             action="show",
@@ -469,7 +513,7 @@ class MockBackend:
     def make_design(
         self,
         subject: str,
-        size_mm: int = 35,
+        size_mm: int | None = None,
         colour: bool = False,
         decompose: bool = False,
         site_id: str | None = None,
@@ -477,7 +521,7 @@ class MockBackend:
         if self.disruptions.design_error:
             self._log("make_design_failed", subject=subject)
             return MakeDesignResult(ok=False, message=f"Design failed: {self.disruptions.design_error}", exit_code=1)
-        clamped = max(20, min(60, int(size_mm)))
+        clamped = design_size_mm(size_mm, colour)
         if colour and self._tool_kind() == "marker":
             tool = self.fitted_tool or "marker"
             return MakeDesignResult(
@@ -505,7 +549,7 @@ class MockBackend:
             inks=inks,
         )
         self.station_designs.append(entry)
-        self._design_sizes[name] = clamped
+        self._design_sizes[name], self._shown_design = clamped, name
         missing = self._missing_inks_for(entry)
         self._log("make_design", design=name, subject=subject, size_mm=clamped, colour=colour, decompose=decompose, site_id=site_id)
         if missing:
@@ -554,7 +598,7 @@ class MockBackend:
             )
         use_colour = (len(entry.inks) > 1) if colour is None else colour
         inherited = self._design_sizes.get(entry.name, 40 if use_colour else 35)
-        clamped = max(20, min(60, int(size_mm if size_mm is not None else inherited)))
+        clamped = design_size_mm(size_mm if size_mm is not None else inherited, False)
         if use_colour and self._tool_kind() == "marker":
             tool = self.fitted_tool or "marker"
             return MakeDesignResult(
@@ -582,7 +626,7 @@ class MockBackend:
             inks=inks,
         )
         self.station_designs.append(edited)
-        self._design_sizes[name] = clamped
+        self._design_sizes[name], self._shown_design = clamped, name
         self._log("edit_design", parent=entry.name, design=name, instruction=instruction, size_mm=clamped, colour=use_colour)
         return MakeDesignResult(
             ok=True,
@@ -731,13 +775,12 @@ class MockBackend:
                 None,
             )
         if self._tool_kind() == "ultrasound_probe":
-            tool = self.fitted_tool or "ultrasound probe"
             return (
                 DrawResult(
                     ok=False,
                     status="refused",
                     design=design,
-                    message=f"An ultrasound probe ({tool}) is fitted; fit a marker or tattoo cartridge before drawing.",
+                    message=PROBE_FITTED,
                     exit_code=2,
                 ),
                 "",
@@ -795,7 +838,10 @@ class MockBackend:
         blocked = self._new_draw_block(entry, in_air=in_air, long_ok=long_ok)
         if blocked is not None:
             return blocked, "", None
-        unclear = self._refuse_unclear_forearm(entry.name)
+        self._shown_design = entry.name
+        _spot, where, why = self._spot_for(self._square(entry.name))
+        unclear = (DrawResult(ok=False, status="refused", design=entry.name, message=why, exit_code=2) if why
+                   else None if where else self._refuse_unclear_forearm(entry.name))
         if unclear is not None:
             return unclear, "", None
         mode = f" in the air (dry dips over {dry_dips.upper()})" if (in_air and dry_dips) else (" in the air (no ink)" if in_air else "")
@@ -806,7 +852,7 @@ class MockBackend:
             drew_nothing=False, fitted_tool=self.fitted_tool,
         )
         self._keep_draw_plan(plan)
-        summary = f"{entry.name}{mode}, about {entry.minutes or '?'} min"
+        summary = f"{entry.name}{mode}, about {entry.minutes or '?'} min" + (f", {where}" if where else "")
         return None, summary, plan
 
     def _new_draw_block(self, entry: DesignEntry, *, in_air: bool, long_ok: bool) -> DrawResult | None:
@@ -897,6 +943,8 @@ class MockBackend:
         self.landed = False
         self.held_over_skin_reason = None
         self._log("draw_start", design=entry.name, in_air=in_air, long_ok=long_ok, task_id=task.task_id)
+        if not in_air:
+            self._note_drawn(self._square(entry.name))
         self.emit_event("task_started", f"Started drawing {entry.name}.", task.task_id)
         dur = f", about {entry.minutes} min" if entry.minutes else ""
         return DrawResult(
@@ -951,7 +999,7 @@ class MockBackend:
             return DrawResult(ok=False, status="refused", message="Robot is busy: a scan is running.", exit_code=6)
         return None
 
-    def prepare_stop_or_land(self) -> tuple[StopOrLandResult | None, bool, str]:
+    def prepare_stop_or_land(self, *, land: bool = True) -> tuple[StopOrLandResult | None, bool, str]:
         if self.active_draw and self.active_draw.status in ("running", "held"):
             return None, False, ""
         if self.active_scan and self.active_scan.status == "running":
@@ -968,6 +1016,8 @@ class MockBackend:
                 False,
                 "",
             )
+        if not land:
+            return StopOrLandResult(ok=True, status="cancelled", message="Nothing was running; the arm was not asked to land."), False, ""
         if self.landed:
             return (
                 StopOrLandResult(ok=True, status="already_landed", message="Nothing is drawing and the arm is already landed."),
@@ -1039,7 +1089,8 @@ class MockBackend:
             state, why = ("due", "it was last measured 9 days ago") if part in self.calib_due else ("current", "it was measured 1 day ago")
             if part == "tool" and self.calib_blocked:
                 state, why = "blocked", self.calib_blocked
-            rows.append(CalibrationPart(part=part, name=name, state=state, why=why, minutes=minutes))
+            rows.append(CalibrationPart(part=part, name=name, state=state, why=why, minutes=minutes,
+                                        touches=part == "tool" and tool != "pen"))
         return rows, None
 
     def execute_calibrate(self, resume_from: str | None = None, *, parts: Sequence[str] = ()) -> CalibrateResult:
@@ -1127,6 +1178,11 @@ class MockBackend:
         self.fitted_tool_kind = target
         self.calib_due.update(["tool"] if SWAP_STALE_STEPS[target] else [])
         self._log("tool_swap", target=target, tool_id=tool_id)
+        if self.disruptions.control_box_stop:   # the record is written, then the arm's software does not start
+            self.stack_up = False
+            stop = stop_pressed_result("guide_tool_swap", STOP_PRESSED, target=target, recorded=tool_id)
+            assert stop is not None
+            return stop
         return swapped_result(tool_id, target)
 
     def unread_events(self, events_since: int = 0) -> tuple[list[RobotEvent], int]:
@@ -1167,6 +1223,13 @@ class MockBackend:
         if action == "sleep":
             return self._rig_sleep()
         return self._rig_wake()
+
+    def choose_place(self, place: str | None = None, spot: SpotWord | None = None) -> PlaceResult:
+        chosen = choose_place(place) if place else PlaceResult(place=self.body_site)
+        if chosen.ok:
+            self.body_site = chosen.place
+        self._log("choose_place", place=chosen.place, ok=chosen.ok, spot=spot)
+        return chosen if not chosen.ok or spot is None else at_spot(chosen, self.choose_spot(spot))
 
     def constellation(self, action: ConstellationAction = "status") -> ConstellationResult:
         """The kiosk site's sticker patches: a forearm's wrist and elbow patches, all in view."""
@@ -1255,7 +1318,6 @@ class MockBackend:
         *,
         runspec: str = "acceptance",
         seed: int | None = None,
-        driver: Literal["batch", "ros"] = "batch",
     ) -> SimRunResult:
         return SimRunResult(
             ok=False,
@@ -1279,7 +1341,21 @@ class MockBackend:
 
     def prepare_scan(self, site_id: str | None) -> tuple[UltrasoundScanResult | None, str, ScanPlan | None]:
         site = scan_site_id(site_id, self.body_site)
-        return self._scan_start_refusal(), f"an ultrasound scan of the {site_words(site)}", ScanPlan(site=site)
+        shape = self._scan_shape(site, self.fitted_tool) if site == self.body_site else None
+        spot, where, _why = self._spot_for(shape) if shape is not None else (None, "", "")
+        plan = ScanPlan(site=site, fitted_tool=self.fitted_tool, software_off=not self.stack_up, spot=spot)
+        summary = f"an ultrasound scan of the {site_words(site)}" + (f", {where}" if where else "")
+        return self._scan_start_refusal(starts_software=True), summary, plan
+
+    def wake_for_scan(self) -> UltrasoundScanResult | None:
+        if self.disruptions.control_box_stop:
+            stop = stop_pressed_result("restart_stack", STOP_PRESSED, then="Once it is out, start the scan again.")
+            assert stop is not None
+            return UltrasoundScanResult(ok=False, action="start", status="refused", message=stop.message,
+                                        narration=stop.message, exit_code=3)
+        self.stack_up = True
+        self._log("wake_for_scan", ok=True)
+        return None
 
     def execute_scan(self, plan: ScanPlan) -> UltrasoundScanResult:
         return self.ultrasound_scan("start", plan.site)
@@ -1298,17 +1374,17 @@ class MockBackend:
         self.body_site = site
         narration = scan_narration(
             site_id=site, status="started", pass_n=0, contact=self.probe_contact,
-            bone_visible=self.probe_bone_visible,
+            bone_visible=bone_seen(site, self.probe_bone_visible),
         )
         self._log("ultrasound_scan_start", site_id=site, task_id=task.task_id)
         self.emit_event("task_started", narration, task.task_id)
         return self._scan_result("start", "started", narration, task)
 
-    def _scan_start_refusal(self) -> UltrasoundScanResult | None:
+    def _scan_start_refusal(self, *, starts_software: bool = False) -> UltrasoundScanResult | None:
         if self.disruptions.estop_pressed:
             msg = "Safety gate refused: e-stop is pressed."
             return UltrasoundScanResult(ok=False, action="start", status="refused", message=msg, narration=msg, exit_code=3)
-        if not self.stack_up:
+        if not self.stack_up and not starts_software:
             msg = "Robot stack is not running; bring it up before scanning."
             return UltrasoundScanResult(ok=False, action="start", status="refused", message=msg, narration=msg, exit_code=5)
         if self.rig_asleep:
@@ -1343,7 +1419,7 @@ class MockBackend:
         status = "completed" if task.status == "completed" else "running"
         narration = scan_narration(
             site_id=task.design or self.body_site, status=status, pass_n=int(task.ops_done or 0),
-            contact=self.probe_contact, bone_visible=self.probe_bone_visible,
+            contact=self.probe_contact, bone_visible=bone_seen(task.design or self.body_site, self.probe_bone_visible),
         )
         task.step = narration
         if status == "completed":
@@ -1356,6 +1432,8 @@ class MockBackend:
         task = self.active_scan
         if task is None:
             msg = "No scan is running."
+            if self._tool_kind() == "ultrasound_probe":
+                msg += " " + probe_words(self.probe_link, None, stack_up=self.stack_up)
             return UltrasoundScanResult(
                 ok=True, action="status", status="idle", site_id=self.body_site, fitted_tool=self.fitted_tool,
                 link=self.probe_link, contact=self.probe_contact, source=self.probe_source,
@@ -1364,7 +1442,7 @@ class MockBackend:
         status = "completed" if task.status == "completed" else "stopped"
         narration = task.step or scan_narration(
             site_id=task.design or self.body_site, status=status, pass_n=int(task.ops_done or 0),
-            contact=self.probe_contact, bone_visible=self.probe_bone_visible,
+            contact=self.probe_contact, bone_visible=bone_seen(task.design or self.body_site, self.probe_bone_visible),
         )
         return self._scan_result("status", status, narration, task)
 
@@ -1394,7 +1472,7 @@ class MockBackend:
         self.landed = True
         narration = scan_narration(
             site_id=task.design or self.body_site, status="stopped", pass_n=int(task.ops_done or 0),
-            contact=self.probe_contact, bone_visible=self.probe_bone_visible,
+            contact=self.probe_contact, bone_visible=bone_seen(task.design or self.body_site, self.probe_bone_visible),
         )
         task.step = narration
         self._log("ultrasound_scan_stop", task_id=task.task_id)
@@ -1409,7 +1487,8 @@ class MockBackend:
         return UltrasoundScanResult(
             ok=True, action=action, status=status,  # type: ignore[arg-type]
             site_id=task.design, narration=narration, fitted_tool=self.fitted_tool,
-            link=self.probe_link, contact=0.0 if self.landed else self.probe_contact, bone_visible=self.probe_bone_visible,
+            link=self.probe_link, contact=0.0 if self.landed else self.probe_contact,
+            bone_visible=bone_seen(task.design, self.probe_bone_visible),
             progress=progress, source=self.probe_source, task=task.model_copy(), events=events, message=narration,
         )
 

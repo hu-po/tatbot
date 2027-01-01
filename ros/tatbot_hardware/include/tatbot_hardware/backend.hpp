@@ -11,6 +11,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <utility>
 
@@ -88,7 +89,20 @@ struct FakeOptions
   // > 0: the page gives like the arm and EE mount under load (~1500 N/m) instead of stopping the tip: the tip passes
   // below page_z and the joints report the external torques J^T f of f = k * depth along tcp +z.
   double page_stiffness_n_m = 0;
+  // With that: what a joint's effort says of its own motion while it is told to go faster than friction_rad_s. Its friction, against
+  // its way, goes as it slows, and a touch guard takes that for a push. On top the effort wanders by wander_nm (one sigma, over
+  // kWanders_s), and a guard may take that for one, too. The joint's own speed would not do: on a busy computer that trembles about
+  // the limit, and the friction fades instead.
+  Vec7 friction_nm{}, wander_nm{};
+  double friction_rad_s = 0;
+  // The page goes down this fast from a unix time on, as a person sinks into a chair.
+  double page_sinks_m_s = 0, page_sinks_from = 0;
 };
+
+// The xArm's own, from its 400 Hz flight records of 2026-12-23 and 31. At rest, and under 0.010 rad/s, its efforts stand still.
+// Along the tool it is 1.6 N (one sigma) at 3 to 8 mm/s with nothing touched, and a 2 N touch guard trips in the air.
+inline constexpr Vec7 kXArmFriction_nm{1.2, 1.1, 1.0, 0.9, 0.9, 0.1, 0.2}, kXArmWander_nm{0.3, 0.42, 0.2, 0.33, 0.15, 0.18, 0.3};
+inline constexpr double kXArmFrictionFrom_rad_s = 0.010, kWanders_s = 0.05;
 
 // First-order tracking of the position target plus the velocity feed-forward; a page plane that
 // blocks the tip; error, effort, velocity and freeze injection for the interlock tests.
@@ -120,6 +134,8 @@ public:
 
 private:
   mutable std::mutex mutex_;
+  std::mt19937 chance_{1};
+  Vec7 wander_{};
   FakeOptions o_;
   Feedback state_;
   Vec7 last_q_{}, last_qd_{}, velocity_offset_{};

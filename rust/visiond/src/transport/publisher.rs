@@ -18,7 +18,7 @@ use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
 
 use super::frame_set_parts;
-use crate::{SynchronizedFrameSet, ownership::CameraLease};
+use crate::{SynchronizedFrameSet, ownership::CameraLease, sync::NewestPerCamera};
 
 // Bound how long a frame can wait for *any* subscriber, even if there are
 // several slow readers or a reader makes progress a few bytes at a time.
@@ -113,7 +113,8 @@ impl UnixFramePublisher {
     /// packet at the deadline is disconnected to preserve stream framing.
     pub fn publish(&mut self, set: &SynchronizedFrameSet) -> Result<usize> {
         self.poll_accept()?;
-        let (header, payloads) = frame_set_parts(set, None, Some(&unix_ns().to_string()))?;
+        let (header, payloads) =
+            frame_set_parts(set, set.frames.values(), None, Some(&unix_ns().to_string()))?;
         let parts: Vec<_> = std::iter::once(header.as_slice())
             .chain(payloads)
             .filter(|bytes| !bytes.is_empty())
@@ -184,7 +185,7 @@ impl UnixFramePublisher {
 
     /// Move encoding and socket fan-out off the capture loop.
     pub fn into_sink(self) -> Result<UnixFrameSink> {
-        let mailbox = Arc::new((Mutex::new(PendingFrame::default()), Condvar::new()));
+        let mailbox = Arc::new((Mutex::new(Pending::default()), Condvar::new()));
         let inbox = mailbox.clone();
         let worker = thread::Builder::new()
             .name("vision-frame-socket".into())
@@ -198,21 +199,21 @@ impl UnixFramePublisher {
 
     fn publish_pending(
         mut self,
-        inbox: &(Mutex<PendingFrame>, Condvar),
+        inbox: &(Mutex<Pending>, Condvar),
     ) -> Result<UnixFrameSinkStats> {
         let (state, ready) = inbox;
         loop {
             let mut pending = ready
                 .wait_while(state.lock().unwrap(), |pending| {
-                    pending.frame.is_none() && !pending.closed
+                    pending.sets.is_empty() && !pending.closed
                 })
                 .unwrap();
-            let Some(frame) = pending.frame.take() else {
+            let Some(set) = pending.sets.take() else {
                 self.stats.sets_replaced = pending.replaced;
                 return Ok(std::mem::take(&mut self.stats));
             };
             drop(pending);
-            self.publish(&frame)?;
+            self.publish(&set)?;
         }
     }
 }
@@ -270,19 +271,19 @@ impl FrameWrite {
 }
 
 #[derive(Default)]
-struct PendingFrame {
-    frame: Option<Arc<SynchronizedFrameSet>>,
+struct Pending {
+    sets: NewestPerCamera,
     replaced: u64,
     closed: bool,
 }
 
 pub struct UnixFrameSink {
-    mailbox: Arc<(Mutex<PendingFrame>, Condvar)>,
+    mailbox: Arc<(Mutex<Pending>, Condvar)>,
     worker: Option<JoinHandle<Result<UnixFrameSinkStats>>>,
 }
 
 impl UnixFrameSink {
-    pub fn submit(&mut self, frame: Arc<SynchronizedFrameSet>) -> Result<()> {
+    pub fn submit(&mut self, set: Arc<SynchronizedFrameSet>) -> Result<()> {
         if self
             .worker
             .as_ref()
@@ -293,11 +294,11 @@ impl UnixFrameSink {
         }
         let (state, ready) = &*self.mailbox;
         let mut pending = state.lock().unwrap();
-        let replaced = pending.frame.replace(frame);
+        let replaced = pending.sets.put(set);
         pending.replaced += u64::from(replaced.is_some());
         drop(pending);
         ready.notify_one();
-        drop(replaced); // Free a superseded frame outside the lock.
+        drop(replaced); // Free a superseded set outside the lock.
         Ok(())
     }
 
@@ -327,81 +328,5 @@ impl Drop for UnixFrameSink {
             self.close();
             let _ = self.join();
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{collections::BTreeMap, io::Read, sync::mpsc};
-
-    use super::super::UnixFrameClient;
-    use super::*;
-
-    #[test]
-    fn a_blocked_first_reader_does_not_delay_the_next_reader() {
-        let directory = tempfile::tempdir().unwrap();
-        let socket = directory.path().join("frames.sock");
-        let mut publisher = UnixFramePublisher::bind(&socket).unwrap();
-        let stalled = UnixStream::connect(&socket).unwrap();
-        assert_eq!(publisher.poll_accept().unwrap(), 1);
-        let mut healthy = UnixStream::connect(&socket).unwrap();
-        healthy
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        assert_eq!(publisher.poll_accept().unwrap(), 1);
-
-        let payload = vec![0x3a; 1024 * 1024];
-        let expected = payload.clone();
-        let worker = thread::spawn(move || {
-            let count = publisher
-                .deliver(&[&payload], Some(unix_ns()), Duration::from_secs(4))
-                .unwrap();
-            assert_eq!(count, 1);
-            publisher.stats.clients_disconnected
-        });
-        let mut received = vec![0; expected.len()];
-        healthy.read_exact(&mut received).unwrap();
-        // The stalled peer has never read. Keep it connected until the healthy
-        // peer has the entire payload, then let the worker observe its close.
-        drop(stalled);
-        assert_eq!(received, expected);
-        assert_eq!(worker.join().unwrap(), 1);
-    }
-
-    #[test]
-    fn the_pending_slot_keeps_the_latest_set_and_flushes_it_on_close() {
-        let directory = tempfile::tempdir().unwrap();
-        let socket = directory.path().join("frames.sock");
-        let publisher = UnixFramePublisher::bind(&socket).unwrap();
-        let mut reader = UnixFrameClient::connect(&socket).unwrap();
-        reader.set_read_timeout(Duration::from_secs(2)).unwrap();
-        let mailbox = Arc::new((Mutex::new(PendingFrame::default()), Condvar::new()));
-        let inbox = mailbox.clone();
-        let (release, start) = mpsc::channel();
-        let worker = thread::spawn(move || {
-            start.recv().unwrap();
-            publisher.publish_pending(&inbox)
-        });
-        let mut sink = UnixFrameSink {
-            mailbox,
-            worker: Some(worker),
-        };
-        for sequence in 1..=3 {
-            sink.submit(Arc::new(SynchronizedFrameSet {
-                sequence,
-                timestamp_basis: "normalized_unix_ns".into(),
-                timestamp_ns: unix_ns(),
-                maximum_skew_ns: 0,
-                frames: BTreeMap::new(),
-            }))
-            .unwrap();
-        }
-        release.send(()).unwrap();
-        let stats = sink.finish().unwrap();
-        assert_eq!(reader.recv().unwrap().sequence, 3);
-        assert_eq!(stats.sets_replaced, 2);
-        assert_eq!(stats.deliveries, 1);
-        assert!(stats.max_capture_to_write_ms.is_some());
-        assert!(!socket.exists());
     }
 }

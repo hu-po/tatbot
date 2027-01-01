@@ -31,7 +31,6 @@ export interface LoadedBody {
   assetSha256: string;
   surfaceSha256: string;
   topologySha256: string;
-  poseAssetSha256: string;
   poseId: string;
   /** Bounds before the catalog display rotation. */
   nominalBounds: { min: [number, number, number]; max: [number, number, number] };

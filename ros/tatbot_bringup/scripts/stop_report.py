@@ -145,9 +145,10 @@ def _geometry(draw):
 
 def report(draw, stack):
     meta, owner = (json.loads((p / "meta.json").read_text()) for p in (draw, stack))
-    ref = Path(meta["runtime"]["controller_reference"]).parent.name
-    if not ref or owner["run_id"] != ref or owner["workflow"] != "ros-stack":
-        raise ValueError("stack does not match draw controller reference")
+    ran = [row["stack_run"] for row in map(json.loads, (draw / "run.jsonl").read_text().splitlines()) if row["kind"] == "stack_run"]
+    ref = ran[-1] if ran else None   # a drawing resumed under another stack names that one last
+    if owner["run_id"] != ref or owner["workflow"] != "ros-stack":
+        raise ValueError(f"the drawing ran under {ref}, not under this stack")
     path = flight_summary.ring_path(stack, "xarm")
     header = flight_summary.header(path)
     if header.get("version") != 2 or "realtime0" not in header or header["arm"] != "xarm":

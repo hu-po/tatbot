@@ -1,8 +1,7 @@
-"""stack.yaml, the tatbot bus endpoint and the adopted registrations, for the bridge and the Rerun
-bridge. No ROS import: `ament_index_python` is used only when it is importable."""
+"""stack.yaml, the tatbot bus endpoint and the adopted registrations, for the stack's Python nodes and
+calibration. No ROS import: `ament_index_python` is used only when it is importable."""
 from __future__ import annotations
 
-import math
 import sys
 from pathlib import Path
 
@@ -100,18 +99,6 @@ def rigid(value) -> np.ndarray:
     return m
 
 
-def covariance(translation_sigma_m: float, rotation_sigma_rad: float) -> list[float]:
-    """Row-major 6x6 (x y z rx ry rz): the sigmas squared on the diagonal; -1 when unknown."""
-    cov = [0.0] * 36
-    if not (math.isfinite(translation_sigma_m) and math.isfinite(rotation_sigma_rad)):
-        cov[0] = -1.0
-        return cov
-    for i in range(3):
-        cov[7 * i] = translation_sigma_m ** 2
-        cov[7 * (i + 3)] = rotation_sigma_rad ** 2
-    return cov
-
-
 def open_bus(endpoint: str):
     """A zenoh client session on the tatbot bus; the bridge only reads it."""
     import json
@@ -125,15 +112,7 @@ def open_bus(endpoint: str):
         settings += [("transport/auth/usrpwd/user", credentials[0]), ("transport/auth/usrpwd/password", credentials[1])]
     for key, value in settings:
         config.insert_json5(key, json.dumps(value))
-    return zenoh.open(config)
-
-
-def body_mode(stack: dict) -> str:
-    """stack.yaml page.body.mode: "log" carries the body observer's turns on the page message for the session's log,
-    "shorten" also lets it end a run's wait for a still sheet (tatbot_session.body), "off" (or none)
-    subscribes to nothing."""
-    mode = str(((stack.get("page") or {}).get("body") or {}).get("mode", "off"))
-    if mode not in ("off", "log", "shorten"):
-        raise ValueError(f"page.body.mode {mode!r}: off, log or shorten")
-    return mode
-
+    try:
+        return zenoh.open(config)
+    except zenoh.ZError as error:
+        raise RuntimeError(f"no answer from the tatbot bus at {endpoint}: {error}") from error

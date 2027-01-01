@@ -22,14 +22,22 @@ def _lib(repo: Path) -> None:
 
 
 
-def _depth_m(frame) -> np.ndarray | None:
-    """A capture's aligned z16 depth in metres (its depth_units_m), or None without one."""
+def _depths_m(frame) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """A capture's aligned depth in metres: (along the colour lens's axis, as visiond sends it). visiond lays the depth
+    on the colour's pixels, but each value is still measured along the depth lens's axis: read as the colour's, a point
+    is millimetres off. The two are the same for an owner that does not say how its lenses stand."""
     if not frame:
-        return None
+        return None, None
+    from rgbd_geometry import camera_rays, color_depth_m
     from visiond_wire import decode_depth
 
     metadata, _, data = frame
-    return decode_depth(data, metadata["profile"]).astype(np.float32) * float(metadata["attributes"]["depth_units_m"])
+    attributes = metadata["attributes"]
+    sent = decode_depth(data, metadata["profile"]).astype(np.float32) * float(attributes["depth_units_m"])
+    if (laid := attributes.get("alignment_calibration")) is None:
+        return sent, sent
+    optics = attributes["intrinsics"]   # the colour's, whose pixels it has
+    return color_depth_m(sent, camera_rays(optics), laid, json.loads(optics)).astype(np.float32), sent
 
 
 
@@ -66,7 +74,8 @@ class Camera:
 
     def capture(self, after_ns: int, timeout_s: float = 4.0) -> dict:
         """A colour/depth set exposed at or after `after_ns`, as {image, metadata, stamp_ns, depth_profile,
-        depth_metadata, depth_m}."""
+        depth_metadata, depth_m, depth_sent_m}. Points come from `depth_m`; `depth_sent_m` is what `depth_metadata`
+        describes, for a file that keeps the two together (rgbd_geometry.rgbd_frame reads it)."""
         from frame_set_wire import unpack
 
         deadline = time.monotonic() + timeout_s
@@ -110,13 +119,15 @@ class Camera:
         stamp = int(metadata["timestamps"]["normalized_unix_ns"])
         if stamp < after_ns:
             return None
+        depth_m, depth_sent_m = _depths_m(depth)
         return {
             "image": _decode(color),
             "metadata": metadata,
             "stamp_ns": stamp,
             "depth_profile": depth_metadata.get("profile") if depth_metadata is not None else None,
             "depth_metadata": depth_metadata,
-            "depth_m": _depth_m(depth),
+            "depth_m": depth_m,
+            "depth_sent_m": depth_sent_m,
         }
 
 

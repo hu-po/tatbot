@@ -6,7 +6,7 @@ Supports two execution modes behind one interface:
    applying hidden M x O x E disruptions and returning Tatbot's four unbundled
    objectives (Time, Accuracy, Robustness, Safety).
 2. ``live_cli``: delegates to ``scripts/tatbot [--on <sim-node>] sim2 run`` and
-   parses real simulator records and scoreboard reports.
+   parses real simulator records.
 """
 
 from __future__ import annotations
@@ -90,7 +90,6 @@ class Sim2Backend(MockBackend):
         *,
         runspec: str = "acceptance",
         seed: int | None = None,
-        driver: Literal["batch", "ros"] = "batch",
     ) -> SimRunResult:
         scenario_path = self._resolve_scenario_path(scenario)
         if scenario_path is None:
@@ -103,7 +102,7 @@ class Sim2Backend(MockBackend):
                 exit_code=2,
             )
         if self.sim_mode == "live_cli":
-            return self._run_live_cli(scenario_path.stem, runspec=runspec, seed=seed, driver=driver)
+            return self._run_live_cli(scenario_path.stem, runspec=runspec, seed=seed)
         return self._run_offline_fixture(scenario_path, runspec=runspec, seed=seed)
 
     def _resolve_scenario_path(self, scenario: str) -> Path | None:
@@ -113,12 +112,12 @@ class Sim2Backend(MockBackend):
         candidate = self._scenarios_dir() / (scenario if scenario.endswith(".yaml") else f"{scenario}.yaml")
         return candidate if candidate.is_file() else None
 
-    def _run_live_cli(self, scenario_id: str, *, runspec: str, seed: int | None, driver: str) -> SimRunResult:
+    def _run_live_cli(self, scenario_id: str, *, runspec: str, seed: int | None) -> SimRunResult:
         tatbot = self.repo_root / "scripts" / "tatbot"
         argv = [str(tatbot)]
         if self.sim_node:
             argv.extend(["--on", self.sim_node])
-        argv.extend(["sim2", "run", scenario_id, "--runspec", runspec, "--driver", driver, "--json"])
+        argv.extend(["sim2", "run", scenario_id, "--runspec", runspec, "--json"])
         if seed is not None:
             argv.extend(["--seed", str(seed)])
         code, stdout, stderr = self.sim_runner(argv, 600.0)
@@ -323,7 +322,7 @@ def _extract_run_id(stdout: str, parsed: dict[str, Any] | None) -> str | None:
 
 
 def _metrics_from_record(record: dict[str, Any]) -> SimMetrics:
-    if isinstance(record.get("batch"), dict) or isinstance(record.get("ros"), dict):
+    if isinstance(record.get("ros"), dict):
         return _metrics_from_sim2_run_json(record)
     breaches = list(record.get("safety_breaches") or [])
     return SimMetrics(
@@ -398,7 +397,7 @@ def _add_ultrasound_numpy(repo_root: Path) -> None:
 
 
 def _metrics_from_sim2_run_json(record: dict[str, Any]) -> SimMetrics:
-    driver_rec = record.get("batch") if isinstance(record.get("batch"), dict) else record.get("ros") or {}
+    driver_rec = record["ros"]
     res = driver_rec.get("result") if isinstance(driver_rec.get("result"), dict) else {}
     runspec = record.get("runspec") if isinstance(record.get("runspec"), dict) else {}
     streams = runspec.get("streams") if isinstance(runspec.get("streams"), dict) else {}

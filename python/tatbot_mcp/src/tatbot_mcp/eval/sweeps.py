@@ -1,4 +1,4 @@
-"""Build input files and bind recorded batches to the exact body, pose, support and seed."""
+"""Build input files and bind recorded runs to the exact body, pose, support and seed."""
 
 from __future__ import annotations
 
@@ -55,7 +55,7 @@ def _geometry(root: Path) -> str:
 
 
 def prepare_sweeps(root: Path, directory: Path, seed: int) -> None:
-    """Stamp before running Sim 2. Each output directory must contain the unedited batch artifacts."""
+    """Stamp before running Sim 2. Each output directory must contain the unedited run artifacts."""
     directory.mkdir(parents=True, exist_ok=False)
     for _, _, raw, _ in sweep_inputs(root):
         (directory / f"{raw['id']}.yaml").write_text(yaml.safe_dump(raw))
@@ -63,7 +63,7 @@ def prepare_sweeps(root: Path, directory: Path, seed: int) -> None:
     (directory / CATALOG).write_text(json.dumps(stamp, indent=2) + "\n")
 
 
-def _batch(root: Path, directory: Path, expected: dict) -> dict:
+def _recorded(root: Path, directory: Path, expected: dict) -> dict:
     src = str(root / "python/tatbot_contracts/src")
     if src not in sys.path:
         sys.path.insert(0, src)
@@ -71,14 +71,13 @@ def _batch(root: Path, directory: Path, expected: dict) -> dict:
 
     summary = json.loads((directory / "summary.json").read_text())
     scene = json.loads((directory / "inputs/scenario.json").read_text())
-    episode = json.loads((directory / "batch/episode.json").read_text())
-    batch = summary["batch"]
+    episode = json.loads((directory / "ros/episode.json").read_text())
+    run = summary["ros"]
     if not (canonical_digest(scene) == scene["content_sha256"] == summary["scenario_sha256"] == episode["scenario_sha256"]
-            and canonical_digest(episode) == episode["content_sha256"] == batch["content_sha256"]
+            and canonical_digest(episode) == episode["content_sha256"] == run["content_sha256"]
             and episode["runspec_sha256"] == summary["runspec_sha256"]
-            and episode["driver"] == summary["runspec"]["driver"]
             and episode["fidelity"] == summary["runspec"]["fidelity"]
-            and episode["result"] == batch["result"] and episode["outcome"] == batch["outcome"]):
+            and episode["result"] == run["result"] and episode["outcome"] == run["outcome"]):
         raise ValueError(f"Unmatched Sim 2 records for {directory.name}")
     actual = {
         "design": scene["design"]["sha256"], "seed": scene["seed"], "pose": scene["pose_id"],
@@ -93,7 +92,7 @@ def _batch(root: Path, directory: Path, expected: dict) -> dict:
 def recorded_sweeps(root: Path, directory: Path, seed: int) -> Iterable[tuple[str, str, dict, dict]]:
     stamp = json.loads((directory / CATALOG).read_text())
     if stamp != {"protocol": 3, "seed": seed, "geometry_sha256": _geometry(root)}:
-        raise ValueError("Stale sweep catalog or wrong seed. Regenerate inputs and batches together.")
+        raise ValueError("Stale sweep catalog or wrong seed. Regenerate inputs and runs together.")
     model = root / "config/body-models/mhr-soma-v1"
     poses = json.loads((model / "poses.json").read_text())["poses"]
     bodies = json.loads((model / "bodies.json").read_text())["bodies"]
@@ -108,7 +107,7 @@ def recorded_sweeps(root: Path, directory: Path, seed: int) -> Iterable[tuple[st
             "identity": identities[body], "golden": raw["golden_id"], "face": golden["face_choice"]["chosen_face"],
             "tool": raw["tool_id"],
         }
-        summary = _batch(root, directory / name, expected)
+        summary = _recorded(root, directory / name, expected)
         if summary["scenario"] != name:
             raise ValueError(f"Wrong scenario for {name}")
         yield site, body, expected, summary

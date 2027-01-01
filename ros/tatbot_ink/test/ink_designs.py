@@ -36,12 +36,6 @@ def artwork(prog):
                           conversion={"adapter": ADAPTER, "recipe_sha256": 'b' * 64, "chord_error_m": .000005})
 
 
-def placement(size, *, anchor=(0., 0.), rotation=0., mirrored=False):
-    """The compiler's internal rigid placement of a `size` canvas (tatbot_ink.input._centred, moved and turned)."""
-    return {"physical_scale_m": list(size), "rotation_rad": rotation, "mirrored": mirrored,
-            "target": {"anchor_uv_m": list(anchor)}}
-
-
 def write(tmp_path, document, name="artwork.json"):
     path = tmp_path / name
     path.write_text(json.dumps(document))

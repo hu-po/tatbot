@@ -159,6 +159,7 @@ DRAW_ACTION = "/tatbot/draw"      # tatbot_interfaces/action/Draw
 TOUCH_ACTION = "/tatbot/touch"    # tatbot_interfaces/action/Touch
 LAND_ACTION = "/tatbot/land"      # tatbot_interfaces/action/Land
 DECIDE_SERVICE = "/tatbot/decide"  # tatbot_interfaces/srv/Decide
+LOCATE_PALETTE_SERVICE = "/tatbot/locate_palette"  # tatbot_interfaces/srv/LocatePalette
 EVENTS_TOPIC = "/tatbot/events"   # tatbot_interfaces/msg/Event
 SAFETY_TOPIC = "/tatbot/safety"   # tatbot_interfaces/msg/SafetyState, one per arm
 PAGE_TOPIC = "/tatbot/page"       # tatbot_interfaces/msg/Page
@@ -177,7 +178,7 @@ KEYS = ("up", "down", "reset", "dip", "fewer_dips", "enter")
 
 
 def keys_topic(arm: str) -> str:
-    """std_msgs/String, one of KEYS per press: the operator's drawing keys (tatbot_session.keypad) for this arm."""
+    """std_msgs/String, one of KEYS per press: the operator's drawing keys (tatbot_session keypad) for this arm."""
     return f"/tatbot/keys/{arm}"
 
 
@@ -201,7 +202,7 @@ ULTRASOUND_BAG_TOPICS = tuple(topic for topic in ULTRASOUND_TOPICS
 
 # The overhead D555's picture at a low rate, for the bags (tatbot_bridge overhead_log), in WORLD.
 OVERHEAD_IMAGE_TOPIC = "/tatbot/overhead/image"      # sensor_msgs/CompressedImage jpeg, about 1 Hz
-OVERHEAD_DEPTH_TOPIC = "/tatbot/overhead/depth"      # sensor_msgs/CompressedImage "16UC1; png", raw depth units
+OVERHEAD_DEPTH_TOPIC = "/tatbot/overhead/depth"      # sensor_msgs/CompressedImage "16UC1; png", in the info's units
 OVERHEAD_INFO_TOPIC = "/tatbot/overhead/info"        # std_msgs/String JSON, latched: intrinsics, depth units
 OVERHEAD_WATCH_DEPTH_TOPIC = "/tatbot/overhead/watch_depth"  # live aligned depth, outside the bag cadence
 OVERHEAD_TOPICS = (OVERHEAD_IMAGE_TOPIC, OVERHEAD_DEPTH_TOPIC, OVERHEAD_INFO_TOPIC)
@@ -217,6 +218,7 @@ KEYPAD_NODE = "tatbot_keypad"
 ARM_STATE_NODE = "tatbot_arm_state"
 ULTRASOUND_NODE = "tatbot_ultrasound"
 OVERHEAD_LOG_NODE = "tatbot_overhead_log"
+LOCATE_PALETTE_NODE = "tatbot_locate_palette"
 
 # Run-log workflows (~/tatbot-logs/<workflow>/<run-id>/).
 RUN_WORKFLOW_DRAW = "ros-draw"
@@ -224,17 +226,12 @@ RUN_WORKFLOW_TOUCH = "ros-touch"
 RUN_WORKFLOW_STACK = "ros-stack"
 
 
-# How every bag is stored: MCAP with zstd-compressed chunks (rosbag2's zstd_fast preset), 2.5-3.7x smaller than the
-# uncompressed default on draw bags at a few percent of one core.
-BAG_STORAGE = ("--storage-preset-profile", "zstd_fast")
-
-
 def bag_topics(arms) -> tuple[str, ...]:
     """What an MCAP of the stack records: the stack-wide bag (launch `record`) and each run's bag/.
 
     JTC's controller_state carries the reference it tracks, so the executed goals are in the bag; Draw's
     feedback (the current op, phase and arc) lets a replay show the stroke being drawn. The action feedback
-    and status topics are hidden (`_action`) and need --include-hidden-topics.
+    and status topics are hidden (`_action`) and need record.include_hidden_topics.
     """
     per_arm = []
     for arm in arms:

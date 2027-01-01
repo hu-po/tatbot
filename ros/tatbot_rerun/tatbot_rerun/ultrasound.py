@@ -24,6 +24,7 @@ import numpy as np
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
 from sensor_msgs.msg import Image, PointCloud2
+from sensor_msgs_py import point_cloud2
 from std_msgs.msg import String
 from tatbot_contracts import kiosk_ultrasound
 from tatbot_description import names
@@ -44,16 +45,11 @@ def field_mesh(geometry: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 def pixels_of(msg: Image) -> np.ndarray | None:
     """A mono8 `(H, W)` or rgb8 `(H, W, 3)` image's pixels, honouring row stride; None for anything else."""
-    data = np.frombuffer(bytes(msg.data), np.uint8)
-    if msg.height <= 0 or data.size < msg.height * msg.step:
+    channels = {"mono8": 1, "rgb8": 3}.get(msg.encoding)
+    if channels is None or msg.step < channels * msg.width or not 0 < msg.height * msg.step <= len(msg.data):
         return None
-    rows = data.reshape(msg.height, msg.step)
-    if msg.encoding == "mono8" and msg.step >= msg.width:
-        return rows[:, :msg.width]
-    row = 3 * msg.width
-    if msg.encoding == "rgb8" and msg.step >= row:
-        return np.ascontiguousarray(rows[:, :row]).reshape(msg.height, msg.width, 3)
-    return None
+    rows = np.frombuffer(msg.data, np.uint8, msg.height * msg.step).reshape(msg.height, msg.step)[:, :channels * msg.width]
+    return rows if channels == 1 else rows.reshape(msg.height, msg.width, 3)
 
 
 def msg_from_pixels(pixels: np.ndarray, like: Image) -> Image:
@@ -67,13 +63,8 @@ def msg_from_pixels(pixels: np.ndarray, like: Image) -> Image:
 
 def cloud_points(msg: PointCloud2) -> tuple[np.ndarray, np.ndarray]:
     """x, y, z and intensity of a float32 cloud laid out as the ultrasound node writes it."""
-    offsets = {f.name: f.offset for f in msg.fields}
-    rows = np.frombuffer(bytes(msg.data), np.uint8).reshape(-1, msg.point_step)
-
-    def column(name):
-        return rows[:, offsets[name]:offsets[name] + 4].copy().view("<f4").reshape(-1)
-
-    return np.column_stack([column(axis) for axis in "xyz"]), column("intensity")
+    points = point_cloud2.read_points_numpy(msg, ("x", "y", "z", "intensity"))
+    return points[:, :3], points[:, 3]
 
 
 def bone_surfaces(record: dict | None, stamp_ns: int) -> list[np.ndarray]:

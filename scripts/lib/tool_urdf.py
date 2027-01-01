@@ -120,18 +120,18 @@ def render_block(arm: str, spec, tip_offset, measured: bool,
         f'    <parent link="{arm}/tattoo_pen"/>',
         f'    <child link="{arm}/tattoo_needle"/>',
         "  </joint>",
-        *module_lines(arm, spec),
+        *module_lines(arm, spec, workspace),
         END,
     ]
     return "\n".join(lines)
 
 
-def module_lines(arm: str, spec) -> list[str]:
-    """The tool's module on the hub's tool port (its datasheet's `hub_module:`), hung from `<arm>/end_effector`
-    (link 7's frame) as the hub's other parts are: each part a visual and, as its mesh, a collision body, which the
-    collision scene takes as its convex hull. Its stickers are visuals alone: they are no wrist target, so they get no
-    frame. None for a tool that names no module."""
-    module = spec.raw.get("hub_module")
+def module_lines(arm: str, spec, workspace: dict | None = None) -> list[str]:
+    """The tool's module on the hub's tool port (its datasheet's `hub_module:`, or a handpiece workspace override),
+    hung from `<arm>/end_effector` (link 7's frame) as the hub's other parts are: each part a visual and, as its mesh,
+    a collision body, which the collision scene takes as its convex hull. Its stickers are visuals alone: they are no
+    wrist target, so they get no frame. None for a tool that names no module."""
+    module = spec.raw.get("hub_module") or ((workspace or {}).get(arm) or {}).get("hub_module")
     if not module:
         return []
     parts = hub_layout.tool_module_parts(module)
@@ -216,8 +216,9 @@ def build(repo: Path, path: Path, fitted: list[str], workspace: dict) -> str:
         if spec.mount_frame(arm) not in links:
             raise ValueError(f"{arm}: {spec.tool_id} mounts on {spec.mount_frame(arm)}, which {path.name} does not "
                              "define — configure the mount link in the arm model and run scripts/gen_arm_urdf.py.")
-        if spec.raw.get("hub_module") and f"{arm}/end_effector" not in links:
-            raise ValueError(f"{arm}: {spec.tool_id} rides the hub's {spec.raw['hub_module']} module, and "
+        module = spec.raw.get("hub_module") or ((workspace or {}).get(arm) or {}).get("hub_module")
+        if module and f"{arm}/end_effector" not in links:
+            raise ValueError(f"{arm}: {spec.tool_id} rides the hub's {module} module, and "
                              f"{path.name} has no {arm}/end_effector hub to carry it.")
         blocks.append(render_block(arm, spec, at, measured, workspace))
     if not blocks:

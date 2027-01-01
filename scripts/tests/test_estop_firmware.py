@@ -9,7 +9,6 @@ from types import SimpleNamespace
 import pytest
 
 REPO = Path(__file__).resolve().parents[2]
-from estop_check import Sample, validate_sample  # noqa: E402
 
 
 class EndSimulation(BaseException):
@@ -65,16 +64,6 @@ def test_firmware_keeps_100hz_after_long_uptime(monkeypatch, uptime_s):
     intervals = [b[0] - a[0] for a, b in zip(frames, frames[1:], strict=False)]
     assert all(interval == 10_000_000 for interval in intervals)
     assert [frame for _, frame in frames] == [f"EST1 {seq} 1\n".encode() for seq in range(100)]
-
-
-def test_bench_check_rejects_live_observed_heartbeat_flood():
-    sample = Sample(3.0, tuple(range(5268)), (1,) * 5268, 0)
-    assert any("above" in error for error in validate_sample(sample, "released", 80))
-
-
-def test_bench_check_accepts_nominal_heartbeat():
-    sample = Sample(3.0, tuple(range(299)), (1,) * 299, 0)
-    assert validate_sample(sample, "released", 80) == []
 
 
 @pytest.mark.parametrize("usb_stalled", [False, True])

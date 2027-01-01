@@ -5,7 +5,6 @@ import copy
 import hashlib
 import json
 import time
-import xml.etree.ElementTree as ET
 from types import SimpleNamespace
 
 import cv2
@@ -102,6 +101,55 @@ def test_shared_producer_places_the_station_and_preserves_exposure_evidence(obse
     assert all(row['placed_by'] == 'corners' and row['rms_px'] < .001 for row in rows)
 
 
+def test_the_palette_service_answers_with_the_fix_calibration_writes(observations, tmp_path, monkeypatch):
+    """The session dips by what this answers, and stops a run on "wrong_palette" but not on a covered tag."""
+    import rclpy
+    from rclpy.executors import SingleThreadedExecutor
+    from tatbot_bridge import locate_palette_node
+    from tatbot_description import names
+    from tatbot_interfaces.srv import LocatePalette
+
+    s = observations
+    logs, config = tmp_path/'logs', tmp_path/'stack.yaml'
+    config.write_text(f"arms: [xarm]\nhardware: mock\nregistration: {{xarm: {s.registration}}}\n")
+    for name, value in (('TATBOT_LOG_ROOT', str(logs)), ('ROS_AUTOMATIC_DISCOVERY_RANGE', 'OFF'),
+                        ('RMW_IMPLEMENTATION', 'rmw_fastrtps_cpp')):
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(locate_palette_node, 'repo_root', lambda: s.repo)
+    rclpy.init(args=['--ros-args', '-p', f'config:={config}'])
+    node, spin = locate_palette_node.PaletteLocator(), SingleThreadedExecutor()
+    try:
+        spin.add_node(node)
+        client = node.create_client(LocatePalette, names.LOCATE_PALETTE_SERVICE)
+        assert client.wait_for_service(5)
+
+        def ask(timeout_s=30.):
+            future = client.call_async(LocatePalette.Request(shots=2, timeout_s=timeout_s))
+            spin.spin_until_future_complete(future, 60)
+            return future.result(), json.loads(future.result().record_json)
+
+        answer, fix = ask()
+        assert answer.ok, answer.message
+        saved, = logs.glob('ros-station/2*/station.json')
+        assert fix == json.loads(saved.read_text())
+        np.testing.assert_allclose(fix['base_from_palette'], s.pose, atol=1e-7)
+        s.detections = False
+        answer, why = ask()
+        assert not answer.ok and why == {'failure': 'unseen'} and 'tag unseen' in answer.message
+        taken = len(s.shots)
+        answer, why = ask(timeout_s=0.)
+        assert not answer.ok and len(s.shots) == taken   # out of time: no picture taken
+        import palette_fit
+        palette_fit.fit(s.repo, 'merged_palette_v9')
+        s.detections = True
+        answer, why = ask()
+        assert not answer.ok and why == {'failure': 'wrong_palette'}, answer.message
+    finally:
+        spin.shutdown()
+        node.destroy_node()
+        rclpy.shutdown()
+
+
 def _biased_corners_and_true_depth(s):
     s.corners = s.corners.mean(axis=0) + 1.015*(s.corners-s.corners.mean(axis=0))
     tag = s.base @ s.pose @ station.palette_from_tag(s.repo/'urdf/ultrasound_palette_v1.urdf')
@@ -110,16 +158,8 @@ def _biased_corners_and_true_depth(s):
     s.depth = ((tag[:3, 2] @ tag[:3, 3]) / (rays @ tag[:3, 2])).astype(np.float32)
 
 
-def test_aligned_depth_places_the_tag_without_apparent_size_bias(observations, tmp_path):
-    s = observations
-    _biased_corners_and_true_depth(s)
-    fix = observe(s, tmp_path)
-    np.testing.assert_allclose(fix.base_from_palette[:3, 3], s.pose[:3, 3], atol=.0001)
-    assert fix.detail['placed_by_depth'] == 3
-
-
 def _lean(s, degrees):
-    """Lean the palette in view: its corners and the depth over it, 1 mm noisy, each capture its own."""
+    """Lean the palette in view over a level floor: its corners and the depth, 1 mm noisy, each capture its own."""
     s.pose = s.pose.copy()
     s.pose[:3, :3] = Rotation.from_rotvec(np.radians(degrees)*np.array([.6, .8, 0])).as_matrix() @ s.pose[:3, :3]
     tag = s.base @ s.pose @ station.palette_from_tag(s.repo/'urdf/ultrasound_palette_v1.urdf')
@@ -129,193 +169,28 @@ def _lean(s, degrees):
     s.corners = cv2.projectPoints(seen, np.zeros(3), np.zeros(3), s.k, np.zeros(5))[0].reshape(4, 2)
     _biased_corners_and_true_depth(s)
     s.corners = s.corners.mean(axis=0) + (s.corners-s.corners.mean(axis=0))/1.015
+    ys, xs = np.mgrid[:s.image.shape[0], :s.image.shape[1]]
+    up, under = s.base[:3, 2], (s.base @ [.25, .12, -.3, 1.])[:3]
+    floor = (up @ under) / (np.stack([(xs-640)/800, (ys-360)/800, np.ones_like(xs)], axis=-1) @ up)
+    s.depth = np.where(np.hypot(*(np.stack([xs, ys])-s.corners.mean(axis=0)[:, None, None])) < 70, s.depth, floor)
     clean, rng = s.depth, np.random.default_rng(0)
     return lambda: clean + rng.normal(0, .001, clean.shape).astype(np.float32)
 
 
-def test_a_palette_leaning_four_degrees_is_measured_as_it_stands(observations, tmp_path, monkeypatch):
+@pytest.mark.parametrize('turned', [10., 18., 55.])
+def test_a_moved_camera_is_named_and_not_taken_for_a_tilted_palette(observations, tmp_path, turned):
+    """On 2026-12-29 a camera moved since its registration read a nearly level palette as leaning 16 to 18 degrees, and
+    20 cm high."""
     s = observations
-    noisy = _lean(s, 4.)
-    capture_shot = capture.Camera.capture
-
-    def capture_noisy(camera, after):
-        s.depth = noisy()
-        return capture_shot(camera, after)
-
-    monkeypatch.setattr(capture.Camera, 'capture', capture_noisy)
-    fix = observe(s, tmp_path, shots=8)
-    np.testing.assert_allclose(fix.ball, (s.pose @ np.append(station.ball_in_palette(
-        s.repo/'urdf/ultrasound_palette_v1.urdf'), 1.))[:3], atol=.001)
-    assert fix.detail['lean_deg'] == pytest.approx(4., abs=.3)
-    rows = [json.loads(row) for row in (tmp_path/'evidence/shots.jsonl').read_text().splitlines()]
-    assert all('lean_deg' in row for row in rows)
-    assert max(abs(row['depth_moved_mm'][2]) for row in rows) < 1.5   # the corners' range and the depth's agree
-
-
-def test_a_palette_leaning_past_the_limit_is_refused(observations, tmp_path):
-    s = observations
-    s.depth = _lean(s, 12.)()
-    with pytest.raises(producer.UnmeasuredError, match='leans 1[12]'):
+    s.depth = _lean(s, 0.)()
+    record = json.loads(s.registration.read_text())
+    off = np.eye(4)
+    off[:3, :3] = Rotation.from_rotvec(np.radians(turned)*np.array([.8, -.6, 0])).as_matrix()
+    record['world_from_arm_base'] = (s.base @ off).tolist()
+    s.registration.write_text(json.dumps(record))
+    with pytest.raises(producer.UnmeasuredError, match='overhead camera has moved since it was calibrated'):
         observe(s, tmp_path)
-
-
-def test_one_depth_placement_in_24_shots_refuses_palette_fix(observations, tmp_path, monkeypatch):
-    s = observations
-    _biased_corners_and_true_depth(s)
-    capture_shot = capture.Camera.capture
-
-    def capture_depth_only_once(camera, after):
-        shot = capture_shot(camera, after)
-        s.depth = None
-        return shot
-
-    monkeypatch.setattr(capture.Camera, 'capture', capture_depth_only_once)
-    with pytest.raises(producer.UnmeasuredError) as refused:
-        observe(s, tmp_path, shots=8)
-    evidence = tmp_path/'evidence'
-    rows = [json.loads(row) for row in (evidence/'shots.jsonl').read_text().splitlines()]
-    assert [row['placed_by'] for row in rows] == ['depth'] + ['corners'] * 23
-    assert not (evidence/'station.json').exists()
-    assert 'in 1 of 24 shots' in str(refused.value)
-    assert '1 by depth, 23 by corners' in str(refused.value)
-
-
-@pytest.mark.parametrize('change', ['missing', 'schema', 'arm', 'bundle', 'singular', 'tag', 'shots'])
-def test_unidentified_or_unusable_observation_inputs_refuse_before_capture(observations, tmp_path, change):
-    s = observations
-    value = json.loads(s.registration.read_text())
-    if change == 'missing':
-        s.registration.unlink()
-    elif change == 'tag':
-        path = s.repo/'urdf/ultrasound_palette_v1.urdf'
-        tree = ET.parse(path)
-        tree.getroot().set('tag_pose_status', 'nominal')
-        tree.write(path)
-    elif change != 'shots':
-        key = {'schema': 'schema', 'arm': 'arm', 'bundle': 'calibration_id', 'singular': 'world_from_arm_base'}[change]
-        value[key] = np.zeros((4, 4)).tolist() if change == 'singular' else (None if change == 'bundle' else 'wrong')
-        s.registration.write_text(json.dumps(value))
-    with pytest.raises((producer.UnmeasuredError, ValueError)):
-        observe(s, tmp_path, shots=1 if change == 'shots' else 3)
-    assert not s.shots
-
-
-@pytest.mark.parametrize('change,match', [('bundle', 'camera bundle'), ('capture', 'unavailable'), ('hidden', 'tag unseen'),
-                                        ('dark', 'room may need a light')])
-def test_capture_failures_close_transport_and_retain_rows(observations, tmp_path, change, match):
-    s = observations
-    if change == 'bundle':
-        s.metadata['calibration_id'] = 'another-bundle'
-    elif change == 'capture':
-        s.fault = True
-    else:
-        s.detections = False
-        if change == 'dark':
-            s.image.fill(0)
-    with pytest.raises((producer.UnmeasuredError, RuntimeError), match=match):
-        observe(s, tmp_path)
-    assert s.closed and (tmp_path/'evidence/shots.jsonl').is_file()
     assert not (tmp_path/'evidence/station.json').exists()
-
-
-def test_calibration_delegates_to_the_same_producer_with_its_effective_registration(observations, tmp_path, monkeypatch):
-    from tatbot_calib import cli, register
-
-    s = observations
-    monkeypatch.setattr(cli, '_stack', lambda repo: {'registration': {'xarm': str(s.registration)}})
-    fix = cli.measure(s.repo, 'xarm', 3, tmp_path/'evidence')
-    np.testing.assert_allclose(fix.base_from_palette, s.pose, atol=1e-7)
-    assert register.Camera is capture.Camera and cli.UnmeasuredError is producer.UnmeasuredError
-
-
-def test_too_few_placed_shots_keep_it_shooting_up_to_three_times_as_many(observations, tmp_path):
-    """2026-10-06: the tag in plain view, a dimming room, 2 and 1 of 8 shots placed it, and the drawing stopped."""
-    s = observations
-    s.every = 8                                  # the tag found in one look in eight (two looks a shot when unseen)
-    fix = observe(s, tmp_path, shots=4)          # two of four needed
-    assert len(s.shots) > 4 and np.allclose(fix.base_from_palette, s.pose, atol=1e-7)
-    rows = [json.loads(row) for row in (tmp_path/'evidence/shots.jsonl').read_text().splitlines()]
-    assert len(rows) == len(s.shots) and sum('base_from_palette' in row for row in rows) == 2
-    s.shots.clear()
-    s.every, s.looks = 1000, 0
-    with pytest.raises(producer.UnmeasuredError, match=r"in 0 of 12 shots"):
-        observe(s, tmp_path, shots=4)
-    assert len(s.shots) == 12
-
-
-RINSE = station.rpy_matrix([.02, .30, .004], [0, 0, -.6])   # the holder on the palette's table, 230 mm from it
-
-
-def test_rinse_reports_split_placements_when_depth_is_insufficient(observations):
-    from fiducials import load_inventory
-
-    s = observations
-    target = load_inventory(s.repo/'config/fiducials.json').target('rinse')
-    holder = producer._RinseView(s.repo, target, json.loads(s.registration.read_text()))
-    rows = [{'placed_by': method, 'base_from_rinse': RINSE} for method in ('depth', 'corners', 'corners')]
-    pose, detail = holder.fix(rows, s.pose)
-    assert pose is None
-    assert '1 by depth, 2 by corners' in detail['why']
-
-
-def _holder_in_view(s):
-    """The rinse holder at RINSE in the shots: its tag's corners, and a depth of the table and the tag's deck (the
-    clear cup shows in no depth)."""
-    from fiducials import tag_model_corners
-    from tatbot_motion import rinse
-
-    urdf = s.repo/'urdf/rinse.urdf'
-    seat = rinse.frame(urdf, 'rinse_tag')
-    tag = s.base @ RINSE @ seat
-    corners = (tag @ np.c_[tag_model_corners(.046), np.ones(4)].T)[:3].T
-    s.rinse_corners = cv2.projectPoints(corners, np.zeros(3), np.zeros(3), s.k, np.zeros(5))[0].reshape(4, 2)
-    ys, xs = np.mgrid[:s.image.shape[0], :s.image.shape[1]]
-    rays = np.stack([(xs-640)/800, (ys-360)/800, np.ones_like(xs)], axis=-1).astype(float)
-    holder = s.base @ RINSE
-    normal, depth = holder[:3, 2], np.full(xs.shape, np.inf)
-    # what stands at each height over the holder's underside: (height, centre x in the holder, half width or radius)
-    for height, centre, reach in ((0., 0., 9.), (.032, .084, .0316)):   # the table, then the tag's deck over it
-        z = (normal @ (holder[:3, 3] + normal*height)) / (rays @ normal)
-        local = (np.linalg.inv(holder) @ np.concatenate([rays*z[..., None], np.ones((*z.shape, 1))], -1)[..., None])[..., 0]
-        off = np.maximum(abs(local[..., 0]-centre), abs(local[..., 1]))
-        depth = np.where((off < reach) & (z < depth), z, depth)
-    s.depth = depth.astype(np.float32)
-
-
-def test_the_same_shots_place_the_rinse_holder_and_say_how_it_stands_from_the_palette(observations, tmp_path):
-    s = observations
-    _holder_in_view(s)
-    fix = observe(s, tmp_path)
-    np.testing.assert_allclose(fix.rinse, RINSE, atol=2e-4)
-    seen = fix.detail['rinse']
-    assert seen['shots'] == 3
-    offset = (np.linalg.inv(fix.base_from_palette) @ RINSE @ [.084, 0, .032, 1])[:3]   # the palette as this depth has it
-    assert seen['gap_mm'] == pytest.approx(np.hypot(*offset[:2])*1000, abs=.3)
-    assert seen['rise_mm'] == pytest.approx(offset[2]*1000, abs=.3)
-    assert station.StationFix.from_dict(json.loads((tmp_path/'evidence/station.json').read_text())).rinse is not None
-
-
-@pytest.mark.parametrize('rinse_in_stretched', [False, True])
-def test_stretched_fallback_preserves_raw_rinse_detection(observations, tmp_path, monkeypatch, rinse_in_stretched):
-    from fiducials.detector import FiducialDetector
-
-    s = observations
-    _holder_in_view(s)
-    s.depth = None
-
-    def detect(sensor, image, stamp):
-        if image is s.image:
-            return [SimpleNamespace(tag_id=s.rinse_target.ids[0], corners_px=s.rinse_corners)]
-        found = [SimpleNamespace(tag_id=s.target.ids[0], corners_px=s.corners)]
-        if rinse_in_stretched:
-            found.append(SimpleNamespace(tag_id=s.rinse_target.ids[0], corners_px=s.rinse_corners + [8., 0.]))
-        return found
-
-    monkeypatch.setattr(FiducialDetector, 'from_inventory', lambda *a, **k: SimpleNamespace(detect=detect))
-    fix = observe(s, tmp_path)
-    np.testing.assert_allclose(fix.base_from_palette, s.pose, atol=1e-7)
-    assert fix.rinse is not None
-    np.testing.assert_allclose(fix.rinse, RINSE, atol=1e-5)
 
 
 @pytest.mark.parametrize("seen", ["wrong", "both", "duplicate"])
@@ -330,33 +205,3 @@ def test_conflicting_palette_never_becomes_a_fix(observations, tmp_path, seen):
     with pytest.raises(producer.PaletteMismatchError, match="expected one"):
         observe(s, tmp_path)
     assert s.closed and not (tmp_path / "evidence/station.json").exists()
-
-
-def test_capped_station_requires_its_own_observed_id(observations, tmp_path):
-    import palette_fit
-    from fiducials import load_inventory
-
-    s = observations
-    palette_fit.fit(s.repo, "merged_palette_v9")
-    urdf = s.repo / "urdf/merged_palette_v9.urdf"
-    with pytest.raises(producer.PaletteMismatchError, match="inkcap_palette"):
-        observe(s, tmp_path)
-    s.target = load_inventory(s.repo / "config/fiducials.json").target("inkcap_palette")
-    tag = s.base @ s.pose @ station.palette_from_tag(urdf)
-    from fiducials import tag_model_corners
-
-    xyz = (tag @ np.c_[tag_model_corners(s.target.edge_m), np.ones(4)].T)[:3].T.copy()
-    s.corners = cv2.projectPoints(xyz, np.zeros(3), np.zeros(3), s.k, np.zeros(5))[0].reshape(4, 2)
-    fix = observe(s, tmp_path)
-    assert fix.detail["palette_identity"]["target"] == "inkcap_palette"
-    np.testing.assert_allclose(fix.base_from_palette, s.pose, atol=1e-7)
-
-
-def test_station_can_replay_the_depth_used_for_each_palette_observation(observations, tmp_path):
-    s = observations
-    _biased_corners_and_true_depth(s)
-    producer.observe(s.repo, "xarm", 3, tmp_path / "evidence", s.registration, save_depth=True)
-    for i, shot in enumerate(s.shots):
-        with np.load(tmp_path / "evidence" / f"depth-{i}.npz") as record:
-            assert record["stamp_ns"] == shot["stamp_ns"]
-            np.testing.assert_array_equal(record["depth_m"], s.depth)

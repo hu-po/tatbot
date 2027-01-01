@@ -1,0 +1,12 @@
+[package]
+name = "tatbot-relay"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Linux serial, GPIO and station key relays for Tatbot"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

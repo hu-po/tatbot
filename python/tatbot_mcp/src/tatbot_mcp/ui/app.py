@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import secrets
 import subprocess
 import sys
 import threading
@@ -21,15 +23,18 @@ from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Respon
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
-from tatbot_mcp.placement import FOREARM_LAYOUT_FILE, save_limb_layout
+from tatbot_mcp.backend import probe_words
+from tatbot_mcp.demo_loop import PassiveDemo, SessionRobot
+from tatbot_mcp.placement import FOREARM_LAYOUT_FILE, read_layout_file, save_limb_layout
+from tatbot_mcp.scan_sites import is_limb
+from tatbot_mcp.spots import SPOT_FILE, Limb, frame_moved, limb_point_mm, on_page, read_spots
 from tatbot_mcp.ui.history import HistoryShelf, ScanError
 from tatbot_mcp.ui.live_scene import LiveSceneBridge
+from tatbot_mcp.ui.places import body_site, stands_for, works_on
 from tatbot_mcp.ui.scene import (
     DRAWING_KEYS,
-    SITE_PRESETS,
     SITE_STATE_FILE,
     VISITOR_STATE_FILE,
-    WORKS_ON_STATE_FILE,
     DrawingKey,
     MockSceneEngine,
     save_visitor_reset,
@@ -42,8 +47,12 @@ from tatbot_mcp.ui.voice import MAX_AUDIO_BYTES, Synthesizer, Transcriber, is_wa
 
 FALLBACK_INDEX_HTML = Path(__file__).with_name("index.html")
 SCREEN_FIELDS = ("width", "height", "dpr", "fullscreen", "awake", "microphone")
+PROBE_STATE_S = 5.0   # the arm's software reports the probe once a second; an older report is no report
+LIES_STEP_DEG = 2.0   # a limb turned by less lies as it was: the stickers' own jitter
+SPOT_UNPLACED = "The camera must see the stickers at both ends of the arm to choose a spot."
 STOP_NOT_SENT = "Use the e-stop if the arm keeps moving."
 STOP_NOT_CONFIRMED = f"the arm has not confirmed the stop yet, and may still be stopping. {STOP_NOT_SENT}"
+DEMO_ONLY = ("demo",)   # the station's own demo designs, for the passive demo's showcase
 
 
 def _run_logged(argv: list[str], timeout_s: float) -> None:
@@ -90,10 +99,15 @@ class _UIHandlers:
     synthesizer: Synthesizer | None = None
     limb_watch: bool = False
     history: HistoryShelf | None = None
+    demo: PassiveDemo | None = None
+    _background: set[asyncio.Task[object]] = field(default_factory=set, init=False)
     _watch_site: str | None = field(default=None, init=False)
     _shown_scan: str | None = field(default=None, init=False)   # the scan whose site the screen last went to
-    _kept_layout: dict | None = field(default=None, init=False)      # the limb's stickers the draw check reads
+    _kept_layout: tuple | None = field(default=None, init=False)     # the limb the draw check reads (_limb_key)
+    _wrist: tuple[int, ...] = field(default=(), init=False)          # the stickers at the end the page shows as the wrist
+    _spot_sent: tuple | None = field(default=None, init=False)       # the spot as the pages have it, and from what
     _cleared_layout: dict | None = field(default=None, init=False)   # the last visitor's, until the watch lets it go
+    _kiosk: str = field(default_factory=lambda: secrets.token_hex(4), init=False)   # this start of the kiosk
     _screen: dict | None = field(default=None, init=False)     # the visitor's touch screen, as its page last said
     _screen_at: float = field(default=0.0, init=False)
     _touched_at: float = field(default_factory=time.monotonic, init=False)   # its last touch, or this start
@@ -109,18 +123,24 @@ class _UIHandlers:
         if self.station_dir is not None:   # the kiosk starts on an empty chat, a new conversation as a clear begins one
             save_visitor_reset(self.station_dir / VISITOR_STATE_FILE)
             (self.station_dir / FOREARM_LAYOUT_FILE).unlink(missing_ok=True)
+            (self.station_dir / SPOT_FILE).unlink(missing_ok=True)
         if self.scene is None:
             if self.backend_kind == "real":
                 self.scene = LiveSceneBridge(repo_root=root, state_path=site_state)
             else:
-                self.scene = MockSceneEngine(works_on_path=site_state and site_state.with_name(WORKS_ON_STATE_FILE))
-        self.session.on_practice = lambda: getattr(self.scene, "works_on", "person") == "practice"
+                self.scene = MockSceneEngine()
+        self.session.on_practice = lambda: works_on(getattr(self.scene, "place_id", None)) == "practice"
+        self.session.on_place = self._show_place
+        self.session.on_scan = self._show_part
         if self.limb_watch:
-            self.session.state_extras = self._limb_for_model
+            self.session.state_extras = self._state_for_model
             self._start_limb_watch(fresh=True)
         if self.history is None:
             real = self.backend_kind == "real" and root is not None
             self.history = HistoryShelf(root / "scripts" / "tatbot" if real else None)
+        if self.demo is None:   # idle until an operator starts it: never at the kiosk's start
+            self.demo = PassiveDemo(SessionRobot(self.session, show=self._show_place, pictures=self._demo_pictures,
+                                                 place=lambda: getattr(self.scene, "place_id", None)))
         if root is not None:
             dist = root / "web" / "kiosk" / "dist"
             if (dist / "index.html").is_file():
@@ -181,36 +201,105 @@ class _UIHandlers:
                 *(["--fresh"] if fresh else []), "--json"]
         threading.Thread(target=_run_logged, args=(argv, 90.0), name="limb-watch", daemon=True).start()
 
-    def _limb_for_model(self) -> dict:
-        """What the model's robot state adds from the kiosk: the body site on its screen, and what the limb watch has
-        learned of the visitor's limb."""
-        site = {"body_site": getattr(self.scene, "site_id", None), "works_on": getattr(self.scene, "works_on", "person")}
+    def _probe_state(self, live: dict) -> dict:
+        """`probe`, whether a fitted ultrasound probe is on, in plain words: from its state on the bus, which the arm's
+        software reports, else from the arm computer's Wi-Fi."""
+        if live.get("fitted_tool_kind") != "ultrasound_probe" or self.scene is None:
+            return {}
+        said = self.scene.ultrasound.status_snapshot()[1] or {}
+        link = said.get("link") if time.time() - float(said.get("stamp_s") or 0) <= PROBE_STATE_S else None
+        return {"probe": probe_words(link, live.get("probe_wifi"), stack_up=(live.get("arm") or {}).get("stack_up") is True)}
+
+    def _state_for_model(self, live: dict) -> dict:
+        """What the model's robot state adds from the kiosk: the place on its screen, the body site it is drawn as where
+        it has one, whether the probe is on, and what the limb watch has learned of the visitor's limb."""
+        place, shown = getattr(self.scene, "place_id", None), getattr(self.scene, "site_id", None)
+        site = {"place": place, "body_site": place and body_site(place, shown), "works_on": works_on(place),
+                **self._probe_state(live)}
         limb = self.scene.limb_status() if isinstance(self.scene, LiveSceneBridge) else None
         if not limb:
             return {**site, "limb": {"state": "unknown", "note": "the limb watch is not reporting"}}
-        return {**site, "limb": {"state": limb.get("state"), "note": limb.get("note") or "", "stickers": len(limb.get("stickers") or ()),
+        # The arm hides stickers as it works: told to turn the limb then, a visitor would spoil the drawing (2026-12-29).
+        working = any((live.get(run) or {}).get("status") in ("running", "held") for run in ("active_draw", "active_scan"))
+        note = "the arm is working, so nobody moves until it is done" if working else limb.get("note") or ""
+        return {**site, "limb": {"state": limb.get("state"), "note": note, "stickers": len(limb.get("stickers") or ()),
                          "both_ends": len(limb.get("patches") or ()) == 2, "learned": limb.get("state") == "ready"}}
 
     def _keep_limb_layout(self) -> None:
         """Give the robot's daemon the visitor's stickers as the limb watch learned them, for its check that a design
-        fits between them. A clear drops them, and the watch may still report the last visitor's for a moment."""
-        limb = self.scene.limb_status() if isinstance(self.scene, LiveSceneBridge) else None
+        fits between them and for the spot it goes at. A clear drops them, and the watch may still report the last
+        visitor's for a moment."""
+        limb = self.scene.limb_status() if self.scene is not None else None
         if self.station_dir is None or not limb:
             return
-        layout = limb.get("layout") or None
-        if layout == self._kept_layout or (layout is not None and layout == self._cleared_layout):
+        layout, key = limb.get("layout") or None, self._limb_key(limb)
+        if key == self._kept_layout or (layout is not None and layout == self._cleared_layout):
             return
         if layout is None:
             (self.station_dir / FOREARM_LAYOUT_FILE).unlink(missing_ok=True)
         else:
-            save_limb_layout(self.station_dir / FOREARM_LAYOUT_FILE, limb)
-        self._kept_layout = layout
+            save_limb_layout(self.station_dir / FOREARM_LAYOUT_FILE, limb, self._wrist_of(limb))
+        self._kept_layout = key
+
+    def _limb_key(self, limb: dict) -> tuple | None:
+        """What of the limb the daemon is told anew: its stickers, its wrist's end, and its turn, once it has turned by
+        more than LIES_STEP_DEG since it was told."""
+        if not limb.get("layout"):
+            return None
+        lies, kept = limb.get("lies_deg"), self._kept_layout[2] if self._kept_layout else None
+        if lies is not None and kept is not None and abs((lies - kept + 180.0) % 360.0 - 180.0) <= LIES_STEP_DEG:
+            lies = kept
+        return limb["layout"], self._wrist_of(limb), lies
+
+    def _wrist_of(self, limb: dict) -> tuple[int, ...]:
+        """The stickers at the wrist: as the page shows it, which somebody may have turned round, else as measured."""
+        return self._wrist or tuple(sorted(int(m) for m in limb.get("narrow_end") or ()))
 
     def _drop_limb_layout(self) -> None:
         if self.station_dir is not None:
             (self.station_dir / FOREARM_LAYOUT_FILE).unlink(missing_ok=True)
-        limb = self.scene.limb_status() if isinstance(self.scene, LiveSceneBridge) else None
-        self._kept_layout, self._cleared_layout = None, (limb or {}).get("layout") or self._kept_layout
+            (self.station_dir / SPOT_FILE).unlink(missing_ok=True)
+        limb = self.scene.limb_status() if self.scene is not None else None
+        kept = self._kept_layout[0] if self._kept_layout else None
+        self._kept_layout, self._wrist = None, ()
+        if isinstance(self.scene, LiveSceneBridge):   # the practice scene has the one limb, always
+            self._cleared_layout = (limb or {}).get("layout") or kept
+
+    def _spot_on_page(self) -> dict | None:
+        """Where the next drawing or scan goes, and what is drawn already, in the 3D view's page frame (`event: spot`):
+        None where no spot can be chosen, because the limb is not measured or this is no limb."""
+        path = self.station_dir / FOREARM_LAYOUT_FILE if self.station_dir is not None else None
+        site = body_site(self.scene.place_id) if self.scene is not None else None   # None for a block, or a belly
+        on_limb = site is not None and self.repo_root is not None and is_limb(site, self.repo_root)
+        page_from_limb = self.scene.page_from_limb() if self.scene is not None and on_limb else None
+        if path is None or page_from_limb is None or self._kept_layout is None:
+            self._spot_sent = None
+            return None
+        kept = read_spots(path.with_name(SPOT_FILE))
+        since = (self._kept_layout, kept.get("updated_unix_s"))
+        if self._spot_sent is not None and self._spot_sent[0] == since and not frame_moved(self._spot_sent[1], page_from_limb):
+            return self._spot_sent[2]
+        limb = Limb.of(read_layout_file(path, getattr(self.scene, "site_id", None)))
+        said = on_page(kept, limb, page_from_limb) if limb is not None else None
+        self._spot_sent = since, page_from_limb, None if said is None else {**said, "wrist": list(limb.wrist)}
+        return self._spot_sent[2]
+
+    async def post_scene_spot(self, request: Request) -> JSONResponse:
+        """A tap on the 3D limb: `at_m`, a point of the page the view is drawn in. `middle` goes back to the middle.
+        `wrist`, the stickers at the end the page shows as the wrist, for "closer to the wrist". Nothing moves."""
+        body = await request.json()
+        if isinstance(wrist := body.get("wrist"), list):
+            self._wrist = tuple(sorted(int(m) for m in wrist))
+            self._keep_limb_layout()
+            return JSONResponse({"ok": True})
+        at_mm = None
+        if not body.get("middle"):
+            page_from_limb = self.scene.page_from_limb() if self.scene is not None else None
+            at = body.get("at_m")
+            if page_from_limb is None or not isinstance(at, list) or len(at) < 2:
+                return JSONResponse({"ok": False, "message": SPOT_UNPLACED}, status_code=409)
+            at_mm = limb_point_mm(page_from_limb, float(at[0]), float(at[1]))
+        return JSONResponse(await self.session.choose_spot(at_mm))
 
     async def get_state(self, _request: Request) -> JSONResponse:
         self._start_limb_watch(fresh=False)   # the site changed: watch for its limb
@@ -228,6 +317,8 @@ class _UIHandlers:
             if self.scene is not None:
                 self.scene.sync_live(live)
                 self._show_scan_site(live)
+                if isinstance(live, dict):
+                    data = {**data, "live": {**live, **self._probe_state(live)}}
             return JSONResponse({**data, "voice": self.transcriber is not None, "tts": self.synthesizer is not None})
         except Exception as exc:
             return JSONResponse(
@@ -242,18 +333,62 @@ class _UIHandlers:
             )
 
     def _show_scan_site(self, live: object) -> None:
-        """A scan asked for by voice names its own site: show that one, once, so the screen is the part being scanned."""
+        """A scan asked for by voice names its own place: choose that one, once, so the screen is the part being scanned."""
         scan = (live.get("active_scan") if isinstance(live, dict) else None) or {}
         if scan.get("status") != "running" or scan.get("task_id") == self._shown_scan:
             return
         self._shown_scan = scan.get("task_id")
-        site = scan.get("design")
-        if site not in SITE_PRESETS or site == self.scene.site_id:
-            return
+        if site := scan.get("design"):
+            self._show_part(site)
+
+    def _show_part(self, site: str) -> None:
+        """Go to this part of the body, unless the screen shows it or its silicone copy already."""
+        if not stands_for(self.scene.place_id, site):
+            self._show_place(site)
+
+    def _show_place(self, place: str) -> None:
+        """Make this the place chosen, the way a tap on its name does."""
         if isinstance(self.scene, LiveSceneBridge):
-            self.scene.set_site(site)
+            self.scene.set_site(place)
         else:
-            self.scene.set_demo(site_id=site)
+            self.scene.set_demo(site_id=place)
+
+    def _demo_pictures(self) -> list[str]:
+        """The station's demo designs that have a picture, for the showcase; never a visitor's own design."""
+        base = self.station_dir / "demo" if self.station_dir is not None else None
+        if base is None or not base.is_dir():
+            return []
+        return sorted(p.name for p in base.iterdir()
+                      if p.is_dir() and _find_preview_file(self.station_dir, p.name, DEMO_ONLY) is not None)
+
+    async def get_demo(self, _request: Request) -> JSONResponse:
+        assert self.demo is not None
+        with contextlib.suppress(Exception):   # the robot's state unread: the showcase stays paused
+            await self.demo.come_back()
+        return JSONResponse(self.demo.status(), headers={"Cache-Control": "no-store"})
+
+    async def post_demo(self, request: Request) -> JSONResponse:
+        """The passive demo's controls: `start` (with `preset`), `pause`, `resume`, `stop`. A pause with
+        `"visitor": true` is a visitor's tap on the demo screen."""
+        assert self.demo is not None
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "expected a JSON object with action"}, status_code=400)
+        action = str(body.get("action") or "")
+        if action == "start":
+            res = await self.demo.start(str(body.get("preset") or ""))
+        elif action == "pause":
+            res = await self.demo.pause("visitor" if body.get("visitor") else "operator")
+        elif action == "resume":
+            res = await self.demo.resume()
+        elif action == "stop":
+            res = await self.demo.stop()
+        else:
+            return JSONResponse({"ok": False, "error": "action must be start, pause, resume or stop"}, status_code=400)
+        return JSONResponse(res, status_code=200 if res.get("ok") or action == "pause" else 409)
 
     async def get_scene_plan(self, _request: Request) -> JSONResponse:
         assert self.scene is not None
@@ -306,6 +441,7 @@ class _UIHandlers:
         async def _events() -> AsyncIterator[str]:
             sent_plan_version = -1
             sent_picture = sent_volume = sent_status = sent_splats = 0
+            sent_spot: dict | None = {}
             emitted = 0
             while max_frames is None or emitted < max_frames:
                 if await request.is_disconnected():
@@ -318,6 +454,9 @@ class _UIHandlers:
                     yield f"event: plan\ndata: {json.dumps(plan, separators=(',', ':'))}\n\n"
                 frame = {**scene.step(), "visit": self.session.visit()}
                 yield f"event: frame\ndata: {json.dumps(frame, separators=(',', ':'))}\n\n"
+                if (spot := self._spot_on_page()) != sent_spot:
+                    sent_spot = spot
+                    yield f"event: spot\ndata: {json.dumps(spot, separators=(',', ':'))}\n\n"
                 picture_version, picture, volume_version, volume = scene.ultrasound.snapshot()
                 if picture is not None and picture_version != sent_picture:
                     sent_picture = picture_version
@@ -345,7 +484,8 @@ class _UIHandlers:
         )
 
     async def post_scene_site(self, request: Request) -> JSONResponse:
-        """Display-only selection of the anatomical prior overlay (safe on mock and real hardware)."""
+        """The place to work on, or "auto" for the part the camera sees: a part of a person or a practice part. The next
+        drawing and the scan button take it; it moves nothing."""
         body = await request.json()
         site_id = str(body.get("site_id") or "").strip()
         if not site_id:
@@ -356,13 +496,6 @@ class _UIHandlers:
             return JSONResponse(res, status_code=200 if res.get("ok") else 400)
         res = self.scene.set_demo(site_id=site_id)
         return JSONResponse(res)
-
-    async def post_scene_works_on(self, request: Request) -> JSONResponse:
-        """A person or a practice part: which the next drawing or scan is told, and whether the trackers of people say
-        anything on the screen."""
-        assert self.scene is not None
-        res = self.scene.set_works_on(str((await request.json()).get("works_on") or ""))
-        return JSONResponse(res, status_code=200 if res["ok"] else 400)
 
     async def post_scene_splats_clear(self, _request: Request) -> JSONResponse:
         assert self.scene is not None
@@ -396,6 +529,11 @@ class _UIHandlers:
             return JSONResponse(res, status_code=200 if res["ok"] else 409)
         if not (self._scene_controls_active() or await self._real_draw_active()):
             return JSONResponse({"ok": False, "key": key, "message": "Controls are inactive while idle."}, status_code=409)
+        if key == "enter" and isinstance(self.scene, LiveSceneBridge):   # a page may still show the button of the wait before
+            self.scene.sync_live((await self.session.fetch_state()).get("live"))
+            if self.scene.waits_for_camera():
+                return JSONResponse({"ok": False, "key": key, "message": "The overhead camera has moved, so this cannot go on. "
+                                     "Press STOP, then ask me to calibrate the overhead camera."}, status_code=409)
         res = send_udp_key(self.repo_root, key)
         return JSONResponse(res, status_code=200 if res["ok"] else 502)
 
@@ -428,6 +566,8 @@ class _UIHandlers:
         message = str(body.get("message") or "").strip()
         if not message:
             return JSONResponse({"error": "message is required"}, status_code=400)
+        assert self.demo is not None
+        await self.demo.heard()
         try:
             result = await self.session.send_message(message)
             if self.scene is not None:
@@ -441,6 +581,8 @@ class _UIHandlers:
         message = str(body.get("message") or "").strip()
         if not message:
             return JSONResponse({"error": "message is required"}, status_code=400)
+        assert self.demo is not None
+        await self.demo.heard()   # the visitor has the arm: the demo's own scan or drawing stops first
 
         async def _ndjson() -> AsyncIterator[str]:
             try:
@@ -461,7 +603,8 @@ class _UIHandlers:
         return JSONResponse({"ok": True, "voice": self.transcriber is not None, "tts": self.synthesizer is not None})
 
     async def post_screen(self, request: Request) -> JSONResponse:
-        """The page on the visitor's touch screen says every few seconds that it is showing, and what it sees."""
+        """The page on the visitor's touch screen says every few seconds that it is showing, and what it sees. The
+        answer names this start of the kiosk, so a page that outlived a restart loads itself again."""
         try:
             screen = await request.json()
             idle_s = max(0.0, float(screen["idle_s"]))
@@ -469,7 +612,9 @@ class _UIHandlers:
             return JSONResponse({"error": "expected a JSON object with idle_s"}, status_code=400)
         self._screen, self._screen_at = {k: screen.get(k) for k in SCREEN_FIELDS}, time.monotonic()
         self._touched_at = max(self._touched_at, self._screen_at - idle_s)
-        return JSONResponse({"ok": True})
+        if self.demo is not None:
+            self.demo.touched(self._touched_at)
+        return JSONResponse({"ok": True, "kiosk": self._kiosk})
 
     async def get_screen(self, _request: Request) -> JSONResponse:
         """That screen, `seen_s` since its page last reported (null: never) and `touch_s` since it was touched."""
@@ -486,6 +631,8 @@ class _UIHandlers:
             return JSONResponse({"error": "the recording is too long"}, status_code=413)
         if not is_wav(audio):
             return JSONResponse({"error": "expected a WAV recording"}, status_code=400)
+        assert self.demo is not None
+        await self.demo.heard()
         try:
             text = await self.transcriber.transcribe(audio)
             # Words that stop the robot do not wait in the input box while something runs.
@@ -591,9 +738,17 @@ class _UIHandlers:
             result = _plain_scan_error("The kiosk could not run the scan.")
         return JSONResponse(result)
 
-    async def post_stop(self, _request: Request) -> JSONResponse:
+    async def post_stop(self, request: Request) -> JSONResponse:
+        assert self.demo is not None
+        # At once, beside the stop, and the answer waits for neither: the stop has stopped the demo's scan or drawing.
+        paused = asyncio.create_task(self.demo.pause("stop"))
+        self._background.add(paused)
+        paused.add_done_callback(self._background.discard)
+        return await self._stop(request)
+
+    async def _stop(self, request: Request) -> JSONResponse:
         try:
-            result = await self.session.stop_now()
+            result = await self.session.stop_now(land=request.query_params.get("land") == "1")
             if isinstance(self.scene, MockSceneEngine) and result.get("ok"):
                 self.scene.set_demo(sim_mode="idle")
             return JSONResponse(result)
@@ -604,7 +759,9 @@ class _UIHandlers:
 
     async def get_preview(self, request: Request) -> Response:
         name = request.path_params["design"]
-        path = _find_preview_file(self.station_dir, name)
+        # The demo's showcase asks for the station's own designs alone: a visitor's of the same name is not shown.
+        roots = DEMO_ONLY if request.query_params.get("from") == "demo" else ("designs", "demo")
+        path = _find_preview_file(self.station_dir, name, roots)
         if path is None:
             return JSONResponse({"error": "preview not found"}, status_code=404)
         return FileResponse(path)
@@ -725,7 +882,7 @@ def create_ui_app(
             Route("/api/scans/{run_id}", h.post_scan, methods=["POST"]),
             Route("/api/scene/stream", h.get_scene_stream, methods=["GET"]),
             Route("/api/scene/site", h.post_scene_site, methods=["POST"]),
-            Route("/api/scene/works-on", h.post_scene_works_on, methods=["POST"]),
+            Route("/api/scene/spot", h.post_scene_spot, methods=["POST"]),
             Route("/api/scene/reacquire", h.post_scene_reacquire, methods=["POST"]),
             Route("/api/scene/demo", h.post_scene_demo, methods=["POST"]),
             Route("/api/key", h.post_key, methods=["POST"]),
@@ -743,6 +900,8 @@ def create_ui_app(
             Route("/api/ultrasound/scan", h.post_ultrasound_scan, methods=["POST"]),
             Route("/api/ultrasound/mode", h.post_ultrasound_mode, methods=["POST"]),
             Route("/api/stop", h.post_stop, methods=["POST"]),
+            Route("/api/demo", h.get_demo, methods=["GET"]),
+            Route("/api/demo", h.post_demo, methods=["POST"]),
             Route("/api/preview/{design}", h.get_preview, methods=["GET"]),
             Route("/api/snapshot/{snap_id}", h.get_snapshot, methods=["GET"]),
             Route("/api/surface-task", h.get_surface_task, methods=["GET"]),
@@ -768,11 +927,13 @@ def _plain_scan_error(words: str) -> dict[str, object]:
     }
 
 
-def _find_preview_file(station_dir: Path | None, name: str) -> Path | None:
-    if station_dir is None or "/" in name or "\\" in name or ".." in name:
+def _find_preview_file(station_dir: Path | None, name: str, roots: tuple[str, ...] = ("designs", "demo")) -> Path | None:
+    """A design's picture from the first of ``roots`` that holds it, never one a link leads out of that root to."""
+    if station_dir is None or name in ("", ".") or "/" in name or "\\" in name or ".." in name:
         return None
-    for root_name in ("designs", "demo"):
-        base = station_dir / root_name / name
+    for root_name in roots:
+        root = station_dir / root_name
+        base = root / name
         if not base.is_dir():
             continue
         for rel in (
@@ -784,6 +945,10 @@ def _find_preview_file(station_dir: Path | None, name: str) -> Path | None:
             "preview.svg",
         ):
             candidate = base / rel
-            if candidate.is_file():
+            try:
+                inside = candidate.resolve().is_relative_to(root.resolve())
+            except OSError:
+                inside = False
+            if inside and candidate.is_file():
                 return candidate
     return None

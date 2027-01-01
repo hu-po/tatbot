@@ -39,7 +39,7 @@
       "compliance_profile": "forearm_medium",
       "radius_m": 0.048,
       "setup_site": "forearm.inner.left",
-      "poses": ["reclined-left-arm-supported", "supine-knee-bent", "supine", "supine-knee-bolster", "supine-knee-35"],
+      "poses": ["supine-knee-bent", "supine", "supine-knee-bolster", "supine-knee-35"],
       "distal_axis_faces": [7602, 8729],
       "aliases": ["forearm:left", "left forearm", "forearm"],
       "anchor": {
@@ -101,7 +101,7 @@
       "compliance_profile": "forearm_medium",
       "radius_m": 0.034,
       "setup_site": "wrist",
-      "poses": ["reclined-left-arm-supported", "prone-hand-abducted", "prone", "prone-arm-abducted", "seated-upright-arm-table"],
+      "poses": ["prone-hand-abducted", "prone", "prone-arm-abducted", "seated-upright-arm-table"],
       "distal_axis_faces": [7753, 9653],
       "aliases": ["wrist:left", "left wrist", "wrist"],
       "anchor": {
@@ -132,7 +132,7 @@
       "compliance_profile": "forearm_medium",
       "radius_m": 0.062,
       "setup_site": "bicep",
-      "poses": ["reclined-left-arm-supported", "supine", "supine-knee-bent", "supine-knee-bolster", "supine-knee-35"],
+      "poses": ["supine", "supine-knee-bent", "supine-knee-bolster", "supine-knee-35"],
       "distal_axis_faces": [6049, 7602],
       "aliases": ["bicep:left", "left bicep", "bicep"],
       "anchor": {

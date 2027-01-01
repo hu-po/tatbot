@@ -41,3 +41,45 @@ def stack_defaults(repo: Path = REPO) -> dict:
 def drawing_arm(repo: Path = REPO) -> str:
     """The drawing arm in stack.yaml: the first entry of `arms`."""
     return stack_defaults(repo)["arms"].split(",")[0]
+
+
+SIMULATED_HARDWARE = ("mock", "fake", "sim")   # stacks that drive no arm
+SUPPLY_DEFAULT_VOLTS = 6.5
+SUPPLY_DEFAULT_AMPS = 1.5
+
+
+def stack_hardware(effective: str, repo: Path = REPO, *, defaults: dict | None = None) -> str:
+    """The hardware a running stack drives, from its stack.env TATBOT_ROS_EFFECTIVE; stack.yaml's when that line is
+    absent (the stack then runs stack.yaml's defaults). '' when the line names none."""
+    if not effective:
+        return (stack_defaults(repo) if defaults is None else defaults).get("hardware") or ""
+    return next((item.partition("=")[2] for item in effective.split() if item.startswith("hardware=")), "")
+
+
+def supply_defaults(repo: Path | None = None) -> tuple[float, float]:
+    """Configured machine supply (volts, amps) from stack.yaml machine.supply, falling back to Lutin 3RL defaults."""
+    path = (repo or REPO) / STACK_YAML
+    volts, amps = SUPPLY_DEFAULT_VOLTS, SUPPLY_DEFAULT_AMPS
+    try:
+        text = path.read_text()
+    except OSError:
+        return volts, amps
+    in_machine = in_supply = False
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].rstrip()
+        if not line:
+            continue
+        indent = len(line) - len(line.lstrip())
+        stripped = line.strip()
+        if indent == 0:
+            in_machine = stripped == "machine:"
+            in_supply = False
+        elif in_machine and indent == 2:
+            in_supply = stripped == "supply:"
+        elif in_supply and indent == 4 and ":" in stripped:
+            key, val = (p.strip() for p in stripped.split(":", 1))
+            if key == "volts":
+                volts = float(val)
+            elif key == "amps":
+                amps = float(val)
+    return volts, amps

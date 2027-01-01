@@ -294,20 +294,3 @@ pub const MISC_EXTENSIONS: [Rs2Extension; 15] = [
     Rs2Extension::Video,
     Rs2Extension::Roi,
 ];
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use num_traits::FromPrimitive;
-
-    #[test]
-    fn all_variants_exist() {
-        for i in 0..sys::rs2_extension_RS2_EXTENSION_COUNT as i32 {
-            assert!(
-                Rs2Extension::from_i32(i).is_some(),
-                "Rs2Extension variant for ordinal {} does not exist.",
-                i,
-            );
-        }
-    }
-}

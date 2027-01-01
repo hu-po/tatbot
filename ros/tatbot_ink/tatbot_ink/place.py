@@ -6,16 +6,15 @@ import json
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
-from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
 from tatbot_contracts import body_sites
 from tatbot_contracts.artwork import canvas_m
-from tatbot_contracts.ros_program import COMPLIANCE_PROFILES
-from tatbot_motion.timelaw import arc_lengths
+from tatbot_contracts.ros_program import COMPLIANCE_PROFILES, limb_spot
 
 from tatbot_ink.errors import CompileError
+from tatbot_ink.segment import arc_lengths, moved, polyline_length, resample
 
 PAGE_SIZE_M = (0.128, 0.172)
 PAGE_CLEAR_M = (0.090, 0.134)
@@ -26,7 +25,7 @@ MIN_STROKE_M = 0.001
 # A path crossing a keep region's edge goes with the side holding most of its length, unless the other side holds more
 # than this of it: a line of its own there (a DBV3 contour outline can trace a whole design), so it is cut at the edge.
 KEEP_CUT_M = 0.020
-# Parameter window for stroke endpoints and for rechecking ambiguous polygon hits.
+# Crossings of a polygon closer together than this fraction of a segment are one: a vertex, met by both its edges.
 _CUT_EPS = 1e-12
 
 
@@ -51,12 +50,11 @@ class Stroke:
 def place_points(points, canvas, placement):
     if not np.allclose(placement["physical_scale_m"], canvas, rtol=0, atol=1e-10):
         raise CompileError("physical size changed; regenerate DBV3 artwork at the requested size")
-    value = np.asarray(points, dtype=float) - np.asarray(canvas) / 2
+    value = np.asarray(points, float) - np.asarray(canvas) / 2
     if placement["mirrored"]:
         value[:, 0] *= -1
-    angle = placement["rotation_rad"]
-    rotation = np.asarray([[math.cos(angle), -math.sin(angle)], [math.sin(angle), math.cos(angle)]])
-    return value @ rotation.T + np.asarray(placement["target"]["anchor_uv_m"])
+    c, s = math.cos(placement["rotation_rad"]), math.sin(placement["rotation_rad"])
+    return value @ [[c, s], [-s, c]] + placement["target"]["anchor_uv_m"]
 
 
 def relocate(design, *, at_m=None, width_m=None):
@@ -160,14 +158,18 @@ def _extract_constellation_cfg(payload: dict, resolved_site: str | None) -> dict
             cfg["frame"] = payload["frame"]
         return cfg
     allowed = {"frame", "reference", "profile", "size_m", "clear_m", "site",
-               "marker_ids", "marker_sizes_m", "overhead", "overhead_bias", "reproj_rms_px"}
+               "marker_ids", "marker_sizes_m", "overhead", "overhead_bias", "reproj_rms_px", "spot"}
     if not set(payload) <= allowed:
         extra = ", ".join(sorted(set(payload) - allowed))
         raise CompileError(f"--constellation has unsupported keys: {extra}")
     cfg = {"profile": _resolve_constellation_profile(payload, resolved_site)}
-    for key in ("frame", "reference"):
+    for key in ("frame", "reference", "spot"):
         if payload.get(key) is not None:
             cfg[key] = payload[key]
+    try:
+        limb_spot(cfg)
+    except ValueError as error:
+        raise CompileError(f"--constellation: {error}") from None
     return cfg
 
 
@@ -240,27 +242,15 @@ def _pen_width(tool_width, tool_widths, key):
 
 
 def _covered(points, raster):
+    """Whether a path runs over inked cells alone, read every quarter of a cell along it."""
     if raster is None:
         return False
     counts, origin, cell = raster
-    xy = (points - origin) / cell
-    col, row = np.floor(xy).astype(int).T
+    length = polyline_length(points)
+    s = np.union1d(arc_lengths(points), np.linspace(0.0, length, int(np.ceil(length / cell * 4)) + 1))
+    col, row = np.floor((resample(points, s) - origin) / cell).astype(int).T
     inside = (col >= 0) & (col < counts.shape[1]) & (row >= 0) & (row < counts.shape[0])
-    if not inside.all() or not counts[row, col].all():
-        return False
-    for start, end in zip(xy[:-1], xy[1:], strict=True):
-        # Between consecutive grid crossings the segment stays in one cell.
-        cuts = [0., 1.]
-        for a, b in zip(start, end, strict=True):
-            if a != b:
-                edges = np.arange(math.floor(min(a, b)) + 1, math.ceil(max(a, b)))
-                cuts.extend((edges - a) / (b - a))
-        cuts = np.unique(cuts)
-        mid = (cuts[:-1] + cuts[1:]) / 2
-        col, row = np.floor(start + mid[:, None] * (end - start)).astype(int).T
-        if not counts[row, col].all():
-            return False
-    return True
+    return bool(inside.all() and counts[row, col].all())
 
 
 def _full_ink_lines(stroke):
@@ -307,60 +297,29 @@ def _inside(points, polygon):
     return (((a[:, 1] > y) != (b[:, 1] > y)) & (x < at)).sum(axis=1) % 2 == 1
 
 
-def _exact_cut(start, end, a, b):
-    """Intersect two segments using the exact values of their input floats, rounding only the output point."""
-    (px, py), (qx, qy), (ax, ay), (bx, by) = (map(Fraction, xy.tolist()) for xy in (start, end, a, b))
-    dx, dy, ex, ey = qx - px, qy - py, bx - ax, by - ay
-    cross = dx * ey - dy * ex
-    if not cross:
-        return None
-    t = ((ax - px) * ey - (ay - py) * ex) / cross
-    u = ((ax - px) * dy - (ay - py) * dx) / cross
-    if 0 <= u <= 1 and _CUT_EPS < t < 1 - _CUT_EPS:
-        return t, [float(px + t * dx), float(py + t * dy)]
-    return None
-
-
-def _cuts(start, end, polygon, t, u, edges):
-    """Resolve hits near an edge endpoint or another hit before deciding which cuts coincide."""
-    if not edges.size:
-        return []
-    edges = edges[np.argsort(t[edges])]
-    params = t[edges]
-    close = np.diff(params) <= _CUT_EPS
-    ambiguous = (u[edges] <= _CUT_EPS) | (u[edges] >= 1 - _CUT_EPS)
-    ambiguous[:-1] |= close
-    ambiguous[1:] |= close
-    cuts = {s: start + s * (end - start) for s in params[~ambiguous]}
-    for i in edges[ambiguous]:
-        hit = _exact_cut(start, end, polygon[i], polygon[(i + 1) % len(polygon)])
-        if hit is not None:
-            parameter, point = hit
-            cuts[parameter] = point
-    return [cuts[s] for s in sorted(cuts)]
-
-
 def _runs(points, polygon):
     """[(points, inside, start arc)] of a polyline cut where it crosses the polygon's edge; every cut lies on the
     segment it cuts, so no point leaves the line."""
-    p, q = points[:-1, None], points[1:, None]
-    a, b = polygon[None], np.roll(polygon, -1, axis=0)[None]
-    d, e = q - p, b - a
-    cross = d[..., 0] * e[..., 1] - d[..., 1] * e[..., 0]
-    with np.errstate(divide="ignore", invalid="ignore"):
-        t = ((a - p)[..., 0] * e[..., 1] - (a - p)[..., 1] * e[..., 0]) / cross
-        u = ((a - p)[..., 0] * d[..., 1] - (a - p)[..., 1] * d[..., 0]) / cross
+    p, d = points[:-1], np.diff(points, axis=0)
+    e, off = np.roll(polygon, -1, axis=0) - polygon, polygon - p[:, None]
+    cross = np.outer(d[:, 0], e[:, 1]) - np.outer(d[:, 1], e[:, 0])
+    with np.errstate(divide="ignore", invalid="ignore"):   # an edge along the segment crosses it nowhere
+        t = (off[..., 0] * e[:, 1] - off[..., 1] * e[:, 0]) / cross
+        u = (off[..., 0] * d[:, 1:] - off[..., 1] * d[:, :1]) / cross
     hit = (cross != 0) & (t > _CUT_EPS) & (t < 1 - _CUT_EPS) & (u >= -_CUT_EPS) & (u <= 1 + _CUT_EPS)
-    pieces = [[points[i]] + _cuts(points[i], points[i + 1], polygon, t[i], u[i], np.flatnonzero(hit[i]))
-              for i in range(len(points) - 1)]
-    dense = np.array([v for piece in pieces for v in piece] + [points[-1]])
-    dense = dense[np.r_[True, np.any(dense[1:] != dense[:-1], axis=1)]]
+    at, t = np.nonzero(hit)[0], t[hit]
+    order = np.lexsort((t, at))
+    at, t = at[order], t[order]
+    new = (np.diff(at, prepend=-1) != 0) | (np.diff(t, prepend=0.0) > _CUT_EPS)
+    at, t = at[new], t[new, None]
+    dense = moved(np.insert(points, at + 1, p[at] + t * d[at], axis=0))
     if len(dense) == 1:
         return [(dense, bool(_inside(dense, polygon)[0]), 0.0)]
     side = _inside((dense[:-1] + dense[1:]) / 2, polygon)
     arc = arc_lengths(dense)
-    edges = np.flatnonzero(np.diff(side.astype(int))) + 1
-    return [(dense[lo:hi + 1], bool(side[lo]), float(arc[lo])) for lo, hi in zip(np.r_[0, edges], np.r_[edges, len(side)], strict=True)]
+    edges = np.flatnonzero(np.diff(side)) + 1
+    return [(dense[lo:hi + 1], bool(side[lo]), float(arc[lo]))
+            for lo, hi in zip(np.r_[0, edges], np.r_[edges, len(side)], strict=True)]
 
 
 def _longer(length_m, threshold_m):
@@ -387,7 +346,7 @@ def keep_region(strokes, polygon_m, *, cut_m=KEEP_CUT_M, min_size_m=MIN_STROKE_M
             else:
                 counts["outside"] += 1
             continue
-        lengths = [(float(np.linalg.norm(np.diff(pts, axis=0), axis=1).sum()), inside) for pts, inside, _ in runs]
+        lengths = [(polyline_length(pts), inside) for pts, inside, _ in runs]
         inside_m = math.fsum(n for n, inside in lengths if inside)
         outside_m = math.fsum(n for n, inside in lengths if not inside)
         if _longer(min(inside_m, outside_m), cut_m):

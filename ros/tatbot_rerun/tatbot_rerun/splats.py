@@ -37,24 +37,19 @@ OVERHEAD_CLOUD_STYLE = {
 MIN_COUPLED_SHARE = 0.15
 
 
-def _head_field_mask(xs_mm: np.ndarray, zs_mm: np.ndarray, head: dict | None, min_depth_mm: float) -> np.ndarray:
-    """Keep only pixels inside the active head's scanned field and past lens ring-down."""
-    if not head:
-        return zs_mm >= min_depth_mm
-    kind = head.get("kind")
-    depth_mm = float(head.get("depth_mm") or 0.0)
+def _beam_range(xs_mm: np.ndarray, zs_mm: np.ndarray, head: dict) -> tuple[np.ndarray, np.ndarray]:
+    """Each pixel's range (mm) from the transducer's face along its beam, and whether it lies in the scanned field."""
+    kind, depth_mm = head.get("kind"), float(head.get("depth_mm") or 0.0)
     if kind == "linear":
         half_w = 0.5 * float(head.get("width_mm") or 0.0)
-        ok = (zs_mm >= min_depth_mm) & (zs_mm <= depth_mm)
-        return ok & (np.abs(xs_mm) <= half_w) if half_w > 0 else ok
+        return zs_mm, (zs_mm <= depth_mm) & ((half_w <= 0) | (np.abs(xs_mm) <= half_w))
     if kind in ("convex", "phased"):
         apex = float(head.get("radius_mm") or 0.0) if kind == "convex" else 0.0
         half_fov = 0.5 * np.radians(float(head.get("fov_deg") or 0.0))
+        range_mm = np.hypot(xs_mm, zs_mm + apex) - apex
         theta = np.arctan2(xs_mm, zs_mm + apex)
-        rng = np.hypot(xs_mm, zs_mm + apex) - apex
-        ok = (rng >= min_depth_mm) & (rng <= depth_mm)
-        return ok & (np.abs(theta) <= half_fov) if half_fov > 0 else ok
-    return zs_mm >= min_depth_mm
+        return range_mm, (range_mm <= depth_mm) & ((half_fov <= 0) | (np.abs(theta) <= half_fov))
+    return zs_mm, np.ones(len(zs_mm), bool)
 
 
 def _adaptive_floor(values: np.ndarray, min_value: int) -> int:
@@ -62,17 +57,7 @@ def _adaptive_floor(values: np.ndarray, min_value: int) -> int:
     if len(values) < 32:
         return min_value
     p35, p95 = np.percentile(values, (35.0, 95.0))
-    if (p95 - p35) < 40.0:
-        return min_value
-    return max(min_value, min(68, int(round(p35 + 6.0))))
-
-
-def _beam_depth_mm(xs_mm: np.ndarray, zs_mm: np.ndarray, head: dict | None) -> np.ndarray:
-    """True acoustic range (mm) from the transducer face into tissue along each ray."""
-    if head and head.get("kind") in ("convex", "phased"):
-        apex = float(head.get("radius_mm") or 0.0) if head.get("kind") == "convex" else 0.0
-        return np.hypot(xs_mm, zs_mm + apex) - apex
-    return zs_mm
+    return min_value if p95 - p35 < 40.0 else max(min_value, min(68, round(p35 + 6.0)))
 
 
 def bmode_points_world(
@@ -87,88 +72,43 @@ def bmode_points_world(
     adaptive_floor: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Project above-threshold in-field B-mode pixels into world 3D coords (m), intensities, and beam depth (m)."""
-    arr = np.asarray(pixels, dtype=np.uint8)
     pixel_mm = float(picture["pixel_mm"])
-    step = stride if stride is not None else max(1, int(round(0.6 / max(pixel_mm, 0.05))))
-    sub = arr[::step, ::step]
+    step = stride or max(1, round(0.6 / max(pixel_mm, 0.05)))
+    sub = np.asarray(pixels, np.uint8)[::step, ::step]
     rows, cols = np.nonzero(sub >= min_value)
-    if len(rows) == 0:
-        return (
-            np.empty((0, 3), dtype=np.float32),
-            np.empty(0, dtype=np.uint8),
-            np.empty(0, dtype=np.float32),
-        )
     vals = sub[rows, cols]
-    x0_mm = float(picture["x0_mm"])
-    z0_mm = float(picture["z0_mm"])
-    xs_mm = x0_mm + (cols * step) * pixel_mm
-    zs_mm = z0_mm + (rows * step) * pixel_mm
-    keep = _head_field_mask(xs_mm, zs_mm, head, min_depth_mm)
-    if not keep.any():
-        return (
-            np.empty((0, 3), dtype=np.float32),
-            np.empty(0, dtype=np.uint8),
-            np.empty(0, dtype=np.float32),
-        )
+    xs_mm = float(picture["x0_mm"]) + cols * step * pixel_mm
+    zs_mm = float(picture["z0_mm"]) + rows * step * pixel_mm
+    range_mm, keep = _beam_range(xs_mm, zs_mm, head or {})
+    keep = keep & (range_mm >= min_depth_mm)          # past the lens's ring-down
     if adaptive_floor:
-        floor = _adaptive_floor(vals[keep], min_value)
-        if floor > min_value:
-            keep = keep & (vals >= floor)
-            if not keep.any():
-                return (
-                    np.empty((0, 3), dtype=np.float32),
-                    np.empty(0, dtype=np.uint8),
-                    np.empty(0, dtype=np.float32),
-                )
-    xs_m = xs_mm[keep] * 1e-3
-    zs_m = zs_mm[keep] * 1e-3
-    depth_m = (_beam_depth_mm(xs_mm[keep], zs_mm[keep], head) * 1e-3).astype(np.float32)
-    local = np.column_stack((xs_m, np.zeros(len(xs_m), dtype=np.float64), zs_m))
+        keep = keep & (vals >= _adaptive_floor(vals[keep], min_value))
     pose = np.asarray(world_from_image, dtype=np.float64)
-    world = (local @ pose[:3, :3].T + pose[:3, 3]).astype(np.float32)
-    return world, vals[keep], depth_m
+    in_plane = np.column_stack((xs_mm, zs_mm))[keep] * 1e-3
+    world = in_plane @ pose[:3, [0, 2]].T + pose[:3, 3]
+    return world.astype(np.float32), vals[keep], (range_mm[keep] * 1e-3).astype(np.float32)
 
 
 def _anchor_from_constellation(corners_world: dict) -> np.ndarray | None:
     """Derive a rigid page-like world_from_page 4x4 from overhead AprilTag 3D corners."""
-    centers = []
-    edge_x = None
-    for _mid, quad in sorted(corners_world.items()):
-        if not isinstance(quad, list) or len(quad) != 4:
-            continue
-        arr = np.asarray(quad, dtype=np.float64)
-        if arr.shape != (4, 3) or not np.isfinite(arr).all():
-            continue
-        centers.append(arr.mean(axis=0))
-        if edge_x is None:
-            v = arr[1] - arr[0]
-            if np.linalg.norm(v) > 1e-4:
-                edge_x = v
-    if not centers:
+    quads = [np.asarray(quad, dtype=np.float64) for _mid, quad in sorted(corners_world.items())
+             if isinstance(quad, list) and len(quad) == 4]
+    quads = [quad for quad in quads if quad.shape == (4, 3) and np.isfinite(quad).all()]
+    if not quads:
         return None
-    origin = np.mean(centers, axis=0)
-    z_axis = np.array([0.0, 0.0, -1.0], dtype=np.float64)  # out of skin toward overhead camera
-    x_raw = edge_x if edge_x is not None else np.array([1.0, 0.0, 0.0], dtype=np.float64)
-    x_proj = x_raw - np.dot(x_raw, z_axis) * z_axis
-    x_norm = float(np.linalg.norm(x_proj))
-    x_axis = x_proj / x_norm if x_norm > 1e-6 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
-    y_axis = np.cross(z_axis, x_axis)
-    y_axis /= max(float(np.linalg.norm(y_axis)), 1e-9)
-    x_axis = np.cross(y_axis, z_axis)
-    out = np.eye(4, dtype=np.float64)
-    out[:3, 0], out[:3, 1], out[:3, 2], out[:3, 3] = x_axis, y_axis, z_axis, origin
+    # z is out of the skin toward the overhead camera; x is the first tag's top edge, level.
+    edge = next((quad[1] - quad[0] for quad in quads if np.linalg.norm(quad[1] - quad[0]) > 1e-4), np.zeros(3))
+    length = np.hypot(edge[0], edge[1])
+    x, y = edge[:2] / length if length > 1e-6 else (1.0, 0.0)
+    out = np.eye(4)
+    out[:3, :3] = [[x, y, 0.0], [y, -x, 0.0], [0.0, 0.0, -1.0]]
+    out[:3, 3] = np.mean(quads, axis=(0, 1))
     return out
 
 
 def _anchor_from_probe(world_from_image: np.ndarray) -> np.ndarray:
     """Derive a page-like frame from the first coupled ultrasound pose (+z out of skin, against beam)."""
-    pose = np.asarray(world_from_image, dtype=np.float64)
-    out = np.eye(4, dtype=np.float64)
-    out[:3, 0] = pose[:3, 0]
-    out[:3, 1] = -pose[:3, 1]
-    out[:3, 2] = -pose[:3, 2]
-    out[:3, 3] = pose[:3, 3]
-    return out
+    return np.asarray(world_from_image, dtype=np.float64) @ np.diag([1.0, -1.0, -1.0, 1.0])
 
 
 class SplatBridge:

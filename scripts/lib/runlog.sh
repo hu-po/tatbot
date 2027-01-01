@@ -20,14 +20,25 @@ RUNLOG_ACTIVE=0
 RUN_DIR="${RUN_DIR:-}"
 RUN_ID="${RUN_ID:-}"
 
+# Prefer the checkout's CLI when a build is present. The launcher handles
+# stale binaries. Standalone copies and interpreter overrides keep working.
+runlog::_worker() {
+  local root="$RUNLOG_LIB_DIR/../.."
+  if [[ "$RUNLOG_PY" == "$RUNLOG_LIB_DIR/tatbot_runlog.py" &&
+        -z "${TATBOT_RUNLOG_PYTHON:-}" && -x "$root/scripts/tatbot" &&
+        ( -x "$root/rust/target/release/tatbot-cli" || -x "$root/rust/target/debug/tatbot-cli" ) ]]; then
+    "$root/scripts/tatbot" logs -- "$@"
+  else
+    "$RUNLOG_PYTHON" "$RUNLOG_PY" "$@"
+  fi
+}
+
 # runlog::init <workflow> [--set key=value ...]
 runlog::init() {
   [ "${TATBOT_RUNLOG:-1}" = 0 ] && return 0
   local workflow="$1"; shift
-  # Python mints the id, writes meta.json, appends the index row and runs
-  # retention. One implementation of those rules, not two — a second copy of
-  # the delete logic in bash is how a 300 GB directory becomes an incident.
-  if ! RUN_DIR="$("$RUNLOG_PYTHON" "$RUNLOG_PY" begin \
+  # The writer handles retention before connecting to hardware.
+  if ! RUN_DIR="$(runlog::_worker begin \
         --workflow "$workflow" --argv0 "${BASH_SOURCE[1]:-$0}" \
         --parent-pid "$$" "$@")"; then
     echo "runlog: unavailable — continuing without a run directory" >&2
@@ -67,7 +78,7 @@ runlog::_reap_tee() {
 
 runlog::artifact() {   # runlog::artifact <path>
   [ "$RUNLOG_ACTIVE" = 1 ] || return 0
-  "$RUNLOG_PYTHON" "$RUNLOG_PY" artifact --dir "$RUN_DIR" --path "$1" \
+  runlog::_worker artifact --dir "$RUN_DIR" --path "$1" \
     >/dev/null 2>&1 || true
 }
 
@@ -90,5 +101,5 @@ runlog::finalize() {   # EXIT trap; idempotent
   # and exit, and `end` must not stat console.log before that has happened.
   exec 1>&3 2>&4 3>&- 4>&-
   runlog::_reap_tee
-  "$RUNLOG_PYTHON" "$RUNLOG_PY" end --dir "$RUN_DIR" --exit-code "$rc" || true
+  runlog::_worker end --dir "$RUN_DIR" --exit-code "$rc" || true
 }

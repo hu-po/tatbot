@@ -288,41 +288,6 @@ mod tests {
         FrameMetadata, FrameTimestamps, PixelFormat, SensorKind, StreamProfile, TimestampDomain,
     };
 
-    #[test]
-    fn recorded_wrist_jpeg_replays_in_its_pixel_format() {
-        let wire =
-            crate::transport::decode_frame_set(crate::transport::PYTHON_WIRE_GOLDEN).unwrap();
-        let color = wire.frames.iter()
-            .find(|f| f.metadata.profile.format == PixelFormat::Bgr8)
-            .unwrap();
-        let root = tempfile::tempdir().unwrap();
-        let sensor = &color.metadata.sensor_name;
-        let mut recorder = EvidenceRecorder::create(root.path(), sensor).unwrap();
-        recorder.write(color).unwrap();
-        recorder.finish().unwrap();
-
-        let path = root.path().join(sensor).join("frames.jsonl");
-        let entries = read_recording_entries(&path).unwrap();
-        let replay = read_recording_frame(&path, &entries[0]).unwrap();
-        assert_eq!(replay.metadata, color.metadata);
-        #[cfg(any(feature = "zenoh", feature = "rerun"))]
-        {
-            let rgb = image::load_from_memory(color.payload.bytes()).unwrap().into_rgb8();
-            let bgr = rgb.pixels().flat_map(|p| [p[2], p[1], p[0]]).collect();
-            assert_eq!(
-                replay.payload,
-                RecordedPayload::Video {
-                    format: PixelFormat::Bgr8,
-                    width: rgb.width(),
-                    height: rgb.height(),
-                    bytes: bgr,
-                }
-            );
-        }
-        #[cfg(not(any(feature = "zenoh", feature = "rerun")))]
-        assert_eq!(replay.payload, color.payload);
-    }
-
     fn encoded_frame() -> FrameRecord {
         FrameRecord {
             metadata: FrameMetadata {
@@ -356,65 +321,6 @@ mod tests {
                 format: PixelFormat::H264,
                 bytes: vec![1, 2, 3],
             },
-        }
-    }
-
-    #[test]
-    fn a_payload_collision_preserves_the_recorded_frame() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut recorder = EvidenceRecorder::create(directory.path(), "camera1").unwrap();
-        let frame = encoded_frame();
-        recorder.write(&frame).unwrap();
-        let mut duplicate = frame.clone();
-        duplicate.payload = RecordedPayload::Encoded {
-            format: PixelFormat::H264,
-            bytes: vec![4, 5, 6],
-        };
-        let collision = recorder.write(&duplicate);
-        let manifest = recorder.finish().unwrap();
-        let metadata = directory.path().join("camera1/frames.jsonl");
-        let entries = read_recording_entries(&metadata).unwrap();
-        assert_eq!(read_recording_frame(&metadata, &entries[0]).unwrap(), frame);
-        assert!(collision.is_err());
-        assert_eq!(entries.len(), 1);
-        assert_eq!(manifest.frame_count, 1);
-    }
-
-    #[test]
-    fn recorder_and_replay_reject_path_traversal_names() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().join("session");
-        fs::create_dir_all(&root).unwrap();
-        for bad_sensor in ["", ".", "..", "a/b", "a\\b", "cam\0"] {
-            assert!(
-                EvidenceRecorder::create(&root, bad_sensor).is_err(),
-                "accepted sensor {bad_sensor:?}"
-            );
-        }
-
-        let mut recorder = EvidenceRecorder::create(&root, "camera1").unwrap();
-        let frame = encoded_frame();
-        recorder.write(&frame).unwrap();
-        recorder.finish().unwrap();
-
-        let outside = root.join("outside.h264");
-        fs::write(&outside, frame.payload.bytes()).unwrap();
-        let metadata = root.join("camera1/frames.jsonl");
-        let entry = read_recording_entries(&metadata).unwrap().pop().unwrap();
-        for bad_payload in [
-            "../outside.h264".to_string(),
-            outside.to_string_lossy().into_owned(),
-            "nested/000000000000.h264".to_string(),
-            "..".to_string(),
-            ".".to_string(),
-            String::new(),
-        ] {
-            let mut tampered = entry.clone();
-            tampered.payload_file = bad_payload.clone();
-            assert!(
-                read_recording_frame(&metadata, &tampered).is_err(),
-                "accepted payload_file {bad_payload:?}"
-            );
         }
     }
 

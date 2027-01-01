@@ -1,8 +1,3 @@
 {
-  "vision-core": {"features": [], "pkg_config": []},
-  "vision-viewer": {"features": ["rerun"], "pkg_config": []},
-  "vision-viewer-bus": {"features": ["rerun", "zenoh"], "pkg_config": []},
-  "vision-wrist": {"features": ["realsense", "rerun"], "pkg_config": ["realsense2"]},
-  "vision-wrist-bus": {"features": ["realsense", "rerun", "zenoh"], "pkg_config": ["realsense2"]},
   "vision-overhead-bus": {"features": ["fiducials", "realsense", "rerun", "zenoh"], "pkg_config": ["realsense2"]}
 }

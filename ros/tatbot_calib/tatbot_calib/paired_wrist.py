@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import numpy as np
 from scipy.optimize import least_squares
-from scipy.spatial.transform import Rotation
 
-from tatbot_calib import joint_registration, paired_route, relative_depth, wristcam
+from tatbot_calib import geometry, joint_registration, paired_route, relative_depth, wristcam
 
 
 class BorderRetry:
@@ -65,10 +64,6 @@ class BorderRetry:
         return [dataclasses.replace(hits[0], corners_px=corners, side_px=side)]
 
 
-def _pose(x):
-    return wristcam._pose(Rotation.from_rotvec(x[3:]).as_matrix(), x[:3])
-
-
 def _check_schedule(rows):
     if not rows:
         raise ValueError("missing paired observations")
@@ -120,24 +115,19 @@ class _Observations:
     def depth_delta(self, eyes):
         # Both centers should coincide in the mount. No FK or overhead prior,
         # and no extra votes for a camera with a denser depth image.
-        left, right = self.native @ eyes.transpose(0, 2, 1)
+        left, right = self.native @ np.transpose(eyes, (0, 2, 1))
         return left[:, :3] - right[:, :3]
 
     def errors(self, eyes, tag, corners):
         return self.project_errors(eyes, self.inverse @ tag @ corners)
 
     def project_errors(self, eyes, points):
-        import cv2
-
         residuals = []
         for i, (k, dist) in enumerate(self.optics):
             pc = (np.linalg.inv(eyes[i]) @ points)[:, :3].transpose(0, 2, 1)
             if np.any(pc[:, :, 2] <= 0.0):
                 raise ValueError("paired tag behind camera")
-            uv = cv2.projectPoints(
-                np.ascontiguousarray(pc.reshape(-1, 3)), np.zeros(3), np.zeros(3), k, dist
-            )[0]
-            residuals.append(uv.reshape(-1, 4, 2) - self.pixels[i])
+            residuals.append(geometry.project(pc, k, dist).reshape(-1, 4, 2) - self.pixels[i])
         return np.array(residuals)
 
     def score(self, eyes, tag, corners):
@@ -185,17 +175,16 @@ def _solve(train, installed, seed, corners, *, mode):
     def unpack(x):
         # Work in local increments so an off-center world origin cannot
         # make the first robust least-squares step cross the camera plane.
-        tag = seed @ _pose(x[-6:])
-        return (installed if mode == "fixed" else _pose(x[:6]) @ installed), tag  # arm-model: not joints
+        tag = seed @ geometry.pose(x[-6:])
+        return (installed if mode == "fixed" else geometry.pose(x[:6]) @ installed), tag  # arm-model: not joints
 
-    def residual(x):
-        eyes, tag = unpack(x)
-        return train.errors(eyes, tag, corners).ravel()
+    def residuals(x):
+        return train.errors(*unpack(x), corners).ravel()
 
     blocks = {"fixed": 1, "common": 2}[mode]
     start = np.zeros(6 * blocks)
-    scale = np.tile([0.005] * 3 + [0.03] * 3, blocks)
-    fit = least_squares(residual, start, loss="soft_l1", f_scale=wristcam.OUTLIER_PX, x_scale=scale, max_nfev=150)
+    fit = least_squares(residuals, start, loss="soft_l1", f_scale=wristcam.OUTLIER_PX, max_nfev=150,
+                        x_scale=np.tile([0.03] * 3 + [0.005] * 3, blocks))
     if not fit.success or not np.isfinite(fit.x).all() or np.linalg.matrix_rank(fit.jac) < len(start):
         raise ValueError("paired wrist fit failed or was underconstrained")
     return unpack(fit.x)
@@ -250,7 +239,8 @@ def _relative(optics, pixels, model):
         [model.astype(np.float32)] * len(first), list(first), list(second),
         k1.copy(), d1.copy(), k2.copy(), d2.copy(), (0, 0), flags=cv2.CALIB_FIX_INTRINSIC,
     )
-    second_from_first = wristcam._pose(rotation, t.ravel())
+    second_from_first = np.eye(4)
+    second_from_first[:3, :3], second_from_first[:3, 3] = rotation, t.ravel()
     if not np.isfinite(second_from_first).all() or not np.isfinite(rms) or not np.linalg.norm(t):
         raise ValueError("invalid relative stereo solution")
     return second_from_first, float(rms)

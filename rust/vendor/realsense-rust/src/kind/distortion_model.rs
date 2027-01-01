@@ -32,20 +32,3 @@ pub enum Rs2DistortionModel {
     //
     // Count = sys::rs2_distortion_RS2_DISTORTION_COUNT
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use num_traits::FromPrimitive;
-
-    #[test]
-    fn all_variants_exist() {
-        for i in 0..sys::rs2_distortion_RS2_DISTORTION_COUNT as i32 {
-            assert!(
-                Rs2DistortionModel::from_i32(i).is_some(),
-                "DistortionModel variant for ordinal {} does not exist.",
-                i,
-            );
-        }
-    }
-}

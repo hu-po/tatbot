@@ -22,6 +22,10 @@ DEPTH_WINDOW_HALF_PX = 7
 DEPTH_COMPACT_RETRY_HALF_PX = 3
 DEPTH_BAND_M = 0.01
 DEPTH_MIN_MIRRORED_PX = 15
+# A sticker the centred windows do not lift is read again from its own pixels this near each corner, within this of
+# their slope (`skin_read.own_corner_depth`).
+DEPTH_OWN_RADIUS_PX = 6.0
+DEPTH_OWN_BAND_M = 0.0015
 
 
 def edge_bounds_for_sizes(edge_sizes_m: Sequence[float] | None = None) -> tuple[float, float]:

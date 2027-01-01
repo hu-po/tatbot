@@ -34,8 +34,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from scipy.optimize import least_squares
 
-from tatbot_calib import program, reach, register, station, sweep, wristcam
+from tatbot_calib import geometry, program, reach, register, square, station, sweep, wristcam
 
 STATION_HOLDS = 12
 # Straight-down views over the tile (inspect.top_down): the camera this far over the tile's centre moved this much
@@ -58,21 +59,6 @@ BAD_READ_PX = 12.0             # a wrist read the bundle misses this far is a wr
 CORNER_DEPTH_SIGMA_M = 0.001
 REGIONS = ("station", "holder")
 HOLDER_DEPTH_VIEWS = 3         # a holder no D555 read places needs the wrist's depth from this many views
-
-
-def pose(x) -> np.ndarray:
-    """A 4x4 pose from a rotation vector and a translation (6)."""
-    from scipy.spatial.transform import Rotation
-
-    out = np.eye(4)
-    out[:3, :3], out[:3, 3] = Rotation.from_rotvec(x[:3]).as_matrix(), x[3:6]
-    return out
-
-
-def project(points, k, dist) -> np.ndarray:
-    import cv2
-
-    return cv2.projectPoints(np.asarray(points, float).reshape(-1, 1, 3), np.zeros(3), np.zeros(3), k, dist)[0][:, 0]
 
 
 @dataclass
@@ -128,69 +114,58 @@ class Scene:
 def tag_in_base(views, model, prior) -> tuple[np.ndarray, np.ndarray]:
     """base <- tag from the wrist's views of it, each (base <- camera by FK, k, dist, its corners' px): the tag's
     pose that projects its model where every view saw it. Returns (base <- tag, each view's rms px)."""
-    from scipy.optimize import least_squares
-
     corners = np.c_[model, np.ones(len(model))].T
 
     def residuals(x):
-        b_t = pose(x) @ prior
-        return np.concatenate([project((np.linalg.inv(b_c) @ b_t @ corners).T[:, :3], k, dist) - px
+        base_from_tag = geometry.pose(x) @ prior
+        return np.concatenate([geometry.project((np.linalg.inv(b_c) @ base_from_tag @ corners).T[:, :3], k, dist) - px
                                for b_c, k, dist, px in views]).ravel()
 
-    sol = least_squares(residuals, np.zeros(6), loss="soft_l1", f_scale=1.0)
-    return pose(sol.x) @ prior, np.sqrt(np.mean(sol.fun.reshape(len(views), -1) ** 2, axis=1))
+    sol = least_squares(residuals, np.zeros(6), loss="soft_l1")
+    return geometry.pose(sol.x) @ prior, np.sqrt(np.mean(sol.fun.reshape(len(views), -1) ** 2, axis=1))
+
+
+def _marker_corners(start, reads) -> tuple[np.ndarray, np.ndarray]:
+    """One marker's corners from its reads, each (camera <- base, k, dist, (4, 2) px, (4,) depth): (the corners in
+    the base, each read's rms px)."""
+    def residuals(x):   # per read: its 4 corners' px (8), then their depths over CORNER_DEPTH_SIGMA_M in px units
+        out = []
+        for c_b, k, dist, px, depth in reads:
+            cam = x.reshape(4, 3) @ c_b[:3, :3].T + c_b[:3, 3]
+            out += [(geometry.project(cam, k, dist) - px).ravel(), np.nan_to_num(cam[:, 2] - depth) / CORNER_DEPTH_SIGMA_M]
+        return np.concatenate(out)
+
+    sol = least_squares(residuals, np.asarray(start, float).ravel(), loss="soft_l1", x_scale="jac")
+    return sol.x.reshape(4, 3), np.sqrt(np.mean(sol.fun.reshape(-1, 12)[:, :8] ** 2, axis=1))
 
 
 def tile_in_base(views, start) -> tuple[dict, float, int]:
     """The tile's markers' corners in the base from the wrist's views of them, each (base <- camera by FK, k, dist,
     {id: (4, 2) px}, {id: (4,) the D405's depth at those corners, m}), every corner free from `start` ({id: (4, 3)}):
-    ({id: (4, 3)}, rms px, reads left out). A read missed past BAD_READ_PX is left out once and the adjustment
-    repeated."""
-    from scipy.optimize import least_squares
-    from scipy.sparse import lil_matrix
-
-    ids = sorted(start)
-    at = {i: n for n, i in enumerate(ids)}
-    obs = [(n, i) for n, view in enumerate(views) for i in view[3] if i in at]
-
-    def adjust(x0, obs):
-        def residuals(x):   # per read: its 4 corners' px (8), then their depths over CORNER_DEPTH_SIGMA_M in px units
-            pts = x.reshape(-1, 4, 3)
-            out = []
-            for n, i in obs:
-                b_c, k, dist, reads, depths = views[n]
-                cam = (np.linalg.inv(b_c)[:3, :3] @ pts[at[i]].T).T + np.linalg.inv(b_c)[:3, 3]
-                out += [(project(cam, k, dist) - reads[i]).ravel(),
-                        np.nan_to_num(cam[:, 2] - depths.get(i, np.full(4, np.nan))) / CORNER_DEPTH_SIGMA_M]
-            return np.concatenate(out)
-
-        sparsity = lil_matrix((12 * len(obs), len(x0)), dtype=int)
-        for r, (_, i) in enumerate(obs):
-            sparsity[12 * r:12 * r + 12, 12 * at[i]:12 * at[i] + 12] = 1
-        return least_squares(residuals, x0, jac_sparsity=sparsity, loss="soft_l1", f_scale=1.0, x_scale="jac")
-
-    def px_rms(sol):
-        return np.sqrt(np.mean(sol.fun.reshape(-1, 12)[:, :8] ** 2, axis=1))
-
-    sol = adjust(np.concatenate([np.asarray(start[i], float) for i in ids]).ravel(), obs)
-    bad = px_rms(sol) > BAD_READ_PX
-    if bad.any():
-        kept_obs = [o for o, b in zip(obs, bad, strict=True) if not b]
-        if not kept_obs:
-            return {}, 0.0, int(bad.sum())
-        prev, old_at = sol.x.reshape(-1, 4, 3), at
-        ids = sorted({i for _, i in kept_obs})
-        at = {i: n for n, i in enumerate(ids)}
-        sol = adjust(np.concatenate([prev[old_at[i]] for i in ids]).ravel(), kept_obs)
-    pts = sol.x.reshape(-1, 4, 3)
-    return {i: pts[at[i]] for i in ids}, float(np.sqrt(np.mean(px_rms(sol) ** 2))), int(bad.sum())
+    ({id: (4, 3)}, rms px, reads left out). A read missed past BAD_READ_PX is left out once and its marker's corners
+    solved again."""
+    corners, px, left_out = {}, [], 0
+    for i in sorted(start):
+        reads = [(np.linalg.inv(b_c), k, dist, seen[i], depths.get(i, np.full(4, np.nan)))
+                 for b_c, k, dist, seen, depths in views if i in seen]
+        at, read_px = _marker_corners(start[i], reads)
+        good = read_px <= BAD_READ_PX
+        if not good.all():
+            left_out += int(np.sum(~good))
+            reads = [read for read, ok in zip(reads, good, strict=True) if ok]
+            if not reads:
+                continue
+            at, read_px = _marker_corners(at, reads)
+        corners[i] = at
+        px += read_px.tolist()
+    return corners, float(np.sqrt(np.mean(np.square(px)))) if px else 0.0, left_out
 
 
 def _residuals(x, start, use, pairs, depth_scale, k, dist) -> np.ndarray:
     """fit's misses at world <- base = start . pose(x): the targets' px over their sigma, the depth's point-to-plane
     metres over depth_scale."""
-    w = start @ pose(x)
-    out = [((project(t.base @ w[:3, :3].T + w[:3, 3], k, dist) - t.pixels) / t.sigma_px).ravel() for t in use]
+    w = start @ geometry.pose(x)
+    out = [((geometry.project(t.base @ w[:3, :3].T + w[:3, 3], k, dist) - t.pixels) / t.sigma_px).ravel() for t in use]
     out += [np.einsum("ij,ij->i", p @ w[:3, :3].T + w[:3, 3] - q, normal) / depth_scale for p, q, normal in pairs]
     return np.concatenate(out)
 
@@ -198,12 +173,10 @@ def _residuals(x, start, use, pairs, depth_scale, k, dist) -> np.ndarray:
 def fit(start, targets, clouds, scene: Scene, k, dist, *, regions=REGIONS, tags=True, depth=True) -> np.ndarray:
     """world <- base from `start`: the targets' corners where the D555 saw them, and the clouds ([(region, (n, 3)
     base)]) on its flat patches (point to plane, re-paired as the fit moves)."""
-    from scipy.optimize import least_squares
-
     use = [t for t in targets if t.region in regions] if tags else []
     x = np.zeros(6)
     for _ in range(8):
-        pairs = [scene.pairs(start @ pose(x), c) for r, c in clouds if r in regions] if depth else []
+        pairs = [scene.pairs(start @ geometry.pose(x), c) for r, c in clouds if r in regions] if depth else []
         if not use and not any(len(p) for p, _, _ in pairs):
             break
         scale = DEPTH_SIGMA_M * math.sqrt(max(1, sum(len(p) for p, _, _ in pairs)) / DEPTH_WEIGHT)
@@ -212,14 +185,14 @@ def fit(start, targets, clouds, scene: Scene, k, dist, *, regions=REGIONS, tags=
         moved, x = float(np.linalg.norm(sol.x - x)), sol.x
         if moved < 1e-6:
             break
-    return start @ pose(x)
+    return start @ geometry.pose(x)
 
 
 def _corner_errors(world_from_base, targets, k, dist) -> tuple[np.ndarray, np.ndarray]:
     """Reprojection error in pixels and camera depth in metres for each target corner."""
     base = np.concatenate([t.base for t in targets])
     seen = base @ world_from_base[:3, :3].T + world_from_base[:3, 3]
-    errors = np.linalg.norm(project(seen, k, dist) - np.concatenate([t.pixels for t in targets]), axis=1)
+    errors = np.linalg.norm(geometry.project(seen, k, dist) - np.concatenate([t.pixels for t in targets]), axis=1)
     return errors, seen[:, 2]
 
 
@@ -272,17 +245,13 @@ def solve(installed, targets, clouds, scene: Scene, k, dist) -> tuple[np.ndarray
     variants["depth alone"] = fit(installed, targets, clouds, scene, k, dist, tags=False)
     report = {"dropped": dropped, "first_misses_m": first, "targets": len(targets),
               "holder_by": ", ".join(sorted({t.name.split()[0] for t in targets if t.region == "holder"})) or "depth alone",
-              "variants": {name: {"turn_deg": turn_deg(installed, w), **misses(w, targets, clouds, scene, k, dist)}
+              "variants": {name: {"turn_deg": geometry.turn_deg(installed, w), **misses(w, targets, clouds, scene, k, dist)}
                            for name, w in variants.items()}}
     if targets:
         errors, _ = _corner_errors(fitted, targets, k, dist)
         report["corner_errors_px"] = {"median": float(np.median(errors)), "p95": float(np.percentile(errors, 95)),
                                       "max": float(np.max(errors))}
     return fitted, report
-
-
-def turn_deg(a, b) -> float:
-    return math.degrees(math.acos(min(1.0, max(-1.0, (np.trace(a[:3, :3].T @ b[:3, :3]) - 1.0) / 2.0))))
 
 
 def record(installed: dict, world_from_base: np.ndarray, report: dict, run_id: str) -> dict:
@@ -331,23 +300,22 @@ def _report(report: dict, ball_gap: dict | None) -> str:
 
 # --- the run ----------------------------------------------------------------------------------------------------
 class Capture:
-    """One run's views: the static D555 frame, the wrist's holds over the palette tag and its views of the tile."""
+    """One run's views: the static D555 frame, the wrist's holds over the palette tag and its views of the tile. Its
+    camera poses are in the arm's base, which the run places; `cal`'s poses are square to the palette."""
 
     def __init__(self, cal: program.Calibration, camera, detector, model, tile, gauge: dict | None = None,
                  tag_ids: tuple[int, ...] = ()):
-        from tatbot_session import inspect as ins
+        from tatbot_calib import inspect as ins
 
         self.cal, self.camera, self.detector, self.model, self.tile = cal, camera, detector, model, tile
         self.tag_ids = tuple(int(i) for i in tag_ids)
-        self.kin, self.frame = cal.kin, ins.camera_frame(cal.arm)
-        self.depth_frame = ins.camera_frame(cal.arm, "depth")
+        self.kin, self.frame = square.real(cal.kin), ins.camera_frame(cal.arm)
         self.mount_frame, self.gauge = f"{cal.arm}/tool_mount", gauge
         q0 = np.zeros(self.kin.n)
         cad = np.linalg.inv(self.kin.frame(q0, self.mount_frame)) @ self.kin.frame(q0, self.frame)
         # tool_mount <- the colour optical frame: the gauge file's (calib wristcam, then calib gauge) when it holds the
         # fitted tool, else the robot model's, which stood 4.4-5.6 mm off on the xArm's printed bracket (2026-11-09)
         self.mount = cad if gauge is None else wristcam.gauge_mount(gauge, cad, cal.tip0)
-        self.color_from_depth = np.linalg.inv(self.kin.frame(q0, self.frame)) @ self.kin.frame(q0, self.depth_frame)
         self.dir = cal.run.dir / "holds"
         self.dir.mkdir(parents=True, exist_ok=True)
         self.holds: list[dict] = []
@@ -355,10 +323,6 @@ class Capture:
     def camera_pose(self, q) -> np.ndarray:
         """base <- the wrist's colour optical frame at joints q, through its measured mount."""
         return self.kin.frame(np.asarray(q, float), self.mount_frame) @ self.mount
-
-    def depth_pose(self, q) -> np.ndarray:
-        """base <- the wrist's depth optical frame at joints q (the camera's own colour-to-depth offset)."""
-        return self.camera_pose(q) @ self.color_from_depth
 
     def hold(self, label: str, region: str, tcp: np.ndarray) -> dict | None:
         """One guarded move (Calibration.go_to) and the wrist's frames there (median colour and raw depth), or None
@@ -372,7 +336,7 @@ class Capture:
             return None
         self.cal.rig.spin(SETTLE_S)
         before = self.cal.rig.joints()
-        colors, _ = self.camera.grab_both(FRAMES, fresh=True)
+        colors, _ = self.camera.grab_both(FRAMES)
         after = self.cal.rig.joints()
         if float(np.max(np.abs(after - before)[self.kin.revolute])) > 2e-3:
             self.cal.say(f"{label}: the arm moved during the grab")
@@ -391,7 +355,7 @@ class Capture:
         def wanted() -> int:
             return STATION_HOLDS - sum(h["region"] == "station" for h in self.holds)
 
-        for i, tcp in reach.nearest_first(self.kin, self.cal.rig.joints, pool[:3 * STATION_HOLDS], wanted):
+        for i, tcp in reach.nearest_first(self.cal.kin, self.cal.rig.joints, pool[:3 * STATION_HOLDS], wanted):
             self.hold(f"station{i:02d}", "station", tcp)
 
     def from_rest(self, wake=None) -> None:
@@ -400,7 +364,7 @@ class Capture:
         landed arm (the session client's, by default)."""
         import subprocess
 
-        program.retreat(self.cal.rig, self.kin, self.cal)
+        program.retreat(self.cal.rig, self.cal.kin, self.cal)
         (wake or (lambda arm: subprocess.run(["ros2", "run", "tatbot_session", "client", "wake"],
                                              check=True, timeout=90, capture_output=True)))(self.cal.arm)
         for _ in range(60):
@@ -414,8 +378,8 @@ class Capture:
         page's locate looks: the xArm's D405 stands 48 deg off the pen, so a straight-down view tilts the pen past
         its wrist's reach and joint 7's window, and no straight-down view of the forearm18 tile was reachable
         (2026-11-09); the oblique ones all were, 45-50 deg off it at 0.22-0.26 m."""
-        from tatbot_session import inspect as ins
-        from tatbot_session.ready import solve_ik
+        from tatbot_calib import inspect as ins
+        from tatbot_calib.ready import solve_ik
 
         for i, (distance, xy) in enumerate(TILE_VIEWS):
             side = float(base_from_tile[1, 3])
@@ -427,7 +391,7 @@ class Capture:
             if aimed is None:
                 self.cal.say(f"holder{i:02d}: no reachable view {distance:.2f} m over {xy}")
                 continue
-            self.hold(f"holder{i:02d}", "holder", self.kin.fk(aimed[0]))
+            self.hold(f"holder{i:02d}", "holder", self.cal.kin.fk(aimed[0]))
 
 
 def d555_reads(image, tile) -> dict:
@@ -479,16 +443,16 @@ def corner_depths(depth_m, corners, half: int = 3) -> np.ndarray:
     return out
 
 
-def wrist_cloud(depth_raw, meta: dict, base_from_depth: np.ndarray, seed: int) -> np.ndarray:
-    """A hold's depth (NEAR_M-FAR_M) as CLOUD_POINTS points in the base."""
-    di = meta["intrinsics"]
+def wrist_cloud(depth_raw, meta: dict, base_from_camera: np.ndarray, seed: int) -> np.ndarray:
+    """A hold's depth (NEAR_M-FAR_M) as CLOUD_POINTS points in the base, through the colour camera's place."""
+    from tatbot_calib import gauge
+
     d = np.asarray(depth_raw, np.float32) * float(meta["depth_units_m"])
     v, u = np.nonzero((d > NEAR_M) & (d < FAR_M))
     pick = np.random.default_rng(seed).choice(len(v), min(len(v), CLOUD_POINTS), replace=False)
     v, u = v[pick], u[pick]
-    z = d[v, u]
-    points = np.stack([(u - di["ppx"]) / di["fx"] * z, (v - di["ppy"]) / di["fy"] * z, z], axis=1)
-    return points @ base_from_depth[:3, :3].T + base_from_depth[:3, 3]
+    points = gauge.colour_points(meta, u, v, d[v, u])
+    return points @ base_from_camera[:3, :3].T + base_from_camera[:3, 3]
 
 
 def roof_tag_px(detector, image, tag_ids: tuple[int, ...] = ()) -> np.ndarray | None:
@@ -505,7 +469,7 @@ def page_targets(tile, corners: dict, world_from_page, sigma_m: float, k, dist) 
     w_t = np.asarray(world_from_page, float) @ np.diag([1.0, -1.0, -1.0, 1.0])   # the target frame: y and z turned
     sigma_px = max(1.0, sigma_m * k[0, 0] / float(w_t[2, 3])) * math.sqrt(len(corners))
     return [Target("holder", f"page {i}", corners[i],
-                   project((w_t[:3, :3] @ holder_tile.target_corners(tile, i).T).T + w_t[:3, 3], k, dist), sigma_px)
+                   geometry.project((w_t[:3, :3] @ holder_tile.target_corners(tile, i).T).T + w_t[:3, 3], k, dist), sigma_px)
             for i in sorted(corners)]
 
 
@@ -552,7 +516,7 @@ def targets_from(capture: Capture, prior_tag, static_image, d555: dict, meta, pa
     else:
         per_view, targets = np.zeros(0), []
     tile, said = tile_targets(capture, d555, meta, page)
-    clouds = [(h["region"], wrist_cloud(h["depth_raw"], meta, capture.depth_pose(h["q"]), n))
+    clouds = [(h["region"], wrist_cloud(h["depth_raw"], meta, capture.camera_pose(h["q"]), n))
               for n, h in enumerate(capture.holds)]
     return targets + tile, clouds, {"roof_tag_views": len(roof), "roof_tag_px": per_view.round(2).tolist(), **said}
 
@@ -594,7 +558,7 @@ def measured_mount(cal, tool_id: str) -> dict | None:
 def placed_station(cal, fix: station.StationFix, tool_id: str, urdf: Path) -> station.StationFix | None:
     """The fix placed by the touch, or None when the views must use the overhead fix."""
     try:
-        touch = station.load_touch(cal.arm)
+        touch = square.load_touch(cal)
         palette = station.touched_palette(touch, fix, tool_id=tool_id, tcp_m=cal.tip0, palette_urdf=urdf,
                                           joint_offsets=station.joint_offsets(cal.repo, cal.arm),
                                           same_body=station.same_machine(cal.repo, touch.tool_id, tool_id),
@@ -676,8 +640,8 @@ def run(args) -> int:
     from tatbot_bridge import capture as overhead
     from tatbot_description import repo_root, robot_description
     from tatbot_motion import Kinematics, load_motion
-    from tatbot_session import inspect as ins
 
+    from tatbot_calib import inspect as ins
     from tatbot_calib.tool import ToolRefusedError, fitted_tool
 
     repo = repo_root(None)
@@ -692,13 +656,16 @@ def run(args) -> int:
     from fiducials import load_inventory, tag_model_corners
     from fiducials.detector import DetectorConfig, FiducialDetector
 
-    fix = program.opening_fix(args)
+    try:
+        fix = program.opening_fix(args)
+    except station.StaleStationError as error:
+        return program.refuse(error)
     spec = getattr(args, "tile", None) or ""
     tile = load_holder_tile(spec)
     if tile is None:
         print(json.dumps({"ok": False, "message": f"no fiducial holder tile {spec!r} found"}))
         return 3
-    kin = Kinematics(robot_description(None, arms=(args.arm,)), args.arm)
+    kin, fix = square.to_palette(Kinematics(robot_description(None, arms=(args.arm,)), args.arm), fix)
     run_log = tatbot_runlog.init(program.WORKFLOW, meta={"arm": args.arm, "method": "overhead", "station": args.station,
                                                          "tile": spec},
                                  attach_logging=False, argv=["tatbot_calib", "overhead"])
@@ -740,8 +707,9 @@ def run(args) -> int:
         else:
             capture.from_rest()
             capture.holder(base_from_tile)
-        targets, clouds, said = targets_from(capture, prior_tag, shot["image"], reads, camera.depth_metadata, seen)
+        targets, clouds, said = targets_from(capture, square.in_base(kin, prior_tag), shot["image"], reads, camera.depth_metadata, seen)
         cal.say("captured: " + json.dumps(said))
+        touched, fix = (record and square.record_in_base(kin, record) for record in (touched, fix))
         code = write(cal, installed, targets, clouds, shot, (k, dist), said, touched, fix, args.adopt)
     except RuntimeError as error:
         cal.say(f"stopped: {error}")

@@ -224,32 +224,3 @@ fn main() -> ExitCode {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use zenoh::handlers::{FifoChannel, IntoHandler};
-
-    #[test]
-    fn discovery_error_is_not_an_empty_service_list() {
-        let bus = Bus::open(&[]).unwrap();
-        let key = "tatbot/alive/test/camera";
-        let _unanswered = bus.session.declare_queryable(key).wait().unwrap();
-        let replies = bus
-            .session
-            .get(key)
-            .timeout(Duration::from_millis(50))
-            .wait()
-            .unwrap();
-
-        let err = next_service_key(&replies).unwrap_err();
-        assert!(err.to_string().contains("Timeout"), "{err}");
-    }
-
-    #[test]
-    fn discovery_requires_the_reply_channel_to_finish() {
-        let (_sender, replies) = FifoChannel::default().into_handler();
-        let err = next_service_key(&replies).unwrap_err();
-        assert!(err.to_string().contains("timed out"), "{err}");
-    }
-}

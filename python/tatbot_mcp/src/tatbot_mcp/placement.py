@@ -13,7 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from tatbot_mcp.scan_sites import site_words
+from tatbot_mcp.models import PlaceResult, SpotResult
+from tatbot_mcp.scan_sites import is_practice, site_words
 
 QUIET_SCALE = 1.25
 MARGIN_MM = 2.0
@@ -75,12 +76,44 @@ def is_head_site(site: str | None) -> bool:
 
 def not_drawn_on(site: str | None) -> str | None:
     """Why nothing is drawn on this site, in plain words: it is in the catalog for its scan alone, and no drawing has
-    been laid out for it. None when the site can be drawn on."""
+    been laid out for it. None when the site can be drawn on. The practice block is no part of a body, and is drawn on
+    as any practice skin is: in the middle of the stickers on it."""
+    from tatbot_mcp.ui.places import body_site
     from tatbot_mcp.ui.scene import SITE_PRESETS
 
-    if not SITE_PRESETS.get(site or "", {}).get("scan_only"):
+    body = body_site(site) if site else site
+    if not site or (not SITE_PRESETS[body].get("scan_only") if body else is_practice(site)):
         return None
-    return f"The {site_words(site)} is set up for ultrasound scans only, not for drawing. Open View, then Site, and choose another place."
+    return (f"The {site_words(site)} is set up for ultrasound scans only, not for drawing. "
+            "Where should the drawing go instead?")
+
+
+def drawing_places() -> tuple[str, ...]:
+    """Every place a drawing can go: the parts of a person laid out for one, then the practice parts."""
+    from tatbot_mcp.ui.places import choices
+
+    return tuple(place for place in choices() if not_drawn_on(place) is None)
+
+
+def choose_place(said: str) -> PlaceResult:
+    """The place a drawing is to go, by its id or as a person says it ("silicone arm"), or what there is to choose from."""
+    from tatbot_mcp.ui.places import body_site, works_on
+
+    offered = drawing_places()
+    words = said.strip().lower().removeprefix("the ")
+    place = words if words in offered else next((p for p in offered if site_words(p) == words), None)
+    if place is None:
+        return PlaceResult(ok=False, place=said, exit_code=2,
+                           message=f"No drawing goes on {said!r}. It can go on the {', '.join(map(site_words, offered))}.")
+    return PlaceResult(place=place, body_site=body_site(place), works_on=works_on(place),
+                       message=f"Drawings go on the {site_words(place)} now, and the screen shows it.")
+
+
+def at_spot(chosen: PlaceResult, spot: SpotResult) -> PlaceResult:
+    """The place chosen, with what came of the spot asked for on it."""
+    if not spot.ok:
+        return chosen.model_copy(update={"ok": False, "message": spot.message, "exit_code": spot.exit_code})
+    return chosen.model_copy(update={"spot": spot.spot, "message": " ".join(filter(None, (chosen.message, spot.message)))})
 
 
 def design_extent(design_dir: Path) -> tuple[float, float]:
@@ -294,6 +327,8 @@ def layout_from_mapping(data: Mapping[str, Any] | None) -> dict[str, Any] | None
         "patches": data.get("patches"),
         "ends": data.get("ends"),
         "site": data.get("site"),
+        "lies_deg": data.get("lies_deg"),
+        "wrist": data.get("wrist"),
     }
 
 
@@ -330,9 +365,10 @@ def read_layout_file(path: Path | None, site: str | None) -> dict[str, Any] | No
     return layout_from_mapping(data) or layout_from_constellation_record(data)
 
 
-def save_limb_layout(path: Path, limb: Mapping[str, Any]) -> None:
-    """Keep the limb watch's stickers for `read_layout_file`, written whole: the robot's daemon reads it."""
-    kept = {key: limb.get(key) for key in ("site", "patches", "ends", "layout")}
+def save_limb_layout(path: Path, limb: Mapping[str, Any], wrist: Sequence[int] = ()) -> None:
+    """Keep the limb watch's stickers for `read_layout_file`, written whole: the robot's daemon reads it. `wrist` are
+    those of the end the 3D limb shows as the wrist."""
+    kept = {**{key: limb.get(key) for key in ("site", "patches", "ends", "layout", "lies_deg")}, "wrist": list(wrist)}
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(kept) + "\n", encoding="utf-8")
     tmp.replace(path)

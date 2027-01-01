@@ -3,8 +3,8 @@
 A façade over the launchers and tools in this repo. It adds a noun-verb
 grammar, safety tiers, node routing, ``--dry-run``/``--explain``/``--json``
 and a machine-readable schema; every hardware verb ``exec``s its launcher,
-so the launcher runs exactly as it does when called by path. The CLI's own
-e-stop override gate lives in ``gates.py``.
+so the launcher runs exactly as it does when called by path. Both launchers reject
+e-stop override flags on motion commands before routing.
 
 Standard library only, Python >= 3.10 (the oldest system interpreter in the fleet).
 """

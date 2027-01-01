@@ -92,15 +92,13 @@ install(DIRECTORY include/ DESTINATION include/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
-  ament_add_gtest(test_names test/test_names.cpp)
-  target_include_directories(test_names PRIVATE include)
-  foreach(t test_hw_core test_hw_estop test_hw_plugin)
+  foreach(t test_hw_core test_hw_estop test_hw_lock test_hw_plugin)
     ament_add_gtest(${t} test/${t}.cpp TIMEOUT 120)
     target_link_libraries(${t} ${PROJECT_NAME} util)
   endforeach()
   if(TATBOT_SIM_BACKEND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/test_hw_sim.cpp")
-    ament_add_gtest(test_hw_sim test/test_hw_sim.cpp TIMEOUT 120 SKIP_LINKING_MAIN_LIBRARIES)   # main: its router
-    target_link_libraries(test_hw_sim ${PROJECT_NAME} ${rosgraph_msgs_TARGETS} gtest)
+    ament_add_gtest(test_hw_sim test/test_hw_sim.cpp TIMEOUT 60)
+    target_include_directories(test_hw_sim PRIVATE include)
     target_compile_definitions(test_hw_sim PRIVATE
       SIM_WIRE_GOLDEN="${CMAKE_CURRENT_SOURCE_DIR}/test/sim_wire_golden.bin")
   endif()
@@ -110,7 +108,7 @@ if(BUILD_TESTING)
   ament_add_gtest(test_hw_relay test/test_hw_relay.cpp TIMEOUT 120)
   target_link_libraries(test_hw_relay ${PROJECT_NAME} util)
   target_compile_definitions(test_hw_relay PRIVATE
-    RELAY_SCRIPT="${CMAKE_CURRENT_SOURCE_DIR}/../tatbot_estop_relay/tatbot_estop_relay.py")
+    RELAY_SCRIPT="${CMAKE_CURRENT_SOURCE_DIR}/../tatbot_estop_relay/test/tatbot_estop_relay.py")
 endif()
 
 ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)

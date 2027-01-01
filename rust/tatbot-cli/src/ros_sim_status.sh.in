@@ -1,0 +1,41 @@
+
+cd {root} 2>/dev/null || {{ echo "missing=1"; exit 0; }}
+echo "root={root_arg}"
+echo "revision=$(head -1 repo/REVISION 2>/dev/null)"
+echo "registration_watch=$(cat registration-watch.json 2>/dev/null)"
+echo "dirty=$(sed -n 2p repo/REVISION 2>/dev/null | cut -d= -f2)"
+echo "args=$(sed -n 's/^TATBOT_ROS_ARGS=//p' stack.env 2>/dev/null)"
+echo "effective=$(sed -n 's/^TATBOT_ROS_EFFECTIVE=//p' stack.env 2>/dev/null)"
+_pids=$({unit_up_pids})
+_up=$?
+if [ "$_up" -eq 0 ]; then
+  echo "unit:{unit_name}=active"
+  echo "stack_pids=$_pids"
+  _btime=""
+  if [ -r /proc/stat ]; then
+    while IFS=' ' read -r _k _v _; do
+      if [ "$_k" = btime ]; then _btime=$_v; break; fi
+    done < /proc/stat
+  fi
+  echo "proc_btime=$_btime"
+  echo "proc_hz=$(getconf CLK_TCK 2>/dev/null)"
+elif [ "$_up" -eq 1 ] && [ "$_pids" = "down" ]; then
+  echo "unit:{unit_name}=inactive"
+  echo "stack_pids=down"
+else
+  echo "unit:{unit_name}=active"
+  echo "stack_pids=unknown"
+  _up=0
+fi
+newest=$(ls -1 "${{TATBOT_LOG_ROOT:-$HOME/tatbot-logs}}"/ros-draw 2>/dev/null | grep '^2' | tail -1); echo "newest_run=$newest"
+echo "turn=$(cat "{turn_file}" 2>/dev/null)"; echo "now_s=$(date +%s)"
+echo "probe_wifi=$(nmcli -t -f NAME,STATE connection show 2>/dev/null | sed -n 's/^tatbot-probe:$/off/p; s/^tatbot-probe:\(..*\)$/\1/p' | head -1)"
+if [ "$_up" -eq 0 ]; then
+  _meta="logs/ros-stack/latest/meta.json"
+  if [ -f "$_meta" ] && [ -r "$_meta" ]; then
+    printf 'stack_meta=%s\n' "$(head -c 131072 -- "$_meta" | tr '\r\n' '  ')"
+  fi
+  if [ -f env.sh ]; then
+    {client_status}
+  fi
+fi

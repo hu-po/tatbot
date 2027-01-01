@@ -6,16 +6,17 @@
 <title>Scan Report</title>
 <style>
 /* Written by ros/tatbot_bringup/scripts/scan_report.py (`tatbot ros scan-report`), and shown by the kiosk's History
-   button. Laid out for the kiosk's portrait touchscreen: the verdict, the 3D scene, one 2D view, the timeline, all on
+   button. Laid out for the kiosk's tablet held upright: the verdict, the 3D scene, one 2D view, the timeline, all on
    one screen. A wide window puts the two views side by side. */
 :root {
   color-scheme: dark;
-  --bg: #07090e; --panel: #0d121a; --raised: #141b26; --line: #2d3b50;
-  --fg: #eef2f8; --muted: #9aa7b9; --contact: #c7b4fb; --good: #22c55e; --weak: #f59e0b; --bone: #ffb020;
-  --muscle: #5ad278; --vessel: #ddd1fd;
-  --draw: #e0a63a; --move: #3a4b55; --stop: #ef4444;
-  --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  --bg: #0c1016; --panel: #141a23; --raised: #1c2431; --line: rgba(226, 234, 248, 0.14);
+  --fg: #f4f2ec; --muted: #97a1b2; --contact: #c7b4fb; --good: #58d5c9; --weak: #f59e0b; --bone: #ffb020;
+  --muscle: #58d5c9; --vessel: #ddd1fd;
+  --draw: #f59e0b; --move: #6f7a8b; --stop: #ef4444;
+  --display: "Manrope", "Inter", system-ui, -apple-system, sans-serif;
+  --sans: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 [hidden] { display: none !important; }
@@ -31,7 +32,7 @@ main {
   main { min-height: 560px; grid-template: "head head" auto "scene flat" minmax(0, 1fr) "time time" auto / minmax(0, 1.4fr) minmax(0, 1fr); }
 }
 header { grid-area: head; max-height: 42vh; overflow: auto; }
-#verdict { margin: 0; font-size: 22px; line-height: 1.25; font-weight: 600; text-wrap: balance; }
+#verdict { margin: 0; font-family: var(--display); font-size: 22px; line-height: 1.25; font-weight: 700; letter-spacing: -0.025em; text-wrap: balance; }
 #verdict::before { content: ""; display: inline-block; width: 14px; height: 14px; margin-right: 10px; border-radius: 50%; background: var(--muted); }
 #verdict[data-grade="good"]::before { background: var(--good); }
 #verdict[data-grade="weak"]::before { background: var(--weak); }
@@ -138,7 +139,7 @@ $("verdict").textContent = sim + S.verdict.text; $("verdict").dataset.grade = S.
 $("facts").textContent = [D.started && new Date(D.started).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }),
   trial ? (trial.delta ? "Score changes by plane " + trial.delta.map(d => (d > 0 ? "+" : "") + d.toFixed(2)).join(" / ") : "No paired score")
     : `${Math.round(S.coupled_s)} s of contact in ${Math.round(S.seconds)} s`, S.area_cm2 && `${S.area_cm2} cm² scanned`, S.block && S.block.text,
-  trial ? (trial.diameter_mm || 5) + " mm tube at " + S.strategy.target_mm + " mm" : S.bone_frames ? `bone in ${S.bone_frames} pictures` : "no bone found"].filter(Boolean).join(" · ");
+  trial ? (trial.diameter_mm || 5) + " mm tube at " + S.strategy.target_mm + " mm" : D.body?.site === "block" ? "practice block" : S.bone_frames ? `bone in ${S.bone_frames} pictures` : "no bone found"].filter(Boolean).join(" · ");
 for (const [k, v] of [["Run", D.run_id], ["Probe", `${D.tool || "unknown"}, ${D.head.kind} head, ${D.head.depth_mm.toFixed(0)} mm deep${D.pad_mm ? `, on a ${D.pad_mm} mm gel pad` : ""}`],
   ["Pictures", `${S.frames.toLocaleString()} recorded, ${N.toLocaleString()} here, ${S.coupled_frames.toLocaleString()} in contact`],
   ["Most lines at once", `${S.peak_lines} of ${S.lines}`],
@@ -248,11 +249,11 @@ function drawLabels(marks) {
   for (const m of marks) {
     const box = placePill(m.text, m.x, m.z, placed, avoid), tint = colour(KIND_COLOUR[m.kind] || "--fg");
     placed.push(box);
-    ink.strokeStyle = tint; ink.fillStyle = "#0c0c10"; ink.lineWidth = 1.5;
+    ink.strokeStyle = tint; ink.fillStyle = "#0c1016"; ink.lineWidth = 1.5;
     ink.beginPath(); ink.moveTo(m.x, m.z); ink.lineTo(box[3] <= m.x ? box[3] : box[1], (box[0] + box[2]) / 2); ink.stroke();
     ink.fillRect(box[1], box[0], box[3] - box[1], box[2] - box[0]);
     ink.strokeRect(box[1] + 0.5, box[0] + 0.5, box[3] - box[1] - 1, box[2] - box[0] - 1);
-    ink.fillStyle = "#f5f5f5"; ink.fillText(m.text, box[1] + 6, box[0] + 13);
+    ink.fillStyle = "#f4f2ec"; ink.fillText(m.text, box[1] + 6, box[0] + 13);
   }
 }
 function setMode(m) {
@@ -270,7 +271,7 @@ tap($("labels"), () => { labelsOn = !labelsOn; $("labels").setAttribute("aria-pr
 async function makeWorld() {
   const THREE = await import("three"), { OrbitControls } = await import("three/addons/controls/OrbitControls.js");
   const canvas = $("view"), renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
-  renderer.setPixelRatio(Math.min(devicePixelRatio, 2)); renderer.setClearColor(0x0d121a, 1);
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2)); renderer.setClearColor(0x080b10, 1);
   const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(38, 1, 1, 5000), controls = new OrbitControls(camera, canvas);
   camera.up.set(0, 0, 1); controls.enableDamping = true;
   const depth = D.head.depth_mm, line = c => new THREE.LineBasicMaterial({ color: c });
@@ -306,13 +307,13 @@ async function makeWorld() {
   const bones = R.flatMap(r => r.bone3d.flatMap(s => { const out = []; for (let k = 0; k + 5 < s.length; k += 3) out.push(...s.slice(k, k + 6)); return out; }));
   layer("Limb", limb); layer("Echoes", echo);
   layer("Bone", bones.length ? new THREE.LineSegments(geometry(new Float32Array(bones)), line(0xffb020)) : null);
-  layer("Path", new THREE.Line(geometry(new Float32Array(R.flatMap(r => r.face))), line(0x4b6472)));
+  layer("Path", new THREE.Line(geometry(new Float32Array(R.flatMap(r => r.face))), line(0x6f7a8b)));
   const texture = new THREE.CanvasTexture(plane); texture.colorSpace = THREE.SRGBColorSpace;
   const quad = geometry(new Float32Array(12)); quad.setAttribute("uv", new THREE.BufferAttribute(new Float32Array([0, 1, 1, 1, 1, 0, 0, 0]), 2)); quad.setIndex([0, 1, 2, 0, 2, 3]);
   layer("Plane", new THREE.Mesh(quad, new THREE.MeshBasicMaterial({ map: texture, transparent: true, blending: THREE.AdditiveBlending, side: THREE.DoubleSide, depthWrite: false })));
   const beam = new THREE.Line(geometry(new Float32Array(6)), line(0xc7b4fb)); scene.add(beam);
   const face = new THREE.Mesh(new THREE.SphereGeometry(2, 16, 12), new THREE.MeshBasicMaterial({ color: 0xc7b4fb })); scene.add(face);
-  const grid = new THREE.GridHelper(200, 20, 0x2d3b50, 0x1e2837); grid.rotation.x = Math.PI / 2; grid.position.z = -depth - 5; scene.add(grid);
+  const grid = new THREE.GridHelper(200, 20, 0x263143, 0x18202c); grid.rotation.x = Math.PI / 2; grid.position.z = -depth - 5; scene.add(grid);
   const center = () => {
     const half = THREE.MathUtils.degToRad(camera.fov / 2), narrow = Math.min(half, Math.atan(Math.tan(half) * camera.aspect));
     controls.target.set(0, 0, -depth / 2);

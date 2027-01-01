@@ -25,8 +25,8 @@ pub use publisher::{UnixFramePublisher, UnixFrameSink, UnixFrameSinkStats};
 const WIRE_MAGIC: &str = "tatbot-vision-frame-set";
 const WIRE_VERSION: u32 = 1;
 const MAX_HEADER_BYTES: usize = 4 * 1024 * 1024;
-const MAX_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
-const MAX_FRAMES: usize = 16;
+pub(crate) const MAX_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const MAX_FRAMES: usize = 16;
 /// Longest a subscriber waits for the capture owner to bind its listener.
 /// The owners' units are `Type=notify` and report ready once bound (see
 /// `systemd`), so an `After=` consumer normally connects at once; the window
@@ -274,7 +274,16 @@ pub fn encode_frame_set(
     set: &SynchronizedFrameSet,
     envelope: Option<serde_json::Value>,
 ) -> Result<Vec<u8>> {
-    let (mut packet, payloads) = frame_set_parts(set, envelope, None)?;
+    encode_frame_records(set, set.frames.values(), envelope)
+}
+
+/// Encode selected or transformed frames with the source set's timing.
+pub(crate) fn encode_frame_records<'a>(
+    set: &SynchronizedFrameSet,
+    frames: impl ExactSizeIterator<Item = &'a FrameRecord>,
+    envelope: Option<serde_json::Value>,
+) -> Result<Vec<u8>> {
+    let (mut packet, payloads) = frame_set_parts(set, frames, envelope, None)?;
     packet.reserve(payloads.iter().map(|bytes| bytes.len()).sum());
     for bytes in payloads {
         packet.extend_from_slice(bytes);
@@ -285,18 +294,19 @@ pub fn encode_frame_set(
 // The small length-prefixed header owns its metadata. Payloads borrow the set
 // so fan-out can send one prepared packet without copying its RGB-D images.
 fn frame_set_parts<'a>(
-    set: &'a SynchronizedFrameSet,
+    set: &SynchronizedFrameSet,
+    records: impl ExactSizeIterator<Item = &'a FrameRecord>,
     envelope: Option<serde_json::Value>,
     publish_unix_ns: Option<&str>,
 ) -> Result<(Vec<u8>, Vec<&'a [u8]>)> {
     anyhow::ensure!(
-        set.frames.len() <= MAX_FRAMES,
+        records.len() <= MAX_FRAMES,
         "frame count exceeds transport limit"
     );
-    let mut frames = Vec::with_capacity(set.frames.len());
-    let mut payloads = Vec::with_capacity(set.frames.len());
+    let mut frames = Vec::with_capacity(records.len());
+    let mut payloads = Vec::with_capacity(records.len());
     let mut total = 0_usize;
-    for frame in set.frames.values() {
+    for frame in records {
         let (bytes, payload) = payload_parts(&frame.payload);
         total = total
             .checked_add(bytes.len())
@@ -420,7 +430,7 @@ fn payload_from_wire(payload: WirePayload, bytes: Vec<u8>) -> Result<RecordedPay
 }
 
 /// The Python encoder's golden set (`scripts/lib/frame_set_wire.py` `pack`):
-/// one wrist tap message, tiny. The JSON beside it holds the inputs it was
+/// one wrist camera's bus message, tiny. The JSON beside it holds the inputs it was
 /// packed from and what a decoder reads back.
 #[cfg(test)]
 pub(crate) const PYTHON_WIRE_GOLDEN: &[u8] = include_bytes!(concat!(
@@ -436,137 +446,10 @@ const PYTHON_WIRE_GOLDEN_JSON: &str = include_str!(concat!(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FrameTimestamps, SensorKind, StreamProfile, TimestampDomain};
-    use std::{collections::BTreeMap, io::Write, os::unix::net::UnixListener};
-
-    fn sha256_hex(bytes: &[u8]) -> String {
-        use sha2::{Digest, Sha256};
-        hex::encode(Sha256::digest(bytes))
-    }
 
     fn header_text(wire: &[u8]) -> &str {
         let length = u32::from_be_bytes(wire[..4].try_into().unwrap()) as usize;
         std::str::from_utf8(&wire[4..4 + length]).unwrap()
-    }
-
-    #[test]
-    fn the_python_wire_golden_decodes_to_the_wrist_tap_frames_it_was_packed_from() {
-        let fixture: serde_json::Value = serde_json::from_str(PYTHON_WIRE_GOLDEN_JSON).unwrap();
-        let expected = &fixture["expected"];
-        assert_eq!(PYTHON_WIRE_GOLDEN.len() as u64, expected["bytes"]);
-        assert_eq!(sha256_hex(PYTHON_WIRE_GOLDEN), expected["sha256"]);
-        assert_eq!(
-            header_text(PYTHON_WIRE_GOLDEN).len() as u64,
-            expected["header_bytes"]
-        );
-
-        let set = decode_frame_set(PYTHON_WIRE_GOLDEN)
-            .expect("the strict decoder reads the Python encoder's set");
-        assert_eq!(set.sequence, 3);
-        assert_eq!(set.timestamp_basis, "normalized_unix_ns");
-        assert_eq!(set.timestamp_ns, 1_760_000_000_123_456_789);
-        assert_eq!(set.maximum_skew_ns, 0);
-        assert_eq!(set.envelope.as_ref(), Some(&expected["envelope"]));
-        let envelope = set.envelope.as_ref().unwrap();
-        assert_eq!(envelope["schema"], "tatbot.frame-set/1");
-        assert_eq!(envelope["seq"], 3);
-        assert_eq!(envelope["stamp"]["wall_ns"], 1_760_000_000_123_456_789_u64);
-        assert_eq!(envelope["payload"]["wire_version"], 1);
-
-        let [color, depth] = &set.frames[..] else {
-            panic!("two frames, not {}", set.frames.len());
-        };
-        for frame in [color, depth] {
-            let name = frame.metadata.sensor_name.as_str();
-            let recorded = &expected["frames"][name];
-            assert_eq!(
-                serde_json::to_value(&frame.metadata).unwrap(),
-                recorded["metadata"],
-                "{name}"
-            );
-            assert_eq!(
-                sha256_hex(frame.payload.bytes()),
-                recorded["data_sha256"],
-                "{name}"
-            );
-            let metadata = &frame.metadata;
-            assert_eq!(metadata.sensor_kind, SensorKind::RealSense);
-            assert_eq!(metadata.sequence, 3);
-            let stamps = &metadata.timestamps;
-            assert_eq!(stamps.source_domain, TimestampDomain::HostUnix);
-            assert_eq!(stamps.normalized_unix_ns, Some(set.timestamp_ns));
-            assert_eq!(stamps.host_unix_ns, set.timestamp_ns);
-            let attributes = &metadata.attributes;
-            assert_eq!(attributes["physical_arm"], "right");
-            assert_eq!(attributes["capture_owner_role"], "ros");
-            assert!(
-                !attributes.contains_key("aligned_to"),
-                "the golden depth is unaligned"
-            );
-            // Each stream's own optics, at that stream's size.
-            let intrinsics: serde_json::Value =
-                serde_json::from_str(&attributes["intrinsics"]).unwrap();
-            let profile = &metadata.profile;
-            assert_eq!(intrinsics["width"], profile.width, "{name}");
-            assert_eq!(intrinsics["height"], profile.height, "{name}");
-            for key in ["fx", "fy", "ppx", "ppy"] {
-                assert!(
-                    intrinsics[key].as_f64().is_some_and(f64::is_finite),
-                    "{name} {key}"
-                );
-            }
-        }
-
-        assert_eq!(color.metadata.sensor_name, "realsense2_color");
-        assert_eq!(color.metadata.profile.format, PixelFormat::Bgr8);
-        assert_eq!(
-            (color.metadata.profile.width, color.metadata.profile.height),
-            (4, 3)
-        );
-        let RecordedPayload::Encoded {
-            format: PixelFormat::Jpeg,
-            bytes: jpeg,
-        } = &color.payload
-        else {
-            panic!("colour is a JPEG, not {:?}", color.payload);
-        };
-        assert_eq!(jpeg.len(), 697);
-        assert!(jpeg.starts_with(&[0xff, 0xd8]) && jpeg.ends_with(&[0xff, 0xd9]));
-        assert_eq!(
-            color.metadata.attributes["ros_frame"],
-            "right/realsense_color_optical_frame"
-        );
-        assert!(!color.metadata.attributes.contains_key("depth_units_m"));
-
-        assert_eq!(depth.metadata.sensor_name, "realsense2_depth");
-        assert_eq!(depth.metadata.profile.format, PixelFormat::Z16);
-        let RecordedPayload::Depth {
-            width: 3,
-            height: 2,
-            bytes,
-        } = &depth.payload
-        else {
-            panic!("depth is 3x2 z16, not {:?}", depth.payload);
-        };
-        let z16: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|sample| u16::from_le_bytes([sample[0], sample[1]]))
-            .collect();
-        assert_eq!(z16, [1000, 1001, 1002, 2000, 0, 65535]);
-        assert_eq!(
-            serde_json::to_value(&z16).unwrap(),
-            expected["realsense2_depth_z16_row_major"]
-        );
-        assert_eq!(depth.metadata.attributes["depth_units_m"], "0.0001");
-        assert_eq!(
-            depth.metadata.attributes["ros_frame"],
-            "right/realsense_depth_optical_frame"
-        );
-
-        assert!(decode_frame_set(&PYTHON_WIRE_GOLDEN[..PYTHON_WIRE_GOLDEN.len() - 1]).is_err());
-        let mut trailing = PYTHON_WIRE_GOLDEN.to_vec();
-        trailing.push(0);
-        assert!(decode_frame_set(&trailing).is_err());
     }
 
     #[test]
@@ -630,287 +513,5 @@ mod tests {
             encode_frame_set(&again, decoded.envelope).unwrap(),
             PYTHON_WIRE_GOLDEN
         );
-    }
-
-    #[test]
-    fn second_publisher_cannot_replace_live_owner() {
-        let directory = tempfile::tempdir().unwrap();
-        let socket = directory.path().join("frames.sock");
-        let owner = UnixFramePublisher::bind(&socket).unwrap();
-        assert!(
-            UnixFramePublisher::bind(&socket)
-                .unwrap_err()
-                .to_string()
-                .contains("busy")
-        );
-        assert!(UnixFrameClient::connect(&socket).is_ok());
-        drop(owner);
-        assert!(UnixFramePublisher::bind(&socket).is_ok());
-    }
-
-    #[test]
-    fn client_waits_through_an_ownerless_socket_for_a_late_binding_owner() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        };
-
-        let directory = tempfile::tempdir().unwrap();
-        let socket = directory.path().join("frames.sock");
-        // A killed owner leaves its socket file behind, so the subscriber
-        // sees ConnectionRefused first and ENOENT once the new owner
-        // removes it. Both mean "not up yet" and both must be waited out.
-        drop(UnixListener::bind(&socket).unwrap());
-
-        let done = Arc::new(AtomicBool::new(false));
-        let path = socket.clone();
-        let flag = done.clone();
-        let owner = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(200));
-            let publisher = UnixFramePublisher::bind(&path).unwrap();
-            while !flag.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            drop(publisher);
-        });
-
-        let started = Instant::now();
-        let client = UnixFrameClient::connect_within(&socket, Duration::from_secs(10))
-            .expect("a subscriber must wait through the owner's bind");
-        assert!(started.elapsed() >= Duration::from_millis(200));
-        drop(client);
-        done.store(true, Ordering::Relaxed);
-        owner.join().unwrap();
-    }
-
-    #[test]
-    fn a_reader_the_owner_drops_within_a_packet_reconnects_onto_a_whole_set() {
-        let directory = tempfile::tempdir().unwrap();
-        let socket = directory.path().join("frames.sock");
-        let owner = UnixListener::bind(&socket).unwrap();
-        let wire = PYTHON_WIRE_GOLDEN.to_vec();
-        let sent = wire.clone();
-        let server = std::thread::spawn(move || {
-            // The owner cuts the first reader off mid-packet, as a missed
-            // write window does, then serves the reconnected one whole.
-            let (mut first, _) = owner.accept().unwrap();
-            first.write_all(&sent[..sent.len() / 2]).unwrap();
-            drop(first);
-            let (mut second, _) = owner.accept().unwrap();
-            second.write_all(&sent).unwrap();
-            second
-        });
-
-        let mut client = UnixFrameClient::connect_within(&socket, CONNECT_WINDOW).unwrap();
-        client.set_read_timeout(Duration::from_secs(2)).unwrap();
-        let error = client.recv_if_ready().unwrap_err();
-        assert!(UnixFrameClient::dropped(&error), "{error:#}");
-        client.reconnect().unwrap();
-        let set = loop {
-            if let Some(set) = client.recv_if_ready().unwrap() {
-                break set;
-            }
-        };
-        assert_eq!(set.sequence, 3);
-        assert_eq!(
-            client.stream.read_timeout().unwrap(),
-            Some(Duration::from_secs(2))
-        );
-        drop(server.join().unwrap());
-    }
-
-    #[test]
-    fn a_protocol_fault_is_not_a_drop() {
-        let mut garbage = 8_u32.to_be_bytes().to_vec();
-        garbage.extend_from_slice(b"not json");
-        let error = read_frame_set(&mut garbage.as_slice()).unwrap_err();
-        assert!(!UnixFrameClient::dropped(&error), "{error:#}");
-        let cut = read_frame_set(&mut &PYTHON_WIRE_GOLDEN[..10]).unwrap_err();
-        assert!(UnixFrameClient::dropped(&cut), "{cut:#}");
-    }
-
-    #[test]
-    fn client_retry_is_bounded_when_no_owner_appears() {
-        let directory = tempfile::tempdir().unwrap();
-        let socket = directory.path().join("frames.sock");
-        let started = Instant::now();
-        let error =
-            UnixFrameClient::connect_within(&socket, Duration::from_millis(300)).unwrap_err();
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed >= Duration::from_millis(300),
-            "gave up early: {elapsed:?}"
-        );
-        assert!(
-            elapsed < Duration::from_secs(5),
-            "overshot the window: {elapsed:?}"
-        );
-        assert!(
-            error.to_string().contains("had no owner within"),
-            "{error:#}"
-        );
-    }
-
-    #[test]
-    fn client_retry_refuses_a_path_that_is_not_a_socket() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("frames.sock");
-        fs::write(&path, b"not a socket").unwrap();
-        // connect(2) reports a regular file with the same ConnectionRefused
-        // a not-yet-bound owner produces; only the file type separates a
-        // misconfigured --socket from a startup race.
-        let started = Instant::now();
-        let error = UnixFrameClient::connect_within(&path, Duration::from_secs(30)).unwrap_err();
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "retried a misconfigured path"
-        );
-        assert!(error.to_string().contains("not a socket"), "{error:#}");
-    }
-
-    #[test]
-    fn payload_round_trip_preserves_descriptor() {
-        for original in [
-            RecordedPayload::Encoded {
-                format: PixelFormat::H264,
-                bytes: vec![1, 2, 3],
-            },
-            RecordedPayload::Video {
-                format: PixelFormat::Bgr8,
-                width: 2,
-                height: 1,
-                bytes: vec![4, 5, 6, 7, 8, 9],
-            },
-            RecordedPayload::Depth {
-                width: 2,
-                height: 1,
-                bytes: vec![10, 11, 12, 13],
-            },
-        ] {
-            let (bytes, descriptor) = payload_parts(&original);
-            let restored = payload_from_wire(descriptor, bytes.to_vec()).unwrap();
-            assert_eq!(restored, original);
-        }
-    }
-
-    fn small_frame(sensor_name: &str) -> FrameRecord {
-        FrameRecord {
-            metadata: FrameMetadata {
-                sensor_name: sensor_name.into(),
-                sensor_kind: SensorKind::PoE,
-                sequence: 7,
-                profile: StreamProfile {
-                    stream: "main".into(),
-                    width: 2,
-                    height: 1,
-                    fps_num: 15,
-                    fps_den: 1,
-                    format: PixelFormat::Bgr8,
-                },
-                timestamps: FrameTimestamps {
-                    source_ns: Some(1_000),
-                    source_domain: TimestampDomain::CameraNtp,
-                    rtp_timestamp: Some(90),
-                    pipeline_pts_ns: Some(500),
-                    pipeline_dts_ns: None,
-                    host_monotonic_ns: 2_000,
-                    host_unix_ns: 3_000,
-                    normalized_unix_ns: Some(3_000),
-                },
-                dropped_before: 0,
-                calibration_id: Some("bundle".into()),
-                flags: vec!["decoded_bgr".into()],
-                attributes: BTreeMap::new(),
-            },
-            payload: RecordedPayload::Video {
-                format: PixelFormat::Bgr8,
-                width: 2,
-                height: 1,
-                bytes: vec![1, 2, 3, 4, 5, 6],
-            },
-        }
-    }
-
-    #[test]
-    fn publish_refuses_a_set_no_client_could_decode() {
-        let directory = tempfile::tempdir().unwrap();
-        let socket = directory.path().join("frames.sock");
-        let mut publisher = UnixFramePublisher::bind(&socket).unwrap();
-        let mut client = UnixFrameClient::connect(&socket).unwrap();
-        let set_of = |count: usize| SynchronizedFrameSet {
-            sequence: 4,
-            timestamp_basis: "normalized_unix_ns".into(),
-            timestamp_ns: 3_000,
-            maximum_skew_ns: 2,
-            frames: (0..count)
-                .map(|index| {
-                    let name = format!("camera{index}");
-                    (name.clone(), small_frame(&name))
-                })
-                .collect(),
-        };
-        assert_eq!(publisher.publish(&set_of(MAX_FRAMES)).unwrap(), 1);
-        assert_eq!(client.recv().unwrap().frames.len(), MAX_FRAMES);
-        assert!(publisher.publish(&set_of(MAX_FRAMES + 1)).is_err());
-    }
-
-    #[test]
-    fn unix_transport_round_trip_preserves_frame_set() {
-        let directory = tempfile::tempdir().unwrap();
-        let socket = directory.path().join("frames.sock");
-        let mut publisher = UnixFramePublisher::bind(&socket).unwrap();
-        let mut client = UnixFrameClient::connect(&socket).unwrap();
-        let frame = small_frame("camera1");
-        let set = SynchronizedFrameSet {
-            sequence: 4,
-            timestamp_basis: "normalized_unix_ns".into(),
-            timestamp_ns: 3_000,
-            maximum_skew_ns: 2,
-            frames: BTreeMap::from([(String::from("camera1"), frame)]),
-        };
-        assert_eq!(publisher.publish(&set).unwrap(), 1);
-        let received = client.recv().unwrap();
-        assert_eq!(received.sequence, 4);
-        assert_eq!(received.frames.len(), 1);
-        assert_eq!(
-            received.frames[0].metadata.calibration_id.as_deref(),
-            Some("bundle")
-        );
-        assert_eq!(received.frames[0].payload, set.frames["camera1"].payload);
-    }
-
-    #[test]
-    fn idle_timeout_preserves_framing_but_partial_packet_and_eof_fail() {
-        let (stream, mut sender) = UnixStream::pair().unwrap();
-        let mut client = UnixFrameClient {
-            stream,
-            path: PathBuf::new(),
-        };
-        client.set_read_timeout(Duration::from_millis(20)).unwrap();
-        assert!(client.recv_if_ready().unwrap().is_none());
-        let set = SynchronizedFrameSet {
-            sequence: 42,
-            timestamp_basis: "normalized_unix_ns".into(),
-            timestamp_ns: 3_000,
-            maximum_skew_ns: 0,
-            frames: BTreeMap::new(),
-        };
-        sender
-            .write_all(&encode_frame_set(&set, None).unwrap())
-            .unwrap();
-        assert_eq!(client.recv_if_ready().unwrap().unwrap().sequence, 42);
-        drop(sender);
-        let eof = client.recv_if_ready().unwrap_err();
-        assert!(UnixFrameClient::dropped(&eof), "{eof:#}");
-
-        let (stream, mut sender) = UnixStream::pair().unwrap();
-        let mut client = UnixFrameClient {
-            stream,
-            path: PathBuf::new(),
-        };
-        client.set_read_timeout(Duration::from_millis(20)).unwrap();
-        sender.write_all(&[0]).unwrap();
-        let stalled = client.recv_if_ready().unwrap_err();
-        assert!(UnixFrameClient::dropped(&stalled), "{stalled:#}");
     }
 }

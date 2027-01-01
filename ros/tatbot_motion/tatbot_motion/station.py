@@ -13,8 +13,11 @@ from pathlib import Path
 
 import numpy as np
 from tatbot_contracts.convex_calibration import FIX_HEIGHT_M as FIX_HEIGHT_M
-from tatbot_description import same_machine  # noqa: F401  (callers ask station whether a touch carries)
+from tatbot_description import arm_model
+from tatbot_description import same_machine as same_machine  # callers ask station whether a touch carries
 from tatbot_description.transforms import rpy_matrix
+
+from tatbot_motion import _kernels
 
 SCHEMA = "tatbot.station-fix/1"
 
@@ -50,6 +53,18 @@ class StationFix:
         if holder is not None:
             holder[:3, 3] += pose[:3, 3] - np.asarray(self.base_from_palette, float)[:3, 3]
         return replace(self, base_from_palette=pose, ball=np.asarray(ball, float), rinse=holder)
+
+    def turned(self, transform) -> StationFix:
+        """This fix in another frame, `transform` <- the one it is in: every pose and point, and the two readings'
+        difference (range_check). The overhead camera's place in `detail` stays in the arm's base."""
+        transform = np.asarray(transform, float)
+        detail = dict(self.detail)
+        if check := detail.get("range_check"):
+            detail["range_check"] = {key: (transform[:3, :3] @ np.asarray(value, float)).tolist()
+                                     if key.endswith("_m") else value for key, value in check.items()}
+        return replace(self, base_from_palette=transform @ np.asarray(self.base_from_palette, float),
+                       ball=(transform @ np.append(np.asarray(self.ball, float), 1.0))[:3], detail=detail,
+                       rinse=None if self.rinse is None else transform @ np.asarray(self.rinse, float))
 
     @classmethod
     def from_dict(cls, data: dict) -> StationFix:
@@ -111,81 +126,56 @@ def nominal_ball(palette_urdf: Path) -> np.ndarray:
     raise ValueError(f"{palette_urdf}: no joint to palette_probe_ball")
 
 
-def inkcap_rims(palette_urdf: Path, palette: dict, *, load=None, base_from_palette=None) -> list[tuple[str, np.ndarray, float]]:
-    """Each inkcap as (slot, its rim's centre in palette_root, its outside radius): the palette's URDF places the
-    cap's support floor, and its slots (palette_files) give its outside dimensions.
-    A tilted cap gets a conservative vertical post; an absent cap retains its support. A slot that stands off the
-    palette (the rinse cup, tatbot_motion.rinse) is not one of them. A palette with no caps has none."""
+def _supports(joints, palette, load):
+    """The same fixed floor frames and declared contents used by the dip planner."""
     from tatbot_motion.dip import _positive, cap_support_frame
 
     out = []
-    joints = list(ET.parse(palette_urdf).getroot().iter('joint'))
-    for name, slot in palette['slots'].items():
-        if slot.get('station', 'palette') != 'palette':
+    for name, slot in palette["slots"].items():
+        if slot.get("station", "palette") != "palette":
             continue
-        frame = cap_support_frame([j for j in joints if j.find('child') is not None
-                                   and j.find('child').get('link') == name])
+        frame = cap_support_frame([j for j in joints if j.find("child") is not None
+                                   and j.find("child").get("link") == name])
         size = palette["sizes"][slot["size"]]
-        height = (0. if load is not None and load[name].cap_present is False   # a cap stands seat_m over its pocket
-                  else _positive(size['height_m']) + float(size.get('seat_m', 0.0)))
-        rotation = np.eye(3) if base_from_palette is None else np.asarray(base_from_palette)[:3, :3]
-        lateral = float(np.linalg.norm((rotation @ frame[:3, 2])[:2]))
-        radius = _positive(size['diameter_m'])/2
-        centre = (frame @ [0, 0, height, 1])[:3] + rotation.T @ [0, 0, radius*lateral]
-        out.append((name, centre, radius+height*lateral))
+        present = load is None or load[name].cap_present is not False
+        height = _positive(size["height_m"]) if present else 0.
+        seat = float(size.get("seat_m", 0.)) if present else 0.
+        out.append(_kernels.native.CapSupport(name, frame, _positive(size["diameter_m"]), height, seat, present))
     return out
 
-# Part positions come from the fitted palette's standalone asset. These conservative radii
-# cover the camera, v11 housing and actuator, and 60 mm square tag seat.
-# The E-stop frame is its panel; its envelope centre is halfway down the housing.
-# The camera's case, plate and mount stand behind its lens, away from the probe along +X, which the lens's sphere
-# misses: on v11 the case to 12 mm behind the lens and the plate and mount 16-22 mm behind, 21.5 mm to each side,
-# up to 23 mm over the lens (its top at Z78.6). A post this far behind the lens frame, this high over it and this wide.
-# Only merged palette v9 carries the camera; every palette carries the e-stop and the tag.
-KEEP_OUT_RADII = (("palette_camera", 0.022), ("palette_estop", 0.040), ("palette_tag", 0.045))
-CAMERA = "palette_camera"
 
-CAMERA_MOUNT = (0.019, 0.023, 0.0235)
-
-POSTS = (("probe_body", (0.0, 0.0, 0.030), 0.0175),
-         ("probe_collar", (0.0, 0.0, 0.033), 0.005))
-
-BODY_TOP_BELOW_BALL_M = 0.0556 - 0.030   # the probe body's white top under the ball's centre (POSTS, the URDF)
+def inkcap_rims(palette_urdf: Path, palette: dict, *, load=None, base_from_palette=None) -> list[tuple[str, np.ndarray, float]]:
+    """Cap rim centres and outside radii in palette_root. Absent caps retain their supports and tilted caps
+    get conservative vertical posts. Slots on other stations are excluded."""
+    joints = list(ET.parse(palette_urdf).getroot().iter("joint"))
+    pose = np.eye(4) if base_from_palette is None else base_from_palette
+    return _kernels.native.station_cap_rims(_supports(joints, palette, load), pose)
 
 
-def parts(base_from_palette: np.ndarray, inkcaps=(), palette_urdf: Path | None = None) -> list[tuple[str, np.ndarray, float, bool]]:
-    """(name, centre in the base, radius, post) for every part: a post stands from the table up to its centre."""
-    def base(xyz):
-        return (base_from_palette @ np.append(xyz, 1.0))[:3]
+BODY_TOP_BELOW_BALL_M = 0.0556 - 0.030   # the probe body's white top under the ball's centre in the URDF
 
-    if palette_urdf is None:
-        from tatbot_description import repo_root
-        palette_urdf = fitted_palette_urdf(repo_root(None))
+
+def _palette_geometry(urdf, palette=None, load=None):
+    from tatbot_motion import probe_geometry
+
+    joints = list(ET.parse(urdf).getroot().iter("joint"))
+    caps = [] if palette is None else _supports(joints, palette, load)
     frames = {}
-    for joint in ET.parse(palette_urdf).getroot().iter("joint"):
+    for joint in joints:
         child, parent, origin = joint.find("child"), joint.find("parent"), joint.find("origin")
         if child is not None and parent is not None and parent.get("link") == "palette_root" and origin is not None:
             frames[child.get("link")] = np.array([float(v) for v in origin.get("xyz", "0 0 0").split()])
-    missing = {name for name, _ in KEEP_OUT_RADII if name != CAMERA} - frames.keys()
-    if missing:
-        raise ValueError(f"{palette_urdf}: missing station keep-out frames {sorted(missing)}")
-    frames["palette_estop"] = frames["palette_estop"] + [0.0, 0.0, -0.0262]
-    spheres = [(name, base(frames[name]), radius, False) for name, radius in KEEP_OUT_RADII if name in frames]
-    # Cover both the design and the measured centre without assuming which part moved.
-    from tatbot_motion import probe_geometry
-
-    measured = probe_geometry.read(palette_urdf)
-    padding = 0. if measured is None else np.linalg.norm(measured["ball_m"] - nominal_ball(palette_urdf))
-    posts = [(name, xyz, radius + padding) for name, xyz, radius in POSTS]
-    return spheres + [(name, base(xyz), radius, True) for name, xyz, radius in (*camera_mount(frames), *posts, *inkcaps)]
+    measured = probe_geometry.read(urdf)
+    ball = None if measured is None else measured["ball_m"]
+    return _kernels.native.PaletteGeometry(frames, caps, ball, str(urdf))
 
 
-def camera_mount(frames: dict) -> list[tuple[str, np.ndarray, float]]:
-    """The post under the palette camera's case and plate, on a palette that carries one."""
-    if CAMERA not in frames:
-        return []
-    back, up, width = CAMERA_MOUNT
-    return [("palette_camera_mount", np.add(frames[CAMERA], (back, 0.0, up)), width)]
+def parts(base_from_palette: np.ndarray, inkcaps=(), palette_urdf: Path | None = None) -> list[tuple[str, np.ndarray, float, bool]]:
+    """Station keep-outs (name, centre in the base, radius, post) from the fitted palette."""
+    if palette_urdf is None:
+        from tatbot_description import repo_root
+        palette_urdf = fitted_palette_urdf(repo_root(None))
+    return _kernels.native.station_zones(_palette_geometry(palette_urdf), base_from_palette, list(inkcaps))
 
 
 def require_fresh(fix: StationFix, run_started: float, *, now: float | None = None,
@@ -210,12 +200,19 @@ def station_world_parts(zones, world_from_base: np.ndarray, table_z: float) -> l
     """The station's parts (Calibration.zones: name, centre in the arm base, radius, post) in the collision
     scene's world: spheres, and posts standing from the table (table_z, the base) up along the base's z to their
     centre (tatbot_motion.collision.Scene.parts_clearance)."""
-    world, up = np.asarray(world_from_base, float), np.asarray(world_from_base, float)[:3, 2]
+    return _kernels.native.station_obstacles(list(zones), world_from_base, table_z).descriptors()
+
+
+def posts_leaning(parts, foot_z: float, here_from_base) -> list:
+    """`parts` in the arm's base, their posts vertical there from foot_z up, in a frame that leans from it
+    (`here_from_base`, None for the base itself): a leaning post as a row of spheres that covers it."""
+    if here_from_base is None:
+        return list(parts)
     out = []
-    for name, centre, radius, post in zones:
-        at = (world @ np.append(centre, 1.0))[:3]
-        out.append((name, "post", at, radius, max(float(centre[2]) - table_z, 1e-3), up) if post
-                   else (name, "sphere", at, radius))
+    for name, centre, radius, post in parts:
+        heights = np.arange(float(centre[2]), min(foot_z, float(centre[2]) - 1e-9), -radius) if post else [centre[2]]
+        cover = radius * math.hypot(1.0, 0.5) if post else radius   # spheres one radius apart leave no gap in the post
+        out += [(name, (here_from_base @ np.array([centre[0], centre[1], z, 1.0]))[:3], cover, False) for z in heights]
     return out
 
 
@@ -256,8 +253,8 @@ def overhead_mount(repo=None, stack=None) -> str:
 
 def overhead_posts(camera_in_base, repo=None, stack=None) -> list[Post]:
     """The post under the overhead camera (overhead_post), or none when a boom holds it (overhead_mount): no column
-    stands under a camera a boom reaches from the side, and the keep-outs model the boom itself (2026-12-18)."""
-    return [] if overhead_mount(repo, stack) == "boom" else [overhead_post(camera_in_base)]
+    stands under a camera a boom reaches from the side, and the keep-outs hold the boom itself (2026-12-18)."""
+    return [overhead_post(camera_in_base)] if overhead_mount(repo, stack) == "post" else []
 
 
 TRIM_M = 0.002
@@ -267,39 +264,79 @@ MIN_PLANE_SHARE = 0.4
 def _plane_inliers(points: np.ndarray, tries: int = 80) -> np.ndarray:
     """The largest set of points within TRIM_M of one plane (RANSAC, seeded: a run repeats)."""
     rng = np.random.default_rng(0)
-    best = np.zeros(len(points), bool)
-    for _ in range(tries):
-        a, b, c = points[rng.choice(len(points), 3, replace=False)]
-        normal = np.cross(b - a, c - a)
-        if np.linalg.norm(normal) < 1e-9:
-            continue
-        inliers = np.abs((points - a) @ (normal / np.linalg.norm(normal))) < TRIM_M
-        if inliers.sum() > best.sum():
-            best = inliers
-    return best
+    a, b, c = points[np.array([rng.choice(len(points), 3, replace=False) for _ in range(tries)])].transpose(1, 0, 2)
+    normals = np.cross(b - a, c - a)
+    size = np.linalg.norm(normals, axis=1)
+    a, normals = a[size > 1e-9], normals[size > 1e-9] / size[size > 1e-9, None]
+    if not len(a):
+        return np.zeros(len(points), bool)
+    near = np.abs(points @ normals.T - np.sum(a * normals, axis=1)) < TRIM_M
+    return near[:, np.argmax(near.sum(axis=0))]
 
 
-def plane_depth(depth: np.ndarray, k, dist, keep: np.ndarray, px, min_px: int = 30, max_rms_m: float = 0.0015):
-    """Depth along the pixel ray through a robust plane fitted to valid aligned depth.
+def depth_plane(depth: np.ndarray, k, dist, keep: np.ndarray, min_px: int = 30, max_rms_m: float = 0.0015):
+    """(a point on it, its unit normal) of a robust plane fitted to valid aligned depth, in the camera's frame.
     Return None with too few inliers, insufficient plane share or excessive residuals."""
     import cv2
 
-    keep = keep & (depth > 0.05)
-    if int(keep.sum()) < min_px:
+    keep = keep & (depth > 0.05) & np.isfinite(depth)
+    if int(keep.sum()) < max(3, min_px):
         return None
     ys, xs = np.nonzero(keep)
     z = depth[ys, xs].astype(float)
     rays = cv2.undistortPoints(np.stack([xs, ys], 1).astype(float).reshape(-1, 1, 2), k, dist).reshape(-1, 2)
     points = np.c_[rays * z[:, None], z]
     kept = _plane_inliers(points)    # the disc: the stylus, its foot and what the outline took beside it drop out
-    if int(kept.sum()) < max(min_px, MIN_PLANE_SHARE * len(points)):
+    if int(kept.sum()) < max(3, min_px, MIN_PLANE_SHARE * len(points)):
         return None
     centre = points[kept].mean(axis=0)
     normal = np.linalg.svd(points[kept] - centre, full_matrices=False)[2][2]
     if float(np.sqrt(np.mean(((points[kept] - centre) @ normal) ** 2))) > max_rms_m:
         return None
-    ray = np.append(cv2.undistortPoints(np.array([[px]], float), k, dist).reshape(2), 1.0)
-    return float((normal @ centre) / (normal @ ray))
+    return centre, normal
+
+
+FLOOR_WITHIN_RAD = math.radians(8.0)   # each guess of floor_lean settles on the plane this near it; the guesses stand closer
+FLOOR_BAND_M = 0.012                   # a plane's points stand this near it: the floor's own spread in the overhead's depth
+FLOOR_LEVEL_RAD = math.radians(5.0)    # the floor read 1.2-1.5 degrees off the arm's vertical in the room of 2026-12-26
+
+
+def _plane_share(points: np.ndarray, up: np.ndarray) -> tuple[float, np.ndarray]:
+    """(the share of `points` on it, its unit normal) of the fullest plane within FLOOR_WITHIN_RAD of `up`."""
+    normal, share = up, 0.0
+    for band in (0.04, 0.03, 0.02, *[FLOOR_BAND_M] * 3):   # a level strip of the plane first, then all of it
+        heights = points @ normal
+        counts = np.bincount(np.floor((heights - heights.min()) / band).astype(int))
+        fullest = heights.min() + band * (int(np.argmax(counts + np.append(counts[1:], 0))) + 1)
+        on = points[np.abs(heights - fullest) < band]
+        centre = on.mean(axis=0)
+        fitted = np.linalg.eigh(np.cov((on - centre).T))[1][:, 0]
+        fitted = fitted * math.copysign(1.0, float(fitted @ up))
+        if fitted @ up < math.cos(FLOOR_WITHIN_RAD):
+            break
+        normal, share = fitted, float(np.mean(np.abs((points - centre) @ fitted) < FLOOR_BAND_M))
+    return share, normal
+
+
+def floor_lean(depth_m: np.ndarray, k, dist, camera_from_base: np.ndarray) -> float | None:
+    """The angle between the arm's vertical and the largest flat surface the overhead's depth shows facing up, the floor
+    in every room so far, by the adopted registration; None without depth. The floor is level whatever the palette lies
+    on, so when it leans the camera no longer stands where it was registered."""
+    import cv2
+
+    step = 8
+    v, u = np.mgrid[:depth_m.shape[0]:step, :depth_m.shape[1]:step]
+    z = np.asarray(depth_m[::step, ::step], float)
+    seen = np.isfinite(z) & (z > 0.1) & (z < 2.5)
+    if np.count_nonzero(seen) < 500:
+        return None
+    rays = cv2.undistortPoints(np.stack([u[seen], v[seen]], axis=-1).reshape(-1, 1, 2).astype(float), k, dist)
+    points = np.c_[rays.reshape(-1, 2) * z[seen][:, None], z[seen]] @ np.linalg.inv(camera_from_base)[:3, :3].T
+    guesses = [UP] + [np.array([math.sin(lean) * math.cos(turn), math.sin(lean) * math.sin(turn), math.cos(lean)])
+                      for lean in np.radians([10.0, 20.0, 30.0, 40.0, 50.0])
+                      for turn in np.linspace(0.0, 2 * math.pi, max(6, round(36 * math.sin(lean))), endpoint=False)]
+    return lean_rad(max((_plane_share(points, np.asarray(up, float)) for up in guesses), key=lambda found: found[0])[1])
+
 
 
 # A move between two fixes from the same source: over its repeatability, or a rotation over half a degree. The
@@ -309,14 +346,21 @@ MOVED_RAD = math.radians(0.5)
 # A dip goes at a palette moved up to twice that since its touch (2026-10-20: every stop doubled), the touched
 # ball carried across by the fixes' own shift, which repeats to 0.1 mm; farther, the station is touched again.
 DIP_MOVED_M, DIP_MOVED_RAD = 0.002, math.radians(1.0)
-# The palette may lean this far from the base's vertical before it is refused. A tag's corners also fit a second pose,
-# tilted 22-23 degrees on a level table; the more level one is the palette's.
+# What must stand level may lean this far from the base's vertical: the rinse holder's water, and the palette's inks when
+# the arm dips (require_level). One look's pose of a tag may also stand this far off the lean its burst measured.
 MAX_TILT_RAD = math.radians(8.0)
-# lean_by_corners weighs the corners, good to CORNER_SIGMA_PX after the light's bias, against a palette set down within
-# LEAN_SIGMA_RAD of level. The depth over the tag is no judge of a lean: beside the probe's housing it read 3.7
-# degrees where the corners, the table under the palette and the floor read 1.2-1.7 (2026-12-27).
+# A calibration works square to the palette (square_to), so there it may lean this far: past it the overhead sees its
+# tag too much from the side, and the arm runs out of reach.
+MAX_LEAN_RAD = math.radians(45.0)
+# tag_leans weighs the corners, good to CORNER_SIGMA_PX after the light's bias, against the depth's plane over the tag,
+# good to DEPTH_LEAN_SIGMA_RAD: beside the probe's housing it read 3.7 degrees where the corners, the table under the
+# palette and the floor read 1.2-1.7 (2026-12-27). So the corners set the lean and the depth tells its mirror image from
+# it, which looks most alike with the camera nearly over the tag.
 CORNER_SIGMA_PX = 0.1
-LEAN_SIGMA_RAD = math.radians(4.0)
+DEPTH_LEAN_SIGMA_RAD = math.radians(4.0)
+# Two leans this far apart are two answers, and the better must fit a look this much better (chi squared) to be believed.
+LEANS_APART_RAD = math.radians(10.0)
+LEAN_CLEAR_CHI2 = 2.0
 # A lean changed this much between two fixes is a move. Fixes of 8 shots repeat it to about 0.1 degrees (2026-12-27).
 LEAN_MOVED_RAD = math.radians(1.5)
 # The shots of one fix agree this well, or the palette moved during it (or a detection is wrong).
@@ -389,31 +433,48 @@ def lean_rad(up) -> float:
     return math.acos(max(-1.0, min(1.0, float(up[2]))))
 
 
+def square_to(fix: StationFix) -> np.ndarray | None:
+    """<arm>/base_link <- a frame square to the fix's palette: the base leaned by the palette's lean about the probe's
+    ball, whose place is so the same in both. None when the palette stands exactly level: the base itself."""
+    return _kernels.native.station_square(fix.base_from_palette, getattr(fix, "ball", None))
+
+
+def require_level(fix: StationFix, what: str) -> None:
+    """Refuse `what` over a palette that leans past MAX_TILT_RAD."""
+    lean = lean_rad(np.asarray(fix.base_from_palette, float)[:3, 2])
+    if lean > MAX_TILT_RAD:
+        raise StaleStationError(f"the palette leans {math.degrees(lean):.0f} deg from the arm's vertical, over "
+                                f"{math.degrees(MAX_TILT_RAD):.0f}: {what} needs it level")
+
+
+def _tag_poses(pixels, k, dist, camera_from_base, model, palette_tag) -> list[np.ndarray]:
+    """base <- palette_root for each of the (two) poses a square tag's corners fit."""
+    import cv2
+
+    _, rvecs, tvecs, _ = cv2.solvePnPGeneric(model, pixels, k, dist, flags=cv2.SOLVEPNP_IPPE_SQUARE)
+    out = []
+    for rvec, tvec in zip(rvecs, tvecs, strict=True):
+        camera_from_tag = np.eye(4)
+        camera_from_tag[:3, :3], camera_from_tag[:3, 3] = cv2.Rodrigues(rvec)[0], np.ravel(tvec)
+        out.append(np.linalg.inv(camera_from_base) @ camera_from_tag @ np.linalg.inv(palette_tag))
+    return out
+
+
 def standing_pose(corners_px, k, dist, camera_from_base: np.ndarray, model_corners, palette_tag: np.ndarray,
                   max_tilt_rad: float = MAX_TILT_RAD, *, up=UP) -> tuple[np.ndarray, float]:
     """Fit the position and yaw of an object standing along `up` (in the base; level unless a lean was measured) to
     its tag's corners; return pose and reprojection RMS.
     The palette (its palette tag) and the rinse holder (its rinse tag) both call this.
-    Seed from the IPPE pose nearer `up`; refuse a lean, or a seed off it, over max_tilt_rad.
+    Seed from the IPPE pose nearer `up`; refuse one over max_tilt_rad off it.
     Corner order must match the detector; palette_tag is object_root <- tag."""
     import cv2
     from scipy.optimize import least_squares
 
     pixels = np.asarray(corners_px, float).reshape(4, 2)
     model = np.asarray(model_corners, float).reshape(4, 3)
-    base_from_camera = np.linalg.inv(camera_from_base)
-    tag_from_palette = np.linalg.inv(palette_tag)
-    _, rvecs, tvecs, _ = cv2.solvePnPGeneric(model, pixels, k, dist, flags=cv2.SOLVEPNP_IPPE_SQUARE)
-    free = []
-    for rvec, tvec in zip(rvecs, tvecs, strict=True):
-        camera_from_tag = np.eye(4)
-        camera_from_tag[:3, :3], camera_from_tag[:3, 3] = cv2.Rodrigues(rvec)[0], np.ravel(tvec)
-        free.append(base_from_camera @ camera_from_tag @ tag_from_palette)
+    free = _tag_poses(pixels, k, dist, camera_from_base, model, palette_tag)
     if not free:
         raise ValueError("no pose of the tag fits its corners")
-    if lean_rad(up) > max_tilt_rad:
-        raise ValueError(f"the object leans {math.degrees(lean_rad(up)):.1f} deg from the arm's vertical, over "
-                         f"{math.degrees(max_tilt_rad):.0f}: level it")
     guess = max(free, key=lambda pose: pose[:3, 2] @ up)
     tilt = math.acos(max(-1.0, min(1.0, guess[:3, 2] @ up)))
     if tilt > max_tilt_rad:
@@ -430,16 +491,17 @@ def standing_pose(corners_px, k, dist, camera_from_base: np.ndarray, model_corne
     return _standing(fitted.x, up), float(np.sqrt(np.mean(fitted.fun.reshape(4, 2) ** 2) * 2.0))
 
 
-def lean_by_corners(corners_px, k, dist, camera_from_base: np.ndarray, model_corners,
-                    palette_tag: np.ndarray) -> np.ndarray:
-    """The palette's upward unit vector in the base, from the shape of its tag's corners. The tag's size, which the
-    light changes, only moves its range."""
+def tag_leans(corners_px, k, dist, camera_from_base: np.ndarray, model_corners, palette_tag: np.ndarray,
+              normal=None) -> list[tuple[np.ndarray, float]]:
+    """The ways the palette may stand by one look at its tag, each as (its upward unit vector in the base, how badly it
+    fits, chi squared). A small tag's corners fit two, mirrored about the line of sight; `normal`, the depth's over the
+    tag (tag_by_depth, in the base), tells them apart (shared_lean). The tag's size, which the light changes, only moves
+    its range."""
     import cv2
     from scipy.optimize import least_squares
 
-    pixels = np.asarray(corners_px, float).reshape(4, 2)
-    corners = np.c_[np.asarray(model_corners, float).reshape(4, 3), np.ones(4)].T
-    level, _ = standing_pose(pixels, k, dist, camera_from_base, model_corners, palette_tag, math.pi)
+    pixels, model = np.asarray(corners_px, float).reshape(4, 2), np.asarray(model_corners, float).reshape(4, 3)
+    corners = np.c_[model, np.ones(4)].T
 
     def up_of(x):
         return np.array([x[4], x[5], 1.0]) / math.sqrt(1.0 + x[4] ** 2 + x[5] ** 2)
@@ -447,21 +509,49 @@ def lean_by_corners(corners_px, k, dist, camera_from_base: np.ndarray, model_cor
     def residual(x):
         in_camera = (camera_from_base @ _standing(x[:4], up_of(x)) @ palette_tag @ corners)[:3].T
         projected, _ = cv2.projectPoints(in_camera, np.zeros(3), np.zeros(3), k, dist)
-        return np.r_[(projected.reshape(4, 2) - pixels).ravel() / CORNER_SIGMA_PX, x[4:] / LEAN_SIGMA_RAD]
+        apart = [] if normal is None else (up_of(x) - normal) / DEPTH_LEAN_SIGMA_RAD
+        return np.r_[(projected.reshape(4, 2) - pixels).ravel() / CORNER_SIGMA_PX, apart]
 
-    start = np.array([*level[:3, 3], _yaw(level), 0.0, 0.0])
-    return up_of(least_squares(residual, start, x_scale=[0.01, 0.01, 0.01, 0.1, 0.05, 0.05]).x)
+    out = []
+    for pose in _tag_poses(pixels, k, dist, camera_from_base, model, palette_tag):
+        up = pose[:3, 2]
+        if up[2] < 0.1:   # the mirror image of a tag seen from the side lies on its edge or upside down
+            continue
+        start = np.array([*pose[:3, 3], _yaw(pose), up[0] / up[2], up[1] / up[2]])
+        found = least_squares(residual, start, x_scale=[0.01, 0.01, 0.01, 0.1, 0.05, 0.05])
+        out.append((up_of(found.x), 2.0 * float(found.cost)))
+    return out
+
+
+def shared_lean(looks: list) -> np.ndarray:
+    """The one lean (an upward unit vector) a burst of looks shares, each look its tag_leans. A single look can take the
+    mirror image for the palette; the whole burst with the depth's plane does not. ValueError when even the burst fits
+    two leans about equally."""
+    looks = [look for look in looks if look]
+    if not looks:
+        raise ValueError("no look shows how the tag leans")
+    shared = []
+    for guess, _ in (lean for look in looks for lean in look):
+        nearest = [max(look, key=lambda lean: lean[0] @ guess) for look in looks]
+        up = np.mean([lean[0] for lean in nearest], axis=0)
+        shared.append((float(np.mean([lean[1] for lean in nearest])), up / np.linalg.norm(up)))
+    cost, up = min(shared, key=lambda lean: lean[0])
+    others = [lean for lean in shared if lean[1] @ up < math.cos(LEANS_APART_RAD)]
+    if others and (other := min(others, key=lambda lean: lean[0]))[0] - cost < LEAN_CLEAR_CHI2:
+        raise ValueError(f"the tag looks the same leaning {math.degrees(lean_rad(up)):.0f} and "
+                         f"{math.degrees(lean_rad(other[1])):.0f} deg: turn or move the palette a little")
+    return up
 
 
 TAG_DEPTH_SHARE = 0.8        # the tag's plane from the depth over this much of its quad about its centre
 TAG_DEPTH_RMS_M = 0.003      # the D555's depth over the tag lies this near one plane, or the tag is not placed by it
 
 
-def tag_centre_by_depth(corners_px, depth_m: np.ndarray, k, dist) -> np.ndarray | None:
-    """Place the tag centre by its diagonal-crossing ray and a plane over its inner quad.
-    Aligned depth avoids apparent-size bias; return None without enough planar depth."""
+def tag_by_depth(corners_px, depth_m: np.ndarray, k, dist) -> tuple[np.ndarray, np.ndarray] | None:
+    """(the tag's centre, its plane's unit normal toward the camera), in the camera's frame: by its diagonal-crossing
+    ray and a plane over its inner quad. Aligned depth avoids apparent-size bias; return None without enough planar
+    depth."""
     import cv2
-
 
     c = np.asarray(corners_px, float).reshape(4, 2)
     d1, d2 = c[2] - c[0], c[3] - c[1]
@@ -470,10 +560,12 @@ def tag_centre_by_depth(corners_px, depth_m: np.ndarray, k, dist) -> np.ndarray 
     quad = centre + TAG_DEPTH_SHARE * (c - centre)
     keep = np.zeros(depth_m.shape, np.uint8)
     cv2.fillConvexPoly(keep, np.round(quad).astype(np.int32), 1)
-    z = plane_depth(depth_m, k, dist, keep.astype(bool), centre, min_px=30, max_rms_m=TAG_DEPTH_RMS_M)
-    if z is None:
+    plane = depth_plane(depth_m, k, dist, keep.astype(bool), min_px=30, max_rms_m=TAG_DEPTH_RMS_M)
+    if plane is None:
         return None
-    return np.append(cv2.undistortPoints(np.array([[centre]], float), k, dist).reshape(2), 1.0) * z
+    point, normal = plane
+    ray = np.append(cv2.undistortPoints(np.array([[centre]], float), k, dist).reshape(2), 1.0)
+    return ray * float((normal @ point) / (normal @ ray)), normal * -math.copysign(1.0, float(normal @ ray))
 
 
 def placed_at(pose: np.ndarray, palette_tag: np.ndarray, tag_in_base) -> np.ndarray:
@@ -534,13 +626,30 @@ def unsettled(fix: StationFix) -> bool:
     return (fix.detail.get("range_check") or {}).get("settled", True) is False
 
 
-def ball_heights(fix: StationFix) -> tuple[float, float]:
-    """The lowest and the highest the overhead's readings put the ball: one height, unless they disagree (unsettled)."""
-    if not unsettled(fix):
+def ball_heights(fix: StationFix, *, both: bool = False) -> tuple[float, float]:
+    """The lowest and the highest the overhead's readings put the ball: one height, unless they disagree (unsettled).
+    With `both`, readings that agree well enough count as two as well, while the corners still place the palette: a lens
+    feels its way down, the ball stood within 1 mm of the depth's in the touches of 2026-12-29, and a search that ended
+    4 mm under corners 2.5 mm high met nothing (2026-12-30)."""
+    check = fix.detail.get("range_check") or {}
+    agreed = both and check.get("placement") == "corners" and "depth_minus_corners_m" in check
+    if not (unsettled(fix) or agreed):
         return float(fix.ball[2]), float(fix.ball[2])
     corner = float(corner_reading(fix).ball[2])
-    lowest, highest = sorted((corner, corner + float(fix.detail["range_check"]["depth_minus_corners_m"][2])))
+    lowest, highest = sorted((corner, corner + float(check["depth_minus_corners_m"][2])))
     return lowest, highest
+
+
+def starting_at(fix: StationFix, z: float) -> StationFix:
+    """An unsettled `fix` with its ball at height z, between its two readings: one height for a touch that then
+    measures the ball's top itself. What its corners read is kept, so it still compares with other fixes."""
+    shift = np.array([0.0, 0.0, float(z) - float(fix.ball[2])])
+    check = {key: value for key, value in fix.detail["range_check"].items() if key != "settled"}
+    placed = np.asarray(check.get("placed_minus_corners_m", np.zeros(3)), float) + shift
+    check.update(placement="between the corners and the depth", placed_minus_corners_m=placed.tolist())
+    pose = np.array(fix.base_from_palette, float)
+    pose[:3, 3] += shift
+    return replace(fix.posed(pose, np.asarray(fix.ball, float) + shift), detail={**fix.detail, "range_check": check})
 
 
 def height_miss(fix: StationFix, z: float) -> float:
@@ -633,19 +742,6 @@ def load_guard_fix(arm: str) -> StationFix:
     return fix
 
 
-def latest_guard_fix(arm: str, cached: StationFix | None = None) -> StationFix:
-    """A standalone station read can supersede the running session's copy between goals."""
-    try:
-        saved = load_guard_fix(arm)
-    except (OSError, ValueError, KeyError, TypeError, OverflowError):
-        if cached is None or cached.arm != arm:
-            raise
-        return cached
-    if cached is not None and cached.arm == arm and parse_utc(cached.measured_utc) > parse_utc(saved.measured_utc):
-        return cached
-    return saved
-
-
 def save_guard_fix(arm: str, fix: StationFix) -> None:
     """Publish atomically, even when two readers finish processing captures out of order."""
     _check_guard_fix(arm, fix)
@@ -653,12 +749,36 @@ def save_guard_fix(arm: str, fix: StationFix) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if latest_guard_fix(arm, fix) is not fix:
-            return
+        try:
+            if parse_utc(load_guard_fix(arm).measured_utc) >= parse_utc(fix.measured_utc):
+                return
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):
+            pass   # none yet, or one that cannot be read
         with tempfile.TemporaryDirectory(dir=path.parent) as directory:
             candidate = Path(directory) / path.name
             candidate.write_text(json.dumps(fix.as_dict(), allow_nan=False) + "\n")
             candidate.replace(path)
+
+
+def save_guard_found(arm: str, fix: StationFix) -> bool:
+    """`fix`, a run's overhead reading, posed where the arm then touched its ball: what the arm is kept off goes there too. The
+    overhead is millimetres out, and one 3.8 mm too high ended a calibration on the probe's collar (2026-12-31). True: it went.
+    Only while the guard still has that very reading, or a place found from it: a newer one knows better, and one of another
+    time may be another arm's than this run moves (a mock's, on the arm's own computer). What the tag's corners read is kept,
+    so it still compares with other fixes."""
+    try:
+        kept = load_guard_fix(arm)
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        return False
+    if kept.detail.get("seen_utc", kept.measured_utc) != fix.measured_utc:
+        return False
+    corners = corner_reading(kept)
+    shift = np.asarray(fix.base_from_palette, float)[:3, 3] - np.asarray(corners.base_from_palette, float)[:3, 3]
+    check = {**(kept.detail.get("range_check") or {}), "placement": "the arm's touch", "placed_minus_corners_m": shift.tolist()}
+    now = dt.datetime.fromtimestamp(max(time.time(), parse_utc(kept.measured_utc) + 0.001), dt.timezone.utc)
+    save_guard_fix(arm, replace(fix, measured_utc=now.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+                                detail={**kept.detail, "seen_utc": fix.measured_utc, "range_check": check}))
+    return True
 
 
 def guard_loads(repo):
@@ -675,10 +795,10 @@ def fix_world_parts(repo, fix, base, loads=None) -> list:
     """The palette, caps and optional rinse holder at the overhead fix, in the guard's world."""
     from tatbot_motion import rinse
 
-    (urdf, palette), pose = palette_files(repo), np.asarray(fix.base_from_palette, float)
-    rims = inkcap_rims(urdf, palette, load=loads, base_from_palette=pose)
-    zones = parts(pose, rims, urdf) + rinse.parts(repo, fix.rinse)
-    return station_world_parts(zones, base, float(pose[2, 3]))
+    urdf, palette = palette_files(repo)
+    geometry = _palette_geometry(urdf, palette, loads)
+    holder = rinse.parts(repo, fix.rinse)
+    return _kernels.native.station_guard(geometry, fix.base_from_palette, getattr(fix, "ball", None), base, holder).descriptors()
 
 
 @dataclass
@@ -708,6 +828,12 @@ class StationTouch:
                    np.asarray(data["tcp_m"], float), list(data["joint_offsets"]), StationFix.from_dict(data["fix"]),
                    data["run"], data["measured_utc"], data.get("height_source", ""))
 
+    def turned(self, transform) -> StationTouch:
+        """This touch in another frame, `transform` <- the one it is in (StationFix.turned)."""
+        transform = np.asarray(transform, float)
+        return replace(self, ball=(transform @ np.append(np.asarray(self.ball, float), 1.0))[:3],
+                       rotation=transform[:3, :3] @ np.asarray(self.rotation, float), fix=self.fix.turned(transform))
+
     def write(self, path: Path | None = None) -> Path:
         import json
 
@@ -719,10 +845,10 @@ class StationTouch:
 
 def joint_offsets(repo: Path, arm: str) -> list[float]:
     """config/workspace.yaml `<arm>.joint_offsets_rad`, the model correction the kinematics carry (zeros if none)."""
-    from tatbot_description import arm_model, tool_spec
+    from tatbot_description import tool_spec
 
     section = tool_spec.read_workspace(repo).get(arm) or {}
-    return [float(v) for v in section.get("joint_offsets_rad") or [0.0] * arm_model.for_arm(arm, repo).n]
+    return [float(v) for v in section.get("joint_offsets_rad") or [0.0] * len(arm_model.for_arm(arm, repo).joints)]
 
 
 def load_touch(arm: str, path: Path | None = None) -> StationTouch:

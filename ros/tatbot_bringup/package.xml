@@ -16,6 +16,8 @@
   <exec_depend>tatbot_calib</exec_depend>
   <exec_depend>tatbot_bridge</exec_depend>
   <exec_depend>tatbot_rerun</exec_depend>
+  <depend>controller_manager_msgs</depend>
+  <depend>rclcpp</depend>
   <exec_depend>controller_manager</exec_depend>
   <exec_depend>joint_state_broadcaster</exec_depend>
   <exec_depend>joint_trajectory_controller</exec_depend>
@@ -37,14 +39,13 @@
   <!-- scripts/mock_check.py -->
   <exec_depend>rclpy</exec_depend>
   <exec_depend>control_msgs</exec_depend>
-  <exec_depend>controller_manager_msgs</exec_depend>
   <exec_depend>sensor_msgs</exec_depend>
   <exec_depend>trajectory_msgs</exec_depend>
-  <!-- tatbot_runlog (launch/stack.launch.py) and tatbot_contracts.ros_program (test/test_config.py) are repo-local
+  <!-- tatbot_runlog (launch/stack.launch.py) and tatbot_contracts.process (scripts/mock_check.py) are repo-local
        modules ($TATBOT_REPO/scripts/lib and $TATBOT_REPO/python/tatbot_contracts/src on PYTHONPATH): no rosdep key -->
 
   <test_depend>ament_cmake_pytest</test_depend>
-  <test_depend>rosgraph_msgs</test_depend>
+  <test_depend>rosbag2_py</test_depend>
 
   <export>
     <build_type>ament_cmake</build_type>

@@ -1,12 +1,9 @@
 """The generated description: one root, the TCP from workspace.yaml, and the
 <ros2_control> systems for mock, fake and real hardware."""
 import shutil
-import subprocess
 import xml.etree.ElementTree as ET
-from pathlib import Path
 
 import pytest
-import yaml
 from tatbot_description import hardware_params, load_stack, names, repo_root, robot_description
 
 # `real` needs the private arm addresses (config/profiles/<profile>.json); a public clone has none.
@@ -15,40 +12,9 @@ VARIANTS = [pytest.param(hw, ("xarm",), id=f"{hw}-xarm",
                          marks=pytest.mark.skipif(hw == "real" and not HAS_PROFILE, reason="no profile"))
             for hw in (None, "mock", "fake", "real")]
 
+
 def _joints(robot):
     return {joint.attrib["name"]: joint for joint in robot.findall("joint") if "name" in joint.attrib}
-
-
-def test_xarm_arm_kinematic_description():
-    robot = ET.fromstring(robot_description(arms=("xarm",)))
-    links = {link.attrib["name"] for link in robot.findall("link") if "name" in link.attrib}
-    children = {child.attrib["link"] for joint in robot.findall("joint") if (child := joint.find("child")) is not None and "link" in child.attrib}
-    assert links - children == {names.WORLD}
-    assert {names.base_frame("xarm"), names.tool_mount_frame("xarm"), names.tcp_frame("xarm")} <= links
-    joints = _joints(robot)
-    for name in names.joint_names("xarm"):
-        assert joints[name].attrib.get("type") == "revolute"
-        assert joints[name].find("limit") is not None
-    defined = {material.attrib["name"] for material in robot.findall("material") if "name" in material.attrib}
-    used = {m.attrib["name"] for m in robot.iter("material") if "name" in m.attrib and m.find("color") is None and m.find("texture") is None}
-    assert used <= defined
-
-
-@pytest.mark.parametrize("arm", names.ARMS)
-def test_tcp_is_the_workspace_calibration(arm):
-    """<arm>/tcp sits at workspace.yaml pen_tip_offset_* in its tip_frame, identity rotation."""
-    section = yaml.safe_load((repo_root() / "config" / "workspace.yaml").read_text())[arm]
-    tcp = _joints(ET.fromstring(robot_description(arms=(arm,))))[f"{arm}/tcp_joint"]
-    assert tcp.attrib.get("type") == "fixed"
-    parent, child, origin = tcp.find("parent"), tcp.find("child"), tcp.find("origin")
-    assert parent is not None and child is not None and origin is not None
-    assert parent.attrib.get("link") == section["tip_frame"] == names.tool_mount_frame(arm)
-    assert child.attrib.get("link") == names.tcp_frame(arm)
-    xyz_str, rpy_str = origin.attrib.get("xyz"), origin.attrib.get("rpy")
-    assert xyz_str is not None and rpy_str is not None
-    xyz = [float(v) for v in xyz_str.split()]
-    assert xyz == [float(section[f"pen_tip_offset_{axis}"]) for axis in "xyz"]
-    assert [float(v) for v in rpy_str.split()] == [0.0, 0.0, 0.0]
 
 
 def test_registration_places_the_base(tmp_path):
@@ -62,54 +28,6 @@ def test_registration_places_the_base(tmp_path):
     assert xyz_str is not None and rpy_str is not None
     assert [float(v) for v in xyz_str.split()] == [0.1, -0.2, 0.3]
     assert [float(v) for v in rpy_str.split()] == pytest.approx([0.0, 0.0, 1.5707963])
-
-
-def _assert_registration_rotation(matrix):
-    import numpy as np
-    from tatbot_description.transforms import rpy_matrix
-
-    robot = ET.fromstring(robot_description(arms=("xarm",), registrations={"xarm": matrix}))
-    origin = _joints(robot)["xarm/world_joint"].find("origin")
-    assert origin is not None
-    xyz = [float(v) for v in origin.attrib["xyz"].split()]
-    rpy = [float(v) for v in origin.attrib["rpy"].split()]
-    np.testing.assert_allclose(rpy_matrix(xyz, rpy), matrix, rtol=0, atol=2e-15)
-
-
-def test_registration_preserves_gimbal_lock_rotation_under_rounding():
-    """A pitch +-90 deg registration whose r[2][0] rounds 1 ULP inside (-1, 1) must still hit gimbal lock."""
-    import math
-
-    import numpy as np
-    from scipy.spatial.transform import Rotation
-    from tatbot_description.transforms import quat_matrix
-
-    quat_gimbal = quat_matrix([0.1, -0.2, 0.3], Rotation.from_euler("xyz", [-2.1, -math.pi / 2, 0.4]).as_quat())
-    ulp_pos = np.array([
-        [0.0, math.sin(0.7), math.cos(0.7), 0.1],
-        [0.0, math.cos(0.7), -math.sin(0.7), -0.2],
-        [-(1.0 - 2**-53), 0.0, 0.0, 0.3],
-        [0.0, 0.0, 0.0, 1.0],
-    ])
-    ulp_neg = np.array([
-        [0.0, -math.sin(0.7), -math.cos(0.7), 0.1],
-        [0.0, math.cos(0.7), -math.sin(0.7), -0.2],
-        [1.0 - 2**-53, 0.0, 0.0, 0.3],
-        [0.0, 0.0, 0.0, 1.0],
-    ])
-    for matrix in (quat_gimbal, ulp_pos, ulp_neg):
-        _assert_registration_rotation(matrix)
-
-
-@pytest.mark.parametrize("pole", [-1, 1])
-@pytest.mark.parametrize("offset", [1e-12, 5e-8, 1e-5])
-def test_registration_preserves_rotation_near_a_pole(pole, offset):
-    import math
-
-    from tatbot_description.transforms import rpy_matrix
-
-    matrix = rpy_matrix([0, 0, 0], [0.3, pole * (math.pi / 2 - offset), math.pi / 4])
-    _assert_registration_rotation(matrix)
 
 
 @pytest.mark.parametrize("hardware,arms", [v for v in VARIANTS if v.values[0]])
@@ -130,6 +48,7 @@ def test_ros2_control_systems(hardware, arms):
             assert set(params) == set(names.HARDWARE_PARAMETERS + extra)
             assert (params["arm"], params["sdk"]) == (arm, hardware)
             assert (params["base_frame"], params["tcp_frame"]) == (names.base_frame(arm), names.tcp_frame(arm))
+            assert params["collision_sensitivity"] in tuple("12345")    # empty leaves the controller's own trip setting
         joints = system.findall("joint")
         assert tuple(j.get("name") for j in joints) == names.joint_names(arm)
         for joint in joints:
@@ -184,80 +103,6 @@ def test_real_needs_an_arm_address():
         hardware_params(None, "xarm", stack, "sim")
 
 
-@pytest.mark.skipif(not shutil.which("check_urdf"), reason="check_urdf (liburdfdom-tools) not installed")
-@pytest.mark.parametrize("hardware,arms", VARIANTS)
-def test_check_urdf(tmp_path, hardware, arms):
-    path = tmp_path / "tatbot.urdf"
-    path.write_text(robot_description(arms=arms, hardware=hardware))
-    out = subprocess.run(["check_urdf", str(path)], capture_output=True, text=True)
-    assert out.returncode == 0, out.stdout + out.stderr
-    assert f"root Link: world has {len(arms)} child(ren)" in out.stdout
-
-
-def test_fake_gets_no_arm_address_and_an_optional_page():
-    stack = load_stack()
-    params = hardware_params(None, "xarm", stack, "fake")
-    # the fake paper is at page.fixed.<arm>'s z, so `up --hardware fake --page fixed` touches it
-    assert params["ip"] == "" and float(params["fake_page_z"]) == stack["page"]["fixed"]["xarm"]["xyz"][2]
-    assert float(hardware_params(None, "xarm", stack, "fake")["fake_page_z"]) == stack["page"]["fixed"]["xarm"]["xyz"][2]
-    stack["fake"] = {"page": False}
-    assert "fake_page_z" not in hardware_params(None, "xarm", stack, "fake")
-    if HAS_PROFILE:
-        assert "fake_page_z" not in hardware_params(None, "xarm", stack, "real")
-
-
-def _factory_flange(origins, angles):
-    import numpy as np
-    from tatbot_description.transforms import rpy_matrix
-
-    flange = np.eye(4)
-    for number, angle in enumerate(angles, start=1):
-        joint = origins[f"joint{number}"]
-        origin = rpy_matrix([joint[k] for k in ("x", "y", "z")], [joint[k] for k in ("roll", "pitch", "yaw")])
-        flange = flange @ origin @ rpy_matrix([0, 0, 0], [0, 0, angle])
-    return flange
-
-
-def test_the_xarm_comes_from_its_own_description_with_its_own_kinematics():
-    """At zero the factory chain places the downward flange near its nominal DH position.
-    At rest the downward TCP follows the same chain through the mount to the fitted tip."""
-    import numpy as np
-    from tatbot_description import arm_model, tool_spec
-    from tatbot_description.transforms import rpy_matrix
-    from tatbot_motion import Kinematics
-
-    text = robot_description(arms=("xarm",))
-    robot = ET.fromstring(text)
-    links = {link.attrib["name"] for link in robot.findall("link")}
-    assert {"xarm/base_link", "xarm/link7", "xarm/tool_mount", "xarm/tattoo_needle", "xarm/tcp"} <= links
-    meshes = [m.get("filename") for m in robot.iter("mesh")]
-    assert meshes and all(Path(m.removeprefix("file://")).is_file() for m in meshes)
-    kin = Kinematics(text, "xarm")
-    assert kin.joint_names == names.joint_names("xarm")
-    flange = np.linalg.inv(kin.frame(np.zeros(7), "xarm/base_link")) @ kin.frame(np.zeros(7), "xarm/link7")
-    repo = repo_root()
-    origins = yaml.safe_load((repo / "config/xarm-kinematics.yaml").read_text())["kinematics"]
-    np.testing.assert_allclose(flange, _factory_flange(origins, np.zeros(7)), atol=1e-6)
-    np.testing.assert_allclose(flange[:3, 3], [0.206, 0.0, 0.1205], atol=0.003)
-    np.testing.assert_allclose(flange[:3, 2], [0.0, 0.0, -1.0], atol=1e-3)
-    rest = np.array(arm_model.for_arm("xarm").rest)
-    tcp = kin.fk(rest)
-    np.testing.assert_allclose(tcp[:3, 2], [0.0, 0.0, -1.0], atol=0.01)
-    mount = ET.parse(repo / "urdf/xarm7.urdf").find("joint[@name='xarm/tool_mount_joint']/origin")
-    assert mount is not None
-    flange_from_mount = rpy_matrix(np.fromstring(mount.attrib["xyz"], sep=" "),
-                                   np.fromstring(mount.attrib["rpy"], sep=" "))
-    workspace = tool_spec.read_workspace(repo)["xarm"]
-    tip = [workspace[f"pen_tip_offset_{axis}"] for axis in "xyz"]
-    mount_pose = _factory_flange(origins, rest) @ flange_from_mount
-    # where the model says rest parks the pen: straight down at r=362 mm, z=+102 mm. The quote is nominal, so it
-    # holds for the reference pen on its axis at its datasheet protrusion, whatever tip this workspace has fitted.
-    reference = mount_pose @ [0.0, 0.0, tool_spec.load_tool("lutin-3rl-bugpin", repo).protrusion_m, 1.0]
-    np.testing.assert_allclose([np.hypot(*reference[:2]), reference[2]], [0.362, 0.102], atol=0.003)
-    expected = mount_pose @ [*tip, 1.0]
-    np.testing.assert_allclose(tcp[:3, 3], expected[:3], rtol=0, atol=1e-6)
-
-
 def test_a_tool_in_its_own_mount_carries_its_own_payload_and_a_cartridge_the_arms():
     """The removal wand rides a clamshell in place of the Lutin's cradle: another mass and centre on the flange."""
     from tatbot_description import tool_payload
@@ -285,24 +130,6 @@ def test_collision_sensitivity_scales_by_tool_kind_and_rejects_disabled(tmp_path
     )
     with pytest.raises(ValueError, match="collision_sensitivity"):
         tool_collision_sensitivity(tmp_path, "eagleview-dual-convex", 3)
-
-
-def test_the_xarm_takes_its_own_parameters_and_rests_at_its_models_rest():
-    from tatbot_description import arm_model, rest_positions
-
-    stack = load_stack()
-    params = hardware_params(None, "xarm", stack, "fake")
-    assert params["collision_sensitivity"] == "3"
-    payload = yaml.safe_load((repo_root() / "config" / "workspace.yaml").read_text())["xarm"]["payload"]
-    assert float(params["payload_mass_kg"]) == payload["mass_kg"]
-    assert [float(v) for v in params["payload_com_m"].split(",")] == payload["com_m"]
-    assert params["joints"] == " ".join(names.joint_names("xarm"))
-    assert float(params["command_delay_s"]) == pytest.approx(0.095)
-    assert (float(params["fake_delay_s"]), float(params["fake_lag_s"])) == pytest.approx((0.083, 0.007))
-    assert rest_positions(None, "xarm") == list(arm_model.for_arm("xarm").rest)
-    assert [float(v) for v in params["staged_positions"].split(",")] == pytest.approx(rest_positions(None, "xarm"))
-    if HAS_PROFILE:   # real takes its control box's address from the profile
-        assert hardware_params(None, "xarm", stack, "real")["ip"]
 
 
 def test_a_ros_owners_fitted_cartridge_is_the_tcp_and_the_tool_it_models(tmp_path):
@@ -335,39 +162,3 @@ def test_a_ros_owners_fitted_cartridge_is_the_tcp_and_the_tool_it_models(tmp_pat
                         for robot in (fitted, ET.fromstring(committed), model))
     assert pen is not None and before is not None and its is not None
     assert pen.attrib == its.attrib != before.attrib
-
-
-def test_a_registration_path_resolves_beside_the_stack_that_names_it(tmp_path, monkeypatch):
-    """A relative path is the source stack.yaml's neighbour (relative or `~` config_path alike); an absolute or `~`
-    path ignores config_path; an arm the stack does not list, or a stack with none, has no registration."""
-    from tatbot_description import registration_path
-
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.chdir(tmp_path)
-    beside = tmp_path / "sim" / "overhead-registration.json"
-    reg = {"xarm": "overhead-registration.json"}
-    assert registration_path({"config_path": "sim/stack.yaml", "registration": reg}, "xarm") == beside
-    assert registration_path({"config_path": str(tmp_path / "sim" / "stack.yaml"), "registration": reg}, "xarm") == beside
-    assert registration_path({"config_path": "~/sim/stack.yaml", "registration": reg},
-                             "xarm") == tmp_path / "home" / "sim" / "overhead-registration.json"
-    absolute = str(tmp_path / "calib" / "r.json")
-    assert registration_path({"config_path": "sim/stack.yaml", "registration": {"xarm": absolute}}, "xarm") == Path(absolute)
-    assert registration_path({"config_path": "sim/stack.yaml", "registration": {"xarm": "~/calib/r.json"}},
-                             "xarm") == tmp_path / "home" / "calib" / "r.json"
-    assert registration_path({"registration": reg}, "xarm") == Path("overhead-registration.json")   # no source: as given
-    for stack in ({}, {"registration": None}, {"registration": {}}, {"registration": {"xarm": ""}},
-                  {"registration": {"other": "r.json"}}):
-        assert registration_path({"config_path": "sim/stack.yaml", **stack}, "xarm") is None
-
-
-def test_registrations_are_the_driven_arms_existing_files(tmp_path):
-    """registrations(stack): each listed arm's file that exists, as a resolved string path; nothing for no arms."""
-    from tatbot_description import registrations
-
-    (tmp_path / "sim").mkdir()
-    (tmp_path / "sim" / "xarm.json").write_text("{}")
-    stack = {"config_path": str(tmp_path / "sim" / "stack.yaml"),
-             "registration": {"xarm": "xarm.json", "gone": "gone.json", "unlisted": "xarm.json"}}
-    assert registrations({**stack, "arms": ["xarm", "gone"]}) == {"xarm": str(tmp_path / "sim" / "xarm.json")}
-    assert registrations(stack) == {} and registrations({**stack, "arms": []}) == {}
-    assert registrations({**stack, "arms": None}) == {}

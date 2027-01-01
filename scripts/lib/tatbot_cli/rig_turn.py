@@ -10,7 +10,7 @@ queued hover of another in mid-stroke, and, once `ros up` refused under a runnin
 between two hovers of a back-to-back sequence and ended the next one as it began. A process check sees a run.
 It does not see a session between two of its runs.
 
-The turn is a file on the arm node, kept by rig_turn_node.py under one lock and by that node's clock. A session
+The turn is a file on the arm node, kept under one lock and by that node's clock by the native CLI. A session
 is named by TATBOT_RIG_TURN, or by its Claude Code session id; one with no name is refused under a turn like any
 other and never holds one. A turn always runs out by itself, and `tatbot ros turn take "<why>" --over` replaces
 one: it is an agreement between sessions that share the rig, not an interlock.
@@ -19,12 +19,8 @@ one: it is an agreement between sessions that share the rig, not an interlock.
 from __future__ import annotations
 
 import datetime as dt
-import json
 import os
 import re
-import shlex
-import subprocess
-from pathlib import Path
 
 ENV = "TATBOT_RIG_TURN"
 GRACE_S = 300.0          # an arm verb leaves the rig its session's for this long after it ends
@@ -32,7 +28,6 @@ TAKE_MINUTES = 30.0      # `turn take` with no --minutes
 MAX_MINUTES = 12 * 60.0  # the longest a turn may be asked for: a whole day's slot, never a forgotten week
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@-]{0,63}")
 FILE = "$HOME/tatbot-ros/turn.json"   # in the production workspace, whichever root a command names: one arm
-NODE_SCRIPT = Path(__file__).with_name("rig_turn_node.py")
 
 
 def who(named: str | None = None) -> str | None:
@@ -43,19 +38,6 @@ def who(named: str | None = None) -> str | None:
     if name and not NAME.fullmatch(name):
         raise ValueError(f"a session's name on the rig is letters, digits and _ . : @ -, at most 64: not {name!r}")
     return name or None
-
-
-def ask(target, request: dict, *, run=subprocess.run) -> dict:
-    """One request to the turn's file on `target`'s node (rig_turn_node.apply): what stands after it."""
-    command = f'python3 - "{FILE}" {shlex.quote(json.dumps(request, sort_keys=True))}'
-    done = run(target.host(command), input=NODE_SCRIPT.read_text(), capture_output=True, text=True, timeout=30)
-    if done.returncode == 255:
-        raise ConnectionError(f"no answer from {target.node}: {done.stderr.strip()[-300:]}")
-    try:
-        return json.loads(done.stdout.strip().splitlines()[-1])
-    except (IndexError, ValueError):
-        raise RuntimeError(f"the rig turn on {target.node} did not answer (exit {done.returncode}): "
-                           f"{(done.stderr or done.stdout).strip()[-300:]}") from None
 
 
 def live(turn, now_s: float) -> dict | None:

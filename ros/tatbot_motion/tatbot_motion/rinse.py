@@ -20,6 +20,7 @@ import numpy as np
 from tatbot_contracts.dip import RINSE_SLOT
 from tatbot_description.transforms import rpy_matrix
 
+from tatbot_motion import _kernels
 from tatbot_motion.station import StaleStationError
 
 URDF = "urdf/rinse.urdf"
@@ -61,7 +62,6 @@ def parts(repo: Path, base_from_rinse) -> list[tuple[str, np.ndarray, float, boo
         return []
     palette = yaml.safe_load((Path(repo) / "config" / "palette.yaml").read_text())
     size, urdf = palette["sizes"][palette["slots"][SLOT]["size"]], Path(repo) / URDF
-    pose = np.asarray(base_from_rinse, float)
-    rim = pose @ frame(urdf, SLOT) @ [0.0, 0.0, float(size["height_m"]), 1.0]
-    return [(SLOT, rim[:3], float(size["diameter_m"]) / 2 + CUP_FLARE_M, True),
-            ("rinse_tag", (pose @ frame(urdf, "rinse_tag"))[:3, 3], DECK_RADIUS_M, True)]
+    return _kernels.native.station_rinse(SLOT, base_from_rinse, frame(urdf, SLOT), frame(urdf, "rinse_tag"),
+                                         float(size["height_m"]), float(size["diameter_m"]),
+                                         CUP_FLARE_M, DECK_RADIUS_M)

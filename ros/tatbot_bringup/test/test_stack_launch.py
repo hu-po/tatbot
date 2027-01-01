@@ -1,4 +1,5 @@
-"""stack.launch.py: its arguments are the contract's, and empty ones fall back to stack.yaml."""
+"""stack.launch.py on real hardware: the rig's overlay, the registration it needs, and its e-stop, probe and machine
+sources."""
 import importlib.util
 from pathlib import Path
 
@@ -12,52 +13,21 @@ stack_launch = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(stack_launch)
 
 
-def test_empty_arguments_keep_stack_yaml():
-    stack = stack_launch.effective_stack(dict.fromkeys(stack_launch.ARGUMENTS, ""))
-    expected = yaml.safe_load((LAUNCH.parents[1] / "config" / "stack.yaml").read_text())
-    assert {key: value for key, value in stack.items() if key not in ("config_path", "runtime_record")} == expected
-
-
-def test_overrides():
-    stack = stack_launch.effective_stack({
-        "hardware": "fake", "estop_source": "udp", "estop_udp_port": "7641",
-        "estop_relay_addr": "192.0.2.9", "estop_device": "/dev/ttyACM3", "page_source": "fixed",
-        "touch": "false", "rerun": "true", "record": "true", "profile": "bench",
-        "keypad_from": "192.0.2.4"})
-    assert stack["keypad"] == {**stack["keypad"], "from_addr": "192.0.2.4"}
-    assert stack["arms"] == ["xarm"]
-    assert stack["estop"] == {**stack["estop"], "source": "udp", "udp_port": 7641, "relay_addr": "192.0.2.9",
-                              "serial_device": "/dev/ttyACM3"}
-    assert (stack["hardware"], stack["profile"], stack["page"]["source"]) == ("fake", "bench", "fixed")
-    assert stack["page"]["surface"]["mode"] == "fitted"
-    assert (stack["touch"]["enabled"], stack["rerun"]["enabled"], stack["record"]) == (False, True, True)
-    with pytest.raises(ValueError):
-        stack_launch.effective_stack({"touch": "maybe"})
-
-
-def test_registrations_only_existing(tmp_path):
-    path = tmp_path / "reg.json"
-    path.write_text("{}")
-    stack = {"arms": ["xarm"], "registration": {"xarm": str(path), "left": str(tmp_path / "missing.json")}}
-    assert stack_launch.registrations(stack) == {"xarm": str(path)}
-
-
-def test_config_argument_and_checkout_default(tmp_path):
+def test_on_rig_lies_over_the_stack_only_on_real_hardware(tmp_path):
+    plain = yaml.safe_load((LAUNCH.parents[3] / "ros/tatbot_bringup/config/stack.yaml").read_text())
+    rig = plain["on_rig"]
+    for hardware in ("mock", "fake", "sim"):
+        stack = stack_launch.effective_stack({"hardware": hardware})
+        assert "keepouts" not in stack and stack["safety"] == plain["safety"] and stack["page"] == plain["page"]
+    real = stack_launch.effective_stack({"hardware": "real", "machine_addr": "127.0.0.1", "page_source": "fixed"})
+    assert real["keepouts"] == rig["keepouts"] and (LAUNCH.parents[3] / rig["keepouts"]).is_file()
+    assert real["safety"]["contact"] == {**plain["safety"]["contact"], **rig["safety"]["contact"]}
+    assert real["page"]["clear_m"] == rig["page"]["clear_m"] and real["page"]["size_m"] == plain["page"]["size_m"]
+    assert real["page"]["source"] == "fixed"   # what the operator names on the command line comes last
     path = tmp_path / "stack.yaml"
-    path.write_text("arms: [xarm]\nhardware: fake\n")
-    record = str(tmp_path / "runtime.json")
-    assert stack_launch.effective_stack({"config": str(path), "runtime_record": record}) == {
-        "arms": ["xarm"], "hardware": "fake", "config_path": str(path), "runtime_record": record}
-    default = stack_launch.effective_stack({})
-    assert default["format"] == "tatbot-ros-stack"
-    assert default["config_path"].endswith("ros/tatbot_bringup/config/stack.yaml")
-
-
-def test_runtime_record_defaults_to_the_workspace_root(tmp_path):
-    """A deployed repo is <root>/repo, so its stack's record is <root>/runtime.json (~/tatbot-ros/runtime.json)."""
-    stack = stack_launch.effective_stack({"repo": str(tmp_path / "tatbot-ros" / "repo"),
-                                          "config": str(LAUNCH.parents[1] / "config" / "stack.yaml")})
-    assert stack["runtime_record"] == str(tmp_path / "tatbot-ros" / "runtime.json")
+    path.write_text(yaml.safe_dump({**plain, "on_rig": {"safety": {"contact": {"force": 2.0}}}}))
+    with pytest.raises(ValueError, match=r"on_rig.safety.contact.force replaces nothing"):
+        stack_launch.effective_stack({"config": str(path), "hardware": "real"})
 
 
 @pytest.mark.parametrize("hardware,source,raises", [
@@ -73,64 +43,6 @@ def test_real_constellation_needs_a_registration(hardware, source, raises):
     else:
         stack_launch.check_placement(stack, placed)
     stack_launch.check_placement(stack, {"xarm": "/some/file.json"})
-
-
-def test_the_bridge_gets_its_isolated_sdk_and_never_the_helper_that_shadows_it(tmp_path, monkeypatch):
-    """rerun-sdk from <stack root>/rerun-sdk (`tatbot ros deploy`) on the bridge's PYTHONPATH alone, and scripts/lib
-    off it: its tatbot_rerun.py would shadow the bridge's own package."""
-    repo, sdk = tmp_path / "repo", tmp_path / "rerun-sdk"
-    (repo / "scripts" / "lib").mkdir(parents=True)
-    (repo / "scripts" / "lib" / "tatbot_rerun.py").write_text("")
-    (sdk / "rerun_sdk" / "rerun").mkdir(parents=True)
-    (sdk / "rerun_sdk" / "rerun" / "__init__.py").write_text("")
-    monkeypatch.setenv("PYTHONPATH", f"{repo / 'scripts' / 'lib'}:{tmp_path / 'contracts'}")
-    env = stack_launch._rerun({"rerun": {"enabled": True}}, repo)
-    assert env["PYTHONPATH"].split(":") == [str(sdk), str(sdk / "rerun_sdk"), str(tmp_path / "contracts")]
-    assert stack_launch._rerun({"rerun": {"enabled": False}}, repo) is None
-
-
-def test_default_page_source_is_constellation():
-    stack = stack_launch.effective_stack(dict.fromkeys(stack_launch.ARGUMENTS, ""))
-    assert stack["page"]["source"] == "constellation"
-    assert "pattern_id" not in stack["page"]
-
-
-def test_actions_builds_from_effective_stack_without_geometry_key(tmp_path):
-    from types import SimpleNamespace
-
-    stack = stack_launch.effective_stack(dict.fromkeys(stack_launch.ARGUMENTS, ""))
-    stack["hardware"] = "mock"
-    run = SimpleNamespace(dir=tmp_path, run_id="test-run", event=lambda *a, **kw: None, finalize=lambda rc: None)
-    actions = stack_launch._actions(run, stack_launch.repo_root(None), stack, ("xarm",), {})
-    assert actions and (tmp_path / "stack.yaml").is_file()
-
-
-def test_the_ultrasound_node_starts_while_the_probe_is_the_fitted_tool(monkeypatch, tmp_path):
-    fitted = pytest.importorskip("tatbot_ultrasound_node.fitted")
-    monkeypatch.setattr(stack_launch, "get_package_share_directory", lambda name: str(tmp_path))
-    params, stack = [{"config": "stack.yaml"}], {"ultrasound": {"enabled": "fitted", "arm": "xarm"}}
-    monkeypatch.setattr(fitted, "fitted_ultrasound", lambda repo, arm: None)                  # a machine fitted
-    assert stack_launch._ultrasound(stack, params, tmp_path) == []
-    probe = {"tool_id": "eagleview-dual-linear", "head": "linear", "mark_side": None, "model": "SX-8CT"}
-    monkeypatch.setattr(fitted, "fitted_ultrasound", lambda repo, arm: probe)
-    assert len(stack_launch._ultrasound(stack, params, tmp_path)) == 1
-    assert len(stack_launch._ultrasound({"ultrasound": {"enabled": True}}, params, tmp_path)) == 1
-    assert stack_launch._ultrasound({"ultrasound": {"enabled": False}}, params, tmp_path) == []
-    assert stack_launch._ultrasound({}, params, tmp_path) == []
-    with pytest.raises(ValueError, match="fitted"):
-        stack_launch._ultrasound({"ultrasound": {"enabled": "yes"}}, params, tmp_path)
-
-    def unreadable(repo, arm):
-        raise ValueError("no record")
-
-    monkeypatch.setattr(fitted, "fitted_ultrasound", unreadable)                     # never stops the stack
-    assert stack_launch._ultrasound(stack, params, tmp_path) == []
-
-    def not_installed(name):
-        raise LookupError(name)
-
-    monkeypatch.setattr(stack_launch, "get_package_share_directory", not_installed)  # a public install
-    assert stack_launch._ultrasound(stack, params, tmp_path) == []
 
 
 @pytest.mark.parametrize("tool_id", ["kasimir-felt-marker", "eagleview-dual-convex"])
@@ -163,3 +75,22 @@ def test_machine_relay_cannot_silently_disappear(monkeypatch):
     monkeypatch.setattr(palette_fit, "load", lambda repo: {"revision": palette_fit.serving(repo, "marker")})
     with pytest.raises(ValueError, match="no machine switch"):
         stack_launch.effective_stack({"hardware": "real"})
+
+
+@pytest.mark.parametrize("then,replaced", [
+    ("exec sleep 30", 1),
+    ("for i in 1 2 3 4 5; do sleep .3; echo \"Waiting for data on 'robot_description' topic\"; done; "
+     "echo 'Received robot description from topic.'; exec sleep 30", 0)], ids=["silent", "waits_then_takes_it"])
+def test_only_a_silent_manager_is_stuck(monkeypatch, then, replaced):
+    from launch import LaunchDescription, LaunchService
+    from launch.actions import ExecuteProcess, Shutdown, TimerAction
+
+    monkeypatch.setattr(stack_launch, "MANAGER_SILENT_S", 1.0)
+    manager = ExecuteProcess(cmd=["sh", "-c", "echo \"Subscribing to '/robot_description' topic\"; " + then])
+    calls = []
+    service = LaunchService(argv=[])
+    service.include_launch_description(LaunchDescription([
+        stack_launch.watch_manager(manager, lambda: calls.append(1)), manager,
+        TimerAction(period=3.5, actions=[Shutdown()])]))
+    service.run()
+    assert len(calls) == replaced

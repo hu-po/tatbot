@@ -15,6 +15,7 @@ what the picture shows and make no medical claim. Schema ``tatbot.kiosk-ultrasou
 from __future__ import annotations
 
 import base64
+import math
 import struct
 import zlib
 from typing import Any
@@ -26,6 +27,33 @@ TOPIC = "tatbot/display/kiosk/ultrasound"
 VOLUME_TOPIC = "tatbot/display/kiosk/ultrasound_volume"
 STATUS_TOPIC = "tatbot/display/kiosk/ultrasound_status"
 LINK_STATES = ("not joined", "connecting", "streaming", "connected", "no model")
+EXPOSURE_LEVELS = ("ok", "check_face_temp", "long_session")
+
+
+def _exposure_status(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    continuous_value, session_value = value.get("continuous_s", 0.0), value.get("session_s", 0.0)
+    if isinstance(continuous_value, bool) or isinstance(session_value, bool):
+        return None
+    try:
+        continuous = float(continuous_value)
+        session = float(session_value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(continuous) or not math.isfinite(session):
+        return None
+    level = str(value.get("level", "ok"))
+    if level not in EXPOSURE_LEVELS:
+        return None
+    guidance = value.get("guidance", "")
+    return {
+        "continuous_s": round(max(0.0, continuous), 1),
+        "session_s": round(max(0.0, session), 1),
+        "level": level,
+        "guidance": guidance if isinstance(guidance, str) else "",
+        "advisory": True,
+    }
 
 
 def _packed_png(pixels: np.ndarray, alpha: np.ndarray | None) -> tuple[np.ndarray, int, int, int]:
@@ -189,12 +217,15 @@ def build_volume_message(*, stamp_s: float, points_world_m: np.ndarray, values: 
 def build_status_message(*, stamp_s: float, status: dict) -> dict[str, Any]:
     """The probe's state from the ultrasound node's status (``tatbot.ultrasound-status/1``): the link's state
     (None for a source without one, as the phantom), the share of the face on the skin (None until an air
-    reference is taken), where that reference came from, the frame rate, whether the probe images with the
-    head the fitted tool faces away from the skin, and the imaging ``mode`` (`b` / `colour` / `power`) when
-    the node reports one (None otherwise, so older callers stay unbroken)."""
+    reference is taken) and of its lines that hear anything ``deep`` (gel on the lens reads as skin in the air
+    too, but hears nothing there; None where nobody can tell), where that reference came from, the frame rate, whether the probe images with the
+    head the fitted tool faces away from the skin, the imaging ``mode`` (`b` / `colour` / `power`) when
+    the node reports one, and the display-only advisory exposure clocks and guidance. Optional fields are None
+    when absent or invalid, so older callers stay unbroken."""
     link = status.get("link") or {}
     contact = status.get("contact") or {}
     state, fraction, fps = link.get("state"), contact.get("fraction"), status.get("fps")
+    deep = contact.get("deep")
     mode = status.get("mode")
     return {
         "schema": SCHEMA,
@@ -203,8 +234,10 @@ def build_status_message(*, stamp_s: float, status: dict) -> dict[str, Any]:
         "source": str(status.get("source", "")),
         "link": state if state in LINK_STATES else None,
         "contact": None if fraction is None else round(min(max(float(fraction), 0.0), 1.0), 3),
+        "deep": None if deep is None else round(float(deep), 3),
         "air": (contact.get("reference") or {}).get("origin"),
         "fps": None if fps is None else round(float(fps), 1),
         "head_mismatch": status.get("head_mismatch"),
         "mode": None if mode is None else str(mode),
+        "exposure": _exposure_status(status.get("exposure")),
     }

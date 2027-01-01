@@ -1,0 +1,16 @@
+
+cd {root} 2>/dev/null || {{ echo "missing=1"; exit 0; }}
+echo "root={root_arg}"
+echo "revision=$(head -1 repo/REVISION 2>/dev/null)"
+echo "registration_watch=$(cat registration-watch.json 2>/dev/null)"
+echo "dirty=$(sed -n 2p repo/REVISION 2>/dev/null | cut -d= -f2)"
+echo "args=$(sed -n 's/^TATBOT_ROS_ARGS=//p' stack.env 2>/dev/null)"
+echo "effective=$(sed -n 's/^TATBOT_ROS_EFFECTIVE=//p' stack.env 2>/dev/null)"
+{unit_lines}
+newest=$(ls -1 "${{TATBOT_LOG_ROOT:-$HOME/tatbot-logs}}"/ros-draw 2>/dev/null | grep '^2' | tail -1); echo "newest_run=$newest"
+echo "turn=$(cat "{turn_file}" 2>/dev/null)"; echo "now_s=$(date +%s)"
+echo "probe_wifi=$(nmcli -t -f NAME,STATE connection show 2>/dev/null | sed -n 's/^tatbot-probe:$/off/p; s/^tatbot-probe:\(..*\)$/\1/p' | head -1)"
+[ -f env.sh ] && source env.sh && echo "page=$(timeout 10 ros2 run tatbot_bridge page_watch --seconds 2 --json 2>/dev/null | grep '"summary"')"
+if {unit_up} && [ -f env.sh ]; then
+  echo "client=$(timeout 15 "$TATBOT_REPO"/../install/tatbot_session/lib/tatbot_session/client status --json 2>/dev/null | tail -1)"
+fi

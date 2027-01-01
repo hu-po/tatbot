@@ -25,7 +25,7 @@ The project demos and develops against the demo stack:
 | Ultrasound tooling | Dual-head wireless ultrasound probe (linear and convex heads) carried on the wrist hub's probe module |
 | Tattoo and marker tooling | [Ambition Lutin](https://www.ambition-tattoo.com/collections/ambition-rotary-tattoo-pen-series) rotary machine, needle cartridges, inks, caps, press-mode markers, and practice-skin forms |
 | Networking and PoE | Travel router, unmanaged gigabit switch, and a PoE+ switch (TP-Link TL-SG1210MP: eight gigabit PoE+ ports, 123 W power budget, two gigabit uplinks, 16 KB jumbo-frame support; [manufacturer specifications](https://www.tp-link.com/us/business-networking/soho-switch-poe/tl-sg1210mp/v1/)) |
-| Operator station | DGX Spark-class computer with an Android tablet on its USB for the kiosk, a keyboard, and a direct 10 GbE cable to the `ros` node |
+| Operator station | DGX Spark-class computer with a cordless Android tablet for the kiosk (screen, microphone and speaker), a keyboard, and a direct 10 GbE cable to the `ros` node |
 | Power distribution | Portable power station and cell leads |
 
 Shared lab networking, storage, control-plane services, operator/development

@@ -16,7 +16,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from tatbot_mcp.models import (
     BackendKind,
@@ -34,6 +34,7 @@ from tatbot_mcp.models import (
     MakeDesignResult,
     MilestoneResult,
     PaletteResult,
+    PlaceResult,
     PowerOffResult,
     ProfileKind,
     RigPowerAction,
@@ -43,6 +44,7 @@ from tatbot_mcp.models import (
     SimRunResult,
     SimScenariosResult,
     SkinPreviewResult,
+    SpotResult,
     StopOrLandResult,
     TaskSnapshot,
     TaskStatusResult,
@@ -52,6 +54,7 @@ from tatbot_mcp.models import (
     UltrasoundScanResult,
 )
 from tatbot_mcp.scan_sites import site_words
+from tatbot_mcp.spots import SpotWord
 
 _TOOL_KIND_RE = re.compile(r"^kind:\s*([a-z_]+)\s*$", re.MULTILINE)
 _KNOWN_TOOL_KINDS: frozenset[str] = frozenset({"rotary_pen", "marker", "ultrasound_probe", "laser"})
@@ -89,9 +92,9 @@ LIFTED = " The probe is off the skin and the arm has moved away."
 CALIB_STEPS: tuple[str, ...] = ("register", "overhead", "station", "height", "gauge", "page")
 SWAP_TOOL_IDS: dict[str, str] = {
     "marker": "kasimir-felt-marker",
-    "ultrasound_probe": "eagleview-dual-convex",   # the head the rig scans with
+    "ultrasound_probe": "eagleview-dual-linear",   # until the kiosk has seen which head the arm had last
 }
-CARTRIDGE_STEP = "cartridge"   # `tatbot ros setup --cartridge-only`: the fitted pen's short contact-free calibration
+CARTRIDGE_STEP = "cartridge"   # `tatbot ros setup --cartridge-only`: the fitted pen's short calibration
 SWAP_STALE_STEPS: dict[str, tuple[str, ...]] = {"marker": (CARTRIDGE_STEP,), "ultrasound_probe": ()}   # a probe has no wrist gauge
 
 DEFAULT_PALETTE: dict[str, str] = {
@@ -325,11 +328,13 @@ class RobotBackend(Protocol):
         max_width: int = 768,
     ) -> tuple[CameraSnapshotResult, bytes | None]: ...
     def drawing_closeup(self) -> tuple[CameraSnapshotResult, bytes | None]: ...
-    def designs(self, action: Literal["list", "show"] = "list", design: str | None = None) -> DesignsResult: ...
+    def designs(
+        self, action: Literal["list", "show"] = "list", design: str | None = None, *, in_air: bool = False,
+    ) -> DesignsResult: ...
     def make_design(
         self,
         subject: str,
-        size_mm: int = 35,
+        size_mm: int | None = None,
         colour: bool = False,
         decompose: bool = False,
         site_id: str | None = None,
@@ -376,7 +381,9 @@ class RobotBackend(Protocol):
         from_stroke: str | None = None,
         plan: DrawPlan | None = None,
     ) -> DrawResult: ...
-    def prepare_stop_or_land(self) -> tuple[StopOrLandResult | None, bool, str]: ...
+    def prepare_stop_or_land(self, *, land: bool = True) -> tuple[StopOrLandResult | None, bool, str]:
+        """What a stop does now: stop a run, or land an arm at rest (``land=False``: answer at once instead)."""
+        ...
     def execute_stop_or_land(self, *, land: bool) -> StopOrLandResult: ...
     def execute_calibrate(self, resume_from: str | None = None, *, parts: Sequence[str] = ()) -> CalibrateResult:
         """Start a pen's own chain, whole or from `resume_from`, or `parts` alone (calibration_parts' names)."""
@@ -397,6 +404,13 @@ class RobotBackend(Protocol):
     def milestone(self, name: str | None = None, note: str | None = None, at: str | None = None) -> MilestoneResult: ...
     def rig_power(self, action: RigPowerAction = "status") -> RigPowerResult: ...
     def constellation(self, action: ConstellationAction = "status") -> ConstellationResult: ...
+    def choose_place(self, place: str | None = None, spot: SpotWord | None = None) -> PlaceResult:
+        """Make `place` where drawings go, the way a tap on its name on the screen does, and `spot` where on that arm
+        or leg. Moves nothing."""
+        ...
+    def choose_spot(self, word: SpotWord | None = None, *, point_mm: tuple[float, float] | None = None) -> SpotResult:
+        """Where on the limb the next drawing or scan goes: said, or tapped on the 3D limb (in the limb's frame)."""
+        ...
     def execute_power_off(self) -> PowerOffResult: ...
     def sim_list_scenarios(self, query: str | None = None, limit: int = 25) -> SimScenariosResult: ...
     def sim_run_scenario(
@@ -405,7 +419,6 @@ class RobotBackend(Protocol):
         *,
         runspec: str = "acceptance",
         seed: int | None = None,
-        driver: Literal["batch", "ros"] = "batch",
     ) -> SimRunResult: ...
     def ultrasound_scan(
         self,
@@ -413,6 +426,9 @@ class RobotBackend(Protocol):
         site_id: str | None = None,
     ) -> UltrasoundScanResult: ...
     def prepare_scan(self, site_id: str | None) -> tuple[UltrasoundScanResult | None, str, ScanPlan | None]: ...
+    def wake_for_scan(self) -> UltrasoundScanResult | None:
+        """Start the arm's software for an approved scan, or say why it did not start. Moves nothing over the skin."""
+        ...
     def execute_scan(self, plan: ScanPlan) -> UltrasoundScanResult: ...
 
 
@@ -508,6 +524,8 @@ class ScanPlan:
     fitted_tool: str | None = None
     limb_deg: float = 0.0
     note: str = ""   # what the person should know of how it was laid out
+    spot: dict[str, Any] | None = None   # where on the limb, as its program states it; None: the middle
+    software_off: bool = False   # the arm's software starts first (`wake_for_scan`), and then everything is checked again
     checked_at: float = field(default_factory=time.monotonic)
     stopped: threading.Event = field(default_factory=threading.Event)
 
@@ -533,6 +551,11 @@ def probe_touching(contact: float | None) -> bool:
     return contact is not None and float(contact) >= IN_AIR_CONTACT
 
 
+TOOL_WORDS = {"marker": "marker", "ultrasound_probe": "ultrasound probe", "rotary_pen": "tattoo pen", "laser": "laser"}
+PROBE_FITTED = ("The robot has the ultrasound probe recorded on its arm, and a drawing needs the marker. Put the marker on, and "
+                "say when it is on.")
+
+
 def scan_refusal(
     *,
     action: UltrasoundScanAction,
@@ -542,18 +565,20 @@ def scan_refusal(
     contact: float | None,
     phantom: bool = False,
     must_touch: bool = True,
+    software_off: bool = False,
 ) -> UltrasoundScanResult | None:
     """Plain-word refusal before any arm motion, or None when a start may proceed. `must_touch` is for a probe no arm
-    will bring to the skin."""
+    will bring to the skin. With `software_off` nothing reads the probe, so an unknown link is no reason yet."""
     if fitted_kind != "ultrasound_probe":
-        tool = fitted_tool or "no tool"
+        tool = f"the {TOOL_WORDS[fitted_kind]}" if fitted_kind in TOOL_WORDS else "no tool"
+        words = (f"The robot has {tool} recorded on its arm, and a scan needs the ultrasound probe. Put the probe on, and say when "
+                 "it is on.")
         return UltrasoundScanResult(
             ok=False, action=action, status="refused", refusal_reason="probe_not_fitted",
             fitted_tool=fitted_tool, link=link, contact=contact, exit_code=2,
-            message=f"An ultrasound probe must be fitted first; the fitted tool is {tool}.",
-            narration=f"An ultrasound probe must be fitted first; the fitted tool is {tool}.",
+            message=words, narration=words,
         )
-    if not probe_link_streaming(link, phantom=phantom):
+    if not probe_link_streaming(link, phantom=phantom) and not (software_off and link is None):
         why = _link_refusal_words(link)
         return UltrasoundScanResult(
             ok=False, action=action, status="refused", refusal_reason="probe_not_linked",
@@ -570,12 +595,34 @@ def scan_refusal(
     return None
 
 
+PROBE_OFF = "The ultrasound probe is off, or has not joined the robot's Wi-Fi yet."
+
+
 def _link_refusal_words(link: str | None) -> str:
     if link == "connected":
         return "The ultrasound probe is frozen: press its button, or turn it back on."
     if link == "connecting":
         return "The ultrasound probe is not linked yet: it is still connecting over Wi-Fi."
-    return "The ultrasound probe is off, not connected over Wi-Fi, or frozen."
+    if link is None:   # nobody has said that it is off
+        return ("The arm's software is not reading the ultrasound probe, so I cannot tell whether it is on. Ask me to restart "
+                "the drawing software.")
+    return f"{PROBE_OFF} Turn it on, give it half a minute, and start again."
+
+
+def probe_words(link: str | None, wifi: str | None, *, stack_up: bool) -> str:
+    """Whether the probe is on, for a person who asks: by its link, which only the arm's software reads, and with that
+    off by whether the arm computer has joined the probe's own Wi-Fi."""
+    if link == "streaming":
+        return "The ultrasound probe is on and sending pictures."
+    if link in ("connected", "connecting"):
+        return _link_refusal_words(link)
+    if link is not None or wifi == "away":
+        return PROBE_OFF
+    if wifi == "joined":
+        return "The ultrasound probe is on. " + (
+            "The arm's software does not read it yet." if stack_up else
+            "Its pictures come once the arm's software runs, which a scan starts by itself.")
+    return "I cannot tell whether the ultrasound probe is on" + ("." if stack_up else ": the arm's software, which reads it, is off.")
 
 
 def scan_narration(
@@ -616,13 +663,15 @@ def live_faults(state: LiveState) -> list[str]:
         found.append(arm.latch_reason or "latched")
     if arm.controller_error:
         found.append("controller_error")
-    if not arm.page_visible:
-        found.append("tracking_loss")
     if arm.held_over_skin_reason:
         found.append("held_over_skin")
-    for task in (state.active_draw, state.active_calibrate, state.active_scan):
-        if task is not None and task.status == "failed" and task.error:
+    # The newest run first, and before the stickers: the person may have left the camera's view since.
+    runs = [task for task in (state.active_draw, state.active_calibrate, state.active_scan) if task is not None]
+    for task in sorted(runs, key=lambda task: task.task_id or "", reverse=True):
+        if task.status == "failed" and task.error:
             found.append(task.error)
+    if arm.page_visible is False:
+        found.append("tracking_loss")
     return found
 
 
@@ -637,8 +686,124 @@ def explain_fault_from_state(state: LiveState) -> CalibrateResult:
     spoken, nxt = _latch_words(arm.latch_reason or "latched") if landable else _fault_words(faults[0], state)
     text = f"{spoken} {nxt}".strip()
     return CalibrateResult(
-        ok=True, status="explained", action="explain_fault", spoken=text, message=text, fitted_tool=state.fitted_tool,
+        ok=True, status="explained", action="explain_fault", spoken=text, message=text,
+        faults=faults, fitted_tool=state.fitted_tool,
     )
+
+
+# What the arm's own log says of a move or a camera, in words for the people at the kiosk.
+_LOG_WORDS = (
+    (r"obstacle clearance; not sent\. The overhead camera has not seen the palette",
+     "the arm kept off the place where the overhead camera last saw the palette, and it does not see it now: lay the palette's "
+     "sticker open to the camera, away from the part you draw on, then start again"),
+    (r"brings its \w+ -?\d+ mm from (?P<what>\w+), under the (?P<keeps>\d+) mm obstacle clearance",
+     "the arm would have come closer to {what} than the {keeps} mm it keeps, so it did not go there: make a few "
+     "centimetres more room there"),
+    (r"kept clear round sticker",
+     "the design would run into one of the stickers, so choose a smaller design, or move the stickers farther apart"),
+    (r"^(dip \w+: )?latched: estop$", "the emergency stop was pressed"),
+    (r"^(dip \w+: )?latched: estop_stale$",
+     "the palette's emergency stop button stopped answering, so check that the palette is plugged in"),
+    (r"Frame didn't arrive", "a wrist camera sent no picture"),
+    (r"overhead camera has moved since it was calibrated",   # by the arm's stickers: its stand may have turned instead
+     "{camera}, so once this is stopped ask me to calibrate the overhead camera"),
+    (r"lines on skin with the lens held in the air",
+     "the ultrasound probe seems to rest on something already, so the arm did not go down: see that nothing lies on it, wipe it, "
+     "then start the scan again"),
+    (r"touch \d+ was stopped twice -?[\d.]+ mm over",
+     "the arm felt something twice before it reached the skin, so it went back up: see that nothing lies there, then start "
+     "the scan again"),
+    # The log's height is the one the hold began at, wrong from the first press on. The screen shows the live one.
+    (r"depth hold at the start of ", "{hold} just over its first line, for its depth to be set by hand"),
+    (r"was being drawn when the session ended: ",   # while it waits for that: a run that has ended says no more than this
+     "the drawing broke off within a line: look at the skin, then press Draw again or Skip line on the screen"),
+    (r"depth sample (?P<k>\d+) of (?P<n>\d+)", "{hold} over the skin, for its depth to be set by hand ({k} of {n})"),
+    # Of the limb and its stickers (tatbot_session native: sheet, page, follow).
+    (r"stopped again and again at one place",
+     "the arm could not settle on where the skin lies, so it stopped: rest it so that it lies still, then ask me to go on"),
+    (r"it has not lain still for \d+ s|does not lie still yet", "the skin with the stickers does not lie still"),
+    (r"the sheet (slid|jumped|sank|rose)", "the skin moved under the arm"),
+    (r"no camera has seen two of its stickers", "the cameras do not see the stickers"),
+    (r"at one end of the limb: turn it so that both ends show", "the overhead camera sees the stickers at one end only"),
+    (r"which the record of \S+ does not hold", "these are not the stickers the robot learned"),
+    (r"sees none of its stickers|sees of its stickers only|no sticker of the page is seen|one sticker seen from above does not "
+     r"place|none of them could be placed", "the overhead camera does not see all the stickers"),
+    (r"its stickers do not lie as they were measured",
+     "the stickers do not lie as the robot learned them: hold still a moment while it learns them again, then ask me again"),
+    (r"they do not lie as they did, so the drawing cannot go where it belongs",
+     "the stickers are not where they were when the drawing began, so it cannot go on where it stopped"),
+    (r"the limb's shape is not measured",
+     "the robot has not learned the shape of this arm or leg yet: hold it still where the overhead camera sees both sticker "
+     "patches, then ask me again"),
+    (r"cannot be reached clear of what stands around|no posture (over the drawing|reaches the whole drawing)|neither way along it "
+     r"reaches|the arm does not reach there|no way there over the page",
+     "the arm cannot reach the whole design there: move a little closer to the arm, or choose a smaller design or another "
+     "spot"),
+    # Of the skin under the tool (native: touch, probe, stroke).
+    (r"met nothing down to -?[\d.]+ mm",
+     "the probe came down and met no skin where it should be: check that it sits all the way in its holder and that nobody "
+     "moved, then start the scan again"),
+    (r"guard is tripping in the air",
+     "the arm felt something again and again before it reached the skin, so it went back up: see that nothing lies there, "
+     "then start the scan again"),
+    (r"past the depth bound", "the arm would have had to press deeper than it is allowed to, so it stopped"),
+    (r"the controller reports an error|latched: controller_error$",
+     "the arm reported a fault of its own, which the operator has to look at"),
+    (r"the e-stop is pressed or silent", "the emergency stop is pressed, or its button does not answer"),
+    (r"^(dip \w+: )?latched: (stall|guard_\w+)$", "the arm met something it could not push past, so it stopped"),
+    (r"^(dip \w+: )?latched: \w+$|stopped while it waited", "the arm stopped itself"),
+    (r"^e-stop released: landing", "the emergency stop was pressed, so the arm landed when it was released. Ask me to go on "
+                                   "when you are ready"),
+    (r"^no decision [\d.]+ s after release: landing", "nobody answered for some minutes, so the arm landed. Ask me to go on "
+                                                      "when you are ready"),
+    (r"no server \(is the stack up\?\)", "the arm's software is not running: ask me to restart it"),
+)
+DEPTH_HOLD_WORDS = "the pen waits"
+# The kiosk never answers this wait with "continue": where the camera reads the skin far too low, the pen would go into it.
+CAMERA_MOVED_WORDS = "the arm or the overhead camera has moved a little since the calibration"
+
+# A design's width when nobody gave one. The owner, of a 20 mm sailboat drawn with a marker (2026-12-29): two to three
+# times larger. Colour takes some four times as long at twice the size, so it keeps the size it had.
+DESIGN_MM, COLOUR_DESIGN_MM = 70, 35
+LEAST_DESIGN_MM, MOST_DESIGN_MM = 20, 100
+
+
+def design_size_mm(asked: float | None, colour: bool, fits_mm: float | None = None) -> int:
+    """The width a design is made at: what was asked, else the usual one, or what fits the place where that is less."""
+    if asked is None:
+        asked = COLOUR_DESIGN_MM if colour else min(DESIGN_MM, fits_mm or DESIGN_MM)
+    return max(LEAST_DESIGN_MM, min(MOST_DESIGN_MM, int(asked)))
+
+
+def log_words(why: str) -> str:
+    """A run's own reason, said plainly where it is one a person cannot read; any other stands as it is."""
+    for pattern, words in _LOG_WORDS:
+        if found := re.search(pattern, why):
+            named = found.groupdict()
+            what = named.get("what") or ""
+            place = ("a place no camera sees" if what.startswith("unseen") else "the palette's touch probe"
+                     if what.startswith("probe") else f"the {what.replace('_', ' ')}")
+            return words.format(**{**named, "what": place, "hold": DEPTH_HOLD_WORDS, "camera": CAMERA_MOVED_WORDS})
+    return re.sub(r"^[a-z]\d{4}: ", "", why)   # the log's name for the line it was at
+
+
+# What to do about a drawing that waits, by the log's own words for it. The depth hold's buttons are real.py HOLD_BUTTONS.
+_HELD_NEXT = (
+    (r"latched: estop$", "Move away from the arm before the button is released: it then lifts off and lands by itself"),
+    (r"latched: controller_error$|overhead camera has moved", "Press STOP to end the drawing"),
+    (r"latched: |stopped while it waited",
+     "See what is in its way, move clear of it, then press STOP to end the drawing"),   # a latched arm gets no Continue key
+    (r"^the page(: | was set up)", "Lie still with the stickers in the camera's view, then hold Continue on the "
+                                   "screen, or press STOP to end the drawing"),
+    (r"^waiting for the limb's other", "Turn it so that both ends show, and the drawing goes on by itself"),
+    (r"^waiting for the sheet: ", "Lie still with the stickers in the camera's view, and the drawing goes on by itself"),
+)
+
+
+def held_words(why: str, otherwise: str = "") -> str:
+    """Why a drawing or a scan waits, and what somebody at the screen does about it, or `otherwise`."""
+    todo = next((words for pattern, words in _HELD_NEXT if re.search(pattern, why)), otherwise)
+    return f"{log_words(why)}. {todo}" if todo else log_words(why)
 
 
 def _latch_words(reason: str) -> tuple[str, str]:
@@ -655,22 +820,23 @@ def _latch_words(reason: str) -> tuple[str, str]:
 
 LAND_NEXT = "Move clear of the arm, then press LAND on the screen."
 
-_FAULT_WORDS: tuple[tuple[tuple[str, ...], str, str], ...] = (
-    (("unreachable",), "I cannot reach the robot right now.", "Wait a moment and ask again."),
-    (("estop", "e-stop"), "The palette's emergency stop button is pressed.", "Release it, then tell me."),
-    (("collision",), "The arm stopped because it hit something.",
+# A start clears it, and is refused while the button is still in.
+BOX_STOP_WORDS = ("The red button on the arm's control box was pressed, and the arm's software has not restarted since.",
+                  "Twist it out, then ask me to calibrate or to restart the drawing software.")
+
+# By the state's own names. A run that failed says itself why.
+_FAULT_WORDS = (
+    ("unreachable", "I cannot reach the robot right now.", "Wait a moment and ask again."),
+    ("estop", "The palette's emergency stop button is pressed.", "Release it, then tell me."),
+    ("collision", "The arm stopped because it hit something.",
      "Clear the space around the arm; a person must reset the safety latch."),
-    (("joint", "limit"), "The arm stopped at a joint limit.",
-     "Ask to land the arm, then restart the drawing software."),
-    (("overlaps fiducial",), "The design would cover one of the stickers.",
-     "Choose a smaller design, or move the stickers farther apart."),
-    (("tracking_loss", "constellation", "track"), "The overhead camera lost the stickers.",
-     "Hold still so both sticker patches show."),
-    (("stale", "calib"), "A calibration step is out of date.",
+    ("tracking_loss", "The overhead camera lost the stickers.", "Hold still so both sticker patches show."),
+    ("stale_calibration", "A calibration step is out of date.",
      "Ask me to calibrate, and I will run only what is due."),
-    (("stack_down",), "The drawing software is not running.", "Ask to restart the drawing software."),
-    (("controller_error",), "The arm controller reported an error.",
+    ("stack_down", "The drawing software is not running.", "Ask to restart the drawing software."),
+    ("controller_error", "The arm controller reported an error.",
      "It cannot land until the operator brings the arm back up; I cannot do that from this screen."),
+    ("probe_not_linked", "The ultrasound probe is not linked.", "Turn the probe on and wait until it connects."),
 )
 
 
@@ -681,14 +847,18 @@ def calibration_stopped(error: str, which: str = "The calibration") -> str:
 
 
 def _fault_words(fault: str, state: LiveState) -> tuple[str, str]:
-    low = fault.lower()
-    if state.active_calibrate is not None and fault == state.active_calibrate.error:   # its cause may say "probe"
+    if state.active_calibrate is not None and fault == state.active_calibrate.error:
         return calibration_stopped(fault, "The last calibration"), "Ask me to calibrate again when that is put right."
-    for needles, spoken, nxt in _FAULT_WORDS:
-        if any(needle in low or fault == needle for needle in needles):
+    if state.active_draw is not None and fault == state.active_draw.error:
+        return f"The last drawing stopped: {fault.rstrip('.')}.", "Ask me to go on with it when that is put right."
+    if state.active_scan is not None and fault == state.active_scan.error:
+        began = "The arm did not do the last scan" if state.active_scan.refused else "The last scan stopped"
+        return f"{began}: {fault.rstrip('.')}.", "Ask me to scan again when that is put right."
+    if fault == "controller_error" and state.arm.control_box_stop:
+        return BOX_STOP_WORDS
+    for name, spoken, nxt in _FAULT_WORDS:
+        if name in fault:
             return spoken, nxt
-    if "probe" in low:
-        return "The ultrasound probe is not linked.", "Turn the probe on and wait until it connects."
     if fault == "held_over_skin":
         reason = state.arm.held_over_skin_reason or "it is holding over the skin"
         return f"The arm is holding still over the skin ({reason}).", "Move clear of the needles, then ask to land."
@@ -707,7 +877,7 @@ def restart_refusal(state: LiveState) -> CalibrateResult | None:
         return _restart_refused("A calibration is running, so I will not restart the drawing software.")
     if not state.arm.estop_ok:
         return _restart_refused("The emergency stop is pressed. I will not restart or clear it.")
-    if state.arm.latched:
+    if state.arm.latched and not state.arm.control_box_stop:
         reason = state.arm.latch_reason or "latched"
         nxt = LAND_NEXT if not state.arm.controller_error else "The operator must bring the arm back up."
         return _restart_refused(f"The arm is latched ({reason}). I will not clear a safety latch. {nxt}")
@@ -762,7 +932,8 @@ def _swap_refused(spoken: str) -> CalibrateResult:
 
 def already_fitted_swap(state: LiveState, target: ToolSwapTarget) -> CalibrateResult | None:
     if state.fitted_tool_kind == target:
-        spoken = f"The {target.replace('_', ' ')} is already fitted."
+        spoken = (f"I have the {target.replace('_', ' ')} on record already. I cannot sense which tool is on the arm, so "
+                  "tell me if it is another one.")
         return CalibrateResult(
             ok=True, status="guided", action="guide_tool_swap", spoken=spoken, message=spoken,
             fitted_tool=state.fitted_tool, target=target,
@@ -801,8 +972,9 @@ def swapped_result(tool_id: str, target: ToolSwapTarget) -> CalibrateResult:
         spoken = ("The marker is fitted and its last calibration is kept. It is ready to draw: each drawing starts by "
                   "setting the pen's depth by hand.")
     else:
-        spoken = (f"The {target.replace('_', ' ')} is fitted. I can calibrate it on the palette's touch probe if you "
-                  "ask.")
+        head = "curved" if tool_id.endswith("convex") else "flat"
+        spoken = (f"The {target.replace('_', ' ')} is recorded with its {head} head, the last one used. I can calibrate "
+                  "it on the palette's touch probe if you ask.")
     return CalibrateResult(
         ok=True, status="swapped", action="guide_tool_swap", spoken=spoken, message=spoken,
         fitted_tool=tool_id, target=target, ran_steps=[], skipped_steps=list(SWAP_STALE_STEPS[target]),
@@ -866,7 +1038,7 @@ def cartridge_step_result(started: CalibrateResult) -> CalibrateResult:
         spoken = "I started the pen's own short calibration. It takes a few minutes and touches nothing."
     elif "carries no camera" in started.message:
         spoken = ("The ink palette on the table has no camera, and the pen is measured with it, so I cannot measure the "
-                  "pen again now. Its last calibration is kept, and it can draw.")
+                  "pen again now. Its last calibration is kept.")
     else:
         spoken = started.message or "Starting the pen's calibration failed."
     return started.model_copy(update={
@@ -876,12 +1048,16 @@ def cartridge_step_result(started: CalibrateResult) -> CalibrateResult:
 
 
 # Reasons not to draw that do not stop a calibration: setup starts a stack that is down, measures against the palette
-# with no page, and lands an arm that a stop, released since, left latched. With the stack down `estop_ok` is only its
+# with no page, and lands an arm that a stop, released since, left latched: the palette's button, or the red one on the
+# control box, whose latch only the start clears (2026-12-29: released, it still kept a calibration from starting). With the stack down `estop_ok` is only its
 # default, which a visitor was told as a reading.
 STACK_DOWN = "drawing stack is down, so the emergency stop is not being read: it may be pressed or not"
 ESTOP_LATCHES = ("estop", "estop_stale")   # tatbot_session arm.py LATCH_TEXT
+BOX_STOPPED = "the red button on the arm's control box was pressed, and the arm's software has not restarted since"
+# Beside BOX_STOPPED with the software down: without it the chat said the palette's emergency stop was fine (2026-12-31).
+PALETTE_UNREAD = "nothing reads the palette's emergency stop until that software runs, so it may be pressed too"
 DRAWING_ONLY = (STACK_DOWN, "overhead camera does not see the constellation",
-                *(f"arm is latched ({reason})" for reason in ESTOP_LATCHES))
+                BOX_STOPPED, PALETTE_UNREAD, *(f"arm is latched ({reason})" for reason in ESTOP_LATCHES))
 
 
 def calibration_refusal(state: LiveState) -> CalibrateResult | None:
@@ -913,19 +1089,25 @@ STOP_PRESSED = "the emergency stop on the arm's control box is pressed"
 BUTTON_PRESSED = "the palette's emergency stop button is pressed"
 
 
-def stop_pressed_result(action: CalibrateAction, said: str, resume_from: str | None = None) -> CalibrateResult | None:
+def stop_pressed_result(action: CalibrateAction, said: str, resume_from: str | None = None, *,
+                        then: str = "Tell me when it is out, and I will start.", target: ToolSwapTarget | None = None,
+                        recorded: str | None = None) -> CalibrateResult | None:
     """Ask for the release of each stop a refused start names in `said`, in the first sentence, the one the voice reads
     ("release the emergency stop" was answered by releasing the other one); None when it names none. Both are looked at
-    again on every start, so the person only has to say that it is out."""
+    again on every start, so the person only has to say that it is out. `recorded` is the tool a change of tool has
+    already put on record: with nothing said of it, the kiosk told them that it was not."""
     ask = {(True, False): "Can you twist out the red button on the arm's control box?",
            (False, True): "Can you release the palette's emergency stop button?",
            (True, True): "Can you release both emergency stops, on the arm's control box and the palette?",
            }.get((STOP_PRESSED in said, BUTTON_PRESSED in said))
     if ask is None:
         return None
-    spoken = f"{ask} An emergency stop is pressed, so I have not started anything. Tell me when it is out, and I will start."
+    held = "so I have not started anything."
+    if recorded and target:
+        held = f"so the arm's software has not started. The {target.replace('_', ' ')} is recorded as mounted."
+    spoken = f"{ask} An emergency stop is pressed, {held} {then}"
     return CalibrateResult(ok=False, status="refused", action=action, resume_from=resume_from, spoken=spoken,
-                           message=spoken, exit_code=3)
+                           message=spoken, exit_code=3, target=target, fitted_tool=recorded)
 
 
 def draw_changed_while_waiting() -> DrawResult:

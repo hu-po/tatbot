@@ -1,0 +1,4 @@
+{"schema":"tatbot.overhead-corners/1","stamp_ns":10000000000000001,"capture_ns":9999999999999997,"frame":"xarm/base_link","source":"measured","sigma_m":0.0014,"corners":{"41":[[0.01,0.02,0.1],[0.03,0.02,0.1],[0.03,0.04,0.1],[0.01,0.04,0.1]]},"curved":{"41":[[0.01,0.02,0.101],[0.03,0.02,0.103],[0.03,0.04,0.103],[0.01,0.04,0.101]]}}
+{"schema":"tatbot.overhead-corners/1","stamp_ns":10000000033000001,"capture_ns":10000000032000003,"frame":"xarm/base_link","source":"lost","sigma_m":0.002,"corners":{}}
+{"schema":"tatbot.overhead-corners/1","stamp_ns":10000000066000003,"capture_ns":10000000065000007,"frame":"xarm/base_link","source":"lost","sigma_m":0.002,"corners":{}}
+{"schema":"tatbot.overhead-corners/1","stamp_ns":10000000099000005,"capture_ns":10000000098000007,"frame":"xarm/base_link","source":"measured","sigma_m":0.0011,"corners":{"42":[[0.02,-0.02,0.05],[0.04,-0.02,0.05],[0.04,0.0,0.05],[0.02,0.0,0.05]]}}

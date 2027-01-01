@@ -1,4 +1,4 @@
-"""Run the stdlib `tatbot` CLI the way its tests do: one subprocess, one strict environment.
+"""Run the `tatbot` CLI the way its tests do: one subprocess, one strict environment.
 
 Ten test modules each carried their own copy of this, differing only by
 accident — the default node, a 15/20/30/60 s timeout, whether a stray
@@ -10,25 +10,25 @@ from __future__ import annotations
 
 import os
 import subprocess
-import sys
 from pathlib import Path
 
 from tatbot_cli import nodes
 
 REPO = Path(__file__).resolve().parents[2]
-CLI = REPO / "scripts" / "lib" / "tatbot_cli"
+LAUNCHER = REPO / "scripts" / "tatbot"
 
 
 def tatbot(*args: str, node: str | None = None, env: dict | None = None, timeout: float = 60,
-           isolated: bool = False) -> subprocess.CompletedProcess:
-    """Invoke `tatbot` as `node` (default: the operator example node) and return the process.
+           cwd: Path | None = None) -> subprocess.CompletedProcess:
+    """Invoke `scripts/tatbot` as `node` (default: the operator example node).
 
     A tool statement must come from the test, so drop the caller's TATBOT_EE_TOOL
-    before applying `env`.
-    `isolated` runs the interpreter with -S: the CLI's own stdlib-only claim.
+    and ROS/turn overrides before applying `env`.
     """
     e = dict(os.environ, TATBOT_NODE=node or nodes.example_node("operator"))
-    e.pop("TATBOT_EE_TOOL", None)
+    for key in ("TATBOT_EE_TOOL", "TATBOT_ROS_LANE", "TATBOT_ROS_NODE", "TATBOT_ROS_ROOT",
+                "TATBOT_RIG_TURN", "CLAUDE_CODE_SESSION_ID"):
+        e.pop(key, None)
     e.update(env or {})
-    argv = [sys.executable, *(["-S"] if isolated else []), str(CLI), *args]
-    return subprocess.run(argv, capture_output=True, text=True, env=e, timeout=timeout)
+    return subprocess.run([str(LAUNCHER), *args], capture_output=True, text=True, env=e,
+                          timeout=timeout, cwd=cwd)

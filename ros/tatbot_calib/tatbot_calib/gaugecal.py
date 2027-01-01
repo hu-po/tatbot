@@ -53,7 +53,7 @@ from pathlib import Path
 
 import numpy as np
 
-from tatbot_calib import halo, program, station
+from tatbot_calib import halo, program, square, station
 from tatbot_calib.tool import ToolRefusedError, fitted_tool
 
 HEIGHTS_M = (0.011, 0.013, 0.015, 0.017)   # the tcp over the probe body's top: the cartridge's body keeps the 10 mm the
@@ -170,9 +170,10 @@ class DiscGauge:
     def read(self, label: str, q) -> dict | None:
         """FRAMES depth frames through gauge.measure: the median height and normal, or None."""
         import cv2
-        from tatbot_session import gauge
 
-        colors, _ = self.camera.grab_both(FRAMES, fresh=True)
+        from tatbot_calib import gauge
+
+        colors, _ = self.camera.grab_both(FRAMES)
         out = self.cal.run.dir / "frames"
         out.mkdir(exist_ok=True)
         cv2.imwrite(str(out / f"{label}.png"), colors[0])
@@ -220,7 +221,7 @@ class DiscGauge:
                 self.rows.append(row)
 
     def run(self) -> list[dict]:
-        from tatbot_session import inspect as ins
+        from tatbot_calib import inspect as ins
 
         frame = self.frame or ins.camera_frame(self.cal.arm)
         program._preflight(self.cal)
@@ -313,8 +314,8 @@ def measure_ball(cal, rows: list[dict], touched, touch, fix, camera: str, dark_v
     touch.ball = np.array([touch.ball[0], touch.ball[1], z - carry_z])
     touch.height_source = (f"{station.WRIST_GAUGE} {camera}, {cal.run.dir.name} ({len(rows)} holds, "
                            f"+-{se * 1000:.2f} mm)")
-    touch.write(cal.run.dir / "station-touch.json")
-    touch.write()
+    square.write_touch(cal, touch, cal.run.dir / "station-touch.json")
+    square.write_touch(cal, touch)
     cal.say(f"height: the station touch's ball at z {z * 1000:.2f} mm by the wrist gauge {camera}")
     return 0
 
@@ -322,8 +323,8 @@ def measure_ball(cal, rows: list[dict], touched, touch, fix, camera: str, dark_v
 def run(args) -> int:
     from tatbot_description import repo_root, robot_description
     from tatbot_motion import Kinematics, load_motion
-    from tatbot_session import inspect as ins
 
+    from tatbot_calib import inspect as ins
     from tatbot_calib import sweep
 
     repo = repo_root(None)
@@ -335,8 +336,11 @@ def run(args) -> int:
     sys.path.insert(0, str(repo / "scripts" / "lib"))
     import tatbot_runlog
 
-    fix = program.opening_fix(args)
-    kin = Kinematics(robot_description(None, arms=(args.arm,)), args.arm)
+    try:
+        fix = program.opening_fix(args)
+    except station.StaleStationError as error:
+        return program.refuse(error)
+    kin, fix = square.to_palette(Kinematics(robot_description(None, arms=(args.arm,)), args.arm), fix)
     ball_height = bool(getattr(args, "ball_height", False))
     run_log = program.open_run_log(tatbot_runlog, args, tool, "gaugecal", "ball height" if ball_height else "gauge")
     cal = program.Calibration(None, run_log, repo, args.arm, halo_tip, 0.0, kin)
@@ -347,13 +351,13 @@ def run(args) -> int:
         ink_mode = ((getattr(tool, "raw", None) or {}).get("ink") or {}).get("mode", "none")
         if touched is fix and ink_mode in ("cartridge", "none"):
             try:
-                prev = station.load_touch(args.arm)
+                prev = square.load_touch(cal)
             except station.StaleStationError:
                 prev = None
             if prev is not None and prev.tool_id:
                 touched = program.touched_fix(cal, fix, prev.tool_id, camera_height=ball_height, tcp_m=prev.tcp_m)
         serial, frame, gauge_path = program.wrist_camera(repo, args.arm, args.camera)
-        touch = None if touched is fix else station.load_touch(args.arm)
+        touch = None if touched is fix else square.load_touch(cal)
         if refused := start_refusal(touched, fix, touch, gauge_path, tool.tool_id, ball_height):
             cal.say(refused)
             print(json.dumps({"ok": False, "adopted": False, "run_dir": str(run_log.dir)}))

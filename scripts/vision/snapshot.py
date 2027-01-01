@@ -3,7 +3,7 @@
 
 Never opens USB devices or moves the arm:
 - ``overhead`` queries the running overhead D555 owner (`tatbot/vision/overhead-depth/capture`).
-- ``wrist_1`` / ``wrist_2`` subscribe briefly to the wrist D405 bus tap (`tatbot/vision/d405/<sensor>`).
+- ``wrist_1`` / ``wrist_2`` subscribe briefly to the wrist D405's bus stream (`tatbot/vision/d405/<sensor>`).
 
 When invoked from a node other than the `overhead-depth` owner, runs the bus capture
 worker over SSH inside `~/tatbot-ros/env.sh` using role resolution from `config/nodes.json`.
@@ -22,7 +22,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "scripts" / "lib"))
 
-from tatbot_cli import nodes  # noqa: E402
+from tatbot_cli import nodes, vision_snapshot  # noqa: E402
 from wrist_cameras import registry as wrist_registry  # noqa: E402
 
 WORKER_SCRIPT = r"""
@@ -110,7 +110,7 @@ def grab_wrist(bus) -> tuple[np.ndarray, int, str]:
     sub = bus.declare_subscriber(topic, cb)
     try:
         if not done.wait(timeout_s):
-            raise RuntimeError(f"no live wrist frame on {topic} within {timeout_s:g}s (idle feed or run may be inactive)")
+            raise RuntimeError(f"no live wrist frame on {topic} within {timeout_s:g}s (is the wrist cameras' visiond up?)")
         if "bgr" not in result:
             raise RuntimeError(result.get("err") or f"failed decoding {topic}")
         return result["bgr"], result["stamp"], result["sensor"]
@@ -155,7 +155,7 @@ def _worker_argv(endpoint: str, owner: str, ns: argparse.Namespace, sensor_name:
         sensor_name,
         str(max(160, min(1920, ns.max_width))),
         str(max(30, min(95, ns.quality))),
-        str(max(0.5, min(15.0, ns.timeout))),
+        str(ns.timeout),
     ]
 
 
@@ -187,11 +187,7 @@ def _run_capture(ns: argparse.Namespace) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Capture one passive JPEG snapshot from the fleet vision bus.")
-    parser.add_argument("--camera", choices=("overhead", "wrist_1", "wrist_2"), default="overhead")
-    parser.add_argument("--max-width", type=int, default=768)
-    parser.add_argument("--quality", type=int, default=80)
-    parser.add_argument("--timeout", type=float, default=4.0)
-    parser.add_argument("--out", help="Optional path to write the JPEG file")
+    vision_snapshot.add_arguments(parser)
     parser.add_argument("--json", action="store_true", help="Emit JSON metadata including data_base64")
     ns = parser.parse_args(argv)
     try:

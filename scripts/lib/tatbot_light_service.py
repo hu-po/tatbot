@@ -25,9 +25,8 @@ It listens on 127.0.0.1:<service.port> for JSON datagrams, each with `"schema": 
                                                                  the lamp last said of its own switch
 
 Unknown keys are ignored and a datagram that cannot be read is dropped. The facts it reads itself, as source
-`service`: `reading` (a wrist camera is claimed, wrist_claim.py), `hour` (the local hour, in the config's
-`timezone`) and, where tatbot_sysmon.py is installed, `node.temp_c` and `robot.temp_c` as that monitor reads
-them.
+`service`: `hour` (the local hour, in the config's `timezone`) and, where tatbot_sysmon.py is installed,
+`node.temp_c` and `robot.temp_c` as that monitor reads them.
 
 Its run log is workflow `light`: one event for each change of look (lamp, look, layer, rule, the session's
 run_id), of link and of claim, one as the session opens a run and one when a tone is written again, never
@@ -62,7 +61,6 @@ import tatbot_light_driver as driver  # noqa: E402
 import tatbot_light_looks as looks_  # noqa: E402
 import tatbot_light_rules as rules  # noqa: E402
 import tatbot_runlog  # noqa: E402
-import wrist_claim  # noqa: E402
 from tatbot_cli import nodes  # noqa: E402
 
 try:
@@ -185,7 +183,7 @@ class Shown:
 
 
 class OwnFacts:
-    """The facts the service reads itself: `reading` and `hour` each time, the temperatures every SLOW_FACTS_S."""
+    """The facts the service reads itself: `hour` each time, the temperatures every SLOW_FACTS_S."""
 
     def __init__(self, timezone_name: str | None, clock=time.monotonic):
         self.timezone, self.clock = timezone_name, clock
@@ -198,7 +196,7 @@ class OwnFacts:
         now = self.clock()
         if self._slow_at is None or now - self._slow_at >= SLOW_FACTS_S:
             self._slow, self._slow_at = self.temperatures(), now
-        return {"reading": wrist_claim.watched(), "hour": round(rules.local_hour(self.timezone), 4), **self._slow}
+        return {"hour": round(rules.local_hour(self.timezone), 4), **self._slow}
 
     def temperatures(self) -> dict:
         """The hottest thermal zone of this node and the hottest motor of the arm, each left out when unread."""

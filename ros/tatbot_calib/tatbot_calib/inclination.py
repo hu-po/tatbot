@@ -11,7 +11,7 @@ from tatbot_bridge import capture
 from tatbot_motion import station
 
 from tatbot_calib import approach_plan as plan
-from tatbot_calib import register, registration_watch, wristcam
+from tatbot_calib import geometry, register, registration_watch, wristcam
 
 PHASES = ("neutral", "tilted", "neutral", "tilted", "neutral")
 
@@ -21,7 +21,7 @@ def neutral(pose):
     rotation = pose[:3, :3] @ np.diag([1., -1., -1.])
     angle = math.degrees(math.atan2(rotation[1, 0] - rotation[0, 1], rotation[0, 0] + rotation[1, 1]))
     upright = register._hold_pose(pose[:3, 3], angle, "x", 0.)
-    if not 0.1 < register._angle_deg(pose, upright) <= 20.00001:
+    if not 0.1 < geometry.turn_deg(pose, upright) <= 20.00001:
         raise ValueError("expected a tilted registration hold of at most 20 degrees")
     return upright, angle
 

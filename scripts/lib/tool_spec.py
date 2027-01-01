@@ -329,7 +329,7 @@ class ToolSpec:
     # cartridges) rides on `stroke_m` alone with `tip_out_at_top_m` unset (tatbot_motion.pen_down).
     stroke_m: float | None = None
     tip_out_at_top_m: float | None = None
-    # How much higher than its path the tool rides where a stroke's deposition is 0 (tatbot_motion.plan.deposition_lift):
+    # How much higher than its path the tool rides where a stroke's deposition is 0:
     # the lift over which its mark fades out, from a ride ladder. None: not measured; it draws no deposition.
     fade_lift_m: float | None = None
     source: Path | None = None

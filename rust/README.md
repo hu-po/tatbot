@@ -21,8 +21,6 @@ build, even when the target predates the previous build.
 ```bash
 cd rust
 cargo test
-cargo test -p tatbot-bus --features zenoh  # includes loopback router authentication and service discovery
-cargo test -p fleetctl --test services    # CLI checks against a local test router
 cargo build --release -p tatbot-visiond --features rerun
 ```
 
@@ -44,3 +42,19 @@ calibration revision, and health flags.
 Replay and synchronization checks validate data handling, not geometry or safe
 robot behavior. Keep live endpoints, credentials, calibration snapshots, and
 deployment runbooks in the private engineering tree.
+
+### Device relays
+
+`tatbot-relay` is a Linux executable for the Pico serial fan-out, GPIO
+e-stop, probe edges, machine output and station drawing keys. Each service
+owns one input or output. `tatbot ros relay-install` queries the destination
+architecture, installs the matching musl standard library through rustup on
+the invoking host, and builds with Cargo and rust-lld. It copies the static
+binary and checks it starts before replacing the unit. The receiver needs
+no compiler. Supported target architectures are x86-64 and ARM64.
+
+`cargo test --locked -p tatbot-relay` exercises the wire protocol, activation
+and expiry, simulated serial input and loopback sockets. The Python reference
+implementations in the relay test directories are offline fixtures.
+Set `TATBOT_TEST_RELAY` to the absolute executable path for the ROS hardware
+reader test to drive the native binary with an emulated Pico.

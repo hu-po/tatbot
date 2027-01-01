@@ -73,7 +73,7 @@ private:
   bool probe_enabled_ = false;
   Config cfg_;
   TipFk fk_;
-  double fake_page_z_ = 0, fake_page_stiffness_ = 0;
+  double fake_page_z_ = 0, fake_page_stiffness_ = 0, fake_page_sinks_m_s_ = 0, fake_page_sinks_from_ = 0;
   FakeOptions fake_plant_;   // the arm model's fake_plant: its command delay and lag
   double controller_query_period_s_ = 1.0;
   bool fake_page_ = false;

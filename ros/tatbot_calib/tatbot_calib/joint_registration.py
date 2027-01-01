@@ -7,9 +7,8 @@ from __future__ import annotations
 
 import numpy as np
 from scipy.optimize import least_squares
-from scipy.spatial.transform import Rotation
 
-from tatbot_calib import register
+from tatbot_calib import geometry, register
 
 # The hub stickers share mounting error. Balance the two sets of image observations
 # rather than giving the stickers ever more weight as a tour adds views.
@@ -56,30 +55,21 @@ def solve(hub, k, dist, initial, site):
     """
     xyz = np.concatenate([s["points"] for s in hub])
     uv = np.concatenate([s["pixels"] for s in hub])
-    corners = np.asarray(site["corners"])
-    point = np.asarray(site["optical_center"])
+    corners, point = np.asarray(site["corners"], float), np.asarray(site["optical_center"], float)
     center = corners.mean(axis=0)
 
-    def transform(x):
-        m = np.eye(4)
-        m[:3, :3] = Rotation.from_rotvec(x[:3]).as_matrix()
-        m[:3, 3] = x[3:]
-        return m
-
     def residuals(x):
-        m = transform(x)
+        m = geometry.pose(x)
         moving = register._project(m, xyz, k, dist) - uv
         fixed = register._project(m, corners, k, dist) - site["pixels"]
-        observed = m[:3, :3].T @ (point - m[:3, 3])
-        metric = observed - center
+        metric = m[:3, :3].T @ (point - m[:3, 3]) - center
         return np.r_[moving.ravel() / np.sqrt(len(moving)), fixed.ravel() / np.sqrt(len(fixed)),
                      metric / DEPTH_SIGMA_M]
 
-    seed = np.r_[Rotation.from_matrix(initial[:3, :3]).as_rotvec(), initial[:3, 3]]
-    fit = least_squares(residuals, seed, x_scale="jac")
+    fit = least_squares(residuals, geometry.vector(initial), x_scale="jac")
     if not fit.success or np.linalg.matrix_rank(fit.jac) < 6:
         raise ValueError("joint registration failed to converge or is underconstrained")
-    return transform(fit.x)
+    return geometry.pose(fit.x)
 
 
 def score(transform, site, k, dist):

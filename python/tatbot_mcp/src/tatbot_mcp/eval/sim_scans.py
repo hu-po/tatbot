@@ -22,14 +22,14 @@ class ScanWorker:
         output.mkdir(parents=True, exist_ok=True)
         self.root = Path(tempfile.mkdtemp(dir=output, prefix="scan-")).resolve()
         self.sock, child = socket.socketpair()
-        self.sock.settimeout(240)
+        self.sock.settimeout(1200)   # the first scan of a checkout builds the stack
         self.stream = self.sock.makefile("rwb")
         with child, (self.root / "worker.log").open("wb") as log:
             self.process = subprocess.Popen(
-                ["uv", "run", "--isolated", "--locked", "--project", "python/tatbot_sim2",
-                 "--extra", "drive", "--extra", "macro", "--extra", "viz", "python",
+                ["uv", "run", "--locked", "--project", "python/tatbot_sim2",   # what `tatbot sim2 run` runs in
+                 *(word for extra in ("macro", "micro", "viz", "drive", "rig") for word in ("--extra", extra)), "python",
                  str(Path(__file__).with_name("scan_worker.py")),
-                 str(child.fileno()), str(self.root / "artifacts/batch"), region, body],
+                 str(child.fileno()), str(self.root / "artifacts/ros"), region, body],
                 cwd=repo, pass_fds=(child.fileno(),), stdout=log, stderr=subprocess.STDOUT,
                 env=dict(os.environ, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1"), start_new_session=True,
             )
@@ -47,7 +47,7 @@ class ScanWorker:
         self.stream.close()
         self.sock.close()
         try:
-            self.process.wait(timeout=3)
+            self.process.wait(timeout=60)   # a scan given up takes its lane down
         except subprocess.TimeoutExpired:
             os.killpg(self.process.pid, signal.SIGKILL)
             self.process.wait()

@@ -16,6 +16,16 @@ def decimal_token(value: float) -> str:
     return text
 
 
+def nonblank(value: str) -> str:
+    """An explicitly supplied limit or placement cannot fall back to the default."""
+    if not value.strip():
+        raise argparse.ArgumentTypeError("a nonblank value is required")
+    return value
+
+
+nonblank.value_type = str
+
+
 def positive_count(value: str) -> int:
     count = int(value)
     if count < 1:
@@ -40,15 +50,19 @@ class Argument:
         action = parser.add_argument(*self.names, **self.options)
         convert = self.options.get("type", str)
         value_type = getattr(convert, "value_type", convert)
+        positional = not bool(action.option_strings)
         return {
             "name": action.dest, "option_strings": action.option_strings,
-            "positional": not bool(action.option_strings), "nargs": action.nargs,
+            "positional": positional, "nargs": action.nargs,
             "type": "bool" if self.options.get("action") in ("store_true", "store_false") else getattr(value_type, "__name__", "string"),
             "default": action.default, "const": action.const,
             "choices": list(action.choices) if action.choices is not None else None,
             "range": list(convert.bounds) if hasattr(convert, "bounds") else None,
             "exclusive_bounds": list(getattr(convert, "exclusive_bounds", (False, False))) if hasattr(convert, "bounds") else None,
-            "required": action.required, "conflict_group": self.group,
+            # CPython <=3.12.12 marked positional nargs='*' without default as required=True;
+            # 3.12.13+ and 3.14+ mark it False. Normalize across Python versions.
+            "required": bool(action.required) and not (positional and action.nargs in ("?", "*")),
+            "conflict_group": self.group,
             "action": self.options.get("action", "store"), "help": action.help,
         }
 

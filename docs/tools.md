@@ -1,7 +1,7 @@
 ---
 summary: Public tool registry and geometry conventions
 tags: [tools, geometry, configuration]
-updated: 2026-12-10
+updated: 2026-12-30
 audience: [dev, contributor]
 ---
 
@@ -65,9 +65,9 @@ again without naming another `--instance` restores that stored calibration
 tip (`nominal`) for a type never measured on the arm. The section in git is the
 seed the arm's first fit or adoption copies.
 
-During set-up the session camera's gauge is read from
+During setup the session camera's gauge is read from
 `~/tatbot-ros/calib/wrist-gauge-<arm>-<role>.json` in the home directory where
-the stack runs. Set-up requests an initial wrist-camera adoption when that file
+the stack runs. Setup requests an initial wrist-camera adoption when that file
 is missing, including when `TATBOT_ROS_ROOT` selects a different workspace.
 
 For commands that require a tool, the CLI reads `--ee-tool <id>` first, then
@@ -79,10 +79,12 @@ fitted tool. An unknown ID is refused. `tatbot tool list` shows the available ID
 The R7 V8 flexure is the default xArm mount for the UV paint stick
 (`uv-paint-stick`) and Kasimir felt-tip marker (`kasimir-felt-marker`). Its
 locating cup seats the marker and the replaceable jaw holds the barrel.
-Record the fitted marker by its tool ID. After a mount change, measure and
-adopt the full tip with the contact-free palette-camera sweep
-(`tatbot ros calib sweep` and `tatbot ros calib apply`, described in
-`ros/README.md` §7).
+Record the fitted marker by its tool ID, then measure it with
+`tatbot ros setup --only tool` ([how, on each
+palette](palette.md#calibrating-the-rig-with-the-palette)). After a mount
+change, measure and adopt the full tip, its length included, with the
+contact-free palette-camera sweep (`tatbot ros calib sweep` and `tatbot ros
+calib apply`, described in `ros/README.md` §7).
 
 ## Payload
 
@@ -206,17 +208,16 @@ tube's end is its contact reference (`calibration.contact_reference:
 tube_end`, a needle cartridge). Its touches and wrist gauge then measure the
 tube's end, which is the TCP, so the path is that end's height and riding
 needs only `stroke_mm`. `needle_reach_mm` records how far the needles pass the
-tube's end at the bottom of the stroke. The run's `pen down` event reports
-nominal needle depth as the datasheet reach minus the planned ride height.
-A positive value places the fully extended needles past the modeled surface.
+tube's end at the bottom of the stroke. That reach minus the planned
+ride height is how far the fully extended needles pass the modeled surface.
 
 ## Cartridge exchanges
 
 The shipped needle cartridges use `ink.mode: real` (`ros/README.md` §6).
 A resource for one of these cartridges schedules ink dips when it names a
 palette slot and draws dry when it omits the slot.
-`ink.mode: cartridge` stays in the vocabulary for a self-inking refill, which
-writes from its own supply and never dips; no shipped datasheet declares one.
+`ink.mode: cartridge` is for a tool that writes from its own supply and never
+dips, such as the felt marker and the UV paint stick.
 
 Bind each acquired DBV3 pen to a resource with `tatbot-inks/3`. A resource may
 set its own `dip:` values (`mm_per_dip`, `dwell_s`, `above_ink_m`, `drain_s`,
@@ -235,13 +236,14 @@ and the program's resource then carries `dip_card: borrowed`. The 1007RL
 ink level (`above_ink_m: 0.0`), and `mm_per_dip: 50.0` (by-eye adjustments,
 still carrying `dip.card: {status: borrowed, ...}` until its dip card is read).
 
-Between resources with the same tool and ink, the executor keeps the fitted
+Between resources with the same tool and ink, the session keeps the fitted
 cartridge. With a new ink and `activation.method: rinse`, it rinses that
 cartridge in the rinse cup and continues. For a manual exchange the arm
-lands and the operator swaps the cartridge. Cartridges of one machine
-share its body, so the resumed run keeps its measured page; a
-different physical geometry needs calibration and new page touches. A fresh
-cartridge of the same type can still seat its tube's end millimetres from the
+lands, the operator swaps the cartridge, and `tatbot ros draw --resume`
+goes on (`ros/README.md` §6). On stickers the resumed run finds the same
+page and reads the skin's height afresh. A fixed page is touched again
+after a change of cartridge or calibration. A fresh
+cartridge of the same type can still seat its tube's end millimeters from the
 last one's: a new 3RL on the xArm (2026-11-09) put its ink 2-3 mm off the plan.
 After one, `tatbot ros calib cartridge` (or `tatbot ros setup --cartridge-only`, which runs detached and
 lands after) measures the tip across its axis with

@@ -137,6 +137,52 @@ def corner_depth(
     return np.asarray(out)
 
 
+def own_corner_depth(
+    depth_m: np.ndarray, quad_px: np.ndarray, *, radius_px: float, start_band_m: float, band_m: float,
+    min_samples: int = 8,
+) -> np.ndarray | None:
+    """(4,) depth at a sticker's corners from the sticker's own pixels, or None where one corner has too few.
+
+    A window centred on a corner (`corner_depth`) also holds what is past the sticker, which at the edge of a limb or a
+    block is the background or the rounded rim. This continues the slope of the sticker's pixels within `radius_px` of
+    each corner out to it, and no further into the sticker, because skin curves.
+    """
+    quad = np.asarray(quad_px, dtype=np.float64)
+    depth = [_own_depth(depth_m, quad, i, radius_px, start_band_m, band_m, min_samples) for i in range(len(quad))]
+    return None if any(d is None for d in depth) else np.asarray(depth)
+
+
+def _own_depth(
+    depth_m: np.ndarray, quad: np.ndarray, corner: int, radius_px: float, start_band_m: float, band_m: float,
+    min_samples: int,
+) -> float | None:
+    """`own_corner_depth` at one corner."""
+    point = quad[corner]
+    x0, y0 = np.maximum(np.floor(point - radius_px).astype(int), 0)
+    x1, y1 = np.minimum(np.ceil(point + radius_px).astype(int) + 1, depth_m.shape[::-1])
+    if x0 >= x1 or y0 >= y1:
+        return None
+    dy, dx = np.mgrid[y0:y1, x0:x1] - point[::-1, None, None]
+    patch = depth_m[y0:y1, x0:x1]
+    own = np.isfinite(patch) & (patch > DEPTH_RANGE_M[0]) & (patch < DEPTH_RANGE_M[1])
+    own &= dx**2 + dy**2 <= radius_px**2
+    centre = quad.mean(axis=0) - point
+    for side in (quad[(corner + 1) % 4] - point, quad[corner - 1] - point):
+        own &= (side[0] * dy - side[1] * dx) * (side[0] * centre[1] - side[1] * centre[0]) >= 0.0
+    if int(own.sum()) < min_samples:
+        return None
+    z = patch[own].astype(np.float64)
+    # A flat surface is linear in 1 / depth over the picture.
+    basis = np.column_stack((dx[own], dy[own], np.ones(len(z))))
+    kept = np.abs(z - np.median(z)) < start_band_m
+    for _ in range(3):
+        if int(kept.sum()) < min_samples:
+            return None
+        slope = np.linalg.lstsq(basis[kept], 1.0 / z[kept], rcond=None)[0]
+        kept = np.abs(1.0 / np.maximum(basis @ slope, 1e-3) - z) < band_m
+    return float(1.0 / slope[2]) if slope[2] > 0.0 else None
+
+
 def kabsch(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
     """4x4 rigid transform taking src (N, 3) onto dst in least squares."""
     ms, md = src.mean(axis=0), dst.mean(axis=0)

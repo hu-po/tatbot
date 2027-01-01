@@ -191,6 +191,39 @@ def _separate_each(ns, catalog: dict, order: list[tuple[str, str]]) -> int:
     return 1 if failed else 0
 
 
+def cmd_line(ns) -> int:
+    """A line drawing with every line drawn once along its middle: DBV3 goes round both its edges, which a marker wider
+    than the line turns into one line drawn twice."""
+    import hashlib
+
+    import numpy as np
+    from PIL import Image
+
+    from . import offset
+
+    with Image.open(ns.image) as im:
+        region = np.asarray(im.convert("L")) < 128
+    h, w = region.shape
+    px_per_mm = w / ns.width_mm
+    size = (ns.width_mm, h / px_per_mm)
+    paths, info = offset.generate(region, px_per_mm, offset.Offset(pitch_mm=ns.mark_mm))
+    if not paths:
+        raise ValueError(f"{ns.image} has no line to draw")
+    art = offset.artwork(paths, size, ns.pen_id, (0.0, 0.0, 0.0), info, name=ns.name, identifier=ns.name,
+                         source_sha256=hashlib.sha256(ns.image.read_bytes()).hexdigest())
+    out = _out(ns.out)
+    (out / "artwork.json").write_text(json.dumps(art, indent=1) + "\n")
+    edge = ns.mark_mm / 2
+    lines = "".join(f'<path d="M {" L ".join(f"{x:.2f} {size[1] - y:.2f}" for x, y in p["points_mm"])}'
+                    f'{" Z" if p["closed"] else ""}"/>' for p in paths)
+    (out / "preview.svg").write_text(
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{size[0] + 2 * edge:.2f}mm" height="{size[1] + 2 * edge:.2f}mm" '
+        f'viewBox="{-edge:.2f} {-edge:.2f} {size[0] + 2 * edge:.2f} {size[1] + 2 * edge:.2f}"><g fill="none" stroke="black" '
+        f'stroke-width="{ns.mark_mm:g}" stroke-linecap="round" stroke-linejoin="round">{lines}</g></svg>\n')
+    print(f"art line: {len(paths)} lines, {info['line_mm']:.0f} mm, {size[0]:.0f} x {size[1]:.0f} mm -> {out / 'artwork.json'}")
+    return 0
+
+
 def cmd_stock_renders(ns) -> int:
     """Inkmap's stock renders, made as any other: a brief per design and width, through `separate`. Each file binds its
     art by digest, and web/inkmap/tests/designs.test.ts fails on one the collection has moved past."""
@@ -633,6 +666,15 @@ def _add_delivery_parsers(sub) -> None:
                     help="give every design the same caps, by their combined line, so none is swapped between them")
     bd.add_argument("--out", type=Path, required=True, help="one directory per design, and bundles.json")
     bd.set_defaults(func=cmd_bundle)
+
+    ln = sub.add_parser("line", help="a line drawing with every line drawn once along its middle")
+    ln.add_argument("image", type=Path, help="black lines on white, cropped to the drawing")
+    ln.add_argument("--width-mm", type=float, required=True, help="drawn width; the height follows the image")
+    ln.add_argument("--mark-mm", type=float, required=True, help="the width of the line the tool draws")
+    ln.add_argument("--pen-id", default="nighthawk-black", help="the ink's id, as a DBV3 pen would name it")
+    ln.add_argument("--name", default="line", help="the design's name in artwork.json")
+    ln.add_argument("--out", type=Path, required=True, help="output directory for artwork.json and preview.svg")
+    ln.set_defaults(func=cmd_line)
 
     sr = sub.add_parser("stock-renders", help="Inkmap's robot renders of its stock designs, through DBV3")
     sr.add_argument("--app", type=Path, required=True, help="activated DBV3 Premium 1.6.22")

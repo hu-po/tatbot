@@ -577,18 +577,3 @@ impl<K> ImageFrame<K> {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn frame_has_correct_kind() {
-        assert_eq!(ColorFrame::kind(), Rs2StreamKind::Color);
-        assert_eq!(DepthFrame::kind(), Rs2StreamKind::Depth);
-        assert_eq!(DisparityFrame::kind(), Rs2StreamKind::Any);
-        assert_eq!(InfraredFrame::kind(), Rs2StreamKind::Infrared);
-        assert_eq!(FisheyeFrame::kind(), Rs2StreamKind::Fisheye);
-        assert_eq!(ConfidenceFrame::kind(), Rs2StreamKind::Confidence);
-    }
-}

@@ -1,8 +1,7 @@
-"""Launch the xArm with mock or fake hardware and verify its controllers, safety status and trajectory."""
+"""Launch the xArm on fake hardware and verify its controllers, safety status and trajectory."""
 import json
 import os
 import random
-import re
 import shutil
 import subprocess
 import sys
@@ -16,7 +15,7 @@ pytestmark = pytest.mark.slow
 
 @pytest.mark.skipif(not shutil.which("ros2"), reason="needs a sourced ROS 2 workspace")
 def test_mock_stack(tmp_path):
-    hardware = os.environ.get("TATBOT_CHECK_HARDWARE", "mock")
+    hardware = os.environ.get("TATBOT_CHECK_HARDWARE", "fake")
     env = dict(os.environ, TATBOT_LOG_ROOT=str(tmp_path / "logs"))
     out = subprocess.run([sys.executable, str(CHECK), "--port", "0", "--domain", str(random.randint(100, 199)),
                           "--logs", str(tmp_path / "check"), f"hardware:={hardware}"],
@@ -24,13 +23,13 @@ def test_mock_stack(tmp_path):
     lines = [line for line in out.stdout.splitlines() if line.startswith("{")]
     assert lines, out.stdout + out.stderr
     result = json.loads(lines[-1])
-    assert result["ok"], json.dumps(result, indent=1) + (tmp_path / "check" / "launch.log").read_text()[-4000:]
-    run = tmp_path / 'logs' / 'ros-stack' / result['ros_stack_run']
-    process = json.loads((run / 'controller-process.json').read_text())
-    launched_pid = re.search(r'\[ros2_control_node-\d+\]: process started with pid \[(\d+)\]',
-                             (tmp_path / 'check' / 'launch.log').read_text())
-    assert launched_pid and process['pid'] == int(launched_pid[1])
-    assert process['process_start'] and process['boot_id']
-    # This launch's session published its runtime identity into the check's logs, not beside $TATBOT_REPO.
-    record = json.loads((tmp_path / 'check' / 'runtime.json').read_text())
-    assert record['controller_reference'] == str(run / 'controller-process.json')
+    assert result["ok"] and result["session_ok"], json.dumps(result, indent=1) + (tmp_path / "check" / "launch.log").read_text()[-4000:]
+    launch_log = (tmp_path / "check" / "launch.log").read_text()
+    assert "Received robot description" in launch_log   # the words by which the launch knows that the manager is not stuck
+    expected = ["joint_state_broadcaster", "xarm_arm_controller", "xarm_safety_controller"]
+    # A lost reply restarts the client. Each attempt checks already-active controllers in order.
+    attempts = result["activation_attempts"]
+    for active in attempts[:-1]:
+        assert active == expected[:len(active)], launch_log[-4000:]
+    assert attempts[-1] == expected, launch_log[-4000:]
+    assert launch_log.index("Activated xarm_safety_controller") < launch_log.index("[session-")

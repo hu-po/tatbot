@@ -89,7 +89,7 @@ pen:                              # pen-down path relative to the touch-derived 
     settle_s: 0.0                 # a running tip that dwells dots the page
   trim:                           # the operator's height trim over that path, kept per cartridge (its tool, so
                                   # through a rinse to the next colour) for the run
-                                  # (tatbot_motion.trim; the station keyboard: Fn+W up, Fn+S down, Fn+X back to 0)
+                                  # (the station keyboard: Fn+W up, Fn+S down, Fn+X back to 0)
     step_m: 0.00025               # one key press. The ladder (2026-10-03) drew solid from 3.3 down to 2.5 mm and
                                   # pressed too hard at 2.9 with a swapped cartridge: 0.4 mm already shows. 0.1 mm
                                   # steps were too fine to see a correction take (2026-11-02)
@@ -103,23 +103,13 @@ pen:                              # pen-down path relative to the touch-derived 
     min_s: 0.2                    # ...and its shortest ramp
     lead_s: 0.1                   # a change mid-goal starts this far ahead of now: the replacement goal reaches
                                   # the controller before the trajectories part
-    hold:                         # before a needle cartridge's first dip (ros/README.md 4.4)
-      mode: preview               # preview selects wet trim with power off; tactile runs the dry needle at stroke height
+    hold:                         # before a cartridge's first stroke and first dip (ros/README.md 4.4)
       preview_lift_m: 0.001       # preview tube height above the trimmed stroke ride (m)
       preview_clearance_m: 0.0027 # minimum preview tube height above the fitted surface is needle reach plus this (m)
       substrates: [human_skin]    # the programs that hold (their `substrate`); [] holds none
-      start_m: 0.004              # initial wet trim for a cartridge with no stored trim, in either hold mode
+      start_m: 0.004              # initial wet trim for a cartridge with no stored trim
       up_limit_m: 0.008           # upward trim headroom while holding (or after a high take) so a low surface fit
                                   # never pins Fn+W against start_m; downward limit remains -pen.trim.limit_m
-      samples: 7                  # the places it holds at (curved.depth_points): the drawing's centre, its outer limits,
-                                  # then between them, all on its lines; the strokes ride the depths taken there between
-                                  # them (owner, 2026-11-17: a 50 mm triskele over a forearm's 4 mm of relief). 1: the
-                                  # first stroke's start alone, as from 2026-11-11
-      lead_m: 0.001               # a sample after the first starts this far over the wet trims accepted before it (their
-                                  # median): four presses of Fn+S back to it, not sixteen from start_m
-      draw_offset_m: 0.0          # tactile multi-point selection: optional shift (m, negative = deeper) when moving
-                                  # strokes begin; stationary dry samples feel deeper (~400 pokes/spot) than moving
-                                  # strokes (~14 pokes/mm at 3.5 mm/s)
       window_s: 60.0              # one hold goal's length; a hold nobody took goes on in another
 
 corners:
@@ -212,12 +202,8 @@ safety:                           # plan-time backstops checked by tatbot_motion
 # Dip entry/withdrawal values belong to the measured ink.ros_profiles record
 # frozen by preparation. No generic dip values qualify an unmeasured tool/cap.
 
-dispatch_drift:                   # re-plan when the measured pose drifted this far from the plan's seed
-  pen_down_rad: 0.010
-  pen_down_m: 0.0005
-  pen_up_rad: 0.020
-  pen_up_m: 0.002
-  start_tolerance_m: 0.001        # a continuing stroke joins its start pen-down within this (pen_path START_TOLERANCE_M)
+dispatch_drift:
+  start_tolerance_m: 0.001        # a calibration goal whose start is this near the tip needs no way to it
 resume_reapproach_m: 0.0005       # an aborted stroke re-approaches when the tip is this far off its path
 
 clik:                             # damped-least-squares CLIK gains and error caps

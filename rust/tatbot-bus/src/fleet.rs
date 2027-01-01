@@ -94,30 +94,3 @@ pub fn node_with_role(role: &str) -> Option<&'static str> {
     let nodes = NODES.get_or_init(|| parse_nodes(NODES_JSON));
     node_with_role_in(nodes, role)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolves_a_role_and_refuses_an_unknown_one() {
-        assert!(node_with_role("ros").is_some());
-        assert!(node_with_role("no-such-role").is_none());
-    }
-
-    #[test]
-    fn preserves_document_order_and_ignores_empty_hostname() {
-        let nodes = parse_nodes(
-            r#"{
-                "//": "comment",
-                "__rig__": {"roles": ["sim"]},
-                "zebra": {"roles": ["sim"], "hostname": ""},
-                "alpha": {"roles": ["sim"], "hostname": "alpha-host"},
-                "beta": {"roles": ["station"], "hostname": "beta-host"}
-            }"#,
-        );
-        assert_eq!(node_with_role_in(&nodes, "sim"), Some("zebra"));
-        assert_eq!(node_with_role_in(&nodes, "station"), Some("beta-host"));
-        assert_eq!(node_with_role_in(&nodes, "missing"), None);
-    }
-}

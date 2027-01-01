@@ -1,0 +1,8 @@
+
+end=$((SECONDS + {wait_s}))
+while [ $SECONDS -lt $end ]; do
+  left=$((end - SECONDS))
+  timeout $((left + 10)) ros2 run tatbot_bridge page_watch --seconds $left --until-measured --json 2>/dev/null | grep -q '"measured": [1-9]' && exit 0
+  sleep 1
+done
+echo "no measured constellation from the overhead in {wait_s} s: the draw's set-up places it from the wrist"; exit 0

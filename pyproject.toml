@@ -16,7 +16,7 @@ target-version = "py310"
 # including stripping a load-bearing
 # `# noqa: SIM105 -- CircuitPython has no contextlib` from the e-stop firmware.
 # In a shared checkout with a shared index that is somebody else's commit. Every
-# automated caller already passes --no-fix (scripts/check, .github/workflows/ci.yml);
+# automated caller already passes --no-fix (scripts/check);
 # pass --fix by hand when you actually want the edits.
 fix = false
 show-fixes = true

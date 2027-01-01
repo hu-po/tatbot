@@ -1,0 +1,12 @@
+include(CMakeFindDependencyMacro)
+find_dependency(Eigen3)
+find_dependency(yaml-cpp)
+# Older distributions export the unqualified yaml-cpp target.
+if(TARGET yaml-cpp AND NOT TARGET yaml-cpp::yaml-cpp)
+  add_library(yaml-cpp::yaml-cpp ALIAS yaml-cpp)
+endif()
+if(@TATBOT_WITH_PINOCCHIO@)
+  find_dependency(coal)
+  find_dependency(pinocchio)
+endif()
+include("${CMAKE_CURRENT_LIST_DIR}/TatbotTargets.cmake")

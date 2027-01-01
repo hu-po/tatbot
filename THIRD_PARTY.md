@@ -10,11 +10,11 @@ licenses. Package dependencies are declared in their respective lockfiles.
 | `urdf/meshes/tags/` | Generated AprilTag 16h5 and 36h11 imagery, [AprilRobotics/apriltag](https://github.com/AprilRobotics/apriltag), BSD-2-Clause. |
 | `web/inkmap/public/bodies/mhr-soma-v1.*`, `config/body-models/mhr-soma-v1/bodies/` | Derived nominal geometry, poses and region data from [SOMA-X v0.3.0](https://github.com/NVlabs/SOMA-X/tree/v0.3.0) and [MHR v1.0.1](https://github.com/facebookresearch/MHR/tree/v1.0.1), Apache-2.0. Exported by `python/tatbot_sim2/bake_env/bake_bodies.py`; topology and UVs are retained, the nominal and catalog identities and the browser buffers are generated. Source revisions and hashes: [model specification](config/body-models/mhr-soma-v1.json). |
 | `web/inkmap/public/bodies/anatomy/mhr-soma-v1.anatomy.*`, `python/tatbot_surface/data/anatomy/fine/mhr-soma-v1.lod-8mm.*` | Derived per-face tissue prior (depth to bone, backing class, superficial vein distance, plus authored surface-anatomy cutaneous nerve corridors anchored to those registered bone landmarks with no third-party nerve meshes) computed from [BodyParts3D 4.0](https://dbarchive.biosciencedbc.jp/en/bodyparts3d/lic.html) (`isa_BP3D_4.0_obj_99.zip`), CC BY 4.0; the 8 mm fine sidecar subdivides the Apache-2.0 SOMA rest surface. Built by `scripts/build_body_anatomy.py` and `scripts/build_body_lod.py`; attribution notices, textbook citations, and source SHA-256s in [anatomy NOTICE](web/inkmap/public/bodies/anatomy/NOTICE), [fine NOTICE](python/tatbot_surface/data/anatomy/fine/NOTICE), and the manifests. |
-| Body observer model (not bundled) | [GEM-X](https://github.com/NVlabs/GEM-X/tree/4aef1452e5df171deff4f293c08e643eb450981e) code, Apache-2.0 (its hand utilities OpenMDW-1.1), installed into the observer's environment; its Body Pose weights, NVIDIA Open Model License; SOMA-X v0.3.3 geometry, Apache-2.0; and the YOLOX-HumanArt person detector published by OpenMMLab MMPose, whose weight licence is unreviewed. No model byte is in this repository: [the specification](config/pose-models/gem-x-v1.json) pins each file by size and hash for a node to install. |
+| Body observer model (not bundled) | [GEM-X](https://github.com/NVlabs/GEM-X/tree/4aef1452e5df171deff4f293c08e643eb450981e) code, Apache-2.0 (its hand utilities OpenMDW-1.1), installed into the observer's environment; its Body Pose weights, NVIDIA Open Model License; SOMA-X v0.3.3 geometry, Apache-2.0; and the YOLOX-HumanArt person detector published by OpenMMLab MMPose, whose weight license is unreviewed. No model byte is in this repository: [the specification](config/pose-models/gem-x-v1.json) pins each file by size and hash for a node to install. |
 | `rust/vendor/realsense-rust/` | [realsense-rust](https://gitlab.com/tangram-vision/oss/realsense-rust), Apache-2.0; [license](rust/vendor/realsense-rust/LICENSE) and [upstream record](rust/vendor/realsense-rust/UPSTREAM.md) in that directory. |
 | Two `dbv3-acquired-v1` examples (sprout, ridges) | Original Tatbot raster sources and native acquired outputs, CC0-1.0; [dedication](config/sim2/acquired/LICENSE.txt), recipes and per-design source metadata. |
-| The `dbv3-acquired-v1` triskele and mini triskele | Generated with Google Flow (Nano Banana Pro) from a Tatbot prompt, and Tatbot's own drawing; not dedicated to the public domain and no licence granted ([notice](config/sim2/acquired/LICENSE.txt)). |
-| Three `flash-art-v1` images in `web/inkmap/public/designs/` | Generated with Google Flow (Nano Banana Pro) from Tatbot prompts; not dedicated to the public domain and no licence granted ([notice](web/inkmap/public/designs/LICENSE.txt)). |
+| The `dbv3-acquired-v1` triskele and mini triskele | Generated with Google Flow (Nano Banana Pro) from a Tatbot prompt, and Tatbot's own drawing; not dedicated to the public domain and no license granted ([notice](config/sim2/acquired/LICENSE.txt)). |
+| Three `flash-art-v1` images in `web/inkmap/public/designs/` | Generated with Google Flow (Nano Banana Pro) from Tatbot prompts; not dedicated to the public domain and no license granted ([notice](web/inkmap/public/designs/LICENSE.txt)). |
 
 UFACTORY's
 [xArm-CPLUS-SDK](https://github.com/xArm-Developer/xArm-CPLUS-SDK/tree/f36794320a285c0b4bf1cd8ef181cbff6e3b794a)
@@ -24,7 +24,7 @@ licensed installation supplied by the user. Other end-effector, frame and camera
 The nominal body is synthetic, not a participant scan; model weights are not
 bundled in this repository.
 
-## Trossen Robotics — BSD-3-Clause
+## Trossen Robotics (BSD-3-Clause)
 
 ```text
 BSD 3-Clause License
@@ -58,7 +58,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-## UFACTORY — BSD-3-Clause
+## UFACTORY (BSD-3-Clause)
 
 ```text
 Copyright (c) 2018, UFACTORY Inc.
@@ -90,7 +90,7 @@ NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-## AprilTag — BSD-2-Clause
+## AprilTag (BSD-2-Clause)
 
 ```text
 BSD 2-Clause License
@@ -124,7 +124,7 @@ of the authors and should not be interpreted as representing official policies,
 either expressed or implied, of the Regents of The University of Michigan.
 ```
 
-## SOMA-X / MHR — Apache-2.0
+## SOMA-X / MHR (Apache-2.0)
 
 SOMA-X: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 MHR: Copyright (c) Meta Platforms, Inc. and affiliates.
@@ -336,7 +336,7 @@ Apache License
    limitations under the License.
 ```
 
-## BodyParts3D 4.0 — CC BY 4.0
+## BodyParts3D 4.0 (CC BY 4.0)
 
 Derived per-face body tissue fields (both arms, both legs and feet, and the
 thoracic/back torso) in `web/inkmap/public/bodies/anatomy/`
@@ -356,10 +356,21 @@ source element SHA-256 digests are recorded in
 `web/inkmap/public/bodies/anatomy/mhr-soma-v1.anatomy.json` and summarized in
 `web/inkmap/public/bodies/anatomy/NOTICE`.
 
-Required upstream attribution (licence page
+Required upstream attribution (license page
 `https://dbarchive.biosciencedbc.jp/en/bodyparts3d/lic.html`, verified
 2026-12-13):
 
 ```text
 BodyParts3D, © The Database Center for Life Science licensed under CC Attribution 4.0 International
 ```
+
+## Self-hosted typography (SIL OFL 1.1)
+
+Self-hosted font subsets in `web/shared/fonts/` and `docs/_static/fonts/` bundle
+three SIL Open Font License 1.1 typefaces (full license texts in
+`web/shared/fonts/OFL-LICENSE.txt`):
+
+- **Manrope** — Copyright 2018 The Manrope Project Authors (Mikhail Sharanda)
+- **Inter** — Copyright 2020 The Inter Project Authors (Rasmus Andersson)
+- **IBM Plex Mono** — Copyright 2017 IBM Corp.
+

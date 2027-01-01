@@ -14,7 +14,7 @@ on the web app, replay tools or the mock arm without access to robot hardware.
 
 - Git
 - Python 3.12 and `uv`
-- Rust and Cargo for the vision service
+- Rust and Cargo for the `tatbot` command, which builds itself on first use, and the vision services
 - Node.js 22.12 or later for Inkmap
 
 Clone the repository, then choose the component you need. There is no required
@@ -24,9 +24,11 @@ root-level install.
 
 | Component | Directory | Check from that directory |
 | --- | --- | --- |
-| Vision service | `rust/visiond/` | `cargo build --release` |
-| Body-surface readers | `python/tatbot_surface/` | `../../scripts/check surface` |
-| Inkmap | `web/inkmap/` | `npm ci && npm run check` |
+| ROS 2 drawing stack | `ros/` | `../scripts/check ros` |
+| Vision & tracking services | `rust/` | `cargo build --release` |
+| Body-surface & contracts | `python/tatbot_surface/`, `python/tatbot_contracts/` | `../../scripts/check tests` |
+| Art studio & MCP server | `python/tatbot_art/`, `python/tatbot_mcp/` | `../../scripts/check tests`; `uv run --project python/tatbot_mcp --extra dev pytest python/tatbot_mcp/tests` |
+| Inkmap & Inkgen | `web/inkmap/`, `web/inkgen/` | `npm ci && npm run check` |
 | E-stop firmware | `firmware/estop_pico/` | see the component README |
 
 ## Repository checks
@@ -40,9 +42,6 @@ The bare command is the fast tier and finishes in minutes. `scripts/check
 name, and `scripts/check --list` shows them all. A toolchain the machine lacks
 is reported as `SKIP`; a `FAIL` is an actionable defect. `scripts/check
 --help` documents the remaining options.
-
-A passing test that takes longer than 60 s fails its job: mark it
-`@pytest.mark.slow` or make it cheaper.
 
 Passing these checks establishes build and offline-test coverage, not camera or
 robot qualification.

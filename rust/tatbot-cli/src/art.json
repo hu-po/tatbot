@@ -1,0 +1,495 @@
+[
+  {
+    "verb": "swatch",
+    "audience": "primary",
+    "summary": "the achievable-palette sheet: every tint and two-ink hatch mix a palette load can draw",
+    "disposition": "what a palette load can draw, before any image is generated or separated",
+    "doc": "docs/art.md",
+    "wraps": [
+      "scripts/art.sh",
+      "scripts/art.py",
+      "scripts/lib/drawing_python.sh",
+      "scripts/lib/drawing_python.py",
+      "python/tatbot_art/src/tatbot_art/cli.py",
+      "python/tatbot_art/src/tatbot_art/inks.py",
+      "python/tatbot_art/src/tatbot_art/gamut.py",
+      "python/tatbot_art/src/tatbot_art/swatch.py"
+    ],
+    "example": ["--inks", "dynamic_canary_yellow,dynamic_fire_red,dynamic_green,dynamic_violet,dynamic_black", "--out", "/tmp/swatches"],
+    "invariants": [
+      "Colours come from config/inks.yaml; the report names the weakest evidence used.",
+      "No robot, camera or network access beyond provisioning the pinned interpreter."
+    ],
+    "effects": ["network", "read_files", "start_process", "write_files"],
+    "arguments": [
+      {"name": "--inks", "required": true, "help": "comma-separated catalogue ink ids: the palette load"},
+      {"name": "--substrate", "default": "silicone", "choices": ["paper", "silicone", "skin-1", "skin-2", "skin-3", "skin-4", "skin-5", "skin-6"]},
+      {"name": "--width-mm", "default": "0.6", "help": "deposited line width"},
+      {"name": "--min-delta-e", "help": "CIEDE2000 below which two recipes are one colour (default 2)"},
+      {"name": "--out", "required": true, "help": "output directory for swatches.png and swatches.json"}
+    ],
+    "order": ["inks", "substrate", "width-mm", "out", "min-delta-e"]
+  },
+  {
+    "verb": "render",
+    "audience": "primary",
+    "summary": "predicted appearance of a program as ink on a substrate, with dips, rinses and minutes",
+    "disposition": "judges a colour drawing and its minutes without the robot",
+    "doc": "docs/art.md",
+    "wraps": [
+      "scripts/art.sh",
+      "scripts/art.py",
+      "scripts/lib/drawing_python.sh",
+      "scripts/lib/drawing_python.py",
+      "python/tatbot_art/src/tatbot_art/cli.py",
+      "python/tatbot_art/src/tatbot_art/inks.py",
+      "python/tatbot_art/src/tatbot_art/render.py",
+      "python/tatbot_art/src/tatbot_art/raster.py",
+      "python/tatbot_art/src/tatbot_art/timing.py"
+    ],
+    "example": ["/tmp/out/program.json", "--substrate", "skin-3", "--out", "/tmp/render"],
+    "invariants": [
+      "A prediction labelled with its weakest ink evidence, not the compile preview.",
+      "Minutes fill missing compiler costs with historical dip gaps and rinse/swap allowances."
+    ],
+    "effects": ["network", "read_files", "start_process", "write_files"],
+    "arguments": [
+      {"name": "program", "help": "a tatbot-program from `tatbot ros compile`"},
+      {"name": "--substrate", "default": "silicone", "choices": ["paper", "silicone", "skin-1", "skin-2", "skin-3", "skin-4", "skin-5", "skin-6"]},
+      {"name": "--width-mm", "help": "deposited line width where the tool has no measured one"},
+      {"name": "--spread-mm", "default": "0", "help": "ink spread blur for skin; larger previews ageing"},
+      {"name": "--out", "required": true, "help": "output directory for render.png and render.json"}
+    ],
+    "order": ["program", "substrate", "spread-mm", "out", "width-mm"]
+  },
+  {
+    "verb": "profile",
+    "audience": "primary",
+    "summary": "drawing, descent, lift, travel, dipping and rinse time from a saved compiled program",
+    "disposition": "explains what makes a saved design slow, without the rig",
+    "doc": "docs/art.md",
+    "wraps": [
+      "scripts/art.sh",
+      "scripts/art.py",
+      "scripts/lib/drawing_python.sh",
+      "scripts/lib/drawing_python.py",
+      "python/tatbot_art/src/tatbot_art/cli.py",
+      "python/tatbot_art/src/tatbot_art/inks.py",
+      "python/tatbot_art/src/tatbot_art/profile.py",
+      "python/tatbot_art/src/tatbot_art/timing.py"
+    ],
+    "example": ["/tmp/out/program.json", "--out", "/tmp/time-profile"],
+    "invariants": [
+      "Uses the program's recorded compiler estimate; no motion planning or rig access.",
+      "Fixed allowances fill missing workflow costs once; initial (without rinse_first) and same-tool/ink selections are free.",
+      "The report separates compiler estimates, historical gaps and user-supplied allowances."
+    ],
+    "effects": ["network", "read_files", "start_process", "write_files"],
+    "arguments": [
+      {"name": "program", "help": "an original compiled program with its recorded duration estimate"},
+      {"name": "--out", "required": true, "help": "directory for profile.html and profile.json"},
+      {"name": "--dip-s", "help": "dip gap in seconds, overriding the historical allowance"},
+      {"name": "--rinse-s", "help": "rinse gap in seconds, overriding the historical allowance"},
+      {"name": "--swap-s", "help": "swap gap in seconds, overriding the historical allowance"}
+    ],
+    "order": ["program", "out", "dip-s", "rinse-s", "swap-s"]
+  },
+  {
+    "verb": "separate",
+    "audience": "primary",
+    "summary": "a flat-colour image into per-ink DBV3 layers, a compiled program and a predicted render",
+    "disposition": "turns a generated image into the multi-ink DBV3 layers, program and render it would draw",
+    "doc": "docs/art.md",
+    "wraps": [
+      "scripts/art.sh",
+      "scripts/art.py",
+      "scripts/lib/drawing_python.sh",
+      "scripts/lib/drawing_python.py",
+      "python/tatbot_art/src/tatbot_art/cli.py",
+      "python/tatbot_art/src/tatbot_art/inks.py",
+      "python/tatbot_art/src/tatbot_art/separate.py",
+      "python/tatbot_art/src/tatbot_art/acquire.py",
+      "python/tatbot_art/src/tatbot_art/offset.py",
+      "python/tatbot_art/src/tatbot_art/pipeline.py",
+      "python/tatbot_art/src/tatbot_art/brief.py"
+    ],
+    "example": ["flash.png", "--inks", "dynamic_canary_yellow,dynamic_fire_red,dynamic_green,dynamic_blue,dynamic_black", "--width-mm", "60", "--out", "/tmp/sep", "--app", "/opt/drawingbotv3"],
+    "invariants": [
+      "DBV3 makes every path but the offset fill's (tatbot_art.offset); the separation writes their sources.",
+      "With --brief the width is the one placed in Inkmap; the crop must match the brief's art_px.",
+      "With --fit the design keeps its orientation and fits the page room at --at.",
+      "A design that cannot fit its page is refused before DBV3 runs.",
+      "The inks file is a draft: its caps are assumed, not read from the palette."
+    ],
+    "effects": ["network", "read_files", "start_process", "write_files"],
+    "arguments": [
+      {"name": "image", "nargs": "?", "help": "a flat-colour source image (PNG or JPEG); a tatbot.art-generation/1 sidecar beside it is read", "omit_empty": true},
+      {"name": "--inks", "help": "comma-separated catalogue ink ids, at most five (with --brief: the art's own)"},
+      {"name": "--width-mm", "help": "drawn width; the height follows the image (with --brief: the placed one)"},
+      {"name": "--fit", "action": "store_true", "help": "fit the canvas to the page at --at (--frame, --constellation, or the nominal page)"},
+      {"name": "--brief", "help": "an Inkmap tattoo brief (tatbot.inkmap-brief/1): its image at its placed width"},
+      {"name": "--placement", "help": "with --brief, one placement; without it, every placement in drawing order"},
+      {"name": "--style", "choices": ["flash", "geometric", "linocut"], "help": "default flash, or the art's own with --brief"},
+      {"name": "--out", "required": true, "help": "output directory"},
+      {"name": "--app", "help": "activated DBV3 Premium 1.6.22 to acquire DBV3 layers. Omit to plan those jobs or to build a design made entirely of offset layers"},
+      {"name": "--substrate", "default": "silicone", "choices": ["paper", "silicone", "skin-1", "skin-2", "skin-3", "skin-4", "skin-5", "skin-6"]},
+      {"name": "--no-mixes", "action": "store_true", "help": "single-ink tints only"},
+      {"name": "--fill", "default": "packed", "help": "DBV3 texture for regions an ink covers fully, offset (passes one mark apart), or offset-solid (inward contour-spiral solid fill with tip-clipped core spines), both made without DBV3"},
+      {"name": "--tool", "action": "append", "metavar": "INK=TOOL", "help": "the cartridge an ink is drawn with (default: the fitted one); another is a manual exchange"},
+      {"name": "--pitch-mm", "action": "append", "metavar": "INK=MM", "help": "with --fill offset or offset-solid: an ink's passes this far apart (default: mark, or 0.74x mark for offset-solid)"},
+      {"name": "--overlap-mm", "help": "with --fill offset or offset-solid: a lighter ink reaches this far under the inks drawn after it; negative (--overlap-mm=-0.3) separates for the darkest ink first, lighter inks kept that far clear", "joined": true},
+      {"name": "--frame", "help": "page frame id from config/page-frames.json (e.g. forearm18)"},
+      {"name": "--site", "help": "passed to tatbot ros compile: constellation target site or mount"},
+      {"name": "--constellation", "help": "passed to tatbot ros compile: constellation reference JSON"},
+      {"name": "--at", "help": "passed to tatbot ros compile: canvas centre X,Y in mm", "joined": true},
+      {"name": "--tone", "help": "tone curve from `tatbot art tone` (default: the measured 0.6 mm one)"}
+    ],
+    "order": ["image", "out", "substrate", "fill", "inks", "width-mm", "brief", "placement", "style", "app", "frame", "site", "constellation", "tone", "tool", "pitch-mm", "overlap-mm", "at", "no-mixes", "fit"]
+  },
+  {
+    "verb": "tiles",
+    "audience": "advanced",
+    "summary": "a round composed for a page frame, each design separated at its size and compiled",
+    "disposition": "separates a round composed for a small page frame at that frame's size, one program a tile",
+    "doc": "docs/art.md",
+    "wraps": [
+      "scripts/art.sh",
+      "scripts/art.py",
+      "scripts/lib/drawing_python.sh",
+      "scripts/lib/drawing_python.py",
+      "python/tatbot_art/src/tatbot_art/cli.py",
+      "python/tatbot_art/src/tatbot_art/inks.py",
+      "python/tatbot_art/src/tatbot_art/tiles.py",
+      "python/tatbot_art/src/tatbot_art/pipeline.py",
+      "python/tatbot_art/src/tatbot_art/loop.py"
+    ],
+    "example": ["--plan", "/tmp/corpus/flow/prompts-r6.json", "--corpus", "/tmp/corpus", "--frame", "forearm18", "--out", "/tmp/corpus/tiles-r6.json", "--app", "/opt/drawingbotv3"],
+    "invariants": [
+      "Only a round proposed with --tile, for the matching --frame: no design is fitted down to one.",
+      "Each design uses `tatbot art separate --fit --frame` at the page centre.",
+      "One design that fails does not stop the rest; the index lists it and the command exits nonzero.",
+      "Writes files only; drawing stays an explicit tatbot ros draw."
+    ],
+    "effects": ["network", "read_files", "start_process", "write_files"],
+    "arguments": [
+      {"name": "ids", "nargs": "*", "help": "the round's designs to take (default: all of them)"},
+      {"name": "--plan", "required": true, "help": "the round's Flow prompt plan, from tatbot art propose --tile"},
+      {"name": "--corpus", "required": true, "help": "the art corpus: the round's flow/ images; their separations go to separations/<id>/"},
+      {"name": "--frame", "required": true, "help": "page frame from config/page-frames.json the round was composed for"},
+      {"name": "--app", "help": "activated DBV3 Premium 1.6.22; without it the designs are only planned", "omit_empty": true},
+      {"name": "--substrate", "default": "silicone", "choices": ["paper", "silicone", "skin-1", "skin-2", "skin-3", "skin-4", "skin-5", "skin-6"]},
+      {"name": "--out", "required": true, "help": "the index, tatbot.art-tiles/1 JSON"}
+    ],
+    "order": ["ids", "plan", "corpus", "frame", "substrate", "out", "app"]
+  },
+  {
+    "verb": "line",
+    "audience": "advanced",
+    "summary": "a line drawing with every line drawn once along its middle, for a marker",
+    "disposition": "traces the kiosk's outline designs for a marker, whose line is wider than the picture's",
+    "doc": "docs/art.md",
+    "wraps": [
+      "scripts/art.sh",
+      "scripts/art.py",
+      "scripts/lib/drawing_python.sh",
+      "scripts/lib/drawing_python.py",
+      "python/tatbot_art/src/tatbot_art/cli.py",
+      "python/tatbot_art/src/tatbot_art/offset.py"
+    ],
+    "example": ["/tmp/boat.png", "--width-mm", "40", "--mark-mm", "3", "--out", "/tmp/line"],
+    "invariants": [],
+    "effects": ["network", "read_files", "start_process", "write_files"],
+    "arguments": [
+      {"name": "image", "help": "black lines on white, cropped to the drawing"},
+      {"name": "--width-mm", "required": true, "help": "drawn width; the height follows the image"},
+      {"name": "--mark-mm", "required": true, "help": "the width of the line the tool draws"},
+      {"name": "--pen-id", "default": "nighthawk-black", "help": "the ink's id, as a DBV3 pen would name it"},
+      {"name": "--name", "default": "line", "help": "the design's name in artwork.json"},
+      {"name": "--out", "required": true, "help": "output directory for artwork.json and preview.svg"}
+    ],
+    "order": ["image", "width-mm", "mark-mm", "pen-id", "name", "out"]
+  },
+  {
+    "verb": "stock-renders",
+    "audience": "primary",
+    "summary": "Inkmap's robot renders of its stock designs, each through DBV3 at its width",
+    "disposition": "remakes the robot renders Inkmap shows for its stock designs",
+    "doc": "docs/art.md",
+    "wraps": [
+      "scripts/art.sh",
+      "scripts/art.py",
+      "scripts/lib/drawing_python.sh",
+      "scripts/lib/drawing_python.py",
+      "python/tatbot_art/src/tatbot_art/cli.py",
+      "python/tatbot_art/src/tatbot_art/inks.py",
+      "python/tatbot_art/src/tatbot_art/brief.py",
+      "python/tatbot_art/src/tatbot_art/pipeline.py"
+    ],
+    "example": ["--app", "/opt/drawingbotv3", "--out", "/tmp/stock-renders"],
+    "invariants": [
+      "Each render binds its art by digest; Inkmap's tests fail on one the collection has moved past.",
+      "Writes web/inkmap/public/designs/renders/ and the manifest's render list, nothing else in the tree."
+    ],
+    "effects": ["network", "read_files", "start_process", "write_files"],
+    "arguments": [
+      {"name": "--app", "required": true, "help": "activated DBV3 Premium 1.6.22"},
+      {"name": "--widths", "default": "45,60", "help": "comma-separated drawn widths, mm"},
+      {"name": "--out", "required": true, "help": "working directory: each separation, kept for review"}
+    ],
+    "order": ["app", "widths", "out"]
+  },
+  {
+    "verb": "tone",
+    "audience": "advanced",
+    "summary": "measure the hatch fill's grey-to-coverage response with a DBV3 step wedge",
+    "disposition": "re-measures the hatch fill's grey-to-coverage curve when DBV3 or the pen width changes",
+    "doc": "docs/art.md",
+    "wraps": [
+      "scripts/art.sh",
+      "scripts/art.py",
+      "scripts/lib/drawing_python.sh",
+      "scripts/lib/drawing_python.py",
+      "python/tatbot_art/src/tatbot_art/cli.py",
+      "python/tatbot_art/src/tatbot_art/inks.py",
+      "python/tatbot_art/src/tatbot_art/tone.py"
+    ],
+    "example": ["--app", "/opt/drawingbotv3", "--out", "/tmp/tone"],
+    "invariants": [],
+    "effects": ["network", "read_files", "start_process", "write_files"],
+    "arguments": [
+      {"name": "--app", "required": true, "help": "activated DBV3 Premium 1.6.22"},
+      {"name": "--width-mm", "default": "0.6", "help": "pen width the curve is for"},
+      {"name": "--out", "required": true, "help": "output directory for tone.json"}
+    ],
+    "order": ["app", "width-mm", "out"]
+  },
+  {
+    "verb": "shade",
+    "audience": "advanced",
+    "summary": "a tone image as whip strokes or pendulum zigzags whose deposition fades with the tone, rendered",
+    "disposition": "designs whip or pendulum shading with per-point deposition, previews it and writes artwork for tatbot ros compile",
+    "doc": "docs/art.md",
+    "wraps": [
+      "scripts/art.sh",
+      "scripts/art.py",
+      "scripts/lib/drawing_python.sh",
+      "scripts/lib/drawing_python.py",
+      "python/tatbot_art/src/tatbot_art/cli.py",
+      "python/tatbot_art/src/tatbot_art/inks.py",
+      "python/tatbot_art/src/tatbot_art/shade.py",
+      "python/tatbot_art/src/tatbot_art/cartridge.py",
+      "python/tatbot_art/src/tatbot_art/render.py",
+      "ros/tatbot_motion/tatbot_motion/estimate.py"
+    ],
+    "example": ["/tmp/tone.png", "--width-mm", "30", "--technique", "pendulum", "--tool", "lutin-9m-ex", "--out", "/tmp/shade"],
+    "invariants": [
+      "artwork.json compiles with `tatbot ros compile` for a tool whose datasheet records fade_lift_mm; preview-program.json only previews and times the strokes.",
+      "Deposition never rises along a stroke faster than 1 per --rise-mm (default 4 mm)."
+    ],
+    "effects": ["network", "read_files", "start_process", "write_files"],
+    "arguments": [
+      {"name": "image", "help": "a tone image: darker is more ink, white and transparent draw nothing"},
+      {"name": "--width-mm", "required": true, "help": "drawn width; the height follows the image", "joined": true},
+      {"name": "--technique", "default": "whip", "choices": ["whip", "pendulum"], "help": "whip: a stroke per run of tone; pendulum: runs joined into zigzags"},
+      {"name": "--angle-deg", "help": "stroke direction, dark to light, CCW from +x (default: the tone's descent)", "joined": true},
+      {"name": "--tool", "default": "lutin-3rl-bugpin", "help": "the cartridge's datasheet id: its mark's width"},
+      {"name": "--row-deg", "help": "a magnum's needle row on the page, CCW from +x (default: along the print's x)", "joined": true},
+      {"name": "--pitch-mm", "help": "between neighbouring strokes (default: the mark's width)"},
+      {"name": "--floor", "help": "tone under this draws nothing (default 0.05)"},
+      {"name": "--rise-mm", "help": "shortest path for deposition to rise from 0 to 1 (default 4)"},
+      {"name": "--ink", "default": "true_black", "help": "catalogue ink id the render draws with"},
+      {"name": "--substrate", "default": "silicone", "choices": ["paper", "silicone", "skin-1", "skin-2", "skin-3", "skin-4", "skin-5", "skin-6"]},
+      {"name": "--out", "required": true, "help": "output directory for render.png, artwork.json, preview-program.json and shade.json"}
+    ],
+    "order": ["image", "width-mm", "technique", "tool", "ink", "substrate", "out", "angle-deg", "row-deg", "pitch-mm", "floor", "rise-mm"]
+  },
+  {
+    "verb": "palette",
+    "audience": "advanced",
+    "summary": "the inks to load per piece and for the collection, lightest first, with the mixes that earn their place and what each hue the catalogue lacks would be worth",
+    "disposition": "chooses the inks to load before separating, and which ink to order next",
+    "doc": "docs/art.md",
+    "wraps": [
+      "scripts/art.sh",
+      "scripts/art.py",
+      "scripts/lib/drawing_python.sh",
+      "scripts/lib/drawing_python.py",
+      "python/tatbot_art/src/tatbot_art/cli.py",
+      "python/tatbot_art/src/tatbot_art/inks.py",
+      "python/tatbot_art/src/tatbot_art/palette.py",
+      "python/tatbot_art/src/tatbot_art/gamut.py"
+    ],
+    "example": ["/tmp/wave.png", "/tmp/starry.png", "--width-mm", "100", "--out", "/tmp/palette"],
+    "invariants": [
+      "Minutes are predicted from coverage to rank loads; `tatbot art render` times a compiled program."
+    ],
+    "effects": ["network", "read_files", "start_process", "write_files"],
+    "arguments": [
+      {"name": "images", "nargs": "+", "help": "flat-colour source images, one piece each"},
+      {"name": "--width-mm", "required": true, "help": "drawn width of every piece"},
+      {"name": "--set", "help": "catalogue ink set to search (default: active)", "omit_empty": true},
+      {"name": "--inks", "help": "comma-separated catalogue ink ids to search (overrides --set)", "omit_empty": true},
+      {"name": "--out", "required": true, "help": "output directory for palette.json"}
+    ],
+    "order": ["images", "width-mm", "out", "set", "inks"]
+  },
+  {
+    "verb": "wall",
+    "audience": "advanced",
+    "summary": "a round's designs as voting-wall documents: genes, views, minutes and fidelity",
+    "disposition": "turns a round of generated designs into the voting wall's documents",
+    "doc": "docs/art.md",
+    "wraps": [
+      "scripts/art.sh",
+      "scripts/art.py",
+      "scripts/lib/drawing_python.sh",
+      "scripts/lib/drawing_python.py",
+      "python/tatbot_art/src/tatbot_art/cli.py",
+      "python/tatbot_art/src/tatbot_art/inks.py",
+      "python/tatbot_art/src/tatbot_art/loop.py",
+      "python/tatbot_art/src/tatbot_art/pyramid.py",
+      "python/tatbot_art/src/tatbot_art/wall_previews.py"
+    ],
+    "example": ["--round", "1", "--plan", "/tmp/corpus/flow/prompts.json", "--corpus", "/tmp/corpus", "--assets", "/tmp/corpus/wall/assets.json", "--out", "/tmp/r1-designs.json"],
+    "invariants": [],
+    "effects": ["network", "read_files", "start_process", "write_files"],
+    "arguments": [
+      {"name": "--round", "required": true, "help": "the round these designs belong to"},
+      {"name": "--plan", "required": true, "help": "the round's Flow prompt plan (prompt ids and ink loads)"},
+      {"name": "--corpus", "required": true, "help": "the art corpus: flow/ images and separations/"},
+      {"name": "--assets", "required": true, "help": "the wall's uploaded asset ids, {assets: {<image>-<view>: id}}"},
+      {"name": "--out", "required": true, "help": "the designs as {id: document}, for the wall's database"}
+    ],
+    "order": ["round", "plan", "corpus", "assets", "out"]
+  },
+  {
+    "verb": "propose",
+    "audience": "advanced",
+    "summary": "the next round's Flow prompts from the wall's votes: the best genes, plus some untried ones",
+    "disposition": "the voting loop's next step: votes into the next round's prompts",
+    "doc": "docs/art.md",
+    "wraps": [
+      "scripts/art.sh",
+      "scripts/art.py",
+      "scripts/lib/drawing_python.sh",
+      "scripts/lib/drawing_python.py",
+      "python/tatbot_art/src/tatbot_art/cli.py",
+      "python/tatbot_art/src/tatbot_art/inks.py",
+      "python/tatbot_art/src/tatbot_art/loop.py"
+    ],
+    "example": ["--designs", "/tmp/designs.json", "--votes", "/tmp/votes.json", "--round", "2", "--out", "/tmp/r2.json"],
+    "invariants": [],
+    "effects": ["network", "read_files", "start_process", "write_files"],
+    "arguments": [
+      {"name": "--designs", "required": true, "help": "the wall's designs, {id: document}"},
+      {"name": "--votes", "required": true, "help": "the wall's votes, {viewer: {design: +1 or -1}}"},
+      {"name": "--round", "required": true, "help": "the round being proposed"},
+      {"name": "--n", "default": "9", "help": "prompts, three images each"},
+      {"name": "--explore", "default": "0.34", "help": "share of prompts on untried genes, 0 to 1"},
+      {"name": "--seed", "default": "0", "help": "the draw; try several and keep the plan covering the most styles and fills"},
+      {"name": "--asks", "help": "the wall's asks, {id: document}; open ones take the first prompts", "omit_empty": true},
+      {"name": "--tile", "help": "compose every design for this page frame (config/page-frames.json), e.g. forearm18", "omit_empty": true},
+      {"name": "--out", "required": true, "help": "the next round's Flow prompt plan"}
+    ],
+    "order": ["designs", "votes", "round", "n", "explore", "seed", "asks", "tile", "out"]
+  },
+  {
+    "verb": "map",
+    "audience": "advanced",
+    "summary": "the voting wall's map: designs placed by genes and look, clustered, linked to their nearest",
+    "disposition": "lays the wall out as a browsable map of neighbourhoods, for asking for more of one",
+    "doc": "docs/art.md",
+    "wraps": [
+      "scripts/art.sh",
+      "scripts/art.py",
+      "scripts/lib/drawing_python.sh",
+      "scripts/lib/drawing_python.py",
+      "python/tatbot_art/src/tatbot_art/cli.py",
+      "python/tatbot_art/src/tatbot_art/inks.py",
+      "python/tatbot_art/src/tatbot_art/atlas.py",
+      "python/tatbot_art/src/tatbot_art/pyramid.py"
+    ],
+    "example": ["--designs", "/tmp/designs.json", "--corpus", "/tmp/corpus", "--out", "/tmp/map.json"],
+    "invariants": [],
+    "effects": ["network", "read_files", "start_process", "write_files"],
+    "arguments": [
+      {"name": "--designs", "required": true, "help": "the wall's designs, {id: document}"},
+      {"name": "--votes", "help": "the wall's votes, to score each neighbourhood", "omit_empty": true},
+      {"name": "--corpus", "required": true, "help": "the art corpus: flow/ images"},
+      {"name": "--out", "required": true, "help": "the map document for the wall's database"}
+    ],
+    "order": ["designs", "votes", "corpus", "out"]
+  },
+  {
+    "verb": "promote",
+    "audience": "advanced",
+    "summary": "the design pyramid's next pass: draw kept or starred sketches, study kept drawings in every fill",
+    "disposition": "spends DBV3 time only where votes earned it: kept or starred sketches drawn, kept drawings fill-studied",
+    "doc": "docs/art.md",
+    "wraps": [
+      "scripts/art.sh",
+      "scripts/art.py",
+      "scripts/lib/drawing_python.sh",
+      "scripts/lib/drawing_python.py",
+      "python/tatbot_art/src/tatbot_art/cli.py",
+      "python/tatbot_art/src/tatbot_art/inks.py",
+      "python/tatbot_art/src/tatbot_art/pyramid.py",
+      "python/tatbot_art/src/tatbot_art/pipeline.py"
+    ],
+    "example": ["--designs", "/tmp/designs.json", "--votes", "/tmp/votes.json", "--corpus", "/tmp/corpus", "--out", "/tmp/promote.json"],
+    "invariants": [
+      "Only votes promote; the budget is shared round-robin across styles.",
+      "A study variant reuses its source's acquisitions and re-acquires only the solid layers."
+    ],
+    "effects": ["network", "read_files", "start_process", "write_files"],
+    "arguments": [
+      {"name": "--designs", "required": true, "help": "the wall's designs, {id: document}"},
+      {"name": "--votes", "required": true, "help": "the wall's vote documents, {viewer: {v, s}}"},
+      {"name": "--corpus", "required": true, "help": "the art corpus: flow/ images and separations/"},
+      {"name": "--budget", "default": "40", "help": "DBV3 separations this pass may spend"},
+      {"name": "--fills", "help": "comma-separated fills a study tries (default: the contained ones)", "omit_empty": true},
+      {"name": "--app", "help": "activated DBV3 Premium 1.6.22; without it the pass is only planned", "omit_empty": true},
+      {"name": "--out", "required": true, "help": "the pass's work list and tier counts"}
+    ],
+    "order": ["designs", "votes", "corpus", "budget", "out", "fills", "app"]
+  },
+  {
+    "verb": "bundle",
+    "audience": "advanced",
+    "summary": "drawn designs as reviewable bundles: the acquired layers, their ink loads, program and render",
+    "disposition": "hands a shortlisted design to review and the rig: its layers, inks, program, render, minutes",
+    "doc": "docs/art.md",
+    "wraps": [
+      "scripts/art.sh",
+      "scripts/art.py",
+      "scripts/lib/drawing_python.sh",
+      "scripts/lib/drawing_python.py",
+      "python/tatbot_art/src/tatbot_art/cli.py",
+      "python/tatbot_art/src/tatbot_art/inks.py",
+      "python/tatbot_art/src/tatbot_art/bundle.py",
+      "python/tatbot_art/src/tatbot_art/acquire.py"
+    ],
+    "example": ["--votes", "/tmp/votes.json", "--corpus", "/tmp/corpus", "--out", "/tmp/bundles"],
+    "invariants": [
+      "No DBV3: a bundle reuses the separation's acquisitions, so a sketch waits for promote.",
+      "Every layer shares one origin on the page; nothing is turned, rescaled or re-acquired.",
+      "Writes files only; drawing stays an explicit tatbot ros draw."
+    ],
+    "effects": ["network", "read_files", "start_process", "write_files"],
+    "arguments": [
+      {"name": "ids", "nargs": "*", "help": "design ids: separations/<id> in the corpus"},
+      {"name": "--corpus", "required": true, "help": "the art corpus: flow/ images and separations/"},
+      {"name": "--votes", "help": "the wall's vote documents; adds every starred design", "omit_empty": true},
+      {"name": "--kept", "action": "store_true", "help": "with --votes, also every design with a positive vote total"},
+      {"name": "--designs", "help": "the wall's designs, {id: document}, for genes and round", "omit_empty": true},
+      {"name": "--at", "action": "append", "default": [], "help": "the design's centre on the page, X,Y mm (x right, y toward the top); ID=X,Y poses one design, so several share one page (repeatable)", "joined": true},
+      {"name": "--site", "help": "passed to tatbot ros compile: constellation target site or mount", "omit_empty": true},
+      {"name": "--constellation", "help": "passed to tatbot ros compile: constellation reference JSON", "omit_empty": true},
+      {"name": "--substrate", "default": "silicone", "choices": ["paper", "silicone", "skin-1", "skin-2", "skin-3", "skin-4", "skin-5", "skin-6"], "help": "the render's substrate"},
+      {"name": "--ink-substrate", "choices": ["silicon_skin", "human_skin"], "help": "the tatbot-inks/3 substrate (default: the separation's draft)", "omit_empty": true},
+      {"name": "--one-load", "action": "store_true", "help": "give every design the same caps, by their combined line, so none is swapped between them"},
+      {"name": "--out", "required": true, "help": "one directory per design, and bundles.json"}
+    ],
+    "order": ["ids", "corpus", "substrate", "out", "votes", "designs", "site", "constellation", "ink-substrate", "at", "kept", "one-load"]
+  }
+]

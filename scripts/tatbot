@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # tatbot — one CLI over every tatbot workflow. See docs/cli.md (generated).
 #
-# Thin shim so the CLI works from a fresh clone on any node with no install:
-# system python3 (>= 3.10), standard library only. Everything
-# heavy is delegated to the script or launcher that owns it.
+# Thin shim over the native Rust CLI (`rust/tatbot-cli`). Reuses a verified
+# flavor-matching binary with no Cargo needed, or acquires a repo-local flock
+# to build a missing or stale binary into a flavor-isolated bootstrap directory
+# without touching manual Cargo builds.
 #
 # Fleet deployments install /usr/local/bin/tatbot as a symlink to this file.
 # A bare, undeployed clone can always invoke scripts/tatbot directly.
@@ -14,5 +15,240 @@ source "$tatbot_cli_dir/lib/fleet_toolchain.sh"
 # on PATH. Every launcher this CLI execs inherits our PATH, so put them there
 # once, here, instead of each launcher discovering `uv: command not found`.
 fleet_toolchain::user_bins
-fleet_toolchain::use "$(dirname "$tatbot_cli_dir")"
-exec python3 "$tatbot_cli_dir/lib/tatbot_cli" "$@"
+tatbot_repo_root="$(dirname "$tatbot_cli_dir")"
+fleet_toolchain::use "$tatbot_repo_root"
+
+# Native Rust CLI dispatch (`rust/tatbot-cli`):
+# - Reuse an existing binary whose compiled flavor and SHA-256 content identity
+#   match this checkout (no Cargo required; works on read-only mounts).
+# - Otherwise acquire a flavor-isolated lock and build offline-first via Cargo
+#   (unless TATBOT_CLI_BOOTSTRAP=0, which refuses missing/stale binaries).
+# - TATBOT_CLI_BOOTSTRAP_ROOT optionally redirects the flavor-isolated bootstrap
+#   target outside `<repo>/rust/target` (used by CI and source export builds so
+#   source trees stay clean; hostile CARGO_TARGET_DIR is always ignored).
+tatbot_target_dir="$tatbot_repo_root/rust/target"
+tatbot_want_flavor="public"
+if [[ -f "$tatbot_repo_root/rust/tatbot-cli/src/private_nouns.rs" ]]; then
+  tatbot_want_flavor="private"
+fi
+tatbot_boot_root="${TATBOT_CLI_BOOTSTRAP_ROOT:-$tatbot_target_dir}"
+tatbot_boot_dir="$tatbot_boot_root/cli-bootstrap-$tatbot_want_flavor"
+tatbot_boot_bin="$tatbot_boot_dir/debug/tatbot-cli"
+tatbot_boot_stamp="$tatbot_boot_dir/.built-stamp"
+tatbot_repo_boot_dir="$tatbot_target_dir/cli-bootstrap-$tatbot_want_flavor"
+tatbot_repo_boot_bin="$tatbot_repo_boot_dir/debug/tatbot-cli"
+tatbot_repo_boot_stamp="$tatbot_repo_boot_dir/.built-stamp"
+
+tatbot::_missing_input() {
+  local path=""
+  for path in \
+    "rust/Cargo.toml" \
+    "rust/Cargo.lock" \
+    "rust/tatbot-cli/Cargo.toml" \
+    "rust/tatbot-cli/build.rs"; do
+    if [[ ! -f "$tatbot_repo_root/$path" ]]; then
+      printf '%s' "$path"
+      return 0
+    fi
+  done
+  if [[ ! -d "$tatbot_repo_root/rust/tatbot-cli/src" ]]; then
+    printf 'rust/tatbot-cli/src'
+    return 0
+  fi
+  return 1
+}
+
+tatbot::_verify_identity() {
+  local bin="$1" got=""
+  # Require exact content identity + flavor match from the binary itself.
+  # Unmarked legacy binaries, wrong-flavor binaries, stale binaries (even with
+  # newer mtimes, backdated/equal-mtime edits, deleted files, or interrupted sync),
+  # and unreadable/failing binaries all fail closed.
+  got="$(TATBOT_CLI_VERIFY_REPO="$tatbot_repo_root" TATBOT_CLI_LAUNCHER_REPO='' "$bin" --version 2>/dev/null)" || return 1
+  if [[ "$got" =~ ^tatbot-cli-fresh:${tatbot_want_flavor}:([0-9a-f]{64})$ ]]; then
+    tatbot_verified_digest="${BASH_REMATCH[1]}"
+    return 0
+  fi
+  return 1
+}
+
+tatbot::_is_fresh() {
+  local bin="$1" stamp_file="" stamp_val=""
+  tatbot_verified_digest=""
+  # Missing required build inputs fail closed before trusting any binary.
+  if tatbot::_missing_input >/dev/null; then
+    return 1
+  fi
+  if [[ "$bin" == "$tatbot_boot_bin" ]]; then
+    stamp_file="$tatbot_boot_stamp"
+  elif [[ "$bin" == "$tatbot_repo_boot_bin" ]]; then
+    stamp_file="$tatbot_repo_boot_stamp"
+  fi
+  if [[ -n "$stamp_file" ]]; then
+    [[ -f "$stamp_file" ]] || return 1
+    IFS= read -r stamp_val <"$stamp_file" || return 1
+    [[ "$stamp_val" == "$tatbot_want_flavor "* ]] || return 1
+  fi
+  tatbot::_verify_identity "$bin" || return 1
+  if [[ -n "$stamp_file" ]]; then
+    [[ "$stamp_val" == "$tatbot_want_flavor $tatbot_verified_digest" ]] || return 1
+  fi
+  return 0
+}
+
+tatbot::_pick_fresh_bin() {
+  local cand="" prev=""
+  # Every candidate must prove exact flavor + SHA-256 content identity against
+  # this checkout, so a newer stray debug/release binary can never win over an
+  # exact staged bootstrap match. Also retain in-repo cli-bootstrap-* fallback
+  # when TATBOT_CLI_BOOTSTRAP_ROOT points to an empty/absent dir without Cargo.
+  for cand in \
+    "$tatbot_target_dir/release/tatbot-cli" \
+    "$tatbot_boot_bin" \
+    "$tatbot_repo_boot_bin" \
+    "$tatbot_target_dir/debug/tatbot-cli"; do
+    [[ "$cand" == "$prev" ]] && continue
+    prev="$cand"
+    if [[ -x "$cand" ]] && tatbot::_is_fresh "$cand"; then
+      printf '%s' "$cand"
+      return 0
+    fi
+  done
+  return 0
+}
+
+tatbot::_run_cargo_build() {
+  local log_file="$1" offline_only="$2"
+  if TATBOT_CLI_BOOTSTRAPPING=1 CARGO_TARGET_DIR="$tatbot_boot_dir" \
+      cargo build --offline --locked --manifest-path "$tatbot_repo_root/rust/Cargo.toml" -p tatbot-cli >"$log_file" 2>&1; then
+    return 0
+  fi
+  if [[ "$offline_only" == "0" ]] && \
+      grep -qiE 'offline|not found in|no matching package|failed to select|cannot access|download|network|registry' "$log_file" 2>/dev/null; then
+    if TATBOT_CLI_BOOTSTRAPPING=1 CARGO_TARGET_DIR="$tatbot_boot_dir" \
+        cargo build --locked --manifest-path "$tatbot_repo_root/rust/Cargo.toml" -p tatbot-cli >"$log_file" 2>&1; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+tatbot::_bootstrap_native() {
+  local missing="" lock_file="" log_file="" offline_only=0 build_ok=0 verified=0 current="" tmp_stamp=""
+
+  if [[ "${TATBOT_CLI_BOOTSTRAPPING:-0}" == "1" ]]; then
+    echo "tatbot: recursive native CLI bootstrap refused in $tatbot_repo_root" >&2
+    return 1
+  fi
+  if [[ "${TATBOT_CLI_BOOTSTRAP:-1}" == "0" ]]; then
+    echo "tatbot: native CLI binary is missing or stale in $tatbot_repo_root and bootstrap is disabled (TATBOT_CLI_BOOTSTRAP=0); build it with: CARGO_TARGET_DIR=\"$tatbot_boot_dir\" cargo build --locked --manifest-path \"$tatbot_repo_root/rust/Cargo.toml\" -p tatbot-cli" >&2
+    return 1
+  fi
+  if missing="$(tatbot::_missing_input)"; then
+    echo "tatbot: cannot build native CLI in $tatbot_repo_root: missing $missing" >&2
+    return 1
+  fi
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "tatbot: native CLI binary is missing or stale in $tatbot_repo_root and 'cargo' is not on PATH; install Rust (https://rustup.rs), stage a matching rust/target/.../tatbot-cli build, or build with: CARGO_TARGET_DIR=\"$tatbot_boot_dir\" cargo build --locked --manifest-path \"$tatbot_repo_root/rust/Cargo.toml\" -p tatbot-cli" >&2
+    return 1
+  fi
+  if ! command -v flock >/dev/null 2>&1; then
+    echo "tatbot: cannot lock native CLI bootstrap in $tatbot_repo_root: 'flock' is not on PATH" >&2
+    return 1
+  fi
+  if ! mkdir -p "$tatbot_boot_dir" 2>/dev/null; then
+    echo "tatbot: cannot create bootstrap target directory $tatbot_boot_dir to build native CLI" >&2
+    return 1
+  fi
+
+  lock_file="$tatbot_boot_dir/.lock"
+  if ! exec 9>"$lock_file"; then
+    echo "tatbot: cannot open bootstrap lock $lock_file" >&2
+    return 1
+  fi
+  if ! flock 9; then
+    exec 9>&-
+    echo "tatbot: failed to acquire bootstrap lock $lock_file" >&2
+    return 1
+  fi
+
+  # Another concurrent caller may have finished building while we waited.
+  current="$(tatbot::_pick_fresh_bin)"
+  if [[ -n "$current" ]]; then
+    tatbot_rust_bin="$current"
+    exec 9>&-
+    return 0
+  fi
+
+  if [[ "${CARGO_NET_OFFLINE:-false}" == "true" || "${CARGO_NET_OFFLINE:-0}" == "1" || "${TATBOT_CLI_OFFLINE:-0}" == "1" ]]; then
+    offline_only=1
+  fi
+  rm -f "$tatbot_boot_stamp"
+  log_file="$tatbot_boot_dir/.bootstrap.$$.log"
+  if tatbot::_run_cargo_build "$log_file" "$offline_only"; then
+    build_ok=1
+  fi
+
+  if [[ "$build_ok" == "1" ]]; then
+    tatbot_verified_digest=""
+    if [[ -x "$tatbot_boot_bin" ]] && tatbot::_verify_identity "$tatbot_boot_bin"; then
+      verified=1
+    else
+      # Cargo's mtime fingerprint can report Fresh after a backdated edit or
+      # newly created optional file. Clean only tatbot-cli inside our isolated
+      # bootstrap target (leaving deps and manual builds untouched) and retry once.
+      TATBOT_CLI_BOOTSTRAPPING=1 CARGO_TARGET_DIR="$tatbot_boot_dir" \
+        cargo clean --offline --locked --manifest-path "$tatbot_repo_root/rust/Cargo.toml" -p tatbot-cli >/dev/null 2>&1 || true
+      build_ok=0
+      if tatbot::_run_cargo_build "$log_file" "$offline_only"; then
+        build_ok=1
+        tatbot_verified_digest=""
+        if [[ -x "$tatbot_boot_bin" ]] && tatbot::_verify_identity "$tatbot_boot_bin"; then
+          verified=1
+        fi
+      fi
+    fi
+  fi
+
+  if [[ "$build_ok" != "1" ]]; then
+    if [[ "$offline_only" == "1" ]] || grep -qiE 'offline|network|resolve|could not connect|download' "$log_file" 2>/dev/null; then
+      echo "tatbot: failed to build native CLI offline in $tatbot_repo_root (cached crates unavailable or offline); fetch crates or run: CARGO_TARGET_DIR=\"$tatbot_boot_dir\" cargo build --locked --manifest-path \"$tatbot_repo_root/rust/Cargo.toml\" -p tatbot-cli" >&2
+    else
+      echo "tatbot: failed to build native CLI in $tatbot_repo_root; run: CARGO_TARGET_DIR=\"$tatbot_boot_dir\" cargo build --locked --manifest-path \"$tatbot_repo_root/rust/Cargo.toml\" -p tatbot-cli" >&2
+    fi
+    tail -n 20 "$log_file" >&2 || true
+    rm -f "$log_file"
+    exec 9>&-
+    return 1
+  fi
+  rm -f "$log_file"
+
+  if [[ "$verified" != "1" ]]; then
+    rm -f "$tatbot_boot_stamp"
+    echo "tatbot: native CLI build succeeded but $tatbot_boot_bin is missing, not executable, or mismatched" >&2
+    exec 9>&-
+    return 1
+  fi
+  tmp_stamp="$tatbot_boot_dir/.built-stamp.$$.tmp"
+  if ! printf '%s %s\n' "$tatbot_want_flavor" "$tatbot_verified_digest" >"$tmp_stamp" || ! mv -f "$tmp_stamp" "$tatbot_boot_stamp"; then
+    rm -f "$tmp_stamp"
+    echo "tatbot: failed to record bootstrap stamp $tatbot_boot_stamp" >&2
+    exec 9>&-
+    return 1
+  fi
+  tatbot_rust_bin="$tatbot_boot_bin"
+  exec 9>&-
+  return 0
+}
+
+tatbot_rust_bin="$(tatbot::_pick_fresh_bin)"
+if [[ -z "$tatbot_rust_bin" ]]; then
+  tatbot::_bootstrap_native || exit 1
+fi
+if [[ "${TATBOT_CLI_PRINT_BIN:-0}" == "1" ]]; then   # scripts/check hands it to tests that call the binary itself
+  printf '%s\n' "$tatbot_rust_bin"
+  exit 0
+fi
+unset TATBOT_CLI_PRINT_FLAVOR TATBOT_CLI_PRINT_IDENTITY TATBOT_CLI_VERIFY_REPO
+export TATBOT_CLI_LAUNCHER_REPO="$tatbot_repo_root"
+exec "$tatbot_rust_bin" "$@"
