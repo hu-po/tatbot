@@ -18,7 +18,7 @@
   "ultrasound.knee.posterior": {"target": "knee_ditch", "spot_mm": [91, 37, -515], "poses": {"left": ["prone"], "right": ["prone"]}},
   "ultrasound.lung.lateral": {"target": "ribs", "spot_mm": [163, -10, 240], "poses": {"left": ["side-lying-arm-overhead-left"], "right": ["side-lying-arm-overhead-right"]}},
   "ultrasound.reflux": {"target": "shin.inner", "spot_mm": [70, -4, -640], "approach": "lateral", "poses": {"left": ["standing-supported-leg-unloaded-left"], "right": ["standing-supported-leg-unloaded-right"]}},
-  "ultrasound.renal.flank": {"target": "obliques", "spot_mm": [161, 8, 125], "poses": {"left": ["side-lying-arm-overhead-left", "side-lying-right"], "right": ["side-lying-arm-overhead-right", "side-lying-left"]}},
+  "ultrasound.renal.flank": {"target": "obliques", "spot_mm": [161, 8, 125], "poses": {"left": ["side-lying-arm-overhead-left"], "right": ["side-lying-arm-overhead-right"]}},
   "ultrasound.shoulder.subscapularis": {"target": "shoulder_cap.front", "spot_mm": [172, -72, 384], "approach": "lateral", "poses": {"left": ["seated-shoulder-rotation-external-left"], "right": ["seated-shoulder-rotation-external-right"]}},
   "ultrasound.shoulder.supraspinatus": {"target": "shoulder_cap.front", "spot_mm": [206, -30, 460], "approach": "lateral", "poses": {"left": ["seated-shoulder-rotation-pocket-left"], "right": ["seated-shoulder-rotation-pocket-right"]}},
   "ultrasound.thyroid": {"target": "throat", "spot_mm": [0, -67, 478], "poses": ["supine-neck-extended-center"]},

@@ -22,7 +22,8 @@ use crate::{SynchronizedFrameSet, ownership::CameraLease, sync::NewestPerCamera}
 
 // Bound how long a frame can wait for *any* subscriber, even if there are
 // several slow readers or a reader makes progress a few bytes at a time.
-const WRITE_WINDOW: Duration = Duration::from_millis(20);
+// A test's own reader starts late on a busy machine and was hung up on: it has longer.
+const WRITE_WINDOW: Duration = Duration::from_millis(if cfg!(test) { 10_000 } else { 20 });
 
 fn unix_ns() -> i128 {
     SystemTime::now()

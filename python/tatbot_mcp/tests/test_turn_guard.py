@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 from tatbot_mcp.backend import held_words
@@ -126,7 +127,7 @@ def test_a_scan_asked_for_in_other_words_is_offered_and_starts_on_a_plain_yes():
     for no in ("no", "not now", "yes but wait", "does it hurt?", "the right forearm", "draw a cat instead", "yes, and draw a cat", "hm"):
         assert answered(no) is None, no
     assert answered("yes", reply="Would you like to see a picture?") is None
-    assert answered("yes", stopped=True) is None and answered("yes", replied_s=0.0) is None
+    assert answered("yes", stopped=True) is None and answered("yes", replied_s=-math.inf) is None
 
 
 def test_the_software_is_restarted_on_a_yes_only():
@@ -179,7 +180,7 @@ def test_a_scan_that_ran_starts_again_when_asked_and_a_friends_is_asked_for():
     assert ran("I let the button out, go on with the scan", "what happened??") == "forearm:left"
     for no in ("yes", "ready", "thanks, done", "don't go on", "go on with the right forearm", "draw it again", "why did it start again?"):
         assert ran(no, stopped=True) is None, no
-    assert ran("start it again", "now draw a cat on me") is None and ran("start it again", replied_s=0.0) is None
+    assert ran("start it again", "now draw a cat on me") is None and ran("start it again", replied_s=-math.inf) is None
 
     guard = TurnGuard(None).next_turn("thanks! my friend wants an ultrasound of their right forearm now", PLACES)
     assert guard.site == "forearm:right"

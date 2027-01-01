@@ -1,5 +1,19 @@
 # Release notes
 
+## 2027-01-01: v0.16.1
+
+### Public Checks Pass
+
+Two MCP tests failed in this repository's checks on v0.16.0, and only there:
+they wrote "long ago" as the moment the computer started, which on a hosted
+runner is a minute or two back. A `visiond` test that could fail on a busy
+computer now gives its reader longer; the camera service itself is unchanged.
+
+### Body Poses
+
+The side-lying view for a kidney scan loses its second poses, which were not
+relaxed.
+
 ## 2027-01-01: v0.16.0
 
 ### One C++ Program Runs the Arm
